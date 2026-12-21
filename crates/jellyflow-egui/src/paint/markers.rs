@@ -6,6 +6,7 @@ pub(super) fn marker(
     pose: jellyflow::MarkerPose,
     color: Color32,
     bg_fill: Color32,
+    stroke_width: f32,
 ) -> Option<Shape> {
     let m = pose.metrics;
     let tip = pos2(pose.tip.x, pose.tip.y);
@@ -22,18 +23,21 @@ pub(super) fn marker(
     let shape = match kind {
         EdgeMarkerKind::Arrow => Shape::line(
             vec![back + wing, tip, back - wing],
-            Stroke::new(1.6 * m.scale, color),
+            Stroke::new(stroke_width.clamp(1.4 * m.scale, 2.4 * m.scale), color),
         ),
         EdgeMarkerKind::ArrowClosed => {
             Shape::convex_polygon(vec![tip, back + wing, back - wing], color, Stroke::NONE)
         }
         EdgeMarkerKind::Circle => Shape::circle_filled(center, m.radius_px, color),
-        EdgeMarkerKind::CircleOpen => Shape::Circle(egui::epaint::CircleShape {
-            center,
-            radius: m.radius_px,
-            fill: bg_fill,
-            stroke: Stroke::new(1.6 * m.scale, color),
-        }),
+        EdgeMarkerKind::CircleOpen => {
+            let stroke_w = 1.6 * m.scale;
+            Shape::Circle(egui::epaint::CircleShape {
+                center,
+                radius: (m.radius_px - stroke_w * 0.5).max(0.5),
+                fill: bg_fill,
+                stroke: Stroke::new(stroke_w, color),
+            })
+        }
         EdgeMarkerKind::Diamond | EdgeMarkerKind::DiamondOpen => {
             let mid = tip - dir * (m.length_px * 0.5);
             let (fill, stroke) = if kind == EdgeMarkerKind::DiamondOpen {
@@ -45,7 +49,7 @@ pub(super) fn marker(
         }
         EdgeMarkerKind::Bar => Shape::line_segment(
             [center + wing, center - wing],
-            Stroke::new(1.8 * m.scale, color),
+            Stroke::new(stroke_width.max(1.8 * m.scale), color),
         ),
         _ => return None,
     };

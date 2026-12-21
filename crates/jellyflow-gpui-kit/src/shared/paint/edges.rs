@@ -306,6 +306,11 @@ pub(super) fn styled_wire(
             _ => base_color(item.kind, item.proxied, appearance),
         });
     let target_color = custom_style.target_color.filter(|_| feedback.is_none());
+    if feedback.is_some() {
+        custom_style.marker_color = None;
+        custom_style.source_marker_color = None;
+        custom_style.target_marker_color = None;
+    }
     let halo = (halo_alpha > 0.0).then_some(EdgeHalo::new(
         Hsla {
             a: opacity(color.a) * halo_alpha,
@@ -371,4 +376,42 @@ fn implicit_dashes_require_motion_but_authored_and_reference_dashes_survive() {
             (Some((7., 5.)), false)
         );
     }
+}
+
+#[test]
+fn resolved_marker_kinds_control_port_backoff_and_shaft_cap_trim() {
+    let appearance = CanvasAppearance::default();
+    let resolve = |target| {
+        styled_wire(
+            StrokeState {
+                target_marker: EdgeMarkerKind::Arrow,
+                target_marker_backoff_px: 2.5,
+                ..StrokeState::default()
+            },
+            EdgeStyle::default()
+                .with_taper(24.0, 8.0)
+                .with_source_marker(EdgeMarkerKind::Bar)
+                .with_target_marker(target)
+                .with_endpoint_backoff(0.0, 3.0),
+            &appearance,
+            1.0,
+            2.0,
+            0.0,
+        )
+        .0
+    };
+    let wire = resolve(EdgeMarkerKind::None);
+    let interval = wire.stroke_interval(100.0, 1.0).unwrap();
+    assert_eq!(interval.target_tip_px, 97.0);
+    assert_eq!(interval.shaft.end, 97.0);
+
+    let wire = resolve(EdgeMarkerKind::Arrow);
+    let interval = wire.stroke_interval(100.0, 1.0).unwrap();
+    assert_eq!(interval.target_tip_px, 94.5);
+    let start = interval.shaft.start;
+    let end = interval.shaft.end;
+    let source_cap = start - f64::from(wire.radius_at(start, &interval, 0.0));
+    let target_cap = end + f64::from(wire.radius_at(end, &interval, 0.0));
+    assert!((source_cap - 1.5).abs() < 0.001);
+    assert!((target_cap - 93.0).abs() < 0.001);
 }

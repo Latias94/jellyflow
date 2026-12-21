@@ -1,7 +1,10 @@
 use super::*;
 
 use super::markers::marker;
-use jellyflow::{EdgeVisualRole, resolve_edge_stroke_interval, resolve_edge_visual_state};
+use jellyflow::{
+    EdgeStrokeInterval, EdgeVisualRole, StrokeCap, resolve_edge_stroke_interval,
+    resolve_edge_visual_state, sample_polyline_marker_pose_with_tangent,
+};
 
 pub(crate) type LabelBounds = FxHashMap<jellyflow::EdgeId, Vec<ViewRect>>;
 
@@ -26,23 +29,24 @@ impl EdgePainter {
         let mut shapes = Vec::new();
         let mut animated = false;
         let theme = self.appearance.theme;
-        let default_width = stroke_width(Some(self.appearance.edge_width)).unwrap_or(2.0);
+        let zoom = self.projection.viewport.zoom;
+        let default_width = base_width(Some(self.appearance.edge_width), 2.0);
         let mut resolve = |target, default_color, dash| {
             let style = callbacks
                 .edge_style
                 .as_mut()
                 .map_or_else(EdgeStyle::default, |resolve| resolve(source, target));
             let start = style.color.unwrap_or(default_color);
-            let width = stroke_width(style.width).unwrap_or(default_width);
+            let width = base_width(style.width, default_width);
             Ink {
                 style,
                 start,
                 end: style.target_color.unwrap_or(start),
-                width,
-                end_width: stroke_width(style.end_width).unwrap_or(width),
+                width: scaled_width(width, zoom),
+                end_width: scaled_width(base_width(style.end_width, width), zoom),
                 dash,
                 halo: style.halo.flatten(),
-                marker_color: style.marker_color,
+                marker_fill: theme.background,
                 markers: [EdgeMarkerKind::None; 2],
                 target_backoff: 0.0,
             }
@@ -135,8 +139,12 @@ impl EdgePainter {
         let mut junctions = FxHashMap::default();
         for (slot, trunk) in plan.fork_trunks.iter().enumerate() {
             let key = (trunk.parent, trunk.side);
-            let (mut color, width, dimmed) =
-                wings.resolve(trunk.parent, trunk.side, theme.structural, default_width);
+            let (mut color, width, dimmed) = wings.resolve(
+                trunk.parent,
+                trunk.side,
+                theme.structural,
+                scaled_width(default_width, zoom),
+            );
             if dimmed {
                 color = color.gamma_multiply(dimmed_opacity(&self.appearance));
             }
@@ -219,16 +227,17 @@ impl EdgePainter {
             None => style.color.unwrap_or(theme.accent),
         };
         let mut shapes = Vec::new();
-        let width = stroke_width(style.width).unwrap_or(2.0);
+        let zoom = self.projection.viewport.zoom;
+        let width = base_width(style.width, 2.0);
         let animated = self.path(
             &mut shapes,
             path,
             Ink {
                 style,
                 halo: style.halo.flatten(),
-                marker_color: style.marker_color,
-                end_width: stroke_width(style.end_width).unwrap_or(width),
-                width,
+                marker_fill: theme.background,
+                end_width: scaled_width(base_width(style.end_width, width), zoom),
+                width: scaled_width(width, zoom),
                 start: color,
                 end: if valid.is_some() {
                     color
@@ -265,10 +274,10 @@ impl EdgePainter {
         else {
             return false;
         };
-        let Ok(path) = flatten_edge_path(path, options) else {
+        let Ok(flat) = flatten_edge_path(path, options) else {
             return false;
         };
-        let segments: Vec<_> = path
+        let segments: Vec<_> = flat
             .segments
             .iter()
             .filter_map(|segment| {
@@ -281,12 +290,9 @@ impl EdgePainter {
         let total: f64 = segments.iter().map(|segment| segment.2).sum();
         let source_kind = ink.style.source_marker.unwrap_or(ink.markers[0]);
         let target_kind = ink.style.target_marker.unwrap_or(ink.markers[1]);
-        let Some(interval) = resolve_edge_stroke_interval(
+        let Some(interval) = ink.stroke_interval(
             total,
-            f64::from(ink.style.source_backoff_px.max(0.)),
-            f64::from(ink.style.target_backoff_px.max(0.)) + f64::from(ink.target_backoff.max(0.)),
             self.projection.viewport.zoom,
-            ink.style.marker_scale.unwrap_or(1.),
             source_kind,
             target_kind,
         ) else {
@@ -323,45 +329,62 @@ impl EdgePainter {
         if !source_metrics.is_visible() && !target_metrics.is_visible() {
             return animated;
         }
-        for (from_start, tip_dist, color, kind, metrics) in [
+        for (from_start, tip_dist, color, kind, metrics, width) in [
             (
                 true,
                 start,
                 ink.style
                     .source_marker_color
-                    .or(ink.marker_color)
+                    .or(ink.style.marker_color)
                     .unwrap_or(ink.start),
                 source_kind,
                 source_metrics,
+                ink.width,
             ),
             (
                 false,
                 end,
                 ink.style
                     .target_marker_color
-                    .or(ink.marker_color)
+                    .or(ink.style.marker_color)
                     .unwrap_or(ink.end),
                 target_kind,
                 target_metrics,
+                ink.end_width,
             ),
         ] {
             if !metrics.is_visible() {
                 continue;
             }
-            if let Some(pose) = jellyflow::sample_polyline_marker_pose(
-                &segments, start, end, tip_dist, from_start, metrics,
+            let tangent = if from_start {
+                path.source_tangent()
+            } else {
+                path.target_tangent()
+            };
+            if let Some(pose) = sample_polyline_marker_pose_with_tangent(
+                &segments,
+                start,
+                end,
+                tip_dist,
+                from_start,
+                metrics,
+                tangent.map(|t| ViewPoint::new(t.x, t.y)),
             ) {
-                shapes.extend(marker(
-                    self.clip,
-                    kind,
-                    pose,
-                    color,
-                    self.appearance.theme.background,
-                ));
+                shapes.extend(marker(self.clip, kind, pose, color, ink.marker_fill, width));
             }
         }
         animated
     }
+}
+
+fn base_width(width: Option<f32>, fallback: f32) -> f32 {
+    width
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .unwrap_or(fallback)
+}
+
+fn scaled_width(width: f32, zoom: f32) -> f32 {
+    (width * zoom.sqrt()).clamp(1.0, MAX_STROKE_WIDTH_PX)
 }
 
 fn dimmed_opacity(appearance: &CanvasAppearance) -> f32 {
@@ -372,6 +395,51 @@ fn dimmed_opacity(appearance: &CanvasAppearance) -> f32 {
 }
 
 impl Ink {
+    fn stroke_interval(
+        &self,
+        total: f64,
+        zoom: f32,
+        source: EdgeMarkerKind,
+        target: EdgeMarkerKind,
+    ) -> Option<EdgeStrokeInterval> {
+        let mut end_trim = f64::from(self.style.target_backoff_px.max(0.0));
+        if target != EdgeMarkerKind::None {
+            end_trim += f64::from(self.target_backoff.max(0.0));
+        }
+        let mut interval = resolve_edge_stroke_interval(
+            total,
+            f64::from(self.style.source_backoff_px.max(0.0)),
+            end_trim,
+            zoom,
+            self.style.marker_scale.unwrap_or(1.0),
+            source,
+            target,
+        )?;
+        if self.style.line_cap.unwrap_or_default() != StrokeCap::Butt {
+            let start_radius = f64::from(self.width) * 0.5;
+            let radius_delta = f64::from(self.end_width - self.width) * 0.5;
+            let slope = radius_delta / total;
+            // Solve for the cap radius at the trimmed point, including any taper.
+            let cap_trim = |distance: f64, inward_slope: f64| {
+                let radius = start_radius + radius_delta * interval.progress(distance);
+                radius / (1.0_f64 - inward_slope).max(f64::EPSILON)
+            };
+            let mut shaft = interval.shaft.clone();
+            if matches!(source, EdgeMarkerKind::Bar | EdgeMarkerKind::Arrow)
+                && interval.source_metrics.is_visible()
+            {
+                shaft.start = (shaft.start + cap_trim(shaft.start, slope)).min(shaft.end);
+            }
+            if matches!(target, EdgeMarkerKind::Bar | EdgeMarkerKind::Arrow)
+                && interval.target_metrics.is_visible()
+            {
+                shaft.end = (shaft.end - cap_trim(shaft.end, -slope)).max(shaft.start);
+            }
+            interval.shaft = shaft;
+        }
+        Some(interval)
+    }
+
     fn resolve_motion(&mut self, reduce_motion: bool) -> bool {
         let moving = self.style.animated
             && !reduce_motion
@@ -401,18 +469,19 @@ impl Ink {
                 };
                 self.start = color;
                 self.end = color;
+                self.style.marker_color = None;
+                self.style.source_marker_color = None;
+                self.style.target_marker_color = None;
                 (1.55, 0.28)
             }
             Selected | Hovered => {
-                self.start = blend(self.start, theme.accent, 0.55);
-                self.end = blend(self.end, theme.accent, 0.55);
-                let extra = if role == Selected { 1.5 } else { 0.8 };
-                self.width += extra;
-                self.end_width += extra;
-                if self.style.halo.is_none() {
-                    self.halo = Some(EdgeHalo::new(theme.accent.gamma_multiply(0.32), 4.));
+                if self.style.color.is_none() {
+                    self.start = theme.accent;
                 }
-                return;
+                if self.style.target_color.is_none() {
+                    self.end = self.start;
+                }
+                (if role == Selected { 1.45 } else { 1.25 }, 0.24)
             }
             Emphasized => (1.15, 0.14),
             Dimmed => (1., 0.),
@@ -427,11 +496,12 @@ impl Ink {
             let opacity = dimmed_opacity(appearance);
             self.start = self.start.gamma_multiply(opacity);
             self.end = self.end.gamma_multiply(opacity);
+            self.marker_fill = self.marker_fill.gamma_multiply(opacity);
             if let Some(halo) = &mut self.halo {
                 halo.color = halo.color.gamma_multiply(opacity);
             }
             for color in [
-                &mut self.marker_color,
+                &mut self.style.marker_color,
                 &mut self.style.source_marker_color,
                 &mut self.style.target_marker_color,
             ]

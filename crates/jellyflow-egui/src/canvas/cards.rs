@@ -37,6 +37,10 @@ impl CardRenderer<'_> {
                 HitTarget::Connect(node, side) if node == item.id => Some(side),
                 _ => None,
             },
+            hovered_port: self
+                .presentation
+                .hovered_port
+                .filter(|_| self.presentation.hovered_node == Some(item.id)),
             is_connection_target: self
                 .presentation
                 .connection_preview

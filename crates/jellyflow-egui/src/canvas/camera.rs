@@ -176,6 +176,7 @@ impl FlowCanvasState {
         options: RevealOptions,
         transition: Option<ViewportTransition>,
     ) -> Option<RevealPlan> {
+        self.sync_reduce_motion();
         let size = self.camera_size()?;
         self.engine.sync(source);
         let plan = self.engine.plan_reveal(source, target, size, options)?;
@@ -192,6 +193,7 @@ impl FlowCanvasState {
         options: RevealOptions,
         transition: Option<ViewportTransition>,
     ) -> Option<RevealPlan> {
+        self.sync_reduce_motion();
         self.camera_size()
             .filter(|size| size.is_positive_finite())?;
         let (plan, effects) = self
@@ -274,6 +276,28 @@ impl FlowCanvasState {
             return false;
         };
         self.engine.fit_bounds(bounds, size, padding_px, transition)
+    }
+
+    /// Fit visible content around the last painted minimap.
+    pub fn fit_content_avoiding_panel<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        viewport_size: ViewSize,
+        padding: f32,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        self.sync_reduce_motion();
+        self.engine.sync(source);
+        let Some(bounds) = self.engine.view().content_bounds(source, false) else {
+            return false;
+        };
+        self.engine.fit_bounds_avoiding_panel(
+            bounds,
+            viewport_size,
+            self.minimap_bounds(),
+            padding,
+            transition,
+        )
     }
 
     pub fn fit_bounds_with_insets(

@@ -217,7 +217,7 @@ pub(crate) fn path_commands(
 struct Ink {
     style: EdgeStyle,
     halo: Option<EdgeHalo>,
-    marker_color: Option<Color32>,
+    marker_fill: Color32,
     end_width: f32,
     width: f32,
     start: Color32,

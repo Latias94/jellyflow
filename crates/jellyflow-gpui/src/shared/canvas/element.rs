@@ -272,6 +272,9 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                     jellyflow::HitTarget::Connect(node, side) if node == item.id => Some(side),
                     _ => None,
                 },
+                presentation
+                    .hovered_port
+                    .filter(|_| presentation.hovered_node == Some(item.id)),
                 port_compat.clone(),
                 recorder.clone(),
                 Hsla {

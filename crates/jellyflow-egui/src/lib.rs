@@ -3,12 +3,14 @@
 #![forbid(unsafe_code)]
 
 mod canvas;
+mod ime;
 mod input;
 mod node;
 mod paint;
 mod theme;
 
 pub use canvas::{ExternalDragPayload, ExternalDrop, FlowCanvasResponse, FlowCanvasState};
+pub use ime::{ImeState, ime_state};
 pub use jellyflow::{
     self, AxisInputPolicy, CanvasPaintLayer, CanvasPart, CanvasProfile,
     DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, DropCommitOutcome, DropRequest, EmphasisMode, GesturePhase,

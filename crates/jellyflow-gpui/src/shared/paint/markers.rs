@@ -1,7 +1,10 @@
 use super::{ScreenPoint, ScreenSegment, Wire, view_to_window};
 use crate::StrokeCap;
 use crate::backend::{Bounds, Hsla, PathBuilder, Window, fill, point, px, size};
-use jellyflow::{EdgeMarkerKind, EdgeStrokeInterval};
+use jellyflow::{
+    EdgeMarkerKind, EdgePath, EdgeStrokeInterval, ViewPoint,
+    sample_polyline_marker_pose_with_tangent,
+};
 
 use super::stroke::stroke_builder;
 
@@ -9,6 +12,7 @@ impl Wire {
     pub(super) fn paint_markers(
         &self,
         origin: ScreenPoint,
+        path: &EdgePath,
         segments: &[ScreenSegment],
         interval: &EdgeStrokeInterval,
         window: &mut Window,
@@ -16,13 +20,14 @@ impl Wire {
         let start = interval.source_tip_px;
         let end = interval.target_tip_px;
         let cap = self.style.line_cap.unwrap_or_default();
-        if let Some(pose) = jellyflow::sample_polyline_marker_pose(
+        if let Some(pose) = sample_polyline_marker_pose_with_tangent(
             segments,
             start,
             end,
             start,
             true,
             interval.source_metrics,
+            path.source_tangent().map(|t| ViewPoint::new(t.x, t.y)),
         ) {
             paint_marker(
                 origin,
@@ -38,13 +43,14 @@ impl Wire {
                 window,
             );
         }
-        if let Some(pose) = jellyflow::sample_polyline_marker_pose(
+        if let Some(pose) = sample_polyline_marker_pose_with_tangent(
             segments,
             start,
             end,
             end,
             false,
             interval.target_metrics,
+            path.target_tangent().map(|t| ViewPoint::new(t.x, t.y)),
         ) {
             paint_marker(
                 origin,

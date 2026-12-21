@@ -208,16 +208,24 @@ pub(crate) fn paint_overlays(
         if !r.is_finite() || r <= 0.0 {
             return;
         }
-        let (bg, border) = if hovered {
+        let handle_bounds = |radius| {
+            Bounds::new(
+                point(center.x - px(radius), center.y - px(radius)),
+                size(px(2.0 * radius), px(2.0 * radius)),
+            )
+        };
+        let bend = matches!(target, HitTarget::Bend(_));
+        if bend {
+            let halo = r + 2.0;
+            window.paint_quad(fill(handle_bounds(halo), theme.handle_fill).corner_radii(px(halo)));
+        }
+        let (bg, border) = if hovered && !bend {
             (theme.handle_stroke, theme.handle_fill)
         } else {
             (bg, border)
         };
         window.paint_quad(PaintQuad {
-            bounds: Bounds::new(
-                point(center.x - px(r), center.y - px(r)),
-                size(px(2.0 * r), px(2.0 * r)),
-            ),
+            bounds: handle_bounds(r),
             corner_radii: Corners::all(px(corner.unwrap_or(r).clamp(0.0, r))),
             background: bg.into(),
             border_widths: Edges::all(px(width.max(0.0))),
@@ -252,7 +260,7 @@ pub(crate) fn paint_overlays(
             h.screen_pos,
             chrome.bend_handle_radius,
             None,
-            1.5,
+            1.5_f32.min(chrome.bend_handle_radius),
             if h.has_custom_center {
                 theme.edge_selected
             } else {

@@ -6,6 +6,48 @@ use super::{
 };
 
 impl FlowCanvasState {
+    /// Run after applying host-side document or camera changes following [`Self::show`].
+    /// Returns whether egui was asked to discard the rendered pass and lay out again.
+    /// Also schedules a repaint if the engine needs to tick.
+    pub fn sync_host_mutations<S: GraphSource + ?Sized>(
+        &mut self,
+        ctx: &egui::Context,
+        source: &S,
+        discard_reason: &'static str,
+    ) -> bool {
+        let discard = self.last_rendered.is_some_and(|rendered| {
+            let revisions = source.revisions();
+            let source_changed =
+                rendered.document != source.document_key() || rendered.revisions != revisions;
+            if source_changed || revisions.is_none() {
+                self.engine.sync(source);
+            }
+
+            // Scene changes invalidate the hit plan. A nonfinite point retrieves the
+            // revision of a rebuilt plan without running hit tests.
+            source_changed
+                || self.engine.hit_plan().is_none_or(|plan| {
+                    plan.pick_detail(self.engine.view(), source, ViewPoint::new(f32::NAN, 0.0))
+                        .frame_rev
+                        != rendered.frame_rev
+                })
+        });
+        if discard {
+            ctx.request_discard(discard_reason);
+        }
+        self.request_repaint_if_needed(ctx);
+        discard
+    }
+
+    /// Request a repaint while the engine has active motion, returning whether one was requested.
+    pub fn request_repaint_if_needed(&self, ctx: &egui::Context) -> bool {
+        let needs_tick = self.engine.needs_tick();
+        if needs_tick {
+            ctx.request_repaint();
+        }
+        needs_tick
+    }
+
     pub(super) fn show_frame<T: GraphCommandTarget + ?Sized>(
         &mut self,
         ui: &mut Ui,
@@ -20,7 +62,7 @@ impl FlowCanvasState {
         let document = target.document_key();
         let canvas_id = response.id.with((ui.ctx().viewport_id(), document));
         self.engine.sync(target);
-        let previous = self.last_document.replace(document);
+        let previous = self.last_rendered.map(|frame| frame.document);
         if previous.is_some_and(|last| last != document) {
             self.edge_action = None;
             self.input.reset_document(&response);
@@ -287,6 +329,11 @@ impl FlowCanvasState {
                 Duration::try_from_secs_f32(remaining as f32).unwrap_or(Duration::MAX),
             );
         }
+        self.last_rendered = Some(RenderedFrame {
+            document: target.document_key(),
+            revisions: target.revisions(),
+            frame_rev: frame.frame_rev,
+        });
         let mut paste_requests = input.paste_requests.into_iter();
         FlowCanvasResponse {
             response,

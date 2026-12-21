@@ -72,8 +72,8 @@ impl Default for CanvasTheme {
     }
 }
 
-/// Canvas styling in logical egui points. Grid spacing follows world zoom, while
-/// edge widths and selection highlights stay constant on screen. See [crate::EdgeStyle].
+/// Canvas styling in logical egui points. Grid spacing follows world zoom and edge
+/// widths scale with its square root. See [crate::EdgeStyle].
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct CanvasAppearance {
@@ -171,6 +171,15 @@ impl CanvasAppearance {
     pub const fn with_host_part_min_hit_size(mut self, size: Vec2) -> Self {
         self.host_part_min_hit_size = size;
         self
+    }
+
+    /// Set a 28 × 28 logical-point minimum hit area for adornments, edge labels, and host parts.
+    #[must_use]
+    pub const fn with_comfortable_hit_targets(self) -> Self {
+        let size = Vec2::splat(28.0);
+        self.with_adornment_min_hit_size(size)
+            .with_edge_label_min_hit_size(size)
+            .with_host_part_min_hit_size(size)
     }
 
     pub const fn with_minimap(mut self, placement: MiniMapPlacement) -> Self {

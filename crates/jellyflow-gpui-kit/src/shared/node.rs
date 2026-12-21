@@ -201,6 +201,7 @@ pub struct NodeRenderContext {
     pub hovered_connect_side: Option<HandlePosition>,
     /// Whether the live wire is targeting this node, including rejected targets.
     pub is_connection_target: bool,
+    hovered_port: Option<PortId>,
     port_compat: Rc<FxHashMap<PortId, bool>>,
     port_recorder: PortRecorder,
     selection_highlight: Hsla,
@@ -213,6 +214,17 @@ impl NodeRenderContext {
     #[must_use]
     pub const fn hovered_connect_side(&self) -> Option<HandlePosition> {
         self.hovered_connect_side
+    }
+
+    /// Port on this node under the pointer, including when no wire is being dragged.
+    #[must_use]
+    pub const fn hovered_port(&self) -> Option<PortId> {
+        self.hovered_port
+    }
+
+    #[must_use]
+    pub fn is_port_hovered(&self, port: PortId) -> bool {
+        self.hovered_port == Some(port)
     }
 
     #[must_use]
@@ -231,6 +243,7 @@ impl NodeRenderContext {
         drop_intent: Option<DropIntent>,
         active_connection: Option<ConnectionPreview>,
         hovered_connect_side: Option<HandlePosition>,
+        hovered_port: Option<PortId>,
         port_compat: Rc<FxHashMap<PortId, bool>>,
         port_recorder: PortRecorder,
         selection_highlight: Hsla,
@@ -248,6 +261,7 @@ impl NodeRenderContext {
             is_viewport_moving,
             drop_intent,
             hovered_connect_side,
+            hovered_port,
             is_connection_target: active_connection
                 .as_ref()
                 .and_then(|c| c.target.as_ref())

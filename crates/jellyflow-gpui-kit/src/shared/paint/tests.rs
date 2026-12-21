@@ -363,8 +363,8 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
     }
 }
 
-// The floating sibling is elevated while the fork and underline share the resting layer.
-fn mixed_branches() -> (CanvasView, EdgePaintPlan, NodeId, NodeId) {
+// The floating sibling is elevated while the other siblings share the resting layer.
+fn mixed_branches(route: jellyflow::EdgeRoute) -> (CanvasView, EdgePaintPlan, NodeId, NodeId) {
     use jellyflow::{
         BranchAttachment, BranchConnectorStyle, BranchSummary, CanvasSize, EdgeRoute,
         FloatingStrategy, Graph, Node, StructuralConnectorMode,
@@ -373,15 +373,15 @@ fn mixed_branches() -> (CanvasView, EdgePaintPlan, NodeId, NodeId) {
     let card = |x, y| {
         Node::new("topic", CanvasPoint::new(x, y), ()).with_fixed_size(CanvasSize::new(80., 40.))
     };
-    let root = graph.add_node(card(20., 140.));
+    let root = graph.add_node(
+        card(20., 140.).with_branch_connector(BranchConnectorStyle::new().with_route(route)),
+    );
     let fork = graph.add_node(card(220., 30.).with_branch_parent(root, 0));
     let underline = graph.add_node(
         card(220., 100.)
             .with_branch_parent(root, 1)
             .with_branch_connector(
-                BranchConnectorStyle::new()
-                    .with_route(EdgeRoute::mindmap_branch())
-                    .with_attachment(BranchAttachment::bottom_underline(1)),
+                BranchConnectorStyle::new().with_attachment(BranchAttachment::bottom_underline(1)),
             ),
     );
     let floating = graph.add_node(
@@ -405,7 +405,7 @@ fn mixed_branches() -> (CanvasView, EdgePaintPlan, NodeId, NodeId) {
 
 #[test]
 fn mixed_siblings_cannot_recolor_or_narrow_the_fork() {
-    let (_, plan, _, _) = mixed_branches();
+    let (_, plan, _, _) = mixed_branches(jellyflow::EdgeRoute::fork_spine());
     assert_eq!(plan.resting_edges.len(), 2);
     assert_eq!(plan.elevated_edges.len(), 1);
     assert!(!plan.elevated_edges[0].has_fork_trunk);
@@ -430,7 +430,7 @@ fn mixed_siblings_cannot_recolor_or_narrow_the_fork() {
             1.,
             2.,
             |item| {
-                if item.view_edge == fork.view_edge {
+                if item.has_fork_trunk {
                     EdgeStyle::default().with_color(green).with_width(5.)
                 } else {
                     EdgeStyle::default().with_color(other).with_width(2.)
@@ -448,7 +448,7 @@ fn mixed_siblings_cannot_recolor_or_narrow_the_fork() {
 
 #[test]
 fn summary_stroke_uses_structural_feedback_and_dims_custom_halos() {
-    let (_, mut plan, _, _) = mixed_branches();
+    let (_, mut plan, _, _) = mixed_branches(jellyflow::EdgeRoute::fork_spine());
     let item = &mut plan.summary_brackets[0];
     let appearance = CanvasAppearance::default();
     let stroke = |item: &SummaryBracketPaintItem, style| {
@@ -485,7 +485,7 @@ fn summary_stroke_uses_structural_feedback_and_dims_custom_halos() {
 
 #[test]
 fn tapered_underline_floating_and_summary_geometry_at_three_zooms() {
-    let (view, plan, underline, floating) = mixed_branches();
+    let (view, plan, underline, floating) = mixed_branches(jellyflow::EdgeRoute::mindmap_branch());
     let underline = view.structural_route(underline).unwrap();
     let floating = view.structural_route(floating).unwrap();
     let bracket = &plan.summary_brackets[0];
@@ -581,7 +581,7 @@ fn tapered_underline_floating_and_summary_geometry_at_three_zooms() {
 
 #[test]
 fn invalid_defaults_and_extreme_tapers_produce_finite_ribbons() {
-    let (_, plan, _, _) = mixed_branches();
+    let (_, plan, _, _) = mixed_branches(jellyflow::EdgeRoute::fork_spine());
     let bracket = &plan.summary_brackets[0];
     let zoom = 4.;
     for invalid in [f32::NAN, f32::INFINITY, -1., 0.] {

@@ -93,13 +93,14 @@ fn components(mesh: &egui::Mesh) -> usize {
 #[test]
 fn bottom_underline_shares_the_cubic_join_and_tapers_to_the_far_corner() {
     let mut graph: Graph = Graph::new();
-    let root = graph.add_node(topic(20., 40.));
-    let connector = BranchConnectorStyle::new()
-        .with_route(EdgeRoute::MindmapBranch {
+    let root = graph.add_node(topic(20., 40.).with_branch_connector(
+        BranchConnectorStyle::new().with_route(EdgeRoute::MindmapBranch {
             curvature: 0.5,
             underline: true,
-        })
-        .with_attachment(BranchAttachment::bottom_underline(1));
+        }),
+    ));
+    let connector =
+        BranchConnectorStyle::new().with_attachment(BranchAttachment::bottom_underline(1));
     let child = graph.add_node(
         topic(240., 140.)
             .with_branch_parent(root, 0)
@@ -124,8 +125,10 @@ fn bottom_underline_shares_the_cubic_join_and_tapers_to_the_far_corner() {
         let start = pos2(100., 60.) * zoom;
         let join = pos2(240., 180.) * zoom;
         let end = pos2(320., 180.) * zoom;
-        assert!(has_section(mesh, start, 6.));
-        assert!(has_section(mesh, end, 1.8));
+        let start_width = 6.0 * zoom.sqrt();
+        let end_width = (1.8 * zoom.sqrt()).max(1.0);
+        assert!(has_section(mesh, start, start_width));
+        assert!(has_section(mesh, end, end_width));
         assert_eq!(components(mesh), 1);
         let options = jellyflow::EdgeFlattenOptions::new(0.1)
             .for_zoom(zoom)
@@ -136,7 +139,7 @@ fn bottom_underline_shares_the_cubic_join_and_tapers_to_the_far_corner() {
             .iter()
             .map(|s| s.from.distance_to(s.to) * zoom)
             .sum();
-        let radius = 0.9 + 2.1 * join.distance(end) / length;
+        let radius = (end_width + (start_width - end_width) * join.distance(end) / length) * 0.5;
         // The underline shares its outer boundary with the final cubic's round join.
         assert!(mesh.vertices.iter().enumerate().any(|(i, v)| {
             v.color != Color32::TRANSPARENT
@@ -164,11 +167,13 @@ fn floating_radial_ribbons_meet_both_rectangles_in_each_quadrant() {
     for zoom in ZOOMS {
         let shapes = draw(&mut canvas(), &mut store, zoom, vec![], |_| tapered());
         assert_eq!(shapes.len(), directions.len());
+        let start_width = 6.0 * zoom.sqrt();
+        let end_width = (1.8 * zoom.sqrt()).max(1.0);
         for dir in directions {
             let start = (pos2(240., 180.) + vec2(25., 20.) * dir) * zoom;
             let end = (pos2(240., 180.) + vec2(125., 100.) * dir) * zoom;
             assert!(shapes.iter().any(|s| matches!(s, Shape::Mesh(mesh)
-                    if has_section(mesh, start, 6.) && has_section(mesh, end, 1.8)
+                    if has_section(mesh, start, start_width) && has_section(mesh, end, end_width)
                         && components(mesh) == 1)));
         }
     }
@@ -191,7 +196,8 @@ fn only_fork_members_contribute_to_the_shared_stroke() {
         topic(260., 190.)
             .with_branch_parent(root, 2)
             .with_branch_connector(
-                BranchConnectorStyle::new().with_route(EdgeRoute::mindmap_branch()),
+                BranchConnectorStyle::new()
+                    .with_attachment(BranchAttachment::Floating(FloatingStrategy::NearestSide)),
             ),
     );
     let mut store = GraphStore::new(graph);
@@ -212,18 +218,19 @@ fn only_fork_members_contribute_to_the_shared_stroke() {
             EdgeStyle::default().with_color(color).with_width(width)
         });
         let joint = pos2(128., 160.) * zoom;
+        let width = 4.0 * zoom.sqrt();
         for shape in &shapes[..3] {
             let Shape::Mesh(mesh) = shape else {
                 panic!("missing fork trunk")
             };
-            assert!(has_section(mesh, joint, 4.));
+            assert!(has_section(mesh, joint, width));
             assert!(core(mesh).all(|v| v.color == Color32::GOLD));
             assert!(core(mesh).any(|v| v.pos == joint));
         }
         let Shape::Mesh(stem) = &shapes[0] else {
             unreachable!()
         };
-        assert!(has_section(stem, pos2(100., 160.) * zoom, 4.));
+        assert!(has_section(stem, pos2(100., 160.) * zoom, width));
         assert!(
             shapes[3..]
                 .iter()
@@ -242,11 +249,11 @@ fn summary_bracket_resolves_once_and_follows_summary_node_state() {
         .add_node(topic(340., 120.).with_branch_summary(BranchSummary::new(parent, [first, last])));
     let mut store = GraphStore::new(graph);
     for zoom in ZOOMS {
-        for (selected, hovered, emphasis, width) in [
-            (false, false, NodeEmphasis::Normal, 3.0),
-            (true, false, NodeEmphasis::Normal, 4.5),
-            (false, true, NodeEmphasis::Normal, 3.8),
-            (false, false, NodeEmphasis::Dimmed, 3.0),
+        for (selected, hovered, emphasis, width_factor) in [
+            (false, false, NodeEmphasis::Normal, 1.0),
+            (true, false, NodeEmphasis::Normal, 1.45),
+            (false, true, NodeEmphasis::Normal, 1.25),
+            (false, false, NodeEmphasis::Dimmed, 1.0),
         ] {
             let mut canvas = canvas();
             let mut events = Vec::new();
@@ -298,14 +305,14 @@ fn summary_bracket_resolves_once_and_follows_summary_node_state() {
                 panic!("missing bracket or halo")
             };
             let start = pos2(276., 40.) * zoom;
+            let width = 3.0 * zoom.sqrt() * width_factor;
             assert!(has_section(stroke, start, width));
             assert!(has_section(halo, start, width));
             if selected || hovered {
-                let accent = canvas.appearance.theme.accent;
-                assert_eq!(halo.vertices[0].color, accent.gamma_multiply(0.32));
-                assert_ne!(stroke.vertices[0].color, Color32::GOLD);
+                assert_eq!(halo.vertices[0].color, Color32::GOLD.gamma_multiply(0.24));
+                assert_eq!(stroke.vertices[0].color, Color32::GOLD);
                 let apex = pos2(340., 140.) * zoom;
-                for (mesh, fringe) in [(stroke, 0.65), (halo, 4.)] {
+                for (mesh, fringe) in [(stroke, 0.65), (halo, 5.5)] {
                     let right = mesh.calc_bounds().right();
                     let expected = apex.x + width * 0.5 + fringe;
                     assert!((expected - 0.1..=expected + 0.001).contains(&right));
