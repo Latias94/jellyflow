@@ -114,7 +114,8 @@ impl Editor<'_, '_> {
         self.attach(&branches, None, None, Slot::Append)
     }
     fn set_container(&mut self, node: NodeId, container: Option<NodeId>) -> Result<()> {
-        if facts(&self.draft, node)?.container == container {
+        let old = facts(&self.draft, node)?.container;
+        if old == container {
             return Ok(());
         }
         if let Some(container) = container {
@@ -126,7 +127,9 @@ impl Editor<'_, '_> {
                 }
                 next = facts(&self.draft, c)?.container;
             }
+            self.draft.affected_containers.extend(seen);
         }
+        self.draft.affect_container_chain(old);
         self.draft.edit(node)?.container = container;
         self.plan
             .changes
@@ -152,9 +155,11 @@ impl Editor<'_, '_> {
                 Change::SetContainer { node, container } if !nested.contains(node) => {
                     self.set_container(*node, *container)?
                 }
-                Change::ResizeNode { node, sizing }
-                    if !pinned(node) && facts(&self.draft, *node)?.is_container =>
-                {
+                Change::ResizeNode { node, sizing } if !pinned(node) => {
+                    let frame = facts(&self.draft, *node)?;
+                    if !frame.is_container || self.geometry.is_container_collapsed(&frame) {
+                        continue;
+                    }
                     if !sizing.is_valid() {
                         return Err(StoreError::InvalidGeometry.into());
                     }

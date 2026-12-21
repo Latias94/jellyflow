@@ -157,6 +157,18 @@ fn solve_layout<S: GraphSource + ?Sized>(
     let run = PreparedRun::prepare(source, request, &mut work)?;
     let placements = solve(&run.input, &mut work)?;
     let mut result = run.finish(placements)?;
+    result.collapsed_containers.extend(
+        request
+            .geometry
+            .collapsed_containers
+            .iter()
+            .map(|(&id, &size)| (id, size)),
+    );
+    if !result.collapsed_containers.is_empty() {
+        result
+            .visible_nodes
+            .clone_from(&request.geometry.visible_nodes);
+    }
     let constraints = &request.constraints;
     result.pinned_nodes.clone_from(&constraints.pinned_nodes);
     result.anchor_node = constraints.anchor_node;

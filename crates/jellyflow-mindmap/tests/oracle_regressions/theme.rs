@@ -14,8 +14,13 @@ fn radial_edit_and_fold_match_the_requested_solver() {
     ]);
     let mut store = GraphStore::new(before.clone());
     let mut options = RadialOptions::default().with_direction(LayoutDirection::TopToBottom);
+    let mut policy = MindmapPolicy::default().with_layout(MindmapLayout::Radial(options));
+    policy.spacing.nodesep = 67.;
+    policy.spacing.ranksep = 146.;
+    policy.spacing.edgesep = 51.;
+    options.node_gap = 67.;
     options.rank_gap = 146.;
-    let policy = MindmapPolicy::default().with_layout(MindmapLayout::Radial(options));
+    options.component_gap = 51.;
     assert_eq!(policy.layout.branch_layout_mode(), Mode::Radial);
     let mut scratch = LayoutScratch::default();
     let geometry = LayoutGeometry::default();
@@ -267,7 +272,7 @@ fn radial_arrows_follow_visible_centers_and_radial_roots_keep_their_positions() 
     view.sync_graph(&store);
     let nav = |current, dir| navigate_branch(&store, &view, &policy, id(current), dir);
     assert_eq!(nav(1, ArrowDirection::Left), Some(id(2)));
-    assert_eq!(nav(1, ArrowDirection::Right), None);
+    assert_eq!(nav(1, ArrowDirection::Right), Some(id(4)));
     assert_eq!(nav(2, ArrowDirection::Right), Some(id(1)));
     view.set_view_collapsed(&store, id(1), Some(true));
     assert_eq!(
@@ -292,6 +297,67 @@ fn radial_arrows_follow_visible_centers_and_radial_roots_keep_their_positions() 
     )
     .unwrap();
     assert_eq!(pos(&store, 2), expected);
+}
+
+#[test]
+fn radial_root_navigation_skips_hidden_siblings_in_the_requested_direction() {
+    let root_at = |i, x, y| Node::new("root", CanvasPoint::new(x, y), ()).with_id(id(i));
+    let store = GraphStore::new(graph([
+        root_at(1, 0., 0.),
+        root_at(2, 200., 0.),
+        root_at(3, 400., 20.),
+        root_at(4, 100., 300.),
+    ]));
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    assert!(view.set_view_node_hidden(&store, id(2), true));
+    let policy =
+        MindmapPolicy::default().with_layout(MindmapLayout::Radial(RadialOptions::default()));
+    let nav = |node, dir| navigate_branch(&store, &view, &policy, id(node), dir);
+    assert_eq!(nav(1, ArrowDirection::Right), Some(id(3)));
+    assert_eq!(nav(3, ArrowDirection::Left), Some(id(1)));
+    assert_eq!(nav(1, ArrowDirection::Down), Some(id(4)));
+}
+
+#[test]
+fn radial_ghost_slots_use_policy_spacing() {
+    let store = GraphStore::new(graph([
+        card(1, 0, Auto),
+        card(2, 1, Auto),
+        card(3, 0, Auto),
+    ]));
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let mut policy =
+        MindmapPolicy::default().with_layout(MindmapLayout::Radial(RadialOptions::default()));
+    let preview = DropPreview::new(
+        DropIntent::AsChild {
+            parent: id(1),
+            side: Right,
+        },
+        Some(id(1)),
+        None,
+    );
+    let mut positions = Vec::new();
+    for (node, rank) in [(25., 80.), (100., 280.)] {
+        policy.spacing.nodesep = node;
+        policy.spacing.ranksep = rank;
+        let projected = plan_ghost_slot(
+            &store,
+            &view,
+            &policy,
+            &preview,
+            &[id(3)],
+            &mut LayoutScratch::default(),
+        )
+        .unwrap();
+        assert_eq!(projected[&id(1)], pos(&store, 1));
+        positions.push(projected);
+    }
+    for i in [2, 3] {
+        let radius = |index: usize| (positions[index][&id(i)] - positions[index][&id(1)]).length();
+        assert!(radius(1) > radius(0) + 150.);
+    }
 }
 
 #[test]

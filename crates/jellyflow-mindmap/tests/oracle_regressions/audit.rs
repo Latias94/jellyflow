@@ -746,7 +746,7 @@ fn manual_reference_waypoints_follow_only_a_shared_final_translation() {
             )
             .with_kind(EdgeKind::Reference)
             .with_id(EdgeId::from_u64(i))
-            .with_route(EdgeRoute::Polyline)
+            .with_route(EdgeRoute::polyline())
             .with_waypoints(vec![point]),
         );
     }
@@ -765,7 +765,7 @@ fn manual_reference_waypoints_follow_only_a_shared_final_translation() {
         [2, 3]
             .map(|i| GraphChange::SetEdgeRoute {
                 edge: EdgeId::from_u64(i),
-                route: EdgeRoute::Polyline,
+                route: EdgeRoute::polyline(),
                 waypoints: Some(vec![shifted]),
             })
             .to_vec(),
@@ -902,11 +902,11 @@ fn semantic_drop_translates_canvas_labels_once_with_or_without_waypoints() {
                 .with_label_placement(EdgeLabelPlacement::CanvasPoint(point));
             if routed {
                 reference = reference
-                    .with_route(EdgeRoute::Polyline)
+                    .with_route(EdgeRoute::polyline())
                     .with_waypoints(vec![bend]);
                 changes.push(GraphChange::SetEdgeRoute {
                     edge,
-                    route: EdgeRoute::Polyline,
+                    route: EdgeRoute::polyline(),
                     waypoints: Some(vec![bend + shift]),
                 });
             }
@@ -1017,7 +1017,7 @@ fn fractional_translation_of_distant_roots_preserves_route() {
         let bend = CanvasPoint::new(300., 200.);
         let edge = g.add_edge(
             Edge::reference(id(from), id(to))
-                .with_route(EdgeRoute::Polyline)
+                .with_route(EdgeRoute::polyline())
                 .with_waypoints(vec![bend]),
         );
         let mut store = GraphStore::new(g);
@@ -1031,7 +1031,7 @@ fn fractional_translation_of_distant_roots_preserves_route() {
         let expected = bend + r.drag_delta;
         r.default_batch = ChangeBatch::new(vec![GraphChange::SetEdgeRoute {
             edge,
-            route: EdgeRoute::Polyline,
+            route: EdgeRoute::polyline(),
             waypoints: Some(vec![expected]),
         }]);
         check(&mut store, Cmd::Drop(r));
@@ -1048,6 +1048,7 @@ fn edge_attachment_is_reserved_for_the_host_even_for_external_payloads() {
             edge: EdgeId::from_u64(3),
             label_slot: None,
             position: CanvasPoint::default(),
+            progress: 0.25,
         },
     );
     assert!(matches!(

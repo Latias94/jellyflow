@@ -1,6 +1,6 @@
-use jellyflow::{EdgeId, GraphChange, GraphSource};
+use jellyflow::{DerivedEdgeRoute, EdgeId, GraphChange, GraphSource};
 
-use crate::result::unique_routes;
+use crate::result::{derived_edge_routes, unique_routes};
 use crate::{LayoutBudget, LayoutEdgeRoute, LayoutError, LayoutGeometry, LayoutSpacing};
 
 /// Obstacle routing for selected edges on an already placed canvas.
@@ -61,18 +61,24 @@ pub struct EdgeRouteResult {
 }
 
 impl EdgeRouteResult {
+    /// Converts routes to view-owned waypoints and label centers for the routed canvas.
+    #[must_use]
+    pub fn to_derived_edge_routes(&self, border_radius: f32) -> Vec<DerivedEdgeRoute> {
+        derived_edge_routes(&self.routes, border_radius)
+    }
+
     /// Converts routes into polyline edits with their interior waypoints.
     #[must_use]
     pub fn into_changes(self) -> Vec<GraphChange> {
         unique_routes(self.routes)
-            .filter_map(|route| Some(route.polyline_change(route.waypoints()?)))
+            .filter_map(|route| Some(route.polyline_change(route.waypoints()?, 0.0)))
             .collect()
     }
 }
 
-/// Routes orthogonal edges around all effectively visible cards. Exact measured port contacts
-/// are used when supplied. Missing edges, hidden edges, and edges with hidden endpoints are
-/// skipped. An unroutable edge fails the batch. Requires the `shoal` feature.
+/// Routes orthogonal edges around effectively visible cards and collapsed containers. Exact
+/// measured port contacts are used when supplied. Hidden endpoints can route through visible
+/// proxies. An unroutable edge fails the batch. Requires the `shoal` feature.
 pub fn route_edges<S: GraphSource + ?Sized>(
     source: &S,
     request: &EdgeRouteRequest,

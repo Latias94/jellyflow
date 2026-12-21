@@ -328,11 +328,12 @@ fn inherited_mode(
         root.current_center.x,
     );
     let center_x = |node: &jellyflow::NodeFacts<'_>| {
-        let (rect, _) = crate::projection::resolved_rect(
+        let rect = crate::projection::resolve_node_rect(
             node,
-            &geometry.node_sizes,
-            geometry.default_node_size,
-        )?;
+            geometry.node_sizes.get(&node.id).copied(),
+            geometry,
+        )?
+        .rect;
         Ok::<_, LayoutError>(f64::from(rect.left()) + f64::from(rect.size.width) * 0.5)
     };
     let mode = loop {

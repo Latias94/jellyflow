@@ -32,6 +32,32 @@ fn preserve(mode: TreeMode) -> LayoutRequest {
 }
 
 #[test]
+fn radial_inherits_finite_ancestor_offsets_past_a_nonfinite_child_offset() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(card(1));
+    let a = graph.add_node(
+        card(2)
+            .with_branch_parent(root, 0)
+            .with_branch_offset(CanvasPoint::new(12.0, 16.0)),
+    );
+    let b = graph.add_node(card(3).with_branch_parent(a, 0));
+    graph.add_node(
+        card(4)
+            .with_branch_parent(b, 0)
+            .with_branch_offset(CanvasPoint::new(-8.0, 6.0)),
+    );
+    let request = LayoutRequest::radial();
+    let expected = layout(&graph, &request).unwrap();
+    for offset in [
+        CanvasPoint::new(f32::NAN, 13.0),
+        CanvasPoint::new(2.0, f32::INFINITY),
+    ] {
+        graph.nodes.get_mut(&b).unwrap().branch_offset = offset;
+        assert_eq!(layout(&graph, &request).unwrap(), expected);
+    }
+}
+
+#[test]
 fn unrelated_tree_is_stationary_even_with_a_descendant_anchor() {
     let mut graph: Graph = Graph::new();
     let a = graph.add_node(card(1));

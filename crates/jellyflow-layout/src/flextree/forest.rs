@@ -150,7 +150,7 @@ impl Forest {
         self.stack
             .extend((0..dense_len(input.edges.len())?).filter(|&index| {
                 let edge = input.edges[index as usize];
-                edge.kind == EdgeKind::Flow && edge.source != edge.target
+                edge.kind == EdgeKind::Flow && !edge.proxied && edge.source != edge.target
             }));
         // Prepending in reverse target order gives deterministic outgoing neighbor order.
         sort_indices(

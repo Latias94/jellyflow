@@ -1,5 +1,9 @@
 use super::{Change, Command, Draft, Error, Result, wrap};
-use crate::{MindmapPlan, MindmapPolicy, ReflowPolicy, ordering::facts, queries::solve};
+use crate::{
+    MindmapPlan, MindmapPolicy, ReflowPolicy,
+    ordering::facts,
+    queries::{obstacle_bounds, solve},
+};
 use jellyflow::{
     BranchAxis, CanvasPoint, CanvasRect, DropIntent, GraphSource, NodeExtent, NodeId, StoreError,
     node_bounds_checked,
@@ -15,6 +19,18 @@ pub(super) fn document_sizes(geometry: &LayoutGeometry) -> LayoutGeometry {
     LayoutGeometry::default().with_node_sizes(geometry.node_sizes.clone())
 }
 
+fn frame_geometry(geometry: &LayoutGeometry, policy: &MindmapPolicy) -> LayoutGeometry {
+    // Fit the draft's membership, which may have changed since the view was captured.
+    document_sizes(geometry)
+        .with_collapsed_containers(
+            geometry
+                .collapsed_containers
+                .iter()
+                .map(|(&id, &size)| (id, size)),
+        )
+        .with_default_node_size(policy.default_card_size)
+}
+
 /// Convert the speculative edit into a complete, replayable transaction.
 pub(super) fn finish(
     source: &mut Draft<'_>,
@@ -24,30 +40,17 @@ pub(super) fn finish(
     command: &Command,
     plan: &mut MindmapPlan,
 ) -> Result<()> {
+    let mut destination = None;
     if let Command::Drop(request) = command
         && request.external_payload_id.is_some()
         && let DropIntent::InsideContainer { container } = request.preview.intent
     {
-        let geometry = ContainerFitGeometry::from_sizes(source, &sizes.node_sizes)
-            .with_default_node_size(policy.default_card_size)
-            .with_affected_nodes(source, [container]);
-        let fit = policy.container_fit.clone().unwrap_or_else(|| {
-            ContainerFitOptions::new(ContainerFitMode::ExpandOnly, Default::default())
-        });
-        plan.changes.extend(fit_containers(source, &geometry, &fit));
+        destination = Some(container);
         for &id in &request.drag_roots {
             plan.preview_positions.insert(id, facts(source, id)?.pos);
         }
-    } else if plan.affected_roots.is_empty() {
-        if let Some(fit) = &policy.container_fit
-            && !source.affected_containers.is_empty()
-        {
-            let geometry = ContainerFitGeometry::from_sizes(source, &sizes.node_sizes)
-                .with_default_node_size(policy.default_card_size)
-                .with_affected_nodes(source, source.affected_containers.iter().copied());
-            plan.changes.extend(fit_containers(source, &geometry, fit));
-        }
-    } else {
+    }
+    if destination.is_none() && !plan.affected_roots.is_empty() {
         if let Command::WrapSelection { parent, .. } = command {
             let result = wrap::solve_at_selection(
                 source,
@@ -57,18 +60,35 @@ pub(super) fn finish(
                 parent,
                 scratch,
             )?;
-            apply_layout(source, policy, plan, result, policy.balance_on_first_attach)?;
-        } else {
-            finish_layout(
+            apply_layout(
                 source,
                 policy,
-                document_sizes(sizes),
-                scratch,
-                command,
+                sizes,
                 plan,
+                result,
+                policy.balance_on_first_attach,
             )?;
+        } else {
+            finish_layout(source, policy, sizes, scratch, command, plan, false)?;
         }
         return validate_extents(source, policy, sizes, plan);
+    }
+
+    let default_fit = destination
+        .map(|_| ContainerFitOptions::new(ContainerFitMode::ExpandOnly, Default::default()));
+    if let Some(fit) = policy.container_fit.as_ref().or(default_fit.as_ref())
+        && (destination.is_some() || !source.affected_containers.is_empty())
+    {
+        let geometry = ContainerFitGeometry::from_geometry(&frame_geometry(sizes, policy))
+            .with_affected_nodes(
+                source,
+                source
+                    .affected_containers
+                    .iter()
+                    .copied()
+                    .chain(destination),
+            );
+        plan.changes.extend(fit_containers(source, &geometry, fit));
     }
     finalize_placements(plan);
     Ok(())
@@ -77,11 +97,17 @@ pub(super) fn finish(
 pub(crate) fn finish_layout(
     source: &mut Draft<'_>,
     policy: &MindmapPolicy,
-    mut sizes: LayoutGeometry,
+    geometry: &LayoutGeometry,
     scratch: &mut LayoutScratch,
     command: &Command,
     plan: &mut MindmapPlan,
+    view_layout: bool,
 ) -> Result<()> {
+    let mut sizes = if view_layout {
+        geometry.clone()
+    } else {
+        document_sizes(geometry)
+    };
     for p in &plan.create_nodes {
         sizes.node_sizes.insert(p.spec.id, p.spec.size_hint);
     }
@@ -136,7 +162,7 @@ pub(crate) fn finish_layout(
         clear_insertion(
             source,
             policy,
-            &sizes,
+            geometry,
             &mut result,
             new_node.id,
             matches!(
@@ -151,6 +177,7 @@ pub(crate) fn finish_layout(
     apply_layout(
         source,
         policy,
+        geometry,
         plan,
         result,
         policy.balance_on_first_attach || rebalance,
@@ -160,6 +187,7 @@ pub(crate) fn finish_layout(
 fn apply_layout(
     source: &Draft<'_>,
     policy: &MindmapPolicy,
+    geometry: &LayoutGeometry,
     plan: &mut MindmapPlan,
     mut result: jellyflow_layout::LayoutResult,
     persist: bool,
@@ -181,16 +209,14 @@ fn apply_layout(
             .iter()
             .filter_map(|p| source.node(p.node).map(|n| (n.id, n.pos))),
     );
-    let options = LayoutApplyOptions::geometry()
-        .with_edge_routes(policy.compute_edge_routes)
-        .with_persist_resolved_sides(persist);
     for p in &mut plan.create_nodes {
         if persist && let Some(&side) = result.resolved_sides.get(&p.spec.id) {
             p.branch_side = side;
         }
     }
     // Include frames that lost members even if no surviving branch visits them.
-    if policy.container_fit.is_some() {
+    let fitting_base;
+    let options = if let Some(fit) = &policy.container_fit {
         for &id in &source.affected_containers {
             if !plan.preview_positions.contains_key(&id)
                 && let Some(n) = source.node(id)
@@ -201,7 +227,14 @@ fn apply_layout(
                     .push(LayoutNodePosition::new(id, n.pos, n.pos, size));
             }
         }
-    }
+        fitting_base = frame_geometry(geometry, policy);
+        LayoutApplyOptions::fitted(&fitting_base, fit.clone())
+    } else {
+        LayoutApplyOptions::geometry()
+    };
+    let options = options
+        .with_edge_routes(policy.compute_edge_routes)
+        .with_persist_resolved_sides(persist);
     let changes = result.into_changes(source, &options);
     plan.changes.extend(changes);
     finalize_placements(plan);
@@ -268,28 +301,27 @@ fn clear_insertion(
         }
     };
 
-    // Include independent cards at their measured resting bounds.
+    // Include visible independent cards and folded container headers.
     let solved: FxHashMap<_, _> = result.nodes.iter().map(|p| (p.node, p)).collect();
     let mut rects = FxHashMap::default();
     let mut valid = true;
     source.for_each_node(&mut |other| {
-        if other.id != id && (other.is_container || other.hidden) {
-            return;
-        }
-        let (pos, size) = match solved.get(&other.id) {
-            Some(p) => (p.pos, p.size),
-            None => (
-                other.pos,
-                other.sizing.resolve(
-                    sizes.node_sizes.get(&other.id).copied(),
-                    policy.default_card_size,
-                ),
-            ),
-        };
-        if let Some(rect) = node_bounds_checked(pos, size, other.origin) {
-            rects.insert(other.id, rect);
+        let placement = solved.get(&other.id).copied();
+        let bounds = if other.id == id {
+            // The new card is absent from the captured visibility set.
+            placement
+                .and_then(|p| node_bounds_checked(p.pos, p.size, other.origin))
+                .map(Some)
+                .ok_or(StoreError::InvalidGeometry)
         } else {
-            valid = false;
+            obstacle_bounds(&other, sizes, policy.default_card_size, placement)
+        };
+        match bounds {
+            Ok(Some(rect)) => {
+                rects.insert(other.id, rect);
+            }
+            Ok(None) => {}
+            Err(_) => valid = false,
         }
     });
     if !valid {
@@ -396,14 +428,21 @@ fn clear_insertion(
     let mut placed = rect;
     for p in &mut result.nodes {
         if moving.contains(&p.node) {
-            p.pos = p.pos + translation(if p.node == id { shift } else { shift + extra });
-            let r = node_bounds_checked(p.pos, p.size, facts(source, p.node)?.origin)
-                .ok_or(StoreError::InvalidGeometry)?;
-            p.center = r.center().ok_or(StoreError::InvalidGeometry)?;
-            if p.node == id {
-                placed = r;
+            let delta = translation(if p.node == id { shift } else { shift + extra });
+            p.pos = super::finite(p.pos + delta)?;
+            p.center = super::finite(p.center + delta)?;
+            if let Some(bounds) = rects.get_mut(&p.node) {
+                let node = facts(source, p.node)?;
+                *bounds = if p.node == id {
+                    let rect = node_bounds_checked(p.pos, p.size, node.origin)
+                        .ok_or(StoreError::InvalidGeometry)?;
+                    placed = rect;
+                    rect
+                } else {
+                    obstacle_bounds(&node, sizes, policy.default_card_size, Some(p))?
+                        .ok_or(StoreError::InvalidGeometry)?
+                };
             }
-            rects.insert(p.node, r);
         }
     }
     // Check the actual rounded anchor, including the order of siblings at
@@ -474,4 +513,65 @@ fn validate_extents(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jellyflow::{CanvasSize, Graph, Node, NodeSizing};
+    use jellyflow_layout::GroupPadding;
+
+    #[test]
+    fn a_successful_local_reflow_fits_a_vacated_frame_outside_its_tree() {
+        let mut graph: Graph = Graph::new();
+        let card = |x, y| {
+            Node::new("card", CanvasPoint::new(x, y), ())
+                .with_fixed_size(CanvasSize::new(100.0, 80.0))
+        };
+        let root = graph.add_node(card(0.0, 0.0));
+        graph.add_node(card(180.0, 0.0).with_branch_parent(root, 0));
+        let frame = graph.add_node(Node::container_frame(
+            "frame",
+            CanvasRect::new(CanvasPoint::new(500.0, 0.0), CanvasSize::new(500.0, 450.0)),
+            (),
+        ));
+        graph.add_node(card(550.0, 100.0).with_container(frame));
+        let departing = graph.add_node(card(850.0, 300.0).with_container(frame));
+        let mut policy = MindmapPolicy::default()
+            .with_layout(crate::MindmapLayout::Right)
+            .with_reflow(ReflowPolicy::LocalSlackFirst);
+        policy.container_fit = Some(ContainerFitOptions::new(
+            ContainerFitMode::Tight,
+            GroupPadding::new(0.0, 0.0, 0.0, 0.0),
+        ));
+        let command = Command::ReflowOnSizeChange {
+            changed_nodes: vec![root],
+            anchor: Some(root),
+        };
+        let geometry = LayoutGeometry::default();
+        let mut scratch = LayoutScratch::default();
+        let (mut draft, mut plan) =
+            super::super::prepare(&graph, &policy, &geometry, &mut scratch, &command).unwrap();
+        draft.edit(departing).unwrap().container = None;
+        draft.affect_container_chain(Some(frame));
+        finish_layout(
+            &mut draft,
+            &policy,
+            &geometry,
+            &mut scratch,
+            &command,
+            &mut plan,
+            false,
+        )
+        .unwrap();
+        assert!(plan.used_local_slack);
+        assert!(plan.changes.contains(&Change::ResizeNode {
+            node: frame,
+            sizing: NodeSizing::fixed(100.0, 80.0)
+        }));
+        assert_eq!(
+            plan.preview_positions[&frame],
+            CanvasPoint::new(550.0, 100.0)
+        );
+    }
 }

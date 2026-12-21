@@ -2,7 +2,7 @@ use super::{Draft, Editor, Error, Result, finite, placement::document_sizes};
 use crate::{MindmapPolicy, PendingNodeSpec};
 use crate::{
     ordering::{BranchIndex, Measurements, descendants, facts, wrap_roots},
-    queries::solve,
+    queries::{obstacle_bounds, solve},
 };
 use jellyflow::{
     BranchAxis, BranchLayoutMode as Mode, BranchSide as Side, CanvasPoint, CanvasRect, GraphSource,
@@ -97,17 +97,15 @@ pub(super) fn solve_at_selection(
     let mut authored = FxHashMap::default();
     let mut valid = true;
     source.for_each_node(&mut |n| {
-        if n.hidden || n.is_container || tree.contains(&n.id) {
+        if tree.contains(&n.id) {
             return;
         }
-        let size = n.sizing.resolve(
-            geometry.node_sizes.get(&n.id).copied(),
-            policy.default_card_size,
-        );
-        if let Some(rect) = node_bounds_checked(n.pos, size, n.origin) {
-            authored.insert(n.id, rect);
-        } else {
-            valid = false;
+        match obstacle_bounds(&n, geometry, policy.default_card_size, None) {
+            Ok(Some(rect)) => {
+                authored.insert(n.id, rect);
+            }
+            Ok(None) => {}
+            Err(_) => valid = false,
         }
     });
     if !valid {
