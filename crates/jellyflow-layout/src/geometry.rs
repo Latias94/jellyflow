@@ -4,11 +4,13 @@ use jellyflow::{
     CanvasSize, CanvasView, EdgeEndpointPosition, EdgeId, GraphSource, HandlePosition, NodeFacts,
     NodeId, PortId,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{projection::ContainerVisibility, work::WorkBudget};
 
 /// View measurements and visibility used for placement, fitting, and obstacle routing.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct LayoutGeometry {
     pub default_node_size: CanvasSize,
@@ -16,6 +18,7 @@ pub struct LayoutGeometry {
     /// Measured canvas sizes for labels that Shoal should reserve space for.
     pub edge_label_sizes: HashMap<EdgeId, CanvasSize>,
     /// Exact measured canvas contacts and outward sides.
+    #[serde(with = "port_anchors_serde")]
     pub port_anchors: HashMap<PortId, EdgeEndpointPosition>,
     /// Measured offsets along port faces, normalized to `0.0..=1.0`.
     pub port_ratios: HashMap<PortId, f32>,
@@ -25,6 +28,54 @@ pub struct LayoutGeometry {
     pub collapsed_containers: BTreeMap<NodeId, CanvasSize>,
     /// Visible stand-ins for hidden edge endpoints.
     pub endpoint_proxies: BTreeMap<NodeId, NodeId>,
+}
+
+mod port_anchors_serde {
+    use super::*;
+    use jellyflow::CanvasPoint;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Anchor {
+        point: CanvasPoint,
+        position: HandlePosition,
+    }
+
+    pub fn serialize<S: Serializer>(
+        anchors: &HashMap<PortId, EdgeEndpointPosition>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        anchors
+            .iter()
+            .map(|(&id, anchor)| {
+                (
+                    id,
+                    Anchor {
+                        point: anchor.point,
+                        position: anchor.position,
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<HashMap<PortId, EdgeEndpointPosition>, D::Error> {
+        Ok(BTreeMap::<PortId, Anchor>::deserialize(deserializer)?
+            .into_iter()
+            .map(|(id, anchor)| {
+                (
+                    id,
+                    EdgeEndpointPosition {
+                        point: anchor.point,
+                        position: anchor.position,
+                    },
+                )
+            })
+            .collect())
+    }
 }
 
 impl Default for LayoutGeometry {

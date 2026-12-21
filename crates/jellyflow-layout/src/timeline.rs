@@ -1,21 +1,39 @@
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use jellyflow::{CanvasRect, CanvasSize, GraphSource, NodeId};
+use serde::{Deserialize, Serialize};
 
 use crate::projection::{
     Centers, CoordinateFrame, Placements, Point64, PreparedInput, checked_f32, checked_point,
-    placements_from_centers,
+    placements_from_centers, rect_at,
 };
 use crate::work::WorkBudget;
 use crate::{
-    LayoutAlgorithm, LayoutError, LayoutRequest, LayoutResult, TimelineAxis, TimelineItemSpec,
-    TimelineOptions, TimelinePosition, TimelineScale,
+    LayoutAlgorithm, LayoutError, LayoutNodePosition, LayoutRequest, LayoutResult, TimelineAxis,
+    TimelineItemSpec, TimelineOptions, TimelinePosition, TimelineScale,
 };
 
 // Both dense buffers coexist during projection. At 65,536 lanes their combined
 // payload is at most 2.5 MiB on 32- and 64-bit targets, even for a single sparse item.
 const MAX_DENSE_TIMELINE_LANES: usize = 65_536;
+
+/// Optional document binding for one timeline lane, in lane-index order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct TimelineLane {
+    /// An expanded, visible container whose geometry follows the solved lane band.
+    pub container: Option<NodeId>,
+}
+
+impl TimelineLane {
+    #[must_use]
+    pub const fn with_container(mut self, container: NodeId) -> Self {
+        self.container = Some(container);
+        self
+    }
+}
 
 fn buffer<T>(len: usize) -> Result<Vec<T>, LayoutError> {
     let mut values = Vec::new();
@@ -212,7 +230,14 @@ impl TimelinePlan {
         self.rects.push(rect);
     }
 
-    pub(crate) fn finish(self, shift: Point64) -> Result<TimelineGeometry, LayoutError> {
+    pub(crate) fn finish(
+        self,
+        shift: Point64,
+        work: &mut WorkBudget,
+    ) -> Result<TimelineGeometry, LayoutError> {
+        work.charge(self.lanes.len())?;
+        work.charge(self.ticks.len().saturating_mul(2))?;
+        work.charge(self.cards.len().saturating_mul(3))?;
         let (along, across) = self.axis.orient(shift.x, shift.y);
         let canvas = |v| checked_f32(v).ok_or(LayoutError::InvalidBounds);
         let project = |v| canvas(along + v);
@@ -401,7 +426,9 @@ fn columns(
     items: impl ExactSizeIterator<Item = (TimelinePosition, f64)>,
     options: &TimelineOptions,
     padding: f64,
+    work: &mut WorkBudget,
 ) -> Result<Vec<(f64, f64)>, LayoutError> {
+    work.charge(items.len())?;
     let mut values = buffer(items.len().saturating_mul(2))?;
     for (position, length) in items {
         let (start, end) = match position {
@@ -419,7 +446,9 @@ fn columns(
             values.push((end, 0.0));
         }
     }
+    work.charge_sort(values.len())?;
     values.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    work.charge(values.len())?;
     let mut ticks = buffer(values.len())?;
     let mut offset = padding;
     let mut previous: Option<(f64, f64)> = None;
@@ -455,33 +484,45 @@ enum Order {
     Undated(i64),
 }
 
-fn rank(ticks: &[(f64, f64)], time: f64) -> usize {
-    ticks.partition_point(|&(value, _)| value < time)
+fn rank(ticks: &[(f64, f64)], time: f64, work: &mut WorkBudget) -> Result<usize, LayoutError> {
+    work.charge_log(ticks.len())?;
+    Ok(ticks.partition_point(|&(value, _)| value < time))
 }
 
 // Both heaps use integer keys. The first releases tracks at the first eligible tick,
 // and the second reuses the lowest free track regardless of release order.
-fn pack_lane(cards: &mut [Card], plan: &mut TimelinePlan, options: &TimelineOptions) -> Vec<f64> {
+fn pack_lane(
+    cards: &mut [Card],
+    plan: &mut TimelinePlan,
+    options: &TimelineOptions,
+    work: &mut WorkBudget,
+) -> Result<Vec<f64>, LayoutError> {
     let gap = f64::from(options.item_gap);
     let mut busy = BinaryHeap::new();
     let mut free = BinaryHeap::new();
     let mut breadths: Vec<f64> = Vec::new();
     let mut cursor = plan.undated_start.unwrap_or(plan.padding);
     for card in cards {
+        work.charge(1)?;
         if let Order::Dated(first, last) = card.order {
             while let Some(&Reverse((release, track))) = busy.peek() {
                 if release > first {
                     break;
                 }
+                work.charge_log(busy.len())?;
+                work.charge_log(free.len().saturating_add(1))?;
                 busy.pop();
                 free.push(Reverse(track));
             }
+            work.charge_log(free.len())?;
             card.track = free.pop().map_or(breadths.len(), |Reverse(track)| track);
             let until = (card.start + card.length).max(plan.ticks[last].1) + gap;
+            work.charge_log(plan.ticks.len())?;
             let release = plan
                 .ticks
                 .partition_point(|&(_, at)| at < until)
                 .max(last + 1);
+            work.charge_log(busy.len().saturating_add(1))?;
             busy.push(Reverse((release, card.track)));
         } else {
             card.start = cursor;
@@ -494,7 +535,7 @@ fn pack_lane(cards: &mut [Card], plan: &mut TimelinePlan, options: &TimelineOpti
             breadths[card.track] = breadths[card.track].max(card.breadth);
         }
     }
-    breadths
+    Ok(breadths)
 }
 
 fn prepare(
@@ -503,7 +544,7 @@ fn prepare(
     work: &mut WorkBudget,
 ) -> Result<(TimelinePlan, Vec<Card>), LayoutError> {
     validate(options)?;
-    let mut count = options.lane_count.unwrap_or(0);
+    let mut count = options.lane_count.unwrap_or(0).max(options.lanes.len());
     if count > MAX_DENSE_TIMELINE_LANES {
         return Err(LayoutError::InvalidOptions("timeline exceeds 65,536 lanes"));
     }
@@ -542,6 +583,7 @@ fn prepare(
             .map(|(spec, (length, _))| (spec.position, *length)),
         options,
         padding,
+        work,
     )?;
     let mut end = ticks.last().map_or(padding, |&(_, offset)| offset);
     let mut has_undated = false;
@@ -550,11 +592,11 @@ fn prepare(
         let lane = spec.lane;
         let order = match spec.position {
             TimelinePosition::Point(at) => {
-                let index = rank(&ticks, at);
+                let index = rank(&ticks, at, work)?;
                 Order::Dated(index, index)
             }
             TimelinePosition::Span { start, end } => {
-                Order::Dated(rank(&ticks, start), rank(&ticks, end))
+                Order::Dated(rank(&ticks, start, work)?, rank(&ticks, end, work)?)
             }
             TimelinePosition::Undated { relative_order } => Order::Undated(relative_order),
         };
@@ -582,6 +624,7 @@ fn prepare(
         });
     }
     let mut lanes = buffer(count)?;
+    work.charge_sort(cards.len())?;
     cards.sort_unstable_by_key(|c| (c.lane, c.order, c.tie_break, c.node));
     let undated_start = has_undated.then(|| {
         if ticks.is_empty() {
@@ -620,10 +663,14 @@ pub(crate) fn run(
     let mut cross = 0.0;
     let mut remaining = cards.as_mut_slice();
     for lane in 0..plan.lanes.len() {
+        work.charge(1)?;
+        work.charge_log(remaining.len())?;
         let len = remaining.partition_point(|card| card.lane == lane);
         let (group, rest) = remaining.split_at_mut(len);
         remaining = rest;
-        let mut tracks = pack_lane(group, &mut plan, options);
+        let mut tracks = pack_lane(group, &mut plan, options, work)?;
+        work.charge(tracks.len())?;
+        work.charge(group.len())?;
         let mut offset = cross + inset;
         for (index, track) in tracks.iter_mut().enumerate() {
             if index != 0 {
@@ -652,6 +699,130 @@ pub(crate) fn run(
     plan.cards = cards;
     placements.timeline = Some(plan);
     Ok(placements)
+}
+
+pub(crate) fn bind_containers<S: GraphSource + ?Sized>(
+    source: &S,
+    request: &LayoutRequest,
+    options: &TimelineOptions,
+    result: &mut LayoutResult,
+    work: &mut WorkBudget,
+) -> Result<(), LayoutError> {
+    work.charge(options.lanes.len())?;
+    if !options.lanes.iter().any(|lane| lane.container.is_some()) {
+        return Ok(());
+    }
+    work.charge(options.items.len())?;
+    let items: HashMap<_, _> = options
+        .items
+        .iter()
+        .map(|item| (item.node, item.lane))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut visibility = crate::projection::ContainerVisibility::default();
+    for (index, lane) in options.lanes.iter().enumerate() {
+        let Some(id) = lane.container else { continue };
+        if !seen.insert(id) || items.contains_key(&id) {
+            return Err(LayoutError::InvalidOptions(
+                "timeline containers must bind one lane and cannot be items",
+            ));
+        }
+        let node = source.node(id).ok_or(LayoutError::InvalidOptions(
+            "missing timeline lane container",
+        ))?;
+        if !node.is_container
+            || request.geometry.is_container_collapsed(&node)
+            || !visibility.is_visible(source, &node, &request.geometry, work)?
+        {
+            return Err(LayoutError::InvalidOptions(
+                "timeline lane bindings require visible expanded containers",
+            ));
+        }
+        if result.pinned_nodes.contains(&id) {
+            return Err(LayoutError::UnsupportedPin(id));
+        }
+        if result.anchor_node == Some(id) {
+            return Err(LayoutError::InvalidOptions(
+                "timeline lane containers cannot be anchors",
+            ));
+        }
+        let rect = result
+            .timeline
+            .as_ref()
+            .and_then(|timeline| timeline.lanes.get(index))
+            .map(|lane| lane.rect)
+            .ok_or(LayoutError::InvalidBounds)?;
+        if !rect.is_positive_finite() || !jellyflow::model::valid_origin(node.origin) {
+            return Err(LayoutError::InvalidGeometry);
+        }
+        let pos = checked_point(
+            f64::from(rect.left()) + f64::from(rect.size.width) * f64::from(node.origin.0),
+            f64::from(rect.top()) + f64::from(rect.size.height) * f64::from(node.origin.1),
+        )
+        .ok_or(LayoutError::InvalidGeometry)?;
+        let rect = rect_at(pos, rect.size, node.origin).ok_or(LayoutError::InvalidGeometry)?;
+        if let Some(timeline) = &mut result.timeline {
+            timeline.lanes[index].rect = rect;
+        }
+        result.nodes.push(LayoutNodePosition::new(
+            id,
+            pos,
+            rect.center().ok_or(LayoutError::InvalidBounds)?,
+            rect.size,
+        ));
+        result.solved_containers.insert(id);
+        result.bounds = Some(match result.bounds {
+            Some(bounds) => bounds.union(rect).ok_or(LayoutError::InvalidBounds)?,
+            None => rect,
+        });
+    }
+    let timeline = result.timeline.as_ref().ok_or(LayoutError::InvalidBounds)?;
+    work.charge(timeline.lanes.len())?;
+    if timeline
+        .lanes
+        .windows(2)
+        .any(|pair| timeline.axis.edges(pair[0].rect).3 > timeline.axis.edges(pair[1].rect).1)
+    {
+        return Err(LayoutError::InvalidBounds);
+    }
+    work.charge(result.nodes.len())?;
+    for placed in &result.nodes {
+        if seen.contains(&placed.node) {
+            continue;
+        }
+        let node = source
+            .node(placed.node)
+            .ok_or(LayoutError::InvalidGeometry)?;
+        let size = if result.collapsed_containers.contains_key(&placed.node) {
+            node.sizing.resolve(
+                request
+                    .geometry
+                    .node_sizes
+                    .get(&placed.node)
+                    .copied()
+                    .filter(|size| size.is_positive_finite()),
+                request.geometry.default_node_size,
+            )
+        } else {
+            placed.size
+        };
+        let rect = rect_at(
+            placed.pos,
+            size,
+            jellyflow::model::normalized_origin(node.origin),
+        )
+        .map(|rect| CanvasRect::new(rect.origin, placed.size))
+        .ok_or(LayoutError::InvalidGeometry)?;
+        let lane = items.get(&placed.node).copied().unwrap_or(0);
+        if !timeline
+            .lanes
+            .get(lane)
+            .is_some_and(|band| band.rect.contains_rect(rect))
+        {
+            return Err(LayoutError::InvalidBounds);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -864,7 +1035,7 @@ mod tests {
             (Point(2000.0), 80.),
         ];
         assert_eq!(
-            columns(items.into_iter(), &options, 10.).unwrap(),
+            columns(items.into_iter(), &options, 10., &mut WorkBudget::new(None)).unwrap(),
             [(2., 10.), (2.25, 12.), (5., 23.), (2000., 87.)]
         );
         let extreme = [(
@@ -875,7 +1046,14 @@ mod tests {
             20.,
         )];
         assert_eq!(
-            columns(extreme.into_iter(), &options, 0.).unwrap()[1].1,
+            columns(
+                extreme.into_iter(),
+                &options,
+                0.,
+                &mut WorkBudget::new(None)
+            )
+            .unwrap()[1]
+                .1,
             64.
         );
     }
@@ -897,7 +1075,7 @@ mod tests {
             (Undated { relative_order: 1 }, 240.),
             (Point(3.0), 36.),
         ];
-        let ticks = columns(items.into_iter(), &options, 0.).unwrap();
+        let ticks = columns(items.into_iter(), &options, 0., &mut WorkBudget::new(None)).unwrap();
         assert_eq!(ticks.len(), 3);
         assert_eq!(ticks[0], (0., 0.));
         assert_eq!(ticks[1], (2., 90.));

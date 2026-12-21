@@ -22,7 +22,8 @@ pub enum ContainerFitMode {
 }
 
 /// Controls frame fitting independently of placement.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct ContainerFitOptions {
     pub mode: ContainerFitMode,
@@ -118,6 +119,7 @@ impl ContainerFitGeometry {
                         ProposedNode {
                             pos: node.pos,
                             size: None,
+                            preserve_frame: false,
                         },
                     ))
                 })
@@ -138,7 +140,16 @@ impl ContainerFitGeometry {
         geometry.proposed = Some(
             moves
                 .iter()
-                .map(|&(id, pos)| (id, ProposedNode { pos, size: None }))
+                .map(|&(id, pos)| {
+                    (
+                        id,
+                        ProposedNode {
+                            pos,
+                            size: None,
+                            preserve_frame: false,
+                        },
+                    )
+                })
                 .collect(),
         );
         geometry.restore_pinned_moves = true;
@@ -238,6 +249,7 @@ pub fn fit_containers<S: GraphSource + ?Sized>(
 pub(crate) struct ProposedNode {
     pub pos: CanvasPoint,
     pub size: Option<CanvasSize>,
+    pub preserve_frame: bool,
 }
 
 pub(crate) type ProposedNodes = BTreeMap<NodeId, ProposedNode>;
@@ -329,6 +341,7 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
                 pinned,
                 anchored,
                 dirty,
+                preserve_frame: placed.is_some_and(|placed| placed.preserve_frame),
                 members: MemberBounds::default(),
             });
         } else if let Some(parent) = node.container {
@@ -368,7 +381,7 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
             frame.members.rect
         } else if frame.pinned {
             frame.current
-        } else if frame.collapsed {
+        } else if frame.collapsed || frame.preserve_frame {
             frame.proposed
         } else if dirty && occupied {
             let fit = frame.fit(options);
@@ -403,6 +416,7 @@ struct Frame {
     pinned: bool,
     anchored: bool,
     dirty: bool,
+    preserve_frame: bool,
     members: MemberBounds,
 }
 
@@ -517,7 +531,8 @@ pub(crate) fn carry_collapsed_members<S: GraphSource + ?Sized>(
             continue;
         }
 
-        let delta = pos - owner.pos;
+        let delta_x = f64::from(pos.x) - f64::from(owner.pos.x);
+        let delta_y = f64::from(pos.y) - f64::from(owner.pos.y);
         pending.push(id);
         while let Some(child) = pending.pop() {
             if !visited.insert(child) {
@@ -532,10 +547,10 @@ pub(crate) fn carry_collapsed_members<S: GraphSource + ?Sized>(
                 && let Some(node) = source.node(child)
                 && hidden(&node)
             {
-                let pos = node.pos + delta;
-                if !pos.is_finite() {
-                    return None;
-                }
+                let pos = checked_point(
+                    f64::from(node.pos.x) + delta_x,
+                    f64::from(node.pos.y) + delta_y,
+                )?;
                 carried.insert(child, (pos, node.pos));
             }
         }

@@ -15,6 +15,14 @@ impl WorkBudget {
         }
     }
 
+    pub(crate) fn charge_log(&mut self, count: usize) -> Result<(), LayoutError> {
+        self.charge(count.checked_ilog2().unwrap_or(0) as usize + 1)
+    }
+
+    pub(crate) fn charge_sort(&mut self, count: usize) -> Result<(), LayoutError> {
+        self.charge(count.saturating_mul(count.checked_ilog2().unwrap_or(0) as usize + 1))
+    }
+
     fn try_charge(&mut self, units: u64, headroom: u64) -> bool {
         let Some(remaining) = &mut self.0 else {
             return true;

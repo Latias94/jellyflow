@@ -155,6 +155,7 @@ fn a_pinned_or_anchored_hidden_member_holds_the_collapsed_header_in_place() {
     ] {
         for constraints in [
             LayoutConstraints::default().with_pinned_nodes([member]),
+            LayoutConstraints::default().with_pinned_nodes([nested, member, hidden]),
             LayoutConstraints::default().with_anchor_node(member),
         ] {
             let result = layout(
@@ -165,16 +166,282 @@ fn a_pinned_or_anchored_hidden_member_holds_the_collapsed_header_in_place() {
             )
             .unwrap();
             let positions = result.to_view_positions(&store);
+            assert_eq!(result.try_to_view_positions(&store).unwrap(), positions);
             assert_eq!(positions[&outer], node_pos(&store, outer));
+            for placed in &result.nodes {
+                assert_eq!(placed.pos, positions[&placed.node]);
+                let rect = CanvasRect::new(
+                    placed.center
+                        - CanvasPoint::new(placed.size.width * 0.5, placed.size.height * 0.5),
+                    placed.size,
+                );
+                assert!(result.bounds.unwrap().contains_rect(rect));
+            }
+            let header = result.nodes.iter().find(|node| node.node == outer).unwrap();
+            assert_eq!(header.pos, node_pos(&store, outer));
+            assert_eq!(
+                header.center,
+                node_pos(&store, outer) - CanvasPoint::new(120., 90.)
+                    + CanvasPoint::new(header.size.width * 0.5, header.size.height * 0.5)
+            );
             for id in [nested, member, hidden] {
                 assert!(!positions.contains_key(&id));
             }
             assert_ne!(positions[&free], node_pos(&store, free));
-            let changes = result.into_changes(&store, &LayoutApplyOptions::geometry());
+            let changes = result
+                .try_into_changes(&store, &LayoutApplyOptions::geometry())
+                .unwrap();
+            assert_eq!(
+                result
+                    .clone()
+                    .into_changes(&store, &LayoutApplyOptions::geometry()),
+                changes
+            );
+            let mut applied = GraphStore::new(store.graph().clone());
+            applied.apply_changes(&changes).unwrap();
+            for placed in &result.nodes {
+                assert_eq!(placed.pos, node_pos(&applied, placed.node));
+            }
             let [change] = changes.as_slice() else {
                 panic!("{changes:?}");
             };
             assert_eq!(moves(change), &[(free, positions[&free])]);
+        }
+    }
+}
+
+#[test]
+fn collapsed_members_use_f64_translation_and_preserve_atomic_resizes() {
+    let mut graph: Graph = Graph::new();
+    let outer = graph.add_node(frame(-3.0e38, -3.0e38, 240., 180.).with_container_collapsed(true));
+    let inner = graph.add_node(frame(-3.0e38, -3.0e38, 100., 80.).with_container(outer));
+    let member = graph.add_node(card(-3.0e38, -3.0e38).with_container(inner));
+    let resize = graph.add_node(frame(0., 0., 50., 40.));
+    let pos = CanvasPoint::new(3.0e38, 3.0e38);
+    let size = CanvasSize::new(300., 200.);
+    let mut result = LayoutResult::default()
+        .with_nodes([
+            LayoutNodePosition::new(outer, pos, pos, HEADER),
+            LayoutNodePosition::new(
+                resize,
+                CanvasPoint::default(),
+                CanvasPoint::new(150., 100.),
+                size,
+            ),
+        ])
+        .with_solved_containers([resize]);
+    result.collapsed_containers.insert(outer, HEADER);
+    let positions = result.try_to_view_positions(&graph).unwrap();
+    assert_eq!(positions[&outer], pos);
+    assert_eq!(positions[&inner], pos);
+    assert_eq!(positions[&member], pos);
+    let options = LayoutApplyOptions::geometry();
+    let changes = result.try_into_changes(&graph, &options).unwrap();
+    assert_eq!(result.clone().into_changes(&graph, &options), changes);
+    let [
+        GraphChange::MoveNodes(moved),
+        GraphChange::ResizeNode { node, sizing },
+    ] = changes.as_slice()
+    else {
+        panic!("{changes:?}");
+    };
+    assert_eq!(*node, resize);
+    assert_eq!(*sizing, NodeSizing::fixed_size(size));
+    assert_eq!(moved.len(), 3);
+    let mut store = GraphStore::new(graph);
+    let before = store.graph().clone();
+    store.apply_changes(&changes).unwrap();
+    for id in [outer, inner, member] {
+        assert_eq!(node_pos(&store, id), pos);
+    }
+    assert_eq!(
+        store.node(resize).unwrap().sizing,
+        NodeSizing::fixed_size(size)
+    );
+    assert!(store.undo());
+    assert_eq!(store.graph(), &before);
+}
+
+#[test]
+fn collapsed_member_overflow_is_an_error_not_an_empty_batch() {
+    let mut graph: Graph = Graph::new();
+    let outer = graph.add_node(frame(-3.0e38, 0., 240., 180.).with_container_collapsed(true));
+    let member = graph.add_node(card(3.0e38, 0.).with_container(outer));
+    let resize = graph.add_node(frame(0., 0., 50., 40.));
+    let pos = CanvasPoint::new(3.0e38, 0.);
+    let size = CanvasSize::new(300., 200.);
+    let mut result = LayoutResult::default()
+        .with_nodes([
+            LayoutNodePosition::new(outer, pos, pos, HEADER),
+            LayoutNodePosition::new(
+                resize,
+                CanvasPoint::default(),
+                CanvasPoint::new(150., 100.),
+                size,
+            ),
+        ])
+        .with_solved_containers([resize]);
+    result.collapsed_containers.insert(outer, HEADER);
+    assert_eq!(
+        result.try_to_view_positions(&graph),
+        Err(LayoutError::InvalidGeometry)
+    );
+    assert_eq!(
+        result.try_into_changes(&graph, &LayoutApplyOptions::geometry()),
+        Err(LayoutError::InvalidGeometry)
+    );
+    assert_eq!(graph.nodes[&member].pos, pos);
+    assert_eq!(
+        result
+            .try_into_changes(&graph, &LayoutApplyOptions::geometry().with_moves(false))
+            .unwrap(),
+        [GraphChange::ResizeNode {
+            node: resize,
+            sizing: NodeSizing::fixed_size(size)
+        }]
+    );
+}
+
+#[test]
+fn fallible_conversions_reject_non_finite_authored_placements() {
+    let mut graph: Graph = Graph::new();
+    let node = graph.add_node(card(0., 0.));
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let result = LayoutResult::default().with_nodes([LayoutNodePosition::new(
+            node,
+            CanvasPoint::new(value, 0.),
+            CanvasPoint::default(),
+            CanvasSize::new(40., 30.),
+        )]);
+        assert_eq!(
+            result.try_to_view_positions(&graph),
+            Err(LayoutError::InvalidGeometry)
+        );
+        assert_eq!(
+            result.try_into_changes(&graph, &LayoutApplyOptions::geometry()),
+            Err(LayoutError::InvalidGeometry)
+        );
+    }
+}
+
+#[test]
+fn hidden_member_pins_are_rejected_by_backends_without_pin_support() {
+    let (store, view, outer, [_, member, _]) = folded_fixture();
+    for geometry in [
+        LayoutGeometry::default().with_collapsed_containers([(outer, HEADER)]),
+        LayoutGeometry::from_view(&store, &view),
+    ] {
+        for request in [
+            jellyflow_layout::LayoutRequest::timeline(jellyflow_layout::TimelineOptions::default()),
+            jellyflow_layout::LayoutRequest::matrix(jellyflow_layout::MatrixOptions::default()),
+            #[cfg(feature = "shoal")]
+            LayoutRequest::shoal(),
+            #[cfg(feature = "shoal")]
+            LayoutRequest::grid(),
+            #[cfg(feature = "dagre")]
+            LayoutRequest::dagre(),
+        ] {
+            let result = layout(
+                &store,
+                &request
+                    .with_geometry(geometry.clone())
+                    .with_constraints(LayoutConstraints::default().with_pinned_nodes([member])),
+            );
+            assert!(
+                matches!(result, Err(LayoutError::UnsupportedPin(_))),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hidden_member_anchors_translate_timeline_and_matrix_snapshots_together() {
+    use jellyflow_layout::{MatrixOptions, TimelineItemSpec, TimelineOptions, TimelinePosition};
+
+    let (mut store, mut view, outer, [_, member, _]) = folded_fixture();
+    store.set_container_collapsed(outer, true).unwrap();
+    let free = NodeId::from_u64(70);
+    store.add_node(card(900., 800.).with_id(free)).unwrap();
+    let edge = EdgeId::from_u64(80);
+    let mut graph = store.graph().clone();
+    graph.add_edge(Edge::between_nodes(member, free).with_id(edge));
+    let store = GraphStore::new(graph);
+    view.sync_graph(&store);
+    for geometry in [
+        LayoutGeometry::default(),
+        LayoutGeometry::from_view(&store, &view),
+    ] {
+        for request in [
+            LayoutRequest::timeline(TimelineOptions::default().with_items([
+                TimelineItemSpec::new(outer, 0, TimelinePosition::Point(0.)),
+                TimelineItemSpec::new(free, 0, TimelinePosition::Point(1.)),
+            ])),
+            LayoutRequest::matrix(
+                MatrixOptions::default()
+                    .with_item(outer, 0, 0)
+                    .with_item(free, 0, 1),
+            ),
+        ] {
+            let result = layout(
+                &store,
+                &request
+                    .with_geometry(geometry.clone())
+                    .with_constraints(LayoutConstraints::default().with_anchor_node(member)),
+            )
+            .unwrap();
+            let placed = |id| {
+                result
+                    .nodes
+                    .iter()
+                    .find(|placed| placed.node == id)
+                    .unwrap()
+            };
+            assert_eq!(placed(outer).pos, node_pos(&store, outer));
+            let positions = result.try_to_view_positions(&store).unwrap();
+            for node in &result.nodes {
+                assert_eq!(node.pos, positions[&node.node]);
+            }
+            let route = result
+                .edge_routes
+                .iter()
+                .find(|route| route.edge == edge)
+                .unwrap();
+            assert_eq!(route.points.first(), Some(&placed(outer).center));
+            assert_eq!(route.points.last(), Some(&placed(free).center));
+            if let Some(timeline) = &result.timeline {
+                assert_eq!(
+                    timeline.ticks[0].1,
+                    view.node_rect(&store, outer).unwrap().left()
+                );
+            }
+            if let Some(matrix) = &result.matrix {
+                assert!(
+                    matrix
+                        .cell(0, 0)
+                        .unwrap()
+                        .rect
+                        .contains_point(placed(outer).center)
+                );
+            }
+            let changes = result
+                .try_into_changes(&store, &LayoutApplyOptions::geometry())
+                .unwrap();
+            let mut applied = GraphStore::new(store.graph().clone());
+            applied.apply_changes(&changes).unwrap();
+            let mut applied_view = if geometry.visible_nodes.is_some() {
+                view.clone()
+            } else {
+                CanvasView::new()
+            };
+            applied_view.sync_graph(&applied);
+            let mut bounds: Option<CanvasRect> = None;
+            for node in &result.nodes {
+                assert_eq!(node.pos, node_pos(&applied, node.node));
+                let rect = applied_view.node_rect(&applied, node.node).unwrap();
+                bounds = Some(bounds.map_or(rect, |bounds| bounds.union(rect).unwrap()));
+            }
+            assert_eq!(result.bounds, bounds);
         }
     }
 }

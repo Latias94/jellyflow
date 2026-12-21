@@ -364,7 +364,7 @@ pub fn compute_matrix_geometry<S: GraphSource + ?Sized>(
     let prepared = PreparedRun::prepare_matrix(source, request, options, &mut work)?;
     let placements = run(&prepared.input, options, &mut work)?;
     prepared
-        .finish(placements)?
+        .finish(placements, &mut work)?
         .matrix
         .ok_or(LayoutError::InvalidBounds)
 }
@@ -645,7 +645,15 @@ impl MatrixPlan {
         self.rects.push(rect);
     }
 
-    pub(crate) fn finish(self, shift: Point64) -> Result<MatrixGeometry, LayoutError> {
+    pub(crate) fn finish(
+        self,
+        shift: Point64,
+        work: &mut WorkBudget,
+    ) -> Result<MatrixGeometry, LayoutError> {
+        work.charge(self.rows.tracks.len().saturating_mul(3))?;
+        work.charge(self.cols.tracks.len().saturating_mul(3))?;
+        work.charge(self.cell_count)?;
+        work.charge(self.cards.len().saturating_mul(2))?;
         let y = self.rows.project(shift.y)?;
         let x = self.cols.project(shift.x)?;
         let cells_bounds = x.body.rect(y.body);
@@ -745,7 +753,7 @@ pub(crate) fn run(
     work.charge(options.items.len())?;
     let count = input.nodes.len();
     // Charge collection, sorting, and packing before allocating per-card buffers.
-    work.charge(count.saturating_mul(count.checked_ilog2().unwrap_or(0) as usize + 1))?;
+    work.charge_sort(count)?;
     let mut row_count = options.rows.unwrap_or(0);
     let mut col_count = options.cols.unwrap_or(0);
     let mut cards = buffer(count)?;
