@@ -4,6 +4,8 @@ mod actions;
 mod element;
 mod input;
 mod picking;
+#[cfg(test)]
+mod tests;
 mod viewport;
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
@@ -12,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use jellyflow::{
     BranchLayoutMode, CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize,
-    CanvasView, ChangeOrigin, CommitError, ContextMenuRequest, CursorHint, DocumentKey,
-    DropCommitOutcome, DropIntent, DropPreview, DropRequest, EdgeId, EmphasisMode,
+    CanvasView, ChangeOrigin, CommitError, ContextMenuRequest, CursorHint, CustomPointerEvent,
+    DocumentKey, DropCommitOutcome, DropIntent, DropPreview, DropRequest, EdgeId, EmphasisMode,
     GraphCommandTarget, HostPartId, InputBindings, InputPreset, InteractionPresentation,
     ModifiersState, NodeId, NodeLod, RenderLayoutOptions, ToolMode, ViewPoint, ViewRect, ViewSize,
     ViewportSettleTracker, ViewportTransform, WireDrop,
@@ -21,11 +23,12 @@ use jellyflow::{
 use rustc_hash::FxHashMap;
 
 use crate::backend::*;
+use crate::shared::node::MiniMapOverlayPainter;
 use crate::{
     CanvasAppearance, CanvasLayerPainter, DropPreviewRenderer, EdgeHoverActionRenderer,
     EdgeLabelRenderer, EdgeStyleResolver, EdgeVisualStyleResolver, ExternalDragPayload, GridStyle,
-    MiniMapPlacement, MiniMapStyleResolver, NodeHoverChromeRenderer, NodeRenderer,
-    SelectionOverlayRenderer,
+    MiniMapPaintContext, MiniMapPlacement, MiniMapStyleResolver, NodeHoverChromeRenderer,
+    NodeRenderer, SelectionOverlayRenderer,
 };
 
 /// Native selectable text integration. Each instance serves one canvas.
@@ -79,6 +82,8 @@ pub enum FlowCanvasEvent {
     WireDropped(WireDrop),
     /// A context menu request at the current hit target.
     ContextMenu(ContextMenuRequest),
+    /// A primary-pointer sample owned by the host's custom tool.
+    CustomPointer(CustomPointerEvent),
     EdgeLabelClicked {
         edge: EdgeId,
         slot: usize,
@@ -156,6 +161,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     drop_preview_renderer: Option<DropPreviewRenderer<S>>,
     edge_style_resolver: Option<EdgeVisualStyleResolver<S>>,
     minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
+    minimap_overlay_painter: Option<Rc<MiniMapOverlayPainter<S>>>,
     drop_handler: Option<Box<DropHandler<S>>>,
     drag_preview: Option<Box<DragPreviewHandler<S>>>,
     last_document: Option<DocumentKey>,
@@ -223,6 +229,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             drop_preview_renderer: None,
             edge_style_resolver: None,
             minimap_style_resolver: None,
+            minimap_overlay_painter: None,
             drop_handler: None,
             drag_preview: None,
             graph_clipboard_at: None,
@@ -264,10 +271,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub fn set_profile(&mut self, profile: CanvasProfile, cx: &mut Context<Self>) {
+        self.sync_document(cx);
         self.sync_reduce_motion(cx);
+        let changed = self.profile() != profile;
         let effects = self.engine.borrow_mut().set_profile(profile);
-        self.sync_minimap();
-        self.reset_input_streams();
+        if changed {
+            self.sync_minimap();
+            self.reset_input_streams();
+        }
         self.publish_effects(effects, cx);
     }
 
@@ -309,34 +320,41 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     #[must_use]
     pub fn with_context_menu(self, enabled: bool) -> Self {
-        let mut profile = self.profile();
-        profile.bindings.context_menu = enabled;
-        self.with_profile(profile)
+        self.engine.borrow_mut().set_context_menu_enabled(enabled);
+        self
     }
 
     pub fn set_context_menu_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        let mut profile = self.profile();
-        profile.bindings.context_menu = enabled;
-        self.set_profile(profile, cx);
+        if self.engine.borrow_mut().set_context_menu_enabled(enabled) {
+            cx.notify();
+        }
     }
 
     pub fn set_grid_snap(&mut self, snap: Option<CanvasSize>, cx: &mut Context<Self>) {
-        let mut profile = self.profile();
-        profile.gestures.grid_snap = snap;
-        self.set_profile(profile, cx);
+        if self.engine.borrow_mut().set_grid_snap(snap) {
+            cx.notify();
+        }
     }
 
     pub fn set_alignment_snap(&mut self, tolerance_px: Option<f32>, cx: &mut Context<Self>) {
-        let mut profile = self.profile();
-        profile.gestures.alignment_snap_px = tolerance_px;
-        self.set_profile(profile, cx);
+        if self.engine.borrow_mut().set_alignment_snap(tolerance_px) {
+            cx.notify();
+        }
+    }
+
+    /// Controls bend-handle visibility while preserving active gestures and animations.
+    pub fn set_show_bend_handles(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.engine.borrow_mut().set_show_bend_handles(show) {
+            cx.notify();
+        }
     }
 
     #[must_use]
     pub fn with_input_preset(self, preset: InputPreset) -> Self {
-        let mut profile = self.profile();
-        profile.bindings = InputBindings::for_preset(preset);
-        self.with_profile(profile)
+        self.engine
+            .borrow_mut()
+            .set_input_bindings(InputBindings::for_preset(preset));
+        self
     }
 
     pub fn set_input_preset(&mut self, preset: InputPreset, cx: &mut Context<Self>) {
@@ -344,9 +362,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub fn set_input_bindings(&mut self, bindings: InputBindings, cx: &mut Context<Self>) {
-        let mut profile = self.profile();
-        profile.bindings = bindings;
-        self.set_profile(profile, cx);
+        if self.engine.borrow_mut().set_input_bindings(bindings) {
+            cx.notify();
+        }
     }
 
     /// Replaces the native text integration for this canvas.
@@ -460,6 +478,16 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     #[must_use]
     pub fn with_minimap_style_resolver(mut self, resolver: MiniMapStyleResolver<S>) -> Self {
         self.minimap_style_resolver = Some(resolver);
+        self
+    }
+
+    /// Paints host content inside the minimap, below the viewport lens.
+    #[must_use]
+    pub fn with_minimap_overlay_painter(
+        mut self,
+        painter: impl Fn(&S, &MiniMapPaintContext, &mut Window) + 'static,
+    ) -> Self {
+        self.minimap_overlay_painter = Some(Rc::new(painter));
         self
     }
 
@@ -589,6 +617,21 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         f(&mut self.engine.borrow_mut(), self.source.read(cx))
     }
 
+    /// Runs a host engine update and requests the first animation tick immediately.
+    pub fn with_engine_mut_and_tick<R>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut CanvasEngine, &S) -> R,
+    ) -> R {
+        self.sync_document(cx);
+        let result = self.with_engine_mut(cx, f);
+        self.publish_pending_events(cx);
+        self.ensure_tick_scheduled(window, cx);
+        cx.notify();
+        result
+    }
+
     /// Clones the current view, including its indexes. Prefer `engine().view()` for short reads.
     #[must_use]
     pub fn view_snapshot(&self) -> CanvasView {
@@ -658,17 +701,37 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub fn set_tool_mode(&mut self, mode: ToolMode, cx: &mut Context<Self>) {
+        self.sync_document(cx);
         let previous = self.tool_mode();
         let effects = self.engine.borrow_mut().set_tool_mode(mode);
         if previous != mode {
             self.reset_input_streams();
         }
         self.publish_effects(effects, cx);
+        self.publish_pending_events(cx);
     }
 
     #[must_use]
     pub fn tool_mode(&self) -> ToolMode {
         self.engine.borrow().tool_mode()
+    }
+
+    /// Gives a host-owned editor keyboard and clipboard input until it closes.
+    pub fn set_external_text_editing(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.sync_document(cx);
+        let effects = self.engine.borrow_mut().set_external_text_editing(active);
+        self.publish_effects(effects, cx);
+        self.publish_pending_events(cx);
+    }
+
+    #[must_use]
+    pub fn is_external_text_editing(&self) -> bool {
+        self.engine.borrow().is_external_text_editing()
+    }
+
+    #[must_use]
+    pub fn is_text_editing(&self) -> bool {
+        self.engine.borrow().is_text_editing()
     }
 
     /// Configures the quiescence delay before emitting [`FlowCanvasEvent::ViewportSettled`]
@@ -740,6 +803,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             self.scroll_streams.clear();
             let _ = self.external_drag.sync_document(document);
             self.hovered_payload = None;
+            self.capture_focus = None;
             self.engine.borrow_mut().sync(self.source.read(cx));
             self.graph_clipboard_at = None;
             self.reset_viewport_settle_state();
@@ -751,12 +815,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     pub fn sync_now(&mut self, cx: &mut Context<Self>) {
         let before = self.selection();
         self.sync_document(cx);
-        let mut engine = self.engine.borrow_mut();
-        engine.sync(self.source.read(cx));
-        let selection = engine.view().selection();
-        if *selection != before {
+        self.engine.borrow_mut().sync(self.source.read(cx));
+        self.publish_pending_events(cx);
+        let selection = self.selection();
+        if selection != before {
             cx.emit(FlowCanvasEvent::Engine(CanvasEvent::SelectionChanged {
-                selection: selection.clone(),
+                selection,
                 origin: ChangeOrigin::Programmatic,
             }));
         }

@@ -47,13 +47,11 @@ impl PasteScope {
     fn observe(
         &mut self,
         events: &[Event],
-        focus: Option<CanvasOwner>,
+        eligible: Option<CanvasOwner>,
         bindings: InputBindings,
-        composing: bool,
     ) -> Vec<Option<PasteAction>> {
-        let stable_focus = focus == self.focus;
-        self.set_focus(focus);
-        let eligible = focus.filter(|_| !composing);
+        let stable_focus = eligible == self.focus;
+        self.set_focus(eligible);
         let has_external = events.iter().any(|event| {
             matches!(event, Event::PasteImage(_))
                 || matches!(event, Event::Paste(text) if !text.is_empty())
@@ -193,7 +191,7 @@ pub(super) fn paste_actions(
     events: &[Event],
     bindings: InputBindings,
     window_focused: bool,
-    composing: bool,
+    keyboard_blocked: bool,
 ) -> Vec<(usize, PasteAction)> {
     let id = Id::unique(("jellyflow-paste", ctx.viewport_id()));
     let pass = ctx.cumulative_pass_nr();
@@ -209,7 +207,7 @@ pub(super) fn paste_actions(
         ctx.data_mut(|data| data.insert_temp(id, scope));
         return Vec::new();
     }
-    // Only the focused canvas knows its current document, bindings and IME state.
+    // Only the focused canvas knows its document, bindings and keyboard ownership.
     if widget.is_some_and(|id| id != canvas.widget) {
         if scope
             .focus
@@ -227,7 +225,8 @@ pub(super) fn paste_actions(
     let actions = ctx.input(|input| {
         // Observe raw releases even if another widget consumed them.
         let raw = &input.raw.events;
-        let actions = scope.observe(raw, widget.map(|_| canvas), bindings, composing);
+        let eligible = widget.filter(|_| !keyboard_blocked).map(|_| canvas);
+        let actions = scope.observe(raw, eligible, bindings);
         let mut available = events
             .iter()
             .enumerate()

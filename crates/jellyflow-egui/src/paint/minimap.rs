@@ -1,15 +1,16 @@
 use super::*;
+use crate::{MiniMapOverlayPainter, MiniMapPaintContext};
 
 pub(crate) fn minimap<S: GraphSource + ?Sized>(
     painter: &Painter,
     source: &S,
-    projection: Projection,
-    map: MiniMapProjection,
+    context: MiniMapPaintContext,
     scene: MiniMapScene,
     appearance: CanvasAppearance,
     callbacks: &mut FlowCanvasCallbacks<'_, S>,
+    overlay: Option<&mut MiniMapOverlayPainter<'_, S>>,
 ) {
-    let rect = projection.screen_rect(map.panel_rect);
+    let rect = context.panel_rect;
     let panel = appearance.minimap_style;
     if let Some(shadow) = panel.shadow {
         let shadow = egui::epaint::Shadow {
@@ -62,7 +63,7 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
         } else {
             1.0
         };
-        let rect = projection.screen_rect(node.rect);
+        let rect = context.view_rect_to_screen(node.rect);
         let min = if node.is_container {
             Vec2::splat(2.)
         } else {
@@ -108,15 +109,18 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
     }
     for (from, to) in scene.edges {
         painter.line_segment(
-            [projection.screen(from), projection.screen(to)],
+            [context.view_to_screen(from), context.view_to_screen(to)],
             Stroke::new(panel.edge_width, theme.flow.gamma_multiply(0.45)),
         );
     }
     for node in scene.nodes {
         paint_node(node);
     }
-    let lens = projection
-        .screen_rect(scene.viewport_rect)
+    if let Some(overlay) = overlay {
+        overlay(&painter, source, &context);
+    }
+    let lens = context
+        .view_rect_to_screen(scene.viewport_rect)
         .intersect(rect.shrink(2.0));
     if lens.width() > 2.0 && lens.height() > 2.0 {
         painter.rect(

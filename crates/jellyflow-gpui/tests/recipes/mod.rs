@@ -1,5 +1,7 @@
 //! Compile-checked integration recipes mirroring `docs/best-practices.md` Section 7B.
 
+mod rendering_v015;
+
 use gpui::{
     AppContext as _, Context, IntoElement as _, ParentElement as _, Styled as _, TestAppContext,
     div, px,

@@ -87,7 +87,11 @@ impl CardRenderer<'_> {
         if sizing_pass {
             builder = builder.sizing_pass().invisible();
         }
-        let clip_rect = projection.rect.intersect(ui.clip_rect());
+        let mut clip_rect = projection.rect.intersect(ui.clip_rect());
+        if item.container_collapsed {
+            // Egui's layout bounds are a hint. Keep any overflowing native content inside the header.
+            clip_rect = clip_rect.intersect(node_rect);
+        }
         let mut child_ui = ui.new_child(builder);
         let spacing = child_ui.spacing_mut();
         spacing.item_spacing *= zoom;

@@ -2,8 +2,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use jellyflow::{
     ApplyOutcome, CanvasEvent, CanvasInput, CanvasPoint, CanvasView, ChangeOrigin, EdgeId,
-    GraphChange, GraphCommandTarget, HostShortcut, KeyBinding, KeySample, LogicalKey,
-    ModifiersState, NodeId, PasteOutcome, Selection,
+    GraphChange, GraphCommandTarget, HostShortcut, KeyBinding, KeySample, LayoutSnapshot,
+    LogicalKey, ModifiersState, NodeId, PasteOutcome, Selection,
 };
 
 use rustc_hash::FxHashMap;
@@ -119,6 +119,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.is_text_editing() || sample.composing {
+            return false;
+        }
         let mut context = jellyflow::InputContext::default();
         context.has_keyboard_focus = true;
         context.has_text_selection = self.has_text_selection(window, cx);
@@ -278,6 +281,39 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window.focus(&self.focus_handle, cx);
     }
 
+    /// Captures layout geometry, including presented sizes and the source document identity.
+    #[must_use]
+    pub fn capture_layout_rect_snapshot(&self, cx: &App) -> LayoutSnapshot {
+        self.engine
+            .borrow()
+            .capture_layout_rect_snapshot(self.source.read(cx))
+    }
+
+    /// Animates from a captured layout to the current geometry and schedules the first tick.
+    pub fn animate_layout_from_rect_snapshot(
+        &mut self,
+        snapshot: &LayoutSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.with_engine_mut_and_tick(window, cx, |engine, source| {
+            engine.animate_layout_from_rect_snapshot(snapshot, source)
+        })
+    }
+
+    /// Animates newly visible nodes outward from the parent's current visual position.
+    pub fn spawn_layout_from(
+        &mut self,
+        parent: NodeId,
+        nodes: impl IntoIterator<Item = NodeId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_engine_mut_and_tick(window, cx, |engine, source| {
+            engine.spawn_layout_from(source, parent, nodes);
+        });
+    }
+
     /// Set resting positions for a view-local fold or focus layout.
     pub fn set_view_layout_overrides(
         &mut self,
@@ -404,7 +440,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) {
         if !self.focus_handle.is_focused(window)
-            || self.editing_node().is_some()
+            || self.is_text_editing()
             || self.tool_mode() == jellyflow::ToolMode::Passthrough
         {
             cx.propagate();
@@ -484,8 +520,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             {
                 return;
             }
-            if self.editing_node().is_some() {
-                if logical == LogicalKey::Escape {
+            if self.is_text_editing() {
+                if logical == LogicalKey::Escape && !self.is_external_text_editing() {
                     self.end_edit(window, cx);
                     cx.stop_propagation();
                 }

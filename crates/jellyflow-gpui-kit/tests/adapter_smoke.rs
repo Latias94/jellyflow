@@ -2092,3 +2092,25 @@ fn passthrough_copy_reaches_the_parent_action(cx: &mut TestAppContext) {
     vcx.dispatch_keystroke(window.into(), measured_canvas::command("c"));
     assert!(!vcx.read(|cx| canvas.read(cx).source().read(cx).has_clipboard()));
 }
+
+#[gpui_kit::test]
+fn copy_action_respects_the_external_editor_fence(cx: &mut TestAppContext) {
+    let (window, mut vcx, canvas, node) = mount_canvas(cx, true);
+    vcx.update(|w, cx| {
+        w.focus(&canvas.read(cx).focus_handle(cx), cx);
+        canvas.update(cx, |canvas, cx| {
+            assert!(canvas.select_node(Some(node), cx));
+            canvas.set_external_text_editing(true, cx);
+        });
+    });
+    vcx.refresh().unwrap();
+    vcx.dispatch_action(gpui::base::input::Copy);
+    vcx.dispatch_keystroke(window, measured_canvas::command("c"));
+    assert!(!vcx.read(|cx| canvas.read(cx).source().read(cx).has_clipboard()));
+
+    vcx.update(|_, cx| {
+        canvas.update(cx, |canvas, cx| canvas.set_external_text_editing(false, cx));
+    });
+    vcx.dispatch_action(gpui::base::input::Copy);
+    assert!(vcx.read(|cx| canvas.read(cx).source().read(cx).has_clipboard()));
+}

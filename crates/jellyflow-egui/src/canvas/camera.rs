@@ -90,7 +90,8 @@ impl FlowCanvasState {
         self.engine.bookmarks()
     }
 
-    /// Returns whether the name was found. The next response carries any camera and focus events.
+    /// Restores a bookmark and returns whether its camera or focus changed.
+    /// The next response carries the resulting events.
     pub fn goto_bookmark<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -98,11 +99,20 @@ impl FlowCanvasState {
         transition: Option<ViewportTransition>,
     ) -> bool {
         self.sync_reduce_motion();
+        let viewport = self.engine.viewport();
+        let destination = self.engine.viewport_destination();
         let Some(effects) = self.engine.goto_bookmark(source, name, transition) else {
             return false;
         };
+        let changed = effects.redraw
+            && (self.engine.viewport() != viewport
+                || self.engine.viewport_destination() != destination
+                || effects
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, CanvasEvent::FocusRootChanged { .. })));
         self.queue_camera_effects(effects);
-        true
+        changed
     }
 
     pub fn restore_bookmark<S: GraphSource + ?Sized>(
@@ -260,10 +270,14 @@ impl FlowCanvasState {
         self.queue_camera_effects(effects);
     }
 
-    fn camera_size(&mut self) -> Option<ViewSize> {
-        let rect = self.last_viewport_rect?;
-        self.sync_reduce_motion();
-        Some(ViewSize::new(rect.width(), rect.height()))
+    fn camera_size(&self) -> Option<ViewSize> {
+        self.projection().map(Projection::size)
+    }
+
+    /// Current camera and safe area using the size of the last shown canvas.
+    #[must_use]
+    pub fn viewport_metrics(&self) -> Option<ViewportMetrics> {
+        Some(self.engine.viewport_metrics(self.camera_size()?))
     }
 
     pub fn fit_bounds(
@@ -275,6 +289,7 @@ impl FlowCanvasState {
         let Some(size) = self.camera_size() else {
             return false;
         };
+        self.sync_reduce_motion();
         self.engine.fit_bounds(bounds, size, padding_px, transition)
     }
 
@@ -309,6 +324,7 @@ impl FlowCanvasState {
         let Some(size) = self.camera_size() else {
             return false;
         };
+        self.sync_reduce_motion();
         self.engine
             .fit_bounds_with_insets(bounds, size, insets, transition)
     }
@@ -322,6 +338,7 @@ impl FlowCanvasState {
         let Some(size) = self.camera_size() else {
             return false;
         };
+        self.sync_reduce_motion();
         self.engine
             .fit_view_with_insets(source, size, insets, transition)
     }
@@ -336,6 +353,7 @@ impl FlowCanvasState {
         let Some(size) = self.camera_size() else {
             return false;
         };
+        self.sync_reduce_motion();
         self.engine
             .fit_nodes_with_insets(source, nodes, size, insets, transition)
     }
@@ -350,6 +368,7 @@ impl FlowCanvasState {
         let Some(size) = self.camera_size() else {
             return false;
         };
+        self.sync_reduce_motion();
         self.engine
             .center_on_with_insets(size, world, zoom, insets, transition)
     }
@@ -363,6 +382,7 @@ impl FlowCanvasState {
         let Some(size) = self.camera_size() else {
             return false;
         };
+        self.sync_reduce_motion();
         self.engine
             .back_to_content_with_insets(source, size, insets, transition)
     }
@@ -373,28 +393,39 @@ impl FlowCanvasState {
         padding_px: f32,
         transition: Option<ViewportTransition>,
     ) -> bool {
-        let Some(rect) = self.last_viewport_rect else {
+        let Some(size) = self.camera_size() else {
             return false;
         };
         self.sync_reduce_motion();
-        self.engine.fit_view(
-            source,
-            ViewSize::new(rect.width(), rect.height()),
-            padding_px,
-            transition,
-        )
+        self.engine.fit_view(source, size, padding_px, transition)
+    }
+
+    /// Sets the zoom around the center of the safe area of the last shown canvas.
+    pub fn set_zoom(&mut self, zoom: f32, transition: Option<ViewportTransition>) -> bool {
+        let Some(size) = self.camera_size() else {
+            return false;
+        };
+        self.sync_reduce_motion();
+        self.engine.set_zoom(size, zoom, transition)
+    }
+
+    pub fn reset_zoom(&mut self, transition: Option<ViewportTransition>) -> bool {
+        self.set_zoom(1.0, transition)
     }
 
     pub fn zoom_by(&mut self, factor: f32, transition: Option<ViewportTransition>) {
-        let Some(rect) = self.last_viewport_rect else {
+        let Some(size) = self.camera_size() else {
             return;
         };
         self.sync_reduce_motion();
-        let _ = self.engine.zoom_by(
-            ViewSize::new(rect.width(), rect.height()),
-            factor,
-            transition,
-        );
+        self.engine.zoom_by(size, factor, transition);
+    }
+
+    /// Pans by a delta in view points relative to the camera destination.
+    pub fn pan_by(&mut self, delta: ViewDelta, transition: Option<ViewportTransition>) {
+        self.sync_reduce_motion();
+        let effects = self.engine.pan_by(delta, transition);
+        self.queue_camera_effects(effects);
     }
 
     /// Centers the camera on `world` at `zoom` (clamped to the active interaction config).
@@ -404,36 +435,29 @@ impl FlowCanvasState {
         zoom: f32,
         transition: Option<ViewportTransition>,
     ) -> bool {
-        let Some(rect) = self.last_viewport_rect else {
+        let Some(size) = self.camera_size() else {
             return false;
         };
         self.sync_reduce_motion();
-        self.engine.center_on(
-            ViewSize::new(rect.width(), rect.height()),
-            world,
-            zoom,
-            transition,
-        )
+        self.engine.center_on(size, world, zoom, transition)
     }
 
     /// Tests the last canvas viewport against live node geometry, including animated nodes.
     pub fn has_visible_nodes<S: GraphSource + ?Sized>(&mut self, source: &S) -> bool {
-        let Some(rect) = self.last_viewport_rect else {
+        let Some(size) = self.camera_size() else {
             return false;
         };
         self.engine.sync(source);
-        self.engine
-            .has_visible_nodes(ViewSize::new(rect.width(), rect.height()))
+        self.engine.has_visible_nodes(size)
     }
 
     /// Returns true when the document has visible content entirely outside the last viewport.
     pub fn is_content_offscreen<S: GraphSource + ?Sized>(&mut self, source: &S) -> bool {
-        let Some(rect) = self.last_viewport_rect else {
+        let Some(size) = self.camera_size() else {
             return false;
         };
         self.engine.sync(source);
-        self.engine
-            .is_content_offscreen(ViewSize::new(rect.width(), rect.height()))
+        self.engine.is_content_offscreen(size)
     }
 
     /// Returns to visible content, with a nearest-card fallback for widely separated clusters.
@@ -443,16 +467,12 @@ impl FlowCanvasState {
         padding_px: f32,
         transition: Option<ViewportTransition>,
     ) -> bool {
-        let Some(rect) = self.last_viewport_rect else {
+        let Some(size) = self.camera_size() else {
             return false;
         };
         self.sync_reduce_motion();
-        self.engine.back_to_content(
-            source,
-            ViewSize::new(rect.width(), rect.height()),
-            padding_px,
-            transition,
-        )
+        self.engine
+            .back_to_content(source, size, padding_px, transition)
     }
 
     pub(super) fn reconcile_viewport_settle(
@@ -485,12 +505,15 @@ impl FlowCanvasState {
         None
     }
 
-    // A helper can sync a replacement document before its first show. Deliver only
-    // that document's events, including focus changes made before the frame.
-    pub(super) fn queue_camera_effects(&mut self, effects: jellyflow::CanvasEffects) {
-        let key = self.engine.document_key();
-        self.pending_motion_events
-            .extend(effects.events.into_iter().map(|event| (key, event)));
+    fn queue_camera_effects(&mut self, effects: jellyflow::CanvasEffects) {
+        if effects
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::FocusRootChanged { .. }))
+        {
+            self.input.reset_after_gesture_cancel();
+        }
+        self.queue_events(effects.events);
     }
 
     pub(super) fn sync_reduce_motion(&mut self) {

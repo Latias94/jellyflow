@@ -1,3 +1,5 @@
+mod state;
+
 use super::*;
 use jellyflow::{CanvasProfile, EdgeDropMode, EdgeId, EdgeLabelPlacement, NodeId, ViewSize};
 use jellyflow_egui::{CanvasPart, EdgeLabelContext, ExternalDragPayload, ToolMode};
