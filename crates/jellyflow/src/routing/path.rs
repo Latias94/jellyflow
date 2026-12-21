@@ -279,10 +279,31 @@ pub fn rounded_polyline_edge_path(
         return None;
     }
     let points = polyline_points(source.point, target.point, waypoints)?;
+    rounded_polyline_path(&points, border_radius)
+}
+
+pub(super) fn rounded_polyline_path(
+    points: &[CanvasPoint],
+    border_radius: f32,
+) -> Option<EdgePath> {
     if border_radius == 0.0 {
-        return polyline_path(&points);
+        return polyline_path(points);
     }
-    rounded_path(&points, polyline_midpoint_label(&points)?, border_radius)
+    let mut path = rounded_path(points, polyline_midpoint_label(points)?, border_radius)?;
+    if path
+        .commands
+        .iter()
+        .any(|cmd| matches!(cmd, PathCommand::CubicTo { .. }))
+    {
+        let first = *points.first()?;
+        let point = path.sample(EdgePathAnchor::Center).ok()?.point;
+        path.label = EdgePathLabel {
+            point,
+            offset_x: (point.x - first.x).abs(),
+            offset_y: (point.y - first.y).abs(),
+        };
+    }
+    Some(path)
 }
 
 pub(super) fn polyline_points(

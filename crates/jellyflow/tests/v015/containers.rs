@@ -142,6 +142,102 @@ fn container_fold_api_counts_hidden_members_and_preserves_expanded_rect() {
 }
 
 #[test]
+fn layout_corridors_follow_collapsed_headers_and_expire_on_unfold() {
+    let (store, mut view, [_, container, member, _, _, outside]) = scene();
+    let mut graph = store.graph().clone();
+    let edge = graph.add_edge(
+        Edge::with_anchors(
+            member,
+            EdgeAnchor::side(HandlePosition::Top),
+            outside,
+            EdgeAnchor::side(HandlePosition::Left),
+            (),
+        )
+        .with_route(EdgeRoute::smooth_step()),
+    );
+    let store = GraphStore::new(graph);
+    view.set_view_container_collapsed(&store, container, Some(true));
+    let bend = point(600.0, 320.0);
+    let corridor = DerivedEdgeRoute::new(edge, vec![bend]).with_label_center(Some(bend));
+    assert!(view.set_derived_edge_routes(&store, [corridor]));
+    assert!(view.has_active_derived_route(edge));
+    let resolved = view.resolve_edge_route(&store, edge).unwrap();
+    assert!(resolved.proxied);
+    assert_eq!(resolved.endpoints.source.position, HandlePosition::Bottom);
+    assert!(resolved.path.commands.contains(&PathCommand::LineTo(bend)));
+    assert_eq!(resolved.path.label.point, bend);
+    if let Ok(path) = std::env::var("JELLYFLOW_SVG_ARTIFACT") {
+        std::fs::write(
+            std::path::Path::new(&path).with_file_name("derived-proxy-collapsed.svg"),
+            export_svg(&store, &view, &SvgExportOptions::default()),
+        )
+        .unwrap();
+    }
+
+    view.set_view_container_collapsed(&store, container, None);
+    assert!(!view.has_active_derived_route(edge));
+    let unfolded = view.resolve_edge_route(&store, edge).unwrap();
+    assert!(!unfolded.proxied);
+    assert_eq!(unfolded.endpoints.source.position, HandlePosition::Top);
+    assert!(!unfolded.path.commands.contains(&PathCommand::LineTo(bend)));
+    if let Ok(path) = std::env::var("JELLYFLOW_SVG_ARTIFACT") {
+        std::fs::write(
+            std::path::Path::new(&path).with_file_name("derived-proxy-expanded.svg"),
+            export_svg(&store, &view, &SvgExportOptions::default()),
+        )
+        .unwrap();
+    }
+    view.set_view_container_collapsed(&store, container, Some(true));
+    assert!(!view.has_active_derived_route(edge));
+}
+
+#[test]
+fn loops_hidden_by_the_same_container_proxy_disappear_from_paint_and_hits() {
+    let (store, _, [_, container, member, _, inner, _]) = scene();
+    let mut graph = store.graph().clone();
+    let mut add_edge = |from, to, bend| {
+        graph.add_edge(
+            Edge::between_nodes(from, to)
+                .with_route(EdgeRoute::polyline())
+                .with_waypoints(vec![bend]),
+        )
+    };
+    let member_bend = point(630.0, 300.0);
+    let native_bend = point(90.0, 50.0);
+    let member_loop = add_edge(member, member, member_bend);
+    let intra = add_edge(member, inner, point(630.0, 400.0));
+    let native_loop = add_edge(container, container, native_bend);
+    let store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::default();
+    let expanded = frame(&mut engine, &store);
+    let member_hit = member_bend.to_view_point(engine.viewport()).unwrap();
+    assert_eq!(
+        expanded.hit_plan.pick(engine.view(), &store, member_hit),
+        HitTarget::Edge(member_loop)
+    );
+
+    engine.set_view_container_collapsed_with_animation(&store, container, Some(true), false);
+    let folded = frame(&mut engine, &store);
+    let edges: Vec<_> = folded
+        .edge_plan
+        .resting_edges
+        .iter()
+        .filter_map(|item| item.authored_edge())
+        .collect();
+    assert!(!edges.contains(&member_loop) && !edges.contains(&intra));
+    assert!(edges.contains(&native_loop));
+    assert_eq!(
+        folded.hit_plan.pick(engine.view(), &store, member_hit),
+        HitTarget::Background
+    );
+    let native_hit = native_bend.to_view_point(engine.viewport()).unwrap();
+    assert_eq!(
+        folded.hit_plan.pick(engine.view(), &store, native_hit),
+        HitTarget::Edge(native_loop)
+    );
+}
+
+#[test]
 fn centered_origin_folded_headers_do_not_move_or_accept_canonical_measurement() {
     let mut graph: Graph = Graph::new();
     let container = graph.add_node(
@@ -335,6 +431,37 @@ fn summary_visibility_uses_combined_container_and_view_filters_and_reveal_unfold
             )
             .is_none()
     );
+}
+
+#[test]
+fn revealing_a_visible_summary_leaves_its_other_targets_folded() {
+    let (store, _, [root, container, member, _, _, _]) = scene();
+    let mut graph = store.graph().clone();
+    graph.nodes.get_mut(&container).unwrap().container_collapsed = true;
+    let visible_target = graph.add_node(card(7, 570.0, 350.0).with_branch_parent(root, 1));
+    let summary = graph.add_node(
+        card(8, 580.0, 450.0)
+            .with_branch_summary(BranchSummary::new(root, [member, visible_target])),
+    );
+    let store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::default();
+    engine.sync(&store);
+    assert!(!engine.view().is_node_effectively_visible(member));
+    assert!(engine.view().is_node_effectively_visible(summary));
+    for allow_unfold in [false, true] {
+        let plan = engine
+            .plan_reveal(
+                &store,
+                RevealTarget::Node(summary),
+                SIZE,
+                RevealOptions::default().with_allow_unfold(allow_unfold),
+            )
+            .unwrap();
+        assert!(plan.unfolded_containers.is_empty());
+        assert!(plan.restore.previous_container_fold_overrides.is_empty());
+        engine.apply_reveal(&store, &plan, Some(ViewportTransition::INSTANT));
+        assert!(engine.view().is_container_collapsed(container));
+    }
 }
 
 #[test]

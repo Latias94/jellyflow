@@ -1220,8 +1220,8 @@ fn effective_connect_handle_sides<S: GraphSource + ?Sized>(
                 return base;
             }
             let mut mask = base;
-            let orientation = view.orientation_for(facts.id, profile.drop.orientation);
             if let Some(parent) = facts.branch_parent {
+                let orientation = view.orientation_for(parent, profile.drop.orientation);
                 let incoming = view
                     .structural_route(facts.id)
                     .map(|route| route.endpoints.target.position)
@@ -1262,8 +1262,9 @@ fn effective_connect_handle_sides<S: GraphSource + ?Sized>(
                 mask = mask
                     .with(incoming, false)
                     .with(opposite_handle_side(incoming), false);
-            } else {
-                match orientation {
+            }
+            if has_children {
+                match view.orientation_for(facts.id, profile.drop.orientation) {
                     crate::BranchLayoutMode::Right => {
                         mask = mask.with(HandlePosition::Right, false);
                     }

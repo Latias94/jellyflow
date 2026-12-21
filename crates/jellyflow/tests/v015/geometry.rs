@@ -12,6 +12,7 @@ fn engine_minimap_click_and_drag_center_the_effective_safe_rectangle() {
     let frame = engine.finish_frame(&store, mount, []);
     let projection = frame.minimap_projection.unwrap();
     let center = projection.panel_rect.center().unwrap();
+    assert!(!engine.is_minimap_dragging());
     for (index, pos) in [center, ViewPoint::new(center.x - 12.0, center.y + 8.0)]
         .into_iter()
         .enumerate()
@@ -23,12 +24,18 @@ fn engine_minimap_click_and_drag_center_the_effective_safe_rectangle() {
             CanvasInput::PointerMove(sample)
         };
         engine.dispatch(&mut store, input, InputContext::default());
+        assert!(engine.is_minimap_dragging());
         let target = projection.minimap_to_canvas(pos);
         let actual = target.to_view_point(engine.viewport()).unwrap();
         let expected = insets.inset_rect(SIZE).unwrap().center().unwrap();
         close(actual.x, expected.x);
         close(actual.y, expected.y);
     }
+    let outside = pointer(100.0, 100.0, 1.2);
+    send(&mut engine, &mut store, CanvasInput::PointerMove(outside));
+    assert!(engine.is_minimap_dragging());
+    send(&mut engine, &mut store, CanvasInput::PointerUp(outside));
+    assert!(!engine.is_minimap_dragging());
 }
 
 #[test]
@@ -146,10 +153,11 @@ fn empty_graph_extra_bounds_support_fit_back_and_cache_invalidation() {
     assert!(engine.is_content_offscreen(SIZE));
     assert!(engine.fit_view(&store, SIZE, 20.0, Some(ViewportTransition::INSTANT)));
     assert!(!engine.is_content_offscreen(SIZE));
-    assert!(engine.has_visible_nodes(SIZE));
+    assert!(!engine.has_visible_nodes(SIZE));
     engine.set_viewport(ViewportTransform::default());
     assert!(engine.back_to_content(&store, SIZE, 20.0, Some(ViewportTransition::INSTANT)));
-    assert!(engine.has_visible_nodes(SIZE));
+    assert!(!engine.is_content_offscreen(SIZE));
+    assert!(!engine.has_visible_nodes(SIZE));
     let panel = ViewRect::new(ViewPoint::new(500.0, 0.0), ViewSize::new(300.0, 600.0));
     assert!(engine.fit_content_avoiding_panel(
         &store,

@@ -231,9 +231,7 @@ impl CanvasEngine {
         }
         self.controller.flush_hover(&mut effects);
         let connect_side_changed = self.controller.take_connect_side_changed();
-        if connect_side_changed {
-            self.hit_stamp = None;
-        }
+        effects.redraw |= connect_side_changed;
         // Changing handles on the same owner only changes paint unless proximity handle hit
         // targets themselves changed. Keep the current hit geometry available to hosts
         // registering overlays between pointer samples.
@@ -345,7 +343,7 @@ impl CanvasEngine {
         } else {
             self.controller.cursor_hint()
         };
-        if matches!(self.pointer, Some(HeldPointer::MiniMap(_))) {
+        if self.is_minimap_dragging() {
             effects.cursor = crate::CursorHint::Grabbing;
         } else if self.tool_mode() == ToolMode::Custom
             && effects.cursor == crate::CursorHint::Default

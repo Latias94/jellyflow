@@ -166,6 +166,8 @@ fn rounded_polyline_primitives_preserve_radius_and_round_both_dispatch_paths() {
             .iter()
             .any(|command| matches!(command, PathCommand::CubicTo { .. }))
     );
+    assert_eq!(plain.label.point, point(100.0, 0.0));
+    assert_eq!(rounded.label.point, point(97.5, 2.5));
     assert_eq!(
         resolve_edge_path_ex(
             EdgeRoute::polyline_rounded(10.0),
@@ -261,18 +263,25 @@ fn derived_routes_do_not_double_offset_parallel_lanes_or_expose_bend_handles() {
 #[test]
 fn derived_routes_follow_only_uniform_dual_translation_and_resting_sync_prunes() {
     let (mut store, mut view, [source, target], edge) = scene();
+    store
+        .move_nodes([(target, point(131_072.0, 100.0))])
+        .unwrap();
+    view.sync_graph(&store);
     view.set_derived_edge_routes(&store, [derived(edge)]);
     let initial = view.resolve_edge_route(&store, edge).unwrap().path.clone();
-    let delta = point(50.0, 80.0);
+    let delta = point(10.3, -3.7);
     let source_pos = store.graph().nodes[&source].pos;
     let target_pos = store.graph().nodes[&target].pos;
+    let src_delta = (source_pos + delta) - source_pos;
+    let dst_delta = (target_pos + delta) - target_pos;
+    assert!((src_delta.x - dst_delta.x).abs() > 1e-3);
     let moved = live_route(
         &mut view,
         &store,
         edge,
         &[(source, source_pos + delta), (target, target_pos + delta)],
     );
-    assert_eq!(moved.label.point, initial.label.point + delta);
+    assert_eq!(moved.label.point, initial.label.point + src_delta);
     assert_eq!(moved.commands.len(), initial.commands.len());
     let single = live_route(&mut view, &store, edge, &[(source, source_pos + delta)]);
     assert_ne!(single.label.point, initial.label.point);
@@ -297,7 +306,7 @@ fn derived_routes_follow_only_uniform_dual_translation_and_resting_sync_prunes()
             .path
             .label
             .point,
-        initial.label.point + delta
+        initial.label.point + src_delta
     );
     store.move_nodes([(source, source_pos)]).unwrap();
     view.sync_graph(&store);
@@ -305,6 +314,151 @@ fn derived_routes_follow_only_uniform_dual_translation_and_resting_sync_prunes()
     store.move_nodes([(source, source_pos + delta)]).unwrap();
     view.sync_graph(&store);
     assert!(!view.has_active_derived_route(edge));
+}
+
+#[test]
+fn a_semantic_route_edit_and_route_overrides_take_precedence_over_derived_corridors() {
+    let (mut store, mut view, _, edge) = scene();
+    let set_route = |store: &mut GraphStore, route| {
+        store
+            .apply_changes(&[GraphChange::SetEdgeRoute {
+                edge,
+                route,
+                waypoints: None,
+            }])
+            .unwrap();
+    };
+    set_route(&mut store, EdgeRoute::smooth_step());
+    view.set_derived_edge_routes(&store, [derived(edge)]);
+    let facts = store.edge(edge).unwrap();
+    let resting = view
+        .resolve_edge_with_route(&store, &facts, facts.route)
+        .unwrap();
+    assert_eq!(resting.path.label.point, point(400.0, 300.0));
+    let straight = view
+        .resolve_edge_with_route(&store, &facts, EdgeRoute::Straight)
+        .unwrap();
+    assert_eq!(straight.path.commands.len(), 2);
+    let center = point(300.0, 700.0);
+    let centered = view
+        .resolve_edge_with_route(&store, &facts, facts.route.with_center(Some(center)))
+        .unwrap();
+    assert_eq!(centered.geometry_midpoint, center);
+    assert!(view.has_active_derived_route(edge));
+
+    set_route(&mut store, EdgeRoute::Straight);
+    view.sync_graph(&store);
+    assert!(!view.has_active_derived_route(edge));
+    assert_eq!(
+        view.resolve_edge_route(&store, edge).unwrap().path,
+        straight.path
+    );
+    store.undo();
+    view.sync_graph(&store);
+    assert!(!view.has_active_derived_route(edge));
+}
+
+#[test]
+fn derived_route_survives_port_translation_but_expires_when_the_local_anchor_moves() {
+    let mut graph = Graph::<(), (), ()>::new();
+    let source = graph.add_node(card(1, 100.0, 100.0));
+    let target = graph.add_node(card(2, 400.0, 100.0));
+    let port = graph
+        .add_port(Port::new(source, "out", PortDirection::Out).with_side(HandlePosition::Right));
+    let edge = graph.add_edge(Edge::with_anchors(
+        source,
+        EdgeAnchor::Port(port),
+        target,
+        EdgeAnchor::side(HandlePosition::Left),
+        (),
+    ));
+    let mut store = GraphStore::new(graph);
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let measure = |view: &mut CanvasView, source_graph: &GraphStore, bounds, local_y| {
+        assert!(view.set_node_geometry(
+            source_graph,
+            source,
+            bounds,
+            Some(&[MeasuredPort {
+                id: port,
+                rect_in_node: rect(94.0, local_y, 6.0, 6.0),
+                side: HandlePosition::Right,
+            }]),
+            MeasurementKind::Canonical
+        ));
+    };
+    measure(&mut view, &store, rect(100.0, 100.0, 100.0, 60.0), 14.3);
+    view.set_derived_edge_routes(&store, [derived(edge)]);
+    let delta = point(10.3, 10.3);
+    store
+        .move_nodes([
+            (source, point(100.0, 100.0) + delta),
+            (target, point(400.0, 100.0) + delta),
+        ])
+        .unwrap();
+    view.sync_graph(&store);
+    assert!(view.has_active_derived_route(edge));
+
+    let bounds = view.node_rect(&store, source).unwrap();
+    measure(&mut view, &store, bounds, 44.3);
+    assert_eq!(view.node_rect(&store, source), Some(bounds));
+    assert!(!view.has_active_derived_route(edge));
+    let routed = view.resolve_edge_route(&store, edge).unwrap();
+    close(routed.endpoints.source.point.y, bounds.top() + 47.3);
+    assert!(!view.clear_derived_edge_routes());
+}
+
+#[test]
+fn rounded_polyline_uses_its_path_midpoint_and_preserves_explicit_label_placement() {
+    let mut graph: Graph = Graph::new();
+    let source = graph.add_node(card(1, 0.0, 20.0));
+    let target = graph.add_node(card(2, 200.0, 150.0));
+    let pinned = point(250.0, 110.0);
+    let edge = graph.add_edge(
+        Edge::with_anchors(
+            source,
+            EdgeAnchor::side(HandlePosition::Right),
+            target,
+            EdgeAnchor::side_at(HandlePosition::Left, 0.0),
+            (),
+        )
+        .with_route(EdgeRoute::polyline_rounded(40.0))
+        .with_waypoints(vec![point(200.0, 50.0)])
+        .with_label("auto")
+        .with_extra_label(
+            EdgeLabel::new("pinned").with_placement(EdgeLabelPlacement::CanvasPoint(pinned)),
+        )
+        .with_extra_label(
+            EdgeLabel::new("progress").with_placement(EdgeLabelPlacement::along_path(0.25)),
+        ),
+    );
+    let store = GraphStore::new(graph);
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let route = view.resolve_edge_route(&store, edge).unwrap();
+    assert_eq!(route.geometry_midpoint, point(190.0, 60.0));
+    assert_eq!(route.path.label.point, route.geometry_midpoint);
+    assert_eq!(route.label_anchors[1].point, pinned);
+    assert_eq!(
+        route.label_anchors[2].point,
+        route
+            .path
+            .sample(EdgePathAnchor::Progress(0.25))
+            .unwrap()
+            .point
+    );
+    if let Ok(path) = std::env::var("JELLYFLOW_SVG_ARTIFACT") {
+        std::fs::write(
+            std::path::Path::new(&path).with_file_name("rounded-polyline.svg"),
+            export_svg(
+                &store,
+                &view,
+                &SvgExportOptions::default().with_font_size(10.0),
+            ),
+        )
+        .unwrap();
+    }
 }
 
 #[test]

@@ -6,7 +6,7 @@ use super::orthogonal::{coord, orthogonal_route_path, plan_orthogonal_route, rou
 use super::parallel::{chord_normal, offset_polyline};
 use super::path::{
     add_checked, edge_center_label, interpolate_f64, polyline_midpoint_label, polyline_path,
-    polyline_points, rounded_path, translate_checked,
+    polyline_points, rounded_path, rounded_polyline_path, translate_checked,
 };
 use super::{
     EdgeEndpointPosition, EdgePath, EdgePathLabel, EdgePosition, PathCommand, fork_spine_edge_path,
@@ -50,10 +50,8 @@ pub fn resolve_edge_path_ex(
         | EdgeRoute::ForkSpine { border_radius, .. } = route
         {
             rounded_path(&points, polyline_midpoint_label(&points)?, border_radius)?
-        } else if let EdgeRoute::Polyline { border_radius } = route
-            && border_radius > 0.0
-        {
-            rounded_path(&points, polyline_midpoint_label(&points)?, border_radius)?
+        } else if let EdgeRoute::Polyline { border_radius } = route {
+            rounded_polyline_path(&points, border_radius)?
         } else {
             polyline_path(&points)?
         }

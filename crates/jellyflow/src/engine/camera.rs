@@ -367,7 +367,9 @@ impl CanvasEngine {
             if focus == Some(current.id) {
                 break;
             }
-            if let Some(summary) = current.branch_summary {
+            if let Some(summary) = current.branch_summary
+                && (!same_document || !self.view.is_node_effectively_visible(current.id))
+            {
                 let targets: Vec<_> = summary
                     .targets
                     .iter()
@@ -1546,39 +1548,46 @@ impl CanvasEngine {
 
     #[must_use]
     pub fn has_visible_nodes(&self, viewport_size: ViewSize) -> bool {
-        self.has_visible_at(self.view.viewport, self.safe_viewport_rect(viewport_size))
+        self.has_visible_nodes_at(self.view.viewport, self.safe_viewport_rect(viewport_size))
     }
 
-    fn has_visible_at(&self, viewport: ViewportTransform, screen: ViewRect) -> bool {
+    fn has_visible_nodes_at(&self, viewport: ViewportTransform, screen: ViewRect) -> bool {
         self.view.has_visible_nodes_where(screen, viewport, |node| {
             !self.controller.has_visual_override(node)
                 && !self.layout_animator.has_node_override(node)
                 && !self.preview_animator.has_node_override(node)
                 && !self.view.drag_preview_overrides.contains_key(&node)
         }) || screen.to_canvas_rect(viewport).is_some_and(|world| {
-            self.extra_content_bounds()
-                .is_some_and(|rect| rect.intersection(world).is_some())
-                || self
-                    .controller
-                    .visual_node_ids()
-                    .chain(self.layout_animator.visual_node_ids())
-                    .chain(self.preview_animator.visual_node_ids())
-                    .chain(self.view.drag_preview_overrides.keys().copied())
-                    .any(|id| {
-                        self.live_node_rect(id).is_some_and(|rect| {
-                            rect.left() < world.right()
-                                && world.left() < rect.right()
-                                && rect.top() < world.bottom()
-                                && world.top() < rect.bottom()
-                        })
+            self.controller
+                .visual_node_ids()
+                .chain(self.layout_animator.visual_node_ids())
+                .chain(self.preview_animator.visual_node_ids())
+                .chain(self.view.drag_preview_overrides.keys().copied())
+                .any(|id| {
+                    self.live_node_rect(id).is_some_and(|rect| {
+                        rect.left() < world.right()
+                            && world.left() < rect.right()
+                            && rect.top() < world.bottom()
+                            && world.top() < rect.bottom()
                     })
+                })
         })
+    }
+
+    fn has_visible_content_at(&self, viewport: ViewportTransform, screen: ViewRect) -> bool {
+        self.has_visible_nodes_at(viewport, screen)
+            || self.extra_content_bounds().is_some_and(|rect| {
+                screen
+                    .to_canvas_rect(viewport)
+                    .is_some_and(|world| rect.intersection(world).is_some())
+            })
     }
 
     #[must_use]
     pub fn is_content_offscreen(&self, viewport_size: ViewSize) -> bool {
         (self.view.has_effectively_visible_nodes() || self.extra_content_bounds().is_some())
-            && !self.has_visible_nodes(viewport_size)
+            && !self
+                .has_visible_content_at(self.view.viewport, self.safe_viewport_rect(viewport_size))
     }
 
     /// Fits visible content, falling back to the nearest visible card if the fit lands in a gap.
@@ -1629,7 +1638,7 @@ impl CanvasEngine {
         else {
             return false;
         };
-        if !self.has_visible_at(target, area) {
+        if !self.has_visible_content_at(target, area) {
             let Some(center) = screen_center.to_canvas_point(self.viewport_destination()) else {
                 return false;
             };

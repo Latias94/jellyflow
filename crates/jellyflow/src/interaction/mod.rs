@@ -478,7 +478,9 @@ impl CanvasController {
         {
             let selected = &view.selection().nodes;
             let single_selected = selected.first().copied().filter(|_| selected.len() == 1);
-            let candidate = node.or(single_selected);
+            let candidate = node
+                .filter(|&id| source.node(id).is_some_and(|facts| facts.z_index >= 0))
+                .or(single_selected);
             candidate.and_then(|cid| {
                 crate::scene::nearest_connect_handle_side(
                     view,
@@ -523,11 +525,16 @@ impl CanvasController {
     }
 
     fn clear_hover(&mut self) -> bool {
+        let side_cleared = self.clear_connect_hover();
+        let hover_cleared = self.set_hover(HitTarget::Background, None, None, None);
+        side_cleared || hover_cleared
+    }
+
+    fn clear_connect_hover(&mut self) -> bool {
         self.hovered_pointer_pos = None;
-        if self.hovered_connect_side.take().is_some() {
-            self.connect_side_changed = true;
-        }
-        self.set_hover(HitTarget::Background, None, None, None)
+        let side_cleared = self.hovered_connect_side.take().is_some();
+        self.connect_side_changed |= side_cleared;
+        side_cleared
     }
 
     fn set_hover(
@@ -561,7 +568,13 @@ impl CanvasController {
         }
         let visible = self.visible_hover(source, view);
         if visible != (self.hovered_node, self.hovered_edge, self.hovered_port) {
+            self.clear_connect_hover();
             self.set_hover(HitTarget::Background, visible.0, visible.1, visible.2);
+        } else if self
+            .hovered_connect_side
+            .is_some_and(|(node, _)| !view.is_node_effectively_visible(node))
+        {
+            self.clear_connect_hover();
         }
     }
 
@@ -1047,15 +1060,5 @@ fn resolve_endpoint_position<S: GraphSource + ?Sized>(
 }
 
 fn edge_effectively_visible(view: &CanvasView, edge: &EdgeFacts<'_>) -> bool {
-    if edge.hidden || view.suppresses(edge.kind) {
-        return false;
-    }
-    let Some(src) = view.visible_endpoint_or_proxy(edge.source) else {
-        return false;
-    };
-    let Some(dst) = view.visible_endpoint_or_proxy(edge.target) else {
-        return false;
-    };
-    let proxied = src != edge.source || dst != edge.target;
-    !(proxied && src == dst)
+    view.resolve_effective_edge_endpoints(edge).is_some()
 }
