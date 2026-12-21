@@ -4,12 +4,15 @@ use crate::policy::ConnectionEndpoint;
 use crate::store::{GraphSource, GraphStore, GraphTransaction, StoreError};
 
 impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
-    /// Atomically removes `node_id` and bridges its compatible upstream inputs directly to its
-    /// downstream outputs in a single undoable transaction (the exact inverse of
-    /// [`Self::splice_node_onto_edge`], matching Blender/Houdini `Ctrl+X` Dissolve).
+    /// Atomically removes `node_id` and bridges its compatible incoming and outgoing
+    /// [`EdgeKind::Flow`] / [`EdgeKind::Structural`] edges of matching kind in a single undoable
+    /// transaction (the inverse of [`Self::splice_node_onto_edge`] for flow and structural wires,
+    /// matching Blender/Houdini `Ctrl+X` Dissolve).
     ///
-    /// Any branch children and container members owned by `node_id` are promoted cleanly to
-    /// `node_id`'s parent/container before deletion. Returns the newly created bridge edge IDs.
+    /// [`EdgeKind::Reference`] cross-links and self-loops are intentionally removed with `node_id`
+    /// rather than bridged across unrelated concepts. Any branch children and container members
+    /// owned by `node_id` are promoted cleanly to `node_id`'s parent/container before deletion.
+    /// Returns the newly created bridge edge IDs.
     pub fn dissolve_node(&mut self, node_id: NodeId) -> Result<Vec<EdgeId>, StoreError> {
         self.transaction(|tx| tx.dissolve_node(node_id))
     }
@@ -17,10 +20,11 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
 
 impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
     /// Atomically removes `node_id`, promotes any branch children and container members to its
-    /// parent/container, and bridges compatible incoming `Flow`/`Structural` edges directly to
-    /// outgoing edges of matching kind.
+    /// parent/container, and bridges compatible incoming [`EdgeKind::Flow`]/[`EdgeKind::Structural`]
+    /// edges directly to outgoing edges of matching kind.
     ///
-    /// Rolls back cleanly to its checkpoint on any unexpected error.
+    /// [`EdgeKind::Reference`] cross-links and self-loops are intentionally skipped rather than
+    /// bridged. Rolls back cleanly to its checkpoint on any unexpected error.
     pub fn dissolve_node(&mut self, node_id: NodeId) -> Result<Vec<EdgeId>, StoreError> {
         if self.store.policy.is_read_only() {
             return Err(StoreError::ReadOnly);

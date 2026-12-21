@@ -1082,3 +1082,57 @@ fn connector_only_edits_skip_the_hierarchy_on_unindexed_sources() {
     assert_eq!(preview.changes.len(), 1);
     assert!(preview.affected_roots.is_empty());
 }
+
+#[test]
+fn external_drop_with_expected_content_rev_validates_live_store_and_commits() {
+    let mut store = GraphStore::new(graph([card(1, 0, Auto)]));
+    let rev = store.revisions();
+    let new_id = id(2);
+    let mut req = request(
+        &[],
+        DropIntent::AsChild {
+            parent: id(1),
+            side: Right,
+        },
+    );
+    req.external_payload_id = Some("excerpt-1".into());
+    req.default_batch = ChangeBatch::default()
+        .with_source_id(store.source_id())
+        .with_expected_topology_rev(rev.topology)
+        .with_expected_geometry_rev(rev.geometry)
+        .with_expected_content_rev(rev.content + 1);
+    let stale_outcome = handle_mindmap_drop(
+        &mut store,
+        &MindmapPolicy::default(),
+        &LayoutGeometry::default(),
+        &mut LayoutScratch::default(),
+        req.clone(),
+        |_, _| unreachable!(),
+        |_| Some(card(2, 0, Auto)),
+    );
+    assert!(matches!(
+        stale_outcome,
+        DropCommitOutcome::Rejected(jellyflow::CommitError::StaleContent { expected, actual })
+            if expected == rev.content + 1 && actual == rev.content
+    ));
+    assert!(!store.graph().nodes.contains_key(&new_id));
+
+    req.default_batch = req.default_batch.with_expected_content_rev(rev.content);
+    let ok_outcome = handle_mindmap_drop(
+        &mut store,
+        &MindmapPolicy::default(),
+        &LayoutGeometry::default(),
+        &mut LayoutScratch::default(),
+        req,
+        |_, _| unreachable!(),
+        |_| Some(card(2, 0, Auto)),
+    );
+    assert!(matches!(
+        ok_outcome,
+        DropCommitOutcome::Committed {
+            semantic_completed: true,
+            ..
+        }
+    ));
+    assert_eq!(store.graph().nodes[&new_id].branch_parent, Some(id(1)));
+}

@@ -147,10 +147,11 @@ where
         }
         request.drag_roots = vec![node.id];
         request.drag_delta = CanvasPoint::default();
-        // The store already checked both stamps. The transaction has no
+        // The store already validated all revision stamps. The transaction has no
         // revisions, but still needs the container edits from the drop.
         request.default_batch.expected_topology_rev = None;
         request.default_batch.expected_geometry_rev = None;
+        request.default_batch.expected_content_rev = None;
         store.try_transaction_receipt(|tx| {
             tx.add_node_with_ports(node, [])?;
             let command = MindmapCommand::Drop(request);

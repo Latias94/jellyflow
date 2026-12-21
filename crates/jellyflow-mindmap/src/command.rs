@@ -266,7 +266,8 @@ impl MindmapCommand {
     }
 }
 
-/// Displacement of pre-existing cards in canvas units, before viewport compensation.
+/// Displacement of pre-existing cards in canvas-space units (1:1 with screen pixels at `zoom = 1.0`),
+/// measured before viewport compensation.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
 pub struct ReflowImpact {
@@ -274,10 +275,41 @@ pub struct ReflowImpact {
     /// Moved cards outside the focal top-level branch, excluding its shared root.
     /// Zero when the focal node is a root or the plan has no focal node.
     pub moved_unrelated_nodes: usize,
+    /// Focal-card displacement in canvas-space units (scale by `zoom` via
+    /// [`Self::focal_displacement_screen_px`] for screen pixels).
     pub focal_displacement_px: f32,
+    /// Maximum displacement among all moved pre-existing cards in canvas-space units (scale by
+    /// `zoom` via [`Self::max_displacement_screen_px`] for screen pixels).
     pub max_displacement_px: f32,
     /// True for a validated local placement, including a zero-move resize.
     pub used_local_slack: bool,
+}
+
+impl ReflowImpact {
+    fn scale_screen_px(displacement: f32, zoom: f32) -> f32 {
+        if displacement.is_finite() && displacement > 0.0 && zoom.is_finite() && zoom > 0.0 {
+            let scaled = displacement * zoom;
+            if scaled.is_finite() { scaled } else { f32::MAX }
+        } else {
+            0.0
+        }
+    }
+
+    /// Focal-card displacement projected into screen pixels at `zoom`.
+    /// Returns `0.0` when either displacement or `zoom` is non-positive or non-finite,
+    /// and saturates at `f32::MAX` on finite multiplication overflow.
+    #[must_use]
+    pub fn focal_displacement_screen_px(self, zoom: f32) -> f32 {
+        Self::scale_screen_px(self.focal_displacement_px, zoom)
+    }
+
+    /// Maximum card displacement projected into screen pixels at `zoom`.
+    /// Returns `0.0` when either displacement or `zoom` is non-positive or non-finite,
+    /// and saturates at `f32::MAX` on finite multiplication overflow.
+    #[must_use]
+    pub fn max_displacement_screen_px(self, zoom: f32) -> f32 {
+        Self::scale_screen_px(self.max_displacement_px, zoom)
+    }
 }
 
 /// Snapshot of one proposed edit. Replan against the live source at commit time.

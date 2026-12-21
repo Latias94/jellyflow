@@ -14,7 +14,7 @@ pub(super) fn outline_target(
 // Preserve the view's membership and branch order. Only visible branch roots can
 // be grouped under a visible frame, along with their own projected descendants.
 pub(super) fn outline_rows(
-    graph: &Graph<StudyCard>,
+    graph: &StudyGraph,
     projection: Vec<jellyflow::OutlineRow>,
 ) -> Vec<jellyflow::OutlineRow> {
     let visible: FxHashSet<_> = projection.iter().map(|row| row.node).collect();

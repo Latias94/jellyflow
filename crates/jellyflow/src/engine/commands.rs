@@ -127,6 +127,12 @@ impl CanvasEngine {
         }) = request
         {
             effects.drop_handled = true;
+            // A relation attachment depends on the label slot content observed at drop time.
+            if matches!(preview.intent, DropIntent::AttachToEdge { .. })
+                && let Some(revisions) = stamp.revisions
+            {
+                batch.expected_content_rev.get_or_insert(revisions.content);
+            }
             let result = match batch.validate(target) {
                 Err(err) => {
                     // An invalid spatial request must never reach a host fallback.

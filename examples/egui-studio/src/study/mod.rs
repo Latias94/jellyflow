@@ -61,18 +61,32 @@ use self::styles::{Preset, color};
 const COMPACT_ZOOM: f32 = 0.45;
 const OVERVIEW_ZOOM: f32 = 0.24;
 
-// The store supports transactional node payload edits. Keep annotations on the
-// source card, keyed by authored edge identity so parallel relations stay distinct.
+// Store relation annotations directly on the authored edge's typed payload so
+// parallel links stay distinct and reconnect/merge keep provenance automatically.
 #[derive(Debug, Clone, PartialEq)]
 struct Attachment {
-    edge: jellyflow::EdgeId,
     slot: Option<usize>,
     position: CanvasPoint,
     card: Option<NodeId>,
     title: String,
 }
 
-pub(crate) type StudyGraph = Graph<StudyCard, String, ()>;
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StudyEdge {
+    pub tag: String,
+    attachments: Vec<Attachment>,
+}
+
+impl From<&str> for StudyEdge {
+    fn from(tag: &str) -> Self {
+        Self {
+            tag: tag.into(),
+            attachments: Vec::new(),
+        }
+    }
+}
+
+pub(crate) type StudyGraph = Graph<StudyCard, StudyEdge, ()>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StudyAccent {
@@ -120,7 +134,6 @@ pub struct StudyCard {
     pub tags: Vec<String>,
     pub accent: StudyAccent,
     pub is_frame: bool,
-    attachments: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -145,7 +158,6 @@ impl StudyCard {
                 tags: Vec::new(),
                 accent: StudyAccent::Indigo,
                 is_frame: false,
-                attachments: Vec::new(),
             },
         )
     }
@@ -169,7 +181,6 @@ impl StudyCard {
                 tags: vec!["Note".into()],
                 accent: ACCENTS[number as usize % ACCENTS.len()],
                 is_frame: false,
-                attachments: Vec::new(),
             },
         )
         .with_sizing(NodeSizing::fixed_width(220.0))

@@ -71,6 +71,33 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         Ok(out)
     }
 
+    /// Mutates an edge's typed payload directly in place as one undo step.
+    /// Increments only `revisions.content` (avoiding full spatial/routing view resync).
+    pub fn update_edge_data<R>(
+        &mut self,
+        edge: EdgeId,
+        f: impl FnOnce(&mut E) -> R,
+    ) -> Result<R, StoreError> {
+        let (out, op) = self.exec_update_edge_data(edge, f)?;
+        self.push_undo_op(op, None);
+        self.bump_revision(RevisionBump::Content);
+        Ok(out)
+    }
+
+    /// Mutates an edge's typed payload while coalescing consecutive edits with the same `coalesce_key`.
+    pub fn update_edge_data_coalesced<R>(
+        &mut self,
+        edge: EdgeId,
+        coalesce_key: impl Into<String>,
+        f: impl FnOnce(&mut E) -> R,
+    ) -> Result<R, StoreError> {
+        let key = coalesce_key.into();
+        let (out, op) = self.exec_update_edge_data(edge, f)?;
+        self.push_undo_op(op, Some(key));
+        self.bump_revision(RevisionBump::Content);
+        Ok(out)
+    }
+
     pub fn move_nodes(
         &mut self,
         moves: impl IntoIterator<Item = (NodeId, CanvasPoint)>,
@@ -408,6 +435,29 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             out,
             UndoOp::UpdateNodeData {
                 node,
+                before,
+                after,
+            },
+        ))
+    }
+
+    pub(super) fn exec_update_edge_data<R>(
+        &mut self,
+        edge: EdgeId,
+        f: impl FnOnce(&mut E) -> R,
+    ) -> ExecResult<R, N, E, P> {
+        let entry = self
+            .graph
+            .edges
+            .get_mut(&edge)
+            .ok_or(StoreError::MissingEdge(edge))?;
+        let mut after = entry.data.clone();
+        let out = f(&mut after);
+        let before = std::mem::replace(&mut entry.data, after.clone());
+        Ok((
+            out,
+            UndoOp::UpdateEdgeData {
+                edge,
                 before,
                 after,
             },

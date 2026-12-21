@@ -293,6 +293,9 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
             UndoOp::UpdateNodeData { node, before, .. } => {
                 self.payloads.insert(*node, before);
             }
+            UndoOp::UpdateEdgeData { edge, before, .. } => {
+                self.edge_payloads.insert(*edge, before);
+            }
             UndoOp::Batch { ops, .. } => {
                 for op in ops.iter().rev() {
                     self.rewind(op);

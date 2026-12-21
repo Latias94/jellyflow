@@ -414,6 +414,10 @@ pub struct ChangeBatch {
     pub expected_topology_rev: Option<u64>,
     /// Geometry revision the command depends on, when known.
     pub expected_geometry_rev: Option<u64>,
+    /// Optional optimistic guard for edits that rely on existing text or payloads.
+    /// Omit on independent geometry-only changes; a mismatch requires a re-read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_content_rev: Option<u64>,
     pub changes: Vec<GraphChange>,
 }
 
@@ -435,6 +439,8 @@ pub enum CommitError {
     StaleDocument { expected: GraphId, actual: GraphId },
     #[error("stale document instance")]
     StaleInstance,
+    #[error("stale content (expected {expected}, actual {actual})")]
+    StaleContent { expected: u64, actual: u64 },
     #[error(
         "stale graph revision (topology expected {expected_topology:?}, actual {actual_topology}, geometry expected {expected_geometry:?}, actual {actual_geometry})"
     )]

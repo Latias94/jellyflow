@@ -167,7 +167,7 @@ impl StudyCanvasWorkspace {
             })
     }
 }
-pub(super) fn search_cards(graph: &Graph<StudyCard, (), ()>, query: &str) -> Vec<NodeId> {
+pub(super) fn search_cards(graph: &StudyGraph, query: &str) -> Vec<NodeId> {
     let query = query.to_lowercase();
     let terms: Vec<_> = query
         .split_whitespace()

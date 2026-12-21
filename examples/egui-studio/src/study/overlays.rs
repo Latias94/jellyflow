@@ -109,7 +109,6 @@ impl StudyScene {
                                             tags: vec!["Note".to_owned()],
                                             accent: StudyAccent::Cyan,
                                             is_frame: false,
-                                            attachments: Vec::new(),
                                         },
                                     )
                                     .with_sizing(NodeSizing::fixed_width(220.0));

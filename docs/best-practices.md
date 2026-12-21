@@ -182,3 +182,11 @@ let changes = layout(src, &request)?
 - **Keep `EdgeStyle::animated` opt-in**: Adapters automatically stop scheduling frame ticks/repaints as soon as no visible edge requests `animated = true` (or when OS `reduce_motion` is active) and `CanvasEngine::needs_tick()` is `false`.
 - **Compute live port compatibility only while connecting**: Read `ctx.port_compatibility(port_id)` inside card renderers; adapters skip compatibility evaluation at rest and reuse `CycleReachCache` (`O(1)` per visible port) during active wire drags.
 - **Protect canonical measurements during zoom/resize/animation**: Render `Compact` and `Overview` cards strictly at `ctx.item.screen_size` and respect `NodeLayoutItem::accepts_canonical_measurement()` so zooming out or animating never corrupts `Full`-LOD canonical heights.
+
+---
+
+## 8. Typed Edge Payloads, Content Guards & Multi-Window Reflow
+
+- **Mutate edge payloads in `O(1)` via `update_edge_data`**: Store structured relation metadata (evidence IDs, citation provenance, custom edge attributes) directly on `Edge<E>` and edit it via `GraphStore::update_edge_data[_coalesced]` or `GraphTransaction::update_edge_data` rather than `GraphStore::mutate`. Like `update_node_data`, it records a compact undo entry, bumps only `revisions.content`, and skips topology/routing invalidation in `CanvasView`.
+- **Optimistic concurrency for text & relation slots (`expected_content_rev`)**: Attach `ChangeBatch::with_expected_content_rev(revisions.content)` whenever a queued edit depends on previously observed label text or payloads (auto-stamped on `DropIntent::AttachToEdge`). Concurrent text-only edits fail cleanly with `CommitError::StaleContent { expected, actual }` without corrupting undo history.
+- **Multi-window tight-tree reflow**: Keep `ReflowAnchorPolicy::LocalSlackFirst` as the default so local slack absorbs card growth with zero unrelated branch drift. When a multi-window host edits a tightly packed subtree whose siblings are simultaneously framed in another viewport, inspect `MindmapPlan::reflow_impact` (`used_local_slack` and canvas-space `max_displacement_px`, or `max_displacement_screen_px(zoom)`) and either stay with `LocalSlackFirst` or replan with `ReflowAnchorPolicy::KeepRoot` paired with per-window `Viewport::compensate_world_shift`.

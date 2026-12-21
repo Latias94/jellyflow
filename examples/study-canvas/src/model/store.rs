@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use jellyflow::{
     ApplyOutcome, CanvasPoint, CanvasSize, CommitError, DropCommitOutcome, DropIntent, DropRequest,
-    EdgeId, EdgeMarkerKind, EdgeRoute, Graph, GraphChange, GraphSource, GraphStore,
-    MergeSelfLoopPolicy, MergeTopologyOptions, Node, NodeId, PasteOutcome,
+    EdgeId, EdgeMarkerKind, EdgeRoute, GraphChange, GraphSource, GraphStore, MergeSelfLoopPolicy,
+    MergeTopologyOptions, Node, NodeId, PasteOutcome,
 };
 use jellyflow_layout::LayoutScratch;
 use jellyflow_mindmap::{
@@ -12,17 +12,17 @@ use jellyflow_mindmap::{
 };
 use std::cell::RefCell;
 
-use super::{PendingExcerpt, StudyCard, StudyLayout};
+use super::{EdgeAttachment, PendingExcerpt, StudyCard, StudyEdgeData, StudyGraph, StudyLayout};
 
 /// The typed Study document, participating in the same command and undo path as the canvas.
 pub struct StudyStore {
-    document: GraphStore<StudyCard>,
+    document: GraphStore<StudyCard, StudyEdgeData, ()>,
     root: Option<NodeId>,
     pub(crate) palette: RefCell<BranchPaletteCache>,
 }
 
 impl StudyStore {
-    pub fn new(mut graph: Graph<StudyCard>) -> Self {
+    pub fn new(mut graph: StudyGraph) -> Self {
         // Delete, cut and merge all consult the document's deletion policy.
         let root = graph.nodes.values_mut().find_map(|node| {
             let state = node.data.presentation.as_ref()?;
@@ -100,15 +100,15 @@ impl StudyStore {
         Ok(result)
     }
 
-    pub fn graph(&self) -> &Graph<StudyCard> {
+    pub fn graph(&self) -> &StudyGraph {
         self.document.graph()
     }
 
-    pub fn document(&self) -> &GraphStore<StudyCard> {
+    pub fn document(&self) -> &GraphStore<StudyCard, StudyEdgeData, ()> {
         &self.document
     }
 
-    pub fn document_mut(&mut self) -> &mut GraphStore<StudyCard> {
+    pub fn document_mut(&mut self) -> &mut GraphStore<StudyCard, StudyEdgeData, ()> {
         &mut self.document
     }
 
@@ -147,7 +147,7 @@ impl StudyStore {
             position,
         } = request.preview.intent
         {
-            return self.attach_to_edge(request, edge, label_slot, position, pending);
+            return self.attach_to_edge(request, edge, label_slot, position, layout, pending);
         }
         let mut geometry = layout.geometry();
         let mut external = if let Some(id) = &request.external_payload_id {
@@ -272,13 +272,15 @@ impl StudyStore {
         )
     }
 
-    // Store a citation snapshot on the relation. The original card and wire stay in place.
+    // Store structured citation provenance on the relation edge alongside its visible pill.
+    // The original card and wire stay in place, and bare-wire drops track the wire via AlongPath.
     fn attach_to_edge(
         &mut self,
-        mut request: DropRequest,
+        request: DropRequest,
         edge: EdgeId,
         slot: Option<usize>,
         position: CanvasPoint,
+        layout: &StudyLayout,
         pending: Option<PendingExcerpt>,
     ) -> DropCommitOutcome {
         use jellyflow::{EdgeKind, EdgeLabel, EdgeLabelPlacement as Placement};
@@ -299,7 +301,13 @@ impl StudyStore {
                 Some((text, placement)) if !text.trim().is_empty() => placement,
                 _ => return reject("The targeted label is unavailable."),
             },
-            None => Placement::CanvasPoint(position),
+            None => Placement::along_path(wire_drop_progress(
+                self.graph(),
+                &layout.sizes,
+                relation.source,
+                relation.target,
+                position,
+            )),
         };
         let mut append = |text: String| {
             let gap = 32. * (labels.len() + 1) as f32;
@@ -312,17 +320,22 @@ impl StudyStore {
             };
             labels.push(EdgeLabel::new(text).with_placement(placement));
         };
+        let mut new_attachments = Vec::new();
         if let Some(id) = &request.external_payload_id {
             let Some(excerpt) = pending.filter(|p| p.node.data.passage_ids().any(|pid| pid == id))
             else {
                 return reject("The excerpt is unavailable.");
             };
             let data = excerpt.node.data;
-            append(format!(
-                "{} · {}",
-                data.citation_label().unwrap_or_else(|| id.clone()),
-                data.title
-            ));
+            let citation = data.citation_label().unwrap_or_else(|| id.clone());
+            append(format!("{citation} · {}", data.title));
+            new_attachments.push(EdgeAttachment {
+                passage_ids: vec![id.clone()],
+                source_card: None,
+                label_slot: slot,
+                citation,
+                title: data.title,
+            });
         } else {
             if request.drag_roots.is_empty() {
                 return DropCommitOutcome::Noop;
@@ -335,16 +348,27 @@ impl StudyStore {
                     return reject("The dragged card is unavailable.");
                 };
                 append(format!("↗ {}", card.data.title));
+                new_attachments.push(EdgeAttachment {
+                    passage_ids: card.data.passage_ids().map(str::to_owned).collect(),
+                    source_card: Some(id),
+                    label_slot: slot,
+                    citation: card.data.citation_label().unwrap_or_default(),
+                    title: card.data.title.clone(),
+                });
             }
         }
-        // Reuse the drag stamps, replacing the default move with one annotation edit.
-        request.default_batch.changes = vec![GraphChange::SetEdgeExtraLabels { edge, labels }];
-        match self.document.apply_change_batch(&request.default_batch) {
-            ApplyOutcome::Applied(receipt) => DropCommitOutcome::Committed {
+        // Commit the visible edge label and typed provenance atomically in one undo step.
+        let result = self.document.try_transaction_receipt::<CommitError>(|tx| {
+            tx.apply_changes(&[GraphChange::SetEdgeExtraLabels { edge, labels }])?;
+            tx.update_edge_data(edge, |data| data.attachments.extend(new_attachments))?;
+            Ok(())
+        });
+        match result {
+            Ok(ApplyOutcome::Applied(receipt)) => DropCommitOutcome::Committed {
                 receipt,
                 semantic_completed: true,
             },
-            ApplyOutcome::Rejected(error) => DropCommitOutcome::Rejected(error),
+            Err(error) | Ok(ApplyOutcome::Rejected(error)) => DropCommitOutcome::Rejected(error),
             _ => DropCommitOutcome::Noop,
         }
     }
@@ -416,12 +440,45 @@ jellyflow::delegate_graph_command_target!(
     }
 );
 
-pub fn study_card(graph: &Graph<StudyCard>, id: NodeId) -> Result<&Node<StudyCard>, CommitError> {
+pub fn study_card(graph: &StudyGraph, id: NodeId) -> Result<&Node<StudyCard>, CommitError> {
     graph
         .nodes
         .get(&id)
         .filter(|node| !node.is_container && !node.data.is_frame && !node.hidden)
         .ok_or_else(|| CommitError::Validation(format!("Card {id} is unavailable")))
+}
+
+fn wire_drop_progress(
+    graph: &StudyGraph,
+    sizes: &std::collections::BTreeMap<NodeId, CanvasSize>,
+    source: NodeId,
+    target: NodeId,
+    position: CanvasPoint,
+) -> f32 {
+    let center = |id| {
+        let node = graph.nodes.get(&id)?;
+        let size = node
+            .sizing
+            .resolve(sizes.get(&id).copied(), CanvasSize::new(256., 110.));
+        let cx = f64::from(node.pos.x) + f64::from(size.width) * (0.5 - f64::from(node.origin.0));
+        let cy = f64::from(node.pos.y) + f64::from(size.height) * (0.5 - f64::from(node.origin.1));
+        (cx.is_finite() && cy.is_finite()).then_some((cx, cy))
+    };
+    let (Some((ax, ay)), Some((bx, by))) = (center(source), center(target)) else {
+        return 0.5;
+    };
+    let (abx, aby) = (bx - ax, by - ay);
+    let len_sq = abx * abx + aby * aby;
+    if !len_sq.is_finite() || len_sq <= 1e-3 {
+        return 0.5;
+    }
+    let (apx, apy) = (f64::from(position.x) - ax, f64::from(position.y) - ay);
+    let t = (apx * abx + apy * aby) / len_sq;
+    if t.is_finite() {
+        (t as f32).clamp(0.15, 0.85)
+    } else {
+        0.5
+    }
 }
 
 fn validate_merge(

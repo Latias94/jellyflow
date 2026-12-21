@@ -72,6 +72,18 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         Ok(out)
     }
 
+    /// Mutates an edge's typed payload in place within this transaction.
+    /// Increments only `revisions.content` without triggering topology or route invalidation.
+    pub fn update_edge_data<R>(
+        &mut self,
+        edge: EdgeId,
+        f: impl FnOnce(&mut E) -> R,
+    ) -> Result<R, StoreError> {
+        let (out, op) = self.store.exec_update_edge_data(edge, f)?;
+        self.ops.push(op);
+        Ok(out)
+    }
+
     pub fn move_nodes(
         &mut self,
         moves: impl IntoIterator<Item = (NodeId, CanvasPoint)>,

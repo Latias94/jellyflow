@@ -536,6 +536,20 @@ fn pushes_only_colliding_subtrees_until_the_next_ancestor_has_slack() {
     assert_eq!(impact.moved_nodes, 4);
     assert_eq!(impact.moved_unrelated_nodes, 0);
     assert_eq!(impact.focal_displacement_px, 0.);
+    assert_eq!(impact.max_displacement_px, 176.);
+    assert_eq!(impact.max_displacement_screen_px(0.5), 88.);
+    assert_eq!(impact.focal_displacement_screen_px(2.0), 0.);
+    assert_eq!(impact.max_displacement_screen_px(0.0), 0.);
+    assert_eq!(impact.max_displacement_screen_px(-1.0), 0.);
+    assert_eq!(impact.max_displacement_screen_px(f32::NAN), 0.);
+    assert_eq!(impact.max_displacement_screen_px(f32::INFINITY), 0.);
+    let mut bad = impact;
+    bad.focal_displacement_px = f32::NAN;
+    bad.max_displacement_px = -12.0;
+    assert_eq!(bad.focal_displacement_screen_px(1.5), 0.);
+    assert_eq!(bad.max_displacement_screen_px(1.5), 0.);
+    bad.max_displacement_px = f32::MAX;
+    assert_eq!(bad.max_displacement_screen_px(2.0), f32::MAX);
     for i in 1..=63 {
         let dy = match i {
             33 => 176.,

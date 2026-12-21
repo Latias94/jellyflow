@@ -30,10 +30,12 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, hsla, prelude::FluentBuilder as _,
     px,
 };
+#[cfg(test)]
+use jellyflow::Graph;
 use jellyflow::{
     ApplyOutcome, CanvasEvent, CanvasPoint, ContextMenuRequest, DocumentKey, DropIntent, EdgeId,
-    EdgeKind, EdgeRoute, EditSession, EmphasisMode, Graph, GraphChange, GraphRevisions,
-    GraphSource, Node, NodeId, NodeLod, ToolMode, ViewportTransition,
+    EdgeKind, EdgeRoute, EditSession, EmphasisMode, GraphChange, GraphRevisions, GraphSource, Node,
+    NodeId, NodeLod, ToolMode, ViewportTransition,
 };
 use jellyflow_gpui_kit::{
     ExternalDragPayload, FlowCanvas, FlowCanvasEvent, GridStyle, MiniMapNodeStyle,
@@ -51,8 +53,9 @@ use crate::cards::{
     ActiveTagCell, CardInteractions, DragPassageGhost, StudyCardMeasurer, build_study_card_renderer,
 };
 use crate::model::{
-    AccentColor, ActiveLayout, CanvasMode, ReaderPassage, StudyCard, StudyLayout, StudyPreset,
-    StudyStore, build_initial_study_workspace, color, edge_style, node_style,
+    AccentColor, ActiveLayout, CanvasMode, ReaderPassage, StudyCard, StudyEdgeData, StudyGraph,
+    StudyLayout, StudyPreset, StudyStore, build_initial_study_workspace, color, edge_style,
+    node_style,
 };
 use crate::model::{Occurrences, PendingExcerpt};
 use crate::workspaces::{Research, RevealHistory, WorkspaceKind, reveal_with_layout, tabular};
@@ -388,12 +391,9 @@ impl StudyCanvasWorkspace {
             this.refresh_fold_layout(cx);
             this.context_menu
                 .take_if(|(req, _)| !req.is_valid_for(this.store.read(cx)));
-            this.chooser = this.chooser.filter(|ix| {
-                this.occurrences
-                    .cards
-                    .get(ix)
-                    .is_some_and(|ids| ids.len() > 1)
-            });
+            this.chooser = this
+                .chooser
+                .filter(|ix| this.occurrences.count_for_passage(ix) > 1);
             this.refresh_search(cx);
             if let Some(tag) = this.active_tag.borrow().as_ref() {
                 let matches = this.tag_matches(tag, cx);

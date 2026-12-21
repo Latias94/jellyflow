@@ -755,7 +755,7 @@ fn engine_reparent_reflows_and_fits_a_frame_with_its_structural_edges_in_one_und
 
 #[test]
 fn insert_sibling_resolves_adjacent_order_collisions() {
-    let mut graph: Graph<StudyCard, (), ()> = Graph::new();
+    let mut graph = StudyGraph::new();
     let parent = graph.add_node(Node::new(
         "study.card",
         CanvasPoint::default(),
@@ -899,7 +899,9 @@ fn attach_excerpt_and_card_are_stamped_undoable_annotations() {
             position,
             position,
             external.then(|| passage.id.clone()),
-            ChangeBatch::default().with_expected_geometry_rev(store.revisions().unwrap().geometry),
+            ChangeBatch::default()
+                .with_expected_geometry_rev(store.revisions().unwrap().geometry)
+                .with_expected_content_rev(store.revisions().unwrap().content),
         );
         let pending =
             || external.then(|| PendingExcerpt::new(passage, |_| CanvasSize::new(256., 110.)));
@@ -908,6 +910,12 @@ fn attach_excerpt_and_card_are_stamped_undoable_annotations() {
         assert!(matches!(
             store.handle_drop(stale, &layout, pending(), |_| unreachable!()),
             DropCommitOutcome::Rejected(_)
+        ));
+        let mut stale_content = request.clone();
+        stale_content.default_batch.expected_content_rev = Some(u64::MAX);
+        assert!(matches!(
+            store.handle_drop(stale_content, &layout, pending(), |_| unreachable!()),
+            DropCommitOutcome::Rejected(CommitError::StaleContent { .. })
         ));
         assert!(matches!(
             store.handle_drop(request, &layout, pending(), |_| unreachable!()),
@@ -919,20 +927,134 @@ fn attach_excerpt_and_card_are_stamped_undoable_annotations() {
         let mut expected = before.clone();
         let labels = &store.graph().edges[&edge].extra_labels;
         assert_eq!(labels.len(), 1);
+        assert!(matches!(
+            labels[0].placement,
+            jellyflow::EdgeLabelPlacement::AlongPath { .. }
+        ));
         assert!(labels[0].text.contains(if external {
             &passage.title
         } else {
             &card.data.title
         }));
-        expected
-            .edges
-            .get_mut(&edge)
-            .unwrap()
-            .extra_labels
-            .clone_from(labels);
+        let attachments = &store.graph().edges[&edge].data.attachments;
+        assert_eq!(attachments.len(), 1);
+        if external {
+            assert_eq!(attachments[0].passage_ids, vec![passage.id.clone()]);
+            let occ = Occurrences::index(store.graph(), &seed.passages);
+            assert!(occ.edges[&0].contains(&edge));
+            assert!(occ.edge_passages[&edge].contains(&0));
+        } else {
+            assert_eq!(attachments[0].source_card, Some(card.id));
+        }
+        let target_edge = expected.edges.get_mut(&edge).unwrap();
+        target_edge.extra_labels.clone_from(labels);
+        target_edge.data.attachments.clone_from(attachments);
         assert_eq!(store.graph(), &expected);
         assert!(store.undo());
         assert_eq!(store.graph(), &before);
         assert!(!store.document().can_undo());
     }
+}
+
+#[test]
+fn attach_to_edge_preserves_distinct_passage_provenance_and_tracks_moved_wire() {
+    let seed = build_initial_study_workspace();
+    let edge = *seed.store.graph().edges.keys().next().unwrap();
+    let p_a = ReaderPassage {
+        id: "passage-alpha".into(),
+        section: "Same Section".into(),
+        page_ref: "p. 12".into(),
+        title: "Identical Heading".into(),
+        quote: "First passage body.".into(),
+        accent: AccentColor::Amber,
+    };
+    let p_b = ReaderPassage {
+        id: "passage-beta".into(),
+        section: "Same Section".into(),
+        page_ref: "p. 12".into(),
+        title: "Identical Heading".into(),
+        quote: "Second passage body.".into(),
+        accent: AccentColor::Amber,
+    };
+    let passages = vec![p_a.clone(), p_b.clone()];
+    let layout = StudyLayout::new(seed.root_id);
+    let attach = |passage: &ReaderPassage| {
+        let mut store = StudyStore::new(seed.store.graph().clone());
+        let position = CanvasPoint::new(220., 140.);
+        let req = DropRequest::new(
+            DropPreview::for_edge(
+                DropIntent::AttachToEdge {
+                    edge,
+                    label_slot: None,
+                    position,
+                },
+                edge,
+            ),
+            vec![],
+            vec![],
+            position,
+            position,
+            Some(passage.id.clone()),
+            ChangeBatch::default()
+                .with_expected_geometry_rev(store.revisions().unwrap().geometry)
+                .with_expected_content_rev(store.revisions().unwrap().content),
+        );
+        let pending = PendingExcerpt::new(passage, |_| CanvasSize::new(256., 110.));
+        assert!(matches!(
+            store.handle_drop(req, &layout, Some(pending), |_| unreachable!()),
+            DropCommitOutcome::Committed {
+                semantic_completed: true,
+                ..
+            }
+        ));
+        store
+    };
+    let mut store_a = attach(&p_a);
+    let store_b = attach(&p_b);
+
+    // Distinct passages with identical display text still produce distinct typed graphs and reverse indexes.
+    assert_eq!(
+        store_a.graph().edges[&edge].extra_labels,
+        store_b.graph().edges[&edge].extra_labels
+    );
+    assert_ne!(store_a.graph(), store_b.graph());
+    let occ_a = Occurrences::index(store_a.graph(), &passages);
+    let occ_b = Occurrences::index(store_b.graph(), &passages);
+    assert!(occ_a.edges[&0].contains(&edge) && !occ_a.edges.contains_key(&1));
+    assert!(occ_b.edges[&1].contains(&edge) && !occ_b.edges.contains_key(&0));
+    assert_eq!(occ_a.count_for_passage(&0), 1);
+    assert_eq!(occ_a.count_for_passage(&1), 0);
+
+    // Bare-wire attachment uses AlongPath so moving endpoints shifts the resolved label with the wire.
+    assert!(matches!(
+        store_a.graph().edges[&edge].extra_labels[0].placement,
+        jellyflow::EdgeLabelPlacement::AlongPath { .. }
+    ));
+    let mut view = jellyflow::CanvasView::new();
+    view.sync_graph(&store_a);
+    let before_anchor = view
+        .resolve_edge_route(&store_a, edge)
+        .unwrap()
+        .label_anchors[1]
+        .point;
+    let shift = CanvasPoint::new(180., 90.);
+    let src = store_a.graph().edges[&edge].source;
+    let dst = store_a.graph().edges[&edge].target;
+    let moved_src = store_a.graph().nodes[&src].pos + shift;
+    let moved_dst = store_a.graph().nodes[&dst].pos + shift;
+    store_a
+        .document_mut()
+        .move_nodes([(src, moved_src), (dst, moved_dst)])
+        .unwrap();
+    view.sync_graph(&store_a);
+    let after_anchor = view
+        .resolve_edge_route(&store_a, edge)
+        .unwrap()
+        .label_anchors[1]
+        .point;
+    let actual_delta = after_anchor - before_anchor;
+    assert!(
+        (actual_delta.x - shift.x).abs() < 1e-2 && (actual_delta.y - shift.y).abs() < 1e-2,
+        "expected label anchor to shift by {shift:?}, got {actual_delta:?}"
+    );
 }

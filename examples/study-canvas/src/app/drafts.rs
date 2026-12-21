@@ -365,7 +365,7 @@ fn tree_needs_container_fit(source: &impl GraphSource, mut root: NodeId) -> bool
 }
 
 pub(super) fn reflow_card(
-    tx: &mut GraphTransaction<'_, StudyCard, (), ()>,
+    tx: &mut GraphTransaction<'_, StudyCard, StudyEdgeData, ()>,
     node: NodeId,
     policy: &MindmapPolicy,
     geometry: &LayoutGeometry,

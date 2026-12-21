@@ -257,7 +257,7 @@ impl StudyCanvasWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
         insert: impl FnOnce(
-            &mut GraphTransaction<'_, StudyCard, (), ()>,
+            &mut GraphTransaction<'_, StudyCard, StudyEdgeData, ()>,
         ) -> Result<(NodeId, Option<NodeId>), StoreError>,
     ) {
         let before = self
@@ -608,7 +608,7 @@ pub(super) fn new_topic(pos: CanvasPoint) -> Node<StudyCard> {
 }
 
 pub(super) fn insert_topic_on_link(
-    tx: &mut GraphTransaction<'_, StudyCard, (), ()>,
+    tx: &mut GraphTransaction<'_, StudyCard, StudyEdgeData, ()>,
     link: ViewEdgeId,
     pos: CanvasPoint,
 ) -> Result<(NodeId, Option<NodeId>), StoreError> {
@@ -690,7 +690,7 @@ pub(super) fn chrome_button(
 }
 
 pub(super) fn selection_bar(
-    graph: &Graph<StudyCard, (), ()>,
+    graph: &StudyGraph,
     nodes: &[NodeId],
     dark: bool,
     host: &WeakEntity<StudyCanvasWorkspace>,

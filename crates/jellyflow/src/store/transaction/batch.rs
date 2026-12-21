@@ -41,7 +41,14 @@ impl ChangeBatch {
         self
     }
 
-    /// Checks the document stamp, both revision preconditions, and the document's editing policy.
+    /// Pins the content revision observed at read time before queuing a content-dependent edit.
+    #[must_use]
+    pub const fn with_expected_content_rev(mut self, revision: u64) -> Self {
+        self.expected_content_rev = Some(revision);
+        self
+    }
+
+    /// Checks the document stamp, requested revision preconditions, and the document's editing policy.
     /// A revision precondition requires the source to expose revision counters.
     pub fn validate<S: GraphSource + ?Sized>(&self, source: &S) -> Result<(), CommitError> {
         if let Some(expected) = self.source_id {
@@ -54,7 +61,10 @@ impl ChangeBatch {
         {
             return Err(CommitError::StaleInstance);
         }
-        if self.expected_topology_rev.is_some() || self.expected_geometry_rev.is_some() {
+        if self.expected_topology_rev.is_some()
+            || self.expected_geometry_rev.is_some()
+            || self.expected_content_rev.is_some()
+        {
             let actual = source.revisions().ok_or_else(|| {
                 CommitError::Validation("target does not expose revision counters".into())
             })?;
@@ -70,6 +80,14 @@ impl ChangeBatch {
                     actual_topology: actual.topology,
                     expected_geometry: self.expected_geometry_rev,
                     actual_geometry: actual.geometry,
+                });
+            }
+            if let Some(expected) = self.expected_content_rev
+                && expected != actual.content
+            {
+                return Err(CommitError::StaleContent {
+                    expected,
+                    actual: actual.content,
                 });
             }
         }

@@ -257,6 +257,10 @@ fn attachment_commit_requires_host_semantic_completion_and_uses_release_slot() {
                         ..
                     }
                 ));
+                assert_eq!(
+                    request.default_batch.expected_content_rev,
+                    Some(target.revisions().content)
+                );
                 let mut batch = request.default_batch;
                 batch.changes.push(GraphChange::SetEdgeLabelPlacement {
                     edge,
@@ -698,4 +702,216 @@ fn disabling_workflow_splicing_does_not_revive_a_legacy_flag() {
     rules.enable_edge_splice = true;
     rules.set_edge_drop_mode(EdgeDropMode::Disabled);
     assert_eq!(rules.effective_edge_drop_mode(), EdgeDropMode::Disabled);
+}
+
+#[test]
+fn content_guard_catches_same_slot_text_changes_without_consuming_history() {
+    let (_, mut store, _, edge) = scene(EdgeDropMode::Attach);
+    let edit = |s: &str| GraphChange::SetEdgeExtraLabels {
+        edge,
+        labels: vec![EdgeLabel::new(s)],
+    };
+    store.apply_changes(&[edit("draft")]).unwrap();
+    let base = store.revisions();
+    let old = ChangeBatch::new(vec![edit("B")])
+        .with_source_id(store.source_id())
+        .with_expected_instance_id(store.instance_id().unwrap())
+        .with_expected_topology_rev(base.topology)
+        .with_expected_geometry_rev(base.geometry);
+    let guarded = old.clone().with_expected_content_rev(base.content);
+    store.apply_changes(&[edit("A")]).unwrap();
+    let written = store.revisions();
+    assert_eq!(written.geometry, base.geometry);
+    assert_eq!(written.topology, base.topology);
+    assert_ne!(written.content, base.content);
+    assert!(matches!(
+        store.apply_change_batch(&guarded),
+        ApplyOutcome::Rejected(CommitError::StaleContent { expected, actual })
+            if expected == base.content && actual == written.content
+    ));
+    assert_eq!(store.revisions(), written);
+    assert_eq!(store.graph().edges[&edge].extra_labels[0].text, "A");
+    assert!(store.undo());
+    assert_eq!(store.graph().edges[&edge].extra_labels[0].text, "draft");
+    assert!(store.redo());
+    assert!(old.validate(&store).is_ok());
+    assert!(matches!(
+        store.apply_change_batch(&guarded.with_expected_content_rev(written.content)),
+        ApplyOutcome::Rejected(CommitError::StaleContent { .. })
+    ));
+    let current = store.revisions();
+    assert!(matches!(
+        store.apply_change_batch(&old.with_expected_content_rev(current.content)),
+        ApplyOutcome::Applied(_)
+    ));
+}
+
+#[test]
+fn content_stamp_serde_is_optional_and_round_trips() {
+    let old = ChangeBatch::default();
+    let plain = serde_json::to_value(&old).unwrap();
+    assert!(plain.get("expected_content_rev").is_none());
+    assert_eq!(serde_json::from_value::<ChangeBatch>(plain).unwrap(), old);
+    let batch = old.with_expected_content_rev(17);
+    let json = serde_json::to_string(&batch).unwrap();
+    assert_eq!(serde_json::from_str::<ChangeBatch>(&json).unwrap(), batch);
+}
+
+#[test]
+fn update_edge_data_is_o1_undoable_coalesced_and_content_only() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Counted {
+        value: String,
+        clones: Rc<Cell<usize>>,
+    }
+    impl Clone for Counted {
+        fn clone(&self) -> Self {
+            self.clones.set(self.clones.get() + 1);
+            Self {
+                value: self.value.clone(),
+                clones: Rc::clone(&self.clones),
+            }
+        }
+    }
+
+    let node_clones = Rc::new(Cell::new(0));
+    let edge_clones = Rc::new(Cell::new(0));
+    let mut graph: Graph<Counted, Counted, ()> = Graph::new();
+    let mut ids = Vec::new();
+    for i in 0..200 {
+        ids.push(graph.add_node(Node::new(
+            "card",
+            CanvasPoint::new(i as f32 * 40.0, 0.0),
+            Counted {
+                value: format!("n{i}"),
+                clones: Rc::clone(&node_clones),
+            },
+        )));
+    }
+    let mut edges = Vec::new();
+    for pair in ids.windows(2) {
+        let mut edge = Edge::between_nodes(pair[0], pair[1]);
+        edge.data = Counted {
+            value: "initial".into(),
+            clones: Rc::clone(&edge_clones),
+        };
+        edges.push(graph.add_edge(edge));
+    }
+    let target = edges[10];
+    let other = edges[11];
+    let mut store = GraphStore::new(graph);
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    assert!(view.resolve_edge_route(&store, target).is_some());
+    let rev0 = store.revisions();
+    node_clones.set(0);
+    edge_clones.set(0);
+
+    let len = store
+        .update_edge_data(target, |data| {
+            data.value.push_str(":v1");
+            data.value.len()
+        })
+        .unwrap();
+    assert_eq!(len, "initial:v1".len());
+    assert_eq!(node_clones.get(), 0);
+    assert_eq!(edge_clones.get(), 2);
+    let rev1 = store.revisions();
+    assert_eq!(rev1.topology, rev0.topology);
+    assert_eq!(rev1.geometry, rev0.geometry);
+    assert_eq!(rev1.content, rev0.content + 1);
+
+    // Content-only edits never dirty or invalidate cached routes in CanvasView.
+    view.sync_graph(&store);
+    assert!(view.cached_edge_route(target).is_some());
+
+    // Missing edge fails cleanly without advancing revisions.
+    assert!(matches!(
+        store.update_edge_data(EdgeId::new(), |_| ()),
+        Err(jellyflow::StoreError::MissingEdge(_))
+    ));
+    assert_eq!(store.revisions(), rev1);
+
+    // Content guard catches update_edge_data bumps cleanly.
+    let stale_batch = ChangeBatch::new(vec![GraphChange::SetEdgeExtraLabels {
+        edge: target,
+        labels: vec![EdgeLabel::new("late")],
+    }])
+    .with_expected_content_rev(rev0.content);
+    assert!(matches!(
+        store.apply_change_batch(&stale_batch),
+        ApplyOutcome::Rejected(CommitError::StaleContent { expected, actual })
+            if expected == rev0.content && actual == rev1.content
+    ));
+
+    // Undo and redo round-trip edge payload with content-only revision bumps.
+    assert!(store.undo());
+    assert_eq!(store.graph().edges[&target].data.value, "initial");
+    assert_eq!(store.revisions().topology, rev0.topology);
+    assert_eq!(store.revisions().geometry, rev0.geometry);
+    assert!(store.redo());
+    assert_eq!(store.graph().edges[&target].data.value, "initial:v1");
+
+    // Coalesced edits on the same edge + key fold into one undo step; sealing or switching edge breaks coalescing.
+    store
+        .update_edge_data_coalesced(target, "note", |d| d.value = "a".into())
+        .unwrap();
+    store
+        .update_edge_data_coalesced(target, "note", |d| d.value = "ab".into())
+        .unwrap();
+    store.seal_undo_group();
+    store
+        .update_edge_data_coalesced(target, "note", |d| d.value = "abc".into())
+        .unwrap();
+    store
+        .update_edge_data_coalesced(other, "note", |d| d.value = "other".into())
+        .unwrap();
+    assert!(store.undo());
+    assert_eq!(store.graph().edges[&other].data.value, "initial");
+    assert_eq!(store.graph().edges[&target].data.value, "abc");
+    assert!(store.undo());
+    assert_eq!(store.graph().edges[&target].data.value, "ab");
+    assert!(store.undo());
+    assert_eq!(store.graph().edges[&target].data.value, "initial:v1");
+
+    // Transaction combines update_edge_data with label changes in one undo step, rolls back on error,
+    // and try_transaction_receipt_eq treats reverted payload edits as a no-op.
+    let before_noop = store.revisions();
+    let noop = store
+        .try_transaction_receipt_eq::<jellyflow::StoreError>(|tx| {
+            let original = tx.graph().edges[&target].data.value.clone();
+            tx.update_edge_data(target, |d| d.value = "temp".into())?;
+            tx.update_edge_data(target, |d| d.value = original)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(noop, ApplyOutcome::Noop);
+    assert_eq!(store.revisions(), before_noop);
+
+    let failed: Result<(), jellyflow::StoreError> = store.try_transaction(|tx| {
+        tx.update_edge_data(target, |d| d.value = "rolled-back".into())?;
+        Err(jellyflow::StoreError::MissingEdge(EdgeId::new()))
+    });
+    assert!(failed.is_err());
+    assert_eq!(store.graph().edges[&target].data.value, "initial:v1");
+
+    let combined = store
+        .try_transaction_receipt::<jellyflow::StoreError>(|tx| {
+            tx.apply_changes(&[GraphChange::SetEdgeExtraLabels {
+                edge: target,
+                labels: vec![EdgeLabel::new("evidence")],
+            }])?;
+            tx.update_edge_data(target, |d| d.value = "attached:p1".into())?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(combined, ApplyOutcome::Applied(_)));
+    assert_eq!(store.graph().edges[&target].data.value, "attached:p1");
+    assert_eq!(store.graph().edges[&target].extra_labels.len(), 1);
+    assert!(store.undo());
+    assert_eq!(store.graph().edges[&target].data.value, "initial:v1");
+    assert!(store.graph().edges[&target].extra_labels.is_empty());
 }

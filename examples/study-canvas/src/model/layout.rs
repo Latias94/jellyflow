@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jellyflow::{
-    BranchLayoutMode, CanvasPoint, CanvasRect, CanvasSize, Graph, GraphChange, Node, NodeId,
-    NodeSizing,
+    BranchLayoutMode, CanvasPoint, CanvasRect, CanvasSize, GraphChange, Node, NodeId, NodeSizing,
 };
 use jellyflow_layout::{
     BilateralBalancePolicy, ContainerFitGeometry, ContainerFitMode, ContainerFitOptions,
@@ -12,7 +11,7 @@ use jellyflow_layout::{
 };
 use jellyflow_mindmap::{MindmapLayoutStrategy, MindmapPolicy};
 
-use super::{StudyCard, StudyPreset};
+use super::{StudyGraph, StudyPreset};
 
 const CARD_SIZE: CanvasSize = CanvasSize::new(272.0, 74.0);
 const SPACING: LayoutSpacing = LayoutSpacing {
@@ -137,7 +136,7 @@ impl StudyLayout {
 
     pub fn layout_changes(
         &self,
-        graph: &Graph<StudyCard>,
+        graph: &StudyGraph,
         anchor: Option<NodeId>,
         new_size: Option<(NodeId, CanvasSize)>,
     ) -> Result<Vec<GraphChange>, LayoutError> {
@@ -408,7 +407,7 @@ impl StudyLayout {
 
     fn reposition_synthesis_frame_below_map(
         &self,
-        graph: &Graph<StudyCard>,
+        graph: &StudyGraph,
         geometry: &LayoutGeometry,
     ) -> Option<GraphChange> {
         let mut tree = None::<CanvasRect>;
@@ -451,7 +450,7 @@ impl StudyLayout {
 
     pub fn fit_changes(
         &self,
-        graph: &Graph<StudyCard>,
+        graph: &StudyGraph,
         new_size: Option<(NodeId, CanvasSize)>,
     ) -> Vec<GraphChange> {
         let mut sizes = self.sizes.clone();
@@ -463,7 +462,7 @@ impl StudyLayout {
     }
 }
 
-pub fn apply_geometry_changes(graph: &mut Graph<StudyCard>, changes: Vec<GraphChange>) {
+pub fn apply_geometry_changes(graph: &mut StudyGraph, changes: Vec<GraphChange>) {
     for change in changes {
         match change {
             GraphChange::MoveNodes(moves) => {

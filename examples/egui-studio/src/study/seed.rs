@@ -33,7 +33,6 @@ pub(super) fn build_seed_study_store() -> StudyStore {
             tags: vec!["Core".to_owned()],
             accent: StudyAccent::Indigo,
             is_frame: false,
-            attachments: Vec::new(),
         },
     );
 
@@ -53,7 +52,6 @@ pub(super) fn build_seed_study_store() -> StudyStore {
             tags: vec!["Topology".to_owned()],
             accent: StudyAccent::Cyan,
             is_frame: false,
-            attachments: Vec::new(),
         },
     );
 
@@ -73,7 +71,6 @@ pub(super) fn build_seed_study_store() -> StudyStore {
             tags: vec!["DnD".to_owned(), "UX".to_owned()],
             accent: StudyAccent::Cyan,
             is_frame: false,
-            attachments: Vec::new(),
         },
     );
     let l2 = add_card(
@@ -91,7 +88,6 @@ pub(super) fn build_seed_study_store() -> StudyStore {
             tags: vec!["Undo".to_owned()],
             accent: StudyAccent::Amber,
             is_frame: false,
-            attachments: Vec::new(),
         },
     );
 
@@ -110,7 +106,6 @@ pub(super) fn build_seed_study_store() -> StudyStore {
             tags: vec!["Layout".to_owned(), "LOD".to_owned()],
             accent: StudyAccent::Emerald,
             is_frame: false,
-            attachments: Vec::new(),
         },
     );
     let _r1 = add_card(
@@ -128,7 +123,6 @@ pub(super) fn build_seed_study_store() -> StudyStore {
             tags: vec!["FlexTree".to_owned()],
             accent: StudyAccent::Emerald,
             is_frame: false,
-            attachments: Vec::new(),
         },
     );
     let r2 = add_card(
@@ -147,7 +141,6 @@ pub(super) fn build_seed_study_store() -> StudyStore {
             tags: vec!["ZeroLag".to_owned()],
             accent: StudyAccent::Violet,
             is_frame: false,
-            attachments: Vec::new(),
         },
     );
 
@@ -166,7 +159,6 @@ pub(super) fn build_seed_study_store() -> StudyStore {
             tags: vec!["Fold".to_owned()],
             accent: StudyAccent::Rose,
             is_frame: false,
-            attachments: Vec::new(),
         },
     );
     let r3 = add_card(
@@ -184,7 +176,6 @@ pub(super) fn build_seed_study_store() -> StudyStore {
             tags: vec!["Fold".to_owned(), "Proxy".to_owned()],
             accent: StudyAccent::Rose,
             is_frame: false,
-            attachments: Vec::new(),
         },
     );
 
@@ -200,7 +191,6 @@ pub(super) fn build_seed_study_store() -> StudyStore {
             tags: Vec::new(),
             accent: StudyAccent::Violet,
             is_frame: true,
-            attachments: Vec::new(),
         },
     )
     .with_fixed_size(CanvasSize::new(500.0, 188.0))
@@ -219,7 +209,6 @@ pub(super) fn build_seed_study_store() -> StudyStore {
             tags: vec!["WASM".to_owned()],
             accent: StudyAccent::Indigo,
             is_frame: false,
-            attachments: Vec::new(),
         },
     )
     .with_sizing(NodeSizing::fixed_width(215.0));
@@ -237,7 +226,6 @@ pub(super) fn build_seed_study_store() -> StudyStore {
             tags: vec!["Graph".to_owned()],
             accent: StudyAccent::Amber,
             is_frame: false,
-            attachments: Vec::new(),
         },
     )
     .with_sizing(NodeSizing::fixed_width(215.0));

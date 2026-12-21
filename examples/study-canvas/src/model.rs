@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use gpui_kit::{Hsla, hsla};
 use jellyflow::{
-    BranchSide, CanvasPoint, CanvasProfile, CanvasSize, DropMergeMode, Edge, EdgeAnchor, EdgeKind,
-    EdgeMarkerKind, EdgeRoute, Graph, Node, NodeId, NodeSizing,
+    BranchSide, CanvasPoint, CanvasProfile, CanvasSize, DropMergeMode, Edge, EdgeAnchor, EdgeId,
+    EdgeKind, EdgeMarkerKind, EdgeRoute, Graph, Node, NodeId, NodeSizing,
 };
 use jellyflow_mindmap::MindmapTheme;
 
@@ -329,15 +329,43 @@ impl ReaderPassage {
     }
 }
 
+/// Structured citation provenance stored directly on an authored relation's edge payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EdgeAttachment {
+    pub passage_ids: Vec<String>,
+    pub source_card: Option<NodeId>,
+    pub label_slot: Option<usize>,
+    pub citation: String,
+    pub title: String,
+}
+
+/// Typed payload for authored edges in the study canvas.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StudyEdgeData {
+    pub attachments: Vec<EdgeAttachment>,
+}
+
+/// Study workspace graph carrying typed cards and typed relation provenance.
+pub type StudyGraph = Graph<StudyCard, StudyEdgeData, ()>;
+
 /// Both directions are rebuilt together at the document notification boundary, including undo.
 #[derive(Default)]
 pub struct Occurrences<K> {
     pub cards: BTreeMap<K, BTreeSet<NodeId>>,
     pub passages: BTreeMap<NodeId, BTreeSet<K>>,
+    pub edges: BTreeMap<K, BTreeSet<EdgeId>>,
+    pub edge_passages: BTreeMap<EdgeId, BTreeSet<K>>,
+}
+
+impl<K: Ord> Occurrences<K> {
+    #[must_use]
+    pub fn count_for_passage(&self, key: &K) -> usize {
+        self.cards.get(key).map_or(0, BTreeSet::len) + self.edges.get(key).map_or(0, BTreeSet::len)
+    }
 }
 
 impl Occurrences<usize> {
-    pub fn index(graph: &Graph<StudyCard>, passages: &[ReaderPassage]) -> Self {
+    pub fn index(graph: &StudyGraph, passages: &[ReaderPassage]) -> Self {
         let ids: BTreeMap<_, _> = passages
             .iter()
             .enumerate()
@@ -348,6 +376,18 @@ impl Occurrences<usize> {
             for &ix in node.data.passage_ids().filter_map(|key| ids.get(key)) {
                 index.cards.entry(ix).or_default().insert(id);
                 index.passages.entry(id).or_default().insert(ix);
+            }
+        }
+        for (&edge_id, edge) in &graph.edges {
+            for attachment in &edge.data.attachments {
+                for &ix in attachment
+                    .passage_ids
+                    .iter()
+                    .filter_map(|key| ids.get(key.as_str()))
+                {
+                    index.edges.entry(ix).or_default().insert(edge_id);
+                    index.edge_passages.entry(edge_id).or_default().insert(ix);
+                }
             }
         }
         index
@@ -460,7 +500,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         },
     ];
 
-    let mut graph: Graph<StudyCard, (), ()> = Graph::new();
+    let mut graph: StudyGraph = StudyGraph::new();
     let mut initial_sizes: BTreeMap<NodeId, CanvasSize> = BTreeMap::new();
 
     // Central crisp white root hub
@@ -479,7 +519,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
     }));
     initial_sizes.insert(root_id, CanvasSize::new(188.0, 52.0));
 
-    let add_cluster = |graph: &mut Graph<StudyCard, (), ()>,
+    let add_cluster = |graph: &mut StudyGraph,
                        sizes: &mut BTreeMap<NodeId, CanvasSize>,
                        title: &str,
                        accent: AccentColor,
@@ -502,7 +542,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         id
     };
 
-    let add_member = |graph: &mut Graph<StudyCard, (), ()>,
+    let add_member = |graph: &mut StudyGraph,
                       sizes: &mut BTreeMap<NodeId, CanvasSize>,
                       cluster: NodeId,
                       order: i64,

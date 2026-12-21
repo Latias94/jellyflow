@@ -70,6 +70,11 @@ pub(super) enum UndoOp<N, E, P> {
         before: N,
         after: N,
     },
+    UpdateEdgeData {
+        edge: EdgeId,
+        before: E,
+        after: E,
+    },
     ReparentBranch {
         node: NodeId,
         old_parent: Option<NodeId>,
@@ -203,7 +208,9 @@ pub(super) enum UndoOp<N, E, P> {
 impl<N, E, P> UndoOp<N, E, P> {
     fn affects_revision(&self, bump: RevisionBump) -> bool {
         match self {
-            Self::UpdateNodeData { .. } => bump == RevisionBump::Content,
+            Self::UpdateNodeData { .. } | Self::UpdateEdgeData { .. } => {
+                bump == RevisionBump::Content
+            }
             Self::SetEdgeExtraLabels { before, after, .. } => {
                 RevisionChanges::labels(before, after).includes(bump)
             }
@@ -435,6 +442,11 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     n.data = after;
                 }
             }
+            UndoOp::UpdateEdgeData { edge, after, .. } => {
+                if let Some(e) = self.graph.edges.get_mut(&edge) {
+                    e.data = after;
+                }
+            }
             UndoOp::ReparentBranch {
                 node,
                 new_parent,
@@ -664,6 +676,11 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     n.data = before;
                 }
             }
+            UndoOp::UpdateEdgeData { edge, before, .. } => {
+                if let Some(e) = self.graph.edges.get_mut(&edge) {
+                    e.data = before;
+                }
+            }
             UndoOp::ReparentBranch {
                 node,
                 old_parent,
@@ -883,22 +900,40 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         if let Some(key) = &coalesce_key
             && let Some(last) = self.undo_stack.back_mut()
             && last.coalesce_key.as_deref() == Some(key.as_str())
-            && let (
-                UndoOp::UpdateNodeData {
-                    node: prev_node,
-                    after: prev_after,
-                    ..
-                },
-                UndoOp::UpdateNodeData {
-                    node: next_node,
-                    after: next_after,
-                    ..
-                },
-            ) = (&mut last.op, &mut op)
-            && *prev_node == *next_node
         {
-            std::mem::swap(prev_after, next_after);
-            return;
+            match (&mut last.op, &mut op) {
+                (
+                    UndoOp::UpdateNodeData {
+                        node: prev_node,
+                        after: prev_after,
+                        ..
+                    },
+                    UndoOp::UpdateNodeData {
+                        node: next_node,
+                        after: next_after,
+                        ..
+                    },
+                ) if *prev_node == *next_node => {
+                    std::mem::swap(prev_after, next_after);
+                    return;
+                }
+                (
+                    UndoOp::UpdateEdgeData {
+                        edge: prev_edge,
+                        after: prev_after,
+                        ..
+                    },
+                    UndoOp::UpdateEdgeData {
+                        edge: next_edge,
+                        after: next_after,
+                        ..
+                    },
+                ) if *prev_edge == *next_edge => {
+                    std::mem::swap(prev_after, next_after);
+                    return;
+                }
+                _ => {}
+            }
         }
 
         while self.undo_stack.len() >= self.max_history {

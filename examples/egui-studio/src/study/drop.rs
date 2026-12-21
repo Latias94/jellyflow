@@ -50,7 +50,6 @@ pub(super) fn commit_drop(
         }) {
             return reject();
         }
-        let source = relation.source;
         let (card, title) = if request.external_payload_id.is_some() {
             (None, StudyCard::excerpt(note_number).data.title)
         } else if let [id] = request.drag_roots.as_slice()
@@ -63,14 +62,13 @@ pub(super) fn commit_drop(
             return reject();
         };
         let attachment = super::Attachment {
-            edge,
             slot: label_slot,
             position,
             card,
             title,
         };
         return match store.try_transaction_receipt::<jellyflow::StoreError>(|tx| {
-            tx.update_node_data(source, |n| n.attachments.push(attachment))?;
+            tx.update_edge_data(edge, |data| data.attachments.push(attachment))?;
             Ok(())
         }) {
             Ok(outcome) => DropCommitOutcome::from_apply(outcome, true),
@@ -94,13 +92,12 @@ pub(super) fn commit_drop(
         } else {
             None
         };
-        let (Some(mut node), Some(mut incoming)) = (card(target).cloned(), incoming) else {
+        let (Some(mut node), Some(incoming)) = (card(target).cloned(), incoming) else {
             return DropCommitOutcome::Rejected(CommitError::Validation(
                 "Select one study card to merge into another.".into(),
             ));
         };
         let topic = node.kind == "topic";
-        node.data.attachments.append(&mut incoming.attachments);
         if topic {
             node.data.title.push_str(" · ");
             node.data.title.push_str(&incoming.title);
@@ -159,7 +156,7 @@ pub(super) fn commit_drop(
         &mut LayoutScratch::default(),
         request,
         |tx, request| {
-            let (target, mut data, resize) =
+            let (target, data, resize) =
                 merged.ok_or(MindmapError::Invalid("Expected a merge target."))?;
             if request.external_payload_id.is_none() {
                 tx.merge_node_topology(
@@ -167,12 +164,6 @@ pub(super) fn commit_drop(
                     target,
                     MergeTopologyOptions::default(),
                 )?;
-                data.attachments.retain(|note| {
-                    tx.graph()
-                        .edges
-                        .get(&note.edge)
-                        .is_some_and(|edge| edge.source == target)
-                });
             }
             if let Some(size) = resize {
                 tx.resize_node(target, NodeSizing::fixed_size(size))?;

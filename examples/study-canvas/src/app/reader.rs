@@ -54,6 +54,48 @@ impl StudyCanvasWorkspace {
                         )
                     }),
             )
+            .children(
+                self.occurrences
+                    .edges
+                    .get(&ix)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter_map(|(n, &edge_id)| {
+                        let edge = graph.edges.get(&edge_id)?;
+                        let src = graph
+                            .nodes
+                            .get(&edge.source)
+                            .map_or("Link", |node| node.data.title.as_str());
+                        let dst = graph
+                            .nodes
+                            .get(&edge.target)
+                            .map_or("Target", |node| node.data.title.as_str());
+                        let subtitle = edge
+                            .label
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map_or_else(
+                                || "Relation note".into(),
+                                |label| format!("Relation · {label}"),
+                            );
+                        Some(
+                            div()
+                                .id(("edge-placement", n))
+                                .p(px(5.))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(gpui_kit::rgba(0x8086bb20)))
+                                .text_size(px(11.))
+                                .child(format!("{src} → {dst}"))
+                                .child(div().text_size(px(10.)).child(subtitle))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.activate_edge(edge_id, Some(ix), window, cx);
+                                })),
+                        )
+                    }),
+            )
     }
 
     pub(super) fn render_reader_pane(
@@ -323,12 +365,27 @@ impl StudyCanvasWorkspace {
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let passage = &self.passages[ix];
         let dark = self.dark();
-        let linked = self.occurrences.cards.get(&ix).map(|ids| ids.len());
+        let count = self.occurrences.count_for_passage(&ix);
+        let linked = (count > 0).then_some(count);
         let is_active = self.passage.map_or_else(
             || {
                 self.active_node
                     .and_then(|id| self.occurrences.passages.get(&id))
                     .is_some_and(|ids| ids.contains(&ix))
+                    || self
+                        .canvas
+                        .read(cx)
+                        .engine()
+                        .view()
+                        .selection()
+                        .edges
+                        .iter()
+                        .any(|edge_id| {
+                            self.occurrences
+                                .edge_passages
+                                .get(edge_id)
+                                .is_some_and(|ids| ids.contains(&ix))
+                        })
             },
             |p| p == ix,
         );

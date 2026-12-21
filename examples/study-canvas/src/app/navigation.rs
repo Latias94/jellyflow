@@ -206,6 +206,38 @@ impl StudyCanvasWorkspace {
         }
     }
 
+    pub(super) fn activate_edge(
+        &mut self,
+        edge: EdgeId,
+        passage: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((source, banner)) = self.store.read(cx).graph().edges.get(&edge).map(|rel| {
+            let title = rel
+                .label
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Reference link");
+            (rel.source, format!("{title}  ·  Esc to return"))
+        }) else {
+            return;
+        };
+        use gpui_kit::Focusable as _;
+        window.focus(&self.canvas.read(cx).focus_handle(cx), cx);
+        if self.reveal(source, passage, false, cx) {
+            self.active_node = None;
+            if self
+                .canvas
+                .update(cx, |canvas, cx| canvas.select_edge(Some(edge), cx))
+            {
+                self.reveal_selection = Some(self.canvas.read(cx).selection());
+            }
+            self.status_banner = banner;
+            cx.notify();
+        }
+    }
+
     pub(super) fn reveal(
         &mut self,
         node: NodeId,
@@ -290,18 +322,19 @@ impl StudyCanvasWorkspace {
     }
 
     pub(super) fn view_excerpt(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        match self.occurrences.cards.get(&ix) {
-            Some(ids) if ids.len() == 1 => {
-                self.activate_card(*ids.first().unwrap(), Some(ix), window, cx);
+        let total = self.occurrences.count_for_passage(&ix);
+        if total == 1 {
+            if let Some(&node) = self.occurrences.cards.get(&ix).and_then(|s| s.first()) {
+                self.activate_card(node, Some(ix), window, cx);
+            } else if let Some(&edge) = self.occurrences.edges.get(&ix).and_then(|s| s.first()) {
+                self.activate_edge(edge, Some(ix), window, cx);
             }
-            Some(_) => {
-                self.chooser = (self.chooser != Some(ix)).then_some(ix);
-                cx.notify();
-            }
-            None => {
-                self.show_passage(Some(ix));
-                cx.notify();
-            }
+        } else if total > 1 {
+            self.chooser = (self.chooser != Some(ix)).then_some(ix);
+            cx.notify();
+        } else {
+            self.show_passage(Some(ix));
+            cx.notify();
         }
     }
 }

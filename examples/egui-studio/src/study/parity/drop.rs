@@ -43,7 +43,6 @@ fn source_changes_move_only_the_surviving_relations_notes_in_one_edit() {
                 jellyflow::GraphCommandTarget::apply_change_batch(&mut scene.store, &batch),
                 ApplyOutcome::Applied(_)
             ));
-            assert!(scene.store.graph().nodes[&LEFT].data.attachments.is_empty());
         } else {
             let request = DropRequest::new(
                 DropPreview::new(DropIntent::MergeInto { target: RIGHT }, Some(RIGHT), None),
@@ -72,12 +71,12 @@ fn source_changes_move_only_the_surviving_relations_notes_in_one_edit() {
         let after = scene.store.graph().clone();
         assert_eq!(after.edges[&edge].source, RIGHT);
         assert_eq!(
-            after.nodes[&RIGHT].data.attachments,
-            before.nodes[&LEFT].data.attachments
+            after.edges[&edge].data.attachments,
+            before.edges[&edge].data.attachments
         );
         assert_eq!(
-            after.nodes[&ROOT].data.attachments,
-            before.nodes[&ROOT].data.attachments
+            after.edges[&other].data.attachments,
+            before.edges[&other].data.attachments
         );
         assert_eq!(scene.store.notes(edge, 0).count(), 1);
         studio.undo_exactly_once(&before);
@@ -163,7 +162,7 @@ fn alt_merge_promotes_children_preserves_references_and_undoes_once() {
     );
     assert_eq!(merged.edges.len(), 1);
     assert_eq!(merged.edges[&link].source, RIGHT);
-    assert_eq!(merged.edges[&link].data, "Citation");
+    assert_eq!(merged.edges[&link].data.tag, "Citation");
     studio.undo_exactly_once(&graph);
 }
 
@@ -322,12 +321,17 @@ fn attach_to_label_or_wire_preserves_relation_and_undoes_once() {
             }
         ));
         let graph = scene.store.graph();
-        assert_eq!(graph.edges, before.edges);
-        let attachment = &graph.nodes[&relation.source].data.attachments[0];
-        assert_eq!(
-            (attachment.edge, attachment.slot, attachment.card),
-            (relation.id, slot, source)
-        );
+        let attachment = &graph.edges[&relation.id].data.attachments[0];
+        assert_eq!((attachment.slot, attachment.card), (slot, source));
+        let mut expected = before.clone();
+        expected
+            .edges
+            .get_mut(&relation.id)
+            .unwrap()
+            .data
+            .attachments
+            .push(attachment.clone());
+        assert_eq!(graph, &expected);
         assert!(scene.store.undo());
         assert_eq!(scene.store.graph(), &before);
         assert!(!scene.store.can_undo());
@@ -363,9 +367,7 @@ fn dragging_an_excerpt_onto_a_measured_relation_label_attaches_it() {
     studio.press(pos);
     let response = studio.step(vec![button(pos, false)]);
     assert!(response.drop_committed(), "{:?}", response.events);
-    let attachment = &studio.scene.store.graph().nodes[&edge.source]
-        .data
-        .attachments[0];
-    assert_eq!((attachment.edge, attachment.slot), (edge.id, Some(0)));
+    let attachment = &studio.scene.store.graph().edges[&edge.id].data.attachments[0];
+    assert_eq!(attachment.slot, Some(0));
     studio.undo_exactly_once(&before);
 }
