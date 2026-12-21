@@ -319,6 +319,24 @@ fn search_peek_restores_all_results_or_transfers_one_return_point() {
 }
 
 #[test]
+fn search_peek_preserves_shoal_positions() {
+    let mut studio = Studio::new();
+    studio.scene.canvas.reduce_motion = true;
+    studio.click_label("Shoal DAG", true);
+    let scene = &mut studio.scene;
+    assert_eq!(scene.layout_mode, StudyLayoutMode::Shoal);
+    scene.toggle_fold(ROOT);
+    scene.preview_result(OTHER);
+    assert_eq!(scene.peek, Some(OTHER));
+    let overrides = scene.canvas.engine.view().view_layout_overrides();
+    assert!(overrides.is_empty());
+    scene.cancel_peek();
+    let view = scene.canvas.engine.view();
+    assert!(view.view_layout_overrides().is_empty());
+    assert!(view.is_collapsed(ROOT));
+}
+
+#[test]
 fn typed_search_arrows_preview_and_enter_commits() {
     let mut studio = Studio::new();
     studio.click_label("Filter cards…", true);

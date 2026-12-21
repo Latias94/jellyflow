@@ -32,8 +32,8 @@ pub(super) struct KeyBatch {
 }
 
 impl StudyScene {
-    pub(super) fn route_keys(&mut self, ctx: &Context, ui: &Ui) -> (crate::input::Ime, KeyBatch) {
-        let ime = crate::input::ime(ctx);
+    pub(super) fn route_keys(&mut self, ctx: &Context, ui: &Ui) -> (ImeState, KeyBatch) {
+        let ime = jellyflow_egui::ime_state(ctx);
         let composing = ime.blocked;
         let canvas = ui.next_auto_id();
         let owns_keys = !composing

@@ -377,6 +377,108 @@ fn fragment_and_preview_follow_reachable_wires_and_long_chains() {
 }
 
 #[test]
+fn f2_reveals_a_shader_node_and_blur_commits_before_double_click_rename() {
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+
+    let ctx = Context::default();
+    let mut scene = ShaderScene::new();
+    scene.canvas.reduce_motion = true;
+    let mut time = 0.0;
+    let mut step = |scene: &mut ShaderScene, events, focus_canvas| {
+        time += 0.03;
+        ctx.run_ui(
+            RawInput {
+                events,
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1440., 900.))),
+                ..Default::default()
+            },
+            |ui| {
+                if focus_canvas {
+                    ctx.memory_mut(|m| m.request_focus(ui.next_auto_id()));
+                }
+                scene.ui_canvas(&ctx, ui);
+            },
+        )
+        .textures_delta
+        .clear();
+    };
+    for _ in 0..4 {
+        step(&mut scene, vec![], false);
+    }
+    let id = scene.color_ramp_node;
+    let rect = |scene: &ShaderScene| {
+        scene
+            .canvas
+            .engine
+            .view()
+            .node_rect(&scene.store, id)
+            .unwrap()
+    };
+    let center = rect(&scene).center().unwrap();
+    assert!(scene.canvas.center_on(center, 0.18, None));
+    scene.canvas.select_node(&scene.store, Some(id));
+    step(&mut scene, vec![], false);
+    step(
+        &mut scene,
+        vec![Event::Key {
+            key: Key::F2,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        true,
+    );
+    step(&mut scene, vec![], false);
+    assert_eq!(scene.canvas.editing_node(), Some(id));
+    assert!(scene.canvas.engine.viewport().zoom >= 1.);
+    step(&mut scene, vec![Event::Text(" Gradient".into())], false);
+
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let outside = pos2(8., 8.);
+    step(
+        &mut scene,
+        vec![Event::PointerMoved(outside), button(outside, true)],
+        false,
+    );
+    step(&mut scene, vec![button(outside, false)], false);
+    assert!(scene.rename.is_none());
+    assert!(
+        scene.store.graph().nodes[&id]
+            .data
+            .title
+            .contains("Gradient")
+    );
+
+    let node_rect = rect(&scene);
+    let at = scene
+        .canvas
+        .engine
+        .viewport()
+        .screen_point_for_canvas(CanvasPoint::new(
+            node_rect.center().unwrap().x,
+            node_rect.bottom() - 5.,
+        ))
+        .unwrap();
+    let point = pos2(at.x, at.y);
+    for _ in 0..2 {
+        step(
+            &mut scene,
+            vec![Event::PointerMoved(point), button(point, true)],
+            false,
+        );
+        step(&mut scene, vec![button(point, false)], false);
+    }
+    assert_eq!(scene.canvas.editing_node(), Some(id));
+}
+
+#[test]
 fn ime_candidate_enter_does_not_commit_shader_rename() {
     let ctx = Context::default();
     let mut scene = ShaderScene::new();

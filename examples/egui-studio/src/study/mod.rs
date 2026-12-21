@@ -29,14 +29,15 @@ use jellyflow::{
     ApplyOutcome, BranchLayoutMode, BranchSide, CanvasEvent, CanvasPoint, CanvasProfile,
     CanvasSize, CanvasView, DropCommitOutcome, DropIntent, DropMergeMode, DropPreview, DropRequest,
     Edge, EdgeKind, EdgeRoute, EditPhase, EditReconcile, EditSession, EmphasisMode, Graph,
-    GraphChange, GraphPolicy, GraphRevisions, GraphSource, GraphStore, HitTarget, Node,
-    NodeEmphasis, NodeId, NodeLod, NodeSizing, RevealOptions, TextDragPolicy, ViewSize,
+    GraphChange, GraphPolicy, GraphRevisions, GraphSource, GraphStore, HitTarget, LayoutSnapshot,
+    Node, NodeEmphasis, NodeId, NodeLod, NodeSizing, RevealOptions, TextDragPolicy, ViewSize,
     ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, ExternalDragPayload,
-    FlowCanvasCallbacks, FlowCanvasResponse, FlowCanvasState, GridStyle, MiniMapNodeStyle,
-    MiniMapNodeTarget, MiniMapPlacement, NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
+    FlowCanvasCallbacks, FlowCanvasResponse, FlowCanvasState, GridStyle, ImeState,
+    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement, MiniMapStyle, NodeRenderContext,
+    ScreenOverlay, SelectionOverlayContext,
 };
 use jellyflow_layout::{
     ContainerFitMode, ContainerFitOptions, GroupPadding, LayoutAlgorithm, LayoutApplyOptions,
@@ -205,7 +206,7 @@ impl StudyLayoutMode {
             Self::TopDown => BranchLayoutMode::TopDown,
             Self::Radial(options) => {
                 policy.layout_strategy = MindmapLayoutStrategy::Radial(options);
-                BranchLayoutMode::Bilateral
+                BranchLayoutMode::Radial
             }
             Self::Outline => BranchLayoutMode::IndentOutline,
             Self::Right | Self::Shoal => BranchLayoutMode::Right,
@@ -310,7 +311,7 @@ impl StudyScene {
             .with_minimap_size(vec2(160.0, 102.0));
         styles::apply_palette(&mut appearance, &theme.palette);
 
-        let mut profile = CanvasProfile::mindmap();
+        let mut profile = crate::canvas_profile(CanvasProfile::mindmap());
         profile.text = TextDragPolicy::SelectWhenSelected;
         profile.scene.structural_connectors = theme.structural_connector_mode();
         profile.drop.orientation = theme.skeleton.default_layout;
@@ -412,10 +413,6 @@ impl StudyScene {
         if self.topics {
             return;
         }
-        // Measure at native scale so minimum screen font sizes do not inflate tiny cards.
-        self.canvas
-            .engine
-            .set_viewport(jellyflow::ViewportTransform::default());
         self.theme_layout_pending = true;
     }
 

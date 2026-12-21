@@ -9,13 +9,13 @@ use jellyflow::{
     ConnectionEndpoint, DropCommitOutcome, DropIntent, DropRequest, Edge, EdgeAnchor, EdgeId,
     EdgeKind, EdgeMarkerKind, EdgeRoute, EditPhase, EditReconcile, EditSession, EmphasisMode,
     Graph, GraphChange, GraphPolicy, GraphSource, GraphStore, HandlePosition, HitTarget, Node,
-    NodeEmphasis, NodeId, NodeLod, NodeSizing, Port, PortCapacity, PortDirection, PortId, ToolMode,
-    ViewSize, ViewportTransition,
+    NodeEmphasis, NodeId, NodeLod, NodeSizing, Port, PortCapacity, PortDirection, PortId,
+    RevealOptions, RevealZoomPolicy, ToolMode, ViewSize, ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasTheme, EdgeHoverActionContext, EdgeStyle, EdgeStyleTarget, ExternalDragPayload,
     FlowCanvasCallbacks, FlowCanvasState, GridStyle, MiniMapNodeStyle, MiniMapNodeTarget,
-    MiniMapPlacement, NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
+    MiniMapPlacement, MiniMapStyle, NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
 };
 use jellyflow_layout::{
     ContainerFitGeometry, ContainerFitOptions, LayoutAlgorithm, LayoutApplyOptions, LayoutGeometry,
@@ -31,6 +31,7 @@ mod wgsl;
 use eval::{evaluate_shader, sample_ramp_rgb};
 use model::*;
 type SemanticKey = (jellyflow::DocumentKey, u64, u64);
+const SPHERE_SIZE: usize = 96;
 // Fractional zoom rounds egui's card margins and font metrics to screen pixels.
 const LAYOUT_EPSILON: f32 = 3.0;
 
@@ -97,6 +98,7 @@ pub struct ShaderScene {
     pub canvas: FlowCanvasState,
     pub animate_flow: bool,
     pub search_query: String,
+    pub(crate) search_focus_requested: bool,
     pub status: String,
     pub color_ramp_node: NodeId,
     cached_rev: SemanticKey,
@@ -117,8 +119,9 @@ impl ShaderScene {
             .with_theme(CanvasTheme::dark())
             .with_grid(GridStyle::Dots)
             .with_minimap(MiniMapPlacement::BottomRight)
+            .with_minimap_style(MiniMapStyle::floating_dark())
             .with_minimap_size(vec2(160.0, 96.0));
-        let mut profile = CanvasProfile::shader_graph();
+        let mut profile = crate::canvas_profile(CanvasProfile::shader_graph());
         profile.scene.compact_zoom = Some(0.48);
         profile.scene.overview_zoom = Some(0.24);
         profile.scene.include_unmeasured_offscreen = true;
@@ -133,6 +136,7 @@ impl ShaderScene {
             canvas,
             animate_flow: false,
             search_query: String::new(),
+            search_focus_requested: false,
             status: "PBR Shader Graph — Drag typed sockets, Mute nodes to bypass live in sphere & WGSL, drop nodes onto wires to splice, Ctrl+RightDrag to Knife Cut.".to_owned(),
             color_ramp_node,
             cached_rev: rev,
@@ -147,31 +151,28 @@ impl ShaderScene {
         }
     }
 
-    fn refresh_outputs(&mut self, ctx: &Context) {
+    fn refresh_outputs(&mut self, ctx: &Context) -> bool {
         let r = self.store.revisions();
         let rev = (self.store.document_key(), r.topology, r.content);
-        if rev == self.cached_rev && self.sphere_texture.is_some() {
-            return;
+        let changed = rev != self.cached_rev;
+        if !changed && self.sphere_texture.is_some() {
+            return false;
         }
-        if rev != self.cached_rev {
+        if changed {
             let (rgba, wgsl) = evaluate_shader(self.store.graph());
             self.sphere_rgba = rgba;
             self.cached_wgsl = wgsl;
             self.cached_rev = rev;
         }
-        {
-            let image = ColorImage::from_rgba_unmultiplied([40, 40], &self.sphere_rgba);
-            match &mut self.sphere_texture {
-                Some(tex) => tex.set(image, TextureOptions::NEAREST),
-                None => {
-                    self.sphere_texture = Some(ctx.load_texture(
-                        "jellyflow-pbr-sphere",
-                        image,
-                        TextureOptions::NEAREST,
-                    ));
-                }
+        let image = ColorImage::from_rgba_unmultiplied([SPHERE_SIZE; 2], &self.sphere_rgba);
+        match &mut self.sphere_texture {
+            Some(tex) => tex.set(image, TextureOptions::LINEAR),
+            None => {
+                self.sphere_texture =
+                    Some(ctx.load_texture("jellyflow-pbr-sphere", image, TextureOptions::LINEAR));
             }
         }
+        changed
     }
 
     fn refresh_search(&mut self) {
@@ -349,12 +350,12 @@ impl ShaderScene {
         (node, [in_port, out_port])
     }
 
-    fn spawn_math_node(&mut self, kind: ShaderKind, title: &str) {
+    fn spawn_math_node(&mut self, kind: ShaderKind, title: &str, position: Option<CanvasPoint>) {
         self.spawn_counter += 1;
-        let pos = CanvasPoint::new(
+        let pos = position.unwrap_or(CanvasPoint::new(
             420.0 + (self.spawn_counter % 4) as f32 * 30.0,
             260.0 + (self.spawn_counter % 3) as f32 * 24.0,
-        );
+        ));
         let (node, ports) = Self::make_math_node(kind, title, pos, None);
         let nid = node.id;
         if self.store.add_node_with_ports(node, ports).is_ok() {
@@ -539,6 +540,13 @@ impl ShaderScene {
     }
 
     fn start_rename(&mut self, node: NodeId) {
+        if self
+            .rename
+            .as_ref()
+            .is_some_and(|edit| edit.target() == node)
+        {
+            return;
+        }
         let engine = &self.canvas.engine;
         let lod = engine
             .profile()
@@ -550,13 +558,23 @@ impl ShaderScene {
                 n.data.kind,
                 ShaderKind::CommentGroup | ShaderKind::Reroute(_)
             )
-            && lod == NodeLod::Full
         {
+            let zoom_policy = if lod == NodeLod::Full {
+                RevealZoomPolicy::Preserve
+            } else {
+                RevealZoomPolicy::MinZoom(1.0)
+            };
             self.rename = Some(EditSession::new_pending(
                 self.store.document_key(),
                 node,
                 n.data.title.clone(),
             ));
+            self.canvas.reveal_node(
+                &self.store,
+                node,
+                RevealOptions::default().with_zoom_policy(zoom_policy),
+                None,
+            );
             self.canvas.set_editing_node(Some(node));
         }
     }

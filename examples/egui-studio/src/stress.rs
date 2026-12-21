@@ -7,7 +7,7 @@ use jellyflow::{
 };
 use jellyflow_egui::{
     CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks, FlowCanvasState, GridStyle,
-    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement, NodeRenderContext,
+    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement, MiniMapStyle, NodeRenderContext,
 };
 use jellyflow_layout::{
     GridOptions, LayoutAlgorithm, LayoutApplyOptions, LayoutRequest, LayoutSpacing, layout,
@@ -53,8 +53,9 @@ impl StressScene {
             .with_theme(CanvasTheme::dark())
             .with_grid(GridStyle::Dots)
             .with_minimap(MiniMapPlacement::BottomRight)
+            .with_minimap_style(MiniMapStyle::floating_dark())
             .with_minimap_size(vec2(170.0, 104.0));
-        let mut profile = CanvasProfile::workflow();
+        let mut profile = crate::canvas_profile(CanvasProfile::workflow());
         profile.camera.zoom_range = ZoomRange::new(0.04, profile.camera.zoom_range.max());
         profile.scene.compact_zoom = Some(0.55);
         profile.scene.overview_zoom = Some(0.26);
@@ -148,7 +149,11 @@ impl StressScene {
                 self.set_zoom_preset(0.16);
             }
             ui.separator();
-            if ui.button("Filter Cluster").clicked() {
+            let filter = self.filter_cluster.map_or_else(
+                || "Cluster: All".to_owned(),
+                |cluster| format!("Cluster #{cluster}"),
+            );
+            if ui.button(filter).clicked() {
                 let next = match self.filter_cluster {
                     None => Some(0),
                     Some(c) if c < 7 => Some(c + 1),
@@ -229,10 +234,16 @@ impl StressScene {
                 node.data.title, node.data.cluster
             ));
             let col = node.data.color();
-            let alpha = if nc.emphasis() == NodeEmphasis::Dimmed && !nc.item.selected {
+            let highlight = nc.item.selected || nc.item.hovered;
+            let alpha = if nc.emphasis() == NodeEmphasis::Dimmed && !highlight {
                 0.22
             } else {
                 1.0
+            };
+            let outline = if highlight {
+                Stroke::new(2.0, Color32::WHITE)
+            } else {
+                Stroke::new(1.0, col.gamma_multiply(alpha))
             };
             let size = vec2(
                 nc.item.screen_size.width.max(4.0),
@@ -244,13 +255,17 @@ impl StressScene {
                 NodeLod::Overview => {
                     ui.painter()
                         .rect_filled(rect, 2, col.gamma_multiply(alpha * 0.88));
+                    if highlight {
+                        ui.painter()
+                            .rect_stroke(rect, 2, outline, StrokeKind::Outside);
+                    }
                 }
                 NodeLod::Compact => {
                     ui.painter().rect(
                         rect,
                         4,
                         Color32::from_rgb(30, 35, 48).gamma_multiply(alpha),
-                        Stroke::new(1.0, col.gamma_multiply(alpha)),
+                        outline,
                         StrokeKind::Inside,
                     );
                     let pill = egui::Rect::from_min_size(
@@ -259,13 +274,15 @@ impl StressScene {
                     );
                     ui.painter().rect_filled(pill, 2, col.gamma_multiply(alpha));
                     if rect.height() >= 14.0 {
-                        ui.painter().text(
-                            pos2(rect.left() + 9.0, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            &node.data.title,
-                            FontId::proportional((rect.height() * 0.36).clamp(7.0, 10.0)),
-                            Color32::from_rgb(228, 234, 246).gamma_multiply(alpha),
-                        );
+                        ui.painter()
+                            .with_clip_rect(rect.shrink2(vec2(4.0, 0.0)))
+                            .text(
+                                pos2(rect.left() + 9.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                &node.data.title,
+                                FontId::proportional((rect.height() * 0.36).clamp(7.0, 10.0)),
+                                Color32::from_rgb(228, 234, 246).gamma_multiply(alpha),
+                            );
                     }
                 }
                 NodeLod::Full => {
@@ -274,15 +291,7 @@ impl StressScene {
                         rect,
                         6,
                         Color32::from_rgb(28, 33, 46).gamma_multiply(alpha),
-                        Stroke::new(
-                            if nc.item.selected { 2.0 } else { 1.0 },
-                            if nc.item.selected {
-                                Color32::WHITE
-                            } else {
-                                col
-                            }
-                            .gamma_multiply(alpha),
-                        ),
+                        outline,
                         StrokeKind::Inside,
                     );
                     let bar = egui::Rect::from_min_size(

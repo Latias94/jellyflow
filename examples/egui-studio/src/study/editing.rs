@@ -1,8 +1,8 @@
 use jellyflow::{ApplyOutcome, CanvasSize, EdgeRoute, NodeId, NodeSizing};
 use jellyflow_layout::LayoutGeometry;
 use jellyflow_mindmap::{
-    CollectorTarget, MindmapCommand, MindmapKeyIntent, PendingNodeSpec, apply_mindmap_command,
-    navigate_branch, sync_fold_compaction,
+    CollectorTarget, CompactionOptions, MindmapCommand, MindmapKeyIntent, PendingNodeSpec,
+    apply_mindmap_command, navigate_branch, sync_fold_compaction, toggle_fold_compacted,
 };
 
 use super::{StudyCard, StudyScene};
@@ -32,11 +32,27 @@ impl StudyScene {
     }
 
     pub(crate) fn toggle_fold(&mut self, node: NodeId) {
-        if self.canvas.toggle_view_collapsed(&self.store, node) {
-            if self.topics {
+        if self.layout_mode == super::StudyLayoutMode::Shoal {
+            self.canvas.toggle_view_collapsed(&self.store, node);
+            return;
+        }
+        let policy = self.policy();
+        self.canvas
+            .engine
+            .set_reduce_motion(self.canvas.reduce_motion);
+        match toggle_fold_compacted(
+            &self.store,
+            &mut self.canvas.engine,
+            &policy,
+            &mut self.layout_scratch,
+            node,
+            CompactionOptions::new(!self.canvas.reduce_motion),
+        ) {
+            Ok(true) if self.topics => {
                 self.changed_topic_folds.insert(node);
             }
-            self.refresh_fold_layout();
+            Err(error) => self.status = error.to_string(),
+            _ => {}
         }
     }
 
@@ -231,9 +247,7 @@ impl StudyScene {
                         self.reveal_node(id, false);
                     }
                 }
-                self.canvas
-                    .animate_layout_from_rect_snapshot(&before, &self.store);
-                self.refresh_fold_layout();
+                self.reflow_from_snapshot(&before);
                 return true;
             }
             Err(error) => self.status = error.to_string(),

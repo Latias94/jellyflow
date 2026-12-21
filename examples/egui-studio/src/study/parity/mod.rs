@@ -95,14 +95,26 @@ impl Studio {
         };
         self.time += 0.05;
         let mut response = None;
+        let mut events = Vec::new();
+        let mut changed = false;
+        let mut drop_handled = false;
         let mut output = self.ctx.run_ui(raw, |ui| {
             if toolbar {
                 self.scene.ui_toolbar(ui);
             }
-            response = Some(self.scene.render_canvas(&self.ctx, ui));
+            let mut pass = self.scene.render_canvas(&self.ctx, ui);
+            // Input effects can land in a pass discarded after a document edit.
+            events.append(&mut pass.events);
+            changed |= pass.changed;
+            drop_handled |= pass.drop_handled();
+            response = Some(pass);
         });
         output.textures_delta.clear();
-        (response.unwrap(), output)
+        let mut response = response.unwrap();
+        response.events = events;
+        response.changed = changed;
+        response.drop_handled = drop_handled;
+        (response, output)
     }
 
     fn click_label(&mut self, label: &str, toolbar: bool) -> egui::FullOutput {

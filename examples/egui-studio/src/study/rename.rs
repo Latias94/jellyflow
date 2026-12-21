@@ -10,7 +10,7 @@ pub(super) enum EditorState {
 }
 
 impl Rename {
-    pub(super) fn finish_ime(&mut self, ctx: &Context, id: egui::Id, ime: crate::input::Ime) {
+    pub(super) fn finish_ime(&mut self, ctx: &Context, id: egui::Id, ime: ImeState) {
         if ime.committed {
             // TextEdit applies the events in order and selects the entire final
             // preedit. Removing that range preserves every preceding commit,
@@ -148,7 +148,13 @@ impl StudyScene {
             self.status = "Enter a non-empty title.".into();
             return;
         }
-        let style = styles::node_style(&self.palette, &self.theme, &self.store, node);
+        let style = styles::node_style(
+            &self.palette,
+            &self.theme,
+            &self.store,
+            node,
+            self.policy().default_layout,
+        );
         let mut geometry = LayoutGeometry::sizes_from_view(self.canvas.engine.view());
         let old = styles::measure_card(painter, card, style, &geometry);
         let mut renamed = card.clone();
@@ -199,11 +205,8 @@ impl StudyScene {
             Ok(_) => {
                 self.rename = None;
                 self.canvas.set_editing_node(None);
-                self.canvas.engine.sync(&self.store);
-                self.refresh_fold_layout();
-                self.canvas
-                    .animate_layout_from_rect_snapshot(&before, &self.store);
                 self.status = "Renamed.".to_owned();
+                self.reflow_from_snapshot(&before);
             }
             Err(error) => {
                 self.suspend_rename();

@@ -3,7 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-mod input;
 mod mindmap;
 pub mod research;
 mod shader;
@@ -17,12 +16,22 @@ use shader::ShaderScene;
 use stress::StressScene;
 use study::StudyScene;
 
+const DEFAULT_STRESS_COUNT: usize = if cfg!(target_arch = "wasm32") {
+    2_000
+} else {
+    5_000
+};
+
 fn canvas_appearance() -> jellyflow_egui::CanvasAppearance {
-    let hit = egui::Vec2::splat(28.);
-    jellyflow_egui::CanvasAppearance::default()
-        .with_adornment_min_hit_size(hit)
-        .with_edge_label_min_hit_size(hit)
-        .with_host_part_min_hit_size(hit)
+    jellyflow_egui::CanvasAppearance::default().with_comfortable_hit_targets()
+}
+
+fn canvas_profile(mut profile: jellyflow::CanvasProfile) -> jellyflow::CanvasProfile {
+    profile.camera = profile
+        .camera
+        .with_pan_inertia(jellyflow::PanInertia::crisp())
+        .with_wheel_zoom_smoothing(0.10);
+    profile
 }
 
 fn fold_tooltip(ui: &Ui, view: &jellyflow::CanvasView, id: jellyflow::NodeId, rect: egui::Rect) {
@@ -97,7 +106,7 @@ impl CanvasMenu {
     }
 
     fn should_close(&self, ctx: &Context, source: &impl jellyflow::GraphSource) -> bool {
-        (!input::ime(ctx).blocked
+        (!jellyflow_egui::ime_state(ctx).blocked
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)))
             || !self.valid(source)
     }
@@ -151,6 +160,7 @@ impl StudioTab {
             Self::Study => "Study Workspace",
             Self::Research => "Research",
             Self::Shader => "PBR Shader Graph",
+            Self::Stress if DEFAULT_STRESS_COUNT == 2_000 => "2,000-Node Stress",
             Self::Stress => "5,000-Node Stress",
         }
     }
@@ -183,7 +193,7 @@ impl StudioApp {
             study: StudyScene::new(false),
             research: ResearchScene::new(&initial_hash),
             shader: ShaderScene::new(),
-            stress: StressScene::new(2_000),
+            stress: StressScene::new(DEFAULT_STRESS_COUNT),
             last_hash: initial_hash,
             embed_mode,
         }
@@ -225,7 +235,7 @@ impl eframe::App for StudioApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        let ime = input::ime(&ctx);
+        let ime = jellyflow_egui::ime_state(&ctx);
         // Sync with outer GitHub Pages `/demo/` scene switcher via `window.location.hash`.
         #[cfg(target_arch = "wasm32")]
         {
@@ -244,10 +254,9 @@ impl eframe::App for StudioApp {
 
         if self.active_tab == StudioTab::Shader
             && !ime.blocked
-            && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F))
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F))
         {
-            self.shader.status =
-                "Tip: type in the Find box in the toolbar to emphasize shader nodes.".to_owned();
+            self.shader.search_focus_requested = true;
         }
 
         Panel::top("jellyflow-studio-top").show(ui, |ui| {

@@ -103,7 +103,13 @@ fn prepare(scene: &mut StudyScene, ui: &Ui) {
     let store = StudyStore::new(diagram(scene.preset));
     let mut graph = store.graph().clone();
     for node in graph.nodes.values_mut() {
-        let style = styles::node_style(&scene.palette, &scene.theme, &store, node.id);
+        let style = styles::node_style(
+            &scene.palette,
+            &scene.theme,
+            &store,
+            node.id,
+            scene.policy().default_layout,
+        );
         let has_children = store
             .graph()
             .nodes
@@ -290,14 +296,15 @@ fn rasterize(
         let Primitive::Mesh(mesh) = item.primitive else {
             panic!("unexpected paint callback")
         };
-        let atlas = if mesh.texture_id == id {
-            &atlas
+        let (atlas, linear) = if mesh.texture_id == id {
+            (&atlas, false)
         } else {
-            let egui::ImageData::Color(texture) = &output.textures_delta.set[&mesh.texture_id]
-                .last()
-                .unwrap()
-                .image;
-            texture.as_ref()
+            let delta = output.textures_delta.set[&mesh.texture_id].last().unwrap();
+            let egui::ImageData::Color(texture) = &delta.image;
+            (
+                texture.as_ref(),
+                delta.options.magnification == egui::TextureFilter::Linear,
+            )
         };
         let clip = item.clip_rect.intersect(Rect::from_min_size(
             Pos2::ZERO,
@@ -322,10 +329,14 @@ fn rasterize(
                         continue;
                     }
                     let uv = a.uv.to_vec2() * u + b.uv.to_vec2() * v + c.uv.to_vec2() * w;
-                    let texel = atlas[(
-                        ((uv.x * atlas.width() as f32) as usize).min(atlas.width() - 1),
-                        ((uv.y * atlas.height() as f32) as usize).min(atlas.height() - 1),
-                    )];
+                    let texel = if linear {
+                        sample_linear(atlas, uv)
+                    } else {
+                        atlas[(
+                            ((uv.x * atlas.width() as f32) as usize).min(atlas.width() - 1),
+                            ((uv.y * atlas.height() as f32) as usize).min(atlas.height() - 1),
+                        )]
+                    };
                     let channel = |i: usize| {
                         let value = u * f32::from(a.color[i])
                             + v * f32::from(b.color[i])
@@ -344,12 +355,23 @@ fn rasterize(
     }
 }
 
+fn sample_linear(image: &egui::ColorImage, uv: egui::Vec2) -> Color32 {
+    let x = (uv.x * image.width() as f32 - 0.5).clamp(0., (image.width() - 1) as f32);
+    let y = (uv.y * image.height() as f32 - 0.5).clamp(0., (image.height() - 1) as f32);
+    let (left, right) = (x.floor() as usize, x.ceil() as usize);
+    let (top, bottom) = (y.floor() as usize, y.ceil() as usize);
+    let a = image[(left, top)].lerp_to_gamma(image[(right, top)], x.fract());
+    let b = image[(left, bottom)].lerp_to_gamma(image[(right, bottom)], x.fract());
+    a.lerp_to_gamma(b, y.fract())
+}
+
 #[test]
 fn studio_canvases_settle_and_capture() {
     use crate::research::ResearchScene;
     let dir = std::env::var_os("JELLYFLOW_CAPTURE_EGUI_DIR").map(std::path::PathBuf::from);
     const W: usize = 1440;
     const H: usize = 900;
+    const SETTLE_FRAMES: usize = 7;
     for slug in [
         "tree",
         "graph",
@@ -359,13 +381,26 @@ fn studio_canvases_settle_and_capture() {
         "study",
         "study-note",
         "mindmap",
+        "mindmap-radial",
         "shader",
+        "stress",
+        "stress-compact",
+        "stress-full",
     ] {
+        if dir.is_none() && slug.starts_with("stress") {
+            continue;
+        }
         let ctx = Context::default();
-        crate::apply_visuals(&ctx, slug == "shader");
+        crate::apply_visuals(&ctx, slug == "shader" || slug.starts_with("stress"));
         let mut mindmap = crate::mindmap::MindmapScene::new();
+        mindmap.editor.canvas.reduce_motion = slug == "mindmap-radial";
         let mut shader = crate::shader::ShaderScene::new();
         let mut study = StudyScene::new(false);
+        let mut stress = slug.starts_with("stress").then(|| {
+            let mut scene = crate::stress::StressScene::new(crate::DEFAULT_STRESS_COUNT);
+            scene.canvas.reduce_motion = true;
+            scene
+        });
         let mut annotated = None;
         if slug == "study-note" {
             let mut graph = study.store.graph().clone();
@@ -387,21 +422,62 @@ fn studio_canvases_settle_and_capture() {
         }
         let mut research = ResearchScene::new(&format!("#research/{slug}"));
         let mut output = egui::FullOutput::default();
-        for i in 0..7 {
+        let mut stress_hover = None;
+        let mut idle_repaint_delay = std::time::Duration::ZERO;
+        let frames = SETTLE_FRAMES + usize::from(stress.is_some());
+        for i in 0..frames {
+            if i == 2
+                && let Some(stress) = &mut stress
+            {
+                match slug {
+                    "stress-compact" => stress.set_zoom_preset(0.38),
+                    "stress-full" => stress.set_zoom_preset(1.0),
+                    _ => {}
+                }
+            }
+            let mut events = Vec::new();
+            if slug == "mindmap-radial" && (i == 2 || i == 3) {
+                let pos = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == "Radial" => {
+                            Some(text.pos + text.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        output.textures_delta.clear();
+                        panic!("Radial button missing from the toolbar");
+                    });
+                events.push(egui::Event::PointerMoved(pos));
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: i == 2,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            if let Some(point) = stress_hover {
+                events.push(egui::Event::PointerMoved(point));
+            }
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W as f32, H as f32))),
                 time: Some(i as f64 * 0.25),
+                events,
                 ..Default::default()
             };
             output.viewport_output.clear();
             output.append(ctx.run_ui(input, |ui| {
                 egui::Panel::top("toolbar").show(ui, |ui| {
-                    if slug == "mindmap" {
+                    if slug.starts_with("mindmap") {
                         mindmap.ui_toolbar(ui);
                     } else if slug == "shader" {
                         shader.ui_toolbar(ui);
                     } else if slug.starts_with("study") {
                         study.ui_toolbar(ui);
+                    } else if let Some(stress) = &mut stress {
+                        stress.ui_toolbar(ui);
                     } else {
                         research.ui_toolbar(ui);
                     }
@@ -414,17 +490,41 @@ fn studio_canvases_settle_and_capture() {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ui, |ui| {
-                        if slug == "mindmap" {
+                        if slug.starts_with("mindmap") {
                             mindmap.ui_canvas(&ctx, ui);
                         } else if slug == "shader" {
                             shader.ui_canvas(&ctx, ui);
                         } else if slug.starts_with("study") {
                             study.ui_canvas(&ctx, ui);
+                        } else if let Some(stress) = &mut stress {
+                            let canvas = ui.available_rect_before_wrap();
+                            stress.ui_canvas(ui);
+                            if i == SETTLE_FRAMES - 1 {
+                                let viewport = stress.canvas.engine.viewport();
+                                let view = stress.canvas.engine.view();
+                                stress_hover = stress
+                                    .store
+                                    .graph()
+                                    .nodes
+                                    .keys()
+                                    .filter_map(|&id| {
+                                        let center = view.node_rect(&stress.store, id)?.center()?;
+                                        let point = viewport.screen_point_for_canvas(center)?;
+                                        Some(canvas.min + vec2(point.x, point.y))
+                                    })
+                                    .min_by(|a, b| {
+                                        a.distance_sq(canvas.center())
+                                            .total_cmp(&b.distance_sq(canvas.center()))
+                                    });
+                            }
                         } else {
                             research.ui_canvas(ui);
                         }
                     });
             }));
+            if i == SETTLE_FRAMES - 1 {
+                idle_repaint_delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            }
         }
         if let Some(edge) = annotated {
             assert!(
@@ -456,13 +556,20 @@ fn studio_canvases_settle_and_capture() {
                 .unwrap();
         }
         output.textures_delta.clear();
-        assert!(
-            output.viewport_output[&egui::ViewportId::ROOT]
-                .repaint_delay
-                .as_secs_f32()
-                > 1.,
-            "{slug}"
-        );
+        if slug == "mindmap-radial" {
+            let editor = &mindmap.editor;
+            assert_eq!(editor.preset, Preset::Organic);
+            assert!(matches!(editor.layout_mode, StudyLayoutMode::Radial(_)));
+            assert!(
+                editor
+                    .store
+                    .graph()
+                    .nodes
+                    .keys()
+                    .all(|&id| { !editor.canvas.engine.view().has_structural_underline(id) })
+            );
+        }
+        assert!(idle_repaint_delay.as_secs_f32() > 1., "{slug}");
         if slug == "study" {
             assert!(!study.canvas.engine.needs_tick());
             let panel = study

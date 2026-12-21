@@ -89,8 +89,13 @@ impl MindmapScene {
             .nodes
             .values()
             .map(|node| {
-                let style =
-                    styles::node_style(&editor.palette, &editor.theme, &editor.store, node.id);
+                let style = styles::node_style(
+                    &editor.palette,
+                    &editor.theme,
+                    &editor.store,
+                    node.id,
+                    policy.default_layout,
+                );
                 let children = editor.canvas.engine.view().has_branch_children(node.id);
                 (
                     node.id,
@@ -105,14 +110,11 @@ impl MindmapScene {
             editor.status = error.to_string();
             return;
         }
-        editor.canvas.engine.sync(&editor.store);
-        editor.refresh_fold_layout();
         if self.initialized {
-            editor
-                .canvas
-                .animate_layout_from_rect_snapshot(&before, &editor.store);
+            editor.reflow_from_snapshot(&before);
             self.fit();
         } else {
+            editor.refresh_fold_layout();
             editor.store.clear_history();
             editor.reset_history();
             self.initialized = true;
@@ -215,6 +217,7 @@ impl MindmapScene {
                     branch.is_some(),
                     egui::Button::new(if folded { "Unfold" } else { "Fold" }),
                 )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
                 && let Some(node) = branch
             {

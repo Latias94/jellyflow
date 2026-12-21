@@ -37,7 +37,7 @@ impl ShaderScene {
                 self.canvas
                     .begin_external_drag(ExternalDragPayload::new("mul", "Multiply (f32)"));
             } else if mul_resp.clicked() {
-                self.spawn_math_node(ShaderKind::Multiply, "Multiply");
+                self.spawn_math_node(ShaderKind::Multiply, "Multiply", None);
             }
             let inv_resp = ui
                 .add(egui::Button::new("+ Inv").sense(Sense::click_and_drag()))
@@ -48,7 +48,7 @@ impl ShaderScene {
                 self.canvas
                     .begin_external_drag(ExternalDragPayload::new("inv", "One Minus (f32)"));
             } else if inv_resp.clicked() {
-                self.spawn_math_node(ShaderKind::Invert, "One Minus");
+                self.spawn_math_node(ShaderKind::Invert, "One Minus", None);
             }
             if ui.selectable_label(self.animate_flow, "Flow").clicked() {
                 self.animate_flow = !self.animate_flow;
@@ -78,10 +78,18 @@ impl ShaderScene {
                 }
             }
             ui.separator();
-            if ui.button("Undo").clicked() && self.store.undo() {
+            if ui
+                .add_enabled(self.store.can_undo(), egui::Button::new("Undo"))
+                .clicked()
+                && self.store.undo()
+            {
                 self.canvas.engine.sync(&self.store);
             }
-            if ui.button("Redo").clicked() && self.store.redo() {
+            if ui
+                .add_enabled(self.store.can_redo(), egui::Button::new("Redo"))
+                .clicked()
+                && self.store.redo()
+            {
                 self.canvas.engine.sync(&self.store);
             }
             if ui.button("Fit").clicked() {
@@ -91,14 +99,16 @@ impl ShaderScene {
             }
             ui.separator();
             ui.label("Find:");
-            if ui
-                .add(
-                    TextEdit::singleline(&mut self.search_query)
-                        .desired_width(110.0)
-                        .hint_text("Search nodes…"),
-                )
-                .changed()
-            {
+            let search = ui.add(
+                TextEdit::singleline(&mut self.search_query)
+                    .id_salt("shader-find")
+                    .desired_width(110.0)
+                    .hint_text("Search nodes…"),
+            );
+            if std::mem::take(&mut self.search_focus_requested) {
+                search.request_focus();
+            }
+            if search.changed() {
                 self.refresh_search();
             }
         });
@@ -173,12 +183,13 @@ impl ShaderScene {
     }
 
     pub fn ui_canvas(&mut self, ctx: &Context, ui: &mut Ui) {
-        let composing = crate::input::ime(ctx).blocked;
+        let composing = jellyflow_egui::ime_state(ctx).blocked;
         self.refresh_search();
         self.context_menu = self
             .context_menu
             .filter(|m| !m.should_close(ctx, &self.store));
-        self.refresh_outputs(ctx);
+        let (enter, escape) =
+            ctx.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
         let animate_flow = self.animate_flow;
         let rename = &mut self.rename;
         let mut rename_commit: Option<bool> = None;
@@ -219,28 +230,21 @@ impl ShaderScene {
                 let border = data.accent().gamma_multiply(alpha * 0.7);
                 ui.painter()
                     .rect(rect, 10, bg, Stroke::new(1.0, border), StrokeKind::Inside);
-                ui.painter().text(
-                    rect.left_top() + vec2(10.0 * zoom, 8.0 * zoom),
-                    Align2::LEFT_TOP,
-                    &data.title,
-                    FontId::proportional((11.0 * zoom).max(7.0)),
-                    Color32::from_rgb(212, 224, 244).gamma_multiply(alpha),
-                );
+                ui.painter()
+                    .with_clip_rect(rect.shrink2(vec2(4.0, 0.0)))
+                    .text(
+                        rect.left_top() + vec2(10.0 * zoom, 8.0 * zoom),
+                        Align2::LEFT_TOP,
+                        &data.title,
+                        FontId::proportional((11.0 * zoom).max(7.0)),
+                        Color32::from_rgb(212, 224, 244).gamma_multiply(alpha),
+                    );
                 return;
             }
 
             if let ShaderKind::Reroute(ty) = data.kind {
                 let d = (18.0 * zoom).max(10.0);
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(d), Sense::hover());
-                ui.painter().circle(
-                    rect.center(),
-                    d * 0.45,
-                    ty.color().gamma_multiply(alpha),
-                    Stroke::new(
-                        if nc.item.selected { 2.0 } else { 1.2 },
-                        Color32::WHITE.gamma_multiply(alpha),
-                    ),
-                );
                 let reroute_id = nc.item.id;
                 let ports: Vec<(PortId, HandlePosition)> = g
                     .ports
@@ -257,9 +261,24 @@ impl ShaderScene {
                         )
                     })
                     .collect();
+                let mut hovered = false;
                 for (pid, side) in ports {
+                    hovered |= nc.is_port_hovered(pid);
                     nc.track_port(ui, pid, side, rect);
                 }
+                ui.painter().circle(
+                    rect.center(),
+                    d * if hovered { 0.5 } else { 0.45 },
+                    ty.color().gamma_multiply(alpha),
+                    Stroke::new(
+                        if nc.item.selected || hovered {
+                            2.0
+                        } else {
+                            1.2
+                        },
+                        Color32::WHITE.gamma_multiply(alpha),
+                    ),
+                );
                 return;
             }
 
@@ -292,13 +311,15 @@ impl ShaderScene {
                     );
                     ui.painter()
                         .rect_filled(pill, 2, data.accent().gamma_multiply(alpha));
-                    ui.painter().text(
-                        pos2(rect.left() + 11.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        &data.title,
-                        FontId::proportional((rect.height() * 0.34).clamp(7.0, 10.0)),
-                        Color32::from_rgb(230, 236, 246).gamma_multiply(alpha),
-                    );
+                    ui.painter()
+                        .with_clip_rect(rect.shrink2(vec2(4.0, 0.0)))
+                        .text(
+                            pos2(rect.left() + 11.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &data.title,
+                            FontId::proportional((rect.height() * 0.34).clamp(7.0, 10.0)),
+                            Color32::from_rgb(230, 236, 246).gamma_multiply(alpha),
+                        );
                 }
                 NodeLod::Full => {
                     let mut inputs: Vec<(u16, PortId, String, PortType)> = Vec::new();
@@ -348,8 +369,14 @@ impl ShaderScene {
                                         && let Some(session) =
                                             rename.as_mut().filter(|s| s.target() == nc.id())
                                     {
+                                        let id = egui::Id::unique((
+                                            "shader-rename",
+                                            session.document(),
+                                            nc.id(),
+                                        ));
                                         let edit = ui.add(
                                             TextEdit::singleline(session.draft_mut())
+                                                .id(id)
                                                 .font(FontId::proportional((11.0 * zoom).max(9.5)))
                                                 .desired_width(ui.available_width()),
                                         );
@@ -359,11 +386,13 @@ impl ShaderScene {
                                             if session.phase() == EditPhase::Pending {
                                                 edit.request_focus();
                                                 session.promote_active();
-                                            } else if composing && edit.lost_focus() {
+                                            } else if composing
+                                                && edit.lost_focus()
+                                                && (enter || escape)
+                                            {
                                                 edit.request_focus();
-                                            } else if !composing && edit.lost_focus() {
-                                                rename_commit =
-                                                    Some(ui.input(|i| i.key_pressed(Key::Enter)));
+                                            } else if !composing && (escape || !edit.has_focus()) {
+                                                rename_commit = Some(!escape);
                                             }
                                         }
                                     } else {
@@ -439,23 +468,7 @@ impl ShaderScene {
                                     vec2(ui.available_width(), (11.0 * zoom).max(5.0)),
                                     Sense::hover(),
                                 );
-                                let steps = 12;
-                                let seg_w = strip.width() / steps as f32;
-                                for i in 0..steps {
-                                    let t = i as f32 / (steps - 1) as f32;
-                                    let rgb = sample_ramp_rgb(t, data.param_a, data.param_b);
-                                    let c = Color32::from_rgb(
-                                        (rgb[0] * 255.0) as u8,
-                                        (rgb[1] * 255.0) as u8,
-                                        (rgb[2] * 255.0) as u8,
-                                    )
-                                    .gamma_multiply(alpha);
-                                    let r = Rect::from_min_size(
-                                        pos2(strip.left() + i as f32 * seg_w, strip.top()),
-                                        vec2(seg_w + 0.5, strip.height()),
-                                    );
-                                    ui.painter().rect_filled(r, 1, c);
-                                }
+                                paint_ramp(ui.painter(), strip, data, alpha);
                             }
                         });
                 }
@@ -520,7 +533,17 @@ impl ShaderScene {
                 .graph()
                 .nodes
                 .get(&target.node)
-                .map(|n| MiniMapNodeStyle::default().with_fill(n.data.accent()))
+                .map(|n| {
+                    let accent = n.data.accent();
+                    let style = MiniMapNodeStyle::default();
+                    if n.data.kind == ShaderKind::CommentGroup {
+                        style
+                            .with_fill(accent.gamma_multiply(0.18))
+                            .with_border(accent.gamma_multiply(0.40))
+                    } else {
+                        style.with_fill(accent)
+                    }
+                })
                 .unwrap_or_default()
         };
 
@@ -589,7 +612,8 @@ impl ShaderScene {
                     egui::Button::new(RichText::new("+").strong().color(Color32::WHITE))
                         .fill(Color32::from_rgb(28, 36, 54))
                         .stroke(Stroke::new(1.0, Color32::from_rgb(88, 178, 224)))
-                        .corner_radius(11),
+                        .corner_radius(11)
+                        .min_size(vec2(22., 22.)),
                 )
                 .on_hover_text("Insert Reroute knot")
                 .clicked()
@@ -602,7 +626,7 @@ impl ShaderScene {
         callbacks.edge_style = Some(&mut edge_style);
         callbacks.minimap_style = Some(&mut minimap_style);
         callbacks.on_drop_handler(&mut handle_drop);
-        callbacks.selection_overlay = Some(ScreenOverlay::new(vec2(250.0, 30.0), &mut sel_overlay));
+        callbacks.selection_overlay = Some(ScreenOverlay::new(vec2(288.0, 34.0), &mut sel_overlay));
         callbacks.edge_hover_action = Some(ScreenOverlay::new(vec2(24.0, 24.0), &mut edge_hover));
 
         let resp = self.canvas.show(ui, &mut self.store, &mut callbacks);
@@ -625,14 +649,18 @@ impl ShaderScene {
             self.canvas.select_node(&self.store, Some(id));
             self.status = format!("Added {}.", self.store.graph().nodes[&id].data.title);
         }
-        if let Some(commit) = rename_commit {
-            self.commit_rename(commit);
-            if commit || ctx.input(|i| i.key_pressed(Key::Escape)) {
-                resp.response.request_focus();
+        let unmounted = !editor_mounted || self.canvas.editing_node().is_none();
+        if let Some(commit) = rename_commit
+            .or_else(|| (!composing && unmounted && self.rename.is_some()).then_some(!escape))
+        {
+            if commit && ctx.input(|i| i.pointer.any_down()) {
+                self.canvas.set_editing_node(None);
+            } else {
+                self.commit_rename(commit);
+                if escape || enter {
+                    resp.response.request_focus();
+                }
             }
-            ctx.request_repaint();
-        } else if !composing && !editor_mounted && self.rename.is_some() {
-            self.commit_rename(false);
         }
         if let Some(eid) = insert_reroute {
             self.insert_reroute_on_edge(eid);
@@ -664,7 +692,9 @@ impl ShaderScene {
         }
         for ev in &resp.events {
             match ev {
-                CanvasEvent::EditRequested(node) => self.start_rename(*node),
+                CanvasEvent::EditRequested(node) | CanvasEvent::NodeDoubleClicked { node, .. } => {
+                    self.start_rename(*node);
+                }
                 CanvasEvent::EdgeDoubleClicked { edge, .. } => self.insert_reroute_on_edge(*edge),
                 CanvasEvent::DropCommitted { preview, .. }
                     if matches!(preview.intent, DropIntent::SpliceEdge { .. }) =>
@@ -683,13 +713,17 @@ impl ShaderScene {
         self.context_menu = self.context_menu.filter(|m| m.valid(&self.store));
         if let Some(crate::CanvasMenu { request: menu, pos }) = self.context_menu {
             let mut close = false;
+            let target = match menu.target {
+                HitTarget::Port(port) => HitTarget::Node(self.store.graph().ports[&port].node),
+                target => target,
+            };
             egui::Area::new(ui.make_persistent_id("shader-context-menu"))
                 .order(Order::Foreground)
                 .fixed_pos(pos)
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_min_width(150.0);
-                        match menu.target {
+                        match target {
                             HitTarget::Node(nid)
                             | HitTarget::Resize(nid, _)
                             | HitTarget::Connect(nid, _) => {
@@ -728,11 +762,19 @@ impl ShaderScene {
                             }
                             _ => {
                                 if ui.button("+ Multiply Node").clicked() {
-                                    self.spawn_math_node(ShaderKind::Multiply, "Multiply");
+                                    self.spawn_math_node(
+                                        ShaderKind::Multiply,
+                                        "Multiply",
+                                        Some(menu.canvas_pos),
+                                    );
                                     close = true;
                                 }
                                 if ui.button("+ One Minus Node").clicked() {
-                                    self.spawn_math_node(ShaderKind::Invert, "One Minus");
+                                    self.spawn_math_node(
+                                        ShaderKind::Invert,
+                                        "One Minus",
+                                        Some(menu.canvas_pos),
+                                    );
                                     close = true;
                                 }
                                 if ui.button("Auto Layout (Shoal DAG)").clicked() {
@@ -751,7 +793,12 @@ impl ShaderScene {
             }
         }
         self.refresh_search();
-        self.refresh_outputs(ctx);
+        self.canvas
+            .sync_host_mutations(ctx, &self.store, "Update shader canvas");
+        if self.refresh_outputs(ctx) {
+            ctx.request_discard("Update shader inspector");
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -760,6 +807,39 @@ enum ShaderOverlayAction {
     Lock(Vec<NodeId>, bool),
     Dissolve(NodeId),
     Rename(NodeId),
+}
+
+fn paint_ramp(p: &egui::Painter, rect: Rect, data: &ShaderNode, alpha: f32) {
+    let radius = (rect.height() * 0.5)
+        .min(rect.width() * 0.5)
+        .min(4.0)
+        .floor();
+    let mut mesh = egui::Mesh::default();
+    const SEGMENTS: u32 = 48;
+    for i in 0..=SEGMENTS {
+        let t = i as f32 / SEGMENTS as f32;
+        let x = rect.left() + rect.width() * t;
+        let distance = (x - rect.left()).min(rect.right() - x);
+        let curve = (radius - distance).max(0.0);
+        let inset = radius - (radius * radius - curve * curve).max(0.0).sqrt();
+        let [r, g, b] = sample_ramp_rgb(t, data.param_a, data.param_b);
+        let color = Color32::from_rgb((r * 255.) as u8, (g * 255.) as u8, (b * 255.) as u8)
+            .gamma_multiply(alpha);
+        mesh.colored_vertex(pos2(x, rect.top() + inset), color);
+        mesh.colored_vertex(pos2(x, rect.bottom() - inset), color);
+        if i > 0 {
+            let current = 2 * i;
+            mesh.add_triangle(current - 2, current, current - 1);
+            mesh.add_triangle(current - 1, current, current + 1);
+        }
+    }
+    p.add(egui::Shape::mesh(mesh));
+    p.rect_stroke(
+        rect,
+        radius as u8,
+        Stroke::new(1., Color32::from_black_alpha(75).gamma_multiply(alpha)),
+        StrokeKind::Inside,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -774,18 +854,18 @@ fn paint_socket(
     alpha: f32,
 ) {
     let compat = nc.port_compatibility(port_id);
+    let hovered = compat.is_none() && nc.is_port_hovered(port_id);
     let sock_alpha = if compat == Some(false) {
         alpha * 0.25
     } else {
         alpha
     };
-    let d = if compat == Some(true) {
-        (11.5 * zoom).max(6.0)
-    } else {
-        (9.0 * zoom).max(5.0)
-    };
+    let d = (9.0 * zoom).max(5.0);
+    let highlighted = compat == Some(true) || hovered;
     let dot_stroke = if compat == Some(true) {
         Stroke::new(1.8, Color32::WHITE)
+    } else if hovered {
+        Stroke::new(1.4, Color32::WHITE.gamma_multiply(0.8))
     } else {
         Stroke::new(1.0, Color32::from_rgb(16, 20, 28))
     };
@@ -793,7 +873,7 @@ fn paint_socket(
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(d), Sense::hover());
     ui.painter().circle(
         rect.center(),
-        d * 0.45,
+        d * if highlighted { 0.56 } else { 0.45 },
         ty.color().gamma_multiply(sock_alpha),
         dot_stroke,
     );

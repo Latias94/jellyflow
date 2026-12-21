@@ -12,6 +12,7 @@ use jellyflow::{
     AdornmentPlacement, CanvasEvent, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, Edge,
     EdgeAnchor, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph, GraphStore, HandlePosition, Node,
     NodeEmphasis, NodeId, NodeLayer, TextDragPolicy, ViewInsets, ViewPoint, ViewRect, ViewSize,
+    ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasPaintContext, CanvasPaintLayer, CanvasTheme, EdgeLabelContext, EdgeStyle,
@@ -156,7 +157,7 @@ impl ResearchScene {
             ui.separator();
             let d = &mut self.diagrams[self.active as usize];
             if ui.button("Fit View").clicked() {
-                d.fit = true;
+                d.fit = Some(Some(ViewportTransition::SPRING));
             }
             if ui.button("Reset").clicked() {
                 *d = self.active.build();
@@ -202,6 +203,8 @@ impl ResearchScene {
         ui.push_id(self.active.slug(), |ui| {
             if let Some(node) = d.show(ui) {
                 self.review.fold(d, node);
+                d.canvas
+                    .sync_host_mutations(ui.ctx(), &d.store, "Update research canvas");
             }
         });
     }
@@ -288,7 +291,8 @@ enum Hud {
 struct Diagram {
     store: Store,
     canvas: FlowCanvasState,
-    fit: bool,
+    // A pending fit carries a transition only when it should animate.
+    fit: Option<Option<ViewportTransition>>,
     guides: bool,
     filters: Vec<(&'static str, EmphasisMode)>,
     filter: usize,
@@ -300,7 +304,7 @@ struct Diagram {
     prepare: Option<fn(&mut Diagram, &Painter)>,
     adorn: Option<Ornament>,
     hud: Option<Hud>,
-    timeline: Option<timeline::Axis>,
+    timeline: Option<jellyflow_layout::TimelineGeometry>,
     excerpt: Option<tree::Excerpt>,
 }
 
@@ -313,14 +317,15 @@ impl Diagram {
             .set_edge_drop_mode(jellyflow::EdgeDropMode::Disabled);
         profile.scene.show_bend_handles = false;
         profile.scene.show_reconnect_knobs = false;
-        let mut canvas = FlowCanvasState::new(profile).with_appearance(crate::canvas_appearance());
+        let mut canvas = FlowCanvasState::new(crate::canvas_profile(profile))
+            .with_appearance(crate::canvas_appearance());
         canvas.appearance.theme = CanvasTheme::light();
         canvas.appearance.theme.grid = Color32::from_gray(219);
         canvas.appearance.theme.grid_major = Color32::from_gray(202);
         Self {
             store: Store::new(graph),
             canvas,
-            fit: true,
+            fit: Some(None),
             guides: true,
             filters: vec![],
             filter: 0,
@@ -347,11 +352,14 @@ impl Diagram {
         if !size.is_positive_finite() {
             return None;
         }
+        self.canvas
+            .engine
+            .set_reduce_motion(self.canvas.reduce_motion);
         if let Some(prepare) = self.prepare.take() {
             prepare(self, ui.painter());
         }
         let editing = tree::before_canvas(self, ui);
-        let blocked = crate::input::ime(ui.ctx()).blocked;
+        let blocked = jellyflow_egui::ime_state(ui.ctx()).blocked;
         if !blocked
             && self.canvas.is_camera_preview_active()
             && ui.input_mut(|i| {
@@ -371,6 +379,7 @@ impl Diagram {
                 self.set_filter(0);
             } else {
                 self.canvas.set_focus_root(&self.store, None);
+                tree::reflow(self, false);
             }
         }
         let hud = self.hud.as_mut().map(|kind| {
@@ -391,7 +400,7 @@ impl Diagram {
                 rect.translate(ui.available_rect_before_wrap().min.to_vec2()),
             )
         });
-        if self.fit {
+        if let Some(transition) = self.fit {
             let engine = &mut self.canvas.engine;
             engine.sync(&self.store);
             if let Some(mut rect) = engine.view().content_bounds(&self.store, false) {
@@ -408,8 +417,8 @@ impl Diagram {
                 if hud.is_some() {
                     insets.bottom = 68.;
                 }
-                engine.fit_bounds_with_insets(rect, size, insets, None);
-                self.fit = false;
+                engine.fit_bounds_with_insets(rect, size, insets, transition);
+                self.fit = None;
             }
         }
         let mut edit = None;
@@ -419,7 +428,7 @@ impl Diagram {
             let z = nc.zoom;
             let mut extent = nc.rect.size();
             let report = node.kind == "report";
-            if report && !nc.item.accepts_canonical_measurement() {
+            if report && !nc.item.shows_full_detail() {
                 ui.allocate_exact_size(extent, Sense::hover());
                 let p = ui.painter().with_clip_rect(nc.rect);
                 surface(&p, nc.rect, z, node.data.accent, false);
@@ -432,7 +441,7 @@ impl Diagram {
                 );
                 return;
             }
-            if report {
+            if report && !nc.item.resizing && !nc.item.animating_size {
                 extent.y = tree::report_height(ui.painter(), &node.data.detail, z);
             }
             let (rect, _) = ui.allocate_exact_size(extent, Sense::hover());
@@ -444,10 +453,15 @@ impl Diagram {
                 edit = Some(nc.id());
             }
             let p = ui.painter();
-            if !node.is_container && (nc.item.selected || nc.item.hovered) {
+            if !node.is_container && node.kind != "claim" && (nc.item.selected || nc.item.hovered) {
+                let radius = if node.kind == "theme" && self.excerpt.is_some() {
+                    ((rect.height() + 4.) * 0.5).min(255.) as u8
+                } else {
+                    (10. * z + 2.).round().min(255.) as u8
+                };
                 p.rect_stroke(
                     rect.expand(2.),
-                    9,
+                    radius,
                     Stroke::new(if nc.item.selected { 2. } else { 1. }, node.data.accent),
                     StrokeKind::Outside,
                 );
@@ -493,7 +507,7 @@ impl Diagram {
             } else if active {
                 p.hline(
                     ctx.rect.x_range(),
-                    ctx.rect.bottom(),
+                    ctx.rect.bottom() - 0.5,
                     Stroke::new(1., color),
                 );
             }
@@ -510,13 +524,15 @@ impl Diagram {
         let mut adorn = |s: &Store, c: &NodeAdornmentContext, a: &mut NodeAdornments<'_>| {
             if let Some(draw) = self.adorn {
                 draw(&painter, s, c, a);
-                if c.is_slot_hovered(tree::FOLD) && c.item.accepts_canonical_measurement() {
+                if c.is_slot_hovered(tree::FOLD) && c.item.accepts_adornments() {
+                    let center = if s.graph().nodes[&c.item.id].kind == "claim" {
+                        c.node_rect.right_bottom()
+                    } else {
+                        c.node_rect.right_center()
+                    };
                     hovered_fold = Some((
                         c.item.id,
-                        Rect::from_center_size(
-                            c.node_rect.right_center(),
-                            Vec2::splat((24. * c.zoom).max(22.)),
-                        ),
+                        Rect::from_center_size(center, Vec2::splat((24. * c.zoom).max(22.))),
                     ));
                 }
             }
@@ -559,12 +575,14 @@ impl Diagram {
                     )
                 })
             {
-                tree::reflow(self);
+                tree::reflow(self, true);
             }
             tree::update(self, ui.ctx(), edit);
-            if editing {
-                return None;
-            }
+        }
+        self.canvas
+            .sync_host_mutations(ui.ctx(), &self.store, "Update research canvas");
+        if editing {
+            return None;
         }
         response.events.into_iter().find_map(|event| match event {
             CanvasEvent::NodeAdornmentClicked {
@@ -605,25 +623,58 @@ fn body(
     );
     job.halign = egui::Align::Center;
     let galley = ui.painter().layout_job(job);
+    selectable_galley(ui, nc, r, galley);
+}
+
+fn selectable_galley(
+    ui: &mut Ui,
+    nc: &mut NodeRenderContext<'_>,
+    r: Rect,
+    galley: std::sync::Arc<egui::Galley>,
+) {
     let rect = Rect::from_center_size(r.center(), galley.size());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     nc.selectable_text(&mut child, galley);
 }
 
-// Shrink a single line only if the current font metrics exceed its box.
-fn line(p: &Painter, r: Rect, text: &str, size: f32, color: Color32) {
-    if text.is_empty() || !r.is_positive() {
-        return;
-    }
-    let mut g = p.layout_no_wrap(text.to_owned(), FontId::proportional(size), color);
-    if g.size().x > r.width() {
-        g = p.layout_no_wrap(
+fn line_galley(
+    p: &Painter,
+    r: Rect,
+    text: &str,
+    size: f32,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let galley = p.layout_no_wrap(text.to_owned(), FontId::proportional(size), color);
+    if galley.size().x > r.width() {
+        p.layout_no_wrap(
             text.to_owned(),
-            FontId::proportional(size * r.width() / g.size().x),
+            FontId::proportional(size * r.width() / galley.size().x),
             color,
-        );
+        )
+    } else {
+        galley
     }
-    p.galley(r.center() - g.size() * 0.5, g, color);
+}
+
+fn line(p: &Painter, r: Rect, text: &str, size: f32, color: Color32) {
+    if !text.is_empty() && r.is_positive() {
+        let galley = line_galley(p, r, text, size, color);
+        p.galley(r.center() - galley.size() * 0.5, galley, color);
+    }
+}
+
+fn selectable_line(
+    ui: &mut Ui,
+    nc: &mut NodeRenderContext<'_>,
+    r: Rect,
+    text: &str,
+    size: f32,
+    color: Color32,
+) {
+    if !text.is_empty() && r.is_positive() {
+        let galley = line_galley(ui.painter(), r, text, size, color);
+        selectable_galley(ui, nc, r, galley);
+    }
 }
 
 fn surface(p: &Painter, r: Rect, z: f32, color: Color32, featured: bool) {
@@ -764,7 +815,7 @@ mod tests {
             let graph = d.store.graph();
             graph.validate().unwrap();
             assert!(graph.nodes.len() >= 10);
-            assert!(!d.fit && !d.canvas.engine.needs_tick());
+            assert!(d.fit.is_none() && !d.canvas.engine.needs_tick());
             assert!(d.canvas.engine.hit_plan().is_some());
             for n in graph.nodes.values() {
                 if let Some(parent) = n.container {
