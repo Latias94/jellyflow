@@ -18,8 +18,7 @@ use gpui_kit::{
 };
 use jellyflow::{
     ApplyOutcome, CanvasInput, CanvasPoint, CanvasProfile, CanvasView, ChangeBatch, EdgePathAnchor,
-    InputContext, ModifiersState, PanInertia, PointerButton, PointerSample, ToolMode, ViewPoint,
-    ViewSize,
+    InputContext, ModifiersState, PointerButton, PointerSample, ToolMode, ViewPoint, ViewSize,
 };
 use jellyflow_gpui_kit::{
     CanvasAppearance, CanvasTheme, FlowCanvas, MiniMapNodeStyle, edge_hover_action_renderer,
@@ -116,11 +115,7 @@ impl ShaderGraphWorkspace {
                     })
             });
 
-        let mut profile = CanvasProfile::shader_graph();
-        profile.camera = profile
-            .camera
-            .with_pan_inertia(PanInertia::crisp())
-            .with_wheel_zoom_smoothing(0.10);
+        let mut profile = CanvasProfile::shader_graph().with_fluid_camera();
         profile.bindings.context_menu = true;
         profile.scene.compact_zoom = Some(0.48);
         profile.scene.overview_zoom = Some(0.24);

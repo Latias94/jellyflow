@@ -86,23 +86,15 @@ pub fn build_study_card_renderer(
                 && node.container.is_none()
                 && node.branch_summary.is_none()
                 && !node.is_container;
-            let mut palette = store.palette.borrow_mut();
             let (mut style, _) = theme.resolve_node_style_in_layout(
                 store,
-                &mut palette,
+                &mut store.palette.borrow_mut(),
                 item.id,
                 Some(layout.mode.orientation()),
             );
-            let underline = if node.branch_summary.is_some()
-                && style.underlined
-                && !item.has_structural_underline
-            {
-                theme
-                    .resolve_node_style_for_node(store, &mut palette, item.id)
-                    .1
-            } else {
-                None
-            };
+            let underline = node
+                .branch_summary
+                .and_then(|_| style.fallback_underline_width_px(item.has_structural_underline));
             let is_study_cards = style.shape == NodeShape::Card
                 && theme.skeleton.branch.color_mode == jellyflow_mindmap::BranchColorMode::ByDepth;
             if is_study_cards {

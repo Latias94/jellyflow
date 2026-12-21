@@ -19,8 +19,8 @@ use gpui_kit::{
 use jellyflow::{
     AdornmentPlacement, CanvasEvent, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, Edge,
     EdgeLabelPlacement, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph, GraphStore, Node,
-    NodeEmphasis, NodeId, NodeLayer, PanInertia, RevealOptions, RevealTarget, ViewEdgeId,
-    ViewPoint, ViewRect, ViewSize,
+    NodeEmphasis, NodeId, NodeLayer, RevealOptions, RevealTarget, ViewEdgeId, ViewPoint, ViewRect,
+    ViewSize,
 };
 use jellyflow_gpui_kit::{
     CanvasAppearance, CanvasPaintContext, CanvasPaintLayer, EdgeStyle, EdgeStyleTarget, FlowCanvas,
@@ -115,10 +115,7 @@ impl WorkspaceKind {
         p.scene.overview_zoom = Some(0.16);
         p.scene.lod_hysteresis = 0.04;
         p.scene.keep_selected_full_lod = true;
-        p.camera = p
-            .camera
-            .with_pan_inertia(PanInertia::crisp())
-            .with_wheel_zoom_smoothing(0.10);
+        p = p.with_fluid_camera();
         let (top, bottom) = match self {
             ArgumentFlow => (56., 78.),
             GenealogyTimeline => (54., 68.),

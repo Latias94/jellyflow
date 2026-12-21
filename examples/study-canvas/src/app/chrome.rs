@@ -274,10 +274,11 @@ impl StudyCanvasWorkspace {
                         let style = layout
                             .preset
                             .theme
-                            .resolve_node_style_for_node(
+                            .resolve_node_style_in_layout(
                                 &tx.as_source(),
                                 &mut Default::default(),
                                 node,
+                                Some(layout.mode.orientation()),
                             )
                             .0;
                         geometry.node_sizes.insert(
