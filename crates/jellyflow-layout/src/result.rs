@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use jellyflow::{
     BranchSide, CanvasPoint, CanvasRect, CanvasSize, DerivedEdgeRoute, EdgeId, EdgeLabelPlacement,
-    EdgeRoute, GraphChange, GraphSource, NodeId, NodeSizing,
+    EdgeRoute, GraphChange, GraphSource, NodeFacts, NodeId, NodeSizing,
 };
 
 use crate::containers::{ProposedNode, ProposedNodes, carry_collapsed_members, fit_frames};
@@ -220,15 +220,16 @@ impl LayoutResult {
 
     /// Extracts placed node positions for view-local layout overrides without mutating the document.
     ///
-    /// Preserves pinned and anchor nodes at their current positions and propagates collapsed
-    /// container deltas to hidden members so hosts can project any layout result non-destructively
-    /// into a `CanvasEngine` view.
+    /// Preserves pinned and anchor nodes at their current positions, including when hidden in a
+    /// collapsed container. Other moved headers carry their hidden members into the view layout.
     #[must_use]
     pub fn to_view_positions<S: GraphSource + ?Sized>(
         &self,
         source: &S,
     ) -> BTreeMap<NodeId, CanvasPoint> {
-        let proposed = self.proposed_nodes(source);
+        let mut proposed = self.proposed_nodes(source);
+        let geometry = self.container_fit.as_ref().map(|(geometry, _)| geometry);
+        self.keep_constrained_headers(source, &mut proposed, geometry);
         let mut moves = Vec::new();
         for (&id, placed) in &proposed {
             let Some(node) = source.node(id) else {
@@ -244,34 +245,8 @@ impl LayoutResult {
                 moves.push((id, placed.pos));
             }
         }
-        if !moves.is_empty() {
-            let geometry = self.container_fit.as_ref().map(|(geometry, _)| geometry);
-            if carry_collapsed_members(
-                source,
-                &mut moves,
-                |id| {
-                    self.collapsed_containers.contains_key(&id)
-                        || geometry.is_some_and(|geometry| {
-                            source
-                                .node(id)
-                                .is_some_and(|node| geometry.is_container_collapsed(&node))
-                        })
-                },
-                |node| {
-                    node.hidden
-                        || self
-                            .visible_nodes
-                            .as_ref()
-                            .or_else(|| {
-                                geometry.and_then(|geometry| geometry.visible_nodes.as_ref())
-                            })
-                            .is_none_or(|nodes| !nodes.contains(&node.id))
-                },
-            )
-            .is_none()
-            {
-                return BTreeMap::new();
-            }
+        if self.carry_members(source, &mut moves, geometry).is_none() {
+            return BTreeMap::new();
         }
         let mut positions: BTreeMap<NodeId, CanvasPoint> = proposed
             .into_iter()
@@ -325,6 +300,8 @@ impl LayoutResult {
         } else {
             None
         };
+        let fit_geometry = fit.map(|(geometry, _)| geometry);
+        self.keep_constrained_headers(source, &mut proposed, fit_geometry);
         let fitted = fit.map_or_else(BTreeMap::new, |(geometry, fit)| {
             let merged;
             let geometry = if self
@@ -402,30 +379,9 @@ impl LayoutResult {
             }
         }
         if !moves.is_empty() {
-            let geometry = fit.map(|(geometry, _)| geometry);
-            if carry_collapsed_members(
-                source,
-                &mut moves,
-                |id| {
-                    self.collapsed_containers.contains_key(&id)
-                        || geometry.is_some_and(|geometry| {
-                            source
-                                .node(id)
-                                .is_some_and(|node| geometry.is_container_collapsed(&node))
-                        })
-                },
-                |node| {
-                    node.hidden
-                        || self
-                            .visible_nodes
-                            .as_ref()
-                            .or_else(|| {
-                                geometry.and_then(|geometry| geometry.visible_nodes.as_ref())
-                            })
-                            .is_none_or(|nodes| !nodes.contains(&node.id))
-                },
-            )
-            .is_none()
+            if self
+                .carry_members(source, &mut moves, fit_geometry)
+                .is_none()
             {
                 return Vec::new();
             }
@@ -470,6 +426,61 @@ impl LayoutResult {
             }
         }
         changes
+    }
+
+    fn keep_constrained_headers<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        proposed: &mut ProposedNodes,
+        geometry: Option<&LayoutGeometry>,
+    ) {
+        let mut visited = HashSet::new();
+        for id in self.pinned_nodes.iter().copied().chain(self.anchor_node) {
+            let mut parent = source
+                .node(id)
+                .filter(|node| self.is_hidden_member(node, geometry))
+                .and_then(|node| node.container);
+            while let Some(id) = parent.filter(|&id| visited.insert(id)) {
+                let Some(owner) = source.node(id) else { break };
+                if let Some(placed) = proposed.get_mut(&id)
+                    && (self.collapsed_containers.contains_key(&id)
+                        || geometry.is_some_and(|geometry| geometry.is_container_collapsed(&owner)))
+                {
+                    placed.pos = owner.pos;
+                }
+                parent = owner.container;
+            }
+        }
+    }
+
+    fn carry_members<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        moves: &mut Vec<(NodeId, CanvasPoint)>,
+        geometry: Option<&LayoutGeometry>,
+    ) -> Option<()> {
+        carry_collapsed_members(
+            source,
+            moves,
+            |id| {
+                self.collapsed_containers.contains_key(&id)
+                    || geometry.is_some_and(|geometry| {
+                        source
+                            .node(id)
+                            .is_some_and(|node| geometry.is_container_collapsed(&node))
+                    })
+            },
+            |node| self.is_hidden_member(node, geometry),
+        )
+    }
+
+    fn is_hidden_member(&self, node: &NodeFacts<'_>, geometry: Option<&LayoutGeometry>) -> bool {
+        node.hidden
+            || self
+                .visible_nodes
+                .as_ref()
+                .or_else(|| geometry.and_then(|geometry| geometry.visible_nodes.as_ref()))
+                .is_none_or(|nodes| !nodes.contains(&node.id))
     }
 
     pub(crate) fn proposed_nodes<S: GraphSource + ?Sized>(&self, source: &S) -> ProposedNodes {

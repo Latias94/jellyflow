@@ -519,8 +519,16 @@ fn place_groups(
     let mut member_bounds = vec![None; groups.len()];
     for (card, &parent) in cards.iter().zip(&membership.cards) {
         if let Some(parent) = parent {
-            let rect = rect_at_center(placements.nodes[&card.id], card.size)
+            let mut rect = rect_at_center(placements.nodes[&card.id], card.size)
                 .ok_or(LayoutError::InvalidNodeGeometry(card.id))?;
+            if card.extent == jellyflow::NodeExtent::Container
+                && let Some(expanded) = card.expanded_size
+            {
+                rect.size = expanded;
+                if !rect.is_positive_finite() {
+                    return Err(LayoutError::InvalidNodeGeometry(card.id));
+                }
+            }
             add_bounds(&mut member_bounds[parent], rect)?;
         }
     }

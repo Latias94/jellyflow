@@ -79,6 +79,10 @@ impl GraphSource for Counted<'_> {
         self.children.set(self.children.get() + 1);
         self.source.for_each_branch_child(parent, f);
     }
+    fn for_each_container_child(&self, parent: NodeId, f: &mut dyn FnMut(NodeId)) {
+        assert!(self.caps.container_children);
+        self.source.for_each_container_child(parent, f);
+    }
     fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
         self.edge_lookups.set(self.edge_lookups.get() + 1);
         self.source.edge(id)
@@ -117,12 +121,19 @@ fn scoped_edge_projection_discovers_hidden_members_without_inventing_flow_parent
         .with_id(NodeId::from_u64(1))
         .with_container_collapsed(true),
     );
-    let hidden = graph.add_node(card(2).with_container(frame));
+    let nested = graph.add_node(
+        card(5)
+            .with_is_container(true)
+            .with_container(frame)
+            .with_container_collapsed(true),
+    );
+    let hidden = graph.add_node(card(2).with_container(nested));
     let other_hidden = graph.add_node(card(3).with_container(frame));
     let outside = graph.add_node(card(4));
     let edge = graph.add_edge(Edge::between_nodes(hidden, outside).with_id(EdgeId::from_u64(1)));
     graph.add_edge(Edge::between_nodes(hidden, other_hidden));
     graph.add_edge(Edge::between_nodes(frame, other_hidden));
+    graph.add_edge(Edge::between_nodes(hidden, hidden));
     let native_loop =
         graph.add_edge(Edge::between_nodes(frame, frame).with_id(EdgeId::from_u64(2)));
     let store = GraphStore::new(graph);
@@ -134,12 +145,15 @@ fn scoped_edge_projection_discovers_hidden_members_without_inventing_flow_parent
         .with_visible_nodes([frame, outside])
         .with_collapsed_containers(geometry.collapsed_containers.clone())
         .with_endpoint_proxies(geometry.endpoint_proxies.clone());
+    let document = LayoutGeometry::default();
     for source in [store.graph() as &dyn GraphSource, &store] {
-        for geometry in [&geometry, &manual] {
+        for geometry in [&geometry, &manual, &document] {
             for scope in [
+                LayoutScope::All,
                 LayoutScope::nodes([frame, outside]),
                 LayoutScope::Branches(vec![frame, outside]),
             ] {
+                let scoped = !matches!(scope, LayoutScope::All);
                 let request = LayoutRequest::tree(TreeMode::Right)
                     .with_geometry(geometry.clone())
                     .with_scope(scope);
@@ -171,9 +185,9 @@ fn scoped_edge_projection_discovers_hidden_members_without_inventing_flow_parent
                     .find(|route| route.edge == edge)
                     .unwrap();
                 assert_eq!(route.points, [centers[&frame], centers[&outside]]);
-                if counted.caps.node_edges {
+                if scoped && counted.caps.node_edges {
                     assert_eq!(counted.edge_scans.get(), 0);
-                    assert_eq!(counted.incident.get(), 4);
+                    assert_eq!(counted.incident.get(), 5);
                 }
             }
         }

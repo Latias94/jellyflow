@@ -143,6 +143,214 @@ fn a_collapsed_layout_move_carries_each_nested_member_once() {
 }
 
 #[test]
+fn a_pinned_or_anchored_hidden_member_holds_the_collapsed_header_in_place() {
+    let (mut store, mut view, outer, [nested, member, hidden]) = folded_fixture();
+    store.set_container_collapsed(outer, true).unwrap();
+    let free = NodeId::from_u64(70);
+    store.add_node(card(900., 800.).with_id(free)).unwrap();
+    view.sync_graph(&store);
+    for geometry in [
+        LayoutGeometry::default(),
+        LayoutGeometry::from_view(&store, &view),
+    ] {
+        for constraints in [
+            LayoutConstraints::default().with_pinned_nodes([member]),
+            LayoutConstraints::default().with_anchor_node(member),
+        ] {
+            let result = layout(
+                &store,
+                &LayoutRequest::tree(TreeMode::Right)
+                    .with_geometry(geometry.clone())
+                    .with_constraints(constraints),
+            )
+            .unwrap();
+            let positions = result.to_view_positions(&store);
+            assert_eq!(positions[&outer], node_pos(&store, outer));
+            for id in [nested, member, hidden] {
+                assert!(!positions.contains_key(&id));
+            }
+            assert_ne!(positions[&free], node_pos(&store, free));
+            let changes = result.into_changes(&store, &LayoutApplyOptions::geometry());
+            let [change] = changes.as_slice() else {
+                panic!("{changes:?}");
+            };
+            assert_eq!(moves(change), &[(free, positions[&free])]);
+        }
+    }
+}
+
+#[cfg(feature = "force")]
+#[test]
+fn force_fits_a_parent_around_the_expanded_size_of_a_constrained_fold() {
+    for extent in [NodeExtent::Container, NodeExtent::Unbounded] {
+        let mut graph: Graph = Graph::new();
+        let outer = graph.add_node(frame(0., 0., 900., 700.));
+        let inner = graph.add_node(
+            frame(300., 260., EXPANDED.width, EXPANDED.height)
+                .with_origin((0.5, 0.5))
+                .with_container(outer)
+                .with_container_collapsed(true)
+                .with_extent(extent),
+        );
+        graph.add_node(card(240., 210.).with_container(inner));
+        let mut store = GraphStore::new(graph);
+        let request = LayoutRequest::force().with_constraints(
+            LayoutConstraints::default().with_group_padding(GroupPadding::all(12.)),
+        );
+        let result = layout(&store, &request).unwrap();
+        let placed = |id| result.nodes.iter().find(|node| node.node == id).unwrap();
+        assert_eq!(placed(inner).size, CanvasSize::new(EXPANDED.width, 44.));
+        let expected_height = if extent == NodeExtent::Container {
+            EXPANDED.height
+        } else {
+            44.
+        };
+        assert_eq!(
+            placed(outer).size,
+            CanvasSize::new(EXPANDED.width + 24., expected_height + 24.)
+        );
+        store
+            .apply_changes(&result.into_changes(&store, &LayoutApplyOptions::geometry()))
+            .unwrap();
+        if extent == NodeExtent::Container {
+            store.set_container_collapsed(inner, false).unwrap();
+            let mut view = CanvasView::new();
+            view.sync_graph(&store);
+            let expanded = view.node_rect(&store, inner).unwrap();
+            assert_eq!(expanded.size, EXPANDED);
+            assert!(
+                view.node_rect(&store, outer)
+                    .unwrap()
+                    .contains_rect(expanded)
+            );
+        }
+    }
+}
+
+#[test]
+fn ordinary_nodes_with_container_members_use_their_folded_header() {
+    let mut graph: Graph = Graph::new();
+    let parent = graph.add_node(
+        card(300., 260.)
+            .with_origin((0.5, 0.5))
+            .with_fixed_size(EXPANDED),
+    );
+    let child = graph.add_node(card(240., 210.).with_container(parent));
+    let mut store = GraphStore::new(graph);
+    let mut view = CanvasView::new();
+    assert!(view.toggle_view_container_collapsed(&store, parent));
+    assert!(view.set_collapsed_container_size(&store, parent, Some(HEADER)));
+    let view_geometry = LayoutGeometry::from_view(&store, &view);
+    store.set_container_collapsed(parent, true).unwrap();
+    let facts = store.node(parent).unwrap();
+    assert!(!facts.is_container);
+    for (geometry, header_size) in [
+        (view_geometry, HEADER),
+        (
+            LayoutGeometry::default(),
+            CanvasSize::new(EXPANDED.width, 44.),
+        ),
+    ] {
+        assert!(geometry.is_container_collapsed(&facts));
+        let request = LayoutRequest::freeform()
+            .with_geometry(geometry)
+            .with_constraints(LayoutConstraints::default().with_anchor_node(parent));
+        let result = layout(&store, &request).unwrap();
+        assert!(result.nodes.iter().all(|placement| placement.node != child));
+        assert_eq!(result.nodes.len(), 1);
+        assert_eq!(
+            result.bounds,
+            Some(CanvasRect::new(CanvasPoint::new(180., 170.), header_size))
+        );
+        assert!(result.solved_containers.is_empty());
+    }
+    assert!(view.toggle_view_container_collapsed(&store, parent));
+    assert!(!LayoutGeometry::from_view(&store, &view).is_container_collapsed(&facts));
+}
+
+#[test]
+fn document_folds_proxy_both_cross_container_endpoints_to_the_outermost_headers() {
+    let mut graph: Graph = Graph::new();
+    let left = graph.add_node(frame(300., 200., 240., 180.).with_container_collapsed(true));
+    let nested = graph.add_node(
+        frame(320., 240., 120., 100.)
+            .with_container(left)
+            .with_container_collapsed(true),
+    );
+    let member = graph.add_node(card(340., 270.).with_container(nested));
+    let right = graph.add_node(frame(700., 200., 200., 180.).with_container_collapsed(true));
+    let other = graph.add_node(card(740., 270.).with_container(right));
+    let cross = graph.add_edge(Edge::between_nodes(member, other));
+    graph.add_edge(Edge::between_nodes(member, nested));
+    graph.add_edge(Edge::between_nodes(member, member));
+    let native_loop = graph.add_edge(Edge::between_nodes(left, left));
+    let store = GraphStore::new(graph);
+    for source in [store.graph() as &dyn GraphSource, &store] {
+        let mut view = CanvasView::new();
+        view.sync_graph(source);
+        for geometry in [
+            LayoutGeometry::default(),
+            LayoutGeometry::from_view(source, &view),
+        ] {
+            for request in [
+                LayoutRequest::tree(TreeMode::Right),
+                LayoutRequest::radial(),
+                LayoutRequest::freeform(),
+                #[cfg(feature = "shoal")]
+                LayoutRequest::shoal(),
+                #[cfg(feature = "shoal")]
+                LayoutRequest::grid(),
+                #[cfg(feature = "dagre")]
+                LayoutRequest::dagre(),
+                #[cfg(feature = "force")]
+                LayoutRequest::force(),
+            ] {
+                let result = layout(source, &request.with_geometry(geometry.clone())).unwrap();
+                assert_eq!(
+                    result
+                        .nodes
+                        .iter()
+                        .map(|placement| placement.node)
+                        .collect::<BTreeSet<_>>(),
+                    BTreeSet::from([left, right])
+                );
+                assert_eq!(
+                    result
+                        .edge_routes
+                        .iter()
+                        .map(|route| route.edge)
+                        .collect::<BTreeSet<_>>(),
+                    BTreeSet::from([cross, native_loop])
+                );
+                let route = result
+                    .edge_routes
+                    .iter()
+                    .find(|route| route.edge == cross)
+                    .unwrap();
+                assert!(route.points.len() >= 2);
+                assert!(route.points.iter().all(|point| point.is_finite()));
+            }
+        }
+        #[cfg(feature = "shoal")]
+        {
+            let document = jellyflow_layout::route_edges(
+                source,
+                &jellyflow_layout::EdgeRouteRequest::new([cross]),
+            )
+            .unwrap();
+            let measured = jellyflow_layout::route_edges(
+                source,
+                &jellyflow_layout::EdgeRouteRequest::new([cross])
+                    .with_geometry(LayoutGeometry::from_view(source, &view)),
+            )
+            .unwrap();
+            assert_eq!(document.routes.len(), 1);
+            assert_eq!(document, measured);
+        }
+    }
+}
+
+#[test]
 fn fitting_treats_folded_frames_as_leaves_and_protects_constrained_expanded_bounds() {
     let fit = ContainerFitOptions::new(
         ContainerFitMode::Tight,

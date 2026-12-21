@@ -12,7 +12,6 @@ use crate::flextree::dense_len;
 use crate::projection::{
     Centers, ContainerVisibility, CoordinateFrame, Placements, Point64, PortConstraint,
     PreparedEdge, PreparedInput, Route64, checked_f32, checked_point, resolve_node_rect,
-    visit_nodes,
 };
 use crate::work::WorkBudget;
 use crate::{
@@ -483,7 +482,8 @@ pub(crate) fn route_edges<S: GraphSource + ?Sized>(
     let mut work = WorkBudget::new(request.budget.max_work_steps);
     let mut cards = HashMap::new();
     let mut obstacles = Vec::new();
-    visit_nodes(
+    let mut visibility = ContainerVisibility::default();
+    visibility.visit_nodes(
         source,
         geometry.visible_nodes.as_ref(),
         geometry,
@@ -509,7 +509,6 @@ pub(crate) fn route_edges<S: GraphSource + ?Sized>(
     let separation = f64::from(request.separation);
     let mut jobs = Vec::new();
     let mut seen = HashSet::new();
-    let mut visibility = ContainerVisibility::default();
     for &id in &request.edges {
         work.charge(1)?;
         let Some(edge) = source
@@ -518,7 +517,8 @@ pub(crate) fn route_edges<S: GraphSource + ?Sized>(
         else {
             continue;
         };
-        let Some((from, to)) = geometry.edge_endpoints(edge.source, edge.target) else {
+        let Some((from, to)) = visibility.edge_endpoints(source, &edge, geometry, &mut work)?
+        else {
             continue;
         };
         let Some(start_box) =
