@@ -73,58 +73,58 @@ pub struct TimelineGeometry {
 }
 
 impl TimelineGeometry {
-    /// Interpolate between the centers of adjacent ticks. Times outside the
-    /// dated range return the corresponding axis bound.
+    /// Interpolate between strictly increasing tick starts, independently of card widths.
+    /// Tick times round-trip exactly. Times outside the dated range return
+    /// the corresponding axis bound.
     pub fn coord_for_time(&self, time: f64) -> Option<f32> {
         if !time.is_finite() {
             return None;
         }
-        let i = self.tick_spans.partition_point(|tick| tick.time < time);
-        let Some(next) = self.tick_spans.get(i) else {
-            return self.tick_spans.last().map(|_| self.axis_bounds.1);
+        let tick_index = self.ticks.partition_point(|&(tick, _)| tick < time);
+        let Some(&(next_time, next_coord)) = self.ticks.get(tick_index) else {
+            return self.ticks.last().map(|_| self.axis_bounds.1);
         };
-        if time == next.time {
-            return Some(next.center());
+        if time == next_time {
+            return Some(next_coord);
         }
-        if i == 0 {
+        if tick_index == 0 {
             return Some(self.axis_bounds.0);
         }
-        let prev = self.tick_spans[i - 1];
-        let elapsed = next.time - prev.time;
+        let (prev_time, prev_coord) = self.ticks[tick_index - 1];
+        let elapsed = next_time - prev_time;
         let fraction = if elapsed.is_finite() {
-            (time - prev.time) / elapsed
+            (time - prev_time) / elapsed
         } else {
-            // Finite times on opposite sides of zero can have an overflowing difference.
-            (time * 0.5 - prev.time * 0.5) / (next.time * 0.5 - prev.time * 0.5)
+            (time * 0.5 - prev_time * 0.5) / (next_time * 0.5 - prev_time * 0.5)
         };
-        let start = f64::from(prev.center());
-        Some((start + (f64::from(next.center()) - start) * fraction) as f32)
+        let start = f64::from(prev_coord);
+        let coord = (start + (f64::from(next_coord) - start) * fraction) as f32;
+        Some(coord.min(next_coord))
     }
 
-    /// Interpolate time between tick centers and clamp at the first and last ticks.
-    /// If a linear scale overlaps columns and several segments cross the coordinate,
-    /// use the earliest crossing within those bounds.
+    /// Invert the tick-start interpolation, clamping at the first and last ticks.
     pub fn time_for_coord(&self, coord: f32) -> Option<f64> {
         if !coord.is_finite() {
             return None;
         }
-        let first = self.tick_spans.first()?;
-        let last = self.tick_spans.last()?;
-        if coord <= first.center() {
-            return Some(first.time);
+        let tick_index = self.ticks.partition_point(|&(_, tick)| tick < coord);
+        let Some(&(next_time, next_coord)) = self.ticks.get(tick_index) else {
+            return self.ticks.last().map(|&(time, _)| time);
+        };
+        if coord == next_coord || tick_index == 0 {
+            return Some(next_time);
         }
-        if coord >= last.center() {
-            return Some(last.time);
-        }
-        // Compressed ticks are ordered along the axis, but a linear scale can
-        // place a narrow tick's center before that of a preceding wide tick.
-        let pair = self
-            .tick_spans
-            .windows(2)
-            .find(|pair| coord <= pair[1].center())?;
-        let start = f64::from(pair[0].center());
-        let fraction = (f64::from(coord) - start) / (f64::from(pair[1].center()) - start);
-        Some(pair[0].time * (1.0 - fraction) + pair[1].time * fraction)
+        let (prev_time, prev_coord) = self.ticks[tick_index - 1];
+        let start = f64::from(prev_coord);
+        let fraction = (f64::from(coord) - start) / (f64::from(next_coord) - start);
+        let elapsed = next_time - prev_time;
+        let time = if elapsed.is_finite() {
+            prev_time + elapsed * fraction
+        } else {
+            let start = prev_time * 0.5;
+            (start + (next_time * 0.5 - start) * fraction) * 2.0
+        };
+        Some(time.min(next_time))
     }
 
     /// Return the divider leading into the first tick at or after `time`.
@@ -145,14 +145,14 @@ impl TimelineGeometry {
             return Some(
                 self.lanes
                     .first()
-                    .map_or(self.axis_bounds.1, |lane| self.axis.edges(lane.rect).2),
+                    .map_or(self.axis_bounds.1, |lane| self.axis.edges(lane.rect).2)
+                    .max(self.tick_spans[i - 1].start),
             );
         }
-        Some(
-            self.tick_spans[i - 1]
-                .end
-                .midpoint(self.tick_spans[i].start),
-        )
+        let next = self.tick_spans[i].start;
+        // Use the gap midpoint when there is room, or the next start for
+        // overlapping columns. Each divider stays between consecutive starts.
+        Some(self.tick_spans[i - 1].end.min(next).midpoint(next))
     }
 }
 
@@ -717,11 +717,11 @@ mod tests {
             assert_eq!(geo.coord_for_time(51.), Some(geo.axis_bounds.1));
             assert_eq!(
                 geo.coord_for_time(15.),
-                Some(first.center().midpoint(second.center()))
+                Some(first.start.midpoint(second.start))
             );
             for tick in &geo.tick_spans {
-                assert_eq!(geo.coord_for_time(tick.time), Some(tick.center()));
-                assert_eq!(geo.time_for_coord(tick.center()), Some(tick.time));
+                assert_eq!(geo.coord_for_time(tick.time), Some(tick.start));
+                assert_eq!(geo.time_for_coord(tick.start), Some(tick.time));
             }
             for time in [12.5, 15., 17.5, 27.5, 35., 42.5] {
                 let coord = geo.coord_for_time(time).unwrap();
@@ -736,6 +736,77 @@ mod tests {
     }
 
     #[test]
+    fn wide_then_narrow_cards_across_lanes_keep_time_queries_monotonic() {
+        for axis in [TimelineAxis::Horizontal, TimelineAxis::Vertical] {
+            for scale in [
+                TimelineScale::Linear {
+                    pixels_per_unit: 1.,
+                    min_step_px: 0.,
+                    max_gap_px: None,
+                },
+                TimelineScale::Compressed,
+            ] {
+                let mut graph: Graph = Graph::new();
+                let nodes = [100., 10., 10.].map(|length| {
+                    let (width, height) = axis.orient(length, 20.);
+                    graph.add_node(
+                        Node::new("card", CanvasPoint::default(), ())
+                            .with_fixed_size(CanvasSize::new(width as f32, height as f32)),
+                    )
+                });
+                let options = TimelineOptions::default()
+                    .with_axis(axis)
+                    .with_scale(scale)
+                    .with_lane_padding(CanvasSize::new(0., 0.))
+                    .with_margin(CanvasSize::new(0., 0.))
+                    .with_items(nodes.into_iter().enumerate().map(|(index, node)| {
+                        TimelineItemSpec::new(node, index, Point(index as f64 * 10.))
+                    }));
+                let geometry = layout(&graph, &LayoutRequest::timeline(options))
+                    .unwrap()
+                    .timeline
+                    .unwrap();
+                assert_eq!(
+                    geometry
+                        .tick_spans
+                        .iter()
+                        .map(|span| span.width())
+                        .collect::<Vec<_>>(),
+                    [100., 10., 10.]
+                );
+                if matches!(scale, TimelineScale::Linear { .. }) {
+                    assert_eq!(
+                        geometry
+                            .tick_spans
+                            .iter()
+                            .map(|span| span.center())
+                            .collect::<Vec<_>>(),
+                        [50., 15., 25.]
+                    );
+                }
+                let mut previous_coord = f32::NEG_INFINITY;
+                let mut previous_divider = f32::NEG_INFINITY;
+                for step in 0..=8 {
+                    let time = f64::from(step) * 2.5;
+                    let coord = geometry.coord_for_time(time).unwrap();
+                    let divider = geometry.divider_before_time(time).unwrap();
+                    assert!(coord > previous_coord, "{axis:?} {scale:?} at {time}");
+                    assert!(divider >= previous_divider, "{axis:?} {scale:?} at {time}");
+                    assert!((geometry.time_for_coord(coord).unwrap() - time).abs() < 1e-5);
+                    previous_coord = coord;
+                    previous_divider = divider;
+                }
+                for time in [0., 10., 20.] {
+                    assert_eq!(
+                        geometry.time_for_coord(geometry.coord_for_time(time).unwrap()),
+                        Some(time)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn timeline_queries_need_a_dated_tick() {
         let mut graph: Graph = Graph::new();
         graph.add_node(Node::new("undated", CanvasPoint::default(), ()));
@@ -745,6 +816,38 @@ mod tests {
         assert_eq!(geo.coord_for_time(0.), None);
         assert_eq!(geo.time_for_coord(0.), None);
         assert_eq!(geo.divider_before_time(0.), None);
+    }
+
+    #[test]
+    fn time_queries_stay_finite_across_an_overflowing_time_difference() {
+        let mut graph: Graph = Graph::new();
+        let node = graph.add_node(Node::new("card", CanvasPoint::default(), ()));
+        let options = TimelineOptions::default()
+            .with_scale(TimelineScale::Linear {
+                pixels_per_unit: 1.,
+                min_step_px: 0.,
+                max_gap_px: Some(64.),
+            })
+            .with_items([TimelineItemSpec::new(
+                node,
+                0,
+                Span {
+                    start: -f64::MAX,
+                    end: f64::MAX,
+                },
+            )]);
+        let geometry = layout(&graph, &LayoutRequest::timeline(options))
+            .unwrap()
+            .timeline
+            .unwrap();
+        let mut previous = f32::NEG_INFINITY;
+        for fraction in [-1., -0.5, 0., 0.5, 1.] {
+            let coord = geometry.coord_for_time(f64::MAX * fraction).unwrap();
+            let time = geometry.time_for_coord(coord).unwrap();
+            assert!(coord.is_finite() && coord > previous);
+            assert!((time / f64::MAX - fraction).abs() < 1e-14);
+            previous = coord;
+        }
     }
 
     #[test]

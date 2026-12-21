@@ -46,6 +46,14 @@ preview and commit. Once a card is measured, pass `LayoutGeometry::sizes_from_vi
 independent root positions and resolves automatic bilateral placements on the document. Manual
 offsets, subtree modes and explicit wing locks participate in the same undo entry as topology.
 
+`MindmapPolicy::layout` and `MindmapSkeleton::layout` each use a single `MindmapLayout` to select
+the solver and direction together. Use
+`with_layout` to choose a layout and `MindmapPolicy::sync_profile` to synchronize drop orientation.
+`ReflowPolicy::KeepRoot` preserves roots by default and honors explicit resize-command anchors.
+`KeepEditedNode` pins the focal card for a full solve, and `LocalSlackFirst` first tries eligible
+single-card inserts and resizes without disturbing unrelated branches. Explicit tidy commands
+always solve in full with roots fixed.
+
 ## Canvas and outline hosts
 
 - Pass `plan_ghost_slot` and `handle_mindmap_drop` through the two callbacks of

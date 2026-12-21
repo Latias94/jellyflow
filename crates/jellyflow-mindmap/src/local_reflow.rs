@@ -1,6 +1,6 @@
 //! Single-card reflow on the authored tree. All speculative translations stay
 //! here until the complete set of rounded canvas positions passes clearance checks.
-use crate::{MindmapCommand, MindmapLayoutStrategy, MindmapPolicy};
+use crate::{MindmapCommand, MindmapPolicy, ReflowPolicy};
 use jellyflow::{
     BranchAxis, BranchLayoutMode as Mode, BranchSide, CanvasPoint, CanvasSize, GraphSource,
     NodeExtent, NodeId, model::normalized_origin, node_bounds_checked,
@@ -87,7 +87,8 @@ pub(crate) fn placements(
     let inserting = target != anchor;
     let gap = policy.spacing.nodesep;
     let rank_gap = policy.spacing.ranksep;
-    if policy.layout_strategy != MindmapLayoutStrategy::Tree
+    if policy.reflow != ReflowPolicy::LocalSlackFirst
+        || policy.layout.is_radial()
         || policy.container_fit.is_some()
         || policy.compute_edge_routes
         || !policy.default_card_size.is_positive_finite()
@@ -100,7 +101,10 @@ pub(crate) fn placements(
     let mode = source
         .node(root)?
         .branch_layout
-        .unwrap_or(policy.default_layout);
+        .unwrap_or(policy.layout.branch_layout_mode());
+    if mode.is_radial() {
+        return None;
+    }
     let transpose = mode.resolve_axes(None).sibling_axis == BranchAxis::Horizontal;
     let outline = mode == Mode::IndentOutline;
     let mut cards: Vec<Card> = Vec::new();

@@ -18,7 +18,7 @@ impl Editor<'_, '_> {
         parent: &PendingNodeSpec,
         side: Option<Side>,
     ) -> Result<()> {
-        let mode = self.policy.default_layout;
+        let mode = self.policy.layout.branch_layout_mode();
         let roots = wrap_roots(
             &self.draft,
             targets.iter().copied(),
@@ -174,8 +174,12 @@ pub(super) fn solve_at_selection(
         roots
     };
     let bounds = tree_bounds(source, &tree, &result)?;
-    let horizontal =
-        policy.default_layout.resolve_axes(None).sibling_axis == BranchAxis::Horizontal;
+    let horizontal = policy
+        .layout
+        .branch_layout_mode()
+        .resolve_axes(None)
+        .sibling_axis
+        == BranchAxis::Horizontal;
     let shift = open_slot(
         bounds,
         authored.values().copied(),

@@ -50,6 +50,9 @@ optional start of the undated region. The dense output includes empty lanes
 and supports up to 65,536 lanes (indices 0 through 65,535). Larger requests
 return `LayoutError::InvalidOptions`. If canvas rounding collapses card
 separation, the layout returns `LayoutError::InvalidBounds`.
+`TimelineGeometry::coord_for_time` and `time_for_coord` interpolate between strictly increasing
+tick starts. Exact tick times round-trip even when card spans overlap on a linear scale.
+`tick_spans` describe the actual occupied card intervals, and dividers stay in tick order.
 
 Use `LayoutGeometry::from_view` with a synchronized view to capture canonical
 sizes, exact measured port contacts, and effective fold and focus visibility.

@@ -1,12 +1,12 @@
 use crate::{
-    MindmapCommand, MindmapError, MindmapLayoutStrategy, MindmapPolicy, PendingNodeSpec,
+    MindmapCommand, MindmapError, MindmapLayout, MindmapPolicy, PendingNodeSpec,
     draft::Draft,
     ordering::{BranchIndex, Measurements, descendants, facts, root},
     planner::{finish_layout, prepare},
 };
 use jellyflow::{
-    BranchLayoutMode as Mode, CanvasEngine, CanvasPoint, CanvasSize, CanvasView, ChangeBatch,
-    DropIntent, DropPreview, DropRequest, GraphSource, LayoutSnapshot, NodeId,
+    CanvasEngine, CanvasPoint, CanvasSize, CanvasView, ChangeBatch, DropIntent, DropPreview,
+    DropRequest, GraphSource, LayoutSnapshot, NodeId,
 };
 use jellyflow_layout::{
     BilateralBalancePolicy, LayoutAlgorithm, LayoutGeometry, LayoutRequest, LayoutResult,
@@ -24,13 +24,7 @@ pub(crate) fn solve<S: GraphSource + ?Sized>(
     balance: BilateralBalancePolicy,
     scratch: &mut LayoutScratch,
 ) -> Result<LayoutResult, MindmapError> {
-    let algorithm = match policy.layout_strategy {
-        MindmapLayoutStrategy::Tree => {
-            LayoutAlgorithm::Tree(tree_options(policy).with_balance_policy(balance))
-        }
-        MindmapLayoutStrategy::Radial(options) => LayoutAlgorithm::Radial(options),
-    };
-    let mut request = LayoutRequest::new(algorithm)
+    let mut request = LayoutRequest::new(layout_algorithm(policy, balance))
         .with_scope(LayoutScope::Branches(roots.to_vec()))
         // Reuse the measurement table for placement checks and any retry.
         .with_geometry(std::mem::take(geometry).with_default_node_size(policy.default_card_size))
@@ -45,18 +39,22 @@ pub(crate) fn solve<S: GraphSource + ?Sized>(
     Ok(result?)
 }
 
-fn tree_options(policy: &MindmapPolicy) -> TreeOptions {
-    let mode = match policy.default_layout {
-        Mode::Bilateral => TreeMode::Bilateral,
-        Mode::Left => TreeMode::Left,
-        Mode::TopDown => TreeMode::TopDown,
-        Mode::BottomUp => TreeMode::BottomUp,
-        Mode::IndentOutline => TreeMode::IndentOutline,
-        _ => TreeMode::Right,
+fn layout_algorithm(policy: &MindmapPolicy, balance: BilateralBalancePolicy) -> LayoutAlgorithm {
+    let mode = match policy.layout {
+        MindmapLayout::Bilateral => TreeMode::Bilateral,
+        MindmapLayout::Right => TreeMode::Right,
+        MindmapLayout::Left => TreeMode::Left,
+        MindmapLayout::TopDown => TreeMode::TopDown,
+        MindmapLayout::BottomUp => TreeMode::BottomUp,
+        MindmapLayout::IndentOutline => TreeMode::IndentOutline,
+        MindmapLayout::Radial(options) => return LayoutAlgorithm::Radial(options),
     };
-    TreeOptions::new(mode)
-        .with_forest_policy(TreeForestPolicy::PreserveRootPositions)
-        .with_gaps(policy.spacing.nodesep, policy.spacing.ranksep)
+    LayoutAlgorithm::Tree(
+        TreeOptions::new(mode)
+            .with_forest_policy(TreeForestPolicy::PreserveRootPositions)
+            .with_gaps(policy.spacing.nodesep, policy.spacing.ranksep)
+            .with_balance_policy(balance),
+    )
 }
 
 /// Preview only the destination component. The pointer continues to probe resting geometry.
@@ -124,10 +122,14 @@ pub fn plan_ghost_slot(
     }
     plan.affected_roots = vec![hovered];
     let mut local = policy.clone();
-    local.default_layout = BranchIndex::new(source, policy, Measurements::View(view))
-        .get(hovered)
-        .ok()?
-        .mode;
+    if !local.layout.is_radial() {
+        local.layout = MindmapLayout::from_branch_mode(
+            BranchIndex::new(source, policy, Measurements::View(view))
+                .get(hovered)
+                .ok()?
+                .mode,
+        );
+    }
     finish_layout(&mut draft, &local, geometry, scratch, &command, &mut plan).ok()?;
     if external {
         plan.preview_positions.remove(&moving[0]);
@@ -193,7 +195,23 @@ pub fn sync_fold_compaction_with_options<S: GraphSource + ?Sized>(
 ) -> Result<bool, MindmapError> {
     let old_count = engine.view().view_layout_overrides().len();
     engine.sync(source);
-    let view = engine.view();
+    let layouts = plan_fold_compaction(source, engine.view(), policy, scratch, options)?;
+    let changed = old_count != layouts.len() || engine.view().view_layout_overrides() != &layouts;
+    if changed || (!options.animate && engine.is_layout_animating()) {
+        engine.replace_all_resting_overrides(layouts, options.animate);
+    }
+    Ok(changed)
+}
+
+pub(crate) type RestingLayouts = BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>;
+
+pub(crate) fn plan_fold_compaction<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    options: CompactionOptions,
+) -> Result<RestingLayouts, MindmapError> {
     let mut roots = BTreeSet::new();
     source.for_each_node(&mut |node| {
         let id = node.id;
@@ -242,11 +260,7 @@ pub fn sync_fold_compaction_with_options<S: GraphSource + ?Sized>(
             }
         }
     }
-    let changed = old_count != layouts.len() || view.view_layout_overrides() != &layouts;
-    if changed || (!options.animate && engine.is_layout_animating()) {
-        engine.replace_all_resting_overrides(layouts, options.animate);
-    }
-    Ok(changed)
+    Ok(layouts)
 }
 
 /// Toggle a view-local fold and animate revealed cards to the solved resting layout.
@@ -311,9 +325,13 @@ pub fn compact_view_for_fold<S: GraphSource + ?Sized>(
     facts(source, root)?;
     let mut geometry = visible_geometry(source, view, &[root]);
     let mut local = policy.clone();
-    local.default_layout = BranchIndex::new(source, policy, Measurements::View(view))
-        .get(root)?
-        .mode;
+    if !local.layout.is_radial() {
+        local.layout = MindmapLayout::from_branch_mode(
+            BranchIndex::new(source, policy, Measurements::View(view))
+                .get(root)?
+                .mode,
+        );
+    }
     let result = solve(
         source,
         &local,

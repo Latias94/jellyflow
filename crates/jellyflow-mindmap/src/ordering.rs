@@ -180,8 +180,15 @@ impl<'a, S: GraphSource + ?Sized> BranchIndex<'a, S> {
         }
         let mut branch = next.map(|p| self.branches[&p]);
         for (node, layout) in path.into_iter().rev() {
-            let mode =
-                layout.unwrap_or_else(|| branch.map_or(self.policy.default_layout, |p| p.mode));
+            let mode = if self.policy.layout.is_radial() {
+                Mode::Radial
+            } else {
+                layout.unwrap_or_else(|| {
+                    branch.map_or(self.policy.layout.branch_layout_mode(), |parent| {
+                        parent.mode
+                    })
+                })
+            };
             let wing = match branch {
                 Some(p) if layout.is_none() && p.splits() => self.side_of(node),
                 Some(p) if layout.is_none() => p.wing,
@@ -267,8 +274,12 @@ pub(crate) fn wrap_roots<S: GraphSource + ?Sized>(
             "a wrapping parent cannot be a summary",
         ));
     }
-    let horizontal =
-        policy.default_layout.resolve_axes(None).sibling_axis == BranchAxis::Horizontal;
+    let horizontal = policy
+        .layout
+        .branch_layout_mode()
+        .resolve_axes(None)
+        .sibling_axis
+        == BranchAxis::Horizontal;
     let mut ordered = top_level(source, targets, |n| {
         if n.is_container || n.branch_summary.is_some() || n.hidden {
             return Err(MindmapError::Invalid("expected visible, ordinary cards"));

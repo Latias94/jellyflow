@@ -15,9 +15,8 @@ fn radial_edit_and_fold_match_the_requested_solver() {
     let mut store = GraphStore::new(before.clone());
     let mut options = RadialOptions::default().with_direction(LayoutDirection::TopToBottom);
     options.rank_gap = 146.;
-    let policy =
-        MindmapPolicy::default().with_layout_strategy(MindmapLayoutStrategy::Radial(options));
-    assert_eq!(policy.default_layout, Mode::Radial);
+    let policy = MindmapPolicy::default().with_layout(MindmapLayout::Radial(options));
+    assert_eq!(policy.layout.branch_layout_mode(), Mode::Radial);
     let mut scratch = LayoutScratch::default();
     let geometry = LayoutGeometry::default();
     let mut new_node = spec(6);
@@ -100,7 +99,7 @@ fn presets_round_trip_and_resolve_hierarchical_styles() {
     let node = organic.resolve_node_style(1, Some(0));
     assert!(node.underlined);
     assert_eq!((node.fill.a, node.border_width_px), (0, 0.));
-    assert_eq!(organic.layout_strategy(), MindmapLayoutStrategy::Tree);
+    assert_eq!(organic.layout(), MindmapLayout::Bilateral);
     assert_eq!(
         organic.skeleton.branch.attachment,
         BranchAttachment::bottom_underline(1)
@@ -110,11 +109,8 @@ fn presets_round_trip_and_resolve_hierarchical_styles() {
     assert!(!balanced.resolve_node_style(1, Some(0)).underlined);
     assert!(balanced.resolve_node_style(2, Some(0)).underlined);
     let bloom = MindmapTheme::radial_bloom_dark();
-    assert_eq!(bloom.skeleton.default_layout, Mode::Radial);
-    assert!(matches!(
-        bloom.layout_strategy(),
-        MindmapLayoutStrategy::Radial(_)
-    ));
+    assert_eq!(bloom.skeleton.layout.branch_layout_mode(), Mode::Radial);
+    assert!(matches!(bloom.layout(), MindmapLayout::Radial(_)));
     assert_eq!(
         bloom.skeleton.branch.attachment,
         BranchAttachment::Floating(FloatingStrategy::RectIntersection)
@@ -253,8 +249,7 @@ fn radial_arrows_follow_visible_centers_and_radial_roots_keep_their_positions() 
     let mut other = card(4, 0, Auto);
     other.pos = CanvasPoint::new(2000., 800.);
     let mut store = GraphStore::new(graph([card(1, 0, Auto), card(2, 1, Right), other]));
-    let policy = MindmapPolicy::default()
-        .with_layout_strategy(MindmapLayoutStrategy::Radial(Default::default()));
+    let policy = MindmapPolicy::default().with_layout(MindmapLayout::Radial(Default::default()));
     let mut scratch = LayoutScratch::default();
     let roots = [pos(&store, 1), pos(&store, 4)];
     apply_mindmap_command(
@@ -326,7 +321,7 @@ fn theme_default_attachment_respects_the_skeleton_direction() {
     theme.skeleton.branch.attachment = BranchAttachment::bottom_underline(1);
     let g = graph([card(1, 0, Auto), card(2, 1, Right)]);
     for mode in [Mode::Radial, Mode::TopDown, Mode::BottomUp, Mode::Right] {
-        theme.skeleton.default_layout = mode;
+        theme.skeleton.layout = MindmapLayout::from_branch_mode(mode);
         let (style, _) =
             theme.resolve_node_style_for_node(&g, &mut BranchPaletteCache::default(), id(2));
         assert_eq!(style.underlined, mode == Mode::Right);
@@ -338,7 +333,7 @@ fn active_layout_suppresses_underlines_on_cards_and_summaries() {
     let mut summary = card(4, 0, Auto);
     summary.branch_summary = Some(BranchSummary::new(id(1), [id(2), id(3)]));
     let g = graph([
-        card(1, 0, Auto).with_branch_layout(Mode::Right),
+        card(1, 0, Auto),
         card(2, 1, Right),
         card(3, 1, Right),
         summary,

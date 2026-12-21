@@ -1,5 +1,5 @@
 //! Serializable mindmap styles. Colors use straight alpha and sRGB byte channels.
-use crate::MindmapLayoutStrategy;
+use crate::MindmapLayout;
 use jellyflow::{
     BranchAttachment, BranchConnectorStyle, BranchLayoutMode, CanvasEngine, CanvasProfile,
     DocumentKey, EdgeRoute, FloatingStrategy, GraphSource, NodeFacts, NodeId,
@@ -203,8 +203,7 @@ impl LevelNodeStyle {
 #[non_exhaustive]
 pub struct MindmapSkeleton {
     pub name: String,
-    pub default_layout: BranchLayoutMode,
-    pub layout_strategy: MindmapLayoutStrategy,
+    pub layout: MindmapLayout,
     pub branch: BranchStrokeStyle,
     /// Root first. The last entry also styles all deeper descendants.
     pub levels: Vec<LevelNodeStyle>,
@@ -460,8 +459,9 @@ impl MindmapTheme {
         (style, stroke)
     }
 
-    /// Resolve a card using the active layout, if supplied, and return its root branch.
-    /// Otherwise the nearest ancestor layout or the skeleton default determines the attachment.
+    /// Resolve a card's style and return its root branch. An active radial layout
+    /// takes precedence. Otherwise the nearest ancestor layout determines the
+    /// attachment, with the active layout and skeleton layout as fallbacks.
     pub fn resolve_node_style_in_layout<S: GraphSource + ?Sized>(
         &self,
         source: &S,
@@ -509,9 +509,13 @@ impl MindmapTheme {
             let style_depth = if depth == 0 && member { 2 } else { depth };
             (self.resolve_node_style(style_depth, index), None)
         };
-        let layout = active_layout
-            .or(parent_layout)
-            .unwrap_or(self.skeleton.default_layout);
+        let layout = if active_layout.is_some_and(BranchLayoutMode::is_radial) {
+            BranchLayoutMode::Radial
+        } else {
+            parent_layout
+                .or(active_layout)
+                .unwrap_or(self.skeleton.layout.branch_layout_mode())
+        };
         let supports_underline = layout.supports_underline();
         if !supports_underline && style.shape == NodeShape::Underline {
             style.shape = NodeShape::Borderless;
@@ -590,8 +594,8 @@ impl MindmapTheme {
         let branch = self.skeleton.branch;
         StructuralConnectorMode::derived_with_attachment(branch.route, branch.attachment)
     }
-    pub fn layout_strategy(&self) -> MindmapLayoutStrategy {
-        self.skeleton.layout_strategy
+    pub fn layout(&self) -> MindmapLayout {
+        self.skeleton.layout
     }
     pub fn resolve_branch_color(&self, index: usize) -> ThemeColor {
         let colors = &self.palette.branch_colors;
@@ -729,18 +733,27 @@ impl MindmapTheme {
         )
     }
     pub fn balanced_rainbow() -> Self {
+        Self::balanced_rainbow_light()
+    }
+    pub fn balanced_rainbow_light() -> Self {
         Self::compose(
             MindmapSkeleton::balanced_pills(),
             ColorPalette::nordic_light(),
         )
     }
     pub fn structured_study() -> Self {
+        Self::study_cards_light()
+    }
+    pub fn study_cards_light() -> Self {
         Self::compose(
             MindmapSkeleton::structured_fork(),
             ColorPalette::nordic_light(),
         )
     }
     pub fn org_chart_clean() -> Self {
+        Self::org_chart_light()
+    }
+    pub fn org_chart_light() -> Self {
         Self::compose(MindmapSkeleton::org_chart(), ColorPalette::monochrome_ink())
     }
     pub fn radial_bloom_dark() -> Self {
@@ -765,14 +778,13 @@ fn root_style(shape: NodeShape) -> LevelNodeStyle {
 impl MindmapSkeleton {
     pub fn new(
         name: impl Into<String>,
-        default_layout: BranchLayoutMode,
+        layout: MindmapLayout,
         branch: BranchStrokeStyle,
         levels: Vec<LevelNodeStyle>,
     ) -> Self {
         Self {
             name: name.into(),
-            default_layout,
-            layout_strategy: MindmapLayoutStrategy::Tree,
+            layout,
             branch,
             levels,
             reference_route: EdgeRoute::bezier(),
@@ -780,14 +792,14 @@ impl MindmapSkeleton {
         }
     }
     #[must_use]
-    pub fn with_layout_strategy(mut self, strategy: MindmapLayoutStrategy) -> Self {
-        self.layout_strategy = strategy;
+    pub fn with_layout(mut self, layout: MindmapLayout) -> Self {
+        self.layout = layout;
         self
     }
     pub fn organic_underline() -> Self {
         Self::new(
             "Organic Underline",
-            BranchLayoutMode::Bilateral,
+            MindmapLayout::Bilateral,
             BranchStrokeStyle::new(curve(0.52), BranchAttachment::bottom_underline(1))
                 .with_widths(5.5, 1.8, 0.74, 0.68),
             vec![
@@ -800,7 +812,7 @@ impl MindmapSkeleton {
     pub fn balanced_pills() -> Self {
         Self::new(
             "Balanced Pills",
-            BranchLayoutMode::Bilateral,
+            MindmapLayout::Bilateral,
             BranchStrokeStyle::new(curve(0.45), BranchAttachment::bottom_underline(2))
                 .with_widths(4., 1.6, 0.78, 0.85),
             vec![
@@ -815,7 +827,7 @@ impl MindmapSkeleton {
     pub fn structured_fork() -> Self {
         Self::new(
             "Structured Fork",
-            BranchLayoutMode::Bilateral,
+            MindmapLayout::Bilateral,
             BranchStrokeStyle::new(EdgeRoute::fork_spine(), BranchAttachment::SideCenter)
                 .with_widths(2.5, 1.5, 0.85, 1.)
                 .with_color_mode(BranchColorMode::ByDepth),
@@ -832,7 +844,7 @@ impl MindmapSkeleton {
         let shape = NodeShape::RoundedRect { radius_px: 8. };
         Self::new(
             "Org Chart",
-            BranchLayoutMode::TopDown,
+            MindmapLayout::TopDown,
             BranchStrokeStyle::new(EdgeRoute::fork_spine(), BranchAttachment::SideCenter)
                 .with_widths(2., 1.5, 0.9, 1.)
                 .with_color_mode(BranchColorMode::Monochrome),
@@ -846,7 +858,7 @@ impl MindmapSkeleton {
     pub fn radial_bloom() -> Self {
         Self::new(
             "Radial Bloom",
-            BranchLayoutMode::Radial,
+            MindmapLayout::Radial(RadialOptions::default()),
             BranchStrokeStyle::new(
                 curve(0.35),
                 BranchAttachment::Floating(FloatingStrategy::RectIntersection),
@@ -860,7 +872,6 @@ impl MindmapSkeleton {
                 LevelNodeStyle::new(NodeShape::Borderless, 15., 500).with_padding(6., 4.),
             ],
         )
-        .with_layout_strategy(MindmapLayoutStrategy::Radial(RadialOptions::default()))
     }
 }
 
