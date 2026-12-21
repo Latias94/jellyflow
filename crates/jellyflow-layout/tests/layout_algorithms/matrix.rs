@@ -603,3 +603,48 @@ fn projection_rejects_lost_track_or_card_clearance() {
         );
     }
 }
+
+#[test]
+fn to_view_positions_projects_non_destructively_and_carries_collapsed_members() {
+    let mut graph: Graph = Graph::new();
+    let mut pinned_node = card(120., 60.);
+    pinned_node.pos = CanvasPoint::new(15., 25.);
+    let pinned = graph.add_node(pinned_node);
+    let frame = graph.add_node(Node::container_frame(
+        "frame",
+        CanvasRect::new(CanvasPoint::new(100., 120.), CanvasSize::new(260., 180.)),
+        (),
+    ));
+    let mut member_node = card(90., 50.).with_container(frame);
+    member_node.pos = CanvasPoint::new(130., 160.);
+    let member = graph.add_node(member_node);
+    let store = GraphStore::new(graph);
+    let mut view = CanvasView::new();
+    assert!(view.set_view_container_collapsed(&store, frame, Some(true)));
+
+    let options = MatrixOptions::quadrant()
+        .with_item(pinned, 0, 0)
+        .with_item(frame, 1, 1);
+    let request = LayoutRequest::matrix(options)
+        .with_geometry(LayoutGeometry::from_view(&store, &view))
+        .with_constraints(LayoutConstraints::default().with_anchor_node(pinned));
+    let result = layout(&store, &request).unwrap();
+    let positions = result.to_view_positions(&store);
+    assert_eq!(positions.get(&pinned), Some(&CanvasPoint::new(15., 25.)));
+    let frame_pos = positions[&frame];
+    let delta = frame_pos - CanvasPoint::new(100., 120.);
+    assert_ne!(delta, CanvasPoint::default());
+    assert_eq!(
+        positions.get(&member),
+        Some(&(CanvasPoint::new(130., 160.) + delta))
+    );
+    // Applying the projected map to a CanvasEngine view leaves the stored graph untouched.
+    let mut engine = jellyflow::CanvasEngine::default();
+    engine.sync(&store);
+    assert!(engine.set_view_layout_overrides(pinned, positions.into_iter().collect(), false));
+    assert_eq!(engine.view().view_resting_pos(frame), Some(frame_pos));
+    assert_eq!(
+        store.graph().nodes[&frame].pos,
+        CanvasPoint::new(100., 120.)
+    );
+}

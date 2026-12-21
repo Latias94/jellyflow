@@ -59,7 +59,7 @@ fn paired_labels_clear_the_folded_header_and_share_exact_attach_geometry(cx: &mu
     let store = cx.new(|_| GraphStore::new(graph));
     let painted = Rc::new(RefCell::new(BTreeMap::<EdgeId, Bounds<Pixels>>::new()));
     let attach = Rc::new(Cell::new(None));
-    let min_hit = ViewSize::new(150.0, 90.0);
+    let min_hit = ViewSize::new(150.0, 160.0);
     let (_, mut vcx, canvas) = mount_canvas(cx, {
         let painted = painted.clone();
         let attach = attach.clone();

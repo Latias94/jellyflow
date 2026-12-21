@@ -959,6 +959,19 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.update_view_projection(cx, CanvasEngine::clear_view_hidden_nodes)
     }
 
+    /// Overrides the folded header size for one container in this view.
+    /// Pass `None` to fall back to `SceneSettings::collapsed_container_sizing`.
+    pub fn set_collapsed_container_size(
+        &mut self,
+        container: NodeId,
+        size: Option<jellyflow::CanvasSize>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_view_projection(cx, |engine, source| {
+            engine.set_collapsed_container_size(source, container, size)
+        })
+    }
+
     fn update_view_projection(
         &mut self,
         cx: &mut Context<Self>,

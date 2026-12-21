@@ -218,6 +218,78 @@ impl LayoutResult {
         derived_edge_routes(&self.edge_routes, border_radius)
     }
 
+    /// Extracts placed node positions for view-local layout overrides without mutating the document.
+    ///
+    /// Preserves pinned and anchor nodes at their current positions and propagates collapsed
+    /// container deltas to hidden members so hosts can project any layout result non-destructively
+    /// into a `CanvasEngine` view.
+    #[must_use]
+    pub fn to_view_positions<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> BTreeMap<NodeId, CanvasPoint> {
+        let proposed = self.proposed_nodes(source);
+        let mut moves = Vec::new();
+        for (&id, placed) in &proposed {
+            let Some(node) = source.node(id) else {
+                continue;
+            };
+            if self.pinned_nodes.contains(&id)
+                || self.anchor_node == Some(id)
+                || !placed.pos.is_finite()
+            {
+                continue;
+            }
+            if placed.pos != node.pos {
+                moves.push((id, placed.pos));
+            }
+        }
+        if !moves.is_empty() {
+            let geometry = self.container_fit.as_ref().map(|(geometry, _)| geometry);
+            if carry_collapsed_members(
+                source,
+                &mut moves,
+                |id| {
+                    self.collapsed_containers.contains_key(&id)
+                        || geometry.is_some_and(|geometry| {
+                            source
+                                .node(id)
+                                .is_some_and(|node| geometry.is_container_collapsed(&node))
+                        })
+                },
+                |node| {
+                    node.hidden
+                        || self
+                            .visible_nodes
+                            .as_ref()
+                            .or_else(|| {
+                                geometry.and_then(|geometry| geometry.visible_nodes.as_ref())
+                            })
+                            .is_none_or(|nodes| !nodes.contains(&node.id))
+                },
+            )
+            .is_none()
+            {
+                return BTreeMap::new();
+            }
+        }
+        let mut positions: BTreeMap<NodeId, CanvasPoint> = proposed
+            .into_iter()
+            .filter_map(|(id, placed)| {
+                let node = source.node(id)?;
+                if self.pinned_nodes.contains(&id) || self.anchor_node == Some(id) {
+                    Some((id, node.pos))
+                } else {
+                    placed.pos.is_finite().then_some((id, placed.pos))
+                }
+            })
+            .collect();
+        for (id, pos) in moves {
+            positions.insert(id, pos);
+        }
+        positions
+    }
+
     /// Creates one batch of edits, omitting geometry and route values already present in `source`.
     /// The last placement or route for each ID wins. A fit takes precedence over its frame's
     /// placement, and pins inherited from the request take precedence over fitting.

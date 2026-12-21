@@ -165,6 +165,7 @@ fn solve_label(
     let Some((top, bottom)) = blocked(initial) else {
         return Some(initial);
     };
+    let mut best: Option<(f32, ViewRect)> = None;
     for up in [true, false] {
         let mut y = if up { top - size.height } else { bottom };
         for _ in 0..MAX_SEARCH_STEPS {
@@ -176,7 +177,14 @@ fn solve_label(
                 break;
             }
             let Some((top, bottom)) = blocked(rect) else {
-                return Some(rect);
+                let displacement = (rect.top() - initial.top()).abs();
+                let better = best
+                    .as_ref()
+                    .is_none_or(|(best_dist, _)| displacement + 1e-3 < *best_dist);
+                if better {
+                    best = Some((displacement, rect));
+                }
+                break;
             };
             let next = if up { top - size.height } else { bottom };
             if next == y {
@@ -185,7 +193,7 @@ fn solve_label(
             y = next;
         }
     }
-    Some(initial)
+    Some(best.map_or(initial, |(_, rect)| rect))
 }
 
 fn include_blocker(span: &mut Option<(f32, f32)>, rect: ViewRect, obstacle: ViewRect, gap: f32) {
@@ -249,5 +257,28 @@ mod tests {
             second.origin.y + second.size.height <= lifted.origin.y - LABEL_GAP_PX + 1e-3
                 || second.origin.y >= 150.0 + 12.0 - 1e-3
         );
+    }
+
+    #[test]
+    fn prefers_smaller_vertical_displacement_over_jumping_past_tall_card() {
+        let vp = ViewRect::new(ViewPoint::default(), ViewSize::new(800.0, 500.0));
+        let size = ViewSize::new(120.0, 22.0);
+        // A tall card sits right above the label's initial collision, whereas downward space is open.
+        let card_above = ViewRect::new(ViewPoint::new(320.0, 120.0), ViewSize::new(150.0, 72.0));
+        let sibling_label = ViewRect::new(ViewPoint::new(330.0, 194.0), size);
+        let resolved = resolve_edge_label_rects(
+            vp,
+            &[
+                EdgeLabelCandidate::new(ViewPoint::new(390.0, 205.0), size).with_pinned(true),
+                EdgeLabelCandidate::new(ViewPoint::new(390.0, 204.0), size),
+            ],
+            &[card_above],
+        );
+        let settled = resolved[1].expect("auto label should settle");
+        assert!(!settled.intersects(card_above));
+        assert!(!settled.intersects(sibling_label));
+        // Settles tightly below the sibling (~220px) instead of vaulting above the tall card (< 120px).
+        assert!(settled.top() >= sibling_label.bottom() + LABEL_GAP_PX - 1e-3);
+        assert!(settled.top() < 240.0);
     }
 }

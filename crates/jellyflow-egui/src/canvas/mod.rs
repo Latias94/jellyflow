@@ -651,6 +651,18 @@ impl FlowCanvasState {
         self.engine.clear_view_hidden_nodes(source)
     }
 
+    /// Overrides the folded header size for one container in this view.
+    /// Pass `None` to fall back to `SceneSettings::collapsed_container_sizing`.
+    pub fn set_collapsed_container_size<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        container: NodeId,
+        size: Option<jellyflow::CanvasSize>,
+    ) -> bool {
+        self.engine
+            .set_collapsed_container_size(source, container, size)
+    }
+
     pub fn set_derived_edge_routes<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
