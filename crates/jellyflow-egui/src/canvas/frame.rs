@@ -218,6 +218,7 @@ impl FlowCanvasState {
             engine: &mut self.engine,
             edge_action: &mut self.edge_action,
             label_min_hit_size: self.appearance.edge_label_min_hit_size,
+            bend_handle_radius: self.appearance.chrome.bend_handle_radius,
             widgets: &mut widgets,
         };
         let (label_bounds, attach_rect) =

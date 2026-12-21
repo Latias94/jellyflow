@@ -128,6 +128,15 @@ impl CameraSettings {
         self
     }
 
+    /// Enables crisp inertial panning (`PanInertia::crisp()`) and `100 ms` pointer-anchored
+    /// wheel zoom smoothing for tactile desktop and web canvases.
+    #[must_use]
+    pub fn with_fluid_motion(mut self) -> Self {
+        self.pan_inertia = Some(PanInertia::crisp());
+        self.wheel_zoom_smoothing_secs = 0.10;
+        self
+    }
+
     pub(crate) fn constrain(self, target: ViewportTransform) -> Option<ViewportTransform> {
         if !target.is_valid() {
             return None;
@@ -456,5 +465,12 @@ impl CanvasProfile {
         profile.scene.edge_pick_radius_px = 14.0;
         profile.scene.min_node_hit_size_px = Some(30.0);
         profile
+    }
+
+    /// Enables crisp inertial panning and smooth pointer-anchored wheel zoom on this profile.
+    #[must_use]
+    pub fn with_fluid_camera(mut self) -> Self {
+        self.camera = self.camera.with_fluid_motion();
+        self
     }
 }

@@ -274,6 +274,22 @@ impl CanvasEngine {
         }
     }
 
+    /// Switches the active branch layout orientation (`Bilateral`, `Right`, `TopDown`,
+    /// `IndentOutline`, `Radial`, etc.) and updates derived structural connectors in place without
+    /// cancelling active animations.
+    pub fn set_branch_layout_mode(&mut self, orientation: crate::BranchLayoutMode) {
+        if self.controller.profile.drop.orientation != orientation {
+            self.controller.profile.drop.orientation = orientation;
+            self.view.clear_drop_labels();
+            self.hit_stamp = None;
+            self.view.configure_connectors(
+                self.controller.profile.scene.structural_connectors,
+                orientation,
+            );
+            self.invalidate_frame();
+        }
+    }
+
     /// Rebuild transient scene and gesture state for a new profile. The next sync
     /// rebuilds geometry using the retained document-local view state.
     pub fn reset_profile_preserving_view(&mut self, profile: CanvasProfile) {

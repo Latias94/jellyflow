@@ -159,7 +159,18 @@ impl OverlayPainter<'_> {
                 suppress(hits);
                 continue;
             }
-            let rect = projection.clamp_to_canvas(Rect::from_center_size(center, size), 4.0);
+            let mut rect = Rect::from_center_size(center, size);
+            if item.has_bend_handle
+                && let Some(handle) = frame.bend_handles.iter().find(|h| h.edge == item.edge)
+            {
+                let clearance = self.bend_handle_radius + 6.0;
+                let hpos = projection.screen(handle.screen_pos);
+                if rect.expand(clearance).contains(hpos) {
+                    let shift = (hpos.y - clearance) - rect.bottom();
+                    rect = rect.translate(egui::vec2(0.0, shift));
+                }
+            }
+            let rect = projection.clamp_to_canvas(rect, 4.0);
             context.rect = rect;
             let id = self
                 .canvas_id
@@ -347,6 +358,7 @@ pub(super) struct OverlayPainter<'a> {
     pub(super) projection: Projection,
     pub(super) edge_action: &'a mut Option<(EdgeId, Rect)>,
     pub(super) label_min_hit_size: Vec2,
+    pub(super) bend_handle_radius: f32,
     pub(super) engine: &'a mut CanvasEngine,
     pub(super) widgets: &'a mut WidgetRegions,
 }

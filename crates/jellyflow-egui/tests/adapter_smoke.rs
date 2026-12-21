@@ -206,9 +206,14 @@ fn anchored_auto_card_paints_with_post_flush_chrome_and_hit_geometry() {
     let route = canvas.engine.view().edge_route(edge).unwrap();
     assert_eq!(route.endpoints.source.point, CanvasPoint::new(280.0, 175.0));
     let midpoint = route.path.label.point;
-    assert_point(label.unwrap(), pos2(midpoint.x, midpoint.y));
+    let bend_pos = pos2(midpoint.x, midpoint.y);
+    let clearance = canvas.appearance.chrome.bend_handle_radius + 6.0;
+    assert_point(
+        label.unwrap(),
+        pos2(midpoint.x, midpoint.y - clearance - 10.0),
+    );
     assert!(rendered.shapes.iter().any(
-        |s| matches!(&s.shape, Shape::Circle(c) if c.center == label.unwrap()
+        |s| matches!(&s.shape, Shape::Circle(c) if c.center == bend_pos
             && c.radius + c.stroke.width * 0.5 == 4.5
             && c.fill == canvas.appearance.theme.surface
             && c.stroke.color == canvas.appearance.theme.accent)
@@ -225,7 +230,8 @@ fn anchored_auto_card_paints_with_post_flush_chrome_and_hit_geometry() {
         hit(&canvas, &store, reconnect),
         HitTarget::Reconnect(edge, EdgeEndpoint::Source)
     );
-    assert_eq!(hit(&canvas, &store, label.unwrap()), HitTarget::Bend(edge));
+    assert_eq!(hit(&canvas, &store, bend_pos), HitTarget::Bend(edge));
+    assert_eq!(hit(&canvas, &store, label.unwrap()), HitTarget::Edge(edge));
     run_frame(&egui, raw_frame(0.1, vec![button(resize, true)]), |ui| {
         canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut draw));
     });

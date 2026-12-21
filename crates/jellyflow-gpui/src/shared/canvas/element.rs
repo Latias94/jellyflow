@@ -676,8 +676,22 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             );
             let w = measured.width.as_f32();
             let h = measured.height.as_f32();
+            let mut top = item.screen_pos.y - h * 0.5;
+            if item.has_bend_handle
+                && let Some(handle) = frame.bend_handles.iter().find(|h| h.edge == item.edge)
+            {
+                let clearance = self.appearance.chrome.bend_handle_radius + 6.0;
+                let left = item.screen_pos.x - w * 0.5;
+                if handle.screen_pos.x >= left - clearance
+                    && handle.screen_pos.x <= left + w + clearance
+                    && handle.screen_pos.y >= top - clearance
+                    && handle.screen_pos.y <= top + h + clearance
+                {
+                    top = handle.screen_pos.y - clearance - h;
+                }
+            }
             let label_rect = ViewRect::new(
-                ViewPoint::new(item.screen_pos.x - w * 0.5, item.screen_pos.y - h * 0.5),
+                ViewPoint::new(item.screen_pos.x - w * 0.5, top),
                 ViewSize::new(w, h),
             );
             if !label_rect.is_positive_finite() {

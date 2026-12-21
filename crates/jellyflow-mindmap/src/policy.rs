@@ -65,6 +65,13 @@ pub struct MindmapPolicy {
     pub compute_edge_routes: bool,
     pub balance_on_first_attach: bool,
 }
+impl MindmapPolicy {
+    /// Synchronizes a [`jellyflow::CanvasProfile`]'s branch drop orientation with this policy.
+    pub fn sync_profile(&self, profile: &mut jellyflow::CanvasProfile) {
+        profile.drop.orientation = self.default_layout;
+    }
+}
+
 impl Default for MindmapPolicy {
     fn default() -> Self {
         Self {
