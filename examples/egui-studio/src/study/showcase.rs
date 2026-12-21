@@ -577,34 +577,31 @@ fn studio_canvases_settle_and_capture() {
                 "mindmap-radial" => {
                     assert!(matches!(editor.layout_mode, StudyLayoutMode::Radial(_)));
                     assert!(
-                        editor
-                            .store
-                            .graph()
-                            .nodes
-                            .keys()
-                            .all(|&id| !editor.canvas.engine.view().has_structural_underline(id))
+                        editor.store.graph().nodes.keys().all(|&id| !editor
+                            .canvas
+                            .engine
+                            .view()
+                            .has_structural_underline(id))
                     );
                 }
                 "mindmap-topdown" => {
                     assert_eq!(editor.layout_mode, StudyLayoutMode::TopDown);
                     assert!(
-                        editor
-                            .store
-                            .graph()
-                            .nodes
-                            .keys()
-                            .all(|&id| !editor.canvas.engine.view().has_structural_underline(id))
+                        editor.store.graph().nodes.keys().all(|&id| !editor
+                            .canvas
+                            .engine
+                            .view()
+                            .has_structural_underline(id))
                     );
                 }
                 "mindmap-outline" => {
                     assert_eq!(editor.layout_mode, StudyLayoutMode::Outline);
                     assert!(
-                        editor
-                            .store
-                            .graph()
-                            .nodes
-                            .keys()
-                            .any(|&id| editor.canvas.engine.view().has_structural_underline(id))
+                        editor.store.graph().nodes.keys().any(|&id| editor
+                            .canvas
+                            .engine
+                            .view()
+                            .has_structural_underline(id))
                     );
                     let view = editor.canvas.engine.view();
                     for (&id, node) in &editor.store.graph().nodes {

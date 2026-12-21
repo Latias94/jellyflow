@@ -94,6 +94,7 @@ pub fn build_study_card_renderer(
             );
             let underline = node
                 .branch_summary
+                .as_ref()
                 .and_then(|_| style.fallback_underline_width_px(item.has_structural_underline));
             let is_study_cards = style.shape == NodeShape::Card
                 && theme.skeleton.branch.color_mode == jellyflow_mindmap::BranchColorMode::ByDepth;
