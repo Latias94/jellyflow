@@ -9,13 +9,12 @@ use std::rc::Rc;
 use crate::backend::{
     AnyElement, App, Bounds, Entity, HitboxBehavior, HitboxId, Hsla, InteractiveElement as _,
     IntoElement, MouseButton, ParentElement as _, Pixels, Point, Styled as _, Window, canvas, div,
-    px, size,
 };
 use jellyflow::{
     CanvasPoint, CanvasRect, ConnectionPreview, DropIntent, DropPreview, DropSideBadge, EdgeId,
-    EdgeKind, EdgeLabelItem, EdgeMarkerKind, FrameHits, HandlePosition, HostPartId, NodeEmphasis,
-    NodeId, NodeLayoutItem, NodeLod, PortId, ViewEdgeId, ViewPoint, ViewRect, ViewSize,
-    ViewportTransform,
+    EdgeKind, EdgeLabelItem, EdgeMarkerKind, FrameHits, HandlePosition, HostPartId,
+    MiniMapProjection, NodeEmphasis, NodeId, NodeLayoutItem, NodeLod, PortId, ViewEdgeId,
+    ViewPoint, ViewRect, ViewSize, ViewportTransform,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -70,24 +69,105 @@ impl CanvasPaintContext {
         super::paint::canvas_to_window(self.bounds.origin, self.viewport, point)
     }
 
+    /// Converts a window-local point into world space using this frame's viewport.
+    #[must_use]
+    pub fn window_to_canvas(&self, point: Point<Pixels>) -> Option<CanvasPoint> {
+        self.window_to_view(point).to_canvas_point(self.viewport)
+    }
+
+    /// Converts a canvas-local logical pixel point into window coordinates.
+    #[must_use]
+    pub fn view_to_window(&self, point: ViewPoint) -> Point<Pixels> {
+        super::paint::view_to_window(self.bounds.origin, point)
+    }
+
+    /// Converts a window-local point into logical pixels relative to the canvas origin.
+    #[must_use]
+    pub fn window_to_view(&self, point: Point<Pixels>) -> ViewPoint {
+        super::paint::window_to_view(self.bounds.origin, point)
+    }
+
     /// Projects a positive world rectangle without clipping it to the viewport.
     #[must_use]
     pub fn canvas_rect_to_window(&self, rect: CanvasRect) -> Option<Bounds<Pixels>> {
-        let origin = self.canvas_to_window(rect.origin)?;
-        let scaled = ViewSize::new(
-            rect.size.width * self.zoom(),
-            rect.size.height * self.zoom(),
-        );
-        scaled
-            .is_positive_finite()
-            .then(|| Bounds::new(origin, size(px(scaled.width), px(scaled.height))))
+        Some(self.view_rect_to_window(rect.to_view_rect(self.viewport)?))
+    }
+
+    /// Converts a canvas-local logical pixel rectangle into window coordinates.
+    #[must_use]
+    pub fn view_rect_to_window(&self, rect: ViewRect) -> Bounds<Pixels> {
+        super::paint::view_rect_to_window(self.bounds.origin, rect)
     }
 }
 
+/// Projection and geometry for custom drawing inside the minimap panel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct MiniMapPaintContext {
+    pub projection: MiniMapProjection,
+    /// Panel bounds in window-local logical pixels before clipping.
+    pub panel_rect: Bounds<Pixels>,
+    /// Whether a minimap drag is holding the projection fixed.
+    pub frozen: bool,
+    window_origin: Point<Pixels>,
+}
+
+impl MiniMapPaintContext {
+    /// Creates a context using the window-local origin of the canvas element.
+    #[must_use]
+    pub fn new(projection: MiniMapProjection, window_origin: Point<Pixels>, frozen: bool) -> Self {
+        Self {
+            projection,
+            panel_rect: super::paint::view_rect_to_window(window_origin, projection.panel_rect),
+            frozen,
+            window_origin,
+        }
+    }
+
+    /// Projects a world point into window-local logical pixels through the minimap.
+    #[must_use]
+    pub fn canvas_to_window(&self, point: CanvasPoint) -> Option<Point<Pixels>> {
+        let point = self.view_to_window(self.projection.canvas_to_minimap(point));
+        (point.x.as_f32().is_finite() && point.y.as_f32().is_finite()).then_some(point)
+    }
+
+    /// Projects a positive world rectangle at the minimap scale.
+    #[must_use]
+    pub fn canvas_rect_to_window(&self, rect: CanvasRect) -> Option<Bounds<Pixels>> {
+        if !rect.is_positive_finite() {
+            return None;
+        }
+        let view = ViewRect::new(
+            self.projection.canvas_to_minimap(rect.origin),
+            rect.size.to_view_size(self.projection.scale)?,
+        );
+        let bounds = self.view_rect_to_window(view);
+        (view.is_positive_finite()
+            && bounds.left().as_f32().is_finite()
+            && bounds.top().as_f32().is_finite()
+            && bounds.right().as_f32().is_finite()
+            && bounds.bottom().as_f32().is_finite())
+        .then_some(bounds)
+    }
+
+    /// Converts a point in logical pixels relative to the canvas into window coordinates.
+    #[must_use]
+    pub fn view_to_window(&self, point: ViewPoint) -> Point<Pixels> {
+        super::paint::view_to_window(self.window_origin, point)
+    }
+
+    /// Converts a rectangle in logical pixels relative to the canvas into window coordinates.
+    #[must_use]
+    pub fn view_rect_to_window(&self, rect: ViewRect) -> Bounds<Pixels> {
+        super::paint::view_rect_to_window(self.window_origin, rect)
+    }
+}
+
+pub(crate) type MiniMapOverlayPainter<S> = dyn Fn(&S, &MiniMapPaintContext, &mut Window);
+
 pub(crate) fn local_rect(origin: Point<Pixels>, rect: Bounds<Pixels>) -> ViewRect {
-    let offset = rect.origin - origin;
     ViewRect::new(
-        ViewPoint::new(offset.x.as_f32(), offset.y.as_f32()),
+        super::paint::window_to_view(origin, rect.origin),
         ViewSize::new(rect.size.width.as_f32(), rect.size.height.as_f32()),
     )
 }
@@ -582,6 +662,8 @@ pub struct DropPreviewRenderContext {
     pub target_screen_rect: Option<ViewRect>,
     /// Active side-badge bounds in canvas-local screen pixels, when present.
     pub badge_screen_rect: Option<ViewRect>,
+    /// Exact painted label bounds in canvas-local logical pixels for a label attachment.
+    pub attach_label_rect: Option<ViewRect>,
 }
 
 impl DropPreviewRenderContext {
@@ -594,13 +676,7 @@ impl DropPreviewRenderContext {
     /// Projects a canvas-space rectangle into canvas-local screen pixels.
     #[must_use]
     pub fn canvas_rect_to_view(&self, rect: CanvasRect) -> Option<ViewRect> {
-        let origin = self.viewport.screen_point_for_canvas(rect.origin)?;
-        let size = ViewSize::new(
-            rect.size.width * self.viewport.zoom,
-            rect.size.height * self.viewport.zoom,
-        );
-        size.is_positive_finite()
-            .then_some(ViewRect::new(origin, size))
+        rect.to_view_rect(self.viewport)
     }
 
     /// Projects any populated left/right external side badges into canvas-local screen pixels.

@@ -20,9 +20,9 @@ use jellyflow::{
     DEFAULT_AS_CHILD_STUB_PX, DropIntent, EdgeAnchor, EdgeFlattenOptions, EdgeKind, EdgeMarkerKind,
     EdgePaintPlan, EdgePath, ForkWingAccumulator, FramePlan, GraphSource, GridOctave,
     HandlePosition, HitTarget, InteractionPresentation, MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES,
-    MiniMapProjection, MiniMapScene, NodeEmphasis, PathCommand, ViewPoint, ViewRect, ViewSize,
-    ViewportTransform, clip_segment_to_rect_f64, compute_grid_octaves, flatten_edge_path,
-    sanitize_dash_pattern, sanitize_dash_pattern_min, walk_visible_stroke_runs,
+    MiniMapScene, NodeEmphasis, PathCommand, ViewPoint, ViewRect, ViewSize, ViewportTransform,
+    clip_segment_to_rect_f64, compute_grid_octaves, flatten_edge_path, sanitize_dash_pattern,
+    sanitize_dash_pattern_min, walk_visible_stroke_runs,
 };
 
 use rustc_hash::FxHashMap;

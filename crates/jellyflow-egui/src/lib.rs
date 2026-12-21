@@ -19,12 +19,13 @@ pub use jellyflow::{
     ViewportSettled, WheelSource,
 };
 pub use node::{
-    CanvasLayerPainter, CanvasPaintContext, DragPreviewHandler, DropHandler, DropPreviewContext,
-    DropPreviewPainter, EdgeHalo, EdgeHoverActionContext, EdgeLabelContext, EdgeSpliceResolver,
-    EdgeStyle, EdgeStyleResolver, EdgeStyleTarget, FlowCanvasCallbacks, LabelSizeResolver,
-    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapStyleResolver, NodeAdornment, NodeAdornmentContext,
-    NodeAdornments, NodeHoverChromeContext, NodeRenderContext, NodeRenderer, ScreenOverlay,
-    SelectionOverlayContext,
+    CanvasCallbacks, CanvasLayerPainter, CanvasPaintContext, DragPreviewHandler, DropHandler,
+    DropPreviewContext, DropPreviewPainter, EdgeHalo, EdgeHoverActionContext, EdgeLabelContext,
+    EdgeSpliceResolver, EdgeStyle, EdgeStyleResolver, EdgeStyleTarget, FlowCanvasCallbacks,
+    FlowCanvasCallbacksWithMinimap, LabelSizeResolver, MiniMapNodeStyle, MiniMapNodeTarget,
+    MiniMapOverlayPainter, MiniMapPaintContext, MiniMapStyleResolver, NodeAdornment,
+    NodeAdornmentContext, NodeAdornments, NodeHoverChromeContext, NodeRenderContext, NodeRenderer,
+    ScreenOverlay, ScreenOverlaySizeResolver, SelectionOverlayContext,
 };
 pub use theme::{
     BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasBackground, CanvasChromeStyle,

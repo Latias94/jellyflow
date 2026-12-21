@@ -3,25 +3,24 @@ use crate::backend::{
     BorderStyle, Bounds, BoxShadow, ContentMask, Corners, Edges, Hsla, PaintQuad, PathBuilder,
     Pixels, Window, fill, point, px, size,
 };
-use crate::{CanvasAppearance, MiniMapNodeStyle};
+use crate::{CanvasAppearance, MiniMapNodeStyle, MiniMapPaintContext};
 use jellyflow::{MiniMapScene, NodeEmphasis, ViewPoint, ViewRect};
 
 pub(in crate::shared) fn paint_minimap(
     bounds: Bounds<Pixels>,
     scene: &MiniMapScene,
-    panel_rect: ViewRect,
+    context: &MiniMapPaintContext,
     appearance: &CanvasAppearance,
     resolve: impl Fn(&jellyflow::MiniMapNodeRect) -> MiniMapNodeStyle,
+    overlay: impl FnOnce(&MiniMapPaintContext, &mut Window),
     window: &mut Window,
 ) {
     let theme = &appearance.theme;
     let origin = bounds.origin;
     let panel = appearance.minimap_style;
     let dim = opacity(appearance.chrome.dimmed_minimap_opacity);
-    let panel_bounds = Bounds::new(
-        view_to_window(origin, panel_rect.origin),
-        size(px(panel_rect.size.width), px(panel_rect.size.height)),
-    );
+    let panel_rect = context.projection.panel_rect;
+    let panel_bounds = context.panel_rect;
     let radius = panel
         .corner_radius
         .max(0.0)
@@ -142,12 +141,10 @@ pub(in crate::shared) fn paint_minimap(
         for node in &scene.nodes {
             paint_node(node, window);
         }
+        overlay(context, window);
         if let Some(lens) = lens_rect(panel_rect, scene.viewport_rect) {
             window.paint_quad(PaintQuad {
-                bounds: Bounds::new(
-                    view_to_window(origin, lens.origin),
-                    size(px(lens.size.width), px(lens.size.height)),
-                ),
+                bounds: context.view_rect_to_window(lens),
                 corner_radii: Corners::all(px(panel.viewport_corner_radius.max(0.0))),
                 background: theme.minimap_viewport_fill.into(),
                 border_widths: Edges::all(px(panel.viewport_border_width.max(0.0))),

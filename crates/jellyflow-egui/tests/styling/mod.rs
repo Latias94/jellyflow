@@ -8,6 +8,8 @@ use jellyflow_egui::{
     RevealOutcome, RevealPlan, RevealRestore, RevealTarget, RevealZoomPolicy,
 };
 
+mod rendering;
+
 fn scene(placement: EdgeLabelPlacement) -> (GraphStore, NodeId, EdgeId) {
     let mut graph = Graph::new();
     graph.add_node(
@@ -77,6 +79,17 @@ fn paint_layers_share_the_world_projection_and_bracket_native_shapes() {
                 assert_eq!(frame.canvas_rect_to_screen(world), Some(frame.rect));
                 let point = frame.canvas_to_screen(CanvasPoint::new(40., 120.)).unwrap();
                 assert_eq!(point, pos2(92., 169.));
+                assert_eq!(
+                    frame.screen_to_canvas(point),
+                    Some(CanvasPoint::new(40., 120.))
+                );
+                let local = ViewPoint::new(60., 145.);
+                assert_eq!(frame.screen_to_view(point), local);
+                assert_eq!(frame.view_to_screen(local), point);
+                assert_eq!(
+                    frame.view_rect_to_screen(ViewRect::new(local, ViewSize::new(20., 30.))),
+                    Rect::from_min_size(point, vec2(20., 30.))
+                );
                 assert!(
                     frame
                         .canvas_to_screen(CanvasPoint::new(f32::NAN, 0.))

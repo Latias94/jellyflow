@@ -4503,7 +4503,7 @@ fn inset_target_port_and_explicit_backoff_trim_shaft_and_marker_across_bend() {
     let input = graph.add_port(Port::new(b, "in", PortDirection::In));
     graph.add_edge(
         Edge::between_ports(a, output, b, input)
-            .with_route(EdgeRoute::Polyline)
+            .with_route(EdgeRoute::polyline())
             .with_waypoints(vec![
                 CanvasPoint::new(350.0, 80.0),
                 CanvasPoint::new(350.0, 150.0),

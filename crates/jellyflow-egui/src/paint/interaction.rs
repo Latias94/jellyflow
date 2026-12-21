@@ -35,6 +35,20 @@ pub(crate) fn interaction(
             }
         }
     }
+    for guide in &presentation.spacing_guides {
+        let tick = match guide.axis {
+            AlignmentAxis::Horizontal => vec2(0.0, 3.0),
+            AlignmentAxis::Vertical => vec2(3.0, 0.0),
+            _ => continue,
+        };
+        for (start, end) in [guide.span_a, guide.span_b] {
+            if let (Some(start), Some(end)) = (projection.canvas(start), projection.canvas(end)) {
+                painter.line_segment([start, end], accent);
+                painter.line_segment([start - tick, start + tick], accent);
+                painter.line_segment([end - tick, end + tick], accent);
+            }
+        }
+    }
     if let Some(world) = presentation.marquee_rect
         && let Some(rect) = project_rect(projection, world)
     {
@@ -67,20 +81,38 @@ pub(crate) fn interaction(
         painter.add(Shape::line(knife, Stroke::new(2.4, theme.cut)));
     }
     drop_preview();
-    for handle in &frame.resize_handles {
+    if let Some(bounds) = frame.group_resize_bounds {
+        let opacity = if presentation.group_resize.is_some() {
+            0.9
+        } else {
+            0.6
+        };
+        group_resize_box(
+            painter,
+            projection.screen_rect(bounds),
+            Stroke::new(1.0, theme.accent.gamma_multiply(opacity)),
+        );
+    }
+    let resize_handle = |screen_pos, target| {
         painter.rect(
             Rect::from_center_size(
-                projection.screen(handle.screen_pos),
-                Vec2::splat(
-                    2.0 * chrome.resize_handle_radius
-                        * scale(HitTarget::Resize(handle.node, handle.handle)),
-                ),
+                projection.screen(screen_pos),
+                Vec2::splat(2.0 * chrome.resize_handle_radius * scale(target)),
             ),
             chrome.resize_handle_corner_radius,
             theme.surface,
             Stroke::new(chrome.resize_handle_border_width, theme.accent),
             StrokeKind::Inside,
         );
+    };
+    for handle in &frame.resize_handles {
+        resize_handle(
+            handle.screen_pos,
+            HitTarget::Resize(handle.node, handle.handle),
+        );
+    }
+    for handle in &frame.group_resize_handles {
+        resize_handle(handle.screen_pos, HitTarget::GroupResize(handle.handle));
     }
     for handle in &frame.bend_handles {
         let center = projection.screen(handle.screen_pos);
@@ -154,6 +186,30 @@ pub(crate) fn interaction(
             true,
         );
     }
+}
+
+fn group_resize_box(painter: &Painter, rect: Rect, stroke: Stroke) {
+    let corners = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+        rect.left_top(),
+    ];
+    let segments: [_; 4] = std::array::from_fn(|i| stroke_segment(corners[i], corners[i + 1]));
+    walk_visible_stroke_runs(
+        &segments,
+        0.0..f64::INFINITY,
+        screen_clip(painter.clip_rect().expand(stroke.width)),
+        &[],
+        Some((5.0, 4.0)),
+        0.0,
+        MAX_VISIBLE_DASHES,
+        |run| {
+            let points = run.iter().map(|s| pos2(s.point.x, s.point.y)).collect();
+            painter.add(Shape::line(points, stroke));
+        },
+    );
 }
 
 fn connect_handle(

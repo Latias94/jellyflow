@@ -63,7 +63,7 @@ fn format_node_accessible_label(base: &str, item: &NodeLayoutItem) -> String {
     if item.selected {
         parts.push("selected");
     }
-    if item.collapsed {
+    if item.collapsed || item.container_collapsed {
         parts.push("collapsed");
     }
     if item.muted {

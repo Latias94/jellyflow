@@ -4,6 +4,7 @@ use super::{
     cards::CardRenderer,
     overlays::{OverlayPainter, paint_drag_ghost},
 };
+use crate::MiniMapOverlayPainter;
 
 impl FlowCanvasState {
     /// Run after applying host-side document or camera changes following [`Self::show`].
@@ -69,6 +70,7 @@ impl FlowCanvasState {
         ui: &mut Ui,
         target: &mut T,
         callbacks: &mut FlowCanvasCallbacks<'_, T>,
+        minimap_overlay: Option<&mut MiniMapOverlayPainter<'_, T>>,
     ) -> FlowCanvasResponse {
         let available = ui.available_size().max(Vec2::splat(1.0));
         let (rect, response) = ui.allocate_exact_size(available, Sense::focusable_noninteractive());
@@ -159,31 +161,38 @@ impl FlowCanvasState {
         let painter = ui.painter_at(rect);
         let lod = mount.lod;
         let hits = RefCell::new(jellyflow::FrameHits::default());
-        let paint_layer =
-            |callbacks: &mut FlowCanvasCallbacks<'_, T>, layer, frame: Option<&FramePlan>| {
-                if let Some(paint) = &mut callbacks.paint_layer {
-                    paint(
-                        &painter,
-                        target,
-                        &CanvasPaintContext {
-                            layer,
-                            frame,
-                            hits: &hits,
-                            host_part_min_hit_size: self.appearance.host_part_min_hit_size,
-                            clip: painter.clip_rect(),
-                            rect,
-                            viewport: projection.viewport,
-                            viewport_size: projection.size(),
-                            lod,
-                            visible_canvas: projection
-                                .local_rect(rect)
-                                .to_canvas_rect(projection.viewport),
-                        },
-                    );
-                }
-            };
+        let paint_layer = |callbacks: &mut FlowCanvasCallbacks<'_, T>,
+                           layer,
+                           projection: Projection,
+                           frame: Option<&FramePlan>| {
+            if let Some(paint) = &mut callbacks.paint_layer {
+                paint(
+                    &painter,
+                    target,
+                    &CanvasPaintContext {
+                        layer,
+                        frame,
+                        hits: &hits,
+                        host_part_min_hit_size: self.appearance.host_part_min_hit_size,
+                        clip: painter.clip_rect(),
+                        rect,
+                        viewport: projection.viewport,
+                        viewport_size: projection.size(),
+                        lod,
+                        visible_canvas: projection
+                            .local_rect(rect)
+                            .to_canvas_rect(projection.viewport),
+                    },
+                );
+            }
+        };
         paint::background(&painter, projection, self.appearance);
-        paint_layer(callbacks, CanvasPaintLayer::BehindBackdrop, None);
+        paint_layer(
+            callbacks,
+            CanvasPaintLayer::BehindBackdrop,
+            projection,
+            None,
+        );
         for item in &mount.backdrop_nodes {
             measurements.extend(card_painter.render(
                 ui,
@@ -219,7 +228,12 @@ impl FlowCanvasState {
         let first_art = painter
             .ctx()
             .graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
-        paint_layer(callbacks, CanvasPaintLayer::AboveBackdrop, Some(&frame));
+        paint_layer(
+            callbacks,
+            CanvasPaintLayer::AboveBackdrop,
+            projection,
+            Some(&frame),
+        );
         let (backdrop, foreground) = cards::adornments(
             target,
             &frame,
@@ -244,7 +258,12 @@ impl FlowCanvasState {
         };
         let (label_bounds, attach_rect) =
             overlays.paint_edge_labels(target, &frame, callbacks, &mut hits.borrow_mut());
-        paint_layer(callbacks, CanvasPaintLayer::AboveForeground, Some(&frame));
+        paint_layer(
+            callbacks,
+            CanvasPaintLayer::AboveForeground,
+            projection,
+            Some(&frame),
+        );
         let published = overlays
             .engine
             .publish_frame_hits(&mut frame, hits.into_inner());
@@ -303,7 +322,14 @@ impl FlowCanvasState {
         }
 
         self.input.finish_frame(widgets);
-        self.paint_minimap(&painter, target, &frame, projection, callbacks);
+        self.paint_minimap(
+            &painter,
+            target,
+            &frame,
+            projection,
+            callbacks,
+            minimap_overlay,
+        );
         if let (Some(payload), Some(pos)) = (self.active_external_drag(), input.hover_pos)
             && !matches!(
                 self.hovered_part,

@@ -1,9 +1,9 @@
 //! Vector painting primitives for background grids, Phase B edges, semantic overlays, and
 //! interactive minimaps.
 
-use crate::backend::{Hsla, Pixels, Point, point, px};
+use crate::backend::{Bounds, Hsla, Pixels, Point, point, px, size};
 use crate::{EdgeHalo, EdgeStyle};
-use jellyflow::{CanvasPoint, EdgeMarkerKind, ViewPoint, ViewportTransform};
+use jellyflow::{CanvasPoint, EdgeMarkerKind, ViewPoint, ViewRect, ViewportTransform};
 
 #[cfg(test)]
 mod tests;
@@ -16,13 +16,25 @@ pub(crate) fn canvas_to_window(
     pt: CanvasPoint,
 ) -> Option<Point<Pixels>> {
     let view = viewport.screen_point_for_canvas(pt)?;
-    Some(point(origin.x + px(view.x), origin.y + px(view.y)))
+    Some(view_to_window(origin, view))
 }
 
 /// Converts a view-local point (relative to the canvas element top-left) into window-space pixels.
 #[inline]
 pub(crate) fn view_to_window(origin: Point<Pixels>, pt: ViewPoint) -> Point<Pixels> {
     point(origin.x + px(pt.x), origin.y + px(pt.y))
+}
+
+pub(crate) fn window_to_view(origin: Point<Pixels>, pt: Point<Pixels>) -> ViewPoint {
+    let offset = pt - origin;
+    ViewPoint::new(offset.x.as_f32(), offset.y.as_f32())
+}
+
+pub(crate) fn view_rect_to_window(origin: Point<Pixels>, rect: ViewRect) -> Bounds<Pixels> {
+    Bounds::new(
+        view_to_window(origin, rect.origin),
+        size(px(rect.size.width), px(rect.size.height)),
+    )
 }
 
 pub(super) fn opacity(value: f32) -> f32 {
