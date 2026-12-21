@@ -101,6 +101,9 @@ impl MindmapPolicy {
 
     #[must_use]
     pub fn with_layout_strategy(mut self, strategy: MindmapLayoutStrategy) -> Self {
+        if matches!(strategy, MindmapLayoutStrategy::Radial(_)) {
+            self.default_layout = BranchLayoutMode::Radial;
+        }
         self.layout_strategy = strategy;
         self
     }

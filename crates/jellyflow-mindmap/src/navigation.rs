@@ -1,11 +1,11 @@
 use crate::{
-    MindmapError, MindmapLayoutStrategy, MindmapPolicy,
+    CompactionOptions, MindmapError, MindmapLayoutStrategy, MindmapPolicy,
     ordering::{BranchIndex, Measurements},
-    sync_fold_compaction,
+    sync_fold_compaction_with_options,
 };
 use jellyflow::{
     BranchLayoutMode as Mode, BranchSide, CanvasEffects, CanvasEngine, CanvasView, DocumentKey,
-    GraphSource, HandlePosition, NodeId, RevealOptions, RevealPlan, RevealRestore,
+    GraphSource, HandlePosition, NodeId, RevealOptions, RevealPlan, RevealRestore, RevealTarget,
     ViewportTransition,
 };
 use jellyflow_layout::LayoutScratch;
@@ -23,6 +23,30 @@ pub fn reveal_node_compacted<S: GraphSource + ?Sized>(
     options: RevealOptions,
     transition: Option<ViewportTransition>,
 ) -> Result<Option<(RevealPlan, CanvasEffects)>, MindmapError> {
+    reveal_node_compacted_with_options(
+        source,
+        engine,
+        policy,
+        scratch,
+        node,
+        options,
+        CompactionOptions::new(transition.is_some()),
+        transition,
+    )
+}
+
+/// Reveal a node using explicit resting layout options.
+#[allow(clippy::too_many_arguments)]
+pub fn reveal_node_compacted_with_options<S: GraphSource + ?Sized>(
+    source: &S,
+    engine: &mut CanvasEngine,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    node: NodeId,
+    options: RevealOptions,
+    compaction: CompactionOptions,
+    transition: Option<ViewportTransition>,
+) -> Result<Option<(RevealPlan, CanvasEffects)>, MindmapError> {
     // Focus changes can clear both resting positions and in-flight animations.
     // Stage the entire operation so even an unavailable second reveal is atomic.
     let mut staged = engine.clone();
@@ -31,15 +55,14 @@ pub fn reveal_node_compacted<S: GraphSource + ?Sized>(
         return Ok(None);
     };
     // Exiting focus also clears resting overrides, even when no ancestor unfolded.
-    if !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root {
+    if !plan.unfolded_ancestors.is_empty()
+        || plan.exit_focus_root
+        || compaction.preserve_measured_roots
+    {
         effects.redraw |=
-            sync_fold_compaction(source, &mut staged, policy, scratch, transition.is_some())?;
-        // A visible node is normally revealed at its live (interpolated) rect.
-        // If the target itself is moving, plan at rest without snapping the
-        // caller's camera or cancelling any of its layout animations.
-        let second = if staged.is_layout_animating()
-            && staged.drop_probe_pos(node) != staged.view().view_resting_pos(node)
-        {
+            sync_fold_compaction_with_options(source, &mut staged, policy, scratch, compaction)?;
+        // Plan with resting sizes and positions while preserving motion in the live engine.
+        let second = if staged.is_layout_animating() {
             let mut settled = staged.clone();
             settled.set_reduce_motion(true);
             settled
@@ -67,6 +90,82 @@ pub fn reveal_node_compacted<S: GraphSource + ?Sized>(
     }
     *engine = staged;
     Ok(Some((plan, effects)))
+}
+
+/// Begin or extend a temporary reveal, then frame the target at its compacted position.
+/// The original return point is retained across both passes and any chained peeks.
+#[allow(clippy::too_many_arguments)]
+pub fn begin_peek_reveal_compacted<S: GraphSource + ?Sized>(
+    source: &S,
+    engine: &mut CanvasEngine,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    target: RevealTarget,
+    options: RevealOptions,
+    compaction: CompactionOptions,
+    transition: Option<ViewportTransition>,
+) -> Result<Option<(RevealPlan, CanvasEffects)>, MindmapError> {
+    let mut staged = engine.clone();
+    let Some((first, mut effects)) = staged.begin_peek_reveal(source, target, options, transition)
+    else {
+        return Ok(None);
+    };
+    effects.redraw |= sync_fold_compaction_with_options(
+        source,
+        &mut staged,
+        policy,
+        scratch,
+        CompactionOptions {
+            animate: false,
+            ..compaction
+        },
+    )?;
+    // The resting rectangle also avoids any spring outside the compacted roots.
+    let target = match target {
+        RevealTarget::Node(id) => staged
+            .view()
+            .node_rect(source, id)
+            .map(RevealTarget::CanvasRect),
+        RevealTarget::NodeSubRect { node, local_rect } => staged
+            .view()
+            .node_rect(source, node)
+            .and_then(|rect| local_rect.translated(rect.origin))
+            .map(RevealTarget::CanvasRect),
+        _ => Some(target),
+    };
+    let Some((last, more)) =
+        target.and_then(|target| staged.begin_peek_reveal(source, target, options, transition))
+    else {
+        return Ok(None);
+    };
+    effects.redraw |= more.redraw;
+    effects.needs_tick = staged.needs_tick();
+    effects.events.extend(more.events);
+    *engine = staged;
+    Ok(Some((RevealPlan::compose_two_phase(first, last), effects)))
+}
+
+/// End the temporary reveal and rebuild the returned view's resting positions from current sizes.
+pub fn end_peek_reveal_compacted<S: GraphSource + ?Sized>(
+    source: &S,
+    engine: &mut CanvasEngine,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    compaction: CompactionOptions,
+    transition: Option<ViewportTransition>,
+) -> Result<Option<CanvasEffects>, MindmapError> {
+    if !engine.is_peek_reveal_active() {
+        return Ok(None);
+    }
+    let mut staged = engine.clone();
+    let Some(mut effects) = staged.end_peek_reveal(source, transition) else {
+        return Ok(None);
+    };
+    effects.redraw |=
+        sync_fold_compaction_with_options(source, &mut staged, policy, scratch, compaction)?;
+    effects.needs_tick = staged.needs_tick();
+    *engine = staged;
+    Ok(Some(effects))
 }
 
 /// Return points for one document instance, retaining the latest 64 stops.
@@ -132,15 +231,38 @@ impl RevealReturnStack {
         scratch: &mut LayoutScratch,
         transition: Option<ViewportTransition>,
     ) -> Result<Option<CanvasEffects>, MindmapError> {
+        self.pop_and_restore_with_options(
+            source,
+            engine,
+            policy,
+            scratch,
+            CompactionOptions::new(transition.is_some()),
+            transition,
+        )
+    }
+
+    /// Restore a stop and recompute its resting layout with the requested compaction options.
+    pub fn pop_and_restore_with_options<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        engine: &mut CanvasEngine,
+        policy: &MindmapPolicy,
+        scratch: &mut LayoutScratch,
+        compaction: CompactionOptions,
+        transition: Option<ViewportTransition>,
+    ) -> Result<Option<CanvasEffects>, MindmapError> {
         self.sync_document(source.document_key());
         let Some(restore) = self.entries.back() else {
             return Ok(None);
         };
         let mut effects = engine.restore_reveal(source, restore, transition);
-        if !restore.unfolded_ancestors.is_empty() || restore.previous_focus_root.is_some() {
+        if !restore.unfolded_ancestors.is_empty()
+            || restore.previous_focus_root.is_some()
+            || compaction.preserve_measured_roots
+        {
             effects.redraw |=
-                sync_fold_compaction(source, engine, policy, scratch, transition.is_some())?;
-            effects.needs_tick |= engine.needs_tick();
+                sync_fold_compaction_with_options(source, engine, policy, scratch, compaction)?;
+            effects.needs_tick = engine.needs_tick();
         }
         self.entries.pop_back();
         Ok(Some(effects))
@@ -169,7 +291,16 @@ pub fn navigate_branch(
         return None;
     }
     let parent = source.node(current)?.hierarchy_parent();
-    if matches!(policy.layout_strategy, MindmapLayoutStrategy::Radial(_)) {
+    let mut index = BranchIndex::new(source, policy, Measurements::View(view));
+    let outgoing = index.get(current).ok()?;
+    let zone = match parent {
+        Some(p) => index.get(p).ok()?,
+        None => outgoing,
+    };
+    if matches!(policy.layout_strategy, MindmapLayoutStrategy::Radial(_))
+        || zone.mode.is_radial()
+        || outgoing.mode.is_radial()
+    {
         let center = view.node_rect(source, current)?.center()?;
         let siblings = parent.map(|p| view.outline_children(p)).unwrap_or_default();
         return parent
@@ -192,12 +323,6 @@ pub fn navigate_branch(
             .min_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.cmp(b)))
             .map(|(id, _)| id);
     }
-    let mut index = BranchIndex::new(source, policy, Measurements::View(view));
-    let outgoing = index.get(current).ok()?;
-    let zone = match parent {
-        Some(p) => index.get(p).ok()?,
-        None => outgoing,
-    };
     let split = parent.is_some() && zone.splits();
     let wing = if split {
         index.side_of(current)

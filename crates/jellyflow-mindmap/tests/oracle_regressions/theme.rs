@@ -17,6 +17,7 @@ fn radial_edit_and_fold_match_the_requested_solver() {
     options.rank_gap = 146.;
     let policy =
         MindmapPolicy::default().with_layout_strategy(MindmapLayoutStrategy::Radial(options));
+    assert_eq!(policy.default_layout, Mode::Radial);
     let mut scratch = LayoutScratch::default();
     let geometry = LayoutGeometry::default();
     let mut new_node = spec(6);
@@ -109,6 +110,7 @@ fn presets_round_trip_and_resolve_hierarchical_styles() {
     assert!(!balanced.resolve_node_style(1, Some(0)).underlined);
     assert!(balanced.resolve_node_style(2, Some(0)).underlined);
     let bloom = MindmapTheme::radial_bloom_dark();
+    assert_eq!(bloom.skeleton.default_layout, Mode::Radial);
     assert!(matches!(
         bloom.layout_strategy(),
         MindmapLayoutStrategy::Radial(_)
@@ -300,7 +302,13 @@ fn radial_arrows_follow_visible_centers_and_radial_roots_keep_their_positions() 
 #[test]
 fn inherited_underlines_follow_the_incoming_connector_axis() {
     let theme = MindmapTheme::structured_study();
-    for mode in [Mode::TopDown, Mode::BottomUp, Mode::Left, Mode::Right] {
+    for mode in [
+        Mode::Radial,
+        Mode::TopDown,
+        Mode::BottomUp,
+        Mode::Left,
+        Mode::Right,
+    ] {
         let mut parent = card(1, 0, Auto).with_branch_layout(mode);
         parent.branch_connector = Some(
             BranchConnectorStyle::new().with_attachment(BranchAttachment::bottom_underline(1)),
@@ -317,10 +325,49 @@ fn theme_default_attachment_respects_the_skeleton_direction() {
     let mut theme = MindmapTheme::structured_study();
     theme.skeleton.branch.attachment = BranchAttachment::bottom_underline(1);
     let g = graph([card(1, 0, Auto), card(2, 1, Right)]);
-    for mode in [Mode::TopDown, Mode::BottomUp, Mode::Right] {
+    for mode in [Mode::Radial, Mode::TopDown, Mode::BottomUp, Mode::Right] {
         theme.skeleton.default_layout = mode;
         let (style, _) =
             theme.resolve_node_style_for_node(&g, &mut BranchPaletteCache::default(), id(2));
         assert_eq!(style.underlined, mode == Mode::Right);
+    }
+}
+
+#[test]
+fn active_layout_suppresses_underlines_on_cards_and_summaries() {
+    let mut summary = card(4, 0, Auto);
+    summary.branch_summary = Some(BranchSummary::new(id(1), [id(2), id(3)]));
+    let g = graph([
+        card(1, 0, Auto).with_branch_layout(Mode::Right),
+        card(2, 1, Right),
+        card(3, 1, Right),
+        summary,
+        card(5, 2, Right),
+    ]);
+    let theme = MindmapTheme::organic_underline_light();
+    let mut cache = BranchPaletteCache::default();
+    for (node, root_branch) in [(2, 2), (4, 4), (5, 2)] {
+        let (original, branch) = theme.resolve_node_style_in_layout(&g, &mut cache, id(node), None);
+        assert_eq!(branch, Some(id(root_branch)));
+        assert_eq!(original.shape, NodeShape::Underline);
+        for layout in [Mode::Radial, Mode::TopDown, Mode::BottomUp] {
+            let (style, branch) =
+                theme.resolve_node_style_in_layout(&g, &mut cache, id(node), Some(layout));
+            assert_eq!(branch, Some(id(root_branch)));
+            assert_eq!(style.shape, NodeShape::Borderless);
+            assert!(!style.underlined);
+            assert_eq!(
+                (style.fill, style.border, style.text),
+                (original.fill, original.border, original.text)
+            );
+        }
+    }
+    let mut card_theme = MindmapTheme::structured_study();
+    card_theme.skeleton.branch.attachment = BranchAttachment::bottom_underline(1);
+    for layout in [Mode::Radial, Mode::TopDown] {
+        let (style, _) =
+            card_theme.resolve_node_style_in_layout(&g, &mut cache, id(2), Some(layout));
+        assert_eq!(style.shape, NodeShape::Card);
+        assert!(!style.underlined);
     }
 }

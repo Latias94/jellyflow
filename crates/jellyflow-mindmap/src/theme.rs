@@ -438,6 +438,31 @@ impl MindmapTheme {
         cache: &mut BranchPaletteCache,
         id: NodeId,
     ) -> (ResolvedNodeTheme, Option<f32>) {
+        let (style, _, stroke) = self.resolve_node_style_with_context(source, cache, id, None);
+        (style, stroke)
+    }
+
+    /// Resolve a card using the active layout, if supplied, and return its root branch.
+    /// Otherwise the nearest ancestor layout or the skeleton default determines the attachment.
+    pub fn resolve_node_style_in_layout<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        cache: &mut BranchPaletteCache,
+        node: NodeId,
+        active_layout: Option<BranchLayoutMode>,
+    ) -> (ResolvedNodeTheme, Option<NodeId>) {
+        let (style, branch, _) =
+            self.resolve_node_style_with_context(source, cache, node, active_layout);
+        (style, branch)
+    }
+
+    fn resolve_node_style_with_context<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        cache: &mut BranchPaletteCache,
+        id: NodeId,
+        active_layout: Option<BranchLayoutMode>,
+    ) -> (ResolvedNodeTheme, Option<NodeId>, Option<f32>) {
         let mut depth = 0_u16;
         let mut root_branch = None;
         let mut attachment = None;
@@ -459,25 +484,25 @@ impl MindmapTheme {
             }
         }
         let index = root_branch.and_then(|branch| cache.index(source, branch));
-        if summary {
+        let (mut style, summary_stroke) = if summary {
             let style = self.resolve_summary_style(depth, index);
-            return (
-                style.node,
-                style.node.underlined.then_some(style.stroke_width_px),
-            );
-        }
-        let style_depth = if depth == 0 && member { 2 } else { depth };
-        let mut style = self.resolve_node_style(style_depth, index);
-        let axes = parent_layout
-            .unwrap_or(self.skeleton.default_layout)
-            .resolve_axes(None);
-        if depth > 0
+            (style.node, Some(style.stroke_width_px))
+        } else {
+            let style_depth = if depth == 0 && member { 2 } else { depth };
+            (self.resolve_node_style(style_depth, index), None)
+        };
+        let layout = active_layout
+            .or(parent_layout)
+            .unwrap_or(self.skeleton.default_layout);
+        let supports_underline = layout.supports_underline();
+        if !supports_underline && style.shape == NodeShape::Underline {
+            style.shape = NodeShape::Borderless;
+            style.underlined = false;
+        } else if !summary
+            && depth > 0
             && attachment
                 .unwrap_or(self.skeleton.branch.attachment)
-                .applies_underline_at(
-                    usize::from(depth),
-                    axes.sibling_axis == jellyflow::BranchAxis::Vertical,
-                )
+                .applies_underline_at(usize::from(depth), supports_underline)
         {
             style.shape = NodeShape::Underline;
             style.underlined = true;
@@ -486,7 +511,11 @@ impl MindmapTheme {
             style.border_width_px = 0.;
             style.radius_px = 0.;
         }
-        (style, None)
+        (
+            style,
+            root_branch,
+            summary_stroke.filter(|_| style.underlined),
+        )
     }
 
     /// Cycle from the inherited route to its alternative, the other explicit
@@ -790,7 +819,7 @@ impl MindmapSkeleton {
     pub fn radial_bloom() -> Self {
         Self::new(
             "Radial Bloom",
-            BranchLayoutMode::Bilateral,
+            BranchLayoutMode::Radial,
             BranchStrokeStyle::new(
                 curve(0.35),
                 BranchAttachment::Floating(FloatingStrategy::RectIntersection),

@@ -36,6 +36,25 @@ pub struct TimelineLaneBand {
 /// A swimlane band on a timeline.
 pub type TimelineBand = TimelineLaneBand;
 
+/// The occupied interval along the time axis for cards starting at one tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct TimelineTickSpan {
+    pub time: f64,
+    pub start: f32,
+    pub end: f32,
+}
+
+impl TimelineTickSpan {
+    pub fn center(self) -> f32 {
+        self.start + (self.end - self.start) * 0.5
+    }
+
+    pub fn width(self) -> f32 {
+        (self.end - self.start).max(0.0)
+    }
+}
+
 /// Shared canvas coordinates for drawing lane backgrounds and time dividers.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -45,10 +64,96 @@ pub struct TimelineGeometry {
     pub lanes: Vec<TimelineLaneBand>,
     /// Sorted (time, canvas coordinate) pairs for dated points and both span endpoints.
     pub ticks: Vec<(f64, f32)>,
+    /// Occupied intervals in tick order. A tick with no starting card has zero width.
+    pub tick_spans: Vec<TimelineTickSpan>,
     /// Leading edge of the first undated card, if any.
     pub undated_start: Option<f32>,
     /// Content range along the axis, including undated cards and excluding lane padding.
     pub axis_bounds: (f32, f32),
+}
+
+impl TimelineGeometry {
+    /// Interpolate between the centers of adjacent ticks. Times outside the
+    /// dated range return the corresponding axis bound.
+    pub fn coord_for_time(&self, time: f64) -> Option<f32> {
+        if !time.is_finite() {
+            return None;
+        }
+        let i = self.tick_spans.partition_point(|tick| tick.time < time);
+        let Some(next) = self.tick_spans.get(i) else {
+            return self.tick_spans.last().map(|_| self.axis_bounds.1);
+        };
+        if time == next.time {
+            return Some(next.center());
+        }
+        if i == 0 {
+            return Some(self.axis_bounds.0);
+        }
+        let prev = self.tick_spans[i - 1];
+        let elapsed = next.time - prev.time;
+        let fraction = if elapsed.is_finite() {
+            (time - prev.time) / elapsed
+        } else {
+            // Finite times on opposite sides of zero can have an overflowing difference.
+            (time * 0.5 - prev.time * 0.5) / (next.time * 0.5 - prev.time * 0.5)
+        };
+        let start = f64::from(prev.center());
+        Some((start + (f64::from(next.center()) - start) * fraction) as f32)
+    }
+
+    /// Interpolate time between tick centers and clamp at the first and last ticks.
+    /// If a linear scale overlaps columns and several segments cross the coordinate,
+    /// use the earliest crossing within those bounds.
+    pub fn time_for_coord(&self, coord: f32) -> Option<f64> {
+        if !coord.is_finite() {
+            return None;
+        }
+        let first = self.tick_spans.first()?;
+        let last = self.tick_spans.last()?;
+        if coord <= first.center() {
+            return Some(first.time);
+        }
+        if coord >= last.center() {
+            return Some(last.time);
+        }
+        // Compressed ticks are ordered along the axis, but a linear scale can
+        // place a narrow tick's center before that of a preceding wide tick.
+        let pair = self
+            .tick_spans
+            .windows(2)
+            .find(|pair| coord <= pair[1].center())?;
+        let start = f64::from(pair[0].center());
+        let fraction = (f64::from(coord) - start) / (f64::from(pair[1].center()) - start);
+        Some(pair[0].time * (1.0 - fraction) + pair[1].time * fraction)
+    }
+
+    /// Return the divider leading into the first tick at or after `time`.
+    /// Outside the dividers between ticks, use the padded lane edge when available.
+    pub fn divider_before_time(&self, time: f64) -> Option<f32> {
+        if !time.is_finite() || self.tick_spans.is_empty() {
+            return None;
+        }
+        let i = self.tick_spans.partition_point(|tick| tick.time < time);
+        if i == 0 {
+            return Some(
+                self.lanes
+                    .first()
+                    .map_or(self.axis_bounds.0, |lane| self.axis.edges(lane.rect).0),
+            );
+        }
+        if i == self.tick_spans.len() {
+            return Some(
+                self.lanes
+                    .first()
+                    .map_or(self.axis_bounds.1, |lane| self.axis.edges(lane.rect).2),
+            );
+        }
+        Some(
+            self.tick_spans[i - 1]
+                .end
+                .midpoint(self.tick_spans[i].start),
+        )
+    }
 }
 
 /// Returns the solved bands for a timeline request, or an empty vector for other layouts.
@@ -147,6 +252,20 @@ impl TimelinePlan {
             self.item_gap,
             self.undated_gap,
         )?;
+        let mut tick_spans = buffer(ticks.len())?;
+        tick_spans.extend(ticks.iter().map(|&(time, start)| TimelineTickSpan {
+            time,
+            start,
+            end: start,
+        }));
+        for card in self.cards {
+            if let Order::Dated(first, _) = card.order {
+                let span = &mut tick_spans[first];
+                span.end = span
+                    .end
+                    .max(self.axis.edges(self.rects[card.input_index]).2);
+            }
+        }
         let undated_start = self.undated_start.map(project).transpose()?;
         if let Some(start) = undated_start
             && (start >= project(self.end)?
@@ -160,6 +279,7 @@ impl TimelinePlan {
             axis: self.axis,
             lanes,
             ticks,
+            tick_spans,
             undated_start,
             axis_bounds: (project(self.padding)?, project(self.end)?),
         })
@@ -537,7 +657,95 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout;
     use TimelinePosition::{Point, Span, Undated};
+    use jellyflow::{CanvasPoint, Graph, Node};
+
+    #[test]
+    fn tick_spans_and_queries_match_solved_cards_on_both_axes() {
+        for axis in [TimelineAxis::Horizontal, TimelineAxis::Vertical] {
+            let mut graph: Graph = Graph::new();
+            let [short, wide, next, undated] = [24., 116., 40., 86.].map(|length| {
+                let (w, h) = axis.orient(length, 20.);
+                graph.add_node(
+                    Node::new("card", CanvasPoint::default(), ())
+                        .with_fixed_size(CanvasSize::new(w as f32, h as f32)),
+                )
+            });
+            let options = TimelineOptions::default()
+                .with_axis(axis)
+                .with_lane_padding(CanvasSize::new(8., 10.))
+                .with_column_gap(26.)
+                .with_item_gap(10.)
+                .with_items([
+                    TimelineItemSpec::new(short, 0, Point(10.)),
+                    TimelineItemSpec::new(
+                        wide,
+                        1,
+                        Span {
+                            start: 10.,
+                            end: 50.,
+                        },
+                    ),
+                    TimelineItemSpec::new(next, 0, Point(20.)),
+                    TimelineItemSpec::new(undated, 1, Undated { relative_order: 0 }),
+                ]);
+            let result = layout(&graph, &LayoutRequest::timeline(options)).unwrap();
+            let geo = result.timeline.unwrap();
+            let [first, second, last] = geo.tick_spans.as_slice() else {
+                panic!("expected three ticks");
+            };
+            assert_eq!(
+                geo.ticks,
+                [(10., first.start), (20., second.start), (50., last.start)]
+            );
+            assert_eq!(
+                [first.width(), second.width(), last.width()],
+                [116., 40., 0.]
+            );
+            assert_eq!(last.start, last.end);
+            assert!(last.end < geo.undated_start.unwrap());
+
+            let (leading, _, trailing, _) = axis.edges(geo.lanes[0].rect);
+            assert_eq!(geo.divider_before_time(10.), Some(leading));
+            assert_eq!(geo.divider_before_time(12.), Some(first.end + 13.));
+            assert_eq!(geo.divider_before_time(20.), Some(second.start - 13.));
+            assert_eq!(geo.divider_before_time(50.), Some(last.start - 13.));
+            assert_eq!(geo.divider_before_time(51.), Some(trailing));
+
+            assert_eq!(geo.coord_for_time(9.), Some(geo.axis_bounds.0));
+            assert_eq!(geo.coord_for_time(51.), Some(geo.axis_bounds.1));
+            assert_eq!(
+                geo.coord_for_time(15.),
+                Some(first.center().midpoint(second.center()))
+            );
+            for tick in &geo.tick_spans {
+                assert_eq!(geo.coord_for_time(tick.time), Some(tick.center()));
+                assert_eq!(geo.time_for_coord(tick.center()), Some(tick.time));
+            }
+            for time in [12.5, 15., 17.5, 27.5, 35., 42.5] {
+                let coord = geo.coord_for_time(time).unwrap();
+                assert!((geo.time_for_coord(coord).unwrap() - time).abs() < 1e-5);
+            }
+            assert_eq!(geo.time_for_coord(leading), Some(first.time));
+            assert_eq!(geo.time_for_coord(trailing), Some(last.time));
+            assert_eq!(geo.coord_for_time(f64::NAN), None);
+            assert_eq!(geo.time_for_coord(f32::INFINITY), None);
+            assert_eq!(geo.divider_before_time(f64::NAN), None);
+        }
+    }
+
+    #[test]
+    fn timeline_queries_need_a_dated_tick() {
+        let mut graph: Graph = Graph::new();
+        graph.add_node(Node::new("undated", CanvasPoint::default(), ()));
+        let result = layout(&graph, &LayoutRequest::timeline(TimelineOptions::default())).unwrap();
+        let geo = result.timeline.unwrap();
+        assert!(geo.tick_spans.is_empty());
+        assert_eq!(geo.coord_for_time(0.), None);
+        assert_eq!(geo.time_for_coord(0.), None);
+        assert_eq!(geo.divider_before_time(0.), None);
+    }
 
     #[test]
     fn linear_steps_use_elapsed_time_and_cap_even_overflowing_deltas() {
