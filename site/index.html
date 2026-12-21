@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#0d0e17">
-  <meta name="description" content="Build spatial knowledge graphs, research workspaces, compound DAGs, mindmaps and node-graph editors in Rust with Jellyflow, GPUI and egui.">
+  <meta name="description" content="Build spatial knowledge graphs, research workspaces, swimlane timelines, compound DAGs, mindmaps and node-graph editors in Rust with Jellyflow, GPUI and egui.">
   <title>Jellyflow — Spatial Graph &amp; Canvas Engine in Rust</title>
   <link rel="icon" href="./assets/jellyflow.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./styles.css">
@@ -35,7 +35,7 @@
       <div class="shell hero-inner">
         <div class="hero-content">
           <h1 id="hero-title">One canvas engine,<br><span>every graph paradigm</span></h1>
-          <p class="hero-description">Build knowledge graphs, compound argumentation DAGs, synthesis matrices, swimlane timelines, mindmaps and shader editors in Rust with GPUI and egui.</p>
+          <p class="hero-description">Build knowledge graphs, compound argumentation DAGs, synthesis matrices, automatic swimlane timelines, mindmaps and shader editors in Rust with GPUI and egui.</p>
           <ul class="badges" aria-label="Engine capabilities">
             <li><code>#![forbid(unsafe_code)]</code></li>
             <li><code>wasm32</code></li>
@@ -57,22 +57,26 @@
         <div class="hero-preview">
           <div class="window-bar" role="tablist" aria-label="Studio previews">
             <button type="button" role="tab" id="preview-tab-hero" aria-controls="preview-hero" aria-selected="true">4 Paradigms</button>
+            <button type="button" role="tab" id="preview-tab-primitives" aria-controls="preview-primitives" aria-selected="false" tabindex="-1">Primitives</button>
             <button type="button" role="tab" id="preview-tab-research" aria-controls="preview-research" aria-selected="false" tabindex="-1">Research</button>
             <button type="button" role="tab" id="preview-tab-mindmap" aria-controls="preview-mindmap" aria-selected="false" tabindex="-1">Mindmaps</button>
             <button type="button" role="tab" id="preview-tab-study" aria-controls="preview-study" aria-selected="false" tabindex="-1">Study</button>
             <button type="button" role="tab" id="preview-tab-shader" aria-controls="preview-shader" aria-selected="false" tabindex="-1">Shader</button>
           </div>
           <div class="capture" id="preview-hero" role="tabpanel" aria-labelledby="preview-tab-hero" tabindex="0">
-            <img src="./assets/jellyflow-hero.png" alt="Four distinct spatial paradigms on one Jellyflow engine: Extraction Tree, Bidirectional Knowledge Graph, Genealogy Timeline, and PBR Shader Graph" width="1284" height="868" fetchpriority="high">
+            <img src="./assets/jellyflow-hero.png" alt="Four distinct spatial paradigms on one Jellyflow engine: Extraction Tree, Bidirectional Knowledge Graph, Genealogy Timeline, and PBR Shader Graph" width="1286" height="834" fetchpriority="high">
+          </div>
+          <div class="capture" id="preview-primitives" role="tabpanel" aria-labelledby="preview-tab-primitives" tabindex="0" hidden>
+            <img src="./assets/interaction-primitives.png" alt="Spatial interaction and layout primitives: Timeline swimlane solver, AttachToEdge WGPU highlight, unlabeled edge notes, and WrapSelection with LocalSlackFirst reflow" width="1520" height="1020" decoding="async">
           </div>
           <div class="capture" id="preview-research" role="tabpanel" aria-labelledby="preview-tab-research" tabindex="0" hidden>
-            <img src="./assets/research-workspaces.png" alt="Research workspaces: Bidirectional Knowledge Graph, Argumentation Flow DAG, Literature Synthesis Matrix, and Academic Genealogy Timeline" width="1510" height="1010" decoding="async">
+            <img src="./assets/research-workspaces.png" alt="Research workspaces: Bidirectional Knowledge Graph, Argumentation Flow DAG, Literature Synthesis Matrix, and Academic Genealogy Timeline" width="1988" height="1272" decoding="async">
           </div>
           <div class="capture" id="preview-mindmap" role="tabpanel" aria-labelledby="preview-tab-mindmap" tabindex="0" hidden>
             <img src="./assets/mindmap-styles.png" alt="Organic Underline, Balanced Rainbow, Radial Bloom and Midnight Dark mindmaps" width="2048" height="1184" decoding="async">
           </div>
           <div class="capture" id="preview-study" role="tabpanel" aria-labelledby="preview-tab-study" tabindex="0" hidden>
-            <img src="./assets/study-canvas.png" alt="Study Studio with a document reader, four spatial topic clusters, labeled curves and a synchronized outline" width="1480" height="900" decoding="async">
+            <img src="./assets/study-canvas.png" alt="Study Studio with a document reader, four spatial topic clusters, labeled curves and a synchronized outline" width="1600" height="935" decoding="async">
           </div>
           <div class="capture" id="preview-shader" role="tabpanel" aria-labelledby="preview-tab-shader" tabindex="0" hidden>
             <img src="./assets/shader-graph-studio.png" alt="Typed shader sockets wired to a material preview with generated WGSL" width="1480" height="900" decoding="async">
@@ -87,13 +91,23 @@
           <h2 id="showcases-title">Flagship showcases</h2>
         </div>
         <div class="showcase-grid">
+          <article class="showcase-card showcase-featured">
+            <div class="capture">
+              <img src="./assets/interaction-primitives.png" alt="Spatial interaction and layout primitives: Timeline swimlane solver, AttachToEdge WGPU highlight, unlabeled edge notes, and WrapSelection with LocalSlackFirst reflow" width="1520" height="1020" loading="lazy" decoding="async">
+            </div>
+            <div class="showcase-body">
+              <h3><span class="dot cyan" aria-hidden="true"></span>Spatial Interaction &amp; Layout Primitives</h3>
+              <p>Solve automatic collision-free swimlane timelines with first-class <code>LayoutAlgorithm::Timeline</code> (sub-tracks, undated buckets and shared <code>timeline_bands()</code>), attach excerpts directly to authored edges or label slots via <code>EdgeDropMode</code> + <code>AttachToEdge</code>, wrap freeform selections into trees with <code>0.0 px</code> unselected drift via <code>WrapSelection</code>, absorb edits locally with <code>LocalSlackFirst</code>, and preview search hits transiently with <code>PeekReveal</code> + accessible <code>with_min_hit_size</code> targets.</p>
+              <a class="text-link" href="./demo/#research/timeline">Try the Timeline &amp; Studio demos live <span aria-hidden="true">→</span></a>
+            </div>
+          </article>
           <article class="showcase-card">
             <div class="capture">
-              <img src="./assets/research-workspaces.png" alt="Research workspaces: Bidirectional Knowledge Graph, Argumentation Flow DAG, Literature Synthesis Matrix, and Academic Genealogy Timeline" width="1510" height="1010" loading="lazy" decoding="async">
+              <img src="./assets/research-workspaces.png" alt="Research workspaces: Bidirectional Knowledge Graph, Argumentation Flow DAG, Literature Synthesis Matrix, and Academic Genealogy Timeline" width="1988" height="1272" loading="lazy" decoding="async">
             </div>
             <div class="showcase-body">
               <h3><span class="dot cyan" aria-hidden="true"></span>Research &amp; Analytical Workspaces</h3>
-              <p>Go far beyond tree mindmaps: paint dashed cluster zones, stage chevrons, matrix alignment hairlines and era dividers via world-space <code>CanvasPaintLayer</code> hooks, separate parallel arcs with <code>parallel_edge_spacing</code>, place labels with <code>EdgeLabelPlacement</code> or Shoal 0.13.1 collision clearance, and filter networks live with <code>EmphasisMode::Custom</code>.</p>
+              <p>Go far beyond tree mindmaps: paint dashed cluster hulls, stage chevrons, matrix alignment hairlines and swimlane dividers via world-space <code>CanvasPaintLayer</code> hooks, separate parallel arcs with <code>parallel_edge_spacing</code> + <code>with_label_knockout</code>, place labels with Shoal 0.13.1 clearance, and filter networks live with <code>EmphasisMode::Custom</code>.</p>
               <a class="text-link" href="./demo/#research">Explore all 5 research paradigms <span aria-hidden="true">→</span></a>
             </div>
           </article>
@@ -103,7 +117,7 @@
             </div>
             <div class="showcase-body">
               <h3><span class="dot amber" aria-hidden="true"></span>PBR Shader Graph Studio</h3>
-              <p>Connect typed sockets and see casts as two-tone gradients. Splice live wires, add Reroute knots or use Knife Cut. Run Shoal DAG layout and inspect the live PBR sphere alongside generated WGSL.</p>
+              <p>Connect typed sockets and see casts as two-tone gradients. Splice live wires, add Reroute knots, mute nodes with type-aware bypass or use Knife Cut. Run Shoal DAG layout and inspect the live PBR sphere alongside graph-driven WGSL.</p>
               <a class="text-link" href="./demo/#shader">Open the shader graph <span aria-hidden="true">→</span></a>
             </div>
           </article>
@@ -113,17 +127,17 @@
             </div>
             <div class="showcase-body">
               <h3><span class="dot violet" aria-hidden="true"></span>Mindmap Styles &amp; Vector Craft</h3>
-              <p>Follow the tapered branches of Organic Underline, mix Balanced Rainbow with fork-spine subtrees, or spread ideas across 360° with Radial Bloom. A curly <code>BranchSummary</code> bracket groups sibling topics with smooth anti-aliased vector tessellation.</p>
+              <p>Follow the tapered branches of Organic Underline, mix Balanced Rainbow with fork-spine subtrees, or spread ideas across 360° with Radial Bloom. Wrap freeform cards into branches or group siblings under curly <code>BranchSummary</code> brackets with smooth anti-aliased vector tessellation.</p>
               <a class="text-link" href="./demo/#mindmap">Explore mindmap styles <span aria-hidden="true">→</span></a>
             </div>
           </article>
           <article class="showcase-card">
             <div class="capture">
-              <img src="./assets/study-canvas.png" alt="Study Studio with a document reader, four spatial topic clusters, labeled curves and a synchronized outline" width="1480" height="900" loading="lazy" decoding="async">
+              <img src="./assets/study-canvas.png" alt="Study Studio with a document reader, four spatial topic clusters, labeled curves and a synchronized outline" width="1600" height="935" loading="lazy" decoding="async">
             </div>
             <div class="showcase-body">
               <h3><span class="dot mint" aria-hidden="true"></span>Study &amp; Reading Studio</h3>
-              <p>Drag highlighted excerpts from the paper reader into pastel spatial clusters around a central thesis. Includes draft-protected editing, decoupled collector targets, many-to-many citations, non-disruptive <code>RevealPlan</code> navigation and synchronized outlines.</p>
+              <p>Drag highlighted excerpts from the paper reader into pastel spatial clusters or attach notes directly onto reference edges. Includes <code>EditSession</code> draft protection, <code>WrapSelection</code>, decoupled collector targets, many-to-many citations, <code>PeekReveal</code> navigation and synchronized outlines.</p>
               <a class="text-link" href="./demo/#study">Open the study workspace <span aria-hidden="true">→</span></a>
             </div>
           </article>
@@ -135,23 +149,23 @@
       <div class="shell">
         <div class="section-heading">
           <h2 id="architecture-title">Architecture &amp; crates</h2>
-          <p>The headless core handles document state and interaction. The host measures, styles, and paints the canvas.</p>
+          <p>The headless core handles document state, lazy routing and interaction. Native hosts measure, style and paint the canvas.</p>
         </div>
         <div class="architecture-grid">
           <div class="architecture-stack" role="group" aria-label="Core, layout, and host layers">
             <div class="layer layer-core">
               <div class="layer-title"><h3><code>jellyflow</code></h3><span>Core</span></div>
-              <p>Tri-axis graph, atomic transactions, <code>CanvasEngine</code> and <code>f64</code> springs</p>
+              <p>Tri-axis graph, atomic transactions, lazy routing, <code>CanvasEngine</code>, <code>PeekReveal</code>, <code>EditSession</code> and <code>f64</code> springs</p>
             </div>
             <div class="layer-connector" aria-hidden="true"></div>
             <div class="layer-mid">
               <div class="layer layer-layout">
                 <h3><code>jellyflow-layout</code></h3>
-                <p>O(N) FlexTree, radial and Shoal DAG layouts, container fitting and edge routing</p>
+                <p>O(N) FlexTree, Radial, first-class <code>Timeline</code> swimlanes, Shoal 0.13.1 DAGs, container fitting and obstacle routing</p>
               </div>
               <div class="layer layer-layout">
                 <h3><code>jellyflow-mindmap</code></h3>
-                <p>Forest editing, ghost-slot drag and drop, themes, summaries and fold compaction</p>
+                <p>Forest editing, <code>WrapSelection</code>, <code>LocalSlackFirst</code> reflow, ghost slots, themes, summaries and fold compaction</p>
               </div>
             </div>
             <div class="layer-connector" aria-hidden="true"></div>
@@ -164,27 +178,27 @@
           <dl class="feature-grid">
             <div>
               <dt>Tri-axis topology &amp; summaries</dt>
-              <dd>Ordered branches, spatial frames and reference cross-links stay independent. Curly-bracket <code>BranchSummary</code> ranges validate at transaction end.</dd>
+              <dd>Ordered branches, spatial frames and reference cross-links stay independent. Wrap freeform cards with <code>WrapSelection</code> or group siblings with curly <code>BranchSummary</code> ranges.</dd>
             </div>
             <div>
-              <dt>Two-phase zero-lag pipeline</dt>
-              <dd>Flush resting <code>NodeLod::Full</code> measurements and ports before routing wires and building <code>HitPlan</code> in the same frame.</dd>
+              <dt>Two-phase zero-lag &amp; lazy routing</dt>
+              <dd>Flush resting <code>NodeLod::Full</code> measurements and ports before resolving only visible or active edges on demand, then publish exact <code>FrameHits</code> with optional <code>with_min_hit_size</code>.</dd>
             </div>
             <div>
               <dt>World-space layers &amp; styling freedom</dt>
-              <dd>Paint dashed zones, stage chevrons, matrix grids and era dividers via <code>CanvasPaintLayer</code>, tune <code>parallel_edge_spacing</code>, slide labels with <code>EdgeLabelPlacement</code>, and combine filled/hollow/bar endpoint markers.</dd>
+              <dd>Paint organic <code>RoundedHull</code> clusters, stage chevrons, matrix hairlines and swimlane bands via <code>CanvasPaintLayer</code>, fan <code>EdgeRoute::Arc</code> with <code>with_label_knockout</code>, and share single-source <code>EdgeVisualRole</code>, <code>EdgeStrokeInterval</code> and <code>MarkerPose</code> math.</dd>
             </div>
             <div>
               <dt>Calm desktop interaction primitives</dt>
-              <dd>Use <code>RevealPlan</code> + <code>RevealRestore</code> for minimal-pan navigation without stealing focus, unified measured edge-label hit bounds, <code>lod_hysteresis</code> + <code>keep_selected_full_lod</code>, and <code>compensate_world_shift</code> for zero-jump inline edits.</dd>
+              <dd>Attach notes to edges with <code>EdgeDropMode</code> + <code>AttachToEdge</code>, preview targets transiently via <code>PeekReveal</code> and truthful <code>RevealOutcome</code>, disambiguate clicks with <code>CanvasPart</code> + <code>HitDetail</code>, and keep inline edits steady via <code>LocalSlackFirst</code> and <code>compensate_world_shift</code>.</dd>
             </div>
             <div>
               <dt>Three-tier semantic LOD &amp; emphasis</dt>
-              <dd>Zoom between Full, Compact and Overview while preserving canonical sizes. <code>EmphasisMode</code> highlights search hits and lineage.</dd>
+              <dd>Zoom between Full, Compact and Overview while preserving canonical sizes. <code>EmphasisMode</code> highlights search hits, claims and lineage without mutating the document.</dd>
             </div>
             <div>
               <dt>Spring physics &amp; zero idle ticks</dt>
-              <dd>Revisit camera positions with <code>ViewportHistory</code>. The engine ticks only during motion from <code>f64</code> damped springs or drag auto-pan.</dd>
+              <dd>Navigate with atomic Wheel/Pinch gesture ownership and <code>ViewportHistory</code>. The engine ticks strictly during active <code>f64</code> spring motion or drag auto-pan.</dd>
             </div>
           </dl>
         </div>
@@ -196,7 +210,7 @@
         <div class="section-heading section-heading-split">
           <div>
             <h2 id="benchmarks-title">5,000-node release benchmarks</h2>
-            <p>Native release baseline on a 9,850-edge graph. <a href="https://github.com/Latias94/jellyflow/blob/main/crates/jellyflow/benches/engine_bench.rs">Benchmark harness</a></p>
+            <p>Native release baseline on a 9,850-edge graph — two-stage lazy edge routing cuts cold first-frame solves from <strong>9,850 → 119 routes (-98.8%, ~1.12 ms)</strong>. <a href="https://github.com/Latias94/jellyflow/blob/main/crates/jellyflow/benches/engine_bench.rs">Benchmark harness</a></p>
           </div>
           <a class="button button-accent" href="./demo/#stress">Try 5,000 Nodes Live <span aria-hidden="true">→</span></a>
         </div>
@@ -215,14 +229,15 @@
       <div class="shell quickstart-grid">
         <div class="section-heading">
           <h2 id="quickstart-title">Quickstart</h2>
-          <p>Build a mindmap from typed Rust data, or start from a working adapter example.</p>
+          <p>Start headlessly with mindmaps, trees, or swimlane timelines, or plug into GPUI and egui in minutes.</p>
           <a class="text-link" href="https://github.com/Latias94/jellyflow/blob/main/docs/best-practices.md">Integration guide <span aria-hidden="true">↗</span></a>
         </div>
         <div class="code-shell">
           <div class="code-toolbar">
             <div class="code-tabs" role="tablist" aria-label="Quickstart examples">
               <button type="button" role="tab" id="code-tab-mindmap" aria-controls="code-mindmap" aria-selected="true">Mindmap Engine</button>
-              <button type="button" role="tab" id="code-tab-layout" aria-controls="code-layout" aria-selected="false" tabindex="-1">Layout Engine</button>
+              <button type="button" role="tab" id="code-tab-timeline" aria-controls="code-timeline" aria-selected="false" tabindex="-1">Timeline Layout</button>
+              <button type="button" role="tab" id="code-tab-layout" aria-controls="code-layout" aria-selected="false" tabindex="-1">Tree Layout</button>
               <button type="button" role="tab" id="code-tab-gpui" aria-controls="code-gpui" aria-selected="false" tabindex="-1">GPUI Adapter</button>
               <button type="button" role="tab" id="code-tab-egui" aria-controls="code-egui" aria-selected="false" tabindex="-1">egui &amp; WASM</button>
             </div>
@@ -230,18 +245,20 @@
           </div>
           <p id="copy-status" class="sr-only" role="status"></p>
           <div id="code-mindmap" role="tabpanel" aria-labelledby="code-tab-mindmap">
-            <p class="code-note">Add <code>jellyflow</code>, <code>jellyflow-layout</code> and <code>jellyflow-mindmap</code>. Insert a child, derive its connector from the theme and undo the edit.</p>
+            <p class="code-note">Add <code>jellyflow</code>, <code>jellyflow-layout</code> and <code>jellyflow-mindmap</code>. Insert a child with zero-drift <code>LocalSlackFirst</code> reflow, derive connectors from the theme and undo atomically.</p>
             <pre tabindex="0"><code><span class="syntax-key">use</span> jellyflow::{CanvasEngine, CanvasPoint, CanvasProfile, Graph, GraphStore, Node, NodeId};
 <span class="syntax-key">use</span> jellyflow_layout::{LayoutGeometry, LayoutScratch};
 <span class="syntax-key">use</span> jellyflow_mindmap::{
-    MindmapCommand, MindmapPolicy, MindmapTheme, PendingNodeSpec, apply_mindmap_command,
+    MindmapCommand, MindmapPolicy, MindmapTheme, PendingNodeSpec, ReflowAnchorPolicy,
+    apply_mindmap_command,
 };
 
 <span class="syntax-key">fn</span> <span class="syntax-fn">main</span>() -&gt; Result&lt;(), Box&lt;<span class="syntax-key">dyn</span> std::error::Error&gt;&gt; {
     <span class="syntax-key">let</span> <span class="syntax-key">mut</span> graph = Graph::&lt;&amp;str&gt;::new();
     <span class="syntax-key">let</span> root = graph.add_node(Node::new(<span class="syntax-str">"topic"</span>, CanvasPoint::default(), <span class="syntax-str">"Research"</span>));
     <span class="syntax-key">let</span> <span class="syntax-key">mut</span> store = GraphStore::new(graph);
-    <span class="syntax-key">let</span> policy = MindmapPolicy::default();
+    <span class="syntax-key">let</span> policy = MindmapPolicy::default()
+        .with_reflow_anchor(ReflowAnchorPolicy::LocalSlackFirst);
     <span class="syntax-key">let</span> command = MindmapCommand::InsertChild {
         parent: root,
         new_node: PendingNodeSpec::new(NodeId::new(), policy.default_card_size),
@@ -260,6 +277,43 @@
     engine.sync(&amp;store);
     assert!(store.undo());
     engine.sync(&amp;store);
+    Ok(())
+}</code></pre>
+          </div>
+          <div id="code-timeline" role="tabpanel" aria-labelledby="code-tab-timeline" hidden>
+            <p class="code-note">Solve collision-free swimlane timelines with zero optional features using <code>LayoutRequest::timeline</code> and borrow lane backdrop bands via <code>result.timeline_bands()</code>.</p>
+            <pre tabindex="0"><code><span class="syntax-key">use</span> jellyflow::{CanvasPoint, CanvasView, Graph, GraphStore, Node};
+<span class="syntax-key">use</span> jellyflow_layout::{
+    LayoutApplyOptions, LayoutGeometry, LayoutRequest, LayoutScope, TimelineAxis,
+    TimelineItemSpec, TimelineOptions, TimelinePosition, TimelineScale, layout,
+};
+
+<span class="syntax-key">fn</span> <span class="syntax-fn">main</span>() -&gt; Result&lt;(), Box&lt;<span class="syntax-key">dyn</span> std::error::Error&gt;&gt; {
+    <span class="syntax-key">let</span> <span class="syntax-key">mut</span> graph = Graph::&lt;&amp;str&gt;::new();
+    <span class="syntax-key">let</span> a = graph.add_node(Node::new(<span class="syntax-str">"paper"</span>, CanvasPoint::default(), <span class="syntax-str">"Word2Vec (2013)"</span>));
+    <span class="syntax-key">let</span> b = graph.add_node(Node::new(<span class="syntax-str">"paper"</span>, CanvasPoint::default(), <span class="syntax-str">"Transformer (2017)"</span>));
+    <span class="syntax-key">let</span> c = graph.add_node(Node::new(<span class="syntax-str">"paper"</span>, CanvasPoint::default(), <span class="syntax-str">"BERT (2018)"</span>));
+
+    <span class="syntax-key">let</span> <span class="syntax-key">mut</span> store = GraphStore::new(graph);
+    <span class="syntax-key">let</span> <span class="syntax-key">mut</span> view = CanvasView::new();
+    view.sync_graph(&amp;store);
+
+    <span class="syntax-key">let</span> <span class="syntax-key">mut</span> timeline = TimelineOptions::default();
+    timeline.axis = TimelineAxis::Horizontal;
+    timeline.scale = TimelineScale::Compressed;
+    timeline.lane_count = Some(3);
+    timeline.items = vec![
+        TimelineItemSpec::new(a, 0, TimelinePosition::Point(2013.0)),
+        TimelineItemSpec::new(b, 1, TimelinePosition::Point(2017.0)),
+        TimelineItemSpec::new(c, 2, TimelinePosition::Point(2018.0)),
+    ];
+
+    <span class="syntax-key">let</span> request = LayoutRequest::timeline(timeline)
+        .with_scope(LayoutScope::Nodes(vec![a, b, c]))
+        .with_geometry(LayoutGeometry::from_view(&amp;store, &amp;view));
+    <span class="syntax-key">let</span> result = layout(&amp;store, &amp;request)?;
+    <span class="syntax-key">let</span> _bands = result.timeline_bands();
+    store.apply_changes(&amp;result.into_changes(&amp;store, &amp;LayoutApplyOptions::moves_only()))?;
     Ok(())
 }</code></pre>
           </div>
@@ -308,11 +362,13 @@
           </div>
           <div id="code-egui" role="tabpanel" aria-labelledby="code-tab-egui" hidden>
             <p class="code-note">Use <code>jellyflow</code>, <code>jellyflow-egui</code> and <code>egui 0.38</code>. Keep the canvas in app state and call <code>draw</code> each frame.</p>
-            <pre tabindex="0"><code><span class="syntax-key">use</span> jellyflow::GraphStore;
+            <pre tabindex="0"><code><span class="syntax-key">use</span> jellyflow::{CanvasProfile, GraphStore, TextDragPolicy};
 <span class="syntax-key">use</span> jellyflow_egui::{FlowCanvasCallbacks, FlowCanvasState, NodeRenderContext};
 
 <span class="syntax-key">pub</span> <span class="syntax-key">fn</span> <span class="syntax-fn">new_canvas</span>() -&gt; FlowCanvasState {
-    FlowCanvasState::default().with_mindmap_preset()
+    <span class="syntax-key">let</span> <span class="syntax-key">mut</span> profile = CanvasProfile::mindmap();
+    profile.text = TextDragPolicy::SelectWhenSelected;
+    FlowCanvasState::new(profile)
 }
 
 <span class="syntax-key">pub</span> <span class="syntax-key">fn</span> <span class="syntax-fn">draw</span>(ui: &amp;<span class="syntax-key">mut</span> egui::Ui, canvas: &amp;<span class="syntax-key">mut</span> FlowCanvasState, store: &amp;<span class="syntax-key">mut</span> GraphStore&lt;String&gt;) {
@@ -339,6 +395,7 @@
         <a href="https://github.com/Latias94/jellyflow/blob/main/ARCHITECTURE.md">Architecture</a>
         <a href="https://github.com/Latias94/jellyflow/blob/main/docs/best-practices.md">Best Practices</a>
         <a href="https://github.com/Latias94/jellyflow/tree/main/docs/adr/">ADRs</a>
+        <a href="https://github.com/Latias94/jellyflow/blob/main/CHANGELOG.md">Changelog</a>
         <a href="./demo/#research">Live Demo <span aria-hidden="true">→</span></a>
       </nav>
     </div>

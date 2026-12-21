@@ -16,7 +16,7 @@ Major multi-paradigm expansion, first-class mindmap & timeline engines, lazy edg
 
 ### Breaking Changes
 - **Atomic drop handler & derived structural connector contracts (`jellyflow`, all adapters)**:
-  - Replaced legacy drop hooks and placeholder `EdgeId`s with single-transaction `DropHandler` + `DropCommitOutcome` (`Applied`, `Rejected`, `Unhandled`) and `ViewEdgeId::{Authored(EdgeId), Structural(NodeId)}` under `StructuralConnectorMode::DerivedFromBranchHierarchy` (ADR-0005).
+  - Replaced legacy drop hooks and placeholder `EdgeId`s with single-transaction `DropHandler` + `DropCommitOutcome` (`Committed`, `Noop`, `Rejected`, `Unhandled`) and `ViewEdgeId::{Authored(EdgeId), Structural(NodeId)}` under `StructuralConnectorMode::DerivedFromBranchHierarchy` (ADR-0005).
 - **Unified `CanvasPaintLayer` & `GraphSource::for_each_port` (`jellyflow`, `jellyflow-layout`, all adapters)**:
   - Standardized custom world-space layer hooks on `jellyflow::CanvasPaintLayer::{BehindBackdrop, AboveBackdrop, AboveForeground}` across both GPUI and `egui` adapters.
   - Replaced `jellyflow-layout::LayoutPortSource` with `GraphSource::for_each_port` (shipping a default per-node fallback alongside fast bulk overrides on `Graph`, `GraphStore`, and `TransactionSource`).
