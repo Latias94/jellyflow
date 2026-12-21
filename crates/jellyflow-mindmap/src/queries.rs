@@ -5,8 +5,8 @@ use crate::{
     planner::{finish_layout, prepare},
 };
 use jellyflow::{
-    BranchLayoutMode as Mode, CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, CanvasView,
-    ChangeBatch, DropIntent, DropPreview, DropRequest, GraphSource, LayoutSnapshot, NodeId,
+    BranchLayoutMode as Mode, CanvasEngine, CanvasPoint, CanvasSize, CanvasView, ChangeBatch,
+    DropIntent, DropPreview, DropRequest, GraphSource, LayoutSnapshot, NodeId,
 };
 use jellyflow_layout::{
     BilateralBalancePolicy, LayoutAlgorithm, LayoutGeometry, LayoutRequest, LayoutResult,
@@ -281,13 +281,13 @@ pub fn toggle_fold_compacted<S: GraphSource + ?Sized>(
     Ok(true)
 }
 
-/// Recompute resting positions before animating from pre-edit visual rectangles.
+/// Recompute resting positions before animating from a captured [`LayoutSnapshot`].
 pub fn sync_and_animate_from_snapshot<S: GraphSource + ?Sized>(
     source: &S,
     engine: &mut CanvasEngine,
     policy: &MindmapPolicy,
     scratch: &mut LayoutScratch,
-    before: &FxHashMap<NodeId, CanvasRect>,
+    before: &LayoutSnapshot,
     preserve_measured_roots: bool,
 ) -> Result<bool, MindmapError> {
     sync_fold_compaction_with_options(
@@ -297,22 +297,7 @@ pub fn sync_and_animate_from_snapshot<S: GraphSource + ?Sized>(
         scratch,
         CompactionOptions::new(false).with_preserve_measured_roots(preserve_measured_roots),
     )?;
-    let mut snapshot = LayoutSnapshot::default();
-    for (&id, &rect) in before {
-        if rect.is_positive_finite()
-            && engine.view().is_node_effectively_visible(id)
-            && let Some(node) = source.node(id)
-        {
-            // The core snapshot stores anchors, while a rectangle stores its top-left.
-            let x = f64::from(rect.left()) + f64::from(node.origin.0) * f64::from(rect.size.width);
-            let y = f64::from(rect.top()) + f64::from(node.origin.1) * f64::from(rect.size.height);
-            snapshot
-                .positions
-                .insert(id, CanvasPoint::new(x as f32, y as f32));
-            snapshot.sizes.insert(id, rect.size);
-        }
-    }
-    Ok(engine.animate_layout_from_rect_snapshot(&snapshot, source))
+    Ok(engine.animate_layout_from_rect_snapshot(before, source))
 }
 
 /// Compact a synchronized view's visible subtree without changing any document coordinates.

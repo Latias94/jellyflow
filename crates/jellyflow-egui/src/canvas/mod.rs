@@ -17,7 +17,7 @@ use jellyflow::{
     GraphSource, HitDetail, HitTarget, HostPartId, InputBindings, InputPreset,
     InteractionPresentation, NodeId, NodeLayoutItem, NodeLod, NodeMeasurement, OverlayId,
     PortMeasurement, RevealOptions, RevealOutcome, RevealPlan, RevealRestore, RevealTarget,
-    SceneSettings, ToolMode, ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportBookmark,
+    SceneSettings, ToolMode, ViewInsets, ViewRect, ViewSize, ViewportBookmark,
     ViewportSettleAction, ViewportSettleTracker, ViewportSettled, ViewportTransform,
     ViewportTransition, WireDrop, build_minimap_scene, resolve_minimap_panel_rect,
 };
@@ -210,7 +210,7 @@ pub struct FlowCanvasState {
 struct RenderedFrame {
     document: DocumentKey,
     revisions: Option<GraphRevisions>,
-    frame_rev: u64,
+    scene_rev: u64,
 }
 
 impl Default for FlowCanvasState {

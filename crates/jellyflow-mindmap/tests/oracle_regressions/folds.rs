@@ -625,7 +625,7 @@ fn snapshot_animation_targets_the_recompacted_folded_view() {
     sync_fold_compaction(&s, &mut engine, &policy, &mut scratch, false).unwrap();
     let prior_pos = engine.drop_probe_pos(id(2));
     let prior_rect = engine.view().node_rect(&s, id(2)).unwrap();
-    let before = [(id(2), prior_rect)].into_iter().collect();
+    let before = engine.capture_layout_rect_snapshot(&s);
     s.move_nodes([(id(1), CanvasPoint::new(450., 320.))])
         .unwrap();
     s.resize_node(id(2), NodeSizing::fixed(140., 90.)).unwrap();

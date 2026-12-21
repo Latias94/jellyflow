@@ -628,7 +628,9 @@ impl CanvasView {
         });
     }
 
-    pub(crate) const fn scene_rev(&self) -> u64 {
+    /// Monotonic view-local scene revision (bumps on fold, selection, camera, layout overrides, or sync).
+    #[must_use]
+    pub const fn scene_rev(&self) -> u64 {
         self.scene_rev
     }
 

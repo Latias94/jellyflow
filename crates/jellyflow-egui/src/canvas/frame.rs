@@ -23,14 +23,9 @@ impl FlowCanvasState {
                 self.engine.sync(source);
             }
 
-            // Scene changes invalidate the hit plan. A nonfinite point retrieves the
-            // revision of a rebuilt plan without running hit tests.
             source_changed
-                || self.engine.hit_plan().is_none_or(|plan| {
-                    plan.pick_detail(self.engine.view(), source, ViewPoint::new(f32::NAN, 0.0))
-                        .frame_rev
-                        != rendered.frame_rev
-                })
+                || self.engine.view().scene_rev() != rendered.scene_rev
+                || self.engine.hit_plan().is_none()
         });
         if discard {
             ctx.request_discard(discard_reason);
@@ -332,7 +327,7 @@ impl FlowCanvasState {
         self.last_rendered = Some(RenderedFrame {
             document: target.document_key(),
             revisions: target.revisions(),
-            frame_rev: frame.frame_rev,
+            scene_rev: self.engine.view().scene_rev(),
         });
         let mut paste_requests = input.paste_requests.into_iter();
         FlowCanvasResponse {
