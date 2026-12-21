@@ -112,7 +112,7 @@ Keep `profile.drop.orientation` synchronized with your active layout mode (call 
 | `Radial` | 360° `Floating(RectIntersection)` radial curves; suppresses underlines and `ForkSpine` brackets; summary braces orient dynamically to the outer facing side | No (degrades to `Borderless`) |
 
 - **`BranchConnectorStyle` semantics:** `branch_connector.route` (e.g., `ForkSpine`) set on node `P` styles **`P`'s outgoing subtree (`P -> children` and descendants)** — never `P`'s own incoming edge from `P`'s parent. `branch_connector.attachment` applies per-node (`from = parent.attachment`, `to = child.attachment`) so mixed card/underline depths (like Extraction Tree's underlined claims feeding boxed excerpts) work cleanly.
-- **Layout-aware theme resolution:** Always call `theme.resolve_node_style_in_layout(source, &mut cache, node_id, Some(active_layout))` so switching `Organic Underline` to `Radial` or `TopDown` immediately turns `underlined = false` without mutating the preset.
+- **Layout-aware theme resolution:** Always call `theme.resolve_node_style_in_layout(source, &mut cache, node_id, Some(active_layout))` so switching `Organic Underline` to `Radial` or `TopDown` immediately turns `underlined = false` without mutating the preset. Then use `style.fallback_underline_width_px(item.has_structural_underline)` so underlined summary/detached topics paint the exact theme stroke width while normal derived children never double-draw their connector underline.
 
 ### Four Atomic `jellyflow-mindmap` Operations (Never Hand-Roll Two-Pass Glue!)
 

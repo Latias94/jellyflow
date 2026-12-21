@@ -14,8 +14,9 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 |  - View & Queries (`src/view/`): CanvasView (InternalNode table, fold/hoist   |
 |    projection, proxy edge routing, OutlineProjection, traversal queries,      |
 |    spatial hash grid, EmphasisMode, zero-alloc off-screen visibility checks)  |
-|  - Routing: Port / NodeSide / Floating anchors, parallel edge offset,         |
-|    Bezier / Straight / Orthogonal / SmoothStep / MindmapBranch / ForkSpine    |
+|  - Routing: Port / NodeSide / Floating anchors (`NodeConnectAnchorMode`),     |
+|    parallel edge offset, Bezier / Arc (1:1 BendHandle shaping) / Straight /   |
+|    Orthogonal / SmoothStep / MindmapBranch / ForkSpine / IndentOutline rail   |
 |  - Scene Planning (`src/scene/`): Two-phase MountPlan -> measurement flush    |
 |    -> FramePlan + HitPlan (multi-tier LOD, 4-side outside connect handles,    |
 |    zoom-invariant side drop badges, hover bridges, MiniMapProjection)         |
@@ -32,12 +33,13 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 |  - Unified LayoutRequest &            |   |  - `jellyflow-gpui`               |
 |    LayoutGeometry::from_view          |   |    (official Zed gpui 0.3,        |
 |  - Native FlexTree (Tree/Radial/      |   |     canonical `src/shared/`)      |
-|    Freeform), Shoal compound DAG &    |   |  - `jellyflow-gpui-kit`           |
-|    CardGrid, opt-in Dagre & Force     |   |    (gpui-kit 1.0: official gpui 0.3 |
-|  - Single fit_containers (Tight /     |   |     SelectableText, Root layer)   |
-|    ExpandOnly) & route_edges          |   |  - `jellyflow-egui`               |
-|  - LayoutResult::into_changes         |   |    (egui 0.38 Native + WASM,      |
-|                                       |   |     multi-touch, AccessKit)       |
+|    IndentOutline/Freeform), Timeline  |   |  - `jellyflow-gpui-kit`           |
+|    swimlanes (`TimelineGeometry`),    |   |    (gpui-kit 1.0: official gpui   |
+|    Shoal compound DAG & CardGrid,     |   |     0.3, SelectableText, Root)    |
+|    opt-in Dagre & Force               |   |  - `jellyflow-egui`               |
+|  - Single fit_containers (Tight /     |   |    (egui 0.38 Native + WASM,      |
+|    ExpandOnly) & route_edges          |   |     multi-touch, IME, AccessKit)  |
+|  - LayoutResult::into_changes         |   |                                   |
 +-------------------+-------------------+   +-----------------------------------+
                     v
 +---------------------------------------+
@@ -53,11 +55,11 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 - `crates/jellyflow/src/view/` — `CanvasView`, incremental `sync_graph` / `sync_delta`, fold/hoist visibility, proxy edges, `OutlineProjection`, live animation overrides, and spatial/traversal/off-screen queries.
 - `crates/jellyflow/src/scene/` — `MountPlan`, `FramePlan`, `HitPlan` (unified paint & hit visibility, hover bridges, outside-card connect handles, external side drop badges).
 - `crates/jellyflow/src/engine/` & `crates/jellyflow/src/interaction/` — `CanvasEngine` (`dispatch`, `dispatch_with_drop_handler`, `dispatch_with_handlers`, `begin_frame`, `finish_frame`, camera navigation, bookmarks, view-local fold/focus, `EditState`), `CanvasProfile`, `TextDragPolicy`, and gesture state machines.
-- `crates/jellyflow-layout/src/` — `LayoutRequest`, `LayoutGeometry`, `LayoutResult::into_changes`, `Tree` (`FlexTree`), `Shoal`, `Dagre`, `Force`, `Radial`, `Freeform`, `Grid`, `fit_containers`, `route_edges`, and selection alignment/distribution.
-- `crates/jellyflow-mindmap/src/` — Headless ordered-forest editing with `MindmapCommand`, `MindmapPlan`, ghost slots, fold compaction, keyboard navigation and collector targets.
-- `crates/jellyflow-gpui/src/` — Official Zed `gpui 0.3` adapter (`backend.rs` + canonical `shared/` canvas modules).
+- `crates/jellyflow-layout/src/` — `LayoutRequest`, `LayoutGeometry`, `LayoutResult::into_changes`, `Tree` (`FlexTree`), `Timeline` (`TimelineGeometry` tick spans & coordinate transforms), `Shoal`, `Dagre`, `Force`, `Radial`, `Freeform`, `Grid`, `fit_containers`, `route_edges`, and selection alignment/distribution.
+- `crates/jellyflow-mindmap/src/` — Headless ordered-forest editing with `MindmapCommand`, `MindmapPlan`, ghost slots, atomic fold compaction (`toggle_fold_compacted`, `sync_and_animate_from_snapshot`, `CompactionOptions`), peek reveal compaction, `MindmapTheme` (`resolve_node_style_in_layout`), keyboard navigation and collector targets.
+- `crates/jellyflow-gpui/src/` — Official Zed `gpui 0.3` adapter (`backend.rs` + canonical `shared/` canvas modules, `NodeRenderContext::hovered_port`, `BendHandle` shaping with label clearance).
 - `crates/jellyflow-gpui-kit/src/` — `gpui-kit 1.0` adapter (`backend.rs`, `kit_ext.rs` for `SelectableText` & `ThemeAppearance`, standalone lockfile, plus mirrored `shared/` verified by `tools/sync_gpui_sources.py --check`).
-- `crates/jellyflow-egui/src/` — Immediate-mode `egui 0.38` adapter (`canvas.rs`, `node.rs`, `paint.rs`, `input.rs`, `input/clipboard.rs`, `theme.rs`) with `InteractionSnapshot`-aligned `nodrag_response`, scoped multi-canvas paste/multi-touch ownership, AccessKit/ARIA widget semantics, and `ExternalDragPayload` drop previews.
+- `crates/jellyflow-egui/src/` — Immediate-mode `egui 0.38` adapter (`canvas.rs`, `node.rs`, `paint.rs`, `input.rs`, `input/clipboard.rs`, `theme.rs`) with `FlowCanvasState::sync_host_mutations`, `ime_state`, `InteractionSnapshot`-aligned `nodrag_response`, scoped multi-canvas paste/multi-touch ownership, AccessKit/ARIA widget semantics, and `ExternalDragPayload` drop previews.
 
 ## Core Data & Ownership Contracts
 

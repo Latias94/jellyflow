@@ -262,6 +262,24 @@ pub struct ResolvedNodeTheme {
     pub border_width_px: f32,
     pub radius_px: f32,
     pub underlined: bool,
+    /// Stroke width (in logical px) for an underlined topic when active layout
+    /// supports underlines (`None` when `underlined` is `false`).
+    #[serde(default)]
+    pub underline_width_px: Option<f32>,
+}
+
+impl ResolvedNodeTheme {
+    /// Returns the underline stroke width the node renderer should paint when
+    /// no derived structural connector already supplies its underline (for
+    /// example on a summary topic in an underlined theme).
+    #[must_use]
+    pub const fn fallback_underline_width_px(self, has_structural_underline: bool) -> Option<f32> {
+        if self.underlined && !has_structural_underline {
+            self.underline_width_px
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -498,6 +516,7 @@ impl MindmapTheme {
         if !supports_underline && style.shape == NodeShape::Underline {
             style.shape = NodeShape::Borderless;
             style.underlined = false;
+            style.underline_width_px = None;
         } else if !summary
             && depth > 0
             && attachment
@@ -506,6 +525,10 @@ impl MindmapTheme {
         {
             style.shape = NodeShape::Underline;
             style.underlined = true;
+            style.underline_width_px = Some(
+                self.resolve_edge_style(depth, index.unwrap_or_default())
+                    .end_width_px,
+            );
             style.fill = style.fill.with_alpha(0);
             style.border = style.border.with_alpha(0);
             style.border_width_px = 0.;
@@ -674,6 +697,10 @@ impl MindmapTheme {
             },
             radius_px,
             underlined: shape == NodeShape::Underline,
+            underline_width_px: (shape == NodeShape::Underline).then(|| {
+                self.resolve_edge_style(branch_depth, root_branch_index.unwrap_or_default())
+                    .end_width_px
+            }),
         }
     }
     pub fn resolve_summary_style(

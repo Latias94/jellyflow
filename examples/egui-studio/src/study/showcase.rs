@@ -382,6 +382,8 @@ fn studio_canvases_settle_and_capture() {
         "study-note",
         "mindmap",
         "mindmap-radial",
+        "mindmap-topdown",
+        "mindmap-outline",
         "shader",
         "stress",
         "stress-compact",
@@ -393,7 +395,10 @@ fn studio_canvases_settle_and_capture() {
         let ctx = Context::default();
         crate::apply_visuals(&ctx, slug == "shader" || slug.starts_with("stress"));
         let mut mindmap = crate::mindmap::MindmapScene::new();
-        mindmap.editor.canvas.reduce_motion = slug == "mindmap-radial";
+        mindmap.editor.canvas.reduce_motion = matches!(
+            slug,
+            "mindmap-radial" | "mindmap-topdown" | "mindmap-outline"
+        );
         let mut shader = crate::shader::ShaderScene::new();
         let mut study = StudyScene::new(false);
         let mut stress = slug.starts_with("stress").then(|| {
@@ -436,19 +441,25 @@ fn studio_canvases_settle_and_capture() {
                 }
             }
             let mut events = Vec::new();
-            if slug == "mindmap-radial" && (i == 2 || i == 3) {
+            if let Some(button_label) = match slug {
+                "mindmap-radial" => Some("Radial"),
+                "mindmap-topdown" => Some("TopDown"),
+                "mindmap-outline" => Some("Outline"),
+                _ => None,
+            } && (i == 2 || i == 3)
+            {
                 let pos = output
                     .shapes
                     .iter()
                     .find_map(|shape| match &shape.shape {
-                        egui::Shape::Text(text) if text.galley.text() == "Radial" => {
+                        egui::Shape::Text(text) if text.galley.text() == button_label => {
                             Some(text.pos + text.galley.size() * 0.5)
                         }
                         _ => None,
                     })
                     .unwrap_or_else(|| {
                         output.textures_delta.clear();
-                        panic!("Radial button missing from the toolbar");
+                        panic!("{button_label} button missing from the toolbar");
                     });
                 events.push(egui::Event::PointerMoved(pos));
                 events.push(egui::Event::PointerButton {
@@ -556,18 +567,61 @@ fn studio_canvases_settle_and_capture() {
                 .unwrap();
         }
         output.textures_delta.clear();
-        if slug == "mindmap-radial" {
+        if matches!(
+            slug,
+            "mindmap-radial" | "mindmap-topdown" | "mindmap-outline"
+        ) {
             let editor = &mindmap.editor;
             assert_eq!(editor.preset, Preset::Organic);
-            assert!(matches!(editor.layout_mode, StudyLayoutMode::Radial(_)));
-            assert!(
-                editor
-                    .store
-                    .graph()
-                    .nodes
-                    .keys()
-                    .all(|&id| { !editor.canvas.engine.view().has_structural_underline(id) })
-            );
+            match slug {
+                "mindmap-radial" => {
+                    assert!(matches!(editor.layout_mode, StudyLayoutMode::Radial(_)));
+                    assert!(
+                        editor
+                            .store
+                            .graph()
+                            .nodes
+                            .keys()
+                            .all(|&id| !editor.canvas.engine.view().has_structural_underline(id))
+                    );
+                }
+                "mindmap-topdown" => {
+                    assert_eq!(editor.layout_mode, StudyLayoutMode::TopDown);
+                    assert!(
+                        editor
+                            .store
+                            .graph()
+                            .nodes
+                            .keys()
+                            .all(|&id| !editor.canvas.engine.view().has_structural_underline(id))
+                    );
+                }
+                "mindmap-outline" => {
+                    assert_eq!(editor.layout_mode, StudyLayoutMode::Outline);
+                    assert!(
+                        editor
+                            .store
+                            .graph()
+                            .nodes
+                            .keys()
+                            .any(|&id| editor.canvas.engine.view().has_structural_underline(id))
+                    );
+                    let view = editor.canvas.engine.view();
+                    for (&id, node) in &editor.store.graph().nodes {
+                        if node.branch_parent.is_some() {
+                            let route = view.structural_route(id).expect("outline route");
+                            assert!(
+                                route.endpoints.source.point.x <= route.endpoints.target.point.x
+                                    && route.endpoints.source.point.y
+                                        <= route.endpoints.target.point.y,
+                                "outline rail must descend cleanly into {}",
+                                node.data.title
+                            );
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
         }
         assert!(idle_repaint_delay.as_secs_f32() > 1., "{slug}");
         if slug == "study" {

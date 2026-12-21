@@ -2,7 +2,7 @@ use super::*;
 impl StudyScene {
     pub(crate) fn sync_topic_profile(&mut self) {
         let mut profile = *self.canvas.engine.profile();
-        profile.drop.orientation = self.layout_mode.policy().default_layout;
+        self.layout_mode.policy().sync_profile(&mut profile);
         profile.scene.compact_zoom = Some(COMPACT_ZOOM);
         profile.scene.overview_zoom = Some(if self.topics { 0.18 } else { OVERVIEW_ZOOM });
         self.canvas.engine.set_profile(profile);

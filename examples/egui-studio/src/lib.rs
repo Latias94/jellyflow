@@ -26,12 +26,8 @@ fn canvas_appearance() -> jellyflow_egui::CanvasAppearance {
     jellyflow_egui::CanvasAppearance::default().with_comfortable_hit_targets()
 }
 
-fn canvas_profile(mut profile: jellyflow::CanvasProfile) -> jellyflow::CanvasProfile {
-    profile.camera = profile
-        .camera
-        .with_pan_inertia(jellyflow::PanInertia::crisp())
-        .with_wheel_zoom_smoothing(0.10);
-    profile
+fn canvas_profile(profile: jellyflow::CanvasProfile) -> jellyflow::CanvasProfile {
+    profile.with_fluid_camera()
 }
 
 fn fold_tooltip(ui: &Ui, view: &jellyflow::CanvasView, id: jellyflow::NodeId, rect: egui::Rect) {

@@ -87,10 +87,9 @@ impl CardRenderer<'_> {
         }
 
         let style = styles::node_style(self.palette, theme, store, node.id, self.active_layout);
-        let underline = (style.underlined
-            && !nc.item.has_structural_underline
-            && self.active_layout.supports_underline())
-        .then_some(1.6 * zoom.sqrt());
+        let underline = style
+            .fallback_underline_width_px(nc.item.has_structural_underline)
+            .map(|width| width * zoom.sqrt());
         let accent = color(style.accent);
         let surface = color(style.fill).gamma_multiply(alpha);
         let text_col = color(style.text).gamma_multiply(alpha);
