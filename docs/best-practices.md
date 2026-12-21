@@ -41,7 +41,7 @@ Avoid re-implementing engine infrastructure in host glue code:
 | --- | --- | --- | --- | --- |
 | **Mindmap / Topic Tree** | `CanvasProfile::mindmap()` + `with_fluid_camera` | Derived `MindmapBranch` / `ForkSpine`; Reference `reference_link()` | `FlexTree` (`Bilateral`, `Right`, `TopDown`, `IndentOutline`) or `Radial` | `MindmapTheme`, `BranchSummary`, `toggle_fold_compacted` |
 | **Spatial Reading & Clusters** | `CanvasProfile::spatial_hypertext()` | Derived `MindmapBranch`; Reference `reference_link()` | `FlexTree Bilateral` + `fit_containers` (`ExpandOnly` on drag) | `TextDragPolicy::SelectWhenSelected`, `EdgeDropMode::Attach`, `EditSession<T>`, `WrapSelection` |
-| **Hierarchical Extraction Tree** | `CanvasProfile::mindmap_derived()` (`Right`) | Derived `MindmapBranch` + per-node `BranchAttachment` | `FlexTree Right` + `LocalSlackFirst` | `CompactionOptions::new(true).with_preserve_measured_roots(true)`, `NodeAdornment` fold badges |
+| **Hierarchical Extraction Tree** | `CanvasProfile::mindmap_derived()` (set orientation to `Right`) | Derived `MindmapBranch` + per-node `BranchAttachment` | `FlexTree Right` + `ReflowPolicy::LocalSlackFirst` | `CompactionOptions::new(true).with_preserve_measured_roots(true)`, `NodeAdornment` fold badges |
 | **Bidirectional Knowledge Graph** | `CanvasProfile::spatial_hypertext()` | Authored `EdgeRoute::arc(±0.16..0.22)` | Manual / `Freeform` + live `RoundedHull` | `with_label_knockout`, `EmphasisMode::custom_nodes`, parallel `Arc` fan-out |
 | **Literature Synthesis Matrix** | `CanvasProfile::workflow()` | Authored `EdgeRoute::bezier()` | Grid / column containers | `AboveBackdrop` hairlines, `Circle` / `CircleOpen` / `Bar` markers (`0px` extra backoff) |
 | **Argumentation / Causal DAG** | `CanvasProfile::workflow()` | Authored `workflow_smooth_step()` / Shoal polyline | `LayoutAlgorithm::Shoal` (`edge_label_sizes`) | `BehindBackdrop` stage chevrons, `set_occluders` for floating HUDs |
@@ -111,8 +111,9 @@ Keep `profile.drop.orientation` synchronized with your active layout mode (call 
 | `IndentOutline` | Rounded L-shaped vertical tree rail exiting `parent.bottom()` inside the indent gutter into `child.left()` (zero text crossing) | Yes (continues along child bottom) |
 | `Radial` | 360° `Floating(RectIntersection)` radial curves; suppresses underlines and `ForkSpine` brackets; summary braces orient dynamically to the outer facing side | No (degrades to `Borderless`) |
 
+- **Single-source mindmap layout & reflow policy:** `MindmapPolicy::layout` (`MindmapLayout::{Bilateral, Right, Left, TopDown, BottomUp, IndentOutline, Radial(RadialOptions)}`) and `MindmapPolicy::reflow` (`ReflowPolicy::{KeepRoot, KeepEditedNode, LocalSlackFirst}`) make tree-vs-radial and anchor-vs-scope contradictions unrepresentable at compile time. Call `policy.sync_profile(&mut profile)` or `engine.set_branch_layout_mode(policy.layout.branch_layout_mode())` (or `canvas.set_branch_layout_mode(...)` in GPUI) whenever switching layouts.
 - **`BranchConnectorStyle` semantics:** `branch_connector.route` (e.g., `ForkSpine`) set on node `P` styles **`P`'s outgoing subtree (`P -> children` and descendants)** — never `P`'s own incoming edge from `P`'s parent. `branch_connector.attachment` applies per-node (`from = parent.attachment`, `to = child.attachment`) so mixed card/underline depths (like Extraction Tree's underlined claims feeding boxed excerpts) work cleanly.
-- **Layout-aware theme resolution:** Always call `theme.resolve_node_style_in_layout(source, &mut cache, node_id, Some(active_layout))` so switching `Organic Underline` to `Radial` or `TopDown` immediately turns `underlined = false` without mutating the preset. Then use `style.fallback_underline_width_px(item.has_structural_underline)` so underlined summary/detached topics paint the exact theme stroke width while normal derived children never double-draw their connector underline.
+- **Layout-aware theme resolution:** Always call `theme.resolve_node_style_in_layout(source, &mut cache, node_id, Some(active_layout))` so switching `Organic Underline` to `Radial` or `TopDown` immediately turns `underlined = false` without mutating the preset (global `Radial` overrides local per-node `branch_layout`, while non-radial `active_layout` preserves local `TopDown` subtrees). Then use `style.fallback_underline_width_px(item.has_structural_underline)` so underlined summary/detached topics paint the exact theme stroke width while normal derived children never double-draw their connector underline.
 
 ### Four Atomic `jellyflow-mindmap` Operations (Never Hand-Roll Two-Pass Glue!)
 
@@ -188,7 +189,7 @@ Keep `profile.drop.orientation` synchronized with your active layout mode (call 
 - **Floating reference anchors (`ConnectionPolicy::node_connect_anchor_mode`):**
   The default `NodeConnectAnchorMode::AutoByKind` resolves node perimeter connect handles (`HitTarget::Connect`) to `EdgeAnchor::Floating(FloatingStrategy::NearestSide)` for `EdgeKind::Reference` (matching MindNode / Obsidian Canvas so dragging from any side handle or relocating nodes never creates a backward hairpin U-turn) and pins `EdgeAnchor::side(side)` for `EdgeKind::Flow` / `Structural`. Override with `FloatingNearestSide` or `PinHandleSide` on `profile.connection` if needed.
 - **Direct 1:1 curve shaping on `Bezier`, `Arc`, `Orthogonal`, and `SmoothStep`:**
-  All four routes carry `center: Option<CanvasPoint>` and expose `BendHandleItem` when selected (`profile.scene.show_bend_handles = true`). Dragging the midpoint dot bends the curve 1:1 through the cursor (quadratic midpoint elevation for `Arc`, shifted cubic controls for `Bezier`), translating automatically when both endpoints drag together, and **double-clicking the bend handle resets `center` to `None`** in a single undo step. Both adapters automatically lift colliding midpoint edge labels cleanly above the handle so text and drag dot never overlap.
+  All four routes carry `center: Option<CanvasPoint>` and expose `BendHandleItem` when selected (`profile.scene.show_bend_handles = true`). Dragging the midpoint dot bends the curve 1:1 through the cursor (quadratic midpoint elevation for `Arc`, shifted cubic controls with automatic fixed-port `C1` two-segment guard for `Bezier`), translates automatically when both endpoints drag together, clears cleanly when splicing a node onto the edge, and **double-clicking the bend handle resets `center` to `None`** in a single undo step. Both adapters delegate label placement to core's shared `jellyflow::resolve_edge_label_rect(...)`, automatically lifting colliding midpoint labels clear of `handle_hit_radius_px`, flipping below near the top viewport edge, and stacking multiple labels on the same edge without collision.
   - Prefer constructors `EdgeRoute::bezier_with_curvature(c)`, `EdgeRoute::arc(c)`, `EdgeRoute::reference_link()`, `EdgeRoute::shader_noodle()`, `EdgeRoute::shader_taut()`, `EdgeRoute::workflow_smooth_step()` over raw struct literals.
 
 ### Markers, Backoff & Arrival Angles
@@ -200,7 +201,7 @@ Keep `profile.drop.orientation` synchronized with your active layout mode (call 
 
 ### Multi-Labels, Knockouts, Live Hulls & Timelines
 
-- **Frameless labels over grids:** Attach multiple labels via `Edge::extra_labels` and `EdgeLabelPlacement::along_path(progress)` (plus `normal_offset`/`tangent_offset`), and enable `EdgeStyle::with_label_knockout(padding_px)` so wires cleanly gap behind labels while canvas dot/line grids remain visible.
+- **Frameless labels over grids:** Attach multiple labels via `Edge::extra_labels` and `EdgeLabelPlacement::along_path(progress).with_normal_offset(n).with_tangent_offset(t)`, and enable `EdgeStyle::with_label_knockout(padding_px)` so wires cleanly gap behind labels while canvas dot/line grids remain visible.
 - **Live organic clusters:** Mark a container with `HullOptions` to render live-morphing `RoundedHull`s that recompute smoothly as members drag.
 - **World-space custom layers:** Register `CanvasPaintLayer::{BehindBackdrop, AboveBackdrop, AboveForeground}` callbacks for stage chevrons, matrix hairlines, epoch bands, or custom annotations.
 - **Swimlane timelines:** Read `LayoutResult::timeline` (`TimelineGeometry`) for `lanes`, `tick_spans`, `coord_for_time`, `time_for_coord`, and `divider_before_time` — never re-derive column widths or era dividers from raw node positions.
@@ -212,13 +213,10 @@ Keep `profile.drop.orientation` synchronized with your active layout mode (call 
 ### A. `jellyflow-egui` (Native Desktop & WebAssembly)
 
 ```rust,ignore
-use jellyflow::{
-    CanvasProfile, EdgeStyleTarget, Graph, GraphStore, MiniMapPlacement, PanInertia,
-    ViewportTransition,
-};
+use jellyflow::{CanvasProfile, GraphStore, MiniMapPlacement};
 use jellyflow_egui::{
-    CanvasAppearance, EdgeStyle, FlowCanvasCallbacks, FlowCanvasState, MiniMapNodeStyle,
-    MiniMapNodeTarget, MiniMapStyle, NodeRenderContext, ime_state,
+    CanvasAppearance, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks, FlowCanvasState,
+    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapStyle, NodeRenderContext, ime_state,
 };
 
 // 1. Setup once (in app state):
@@ -260,17 +258,21 @@ let mut draw_node = |ui: &mut egui::Ui, store: &GraphStore<MyCard>, nc: &mut Nod
     }
 };
 
+let mut edge_style = |_s: &GraphStore<MyCard>, _target: EdgeStyleTarget| EdgeStyle::default();
+
 let mut minimap_style = |_s: &GraphStore<MyCard>, target: MiniMapNodeTarget| {
     if target.is_container {
         // Keep backdrop frames translucent so interior cards stay visible in the minimap!
-        MiniMapNodeStyle::new(accent.gamma_multiply(0.18))
+        MiniMapNodeStyle::default()
+            .with_fill(accent.gamma_multiply(0.18))
             .with_border(accent.gamma_multiply(0.45))
     } else {
-        MiniMapNodeStyle::new(accent)
+        MiniMapNodeStyle::default().with_fill(accent)
     }
 };
 
 let mut cb = FlowCanvasCallbacks::new(&mut draw_node);
+cb.edge_style = Some(&mut edge_style);
 cb.minimap_style = Some(&mut minimap_style);
 let response = canvas.show(ui, &mut store, &mut cb);
 
@@ -278,8 +280,9 @@ let response = canvas.show(ui, &mut store, &mut cb);
 // ...
 
 // 4. ALWAYS end the canvas block with one line:
-//    - Calls `ctx.request_discard` if document, revisions, or view `scene_rev` mutated after `show()`
-//    - Calls `ctx.request_repaint` if `engine.needs_tick()` became true
+//    - Calls `ctx.request_discard` (with repaint fallback if declined) when document/view mutated
+//      after `show()` on the current frame
+//    - Calls `ctx.request_repaint` while `engine.needs_tick()` is active on a focused window
 canvas.sync_host_mutations(ui.ctx(), &store, "Sync host canvas mutations");
 ```
 
@@ -300,11 +303,13 @@ canvas.sync_host_mutations(ui.ctx(), &store, "Sync host canvas mutations");
 - **`gpui-kit 1.0`:** Depend on `jellyflow-gpui-kit` (`gpui-pre` default for official `gpui 0.3`, or `--no-default-features --features gpui-fast` for `gpui-fast 0.1.23`). Adds `NodeRenderContext::selectable_text`, `CanvasTheme::for_appearance(ThemeAppearance)`, and automatic text-selection arbitration with `Root`.
 
 ```rust,ignore
-use jellyflow::{DropCommitOutcome, DropIntent, GraphChange, PanInertia};
+use jellyflow::{DropCommitOutcome, DropIntent, EdgeAnchor, GraphChange};
 use jellyflow_gpui_kit::FlowCanvas; // or `jellyflow_gpui::FlowCanvas`
 
+// Workflow / Shader Graph presets enable `EdgeDropMode::Splice` out of the box.
+// (For typed-port graphs, supply compatible `EdgeAnchor::Port(in_port)` / `out_port`!)
 let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
-    .with_spatial_preset() // or `.with_shader_graph_preset()`
+    .with_workflow_preset() // or `.with_shader_graph_preset()`
     .with_drop_handler(|target, request| {
         if let (DropIntent::SpliceEdge { edge, .. }, [node]) =
             (request.preview.intent, request.drag_roots.as_slice())
@@ -313,8 +318,8 @@ let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
             batch.changes.push(GraphChange::SpliceNodeOntoEdge {
                 edge,
                 node: *node,
-                in_anchor: Default::default(),
-                out_anchor: Default::default(),
+                in_anchor: EdgeAnchor::default(),
+                out_anchor: EdgeAnchor::default(),
                 allow_replace_existing: false,
             });
             return DropCommitOutcome::from_apply(target.apply_change_batch(&batch), true);
@@ -329,24 +334,32 @@ let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
 - **Avoid GPUI rounded-corner bleed:** GPUI `overflow_hidden()` clips to a rectangle, not `rounded(r)`. Use inset pills for thin top accent stripes (`height < radius`), and `rounded_t(px((radius - 1.0).max(0.0)))` for full-bleed header bands.
 - **Wrap card controls in `ctx.nodrag(...)` and scrollable card bodies in `ctx.nowheel(...)`**, and use `ctx.is_port_hovered(pid)` for idle port hover rings.
 - **Split-pane external drags:** Forward the parent container's `.on_modifiers_changed` into `canvas.sync_modifiers(...)` so stationary `Alt` toggles live merge/detach previews while a sibling pane (e.g., document reader) holds focus.
-- **Focus hoist with fold compaction:** Pass `fit_after = false` to `canvas.set_focus_root(...)`, run fold compaction first, then call `fit_layout` so the camera frames compacted bounds rather than uncompacted `doc_pos`.
+- **Focus hoist with fold compaction:** Pass `fit_after = false` to `canvas.set_focus_root(...)`, run fold compaction first, then call `canvas.fit_content_avoiding_minimap(padding, transition, window, cx)` (or `canvas.fit_view(...)`) so the camera frames compacted bounds rather than uncompacted `doc_pos`.
+- **Switch branch layouts without cancelling animations:** Use `canvas.set_branch_layout_mode(orientation, cx)` instead of cloning and replacing the entire `CanvasProfile`.
 
 ---
 
-## 8. Fluid Camera Physics, Performance & Zero-Idle-Tick Hygiene
+## 8. Fluid Camera Physics, Wheel Routing, Reveal Outcomes & Performance
 
 1. **Enable fluid camera defaults on desktop/web apps:**
-   Use `CanvasProfile::mindmap().with_fluid_camera()` (or `profile.camera.with_fluid_motion()`, enabling `PanInertia::crisp()` and `100 ms` pointer-anchored wheel zoom smoothing). Keyboard shortcuts (`Ctrl+` / `Ctrl-` / `Ctrl+0` / `FitView`) use `ViewportTransition::FAST` automatically and snap immediately when OS `reduce_motion` is active.
-2. **Distinguish initial silent fit from user-triggered Fit View:**
+   Use `CanvasProfile::mindmap().with_fluid_camera()` (or `profile.camera.with_fluid_motion()`, enabling `PanInertia::crisp()` and `100 ms` pointer-anchored wheel zoom smoothing for discrete mouse wheels while keeping 120 Hz precision trackpad/touch streams 1:1). Keyboard shortcuts (`Ctrl+` / `Ctrl-` / `Ctrl+0` / `FitView`) accumulate from `viewport_destination()` with `ViewportTransition::FAST` and snap immediately when OS `reduce_motion` is active.
+2. **Explicit scroll-wheel preferences (`WheelMode`):**
+   `InputBindings::wheel_mode` is the single source of truth — physical `WheelSource` never silently overrides an explicit user preference:
+   - `WheelMode::AUTO` (`InputPreset::Auto`, default for spatial/mindmap/workflow profiles): mouse wheels zoom, precision trackpads/touch pan, unknown sources pan (`WheelMode::auto_prefer_zoom()` falls back to zoom).
+   - `WheelMode::Zoom` (`InputPreset::Mouse` / `Blueprint`): scroll always zooms regardless of device (`Shift+scroll` pans).
+   - `WheelMode::Pan` (`InputPreset::Trackpad` / `Dify`): scroll always pans regardless of device (`Ctrl/Cmd+scroll` zooms).
+3. **Truthful reveal outcomes (`RevealOutcome` & `RevealPlan`):**
+   `RevealOutcome::Unchanged` / `Revealed` indicate `0 px` remaining clip; `RevealOutcome::Partial` indicates the target **is visible** (`outcome.is_visible() == true`) with some remaining clip (including oversized cards already at their optimal split-pane edge); `RevealOutcome::Blocked` is reserved strictly for `0 px` visible / fully occluded targets; `plan.is_constrained()` reports whether `ViewportConstraints` clipped the requested pan.
+4. **Distinguish initial silent fit from user-triggered Fit View:**
    Pass `transition = None` on the very first layout frame so the canvas opens settled, and `Some(ViewportTransition::SPRING)` when the user clicks **Fit View** or switches layout modes.
-3. **Lost-viewport recovery:**
-   Poll `canvas.is_content_offscreen()` (zero allocation) to reveal a calm `"Back to content"` pill wired to `canvas.back_to_content(...)`.
-4. **Deterministic port ordering & live compatibility:**
+5. **Lost-viewport recovery:**
+   Poll `canvas.is_content_offscreen()` in GPUI (or `canvas.is_content_offscreen(&store)` in `egui`, both zero allocation) to reveal a calm `"Back to content"` pill wired to `canvas.back_to_content(...)`.
+6. **Deterministic port ordering & live compatibility:**
    Order ports by explicit `slot: u16` (never `PortId` UUID order). Read `ctx.port_compatibility(port_id)` during drags; core skips compatibility work at rest and uses `O(1)` `CycleReachCache` per port while connecting.
-5. **Keep `EdgeStyle::animated` opt-in & verify zero idle ticks:**
+7. **Keep `EdgeStyle::animated` opt-in & verify zero idle ticks:**
    `CanvasEngine::needs_tick()` returns `false` the instant springs, inertia, and drag auto-pan settle. Never call `request_repaint()` unconditionally in a loop.
-6. **Multi-window tight-tree reflow:**
-   Keep `ReflowAnchorPolicy::LocalSlackFirst` as the default so local slack absorbs card growth with zero unrelated branch drift. Inspect `MindmapPlan::reflow_impact` (`max_displacement_screen_px(zoom)`) when coordinating sibling windows, falling back to `ReflowAnchorPolicy::KeepRoot` + per-window `Viewport::compensate_world_shift` if needed.
+8. **Multi-window tight-tree reflow:**
+   Opt in to `ReflowPolicy::LocalSlackFirst` (`policy.with_reflow(ReflowPolicy::LocalSlackFirst)`) when you want local sibling slack to absorb card growth with zero unrelated branch drift (`ReflowPolicy::default()` is `KeepRoot`). Inspect `MindmapPlan::reflow_impact` (`max_displacement_screen_px(zoom)`) when coordinating sibling windows, falling back to `ReflowPolicy::KeepRoot` + per-window `compensate_world_shift` (`CanvasEngine::compensate_world_shift` / `FlowCanvas::compensate_world_shift` / `FlowCanvasState::compensate_world_shift`) if needed.
 
 ---
 
