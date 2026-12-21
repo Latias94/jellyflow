@@ -8,8 +8,8 @@ use jellyflow_layout::{
     LayoutAlgorithm, LayoutGeometry, LayoutRequest, LayoutScope, LayoutScratch, TreeMode, layout,
 };
 use jellyflow_mindmap::{
-    CompactionOptions, MindmapPolicy, RevealReturnStack, begin_peek_reveal_compacted,
-    end_peek_reveal_compacted, reveal_node_compacted_with_options,
+    CompactionOptions, MindmapPolicy, begin_peek_reveal_compacted, end_peek_reveal_compacted,
+    pop_reveal_return_compacted, reveal_node_compacted_with_options,
     sync_fold_compaction_with_options, toggle_fold_compacted,
 };
 
@@ -110,7 +110,9 @@ pub(super) fn build() -> Diagram {
     profile.scene.lod_hysteresis = 0.04;
     // Seed authored positions once, before the document acquires history.
     for placement in positions(&g, root, LayoutGeometry::default()) {
-        g.nodes.get_mut(&placement.node).unwrap().pos = placement.pos;
+        if let Some(node) = g.nodes.get_mut(&placement.node) {
+            node.pos = placement.pos;
+        }
     }
     let mut d = Diagram::new(g, profile, render);
     d.canvas.appearance.theme.background = Color32::from_rgb(252, 249, 241);
@@ -155,14 +157,18 @@ fn positions(
         t.node_gap = spacing.nodesep;
         t.rank_gap = spacing.ranksep;
     }
-    layout(
+    match layout(
         graph,
         &request
             .with_scope(LayoutScope::Branches(vec![root]))
             .with_geometry(geometry),
-    )
-    .unwrap()
-    .nodes
+    ) {
+        Ok(result) => result.nodes,
+        Err(error) => {
+            eprintln!("Could not lay out the research tree: {error}");
+            Vec::new()
+        }
+    }
 }
 
 fn compaction(canvas: &mut FlowCanvasState, animate: bool) -> CompactionOptions {
@@ -250,7 +256,9 @@ pub(super) fn before_canvas(d: &mut Diagram, ui: &Ui) -> bool {
 }
 
 pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: Option<NodeId>) {
-    let excerpt = d.excerpt.as_mut().unwrap();
+    let Some(excerpt) = d.excerpt.as_mut() else {
+        return;
+    };
     let document = d.store.document_key();
     let mut opening = false;
     if let Some(id) = edit
@@ -263,7 +271,7 @@ pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: Option<NodeId>)
             node.data.detail.clone(),
         ));
         d.canvas.select_node(&d.store, Some(id));
-        d.canvas.set_editing_node(Some(id));
+        d.canvas.begin_edit(id);
         opening = true;
     }
     if let Some(session) = &mut excerpt.edit {
@@ -314,14 +322,15 @@ pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: Option<NodeId>)
                     cancel = ui.button("Cancel").clicked();
                 });
             });
-            if save || cancel {
-                if save && !unavailable && live != Some(session.draft()) {
-                    let text = std::mem::take(session.draft_mut());
-                    d.store
-                        .update_node_data(id, |card| card.detail = text)
-                        .unwrap();
-                    excerpt.fit_after_edit = true;
-                }
+            let changed = save && !unavailable && live != Some(session.draft());
+            if changed
+                && let Err(error) = d
+                    .store
+                    .update_node_data(id, |card| card.detail.clone_from(session.draft()))
+            {
+                eprintln!("Could not save the excerpt: {error}");
+            } else if save || cancel {
+                excerpt.fit_after_edit = changed;
                 excerpt.close();
                 ctx.request_repaint();
             }
@@ -486,7 +495,9 @@ fn fold_button(p: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut Nod
     if !ctx.item.has_branch_children || !ctx.item.accepts_adornments() {
         return;
     }
-    let node = &s.graph().nodes[&ctx.item.id];
+    let Some(node) = s.graph().nodes.get(&ctx.item.id) else {
+        return;
+    };
     let c = node.data.accent;
     let placement = if node.kind == "claim" {
         AdornmentPlacement::side((1., 1.), (0.5, 0.5))
@@ -506,7 +517,7 @@ fn fold_button(p: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut Nod
 
 pub(super) struct Review {
     pub open: bool,
-    restore: RevealReturnStack,
+    restore: jellyflow::RevealReturnStack,
     preview: Option<NodeId>,
     hovered: Option<NodeId>,
 }
@@ -515,7 +526,7 @@ impl Default for Review {
     fn default() -> Self {
         Self {
             open: true,
-            restore: RevealReturnStack::default(),
+            restore: jellyflow::RevealReturnStack::new(),
             preview: None,
             hovered: None,
         }
@@ -584,7 +595,7 @@ impl Review {
             if self.preview == Some(id)
                 && let Some(restore) = d.canvas.commit_peek_reveal()
             {
-                self.restore.push_merged(restore);
+                crate::push_merged_reveal(&mut self.restore, restore);
                 self.preview = None;
             }
             return;
@@ -604,7 +615,7 @@ impl Review {
             Some(ViewportTransition::FAST),
         ) {
             if plan.moved || !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root {
-                self.restore.push_merged(plan.restore);
+                crate::push_merged_reveal(&mut self.restore, plan.restore);
             }
             d.canvas.select_node(&d.store, Some(id));
         }
@@ -615,7 +626,13 @@ impl Review {
             return;
         };
         let editing = excerpt.edit.is_some();
-        self.restore.sync_document(d.store.document_key());
+        if self
+            .restore
+            .peek()
+            .is_some_and(|(restore, _)| restore.document_key() != d.store.document_key())
+        {
+            self.restore.clear();
+        }
         let blocked = jellyflow_egui::ime_state(ui.ctx()).blocked;
         if !self.open || ui.available_width() < 550. || editing {
             self.hovered = None;
@@ -641,7 +658,8 @@ impl Review {
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             let options = compaction(&mut d.canvas, true);
-            let _ = self.restore.pop_and_restore_with_options(
+            let _ = pop_reveal_return_compacted(
+                &mut self.restore,
                 &d.store,
                 &mut d.canvas.engine,
                 &policy(),

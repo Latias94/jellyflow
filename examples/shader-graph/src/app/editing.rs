@@ -6,7 +6,8 @@ use gpui_kit::{
     Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px,
 };
-use jellyflow::{EmphasisMode, NodeId, ViewportTransition};
+use jellyflow::{EmphasisMode, LogicalKey, NodeId, ViewportTransition};
+use jellyflow_gpui_kit::key_sample_from_keystroke;
 
 pub(super) enum RenameExit {
     Commit,
@@ -36,21 +37,26 @@ impl ShaderGraphWorkspace {
         let editing = self.rename_target.is_some()
             || self.canvas.read(cx).editing_node().is_some()
             || rename.focus_handle(cx).is_focused(window);
-        let mods = event.keystroke.modifiers;
-        match event.keystroke.key.as_str() {
-            "f" if !editing && (mods.platform || mods.control) && !mods.shift && !mods.alt => {
+        let Some(sample) = key_sample_from_keystroke(&event.keystroke) else {
+            return;
+        };
+        let mods = sample.modifiers;
+        match sample.key {
+            LogicalKey::Char('f')
+                if !editing && (mods.meta || mods.control) && !mods.shift && !mods.alt =>
+            {
                 self.toggle_search(window, cx);
             }
-            "escape" if self.quick_add.is_some() => self.dismiss_quick_add(window, cx),
-            "escape" if self.context_menu.is_some() => {
+            LogicalKey::Escape if self.quick_add.is_some() => self.dismiss_quick_add(window, cx),
+            LogicalKey::Escape if self.context_menu.is_some() => {
                 self.context_menu = None;
                 self.focus_canvas(window, cx);
                 cx.notify();
             }
-            "escape" if editing => {
+            LogicalKey::Escape if editing => {
                 self.finish_rename(RenameExit::Cancel, window, cx);
             }
-            "escape" if self.search.is_some() => {
+            LogicalKey::Escape if self.search.is_some() => {
                 self.toggle_search(window, cx);
             }
             _ => return,
@@ -161,7 +167,7 @@ impl ShaderGraphWorkspace {
             } else if !canvas.selection().nodes.contains(&node) {
                 let _ = canvas.select_node(Some(node), cx);
             }
-            canvas.set_editing_node(Some(node), cx);
+            canvas.begin_edit(node, cx);
         });
         if self.canvas.read(cx).editing_node() == Some(node) {
             self.rename_target = Some(node);
@@ -215,17 +221,19 @@ impl ShaderGraphWorkspace {
             }
         }
         self.rename_target = None;
-        self.canvas
-            .update(cx, |canvas, cx| canvas.set_editing_node(None, cx));
-        if !matches!(exit, RenameExit::Suspend)
+        let restore_focus = !matches!(exit, RenameExit::Suspend)
             || self
                 .rename_input
                 .read(cx)
                 .focus_handle(cx)
-                .is_focused(window)
-        {
-            self.focus_canvas(window, cx);
-        }
+                .is_focused(window);
+        self.canvas.update(cx, |canvas, cx| {
+            if restore_focus {
+                canvas.end_edit(window, cx);
+            } else {
+                canvas.set_editing_node(None, cx);
+            }
+        });
         cx.notify();
     }
 

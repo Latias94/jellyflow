@@ -1,5 +1,4 @@
 //! End-to-end study workflow over the same document and drop handler as the native canvas.
-pub mod model;
 
 use jellyflow::{
     ApplyOutcome, BranchAttachment, BranchSide, CanvasEngine, CanvasEvent, CanvasInput,
@@ -12,12 +11,12 @@ use jellyflow::{
 use jellyflow_gpui_kit::{EdgeStyleTarget, GridStyle};
 use jellyflow_layout::LayoutScratch;
 use jellyflow_mindmap::{
-    CollectorTarget, MindmapCommand, MindmapTheme, NodeShape, PendingNodeSpec,
+    BranchPaletteCache, CollectorTarget, MindmapCommand, MindmapTheme, NodeShape, PendingNodeSpec,
     apply_mindmap_command, compact_view_for_fold, plan_ghost_slot,
 };
-use model::{
-    AccentColor, ActiveLayout, CanvasMode, ReaderPassage, StudyCard, StudyLayout, StudyPreset,
-    StudyStore,
+use study_canvas::model::{
+    self, AccentColor, ActiveLayout, CanvasMode, ReaderPassage, StudyCard, StudyEdgeData,
+    StudyLayout, StudyPreset, StudyStore,
 };
 
 const SCREEN: ViewSize = ViewSize::new(1200., 800.);
@@ -428,11 +427,46 @@ fn external_root_insert_clears_the_target_and_nearby_cards() {
 }
 
 #[test]
-fn linked_reader_pill_includes_view_label() {
-    let reader = include_str!("app/reader.rs");
-    let (_, actions) = reader.split_once(r#".id(("view-excerpt", ix))"#).unwrap();
-    let (pill, _) = actions.split_once(r#".id(("excerpt-btn", ix))"#).unwrap();
-    assert!(pill.contains(r#".child("View")"#));
+fn reader_view_action_tracks_excerpt_card_and_link_placements() {
+    use study_canvas::model::{EdgeAttachment, ExcerptView, Occurrences, StudyGraph};
+
+    let passage = ReaderPassage {
+        id: "reader-passage".into(),
+        section: "Notes".into(),
+        page_ref: "p. 1".into(),
+        title: "An excerpt".into(),
+        quote: "A passage to link".into(),
+        accent: AccentColor::Indigo,
+    };
+    let mut graph = StudyGraph::new();
+    let passages = [passage];
+    assert_eq!(
+        Occurrences::index(&graph, &passages)
+            .excerpt_view(0)
+            .button_label(),
+        None
+    );
+
+    let source = graph.add_node(topic(1, 0., 0.));
+    let card = graph.add_node(passages[0].excerpt_node(CanvasPoint::new(160., 0.)));
+    let action = Occurrences::index(&graph, &passages).excerpt_view(0);
+    assert_eq!(action, ExcerptView::Card(card));
+    assert_eq!(action.button_label().as_deref(), Some("View"));
+
+    let mut link = Edge::<StudyEdgeData>::between_nodes(source, card);
+    link.data.attachments.push(EdgeAttachment {
+        passage_ids: vec![passages[0].id.clone()],
+        ..EdgeAttachment::default()
+    });
+    let edge = graph.add_edge(link);
+    let action = Occurrences::index(&graph, &passages).excerpt_view(0);
+    assert_eq!(action, ExcerptView::Placements(2));
+    assert_eq!(action.button_label().as_deref(), Some("View · 2"));
+
+    graph.nodes.get_mut(&card).unwrap().data = StudyCard::topic("Topic", "", AccentColor::Indigo);
+    let action = Occurrences::index(&graph, &passages).excerpt_view(0);
+    assert_eq!(action, ExcerptView::Link(edge));
+    assert_eq!(action.button_label().as_deref(), Some("View"));
 }
 
 #[test]
@@ -520,6 +554,14 @@ fn initial_clusters_pack_cleanly_across_presets() {
 #[test]
 fn preset_and_layout_changes_clear_offsets_and_keep_cluster_members_contained() {
     let seed = model::build_initial_study_workspace();
+    let layout_chapter = seed
+        .store
+        .graph()
+        .nodes
+        .values()
+        .find(|node| node.is_container && node.data.title == "III. LAYOUT ENGINE")
+        .expect("layout chapter in the seed")
+        .id;
     let mut layout = StudyLayout::new(seed.root_id);
     for mode in [
         None,
@@ -527,11 +569,7 @@ fn preset_and_layout_changes_clear_offsets_and_keep_cluster_members_contained() 
         Some(ActiveLayout::ShoalDag),
     ] {
         let mut graph = seed.store.graph().clone();
-        graph
-            .nodes
-            .get_mut(&seed.layout_chapter_id)
-            .unwrap()
-            .branch_offset = CanvasPoint::new(500., 730.);
+        graph.nodes.get_mut(&layout_chapter).unwrap().branch_offset = CanvasPoint::new(500., 730.);
         let mut store = StudyStore::new(graph.clone());
         layout.set_preset(&StudyPreset::all()[5]);
         if let Some(mode) = mode {
@@ -879,8 +917,8 @@ fn presets_drive_layout_surface_and_document_ordered_styles() {
         };
         let style = model::edge_style(&store, active, &target);
         let expected = theme.resolve_edge_style(2, 1);
-        assert_eq!(style.stroke_color, Some(model::color(expected.start_color)));
-        assert_eq!(style.stroke_width, Some(expected.start_width_px));
+        assert_eq!(style.color, Some(model::color(expected.start_color)));
+        assert_eq!(style.width, Some(expected.start_width_px));
         assert_eq!(
             style.end_width,
             expected.is_tapered.then_some(expected.end_width_px)
@@ -897,15 +935,12 @@ fn presets_drive_layout_surface_and_document_ordered_styles() {
         };
         let style = model::edge_style(&store, active, &target);
         let expected = theme.resolve_summary_style(1, Some(2));
-        assert_eq!(
-            style.stroke_color,
-            Some(model::color(expected.stroke_color))
-        );
-        assert_eq!(style.stroke_width, Some(expected.stroke_width_px));
+        assert_eq!(style.color, Some(model::color(expected.stroke_color)));
+        assert_eq!(style.width, Some(expected.stroke_width_px));
         assert_eq!(style.end_width, None);
         assert_eq!(model::node_style(&store, active, id(7)), expected.node);
         let (_, underline) =
-            active.resolve_node_style_for_node(&store, &mut store.palette.borrow_mut(), id(7));
+            active.resolve_node_style_for_node(&store, &mut BranchPaletteCache::default(), id(7));
         assert_eq!(
             underline,
             expected.node.underlined.then_some(expected.stroke_width_px)

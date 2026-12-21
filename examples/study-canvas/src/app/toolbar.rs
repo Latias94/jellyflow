@@ -169,7 +169,7 @@ impl StudyCanvasWorkspace {
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
                                     this.canvas.update(cx, |c, cx| {
-                                        c.toggle_collapse(fold_target, window, cx)
+                                        c.toggle_view_collapsed(fold_target, window, cx)
                                     });
                                     cx.notify();
                                 },

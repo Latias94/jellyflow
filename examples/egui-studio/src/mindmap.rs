@@ -261,9 +261,9 @@ impl MindmapScene {
         // so the new selection immediately accepts Tab, Enter and F2.
         let toolbar_edit = self.editor.record();
         self.editor.rename_banner(ui);
-        let canvas = self.editor.render_canvas_body(ctx, ui);
+        self.editor.render_canvas_body(ctx, ui);
         if toolbar_edit {
-            canvas.response.request_focus();
+            self.editor.canvas.request_focus(ctx);
         }
         self.editor.record();
     }

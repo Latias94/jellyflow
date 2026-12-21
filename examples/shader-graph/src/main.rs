@@ -87,9 +87,14 @@ fn main() {
                 cx.new(|cx| ShaderGraphWorkspace::new(state, window, cx))
             });
             cx.spawn(async move |cx| {
-                let (window, _) = open_task
-                    .await
-                    .expect("failed to open Shader Graph showcase window");
+                let window = match open_task.await {
+                    Ok((window, _)) => window,
+                    Err(error) => {
+                        eprintln!("Could not open the Shader Graph window: {error}");
+                        cx.update(|cx| cx.quit());
+                        return;
+                    }
+                };
                 cx.update(|cx| {
                     let _ = window.update(cx, |_, window, _| {
                         window.activate_window();

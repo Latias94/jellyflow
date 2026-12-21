@@ -35,7 +35,9 @@ impl StudyCanvasWorkspace {
             return;
         }
         self.cancel_peek(cx);
-        let search = self.search.as_mut().unwrap();
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
         let query = self.search_input.read(cx).value();
         let hits = search_cards(self.store.read(cx).graph(), &query);
         if search.hits != hits {

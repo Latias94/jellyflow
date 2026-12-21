@@ -33,7 +33,7 @@ fn toolbar_dissolve_ignores_the_inspector_preview(cx: &mut TestAppContext) {
         assert_eq!(app.inspector_node(cx), Some(app.color_ramp_node));
         assert!(app.canvas.read(cx).selection().nodes.is_empty());
         app.dissolve_selection(window, cx);
-        assert!(app.initial_document.pristine(app.store.read(cx)));
+        assert!(app.can_settle_initial_state(app.store.read(cx)));
         assert!(
             app.store
                 .read(cx)
@@ -137,13 +137,10 @@ fn clean_shoal_startup_leaves_no_undo_or_redo(cx: &mut TestAppContext) {
         );
         assert_ne!(
             store.revisions().geometry,
-            app.initial_document.rev.geometry
+            app.initial_document.revisions.geometry
         );
         assert!(!store.can_undo() && !store.can_redo());
-        assert!(
-            !app.initial_document
-                .pristine(&build_initial_shader_graph().store)
-        );
+        assert!(!app.can_settle_initial_state(&build_initial_shader_graph().store));
     });
 }
 

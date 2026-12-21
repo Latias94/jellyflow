@@ -3,12 +3,14 @@ use super::*;
 impl StudyCanvasWorkspace {
     pub(super) fn rebuild_passage_index(&mut self, cx: &App) -> bool {
         let store = self.store.read(cx);
-        let key = (store.document_key(), store.revisions());
-        if key.1.is_some() && self.indexed_passages == key {
+        let stamp = DocumentStamp::of(store);
+        let delta = stamp.changed_since(&self.indexed_passages);
+        let replaced = stamp.key != self.indexed_passages.key;
+        self.indexed_passages = stamp;
+        if !replaced && !delta.topology && !delta.content {
             return false;
         }
         self.occurrences = Occurrences::index(store.graph(), &self.passages);
-        self.indexed_passages = key;
         true
     }
 
@@ -60,9 +62,7 @@ impl StudyCanvasWorkspace {
                     return;
                 }
                 // A later manual selection supersedes earlier reveal targets.
-                for stop in self.returns.sidebar_mut() {
-                    stop.activated_node = None;
-                }
+                self.selection_epoch = self.selection_epoch.wrapping_add(1);
                 self.active_node = selection.nodes.iter().next().copied();
                 self.revealed.set(None);
                 self.passage = None;
@@ -127,7 +127,7 @@ impl StudyCanvasWorkspace {
                     {
                         return false;
                     }
-                    c.toggle_collapse(branch, window, cx);
+                    c.toggle_view_collapsed(branch, window, cx);
                     c.engine().view().is_collapsed(branch)
                 });
                 if changed {

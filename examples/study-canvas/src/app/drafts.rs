@@ -100,21 +100,20 @@ impl CardEditor {
         &self,
         values: &'a CardBaseline,
     ) -> (Option<&'a str>, Option<&'a str>) {
-        let draft = &self.drafts[&self.active.expect("active card")];
+        let Some(draft) = self.active.and_then(|id| self.drafts.get(&id)) else {
+            return (None, None);
+        };
         (
             (&values.title != draft.title.baseline()).then_some(&values.title),
             (&values.note != draft.note.baseline()).then_some(&values.note),
         )
     }
 
-    pub(super) fn remember(&mut self, values: &CardBaseline) -> &mut CardDraft {
-        let draft = self
-            .drafts
-            .get_mut(&self.active.expect("active card"))
-            .expect("active draft");
+    pub(super) fn remember(&mut self, values: &CardBaseline) -> Option<&mut CardDraft> {
+        let draft = self.drafts.get_mut(&self.active?)?;
         draft.title.draft_mut().clone_from(&values.title);
         draft.note.draft_mut().clone_from(&values.note);
-        draft
+        Some(draft)
     }
 
     pub(super) fn prepare_commit(
@@ -122,7 +121,9 @@ impl CardEditor {
         current: &StudyCard,
         values: &mut CardBaseline,
     ) -> bool {
-        let draft = self.remember(values);
+        let Some(draft) = self.remember(values) else {
+            return false;
+        };
         let (reconciled, conflict) =
             draft.reconcile(draft.title.document(), &current.title, &current.note);
         *values = reconciled;
@@ -138,7 +139,9 @@ impl CardEditor {
     pub(super) fn finish(&mut self, mode: EditExitMode, values: &CardBaseline) {
         let Some(id) = self.active else { return };
         let draft = self.remember(values);
-        if mode == EditExitMode::Suspend && draft.is_dirty() {
+        if mode == EditExitMode::Suspend
+            && let Some(draft) = draft.filter(|draft| draft.is_dirty())
+        {
             draft.title.suspend();
             draft.note.suspend();
         } else {
@@ -173,7 +176,7 @@ impl StudyCanvasWorkspace {
             {
                 canvas.focus_node(node, true, None, window, cx);
             }
-            canvas.set_editing_node(Some(node), cx);
+            canvas.begin_edit(node, cx);
             canvas.editing_node() == Some(node)
         });
         if started {
@@ -335,42 +338,23 @@ pub(super) fn edit_card(
                     note.clone_into(&mut card.note);
                 }
             })?;
-            let card = &tx.graph().nodes[&node];
+            let card = tx
+                .graph()
+                .nodes
+                .get(&node)
+                .ok_or(StoreError::MissingNode(node))?;
             if !card.is_container {
                 let mut geometry = layout.geometry();
                 geometry.node_sizes.insert(node, measure(card));
-                let mut policy = layout
+                let policy = layout
                     .mode
                     .policy()
                     .with_reflow(ReflowPolicy::LocalSlackFirst);
-                // The local solver requires a frame-free tree. Keep tight fitting for
-                // edits that can move a frame or one of its members.
-                if !tree_needs_container_fit(&tx.as_source(), node) {
-                    policy.container_fit = None;
-                }
                 return reflow_card(tx, node, &policy, &geometry);
             }
             Ok(CanvasPoint::default())
         })?;
     Ok(Some(delta))
-}
-
-fn tree_needs_container_fit(source: &impl GraphSource, mut root: NodeId) -> bool {
-    while let Some(parent) = source.node(root).and_then(|n| n.hierarchy_parent()) {
-        root = parent;
-    }
-    let mut pending = vec![root];
-    while let Some(id) = pending.pop() {
-        if source
-            .node(id)
-            .is_some_and(|n| n.is_container || n.container.is_some())
-        {
-            return true;
-        }
-        source.for_each_branch_child(Some(id), &mut |child| pending.push(child));
-        source.for_each_branch_summary_child(id, &mut |child| pending.push(child));
-    }
-    false
 }
 
 pub(super) fn reflow_card(

@@ -70,7 +70,9 @@ fn main() {
                     let store = cx.new(|_| example_graph());
                     let renderer = node_renderer(
                         move |store: &Entity<GraphStore<&'static str, (), ()>>, context, _, cx| {
-                            let title = store.read(cx).graph().nodes[&context.id()].data;
+                            let Some(node) = store.read(cx).graph().nodes.get(&context.id()) else {
+                                return div();
+                            };
                             let border = if context.item.selected {
                                 theme.handle_stroke
                             } else {
@@ -81,14 +83,14 @@ fn main() {
                                 .flex()
                                 .justify_center()
                                 .items_center()
-                                .rounded(px(12.0 * context.zoom))
+                                .rounded(px(context.scale_px(12.0)))
                                 .border_2()
                                 .border_color(border)
                                 .bg(theme.handle_fill)
                                 .text_color(theme.edge_label_text)
-                                .text_size(px(16.0 * context.zoom))
+                                .text_size(px(context.scale_px(16.0)))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(title)
+                                .child(node.data)
                         },
                     );
                     cx.new(|cx| {

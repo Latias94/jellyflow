@@ -88,7 +88,7 @@ fn splice_prefers_free_ports_and_rejects_replacing_an_unrelated_wire() {
             jellyflow::ChangeBatch::default(),
         )
     };
-    let committed = ShaderScene::handle_drop(&mut store, request(vec![insert], None), None);
+    let committed = ShaderScene::handle_drop(&mut store, request(vec![insert], None));
     assert!(
         matches!(committed, DropCommitOutcome::Committed { receipt, semantic_completed: true }
             if receipt.delta.removed_edges == [original])
@@ -98,7 +98,7 @@ fn splice_prefers_free_ports_and_rejects_replacing_an_unrelated_wire() {
     assert!(store.undo());
     assert_eq!(store.graph().edges, before);
     let graph = store.graph().clone();
-    let external = ShaderScene::handle_drop(&mut store, request(vec![], Some("inv".into())), None);
+    let external = ShaderScene::handle_drop(&mut store, request(vec![], Some("inv".into())));
     assert!(
         matches!(external, DropCommitOutcome::Committed { receipt, semantic_completed: true }
             if receipt.delta.added_nodes.len() == 1 && receipt.delta.removed_edges == [original])
@@ -140,7 +140,7 @@ fn external_splice_rolls_back_on_incompatible_wire() {
         Some("mul".into()),
         jellyflow::ChangeBatch::default(),
     );
-    let outcome = ShaderScene::handle_drop(&mut store, request, None);
+    let outcome = ShaderScene::handle_drop(&mut store, request);
     assert!(
         matches!(outcome, DropCommitOutcome::Rejected(_)),
         "{outcome:?}"

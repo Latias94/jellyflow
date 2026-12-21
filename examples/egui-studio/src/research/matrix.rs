@@ -134,20 +134,31 @@ pub(super) fn build() -> Diagram {
     // so `cells_bounds` spans `[704.., 60..]` symmetrically inside the frame.
     let matrix_request =
         LayoutRequest::matrix(matrix_options).with_scope(LayoutScope::nodes(matrix_nodes));
-    let matrix_result = layout(&g, &matrix_request).expect("valid 3x2 synthesis matrix");
-    let matrix_geometry = matrix_result
-        .matrix
-        .clone()
-        .expect("matrix layout produces MatrixGeometry");
+    let matrix_result = match layout(&g, &matrix_request) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("Could not lay out the synthesis matrix: {error}");
+            return Diagram::new(g, CanvasProfile::workflow(), render);
+        }
+    };
+    let Some(matrix_geometry) = matrix_result.matrix else {
+        return Diagram::new(g, CanvasProfile::workflow(), render);
+    };
     for placed in matrix_result.nodes {
-        g.nodes.get_mut(&placed.node).unwrap().pos = placed.pos;
+        if let Some(node) = g.nodes.get_mut(&placed.node) {
+            node.pos = placed.pos;
+        }
     }
-    let themes_frame = g.nodes.get_mut(&themes).unwrap();
     let frame_w = matrix_geometry.cells_bounds.size.width;
-    themes_frame.pos.x = matrix_geometry.cells_bounds.left();
-    themes_frame.sizing = jellyflow::NodeSizing::fixed(frame_w, HEIGHT);
-    let verdicts_x = themes_frame.pos.x + frame_w + 66.;
-    g.nodes.get_mut(&verdicts).unwrap().pos.x = verdicts_x;
+    let left = matrix_geometry.cells_bounds.left();
+    if let Some(frame) = g.nodes.get_mut(&themes) {
+        frame.pos.x = left;
+        frame.sizing = jellyflow::NodeSizing::fixed(frame_w, HEIGHT);
+    }
+    let verdicts_x = left + frame_w + 66.;
+    if let Some(frame) = g.nodes.get_mut(&verdicts) {
+        frame.pos.x = verdicts_x;
+    }
     let gap = g.add_node(
         card(
             "gap",

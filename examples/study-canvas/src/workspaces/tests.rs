@@ -26,7 +26,7 @@ pub(crate) fn assert_drag_before_return(
         .unwrap();
     engine.apply_reveal(store, &plan, None);
     let mut stops = RevealReturnStack::default();
-    stops.push(plan.restore);
+    stops.push(plan.restore, ());
     assert_ne!(engine.viewport(), before);
     let frame = engine.begin_frame(store, size);
     engine.finish_frame(store, frame, []);
@@ -85,16 +85,17 @@ pub(crate) fn assert_drag_before_return(
         assert_eq!(stops.len(), 1);
     }
     assert!(escape(&engine));
-    stops
-        .pop_and_restore(
-            store,
-            &mut engine,
-            &tree::policy(),
-            &mut LayoutScratch::default(),
-            None,
-        )
-        .unwrap()
-        .unwrap();
+    pop_reveal_return_compacted(
+        &mut stops,
+        store,
+        &mut engine,
+        &tree::policy(),
+        &mut LayoutScratch::default(),
+        CompactionOptions::new(false),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert!(stops.is_empty());
     assert_eq!(engine.viewport(), before);
 }
@@ -233,7 +234,7 @@ fn revealing_a_folded_leaf_and_returning_preserves_zoom_selection_and_history() 
     )
     .unwrap()
     .unwrap();
-    let mut history = RevealHistory::default();
+    let mut history = RevealReturnStack::new();
     history.push(plan.restore, Some(branch));
     let safe = engine
         .safe_viewport_rect(size)
@@ -245,12 +246,17 @@ fn revealing_a_folded_leaf_and_returning_preserves_zoom_selection_and_history() 
     assert!(engine.view().selection().nodes.contains(&branch));
     engine.select_node(&store, Some(leaf));
     assert_eq!(
-        history.restore(
+        pop_reveal_return_compacted(
+            &mut history,
             &store,
             &mut engine,
             &tree::policy(),
-            tree::compaction(false)
-        ),
+            &mut LayoutScratch::default(),
+            tree::compaction(false),
+            None,
+        )
+        .unwrap()
+        .map(|(_, review)| review),
         Some(Some(branch))
     );
     assert!(engine.view().selection().nodes.contains(&branch));
@@ -730,7 +736,7 @@ fn scrubber_steps_pan_to_era_and_stop_ticking() {
         let index = timeline::next(era, right);
         era = Some(index);
         let before = engine.viewport();
-        let target = axis.center(index);
+        let target = axis.center(index).unwrap();
         engine.center_on_with_insets(
             SCREEN,
             target,

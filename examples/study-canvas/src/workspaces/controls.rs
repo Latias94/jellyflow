@@ -1,4 +1,6 @@
 use super::*;
+use jellyflow::LogicalKey;
+use jellyflow_gpui_kit::key_sample_from_keystroke;
 use jellyflow_mindmap::reveal_node_compacted_with_options;
 
 impl Research {
@@ -18,7 +20,7 @@ impl Research {
             };
             let rects = match self.kind {
                 ArgumentFlow => argument::panels(size),
-                GenealogyTimeline => vec![panel(
+                GenealogyTimeline if self.timeline.is_some() => vec![panel(
                     (size.width - timeline::WIDTH) / 2.,
                     timeline::WIDTH,
                     48.,
@@ -125,11 +127,15 @@ impl Research {
         if focused.is_some_and(|input| input.is_composing()) {
             return false;
         }
+        let Some(key) = key_sample_from_keystroke(key) else {
+            self.cancel_peek(cx);
+            return false;
+        };
         let editor_focused = focused.is_some();
         if self.kind == GenealogyTimeline && timeline::step(self, key, window, cx) {
             return true;
         }
-        if key.key == "escape" {
+        if key.key == LogicalKey::Escape {
             match escape_target(
                 self.canvas.read(cx).has_active_gesture(),
                 cx.has_active_drag(),
@@ -148,24 +154,24 @@ impl Research {
             }
         }
         if editor_focused {
-            if key.key == "enter" && (key.modifiers.control || key.modifiers.platform) {
+            if key.key == LogicalKey::Enter && (key.modifiers.control || key.modifiers.meta) {
                 tree::save_draft(self, false, window, cx);
                 return true;
             }
             return false;
         }
         if let Some(id) = self.peek {
-            if key.key == "enter" && key.modifiers == Default::default() {
+            if key.key == LogicalKey::Enter && key.modifiers == Default::default() {
                 self.reveal(id, cx);
                 return true;
             }
             self.cancel_peek(cx);
-            if key.key == "escape" {
+            if key.key == LogicalKey::Escape {
                 return true;
             }
         }
         if self.kind == ExtractionTree
-            && key.key == "f2"
+            && key.key == LogicalKey::F2
             && let Some(id) = tree::edit_target(
                 self.store.read(cx).graph(),
                 &self.canvas.read(cx).selection(),
@@ -175,19 +181,23 @@ impl Research {
         {
             return tree::edit(self, id, window, cx);
         }
-        if key.key != "escape" {
+        if key.key != LogicalKey::Escape {
             return false;
         }
         let previous = self.canvas.update(cx, |canvas, cx| {
             canvas.sync_now(cx);
             let store = self.store.read(cx);
             let mut engine = canvas.engine_mut();
-            let previous = self.returns.restore(
+            let (_, previous) = pop_reveal_return_compacted(
+                &mut self.returns,
                 store,
                 &mut engine,
                 &tree::policy(),
+                &mut LayoutScratch::default(),
                 tree::compaction(false),
-            )?;
+                None,
+            )
+            .ok()??;
             let previous = previous.filter(|id| store.graph().nodes.contains_key(id));
             cx.notify();
             Some(previous)
@@ -204,11 +214,14 @@ impl Research {
         true
     }
     pub(super) fn filter(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((_, nodes)) = self.filters.get(index) else {
+            return;
+        };
         self.active = index;
         let mode = if index == 0 {
             EmphasisMode::None
         } else {
-            EmphasisMode::custom_nodes(self.filters[index].1.iter().copied())
+            EmphasisMode::custom_nodes(nodes.iter().copied())
         };
         self.canvas
             .update(cx, |canvas, cx| canvas.set_emphasis_mode(mode, cx));

@@ -170,7 +170,7 @@ impl StudyCanvasWorkspace {
                     .collect();
                 self.canvas.update(cx, |canvas, cx| {
                     for branch in branches {
-                        canvas.toggle_collapse(branch, window, cx);
+                        canvas.toggle_view_collapsed(branch, window, cx);
                     }
                 });
             }

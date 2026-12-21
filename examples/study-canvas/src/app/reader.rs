@@ -365,8 +365,7 @@ impl StudyCanvasWorkspace {
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let passage = &self.passages[ix];
         let dark = self.dark();
-        let count = self.occurrences.count_for_passage(&ix);
-        let linked = (count > 0).then_some(count);
+        let view_label = self.occurrences.excerpt_view(ix).button_label();
         let is_active = self.passage.map_or_else(
             || {
                 self.active_node
@@ -391,12 +390,9 @@ impl StudyCanvasWorkspace {
         );
         let weak = cx.weak_entity();
         let stripe = passage.accent.stripe(dark);
-        let p_drag = ExternalDragPayload::new(
-            passage.id.clone(),
-            passage.title.clone(),
-            passage.quote.clone(),
-        )
-        .with_source_ref(passage.page_ref.clone());
+        let p_drag = ExternalDragPayload::new(passage.id.clone(), passage.title.clone())
+            .with_body(passage.quote.clone())
+            .with_source_ref(passage.page_ref.clone());
         let accent = passage.accent;
 
         div()
@@ -451,7 +447,7 @@ impl StudyCanvasWorkspace {
                             .text_color(stripe)
                             .child(format!("{} · {}", passage.page_ref, passage.title)),
                     )
-                    .when_some(linked, |row, count| {
+                    .when_some(view_label, |row, label| {
                         row.child(
                             div()
                                 .id(("view-excerpt", ix))
@@ -466,8 +462,7 @@ impl StudyCanvasWorkspace {
                                 .text_color(stripe)
                                 .flex()
                                 .items_center()
-                                .child("View")
-                                .when(count > 1, |pill| pill.child(format!(" · {count}")))
+                                .child(label)
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();

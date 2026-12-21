@@ -18,6 +18,19 @@ use shader::ShaderScene;
 use stress::StressScene;
 use study::StudyScene;
 
+fn push_merged_reveal(stack: &mut jellyflow::RevealReturnStack, restore: jellyflow::RevealRestore) {
+    match stack.pop() {
+        Some((mut first, ())) if first.document_key() == restore.document_key() => {
+            first.merge(&restore);
+            stack.push(first, ());
+        }
+        _ => {
+            stack.clear();
+            stack.push(restore, ());
+        }
+    }
+}
+
 const DEFAULT_STRESS_COUNT: usize = if cfg!(target_arch = "wasm32") {
     2_000
 } else {
@@ -452,40 +465,6 @@ fn clipboard_round_trip(cut: bool, mut step: impl FnMut(Vec<egui::Event>) -> egu
 mod tests {
     use super::*;
 
-    #[test]
-    fn hash_routing_maps_all_demo_scenes() {
-        assert_eq!(StudioTab::from_hash(""), StudioTab::Mindmap);
-        assert_eq!(StudioTab::from_hash("#mindmap"), StudioTab::Mindmap);
-        assert_eq!(StudioTab::from_hash("#study"), StudioTab::Study);
-        assert_eq!(StudioTab::from_hash("#shader"), StudioTab::Shader);
-        assert_eq!(StudioTab::from_hash("#stress"), StudioTab::Stress);
-        assert_eq!(StudioTab::from_hash("#unknown"), StudioTab::Mindmap);
-    }
-
-    #[test]
-    fn shader_scene_evaluates_pbr_preview_and_bypass_live() {
-        let mut scene = ShaderScene::new();
-        assert!(!scene.store.graph().nodes.is_empty());
-        assert!(!scene.store.graph().edges.is_empty());
-        let muted = scene.canvas.engine.set_nodes_muted(
-            &mut scene.store,
-            vec![scene.color_ramp_node],
-            true,
-        );
-        assert!(matches!(muted, jellyflow::ApplyOutcome::Applied(_)));
-        assert!(scene.store.graph().nodes[&scene.color_ramp_node].muted);
-        assert!(scene.store.undo());
-        assert!(!scene.store.graph().nodes[&scene.color_ramp_node].muted);
-    }
-
-    #[test]
-    fn study_and_stress_scenes_initialize_cleanly() {
-        let study = StudyScene::new(false);
-        assert!(study.store.graph().nodes.len() >= 10);
-        let stress = StressScene::new(500);
-        assert_eq!(stress.store.graph().nodes.len(), 500);
-    }
-
     fn run_headless_ui(ctx: &egui::Context, time: f64, f: impl FnMut(&mut egui::Ui)) {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -554,44 +533,6 @@ mod tests {
                     frame.contains_rect(m),
                     "{mode:?} Synthesis Frame {frame:?} clipped member `{name}` {m:?}"
                 );
-            }
-        }
-    }
-
-    #[test]
-    fn study_initial_settle_preserves_undo_and_redo() {
-        for redo_pending in [false, true] {
-            let mut scene = StudyScene::new(false);
-            let ctx = egui::Context::default();
-            let node = scene
-                .store
-                .graph()
-                .nodes
-                .values()
-                .find(|node| node.branch_parent.is_some())
-                .unwrap()
-                .id;
-            let initial = jellyflow::CanvasPoint::new(840.0, 550.0);
-            scene.store.move_nodes([(node, initial)]).unwrap();
-            scene.store.clear_history();
-            run_headless_ui(&ctx, 0.0, |ui| scene.ui_canvas(&ctx, ui));
-
-            let edited = jellyflow::CanvasPoint::new(810.0, 530.0);
-            assert!(scene.store.move_nodes([(node, edited)]).unwrap());
-            if redo_pending {
-                assert!(scene.store.undo());
-            }
-            let revisions = scene.store.revisions();
-            run_headless_ui(&ctx, 0.05, |ui| scene.ui_canvas(&ctx, ui));
-            assert_eq!(scene.store.revisions(), revisions);
-            if redo_pending {
-                assert!(!scene.store.can_undo());
-                assert!(scene.store.redo());
-                assert_eq!(scene.store.graph().nodes[&node].pos, edited);
-            } else {
-                assert!(scene.store.undo());
-                assert_eq!(scene.store.graph().nodes[&node].pos, initial);
-                assert!(!scene.store.can_undo());
             }
         }
     }

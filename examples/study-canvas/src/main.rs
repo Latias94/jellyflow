@@ -1,17 +1,12 @@
 #![forbid(unsafe_code)]
 
-mod app;
-mod cards;
-mod model;
-mod workspaces;
-use workspaces::WorkspaceKind;
-
 use std::time::Duration;
 
 use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowKind, WindowOptions, px, size};
 
-use crate::app::{DemoState, StudyCanvasWorkspace};
-use crate::model::StudyPreset;
+use study_canvas::app::{DemoState, StudyCanvasWorkspace};
+use study_canvas::model::StudyPreset;
+use study_canvas::workspaces::WorkspaceKind;
 
 struct CliArgs {
     workspace: WorkspaceKind,
@@ -119,9 +114,14 @@ fn main() {
                 cx.new(|cx| StudyCanvasWorkspace::new(cli.workspace, state, cli.preset, window, cx))
             });
             cx.spawn(async move |cx| {
-                let (window, _) = open_task
-                    .await
-                    .expect("failed to open Study Studio showcase window");
+                let window = match open_task.await {
+                    Ok((window, _)) => window,
+                    Err(error) => {
+                        eprintln!("Could not open the Study Studio window: {error}");
+                        cx.update(|cx| cx.quit());
+                        return;
+                    }
+                };
                 cx.update(|cx| {
                     let _ = window.update(cx, |_, window, _| {
                         window.activate_window();

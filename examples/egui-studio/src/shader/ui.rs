@@ -515,7 +515,7 @@ impl ShaderScene {
                     }
                     st
                 }
-                EdgeStyleTarget::Wire { from_port, .. } => {
+                EdgeStyleTarget::ConnectionPreview { from_port, .. } => {
                     let mut st = EdgeStyle::default().with_width(2.6);
                     if let Some(pid) = from_port
                         && let Some(p) = g.ports.get(&pid)
@@ -547,16 +547,9 @@ impl ShaderScene {
                 .unwrap_or_default()
         };
 
-        let pointer = ctx.input(|i| i.pointer.latest_pos()).and_then(|pos| {
-            let local = pos - ui.next_widget_position();
-            self.canvas
-                .engine
-                .viewport()
-                .canvas_point_at_screen(jellyflow::ViewPoint::new(local.x, local.y))
-        });
         let mut added = None;
         let mut handle_drop = |store: &mut ShaderStore, request: DropRequest| {
-            let outcome = Self::handle_drop(store, request, pointer);
+            let outcome = Self::handle_drop(store, request);
             if let DropCommitOutcome::Committed { receipt, .. } = &outcome {
                 added = receipt.delta.added_nodes.first().copied();
             }
@@ -658,7 +651,7 @@ impl ShaderScene {
             } else {
                 self.commit_rename(commit);
                 if escape || enter {
-                    resp.response.request_focus();
+                    self.canvas.end_edit(ctx);
                 }
             }
         }
