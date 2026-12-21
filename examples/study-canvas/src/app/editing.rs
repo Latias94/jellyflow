@@ -1,5 +1,5 @@
 use gpui_kit::{Focusable as _, Keystroke};
-use jellyflow::{KeySample, LogicalKey, ModifiersState};
+use jellyflow_gpui_kit::key_sample_from_keystroke;
 use jellyflow_mindmap::{
     FocusScope, MindmapKeyIntent as Intent, apply_mindmap_command, navigate_branch,
     resolve_mindmap_key,
@@ -296,7 +296,7 @@ impl StudyCanvasWorkspace {
             if let Some(parent) = self.store.read(cx).graph().nodes[&id].hierarchy_parent() {
                 self.canvas.update(cx, |canvas, cx| {
                     if canvas.engine().view().is_collapsed(parent) {
-                        canvas.toggle_collapse(parent, window, cx);
+                        canvas.toggle_view_collapsed(parent, window, cx);
                     }
                 });
             }
@@ -353,7 +353,10 @@ impl StudyCanvasWorkspace {
                 &geometry,
                 &mut LayoutScratch::default(),
                 &command,
-                |_| node.take().expect("insert commands supply one card"),
+                |_| {
+                    node.take()
+                        .unwrap_or_else(|| super::chrome::new_topic(CanvasPoint::default()))
+                },
             );
             if matches!(result, Ok(ApplyOutcome::Applied(_))) {
                 cx.notify();
@@ -381,28 +384,7 @@ impl StudyCanvasWorkspace {
 }
 
 fn key_intent(scope: FocusScope, key: &Keystroke) -> Option<Intent> {
-    let logical = match key.key.as_str() {
-        "escape" => LogicalKey::Escape,
-        "enter" => LogicalKey::Enter,
-        "tab" => LogicalKey::Tab,
-        "up" => LogicalKey::ArrowUp,
-        "down" => LogicalKey::ArrowDown,
-        "left" => LogicalKey::ArrowLeft,
-        "right" => LogicalKey::ArrowRight,
-        "delete" => LogicalKey::Delete,
-        "backspace" => LogicalKey::Backspace,
-        "f2" => LogicalKey::F2,
-        _ => return None,
-    };
-    let m = key.modifiers;
-    let modifiers = ModifiersState::new(
-        m.shift,
-        m.alt,
-        m.control,
-        m.platform,
-        m.control || m.platform,
-    );
-    resolve_mindmap_key(scope, KeySample::new(logical, modifiers))
+    resolve_mindmap_key(scope, key_sample_from_keystroke(key)?)
 }
 
 /// Selection deliberately does not participate in the collector cursor.

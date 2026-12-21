@@ -24,24 +24,16 @@ impl StudyScene {
         let size = ViewSize::new(available.x, available.y);
         let resized = self.viewport_size != size;
         self.viewport_size = size;
-        if self.topics && resized && size.is_positive_finite() && self.rename.is_none() {
-            self.fit_topics(None);
-        }
         self.refresh_emphasis();
-        self.reveal_return.sync_document(self.store.document_key());
+        if self
+            .reveal_return
+            .peek()
+            .is_some_and(|(restore, _)| restore.document_key() != self.store.document_key())
+        {
+            self.reveal_return.clear();
+        }
         let (ime, keys) = self.route_keys(ctx, ui);
 
-        let drop_target = if self.canvas.engine.captured_button().is_some()
-            || self.canvas.active_external_drag().is_some()
-        {
-            self.canvas
-                .engine
-                .presentation(&self.store)
-                .drop_preview
-                .and_then(|drop| drop.target_node)
-        } else {
-            None
-        };
         let note_size = self.note_size();
         let theme = &self.theme;
         let dark = self.dark;
@@ -56,7 +48,6 @@ impl StudyScene {
             active_layout,
             palette: &self.palette,
             active_tag: self.active_tag.as_deref(),
-            drop_target,
             ime,
             rename: &mut self.rename,
         };
@@ -69,7 +60,10 @@ impl StudyScene {
         let mut minimap_style = |store: &StudyStore, target: MiniMapNodeTarget| {
             let style = MiniMapNodeStyle::default();
             if target.is_container {
-                let accent = store.graph().nodes[&target.node].data.accent.color(dark);
+                let Some(node) = store.graph().nodes.get(&target.node) else {
+                    return style;
+                };
+                let accent = node.data.accent.color(dark);
                 style
                     .with_fill(accent.gamma_multiply(0.18))
                     .with_border(accent.gamma_multiply(0.40))
@@ -127,10 +121,10 @@ impl StudyScene {
                             overlay_action =
                                 Some(StudyOverlayAction::Lock(nodes.clone(), !any_locked));
                         }
-                        if nodes.len() == 1 && ui.small_button("Rename").clicked() {
-                            overlay_action = Some(StudyOverlayAction::Rename(nodes[0]));
-                        }
                         if let [node] = nodes.as_slice() {
+                            if ui.small_button("Rename").clicked() {
+                                overlay_action = Some(StudyOverlayAction::Rename(*node));
+                            }
                             let mut has_children = false;
                             store.for_each_branch_child(Some(*node), &mut |_| has_children = true);
                             let label = if folded.contains(node) {
@@ -242,7 +236,9 @@ impl StudyScene {
         let mut added = None;
         let painter = ui.painter().clone();
         let focus = self.canvas.engine.view().focus_root();
-        let outside_parent = focus.and_then(|id| self.store.graph().nodes[&id].hierarchy_parent());
+        let outside_parent = focus
+            .and_then(|id| self.store.node(id))
+            .and_then(|node| node.hierarchy_parent());
         let mut handler = |store: &mut StudyStore, request: DropRequest| {
             let external = request.external_payload_id.is_some();
             if focus.is_some()
@@ -299,6 +295,10 @@ impl StudyScene {
         });
         let mut resp = self.canvas.show(ui, &mut self.store, &mut callbacks);
         self.finish_keys(keys, &mut resp);
+        if self.topics && resized && size.is_positive_finite() && self.rename.is_none() {
+            self.fit_topics(None);
+            ctx.request_discard("Fit topics to the resized canvas");
+        }
         if let Some(id) = added {
             self.canvas.select_node(&self.store, Some(id));
             self.status = "Added a reading note.".into();
@@ -333,7 +333,7 @@ impl StudyScene {
             self.settle_pass += 1;
         }
 
-        self.finish_rename(ui, &resp, events.editor, ime.blocked);
+        self.finish_rename(ui, events.editor, ime.blocked);
         if let Some(tag) = events.clicked_tag {
             self.active_tag = if self.active_tag.as_deref() == Some(tag.as_str()) {
                 None

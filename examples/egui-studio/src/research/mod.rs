@@ -386,8 +386,10 @@ impl Diagram {
     }
 
     fn set_filter(&mut self, index: usize) {
-        self.filter = index;
-        self.canvas.set_emphasis_mode(self.filters[index].1.clone());
+        if let Some((_, mode)) = self.filters.get(index) {
+            self.filter = index;
+            self.canvas.set_emphasis_mode(mode.clone());
+        }
     }
 
     fn show(&mut self, ui: &mut Ui) -> Option<NodeId> {
@@ -465,7 +467,9 @@ impl Diagram {
         }
         let mut edit = None;
         let mut draw = |ui: &mut Ui, store: &Store, nc: &mut NodeRenderContext<'_>| {
-            let node = &store.graph().nodes[&nc.id()];
+            let Some(node) = store.graph().nodes.get(&nc.id()) else {
+                return;
+            };
             nc.set_accessible_label(node.data.title);
             let z = nc.zoom;
             let mut extent = nc.rect.size();
@@ -514,12 +518,17 @@ impl Diagram {
                 view_edge: jellyflow::ViewEdgeId::Structural(child),
                 ..
             } => EdgeStyle::default()
-                .with_color(s.graph().nodes[&child].data.accent)
+                .with_color(
+                    s.graph()
+                        .nodes
+                        .get(&child)
+                        .map_or(SLATE, |node| node.data.accent),
+                )
                 .with_width(2.),
             _ => target
                 .authored_edge()
-                .map(|id| s.graph().edges[&id].data)
-                .unwrap_or_default(),
+                .and_then(|id| s.graph().edges.get(&id))
+                .map_or_else(EdgeStyle::default, |edge| edge.data),
         };
         let mut layer = |p: &Painter, s: &Store, f: &CanvasPaintContext| {
             if let Some(axis) = &self.timeline {
@@ -531,10 +540,18 @@ impl Diagram {
             }
         };
         let mut resolve_size = |p: &Painter, s: &Store, ctx: &EdgeLabelContext| {
-            label_extent(p, &ctx.text, ctx.zoom, s.graph().edges[&ctx.item.edge].data)
+            s.graph()
+                .edges
+                .get(&ctx.item.edge)
+                .map_or(Vec2::ZERO, |edge| {
+                    label_extent(p, &ctx.text, ctx.zoom, edge.data)
+                })
         };
         let mut label = |ui: &mut Ui, s: &Store, ctx: EdgeLabelContext| {
-            let style = s.graph().edges[&ctx.item.edge].data;
+            let Some(edge) = s.graph().edges.get(&ctx.item.edge) else {
+                return;
+            };
+            let style = edge.data;
             let mut p = ui.painter().clone();
             if ctx.item.emphasis == NodeEmphasis::Dimmed {
                 p.set_opacity(0.32);
@@ -568,8 +585,11 @@ impl Diagram {
         let mut adorn = |s: &Store, c: &NodeAdornmentContext, a: &mut NodeAdornments<'_>| {
             if let Some(draw) = self.adorn {
                 draw(&painter, s, c, a);
-                if c.is_slot_hovered(tree::FOLD) && c.item.accepts_adornments() {
-                    let center = if s.graph().nodes[&c.item.id].kind == "claim" {
+                if c.is_slot_hovered(tree::FOLD)
+                    && c.item.accepts_adornments()
+                    && let Some(node) = s.graph().nodes.get(&c.item.id)
+                {
+                    let center = if node.kind == "claim" {
                         c.node_rect.right_bottom()
                     } else {
                         c.node_rect.right_center()
@@ -601,13 +621,11 @@ impl Diagram {
             surface(ui.painter(), r, 1., SLATE, false);
             match kind {
                 Hud::Scorecard => argument::scorecard(ui, r),
-                Hud::Scrubber => timeline::scrubber(
-                    ui,
-                    r,
-                    &mut self.canvas,
-                    size,
-                    self.timeline.as_ref().unwrap(),
-                ),
+                Hud::Scrubber => {
+                    if let Some(axis) = &self.timeline {
+                        timeline::scrubber(ui, r, &mut self.canvas, size, axis);
+                    }
+                }
             }
         }
         if self.excerpt.is_some() {

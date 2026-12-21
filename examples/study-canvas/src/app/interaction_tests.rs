@@ -142,8 +142,8 @@ fn passage_index_rebuilds_once_per_document_revision(cx: &mut TestAppContext) {
             *store = StudyStore::new(store.graph().clone())
         });
         assert!(app.rebuild_passage_index(cx));
-        assert_ne!(app.indexed_passages.0, old.0);
-        assert_eq!(app.indexed_passages.1, old.1);
+        assert_ne!(app.indexed_passages.key, old.key);
+        assert_eq!(app.indexed_passages.revisions, old.revisions);
         assert!(!app.rebuild_passage_index(cx));
         let excerpt = app.passages[0].excerpt_node(CanvasPoint::default());
         let id = excerpt.id;

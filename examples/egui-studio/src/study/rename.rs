@@ -117,7 +117,7 @@ impl StudyScene {
         let node = edit.target();
         if full && self.canvas.engine.view().is_node_effectively_visible(node) {
             edit.promote_active();
-            self.canvas.set_editing_node(Some(node));
+            self.canvas.begin_edit(node);
         } else {
             self.suspend_rename();
         }
@@ -134,9 +134,13 @@ impl StudyScene {
         ) {
             return;
         }
-        let edit = &self.rename.as_ref().unwrap().edit;
+        let Some(edit) = self.rename.as_ref().map(|session| &session.edit) else {
+            return;
+        };
         let node = edit.target();
-        let card = &self.store.graph().nodes[&node];
+        let Some(card) = self.store.graph().nodes.get(&node) else {
+            return;
+        };
         let next = edit.draft().trim();
         if !edit.is_dirty() || next == card.data.title {
             self.rename = None;
@@ -278,13 +282,7 @@ impl StudyScene {
         }
     }
 
-    pub(super) fn finish_rename(
-        &mut self,
-        ui: &Ui,
-        resp: &FlowCanvasResponse,
-        editor: EditorState,
-        composing: bool,
-    ) {
+    pub(super) fn finish_rename(&mut self, ui: &Ui, editor: EditorState, composing: bool) {
         let ctx = ui.ctx();
         // The adapter may clear editing_node before the old TextEdit gets a blur pass.
         // Defer blur while the pointer is down so toolbar history wins on release.
@@ -305,7 +303,7 @@ impl StudyScene {
                 } else {
                     self.commit_rename(commit, ui.painter());
                     if ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)) {
-                        resp.response.request_focus();
+                        self.canvas.end_edit(ctx);
                     }
                     ctx.request_discard("Finish inline edit");
                 }

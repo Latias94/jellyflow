@@ -142,13 +142,22 @@ fn solve(d: &mut Diagram, p: &Painter) {
             edgesep: 16.,
         };
     }
-    let result = layout(&d.store, &request).expect("valid argument DAG");
+    let result = match layout(&d.store, &request) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("Could not lay out the argument map: {error}");
+            return;
+        }
+    };
     // Keep semantic SmoothStep routes in the document and install Shoal's rounded
     // orthogonal corridors as view-owned derived routes so dragging any card drops
     // stale corridors cleanly without kinking back to the container wall.
     let derived = result.to_derived_edge_routes(14.);
     let changes = result.into_changes(&d.store, &LayoutApplyOptions::geometry());
-    d.store.apply_changes(&changes).unwrap();
+    if let Err(error) = d.store.apply_changes(&changes) {
+        eprintln!("Could not apply the argument layout: {error}");
+        return;
+    }
     d.store.clear_history();
     d.canvas.set_derived_edge_routes(&d.store, derived);
     d.live_decoration = Some(|store| header_bounds(store).0);

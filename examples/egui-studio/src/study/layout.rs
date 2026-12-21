@@ -15,8 +15,8 @@ impl StudyScene {
                 MindmapLayout::Radial(options) => {
                     // Place the long summary branch on the wide axis of the viewport.
                     options.direction = jellyflow_layout::LayoutDirection::BottomToTop;
-                    options.node_gap = 6.0;
-                    options.rank_gap = 10.0;
+                    policy.spacing.nodesep = 6.0;
+                    policy.spacing.ranksep = 10.0;
                 }
                 _ if self.layout_mode == StudyLayoutMode::TopDown => {
                     policy.spacing.nodesep = 12.0;
@@ -96,12 +96,27 @@ impl StudyScene {
 
     pub(super) fn fit_layout(&mut self, padding: f32, transition: Option<ViewportTransition>) {
         self.reveal_return.clear();
-        self.canvas.fit_content_avoiding_panel(
-            &self.store,
-            self.viewport_size,
-            padding,
-            transition,
-        );
+        if !self.canvas.engine.is_layout_animating() {
+            self.canvas
+                .fit_content_avoiding_minimap(&self.store, padding, transition);
+            return;
+        }
+        // Frame the destination while the cards are still moving from their old rectangles.
+        let Some(metrics) = self.canvas.viewport_metrics() else {
+            return;
+        };
+        let panel = self.canvas.minimap_bounds();
+        self.canvas.with_engine_mut(&self.store, |engine, store| {
+            if let Some(bounds) = engine.view().content_bounds(store, false) {
+                engine.fit_bounds_avoiding_panel(
+                    bounds,
+                    metrics.viewport_size,
+                    panel,
+                    padding,
+                    transition,
+                );
+            }
+        });
     }
 
     pub(crate) fn fit_topics(&mut self, transition: Option<ViewportTransition>) {
@@ -117,7 +132,12 @@ pub(super) fn branch_roots(graph: &StudyGraph) -> Vec<NodeId> {
         .collect();
     parents
         .into_iter()
-        .filter(|id| graph.nodes[id].hierarchy_parent().is_none())
+        .filter(|id| {
+            graph
+                .nodes
+                .get(id)
+                .is_some_and(|node| node.hierarchy_parent().is_none())
+        })
         .collect()
 }
 

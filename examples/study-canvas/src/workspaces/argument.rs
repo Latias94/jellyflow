@@ -132,7 +132,7 @@ pub(super) fn build(measure: impl Fn(&str) -> CanvasSize) -> Scene {
     let sizes = g
         .edges
         .iter()
-        .map(|(&id, e)| (id, measure(e.label.as_deref().unwrap())));
+        .filter_map(|(&id, edge)| Some((id, measure(edge.label.as_deref()?))));
     let geometry = LayoutGeometry::default().with_edge_label_sizes(sizes);
     let mut options = ShoalOptions::default();
     options.spacing = LayoutSpacing {
@@ -150,11 +150,18 @@ pub(super) fn build(measure: impl Fn(&str) -> CanvasSize) -> Scene {
                 right: 14.,
             }),
         );
-    let mut result = layout(&g, &request).expect("valid argument map");
+    let legend = "Argument map    /    Green   Supporting evidence       Rose   Counterargument       Violet   Synthesis";
+    let mut result = match layout(&g, &request) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("Could not lay out the argument map: {error}");
+            return Scene::new(g, legend);
+        }
+    };
     // Shoal can choose either vertical orientation. Mirror the entire solution,
     // including bends and label centers, to preserve every clearance.
-    let y = |id| result.nodes.iter().find(|n| n.node == id).unwrap().pos.y;
-    if y(pro) > y(con) {
+    let y = |id| result.nodes.iter().find(|n| n.node == id).map(|n| n.pos.y);
+    if y(pro).zip(y(con)).is_some_and(|(pro, con)| pro > con) {
         for n in &mut result.nodes {
             n.pos.y = -n.pos.y - n.size.height;
             n.center.y = -n.center.y;
@@ -166,10 +173,7 @@ pub(super) fn build(measure: impl Fn(&str) -> CanvasSize) -> Scene {
         }
     }
     let derived = result.to_derived_edge_routes(14.);
-    let mut scene = Scene::new(
-        apply_layout(g, result, false),
-        "Argument map    /    Green   Supporting evidence       Rose   Counterargument       Violet   Synthesis",
-    );
+    let mut scene = Scene::new(apply_layout(g, result, false), legend);
     scene.derived_routes = derived;
     scene.paint = header;
     scene

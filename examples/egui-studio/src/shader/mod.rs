@@ -5,17 +5,17 @@ use egui::{
     Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 use jellyflow::{
-    ApplyOutcome, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, CommitError,
-    ConnectionEndpoint, DropCommitOutcome, DropIntent, DropRequest, Edge, EdgeAnchor, EdgeId,
-    EdgeKind, EdgeMarkerKind, EdgeRoute, EditPhase, EditReconcile, EditSession, EmphasisMode,
-    Graph, GraphChange, GraphPolicy, GraphSource, GraphStore, HandlePosition, HitTarget, Node,
-    NodeEmphasis, NodeId, NodeLod, NodeSizing, Port, PortCapacity, PortDirection, PortId,
-    RevealOptions, RevealZoomPolicy, ToolMode, ViewSize, ViewportTransition,
+    ApplyOutcome, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, ChangeBatch, CommitError,
+    ConnectionEndpoint, DocumentStamp, DropCommitOutcome, DropIntent, DropRequest, Edge,
+    EdgeAnchor, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute, EditPhase, EditReconcile, EditSession,
+    EmphasisMode, ExternalDragPayload, Graph, GraphChange, GraphPolicy, GraphSource, GraphStore,
+    HandlePosition, HitTarget, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing, Port, PortCapacity,
+    PortDirection, PortId, RevealOptions, RevealZoomPolicy, ToolMode, ViewSize, ViewportTransition,
 };
 use jellyflow_egui::{
-    CanvasTheme, EdgeHoverActionContext, EdgeStyle, EdgeStyleTarget, ExternalDragPayload,
-    FlowCanvasCallbacks, FlowCanvasState, GridStyle, MiniMapNodeStyle, MiniMapNodeTarget,
-    MiniMapPlacement, MiniMapStyle, NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
+    CanvasTheme, EdgeHoverActionContext, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks,
+    FlowCanvasState, GridStyle, MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement,
+    MiniMapStyle, NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
 };
 use jellyflow_layout::{
     ContainerFitGeometry, ContainerFitOptions, LayoutAlgorithm, LayoutApplyOptions, LayoutGeometry,
@@ -30,7 +30,6 @@ mod ui;
 mod wgsl;
 use eval::{evaluate_shader, sample_ramp_rgb};
 use model::*;
-type SemanticKey = (jellyflow::DocumentKey, u64, u64);
 const SPHERE_SIZE: usize = 96;
 // Fractional zoom rounds egui's card margins and font metrics to screen pixels.
 const LAYOUT_EPSILON: f32 = 3.0;
@@ -101,8 +100,8 @@ pub struct ShaderScene {
     pub(crate) search_focus_requested: bool,
     pub status: String,
     pub color_ramp_node: NodeId,
-    cached_rev: SemanticKey,
-    search_key: Option<(SemanticKey, String)>,
+    cached_rev: DocumentStamp,
+    search_key: Option<(DocumentStamp, String)>,
     cached_wgsl: String,
     sphere_rgba: Vec<u8>,
     sphere_texture: Option<TextureHandle>,
@@ -119,8 +118,7 @@ impl ShaderScene {
             .with_theme(CanvasTheme::dark())
             .with_grid(GridStyle::Dots)
             .with_minimap(MiniMapPlacement::BottomRight)
-            .with_minimap_style(MiniMapStyle::floating_dark())
-            .with_minimap_size(vec2(160.0, 96.0));
+            .with_minimap_style(MiniMapStyle::floating_dark().with_size(vec2(160.0, 96.0)));
         let mut profile = crate::canvas_profile(CanvasProfile::shader_graph());
         profile.scene.compact_zoom = Some(0.48);
         profile.scene.overview_zoom = Some(0.24);
@@ -128,8 +126,7 @@ impl ShaderScene {
         let canvas = FlowCanvasState::new(profile)
             .with_context_menu(true)
             .with_appearance(appearance);
-        let r = store.revisions();
-        let rev = (store.document_key(), r.topology, r.content);
+        let rev = DocumentStamp::of(&store);
         let (sphere_rgba, cached_wgsl) = evaluate_shader(store.graph());
         Self {
             store,
@@ -152,9 +149,9 @@ impl ShaderScene {
     }
 
     fn refresh_outputs(&mut self, ctx: &Context) -> bool {
-        let r = self.store.revisions();
-        let rev = (self.store.document_key(), r.topology, r.content);
-        let changed = rev != self.cached_rev;
+        let rev = DocumentStamp::of(&self.store);
+        let delta = rev.changed_since(&self.cached_rev);
+        let changed = delta.topology || delta.content;
         if !changed && self.sphere_texture.is_some() {
             return false;
         }
@@ -177,13 +174,11 @@ impl ShaderScene {
 
     fn refresh_search(&mut self) {
         let q = self.search_query.trim().to_ascii_lowercase();
-        let r = self.store.revisions();
-        let key = (self.store.document_key(), r.topology, r.content);
-        if self
-            .search_key
-            .as_ref()
-            .is_some_and(|(k, old)| *k == key && *old == q)
-        {
+        let key = DocumentStamp::of(&self.store);
+        if self.search_key.as_ref().is_some_and(|(stamp, old_query)| {
+            let delta = key.changed_since(stamp);
+            !delta.topology && !delta.content && *old_query == q
+        }) {
             return;
         }
         self.canvas.engine.sync(&self.store);
@@ -257,7 +252,6 @@ impl ShaderScene {
     }
 
     pub(crate) fn scramble_nodes(&mut self) {
-        let before = self.canvas.capture_layout_rect_snapshot(&self.store);
         let mut ids: Vec<NodeId> = self
             .store
             .graph()
@@ -287,18 +281,19 @@ impl ShaderScene {
         let fit = fit_containers(&self.store, &geometry, &ContainerFitOptions::default());
         let mut changes = vec![GraphChange::MoveNodes(moves)];
         changes.extend(fit);
-        if matches!(
-            self.canvas.engine.command(&mut self.store, changes),
-            ApplyOutcome::Applied(_)
-        ) {
-            self.canvas
-                .animate_layout_from_rect_snapshot(&before, &self.store);
-            let _ = self
-                .canvas
-                .fit_view(&self.store, 44.0, Some(ViewportTransition::millis(220)));
-            self.status =
-                "Scrambled shader nodes — click Auto Layout (Shoal) to re-pack DAG & comment frames."
+        let outcome = self.canvas.apply_layout_animated(&mut self.store, |store| {
+            store.apply_change_batch(&ChangeBatch::new(changes))
+        });
+        match outcome {
+            ApplyOutcome::Applied(_) => {
+                let _ =
+                    self.canvas
+                        .fit_view(&self.store, 44.0, Some(ViewportTransition::millis(220)));
+                self.status = "Scrambled shader nodes — click Auto Layout (Shoal) to re-pack DAG & comment frames."
                     .to_owned();
+            }
+            ApplyOutcome::Rejected(error) => self.status = error.to_string(),
+            _ => {}
         }
     }
 
@@ -360,11 +355,7 @@ impl ShaderScene {
         }
     }
 
-    fn handle_drop(
-        store: &mut ShaderStore,
-        request: DropRequest,
-        pointer: Option<CanvasPoint>,
-    ) -> DropCommitOutcome {
+    fn handle_drop(store: &mut ShaderStore, request: DropRequest) -> DropCommitOutcome {
         let intent = request.preview.intent;
         let mut batch = request.default_batch;
         let result = if let Some(payload) = request.external_payload_id {
@@ -377,7 +368,7 @@ impl ShaderScene {
                 DropIntent::Canvas { pos } => (pos, None),
                 DropIntent::SpliceEdge { canvas_pos, .. } => (canvas_pos, None),
                 DropIntent::InsideContainer { container } => {
-                    let Some(pos) = pointer else {
+                    let Some(pos) = request.drop_canvas_pos else {
                         return DropCommitOutcome::Noop;
                     };
                     (pos, Some(container))
@@ -570,7 +561,7 @@ impl ShaderScene {
                 RevealOptions::default().with_zoom_policy(zoom_policy),
                 None,
             );
-            self.canvas.set_editing_node(Some(node));
+            self.canvas.begin_edit(node);
         }
     }
 

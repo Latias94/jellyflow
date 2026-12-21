@@ -5,6 +5,7 @@ pub(super) struct ReaderState {
     pub(super) previous_reveal: Option<NodeId>,
     pub(super) previous_active_node: Option<NodeId>,
     pub(super) activated_node: Option<NodeId>,
+    pub(super) selection_epoch: u64,
 }
 
 impl ReaderState {
@@ -183,7 +184,7 @@ impl StudyCanvasWorkspace {
     }
 
     pub(super) fn clear_reveals(&mut self) {
-        self.returns = RevealHistory::default();
+        self.returns.clear();
         self.reveal_selection = None;
         self.revealed.set(None);
     }
@@ -258,8 +259,19 @@ impl StudyCanvasWorkspace {
         activate: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let committed = if self.peek.as_ref().is_some_and(|p| p.node == node) {
-            let peek = self.peek.take().unwrap();
+        let Some(title) = self
+            .store
+            .read(cx)
+            .graph()
+            .nodes
+            .get(&node)
+            .map(|n| n.data.title.clone())
+        else {
+            return false;
+        };
+        let committed = if self.peek.as_ref().is_some_and(|p| p.node == node)
+            && let Some(peek) = self.peek.take()
+        {
             self.revealed.set(peek.previous_reveal);
             self.canvas
                 .update(cx, |canvas, cx| canvas.commit_peek_reveal(cx))
@@ -303,16 +315,14 @@ impl StudyCanvasWorkspace {
                     previous_reveal: self.revealed.replace(Some(node)),
                     previous_active_node: self.active_node,
                     activated_node: activate.then_some(node),
+                    selection_epoch: self.selection_epoch,
                 },
             );
             self.show_passage(
                 passage.or_else(|| self.occurrences.passages.get(&node)?.first().copied()),
             );
             self.chooser = None;
-            self.status_banner = format!(
-                "{}  ·  Esc to return",
-                self.store.read(cx).graph().nodes[&node].data.title
-            );
+            self.status_banner = format!("{title}  ·  Esc to return");
             cx.notify();
             return true;
         }
@@ -329,12 +339,19 @@ impl StudyCanvasWorkspace {
             let mut engine = canvas.engine_mut();
             let before = engine.view().selection().clone();
             let mode = self.layout.borrow().mode;
-            let state = self.returns.restore(
+            let (_, mut state) = pop_reveal_return_compacted(
+                &mut self.returns,
                 store,
                 &mut engine,
                 &mode.policy(),
+                &mut LayoutScratch::default(),
                 CompactionOptions::new(false),
-            )?;
+                None,
+            )
+            .ok()??;
+            if state.selection_epoch != self.selection_epoch {
+                state.activated_node = None;
+            }
             if mode == ActiveLayout::ShoalDag {
                 engine.clear_view_layout_overrides(None, false);
             }
@@ -351,19 +368,18 @@ impl StudyCanvasWorkspace {
     }
 
     pub(super) fn view_excerpt(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let total = self.occurrences.count_for_passage(&ix);
-        if total == 1 {
-            if let Some(&node) = self.occurrences.cards.get(&ix).and_then(|s| s.first()) {
-                self.activate_card(node, Some(ix), window, cx);
-            } else if let Some(&edge) = self.occurrences.edges.get(&ix).and_then(|s| s.first()) {
-                self.activate_edge(edge, Some(ix), window, cx);
+        use crate::model::ExcerptView;
+        match self.occurrences.excerpt_view(ix) {
+            ExcerptView::Card(node) => self.activate_card(node, Some(ix), window, cx),
+            ExcerptView::Link(edge) => self.activate_edge(edge, Some(ix), window, cx),
+            ExcerptView::Placements(_) => {
+                self.chooser = (self.chooser != Some(ix)).then_some(ix);
+                cx.notify();
             }
-        } else if total > 1 {
-            self.chooser = (self.chooser != Some(ix)).then_some(ix);
-            cx.notify();
-        } else {
-            self.show_passage(Some(ix));
-            cx.notify();
+            ExcerptView::Unlinked => {
+                self.show_passage(Some(ix));
+                cx.notify();
+            }
         }
     }
 }

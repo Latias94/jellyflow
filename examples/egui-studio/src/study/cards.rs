@@ -16,7 +16,6 @@ pub(super) struct CardRenderer<'a> {
     pub topics: bool,
     pub active_layout: BranchLayoutMode,
     pub active_tag: Option<&'a str>,
-    pub drop_target: Option<NodeId>,
     pub ime: ImeState,
     pub rename: &'a mut Option<Rename>,
 }
@@ -32,7 +31,6 @@ impl CardRenderer<'_> {
         let composing = ime.blocked;
         let theme = self.theme;
         let dark = self.dark;
-        let drop_target = self.drop_target;
         let rename = &mut self.rename;
         let Some(node) = store.graph().nodes.get(&nc.item.id) else {
             return;
@@ -69,7 +67,7 @@ impl CardRenderer<'_> {
             );
             ui.painter().rect(
                 rect,
-                (12.0 * zoom).clamp(4.0, 16.0) as u8,
+                nc.scale_clamped(12.0, 4.0, 16.0) as u8,
                 fill,
                 stroke,
                 StrokeKind::Inside,
@@ -199,8 +197,7 @@ impl CardRenderer<'_> {
                     );
                 }
             } else {
-                let highlighted =
-                    nc.item.selected || nc.item.hovered || drop_target == Some(node.id);
+                let highlighted = nc.item.selected || nc.item.hovered || nc.is_drop_target();
                 styles::paint_flat_card(
                     ui.painter(),
                     rect,

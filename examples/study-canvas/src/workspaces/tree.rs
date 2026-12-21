@@ -117,10 +117,15 @@ pub(super) fn build() -> Scene {
         graph.add_node(detail.with_branch_parent(claim, 0));
     }
     let options = TreeOptions::new(TreeMode::Right).with_gaps(16., 64.);
-    let result =
-        layout(&graph, &LayoutRequest::new(LayoutAlgorithm::Tree(options))).expect("valid tree");
+    let graph = match layout(&graph, &LayoutRequest::new(LayoutAlgorithm::Tree(options))) {
+        Ok(result) => apply_layout(graph, result, false),
+        Err(error) => {
+            eprintln!("Could not lay out the extraction tree: {error}");
+            graph
+        }
+    };
     Scene::new(
-        apply_layout(graph, result, false),
+        graph,
         "F2   Edit p. 108    ·    + / −   Fold branch    ·    Esc   Return",
     )
 }

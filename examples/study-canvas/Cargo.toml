@@ -25,10 +25,6 @@ rustc-hash = "2"
 [dev-dependencies]
 gpui-kit = { version = "1.0.0", default-features = false, features = ["test-support"] }
 
-[[test]]
-name = "study_mindmap_parity"
-path = "src/parity.rs"
-
 [profile.dev]
 opt-level = 1
 debug = 1

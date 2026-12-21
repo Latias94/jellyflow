@@ -153,11 +153,11 @@ pub(super) fn build() -> Scene {
             let color = node.data.color;
             if let Some(hull) = p.frame.container_hull(node.id) {
                 p.frame.paint_path_commands(
+                    p.window,
                     hull.path(),
                     Some(tint(color, 16)),
                     Some((tint(color, 180), 1.4)),
                     Some((6., 5.)),
-                    p.window,
                 );
             } else {
                 p.dashed_rect(r, color);

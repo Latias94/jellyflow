@@ -73,7 +73,8 @@ pub(super) fn apply_palette(appearance: &mut CanvasAppearance, palette: &ColorPa
         MiniMapStyle::floating_dark()
     } else {
         MiniMapStyle::floating_light()
-    };
+    }
+    .with_size(vec2(160.0, 102.0));
 }
 
 /// Measure title-only topics in canvas units, independent of camera zoom.

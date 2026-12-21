@@ -1,9 +1,11 @@
 //! Horizontal tracks share one year axis. The epoch grid is a world layer,
 //! independent of citation routing and the cards' container membership.
 use super::*;
-use jellyflow::{CanvasEngine, EdgeAnchor, HandlePosition, ViewportTransform};
+use jellyflow::{
+    CanvasEngine, EdgeAnchor, HandlePosition, KeySample, LogicalKey, ViewportTransform,
+};
 use jellyflow_layout::{
-    LayoutAlgorithm, LayoutScope, TimelineAxis, TimelineGeometry, TimelineItemSpec,
+    LayoutAlgorithm, LayoutScope, TimelineAxis, TimelineGeometry, TimelineItemSpec, TimelineLane,
     TimelineOptions, TimelinePosition, TimelineScale,
 };
 
@@ -20,13 +22,12 @@ pub(super) struct Axis {
     starts: [f32; ERAS.len()],
 }
 impl Axis {
-    fn new(geometry: TimelineGeometry) -> Self {
-        let starts = ERAS.map(|(year, _)| {
-            geometry
-                .divider_before_time(f64::from(year))
-                .expect("dated milestone columns")
-        });
-        Self { geometry, starts }
+    fn new(geometry: TimelineGeometry) -> Option<Self> {
+        let mut starts = [0.; ERAS.len()];
+        for (start, (year, _)) in starts.iter_mut().zip(ERAS) {
+            *start = geometry.divider_before_time(f64::from(year))?;
+        }
+        Some(Self { geometry, starts })
     }
     fn end(&self, i: usize) -> f32 {
         self.starts
@@ -34,14 +35,14 @@ impl Axis {
             .copied()
             .unwrap_or(self.geometry.axis_bounds.1)
     }
-    pub(super) fn center(&self, i: usize) -> CanvasPoint {
+    pub(super) fn center(&self, i: usize) -> Option<CanvasPoint> {
         let lanes = &self.geometry.lanes;
-        let first = self.geometry.time_for_coord(self.starts[i]).unwrap();
-        let last = self.geometry.time_for_coord(self.end(i)).unwrap();
-        CanvasPoint::new(
-            self.geometry.coord_for_time(first.midpoint(last)).unwrap(),
-            (lanes[0].rect.top() + lanes.last().unwrap().rect.bottom()) * 0.5,
-        )
+        let first = self.geometry.time_for_coord(*self.starts.get(i)?)?;
+        let last = self.geometry.time_for_coord(self.end(i))?;
+        Some(CanvasPoint::new(
+            self.geometry.coord_for_time(first.midpoint(last))?,
+            (lanes.first()?.rect.top() + lanes.last()?.rect.bottom()) * 0.5,
+        ))
     }
     fn camera_era(&self, engine: &CanvasEngine, size: ViewSize) -> Option<usize> {
         let x = engine
@@ -63,16 +64,20 @@ impl Axis {
     ) -> Option<ViewportTransform> {
         let anchor = engine.safe_viewport_rect(size).center()?;
         let mut target = engine.viewport();
-        target.pan =
-            CanvasPoint::new(anchor.x / target.zoom, anchor.y / target.zoom) - self.center(index);
+        target.pan = CanvasPoint::new(anchor.x / target.zoom, anchor.y / target.zoom)
+            - self.center(index)?;
         Some(target)
     }
     pub(super) fn paint(&self, p: &mut Painter<'_>) {
         if p.frame.layer != CanvasPaintLayer::AboveBackdrop {
             return;
         }
-        let top = self.geometry.lanes[0].rect.top();
-        let bottom = self.geometry.lanes.last().unwrap().rect.bottom();
+        let Some((first, last)) = self.geometry.lanes.first().zip(self.geometry.lanes.last())
+        else {
+            return;
+        };
+        let top = first.rect.top();
+        let bottom = last.rect.bottom();
         for (i, (_, label)) in ERAS.into_iter().enumerate() {
             let x = self.starts[i];
             let end = self.end(i);
@@ -97,13 +102,6 @@ impl Axis {
         }
     }
 }
-impl Research {
-    fn axis(&self) -> &Axis {
-        self.timeline
-            .as_ref()
-            .expect("Timeline workspace has solved geometry")
-    }
-}
 pub(super) fn build() -> Scene {
     let mut g = Document::new();
     let lanes: Vec<_> = [
@@ -118,18 +116,18 @@ pub(super) fn build() -> Scene {
         g.add_node(
             Card::new(title, ["T1", "T2", "T3", "T4"][i], color)
                 .face(Face::Lane)
-                .at(CanvasRect::default()),
+                .at(rect(0., 0., 1., 1.)),
         )
     })
     .collect();
     let mut items = Vec::new();
     let mut add = |lane: usize, w: f32, card: Card| {
-        let date = card.body.parse().expect("milestone year");
-        let id = g.add_node(card.at(rect(0., 0., w, 108.)).with_container(lanes[lane]));
-        items.push(
-            TimelineItemSpec::new(id, lane, TimelinePosition::Point(date))
-                .with_tie_break(items.len() as i64),
+        let date = card.body.parse().map_or(
+            TimelinePosition::Undated { relative_order: 0 },
+            TimelinePosition::Point,
         );
+        let id = g.add_node(card.at(rect(0., 0., w, 108.)).with_container(lanes[lane]));
+        items.push(TimelineItemSpec::new(id, lane, date).with_tie_break(items.len() as i64));
         id
     };
     let milestone = |title, year, color, tags| {
@@ -229,22 +227,28 @@ pub(super) fn build() -> Scene {
     let options = TimelineOptions::default()
         .with_axis(TimelineAxis::Horizontal)
         .with_scale(TimelineScale::Compressed)
-        .with_lane_count(4)
+        .with_lanes(
+            lanes
+                .iter()
+                .map(|&id| TimelineLane::default().with_container(id)),
+        )
         .with_items(items)
         .with_lane_padding(CanvasSize::new(54., 44.))
         .with_column_gap(36.)
         .with_lane_gap(16.)
         .with_track_gap(32.);
     let request = LayoutRequest::new(LayoutAlgorithm::Timeline(options)).with_scope(scope);
-    let mut result = layout(&g, &request).expect("valid milestone timeline");
-    for band in result.timeline_bands() {
-        let frame = g.nodes.get_mut(&lanes[band.lane]).unwrap();
-        frame.pos = band.rect.origin;
-        frame.sizing = jellyflow::NodeSizing::fixed_size(band.rect.size);
-    }
-    let geometry = result.timeline.take().unwrap();
+    let legend =
+        "Citation paths    /    Solid   Direct lineage       Dashed   Cross-track influence";
+    let mut result = match layout(&g, &request) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("Could not lay out the milestone timeline: {error}");
+            return Scene::new(g, legend);
+        }
+    };
+    let axis = result.timeline.take().and_then(Axis::new);
     let mut g = apply_layout(g, result, false);
-    let axis = Axis::new(geometry);
     for (a, b, label, progress, normal, dashed) in [
         (word, glove, "", 0.5, 0., false),
         (word, seq, "pioneered", 0.30, -4., false),
@@ -266,7 +270,10 @@ pub(super) fn build() -> Scene {
         (chain, tree, "", 0.5, 0., false),
         (tree, reasoning, "", 0.5, 0., false),
     ] {
-        let mut edge = wire(a, b, g.nodes[&a].data.color);
+        let Some(source) = g.nodes.get(&a) else {
+            continue;
+        };
+        let mut edge = wire(a, b, source.data.color);
         if !label.is_empty() {
             let curvature = match label {
                 "paradigm shift" => 0.34,
@@ -295,10 +302,7 @@ pub(super) fn build() -> Scene {
         }
         g.add_edge(edge);
     }
-    let mut scene = Scene::new(
-        g,
-        "Citation paths    /    Solid   Direct lineage       Dashed   Cross-track influence",
-    );
+    let mut scene = Scene::new(g, legend);
     scene.filters = vec![
         ("All Eras", vec![]),
         (
@@ -310,7 +314,7 @@ pub(super) fn build() -> Scene {
             vec![scale, instruct, chain, tree, reasoning],
         ),
     ];
-    scene.timeline = Some(axis);
+    scene.timeline = axis;
     scene
 }
 
@@ -323,10 +327,9 @@ pub(super) fn next(era: Option<usize>, right: bool) -> usize {
     }
 }
 fn scrub(this: &mut Research, index: usize, window: &mut Window, cx: &mut Context<Research>) {
+    let Some(axis) = &this.timeline else { return };
     this.canvas.update(cx, |canvas, cx| {
-        let Some(target) =
-            this.axis()
-                .era_viewport(&canvas.engine(), canvas.viewport_size(), index)
+        let Some(target) = axis.era_viewport(&canvas.engine(), canvas.viewport_size(), index)
         else {
             return;
         };
@@ -348,34 +351,42 @@ fn finish(this: &mut Research, window: &mut Window, cx: &mut Context<Research>) 
 
 pub(super) fn step(
     this: &mut Research,
-    key: &gpui_kit::Keystroke,
+    key: KeySample,
     window: &mut Window,
     cx: &mut Context<Research>,
 ) -> bool {
     if this.canvas.read(cx).is_camera_preview_active() {
-        if key.key == "escape" {
+        if key.key == LogicalKey::Escape {
             this.canvas.update(cx, |canvas, cx| {
                 canvas.cancel_camera_preview(None, window, cx)
             });
             cx.notify();
         }
-        return matches!(key.key.as_str(), "escape" | "left" | "right");
+        return matches!(
+            key.key,
+            LogicalKey::Escape | LogicalKey::ArrowLeft | LogicalKey::ArrowRight
+        );
     }
     let canvas = this.canvas.read(cx);
     if key.modifiers != Default::default()
         || canvas.has_active_gesture()
-        || !matches!(key.key.as_str(), "left" | "right")
+        || !matches!(key.key, LogicalKey::ArrowLeft | LogicalKey::ArrowRight)
     {
         return false;
     }
+    let Some(axis) = &this.timeline else {
+        return false;
+    };
     let index = next(
-        this.axis()
-            .camera_era(&canvas.engine(), canvas.viewport_size()),
-        key.key == "right",
+        axis.camera_era(&canvas.engine(), canvas.viewport_size()),
+        key.key == LogicalKey::ArrowRight,
     );
+    let Some(center) = axis.center(index) else {
+        return false;
+    };
     this.canvas.update(cx, |canvas, cx| {
         canvas.center_on_with_insets(
-            this.axis().center(index),
+            center,
             canvas.viewport().zoom,
             canvas.safe_insets(),
             Some(jellyflow::ViewportTransition::FAST),
@@ -389,9 +400,10 @@ pub(super) fn step(
 pub(super) fn scrubber(this: &Research, cx: &mut Context<Research>) -> Div {
     use gpui_kit::MouseButton;
     let canvas = this.canvas.read(cx);
-    let era = this
-        .axis()
-        .camera_era(&canvas.engine(), canvas.viewport_size());
+    let Some(axis) = &this.timeline else {
+        return div();
+    };
+    let era = axis.camera_era(&canvas.engine(), canvas.viewport_size());
     div()
         .absolute()
         .bottom(px(14.))
@@ -462,11 +474,10 @@ pub(super) fn scrubber(this: &Research, cx: &mut Context<Research>) -> Div {
                                     && event.pressed_button == Some(MouseButton::Left)
                                 {
                                     let canvas = this.canvas.read(cx);
-                                    if this
-                                        .axis()
-                                        .camera_era(&canvas.engine(), canvas.viewport_size())
-                                        != Some(i)
-                                    {
+                                    if this.timeline.as_ref().is_some_and(|axis| {
+                                        axis.camera_era(&canvas.engine(), canvas.viewport_size())
+                                            != Some(i)
+                                    }) {
                                         scrub(this, i, window, cx);
                                     }
                                 }
@@ -483,7 +494,7 @@ fn scrub_coalesces_history_and_escape_preserves_prior_stop() {
     for commit in [true, false] {
         let mut engine = CanvasEngine::new(GenealogyTimeline.profile());
         let prior = engine.viewport();
-        engine.center_on(size, axis.center(1), 1.25, None);
+        engine.center_on(size, axis.center(1).unwrap(), 1.25, None);
         let start = engine.viewport();
         assert_eq!(axis.camera_era(&engine, size), Some(1));
         assert!(engine.begin_camera_preview());

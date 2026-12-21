@@ -12,8 +12,9 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, TextRun, Window, WindowTextSystem, div, hsla, prelude::FluentBuilder as _, px,
 };
+use jellyflow::ExternalDragPayload;
 use jellyflow::{CanvasSize, DropIntent, Node, NodeId, NodeLod};
-use jellyflow_gpui_kit::{ExternalDragPayload, NodeRenderContext, NodeRenderer, node_renderer};
+use jellyflow_gpui_kit::{NodeRenderContext, NodeRenderer, node_renderer};
 
 use crate::model::{AccentColor, StudyCard, StudyLayout, StudyStore, color};
 use jellyflow_mindmap::{NodeShape, ResolvedNodeTheme};
@@ -639,7 +640,7 @@ fn render_compact_card(
     let text = color(style.text);
     shell
         .h(px(h))
-        .px(px((style.padding_x_px * ctx.zoom).max(4.0)))
+        .px(px(ctx.scale_px(style.padding_x_px).max(4.0)))
         .flex()
         .items_center()
         .gap(px(4.0))

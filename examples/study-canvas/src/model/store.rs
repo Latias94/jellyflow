@@ -255,7 +255,9 @@ impl StudyStore {
             &mut LayoutScratch::default(),
             request,
             |tx, request| {
-                let (target, data) = merged.expect("merge callback requires a merge intent");
+                let Some((target, data)) = merged else {
+                    return Err(CommitError::Validation("Missing merged card".into()).into());
+                };
                 tx.update_node_data(target, |card| *card = data)?;
                 for &source in &request.drag_roots {
                     tx.merge_node_topology(

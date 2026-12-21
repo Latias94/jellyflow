@@ -1,4 +1,4 @@
-use jellyflow::{ApplyOutcome, CanvasSize, EdgeRoute, NodeId, NodeSizing};
+use jellyflow::{ApplyOutcome, CanvasSize, EdgeRoute, GraphSource as _, NodeId, NodeSizing};
 use jellyflow_layout::LayoutGeometry;
 use jellyflow_mindmap::{
     CollectorTarget, CompactionOptions, MindmapCommand, MindmapKeyIntent, PendingNodeSpec,
@@ -117,8 +117,10 @@ impl StudyScene {
             return;
         };
         if self.apply_edit(command) {
-            collector.parent = self.store.graph().nodes[&id]
-                .branch_parent
+            collector.parent = self
+                .store
+                .node(id)
+                .and_then(|node| node.branch_parent)
                 .unwrap_or(parent);
             collector.after_sibling = Some(id);
             self.collector = Some(collector);
@@ -174,10 +176,9 @@ impl StudyScene {
 
     pub(crate) fn cycle_connector(&mut self) {
         let selection = &self.canvas.engine.view().selection().nodes;
-        let Some(&node) = selection
-            .first()
-            .filter(|id| selection.len() == 1 && !self.store.graph().nodes[id].is_container)
-        else {
+        let Some(&node) = selection.first().filter(|&&id| {
+            selection.len() == 1 && self.store.node(id).is_some_and(|n| !n.is_container)
+        }) else {
             self.status = "Select one branch to change its connectors.".into();
             return;
         };
@@ -233,7 +234,7 @@ impl StudyScene {
                 self.canvas.engine.sync(&self.store);
                 if let Some(id) = new_id {
                     self.spawn_counter += 1;
-                    if let Some(parent) = self.store.graph().nodes[&id].branch_parent
+                    if let Some(parent) = self.store.node(id).and_then(|node| node.branch_parent)
                         && self.canvas.engine.view().is_collapsed(parent)
                     {
                         self.canvas
@@ -270,7 +271,7 @@ impl StudyScene {
             }
             return;
         }
-        if self.store.graph().nodes[&node].is_container {
+        if self.store.node(node).is_none_or(|node| node.is_container) {
             return;
         }
         if let Some(root) = view.focus_root()
@@ -278,7 +279,12 @@ impl StudyScene {
                 || (root == node && !matches!(intent, MindmapKeyIntent::InsertChild))
                 || (matches!(intent, MindmapKeyIntent::Outdent)
                     && view.selection().nodes.iter().any(|id| {
-                        *id == root || self.store.graph().nodes[id].hierarchy_parent() == Some(root)
+                        *id == root
+                            || self
+                                .store
+                                .node(*id)
+                                .and_then(|node| node.hierarchy_parent())
+                                == Some(root)
                     })))
         {
             self.status = "Exit focus to edit outside this branch.".into();

@@ -468,12 +468,19 @@ fn temporary_reveal_reflows_and_reframes_then_restores_fold_compaction() {
         .to_canvas_rect(engine.viewport())
         .unwrap();
     assert!(safe.contains_rect(engine.view().node_rect(&store, target).unwrap()));
-    let mut returns = jellyflow_mindmap::RevealReturnStack::default();
-    returns.push(plan.restore);
-    returns
-        .pop_and_restore(&store, &mut engine, &policy, &mut scratch, None)
-        .unwrap()
-        .unwrap();
+    let mut returns = RevealReturnStack::new();
+    returns.push(plan.restore, ());
+    pop_reveal_return_compacted(
+        &mut returns,
+        &store,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        CompactionOptions::new(false),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert!(engine.view().is_collapsed(branch));
     assert!(!engine.view().is_node_effectively_visible(target));
     assert_eq!(engine.view().view_layout_overrides(), &compact);

@@ -239,7 +239,10 @@ impl StudyCanvasWorkspace {
                 }
             }
         } else {
-            let originals = &self.store.read(cx).presentation().unwrap().routes;
+            let Some(state) = self.store.read(cx).presentation() else {
+                return;
+            };
+            let originals = &state.routes;
             live_ref_edges
                 .into_iter()
                 .map(|edge| {
