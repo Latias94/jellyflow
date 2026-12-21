@@ -26,8 +26,49 @@ pub enum ToolMode {
     Lasso,
     /// Freehand knife stroke slicing through and disconnecting any intersected edges.
     Cut,
+    /// Delivers primary pointer strokes to the host while retaining canvas navigation.
+    Custom,
     /// Canvas ignores primary pointer gestures (e.g. when ink drawing overlay is active).
     Passthrough,
+}
+
+/// Lifecycle phase of a host-owned primary pointer stroke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CustomPointerPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+/// A sample bound to the document in which the custom stroke started.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct CustomPointerEvent {
+    pub phase: CustomPointerPhase,
+    pub document: crate::DocumentKey,
+    pub view_pos: ViewPoint,
+    pub canvas_pos: CanvasPoint,
+    pub modifiers: crate::ModifiersState,
+}
+
+impl CustomPointerEvent {
+    pub const fn new(
+        phase: CustomPointerPhase,
+        document: crate::DocumentKey,
+        view_pos: ViewPoint,
+        canvas_pos: CanvasPoint,
+        modifiers: crate::ModifiersState,
+    ) -> Self {
+        Self {
+            phase,
+            document,
+            view_pos,
+            canvas_pos,
+            modifiers,
+        }
+    }
 }
 
 /// Recommended platform cursor shape derived from current tool, hover, and active gesture.
@@ -128,6 +169,17 @@ impl DropCommitOutcome {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum CanvasEvent {
+    CustomPointer(CustomPointerEvent),
+    EdgeLabelClicked {
+        edge: EdgeId,
+        label_index: usize,
+        view_pos: ViewPoint,
+    },
+    EdgeLabelDoubleClicked {
+        edge: EdgeId,
+        label_index: usize,
+        view_pos: ViewPoint,
+    },
     /// A measured label or a host part with identity beyond the coarse hit target.
     PartClicked {
         part: crate::CanvasPart,
@@ -219,6 +271,10 @@ pub enum CanvasEvent {
         node: NodeId,
         collapsed: bool,
         view_local: bool,
+    },
+    ContainerFoldChanged {
+        node: NodeId,
+        collapsed: bool,
     },
     /// One or more edges were sliced and disconnected via the Knife / Cut gesture.
     EdgesCut {
@@ -377,6 +433,58 @@ pub struct AlignmentGuide {
     pub coordinate: f32,
 }
 
+/// Two equal gaps along the same canvas axis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct SpacingGuide {
+    pub axis: AlignmentAxis,
+    pub span_a: (CanvasPoint, CanvasPoint),
+    pub span_b: (CanvasPoint, CanvasPoint),
+    pub gap: f32,
+}
+
+impl SpacingGuide {
+    pub const fn new(
+        axis: AlignmentAxis,
+        span_a: (CanvasPoint, CanvasPoint),
+        span_b: (CanvasPoint, CanvasPoint),
+        gap: f32,
+    ) -> Self {
+        Self {
+            axis,
+            span_a,
+            span_b,
+            gap,
+        }
+    }
+}
+
+/// Live rectangles and outer guides for a selection resize.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct GroupResizePreview {
+    pub handle: ResizeHandle,
+    pub bounds: CanvasRect,
+    pub nodes: BTreeMap<NodeId, CanvasRect>,
+    pub guides: Vec<AlignmentGuide>,
+}
+
+impl GroupResizePreview {
+    pub fn new(
+        handle: ResizeHandle,
+        bounds: CanvasRect,
+        nodes: BTreeMap<NodeId, CanvasRect>,
+        guides: Vec<AlignmentGuide>,
+    ) -> Self {
+        Self {
+            handle,
+            bounds,
+            nodes,
+            guides,
+        }
+    }
+}
+
 /// Context emitted when the user drops an active wire onto empty canvas space
 /// (useful for Dify/Shader Graph "create node from wire" or mindmap quick-branch popups).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -401,6 +509,32 @@ pub struct ConnectionPreview {
     pub path: Option<EdgePath>,
 }
 
+/// Presented placement of a label while its primary pointer is captured.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeLabelDragPreview {
+    pub edge: EdgeId,
+    pub label_index: usize,
+    pub placement: crate::EdgeLabelPlacement,
+    pub canvas_pos: CanvasPoint,
+}
+
+impl EdgeLabelDragPreview {
+    pub const fn new(
+        edge: EdgeId,
+        label_index: usize,
+        placement: crate::EdgeLabelPlacement,
+        canvas_pos: CanvasPoint,
+    ) -> Self {
+        Self {
+            edge,
+            label_index,
+            placement,
+            canvas_pos,
+        }
+    }
+}
+
 /// Renderable overlay facts projected from the active interaction and animation state.
 #[derive(Debug, Default, Clone, PartialEq)]
 #[non_exhaustive]
@@ -414,8 +548,11 @@ pub struct InteractionPresentation {
     pub dragging_nodes: BTreeSet<NodeId>,
     pub drag_delta: CanvasPoint,
     pub resizing_node: Option<NodeResizePreview>,
+    pub group_resize: Option<GroupResizePreview>,
     pub bending_edge: Option<EdgeBendPreview>,
+    pub dragging_edge_label: Option<EdgeLabelDragPreview>,
     pub alignment_guides: Vec<AlignmentGuide>,
+    pub spacing_guides: Vec<SpacingGuide>,
     pub marquee_rect: Option<CanvasRect>,
     pub lasso_polygon: Vec<CanvasPoint>,
     /// Active knife polyline in canvas coordinates during [`ToolMode::Cut`] or Ctrl+Right-Drag cut.
@@ -512,7 +649,9 @@ impl InteractionPresentation {
             || !self.drag_roots.is_empty()
             || !self.dragging_nodes.is_empty()
             || self.resizing_node.is_some()
+            || self.group_resize.is_some()
             || self.bending_edge.is_some()
+            || self.dragging_edge_label.is_some()
             || self.marquee_rect.is_some()
             || !self.lasso_polygon.is_empty()
             || !self.cut_polyline.is_empty()

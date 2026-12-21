@@ -15,6 +15,33 @@ use jellyflow::{
 const VIEW: ViewSize = ViewSize::new(1000.0, 700.0);
 
 #[test]
+fn crowded_batch_label_solver_keeps_finite_positions_in_a_tiny_viewport() {
+    use jellyflow::{EdgeLabelCandidate, resolve_edge_label_rects};
+
+    let viewport = ViewRect::new(ViewPoint::new(5.0, 10.0), ViewSize::new(7.0, 9.0));
+    let valid = EdgeLabelCandidate::new(ViewPoint::new(0.0, 0.0), ViewSize::new(100.0, 20.0))
+        .with_bend_handle(Some((ViewPoint::new(10.0, 15.0), f32::INFINITY)));
+    let mut candidates = vec![valid; 300];
+    candidates.extend([
+        EdgeLabelCandidate::new(ViewPoint::new(f32::INFINITY, 0.0), valid.size),
+        EdgeLabelCandidate::new(valid.center, ViewSize::new(0.0, 0.0)),
+        EdgeLabelCandidate::new(valid.center, ViewSize::new(f32::NAN, 20.0)),
+    ]);
+    let dirty = ViewRect::new(ViewPoint::new(f32::NAN, 0.0), valid.size);
+    let placed = resolve_edge_label_rects(viewport, &candidates, &[dirty, viewport]);
+    assert!(
+        placed[..300]
+            .iter()
+            .all(|r| r.is_some_and(ViewRect::is_positive_finite))
+    );
+    assert_eq!(&placed[300..], &[None, None, None]);
+    assert_eq!(
+        placed,
+        resolve_edge_label_rects(viewport, &candidates, &[dirty, viewport])
+    );
+}
+
+#[test]
 fn degenerate_routes_and_nan_inf_inputs_never_panic_or_emit_nonfinite_geometry() {
     let extreme_points = [
         CanvasPoint::new(0.0, 0.0),

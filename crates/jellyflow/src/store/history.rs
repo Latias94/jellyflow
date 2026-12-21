@@ -60,6 +60,7 @@ pub(super) struct NodeLockState {
 #[derive(Clone)]
 pub(super) enum UndoOp<N, E, P> {
     MoveNodes(Vec<(NodeId, CanvasPoint, CanvasPoint)>),
+    SetNodesZIndex(Vec<(NodeId, i32, i32)>),
     ResizeNode {
         node: NodeId,
         before: NodeSizing,
@@ -120,6 +121,11 @@ pub(super) enum UndoOp<N, E, P> {
         after: bool,
     },
     SetCollapsed {
+        node: NodeId,
+        before: bool,
+        after: bool,
+    },
+    SetContainerCollapsed {
         node: NodeId,
         before: bool,
         after: bool,
@@ -217,6 +223,7 @@ impl<N, E, P> UndoOp<N, E, P> {
             Self::TranslateEdgeExtraLabels { .. }
             | Self::SetBranchOffset { .. }
             | Self::MoveNodes(_)
+            | Self::SetNodesZIndex(_)
             | Self::ResizeNode { .. }
             | Self::SetBranchConnector { .. }
             | Self::SetEdgeLabelPlacement { .. }
@@ -432,6 +439,13 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     }
                 }
             }
+            UndoOp::SetNodesZIndex(records) => {
+                for (id, _, after) in records {
+                    if let Some(node) = self.graph.nodes.get_mut(&id) {
+                        node.z_index = after;
+                    }
+                }
+            }
             UndoOp::ResizeNode { node, after, .. } => {
                 if let Some(n) = self.graph.nodes.get_mut(&node) {
                     n.sizing = after;
@@ -499,6 +513,11 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             UndoOp::SetCollapsed { node, after, .. } => {
                 if let Some(n) = self.graph.nodes.get_mut(&node) {
                     n.collapsed = after;
+                }
+            }
+            UndoOp::SetContainerCollapsed { node, after, .. } => {
+                if let Some(n) = self.graph.nodes.get_mut(&node) {
+                    n.container_collapsed = after;
                 }
             }
             UndoOp::SetNodesMuted { nodes, muted } => {
@@ -666,6 +685,13 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     }
                 }
             }
+            UndoOp::SetNodesZIndex(records) => {
+                for (id, before, _) in records {
+                    if let Some(node) = self.graph.nodes.get_mut(&id) {
+                        node.z_index = before;
+                    }
+                }
+            }
             UndoOp::ResizeNode { node, before, .. } => {
                 if let Some(n) = self.graph.nodes.get_mut(&node) {
                     n.sizing = before;
@@ -733,6 +759,11 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             UndoOp::SetCollapsed { node, before, .. } => {
                 if let Some(n) = self.graph.nodes.get_mut(&node) {
                     n.collapsed = before;
+                }
+            }
+            UndoOp::SetContainerCollapsed { node, before, .. } => {
+                if let Some(n) = self.graph.nodes.get_mut(&node) {
+                    n.container_collapsed = before;
                 }
             }
             UndoOp::SetNodesMuted { nodes, muted } => {

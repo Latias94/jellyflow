@@ -9,7 +9,7 @@ use crate::ids::{EdgeId, NodeId};
 use crate::input::ModifiersState;
 use crate::model::{BranchAxis, BranchLayoutMode, BranchSide};
 use crate::store::GraphSource;
-use crate::view::{CanvasView, LiveGeometry};
+use crate::view::{CanvasView, LiveGeometry, LiveNodeRects};
 
 /// Controls when hovering the center of a target card activates [`DropIntent::MergeInto`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -43,6 +43,16 @@ pub enum ChildDropZoneMode {
     },
 }
 
+/// Placement of an external side badge near a viewport boundary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum SideBadgeOverflowPolicy {
+    Clip,
+    #[default]
+    ClampInsideSafeArea,
+}
+
 /// Controls what dropping onto an edge or its measured label proposes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -71,6 +81,8 @@ pub struct DropPolicy {
     pub emit_blank_canvas_drop_request: bool,
     pub merge_mode: DropMergeMode,
     pub child_zone: ChildDropZoneMode,
+    #[serde(default)]
+    pub side_badge_overflow: SideBadgeOverflowPolicy,
     pub enable_sibling_reorder: bool,
     pub enable_container_drop: bool,
     #[serde(default)]
@@ -101,6 +113,7 @@ impl Default for DropPolicy {
             emit_blank_canvas_drop_request: false,
             merge_mode: DropMergeMode::CenterZone,
             child_zone: ChildDropZoneMode::BodyEdgeRatio(0.36),
+            side_badge_overflow: SideBadgeOverflowPolicy::default(),
             enable_sibling_reorder: true,
             enable_container_drop: true,
             edge_drop_mode: EdgeDropMode::Disabled,
@@ -181,7 +194,14 @@ pub enum DropIntent {
         /// The measured label slot, or `None` for the wire itself.
         label_slot: Option<usize>,
         position: CanvasPoint,
+        /// Normalized arc length of the nearest point along the edge.
+        #[serde(default = "default_half")]
+        progress: f32,
     },
+}
+
+const fn default_half() -> f32 {
+    0.5
 }
 
 impl DropIntent {
@@ -318,6 +338,35 @@ pub fn evaluate_drop_zone<S: GraphSource + ?Sized>(
     modifiers: ModifiersState,
     viewport_zoom: f32,
 ) -> DropPreview {
+    evaluate_drop_zone_in_viewport(
+        source,
+        view,
+        canvas_pos,
+        subject,
+        branch_excluded,
+        container_excluded,
+        config,
+        modifiers,
+        viewport_zoom,
+        None,
+    )
+}
+
+/// Evaluates a semantic drop with optional safe-area geometry for external badges.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_drop_zone_in_viewport<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    canvas_pos: CanvasPoint,
+    subject: DragSubject<'_>,
+    branch_excluded: &FxHashSet<NodeId>,
+    container_excluded: &FxHashSet<NodeId>,
+    config: DropPolicy,
+    modifiers: ModifiersState,
+    viewport_zoom: f32,
+    safe_canvas_rect: Option<CanvasRect>,
+) -> DropPreview {
     evaluate_drop_with_container(
         source,
         view,
@@ -328,6 +377,7 @@ pub fn evaluate_drop_zone<S: GraphSource + ?Sized>(
         config,
         modifiers,
         viewport_zoom,
+        safe_canvas_rect,
         None,
         None,
     )
@@ -362,6 +412,14 @@ fn probe_relation<S: GraphSource + ?Sized>(
                     .all(|node| !excluded.contains(&node) && !subject.nodes().contains(&node))
         })
     };
+    let progress = |edge| {
+        live.and_then(|geometry| geometry.edges.get(&edge))
+            .map_or_else(
+                || view.project_point_on_edge(source, edge, position),
+                |route| route.as_ref()?.flattened.project_point(position),
+            )
+            .map_or(default_half(), |projection| projection.progress)
+    };
     let point = view.viewport().screen_point_for_canvas(position)?;
     let hits = view.drop_label_hits(source);
     if hits.is_some_and(|h| {
@@ -383,6 +441,7 @@ fn probe_relation<S: GraphSource + ?Sized>(
             edge,
             label_slot: Some(slot),
             position,
+            progress: progress(edge),
         };
         return Some(DropPreview::for_edge(intent, edge));
     }
@@ -409,6 +468,7 @@ fn probe_relation<S: GraphSource + ?Sized>(
             edge,
             label_slot: None,
             position,
+            progress: progress(edge),
         }
     };
     Some(DropPreview::for_edge(intent, edge))
@@ -427,6 +487,7 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
     config: DropPolicy,
     modifiers: ModifiersState,
     zoom: f32,
+    safe_canvas_rect: Option<CanvasRect>,
     live: Option<&LiveGeometry>,
     held: Option<DropPreview>,
 ) -> (DropPreview, Option<NodeId>) {
@@ -435,21 +496,40 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
     }
     let probe = |p| {
         probe_drop(
-            source, view, p, subject, branches, containers, config, modifiers, zoom, live,
+            source,
+            view,
+            p,
+            subject,
+            branches,
+            containers,
+            config,
+            modifiers,
+            zoom,
+            safe_canvas_rect,
+            live,
+            held,
         )
     };
     let current = probe(pos);
     let Some(old) = held else {
         return current;
     };
+    let badge_over_container = old.badge_rect.is_some()
+        && config.side_badge_overflow == SideBadgeOverflowPolicy::ClampInsideSafeArea
+        && safe_canvas_rect.is_some()
+        && matches!(current.0.intent, DropIntent::InsideContainer { .. });
     let pad = config.hysteresis_px / zoom;
     if !pad.is_finite()
         || pad <= 0.0
         || old.same_slot(current.0)
-        || current
-            .0
-            .target_node
-            .is_some_and(|id| Some(id) != old.target_node)
+        || (config.merge_mode == DropMergeMode::AltOnly
+            && modifiers.alt
+            && matches!(current.0.intent, DropIntent::MergeInto { .. }))
+        || (!badge_over_container
+            && current
+                .0
+                .target_node
+                .is_some_and(|id| Some(id) != old.target_node))
     {
         return current;
     }
@@ -486,8 +566,21 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
             rect = oriented_rect(rect, rotate);
         }
         DropIntent::AsChild { side, .. } => {
-            if let Some(badge) = old.badge_rect {
-                rect = badge;
+            if old.badge_rect.is_some() {
+                let mode = view.orientation_for(id, config.orientation);
+                let overrides = live.map(|geometry| &geometry.nodes);
+                let Some(badge) = BadgeGeometry::new(config, subject, zoom, safe_canvas_rect)
+                    .and_then(|badge| {
+                        badge
+                            .slots(id, rect, mode, outward_side(view, id, mode, overrides))
+                            .into_iter()
+                            .flatten()
+                            .find(|badge| badge.side == side)
+                    })
+                else {
+                    return current;
+                };
+                rect = badge.rect;
             } else {
                 let mode = view.orientation_for(id, config.orientation);
                 let card = rect;
@@ -574,7 +667,9 @@ fn probe_drop<S: GraphSource + ?Sized>(
     config: DropPolicy,
     modifiers: ModifiersState,
     viewport_zoom: f32,
+    safe_canvas_rect: Option<CanvasRect>,
     live: Option<&LiveGeometry>,
+    held: Option<DropPreview>,
 ) -> (DropPreview, Option<NodeId>) {
     if !canvas_pos.is_finite() {
         return (DropPreview::canvas(CanvasPoint::default()), None);
@@ -606,7 +701,7 @@ fn probe_drop<S: GraphSource + ?Sized>(
     } else {
         config.child_zone
     };
-    let badge = BadgeGeometry::from_zone(child_zone, zoom);
+    let badge = BadgeGeometry::new(config, subject, zoom, safe_canvas_rect);
     let point = CanvasRect::new(canvas_pos, CanvasSize::default());
     let margin = config.gap_probe_margin_px / zoom;
     let max_gap = 2.0 * margin;
@@ -633,32 +728,23 @@ fn probe_drop<S: GraphSource + ?Sized>(
     let horizontal = |parent, id| {
         sibling_mode(parent, id).resolve_axes(None).sibling_axis == BranchAxis::Horizontal
     };
-    let outward = |id| match view.orientation_for(id, config.orientation) {
-        BranchLayoutMode::Bilateral => view.child_wing(id, None, overrides),
-        BranchLayoutMode::Left => Some(BranchSide::Left),
-        BranchLayoutMode::Right | BranchLayoutMode::IndentOutline => Some(BranchSide::Right),
-        BranchLayoutMode::TopDown | BranchLayoutMode::BottomUp | BranchLayoutMode::Radial => None,
+    let outward = |id| {
+        outward_side(
+            view,
+            id,
+            view.orientation_for(id, config.orientation),
+            overrides,
+        )
     };
-    let badges = |badge: BadgeGeometry, id, rect, active: Option<BranchSide>| {
-        let mode = view.orientation_for(id, config.orientation);
-        if let Some(bounds) = badge.vertical_rect(rect, mode) {
-            return [
-                Some(DropSideBadge {
-                    parent: id,
-                    side: BranchSide::Auto,
-                    rect: bounds,
-                    active: active.is_some(),
-                }),
-                None,
-            ];
-        }
-        let mut slots = badge.side_badges(id, rect, active);
-        for slot in &mut slots {
-            if slot.is_some_and(|s| outward(id).is_some_and(|side| s.side != side)) {
-                *slot = None;
-            }
-        }
-        slots
+    let badges = |id, rect| {
+        badge.map_or([None, None], |badge| {
+            badge.slots(
+                id,
+                rect,
+                view.orientation_for(id, config.orientation),
+                outward(id),
+            )
+        })
     };
     // The supplied layout excludes pointer translation and speculative drag previews.
     let hulls = live.map(|geometry| &geometry.hulls);
@@ -668,6 +754,7 @@ fn probe_drop<S: GraphSource + ?Sized>(
     let mut foreground_hit = None;
     let mut container_hit = None;
     let mut badge_hit = None;
+    let mut armed_hit = None;
     let mut bridge_hit = None;
     let mut gap_candidates = FxHashMap::<_, FxHashMap<NodeId, CanvasRect>>::default();
     let explicit_container = subject
@@ -710,35 +797,43 @@ fn probe_drop<S: GraphSource + ?Sized>(
             {
                 container_hit = Some((id, hull.map_or(rect, crate::RoundedHull::bounds)));
             }
-        } else if foreground_hit.is_none() && !branch_excludes(id) {
+        } else if !branch_excludes(id) {
+            let node_badges = badges(id, rect);
+            if armed_hit.is_none()
+                && badge.is_some_and(|badge| badge.safe.is_some())
+                && let Some(old) = held
+                && old.side_badges_iter().any(|old| old.parent == id)
+            {
+                armed_hit = node_badges
+                    .into_iter()
+                    .flatten()
+                    .find(|badge| {
+                        badge.rect.contains_point(canvas_pos)
+                            && old
+                                .side_badges_iter()
+                                .any(|old| old.parent == id && old.side == badge.side)
+                    })
+                    .map(|badge| (id, rect, badge));
+            }
+            if foreground_hit.is_some() {
+                continue;
+            }
             let parent = facts.branch_parent;
             if rect.contains_point(canvas_pos) {
                 foreground_hit = Some((id, rect, parent));
             } else {
                 if badge_hit.is_none() {
-                    badge_hit = badge
-                        .and_then(|badge| {
-                            if let Some(bounds) = badge
-                                .vertical_rect(rect, view.orientation_for(id, config.orientation))
-                            {
-                                bounds
-                                    .contains_point(canvas_pos)
-                                    .then_some((BranchSide::Auto, bounds))
-                            } else {
-                                badge.hit(rect, canvas_pos)
-                            }
-                        })
-                        .filter(|(side, _)| outward(id).is_none_or(|wing| wing == *side))
-                        .map(|(side, badge_rect)| (id, rect, side, badge_rect));
+                    badge_hit = node_badges
+                        .into_iter()
+                        .flatten()
+                        .find(|badge| badge.rect.contains_point(canvas_pos))
+                        .map(|badge| (id, rect, badge));
                 }
                 if bridge_hit.is_none()
-                    && badge.is_some_and(|badge| {
-                        badge.hits_bridge(
-                            rect,
-                            canvas_pos,
-                            view.orientation_for(id, config.orientation),
-                        )
-                    })
+                    && node_badges
+                        .into_iter()
+                        .flatten()
+                        .any(|badge| hits_badge_bridge(rect, badge, canvas_pos))
                 {
                     bridge_hit = Some((id, rect));
                 }
@@ -756,6 +851,7 @@ fn probe_drop<S: GraphSource + ?Sized>(
             }
         }
         if foreground_hit.is_some()
+            && (held.is_none_or(|old| old.side_badges == [None, None]) || armed_hit.is_some())
             && (!config.enable_container_drop
                 || container_hit
                     .is_some_and(|(id, _)| explicit_container.is_none_or(|owner| owner == id)))
@@ -765,16 +861,39 @@ fn probe_drop<S: GraphSource + ?Sized>(
     }
 
     let with_container = |preview| (preview, container_hit.map(|(id, _)| id));
+    if let Some((id, rect, _)) = foreground_hit
+        && merge
+        && config.merge_mode == DropMergeMode::AltOnly
+    {
+        return with_container(DropPreview::new(
+            DropIntent::MergeInto { target: id },
+            Some(id),
+            Some(rect),
+        ));
+    }
+    if let Some((parent, rect, active)) =
+        armed_hit.or(badge_hit.filter(|_| foreground_hit.is_none()))
+    {
+        let mut slots = badges(parent, rect);
+        for badge in slots.iter_mut().flatten() {
+            badge.active = badge.side == active.side;
+        }
+        return with_container(DropPreview {
+            badge_rect: Some(active.rect),
+            side_badges: slots,
+            ..DropPreview::new(
+                DropIntent::AsChild {
+                    parent,
+                    side: active.side,
+                },
+                Some(parent),
+                Some(rect),
+            )
+        });
+    }
     let mut armed_side_badges = [None, None];
     if let Some((target_id, rect, parent)) = foreground_hit {
-        // Explicit modifier-gated merge overrides body sub-zones across the whole card.
-        if merge && config.merge_mode == DropMergeMode::AltOnly {
-            return with_container(DropPreview::new(
-                DropIntent::MergeInto { target: target_id },
-                Some(target_id),
-                Some(rect),
-            ));
-        }
+        armed_side_badges = badges(target_id, rect);
 
         let u = ((canvas_pos.x - rect.origin.x) / rect.size.width).clamp(0.0, 1.0);
         let v = ((canvas_pos.y - rect.origin.y) / rect.size.height).clamp(0.0, 1.0);
@@ -806,18 +925,21 @@ fn probe_drop<S: GraphSource + ?Sized>(
                     r.bottom() + 4.0,
                 )
             };
-            return with_container(sibling_preview(
-                source,
-                parent,
-                before,
-                after,
-                side,
-                [
-                    oriented_point(CanvasPoint::new(r.left(), line), rotate),
-                    oriented_point(CanvasPoint::new(r.right(), line), rotate),
-                ],
-                (target_id, rect),
-            ));
+            return with_container(
+                sibling_preview(
+                    source,
+                    parent,
+                    before,
+                    after,
+                    side,
+                    [
+                        oriented_point(CanvasPoint::new(r.left(), line), rotate),
+                        oriented_point(CanvasPoint::new(r.right(), line), rotate),
+                    ],
+                    (target_id, rect),
+                )
+                .with_side_badges(armed_side_badges),
+            );
         }
         if let ChildDropZoneMode::BodyEdgeRatio(band) = child_zone {
             let band = band.clamp(0.0, 0.45);
@@ -845,32 +967,18 @@ fn probe_drop<S: GraphSource + ?Sized>(
             }
         }
         if merge {
-            return with_container(DropPreview::new(
-                DropIntent::MergeInto { target: target_id },
-                Some(target_id),
-                Some(rect),
-            ));
+            return with_container(
+                DropPreview::new(
+                    DropIntent::MergeInto { target: target_id },
+                    Some(target_id),
+                    Some(rect),
+                )
+                .with_side_badges(armed_side_badges),
+            );
         }
-        if let Some(badge) = badge {
-            armed_side_badges = badges(badge, target_id, rect, None);
-        }
-    } else if let Some((parent, rect, side, badge_rect)) = badge_hit {
-        return with_container(DropPreview {
-            badge_rect: Some(badge_rect),
-            side_badges: badge.map_or([None, None], |badge| {
-                badges(badge, parent, rect, Some(side))
-            }),
-            ..DropPreview::new(
-                DropIntent::AsChild { parent, side },
-                Some(parent),
-                Some(rect),
-            )
-        });
     } else {
-        if let Some((parent, rect)) = bridge_hit
-            && let Some(badge) = badge
-        {
-            armed_side_badges = badges(badge, parent, rect, None);
+        if let Some((parent, rect)) = bridge_hit {
+            armed_side_badges = badges(parent, rect);
         }
         let mut best = None;
         for (&(parent, side, rotate), nearby) in &gap_candidates {
@@ -988,10 +1096,26 @@ struct BadgeGeometry {
     width: f32,
     height: f32,
     gap: f32,
+    padding: f32,
+    safe: Option<CanvasRect>,
 }
 
 impl BadgeGeometry {
-    fn from_zone(zone: ChildDropZoneMode, zoom: f32) -> Option<Self> {
+    fn new(
+        config: DropPolicy,
+        subject: DragSubject<'_>,
+        zoom: f32,
+        safe: Option<CanvasRect>,
+    ) -> Option<Self> {
+        let external = matches!(subject, DragSubject::External(_));
+        if !external && config.single_node_reparent_only && subject.nodes().len() != 1 {
+            return None;
+        }
+        let zone = if external {
+            config.external_child_zone.unwrap_or(config.child_zone)
+        } else {
+            config.child_zone
+        };
         let ChildDropZoneMode::ExternalSideBadge {
             width_px,
             height_px,
@@ -1006,11 +1130,24 @@ impl BadgeGeometry {
             width: size.width,
             height: size.height,
             gap,
+            padding: 4.0 / zoom,
+            safe: safe.filter(|rect| {
+                rect.is_positive_finite()
+                    && config.side_badge_overflow == SideBadgeOverflowPolicy::ClampInsideSafeArea
+            }),
         })
     }
 
     fn probe(self, point: CanvasPoint) -> Option<CanvasRect> {
-        let spread = CanvasPoint::new(self.width + self.gap, self.height + self.gap);
+        let extra = if self.safe.is_some() {
+            self.width + self.gap + self.padding
+        } else {
+            0.0
+        };
+        let spread = CanvasPoint::new(
+            self.width + self.gap + extra,
+            self.height + self.gap + extra,
+        );
         CanvasRect::from_points(point - spread, point + spread)
     }
 
@@ -1037,53 +1174,77 @@ impl BadgeGeometry {
         ))
     }
 
-    fn side_badges(
+    fn slots(
         self,
         parent: NodeId,
         node: CanvasRect,
-        active_side: Option<BranchSide>,
+        mode: BranchLayoutMode,
+        outward: Option<BranchSide>,
     ) -> [Option<DropSideBadge>; 2] {
-        let make = |side| {
-            self.rect_for_side(node, side).map(|rect| DropSideBadge {
+        let make = |side, rect| {
+            self.clamp(node, rect).map(|rect| DropSideBadge {
                 parent,
                 side,
                 rect,
-                active: active_side == Some(side),
+                active: false,
             })
         };
-        [make(BranchSide::Left), make(BranchSide::Right)]
+        if let Some(rect) = self.vertical_rect(node, mode) {
+            return [make(BranchSide::Auto, rect), None];
+        }
+        [BranchSide::Left, BranchSide::Right].map(|side| {
+            if outward.is_some_and(|outward| outward != side) {
+                return None;
+            }
+            make(side, self.rect_for_side(node, side)?)
+        })
     }
 
-    fn hit(self, node: CanvasRect, point: CanvasPoint) -> Option<(BranchSide, CanvasRect)> {
-        let side = if point.x < node.left() {
-            BranchSide::Left
-        } else if point.x > node.right() {
-            BranchSide::Right
-        } else {
-            return None;
+    fn clamp(self, node: CanvasRect, rect: CanvasRect) -> Option<CanvasRect> {
+        let Some(safe) = self.safe.filter(|safe| {
+            safe.expand(self.width + self.gap)
+                .is_some_and(|near| near.intersects(node))
+        }) else {
+            return rect.is_positive_finite().then_some(rect);
         };
-        let bounds = self.rect_for_side(node, side)?;
-        bounds.contains_point(point).then_some((side, bounds))
+        let inset = safe.inset(self.padding)?;
+        let size = CanvasSize::new(
+            rect.size.width.min(inset.size.width),
+            rect.size.height.min(inset.size.height),
+        );
+        let origin = CanvasPoint::new(
+            rect.left()
+                .clamp(inset.left(), (inset.right() - size.width).max(inset.left())),
+            rect.top()
+                .clamp(inset.top(), (inset.bottom() - size.height).max(inset.top())),
+        );
+        Some(CanvasRect::new(origin, size))
     }
+}
 
-    fn hits_bridge(self, node: CanvasRect, point: CanvasPoint, mode: BranchLayoutMode) -> bool {
-        if let Some(badge) = self.vertical_rect(node, mode) {
-            return point.x >= badge.left()
-                && point.x <= badge.right()
-                && ((point.y >= node.bottom() && point.y <= badge.top())
-                    || (point.y >= badge.bottom() && point.y <= node.top()));
-        }
-        let Some(center) = node.center() else {
-            return false;
-        };
-        let half_h = self.height * 0.5;
-        if point.y < center.y - half_h || point.y > center.y + half_h {
-            return false;
-        }
-        let in_left = point.x >= node.left() - self.gap && point.x < node.left();
-        let in_right = point.x > node.right() && point.x <= node.right() + self.gap;
-        in_left || in_right
+fn outward_side(
+    view: &CanvasView,
+    id: NodeId,
+    mode: BranchLayoutMode,
+    overrides: Option<&LiveNodeRects>,
+) -> Option<BranchSide> {
+    match mode {
+        BranchLayoutMode::Bilateral => view.child_wing(id, None, overrides),
+        BranchLayoutMode::Left => Some(BranchSide::Left),
+        BranchLayoutMode::Right | BranchLayoutMode::IndentOutline => Some(BranchSide::Right),
+        BranchLayoutMode::TopDown | BranchLayoutMode::BottomUp | BranchLayoutMode::Radial => None,
     }
+}
+
+fn hits_badge_bridge(node: CanvasRect, badge: DropSideBadge, point: CanvasPoint) -> bool {
+    let rotate = badge.side == BranchSide::Auto;
+    let node = oriented_rect(node, rotate);
+    let rect = oriented_rect(badge.rect, rotate);
+    let point = oriented_point(point, rotate);
+    point.y >= rect.top()
+        && point.y <= rect.bottom()
+        && ((point.x >= node.right() && point.x <= rect.left())
+            || (point.x >= rect.right() && point.x <= node.left()))
 }
 
 struct SiblingGap {

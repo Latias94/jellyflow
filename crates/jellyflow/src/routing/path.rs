@@ -264,7 +264,25 @@ pub fn polyline_edge_path(
     target: EdgeEndpointPosition,
     waypoints: &[CanvasPoint],
 ) -> Option<EdgePath> {
-    polyline_path(&polyline_points(source.point, target.point, waypoints)?)
+    rounded_polyline_edge_path(source, target, waypoints, 0.0)
+}
+
+/// Builds a polyline whose interior corners are rounded in canvas units.
+#[must_use]
+pub fn rounded_polyline_edge_path(
+    source: EdgeEndpointPosition,
+    target: EdgeEndpointPosition,
+    waypoints: &[CanvasPoint],
+    border_radius: f32,
+) -> Option<EdgePath> {
+    if !EdgeRoute::polyline_rounded(border_radius).is_valid() {
+        return None;
+    }
+    let points = polyline_points(source.point, target.point, waypoints)?;
+    if border_radius == 0.0 {
+        return polyline_path(&points);
+    }
+    rounded_path(&points, polyline_midpoint_label(&points)?, border_radius)
 }
 
 pub(super) fn polyline_points(

@@ -95,6 +95,17 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         Ok(false)
     }
 
+    pub fn set_nodes_z_index(
+        &mut self,
+        indices: impl IntoIterator<Item = (NodeId, i32)>,
+    ) -> Result<bool, StoreError> {
+        if let Some(op) = self.store.exec_set_nodes_z_index(indices)? {
+            self.ops.push(op);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn resize_node(&mut self, id: NodeId, sizing: NodeSizing) -> Result<bool, StoreError> {
         if let Some(op) = self.store.exec_resize_node(id, sizing)? {
             self.ops.push(op);
@@ -139,7 +150,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         side: Option<BranchSide>,
     ) -> Result<bool, StoreError> {
         if parent.is_some() && self.summary_edits.contains_key(&node) {
-            self.prune_owner(node, 0);
+            self.prune_owner(node);
         }
         if let Some(op) = self
             .store
@@ -233,6 +244,18 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
 
     pub fn set_collapsed(&mut self, node: NodeId, collapsed: bool) -> Result<bool, StoreError> {
         if let Some(op) = self.store.exec_set_collapsed(node, collapsed)? {
+            self.ops.push(op);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn set_container_collapsed(
+        &mut self,
+        node: NodeId,
+        collapsed: bool,
+    ) -> Result<bool, StoreError> {
+        if let Some(op) = self.store.exec_set_container_collapsed(node, collapsed)? {
             self.ops.push(op);
             return Ok(true);
         }

@@ -177,11 +177,11 @@ fn offscreen_endpoints_cross_view_for_each_route_family() {
         EdgeRoute::smooth_step(),
         EdgeRoute::orthogonal(),
         EdgeRoute::arc(0.5),
-        EdgeRoute::Polyline,
+        EdgeRoute::polyline(),
     ] {
         let mut graph = Graph::new();
         let start = graph.add_node(card(-2020., -970.));
-        let end_y = if matches!(route, EdgeRoute::Arc { .. } | EdgeRoute::Polyline) {
+        let end_y = if matches!(route, EdgeRoute::Arc { .. } | EdgeRoute::Polyline { .. }) {
             -970.
         } else {
             1030.
@@ -195,7 +195,7 @@ fn offscreen_endpoints_cross_view_for_each_route_family() {
             (),
         )
         .with_route(route);
-        if route == EdgeRoute::Polyline {
+        if route == EdgeRoute::polyline() {
             edge.waypoints = vec![CanvasPoint::new(-200., 60.), CanvasPoint::new(300., 60.)];
         }
         let id = graph.add_edge(edge);

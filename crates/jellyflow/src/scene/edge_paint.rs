@@ -322,6 +322,14 @@ impl CanvasView {
         let eff_src = self.visible_endpoint_or_proxy(edge.source)?;
         let eff_dst = self.visible_endpoint_or_proxy(edge.target)?;
         let translation = |nid| {
+            if let Some(rect) = presentation
+                .group_resize
+                .as_ref()
+                .and_then(|group| group.nodes.get(&nid))
+            {
+                let old = self.node_rect(source, nid)?;
+                return (old.size == rect.size).then_some(rect.origin - old.origin);
+            }
             if presentation.resizing_node.is_some_and(|r| r.node == nid)
                 || presentation.node_size_overrides.contains_key(&nid)
             {
@@ -346,6 +354,7 @@ impl CanvasView {
             source,
             edge,
             bend.map(|b| b.route),
+            bend.is_none(),
             |nid| self.effective_node_rect(nid, presentation),
             translation,
         )

@@ -62,7 +62,7 @@ fn adornment_click_survives_editor_close_or_unrelated_motion() {
                 engine.animate_layout_from(
                     &[(other, CanvasPoint::new(350., 100.))]
                         .into_iter()
-                        .collect(),
+                        .collect::<rustc_hash::FxHashMap<_, _>>(),
                     &store
                 )
             );
@@ -141,7 +141,14 @@ fn custom_paste_resyncs_existing_nodes_and_releases_capture() {
         destination
     );
     assert_eq!(engine.view().selection().nodes.len(), 1);
-    assert!(engine.animate_layout_from(&[(owner, destination)].into_iter().collect(), &store));
+    assert!(
+        engine.animate_layout_from(
+            &[(owner, destination)]
+                .into_iter()
+                .collect::<rustc_hash::FxHashMap<_, _>>(),
+            &store
+        )
+    );
     engine.set_editing_node(Some(other));
     let effects = engine.handle_paste(&mut store, None, false, |_, _| panic!());
     assert!(effects.needs_tick && !effects.consumed);

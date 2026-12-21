@@ -22,6 +22,9 @@ impl CanvasView {
         let document = source.document_key();
         let spatial_key = source.revisions().map(|r| r.spatial_key());
         if spatial_key.is_some() && self.last_sync == Some((document, spatial_key)) {
+            if !self.derived_routes.is_empty() {
+                self.index_dirty_edges();
+            }
             return;
         }
         self.sync_full(source, document, spatial_key);
@@ -87,6 +90,9 @@ impl CanvasView {
                 self.hulls.remove(id);
                 self.nodes.remove(&id);
                 self.fold_overrides.remove(&id);
+                self.container_fold_overrides.remove(&id);
+                self.collapsed_container_sizes.remove(&id);
+                self.view_hidden_nodes.remove(&id);
                 if self.focus_root == Some(id) {
                     self.focus_root = None;
                     lost_focus = true;
@@ -99,10 +105,15 @@ impl CanvasView {
 
         // A cold profile reset can retain IDs without any cached node to remove.
         self.fold_overrides.retain(|id, _| live_nodes.contains(id));
+        self.container_fold_overrides
+            .retain(|id, _| live_nodes.contains(id));
+        self.collapsed_container_sizes
+            .retain(|id, _| live_nodes.contains(id));
+        self.view_hidden_nodes.retain(|id| live_nodes.contains(id));
         self.focus_root = self.focus_root.filter(|id| live_nodes.contains(id));
         self.node_lod_overrides
             .retain(|id, _| self.nodes.contains_key(id));
-        self.sync_draw_order();
+        self.sync_draw_order(false);
 
         // Rebuild branch/container hierarchy & visibility if anything structural changed.
         if hierarchy_dirty {
@@ -185,6 +196,7 @@ impl CanvasView {
         }
 
         // Parallel siblings need fresh offsets whenever group cardinality changes.
+        scene_dirty |= self.prune_stale_derived_routes();
         self.invalidate_parallel_routes(pair_members_changed);
 
         self.refresh_hulls(moved_or_changed_nodes);
@@ -200,7 +212,15 @@ impl CanvasView {
 
     fn insert_synced_node(&mut self, node: &NodeFacts<'_>) {
         let expected_size = node.sizing.resolve(None, self.default_node_size);
-        let rect = node_rect_from_facts(node, expected_size);
+        let expanded_rect = node_rect_from_facts(node, expected_size);
+        let rect = if self
+            .container_fold_override(node.id)
+            .unwrap_or(node.container_collapsed)
+        {
+            self.folded_rect(node.id, expanded_rect)
+        } else {
+            expanded_rect
+        };
         self.nodes.insert(
             node.id,
             InternalNode {
@@ -209,6 +229,7 @@ impl CanvasView {
                 branch_layout: node.branch_layout,
                 pos: node.pos,
                 rect,
+                expanded_rect,
                 canonical_size: None,
                 sizing: node.sizing,
                 origin: normalized_origin(node.origin),
@@ -220,6 +241,9 @@ impl CanvasView {
                 sibling_order: node.sibling_order,
                 branch_side: node.branch_side,
                 doc_collapsed: node.collapsed,
+                doc_container_collapsed: node.container_collapsed,
+                container_block: None,
+                collapsed_member_count: 0,
                 container: node.container,
                 is_container: node.is_container,
                 doc_hidden: node.hidden,
@@ -233,6 +257,9 @@ impl CanvasView {
 
     fn update_synced_node(&mut self, node: &NodeFacts<'_>) -> bool {
         let pos = self.resting_override(node.id).unwrap_or(node.pos);
+        let folded = self
+            .container_fold_override(node.id)
+            .unwrap_or(node.container_collapsed);
         let Some(existing) = self.nodes.get_mut(&node.id) else {
             return false;
         };
@@ -265,7 +292,7 @@ impl CanvasView {
             );
         }
         let prev_rect = existing.rect;
-        existing.rect = rect;
+        existing.expanded_rect = rect;
         existing.pos = pos;
         existing.doc_pos = node.pos;
         existing.branch_layout = node.branch_layout;
@@ -278,6 +305,7 @@ impl CanvasView {
         existing.sibling_order = node.sibling_order;
         existing.branch_side = node.branch_side;
         existing.doc_collapsed = node.collapsed;
+        existing.doc_container_collapsed = node.container_collapsed;
         if existing.container != node.container {
             self.hulls.mark(existing.container);
             self.hulls.mark(node.container);
@@ -288,11 +316,16 @@ impl CanvasView {
         existing.container = node.container;
         existing.is_container = node.is_container;
         existing.doc_hidden = node.hidden;
+        let visible = existing.effectively_visible;
+        if folded {
+            rect = self.folded_rect(node.id, rect);
+        }
+        self.nodes.get_mut(&node.id).unwrap().rect = rect;
 
         if prev_rect == rect {
             return false;
         }
-        if existing.effectively_visible {
+        if visible {
             self.node_index.upsert(node.id, rect);
         }
         if !sizes_close(prev_rect.size, rect.size, MEASURE_GEOMETRY_EPSILON) {
@@ -334,6 +367,7 @@ impl CanvasView {
             return;
         }
         let mut dirty_nodes = Vec::new();
+        let mut sort_draw_order = false;
         let mut hierarchy = FxHashSet::default();
         for &id in delta.dirty_nodes.iter().chain(&delta.added_nodes) {
             let Some(node) = source.node(id) else {
@@ -347,9 +381,21 @@ impl CanvasView {
             {
                 hierarchy.insert(id);
             }
+            sort_draw_order |= self
+                .nodes
+                .get(&id)
+                .is_none_or(|old| old.z_index != node.z_index);
             dirty_nodes.push(node);
         }
         hierarchy.extend(delta.removed_nodes.iter().copied());
+        if !hierarchy.is_empty()
+            && (!self.collapsed_containers.is_empty()
+                || !self.view_hidden_nodes.is_empty()
+                || dirty_nodes.iter().any(|node| node.container_collapsed))
+        {
+            self.sync_full(source, document, spatial_key);
+            return;
+        }
         self.last_sync = Some((document, spatial_key));
         self.invalidate_emphasis();
         self.touch_scene();
@@ -384,6 +430,9 @@ impl CanvasView {
                 self.decrement_proxy(old.visibility_block.and_then(VisibilityBlock::folded));
                 self.node_index.remove(id);
                 self.fold_overrides.remove(&id);
+                self.container_fold_overrides.remove(&id);
+                self.collapsed_container_sizes.remove(&id);
+                self.view_hidden_nodes.remove(&id);
                 self.invalidate_node_ports(id);
                 self.selection.nodes.remove(&id);
                 changed.insert(id);
@@ -418,6 +467,9 @@ impl CanvasView {
                 self.next_draw_rank += 1;
                 self.draw_order.push(id);
             }
+        }
+        if sort_draw_order {
+            self.sort_draw_order();
         }
         let mut affected = FxHashSet::default();
         if !hierarchy.is_empty() {
@@ -505,6 +557,16 @@ impl CanvasView {
             self.dirty_edges
                 .extend(self.node_route_edges.get(id).into_iter().flatten().copied());
         }
+        if !self.derived_routes.is_empty() {
+            self.dirty_edges.extend(geometry.iter().flat_map(|id| {
+                self.node_document_edges
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|edge| self.derived_routes.contains_key(edge))
+            }));
+        }
         self.refresh_hulls(geometry.iter().chain(&changed).copied());
         self.refresh_structural_nodes(
             affected
@@ -566,6 +628,7 @@ impl CanvasView {
                 .map(|fp| edge_query_width(fp.interaction_width))
                 .fold(DEFAULT_EDGE_INTERACTION_WIDTH, f32::max);
         }
+        self.prune_stale_derived_routes();
         self.invalidate_parallel_routes(pair_changed);
     }
 
@@ -702,6 +765,10 @@ impl CanvasView {
         self.outline_cycle_roots.clear();
         self.container_children.clear();
         self.fold_overrides.clear();
+        self.container_fold_overrides.clear();
+        self.collapsed_container_sizes.clear();
+        self.collapsed_containers.clear();
+        self.view_hidden_nodes.clear();
         self.node_lod_overrides.clear();
         self.focus_root = None;
         self.bookmarks.clear();
@@ -713,9 +780,12 @@ impl CanvasView {
         self.node_ports.clear();
         self.port_geometry.clear();
         self.routes.clear();
+        self.derived_routes.clear();
         self.edge_fingerprints.clear();
         self.edge_pairs.clear();
         self.parallel_ranks.clear();
+        self.label_pairs.clear();
+        self.auto_label_progress.clear();
         self.edge_pair_of.clear();
         self.node_route_edges.clear();
         self.hulls = Default::default();
@@ -725,6 +795,7 @@ impl CanvasView {
         self.unbounded_dirty_edges.clear();
         self.port_index.clear();
         self.cached_content_bounds = None;
+        self.extra_content_bounds = None;
         self.max_edge_interaction_width = DEFAULT_EDGE_INTERACTION_WIDTH;
     }
 }
@@ -744,6 +815,7 @@ impl InternalNode {
             || self.branch_side != node.branch_side
             || self.branch_layout != node.branch_layout
             || self.doc_collapsed != node.collapsed
+            || self.doc_container_collapsed != node.container_collapsed
             || self.container != node.container
             || self.doc_hidden != node.hidden
     }

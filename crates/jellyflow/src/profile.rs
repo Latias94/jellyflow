@@ -1,5 +1,7 @@
 //! Shared canvas presets and behavior settings.
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     CanvasRect, CanvasSize, ChildDropZoneMode, DropMergeMode, DropPolicy, EdgeKind, HandlePosition,
     InputBindings, InputPreset, PanInertia, RenderLayoutOptions, ViewInsets, ViewPoint, ViewSize,
@@ -291,10 +293,47 @@ pub enum TextDragPolicy {
     SelectWithModifier,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Default size of a folded container header in canvas units.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CollapsedContainerSizing {
+    HeaderHeight { height: f32 },
+    Fixed { width: f32, height: f32 },
+}
+
+impl Default for CollapsedContainerSizing {
+    fn default() -> Self {
+        Self::HeaderHeight {
+            height: Self::FALLBACK,
+        }
+    }
+}
+
+impl CollapsedContainerSizing {
+    const FALLBACK: f32 = 44.0;
+
+    pub(crate) fn resolve(self, expanded: CanvasSize) -> CanvasSize {
+        let dimension = |value: f32| {
+            if value.is_finite() && value > 0.0 {
+                value
+            } else {
+                Self::FALLBACK
+            }
+        };
+        match self {
+            Self::HeaderHeight { height } => CanvasSize::new(expanded.width, dimension(height)),
+            Self::Fixed { width, height } => CanvasSize::new(dimension(width), dimension(height)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(default)]
 pub struct SceneSettings {
     pub structural_connectors: crate::StructuralConnectorMode,
+    pub collapsed_container_sizing: CollapsedContainerSizing,
     pub compact_zoom: Option<f32>,
     pub overview_zoom: Option<f32>,
     /// Half-width of the zoom deadband around each semantic LOD threshold.
@@ -315,6 +354,7 @@ pub struct SceneSettings {
     pub include_unlabeled_edge_labels: bool,
     pub show_resize_handles: bool,
     pub show_bend_handles: bool,
+    pub draggable_edge_labels: bool,
     pub show_reconnect_knobs: bool,
 }
 
@@ -322,6 +362,7 @@ impl Default for SceneSettings {
     fn default() -> Self {
         Self {
             structural_connectors: crate::StructuralConnectorMode::ExplicitEdges,
+            collapsed_container_sizing: CollapsedContainerSizing::default(),
             compact_zoom: None,
             overview_zoom: None,
             lod_hysteresis: 0.0,
@@ -340,6 +381,7 @@ impl Default for SceneSettings {
             include_unlabeled_edge_labels: false,
             show_resize_handles: true,
             show_bend_handles: true,
+            draggable_edge_labels: true,
             show_reconnect_knobs: true,
         }
     }

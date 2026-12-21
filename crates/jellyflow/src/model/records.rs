@@ -50,6 +50,9 @@ pub struct Node<N = ()> {
     /// Axis 2: Optional enclosing canvas container/frame node.
     #[serde(default)]
     pub container: Option<NodeId>,
+    /// Axis 2: Document-persisted default fold state for container members.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub container_collapsed: bool,
     /// Axis 2: Movement clamp boundary (`Unbounded`, `Container`, or `Rect`).
     #[serde(default)]
     pub extent: NodeExtent,
@@ -78,7 +81,17 @@ pub struct Node<N = ()> {
     pub data: N,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl<N> Node<N> {
+    #[must_use]
+    pub const fn with_container_collapsed(mut self, collapsed: bool) -> Self {
+        self.container_collapsed = collapsed;
+        self
+    }
+
     pub fn hierarchy_parent(&self) -> Option<NodeId> {
         self.branch_parent
             .or_else(|| self.branch_summary.as_ref().map(|summary| summary.parent))
@@ -112,6 +125,7 @@ impl<N> Node<N> {
             branch_side_locked: false,
             collapsed: false,
             container: None,
+            container_collapsed: false,
             extent: NodeExtent::Unbounded,
             expand_container: false,
             is_container: false,
@@ -298,6 +312,8 @@ pub struct Edge<E = ()> {
     pub deletable: Option<bool>,
     #[serde(default)]
     pub reconnectable: Option<EdgeReconnectable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bendable: Option<bool>,
     #[serde(default)]
     pub interaction_width: Option<f32>,
     #[serde(default)]
@@ -371,6 +387,7 @@ impl<E> Edge<E> {
             selectable: None,
             deletable: None,
             reconnectable: None,
+            bendable: None,
             interaction_width: None,
             z_index: None,
             data,
@@ -398,6 +415,12 @@ impl<E> Edge<E> {
     #[must_use]
     pub fn with_waypoints(mut self, waypoints: Vec<CanvasPoint>) -> Self {
         self.waypoints = waypoints;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_bendable(mut self, bendable: Option<bool>) -> Self {
+        self.bendable = bendable;
         self
     }
 

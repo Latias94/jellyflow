@@ -12,6 +12,7 @@
 pub mod animation;
 pub mod edit_session;
 pub mod engine;
+pub mod export;
 pub mod geometry;
 pub mod grid;
 pub mod hull;
@@ -30,9 +31,12 @@ pub mod stroke;
 pub mod view;
 pub mod viewport;
 
-pub use animation::{AnimationSource, LayoutAnimator, LayoutMotionCurve, LayoutSnapshot};
+pub use animation::{
+    AnimationSource, LayoutAnimator, LayoutMotionCurve, LayoutPositionSource, LayoutSnapshot,
+};
 pub use edit_session::{EditPhase, EditReconcile, EditSession};
 pub use engine::CanvasEngine;
+pub use export::{SvgExportOptions, export_svg, export_svg_with_callbacks};
 pub use geometry::{
     CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize,
 };
@@ -50,10 +54,12 @@ pub use input::{
 pub use interaction::ExternalDragSession;
 pub use interaction::{
     AlignmentAxis, AlignmentGuide, CanvasEvent, CanvasKeyAction, ChangeOrigin, ChildDropZoneMode,
-    ConnectionPreview, CursorHint, DragSubject, DropCommitOutcome, DropIntent, DropMergeMode,
-    DropPolicy, DropPreview, DropRequest, DropSideBadge, EdgeBendPreview, EdgeDropMode,
-    InteractionPresentation, NodeResizePreview, ResizeHandle, ToolMode, WireDrop,
-    evaluate_drop_zone, fit_container_rect,
+    ConnectionPreview, CursorHint, CustomPointerEvent, CustomPointerPhase, DragSubject,
+    DropCommitOutcome, DropIntent, DropMergeMode, DropPolicy, DropPreview, DropRequest,
+    DropSideBadge, EdgeBendPreview, EdgeDropMode, EdgeLabelDragPreview, GroupResizePreview,
+    InteractionPresentation, NodeResizePreview, ResizeHandle, SideBadgeOverflowPolicy,
+    SpacingGuide, ToolMode, WireDrop, evaluate_drop_zone, evaluate_drop_zone_in_viewport,
+    fit_container_rect,
 };
 pub use knockout::{
     knockout_polyline_spans, knockout_polyline_spans_f64, visible_segment_intervals_outside_rects,
@@ -70,19 +76,21 @@ pub use policy::{
     ConnectionValidator, GraphPolicy, evaluate_connection, evaluate_port_connection,
 };
 pub use profile::{
-    CameraSettings, CanvasProfile, ConnectTriggerMode, ConnectionPolicy, EmptyWireDropPolicy,
-    GestureSettings, NodeConnectAnchorMode, SceneSettings, SideMask, TextDragPolicy,
+    CameraSettings, CanvasProfile, CollapsedContainerSizing, ConnectTriggerMode, ConnectionPolicy,
+    EmptyWireDropPolicy, GestureSettings, NodeConnectAnchorMode, SceneSettings, SideMask,
+    TextDragPolicy,
 };
 pub use routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,
     EdgeFlattenOptions, EdgeHitTestOptions, EdgePath, EdgePathAnchor, EdgePathLabel,
-    EdgePathSample, EdgePathSegment, EdgePosition, FlattenedEdgePath, ForkSpineSegments,
-    HandleBounds, MarkerMetrics, MarkerPose, PathCommand, bezier_edge_path,
+    EdgePathProjection, EdgePathSample, EdgePathSegment, EdgePosition, FlattenedEdgePath,
+    ForkSpineSegments, HandleBounds, MarkerMetrics, MarkerPose, PathCommand, bezier_edge_path,
     edge_path_contains_point, edge_path_distance, flatten_edge_path, flattened_edge_distance,
     fork_spine_edge_path, fork_spine_segments, handle_anchor_position, marker_metrics,
     mindmap_branch_edge_path, orthogonal_edge_path, polyline_edge_path, resolve_anchor_position,
-    resolve_edge_path, resolve_edge_path_ex, resolve_floating_anchor, sample_polyline_marker_pose,
-    sample_polyline_marker_pose_with_tangent, smoothstep_edge_path, straight_edge_path,
+    resolve_edge_path, resolve_edge_path_ex, resolve_floating_anchor, rounded_polyline_edge_path,
+    sample_polyline_marker_pose, sample_polyline_marker_pose_with_tangent, smoothstep_edge_path,
+    straight_edge_path,
 };
 pub use scene::{
     AdornmentPlacement, BendHandleItem, CanvasHitTarget, CanvasPart, EdgeLabelItem, EdgePaintItem,
@@ -93,7 +101,8 @@ pub use scene::{
     ResizeHandleItem, SummaryBracketPaintItem, build_minimap_scene,
 };
 pub use scene::{
-    CanvasPaintLayer, MiniMapPlacement, resolve_edge_label_rect, resolve_minimap_panel_rect,
+    CanvasPaintLayer, EdgeLabelCandidate, MiniMapPlacement, resolve_edge_label_rect,
+    resolve_edge_label_rects, resolve_minimap_panel_rect,
 };
 pub use spatial::HierarchicalSpatialIndex;
 pub use store::{
@@ -101,7 +110,7 @@ pub use store::{
     GraphClipboard, GraphCommandTarget, GraphDelta, GraphIndexCapabilities, GraphRevisions,
     GraphSource, GraphStore, GraphTransaction, MergeSelfLoopPolicy, MergeTopologyOptions,
     MergeTopologyReport, NodeFacts, PasteOutcome, PortFacts, ReadOnly, StoreError,
-    TransactionSource,
+    TransactionSource, bring_nodes_to_front_changes, send_nodes_to_back_changes,
 };
 pub use stroke::{
     DEFAULT_ANIMATED_DASH_PATTERN, DEFAULT_AS_CHILD_STUB_PX, EdgeStrokeInterval, EdgeVisualRole,
@@ -114,16 +123,16 @@ pub use stroke::{
     visible_segment_intervals_outside_rects_f64, walk_visible_stroke_runs,
 };
 pub use view::{
-    CachedEdgeRoute, CachedStructuralRoute, CanvasView, EmphasisMode, MeasuredPort,
-    MeasurementKind, NodeEmphasis, OutlineRow, PortGeometry, Selection, SelectionMode,
-    SubgraphReach, ViewState,
+    CachedEdgeRoute, CachedStructuralRoute, CanvasView, DerivedEdgeRoute, EmphasisMode,
+    MeasuredPort, MeasurementKind, NodeEmphasis, OutlineOptions, OutlineRow, PortGeometry,
+    Selection, SelectionMode, SubgraphReach, ViewState,
 };
 pub use viewport::{
-    CameraCurve, PanInertia, RevealOptions, RevealOutcome, RevealPlan, RevealRestore, RevealTarget,
-    RevealZoomPolicy, TranslateExtent, ViewportAnimator, ViewportBookmark, ViewportConstraints,
-    ViewportHistory, ViewportTransform, ViewportTransition, ZoomRange, constrain_viewport,
-    fit_viewport, fit_viewport_avoiding_panel, fit_viewport_with_insets, pan_viewport,
-    reveal_delta, zoom_viewport,
+    CameraCurve, PanInertia, RevealGeometrySource, RevealOptions, RevealOutcome, RevealPlan,
+    RevealRestore, RevealTarget, RevealZoomPolicy, TranslateExtent, ViewportAnimator,
+    ViewportBookmark, ViewportConstraints, ViewportHistory, ViewportMetrics, ViewportTransform,
+    ViewportTransition, ZoomRange, constrain_viewport, fit_viewport, fit_viewport_avoiding_panel,
+    fit_viewport_with_insets, pan_viewport, reveal_delta, zoom_viewport,
 };
 pub use viewport::{
     DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, ViewportSettleAction, ViewportSettleTracker,

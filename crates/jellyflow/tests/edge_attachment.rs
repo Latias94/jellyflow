@@ -182,7 +182,8 @@ fn cards_and_excerpts_attach_to_measured_slots_or_wires_without_default_edits() 
                         DropIntent::AttachToEdge {
                             edge,
                             label_slot: slot,
-                            position
+                            position,
+                            progress: (position.x - 180.0) / 380.0,
                         }
                     );
                 }

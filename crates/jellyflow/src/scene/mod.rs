@@ -29,7 +29,7 @@ pub use items::{
     EdgePathRef, ForkTrunkPaintItem, NodeLayer, NodeLayoutItem, ReconnectKnobItem,
     RenderLayoutPlan, ResizeHandleItem, SummaryBracketPaintItem,
 };
-pub use labels::resolve_edge_label_rect;
+pub use labels::{EdgeLabelCandidate, resolve_edge_label_rect, resolve_edge_label_rects};
 pub use lod::{NodeLod, RenderLayoutOptions};
 pub use minimap::{
     MiniMapNodeRect, MiniMapOptions, MiniMapPlacement, MiniMapProjection, MiniMapScene,

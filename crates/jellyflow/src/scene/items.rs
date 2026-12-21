@@ -64,6 +64,8 @@ pub struct NodeLayoutItem {
     pub is_container: bool,
     pub collapsed: bool,
     pub collapsed_descendant_count: usize,
+    pub container_collapsed: bool,
+    pub collapsed_member_count: usize,
     pub has_branch_children: bool,
     pub has_structural_underline: bool,
     pub locked: bool,
@@ -97,13 +99,18 @@ impl NodeLayoutItem {
     /// Returns whether this item is eligible to report canonical (`Full`, resting) measurements.
     #[must_use]
     pub const fn accepts_canonical_measurement(&self) -> bool {
-        matches!(self.lod, NodeLod::Full) && !self.resizing && !self.animating_size && !self.moving
+        matches!(self.lod, NodeLod::Full)
+            && !self.resizing
+            && !self.animating_size
+            && !self.moving
+            && !self.container_collapsed
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct ResizeHandleItem {
+    /// For a group handle, identifies the first resizable member of the selection.
     pub node: NodeId,
     pub handle: ResizeHandle,
     pub screen_pos: ViewPoint,
@@ -157,6 +164,8 @@ pub struct RenderLayoutPlan {
     /// frame without re-querying the edge spatial index.
     pub visible_edges: Vec<EdgeId>,
     pub resize_handles: Vec<ResizeHandleItem>,
+    pub group_resize_bounds: Option<ViewRect>,
+    pub group_resize_handles: Vec<ResizeHandleItem>,
     pub edge_labels: Vec<EdgeLabelItem>,
     pub bend_handles: Vec<BendHandleItem>,
     pub reconnect_knobs: Vec<ReconnectKnobItem>,

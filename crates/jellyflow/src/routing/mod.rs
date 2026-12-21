@@ -20,9 +20,9 @@ pub use dispatch::{
     straight_edge_path,
 };
 pub use flatten::{
-    EdgeFlattenOptions, EdgeHitTestOptions, EdgePathFlattenError, EdgePathSegment,
-    FlattenedEdgePath, edge_path_contains_point, edge_path_distance, flatten_edge_path,
-    flattened_edge_distance,
+    EdgeFlattenOptions, EdgeHitTestOptions, EdgePathFlattenError, EdgePathProjection,
+    EdgePathSegment, FlattenedEdgePath, edge_path_contains_point, edge_path_distance,
+    flatten_edge_path, flattened_edge_distance,
 };
 pub(crate) use flatten::{QueryCurves, flatten_commands, flatten_for_queries};
 pub(crate) use fork::interactive_fork;
@@ -34,7 +34,7 @@ pub use markers::{
 pub use orthogonal::{orthogonal_edge_path, smoothstep_edge_path};
 pub use path::{
     EdgePath, EdgePathAnchor, EdgePathLabel, EdgePathSample, EdgePathSampleError, PathCommand,
-    polyline_edge_path,
+    polyline_edge_path, rounded_polyline_edge_path,
 };
 pub(crate) use path::{PathLengths, label_tangent, summary_brace, unit_tangent};
 

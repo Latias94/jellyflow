@@ -85,6 +85,13 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                     }
                 }
             }
+            UndoOp::SetNodesZIndex(records) => {
+                for &(id, z_index, _) in records {
+                    if let Some(node) = self.node(id) {
+                        node.z_index = z_index;
+                    }
+                }
+            }
             UndoOp::ResizeNode { node, before, .. } => {
                 if let Some(node) = self.node(*node) {
                     node.sizing = *before;
@@ -143,6 +150,11 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
             UndoOp::SetCollapsed { node, before, .. } => {
                 if let Some(node) = self.node(*node) {
                     node.collapsed = *before;
+                }
+            }
+            UndoOp::SetContainerCollapsed { node, before, .. } => {
+                if let Some(node) = self.node(*node) {
+                    node.container_collapsed = *before;
                 }
             }
             UndoOp::SetNodesMuted { nodes, muted } => {
@@ -350,6 +362,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                         || before.branch_side_locked != after.branch_side_locked
                         || before.container != after.container
                         || before.collapsed != after.collapsed
+                        || before.container_collapsed != after.container_collapsed
                         || before.hidden != after.hidden;
                     revisions.compare_node(before, after);
                 }
@@ -372,6 +385,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
             || port_structure
             || !delta.added_edges.is_empty()
             || !delta.removed_edges.is_empty();
+        delta.geometry_changed = revisions.geometry;
         (delta, revisions)
     }
 }
@@ -382,11 +396,13 @@ impl RevisionChanges {
         self.geometry |= before.pos != after.pos
             || before.sizing != after.sizing
             || before.branch_connector != after.branch_connector
-            || before.branch_offset != after.branch_offset;
+            || before.branch_offset != after.branch_offset
+            || before.z_index != after.z_index;
         before.branch_connector = after.branch_connector;
         before.pos = after.pos;
         before.sizing = after.sizing;
         before.branch_offset = after.branch_offset;
+        before.z_index = after.z_index;
         self.topology |= before != after;
     }
 

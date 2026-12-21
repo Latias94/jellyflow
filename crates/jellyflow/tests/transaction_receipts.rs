@@ -590,7 +590,7 @@ fn geometry_receipt_contains_only_net_dirty_facts() {
         move_node(b, 100.0),
         GraphChange::SetEdgeRoute {
             edge,
-            route: EdgeRoute::Polyline,
+            route: EdgeRoute::polyline(),
             waypoints: Some(vec![CanvasPoint::new(35.0, 10.0)]),
         },
     ]);
@@ -598,13 +598,14 @@ fn geometry_receipt_contains_only_net_dirty_facts() {
     let mut delta = GraphDelta::default();
     delta.dirty_nodes.push(a);
     delta.dirty_edges.push(edge);
+    delta.geometry_changed = true;
     assert_eq!(receipt.delta, delta);
     assert!(receipt.summary.changed);
     assert!(!receipt.full_resync);
     assert_eq!(receipt.revisions.topology, 0);
     assert_eq!(receipt.revisions.geometry, 1);
     assert_eq!(store.graph().nodes[&a].sizing, size);
-    assert_eq!(store.graph().edges[&edge].route, EdgeRoute::Polyline);
+    assert_eq!(store.graph().edges[&edge].route, EdgeRoute::polyline());
     assert!(store.undo());
     assert_eq!(store.graph(), &graph);
     assert!(!store.can_undo());
@@ -781,7 +782,7 @@ fn splice_dissolve_round_trip_preserves_the_complete_edge() {
     let mut graph: Graph = Graph::new();
     let [a, m, b] = [0., 200., 400.].map(|x| node(&mut graph, x));
     let mut edge = Edge::between_nodes(a, b)
-        .with_route(EdgeRoute::Polyline)
+        .with_route(EdgeRoute::polyline())
         .with_waypoints(vec![
             CanvasPoint::new(80., 70.),
             CanvasPoint::new(350., -50.),

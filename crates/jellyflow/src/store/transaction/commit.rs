@@ -115,7 +115,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         });
         let tx = &mut guard.0;
         let value = f(tx)?;
-        tx.prune_reparented(0);
+        tx.prune_reparented();
         tx.validate_summaries()?;
         let (delta, revisions) = GraphDelta::from_undo_ops(tx.graph(), &tx.ops, eq);
         // Taking the log disarms the guard, including for a net no-op.

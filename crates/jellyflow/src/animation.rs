@@ -21,6 +21,68 @@ const MAX_SPRING_DURATION_SECS: f64 = 2.0;
 pub struct LayoutSnapshot {
     pub positions: FxHashMap<NodeId, CanvasPoint>,
     pub sizes: FxHashMap<NodeId, CanvasSize>,
+    document_key: Option<crate::DocumentKey>,
+}
+
+impl LayoutSnapshot {
+    pub fn new(
+        positions: FxHashMap<NodeId, CanvasPoint>,
+        sizes: FxHashMap<NodeId, CanvasSize>,
+    ) -> Self {
+        Self {
+            positions,
+            sizes,
+            document_key: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_document_key(mut self, document: crate::DocumentKey) -> Self {
+        self.document_key = Some(document);
+        self
+    }
+
+    #[must_use]
+    pub const fn document_key(&self) -> Option<crate::DocumentKey> {
+        self.document_key
+    }
+}
+
+impl std::ops::Deref for LayoutSnapshot {
+    type Target = FxHashMap<NodeId, CanvasPoint>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.positions
+    }
+}
+
+impl std::ops::DerefMut for LayoutSnapshot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.positions
+    }
+}
+
+/// Positions from a stamped layout capture or a legacy, explicitly unbound position map.
+pub trait LayoutPositionSource {
+    fn positions(&self) -> &FxHashMap<NodeId, CanvasPoint>;
+    fn document_key(&self) -> Option<crate::DocumentKey> {
+        None
+    }
+}
+
+impl LayoutPositionSource for LayoutSnapshot {
+    fn positions(&self) -> &FxHashMap<NodeId, CanvasPoint> {
+        &self.positions
+    }
+    fn document_key(&self) -> Option<crate::DocumentKey> {
+        self.document_key
+    }
+}
+
+impl LayoutPositionSource for FxHashMap<NodeId, CanvasPoint> {
+    fn positions(&self) -> &FxHashMap<NodeId, CanvasPoint> {
+        self
+    }
 }
 
 /// Timing model for node positions and sizes.
@@ -304,31 +366,40 @@ impl LayoutAnimator {
         let mut sizes = FxHashMap::default();
         source.for_each_node(&mut |node| {
             positions.insert(node.id, self.visual_pos(node.id, node.pos));
-            if let Some(sz) = node
-                .sizing
-                .explicit_size()
-                .or_else(|| view.and_then(|v| v.node_size(node.id)))
+            if let Some(sz) = view
+                .and_then(|v| v.node_rect(source, node.id).map(|rect| rect.size))
+                .or_else(|| node.sizing.explicit_size())
             {
                 sizes.insert(node.id, self.visual_size(node.id, sz));
             }
         });
-        LayoutSnapshot { positions, sizes }
+        LayoutSnapshot {
+            positions,
+            sizes,
+            document_key: Some(source.document_key()),
+        }
     }
 
     /// Starts smooth visual transitions for every node whose position in `source` moved relative
     /// to `before`.
-    pub fn animate_from_snapshot<S: GraphSource + ?Sized>(
+    pub fn animate_from_snapshot<S: GraphSource + ?Sized, B: LayoutPositionSource + ?Sized>(
         &mut self,
-        before: &FxHashMap<NodeId, CanvasPoint>,
+        before: &B,
         source: &S,
     ) -> bool {
+        if before
+            .document_key()
+            .is_some_and(|document| document != source.document_key())
+        {
+            return false;
+        }
         if self.reduce_motion || !self.duration_secs.is_finite() || self.duration_secs <= 0.0 {
             self.clear();
             return false;
         }
         let mut started = false;
         source.for_each_node(&mut |node| {
-            if let Some(&prev) = before.get(&node.id) {
+            if let Some(&prev) = before.positions().get(&node.id) {
                 started |= self.animate_node(node.id, prev, node.pos);
             }
         });
@@ -343,11 +414,17 @@ impl LayoutAnimator {
         before: &LayoutSnapshot,
         source: &S,
     ) -> bool {
+        if before
+            .document_key()
+            .is_some_and(|document| document != source.document_key())
+        {
+            return false;
+        }
         if self.reduce_motion || !self.duration_secs.is_finite() || self.duration_secs <= 0.0 {
             self.clear();
             return false;
         }
-        let mut started = self.animate_from_snapshot(&before.positions, source);
+        let mut started = self.animate_from_snapshot(before, source);
         source.for_each_node(&mut |node| {
             if let Some(&prev_size) = before.sizes.get(&node.id)
                 && let Some(target_size) = node.sizing.explicit_size()

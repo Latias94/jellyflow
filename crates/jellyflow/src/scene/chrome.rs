@@ -12,7 +12,45 @@ use super::{
     ResizeHandleItem, viewport_rect,
 };
 
+const EDGE_LABEL_OVERSCAN_PX: f32 = 160.0;
+
+fn edge_label_view_rect(size: ViewSize) -> ViewRect {
+    let pad = EDGE_LABEL_OVERSCAN_PX;
+    ViewRect::new(
+        ViewPoint::new(-pad, -pad),
+        ViewSize::new(size.width + 2.0 * pad, size.height + 2.0 * pad),
+    )
+}
+
 impl CanvasView {
+    pub(super) fn offscreen_label_edges<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        presentation: &InteractionPresentation,
+        options: RenderLayoutOptions,
+        visible: &[crate::EdgeId],
+    ) -> Vec<crate::EdgeId> {
+        let Some(bounds) = options
+            .viewport_size
+            .is_positive_finite()
+            .then(|| edge_label_view_rect(options.viewport_size).to_canvas_rect(self.viewport))
+            .flatten()
+        else {
+            return Vec::new();
+        };
+        let reconnecting = super::reconnecting_edge(presentation);
+        let mut edges = self.indexed_edge_ids(bounds);
+        edges.retain(|&edge| {
+            Some(edge) != reconnecting
+                && visible.binary_search(&edge).is_err()
+                && (self.has_label_slot(edge, 0, options.include_unlabeled_edge_labels)
+                    || self.has_label_slot(edge, 1, false))
+        });
+        self.resolve_dirty_edge_ids(source, edges.iter().copied());
+        edges.sort_unstable();
+        edges
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fill_edge_chrome<S: GraphSource + ?Sized>(
         &self,
@@ -23,16 +61,18 @@ impl CanvasView {
         plan: &mut RenderLayoutPlan,
         assign_emphasis: bool,
         live: Option<&crate::view::LiveEdgeRoutes>,
+        offscreen_labels: &[crate::EdgeId],
     ) {
         let emphasis_reach = assign_emphasis
             .then(|| self.cached_emphasis(source))
             .flatten();
         let viewport = self.viewport;
         let view_rect = viewport_rect(options.viewport_size);
+        let label_view_rect = edge_label_view_rect(options.viewport_size);
         let show_chrome = viewport.is_valid()
             && view_rect.is_positive_finite()
             && !presentation.has_active_gesture();
-        for &edge in &plan.visible_edges {
+        for &edge in plan.visible_edges.iter().chain(offscreen_labels) {
             let Some(facts) = source.edge(edge) else {
                 continue;
             };
@@ -63,9 +103,10 @@ impl CanvasView {
                 .map_or(facts.route, |b| b.route);
             let has_bend_handle = options.show_bend_handles
                 && facts.waypoints.is_empty()
-                && !policy.is_read_only()
+                && policy.edge_bendable(&facts)
                 && selected
                 && !route.proxied
+                && !route.derived
                 && effective_route.supports_bend_handle();
             if let Some(screen_pos) = viewport.screen_point_for_canvas(route.geometry_midpoint)
                 && view_rect.contains_point(screen_pos)
@@ -89,15 +130,18 @@ impl CanvasView {
                 {
                     continue;
                 }
-                let Some(screen_pos) = viewport
-                    .screen_point_for_canvas(anchor.point)
-                    .filter(|p| view_rect.contains_point(*p))
-                else {
+                let canvas_pos = presentation
+                    .dragging_edge_label
+                    .filter(|drag| drag.edge == edge && drag.label_index == label_index)
+                    .map_or(anchor.point, |drag| drag.canvas_pos);
+                let Some(screen_pos) = viewport.screen_point_for_canvas(canvas_pos).filter(|p| {
+                    view_rect.is_positive_finite() && label_view_rect.contains_point(*p)
+                }) else {
                     continue;
                 };
                 plan.edge_labels.push(EdgeLabelItem {
                     label_index,
-                    canvas_pos: anchor.point,
+                    canvas_pos,
                     tangent: anchor.tangent,
                     kind: facts.kind,
                     edge,
@@ -157,6 +201,51 @@ pub(super) fn push_resize_handles(out: &mut Vec<ResizeHandleItem>, node: NodeId,
             screen_pos: ViewPoint::new(hx, hy),
         }),
     );
+}
+
+pub(super) fn fill_group_resize_chrome<S: GraphSource + ?Sized>(
+    view: &CanvasView,
+    source: &S,
+    presentation: &InteractionPresentation,
+    policy: &GraphPolicy,
+    options: RenderLayoutOptions,
+    plan: &mut RenderLayoutPlan,
+) {
+    if !options.show_resize_handles || plan.overview_mode || policy.is_read_only() {
+        return;
+    }
+    let group = if let Some(resize) = &presentation.group_resize {
+        view.selection()
+            .nodes
+            .iter()
+            .copied()
+            .find(|&id| {
+                !view.is_container_collapsed(id)
+                    && source
+                        .node(id)
+                        .is_some_and(|facts| policy.node_resizable(&facts))
+            })
+            .map(|node| (resize.bounds, node))
+    } else if !presentation.has_active_gesture() {
+        crate::interaction::group_resize_selection(
+            source,
+            view,
+            presentation,
+            viewport_rect(options.viewport_size),
+            policy,
+        )
+        .and_then(|(bounds, members)| {
+            Some((bounds, members.into_iter().find(|m| m.resizable)?.node))
+        })
+    } else {
+        None
+    };
+    if let Some((bounds, node)) = group
+        && let Some(rect) = bounds.to_view_rect(view.viewport())
+    {
+        plan.group_resize_bounds = Some(rect);
+        push_resize_handles(&mut plan.group_resize_handles, node, rect);
+    }
 }
 
 fn push_reconnect_knobs(

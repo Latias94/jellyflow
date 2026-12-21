@@ -69,10 +69,12 @@ pub(super) fn expanded_containers<S: GraphSource + ?Sized>(
         }
         expanding.insert(id);
         let mut child = id;
-        while let Some(frame) = source
-            .node(parent)
-            .filter(|n| n.is_container && policy.node_draggable(n) && policy.node_resizable(n))
-        {
+        while let Some(frame) = source.node(parent).filter(|n| {
+            n.is_container
+                && !view.is_container_collapsed(parent)
+                && policy.node_draggable(n)
+                && policy.node_resizable(n)
+        }) {
             if parents.contains_key(&child) || base_rect(parent).is_none() {
                 break;
             }

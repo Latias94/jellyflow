@@ -38,6 +38,15 @@ pub struct GraphPolicy {
     pub default_deletable: bool,
     pub default_resizable: bool,
     pub default_reconnectable: EdgeReconnectable,
+    /// Fallback controlling whether bendable edges expose midpoint bend handles and drag/reset interactions.
+    #[serde(default = "default_true")]
+    pub default_bendable: bool,
+    #[serde(default = "default_true")]
+    pub default_label_draggable: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for GraphPolicy {
@@ -61,6 +70,8 @@ impl GraphPolicy {
             default_deletable: true,
             default_resizable: false,
             default_reconnectable: EdgeReconnectable::Both,
+            default_bendable: true,
+            default_label_draggable: true,
         }
     }
 
@@ -80,6 +91,8 @@ impl GraphPolicy {
             default_draggable: false,
             default_deletable: false,
             default_reconnectable: EdgeReconnectable::None,
+            default_bendable: false,
+            default_label_draggable: false,
             ..Self::editable_default()
         }
     }
@@ -134,6 +147,18 @@ impl GraphPolicy {
     #[must_use]
     pub const fn with_reconnectable(mut self, reconnectable: EdgeReconnectable) -> Self {
         self.default_reconnectable = reconnectable;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_bendable(mut self, bendable: bool) -> Self {
+        self.default_bendable = bendable;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_label_draggable(mut self, draggable: bool) -> Self {
+        self.default_label_draggable = draggable;
         self
     }
 
@@ -193,6 +218,16 @@ impl GraphPolicy {
                 .reconnectable
                 .unwrap_or(self.default_reconnectable)
                 .allows(endpoint)
+    }
+
+    #[must_use]
+    pub fn edge_bendable(&self, edge: &EdgeFacts<'_>) -> bool {
+        !self.is_read_only() && !edge.hidden && edge.bendable.unwrap_or(self.default_bendable)
+    }
+
+    #[must_use]
+    pub fn edge_label_draggable(&self, edge: &EdgeFacts<'_>) -> bool {
+        !self.is_read_only() && !edge.hidden && self.default_label_draggable
     }
 }
 

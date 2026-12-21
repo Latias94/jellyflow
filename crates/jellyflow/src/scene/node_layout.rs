@@ -4,7 +4,7 @@ use crate::model::{NodeSizing, normalized_origin};
 use crate::view::{NodeEmphasis, has_visual_override, visual_node_ids, visual_position_size};
 use crate::{CanvasView, GraphPolicy, GraphSource, InteractionPresentation, NodeId, ViewSize};
 
-use super::chrome::{push_resize_handles, shows_resize_handles};
+use super::chrome::{fill_group_resize_chrome, push_resize_handles, shows_resize_handles};
 use super::{
     NodeLayer, NodeLayoutItem, NodeLod, RenderLayoutOptions, RenderLayoutPlan, viewport_rect,
 };
@@ -21,7 +21,18 @@ impl CanvasView {
         let mut plan = self.build_node_layout(source, presentation, policy, options);
         plan.visible_edges =
             self.scene_edges(source, viewport_rect(options.viewport_size), presentation);
-        self.fill_edge_chrome(source, presentation, policy, options, &mut plan, true, None);
+        let offscreen_labels =
+            self.offscreen_label_edges(source, presentation, options, &plan.visible_edges);
+        self.fill_edge_chrome(
+            source,
+            presentation,
+            policy,
+            options,
+            &mut plan,
+            true,
+            None,
+            &offscreen_labels,
+        );
         plan
     }
 
@@ -47,6 +58,7 @@ impl CanvasView {
             overview_mode,
             ..RenderLayoutPlan::default()
         };
+        fill_group_resize_chrome(self, source, presentation, policy, options, &mut plan);
 
         let mut ids = if let Some(bounds) = view_rect.to_canvas_rect(viewport) {
             let margin = options.cull_margin_px.max(0.0);
@@ -93,6 +105,7 @@ impl CanvasView {
             ids.extend(self.draw_order.iter().copied().filter(|id| {
                 !visible.contains(id)
                     && self.is_node_effectively_visible(*id)
+                    && !self.is_container_collapsed(*id)
                     && self.node_size(*id).is_none()
             }));
         }
@@ -110,6 +123,10 @@ impl CanvasView {
                 continue;
             };
             let resize = presentation.resizing_node.filter(|r| r.node == id);
+            let group_rect = presentation
+                .group_resize
+                .as_ref()
+                .and_then(|resize| resize.nodes.get(&id));
             let canonical_pos =
                 resize.map_or(self.view_resting_pos(id).unwrap_or(node.pos), |r| r.pos);
             let animated_size = if resize.is_none() {
@@ -117,7 +134,13 @@ impl CanvasView {
             } else {
                 None
             };
-            let effective_sizing = if let Some(sz) = animated_size {
+            let Some(rect) = self.effective_node_rect(id, presentation) else {
+                continue;
+            };
+            let container_collapsed = self.is_container_collapsed(id);
+            let effective_sizing = if container_collapsed || group_rect.is_some() {
+                NodeSizing::fixed_size(rect.size)
+            } else if let Some(sz) = animated_size {
                 NodeSizing::fixed_size(sz)
             } else {
                 resize.map_or(node.sizing, |r| r.sizing)
@@ -126,15 +149,19 @@ impl CanvasView {
                 .map(|r| r.rect.size)
                 .or(animated_size)
                 .or_else(|| effective_sizing.explicit_size());
-            let Some(rect) = self.effective_node_rect(id, presentation) else {
-                continue;
-            };
-            let pos = resize.map_or_else(
-                || visual_position_size(presentation, id, canonical_pos, rect.size).0,
-                |resize| resize.pos,
-            );
             let known_size = rect.size;
             let origin = normalized_origin(node.origin);
+            let pos = if container_collapsed || group_rect.is_some() {
+                crate::CanvasPoint::new(
+                    rect.left() + known_size.width * origin.0,
+                    rect.top() + known_size.height * origin.1,
+                )
+            } else {
+                resize.map_or_else(
+                    || visual_position_size(presentation, id, canonical_pos, rect.size).0,
+                    |resize| resize.pos,
+                )
+            };
             let layer = if measure_only {
                 NodeLayer::MeasureOnly
             } else if node.z_index < 0 {
@@ -168,14 +195,16 @@ impl CanvasView {
                 z_index: node.z_index,
                 selected,
                 hovered: presentation.hovered_node == Some(id),
-                resizable: policy.node_resizable(&node),
-                resizing: resize.is_some(),
+                resizable: !container_collapsed && policy.node_resizable(&node),
+                resizing: resize.is_some() || group_rect.is_some(),
                 animating_size: animated_size.is_some(),
                 moving: presentation.dragging_nodes.contains(&id)
                     || presentation.node_visual_overrides.contains_key(&id),
                 is_container: node.is_container,
                 collapsed: self.is_collapsed(id),
                 collapsed_descendant_count: self.collapsed_descendant_count(id),
+                container_collapsed,
+                collapsed_member_count: self.collapsed_member_count(id),
                 has_branch_children: self.has_branch_children(id),
                 has_structural_underline: self.has_structural_underline(id),
                 locked: !policy.node_draggable(&node),
@@ -199,7 +228,8 @@ impl CanvasView {
                     );
                 }
             }
-            if !measure_only
+            if plan.group_resize_handles.is_empty()
+                && !measure_only
                 && item_lod == NodeLod::Full
                 && item.selected
                 && item.resizable

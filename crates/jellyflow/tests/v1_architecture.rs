@@ -1139,7 +1139,7 @@ fn splice_rollback_preserves_outer_tx_rejects_same_single_port_and_splits_waypoi
     let sp = graph.add_port(single_port);
 
     let mut edge = Edge::between_nodes(a, b);
-    edge.route = EdgeRoute::Polyline;
+    edge.route = EdgeRoute::polyline();
     edge.waypoints = vec![CanvasPoint::new(120.0, 60.0), CanvasPoint::new(280.0, 60.0)];
     edge.deletable = Some(false);
     edge.interaction_width = Some(28.0);

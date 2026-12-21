@@ -4,6 +4,9 @@ mod history;
 mod ops;
 mod source;
 mod transaction;
+mod z_order;
+
+pub use z_order::{bring_nodes_to_front_changes, send_nodes_to_back_changes};
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -54,6 +57,8 @@ pub struct GraphDelta {
     pub removed_edges: Vec<EdgeId>,
     /// Whether node membership, branch order, fold state, or container ownership changed.
     pub hierarchy_changed: bool,
+    /// Whether surviving records changed spatial geometry or paint order.
+    pub geometry_changed: bool,
     /// Port membership, ownership or definitions changed.
     pub ports_changed: bool,
 }
@@ -76,6 +81,7 @@ pub struct NodeFacts<'a> {
     pub branch_layout: Option<BranchLayoutMode>,
     pub branch_side_locked: bool,
     pub collapsed: bool,
+    pub container_collapsed: bool,
     pub container: Option<NodeId>,
     pub extent: NodeExtent,
     pub expand_container: bool,
@@ -122,6 +128,7 @@ pub struct EdgeFacts<'a> {
     pub selectable: Option<bool>,
     pub deletable: Option<bool>,
     pub reconnectable: Option<EdgeReconnectable>,
+    pub bendable: Option<bool>,
     pub interaction_width: Option<f32>,
     pub z_index: Option<i32>,
 }
@@ -297,6 +304,7 @@ pub trait GraphSource {
 #[non_exhaustive]
 pub enum GraphChange {
     MoveNodes(Vec<(NodeId, CanvasPoint)>),
+    SetNodesZIndex(Vec<(NodeId, i32)>),
     ResizeNode {
         node: NodeId,
         sizing: NodeSizing,
@@ -336,6 +344,10 @@ pub enum GraphChange {
         locked: bool,
     },
     SetCollapsed {
+        node: NodeId,
+        collapsed: bool,
+    },
+    SetContainerCollapsed {
         node: NodeId,
         collapsed: bool,
     },

@@ -14,6 +14,80 @@ use jellyflow::{
 
 const VIEW: ViewSize = ViewSize::new(1000.0, 700.0);
 
+#[test]
+fn interleaved_host_tool_transitions_keep_exactly_one_terminal_per_stroke() {
+    use jellyflow::{CanvasEvent, CustomPointerPhase, DocumentKey, ToolMode};
+
+    for seed in 1..=30 {
+        let mut rng = SplitMix64(seed);
+        let mut engine = CanvasEngine::default();
+        engine.set_tool_mode(ToolMode::Custom);
+        let mut store = GraphStore::new(Graph::<()>::new());
+        let mut peer = GraphStore::new(Graph::<()>::new());
+        let mut open: Option<DocumentKey> = None;
+        let mut context = InputContext::default();
+        context.has_keyboard_focus = true;
+        for step in 0..100 {
+            let sample = PointerSample::new(
+                ViewPoint::new(rng.f32_range(20.0, 400.0), rng.f32_range(20.0, 400.0)),
+                PointerButton::Left,
+                ModifiersState::default(),
+                VIEW,
+                f64::from(step) / 30.0,
+                1,
+            );
+            let op = if step == 99 { 4 } else { rng.range(11) };
+            let mut events = match op {
+                0 => engine.set_tool_mode(ToolMode::Custom).events,
+                1 => engine.set_tool_mode(ToolMode::Select).events,
+                2 => engine.set_external_text_editing(rng.range(2) == 0).events,
+                3 => {
+                    std::mem::swap(&mut store, &mut peer);
+                    engine.sync(&store);
+                    vec![]
+                }
+                4..=10 => {
+                    let input = match op {
+                        4 => CanvasInput::WindowBlur,
+                        5 | 6 => CanvasInput::PointerDown(sample),
+                        7 => CanvasInput::PointerMove(sample),
+                        8 => CanvasInput::PointerUp(sample),
+                        9 => CanvasInput::PointerCancel,
+                        _ => CanvasInput::Key(KeySample::new(
+                            LogicalKey::Escape,
+                            ModifiersState::default(),
+                        )),
+                    };
+                    engine.dispatch(&mut store, input, context).events
+                }
+                _ => unreachable!(),
+            };
+            events.extend(engine.drain_pending_events());
+            for event in events {
+                if let CanvasEvent::CustomPointer(sample) = event {
+                    assert!(sample.view_pos.is_finite() && sample.canvas_pos.is_finite());
+                    match sample.phase {
+                        CustomPointerPhase::Down => {
+                            assert!(open.replace(sample.document).is_none())
+                        }
+                        CustomPointerPhase::Move => assert_eq!(open, Some(sample.document)),
+                        CustomPointerPhase::Up | CustomPointerPhase::Cancel => {
+                            assert_eq!(open.take(), Some(sample.document))
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            if open.is_some() {
+                assert_eq!(open, engine.document_key());
+                assert_eq!(engine.tool_mode(), ToolMode::Custom);
+                assert_eq!(engine.captured_button(), Some(PointerButton::Left));
+            }
+        }
+        assert!(open.is_none() && engine.captured_button().is_none());
+    }
+}
+
 struct SplitMix64(u64);
 
 impl SplitMix64 {

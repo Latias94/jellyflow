@@ -1097,7 +1097,7 @@ fn live_proxy_bends_move_only_when_both_document_endpoints_move() {
         let bend = CanvasPoint::new(280.0, 170.0);
         let edge = Edge::between_nodes(first, other).with_kind(EdgeKind::Reference);
         let edge = graph.add_edge(if waypointed {
-            edge.with_route(EdgeRoute::Polyline)
+            edge.with_route(EdgeRoute::polyline())
                 .with_waypoints(vec![bend])
         } else {
             edge.with_route(EdgeRoute::orthogonal().with_center(Some(bend)))
@@ -1199,7 +1199,7 @@ fn phase_b_includes_a_live_bend_when_only_the_hidden_document_endpoints_move() {
     let bend = CanvasPoint::new(1500.0, 220.0);
     let edge = graph.add_edge(
         Edge::between_nodes(first, second)
-            .with_route(EdgeRoute::Polyline)
+            .with_route(EdgeRoute::polyline())
             .with_waypoints(vec![bend]),
     );
     let mut view = CanvasView::new();
@@ -1235,7 +1235,7 @@ fn parallel_routes_keep_distinct_centerlines_for_opposite_directions() {
         EdgeRoute::orthogonal(),
         EdgeRoute::smooth_step(),
         EdgeRoute::mindmap_branch(),
-        EdgeRoute::Polyline,
+        EdgeRoute::polyline(),
     ] {
         for (x, y) in [(500.0, 100.0), (100.0, 500.0)] {
             for waypointed in [false, true] {
@@ -1473,7 +1473,7 @@ fn parallel_waypoint_routes_separate_each_leg_of_a_dogleg() {
         EdgeRoute::orthogonal(),
         EdgeRoute::smooth_step(),
         EdgeRoute::mindmap_branch(),
-        EdgeRoute::Polyline,
+        EdgeRoute::polyline(),
     ] {
         for offset in [-8.0, 8.0] {
             let path = resolve_edge_path_ex(route, endpoints, &bends, offset).unwrap();
@@ -2906,7 +2906,7 @@ fn serde_roundtrips_v1_geometry_and_graph_changes() {
         GraphChange::Disconnect(edge),
         GraphChange::SetEdgeRoute {
             edge,
-            route: EdgeRoute::Polyline,
+            route: EdgeRoute::polyline(),
             waypoints: Some(vec![pos]),
         },
         GraphChange::Delete {

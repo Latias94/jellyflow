@@ -160,7 +160,7 @@ fn explicit_polyline_survives_label_picking_and_knife_beyond_segment_256() {
         .collect();
     let e = graph.add_edge(
         Edge::between_nodes(a, b)
-            .with_route(EdgeRoute::Polyline)
+            .with_route(EdgeRoute::polyline())
             .with_waypoints(points)
             .with_label("path")
             .with_label_progress(0.95),

@@ -34,6 +34,7 @@ impl GraphDelta {
             && self.removed_edges.is_empty()
             && !self.ports_changed
             && !self.hierarchy_changed
+            && !self.geometry_changed
     }
 }
 
@@ -66,6 +67,7 @@ impl<'a> NodeFacts<'a> {
             branch_layout: None,
             branch_side_locked: false,
             collapsed: false,
+            container_collapsed: false,
             container: None,
             extent: NodeExtent::Unbounded,
             expand_container: false,
@@ -143,9 +145,16 @@ impl<'a> EdgeFacts<'a> {
             selectable: None,
             deletable: None,
             reconnectable: None,
+            bendable: None,
             interaction_width: None,
             z_index: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_bendable(mut self, bendable: Option<bool>) -> Self {
+        self.bendable = bendable;
+        self
     }
 }
 
@@ -165,6 +174,7 @@ pub(super) fn node_to_facts<N>(node: &Node<N>) -> NodeFacts<'_> {
         branch_layout: node.branch_layout,
         branch_side_locked: node.branch_side_locked,
         collapsed: node.collapsed,
+        container_collapsed: node.container_collapsed,
         container: node.container,
         extent: node.extent,
         expand_container: node.expand_container,
@@ -209,6 +219,7 @@ pub(super) fn edge_to_facts<E>(edge: &Edge<E>) -> EdgeFacts<'_> {
         selectable: edge.selectable,
         deletable: edge.deletable,
         reconnectable: edge.reconnectable,
+        bendable: edge.bendable,
         interaction_width: edge.interaction_width,
         z_index: edge.z_index,
     }

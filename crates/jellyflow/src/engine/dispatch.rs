@@ -1,8 +1,9 @@
 use crate::interaction::GestureHits;
 use crate::{
     ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CanvasKeyAction, ChangeOrigin,
-    CommitError, ExternalDragInput, GraphCommandTarget, HostShortcut, InputContext, KeyBinding,
-    KeySample, LogicalKey, ModifiersState, PointerCaptureEffect, ToolMode, ViewportTransition,
+    CommitError, CustomPointerEvent, CustomPointerPhase, ExternalDragInput, GraphCommandTarget,
+    HostShortcut, InputContext, KeyBinding, KeySample, LogicalKey, ModifiersState,
+    PointerCaptureEffect, ToolMode, ViewportTransition,
 };
 use crate::{CanvasPoint, CanvasView, DropCommitOutcome, DropPreview, DropRequest, NodeId};
 use rustc_hash::FxHashMap;
@@ -278,7 +279,24 @@ impl CanvasEngine {
         let mut effects = self.controller.cancel();
         self.preview_slot = None;
         effects.redraw |= self.clear_drag_preview_overrides(false);
-        let had_capture = self.pointer.take().is_some();
+        let captured = self.pointer.take();
+        if let Some(HeldPointer::CustomPrimary {
+            doc,
+            last_view,
+            last_canvas,
+            modifiers,
+        }) = captured
+        {
+            self.pending_events
+                .push(CanvasEvent::CustomPointer(CustomPointerEvent::new(
+                    CustomPointerPhase::Cancel,
+                    doc,
+                    last_view,
+                    last_canvas,
+                    modifiers,
+                )));
+        }
+        let had_capture = captured.is_some();
         self.release_pending |= had_capture;
         self.gesture_stamp = None;
         self.last_sample = None;
@@ -296,6 +314,11 @@ impl CanvasEngine {
     }
 
     fn complete_effects(&mut self, mut effects: CanvasEffects, paint_only: bool) -> CanvasEffects {
+        if !self.pending_events.is_empty() {
+            let mut events = self.drain_pending_events();
+            events.append(&mut effects.events);
+            effects.events = events;
+        }
         if std::mem::take(&mut self.release_pending) {
             if effects.capture == PointerCaptureEffect::NoChange {
                 effects.capture = PointerCaptureEffect::Release;
@@ -319,6 +342,28 @@ impl CanvasEngine {
         };
         if matches!(self.pointer, Some(HeldPointer::MiniMap(_))) {
             effects.cursor = crate::CursorHint::Grabbing;
+        } else if self.tool_mode() == ToolMode::Custom
+            && effects.cursor == crate::CursorHint::Default
+            && !self.over_overlay
+            && !self.over_occluder
+            && self.text_surface.is_none_or(|surface| {
+                !matches!(
+                    surface.hit,
+                    crate::HitTarget::Overlay(_)
+                        | crate::HitTarget::Occluder
+                        | crate::HitTarget::MiniMap
+                )
+            })
+            && self.last_sample.is_none_or(|(sample, minimap)| {
+                !self.occluded(sample.view_pos)
+                    && minimap.is_none_or(|rect| !rect.contains_point(sample.view_pos))
+            })
+        {
+            effects.cursor = if self.space_held {
+                crate::CursorHint::Grab
+            } else {
+                crate::CursorHint::Crosshair
+            };
         }
         effects.needs_tick = self.needs_tick();
         effects
@@ -328,8 +373,14 @@ impl CanvasEngine {
         if !self.needs_tick() || !dt_secs.is_finite() || dt_secs <= 0.0 {
             return CanvasEffects::default();
         }
+        let auto_pan_active = self
+            .last_sample
+            .is_some_and(|(sample, panel)| self.auto_pan_active(sample, panel));
         let camera_was_active = self.animator.is_active();
-        let constraints = self.profile().camera.constraints;
+        if auto_pan_active {
+            self.animator.cancel();
+        }
+        let constraints = self.camera_settings(self.viewport_size).constraints;
         let mut effects = self
             .animator
             .advance(dt_secs, self.viewport_size, constraints)
@@ -352,8 +403,8 @@ impl CanvasEngine {
             effects.events.push(CanvasEvent::LayoutAnimationSettled);
         }
         effects.redraw |= layout_changed;
-        if let Some((sample, panel)) = self.last_sample
-            && self.auto_pan_active(sample, panel)
+        if let Some((sample, _)) = self.last_sample
+            && auto_pan_active
         {
             let policy = target.policy();
             if self.controller.is_connecting() {
@@ -388,7 +439,9 @@ impl CanvasEngine {
         stamp: DocumentStamp,
         context: InputContext,
     ) -> CanvasEffects {
-        if self.pointer.is_some() || self.tool_mode() == ToolMode::Passthrough {
+        let taking_custom = matches!(self.pointer, Some(HeldPointer::CustomPrimary { .. }))
+            && matches!(input, ExternalDragInput::Enter { .. });
+        if (self.pointer.is_some() && !taking_custom) || self.tool_mode() == ToolMode::Passthrough {
             return CanvasEffects::default();
         }
         let policy = target.policy();
@@ -487,6 +540,13 @@ impl CanvasEngine {
         }
         sample.modifiers = modifiers;
         self.last_sample = Some((sample, panel));
+        if let Some(HeldPointer::CustomPrimary {
+            modifiers: held, ..
+        }) = &mut self.pointer
+        {
+            *held = modifiers;
+            return CanvasEffects::default();
+        }
         if self.awaiting_drop_label(target) {
             return CanvasEffects::default();
         }
@@ -527,6 +587,9 @@ impl CanvasEngine {
         sample: KeySample,
         ctx: InputContext,
     ) -> CanvasEffects {
+        if self.external_text_editing {
+            return CanvasEffects::default();
+        }
         if let Some(surface) = &mut self.text_surface {
             surface.modifiers = sample.modifiers;
         }
@@ -536,8 +599,16 @@ impl CanvasEngine {
                 ..CanvasEffects::default()
             };
         }
-        if sample.composing || !ctx.has_keyboard_focus || self.tool_mode() == ToolMode::Passthrough
+        if sample.composing || self.tool_mode() == ToolMode::Passthrough {
+            return CanvasEffects::default();
+        }
+        if sample.pressed
+            && sample.key == LogicalKey::Escape
+            && matches!(self.pointer, Some(HeldPointer::CustomPrimary { .. }))
         {
+            return self.key_action(target, CanvasKeyAction::Escape);
+        }
+        if !ctx.has_keyboard_focus {
             return CanvasEffects::default();
         }
         if self.edit.is_some() {

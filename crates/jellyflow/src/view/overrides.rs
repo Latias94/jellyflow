@@ -80,9 +80,9 @@ impl CanvasView {
             return false;
         }
         map.retain(|id, p| {
-            self.nodes
-                .get(id)
-                .is_some_and(|node| rect_at(*p, node.origin, node.rect.size).is_positive_finite())
+            self.nodes.get(id).is_some_and(|node| {
+                rect_at(*p, node.origin, node.expanded_rect.size).is_positive_finite()
+            })
         });
         for (&id, &pos) in map.iter() {
             self.resting_roots.entry(id).or_default().insert(root, pos);
@@ -106,6 +106,7 @@ impl CanvasView {
         ids: FxHashSet<NodeId>,
     ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
         let changed = self.reposition_resting(ids);
+        self.index_dirty_edges();
         self.refresh_hulls(changed.iter().map(|&(id, _, _)| id));
         self.refresh_structural_nodes(changed.iter().map(|&(id, _, _)| id));
         changed
@@ -127,7 +128,8 @@ impl CanvasView {
             }
             changed.push((id, node.pos, next));
             node.pos = next;
-            let rect = rect_at(next, node.origin, node.rect.size);
+            node.expanded_rect = rect_at(next, node.origin, node.expanded_rect.size);
+            let rect = crate::CanvasRect::new(node.expanded_rect.origin, node.rect.size);
             node.rect = rect;
             if node.effectively_visible {
                 self.node_index.upsert(id, rect);

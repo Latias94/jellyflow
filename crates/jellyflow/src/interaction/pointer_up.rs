@@ -63,6 +63,8 @@ impl CanvasController {
         let needs_final_point = matches!(
             self.mode,
             InteractionMode::DraggingNodes(_)
+                | InteractionMode::DraggingEdgeLabel(_)
+                | InteractionMode::ResizingGroup(_)
                 | InteractionMode::Marquee { .. }
                 | InteractionMode::Lassoing { .. }
                 | InteractionMode::CuttingEdges { .. }
@@ -113,7 +115,21 @@ impl CanvasController {
                 }
                 true
             }
-            InteractionMode::PendingResize { .. } | InteractionMode::PendingBend { .. } => true,
+            InteractionMode::PendingResize { .. }
+            | InteractionMode::PendingBend { .. }
+            | InteractionMode::PendingLabelDrag { .. } => true,
+            InteractionMode::PendingGroupResize { .. } => false,
+            InteractionMode::ResizingGroup(state) => {
+                effects.batch = ChangeBatch::new(state.changes(source, view, policy));
+                effects.redraw = true;
+                false
+            }
+            InteractionMode::DraggingEdgeLabel(state) => {
+                effects.batch =
+                    ChangeBatch::new(state.finish(source, view, policy).into_iter().collect());
+                effects.redraw = true;
+                false
+            }
             InteractionMode::DraggingNodes(state) => {
                 finish_drag(
                     source,
@@ -127,9 +143,10 @@ impl CanvasController {
             }
             InteractionMode::ResizingNode(state) => {
                 let mut changes = Vec::new();
-                if source
-                    .node(state.node)
-                    .is_some_and(|node| policy.node_resizable(&node))
+                if !view.is_container_collapsed(state.node)
+                    && source
+                        .node(state.node)
+                        .is_some_and(|node| policy.node_resizable(&node))
                 {
                     if state.current_pos != state.initial_view_anchor {
                         changes.push(GraphChange::MoveNodes(vec![(
@@ -156,9 +173,9 @@ impl CanvasController {
             InteractionMode::BendingEdge(state) => {
                 if state.current_route != state.initial_route
                     && state.current_route.is_valid()
-                    && source
-                        .edge(state.edge)
-                        .is_some_and(|edge| edge_effectively_visible(view, &edge))
+                    && source.edge(state.edge).is_some_and(|edge| {
+                        policy.edge_bendable(&edge) && edge_effectively_visible(view, &edge)
+                    })
                 {
                     effects.batch = ChangeBatch::new(vec![GraphChange::SetEdgeRoute {
                         edge: state.edge,

@@ -257,12 +257,12 @@ fn overflowing_offsets_keep_the_route_default_and_invalid_pastes_are_atomic() {
 fn along_path_tracks_arc_length_and_unit_tangents_on_bends_and_curves() {
     let (mut graph, edge) = labeled_graph();
     let mut view = CanvasView::new();
-    for route in [EdgeRoute::Polyline, EdgeRoute::bezier_with_curvature(0.4)] {
+    for route in [EdgeRoute::polyline(), EdgeRoute::bezier_with_curvature(0.4)] {
         let target = graph.edges[&edge].target;
         graph.nodes.get_mut(&target).unwrap().pos.y = 300.0;
         let record = graph.edges.get_mut(&edge).unwrap();
         record.route = route;
-        record.waypoints = if route == EdgeRoute::Polyline {
+        record.waypoints = if route == EdgeRoute::polyline() {
             vec![
                 CanvasPoint::new(350.0, 130.0),
                 CanvasPoint::new(350.0, 330.0),

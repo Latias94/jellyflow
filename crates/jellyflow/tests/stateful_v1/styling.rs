@@ -23,15 +23,15 @@ fn opposite_arcs_separate_by_at_least_the_requested_spacing() {
         let mut engine = CanvasEngine::new(profile);
         let plan = frame(&mut engine, &graph, VIEWPORT);
         assert_eq!(plan.edge_labels.len(), 2);
-        let first = plan.edge_labels[0];
-        let second = plan.edge_labels[1];
-        let distance = (first.canvas_pos.y - second.canvas_pos.y).abs();
+        let routes: Vec<_> = plan
+            .edge_labels
+            .iter()
+            .map(|label| engine.view().edge_route(label.edge).unwrap())
+            .collect();
+        let distance = (routes[0].geometry_midpoint.y - routes[1].geometry_midpoint.y).abs();
         let effective = spacing.min(length * 1.5);
         assert!(distance >= effective);
         assert!((distance - (effective + 0.22 * length)).abs() < 0.001);
-        assert_eq!(first.tangent.y, 0.);
-        assert_eq!(first.tangent.x, -second.tangent.x);
-        assert_eq!(first.tangent.x.abs(), 1.);
     }
 }
 
@@ -83,7 +83,7 @@ fn arc_handles_degenerate_and_extreme_chords_and_route_switches() {
     let b = graph.add_node(card(2, 200., 0.));
     let edge = graph.add_edge(
         Edge::between_nodes(a, b)
-            .with_route(EdgeRoute::Polyline)
+            .with_route(EdgeRoute::polyline())
             .with_waypoints(vec![bend]),
     );
     let mut store = GraphStore::new(graph);

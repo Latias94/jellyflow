@@ -64,6 +64,7 @@ impl CanvasController {
                 let before = (
                     state.delta,
                     state.guides.clone(),
+                    state.spacing.clone(),
                     state.drop_preview,
                     state.container_overrides.clone(),
                     state.fitted_containers.clone(),
@@ -73,6 +74,7 @@ impl CanvasController {
                     != (
                         state.delta,
                         state.guides.clone(),
+                        state.spacing.clone(),
                         state.drop_preview,
                         state.container_overrides.clone(),
                         state.fitted_containers.clone(),
@@ -96,6 +98,15 @@ impl CanvasController {
                         state.fitted_containers.clone(),
                     )
             }
+            InteractionMode::DraggingEdgeLabel(state) => {
+                let before = state.preview;
+                state.update(source, view, canvas_pos, sample.modifiers.alt, policy);
+                before != state.preview
+            }
+            InteractionMode::ResizingGroup(state) => {
+                state.update(source, view, sample, canvas_pos, settings);
+                true
+            }
             InteractionMode::BendingEdge(state) => {
                 let before = (state.current_route, state.handle_pos);
                 let snapped = match settings.grid_snap {
@@ -113,7 +124,7 @@ impl CanvasController {
                 state.handle_pos = source
                     .edge(state.edge)
                     .and_then(|facts| {
-                        view.resolve_edge_with_route(source, &facts, state.current_route)
+                        view.resolve_bend_preview(source, &facts, state.current_route)
                     })
                     .map_or(snapped, |route| route.geometry_midpoint);
                 before != (state.current_route, state.handle_pos)
@@ -147,12 +158,21 @@ impl CanvasController {
         if policy.is_read_only() && self.mode.mutates_document() {
             return self.reject_read_only();
         }
+        if let InteractionMode::BendingEdge(state) | InteractionMode::PendingBend { state, .. } =
+            self.mode
+            && !source.edge(state.edge).is_some_and(|facts| {
+                policy.edge_bendable(&facts) && edge_effectively_visible(view, &facts)
+            })
+        {
+            return self.cancel();
+        }
         self.activate_pending(source, view, pos, policy);
         if let InteractionMode::DraggingNodes(state) = &self.mode
-            && state
-                .moving_nodes
-                .iter()
-                .any(|&id| !source.node(id).is_some_and(|n| policy.node_draggable(&n)))
+            && state.moving_nodes.iter().any(|&id| {
+                !source.node(id).is_some_and(|node| {
+                    state.carried_followers.contains(&id) || policy.node_draggable(&node)
+                })
+            })
         {
             return self.cancel();
         }
@@ -168,6 +188,8 @@ impl CanvasController {
             | InteractionMode::PendingClick { .. }
             | InteractionMode::SuppressedClick
             | InteractionMode::PendingResize { .. }
+            | InteractionMode::PendingGroupResize { .. }
+            | InteractionMode::PendingLabelDrag { .. }
             | InteractionMode::PendingBend { .. }
             | InteractionMode::PendingMarquee { .. }
             | InteractionMode::PendingLasso { .. } => {
@@ -182,6 +204,12 @@ impl CanvasController {
             }
             InteractionMode::ResizingNode(state) => {
                 state.update(source, view, sample, canvas_pos, settings);
+            }
+            InteractionMode::ResizingGroup(state) => {
+                state.update(source, view, sample, canvas_pos, settings)
+            }
+            InteractionMode::DraggingEdgeLabel(state) => {
+                state.update(source, view, canvas_pos, sample.modifiers.alt, policy);
             }
             InteractionMode::BendingEdge(state) => {
                 let snapped = match settings.grid_snap {
@@ -199,7 +227,7 @@ impl CanvasController {
                 state.handle_pos = source
                     .edge(state.edge)
                     .and_then(|facts| {
-                        view.resolve_edge_with_route(source, &facts, state.current_route)
+                        view.resolve_bend_preview(source, &facts, state.current_route)
                     })
                     .map_or(snapped, |route| route.geometry_midpoint);
             }
@@ -209,7 +237,7 @@ impl CanvasController {
                 }
                 let delta = ViewDelta::between(*last_view, pos);
                 *last_view = pos;
-                let Some(next) = self.panned_viewport(view, delta) else {
+                let Some(next) = self.panned_viewport(view, delta, sample.viewport_size) else {
                     self.track_pointer(sample, view);
                     return self.idle_output();
                 };
@@ -366,6 +394,8 @@ impl CanvasController {
         let settings = self.profile.gestures;
         let threshold = match self.mode {
             InteractionMode::PendingClick { start_view, .. }
+            | InteractionMode::PendingLabelDrag { start_view, .. }
+            | InteractionMode::PendingGroupResize { start_view, .. }
             | InteractionMode::PendingResize { start_view, .. } => {
                 (start_view, settings.node_drag_threshold_px)
             }
@@ -407,6 +437,12 @@ impl CanvasController {
                 }
             }
             InteractionMode::PendingResize { state, .. } => InteractionMode::ResizingNode(state),
+            InteractionMode::PendingGroupResize { state, .. } => {
+                InteractionMode::ResizingGroup(state)
+            }
+            InteractionMode::PendingLabelDrag { state, .. } => {
+                InteractionMode::DraggingEdgeLabel(state)
+            }
             InteractionMode::PendingBend { state, .. } => InteractionMode::BendingEdge(state),
             InteractionMode::PendingMarquee {
                 start_canvas,
@@ -492,9 +528,16 @@ impl NodeDrag {
             let mut has_selected_ancestor = view.selected_ancestor(&selected_roots);
             primary_nodes.retain(|&id| !has_selected_ancestor(id));
         }
-        if carry_members {
-            expand_drag_carry(source, view, policy, settings, &mut moving);
-        }
+        let carry_settings = if carry_members {
+            settings
+        } else {
+            crate::profile::GestureSettings {
+                carry_container_members: false,
+                carry_branch_subtree: false,
+                ..settings
+            }
+        };
+        expand_drag_carry(source, view, policy, carry_settings, &mut moving);
         let origins: Vec<_> = moving
             .iter()
             .filter_map(|&id| view.view_resting_pos(id).map(|pos| (id, pos)))
@@ -503,6 +546,11 @@ impl NodeDrag {
             return None;
         }
         let moving_nodes: FxHashSet<_> = origins.iter().map(|&(id, _)| id).collect();
+        let carried_followers = moving_nodes
+            .iter()
+            .copied()
+            .filter(|&id| !view.is_node_effectively_visible(id))
+            .collect();
         primary_nodes.retain(|id| moving_nodes.contains(id));
         let mut branch_excluded = FxHashSet::default();
         let mut stack = moving;
@@ -518,10 +566,12 @@ impl NodeDrag {
             origins,
             branch_excluded,
             moving_nodes,
+            carried_followers,
             start_canvas,
             delta: CanvasPoint::default(),
             raw_delta: CanvasPoint::default(),
             guides: Vec::new(),
+            spacing: Vec::new(),
             locks: AlignmentSnapLocks::default(),
             drop_preview: None,
             container_overrides: BTreeMap::new(),
@@ -554,12 +604,18 @@ impl NodeDrag {
             settings.grid_snap = None;
             settings.alignment_snap_px = None;
         }
-        let (mut snapped, mut guides, mut locks) = snap_drag_delta_with_config(
+        let snap_origins: Vec<_> = self
+            .origins
+            .iter()
+            .copied()
+            .filter(|(id, _)| !self.carried_followers.contains(id))
+            .collect();
+        let (mut snapped, mut guides, mut spacing, mut locks) = snap_drag_delta_with_config(
             settings,
             source,
             view,
             sample.viewport_size,
-            &self.origins,
+            &snap_origins,
             raw,
             self.locks,
         );
@@ -583,6 +639,7 @@ impl NodeDrag {
                 }
             };
             guides.retain(|guide| guide.axis != axis);
+            spacing.retain(|guide| guide.axis == axis);
             guides.push(AlignmentGuide { axis, coordinate });
         }
         if hits.pointer_occluded {
@@ -597,6 +654,7 @@ impl NodeDrag {
             )
             .unwrap_or_default();
             self.guides.clear();
+            self.spacing.clear();
             self.locks = AlignmentSnapLocks::default();
             return;
         }
@@ -619,6 +677,7 @@ impl NodeDrag {
             rules,
             sample.modifiers,
             view.viewport.zoom,
+            super::safe_drop_rect(view, sample.viewport_size, profile.camera.safe_insets),
             hits.layout,
             self.drop_preview,
         );
@@ -643,10 +702,12 @@ impl NodeDrag {
         if delta.x != snapped.x {
             locks.x = None;
             guides.retain(|guide| guide.axis != AlignmentAxis::Vertical);
+            spacing.retain(|guide| guide.axis != AlignmentAxis::Horizontal);
         }
         if delta.y != snapped.y {
             locks.y = None;
             guides.retain(|guide| guide.axis != AlignmentAxis::Horizontal);
+            spacing.retain(|guide| guide.axis != AlignmentAxis::Vertical);
         }
         if rules.enable_container_drop && matches!(preview.intent, DropIntent::Canvas { .. }) {
             self.container_overrides =
@@ -654,6 +715,7 @@ impl NodeDrag {
         }
         self.delta = delta;
         self.guides = guides;
+        self.spacing = spacing;
         self.locks = locks;
         if rules.enable_detach_zone
             && !self.has_locked_selection

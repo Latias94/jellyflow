@@ -110,6 +110,14 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         Ok(true)
     }
 
+    /// Sets the paint order of several nodes as one undoable change.
+    pub fn set_nodes_z_index(
+        &mut self,
+        indices: impl IntoIterator<Item = (NodeId, i32)>,
+    ) -> Result<bool, StoreError> {
+        self.transaction(|tx| tx.set_nodes_z_index(indices))
+    }
+
     pub fn resize_node(&mut self, id: NodeId, sizing: NodeSizing) -> Result<bool, StoreError> {
         let Some(op) = self.exec_resize_node(id, sizing)? else {
             return Ok(false);
@@ -197,6 +205,14 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         self.push_undo_op(op, None);
         self.bump_revision(RevisionBump::Topology);
         Ok(true)
+    }
+
+    pub fn set_container_collapsed(
+        &mut self,
+        node: NodeId,
+        collapsed: bool,
+    ) -> Result<bool, StoreError> {
+        self.transaction(|tx| tx.set_container_collapsed(node, collapsed))
     }
 
     /// Sets the application bypass flag on all specified nodes in one undo step.
@@ -498,6 +514,32 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         Ok(Some(UndoOp::MoveNodes(records)))
     }
 
+    pub(super) fn exec_set_nodes_z_index(
+        &mut self,
+        indices: impl IntoIterator<Item = (NodeId, i32)>,
+    ) -> Result<Option<UndoOp<N, E, P>>, StoreError> {
+        let mut final_indices = std::collections::BTreeMap::new();
+        for (id, after) in indices {
+            let before = self
+                .graph
+                .nodes
+                .get(&id)
+                .ok_or(StoreError::MissingNode(id))?
+                .z_index;
+            final_indices.insert(id, (before, after));
+        }
+        let records: Vec<_> = final_indices
+            .into_iter()
+            .filter_map(|(id, (before, after))| (before != after).then_some((id, before, after)))
+            .collect();
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let op = UndoOp::SetNodesZIndex(records);
+        self.apply_redo_op(&op);
+        Ok(Some(op))
+    }
+
     pub(super) fn exec_resize_node(
         &mut self,
         id: NodeId,
@@ -758,6 +800,29 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             return Ok(None);
         }
         let op = UndoOp::SetCollapsed {
+            node: node_id,
+            before,
+            after: collapsed,
+        };
+        self.apply_redo_op(&op);
+        Ok(Some(op))
+    }
+
+    pub(super) fn exec_set_container_collapsed(
+        &mut self,
+        node_id: NodeId,
+        collapsed: bool,
+    ) -> Result<Option<UndoOp<N, E, P>>, StoreError> {
+        let before = self
+            .graph
+            .nodes
+            .get(&node_id)
+            .ok_or(StoreError::MissingNode(node_id))?
+            .container_collapsed;
+        if before == collapsed {
+            return Ok(None);
+        }
+        let op = UndoOp::SetContainerCollapsed {
             node: node_id,
             before,
             after: collapsed,

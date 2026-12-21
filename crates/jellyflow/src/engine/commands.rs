@@ -343,6 +343,9 @@ impl CanvasEngine {
         has_image: bool,
         handler: impl FnOnce(&mut T, crate::PasteRequest) -> PasteOutcome,
     ) -> CanvasEffects {
+        if self.external_text_editing && matches!(input, crate::CanvasInput::Key(_)) {
+            return self.finish_effects(CanvasEffects::default());
+        }
         if let crate::CanvasInput::Key(sample) = &input
             && context.has_keyboard_focus
             && self.profile().bindings.resolve(*sample)
@@ -375,8 +378,11 @@ impl CanvasEngine {
         has_image: bool,
         handler: impl FnOnce(&mut T, crate::PasteRequest) -> PasteOutcome,
     ) -> CanvasEffects {
+        if self.external_text_editing {
+            return self.finish_effects(CanvasEffects::default());
+        }
         self.sync(target);
-        if self.editing_node().is_some() || self.tool_mode() == crate::ToolMode::Passthrough {
+        if self.is_text_editing() || self.tool_mode() == crate::ToolMode::Passthrough {
             return self.finish_effects(CanvasEffects::default());
         }
         let before = self.view.selection.clone();

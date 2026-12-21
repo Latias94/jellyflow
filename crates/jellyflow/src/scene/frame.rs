@@ -102,6 +102,8 @@ pub struct FramePlan {
     pub foreground_nodes: Vec<NodeLayoutItem>,
     pub edge_plan: EdgePaintPlan,
     pub resize_handles: Vec<ResizeHandleItem>,
+    pub group_resize_bounds: Option<ViewRect>,
+    pub group_resize_handles: Vec<ResizeHandleItem>,
     pub bend_handles: Vec<BendHandleItem>,
     pub reconnect_knobs: Vec<ReconnectKnobItem>,
     /// Parent handles for selected derived branches, in logical screen pixels.
@@ -322,6 +324,7 @@ impl CanvasView {
             && presentation.dragging_nodes == mount.presentation.dragging_nodes
             && presentation.drag_delta == mount.presentation.drag_delta
             && presentation.resizing_node == mount.presentation.resizing_node
+            && presentation.group_resize == mount.presentation.group_resize
             && presentation.bending_edge == mount.presentation.bending_edge
             && presentation.node_visual_overrides == mount.presentation.node_visual_overrides
             && presentation.node_size_overrides == mount.presentation.node_size_overrides
@@ -333,6 +336,8 @@ impl CanvasView {
             self.scene_edges(source, viewport_rect(options.viewport_size), &presentation)
         };
         self.resolve_dirty_edge_ids(source, layout.visible_edges.iter().copied());
+        let offscreen_labels =
+            self.offscreen_label_edges(source, &presentation, options, &layout.visible_edges);
         let live = self.live_geometry(source, &presentation);
         self.fill_edge_chrome(
             source,
@@ -342,6 +347,7 @@ impl CanvasView {
             &mut layout,
             true,
             Some(&live.edges),
+            &offscreen_labels,
         );
         let edge_plan = self.paint_edges(
             &live,
@@ -382,6 +388,8 @@ impl CanvasView {
             foreground_nodes: layout.foreground_nodes,
             edge_plan,
             resize_handles: layout.resize_handles,
+            group_resize_bounds: layout.group_resize_bounds,
+            group_resize_handles: layout.group_resize_handles,
             bend_handles: layout.bend_handles,
             reconnect_knobs: layout.reconnect_knobs,
             branch_reconnect_knobs: hit_plan.branch_handles().to_vec(),

@@ -170,10 +170,10 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
     }
 
     /// Applies a policy-checked batch and returns the delta relative to this call's entry.
+    /// Implicit summary membership reconciliation runs when the outer transaction commits.
     pub fn apply_changes(&mut self, changes: &[GraphChange]) -> Result<GraphDelta, StoreError> {
         let checkpoint = self.ops.len();
         self.stage_changes(changes)?;
-        self.prune_reparented(checkpoint);
         Ok(GraphDelta::from_undo_ops(self.graph(), &self.ops[checkpoint..], None).0)
     }
 
@@ -195,6 +195,9 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
         match change {
             GraphChange::MoveNodes(moves) => {
                 self.move_nodes(moves.iter().copied())?;
+            }
+            GraphChange::SetNodesZIndex(indices) => {
+                self.set_nodes_z_index(indices.iter().copied())?;
             }
             GraphChange::ResizeNode { node, sizing } => {
                 self.resize_node(*node, *sizing)?;
@@ -233,6 +236,9 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
             }
             GraphChange::SetCollapsed { node, collapsed } => {
                 self.set_collapsed(*node, *collapsed)?;
+            }
+            GraphChange::SetContainerCollapsed { node, collapsed } => {
+                self.set_container_collapsed(*node, *collapsed)?;
             }
             GraphChange::SetNodesMuted { nodes, muted } => {
                 self.set_nodes_muted(nodes.iter().copied(), *muted)?;

@@ -39,6 +39,7 @@ pub enum CanvasPart {
         node: NodeId,
         handle: ResizeHandle,
     },
+    GroupResizeHandle(ResizeHandle),
     NodeConnectHandle {
         node: NodeId,
         side: HandlePosition,
@@ -70,6 +71,15 @@ pub enum CanvasPart {
 }
 
 impl CanvasPart {
+    /// Resolves label slots individually for gestures that edit the measured part.
+    #[must_use]
+    pub const fn precise_target(self) -> HitTarget {
+        match self {
+            Self::EdgeLabel { edge, slot } => HitTarget::EdgeLabel(edge, slot),
+            _ => self.target(),
+        }
+    }
+
     #[must_use]
     pub const fn target(self) -> HitTarget {
         match self {
@@ -80,6 +90,7 @@ impl CanvasPart {
             Self::Node(node) => HitTarget::Node(node),
             Self::Port { port, .. } => HitTarget::Port(port),
             Self::NodeResizeHandle { node, handle } => HitTarget::Resize(node, handle),
+            Self::GroupResizeHandle(handle) => HitTarget::GroupResize(handle),
             Self::NodeConnectHandle { node, side } => HitTarget::Connect(node, side),
             Self::NodeAdornment { node, slot } => HitTarget::NodeAdornment(node, slot),
             Self::DropBadge { node, side } => HitTarget::DropBadge(node, side),
@@ -133,6 +144,7 @@ pub enum HitTarget {
     MiniMap,
     Overlay(OverlayId),
     Resize(NodeId, ResizeHandle),
+    GroupResize(ResizeHandle),
     Bend(EdgeId),
     Reconnect(EdgeId, EdgeEndpoint),
     Connect(NodeId, HandlePosition),
@@ -141,6 +153,7 @@ pub enum HitTarget {
     NodeAdornment(NodeId, u32),
     Node(NodeId),
     Edge(EdgeId),
+    EdgeLabel(EdgeId, usize),
     StructuralBranch(NodeId),
     #[default]
     Background,
@@ -151,7 +164,11 @@ impl HitTarget {
     #[must_use]
     pub fn exists_in<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
         match *self {
-            Self::Background | Self::Occluder | Self::MiniMap | Self::Overlay(_) => true,
+            Self::Background
+            | Self::Occluder
+            | Self::MiniMap
+            | Self::Overlay(_)
+            | Self::GroupResize(_) => true,
             Self::Node(id)
             | Self::Resize(id, _)
             | Self::Connect(id, _)
@@ -161,6 +178,9 @@ impl HitTarget {
                 .port(id)
                 .is_some_and(|port| source.node(port.node).is_some()),
             Self::Edge(id) | Self::Bend(id) | Self::Reconnect(id, _) => source.edge(id).is_some(),
+            Self::EdgeLabel(id, slot) => source
+                .edge(id)
+                .is_some_and(|facts| facts.label_at(slot).is_some()),
             Self::StructuralBranch(child) => source
                 .node(child)
                 .and_then(|node| node.branch_parent)
@@ -193,6 +213,7 @@ struct HitGeometry {
     edge_overrides: LiveEdgeRoutes,
     structural: crate::view::LiveStructuralRoutes,
     resize: Vec<ResizeHandleItem>,
+    group_resize: Vec<ResizeHandleItem>,
     bends: Vec<BendHandleItem>,
     reconnect: Vec<ReconnectKnobItem>,
     branch_handles: Vec<(NodeId, ViewPoint)>,
@@ -265,6 +286,7 @@ type LabelKey = (EdgeId, usize);
 #[non_exhaustive]
 pub struct FrameHits {
     entries: Vec<(EdgeId, ViewRect)>,
+    visual_rects: Vec<ViewRect>,
     slots: Vec<usize>,
     index: FxHashMap<LabelKey, (usize, u64)>,
     suppressed: FxHashSet<LabelKey>,
@@ -282,24 +304,37 @@ impl FrameHits {
         rect: Option<ViewRect>,
         min_hit: ViewSize,
     ) {
-        self.push_label(
+        self.push_label_rects(
             edge,
             label_index,
+            rect,
             rect.map(|r| r.expand_to_min_size(min_hit)),
         );
     }
 
     /// A missing rectangle explicitly suppresses the anchor fallback.
     pub fn push_label(&mut self, edge: EdgeId, label_index: usize, rect: Option<ViewRect>) {
+        self.push_label_rects(edge, label_index, rect, rect);
+    }
+
+    fn push_label_rects(
+        &mut self,
+        edge: EdgeId,
+        label_index: usize,
+        visual: Option<ViewRect>,
+        hit: Option<ViewRect>,
+    ) {
         let key = (edge, label_index);
-        if rect.is_none() {
+        if visual.is_none() {
             self.suppressed.insert(key);
         } else {
             self.suppressed.remove(&key);
         }
-        let Some(bounds) = rect.filter(|r| r.is_positive_finite()) else {
+        let Some((visual_rect, hit_rect)) = visual.filter(|r| r.is_positive_finite()).zip(hit)
+        else {
             if let Some((slot, _)) = self.index.remove(&key) {
                 self.entries.swap_remove(slot);
+                self.visual_rects.swap_remove(slot);
                 self.slots.swap_remove(slot);
                 if let Some(&(moved, _)) = self.entries.get(slot) {
                     self.index.get_mut(&(moved, self.slots[slot])).unwrap().0 = slot;
@@ -309,11 +344,13 @@ impl FrameHits {
         };
         self.order += 1;
         if let Some((slot, order)) = self.index.get_mut(&key) {
-            self.entries[*slot].1 = bounds;
+            self.entries[*slot].1 = hit_rect;
+            self.visual_rects[*slot] = visual_rect;
             *order = self.order;
         } else {
             self.index.insert(key, (self.entries.len(), self.order));
-            self.entries.push((edge, bounds));
+            self.entries.push((edge, hit_rect));
+            self.visual_rects.push(visual_rect);
             self.slots.push(label_index);
         }
     }
@@ -441,12 +478,25 @@ impl FrameHits {
         point: ViewPoint,
         eligible: impl Fn(EdgeId, usize) -> bool,
     ) -> Option<(LabelKey, ViewRect)> {
-        self.index
-            .iter()
-            .filter(|(_, (index, _))| self.entries[*index].1.contains_point(point))
-            .filter(|((edge, slot), _)| eligible(*edge, *slot))
+        let hits = || {
+            self.index
+                .iter()
+                .filter(|(_, (index, _))| self.entries[*index].1.contains_point(point))
+                .filter(|((edge, slot), _)| eligible(*edge, *slot))
+        };
+        if let Some((&key, &(index, _))) = hits()
+            .filter(|(_, (index, _))| self.visual_rects[*index].contains_point(point))
             .max_by_key(|(_, (_, order))| *order)
-            .map(|(&key, &(index, _))| (key, self.entries[index].1))
+        {
+            return Some((key, self.visual_rects[index]));
+        }
+        hits()
+            .filter_map(|(&key, &(index, order))| {
+                let distance = self.visual_rects[index].center()?.distance_to(point);
+                Some((distance, order, key, self.entries[index].1))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
+            .map(|(_, _, key, rect)| (key, rect))
     }
 
     pub(crate) fn bounds(&self, edge: EdgeId, index: usize) -> Option<ViewRect> {
@@ -569,6 +619,7 @@ impl HitPlan {
                 edge_overrides: live.edges,
                 structural: live.structural,
                 resize: layout.resize_handles.clone(),
+                group_resize: layout.group_resize_handles.clone(),
                 bends: layout.bend_handles.clone(),
                 reconnect: layout.reconnect_knobs.clone(),
                 branch_handles,
@@ -831,6 +882,14 @@ impl HitPlan {
             .unwrap_or_else(|| self.detail(CanvasPart::Canvas, None))
     }
 
+    pub(crate) fn overlay_at(&self, point: ViewPoint) -> Option<(OverlayId, ViewRect)> {
+        self.overlays
+            .iter()
+            .rev()
+            .find(|overlay| overlay.bounds.contains_point(point))
+            .map(|overlay| (overlay.id, overlay.bounds))
+    }
+
     fn pick_chrome<S: GraphSource + ?Sized>(
         &self,
         view: &CanvasView,
@@ -846,6 +905,9 @@ impl HitPlan {
         {
             return Some(self.detail(CanvasPart::Occluder, Some(rect)));
         }
+        if let Some((id, bounds)) = self.overlay_at(point) {
+            return Some(self.detail(CanvasPart::Overlay(id), Some(bounds)));
+        }
         if include_minimap
             && geometry
                 .minimap
@@ -853,21 +915,14 @@ impl HitPlan {
         {
             return Some(self.detail(CanvasPart::MiniMap, geometry.minimap));
         }
-        if let Some(overlay) = self
-            .overlays
-            .iter()
-            .rev()
-            .find(|overlay| overlay.bounds.contains_point(point))
-        {
-            return Some(self.detail(CanvasPart::Overlay(overlay.id), Some(overlay.bounds)));
-        }
         let deferred = self
             .deferred
             .as_ref()
             .map(|chrome| self.resolve_chrome(view, source, point, chrome));
-        let (resize, bends, reconnect, labels) = if let Some(plan) = &deferred {
+        let (resize, group_resize, bends, reconnect, labels) = if let Some(plan) = &deferred {
             (
                 &plan.resize_handles,
+                &plan.group_resize_handles,
                 &plan.bend_handles,
                 &plan.reconnect_knobs,
                 &plan.edge_labels,
@@ -875,12 +930,19 @@ impl HitPlan {
         } else {
             (
                 &geometry.resize,
+                &geometry.group_resize,
                 &geometry.bends,
                 &geometry.reconnect,
                 &geometry.labels,
             )
         };
         let radius = geometry.handle_radius;
+        if let Some(handle) = closest(group_resize, point, |handle| (handle.screen_pos, radius)) {
+            return Some(self.detail(
+                CanvasPart::GroupResizeHandle(handle.handle),
+                Some(circle_bounds(handle.screen_pos, radius)),
+            ));
+        }
         if let Some(handle) = closest(resize, point, |handle| (handle.screen_pos, radius)) {
             return Some(self.detail(
                 CanvasPart::NodeResizeHandle {
@@ -1004,7 +1066,16 @@ impl HitPlan {
         };
         let radius = geometry.handle_radius.max(1.0);
         let query = circle_bounds(point, radius);
-        if options.show_resize_handles
+        super::chrome::fill_group_resize_chrome(
+            view,
+            source,
+            &chrome.presentation,
+            &chrome.policy,
+            options,
+            &mut plan,
+        );
+        if plan.group_resize_handles.is_empty()
+            && options.show_resize_handles
             && !chrome.policy.is_read_only()
             && !view.selection().nodes.is_empty()
         {
@@ -1015,6 +1086,7 @@ impl HitPlan {
             for node in ids {
                 if !view.selection().nodes.contains(&node)
                     || options.item_lod(view, node, geometry.lod, true) != NodeLod::Full
+                    || view.is_container_collapsed(node)
                 {
                     continue;
                 }
@@ -1051,6 +1123,7 @@ impl HitPlan {
                 &mut plan,
                 false,
                 Some(&geometry.edge_overrides),
+                &[],
             );
         }
         plan
@@ -1105,10 +1178,11 @@ impl HitPlan {
             | HitTarget::Connect(node, _)
             | HitTarget::DropBadge(node, _) => Some(node),
             HitTarget::Port(port) => source.port(port).map(|port| port.node),
-            HitTarget::StructuralBranch(_) | HitTarget::Edge(_) | HitTarget::Background => {
-                bridged_card()
-            }
-            HitTarget::Bend(_) | HitTarget::Reconnect(_, _) => None,
+            HitTarget::StructuralBranch(_)
+            | HitTarget::Edge(_)
+            | HitTarget::EdgeLabel(..)
+            | HitTarget::Background => bridged_card(),
+            HitTarget::Bend(_) | HitTarget::Reconnect(_, _) | HitTarget::GroupResize(_) => None,
         }
     }
 }

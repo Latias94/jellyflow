@@ -6,7 +6,29 @@ use crate::geometry::CanvasRect;
 use crate::ids::NodeId;
 use crate::store::GraphSource;
 
-use super::{CanvasView, OutlineRow};
+use super::{CanvasView, InternalNode, OutlineRow};
+
+/// Selects the hierarchy axes used by the outline projection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OutlineOptions {
+    pub include_containers: bool,
+}
+
+impl OutlineOptions {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            include_containers: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_containers(mut self, include_containers: bool) -> Self {
+        self.include_containers = include_containers;
+        self
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum VisibilityBlock {
@@ -42,20 +64,28 @@ impl CanvasView {
         if !in_scope {
             return (false, None, None);
         }
-        let eligible = !self.nodes[&id].doc_hidden;
+        let node = &self.nodes[&id];
+        let eligible = !node.doc_hidden && !self.is_view_hidden(id);
         let block = inherited.or_else(|| self.summary_block(id));
-        let visible = eligible && block.is_none();
+        let visible = eligible && block.is_none() && node.container_block.is_none();
         let own = block.filter(|b| eligible || b.folded().is_none());
         let children = block
-            .or_else(|| (visible && self.is_collapsed(id)).then_some(VisibilityBlock::Folded(id)));
+            .or_else(|| (eligible && self.is_collapsed(id)).then_some(VisibilityBlock::Folded(id)));
         (visible, own, children)
     }
 
     fn summary_block(&self, id: NodeId) -> Option<VisibilityBlock> {
         let summary = self.nodes.get(&id)?.branch_summary.as_ref()?;
+        // Targets share the summary's branch parent. The top-down walk already
+        // applies the inherited branch block to the summary and its targets.
         if self.focus_root == Some(id)
             || !Self::summary_range_hidden(summary, |target| {
-                self.nodes.get(&target).is_some_and(|node| !node.doc_hidden)
+                self.nodes.get(&target).is_some_and(|node| {
+                    node.in_focus_scope
+                        && !node.doc_hidden
+                        && !self.is_view_hidden(target)
+                        && node.container_block.is_none()
+                })
             })
         {
             return None;
@@ -160,6 +190,8 @@ impl CanvasView {
         }
         let mut changed = FxHashSet::default();
         if self.outline_cycle_roots.is_empty()
+            && self.collapsed_containers.is_empty()
+            && self.view_hidden_nodes.is_empty()
             && self.update_subtrees(&roots, &mut FxHashSet::default(), &mut changed)
         {
             self.touch_scene();
@@ -247,22 +279,39 @@ impl CanvasView {
         self.nodes.get(&node).is_some_and(|n| n.effectively_visible)
     }
 
-    /// Maps `node` to itself if visible, or to its nearest visible collapsed ancestor if folded.
-    /// Returns `None` if `node` is document-hidden or outside `focus_root`.
+    /// Resolves a visible endpoint through container and branch folds. Container proxies take
+    /// precedence, with branch proxies available when the container chain has no visible endpoint.
     #[must_use]
     pub fn visible_endpoint_or_proxy(&self, node: NodeId) -> Option<NodeId> {
         let internal = self.nodes.get(&node)?;
-        if internal.doc_hidden || !internal.in_focus_scope {
+        if internal.doc_hidden || self.is_view_hidden(node) || !internal.in_focus_scope {
             return None;
         }
         if internal.effectively_visible {
-            Some(node)
-        } else {
-            match internal.visibility_block? {
+            return Some(node);
+        }
+        let mut visited = FxHashSet::default();
+        let mut pending = vec![node];
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            if node.effectively_visible {
+                return Some(id);
+            }
+            if node.doc_hidden || self.is_view_hidden(id) || !node.in_focus_scope {
+                continue;
+            }
+            pending.extend(node.visibility_block.and_then(|block| match block {
                 VisibilityBlock::Folded(id) => Some(id),
                 VisibilityBlock::HiddenRange(endpoint) => endpoint,
-            }
+            }));
+            pending.extend(node.container_block);
         }
+        None
     }
 
     /// Returns `true` if `node` currently has at least one branch child in the synchronized tree.
@@ -278,42 +327,91 @@ impl CanvasView {
     /// their smallest cycle member as a synthetic root.
     #[must_use]
     pub fn build_outline_projection(&self) -> Vec<OutlineRow> {
+        self.build_outline_projection_with_options(OutlineOptions::new())
+    }
+
+    /// Builds an outline in branch order, optionally nesting branch roots under their containers.
+    #[must_use]
+    pub fn build_outline_projection_with_options(
+        &self,
+        options: OutlineOptions,
+    ) -> Vec<OutlineRow> {
         let mut rows = Vec::new();
+        let mut container_children = FxHashMap::<NodeId, Vec<NodeId>>::default();
+        if options.include_containers {
+            for &root in self.branch_children(None) {
+                if let Some(container) = self.outline_container_parent(root) {
+                    container_children.entry(container).or_default().push(root);
+                }
+            }
+        }
         let roots = self
             .focus_root
             .as_ref()
             .map_or_else(|| self.branch_children(None), std::slice::from_ref);
         let mut stack: Vec<_> = roots
             .iter()
-            .chain(&self.outline_cycle_roots)
             .copied()
-            .enumerate()
-            .map(|(index, node)| (node, 0, None, index))
+            .filter(|id| {
+                self.focus_root.is_some()
+                    || !options.include_containers
+                    || self.outline_container_parent(*id).is_none()
+            })
+            .chain(self.outline_cycle_roots.iter().copied())
+            .map(|node| (node, 0, None))
+            .rev()
             .collect();
-        stack.reverse();
         let mut visited = FxHashSet::default();
-        while let Some((node, depth, parent, sibling_index)) = stack.pop() {
+        let mut sibling_counts = FxHashMap::<Option<NodeId>, usize>::default();
+        if options.include_containers && self.focus_root.is_none() {
+            let mut reached = FxHashSet::default();
+            let mut scan: Vec<_> = stack.iter().map(|&(id, _, _)| id).collect();
+            while let Some(id) = scan.pop() {
+                if reached.insert(id) {
+                    scan.extend(self.hierarchy_children(id).copied());
+                    scan.extend(container_children.get(&id).into_iter().flatten().copied());
+                }
+            }
+            let mut cycles = self.find_cycle_roots(&reached, |id, node| {
+                node.hierarchy_parent()
+                    .filter(|parent| *parent != id && self.nodes.contains_key(parent))
+                    .or_else(|| self.outline_container_parent(id))
+            });
+            cycles.reverse();
+            stack.splice(0..0, cycles.into_iter().map(|id| (id, 0, None)));
+        }
+        while let Some((node, depth, parent)) = stack.pop() {
             if !visited.insert(node) {
                 continue;
             }
             let Some(internal) = self.nodes.get(&node).filter(|node| node.in_focus_scope) else {
                 continue;
             };
-            let children = self.outline_children(node);
+            let mut children = self.outline_children(node);
+            children.extend(container_children.get(&node).into_iter().flatten().copied());
             let (child_depth, child_parent) = if internal.effectively_visible {
-                let collapsed = self.is_collapsed(node);
+                let branch_collapsed = self.is_collapsed(node);
+                let container_collapsed =
+                    options.include_containers && self.is_container_collapsed(node);
+                let sibling_index = sibling_counts.entry(parent).or_default();
                 rows.push(OutlineRow {
                     node,
                     depth,
                     parent,
-                    sibling_index,
+                    sibling_index: *sibling_index,
                     has_children: children.iter().any(|child| !visited.contains(child)),
-                    collapsed,
-                    collapsed_descendant_count: internal.collapsed_descendant_count,
+                    collapsed: branch_collapsed || container_collapsed,
+                    collapsed_descendant_count: internal.collapsed_descendant_count
+                        + if options.include_containers {
+                            internal.collapsed_member_count
+                        } else {
+                            0
+                        },
                     selected: self.selection.nodes.contains(&node),
                     is_focus_root: self.focus_root == Some(node),
                 });
-                if collapsed {
+                *sibling_index += 1;
+                if branch_collapsed && !options.include_containers {
                     continue;
                 }
                 (depth + 1, Some(node))
@@ -324,12 +422,17 @@ impl CanvasView {
                 children
                     .iter()
                     .copied()
-                    .enumerate()
                     .rev()
-                    .map(|(index, child)| (child, child_depth, child_parent, index)),
+                    .map(|child| (child, child_depth, child_parent)),
             );
         }
         rows
+    }
+
+    fn outline_container_parent(&self, node: NodeId) -> Option<NodeId> {
+        let container = self.nodes.get(&node)?.container?;
+        (container != node && self.nodes.get(&container).is_some_and(|n| n.in_focus_scope))
+            .then_some(container)
     }
 
     /// Returns ordered branch children of `parent` (`None` for branch roots).
@@ -502,8 +605,14 @@ impl CanvasView {
 
     pub(super) fn recompute_visibility_and_folds<S: GraphSource + ?Sized>(&mut self, source: &S) {
         self.touch_scene();
+        let cross_axis = !self.collapsed_containers.is_empty();
         let mut changed = FxHashSet::default();
         self.rebuild_hierarchy_and_visibility(&mut changed);
+        if cross_axis || !self.collapsed_containers.is_empty() {
+            changed.extend(self.nodes.iter().filter_map(|(&id, node)| {
+                (node.visibility_block.is_some() || node.container_block.is_some()).then_some(id)
+            }));
+        }
         self.refresh_visibility_edges(source, changed);
     }
 
@@ -625,15 +734,54 @@ impl CanvasView {
         let prev_vis: FxHashMap<_, _> = self
             .nodes
             .iter()
-            .map(|(&id, n)| (id, (n.effectively_visible, n.visibility_block)))
+            .map(|(&id, node)| {
+                (
+                    id,
+                    (
+                        node.effectively_visible,
+                        node.visibility_block,
+                        node.container_block,
+                        node.in_focus_scope,
+                    ),
+                )
+            })
             .collect();
+        self.collapsed_containers = self
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| {
+                self.container_fold_override(id)
+                    .unwrap_or(node.doc_container_collapsed)
+                    .then_some(id)
+            })
+            .collect();
+        let rects: Vec<_> = self
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| {
+                let rect = if self.is_container_collapsed(id) {
+                    self.folded_rect(id, node.expanded_rect)
+                } else {
+                    node.expanded_rect
+                };
+                (rect != node.rect).then_some((id, rect))
+            })
+            .collect();
+        for (id, rect) in rects {
+            self.nodes.get_mut(&id).unwrap().rect = rect;
+            self.invalidate_node_ports(id);
+            changed_nodes.insert(id);
+        }
 
         for (&id, node) in &mut self.nodes {
             node.in_focus_scope = focus_set.as_ref().is_none_or(|s| s.contains(&id));
             node.effectively_visible = false;
             node.collapsed_descendant_count = 0;
             node.visibility_block = None;
+            node.container_block = None;
+            node.collapsed_member_count = 0;
         }
+        self.walk_container_visibility();
 
         // Top-down traversal from focus_root (if hoisted) or from top-level branch roots.
         let start_roots: Vec<NodeId> = if let Some(root) = self.focus_root {
@@ -651,15 +799,36 @@ impl CanvasView {
         self.outline_cycle_roots.clear();
         self.walk_branch_visibility(&mut stack, &mut visited);
         if self.focus_root.is_none() && visited.len() < self.nodes.len() {
-            self.outline_cycle_roots = self.find_branch_cycle_roots(&visited);
+            self.outline_cycle_roots =
+                self.find_cycle_roots(&visited, |_, node| node.hierarchy_parent());
             stack.extend(self.outline_cycle_roots.iter().rev().map(|&id| (id, None)));
             self.walk_branch_visibility(&mut stack, &mut visited);
+        }
+
+        let counts: Vec<_> = self
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| {
+                if !node.in_focus_scope || node.doc_hidden || self.is_view_hidden(id) {
+                    return None;
+                }
+                node.container_block
+                    .filter(|&container| self.is_node_effectively_visible(container))
+            })
+            .collect();
+        for id in counts {
+            self.nodes.get_mut(&id).unwrap().collapsed_member_count += 1;
         }
 
         // Sync spatial index & collect changed visibility nodes.
         self.effectively_visible_nodes = 0;
         for (&id, node) in &self.nodes {
-            let now = (node.effectively_visible, node.visibility_block);
+            let now = (
+                node.effectively_visible,
+                node.visibility_block,
+                node.container_block,
+                node.in_focus_scope,
+            );
             if prev_vis.get(&id).copied() != Some(now) {
                 changed_nodes.insert(id);
             }
@@ -700,13 +869,63 @@ impl CanvasView {
         }
     }
 
-    fn find_branch_cycle_roots(&self, reached: &FxHashSet<NodeId>) -> Vec<NodeId> {
+    fn walk_container_visibility(&mut self) {
+        if self.collapsed_containers.is_empty() {
+            return;
+        }
+        let container_parent = |id, node: &InternalNode| {
+            node.container
+                .filter(|parent| *parent != id && self.nodes.contains_key(parent))
+        };
+        let mut stack = self
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| container_parent(id, node).is_none().then_some((id, None)))
+            .collect::<Vec<_>>();
+        let mut visited = FxHashSet::default();
+        self.walk_container_roots(&mut stack, &mut visited);
+        if visited.len() < self.nodes.len() {
+            let roots = self.find_cycle_roots(&visited, |_, node| node.container);
+            stack.extend(roots.into_iter().map(|id| (id, None)));
+            self.walk_container_roots(&mut stack, &mut visited);
+        }
+    }
+
+    fn walk_container_roots(
+        &mut self,
+        stack: &mut Vec<(NodeId, Option<NodeId>)>,
+        visited: &mut FxHashSet<NodeId>,
+    ) {
+        while let Some((id, inherited)) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let collapsed = self.is_container_collapsed(id);
+            let node = self.nodes.get_mut(&id).unwrap();
+            node.container_block = inherited.filter(|_| node.in_focus_scope);
+            let next = inherited.or_else(|| (node.in_focus_scope && collapsed).then_some(id));
+            stack.extend(
+                self.container_children(id)
+                    .iter()
+                    .map(|&child| (child, next)),
+            );
+        }
+    }
+
+    fn find_cycle_roots(
+        &self,
+        reached: &FxHashSet<NodeId>,
+        parent: impl Fn(NodeId, &InternalNode) -> Option<NodeId>,
+    ) -> Vec<NodeId> {
         let mut roots = Vec::new();
         let mut path = Vec::new();
         let mut positions = FxHashMap::default();
         for &start in self.nodes.keys().filter(|id| !reached.contains(*id)) {
             let mut cursor = Some(start);
-            while let Some(id) = cursor.filter(|id| !reached.contains(id)) {
+            while let Some((id, node)) = cursor
+                .filter(|id| !reached.contains(id))
+                .and_then(|id| self.nodes.get(&id).map(|node| (id, node)))
+            {
                 match positions.entry(id) {
                     Entry::Occupied(entry) => {
                         let &(path_start, index) = entry.get();
@@ -720,10 +939,7 @@ impl CanvasView {
                         path.push(id);
                     }
                 }
-                cursor = self
-                    .nodes
-                    .get(&id)
-                    .and_then(super::InternalNode::hierarchy_parent);
+                cursor = parent(id, node);
             }
             path.clear();
         }

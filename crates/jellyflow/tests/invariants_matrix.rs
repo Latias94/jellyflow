@@ -14,6 +14,63 @@ use rustc_hash::FxHashMap;
 
 const VIEW: ViewSize = ViewSize::new(1000.0, 700.0);
 
+#[test]
+fn text_ownership_matrix_preserves_read_selection_canvas_commands() {
+    let command = ModifiersState::new(false, false, false, false, true);
+    for external_editor in [false, true] {
+        for (key, modifiers, delta, consumed, clears) in [
+            (LogicalKey::Char('c'), command, 0, false, false),
+            (LogicalKey::Char('x'), command, 0, false, false),
+            (LogicalKey::Escape, ModifiersState::default(), 0, true, true),
+            (
+                LogicalKey::Delete,
+                ModifiersState::default(),
+                -1,
+                true,
+                true,
+            ),
+            (LogicalKey::Char('v'), command, 1, true, true),
+            (LogicalKey::Char('a'), command, 0, true, true),
+        ] {
+            let mut graph = Graph::<()>::new();
+            let node = graph.add_node(Node::new("card", CanvasPoint::new(100.0, 100.0), ()));
+            graph.add_node(Node::new("card", CanvasPoint::new(300.0, 100.0), ()));
+            let mut store = GraphStore::new(graph);
+            assert!(store.copy_to_clipboard([node]));
+            let mut engine = CanvasEngine::default();
+            engine.select_node(&store, Some(node));
+            engine.set_external_text_editing(external_editor);
+            let mut context = InputContext::default();
+            context.has_keyboard_focus = true;
+            context.has_text_selection = true;
+            let effects = engine.dispatch(
+                &mut store,
+                CanvasInput::Key(KeySample::new(key, modifiers)),
+                context,
+            );
+            assert_eq!(
+                effects.consumed,
+                consumed && !external_editor,
+                "{key:?}, {external_editor}"
+            );
+            assert_eq!(
+                effects.clear_text_selection,
+                clears && !external_editor,
+                "{key:?}, {external_editor}"
+            );
+            let expected_count =
+                2_usize.saturating_add_signed(if external_editor { 0 } else { delta });
+            assert_eq!(store.graph().nodes.len(), expected_count);
+            if key == LogicalKey::Char('a') {
+                assert_eq!(
+                    engine.view().selection().nodes.len(),
+                    if external_editor { 1 } else { 2 }
+                );
+            }
+        }
+    }
+}
+
 fn frame_with_hits<N, E, P>(
     engine: &mut CanvasEngine,
     store: &GraphStore<N, E, P>,

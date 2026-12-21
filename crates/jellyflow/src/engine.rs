@@ -13,11 +13,11 @@ use rustc_hash::FxHashMap;
 use crate::interaction::CanvasController;
 use crate::view::LiveGeometry;
 use crate::{
-    CanvasEffects, CanvasPoint, CanvasProfile, CanvasView, EmphasisMode, GraphCommandTarget,
-    GraphId, GraphPolicy, GraphRevisions, GraphSource, HitPlan, InteractionPresentation,
-    LayoutAnimator, LayoutSnapshot, MiniMapProjection, NodeId, NodeLod, PointerButton,
-    PointerSample, PortId, SceneSettings, Selection, SelectionMode, ToolMode, ViewRect, ViewSize,
-    ViewState, ViewportAnimator, ViewportHistory,
+    CanvasEffects, CanvasPoint, CanvasProfile, CanvasSize, CanvasView, EmphasisMode,
+    GraphCommandTarget, GraphId, GraphPolicy, GraphRevisions, GraphSource, HitPlan,
+    InteractionPresentation, LayoutAnimator, LayoutSnapshot, MiniMapProjection, NodeId, NodeLod,
+    PointerButton, PointerSample, PortId, SceneSettings, Selection, SelectionMode, ToolMode,
+    ViewRect, ViewSize, ViewState, ViewportAnimator, ViewportHistory,
 };
 
 use self::clicks::ClickTracker;
@@ -32,6 +32,12 @@ enum CameraGestureOwner {
 #[derive(Debug, Clone, Copy)]
 enum HeldPointer {
     Gesture(PointerButton),
+    CustomPrimary {
+        doc: crate::DocumentKey,
+        last_view: crate::ViewPoint,
+        last_canvas: CanvasPoint,
+        modifiers: crate::ModifiersState,
+    },
     Adornment {
         node: NodeId,
         slot: u32,
@@ -58,6 +64,7 @@ impl HeldPointer {
             Self::Gesture(button) => button,
             Self::RightClickOrPan(_) => PointerButton::Right,
             Self::Adornment { .. }
+            | Self::CustomPrimary { .. }
             | Self::Branch { .. }
             | Self::Click { .. }
             | Self::MiniMap(_) => PointerButton::Left,
@@ -144,7 +151,9 @@ pub struct CanvasEngine {
     // Retain the legacy input panel for stationary modifier updates and auto-pan ticks.
     last_sample: Option<(PointerSample, Option<ViewRect>)>,
     release_pending: bool,
+    pending_events: Vec<crate::CanvasEvent>,
     space_held: bool,
+    external_text_editing: bool,
     edit: Option<EditState>,
     clicks: ClickTracker,
     animator: ViewportAnimator,
@@ -196,6 +205,7 @@ impl CanvasEngine {
         view.set_parallel_edge_spacing(profile.scene.parallel_edge_spacing);
         view.set_min_node_hit_size(profile.scene.min_node_hit_size_px);
         view.set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
+        view.set_collapsed_container_sizing(profile.scene.collapsed_container_sizing);
         Self {
             view,
             controller: CanvasController::new(profile),
@@ -212,7 +222,9 @@ impl CanvasEngine {
             pointer: None,
             last_sample: None,
             release_pending: false,
+            pending_events: Vec::new(),
             space_held: false,
+            external_text_editing: false,
             edit: None,
             clicks: ClickTracker::default(),
             animator: ViewportAnimator::default(),
@@ -267,6 +279,8 @@ impl CanvasEngine {
                 .set_parallel_edge_spacing(scene.parallel_edge_spacing);
             self.view
                 .set_min_measured_port_hit_size(scene.min_measured_port_hit_size_px);
+            self.view
+                .set_collapsed_container_sizing(scene.collapsed_container_sizing);
             self.invalidate_frame();
         }
     }
@@ -288,24 +302,92 @@ impl CanvasEngine {
         }
     }
 
+    /// Updates safe-area insets in place without cancelling active camera motion or gestures.
+    pub fn set_safe_insets(&mut self, insets: crate::ViewInsets) -> bool {
+        let insets = insets.sanitized();
+        if self.controller.profile.camera.safe_insets == insets {
+            return false;
+        }
+        self.controller.profile.camera.safe_insets = insets;
+        self.occluder_rev = self.occluder_rev.wrapping_add(1);
+        self.invalidate_frame();
+        true
+    }
+
+    /// Updates input bindings in place without cancelling active animations or pointer gestures.
+    pub fn set_input_bindings(&mut self, bindings: crate::InputBindings) -> bool {
+        if self.controller.profile.bindings == bindings {
+            return false;
+        }
+        self.controller.profile.bindings = bindings;
+        self.space_held &= bindings.space_left_pan;
+        true
+    }
+
+    /// Updates context-menu enablement in place without cancelling active animations or gestures.
+    pub fn set_context_menu_enabled(&mut self, enabled: bool) -> bool {
+        if self.controller.profile.bindings.context_menu == enabled {
+            return false;
+        }
+        self.controller.profile.bindings.context_menu = enabled;
+        true
+    }
+
+    /// Updates grid snap in place without cancelling active animations or pointer gestures.
+    pub fn set_grid_snap(&mut self, snap: Option<CanvasSize>) -> bool {
+        if self.controller.profile.gestures.grid_snap == snap {
+            return false;
+        }
+        self.controller.profile.gestures.grid_snap = snap;
+        true
+    }
+
+    /// Updates alignment snap tolerance in place without cancelling active animations or gestures.
+    pub fn set_alignment_snap(&mut self, tolerance_px: Option<f32>) -> bool {
+        if self.controller.profile.gestures.alignment_snap_px == tolerance_px {
+            return false;
+        }
+        self.controller.profile.gestures.alignment_snap_px = tolerance_px;
+        true
+    }
+
+    /// Toggles interactive edge bend handles in place without cancelling active animations or gestures.
+    pub fn set_show_bend_handles(&mut self, show: bool) -> bool {
+        if self.controller.profile.scene.show_bend_handles == show {
+            return false;
+        }
+        self.controller.profile.scene.show_bend_handles = show;
+        self.view.clear_drop_labels();
+        self.hit_stamp = None;
+        self.invalidate_frame();
+        true
+    }
+
     /// Rebuild transient scene and gesture state for a new profile. The next sync
     /// rebuilds geometry using the retained document-local view state.
     pub fn reset_profile_preserving_view(&mut self, profile: CanvasProfile) {
+        self.cancel_gesture();
         let mut fresh = Self::new(profile);
         fresh.document = self.document;
         fresh.viewport_size = self.viewport_size;
         fresh.frame_rev = self.frame_rev;
         fresh.occluder_rev = self.occluder_rev.wrapping_add(1);
         fresh.controller.tool_mode = self.tool_mode();
+        fresh.external_text_editing = self.external_text_editing;
+        fresh.release_pending = self.release_pending;
+        fresh.pending_events = std::mem::take(&mut self.pending_events);
         fresh.view.inherit_state(&mut self.view);
-        fresh.view.viewport = profile
-            .camera
+        fresh.view.viewport = fresh
+            .camera_settings(fresh.viewport_size)
             .constrain(self.viewport())
             .unwrap_or(fresh.viewport());
         *self = fresh;
     }
 
     pub fn set_profile(&mut self, profile: CanvasProfile) -> CanvasEffects {
+        if *self.profile() == profile {
+            return self.finish_effects(CanvasEffects::default());
+        }
         let mut effects = self.cancel_gesture();
         self.space_held = false;
         self.hit_stamp = None;
@@ -322,6 +404,8 @@ impl CanvasEngine {
             .set_parallel_edge_spacing(profile.scene.parallel_edge_spacing);
         self.view
             .set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
+        self.view
+            .set_collapsed_container_sizing(profile.scene.collapsed_container_sizing);
         self.animator.cancel();
         effects.events.extend(
             self.update_viewport(self.viewport(), crate::ChangeOrigin::Programmatic)
@@ -358,6 +442,31 @@ impl CanvasEngine {
     #[must_use]
     pub const fn document_key(&self) -> Option<crate::DocumentKey> {
         self.document
+    }
+
+    /// Reserves keyboard and clipboard input for a host text editor.
+    pub fn set_external_text_editing(&mut self, active: bool) -> CanvasEffects {
+        self.external_text_editing = active;
+        let mut effects = CanvasEffects::default();
+        if active {
+            effects.redraw = std::mem::take(&mut self.space_held);
+            if matches!(self.pointer, Some(HeldPointer::CustomPrimary { .. })) {
+                let redraw = effects.redraw;
+                effects = self.cancel_gesture();
+                effects.redraw |= redraw;
+            }
+        }
+        self.finish_effects(effects)
+    }
+
+    #[must_use]
+    pub const fn is_external_text_editing(&self) -> bool {
+        self.external_text_editing
+    }
+
+    #[must_use]
+    pub const fn is_text_editing(&self) -> bool {
+        self.external_text_editing || self.edit.is_some()
     }
 
     #[must_use]
@@ -469,6 +578,8 @@ impl CanvasEngine {
         let stamp = DocumentStamp::from_source(source);
         if self.document != Some(stamp.key) {
             self.spatial_stamp = None;
+            self.pending_events
+                .retain(|event| matches!(event, crate::CanvasEvent::CustomPointer(_)));
             self.cancel_gesture();
             self.controller.on_pointer_leave();
             self.animator.cancel();
@@ -589,10 +700,27 @@ impl CanvasEngine {
         }
     }
 
-    fn set_viewport_size(&mut self, size: ViewSize) {
+    pub fn set_viewport_size(&mut self, size: ViewSize) {
         if size.is_positive_finite() && size != self.viewport_size {
             self.text_surface = None;
             self.viewport_size = size;
+            if let Some((sample, _)) = &mut self.last_sample {
+                sample.viewport_size = size;
+            }
+            let camera = self.camera_settings(size);
+            let before = self.viewport();
+            self.animator.reconstrain(before, camera.constraints);
+            if let Some(next) = camera.constrain(before)
+                && next != before
+            {
+                self.view.viewport = next;
+                self.drop_probe_dirty = true;
+                self.pending_events
+                    .push(crate::CanvasEvent::ViewportChanged {
+                        viewport: next,
+                        origin: crate::ChangeOrigin::Programmatic,
+                    });
+            }
             self.view.clear_drop_labels();
             self.invalidate_frame();
         }
@@ -719,9 +847,11 @@ impl CanvasEngine {
 
     pub fn set_selection<S: GraphSource + ?Sized>(&mut self, source: &S, selection: Selection) {
         self.sync(source);
-        if self.view.selection != selection {
-            self.hit_stamp = None;
+        if self.view.selection == selection {
+            return;
         }
+        self.hit_stamp = None;
+        self.view.clear_drop_labels();
         self.view.selection = selection;
         self.view.prune_structural_selection();
         self.invalidate_frame();
@@ -744,8 +874,7 @@ impl CanvasEngine {
         self.camera_preview_start = None;
         self.peek_restore = None;
         state.viewport = self
-            .profile()
-            .camera
+            .camera_settings(self.viewport_size)
             .constrain(state.viewport)
             .unwrap_or(before);
         self.hit_stamp = None;
@@ -931,16 +1060,52 @@ impl CanvasEngine {
     }
 
     #[must_use]
-    pub fn capture_layout_snapshot<S: GraphSource + ?Sized>(
-        &self,
-        source: &S,
-    ) -> FxHashMap<NodeId, CanvasPoint> {
+    pub fn capture_layout_snapshot<S: GraphSource + ?Sized>(&self, source: &S) -> LayoutSnapshot {
         if self.document != Some(source.document_key()) {
-            return LayoutAnimator::default().capture_positions(source);
+            return self.capture_layout_position_snapshot(source);
         }
         let mut positions = self.layout_animator.capture_positions(source);
         self.apply_resting_positions(&mut positions);
-        positions
+        LayoutSnapshot::new(positions, Default::default()).with_document_key(source.document_key())
+    }
+
+    #[must_use]
+    pub fn capture_layout_position_snapshot<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> LayoutSnapshot {
+        if self.document != Some(source.document_key()) {
+            let positions = LayoutAnimator::default().capture_positions(source);
+            return LayoutSnapshot::new(positions, Default::default())
+                .with_document_key(source.document_key());
+        }
+        let mut positions = self.layout_animator.capture_positions(source);
+        self.apply_resting_positions(&mut positions);
+        for &id in self.view.draw_order() {
+            if let Some(rect) = self.live_node_rect(id)
+                && let Some(facts) = source.node(id)
+            {
+                let rect = if self.view.is_container_collapsed(id) {
+                    crate::CanvasRect::new(
+                        rect.origin,
+                        self.view
+                            .expanded_node_rect(id)
+                            .map_or(rect.size, |rect| rect.size),
+                    )
+                } else {
+                    rect
+                };
+                let origin = crate::model::normalized_origin(facts.origin);
+                positions.insert(
+                    id,
+                    CanvasPoint::new(
+                        rect.left() + rect.size.width * origin.0,
+                        rect.top() + rect.size.height * origin.1,
+                    ),
+                );
+            }
+        }
+        LayoutSnapshot::new(positions, Default::default()).with_document_key(source.document_key())
     }
 
     fn apply_resting_positions(&self, positions: &mut FxHashMap<NodeId, CanvasPoint>) {
@@ -962,23 +1127,40 @@ impl CanvasEngine {
         source: &S,
     ) -> LayoutSnapshot {
         if self.document != Some(source.document_key()) {
-            return LayoutAnimator::default().capture_snapshot(source, None);
+            let mut view = CanvasView::new();
+            view.set_collapsed_container_sizing(self.profile().scene.collapsed_container_sizing);
+            view.sync_graph(source);
+            return LayoutAnimator::default().capture_snapshot(source, Some(&view));
         }
-        let mut snapshot = self
-            .layout_animator
-            .capture_snapshot(source, Some(&self.view));
-        self.apply_resting_positions(&mut snapshot.positions);
+        let mut snapshot = self.capture_layout_position_snapshot(source);
+        source.for_each_node(&mut |node| {
+            if let Some(rect) = self
+                .live_node_rect(node.id)
+                .or_else(|| self.view.node_rect(source, node.id))
+            {
+                snapshot.sizes.insert(node.id, rect.size);
+            }
+        });
         snapshot
     }
 
-    pub fn animate_layout_from<S: GraphSource + ?Sized>(
+    pub fn animate_layout_from<
+        S: GraphSource + ?Sized,
+        B: crate::animation::LayoutPositionSource + ?Sized,
+    >(
         &mut self,
-        before: &FxHashMap<NodeId, CanvasPoint>,
+        before: &B,
         source: &S,
     ) -> bool {
+        if before
+            .document_key()
+            .is_some_and(|document| document != source.document_key())
+        {
+            return false;
+        }
         self.sync(source);
         let mut active = false;
-        for (&id, &from) in before {
+        for (&id, &from) in before.positions() {
             if let Some(to) = self.view.view_resting_pos(id) {
                 active |= self.layout_animator.animate_node(id, from, to);
             }
@@ -995,9 +1177,15 @@ impl CanvasEngine {
         before: &LayoutSnapshot,
         source: &S,
     ) -> bool {
-        let mut active = self.animate_layout_from(&before.positions, source);
+        if before
+            .document_key()
+            .is_some_and(|document| document != source.document_key())
+        {
+            return false;
+        }
+        let mut active = self.animate_layout_from(before, source);
         for (&id, &from) in &before.sizes {
-            if let Some(to) = source.node(id).and_then(|node| node.sizing.explicit_size()) {
+            if let Some(to) = self.view.node_rect(source, id).map(|rect| rect.size) {
                 active |= self.layout_animator.animate_size(id, from, to);
             }
         }

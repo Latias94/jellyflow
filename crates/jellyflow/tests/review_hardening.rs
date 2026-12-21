@@ -654,10 +654,14 @@ fn reveal_uses_current_geometry_and_rejects_camera_or_layout_changes() {
     profile.camera.safe_insets = ViewInsets::new(0., 100., 0., 0.);
     e.set_profile(profile);
     assert!(!e.is_reveal_plan_fresh(&s, &p));
-    assert!(e.animate_layout_from(
-        &[(n, CanvasPoint::new(2000., 50.))].into_iter().collect(),
-        &s
-    ));
+    assert!(
+        e.animate_layout_from(
+            &[(n, CanvasPoint::new(2000., 50.))]
+                .into_iter()
+                .collect::<rustc_hash::FxHashMap<_, _>>(),
+            &s
+        )
+    );
     let p = e.plan_reveal(&s, target, SIZE, Default::default()).unwrap();
     let mut settled = e.clone();
     settled.set_reduce_motion(true);

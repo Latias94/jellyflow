@@ -54,6 +54,11 @@ impl CanvasPoint {
     pub fn distance_to(self, other: Self) -> f32 {
         (other.x - self.x).hypot(other.y - self.y)
     }
+
+    #[must_use]
+    pub fn to_view_point(self, transform: ViewportTransform) -> Option<ViewPoint> {
+        transform.screen_point_for_canvas(self)
+    }
 }
 
 impl std::ops::Add for CanvasPoint {
@@ -99,6 +104,15 @@ impl CanvasSize {
     #[must_use]
     pub fn is_positive_finite(self) -> bool {
         self.is_finite() && self.width > 0.0 && self.height > 0.0
+    }
+
+    #[must_use]
+    pub fn to_view_size(self, zoom: f32) -> Option<ViewSize> {
+        if !self.is_positive_finite() || !zoom.is_finite() || zoom <= 0.0 {
+            return None;
+        }
+        let size = ViewSize::new(self.width * zoom, self.height * zoom);
+        size.is_positive_finite().then_some(size)
     }
 }
 
@@ -213,6 +227,60 @@ impl CanvasRect {
             && a_max.x >= other.origin.x
             && self.origin.y <= b_max.y
             && a_max.y >= other.origin.y
+    }
+
+    /// Returns the shared area when it has positive extent on both axes.
+    #[must_use]
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        if !self.is_positive_finite() || !other.is_positive_finite() {
+            return None;
+        }
+        let origin = CanvasPoint::new(self.left().max(other.left()), self.top().max(other.top()));
+        let size = CanvasSize::new(
+            self.right().min(other.right()) - origin.x,
+            self.bottom().min(other.bottom()) - origin.y,
+        );
+        let rect = Self::new(origin, size);
+        rect.is_positive_finite().then_some(rect)
+    }
+
+    /// Insets every edge by the same nonnegative distance.
+    #[must_use]
+    pub fn inset(self, padding: f32) -> Option<Self> {
+        if !padding.is_finite() || padding < 0.0 || !self.is_positive_finite() {
+            return None;
+        }
+        let rect = Self::new(
+            self.origin + CanvasPoint::new(padding, padding),
+            CanvasSize::new(
+                self.size.width - 2.0 * padding,
+                self.size.height - 2.0 * padding,
+            ),
+        );
+        rect.is_positive_finite().then_some(rect)
+    }
+
+    #[must_use]
+    pub fn clamp_point(self, point: CanvasPoint) -> Option<CanvasPoint> {
+        if !self.is_finite() || !point.is_finite() {
+            return None;
+        }
+        Some(CanvasPoint::new(
+            point.x.clamp(self.left(), self.right()),
+            point.y.clamp(self.top(), self.bottom()),
+        ))
+    }
+
+    #[must_use]
+    pub fn to_view_rect(self, transform: ViewportTransform) -> Option<ViewRect> {
+        if !self.is_positive_finite() {
+            return None;
+        }
+        let rect = ViewRect::new(
+            self.origin.to_view_point(transform)?,
+            self.size.to_view_size(transform.zoom)?,
+        );
+        rect.is_positive_finite().then_some(rect)
     }
 
     /// Returns `true` when `other` lies completely within this rectangle (inclusive of edges).
@@ -421,6 +489,15 @@ impl ViewDelta {
     pub fn is_zero(self) -> bool {
         self.x == 0.0 && self.y == 0.0
     }
+
+    #[must_use]
+    pub fn to_canvas_delta(self, zoom: f32) -> Option<CanvasPoint> {
+        if !zoom.is_finite() || zoom <= 0.0 {
+            return None;
+        }
+        let delta = CanvasPoint::new(self.x / zoom, self.y / zoom);
+        delta.is_finite().then_some(delta)
+    }
 }
 
 /// A size in framework view-space logical pixels.
@@ -439,6 +516,15 @@ impl ViewSize {
     #[must_use]
     pub fn is_positive_finite(self) -> bool {
         self.width.is_finite() && self.height.is_finite() && self.width > 0.0 && self.height > 0.0
+    }
+
+    #[must_use]
+    pub fn to_canvas_size(self, zoom: f32) -> Option<CanvasSize> {
+        if !self.is_positive_finite() || !zoom.is_finite() || zoom <= 0.0 {
+            return None;
+        }
+        let size = CanvasSize::new(self.width / zoom, self.height / zoom);
+        size.is_positive_finite().then_some(size)
     }
 }
 
@@ -537,6 +623,57 @@ pub struct ViewRect {
 }
 
 impl ViewRect {
+    #[must_use]
+    pub const fn left(self) -> f32 {
+        self.origin.x
+    }
+
+    #[must_use]
+    pub const fn top(self) -> f32 {
+        self.origin.y
+    }
+
+    #[must_use]
+    pub fn right(self) -> f32 {
+        self.left() + self.size.width
+    }
+
+    #[must_use]
+    pub fn bottom(self) -> f32 {
+        self.top() + self.size.height
+    }
+
+    /// Returns the shared area when it has positive extent on both axes.
+    #[must_use]
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        if !self.is_positive_finite() || !other.is_positive_finite() {
+            return None;
+        }
+        let origin = ViewPoint::new(self.left().max(other.left()), self.top().max(other.top()));
+        let size = ViewSize::new(
+            self.right().min(other.right()) - origin.x,
+            self.bottom().min(other.bottom()) - origin.y,
+        );
+        let rect = Self::new(origin, size);
+        rect.is_positive_finite().then_some(rect)
+    }
+
+    /// Insets every edge by the same nonnegative distance in logical pixels.
+    #[must_use]
+    pub fn shrink(self, padding: f32) -> Option<Self> {
+        if !padding.is_finite() || padding < 0.0 || !self.is_positive_finite() {
+            return None;
+        }
+        let rect = Self::new(
+            ViewPoint::new(self.left() + padding, self.top() + padding),
+            ViewSize::new(
+                self.size.width - 2.0 * padding,
+                self.size.height - 2.0 * padding,
+            ),
+        );
+        rect.is_positive_finite().then_some(rect)
+    }
+
     /// Expand each axis around its center to at least the requested size. Ignore invalid
     /// minima and overflowing expansions per axis. Invalid input rectangles stay invalid.
     #[must_use]
@@ -646,10 +783,7 @@ impl ViewRect {
         }
         let rect = CanvasRect {
             origin: self.origin.to_canvas_point(transform)?,
-            size: CanvasSize {
-                width: self.size.width / transform.zoom,
-                height: self.size.height / transform.zoom,
-            },
+            size: self.size.to_canvas_size(transform.zoom)?,
         };
         rect.is_positive_finite().then_some(rect)
     }

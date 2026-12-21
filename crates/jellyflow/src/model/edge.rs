@@ -311,7 +311,14 @@ pub enum EdgeRoute {
         underline: bool,
     },
     /// Piecewise polyline connecting source, optional waypoints, and target.
-    Polyline,
+    Polyline {
+        #[serde(default, skip_serializing_if = "is_zero_f32")]
+        border_radius: f32,
+    },
+}
+
+fn is_zero_f32(value: &f32) -> bool {
+    *value == 0.0
 }
 
 const fn default_fork_spine_offset() -> f32 {
@@ -472,6 +479,16 @@ impl EdgeRoute {
     }
 
     #[must_use]
+    pub const fn polyline() -> Self {
+        Self::polyline_rounded(0.0)
+    }
+
+    #[must_use]
+    pub const fn polyline_rounded(border_radius: f32) -> Self {
+        Self::Polyline { border_radius }
+    }
+
+    #[must_use]
     pub const fn supports_bend_handle(self) -> bool {
         matches!(
             self,
@@ -497,14 +514,15 @@ impl EdgeRoute {
             Self::Straight
             | Self::MindmapBranch { .. }
             | Self::ForkSpine { .. }
-            | Self::Polyline => None,
+            | Self::Polyline { .. } => None,
         }
     }
 
     #[must_use]
     pub fn is_valid(self) -> bool {
         match self {
-            Self::Straight | Self::Polyline => true,
+            Self::Straight => true,
+            Self::Polyline { border_radius } => border_radius.is_finite() && border_radius >= 0.0,
             Self::Arc { curvature, center } => {
                 curvature.is_finite()
                     && curvature.abs() <= 4.0
