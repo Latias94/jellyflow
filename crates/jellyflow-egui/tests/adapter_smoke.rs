@@ -1,5 +1,6 @@
 mod mindmap;
 mod parity;
+mod recipes;
 mod styling;
 
 use egui::{

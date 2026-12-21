@@ -448,9 +448,9 @@ fn milestones_share_solved_ticks_and_only_cards_participate() {
         if let Some(parent) = n.container {
             assert!(bounds(&graph.nodes[&parent]).contains_rect(bounds(n)));
             let year = n.data.detail.parse::<f64>().unwrap();
-            assert!(
-                (axis.coord_for_time(year).unwrap() - bounds(n).center().unwrap().x).abs() < 0.01
-            );
+            let coord = axis.coord_for_time(year).unwrap();
+            assert!((coord - bounds(n).left()).abs() < 0.01);
+            assert!((axis.time_for_coord(coord).unwrap() - year).abs() < 1e-6);
         } else {
             assert_eq!(bounds(n), axis.lanes[n.sibling_order as usize].rect);
         }

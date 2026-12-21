@@ -62,7 +62,7 @@ impl CanvasMode {
         // The 34% and 18% demo states must cross the descending hysteresis thresholds.
         profile.scene.compact_zoom = Some(0.39);
         profile.scene.overview_zoom = Some(0.23);
-        profile.drop.orientation = theme.skeleton.default_layout;
+        profile.drop.orientation = theme.layout().branch_layout_mode();
         profile
     }
 }

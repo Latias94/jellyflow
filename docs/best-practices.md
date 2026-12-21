@@ -247,7 +247,7 @@ let mut draw_node = |ui: &mut egui::Ui, store: &GraphStore<MyCard>, nc: &mut Nod
     }
     // Full LOD card rendering:
     let (rect, _) = ui.allocate_exact_size(nc.rect.size(), egui::Sense::hover());
-    let btn = ui.interact(button_rect, ui.id().with(("fold", nc.id())), egui::Sense::click())
+    let btn = ui.interact(button_rect, ui.scope_id().with(("fold", nc.id())), egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     nc.nodrag_response(&btn); // Prevents starting a card drag while keeping Space-pan/Lasso working
 

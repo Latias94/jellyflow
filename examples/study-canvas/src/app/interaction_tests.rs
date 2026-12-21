@@ -572,7 +572,7 @@ fn skeleton_directions_and_palette_change_are_independent() {
         (BranchLayoutMode::Bilateral, ActiveLayout::Bilateral),
         (BranchLayoutMode::TopDown, ActiveLayout::TopDown),
     ] {
-        preset.theme.skeleton.default_layout = mode;
+        preset.theme.skeleton.layout = jellyflow_mindmap::MindmapLayout::from_branch_mode(mode);
         layout.set_preset(&preset);
         assert_eq!(layout.mode, expected);
         assert_eq!(

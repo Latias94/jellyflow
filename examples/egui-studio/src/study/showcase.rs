@@ -108,7 +108,7 @@ fn prepare(scene: &mut StudyScene, ui: &Ui) {
             &scene.theme,
             &store,
             node.id,
-            scene.policy().default_layout,
+            scene.policy().layout.branch_layout_mode(),
         );
         let has_children = store
             .graph()

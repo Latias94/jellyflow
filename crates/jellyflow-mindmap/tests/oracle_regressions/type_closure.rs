@@ -156,3 +156,114 @@ fn assert_local_layout_precedence(theme: &MindmapTheme) {
                 .applies_underline_at(2, true)
     );
 }
+
+#[test]
+fn best_practices_mindmap_recipes_compile_and_run() {
+    use jellyflow::{CanvasEngine, RevealOptions, RevealTarget, ViewSize, ViewportTransition};
+    use jellyflow_mindmap::{
+        CompactionOptions, PendingNodeSpec, RevealReturnStack, apply_mindmap_command,
+        begin_peek_reveal_compacted, end_peek_reveal_compacted, reveal_node_compacted_with_options,
+        sync_and_animate_from_snapshot, toggle_fold_compacted,
+    };
+
+    let mut store = GraphStore::new(graph([
+        card(1, 0, Auto),
+        card(2, 1, Right),
+        card(3, 2, Right),
+    ]));
+    let policy = MindmapPolicy::default()
+        .with_layout(MindmapLayout::Right)
+        .with_reflow(ReflowPolicy::LocalSlackFirst);
+    let mut scratch = LayoutScratch::default();
+
+    let inserted = NodeId::new();
+    let command = MindmapCommand::InsertChild {
+        parent: id(2),
+        new_node: PendingNodeSpec::new(inserted, policy.default_card_size),
+        side: None,
+    };
+    apply_mindmap_command(
+        &mut store,
+        &policy,
+        &LayoutGeometry::default(),
+        &mut scratch,
+        &command,
+        |_| Node::new("topic", CanvasPoint::default(), ()),
+    )
+    .unwrap();
+
+    let theme = MindmapTheme::organic_underline_light();
+    let mut profile = CanvasProfile::mindmap();
+    profile.scene.structural_connectors = theme.structural_connector_mode();
+    policy.sync_profile(&mut profile);
+    let mut engine = CanvasEngine::new(profile);
+    engine.sync(&store);
+    let _ = engine.fit_view(&store, ViewSize::new(960.0, 640.0), 32.0, None);
+
+    let compaction = CompactionOptions::new(true).with_preserve_measured_roots(true);
+    assert!(
+        toggle_fold_compacted(
+            &store,
+            &mut engine,
+            &policy,
+            &mut scratch,
+            id(2),
+            compaction
+        )
+        .unwrap()
+    );
+    assert!(engine.view().is_collapsed(id(2)));
+
+    let before = engine.capture_layout_rect_snapshot(&store);
+    engine.sync(&store);
+    let _ =
+        sync_and_animate_from_snapshot(&store, &mut engine, &policy, &mut scratch, &before, true)
+            .unwrap();
+
+    let _ = begin_peek_reveal_compacted(
+        &store,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        RevealTarget::Node(id(3)),
+        RevealOptions::default().with_restore_selection(true),
+        compaction,
+        Some(ViewportTransition::FAST),
+    )
+    .unwrap();
+    let _ = end_peek_reveal_compacted(
+        &store,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        compaction,
+        Some(ViewportTransition::FAST),
+    )
+    .unwrap();
+
+    let mut return_stack = RevealReturnStack::default();
+    if let Some((plan, _effects)) = reveal_node_compacted_with_options(
+        &store,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        id(3),
+        RevealOptions::default(),
+        compaction,
+        Some(ViewportTransition::FAST),
+    )
+    .unwrap()
+    {
+        return_stack.push_merged(plan.restore);
+        let _ = return_stack
+            .pop_and_restore_with_options(
+                &store,
+                &mut engine,
+                &policy,
+                &mut scratch,
+                compaction,
+                Some(ViewportTransition::FAST),
+            )
+            .unwrap();
+    }
+}

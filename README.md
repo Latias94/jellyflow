@@ -33,7 +33,7 @@ Every diagram paradigm below ships as a **self-contained, runnable reference mod
 
 - **Tri-axis orthogonal topology.** Ordered branch hierarchies, spatial containers, and conceptual reference links remain completely independent—no tree cycles, no dummy layout nodes, and no collapsed cross-links silently vanishing.
 - **Unrestricted visual styling freedom.** Paint custom world-space layers (`CanvasPaintLayer::{BehindBackdrop, AboveBackdrop, AboveForeground}`), fan parallel edges with `EdgeRoute::Arc` + `parallel_edge_spacing`, drag `BendHandle` to reshape `Bezier` / `Arc` / `SmoothStep` curves 1:1 (double-click resets, labels clear automatically), keep mindmap cross-links hairpin-free with `NodeConnectAnchorMode::AutoByKind`, attach multiple labels (`Edge::extra_labels`) with same-frame `with_label_knockout` (keeping grid patterns visible behind frameless text while gradients and dashes stay continuous), mount border-straddling `NodeAdornment`s with `hovered_adornment_slot` feedback, and wrap organic clusters in live-morphing `RoundedHull`s. Both adapters share single-source core `EdgeVisualRole`, `EdgeStrokeInterval`, analytic-tangent `MarkerPose`, ribbon-join, and `GridOctave::axis_ticks` geometry.
-- **First-class layout solvers per diagram.** Pack variable-height trees in `O(N)` with `FlexTree` (`Bilateral`, `Right`, `Left`, `TopDown`, rounded-rail `IndentOutline`) and zero-drift `ReflowAnchorPolicy::LocalSlackFirst`, arrange 360° `BranchLayoutMode::Radial` trees with automatic underline/bracket adaptation, solve automatic collision-free swimlane timelines with `LayoutAlgorithm::Timeline` (`Linear` or `Compressed` scales, sub-tracks, undated buckets, and `TimelineGeometry` coordinate transforms), or route compound DAGs with `Shoal 0.13.1` label clearance.
+- **First-class layout solvers per diagram.** Pack variable-height trees in `O(N)` with `FlexTree` (`Bilateral`, `Right`, `Left`, `TopDown`, rounded-rail `IndentOutline`) and zero-drift `ReflowPolicy::LocalSlackFirst`, arrange 360° `BranchLayoutMode::Radial` trees with automatic underline/bracket adaptation, solve automatic collision-free swimlane timelines with `LayoutAlgorithm::Timeline` (`Linear` or `Compressed` scales, sub-tracks, undated buckets, and strictly monotonic `TimelineGeometry` coordinate transforms), or route compound DAGs with `Shoal 0.13.1` label clearance.
 - **Fluid, non-disruptive desktop interactions.** Attach excerpts onto authored relation edges or specific label slots via `EdgeDropMode` + `DropIntent::AttachToEdge`, group freeform cards into structured trees with `MindmapCommand::WrapSelection` (`0.0 px` drift on unselected cards), preview search/outline hits transiently with `PeekReveal` without polluting `ViewportHistory`, guard stale reveals via truthful `RevealOutcome` + `apply_reveal_checked`, separate card dragging from text copying with `TextDragPolicy::SelectWhenSelected`, lock edited cards on screen via `compensate_world_shift`, and protect inline drafts with `EditSession<T>`.
 - **Same-frame two-phase measurement, `CanvasPart` picking & accessible hit targets.** Measure wrapped cards, typed ports, and multi-anchor edge labels in Phase A/B, publish exact hit rects atomically with configurable logical minimum hit sizes (`FrameHits::push_*_with_min_hit` / `CanvasAppearance::with_min_hit_size`), and disambiguate clicks via `CanvasPart` + `HitDetail`—zero 1-frame lag, zero missed clicks on small fold buttons or narrow pills.
 - **Lazy edge routing, safety & zero-idle ticks.** Two-stage coarse-indexed edge routing cuts 5,000-node / 9,850-edge cold first-frame route solves by **98.8%** (`9,850 → 119` routes). All headless crates enforce `#![forbid(unsafe_code)]`, compile cleanly on `wasm32-unknown-unknown` (including `--no-default-features`), accept host-supplied `dt_secs`, and stop ticking completely once motion settles.
@@ -141,7 +141,7 @@ Use `jellyflow`, `jellyflow-layout`, and `jellyflow-mindmap`. Structural connect
 use jellyflow::{CanvasEngine, CanvasPoint, CanvasProfile, Graph, GraphStore, Node, NodeId};
 use jellyflow_layout::{LayoutGeometry, LayoutScratch};
 use jellyflow_mindmap::{
-    MindmapCommand, MindmapPolicy, MindmapTheme, PendingNodeSpec, ReflowAnchorPolicy,
+    MindmapCommand, MindmapPolicy, MindmapTheme, PendingNodeSpec, ReflowPolicy,
     apply_mindmap_command,
 };
 
@@ -149,8 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::<&str>::new();
     let root = graph.add_node(Node::new("topic", CanvasPoint::default(), "Research"));
     let mut store = GraphStore::new(graph);
-    let mut policy = MindmapPolicy::default();
-    policy.reflow_anchor = ReflowAnchorPolicy::LocalSlackFirst;
+    let policy = MindmapPolicy::default().with_reflow(ReflowPolicy::LocalSlackFirst);
 
     let command = MindmapCommand::InsertChild {
         parent: root,

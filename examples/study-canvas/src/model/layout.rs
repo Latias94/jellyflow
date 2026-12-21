@@ -9,7 +9,7 @@ use jellyflow_layout::{
     LayoutGeometry, LayoutRequest, LayoutScope, LayoutSpacing, RadialOptions, ShoalOptions,
     TreeForestPolicy, TreeMode, TreeOptions, fit_containers, layout,
 };
-use jellyflow_mindmap::{MindmapLayoutStrategy, MindmapPolicy};
+use jellyflow_mindmap::{MindmapLayout, MindmapPolicy};
 
 use super::{StudyGraph, StudyPreset};
 
@@ -53,10 +53,14 @@ impl ActiveLayout {
 
     pub fn policy(self) -> MindmapPolicy {
         let mut policy = MindmapPolicy::default();
-        policy.default_layout = self.orientation();
-        if let Self::Radial(options) = self {
-            policy.layout_strategy = MindmapLayoutStrategy::Radial(options);
-        }
+        policy.layout = match self {
+            Self::Bilateral => MindmapLayout::Bilateral,
+            Self::Right | Self::ShoalDag => MindmapLayout::Right,
+            Self::Left => MindmapLayout::Left,
+            Self::Outline => MindmapLayout::IndentOutline,
+            Self::TopDown => MindmapLayout::TopDown,
+            Self::Radial(options) => MindmapLayout::Radial(options),
+        };
         policy.default_card_size = CARD_SIZE;
         policy.spacing = SPACING;
         policy.container_fit = Some(ContainerFitOptions::new(
@@ -109,15 +113,13 @@ impl StudyLayout {
 
     pub fn set_preset(&mut self, preset: &StudyPreset) {
         self.preset = preset.clone();
-        self.mode = match preset.theme.layout_strategy() {
-            MindmapLayoutStrategy::Radial(options) => ActiveLayout::Radial(options),
-            _ => match preset.theme.skeleton.default_layout {
-                BranchLayoutMode::Right => ActiveLayout::Right,
-                BranchLayoutMode::Left => ActiveLayout::Left,
-                BranchLayoutMode::TopDown => ActiveLayout::TopDown,
-                BranchLayoutMode::IndentOutline => ActiveLayout::Outline,
-                _ => ActiveLayout::Bilateral,
-            },
+        self.mode = match preset.theme.layout() {
+            MindmapLayout::Radial(options) => ActiveLayout::Radial(options),
+            MindmapLayout::Right => ActiveLayout::Right,
+            MindmapLayout::Left => ActiveLayout::Left,
+            MindmapLayout::TopDown => ActiveLayout::TopDown,
+            MindmapLayout::IndentOutline => ActiveLayout::Outline,
+            _ => ActiveLayout::Bilateral,
         };
     }
 

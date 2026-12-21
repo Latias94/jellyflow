@@ -794,12 +794,15 @@ fn presets_drive_layout_surface_and_document_ordered_styles() {
             engine.view().structural_connectors(),
             theme.structural_connector_mode()
         );
-        assert_eq!(profile.drop.orientation, theme.skeleton.default_layout);
-        assert_eq!(layout.mode.orientation(), theme.skeleton.default_layout);
         assert_eq!(
-            layout.mode.policy().layout_strategy,
-            theme.layout_strategy()
+            profile.drop.orientation,
+            theme.layout().branch_layout_mode()
         );
+        assert_eq!(
+            layout.mode.orientation(),
+            theme.layout().branch_layout_mode()
+        );
+        assert_eq!(layout.mode.policy().layout, theme.layout());
         let appearance = preset.appearance();
         assert_eq!(appearance.grid, grid);
         assert_eq!(

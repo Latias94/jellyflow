@@ -81,12 +81,7 @@ fn key(key: Key) -> Event {
 fn all_research_diagrams_disable_edge_drops() {
     for diagram in ResearchScene::new("").diagrams {
         assert_eq!(
-            diagram
-                .canvas
-                .engine
-                .profile()
-                .drop
-                .effective_edge_drop_mode(),
+            diagram.canvas.engine.profile().drop.edge_drop_mode,
             jellyflow::EdgeDropMode::Disabled
         );
     }

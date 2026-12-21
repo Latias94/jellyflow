@@ -153,7 +153,7 @@ impl StudyScene {
             &self.theme,
             &self.store,
             node,
-            self.policy().default_layout,
+            self.policy().layout.branch_layout_mode(),
         );
         let mut geometry = LayoutGeometry::sizes_from_view(self.canvas.engine.view());
         let old = styles::measure_card(painter, card, style, &geometry);
@@ -171,9 +171,7 @@ impl StudyScene {
         };
         let before = self.canvas.capture_layout_rect_snapshot(&self.store);
         geometry.node_sizes.insert(node, new);
-        let policy = self
-            .policy()
-            .with_reflow_anchor(ReflowAnchorPolicy::LocalSlackFirst);
+        let policy = self.policy().with_reflow(ReflowPolicy::LocalSlackFirst);
         let outcome = self
             .store
             .try_transaction::<_, jellyflow_mindmap::MindmapError>(|tx| {

@@ -45,8 +45,8 @@ use jellyflow_layout::{
     layout as solve_layout,
 };
 use jellyflow_mindmap::{
-    BranchPaletteCache, CollectorTarget, MindmapCommand, MindmapLayoutStrategy, MindmapPolicy,
-    MindmapTheme, NodeShape, ReflowAnchorPolicy, RevealReturnStack, plan_ghost_slot,
+    BranchPaletteCache, CollectorTarget, MindmapCommand, MindmapLayout, MindmapPolicy,
+    MindmapTheme, NodeShape, ReflowPolicy, RevealReturnStack, plan_ghost_slot,
     plan_mindmap_command, reveal_node_compacted,
 };
 
@@ -201,15 +201,12 @@ impl StudyLayoutMode {
 
     fn policy(self) -> MindmapPolicy {
         let mut policy = MindmapPolicy::default();
-        policy.default_layout = match self {
-            Self::Bilateral => BranchLayoutMode::Bilateral,
-            Self::TopDown => BranchLayoutMode::TopDown,
-            Self::Radial(options) => {
-                policy.layout_strategy = MindmapLayoutStrategy::Radial(options);
-                BranchLayoutMode::Radial
-            }
-            Self::Outline => BranchLayoutMode::IndentOutline,
-            Self::Right | Self::Shoal => BranchLayoutMode::Right,
+        policy.layout = match self {
+            Self::Bilateral => MindmapLayout::Bilateral,
+            Self::TopDown => MindmapLayout::TopDown,
+            Self::Radial(options) => MindmapLayout::Radial(options),
+            Self::Outline => MindmapLayout::IndentOutline,
+            Self::Right | Self::Shoal => MindmapLayout::Right,
         };
         policy.default_card_size = CanvasSize::new(240.0, 136.0);
         let (nodesep, ranksep) = if self == Self::Outline {
@@ -314,7 +311,7 @@ impl StudyScene {
         let mut profile = crate::canvas_profile(CanvasProfile::mindmap());
         profile.text = TextDragPolicy::SelectWhenSelected;
         profile.scene.structural_connectors = theme.structural_connector_mode();
-        profile.drop.orientation = theme.skeleton.default_layout;
+        profile.drop.orientation = theme.layout().branch_layout_mode();
         if !topics {
             profile
                 .drop
@@ -395,16 +392,16 @@ impl StudyScene {
         if palette_only {
             return;
         }
-        self.layout_mode = match self.theme.layout_strategy() {
-            MindmapLayoutStrategy::Radial(options) => StudyLayoutMode::Radial(options),
-            _ if self.theme.skeleton.default_layout == BranchLayoutMode::TopDown => {
-                StudyLayoutMode::TopDown
-            }
+        self.layout_mode = match self.theme.layout() {
+            MindmapLayout::Radial(options) => StudyLayoutMode::Radial(options),
+            MindmapLayout::TopDown => StudyLayoutMode::TopDown,
+            MindmapLayout::IndentOutline => StudyLayoutMode::Outline,
+            MindmapLayout::Right => StudyLayoutMode::Right,
             _ => StudyLayoutMode::Bilateral,
         };
         let mut profile = *self.canvas.engine.profile();
         profile.scene.structural_connectors = self.theme.structural_connector_mode();
-        profile.drop.orientation = self.theme.skeleton.default_layout;
+        profile.drop.orientation = self.theme.layout().branch_layout_mode();
         // Take a full measurement pass even when the previous theme fitted at compact zoom.
         profile.scene.compact_zoom = None;
         profile.scene.overview_zoom = None;

@@ -492,8 +492,7 @@ fn f2_targets_selected_duplicate_and_undo_discards_its_editor() {
 }
 
 pub(super) fn policy() -> MindmapPolicy {
-    let mut policy = MindmapPolicy::default();
-    policy.default_layout = BranchLayoutMode::Right;
+    let mut policy = MindmapPolicy::default().with_layout(jellyflow_mindmap::MindmapLayout::Right);
     policy.spacing.nodesep = 16.;
     policy.spacing.ranksep = 64.;
     policy

@@ -202,13 +202,7 @@ impl StudyCanvasWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.canvas.update(cx, |canvas, cx| {
-            canvas.fit_content_avoiding_panel(
-                canvas.minimap_bounds(),
-                padding,
-                transition,
-                window,
-                cx,
-            );
+            canvas.fit_content_avoiding_minimap(padding, transition, window, cx);
         });
     }
 

@@ -11,8 +11,8 @@ impl StudyScene {
     pub(crate) fn policy(&self) -> MindmapPolicy {
         let mut policy = self.layout_mode.policy();
         if self.topics {
-            match &mut policy.layout_strategy {
-                MindmapLayoutStrategy::Radial(options) => {
+            match &mut policy.layout {
+                MindmapLayout::Radial(options) => {
                     // Place the long summary branch on the wide axis of the viewport.
                     options.direction = jellyflow_layout::LayoutDirection::BottomToTop;
                     options.node_gap = 6.0;

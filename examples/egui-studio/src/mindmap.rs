@@ -94,7 +94,7 @@ impl MindmapScene {
                     &editor.theme,
                     &editor.store,
                     node.id,
-                    policy.default_layout,
+                    policy.layout.branch_layout_mode(),
                 );
                 let children = editor.canvas.engine.view().has_branch_children(node.id);
                 (

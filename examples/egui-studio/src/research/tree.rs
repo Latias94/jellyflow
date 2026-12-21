@@ -131,8 +131,7 @@ pub(super) struct Excerpt {
 }
 
 fn policy() -> MindmapPolicy {
-    let mut policy = MindmapPolicy::default();
-    policy.default_layout = BranchLayoutMode::Right;
+    let mut policy = MindmapPolicy::default().with_layout(jellyflow_mindmap::MindmapLayout::Right);
     policy.spacing.nodesep = 18.;
     policy.spacing.ranksep = 56.;
     policy.default_card_size = CanvasSize::new(REPORT_WIDTH, REPORT_MIN_HEIGHT);

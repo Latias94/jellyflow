@@ -47,7 +47,7 @@ impl StudyScene {
         let dark = self.dark;
         let mut overlay_action = None;
         let policy = self.policy();
-        let active_layout = policy.default_layout;
+        let active_layout = policy.layout.branch_layout_mode();
         let mut events = cards::CardEvents::default();
         let mut cards = cards::CardRenderer {
             theme,

@@ -1,6 +1,6 @@
 use super::*;
 use jellyflow::{GraphTransaction, StoreError};
-use jellyflow_mindmap::{MindmapError, MindmapPolicy, ReflowAnchorPolicy};
+use jellyflow_mindmap::{MindmapError, MindmapPolicy, ReflowPolicy};
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum EditExitMode {
     Suspend,
@@ -342,7 +342,7 @@ pub(super) fn edit_card(
                 let mut policy = layout
                     .mode
                     .policy()
-                    .with_reflow_anchor(ReflowAnchorPolicy::LocalSlackFirst);
+                    .with_reflow(ReflowPolicy::LocalSlackFirst);
                 // The local solver requires a frame-free tree. Keep tight fitting for
                 // edits that can move a frame or one of its members.
                 if !tree_needs_container_fit(&tx.as_source(), node) {

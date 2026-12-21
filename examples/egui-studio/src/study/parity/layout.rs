@@ -111,8 +111,7 @@ fn all_presets_drive_layout_surface_and_branch_styles() {
         studio.step(vec![]);
         let scene = &studio.scene;
         let policy = scene.layout_mode.policy();
-        assert_eq!(policy.default_layout, theme.skeleton.default_layout);
-        assert_eq!(policy.layout_strategy, theme.layout_strategy());
+        assert_eq!(policy.layout, theme.layout());
         assert_eq!(
             scene.canvas.engine.view().structural_connectors(),
             theme.structural_connector_mode()
@@ -143,7 +142,7 @@ fn all_presets_drive_layout_surface_and_branch_styles() {
                     &scene.theme,
                     &scene.store,
                     id,
-                    policy.default_layout
+                    policy.layout.branch_layout_mode()
                 ),
                 theme.resolve_node_style(depth, index)
             );
@@ -251,7 +250,7 @@ fn fork_presets_switch_connectors_and_respect_the_sibling_axis() {
             &scene.theme,
             &scene.store,
             child,
-            scene.policy().default_layout,
+            scene.policy().layout.branch_layout_mode(),
         );
         let connector = scene.store.graph().nodes[&RIGHT].branch_connector.unwrap();
         assert!(matches!(
@@ -402,7 +401,7 @@ fn layout_and_drop_orientation_replay_together_and_failure_keeps_both() {
         assert_eq!(s.layout_mode, mode);
         assert_eq!(
             s.canvas.engine.profile().drop.orientation,
-            mode.policy().default_layout
+            mode.policy().layout.branch_layout_mode()
         );
         assert_eq!(s.store.graph(), graph);
     }
