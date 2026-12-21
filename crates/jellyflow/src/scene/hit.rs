@@ -331,6 +331,18 @@ impl FrameHits {
         );
     }
 
+    /// Register explicit visual and clipped hit rectangles for a measured label.
+    /// A missing visual rectangle suppresses the anchor fallback.
+    pub fn push_label_with_hit(
+        &mut self,
+        edge: EdgeId,
+        label_index: usize,
+        visual: Option<ViewRect>,
+        hit: Option<ViewRect>,
+    ) {
+        self.push_label_rects(edge, label_index, visual, hit);
+    }
+
     /// A missing rectangle explicitly suppresses the anchor fallback.
     pub fn push_label(&mut self, edge: EdgeId, label_index: usize, rect: Option<ViewRect>) {
         self.push_label_rects(edge, label_index, rect, rect);
@@ -1517,35 +1529,22 @@ pub(super) fn active_connect_handle(
     })
 }
 
-/// Clips painted bounds and limits the centered minimum hit size to the clip.
-/// Completely clipped parts return empty bounds and no hit expansion.
+/// Clips painted bounds and expands the original visual box to `min_hit_size` before clipping to `clip`.
+/// Completely clipped parts (zero visible ink inside `clip`) return empty visual and hit rectangles.
 #[must_use]
 pub fn clip_hit_rect(
     visible: ViewRect,
     clip: ViewRect,
     min_hit_size: ViewSize,
-) -> (ViewRect, ViewSize) {
-    let Some(rect) = visible.intersect(clip) else {
-        return (ViewRect::default(), ViewSize::default());
+) -> (ViewRect, ViewRect) {
+    let Some(visual) = visible.intersect(clip) else {
+        return (ViewRect::default(), ViewRect::default());
     };
-    let fit = |requested: f32, size: f32, before: f32, after: f32| {
-        positive_px(requested).min(size + 2.0 * before.min(after).max(0.0))
-    };
-    let min_size = ViewSize::new(
-        fit(
-            min_hit_size.width,
-            rect.size.width,
-            rect.left() - clip.left(),
-            clip.right() - rect.right(),
-        ),
-        fit(
-            min_hit_size.height,
-            rect.size.height,
-            rect.top() - clip.top(),
-            clip.bottom() - rect.bottom(),
-        ),
-    );
-    (rect, min_size)
+    let hit = visible
+        .expand_to_min_size(min_hit_size)
+        .intersect(clip)
+        .unwrap_or(visual);
+    (visual, hit)
 }
 
 fn closest<'a, T: 'a>(

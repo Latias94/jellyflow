@@ -230,7 +230,7 @@ impl CanvasView {
         source: &S,
         hidden: impl IntoIterator<Item = NodeId>,
     ) -> bool {
-        self.sync_graph(source);
+        self.sync_if_cold_or_stale(source);
         let hidden = hidden
             .into_iter()
             .filter(|id| self.nodes.contains_key(id))
@@ -249,7 +249,7 @@ impl CanvasView {
         node: NodeId,
         hidden: bool,
     ) -> bool {
-        self.sync_graph(source);
+        self.sync_if_cold_or_stale(source);
         if !self.nodes.contains_key(&node) {
             return false;
         }

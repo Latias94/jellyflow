@@ -185,8 +185,19 @@ pub(super) fn screen_segments(
     viewport: ViewportTransform,
     path: &EdgePath,
 ) -> Option<Vec<ScreenSegment>> {
-    let flat =
-        flatten_edge_path(path, EdgeFlattenOptions::new(0.1).for_zoom(viewport.zoom)?).ok()?;
+    screen_segments_with_error(viewport, path, 0.1)
+}
+
+pub(super) fn screen_segments_with_error(
+    viewport: ViewportTransform,
+    path: &EdgePath,
+    error_px: f32,
+) -> Option<Vec<ScreenSegment>> {
+    let flat = flatten_edge_path(
+        path,
+        EdgeFlattenOptions::new(error_px).for_zoom(viewport.zoom)?,
+    )
+    .ok()?;
     let mut segments = Vec::with_capacity(flat.segments.len());
     for segment in flat.segments {
         let a = viewport.screen_point_for_canvas(segment.from)?;
@@ -315,16 +326,6 @@ impl Wire {
         labels: &[ViewRect],
         window: &mut Window,
     ) -> bool {
-        let simplified;
-        let path = if self.simplified {
-            let Some(path) = simplified_edge_path(path) else {
-                return false;
-            };
-            simplified = path;
-            &simplified
-        } else {
-            path
-        };
         let cap = self.style.cap;
         let max_width = self.width.max(self.end_width.unwrap_or_default());
         let halo_width = self.halo().map_or(0., |halo| halo.width_px);
@@ -387,7 +388,10 @@ impl Wire {
 
         // One untrimmed polyline supplies both marker chords, halo and shaft. Every
         // run keeps absolute arc length through backoffs, label holes and clipping.
-        let Some(segments) = screen_segments(viewport, path) else {
+        // Simplified edge LOD relaxes flatten tolerance (2px, matching egui) while preserving
+        // exact route geometry so painted strokes always match core hit testing.
+        let error_px = if self.simplified { 2.0 } else { 0.1 };
+        let Some(segments) = screen_segments_with_error(viewport, path, error_px) else {
             return false;
         };
         let total: f64 = segments.iter().map(|s| s.2).sum();
@@ -461,20 +465,6 @@ impl Wire {
         self.paint_markers(bounds.origin, path, &segments, &interval, window);
         visible
     }
-}
-
-pub(super) fn simplified_edge_path(path: &EdgePath) -> Option<EdgePath> {
-    let PathCommand::MoveTo(start) = *path.commands.first()? else {
-        return None;
-    };
-    let end = match *path.commands.last()? {
-        PathCommand::MoveTo(point) | PathCommand::LineTo(point) => point,
-        PathCommand::CubicTo { to, .. } => to,
-    };
-    Some(EdgePath {
-        commands: vec![PathCommand::MoveTo(start), PathCommand::LineTo(end)],
-        label: path.label,
-    })
 }
 
 // All contours follow the same winding. EvenOdd would subtract overlapping round caps.

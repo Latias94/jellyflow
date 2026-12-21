@@ -232,7 +232,14 @@ impl CanvasView {
                 let (simplified_lod, hide_markers, lod_opacity) =
                     edge_lod(lod_policy, self.viewport.zoom, selected || hovered);
                 let emphasis = emphasis_reach.as_ref().map_or(NodeEmphasis::Normal, |r| {
-                    if !matches!(self.emphasis_mode(),crate::EmphasisMode::Custom{edges,..} if !edges.is_empty()) && r.nodes.contains(&parent) && r.nodes.contains(&child) {
+                    if !matches!(
+                        self.emphasis_mode(),
+                        crate::EmphasisMode::Custom { edges, .. }
+                            | crate::EmphasisMode::CustomWithPrimary { edges, .. }
+                            if !edges.is_empty()
+                    ) && r.nodes.contains(&parent)
+                        && r.nodes.contains(&child)
+                    {
                         NodeEmphasis::Highlighted
                     } else {
                         NodeEmphasis::Dimmed

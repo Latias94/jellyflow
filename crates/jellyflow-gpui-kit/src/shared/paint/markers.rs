@@ -166,6 +166,19 @@ fn paint_marker(
                 window.paint_path(path, color);
             }
         }
+        EdgeMarkerKind::CrowFoot => {
+            let back = point(tip.x - px(ux * m.length_px), tip.y - px(uy * m.length_px));
+            let left = point(center.x + px(nx * m.wing_px), center.y + px(ny * m.wing_px));
+            let right = point(center.x - px(nx * m.wing_px), center.y - px(ny * m.wing_px));
+            for end in [left, center, right] {
+                let mut builder = stroke_builder(stroke_width, cap);
+                builder.move_to(back);
+                builder.line_to(end);
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        }
         EdgeMarkerKind::Arrow => {
             let left = point(
                 tip.x - px(ux * m.length_px - nx * m.wing_px),
@@ -212,6 +225,7 @@ fn marker_outlines_stay_within_the_border_cap_even_for_extreme_shafts() {
             for width in [0., 2., 24., f32::MAX, f32::INFINITY, f32::NAN] {
                 for kind in [
                     EdgeMarkerKind::Bar,
+                    EdgeMarkerKind::CrowFoot,
                     EdgeMarkerKind::Arrow,
                     EdgeMarkerKind::CircleOpen,
                     EdgeMarkerKind::DiamondOpen,

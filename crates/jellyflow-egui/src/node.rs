@@ -37,14 +37,12 @@ impl CanvasPaintContext<'_> {
     /// Reuse the same ID across frames. The last registration of an ID wins.
     pub fn register_host_part(&self, id: HostPartId, rect: Rect) {
         let projection = self.projection();
-        let (bounds, min) = projection.hit_region(
+        let (_, hit) = projection.hit_region(
             projection.local_rect(rect),
             self.clip,
             self.host_part_min_hit_size,
         );
-        self.hits
-            .borrow_mut()
-            .push_host_part_with_min_hit(id, bounds, self.layer, min);
+        self.hits.borrow_mut().push_host_part(id, hit, self.layer);
     }
 
     /// Live hulls are available on all three layers after measurement.
@@ -471,7 +469,7 @@ pub struct EdgeStyle {
     pub end_width: Option<f32>,
     /// Inherit the selection/hover glow, suppress it, or supply a custom halo.
     pub halo: Option<Option<EdgeHalo>>,
-    pub line_cap: Option<StrokeCap>,
+    pub cap: Option<StrokeCap>,
     pub source_marker: Option<EdgeMarkerKind>,
     pub target_marker: Option<EdgeMarkerKind>,
     pub marker_scale: Option<f32>,
@@ -498,7 +496,7 @@ impl Default for EdgeStyle {
             width: None,
             end_width: None,
             halo: None,
-            line_cap: None,
+            cap: None,
             source_marker: None,
             target_marker: None,
             marker_scale: None,
@@ -547,8 +545,8 @@ impl EdgeStyle {
         self
     }
 
-    pub const fn with_line_cap(mut self, value: StrokeCap) -> Self {
-        self.line_cap = Some(value);
+    pub const fn with_cap(mut self, value: StrokeCap) -> Self {
+        self.cap = Some(value);
         self
     }
 
@@ -943,11 +941,10 @@ impl NodeAdornments<'_> {
         };
         let rect = self.projection.screen_rect(bounds);
         self.foreground.push(draw(rect));
-        let (bounds, min) = self
+        let (_, hit) = self
             .projection
             .hit_region(bounds, self.clip, self.min_hit_size);
-        self.hits
-            .push_adornment_with_min_hit(self.item.id, slot, bounds, min);
+        self.hits.push_adornment(self.item.id, slot, hit);
     }
 }
 

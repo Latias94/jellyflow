@@ -232,7 +232,7 @@ impl CanvasView {
         if changed {
             self.touch_scene();
             self.refresh_structural_nodes([node]);
-            if self.last_sync.is_none() {
+            if !self.synced_indexes {
                 source.for_each_node_edge(node, &mut |edge| {
                     self.dirty_edges.insert(edge);
                 });

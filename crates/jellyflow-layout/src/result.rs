@@ -240,8 +240,8 @@ impl LayoutResult {
         source: &S,
     ) -> Result<BTreeMap<NodeId, CanvasPoint>, LayoutError> {
         let proposed = self.proposed_nodes(source);
-        validate_proposed(&proposed)?;
         let geometry = self.container_fit.as_ref().map(|(geometry, _)| geometry);
+        validate_proposed(source, &proposed, geometry)?;
         let mut moves = Vec::new();
         for (&id, placed) in &proposed {
             let Some(node) = source.node(id) else {
@@ -252,6 +252,7 @@ impl LayoutResult {
             }
         }
         self.carry_members(source, &mut moves, geometry)?;
+        validate_moves(source, &moves, &proposed, geometry)?;
         let mut positions: BTreeMap<NodeId, CanvasPoint> = proposed
             .into_iter()
             .filter_map(|(id, placed)| {
@@ -294,7 +295,12 @@ impl LayoutResult {
             epsilon.is_finite() && epsilon > 0.0 && (pos - current).length() <= epsilon
         };
         let mut proposed = self.proposed_nodes(source);
-        validate_proposed(&proposed)?;
+        let base_geometry = options
+            .fit_containers
+            .as_ref()
+            .map(|(geometry, _)| *geometry)
+            .or_else(|| self.container_fit.as_ref().map(|(geometry, _)| geometry));
+        validate_proposed(source, &proposed, base_geometry)?;
         if epsilon.is_finite() && epsilon > 0.0 {
             for (&id, placed) in &mut proposed {
                 if let Some(node) = source.node(id)
@@ -346,7 +352,7 @@ impl LayoutResult {
             )
         });
 
-        let placements = proposed.into_iter().filter_map(|(id, placed)| {
+        let placements = proposed.iter().filter_map(|(&id, placed)| {
             let node = source.node(id)?;
             if fitted.contains_key(&id) || self.pinned_nodes.contains(&id) {
                 return None;
@@ -395,6 +401,7 @@ impl LayoutResult {
         }
         if !moves.is_empty() {
             self.carry_members(source, &mut moves, fit_geometry)?;
+            validate_moves(source, &moves, &proposed, fit_geometry)?;
             changes.insert(0, GraphChange::MoveNodes(moves));
         }
         if options.persist_resolved_sides {
@@ -498,14 +505,59 @@ impl LayoutResult {
     }
 }
 
-fn validate_proposed(proposed: &ProposedNodes) -> Result<(), LayoutError> {
-    if proposed.values().any(|placed| {
-        !placed.pos.is_finite() || placed.size.is_some_and(|size| !size.is_positive_finite())
-    }) {
-        Err(LayoutError::InvalidGeometry)
-    } else {
-        Ok(())
+fn validate_node_placement<S: GraphSource + ?Sized>(
+    source: &S,
+    id: NodeId,
+    pos: CanvasPoint,
+    size_override: Option<CanvasSize>,
+    geometry: Option<&LayoutGeometry>,
+) -> Result<(), LayoutError> {
+    if !pos.is_finite() || size_override.is_some_and(|size| !size.is_positive_finite()) {
+        return Err(LayoutError::InvalidGeometry);
     }
+    let Some(node) = source.node(id) else {
+        return Ok(());
+    };
+    let sizing = size_override.map_or(node.sizing, NodeSizing::fixed_size);
+    let authored = sizing.resolve(None, CanvasSize::new(1.0, 1.0));
+    if jellyflow::node_bounds_checked(pos, authored, node.origin).is_none() {
+        return Err(LayoutError::InvalidGeometry);
+    }
+    let fallback = geometry.map_or(CanvasSize::new(1.0, 1.0), |g| g.default_node_size);
+    let resolved = size_override.unwrap_or_else(|| {
+        node.sizing.resolve(
+            geometry.and_then(|g| g.node_sizes.get(&id).copied()),
+            fallback,
+        )
+    });
+    if jellyflow::node_bounds_checked(pos, resolved, node.origin).is_none() {
+        return Err(LayoutError::InvalidGeometry);
+    }
+    Ok(())
+}
+
+fn validate_proposed<S: GraphSource + ?Sized>(
+    source: &S,
+    proposed: &ProposedNodes,
+    geometry: Option<&LayoutGeometry>,
+) -> Result<(), LayoutError> {
+    for (&id, placed) in proposed {
+        validate_node_placement(source, id, placed.pos, placed.size, geometry)?;
+    }
+    Ok(())
+}
+
+fn validate_moves<S: GraphSource + ?Sized>(
+    source: &S,
+    moves: &[(NodeId, CanvasPoint)],
+    proposed: &ProposedNodes,
+    geometry: Option<&LayoutGeometry>,
+) -> Result<(), LayoutError> {
+    for &(id, pos) in moves {
+        let size_override = proposed.get(&id).and_then(|placed| placed.size);
+        validate_node_placement(source, id, pos, size_override, geometry)?;
+    }
+    Ok(())
 }
 
 fn border_radius(radius: f32) -> f32 {
@@ -568,5 +620,83 @@ impl LayoutEdgeRoute {
             route: polyline_route(radius),
             waypoints: Some(waypoints.to_vec()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jellyflow::{CanvasSize, Graph, Node};
+
+    #[test]
+    fn try_conversions_reject_proposed_and_carried_bounds_overflow() {
+        let mut graph: Graph = Graph::new();
+        let container = graph.add_node(
+            Node::container_frame(
+                "frame",
+                CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(1.0e38, 120.0)),
+                (),
+            )
+            .with_container_collapsed(true),
+        );
+        let child = graph.add_node(
+            Node::new("child", CanvasPoint::new(100.0, 20.0), ())
+                .with_fixed_size(CanvasSize::new(120.0, 60.0))
+                .with_container(container),
+        );
+        let overflow_pos = CanvasPoint::new(f32::MAX, 0.0);
+        let result = LayoutResult {
+            nodes: vec![LayoutNodePosition::new(
+                container,
+                overflow_pos,
+                overflow_pos,
+                CanvasSize::new(1.0e38, 120.0),
+            )],
+            collapsed_containers: [(container, CanvasSize::new(140.0, 40.0))].into(),
+            ..LayoutResult::default()
+        };
+        assert!(matches!(
+            result.try_to_view_positions(&graph),
+            Err(LayoutError::InvalidGeometry)
+        ));
+        assert!(matches!(
+            result.try_into_changes(&graph, &LayoutApplyOptions::default()),
+            Err(LayoutError::InvalidGeometry)
+        ));
+
+        let mut carried_graph: Graph = Graph::new();
+        let carried_container = carried_graph.add_node(
+            Node::container_frame(
+                "frame",
+                CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(10.0, 10.0)),
+                (),
+            )
+            .with_container_collapsed(true),
+        );
+        let carried_child = carried_graph.add_node(
+            Node::new("child", CanvasPoint::new(1.0e38, 0.0), ())
+                .with_fixed_size(CanvasSize::new(1.0e38, 10.0))
+                .with_container(carried_container),
+        );
+        let near_max = CanvasPoint::new(2.0e38, 0.0);
+        let carried_result = LayoutResult {
+            nodes: vec![LayoutNodePosition::new(
+                carried_container,
+                near_max,
+                near_max,
+                CanvasSize::new(10.0, 10.0),
+            )],
+            collapsed_containers: [(carried_container, CanvasSize::new(10.0, 10.0))].into(),
+            ..LayoutResult::default()
+        };
+        let _ = (child, carried_child);
+        assert!(matches!(
+            carried_result.try_to_view_positions(&carried_graph),
+            Err(LayoutError::InvalidGeometry)
+        ));
+        assert!(matches!(
+            carried_result.try_into_changes(&carried_graph, &LayoutApplyOptions::default()),
+            Err(LayoutError::InvalidGeometry)
+        ));
     }
 }

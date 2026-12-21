@@ -156,7 +156,8 @@ impl TimelineGeometry {
             return Some(
                 self.lanes
                     .first()
-                    .map_or(self.axis_bounds.0, |lane| self.axis.edges(lane.rect).0),
+                    .map_or(self.axis_bounds.0, |lane| self.axis.edges(lane.rect).0)
+                    .min(self.tick_spans[0].start),
             );
         }
         if i == self.tick_spans.len() {
@@ -1080,5 +1081,44 @@ mod tests {
         assert_eq!(ticks[0], (0., 0.));
         assert_eq!(ticks[1], (2., 90.));
         assert!(ticks[2].1 > ticks[1].1);
+    }
+
+    #[test]
+    fn divider_before_time_leading_edge_clamps_to_first_tick_when_lane_origin_shifts() {
+        let mut graph: Graph = Graph::new();
+        let lane0 = graph.add_node(
+            Node::container_frame(
+                "empty-lane",
+                CanvasRect::new(CanvasPoint::default(), CanvasSize::new(100., 60.)),
+                (),
+            )
+            .with_origin((0.3, 0.5)),
+        );
+        let card0 = graph.add_node(
+            Node::new("t0", CanvasPoint::default(), ()).with_fixed_size(CanvasSize::new(60., 24.)),
+        );
+        let card1 = graph.add_node(
+            Node::new("t1", CanvasPoint::default(), ()).with_fixed_size(CanvasSize::new(60., 24.)),
+        );
+        let options = TimelineOptions::default()
+            .with_lane_padding(CanvasSize::new(0., 0.))
+            .with_margin(CanvasSize::new(1000.3, 0.))
+            .with_lanes([
+                TimelineLane::default().with_container(lane0),
+                TimelineLane::default(),
+            ])
+            .with_items([
+                TimelineItemSpec::new(card0, 1, Point(1.0)),
+                TimelineItemSpec::new(card1, 1, Point(2.0)),
+            ]);
+        let geo = layout(&graph, &LayoutRequest::timeline(options))
+            .unwrap()
+            .timeline
+            .unwrap();
+        let d0 = geo.divider_before_time(1.0).unwrap();
+        let d_mid = geo.divider_before_time(1.5).unwrap();
+        let d1 = geo.divider_before_time(2.0).unwrap();
+        assert!(d0 <= geo.tick_spans[0].start);
+        assert!(d0 <= d_mid && d_mid <= d1);
     }
 }

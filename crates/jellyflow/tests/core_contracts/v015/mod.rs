@@ -16,6 +16,7 @@ mod wave23_host;
 mod wave23_scene;
 mod wave23_store;
 mod wave23_view;
+mod wave24_audit;
 
 const SIZE: ViewSize = ViewSize::new(800.0, 600.0);
 

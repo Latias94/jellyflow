@@ -384,3 +384,65 @@ fn rejected_wire_stays_still_and_node_context_keeps_the_live_connection() {
     let second = frame(1.0, vec![], true).unwrap();
     assert_eq!(first, second);
 }
+
+#[test]
+fn wheel_zoom_settle_unfreezes_canonical_measurement_and_clips_frozen_overflow() {
+    let ctx = egui::Context::default();
+    let mut graph = Graph::new();
+    let node = graph.add_node(
+        Node::new("auto", CanvasPoint::new(180., 140.), ())
+            .with_sizing(jellyflow::NodeSizing::auto()),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut canvas =
+        FlowCanvasState::default().with_viewport_settle_delay(std::time::Duration::from_millis(80));
+    let mut run_pass = |time: f64, events: Vec<Event>| {
+        let mut observed = None;
+        run_frame(&ctx, raw_frame(time, events), |ui| {
+            let mut draw = |ui: &mut egui::Ui, _: &GraphStore, n: &mut NodeRenderContext<'_>| {
+                let target_height = if n.is_zooming() { 260. } else { 64. * n.zoom };
+                let _ = ui
+                    .allocate_exact_size(vec2(120. * n.zoom, target_height), egui::Sense::hover());
+                observed = Some((
+                    n.is_zooming(),
+                    n.item.zoom_measurement_frozen,
+                    n.is_measuring_canonical(),
+                    ui.clip_rect(),
+                    n.rect,
+                ));
+            };
+            canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut draw));
+        });
+        (observed.unwrap(), canvas.engine.view().node_size(node))
+    };
+
+    let ((zooming, frozen, canonical, _, _), initial_size) = run_pass(0.0, vec![]);
+    assert!(!zooming && !frozen && canonical);
+
+    let ((zooming, frozen, canonical, clip_rect, node_rect), zoomed_size) = run_pass(
+        0.02,
+        vec![Event::PointerMoved(pos2(240., 180.)), Event::Zoom(1.25)],
+    );
+    assert!(zooming && frozen && !canonical);
+    assert!(clip_rect.max.y <= node_rect.max.y + 0.01);
+    assert_eq!(zoomed_size, initial_size);
+
+    let ((zooming, frozen, canonical, _, _), _) = run_pass(0.25, vec![]);
+    assert!(!zooming && !frozen && canonical);
+}
+
+#[test]
+fn clamp_overlay_pos_stays_inside_safe_area_around_flush_minimap() {
+    let ctx = egui::Context::default();
+    let (mut store, _, _) = labeled_graph();
+    let mut canvas = FlowCanvasState::default()
+        .with_appearance(CanvasAppearance::default().with_minimap(MiniMapPlacement::BottomRight));
+    canvas.set_safe_insets(ViewInsets::new(140., 120., 140., 120.));
+    step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
+    let safe = canvas.viewport_metrics().unwrap().safe_view_rect().unwrap();
+    let map = canvas.minimap_bounds().unwrap();
+    let overlay_size = ViewSize::new(safe.size.width - 32., safe.size.height - 32.);
+    let pos = canvas.clamp_overlay_pos(map.origin, overlay_size, 8.);
+    let placed = ViewRect::new(pos, overlay_size);
+    assert_eq!(safe.intersect(placed), Some(placed));
+}

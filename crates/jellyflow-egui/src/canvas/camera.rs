@@ -14,7 +14,9 @@ impl FlowCanvasState {
     /// Updates the debounce delay used for wheel, pinch, and viewport-resize settle notifications.
     pub fn set_viewport_settle_delay(&mut self, delay: Duration) {
         self.settle_delay = delay;
-        self.settle.set_delay_secs(delay.as_secs_f32());
+        let secs = delay.as_secs_f32();
+        self.settle.set_delay_secs(secs);
+        self.engine.set_viewport_settle_delay_secs(secs);
     }
 
     /// Returns the debounce delay used for wheel, pinch, and viewport-resize settle notifications.
@@ -610,14 +612,19 @@ impl FlowCanvasState {
             }
             ViewportSettleAction::Settled(snapshot) => {
                 self.viewport_settle_deadline = None;
+                let _ = self.engine.on_viewport_settle_timer_elapsed();
                 return Some(snapshot);
             }
-            _ if !self.settle.is_pending() => self.viewport_settle_deadline = None,
+            _ if !self.settle.is_pending() => {
+                self.viewport_settle_deadline = None;
+                let _ = self.engine.on_viewport_settle_timer_elapsed();
+            }
             _ if self
                 .viewport_settle_deadline
                 .is_some_and(|deadline| now + 1e-4 >= deadline) =>
             {
                 self.viewport_settle_deadline = None;
+                let _ = self.engine.on_viewport_settle_timer_elapsed();
                 return self.settle.on_timer_elapsed(viewport, size, lod, moving);
             }
             _ => {}

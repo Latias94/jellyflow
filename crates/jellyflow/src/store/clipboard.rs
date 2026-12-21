@@ -299,6 +299,9 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         source_edges: &[Edge<E>],
         translate: impl Fn(CanvasPoint) -> Result<CanvasPoint, StoreError>,
     ) -> Result<PasteReceipt, StoreError> {
+        if self.policy.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
         let originals: BTreeSet<_> = nodes.iter().map(|node| node.id).collect();
         let owners: BTreeMap<_, _> = ports.iter().map(|port| (port.id, port.node)).collect();
         let mut edges = BTreeSet::new();

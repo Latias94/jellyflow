@@ -123,9 +123,9 @@ where
                 geometry.node_sizes.get(&container).copied(),
                 policy.default_card_size,
             );
-            let Some(rect) = request
-                .preview
-                .target_rect
+            let Some(rect) = (!geometry.is_container_collapsed(&frame))
+                .then_some(request.preview.target_rect)
+                .flatten()
                 .filter(|r| r.is_positive_finite())
                 .or_else(|| node_bounds_checked(frame.pos, size, frame.origin))
             else {
@@ -216,5 +216,94 @@ fn clamped_drop_axis(start: f32, span: f32, size: f32, origin: f32, release: Opt
         inward
     } else {
         rounded
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jellyflow::{CanvasRect, CanvasSize, ChangeBatch, DropPreview, Graph};
+
+    #[test]
+    fn external_drop_onto_collapsed_container_clamps_to_expanded_bounds() {
+        let mut graph: Graph = Graph::new();
+        let frame = graph.add_node(
+            Node::container_frame(
+                "frame",
+                CanvasRect::new(
+                    CanvasPoint::new(100.0, 100.0),
+                    CanvasSize::new(300.0, 220.0),
+                ),
+                (),
+            )
+            .with_container_collapsed(true),
+        );
+        let mut store = GraphStore::new(graph);
+        let policy = MindmapPolicy::default();
+        let mut geometry = LayoutGeometry::default()
+            .with_collapsed_containers([(frame, CanvasSize::new(140.0, 36.0))]);
+        geometry.default_node_size = CanvasSize::new(120.0, 60.0);
+        let mut scratch = LayoutScratch::default();
+        let preview = DropPreview::new(
+            DropIntent::InsideContainer { container: frame },
+            Some(frame),
+            Some(CanvasRect::new(
+                CanvasPoint::new(100.0, 100.0),
+                CanvasSize::new(140.0, 36.0),
+            )),
+        );
+        let mut request = DropRequest::new(
+            preview,
+            Vec::new(),
+            Vec::new(),
+            CanvasPoint::default(),
+            CanvasPoint::default(),
+            Some("clip-1".into()),
+            ChangeBatch::default(),
+        );
+        request.drop_canvas_pos = Some(CanvasPoint::new(120.0, 118.0));
+
+        let outcome = handle_mindmap_drop(
+            &mut store,
+            &policy,
+            &geometry,
+            &mut scratch,
+            request,
+            |_, _| Ok(()),
+            |_| {
+                Some(
+                    Node::new("dropped", CanvasPoint::default(), ())
+                        .with_fixed_size(CanvasSize::new(100.0, 80.0))
+                        .with_origin((0.5, 0.5)),
+                )
+            },
+        );
+        assert!(
+            matches!(
+                outcome,
+                DropCommitOutcome::Committed {
+                    semantic_completed: true,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        let dropped = store
+            .graph()
+            .nodes
+            .values()
+            .find(|node| node.id != frame)
+            .unwrap();
+        assert_eq!(dropped.container, Some(frame));
+        let bounds =
+            node_bounds_checked(dropped.pos, CanvasSize::new(100.0, 80.0), dropped.origin).unwrap();
+        let expanded = CanvasRect::new(
+            CanvasPoint::new(100.0, 100.0),
+            CanvasSize::new(300.0, 220.0),
+        );
+        assert!(
+            expanded.contains_rect(bounds),
+            "{bounds:?} outside {expanded:?}"
+        );
     }
 }

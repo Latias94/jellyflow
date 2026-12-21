@@ -56,7 +56,7 @@ fn draw(
 fn tapered() -> EdgeStyle {
     EdgeStyle::default()
         .with_taper(6.0, 1.8)
-        .with_line_cap(StrokeCap::Butt)
+        .with_cap(StrokeCap::Butt)
 }
 
 fn structural_spec(zoom: f32, width: f32, end: f32, role: EdgeVisualRole) -> EdgeVisualSpec {
@@ -289,7 +289,7 @@ fn summary_bracket_resolves_once_and_follows_summary_node_state() {
                 let style = EdgeStyle::default()
                     .with_color(Color32::GOLD)
                     .with_width(3.)
-                    .with_line_cap(StrokeCap::Butt);
+                    .with_cap(StrokeCap::Butt);
                 if selected || hovered {
                     style
                 } else {

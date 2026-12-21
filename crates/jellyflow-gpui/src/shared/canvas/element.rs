@@ -624,8 +624,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                     adornment.element.prepaint_at(origin, window, cx)
                 });
                 if adornment.interactive && adornment.layer == NodeLayer::Foreground {
-                    let (hit, minimum) = clip_hit_rect(rect, clip, self.appearance.min_hit_size);
-                    hits.push_adornment_with_min_hit(item.id, adornment.slot, hit, minimum);
+                    let (_, hit) = clip_hit_rect(rect, clip, self.appearance.min_hit_size);
+                    hits.push_adornment(item.id, adornment.slot, hit);
                 }
                 layer.push(adornment.element);
             }
@@ -759,13 +759,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 );
                 continue;
             };
-            let (clipped, min_hit) =
-                clip_hit_rect(label_rect, clip_rect, self.appearance.min_hit_size);
-            hits.push_label_with_min_hit(
+            let (clipped, hit) = clip_hit_rect(label_rect, clip_rect, self.appearance.min_hit_size);
+            hits.push_label_with_hit(
                 item.edge,
                 item.label_index,
                 clipped.is_positive_finite().then_some(clipped),
-                min_hit,
+                hit.is_positive_finite().then_some(hit),
             );
             if attach_target {
                 state.attach_label_rect = Some(label_rect);

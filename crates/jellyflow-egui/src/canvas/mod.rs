@@ -718,7 +718,10 @@ impl FlowCanvasState {
     }
 
     pub fn select_node<S: GraphSource + ?Sized>(&mut self, source: &S, node: Option<NodeId>) {
+        self.engine.sync(source);
+        let before = self.engine.view().selection().clone();
         self.engine.select_node(source, node);
+        let _ = self.queue_selection_change(before);
     }
 
     pub fn select_nodes<S: GraphSource + ?Sized>(

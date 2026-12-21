@@ -120,7 +120,7 @@ The three headless crates enforce `#![forbid(unsafe_code)]`, carry zero UI depen
 | [`jellyflow-mindmap`](crates/jellyflow-mindmap) | Forest editing, `WrapSelection`, `LocalSlackFirst` reflow, ghost slots, fold compaction, `RevealReturnStack`, `BranchSummary` & `MindmapTheme` | No default features. Optional `shoal`. |
 | [`jellyflow-gpui`](crates/jellyflow-gpui) | Official Zed `gpui 0.3` adapter with `CanvasPaintLayer`, `AttachToEdge`, `PeekReveal`, `with_min_hit_size` & custom `TextSelectionHost` | No default features. |
 | [`jellyflow-gpui-kit`](crates/jellyflow-gpui-kit) | `gpui-kit 1.0` adapter (mirrored canonically from `jellyflow-gpui/src/shared/`) with `SelectableText` and theme integration | `gpui-pre` by default (official `gpui 0.3`). Opt-in `gpui-fast` (`0.1.23`). |
-| [`jellyflow-egui`](crates/jellyflow-egui) | `egui 0.38` adapter for native desktop & WASM with full `CanvasPaintLayer`, `AttachToEdge`, `PeekReveal`, `with_min_hit_size` & AccessKit parity | No default features. |
+| [`jellyflow-egui`](crates/jellyflow-egui) | `egui 0.38` adapter for native desktop & WASM with full `CanvasPaintLayer`, `AttachToEdge`, `PeekReveal`, `with_comfortable_hit_targets` & AccessKit parity | No default features. |
 
 | Example | Host | Entry point |
 | --- | --- | --- |

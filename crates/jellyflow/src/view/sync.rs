@@ -356,8 +356,11 @@ impl CanvasView {
     pub fn sync_delta<S: GraphSource + ?Sized>(&mut self, source: &S, delta: &GraphDelta) {
         let document = source.document_key();
         let spatial_key = source.revisions().map(|r| r.spatial_key());
-        if self.projection_dirty || delta.is_empty() {
-            if self.projection_dirty || self.last_sync != Some((document, spatial_key)) {
+        if !self.synced_indexes || self.projection_dirty || delta.is_empty() {
+            if !self.synced_indexes
+                || self.projection_dirty
+                || self.last_sync != Some((document, spatial_key))
+            {
                 self.sync_full(source, document, spatial_key);
             }
             return;

@@ -107,7 +107,14 @@ impl FlowCanvasState {
         .into_iter()
         .filter(|area| area.is_positive_finite())
         .map(place)
-        .filter(|rect| rect.is_positive_finite() && !rect.intersects(panel))
+        .filter(|rect| {
+            rect.is_positive_finite()
+                && !rect.intersects(panel)
+                && rect.left() >= safe.left()
+                && rect.top() >= safe.top()
+                && rect.right() <= safe.right()
+                && rect.bottom() <= safe.bottom()
+        })
         .max_by(|a, b| {
             let fit = |rect: &ViewRect| {
                 (rect.size.width / size.width).min(rect.size.height / size.height)
@@ -118,6 +125,7 @@ impl FlowCanvasState {
                     .total_cmp(&a.origin.distance_to(preferred.origin))
             })
         })
+        .or(Some(preferred))
     }
 
     pub(super) fn sync_scene_settings(&mut self, viewport: ViewSize) {
@@ -327,12 +335,17 @@ impl OverlayPainter<'_> {
             } else {
                 projection.local_rect(visible)
             };
-            let (_, minimum) = jellyflow::clip_hit_rect(
+            let (_, hit) = jellyflow::clip_hit_rect(
                 visual,
                 projection.local_rect(clip),
                 ViewSize::new(self.label_min_hit_size.x, self.label_min_hit_size.y),
             );
-            hits.push_label_with_min_hit(item.edge, item.label_index, Some(visual), minimum);
+            hits.push_label_with_hit(
+                item.edge,
+                item.label_index,
+                Some(visual),
+                hit.is_positive_finite().then_some(hit),
+            );
             if attach_target {
                 attach_rect = Some(visible);
             }

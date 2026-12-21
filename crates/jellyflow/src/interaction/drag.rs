@@ -313,10 +313,10 @@ pub(super) fn expand_drag_carry<S: GraphSource + ?Sized>(
         }
         if config.carry_branch_subtree {
             for &child in view.hierarchy_children(seed) {
-                if seen.insert(child)
-                    && source
-                        .node(child)
-                        .is_some_and(|n| policy.node_draggable(&n))
+                if source
+                    .node(child)
+                    .is_some_and(|n| policy.node_draggable(&n))
+                    && seen.insert(child)
                 {
                     moving_ids.push(child);
                     queue.push_back(child);

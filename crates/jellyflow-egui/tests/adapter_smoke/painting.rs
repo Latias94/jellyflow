@@ -180,7 +180,7 @@ fn ribbon_taper_gradient_halo_markers_and_backoff_share_endpoints() {
     let mut canvas = FlowCanvasState::default();
     let style = EdgeStyle::default()
         .with_taper(12.0, 4.0)
-        .with_line_cap(StrokeCap::Butt)
+        .with_cap(StrokeCap::Butt)
         .with_endpoint_backoff(10.0, 20.0)
         .with_solid();
     let mut draw = |time, style| {
@@ -266,7 +266,7 @@ fn ribbon_taper_gradient_halo_markers_and_backoff_share_endpoints() {
         style
             .with_color(Color32::RED)
             .without_halo()
-            .with_line_cap(StrokeCap::Square)
+            .with_cap(StrokeCap::Square)
             .with_source_marker(EdgeMarkerKind::None)
             .with_target_marker(EdgeMarkerKind::None),
     );
@@ -307,10 +307,7 @@ fn ribbon_taper_gradient_halo_markers_and_backoff_share_endpoints() {
             matches!(fallback.as_slice(), [Shape::Mesh(mesh)] if (core_bounds(mesh).height() - 2.0).abs() < 0.01)
         );
     }
-    let dashed = draw(
-        0.2,
-        style.with_dash(12.0, 8.0).with_line_cap(StrokeCap::Round),
-    );
+    let dashed = draw(0.2, style.with_dash(12.0, 8.0).with_cap(StrokeCap::Round));
     assert!(
         matches!(&dashed[0], Shape::Mesh(mesh) if mesh.is_valid() && mesh.vertices.len() > 100)
     );

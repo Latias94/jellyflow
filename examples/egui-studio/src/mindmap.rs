@@ -41,7 +41,9 @@ fn ocean() -> StudyStore {
     branch(Right, "Wildlife", ["Whales", "Dolphins"]);
 
     let gravity = topic(&mut graph, "Gravity", None, Right);
-    graph.nodes.get_mut(&gravity).unwrap().branch_summary = Some(BranchSummary::new(tides, forces));
+    if let Some(node) = graph.nodes.get_mut(&gravity) {
+        node.branch_summary = Some(BranchSummary::new(tides, forces));
+    }
     topic(&mut graph, "Spring tides", Some(gravity), Right);
     graph.add_edge(Edge::reference(coasts, climate).with_route(EdgeRoute::reference_link()));
     StudyStore::new(graph).with_max_history(HISTORY_LIMIT)

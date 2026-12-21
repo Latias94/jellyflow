@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::{Hsla, Window, hsla};
+use crate::backend::{Hsla, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, Window, hsla};
 use crate::{CanvasAppearance, EdgeStyle, MiniMapPlacement, edge_style_resolver};
 use jellyflow::{
     CanvasEvent, DropIntent, Edge, HandlePosition, HitTarget, LogicalKey, NodeLod,
@@ -202,7 +202,9 @@ fn popovers_avoid_safe_insets_and_minimap_and_stats_follow_completed_frames() {
                 ViewPoint::new(900., 640.),
                 panel.center().unwrap(),
             ] {
-                let rect = canvas.place_popover_at_point(point, size, placement, 8., 6.);
+                let rect = canvas
+                    .place_popover_at_point(point, size, placement, 8., 6.)
+                    .unwrap();
                 assert!(rect.is_positive_finite());
                 assert!(rect.left() >= safe.left() && rect.top() >= safe.top());
                 assert!(rect.right() <= safe.right() && rect.bottom() <= safe.bottom());
@@ -237,7 +239,7 @@ fn popovers_avoid_safe_insets_and_minimap_and_stats_follow_completed_frames() {
                 0.,
                 0.
             ),
-            ViewRect::default()
+            None
         );
     });
 }
@@ -317,7 +319,7 @@ fn node_context_helpers_follow_mount_motion_lod_and_selection() {
     assert_eq!(initial.zoom_scale_ratio(), 1.);
     assert_eq!(initial.scale_px(12.), 12.);
     assert_eq!(initial.scale_clamped(12., 16., 40.), 16.);
-    assert_eq!(initial.font_px(12., 8., 24.), 16.);
+    assert_eq!(initial.font_px(12., 8., 24.), 12.);
     assert_eq!(initial.quantized_zoom(0.25), 1.);
     assert_eq!(initial.quantized_zoom(f32::NAN), 1.);
     assert!(initial.fits_screen_px(96., 64.));
@@ -566,4 +568,58 @@ fn splice_resolver_commits_move_and_ports_atomically_and_rejection_is_final() {
             });
         }
     }
+}
+
+#[test]
+fn wheel_zoom_settle_unfreezes_canonical_measurement_in_core() {
+    let mut graph = Graph::new();
+    let node = graph.add_node(card(260., 180.).with_sizing(NodeSizing::auto()));
+    let latest = Rc::new(RefCell::new(None));
+    let capture = latest.clone();
+    let (mut ui, canvas) = mount_custom(
+        graph,
+        node_renderer(move |_, context, _, _| {
+            *capture.borrow_mut() = Some(context.clone());
+            div()
+                .w(px(120. * context.zoom))
+                .h(px(if context.is_zooming() {
+                    240.
+                } else {
+                    60. * context.zoom
+                }))
+        }),
+        |canvas| {
+            canvas
+                .with_spatial_preset()
+                .with_viewport_settle_delay(Duration::from_millis(80))
+        },
+    );
+    let initial = latest.borrow().clone().unwrap();
+    assert!(!initial.is_zooming() && !initial.item.zoom_measurement_frozen);
+    assert!(initial.is_measuring_canonical());
+    assert!(initial.drop_intent().is_none() && initial.active_connection().is_none());
+    let canonical = ui.read(|cx| canvas.read(cx).engine().view().node_size(node));
+
+    ui.simulate_event(ScrollEvent {
+        position: point(px(320.), px(210.)),
+        delta: ScrollDelta::Lines(point(0., -3.)),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::default(),
+    });
+    ui.refresh().unwrap();
+    let zooming = latest.borrow().clone().unwrap();
+    assert!(zooming.is_zooming() && zooming.item.zoom_measurement_frozen);
+    assert!(!zooming.is_measuring_canonical());
+    assert_eq!(
+        ui.read(|cx| canvas.read(cx).engine().view().node_size(node)),
+        canonical
+    );
+
+    ui.executor().advance_clock(Duration::from_millis(100));
+    ui.run_until_parked();
+    ui.refresh().unwrap();
+    let settled = latest.borrow().clone().unwrap();
+    assert!(!settled.is_zooming() && !settled.item.zoom_measurement_frozen);
+    assert!(settled.is_measuring_canonical());
 }

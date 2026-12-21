@@ -124,6 +124,20 @@ jobs:
           cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --no-default-features --locked
           cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --features shoal --locked
           cargo check -p jellyflow-egui --target wasm32-unknown-unknown --locked
+          cargo check --manifest-path examples/egui-studio/Cargo.toml --target wasm32-unknown-unknown --lib --locked
+
+      - name: Verify showcase examples clippy & tests
+        run: |
+          cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
+          cargo nextest run --config-file .config/nextest.toml --profile ci --manifest-path examples/study-canvas/Cargo.toml --locked --cargo-quiet
+          cargo clippy --manifest-path examples/shader-graph/Cargo.toml --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path examples/shader-graph/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
+          cargo nextest run --config-file .config/nextest.toml --profile ci --manifest-path examples/shader-graph/Cargo.toml --locked --cargo-quiet
+          cargo clippy --manifest-path examples/egui-studio/Cargo.toml --all-targets --locked -- -D warnings
+          cargo nextest run --profile ci --manifest-path examples/egui-studio/Cargo.toml --locked --cargo-quiet
+          cargo clippy --manifest-path examples/gpui-minimal/Cargo.toml --all-targets --locked -- -D warnings
+          cargo nextest run --config-file .config/nextest.toml --profile ci --manifest-path examples/gpui-minimal/Cargo.toml --locked --cargo-quiet
 
       - name: Verify crate packaging and publish dry-run
         run: python3 tools/publish_workspace.py --dry-run

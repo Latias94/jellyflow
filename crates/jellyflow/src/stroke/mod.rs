@@ -391,6 +391,9 @@ pub fn resolve_edge_stroke_interval_with_cap(
 ) -> Option<EdgeStrokeInterval> {
     if !start_width_px.is_finite()
         || !end_width_px.is_finite()
+        || !start_trim.is_finite()
+        || !end_trim.is_finite()
+        || (target != EdgeMarkerKind::None && !target_marker_backoff_px.is_finite())
         || start_width_px < 0.0
         || end_width_px < 0.0
     {

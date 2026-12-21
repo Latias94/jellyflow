@@ -744,7 +744,7 @@ fn reduced_motion_and_highlight_resolve_dash_and_halo_independently() {
                     .with_animated(12.)
                     .with_width(4.)
                     .with_target_marker(jellyflow::EdgeMarkerKind::None)
-                    .with_line_cap(jellyflow::StrokeCap::Butt)
+                    .with_cap(jellyflow::StrokeCap::Butt)
             };
             let mut render = card;
             let mut cb = FlowCanvasCallbacks::new(&mut render);

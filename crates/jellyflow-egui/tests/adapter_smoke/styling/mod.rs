@@ -743,7 +743,7 @@ fn first_frame_label_slots_clip_the_shaft_without_restarting_its_style() {
                     .with_gradient(Color32::RED, Color32::BLUE)
                     .with_taper(10., 2.)
                     .with_halo(EdgeHalo::new(Color32::GOLD, 2.))
-                    .with_line_cap(StrokeCap::Butt)
+                    .with_cap(StrokeCap::Butt)
                     .with_dash(11., 6.)
                     .with_animated(10.);
                 if knockout {

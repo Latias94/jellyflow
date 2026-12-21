@@ -450,7 +450,7 @@ impl Ink {
             target,
             self.width,
             self.end_width,
-            self.style.line_cap.unwrap_or_default(),
+            self.style.cap.unwrap_or_default(),
             self.target_backoff,
         )
     }

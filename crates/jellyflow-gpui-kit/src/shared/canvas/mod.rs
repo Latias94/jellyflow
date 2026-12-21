@@ -778,7 +778,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub fn set_viewport_settle_delay(&mut self, delay: Duration) {
-        self.viewport_settle.set_delay_secs(delay.as_secs_f32());
+        let secs = delay.as_secs_f32();
+        self.viewport_settle.set_delay_secs(secs);
+        self.engine
+            .borrow_mut()
+            .set_viewport_settle_delay_secs(secs);
     }
 
     #[must_use]
@@ -817,14 +821,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.pick_source.borrow().mounted.clone()
     }
 
-    /// Clamps the top-left of a screen-space overlay inside the viewport.
+    /// Clamps the top-left of a screen-space overlay inside the safe area around the minimap.
     #[must_use]
     pub fn clamp_overlay_pos(&self, pos: ViewPoint, size: ViewSize, margin_px: f32) -> ViewPoint {
-        let safe = self
-            .engine
-            .borrow()
-            .safe_viewport_rect(self.viewport_size());
-        safe.clamp_child(ViewRect::new(pos, size), margin_px).origin
+        self.place_overlay(size, |safe| {
+            safe.clamp_child(ViewRect::new(pos, size), margin_px)
+        })
+        .map_or(pos, |rect| rect.origin)
     }
 
     // A frame or command can sync the engine before the source observer runs.

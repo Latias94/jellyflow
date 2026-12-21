@@ -37,7 +37,7 @@ pub(super) fn paint(
         origin,
         simplified,
     } = style;
-    let cap = ink.style.line_cap.unwrap_or_default();
+    let cap = ink.style.cap.unwrap_or_default();
     let halo = ink
         .halo
         .filter(|h| h.width_px.is_finite() && h.width_px > 0.0)
@@ -478,7 +478,7 @@ mod tests {
 
     fn ink() -> Ink {
         Ink {
-            style: EdgeStyle::default().with_line_cap(StrokeCap::Butt),
+            style: EdgeStyle::default().with_cap(StrokeCap::Butt),
             halo: None,
             marker_fill: Color32::TRANSPARENT,
             width: 12.,

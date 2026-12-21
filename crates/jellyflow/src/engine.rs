@@ -548,6 +548,11 @@ impl CanvasEngine {
         }
     }
 
+    /// Configures the quiescence delay used by the core viewport-settle tracker.
+    pub fn set_viewport_settle_delay_secs(&mut self, delay_secs: f32) {
+        self.viewport_settle.set_delay_secs(delay_secs);
+    }
+
     /// Deliver the latest host timer requested by `CanvasEffects::viewport_settle`.
     pub fn on_viewport_settle_timer_elapsed(&mut self) -> CanvasEffects {
         let settled = self.viewport_settle.on_timer_elapsed(
@@ -571,6 +576,7 @@ impl CanvasEngine {
             || !self.controller.is_idle()
             || self.is_text_editing()
             || self.is_peek_reveal_active()
+            || self.is_camera_preview_active()
     }
 
     #[must_use]

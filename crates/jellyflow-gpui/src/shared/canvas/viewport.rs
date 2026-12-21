@@ -1,9 +1,9 @@
 use jellyflow::{
     CanvasEffects, CanvasEngine, CanvasEvent, CanvasPoint, CanvasRect, ChangeOrigin,
-    DerivedEdgeRoute, GraphCommandTarget, NodeId, NodeLod, RevealOptions, RevealOutcome,
-    RevealPlan, RevealRestore, RevealTarget, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize,
-    ViewportBookmark, ViewportMetrics, ViewportSettleAction, ViewportSettled, ViewportTransform,
-    ViewportTransition,
+    DerivedEdgeRoute, GraphCommandTarget, GraphSource, NodeId, NodeLod, RevealOptions,
+    RevealOutcome, RevealPlan, RevealRestore, RevealTarget, ViewDelta, ViewInsets, ViewPoint,
+    ViewRect, ViewSize, ViewportBookmark, ViewportMetrics, ViewportSettleAction, ViewportSettled,
+    ViewportTransform, ViewportTransition,
 };
 use std::{cell::Ref, time::Duration};
 
@@ -236,16 +236,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         margin_px: f32,
     ) -> Option<ViewRect> {
         let engine = self.engine.borrow();
-        if !engine.view().is_node_effectively_visible(node) {
+        let pick_source = self.pick_source.borrow();
+        if engine.document_key() != Some(pick_source.document_key())
+            || !engine.view().is_node_effectively_visible(node)
+        {
             return None;
         }
-        let presentation = engine.presentation(&*self.pick_source.borrow());
+        let presentation = engine.presentation(&*pick_source);
         let anchor = engine
             .view()
             .effective_node_rect(node, &presentation)?
             .to_view_rect(engine.viewport())?;
+        drop(pick_source);
         drop(engine);
-        Some(self.place_popover(anchor, size, placement, gap_px, margin_px))
+        self.place_popover(anchor, size, placement, gap_px, margin_px)
     }
 
     /// Places a popover around a canvas-local logical pixel point.
@@ -257,7 +261,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         placement: jellyflow::PopoverPlacement,
         gap_px: f32,
         margin_px: f32,
-    ) -> ViewRect {
+    ) -> Option<ViewRect> {
         self.place_popover(
             ViewRect::new(point, ViewSize::default()),
             size,
@@ -274,20 +278,28 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         placement: jellyflow::PopoverPlacement,
         gap_px: f32,
         margin_px: f32,
-    ) -> ViewRect {
-        let Some(safe) = self.safe_insets().inset_rect(self.viewport_size()) else {
-            return ViewRect::default();
-        };
-        let place = |area| {
+    ) -> Option<ViewRect> {
+        self.place_overlay(size, |area| {
             jellyflow::place_popover_in_safe_area(anchor, size, area, placement, gap_px, margin_px)
-        };
+        })
+    }
+
+    pub(super) fn place_overlay(
+        &self,
+        size: ViewSize,
+        place: impl Fn(ViewRect) -> ViewRect,
+    ) -> Option<ViewRect> {
+        let safe = self.safe_insets().inset_rect(self.viewport_size())?;
         let preferred = place(safe);
+        if !preferred.is_positive_finite() {
+            return None;
+        }
         let Some(panel) = self
             .minimap_bounds()
             .and_then(|panel| panel.intersect(safe))
             .filter(|panel| panel.intersects(preferred))
         else {
-            return preferred;
+            return Some(preferred);
         };
         let strips = [
             ViewRect::new(
@@ -309,17 +321,26 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         ];
         strips
             .into_iter()
+            .filter(|area| area.is_positive_finite())
             .map(place)
-            .filter(|rect| rect.is_positive_finite())
+            .filter(|rect| {
+                rect.is_positive_finite()
+                    && !rect.intersects(panel)
+                    && rect.left() >= safe.left()
+                    && rect.top() >= safe.top()
+                    && rect.right() <= safe.right()
+                    && rect.bottom() <= safe.bottom()
+            })
             .max_by(|left, right| {
-                let area =
-                    |rect: &ViewRect| f64::from(rect.size.width) * f64::from(rect.size.height);
-                area(left).total_cmp(&area(right)).then_with(|| {
+                let fit = |rect: &ViewRect| {
+                    (rect.size.width / size.width).min(rect.size.height / size.height)
+                };
+                fit(left).total_cmp(&fit(right)).then_with(|| {
                     let distance = |rect: &ViewRect| rect.origin.distance_to(preferred.origin);
                     distance(right).total_cmp(&distance(left))
                 })
             })
-            .unwrap_or_default()
+            .or(Some(preferred))
     }
 
     #[must_use]
@@ -1006,7 +1027,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     /// Toggles a container fold in this view and optionally animates newly visible members.
-    pub fn toggle_container_collapse(
+    pub fn toggle_view_container_collapsed(
         &mut self,
         container: NodeId,
         animate: bool,
@@ -1206,7 +1227,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             self.cancel_settle_timer();
         }
         match action {
-            ViewportSettleAction::Settled(settled) => Self::emit_viewport_settled(settled, cx),
+            ViewportSettleAction::Settled(settled) => {
+                let effects = self.engine.borrow_mut().on_viewport_settle_timer_elapsed();
+                Self::emit_viewport_settled(settled, cx);
+                if effects.redraw {
+                    cx.notify();
+                }
+            }
             ViewportSettleAction::ScheduleAfterSecs(secs) => {
                 self.cancel_settle_timer();
                 let generation = self.viewport_settle_generation;
@@ -1219,22 +1246,34 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                             return;
                         }
                         canvas.viewport_settle_task = None;
-                        let engine = canvas.engine.borrow();
-                        let settled = canvas.viewport_settle.on_timer_elapsed(
-                            engine.viewport(),
-                            canvas.viewport_size(),
-                            engine.lod(),
-                            engine.is_viewport_moving(),
-                        );
-                        drop(engine);
+                        let (settled, redraw) = {
+                            let mut engine = canvas.engine.borrow_mut();
+                            let effects = engine.on_viewport_settle_timer_elapsed();
+                            let settled = canvas.viewport_settle.on_timer_elapsed(
+                                engine.viewport(),
+                                canvas.viewport_size(),
+                                engine.lod(),
+                                engine.is_viewport_moving(),
+                            );
+                            (settled, effects.redraw)
+                        };
                         if let Some(settled) = settled {
                             Self::emit_viewport_settled(settled, cx);
+                            cx.notify();
+                        } else if redraw {
                             cx.notify();
                         }
                     });
                 }));
             }
-            _ => {}
+            _ => {
+                if !self.viewport_settle.is_pending() {
+                    let effects = self.engine.borrow_mut().on_viewport_settle_timer_elapsed();
+                    if effects.redraw {
+                        cx.notify();
+                    }
+                }
+            }
         }
     }
 

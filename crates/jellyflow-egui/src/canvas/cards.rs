@@ -100,8 +100,9 @@ impl CardRenderer<'_> {
             builder = builder.sizing_pass().invisible();
         }
         let mut clip_rect = projection.rect.intersect(ui.clip_rect());
-        if item.container_collapsed {
-            // Egui's layout bounds are a hint. Keep any overflowing native content inside the header.
+        if item.container_collapsed || item.zoom_measurement_frozen {
+            // Egui's layout bounds are a hint. Keep overflowing native content inside collapsed headers
+            // and frozen zoom-pass cards (matching GPUI's overflow_hidden wrapper).
             clip_rect = clip_rect.intersect(node_rect);
         }
         let mut child_ui = ui.new_child(builder);

@@ -63,7 +63,7 @@ impl Projection {
     }
 
     /// Constrain minimum-size expansion to the visible part of the canvas.
-    pub fn hit_region(self, visual: ViewRect, clip: Rect, minimum: Vec2) -> (ViewRect, ViewSize) {
+    pub fn hit_region(self, visual: ViewRect, clip: Rect, minimum: Vec2) -> (ViewRect, ViewRect) {
         jellyflow::clip_hit_rect(
             visual,
             self.local_rect(self.rect.intersect(clip)),

@@ -287,37 +287,52 @@ fn shared_hit_clipping_never_expands_beyond_the_clip() {
     let cases = [
         (
             screen_rect(0.0, 25.0, 20.0, 20.0),
-            ViewSize::new(10.0, 50.0),
+            screen_rect(10.0, 25.0, 10.0, 20.0),
+            screen_rect(10.0, 10.0, 30.0, 50.0),
         ),
         (
             screen_rect(40.0, 35.0, 20.0, 20.0),
-            ViewSize::new(60.0, 50.0),
+            screen_rect(40.0, 35.0, 20.0, 20.0),
+            screen_rect(20.0, 20.0, 60.0, 50.0),
         ),
         (
             screen_rect(100.0, 80.0, 20.0, 20.0),
-            ViewSize::new(10.0, 10.0),
+            screen_rect(100.0, 80.0, 10.0, 10.0),
+            screen_rect(80.0, 65.0, 30.0, 25.0),
         ),
     ];
-    for (visible, expected) in cases {
-        let (rect, minimum) = clip_hit_rect(visible, clip, ViewSize::new(60.0, 50.0));
-        assert_eq!(minimum, expected);
-        assert!(rect.left() >= clip.left() && rect.right() <= clip.right());
-        assert!(rect.top() >= clip.top() && rect.bottom() <= clip.bottom());
+    for (visible, expected_visual, expected_hit) in cases {
+        let (visual, hit) = clip_hit_rect(visible, clip, ViewSize::new(60.0, 50.0));
+        assert_eq!(visual, expected_visual);
+        assert_eq!(hit, expected_hit);
+        assert!(visual.left() >= clip.left() && visual.right() <= clip.right());
+        assert!(visual.top() >= clip.top() && visual.bottom() <= clip.bottom());
+        assert!(hit.left() >= clip.left() && hit.right() <= clip.right());
+        assert!(hit.top() >= clip.top() && hit.bottom() <= clip.bottom());
     }
+    let corner_clip = screen_rect(0.0, 5.0, 100.0, 80.0);
+    let (visual, hit) = clip_hit_rect(
+        screen_rect(-2.0, 3.0, 4.0, 4.0),
+        corner_clip,
+        ViewSize::new(32.0, 32.0),
+    );
+    assert_eq!(visual, screen_rect(0.0, 5.0, 2.0, 2.0));
+    assert_eq!(hit, screen_rect(0.0, 5.0, 16.0, 16.0));
     assert_eq!(
         clip_hit_rect(
             screen_rect(200.0, 200.0, 10.0, 10.0),
             clip,
             ViewSize::new(40.0, 40.0)
         ),
-        (ViewRect::default(), ViewSize::default())
+        (ViewRect::default(), ViewRect::default())
     );
-    let (_, minimum) = clip_hit_rect(
+    let (visual, hit) = clip_hit_rect(
         screen_rect(30.0, 30.0, 10.0, 10.0),
         clip,
         ViewSize::new(f32::NAN, -100.0),
     );
-    assert_eq!(minimum, ViewSize::default());
+    assert_eq!(visual, screen_rect(30.0, 30.0, 10.0, 10.0));
+    assert_eq!(hit, visual);
 }
 
 #[test]

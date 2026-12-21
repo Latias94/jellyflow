@@ -43,10 +43,8 @@ impl CanvasPaintContext {
     /// Register it again on each paint. The last registration for an ID wins.
     pub fn register_host_part(&self, id: HostPartId, rect: Bounds<Pixels>) {
         let visual = local_rect(self.bounds.origin, rect);
-        let (hit, minimum) = jellyflow::clip_hit_rect(visual, self.hit_clip, self.min_hit_size);
-        self.hits
-            .borrow_mut()
-            .push_host_part_with_min_hit(id, hit, self.layer, minimum);
+        let (_, hit) = jellyflow::clip_hit_rect(visual, self.hit_clip, self.min_hit_size);
+        self.hits.borrow_mut().push_host_part(id, hit, self.layer);
     }
 
     /// Live hull including this frame's drag, resize and layout previews.
@@ -408,10 +406,10 @@ impl NodeRenderContext {
         self.scale_px(canvas_px).max(minimum).min(maximum)
     }
 
-    /// Scales typographic points (4/3 logical pixels per point) within screen-space limits.
+    /// Scales a logical font size within screen-space limits (matching `jellyflow-egui`).
     #[must_use]
-    pub fn font_px(&self, base_pt: f32, min_px: f32, max_px: f32) -> f32 {
-        self.scale_clamped(base_pt * (4.0 / 3.0), min_px, max_px)
+    pub fn font_px(&self, base_px: f32, min_px: f32, max_px: f32) -> f32 {
+        self.scale_clamped(base_px, min_px, max_px)
     }
 
     /// Rounds zoom to the nearest positive step; invalid steps leave zoom unchanged.
@@ -432,6 +430,16 @@ impl NodeRenderContext {
     #[must_use]
     pub const fn selected_count(&self) -> usize {
         self.selected_count
+    }
+
+    #[must_use]
+    pub const fn drop_intent(&self) -> Option<DropIntent> {
+        self.drop_intent
+    }
+
+    #[must_use]
+    pub const fn active_connection(&self) -> Option<&ConnectionPreview> {
+        self.active_connection.as_ref()
     }
 
     #[must_use]

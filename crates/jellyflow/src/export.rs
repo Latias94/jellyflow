@@ -1043,7 +1043,6 @@ fn edge_labels<S: GraphSource + ?Sized>(
             };
             let Some(rect) = text_bounds(anchor.point, text, font_size)
                 .and_then(|rect| rect.expand(3.0))
-                .filter(|rect| scope.intersects(*rect))
                 .and_then(|rect| rect.to_view_rect(ViewportTransform::default()))
             else {
                 continue;
@@ -1061,14 +1060,13 @@ fn edge_labels<S: GraphSource + ?Sized>(
         }
     }
     let candidates: Vec<_> = labels.iter().map(|label| label.candidate).collect();
-    let viewport = scope
-        .clip()
-        .and_then(|rect| rect.to_view_rect(ViewportTransform::default()))
-        .unwrap_or_default();
-    let placements = resolve_edge_label_rects(viewport, &candidates, obstacles);
+    // Resolve in unbounded world coordinates so world-space cropping never relocates labels.
+    let placements = resolve_edge_label_rects(ViewRect::default(), &candidates, obstacles);
     let mut knockouts = LabelKnockouts::default();
     for (label, rect) in labels.iter().zip(placements) {
-        let Some(rect) = rect.and_then(|rect| rect.to_canvas_rect(ViewportTransform::default()))
+        let Some(rect) = rect
+            .and_then(|rect| rect.to_canvas_rect(ViewportTransform::default()))
+            .filter(|rect| scope.intersects(*rect))
         else {
             continue;
         };

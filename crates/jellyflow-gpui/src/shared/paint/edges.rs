@@ -550,14 +550,10 @@ fn adaptive_lod_controls_markers_opacity_simplification_and_animation() {
                 (EdgeMarkerKind::None, EdgeMarkerKind::None)
             );
             let original = item.path.path(engine.view()).unwrap();
-            let simplified = super::stroke::simplified_edge_path(original).unwrap();
-            assert!(matches!(
-                simplified.commands.as_slice(),
-                [
-                    jellyflow::PathCommand::MoveTo(_),
-                    jellyflow::PathCommand::LineTo(_)
-                ]
-            ));
+            let fine = super::stroke::screen_segments(frame.viewport, original).unwrap();
+            let coarse =
+                super::stroke::screen_segments_with_error(frame.viewport, original, 2.0).unwrap();
+            assert!(!coarse.is_empty() && coarse.len() <= fine.len());
         }
     }
 }

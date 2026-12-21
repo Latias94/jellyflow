@@ -557,6 +557,7 @@ impl CanvasView {
         self.focus_root = previous.focus_root;
         self.bookmarks = std::mem::take(&mut previous.bookmarks);
         self.emphasis_mode = std::mem::take(&mut previous.emphasis_mode);
+        self.node_lod_overrides = std::mem::take(&mut previous.node_lod_overrides);
     }
 
     /// Exports sanitized persistent view state.
@@ -1000,5 +1001,48 @@ mod tests {
             panic!("Translated waypoints must be owned");
         };
         assert_eq!(shifted, waypoints.map(|point| point + shift));
+    }
+
+    #[test]
+    fn cold_inherited_view_sync_delta_and_geometry_update_populate_indexes() {
+        let mut graph: crate::Graph = crate::Graph::new();
+        let a = graph.add_node(
+            crate::Node::new("a", CanvasPoint::new(40.0, 100.0), ())
+                .with_sizing(crate::NodeSizing::auto()),
+        );
+        let b = graph.add_node(
+            crate::Node::new("b", CanvasPoint::new(240.0, 100.0), ())
+                .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+        );
+        let edge = graph.add_edge(crate::Edge::between_nodes(a, b));
+        let store = crate::GraphStore::new(graph);
+
+        let mut parent = CanvasView::new();
+        parent.sync_graph(&store);
+        parent.set_node_lod_override(a, Some(crate::NodeLod::Compact));
+
+        let mut delta_view = CanvasView::new();
+        let mut parent_a = parent.clone();
+        delta_view.inherit_state(&mut parent_a);
+        assert_eq!(
+            delta_view.node_lod_override(a),
+            Some(crate::NodeLod::Compact)
+        );
+        delta_view.sync_delta(&store, &crate::GraphDelta::default());
+        assert!(delta_view.is_node_effectively_visible(a));
+        assert!(delta_view.is_node_effectively_visible(b));
+
+        let mut geom_view = CanvasView::new();
+        let mut parent_b = parent;
+        geom_view.inherit_state(&mut parent_b);
+        assert!(geom_view.update_node_geometry(
+            &store,
+            a,
+            CanvasRect::new(CanvasPoint::new(40.0, 100.0), CanvasSize::new(140.0, 72.0)),
+            None,
+            crate::MeasurementKind::Canonical,
+        ));
+        assert!(geom_view.dirty_edges.pending.contains(&edge));
+        assert_eq!(geom_view.node_size(a), Some(CanvasSize::new(140.0, 72.0)));
     }
 }
