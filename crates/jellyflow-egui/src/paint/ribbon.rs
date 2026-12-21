@@ -444,7 +444,7 @@ mod tests {
         Ink {
             style: EdgeStyle::default().with_line_cap(StrokeCap::Butt),
             halo: None,
-            marker_color: None,
+            marker_fill: Color32::TRANSPARENT,
             width: 12.,
             end_width: 12.,
             start: Color32::BLUE,

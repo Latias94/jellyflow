@@ -208,7 +208,10 @@ fn anchored_auto_card_paints_with_post_flush_chrome_and_hit_geometry() {
     let midpoint = route.path.label.point;
     assert_point(label.unwrap(), pos2(midpoint.x, midpoint.y));
     assert!(rendered.shapes.iter().any(
-        |s| matches!(&s.shape, Shape::Circle(c) if c.center == label.unwrap() && c.radius == 4.5)
+        |s| matches!(&s.shape, Shape::Circle(c) if c.center == label.unwrap()
+            && c.radius + c.stroke.width * 0.5 == 4.5
+            && c.fill == canvas.appearance.theme.surface
+            && c.stroke.color == canvas.appearance.theme.accent)
     ));
     let endpoint = route.path.sample(EdgePathAnchor::Source).unwrap();
     let reconnect = pos2(endpoint.point.x, endpoint.point.y)
@@ -868,6 +871,7 @@ fn four_outside_card_handles_start_reference_wires_and_cancel_on_empty_canvas() 
         ),
         (HandlePosition::Left, pos2(164.0, 200.0), pos2(100.0, 200.0)),
     ];
+    let anchor = EdgeAnchor::Floating(jellyflow::FloatingStrategy::NearestSide);
     for (index, (side, start, end)) in handles.into_iter().enumerate() {
         let time = (index + 1) as f64 * 0.5;
         assert_eq!(hit(&canvas, &store, start), HitTarget::Connect(a, side));
@@ -902,7 +906,7 @@ fn four_outside_card_handles_start_reference_wires_and_cancel_on_empty_canvas() 
             .connection_preview
             .unwrap();
         assert_eq!(wire.from.node, a);
-        assert_eq!(wire.from.anchor, EdgeAnchor::side(side));
+        assert_eq!(wire.from.anchor, anchor);
         let response = step_canvas(
             &egui,
             &mut canvas,
@@ -925,7 +929,7 @@ fn four_outside_card_handles_start_reference_wires_and_cancel_on_empty_canvas() 
                 (connection.source, connection.target, connection.kind),
                 (a, b, EdgeKind::Reference)
             );
-            assert_eq!(connection.source_anchor, EdgeAnchor::side(side));
+            assert_eq!(connection.source_anchor, anchor);
             assert!(store.undo());
         } else {
             assert!(!response.changed);
@@ -3838,11 +3842,8 @@ fn chrome_scales_only_hovered_handles_and_exposes_wire_target() {
     let reconnect = pos2(endpoint.point.x, endpoint.point.y)
         - vec2(endpoint.tangent.x, endpoint.tangent.y) * 14.0;
     let resize = pos2(260.0, 250.0);
-    for (time, center, radius) in [
-        (0.1, resize, 9.0),
-        (0.2, pos2(midpoint.x, midpoint.y), 9.0),
-        (0.3, reconnect, 10.5),
-    ] {
+    let bend = pos2(midpoint.x, midpoint.y);
+    for (time, center, radius) in [(0.1, resize, 9.0), (0.2, bend, 9.0), (0.3, reconnect, 10.5)] {
         let out = run_frame(
             &ctx,
             raw_frame(time, vec![Event::PointerMoved(center)]),
@@ -3852,7 +3853,14 @@ fn chrome_scales_only_hovered_handles_and_exposes_wire_target() {
         );
         assert!(
             out.shapes.iter().any(|entry| match &entry.shape {
-                Shape::Circle(knob) => knob.center == center && knob.radius == radius,
+                Shape::Circle(knob) => {
+                    let rendered_radius = if center == bend {
+                        knob.radius + knob.stroke.width * 0.5
+                    } else {
+                        knob.radius
+                    };
+                    knob.center == center && rendered_radius == radius
+                }
                 Shape::Rect(handle) =>
                     handle.rect.center() == center && handle.rect.width() == radius * 2.0,
                 _ => false,

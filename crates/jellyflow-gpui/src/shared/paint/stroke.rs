@@ -170,7 +170,7 @@ pub(super) fn screen_segments(
     viewport: ViewportTransform,
     path: &EdgePath,
 ) -> Option<Vec<ScreenSegment>> {
-    let flat = flatten_edge_path(path, EdgeFlattenOptions::new(0.25 / viewport.zoom)).ok()?;
+    let flat = flatten_edge_path(path, EdgeFlattenOptions::new(0.15 / viewport.zoom)).ok()?;
     let mut segments = Vec::with_capacity(flat.segments.len());
     for segment in flat.segments {
         let a = viewport.screen_point_for_canvas(segment.from)?;
@@ -245,16 +245,16 @@ impl Wire {
     }
 
     fn backoffs(&self) -> (f64, f64) {
-        (
-            f64::from(self.style.source_backoff_px.max(0.)),
-            f64::from(self.style.target_backoff_px.max(0.))
-                + f64::from(self.target_marker_backoff.max(0.)),
-        )
+        let mut end = f64::from(self.style.target_backoff_px.max(0.));
+        if self.target_marker != EdgeMarkerKind::None {
+            end += f64::from(self.target_marker_backoff.max(0.));
+        }
+        (f64::from(self.style.source_backoff_px.max(0.)), end)
     }
 
     pub(super) fn stroke_interval(&self, total: f64, zoom: f32) -> Option<EdgeStrokeInterval> {
         let (start, end) = self.backoffs();
-        resolve_edge_stroke_interval(
+        let mut interval = resolve_edge_stroke_interval(
             total,
             start,
             end,
@@ -262,7 +262,33 @@ impl Wire {
             self.style.marker_scale.unwrap_or(1.),
             self.source_marker,
             self.target_marker,
-        )
+        )?;
+        if self.style.line_cap.unwrap_or_default() != StrokeCap::Butt {
+            let end_width = self.end_width.unwrap_or(self.width);
+            let slope = f64::from(end_width - self.width) * 0.5 / total;
+            // Solve for the cap radius at the trimmed point, including any taper.
+            let cap_trim = |distance: f64, inward_slope: f64| {
+                let radius = f64::from(self.radius_at(distance, &interval, 0.0));
+                radius / (1.0_f64 - inward_slope).max(f64::EPSILON)
+            };
+            let mut shaft = interval.shaft.clone();
+            if matches!(
+                self.source_marker,
+                EdgeMarkerKind::Bar | EdgeMarkerKind::Arrow
+            ) && interval.source_metrics.is_visible()
+            {
+                shaft.start = (shaft.start + cap_trim(shaft.start, slope)).min(shaft.end);
+            }
+            if matches!(
+                self.target_marker,
+                EdgeMarkerKind::Bar | EdgeMarkerKind::Arrow
+            ) && interval.target_metrics.is_visible()
+            {
+                shaft.end = (shaft.end - cap_trim(shaft.end, -slope)).max(shaft.start);
+            }
+            interval.shaft = shaft;
+        }
+        Some(interval)
     }
 
     pub(super) fn radius_at(
@@ -425,7 +451,7 @@ impl Wire {
             }
             stroke(0., self.color, self.target);
         }
-        self.paint_markers(bounds.origin, &segments, &interval, window);
+        self.paint_markers(bounds.origin, path, &segments, &interval, window);
         visible
     }
 }

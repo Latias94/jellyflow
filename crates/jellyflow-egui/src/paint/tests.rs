@@ -160,7 +160,7 @@ fn nearly_collinear_tapered_bends_have_finite_vertices() {
     let ink = Ink {
         style: EdgeStyle::default().with_taper(20., 1.),
         halo: None,
-        marker_color: None,
+        marker_fill: Color32::TRANSPARENT,
         width: 20.,
         end_width: 1.,
         start: Color32::RED,
@@ -197,7 +197,7 @@ fn foldback_rounds_the_tip_at_the_same_gradient_and_taper_stop() {
     let ink = Ink {
         style: EdgeStyle::default().with_line_cap(StrokeCap::Butt),
         halo: None,
-        marker_color: None,
+        marker_fill: Color32::TRANSPARENT,
         width: 10.0,
         end_width: 2.0,
         start: Color32::RED,

@@ -744,7 +744,7 @@ fn hover_and_selection_chrome_clear_the_top_connect_hit_area(cx: &mut TestAppCon
 
 #[gpui::test]
 fn four_outside_handles_start_wires_from_their_own_sides(cx: &mut TestAppContext) {
-    use jellyflow::{EmptyWireDropPolicy, WireDrop};
+    use jellyflow::{EmptyWireDropPolicy, NodeConnectAnchorMode, WireDrop};
 
     let mut graph: Graph = Graph::new();
     let node = graph.add_node(
@@ -757,6 +757,7 @@ fn four_outside_handles_start_wires_from_their_own_sides(cx: &mut TestAppContext
         let mut canvas = FlowCanvas::new("four-handles", store, renderer, cx).with_spatial_preset();
         let mut profile = canvas.profile();
         profile.connection.empty_wire_drop = EmptyWireDropPolicy::EmitWireDrop;
+        profile.connection.node_connect_anchor_mode = NodeConnectAnchorMode::PinHandleSide;
         canvas = canvas.with_profile(profile);
         canvas.select_node(Some(node), cx);
         canvas

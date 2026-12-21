@@ -185,7 +185,7 @@ fn marker_colors_resolve_per_endpoint_and_hollow_shapes_mask_the_shaft() {
         panic!("missing open markers")
     };
     assert_eq!(ring.center, pos2(147.6, 150.));
-    assert_eq!(ring.radius, 7.6);
+    assert_eq!(ring.radius + ring.stroke.width * 0.5, 7.6);
     assert_eq!(ring.fill, bg);
     assert_eq!(ring.stroke, Stroke::new(3.2, Color32::RED));
     assert_eq!(
@@ -243,7 +243,8 @@ fn marker_colors_resolve_per_endpoint_and_hollow_shapes_mask_the_shaft() {
         diamond.stroke,
         egui::epaint::PathStroke::new(3., Color32::BLUE.gamma_multiply(0.5))
     );
-    assert_eq!((ring.fill, diamond.fill), (bg, bg));
+    let dimmed_bg = bg.gamma_multiply(0.5);
+    assert_eq!((ring.fill, diamond.fill), (dimmed_bg, dimmed_bg));
 }
 
 #[test]

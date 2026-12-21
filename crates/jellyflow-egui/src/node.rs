@@ -95,6 +95,7 @@ pub struct NodeRenderContext<'a> {
     pub viewport: ViewportTransform,
     pub rect: Rect,
     pub(crate) hovered_connect_side: Option<HandlePosition>,
+    pub(crate) hovered_port: Option<PortId>,
     pub(crate) is_connection_target: bool,
     pub(crate) editing: bool,
     pub(crate) is_dragged: bool,
@@ -119,6 +120,17 @@ impl NodeRenderContext<'_> {
 
     pub const fn hovered_connect_side(&self) -> Option<HandlePosition> {
         self.hovered_connect_side
+    }
+
+    /// Port on this node under the pointer, including when no wire is being dragged.
+    #[must_use]
+    pub const fn hovered_port(&self) -> Option<PortId> {
+        self.hovered_port
+    }
+
+    #[must_use]
+    pub fn is_port_hovered(&self, port: PortId) -> bool {
+        self.hovered_port == Some(port)
     }
 
     pub const fn is_connection_target(&self) -> bool {
@@ -326,8 +338,8 @@ impl EdgeHalo {
 }
 
 /// Edge widths, taper endpoints, halo, backoffs and dashes use logical egui points.
-/// Zoom changes the projected path length while the shaft stays legible at a fixed
-/// screen width. Marker geometry follows [jellyflow::marker_metrics] at the current zoom.
+/// Shaft width scales with the square root of zoom. Marker geometry follows
+/// [jellyflow::marker_metrics] at the current zoom.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
 pub struct EdgeStyle {

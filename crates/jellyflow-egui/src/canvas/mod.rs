@@ -13,13 +13,13 @@ use egui::{
 use jellyflow::{
     AxisSize, CanvasEngine, CanvasEvent, CanvasPaintLayer, CanvasPart, CanvasPoint, CanvasProfile,
     CanvasRect, CanvasSize, ContextMenuRequest, DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, DocumentKey,
-    DropIntent, DropPreview, EdgeId, EmphasisMode, FramePlan, GraphCommandTarget, GraphSource,
-    HitDetail, HitTarget, HostPartId, InputBindings, InputPreset, InteractionPresentation, NodeId,
-    NodeLayoutItem, NodeLod, NodeMeasurement, OverlayId, PortMeasurement, RevealOptions,
-    RevealOutcome, RevealPlan, RevealRestore, RevealTarget, SceneSettings, ToolMode, ViewInsets,
-    ViewRect, ViewSize, ViewportBookmark, ViewportSettleAction, ViewportSettleTracker,
-    ViewportSettled, ViewportTransform, ViewportTransition, WireDrop, build_minimap_scene,
-    resolve_minimap_panel_rect,
+    DropIntent, DropPreview, EdgeId, EmphasisMode, FramePlan, GraphCommandTarget, GraphRevisions,
+    GraphSource, HitDetail, HitTarget, HostPartId, InputBindings, InputPreset,
+    InteractionPresentation, NodeId, NodeLayoutItem, NodeLod, NodeMeasurement, OverlayId,
+    PortMeasurement, RevealOptions, RevealOutcome, RevealPlan, RevealRestore, RevealTarget,
+    SceneSettings, ToolMode, ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportBookmark,
+    ViewportSettleAction, ViewportSettleTracker, ViewportSettled, ViewportTransform,
+    ViewportTransition, WireDrop, build_minimap_scene, resolve_minimap_panel_rect,
 };
 use rustc_hash::FxHashMap;
 
@@ -195,7 +195,7 @@ pub struct FlowCanvasState {
     pub reduce_motion: bool,
     input: NativeInput,
     pending_motion_events: Vec<(Option<DocumentKey>, CanvasEvent)>,
-    last_document: Option<DocumentKey>,
+    last_rendered: Option<RenderedFrame>,
     last_viewport_rect: Option<Rect>,
     hovered_part: Option<CanvasPart>,
     minimap_bounds: Option<ViewRect>,
@@ -204,6 +204,13 @@ pub struct FlowCanvasState {
     settle_delay: Duration,
     settle: ViewportSettleTracker,
     viewport_settle_deadline: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+struct RenderedFrame {
+    document: DocumentKey,
+    revisions: Option<GraphRevisions>,
+    frame_rev: u64,
 }
 
 impl Default for FlowCanvasState {
@@ -221,7 +228,7 @@ impl FlowCanvasState {
             reduce_motion: false,
             input: NativeInput::default(),
             pending_motion_events: Vec::new(),
-            last_document: None,
+            last_rendered: None,
             last_viewport_rect: None,
             hovered_part: None,
             minimap_bounds: None,

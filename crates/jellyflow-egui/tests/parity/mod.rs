@@ -31,6 +31,31 @@ fn attach_canvas() -> FlowCanvasState {
 }
 
 #[test]
+fn post_show_host_edits_discard_the_stale_pass() {
+    let ctx = egui::Context::default();
+    let (mut store, left, edge) = labeled_graph();
+    let mut canvas = FlowCanvasState::default();
+    for (time, edit_content) in [(0.0, true), (0.1, false)] {
+        let mut passes = 0;
+        run_frame(&ctx, raw_frame(time, vec![]), |ui| {
+            canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+            assert!(!canvas.sync_host_mutations(ui.ctx(), &store, "Unchanged canvas"));
+            if passes == 0 {
+                if edit_content {
+                    store.update_edge_data(edge, |_| ()).unwrap();
+                } else {
+                    assert!(canvas.set_focus_root(&store, Some(left)));
+                }
+                assert!(canvas.sync_host_mutations(ui.ctx(), &store, "Host edit"));
+            }
+            passes += 1;
+        });
+        assert_eq!(passes, 2);
+    }
+    assert!(!canvas.request_repaint_if_needed(&ctx));
+}
+
+#[test]
 fn peek_reveal_queues_effects_and_hands_off_the_return_point() {
     use jellyflow_egui::{RevealOptions, RevealTarget, RevealZoomPolicy};
     let ctx = egui::Context::default();

@@ -84,16 +84,22 @@ pub(crate) fn interaction(
     }
     for handle in &frame.bend_handles {
         let center = projection.screen(handle.screen_pos);
+        let radius = chrome.bend_handle_radius * scale(HitTarget::Bend(handle.edge));
+        if !radius.is_finite() || radius <= 0.0 {
+            continue;
+        }
+        painter.circle_filled(center, radius + 2.0, theme.surface);
         let fill = if handle.has_custom_center {
             theme.accent
         } else {
             theme.surface
         };
+        let border = 1.5_f32.min(radius);
         painter.circle(
             center,
-            chrome.bend_handle_radius * scale(HitTarget::Bend(handle.edge)),
+            radius - border * 0.5,
             fill,
-            accent,
+            Stroke::new(border, theme.accent),
         );
     }
     for &(child, pos) in &frame.branch_reconnect_knobs {
