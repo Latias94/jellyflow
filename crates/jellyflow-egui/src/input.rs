@@ -104,30 +104,13 @@ fn key_sample(event: &Event) -> Option<KeySample> {
     )
 }
 
-// A commit or dismissal can share a pass with the key that triggered it, in either order.
-#[allow(
-    deprecated,
-    reason = "also accept legacy IME enabled/disabled notifications"
-)]
-fn ime_for_pass(active: &mut bool, events: &[Event]) -> bool {
-    use egui::ImeEvent;
-    let mut composing = *active;
-    for event in events {
-        if let Event::Ime(ime) = event {
-            match ime {
-                ImeEvent::Preedit { text, .. } => *active = !text.is_empty(),
-                ImeEvent::Commit(_) => {
-                    composing = true;
-                    *active = false;
-                }
-                ImeEvent::Enabled => *active = true,
-                ImeEvent::Disabled => *active = false,
-                ImeEvent::DeleteSurrounding { .. } => composing = true,
-            }
-            composing |= *active;
-        }
-    }
-    composing
+pub(crate) fn window_focused(input: &egui::RawInput) -> bool {
+    // Some integrations send the blur event before updating the focus flag.
+    input.focused
+        && !input
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::WindowFocused(false)))
 }
 
 fn consume(ctx: &Context, event: &Event) {
@@ -336,7 +319,6 @@ pub(crate) struct NativeInput {
     last_modifiers: Option<ModifiersState>,
     time: Option<f64>,
     had_focus: bool,
-    ime_active: bool,
     copy_key: bool,
     cut_key: bool,
     graph_clipboard_marker: Option<(DocumentKey, String)>,
@@ -473,7 +455,6 @@ impl NativeInput {
 
     fn reset_window(&mut self, response: &Response) {
         self.reset_camera_input();
-        self.ime_active = false;
         self.had_focus = false;
         self.last_modifiers = None;
         self.time = None;
@@ -505,7 +486,7 @@ impl NativeInput {
     ) -> FrameInputEffects {
         let ctx = &response.ctx;
         let mut frame = Dispatch {
-            composing: ctx.input(|i| ime_for_pass(&mut self.ime_active, &i.raw.events)),
+            composing: crate::ime_state(ctx).blocked,
             engine,
             target,
             callbacks,
@@ -518,12 +499,7 @@ impl NativeInput {
                 (
                     i.time,
                     i.events.clone(),
-                    i.focused
-                        && !i
-                            .raw
-                            .events
-                            .iter()
-                            .any(|event| matches!(event, Event::WindowFocused(false))),
+                    window_focused(&i.raw),
                     i.pointer.hover_pos(),
                     i.pointer.latest_pos(),
                     i.modifiers,

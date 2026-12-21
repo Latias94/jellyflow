@@ -217,6 +217,17 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         })
     }
 
+    /// Fit visible document content around the canvas's current minimap.
+    pub fn fit_content_avoiding_minimap(
+        &mut self,
+        padding_px: f32,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.fit_content_avoiding_panel(self.minimap_bounds(), padding_px, transition, window, cx)
+    }
+
     /// Fit visible document content around a panel in canvas-local logical pixels.
     pub fn fit_content_avoiding_panel(
         &mut self,
@@ -751,13 +762,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut CanvasEngine, &S, ViewSize) -> bool,
     ) -> bool {
-        self.sync_reduce_motion(cx);
-        let (changed, before) = {
-            let mut engine = self.engine.borrow_mut();
+        let size = self.viewport_size();
+        let (changed, before) = self.with_engine_mut(cx, |engine, source| {
             let before = engine.viewport();
-            let changed = update(&mut engine, self.source.read(cx), self.viewport_size());
-            (changed, before)
-        };
+            (update(engine, source, size), before)
+        });
         self.publish_camera_change(before, cx);
         if changed {
             self.ensure_tick_scheduled(window, cx);

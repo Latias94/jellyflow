@@ -1,4 +1,5 @@
 use super::*;
+use jellyflow::ViewPoint;
 
 impl FlowCanvasState {
     pub(super) fn sync_scene_settings(&mut self, viewport: ViewSize) {
@@ -99,6 +100,9 @@ impl OverlayPainter<'_> {
     ) -> (paint::LabelBounds, Option<Rect>) {
         let projection = self.projection;
         let zoom = frame.viewport.zoom;
+        let viewport = ViewRect::new(ViewPoint::default(), frame.viewport_size);
+        let clearance = (self.bend_handle_radius + 6.0)
+            .max(self.engine.profile().scene.handle_hit_radius_px + 1.0);
         let mut bounds = paint::LabelBounds::default();
         let mut attach_rect = None;
         // Resolve once per targeted wire, never by indexing a compacted list of visible pills.
@@ -155,22 +159,26 @@ impl OverlayPainter<'_> {
                 .map_or(overlay.size, |resolve| {
                     resolve(self.ui.painter(), source, &context)
                 });
-            if !size.is_finite() || size.min_elem() <= 0. {
+            let bend_handle = if item.has_bend_handle {
+                frame
+                    .bend_handles
+                    .iter()
+                    .find(|handle| handle.edge == item.edge)
+                    .map(|handle| (handle.screen_pos, clearance))
+            } else {
+                None
+            };
+            let Some(label_rect) = jellyflow::resolve_edge_label_rect(
+                item.screen_pos,
+                ViewSize::new(size.x, size.y),
+                viewport,
+                bend_handle,
+                bounds.get(&item.edge).map_or(&[], Vec::as_slice),
+            ) else {
                 suppress(hits);
                 continue;
-            }
-            let mut rect = Rect::from_center_size(center, size);
-            if item.has_bend_handle
-                && let Some(handle) = frame.bend_handles.iter().find(|h| h.edge == item.edge)
-            {
-                let clearance = self.bend_handle_radius + 6.0;
-                let hpos = projection.screen(handle.screen_pos);
-                if rect.expand(clearance).contains(hpos) {
-                    let shift = (hpos.y - clearance) - rect.bottom();
-                    rect = rect.translate(egui::vec2(0.0, shift));
-                }
-            }
-            let rect = projection.clamp_to_canvas(rect, 4.0);
+            };
+            let rect = projection.screen_rect(label_rect);
             context.rect = rect;
             let id = self
                 .canvas_id
@@ -196,9 +204,9 @@ impl OverlayPainter<'_> {
                 })
             });
             let interactive = self.track_label_widgets(&child);
-            let raw = (painted || interactive).then(|| projection.local_rect(rect));
+            let raw = (painted || interactive).then_some(label_rect);
             let (hit, min) =
-                projection.hit_region(rect, self.ui.clip_rect(), self.label_min_hit_size);
+                projection.hit_region(label_rect, self.ui.clip_rect(), self.label_min_hit_size);
             hits.push_label_with_min_hit(item.edge, item.label_index, raw.map(|_| hit), min);
             if let Some(raw) = raw {
                 if attach_target {

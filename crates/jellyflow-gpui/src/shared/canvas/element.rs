@@ -619,6 +619,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         cx: &mut App,
     ) {
         let zoom = frame.viewport.zoom;
+        let viewport = ViewRect::new(ViewPoint::default(), frame.viewport_size);
+        let clearance = (self.appearance.chrome.bend_handle_radius + 6.0)
+            .max(self.engine.borrow().profile().scene.handle_hit_radius_px + 1.0);
         let attach = frame
             .presentation
             .edge_attach_target()
@@ -674,27 +677,22 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 window,
                 cx,
             );
-            let w = measured.width.as_f32();
-            let h = measured.height.as_f32();
-            let mut top = item.screen_pos.y - h * 0.5;
-            if item.has_bend_handle
-                && let Some(handle) = frame.bend_handles.iter().find(|h| h.edge == item.edge)
-            {
-                let clearance = self.appearance.chrome.bend_handle_radius + 6.0;
-                let left = item.screen_pos.x - w * 0.5;
-                if handle.screen_pos.x >= left - clearance
-                    && handle.screen_pos.x <= left + w + clearance
-                    && handle.screen_pos.y >= top - clearance
-                    && handle.screen_pos.y <= top + h + clearance
-                {
-                    top = handle.screen_pos.y - clearance - h;
-                }
-            }
-            let label_rect = ViewRect::new(
-                ViewPoint::new(item.screen_pos.x - w * 0.5, top),
-                ViewSize::new(w, h),
-            );
-            if !label_rect.is_positive_finite() {
+            let bend_handle = if item.has_bend_handle {
+                frame
+                    .bend_handles
+                    .iter()
+                    .find(|handle| handle.edge == item.edge)
+                    .map(|handle| (handle.screen_pos, clearance))
+            } else {
+                None
+            };
+            let Some(label_rect) = jellyflow::resolve_edge_label_rect(
+                item.screen_pos,
+                ViewSize::new(measured.width.as_f32(), measured.height.as_f32()),
+                viewport,
+                bend_handle,
+                state.label_rects.get(&item.edge).map_or(&[], Vec::as_slice),
+            ) else {
                 hits.push_label_with_min_hit(
                     item.edge,
                     item.label_index,
@@ -702,7 +700,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                     self.appearance.min_hit_size,
                 );
                 continue;
-            }
+            };
             hits.push_label_with_min_hit(
                 item.edge,
                 item.label_index,

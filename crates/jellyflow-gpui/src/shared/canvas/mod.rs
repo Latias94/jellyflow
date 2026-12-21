@@ -11,11 +11,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use jellyflow::{
-    CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, CanvasView, ChangeOrigin,
-    CommitError, ContextMenuRequest, CursorHint, DocumentKey, DropCommitOutcome, DropIntent,
-    DropPreview, DropRequest, EdgeId, EmphasisMode, GraphCommandTarget, HostPartId, InputBindings,
-    InputPreset, InteractionPresentation, ModifiersState, NodeId, NodeLod, RenderLayoutOptions,
-    ToolMode, ViewPoint, ViewRect, ViewSize, ViewportSettleTracker, ViewportTransform, WireDrop,
+    BranchLayoutMode, CanvasEngine, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize,
+    CanvasView, ChangeOrigin, CommitError, ContextMenuRequest, CursorHint, DocumentKey,
+    DropCommitOutcome, DropIntent, DropPreview, DropRequest, EdgeId, EmphasisMode,
+    GraphCommandTarget, HostPartId, InputBindings, InputPreset, InteractionPresentation,
+    ModifiersState, NodeId, NodeLod, RenderLayoutOptions, ToolMode, ViewPoint, ViewRect, ViewSize,
+    ViewportSettleTracker, ViewportTransform, WireDrop,
 };
 use rustc_hash::FxHashMap;
 
@@ -203,6 +204,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     ) -> Self {
         let mut engine = CanvasEngine::default();
         engine.sync(source.read(cx));
+        engine.set_reduce_motion(cx.reduce_motion());
         let last_document = source.read(cx).document_key();
         let source_subscription = cx.observe(&source, |this, _, cx| this.sync_now(cx));
         Self {
@@ -267,6 +269,16 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.sync_minimap();
         self.reset_input_streams();
         self.publish_effects(effects, cx);
+    }
+
+    /// Updates the derived branch orientation while preserving active animations.
+    pub fn set_branch_layout_mode(
+        &mut self,
+        orientation: BranchLayoutMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.engine.borrow_mut().set_branch_layout_mode(orientation);
+        cx.notify();
     }
 
     #[must_use]
@@ -561,9 +573,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.engine.borrow()
     }
 
+    /// Borrows the engine directly. [`Self::with_engine_mut`] also applies reduced motion.
     #[must_use]
     pub fn engine_mut(&self) -> RefMut<'_, CanvasEngine> {
         self.engine.borrow_mut()
+    }
+
+    /// Runs a custom engine update with the source and the current reduced-motion setting.
+    pub fn with_engine_mut<R>(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut CanvasEngine, &S) -> R,
+    ) -> R {
+        self.sync_reduce_motion(cx);
+        f(&mut self.engine.borrow_mut(), self.source.read(cx))
     }
 
     /// Clones the current view, including its indexes. Prefer `engine().view()` for short reads.

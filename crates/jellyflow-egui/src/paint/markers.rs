@@ -47,11 +47,37 @@ pub(super) fn marker(
             };
             Shape::convex_polygon(vec![tip, mid + wing, back, mid - wing], fill, stroke)
         }
-        EdgeMarkerKind::Bar => Shape::line_segment(
-            [center + wing, center - wing],
-            Stroke::new(stroke_width.max(1.8 * m.scale), color),
-        ),
+        EdgeMarkerKind::Bar => {
+            let minimum = 1.8 * m.scale;
+            // Leave room for antialiasing between the stroke and the attachment border.
+            let maximum = (2.0 * m.center_inset_px - m.scale).max(minimum);
+            Shape::line_segment(
+                [center + wing, center - wing],
+                Stroke::new(stroke_width.max(minimum).min(maximum), color),
+            )
+        }
         _ => return None,
     };
     Some(shape)
+}
+
+#[test]
+fn thick_bar_stays_outside_the_card_border() {
+    let card = Rect::from_min_size(pos2(100.0, 20.0), vec2(80.0, 60.0));
+    let kind = EdgeMarkerKind::Bar;
+    let pose = jellyflow::MarkerPose::new(
+        ViewPoint::new(card.left(), card.center().y),
+        ViewPoint::new(1.0, 0.0),
+        jellyflow::marker_metrics(kind, 1.0, 1.0),
+    );
+    let bar = marker(
+        Rect::EVERYTHING,
+        kind,
+        pose,
+        Color32::WHITE,
+        Color32::BLACK,
+        8.0,
+    )
+    .unwrap();
+    assert!(bar.visual_bounding_rect().right() < card.left());
 }

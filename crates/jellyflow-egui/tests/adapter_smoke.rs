@@ -2705,6 +2705,7 @@ mod camera_input {
         let outside = pos2(140., 250.);
         let inside = pos2(280., 250.);
         let mut lab = Lab::new(|_, _| {});
+        lab.canvas = lab.canvas.with_preset(InputPreset::Auto);
         lab.panel();
         let trackpad = |pos, phase| {
             vec![
