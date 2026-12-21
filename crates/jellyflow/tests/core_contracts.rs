@@ -1,0 +1,35 @@
+#[path = "core_contracts/adapter_contract.rs"]
+mod adapter_contract;
+
+#[path = "core_contracts/edge_styling.rs"]
+mod edge_styling;
+
+#[path = "core_contracts/frame_contract.rs"]
+mod frame_contract;
+
+#[path = "core_contracts/invariants_matrix.rs"]
+mod invariants_matrix;
+
+#[path = "core_contracts/lazy_edge_routing.rs"]
+mod lazy_edge_routing;
+
+#[path = "core_contracts/serde_compat.rs"]
+mod serde_compat;
+
+#[path = "core_contracts/source_scene.rs"]
+mod source_scene;
+
+#[path = "core_contracts/stage_1b.rs"]
+mod stage_1b;
+
+#[path = "core_contracts/stateful_v1/mod.rs"]
+mod stateful_v1;
+
+#[path = "core_contracts/transaction_receipts.rs"]
+mod transaction_receipts;
+
+#[path = "core_contracts/v015/mod.rs"]
+mod v015;
+
+#[path = "core_contracts/v1_architecture.rs"]
+mod v1_architecture;
