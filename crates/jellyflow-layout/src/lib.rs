@@ -53,7 +53,9 @@ pub use request::{
 };
 pub use result::{LayoutApplyOptions, LayoutEdgeRoute, LayoutNodePosition, LayoutResult};
 pub use routing::{EdgeRouteRequest, EdgeRouteResult, route_edges};
-pub use timeline::{TimelineBand, TimelineGeometry, TimelineLaneBand, compute_timeline_bands};
+pub use timeline::{
+    TimelineBand, TimelineGeometry, TimelineLaneBand, TimelineTickSpan, compute_timeline_bands,
+};
 
 use jellyflow::{GraphSource, NodeId};
 

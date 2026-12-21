@@ -5,8 +5,8 @@ use crate::{
     planner::{finish_layout, prepare},
 };
 use jellyflow::{
-    BranchLayoutMode as Mode, CanvasEngine, CanvasPoint, CanvasSize, CanvasView, ChangeBatch,
-    DropIntent, DropPreview, DropRequest, GraphSource, NodeId,
+    BranchLayoutMode as Mode, CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, CanvasView,
+    ChangeBatch, DropIntent, DropPreview, DropRequest, GraphSource, LayoutSnapshot, NodeId,
 };
 use jellyflow_layout::{
     BilateralBalancePolicy, LayoutAlgorithm, LayoutGeometry, LayoutRequest, LayoutResult,
@@ -135,17 +135,61 @@ pub fn plan_ghost_slot(
     Some(plan.preview_positions)
 }
 
+/// Controls how view-local resting layouts are synchronized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CompactionOptions {
+    pub animate: bool,
+    /// Keep reflowed positions in visible trees, including after the last fold opens.
+    pub preserve_measured_roots: bool,
+}
+
+impl Default for CompactionOptions {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl CompactionOptions {
+    pub const fn new(animate: bool) -> Self {
+        Self {
+            animate,
+            preserve_measured_roots: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_preserve_measured_roots(mut self, preserve: bool) -> Self {
+        self.preserve_measured_roots = preserve;
+        self
+    }
+}
+
 /// Synchronize the view's resting layouts with the currently visible folds.
-/// This owns all resting layout roots. After graph synchronization, all solves
-/// are staged before replacing or clearing any map, so a failed solve leaves
-/// the last successful layouts intact. The return value includes map changes
-/// even when every affected card already rests at its document position.
 pub fn sync_fold_compaction<S: GraphSource + ?Sized>(
     source: &S,
     engine: &mut CanvasEngine,
     policy: &MindmapPolicy,
     scratch: &mut LayoutScratch,
     animate: bool,
+) -> Result<bool, MindmapError> {
+    sync_fold_compaction_with_options(
+        source,
+        engine,
+        policy,
+        scratch,
+        CompactionOptions::new(animate),
+    )
+}
+
+/// Solve all affected roots before atomically replacing the view's resting layouts.
+/// Returns whether the override maps changed.
+pub fn sync_fold_compaction_with_options<S: GraphSource + ?Sized>(
+    source: &S,
+    engine: &mut CanvasEngine,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    options: CompactionOptions,
 ) -> Result<bool, MindmapError> {
     let old_count = engine.view().view_layout_overrides().len();
     engine.sync(source);
@@ -165,6 +209,20 @@ pub fn sync_fold_compaction<S: GraphSource + ?Sized>(
             );
         }
     });
+    if options.preserve_measured_roots {
+        // A visible root can need reflow even if its measurements match the
+        // baseline. Compare all solved positions with the authored positions below.
+        let focus = view.focus_root();
+        let candidates = focus
+            .as_ref()
+            .map_or_else(|| view.branch_children(None), std::slice::from_ref);
+        roots.extend(
+            candidates
+                .iter()
+                .copied()
+                .filter(|&id| view.is_node_effectively_visible(id)),
+        );
+    }
     // Draft builds missing branch and summary indexes once, and delegates
     // indexed lookups to the source without copying its node records.
     let mut layouts = BTreeMap::new();
@@ -174,16 +232,87 @@ pub fn sync_fold_compaction<S: GraphSource + ?Sized>(
         let hierarchy = Draft::new(source);
         for root in roots {
             let map = compact_view_for_fold(&hierarchy, view, &local, root, scratch)?;
-            if !map.is_empty() {
+            if !map.is_empty()
+                && (!options.preserve_measured_roots
+                    || map
+                        .iter()
+                        .any(|(&id, &pos)| hierarchy.node(id).is_some_and(|node| node.pos != pos)))
+            {
                 layouts.insert(root, map);
             }
         }
     }
     let changed = old_count != layouts.len() || view.view_layout_overrides() != &layouts;
-    if changed {
-        engine.replace_all_resting_overrides(layouts, animate);
+    if changed || (!options.animate && engine.is_layout_animating()) {
+        engine.replace_all_resting_overrides(layouts, options.animate);
     }
     Ok(changed)
+}
+
+/// Toggle a view-local fold and animate revealed cards to the solved resting layout.
+/// A failed solve leaves the fold and the previous animation intact.
+pub fn toggle_fold_compacted<S: GraphSource + ?Sized>(
+    source: &S,
+    engine: &mut CanvasEngine,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    node: NodeId,
+    options: CompactionOptions,
+) -> Result<bool, MindmapError> {
+    engine.sync(source);
+    let expanding = engine.view().is_collapsed(node);
+    if !expanding && !engine.view().has_branch_children(node) {
+        return Ok(false);
+    }
+    let mut revealed = Vec::new();
+    if expanding && options.animate {
+        revealed = engine.view().descendants(node);
+        revealed.retain(|&id| !engine.view().is_node_effectively_visible(id));
+    }
+    let mut staged = engine.clone();
+    if !staged.toggle_view_collapsed_with_animation(source, node, false) {
+        return Ok(false);
+    }
+    sync_fold_compaction_with_options(source, &mut staged, policy, scratch, options)?;
+    if !revealed.is_empty() {
+        staged.spawn_layout_from(source, node, revealed);
+    }
+    *engine = staged;
+    Ok(true)
+}
+
+/// Recompute resting positions before animating from pre-edit visual rectangles.
+pub fn sync_and_animate_from_snapshot<S: GraphSource + ?Sized>(
+    source: &S,
+    engine: &mut CanvasEngine,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    before: &FxHashMap<NodeId, CanvasRect>,
+    preserve_measured_roots: bool,
+) -> Result<bool, MindmapError> {
+    sync_fold_compaction_with_options(
+        source,
+        engine,
+        policy,
+        scratch,
+        CompactionOptions::new(false).with_preserve_measured_roots(preserve_measured_roots),
+    )?;
+    let mut snapshot = LayoutSnapshot::default();
+    for (&id, &rect) in before {
+        if rect.is_positive_finite()
+            && engine.view().is_node_effectively_visible(id)
+            && let Some(node) = source.node(id)
+        {
+            // The core snapshot stores anchors, while a rectangle stores its top-left.
+            let x = f64::from(rect.left()) + f64::from(node.origin.0) * f64::from(rect.size.width);
+            let y = f64::from(rect.top()) + f64::from(node.origin.1) * f64::from(rect.size.height);
+            snapshot
+                .positions
+                .insert(id, CanvasPoint::new(x as f32, y as f32));
+            snapshot.sizes.insert(id, rect.size);
+        }
+    }
+    Ok(engine.animate_layout_from_rect_snapshot(&snapshot, source))
 }
 
 /// Compact a synchronized view's visible subtree without changing any document coordinates.

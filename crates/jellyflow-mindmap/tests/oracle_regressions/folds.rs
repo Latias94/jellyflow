@@ -480,3 +480,313 @@ fn unindexed_forest_builds_one_shared_hierarchy_per_sync() {
     assert!(!sync_fold_compaction(&meter, &mut engine, &policy, &mut scratch, false).unwrap());
     assert!(meter.scans.unwrap().get() < 12);
 }
+
+#[test]
+fn compacted_fold_spawns_at_the_parent_and_animates_shifted_siblings() {
+    let mut tree = forest().graph().clone();
+    tree.nodes.get_mut(&id(3)).unwrap().collapsed = false;
+    tree.nodes.get_mut(&id(5)).unwrap().collapsed = true;
+    tree.add_node(card(10, 2, Right));
+    tree.add_node(card(11, 5, Right));
+    let mut s = GraphStore::new(tree);
+    let mut engine = CanvasEngine::default();
+    let mut scratch = LayoutScratch::default();
+    let policy = MindmapPolicy::default();
+    let settled = CompactionOptions::new(false);
+    sync_fold_compaction_with_options(&s, &mut engine, &policy, &mut scratch, settled).unwrap();
+    let sibling_before = engine.drop_probe_pos(id(3));
+    let animate = CompactionOptions::default();
+    assert!(toggle_fold_compacted(&s, &mut engine, &policy, &mut scratch, id(2), animate).unwrap());
+    assert!(!engine.view().is_collapsed(id(2)));
+    assert!(engine.view().is_node_effectively_visible(id(4)));
+    assert!(engine.view().is_collapsed(id(5)));
+    assert_eq!(engine.drop_probe_pos(id(4)), engine.drop_probe_pos(id(2)));
+    assert_eq!(engine.drop_probe_pos(id(3)), sibling_before);
+    let final_pos = engine.view().view_resting_pos(id(4));
+    assert_ne!(final_pos, Some(pos(&s, 4)));
+    assert_ne!(engine.view().view_resting_pos(id(3)), sibling_before);
+    assert!(engine.is_layout_animating());
+    for _ in 0..120 {
+        if !engine.needs_tick() {
+            break;
+        }
+        engine.dispatch(
+            &mut s,
+            CanvasInput::Tick { dt_secs: 1. / 60. },
+            InputContext::default(),
+        );
+    }
+    assert!(!engine.needs_tick());
+    assert_eq!(engine.drop_probe_pos(id(4)), final_pos);
+    assert!(
+        !toggle_fold_compacted(&s, &mut engine, &policy, &mut scratch, id(4), settled).unwrap()
+    );
+    assert!(toggle_fold_compacted(&s, &mut engine, &policy, &mut scratch, id(2), settled).unwrap());
+    assert!(!engine.view().is_node_effectively_visible(id(4)));
+    assert_eq!(engine.drop_probe_pos(id(3)), sibling_before);
+    assert!(!engine.needs_tick());
+    assert!(!s.can_undo());
+}
+
+#[test]
+fn failed_fold_compaction_preserves_the_previous_visibility_and_layout() {
+    let s = forest();
+    let mut engine = CanvasEngine::default();
+    let mut scratch = LayoutScratch::default();
+    let mut policy = MindmapPolicy::default();
+    sync_fold_compaction(&s, &mut engine, &policy, &mut scratch, true).unwrap();
+    let before = engine.view().save_state();
+    let layouts = engine.view().view_layout_overrides().clone();
+    let presented = engine.drop_probe_pos(id(2));
+    policy.spacing.nodesep = f32::NAN;
+    let result = toggle_fold_compacted(
+        &s,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        id(2),
+        CompactionOptions::default(),
+    );
+    assert!(matches!(result, Err(MindmapError::Layout(_))));
+    assert_eq!(engine.view().save_state(), before);
+    assert_eq!(engine.view().view_layout_overrides(), &layouts);
+    assert_eq!(engine.drop_probe_pos(id(2)), presented);
+    assert!(engine.is_layout_animating());
+    assert!(!engine.view().is_node_effectively_visible(id(4)));
+}
+
+fn auto_height_tree() -> GraphStore {
+    let mut target = card(4, 2, Right);
+    target.pos = CanvasPoint::new(-2200., -650.);
+    GraphStore::new(graph([
+        card(1, 0, Auto),
+        card(2, 1, Right).with_collapsed(true),
+        card(3, 1, Right).with_sizing(NodeSizing::fixed_width(100.)),
+        target,
+        card(5, 0, Auto).with_collapsed(true),
+        card(6, 5, Right),
+    ]))
+}
+
+fn measure_auto_height(s: &GraphStore, engine: &mut CanvasEngine, height: f32) {
+    let mount = engine.begin_frame(s, ViewSize::new(800., 600.));
+    let size = CanvasSize::new(100., height);
+    engine.finish_frame(
+        s,
+        mount,
+        [NodeMeasurement::new(id(3), size, PortMeasurement::Empty)],
+    );
+    assert_eq!(engine.view().node_size(id(3)), Some(size));
+}
+
+#[test]
+fn unfolding_the_last_fold_keeps_auto_height_reflow_and_omits_stationary_maps() {
+    let s = auto_height_tree();
+    let mut engine = CanvasEngine::default();
+    let mut scratch = LayoutScratch::default();
+    let policy = MindmapPolicy::default();
+    let preserve = CompactionOptions::new(false).with_preserve_measured_roots(true);
+    engine.set_view_collapsed_with_animation(&s, id(2), Some(false), false);
+    assert!(
+        sync_fold_compaction_with_options(&s, &mut engine, &policy, &mut scratch, preserve)
+            .unwrap()
+    );
+    assert_eq!(roots(&engine), [id(1)]);
+    let unmeasured = engine.view().view_resting_pos(id(4));
+    assert!(
+        toggle_fold_compacted(&s, &mut engine, &policy, &mut scratch, id(2), preserve).unwrap()
+    );
+    measure_auto_height(&s, &mut engine, 260.);
+    assert!(
+        toggle_fold_compacted(&s, &mut engine, &policy, &mut scratch, id(2), preserve).unwrap()
+    );
+    assert!(engine.view().is_node_effectively_visible(id(4)));
+    assert_eq!(roots(&engine), [id(1)]);
+    let measured = engine.view().view_resting_pos(id(4));
+    assert_ne!(measured, unmeasured);
+    assert_ne!(measured, Some(pos(&s, 4)));
+    assert_eq!(engine.drop_probe_pos(id(4)), measured);
+    assert!(
+        !sync_fold_compaction_with_options(&s, &mut engine, &policy, &mut scratch, preserve)
+            .unwrap()
+    );
+    assert!(!engine.needs_tick());
+    assert!(!s.can_undo());
+}
+
+#[test]
+fn snapshot_animation_targets_the_recompacted_folded_view() {
+    let mut g = auto_height_tree().graph().clone();
+    g.nodes.get_mut(&id(2)).unwrap().origin = (0.5, 0.25);
+    let mut s = GraphStore::new(g);
+    let mut engine = CanvasEngine::default();
+    let mut scratch = LayoutScratch::default();
+    let policy = MindmapPolicy::default();
+    sync_fold_compaction(&s, &mut engine, &policy, &mut scratch, false).unwrap();
+    let prior_pos = engine.drop_probe_pos(id(2));
+    let prior_rect = engine.view().node_rect(&s, id(2)).unwrap();
+    let before = [(id(2), prior_rect)].into_iter().collect();
+    s.move_nodes([(id(1), CanvasPoint::new(450., 320.))])
+        .unwrap();
+    s.resize_node(id(2), NodeSizing::fixed(140., 90.)).unwrap();
+    assert!(
+        sync_and_animate_from_snapshot(&s, &mut engine, &policy, &mut scratch, &before, true)
+            .unwrap()
+    );
+    assert!(engine.view().is_collapsed(id(2)));
+    assert!(!engine.view().is_node_effectively_visible(id(4)));
+    let rest = engine.view().view_resting_pos(id(2));
+    assert_ne!(rest, prior_pos);
+    assert_ne!(rest, Some(pos(&s, 2)));
+    assert_eq!(engine.drop_probe_pos(id(2)), prior_pos);
+    assert_eq!(
+        engine.capture_layout_rect_snapshot(&s).sizes[&id(2)],
+        prior_rect.size
+    );
+    engine.set_reduce_motion(true);
+    assert_eq!(engine.drop_probe_pos(id(2)), rest);
+    assert_eq!(
+        engine.capture_layout_rect_snapshot(&s).sizes[&id(2)],
+        CanvasSize::new(140., 90.)
+    );
+}
+
+#[test]
+fn compacted_peek_frames_settled_geometry_and_returns_to_updated_measurements() {
+    let s = auto_height_tree();
+    let mut engine = CanvasEngine::default();
+    let mut scratch = LayoutScratch::default();
+    let policy = MindmapPolicy::default();
+    let preserve = CompactionOptions::new(false).with_preserve_measured_roots(true);
+    let size = ViewSize::new(800., 600.);
+    measure_auto_height(&s, &mut engine, 180.);
+    engine.select_node(&s, Some(id(1)));
+    sync_fold_compaction_with_options(&s, &mut engine, &policy, &mut scratch, preserve).unwrap();
+    let original = engine.viewport();
+    let old_rest = engine.view().view_resting_pos(id(2));
+    let target = RevealTarget::NodeSubRect {
+        node: id(4),
+        local_rect: CanvasRect::new(CanvasPoint::new(12., 15.), CanvasSize::new(20., 12.)),
+    };
+    let options = RevealOptions::default().with_restore_selection(true);
+    let first = engine.plan_reveal(&s, target, size, options).unwrap();
+    let (plan, effects) = begin_peek_reveal_compacted(
+        &s,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        target,
+        options,
+        CompactionOptions::default().with_preserve_measured_roots(true),
+        Some(ViewportTransition::FAST),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(engine.is_peek_reveal_active());
+    assert!(effects.redraw && effects.needs_tick);
+    assert!(!engine.is_layout_animating());
+    assert_eq!(plan.unfolded_ancestors, [id(2)]);
+    assert_ne!(plan.target_viewport, first.target_viewport);
+    assert_eq!(engine.viewport_destination(), plan.target_viewport);
+    assert!(!engine.plan_reveal(&s, target, size, options).unwrap().moved);
+    assert_eq!(
+        engine.drop_probe_pos(id(4)),
+        engine.view().view_resting_pos(id(4))
+    );
+
+    measure_auto_height(&s, &mut engine, 280.);
+    engine.select_node(&s, Some(id(4)));
+    let mut invalid = policy.clone();
+    invalid.spacing.nodesep = f32::NAN;
+    assert!(matches!(
+        end_peek_reveal_compacted(&s, &mut engine, &invalid, &mut scratch, preserve, None),
+        Err(MindmapError::Layout(_))
+    ));
+    assert!(engine.is_peek_reveal_active());
+    assert!(engine.view().is_node_effectively_visible(id(4)));
+    assert_eq!(engine.viewport_destination(), plan.target_viewport);
+    assert!(
+        end_peek_reveal_compacted(&s, &mut engine, &policy, &mut scratch, preserve, None)
+            .unwrap()
+            .unwrap()
+            .redraw
+    );
+    assert_eq!(engine.viewport(), original);
+    assert!(!engine.is_peek_reveal_active());
+    assert!(engine.view().is_collapsed(id(2)));
+    assert!(engine.view().selection().nodes.contains(&id(1)));
+    let expected = compact_view_for_fold(&s, engine.view(), &policy, id(1), &mut scratch).unwrap();
+    assert_eq!(engine.view().view_layout_overrides()[&id(1)], expected);
+    assert_ne!(engine.view().view_resting_pos(id(2)), old_rest);
+    assert!(
+        end_peek_reveal_compacted(&s, &mut engine, &policy, &mut scratch, preserve, None)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn failed_compacted_peek_leaves_the_original_view_intact() {
+    let s = forest();
+    let mut engine = CanvasEngine::default();
+    let mut scratch = LayoutScratch::default();
+    let mut policy = MindmapPolicy::default();
+    engine.begin_frame(&s, ViewSize::new(350., 240.));
+    sync_fold_compaction(&s, &mut engine, &policy, &mut scratch, false).unwrap();
+    let state = engine.view().save_state();
+    let layouts = engine.view().view_layout_overrides().clone();
+    policy.spacing.nodesep = f32::NAN;
+    let result = begin_peek_reveal_compacted(
+        &s,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        RevealTarget::Node(id(4)),
+        RevealOptions::default(),
+        CompactionOptions::default(),
+        Some(ViewportTransition::FAST),
+    );
+    assert!(matches!(result, Err(MindmapError::Layout(_))));
+    assert_eq!(engine.view().save_state(), state);
+    assert_eq!(engine.view().view_layout_overrides(), &layouts);
+    assert!(!engine.is_peek_reveal_active());
+    assert!(!engine.needs_tick());
+}
+
+#[test]
+fn reveal_return_recomputes_auto_height_layout_after_an_edit() {
+    let s = auto_height_tree();
+    let mut engine = CanvasEngine::default();
+    let mut scratch = LayoutScratch::default();
+    let policy = MindmapPolicy::default();
+    let preserve = CompactionOptions::new(false).with_preserve_measured_roots(true);
+    measure_auto_height(&s, &mut engine, 180.);
+    sync_fold_compaction_with_options(&s, &mut engine, &policy, &mut scratch, preserve).unwrap();
+    let previous = engine.view().view_layout_overrides().clone();
+    let (plan, _) = reveal_node_compacted_with_options(
+        &s,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        id(4),
+        RevealOptions::default(),
+        preserve,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(engine.view().is_node_effectively_visible(id(4)));
+    assert_eq!(roots(&engine), [id(1)]);
+    assert_ne!(engine.view().view_resting_pos(id(4)), Some(pos(&s, 4)));
+    let mut returns = RevealReturnStack::default();
+    returns.push(plan.restore);
+    measure_auto_height(&s, &mut engine, 260.);
+    returns
+        .pop_and_restore_with_options(&s, &mut engine, &policy, &mut scratch, preserve, None)
+        .unwrap()
+        .unwrap();
+    assert!(!engine.view().is_node_effectively_visible(id(4)));
+    assert_ne!(engine.view().view_layout_overrides(), &previous);
+    assert_eq!(roots(&engine), [id(1)]);
+    assert!(returns.is_empty());
+}
