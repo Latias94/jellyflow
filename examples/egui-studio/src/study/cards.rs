@@ -14,9 +14,10 @@ pub(super) struct CardRenderer<'a> {
     pub palette: &'a RefCell<BranchPaletteCache>,
     pub dark: bool,
     pub topics: bool,
+    pub active_layout: BranchLayoutMode,
     pub active_tag: Option<&'a str>,
     pub drop_target: Option<NodeId>,
-    pub ime: crate::input::Ime,
+    pub ime: ImeState,
     pub rename: &'a mut Option<Rename>,
 }
 impl CardRenderer<'_> {
@@ -73,18 +74,23 @@ impl CardRenderer<'_> {
                 stroke,
                 StrokeKind::Inside,
             );
-            ui.painter().text(
-                rect.left_top() + vec2(12.0 * zoom, 10.0 * zoom),
-                Align2::LEFT_TOP,
-                &card.title,
-                FontId::proportional((12.0 * zoom).max(7.0)),
-                accent.gamma_multiply(alpha),
-            );
+            ui.painter()
+                .with_clip_rect(rect.shrink2(vec2(4.0, 0.0)))
+                .text(
+                    rect.left_top() + vec2(12.0 * zoom, 10.0 * zoom),
+                    Align2::LEFT_TOP,
+                    &card.title,
+                    FontId::proportional((12.0 * zoom).max(7.0)),
+                    accent.gamma_multiply(alpha),
+                );
             return;
         }
 
-        let (style, underline) =
-            theme.resolve_node_style_for_node(store, &mut self.palette.borrow_mut(), node.id);
+        let style = styles::node_style(self.palette, theme, store, node.id, self.active_layout);
+        let underline = (style.underlined
+            && !nc.item.has_structural_underline
+            && self.active_layout.supports_underline())
+        .then_some(1.6 * zoom.sqrt());
         let accent = color(style.accent);
         let surface = color(style.fill).gamma_multiply(alpha);
         let text_col = color(style.text).gamma_multiply(alpha);
@@ -147,13 +153,11 @@ impl CardRenderer<'_> {
         if self.topics || style.shape != NodeShape::Card {
             let width = nc.item.screen_size.width;
             let pad = vec2(style.padding_x_px, style.padding_y_px) * zoom;
-            // A leaf can acquire children without changing its authored width.
+            let badge_width = if nc.item.collapsed { 30.0 } else { 20.0 } * zoom;
             let fold = nc.has_branch_children()
-                && nc.item.lod == NodeLod::Full
-                && (!self.topics
-                    || styles::topic_size(ui.painter(), &card.title, style, true).width * zoom
-                        <= width + 1.);
-            let badge = if fold { 20.0 * zoom } else { 0.0 };
+                && nc.item.accepts_adornments()
+                && width > 2.0 * pad.x + badge_width;
+            let badge = if fold { badge_width } else { 0.0 };
             let available = (width - 2.0 * pad.x - badge).max(1.0);
             let title = ui.painter().layout(
                 card.title.clone(),
@@ -217,8 +221,11 @@ impl CardRenderer<'_> {
             if nc.is_editing() {
                 edit_title(ui, nc, content);
             } else {
-                ui.painter()
-                    .galley(content.center() - title.size() * 0.5, title, text_col);
+                ui.painter().with_clip_rect(content).galley(
+                    content.center() - title.size() * 0.5,
+                    title,
+                    text_col,
+                );
             }
             if fold {
                 let hidden = nc
@@ -226,10 +233,11 @@ impl CardRenderer<'_> {
                     .collapsed
                     .then_some(nc.item.collapsed_descendant_count);
                 let width = if hidden.is_some() { 26. } else { 17. };
-                let center = pos2(rect.right() - pad.x - 7.0 * zoom, rect.center().y);
+                let center = pos2(rect.right() - pad.x - badge * 0.5, rect.center().y);
                 let hit = Rect::from_center_size(center, vec2(width, 17.) * zoom);
-                let response =
-                    ui.interact(fold_hit(hit), ui.scope_id().with("fold"), Sense::click());
+                let response = ui
+                    .interact(fold_hit(hit), ui.scope_id().with("fold"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                 nc.nodrag_response(&response);
                 if response.hovered() {
                     events.hovered_fold = Some((nc.id(), hit));
@@ -271,13 +279,15 @@ impl CardRenderer<'_> {
                     Stroke::new(if nc.item.selected { 1.8 } else { 1.0 }, border_col),
                     StrokeKind::Inside,
                 );
-                ui.painter().text(
-                    pos2(rect.left() + 11.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    &card.title,
-                    FontId::proportional((rect.height() * 0.34).clamp(7.0, 10.5)),
-                    text_col,
-                );
+                ui.painter()
+                    .with_clip_rect(rect.shrink2(vec2(4.0, 0.0)))
+                    .text(
+                        pos2(rect.left() + 11.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &card.title,
+                        FontId::proportional((rect.height() * 0.34).clamp(7.0, 10.5)),
+                        text_col,
+                    );
             }
             NodeLod::Full => {
                 let w = nc.item.screen_size.width.max(120.0 * zoom);
@@ -371,11 +381,16 @@ impl CardRenderer<'_> {
                                     RichText::new(format!("#{tag}"))
                                         .size((9.0 * zoom).max(5.0))
                                         .color(if is_on {
-                                            Color32::WHITE
+                                            if accent.intensity() > 0.55 {
+                                                Color32::from_rgb(16, 20, 28)
+                                            } else {
+                                                Color32::WHITE
+                                            }
                                         } else {
                                             color(theme.palette.text_secondary)
                                         }),
                                 )
+                                .corner_radius(10)
                                 .fill(if is_on {
                                     accent
                                 } else if dark {
@@ -389,7 +404,7 @@ impl CardRenderer<'_> {
                                     events.clicked_tag = Some(tag.clone());
                                 }
                             }
-                            if nc.item.collapsed_descendant_count > 0 || nc.has_branch_children() {
+                            if nc.item.accepts_adornments() && nc.has_branch_children() {
                                 let hidden = nc
                                     .item
                                     .collapsed
@@ -397,11 +412,13 @@ impl CardRenderer<'_> {
                                 let width = if hidden.is_some() { 32. } else { 18. };
                                 let (hit, _) =
                                     ui.allocate_exact_size(vec2(width, 18.) * zoom, Sense::hover());
-                                let fold_resp = ui.interact(
-                                    fold_hit(hit),
-                                    ui.scope_id().with("fold"),
-                                    Sense::click(),
-                                );
+                                let fold_resp = ui
+                                    .interact(
+                                        fold_hit(hit),
+                                        ui.scope_id().with("fold"),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                                 nc.nodrag_response(&fold_resp);
                                 if fold_resp.hovered() {
                                     events.hovered_fold = Some((nc.id(), hit));

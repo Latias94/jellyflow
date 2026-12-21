@@ -147,13 +147,11 @@ pub(super) fn build() -> Diagram {
     }
     for link in g.edges.values_mut() {
         if let Some(label) = link.label.as_deref() {
-            link.route = EdgeRoute::Arc {
-                curvature: match label {
-                    "supports" | "contradicts" => 0.,
-                    "correlates with" | "grounds" => 0.045,
-                    _ => -0.045,
-                },
-            };
+            link.route = EdgeRoute::arc(match label {
+                "supports" | "contradicts" => 0.,
+                "correlates with" | "grounds" => 0.045,
+                _ => -0.045,
+            });
             link.data = link.data.with_label_knockout(6.);
         }
     }

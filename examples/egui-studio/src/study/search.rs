@@ -1,4 +1,8 @@
 use super::*;
+use jellyflow_mindmap::{
+    CompactionOptions, begin_peek_reveal_compacted, end_peek_reveal_compacted,
+};
+
 impl StudyScene {
     pub(super) fn refresh_emphasis(&mut self) {
         let document = self.store.document_key();
@@ -99,9 +103,29 @@ impl StudyScene {
     }
 
     pub(super) fn cancel_peek(&mut self) {
-        self.peek = None;
-        if self.canvas.end_peek_reveal(&self.store, None) {
-            self.refresh_fold_layout();
+        if self.peek.is_none() {
+            return;
+        }
+        let transition = Some(ViewportTransition::FAST);
+        if self.layout_mode == StudyLayoutMode::Shoal {
+            self.canvas.end_peek_reveal(&self.store, transition);
+            self.peek = None;
+            return;
+        }
+        let policy = self.policy();
+        self.canvas
+            .engine
+            .set_reduce_motion(self.canvas.reduce_motion);
+        match end_peek_reveal_compacted(
+            &self.store,
+            &mut self.canvas.engine,
+            &policy,
+            &mut self.layout_scratch,
+            CompactionOptions::new(!self.canvas.reduce_motion),
+            transition,
+        ) {
+            Ok(_) => self.peek = None,
+            Err(error) => self.status = error.to_string(),
         }
     }
     pub(super) fn preview_result(&mut self, id: NodeId) {
@@ -109,17 +133,35 @@ impl StudyScene {
             return;
         }
         let target = jellyflow::RevealTarget::Node(id);
-        let opts = RevealOptions::default().with_restore_selection(true);
-        if self
-            .canvas
-            .begin_peek_reveal(&self.store, target, opts, None)
-            .is_some()
-        {
-            self.refresh_fold_layout();
-            // Compaction can move the target. Re-evaluate against the final rectangles.
-            let _ = self
-                .canvas
-                .begin_peek_reveal(&self.store, target, opts, None);
+        let reveal = RevealOptions::default().with_restore_selection(true);
+        let transition = Some(ViewportTransition::FAST);
+        let previewed = if self.layout_mode == StudyLayoutMode::Shoal {
+            self.canvas
+                .begin_peek_reveal(&self.store, target, reveal, transition)
+                .is_some()
+        } else {
+            let policy = self.policy();
+            self.canvas
+                .engine
+                .set_reduce_motion(self.canvas.reduce_motion);
+            match begin_peek_reveal_compacted(
+                &self.store,
+                &mut self.canvas.engine,
+                &policy,
+                &mut self.layout_scratch,
+                target,
+                reveal,
+                CompactionOptions::new(!self.canvas.reduce_motion),
+                transition,
+            ) {
+                Ok(plan) => plan.is_some(),
+                Err(error) => {
+                    self.status = error.to_string();
+                    return;
+                }
+            }
+        };
+        if previewed {
             self.canvas.select_node(&self.store, Some(id));
             self.peek = Some(id);
         }
@@ -140,7 +182,7 @@ impl StudyScene {
                     "Filter cards…"
                 }),
         );
-        let blocked = crate::input::ime(ui.ctx()).blocked;
+        let blocked = jellyflow_egui::ime_state(ui.ctx()).blocked;
         if !blocked && ui.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
             resp.request_focus();
         }

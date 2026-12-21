@@ -69,6 +69,11 @@ pub(super) fn apply_palette(appearance: &mut CanvasAppearance, palette: &ColorPa
     theme.reference = color(palette.reference_edge);
     theme.accent = color(palette.accent);
     appearance.theme = theme;
+    appearance.minimap_style = if surface.dark {
+        MiniMapStyle::floating_dark()
+    } else {
+        MiniMapStyle::floating_light()
+    };
 }
 
 /// Measure title-only topics in canvas units, independent of camera zoom.
@@ -84,7 +89,8 @@ pub(crate) fn topic_size(
         Color32::WHITE,
         230.0,
     );
-    let badge = if has_children { 20.0 } else { 0.0 };
+    // Give foldable topics room for the wider collapsed badge at their resting size.
+    let badge = if has_children { 30.0 } else { 0.0 };
     CanvasSize::new(
         (text.size().x + badge + 2.0 * style.padding_x_px + 8.0).ceil(),
         (text.size().y + 2.0 * style.padding_y_px).ceil(),
@@ -190,9 +196,10 @@ pub(crate) fn node_style(
     theme: &MindmapTheme,
     store: &StudyStore,
     id: NodeId,
+    active_layout: BranchLayoutMode,
 ) -> ResolvedNodeTheme {
     theme
-        .resolve_node_style_for_node(store, &mut cache.borrow_mut(), id)
+        .resolve_node_style_in_layout(store, &mut cache.borrow_mut(), id, Some(active_layout))
         .0
 }
 

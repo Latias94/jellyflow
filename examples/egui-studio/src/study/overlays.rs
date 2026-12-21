@@ -63,7 +63,12 @@ impl StudyScene {
                                     self.start_rename(nid);
                                     close = true;
                                 }
-                                if editable && ui.button("Toggle Fold (F)").clicked() {
+                                if editable
+                                    && ui
+                                        .button("Toggle Fold (F)")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                {
                                     self.toggle_fold(nid);
                                     close = true;
                                 }

@@ -243,22 +243,32 @@ pub(super) fn scorecard(ui: &Ui, r: Rect) {
         |x, w| Rect::from_min_size(r.min + vec2(x * r.width(), 8.), vec2(w * r.width(), 28.));
     line(p, column(0.03, 0.42), "Dialectical Scorecard", 15., INK);
     badge(p, column(0.48, 0.23), 1., "2 supporting", GREEN);
-    badge(p, column(0.73, 0.24), 1., "1 risk · 1 reply", ROSE);
+    badge(p, column(0.72, 0.26), 1., "1 risk · 1 reply", ROSE);
 }
 
 fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, z: f32) {
     let p = ui.painter();
     let color = n.data.accent;
     if n.is_container {
+        let radius = 10;
         p.rect(
             r,
-            10,
+            radius,
             tint(color, 0.065),
             Stroke::new(1., tint(color, 0.5)),
             StrokeKind::Inside,
         );
         let strip = Rect::from_min_size(r.min, vec2(r.width(), 40. * z));
-        p.rect_filled(strip, 6, color);
+        p.rect_filled(
+            strip,
+            egui::CornerRadius {
+                nw: radius,
+                ne: radius,
+                sw: 0,
+                se: 0,
+            },
+            color,
+        );
         let mut header = ui.new_child(egui::UiBuilder::new().max_rect(strip).layout(
             egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
         ));
@@ -275,7 +285,7 @@ fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, 
         if thesis {
             p.rect_stroke(
                 r.shrink(6. * z),
-                6,
+                (4. * z).max(2.) as u8,
                 Stroke::new(z, GOLD),
                 StrokeKind::Inside,
             );

@@ -8,7 +8,9 @@ use jellyflow_layout::{
     LayoutAlgorithm, LayoutGeometry, LayoutRequest, LayoutScope, LayoutScratch, TreeMode, layout,
 };
 use jellyflow_mindmap::{
-    MindmapPolicy, RevealReturnStack, reveal_node_compacted, sync_fold_compaction,
+    CompactionOptions, MindmapPolicy, RevealReturnStack, begin_peek_reveal_compacted,
+    end_peek_reveal_compacted, reveal_node_compacted_with_options,
+    sync_fold_compaction_with_options, toggle_fold_compacted,
 };
 
 const CHAPTER: &str = "Chapter 4: Memory Architecture & Systems";
@@ -164,45 +166,22 @@ fn positions(
     .nodes
 }
 
-pub(super) fn reflow(d: &mut Diagram) {
-    let Some(excerpt) = &mut d.excerpt else {
-        return;
-    };
-    let engine = &mut d.canvas.engine;
-    if sync_fold_compaction(&d.store, engine, &policy(), &mut excerpt.scratch, false).is_ok() {
-        restore_report_layout(d);
-    }
+fn compaction(canvas: &mut FlowCanvasState, animate: bool) -> CompactionOptions {
+    canvas.engine.set_reduce_motion(canvas.reduce_motion);
+    CompactionOptions::new(animate && !canvas.reduce_motion).with_preserve_measured_roots(true)
 }
 
-// Opening the last fold clears overrides, including the layout for a resized report.
-fn restore_report_layout(d: &mut Diagram) {
-    let view = d.canvas.engine.view();
-    let graph = d.store.graph();
-    if !view.view_layout_overrides().is_empty() {
-        return;
+pub(super) fn reflow(d: &mut Diagram, animate: bool) {
+    if let Some(excerpt) = &mut d.excerpt {
+        let options = compaction(&mut d.canvas, animate);
+        let _ = sync_fold_compaction_with_options(
+            &d.store,
+            &mut d.canvas.engine,
+            &policy(),
+            &mut excerpt.scratch,
+            options,
+        );
     }
-    let resized = graph.nodes.values().any(|n| {
-        n.kind == "report"
-            && n.branch_parent.is_some()
-            && view
-                .node_size(n.id)
-                .is_some_and(|size| size.height > REPORT_MIN_HEIGHT + 2.)
-    });
-    if !resized {
-        return;
-    }
-    let Some(root) = graph.nodes.values().find(|n| n.kind == "chapter") else {
-        return;
-    };
-    let geometry = LayoutGeometry::sizes_from_view(view);
-    let map = positions(graph, root.id, geometry)
-        .into_iter()
-        .filter(|p| p.pos != graph.nodes[&p.node].pos)
-        .map(|p| (p.node, p.pos))
-        .collect();
-    d.canvas
-        .engine
-        .set_view_layout_overrides(root.id, map, false);
 }
 
 pub(super) fn report_height(p: &Painter, detail: &str, z: f32) -> f32 {
@@ -220,7 +199,9 @@ pub(super) fn edit_button(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, r: Rect) 
         r.right_top() + vec2(-62., 7.) * nc.zoom,
         vec2(50., 23.) * nc.zoom,
     );
-    let response = ui.interact(rect, ui.scope_id().with(nc.id()), Sense::click());
+    let response = ui
+        .interact(rect, ui.scope_id().with(nc.id()), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     nc.nodrag_response(&response);
     badge(
         ui.painter(),
@@ -259,7 +240,7 @@ pub(super) fn before_canvas(d: &mut Diagram, ui: &Ui) -> bool {
     }
     let editing = excerpt.edit.is_some();
     if editing
-        && !crate::input::ime(ctx).blocked
+        && !jellyflow_egui::ime_state(ctx).blocked
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         excerpt.close();
@@ -321,7 +302,7 @@ pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: Option<NodeId>)
                 ui.horizontal(|ui| {
                     save = ui
                         .add_enabled(
-                            !crate::input::ime(ctx).active
+                            !jellyflow_egui::ime_state(ctx).active
                                 && !unavailable
                                 && !session.draft().trim().is_empty(),
                             egui::Button::new(if conflict {
@@ -347,7 +328,7 @@ pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: Option<NodeId>)
             }
         }
     } else if std::mem::take(&mut excerpt.fit_after_edit) {
-        d.fit = true;
+        d.fit = Some(None);
         ctx.request_discard("Fit edited excerpt");
     }
     d.canvas.set_editing_node(excerpt.target());
@@ -366,7 +347,7 @@ pub(super) fn update(d: &mut Diagram, ctx: &egui::Context, edit: Option<NodeId>)
         }
     }
     if needs_layout {
-        reflow(d);
+        reflow(d, true);
         ctx.request_discard("Reflow measured excerpt");
     }
 }
@@ -415,7 +396,7 @@ fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, 
                 cover.y_range(),
                 Stroke::new(z, tint(c, 0.5)),
             );
-            line(p, cover, "04", 23. * z, WHITE);
+            line(p, area(21., 14., 45., 62.), "04", 23. * z, WHITE);
             body(
                 ui,
                 nc,
@@ -443,10 +424,10 @@ fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, 
             );
         }
         "claim" | "theme" => {
-            if n.kind == "claim" {
-                p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.6 * z, c));
-            } else {
+            if n.kind == "theme" {
                 p.rect_filled(r, (31. * z) as u8, tint(c, 0.16));
+            } else if !nc.item.has_structural_underline {
+                p.hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.6 * z, c));
             }
             body(
                 ui,
@@ -460,7 +441,7 @@ fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, 
         _ => {
             surface(p, r, z, c, false);
             let report = n.kind == "report";
-            body(ui, nc, area(10., 8., 310., 22.), n.data.title, 16. * z, INK);
+            selectable_line(ui, nc, area(10., 8., 310., 22.), n.data.title, 16. * z, INK);
             let (w, tag_x) = if report { (232., 17.) } else { (310., 64.) };
             body(
                 ui,
@@ -503,22 +484,25 @@ fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, 
 
 pub(super) const FOLD: u32 = 1;
 fn fold_button(p: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut NodeAdornments<'_>) {
-    if !ctx.item.has_branch_children || !ctx.item.accepts_canonical_measurement() {
+    if !ctx.item.has_branch_children || !ctx.item.accepts_adornments() {
         return;
     }
-    let c = s.graph().nodes[&ctx.item.id].data.accent;
+    let node = &s.graph().nodes[&ctx.item.id];
+    let c = node.data.accent;
+    let placement = if node.kind == "claim" {
+        AdornmentPlacement::side((1., 1.), (0.5, 0.5))
+    } else {
+        AdornmentPlacement::right_center()
+    };
     let side = (24. * ctx.zoom).max(22.);
     let hidden = ctx
         .item
         .collapsed
         .then_some(ctx.item.collapsed_descendant_count.max(1));
     let width = if hidden.is_some() { side * 1.65 } else { side };
-    art.interactive(
-        FOLD,
-        AdornmentPlacement::right_center(),
-        vec2(width, side),
-        |r| crate::fold_mark(p, r, c, hidden, ctx.is_slot_hovered(FOLD)),
-    );
+    art.interactive(FOLD, placement, vec2(width, side), |r| {
+        crate::fold_mark(p, r, c, hidden, ctx.is_slot_hovered(FOLD))
+    });
 }
 
 pub(super) struct Review {
@@ -541,8 +525,16 @@ impl Default for Review {
 
 impl Review {
     pub(super) fn fold(&mut self, d: &mut Diagram, node: NodeId) {
-        if d.canvas.toggle_view_collapsed(&d.store, node) {
-            reflow(d);
+        if let Some(excerpt) = &mut d.excerpt {
+            let options = compaction(&mut d.canvas, true);
+            let _ = toggle_fold_compacted(
+                &d.store,
+                &mut d.canvas.engine,
+                &policy(),
+                &mut excerpt.scratch,
+                node,
+                options,
+            );
         }
     }
 
@@ -550,49 +542,70 @@ impl Review {
         if self.preview == Some(id) {
             return;
         }
-        let options = RevealOptions::default().with_restore_selection(true);
-        let target = jellyflow::RevealTarget::Node(id);
-        if d.canvas
-            .begin_peek_reveal(&d.store, target, options, None)
-            .is_some()
-        {
-            reflow(d);
-            let _ = d.canvas.begin_peek_reveal(&d.store, target, options, None);
+        let Some(excerpt) = &mut d.excerpt else {
+            return;
+        };
+        let options = compaction(&mut d.canvas, true);
+        if let Ok(Some(_)) = begin_peek_reveal_compacted(
+            &d.store,
+            &mut d.canvas.engine,
+            &policy(),
+            &mut excerpt.scratch,
+            jellyflow::RevealTarget::Node(id),
+            RevealOptions::default().with_restore_selection(true),
+            options,
+            Some(ViewportTransition::FAST),
+        ) {
             d.canvas.select_node(&d.store, Some(id));
             self.preview = Some(id);
         }
     }
     pub(super) fn cancel(&mut self, d: &mut Diagram) {
-        self.preview = None;
-        if d.canvas.end_peek_reveal(&d.store, None) {
-            restore_report_layout(d);
+        if self.preview.is_some()
+            && let Some(excerpt) = &mut d.excerpt
+        {
+            let options = compaction(&mut d.canvas, true);
+            if end_peek_reveal_compacted(
+                &d.store,
+                &mut d.canvas.engine,
+                &policy(),
+                &mut excerpt.scratch,
+                options,
+                Some(ViewportTransition::FAST),
+            )
+            .is_ok()
+            {
+                self.preview = None;
+            }
         }
     }
     pub(super) fn reveal(&mut self, d: &mut Diagram, id: NodeId) {
         if self.preview.is_some() {
             self.peek(d, id);
-            if let Some(restore) = d.canvas.commit_peek_reveal() {
+            if self.preview == Some(id)
+                && let Some(restore) = d.canvas.commit_peek_reveal()
+            {
                 self.restore.push_merged(restore);
+                self.preview = None;
             }
-            self.preview = None;
             return;
         }
         let Some(excerpt) = &mut d.excerpt else {
             return;
         };
-        d.canvas.engine.sync(&d.store);
-        if let Ok(Some((plan, _))) = reveal_node_compacted(
+        let options = compaction(&mut d.canvas, true);
+        if let Ok(Some((plan, _))) = reveal_node_compacted_with_options(
             &d.store,
             &mut d.canvas.engine,
             &policy(),
             &mut excerpt.scratch,
             id,
             RevealOptions::default().with_restore_selection(true),
-            None,
+            options,
+            Some(ViewportTransition::FAST),
         ) {
             if plan.moved || !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root {
                 self.restore.push_merged(plan.restore);
-                restore_report_layout(d);
             }
             d.canvas.select_node(&d.store, Some(id));
         }
@@ -604,7 +617,7 @@ impl Review {
         };
         let editing = excerpt.edit.is_some();
         self.restore.sync_document(d.store.document_key());
-        let blocked = crate::input::ime(ui.ctx()).blocked;
+        let blocked = jellyflow_egui::ime_state(ui.ctx()).blocked;
         if !self.open || ui.available_width() < 550. || editing {
             self.hovered = None;
             if self.preview.is_some() {
@@ -627,15 +640,16 @@ impl Review {
             && let Some(excerpt) = &mut d.excerpt
             && !self.restore.is_empty()
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-            && let Ok(Some(_)) = self.restore.pop_and_restore(
+        {
+            let options = compaction(&mut d.canvas, true);
+            let _ = self.restore.pop_and_restore_with_options(
                 &d.store,
                 &mut d.canvas.engine,
                 &policy(),
                 &mut excerpt.scratch,
-                None,
-            )
-        {
-            restore_report_layout(d);
+                options,
+                Some(ViewportTransition::FAST),
+            );
         }
         if !self.open || ui.available_width() < 550. {
             return;
@@ -689,17 +703,21 @@ impl Review {
                     }
                     if !editing
                         && !blocked
+                        && !d.canvas.engine.has_active_gesture()
+                        && !d.canvas.has_text_selection(ui.ctx())
                         && hovered != self.hovered
-                        && let Some(id) = hovered
                     {
-                        self.peek(d, id);
+                        if let Some(id) = hovered {
+                            self.peek(d, id);
+                        } else if self.preview.is_some() {
+                            self.cancel(d);
+                        }
+                        self.hovered = hovered;
                     }
-                    self.hovered = hovered;
                     if !editing
                         && !blocked
                         && let Some(id) = clicked
                     {
-                        self.peek(d, id);
                         self.reveal(d, id);
                     }
                 });

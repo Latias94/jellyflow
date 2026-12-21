@@ -60,9 +60,13 @@ impl StudyScene {
             {
                 self.cycle_connector();
             }
-            for (label, redo) in [("Undo", false), ("Redo", true)] {
-                if ui.button(label).clicked() {
+            for (label, redo, enabled) in [("Undo", false, self.store.can_undo()), ("Redo", true, self.store.can_redo())] {
+                let response = ui.add_enabled(enabled, egui::Button::new(label));
+                if response.clicked() {
                     self.history(redo);
+                } else if !enabled && response.contains_pointer() && ui.input(|i| i.pointer.primary_pressed()) {
+                    // Keep a draft when the pointer press blurs the editor beside disabled history.
+                    self.suspend_rename();
                 }
             }
             if ui.button("Fit").clicked() {

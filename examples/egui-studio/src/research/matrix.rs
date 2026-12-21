@@ -109,10 +109,7 @@ pub(super) fn build() -> Diagram {
                 .with_route(EdgeRoute::Straight);
             link.source_anchor = EdgeAnchor::side(HandlePosition::Bottom);
             link.target_anchor = EdgeAnchor::side(HandlePosition::Top);
-            link.data = link
-                .data
-                .with_marker_scale(1.45)
-                .with_endpoint_backoff(4., 4.);
+            link.data = link.data.with_marker_scale(1.45);
             g.add_edge(link);
         }
         comparisons.push(comparison);
@@ -133,7 +130,7 @@ pub(super) fn build() -> Diagram {
             "H1 · Target Hypothesis",
             "Novel tasks narrow the scale advantage",
             GOLD,
-            [1296., 410., 260., 138.],
+            [1296., 466., 260., 138.],
         )
         .with_container(verdicts),
     );
@@ -163,13 +160,12 @@ fn connect(g: &mut Document, from: NodeId, to: NodeId, c: Color32, end: EdgeMark
         } else {
             g.nodes[&to].data.accent
         })
-        .with_marker_scale(1.35)
-        .with_endpoint_backoff(2., 6.);
+        .with_marker_scale(1.35);
     // Keep evidence from adjacent rows on distinct sockets.
     if c == SLATE {
         link.source_anchor = EdgeAnchor::side_at(HandlePosition::Right, 0.24);
         link.target_anchor = EdgeAnchor::side_at(HandlePosition::Left, 0.76);
-    } else if g.nodes[&from].kind == "comparison" {
+    } else if g.nodes[&to].kind == "gap" {
         let above = bounds(&g.nodes[&from]).top() < bounds(&g.nodes[&to]).top();
         link.target_anchor =
             EdgeAnchor::side_at(HandlePosition::Left, if above { 0.3 } else { 0.7 });
@@ -189,12 +185,12 @@ fn hairlines(p: &Painter, s: &Store, f: &CanvasPaintContext) {
     };
     let z = f.zoom();
     let stroke = Stroke::new(1., GREEN.gamma_multiply(0.27));
-    for i in 0..=3 {
+    for i in 1..=2 {
         p.hline(r.x_range(), r.top() + (59. + 196. * i as f32) * z, stroke);
     }
     p.vline(
         r.left() + r.width() * 0.49,
-        r.top() + 59. * z..=r.bottom() - 11. * z,
+        r.top() + 52. * z..=r.bottom(),
         stroke,
     );
 }
@@ -246,7 +242,17 @@ fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, 
     }
     if n.kind == "comparison" {
         let strip = Rect::from_min_size(r.min, vec2(r.width(), 40. * z));
-        p.rect_filled(strip, 6, c);
+        let radius = (10. * z) as u8;
+        p.rect_filled(
+            strip,
+            egui::CornerRadius {
+                nw: radius,
+                ne: radius,
+                sw: 0,
+                se: 0,
+            },
+            c,
+        );
         body(ui, nc, strip, n.data.title, 17. * z, WHITE);
         body(
             ui,

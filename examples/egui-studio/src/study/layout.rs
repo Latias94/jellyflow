@@ -51,18 +51,18 @@ impl StudyScene {
         self.reveal_return.clear();
         self.layout_mode = mode;
         self.sync_topic_profile();
-        self.canvas.engine.clear_view_layout_overrides(None, false);
         self.record();
-        self.canvas.engine.sync(&self.store);
-        self.refresh_fold_layout();
         if changed {
-            self.canvas
-                .animate_layout_from_rect_snapshot(&before, &self.store);
+            self.reflow_from_snapshot(&before);
+        } else {
+            self.refresh_fold_layout();
         }
-        self.fit_layout(
-            46.0,
-            (!switching_theme).then_some(ViewportTransition::millis(220)),
-        );
+        let transition = if switching_theme {
+            ViewportTransition::SPRING
+        } else {
+            ViewportTransition::millis(220)
+        };
+        self.fit_layout(46.0, Some(transition));
         self.status = if changed {
             format!("Applied {mode:?} layout.")
         } else {
@@ -70,18 +70,38 @@ impl StudyScene {
         };
     }
 
+    pub(crate) fn reflow_from_snapshot(&mut self, before: &LayoutSnapshot) {
+        // Keep the authored DAG positions in Shoal mode.
+        if self.layout_mode == StudyLayoutMode::Shoal {
+            self.canvas.engine.clear_view_layout_overrides(None, false);
+            self.canvas
+                .animate_layout_from_rect_snapshot(before, &self.store);
+            return;
+        }
+        let policy = self.policy();
+        self.canvas
+            .engine
+            .set_reduce_motion(self.canvas.reduce_motion);
+        if let Err(error) = jellyflow_mindmap::sync_and_animate_from_snapshot(
+            &self.store,
+            &mut self.canvas.engine,
+            &policy,
+            &mut self.layout_scratch,
+            before,
+            false,
+        ) {
+            self.status = error.to_string();
+        }
+    }
+
     pub(super) fn fit_layout(&mut self, padding: f32, transition: Option<ViewportTransition>) {
         self.reveal_return.clear();
-        self.canvas.engine.sync(&self.store);
-        if let Some(bounds) = self.canvas.engine.view().content_bounds(&self.store, false) {
-            self.canvas.engine.fit_bounds_avoiding_panel(
-                bounds,
-                self.viewport_size,
-                self.canvas.minimap_bounds(),
-                padding,
-                transition,
-            );
-        }
+        self.canvas.fit_content_avoiding_panel(
+            &self.store,
+            self.viewport_size,
+            padding,
+            transition,
+        );
     }
 
     pub(crate) fn fit_topics(&mut self, transition: Option<ViewportTransition>) {

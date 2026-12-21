@@ -138,7 +138,13 @@ fn all_presets_drive_layout_surface_and_branch_styles() {
         for (id, index) in [(ROOT, None), (LEFT, Some(0)), (RIGHT, Some(1))] {
             let depth = u16::from(index.is_some());
             assert_eq!(
-                styles::node_style(&scene.palette, &scene.theme, &scene.store, id),
+                styles::node_style(
+                    &scene.palette,
+                    &scene.theme,
+                    &scene.store,
+                    id,
+                    policy.default_layout
+                ),
                 theme.resolve_node_style(depth, index)
             );
         }
@@ -240,7 +246,13 @@ fn fork_presets_switch_connectors_and_respect_the_sibling_axis() {
         studio.step(vec![key(Key::B, Modifiers::COMMAND | Modifiers::SHIFT)]);
         let scene = &studio.scene;
         assert_eq!(scene.status, "Curved underline");
-        let style = styles::node_style(&scene.palette, &scene.theme, &scene.store, child);
+        let style = styles::node_style(
+            &scene.palette,
+            &scene.theme,
+            &scene.store,
+            child,
+            scene.policy().default_layout,
+        );
         let connector = scene.store.graph().nodes[&RIGHT].branch_connector.unwrap();
         assert!(matches!(
             connector.attachment,

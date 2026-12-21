@@ -329,14 +329,19 @@ fn timeline_scrubs_with_drag_and_keys_then_rests() {
     assert_ne!(before.pan.x, dragged.pan.x);
     assert_eq!(before.zoom, dragged.zoom);
     f.step(vec![key(Key::ArrowLeft)]);
-    let left = f.diagram().canvas.engine.viewport();
+    let left = f.diagram().canvas.engine.viewport_destination();
     assert!(left.pan.x > dragged.pan.x);
     f.step(vec![key(Key::ArrowRight)]);
-    assert!(f.diagram().canvas.engine.viewport().pan.x < left.pan.x);
-    for _ in 0..5 {
+    let right = f.diagram().canvas.engine.viewport_destination();
+    assert!(right.pan.x < left.pan.x);
+    for _ in 0..30 {
         f.step(vec![]);
+        if !f.diagram().canvas.engine.needs_tick() {
+            break;
+        }
     }
     assert!(!f.diagram().canvas.engine.needs_tick());
+    assert_eq!(f.diagram().canvas.engine.viewport(), right);
     assert!(
         f.step(vec![]).viewport_output[&egui::ViewportId::ROOT]
             .repaint_delay
@@ -494,7 +499,7 @@ fn edited_report_expands_and_reflows_the_next_branch() {
     assert_eq!(expanded.size.width, old.size.width);
     assert!(expanded.size.height > old.size.height + 60.);
     assert!(rect(d, next).top() - expanded.bottom() >= first_gap - 2.);
-    assert!(!d.fit && !d.canvas.engine.needs_tick());
+    assert!(d.fit.is_none() && !d.canvas.engine.needs_tick());
     assert!(!f.ctx.has_requested_repaint());
     assert!(d.store.graph().nodes[&report].data.detail.contains(&extra));
     f.step(vec![shortcut(Key::Z, Modifiers::COMMAND)]);
@@ -693,6 +698,9 @@ fn compact_report_hides_edit_and_keeps_canonical_size() {
 fn review_hover_escape_and_enter_transfer_the_original_selection() {
     let mut f = Fixture::new(ExtractionTree);
     f.scene.review.open = true;
+    f.scene.diagrams[ExtractionTree as usize]
+        .canvas
+        .reduce_motion = true;
     f.step(vec![]);
     let output = f.step(vec![]);
     let d = f.diagram();
@@ -700,6 +708,11 @@ fn review_hover_escape_and_enter_transfer_the_original_selection() {
     let selected = d.canvas.engine.view().selection().clone();
     let pos = text_center(&output, "1. Sensory Memory");
     let at = pos2(1350., pos.y);
+    f.step(vec![Event::PointerMoved(at)]);
+    assert!(f.diagram().canvas.is_peek_reveal_active());
+    f.step(vec![Event::PointerMoved(pos2(1350., 60.))]);
+    assert!(!f.diagram().canvas.is_peek_reveal_active());
+    assert_eq!(f.diagram().canvas.engine.viewport(), start);
     f.step(vec![Event::PointerMoved(at)]);
     assert!(f.diagram().canvas.is_peek_reveal_active());
     f.step(vec![key(Key::Escape)]);

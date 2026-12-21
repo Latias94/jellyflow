@@ -181,9 +181,7 @@ impl StudyScene {
                 .set_view_collapsed(&self.store, *id, Some(*collapsed));
             *collapsed = !*collapsed;
         }
-        self.refresh_fold_layout();
-        self.canvas
-            .animate_layout_from_rect_snapshot(&before, &self.store);
+        self.reflow_from_snapshot(&before);
         if switched {
             self.fit_layout(46., Some(ViewportTransition::SPRING));
         }

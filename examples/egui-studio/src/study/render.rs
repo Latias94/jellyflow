@@ -47,11 +47,13 @@ impl StudyScene {
         let dark = self.dark;
         let mut overlay_action = None;
         let policy = self.policy();
+        let active_layout = policy.default_layout;
         let mut events = cards::CardEvents::default();
         let mut cards = cards::CardRenderer {
             theme,
             dark,
             topics: self.topics,
+            active_layout,
             palette: &self.palette,
             active_tag: self.active_tag.as_deref(),
             drop_target,
@@ -62,23 +64,32 @@ impl StudyScene {
             cards.draw(ui, store, nc, &mut events);
         };
 
-        // Keep screen-space strokes from obscuring the smaller topic titles at fit zoom.
-        let stroke_scale = self.canvas.engine.viewport().zoom.clamp(0.4, 1.0);
-        let mut edge_style = |store: &StudyStore, target| {
-            let mut style = styles::edge_style(&self.palette, theme, store, target);
-            if self.topics && stroke_scale < 1.0 {
-                style.width = style.width.map(|w| (w * stroke_scale).max(1.0));
-                style.end_width = style.end_width.map(|w| (w * stroke_scale).max(1.0));
-                style.marker_scale = Some(stroke_scale);
-            }
-            style
-        };
+        let mut edge_style =
+            |store: &StudyStore, target| styles::edge_style(&self.palette, theme, store, target);
         let mut minimap_style = |store: &StudyStore, target: MiniMapNodeTarget| {
-            MiniMapNodeStyle::default().with_fill(color(
-                styles::node_style(&self.palette, theme, store, target.node).accent,
-            ))
+            let style = MiniMapNodeStyle::default();
+            if target.is_container {
+                let accent = store.graph().nodes[&target.node].data.accent.color(dark);
+                style
+                    .with_fill(accent.gamma_multiply(0.18))
+                    .with_border(accent.gamma_multiply(0.40))
+            } else {
+                style.with_fill(color(
+                    styles::node_style(&self.palette, theme, store, target.node, active_layout)
+                        .accent,
+                ))
+            }
         };
 
+        let view = self.canvas.engine.view();
+        let folded: BTreeSet<_> = self
+            .store
+            .graph()
+            .nodes
+            .keys()
+            .copied()
+            .filter(|&node| view.is_collapsed(node))
+            .collect();
         let mut sel_overlay = |ui: &mut Ui, store: &StudyStore, sc: SelectionOverlayContext| {
             let nodes = sc.selected_nodes;
             let any_muted = nodes
@@ -119,8 +130,22 @@ impl StudyScene {
                         if nodes.len() == 1 && ui.small_button("Rename").clicked() {
                             overlay_action = Some(StudyOverlayAction::Rename(nodes[0]));
                         }
-                        if nodes.len() == 1 && ui.small_button("Fold").clicked() {
-                            overlay_action = Some(StudyOverlayAction::Fold(nodes[0]));
+                        if let [node] = nodes.as_slice() {
+                            let mut has_children = false;
+                            store.for_each_branch_child(Some(*node), &mut |_| has_children = true);
+                            let label = if folded.contains(node) {
+                                "Unfold"
+                            } else {
+                                "Fold"
+                            };
+                            if has_children
+                                && ui
+                                    .small_button(label)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                            {
+                                overlay_action = Some(StudyOverlayAction::Fold(*node));
+                            }
                         }
                     });
                 });
@@ -141,7 +166,13 @@ impl StudyScene {
                 } else {
                     &ctx.text
                 };
-                crate::research::label_extent(p, text, ctx.zoom, EdgeStyle::default())
+                p.layout_no_wrap(
+                    text.into(),
+                    FontId::proportional(11.5 * ctx.zoom),
+                    Color32::WHITE,
+                )
+                .size()
+                    + vec2(14., 6.) * ctx.zoom
             };
         let mut label = |ui: &mut Ui, store: &StudyStore, ctx: jellyflow_egui::EdgeLabelContext| {
             let mut notes = store.notes(ctx.item.edge, ctx.item.label_index).peekable();
@@ -163,7 +194,7 @@ impl StudyScene {
                 } else {
                     &ctx.text
                 },
-                FontId::proportional(15. * ctx.zoom),
+                FontId::proportional(11.5 * ctx.zoom),
                 Color32::WHITE,
             );
             if attached && ctx.item.hovered {
@@ -175,13 +206,19 @@ impl StudyScene {
                     })
                     .collect::<Vec<_>>()
                     .join(" · ");
-                ui.painter().text(
-                    ctx.rect.center_bottom(),
-                    Align2::CENTER_TOP,
-                    titles,
-                    FontId::proportional(12.),
-                    ui.visuals().text_color(),
-                );
+                egui::Tooltip::always_open(
+                    ui.ctx().clone(),
+                    ui.layer_id(),
+                    ui.make_persistent_id((
+                        "attachment-titles",
+                        ctx.item.edge,
+                        ctx.item.label_index,
+                    )),
+                    ctx.rect,
+                )
+                .show(|ui| {
+                    ui.label(titles);
+                });
             }
         };
         callbacks.edge_label = Some(ScreenOverlay::with_size_resolver(
@@ -192,7 +229,7 @@ impl StudyScene {
         callbacks.minimap_style = Some(&mut minimap_style);
         if !self.topics {
             callbacks.selection_overlay =
-                Some(ScreenOverlay::new(vec2(230.0, 30.0), &mut sel_overlay));
+                Some(ScreenOverlay::new(vec2(264.0, 34.0), &mut sel_overlay));
         }
 
         let release = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
@@ -230,7 +267,8 @@ impl StudyScene {
                 self.spawn_counter + 1,
                 note_size,
                 |store, card| {
-                    let style = styles::node_style(&self.palette, theme, store, card.id);
+                    let style =
+                        styles::node_style(&self.palette, theme, store, card.id, active_layout);
                     if self.topics {
                         styles::topic_size(&painter, &card.data.title, style, true)
                     } else {
@@ -251,13 +289,22 @@ impl StudyScene {
         callbacks
             .on_drop_handler(&mut handler)
             .on_drag_preview(&mut preview);
+        // Measure the new theme at native scale, then start the fit from the visible camera.
+        let theme_viewport = self.theme_layout_pending.then(|| {
+            let viewport = self.canvas.engine.viewport();
+            self.canvas
+                .engine
+                .set_viewport(jellyflow::ViewportTransform::default());
+            viewport
+        });
         let mut resp = self.canvas.show(ui, &mut self.store, &mut callbacks);
         self.finish_keys(keys, &mut resp);
         if let Some(id) = added {
             self.canvas.select_node(&self.store, Some(id));
             self.status = "Added a reading note.".into();
         }
-        if self.theme_layout_pending {
+        if let Some(viewport) = theme_viewport {
+            self.canvas.engine.set_viewport(viewport);
             self.settle_pass = 2;
             self.apply_layout(self.layout_mode);
 
@@ -279,11 +326,11 @@ impl StudyScene {
                     self.canvas.engine.sync(&self.store);
                 }
                 self.fit_layout(46., None);
+                ctx.request_discard("Fit measured cards");
+            } else {
+                ctx.request_repaint();
             }
             self.settle_pass += 1;
-            if self.settle_pass == 2 {
-                ctx.request_discard("Fit measured cards");
-            }
         }
 
         self.finish_rename(ui, &resp, events.editor, ime.blocked);
@@ -348,8 +395,7 @@ impl StudyScene {
                             | DropIntent::MergeInto { .. }
                     ) && let Some(before) = &before
                     {
-                        self.canvas
-                            .animate_layout_from_rect_snapshot(before, &self.store);
+                        self.reflow_from_snapshot(before);
                     }
                     if matches!(preview.intent, DropIntent::AttachToEdge { .. }) {
                         self.status = "Attached note to relation.".into();
@@ -377,9 +423,8 @@ impl StudyScene {
         self.other_widget_focused =
             ctx.memory(|m| m.focused().is_some_and(|id| id != resp.response.id));
         self.refresh_emphasis();
-        if self.canvas.engine.needs_tick() {
-            ctx.request_repaint();
-        }
+        self.canvas
+            .sync_host_mutations(ctx, &self.store, "Update study canvas");
         resp
     }
 }

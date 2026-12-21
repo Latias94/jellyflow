@@ -154,10 +154,15 @@ pub(super) fn pixel(steps: &[Step], values: &mut [Rgb], uv: Rgb, normal: Rgb) ->
 pub(super) fn evaluate_shader(graph: &ShaderGraph) -> (Vec<u8>, String) {
     let steps = match plan(graph) {
         Ok(steps) => steps,
-        Err(e) => return ([16, 19, 28, 255].repeat(40 * 40), format!("// {e}")),
+        Err(e) => {
+            return (
+                [16, 19, 28, 255].repeat(SPHERE_SIZE * SPHERE_SIZE),
+                format!("// {e}"),
+            );
+        }
     };
     let mut values = vec![[0.; 3]; steps.len()];
-    let size = 40usize;
+    let size = SPHERE_SIZE;
     let mut rgba = vec![0u8; size * size * 4];
     for py in 0..size {
         for px in 0..size {
