@@ -500,7 +500,20 @@ impl AxisPlan {
         let mut dividers = buffer(self.tracks.len().saturating_sub(1))?;
         for track in &self.tracks {
             let start = shift + track.start;
-            let band = Interval::new(start, track.size)?;
+            let seam = match tracks.last() {
+                Some(previous) if self.gap == 0.0 => Some(previous.band.end()),
+                None if self.header_gap == 0.0 => header.map(Interval::end),
+                _ => None,
+            };
+            let band = if let Some(seam) = seam {
+                let end = checked_f32(start + track.size).ok_or(LayoutError::InvalidBounds)?;
+                if end <= seam {
+                    return Err(LayoutError::InvalidBounds);
+                }
+                Interval::new(f64::from(seam), f64::from(end) - f64::from(seam))?
+            } else {
+                Interval::new(start, track.size)?
+            };
             let leading = f64::from(self.padding.0).min(track.size);
             let trailing = f64::from(self.padding.1);
             let content = band.inset(start, leading, trailing, track.size)?;

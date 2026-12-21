@@ -5,6 +5,8 @@ use jellyflow::{
     NodeId, PortId,
 };
 
+use crate::{projection::ContainerVisibility, work::WorkBudget};
+
 /// View measurements and visibility used for placement, fitting, and obstacle routing.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -129,12 +131,32 @@ impl LayoutGeometry {
             )
     }
 
+    /// Visits visible nodes, including only the exposed headers of document-collapsed containers
+    /// when no view visibility is supplied.
+    pub fn for_each_visible_node<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        mut visit: impl FnMut(NodeFacts<'_>),
+    ) {
+        ContainerVisibility::default()
+            .visit_nodes(
+                source,
+                self.visible_nodes.as_ref(),
+                self,
+                &mut WorkBudget::new(None),
+                |node, _| {
+                    visit(node);
+                    Ok(())
+                },
+            )
+            .expect("an unlimited work budget cannot be exceeded");
+    }
+
     /// View visibility carries the effective fold state. Document geometry inherits authored folds.
     #[must_use]
     pub fn is_container_collapsed(&self, node: &NodeFacts<'_>) -> bool {
-        node.is_container
-            && (self.collapsed_containers.contains_key(&node.id)
-                || (self.visible_nodes.is_none() && node.container_collapsed))
+        self.collapsed_containers.contains_key(&node.id)
+            || (self.visible_nodes.is_none() && node.container_collapsed)
     }
 
     /// Resolves a collapsed header's size using its expanded width for the document default.
@@ -150,24 +172,6 @@ impl LayoutGeometry {
                 .copied()
                 .unwrap_or_else(|| CanvasSize::new(expanded_size.width, 44.0))
         })
-    }
-
-    pub(crate) fn edge_endpoints(
-        &self,
-        source: NodeId,
-        target: NodeId,
-    ) -> Option<(NodeId, NodeId)> {
-        let from = self
-            .endpoint_proxies
-            .get(&source)
-            .copied()
-            .unwrap_or(source);
-        let to = self
-            .endpoint_proxies
-            .get(&target)
-            .copied()
-            .unwrap_or(target);
-        (from != to || source == target).then_some((from, to))
     }
 
     #[must_use]

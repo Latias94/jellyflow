@@ -1488,12 +1488,13 @@ fn routed_spans_detour_around_collapsed_headers_and_use_proxy_contacts() {
     let span = graph.add_edge(Edge::with_anchors(a, right, b, left, ()));
     let proxied = graph.add_edge(Edge::with_anchors(member, right, a, right, ()));
     let suppressed = graph.add_edge(Edge::between_nodes(member, other_member));
+    let hidden_loop = graph.add_edge(Edge::between_nodes(member, member));
     let native_loop = graph.add_edge(Edge::with_anchors(frame, right, frame, right, ()));
     let mut view = CanvasView::new();
     view.sync_graph(&graph);
     let header = view.node_rect(&graph, frame).unwrap();
     assert_eq!(header.origin, CanvasPoint::new(125.0, 0.0));
-    let request = EdgeRouteRequest::new([span, proxied, suppressed, native_loop]);
+    let request = EdgeRouteRequest::new([span, proxied, suppressed, hidden_loop, native_loop]);
     let result = route_edges(
         &graph,
         &request
@@ -1511,6 +1512,7 @@ fn routed_spans_detour_around_collapsed_headers_and_use_proxy_contacts() {
     );
     assert!(result.routes[0].points.len() > 2);
     assert_eq!(result.routes[1].points[0].x, header.left());
+    assert_eq!(route_edges(&graph, &request).unwrap(), result);
     for route in &result.routes {
         for pair in route.points.windows(2) {
             assert_clear_segment(pair[0], pair[1], header);

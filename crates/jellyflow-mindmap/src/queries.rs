@@ -358,11 +358,7 @@ pub fn compact_view_for_fold<S: GraphSource + ?Sized>(
         .collect();
     for change in result.into_changes(source, &jellyflow_layout::LayoutApplyOptions::geometry()) {
         if let jellyflow::GraphChange::MoveNodes(moves) = change {
-            for (id, pos) in moves {
-                if let Some(placement) = positions.get_mut(&id) {
-                    *placement = pos;
-                }
-            }
+            positions.extend(moves);
         }
     }
     Ok(positions)
@@ -399,11 +395,12 @@ pub(crate) fn obstacle_bounds(
     fallback: CanvasSize,
     placement: Option<&LayoutNodePosition>,
 ) -> Result<Option<CanvasRect>, StoreError> {
-    if !geometry.is_visible(node) || (node.is_container && !geometry.is_container_collapsed(node)) {
+    let collapsed = geometry.is_container_collapsed(node);
+    if !geometry.is_visible(node) || (node.is_container && !collapsed) {
         return Ok(None);
     }
     let pos = placement.map_or(node.pos, |p| p.pos);
-    let size = placement.filter(|_| !node.is_container).map_or_else(
+    let size = placement.filter(|_| !collapsed).map_or_else(
         || {
             node.sizing
                 .resolve(geometry.node_sizes.get(&node.id).copied(), fallback)
@@ -461,7 +458,7 @@ pub fn root_drop_position<S: GraphSource + ?Sized>(
         && (preview.target_node.is_none() || preview.target_node == after_node);
     let mut intervals = Vec::new();
     let mut valid = true;
-    source.for_each_node(&mut |node| {
+    geometry.for_each_visible_node(source, |node| {
         let bounds = match obstacle_bounds(&node, geometry, fallback, None) {
             Ok(Some(bounds)) => bounds,
             Ok(None) => return,

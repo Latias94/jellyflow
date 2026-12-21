@@ -26,6 +26,39 @@ fn roots(engine: &CanvasEngine) -> Vec<NodeId> {
         .collect()
 }
 
+#[test]
+fn fold_compaction_carries_non_branch_members_with_their_header() {
+    let folded = Node::container_frame(
+        "folded branch",
+        CanvasRect::new(CanvasPoint::new(970., 680.), CanvasSize::new(260., 200.)),
+        (),
+    )
+    .with_id(id(2))
+    .with_branch_parent(id(1), 0)
+    .with_collapsed(true)
+    .with_container_collapsed(true);
+    let mut member = card(4, 0, Auto).with_container(id(2));
+    member.pos = folded.pos + CanvasPoint::new(40., 80.);
+    let store = GraphStore::new(graph([card(1, 0, Auto), folded, card(3, 2, Right), member]));
+    let mut engine = CanvasEngine::default();
+    assert!(
+        sync_fold_compaction(
+            &store,
+            &mut engine,
+            &MindmapPolicy::default().with_layout(MindmapLayout::Right),
+            &mut LayoutScratch::default(),
+            false,
+        )
+        .unwrap()
+    );
+    assert!(!engine.view().is_node_effectively_visible(id(4)));
+    let resting = &engine.view().view_layout_overrides()[&id(1)];
+    let delta = resting[&id(2)] - pos(&store, 2);
+    assert_ne!(delta, CanvasPoint::default());
+    assert_eq!(resting.get(&id(4)), Some(&(pos(&store, 4) + delta)));
+    assert!(!store.can_undo());
+}
+
 fn container_reveal_fixture() -> (GraphStore, CanvasEngine, MindmapPolicy) {
     let frame = Node::container_frame(
         "frame",

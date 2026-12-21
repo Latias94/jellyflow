@@ -273,6 +273,85 @@ fn root_drop_positions_skip_view_hidden_cards_and_expanded_frames() {
 }
 
 #[test]
+fn root_drop_positions_skip_document_folded_descendants() {
+    let mut store = GraphStore::new(graph([
+        placed(1, 0, 0., 0.)
+            .with_is_container(true)
+            .with_fixed_size(CanvasSize::new(180., 260.))
+            .with_container_collapsed(true),
+        placed(2, 0, 0., 50.)
+            .with_is_container(true)
+            .with_fixed_size(CanvasSize::new(150., 180.))
+            .with_container(id(1)),
+        placed(3, 0, 0., 60.).with_container(id(2)),
+    ]));
+    let preview = DropPreview::new(
+        DropIntent::InsertSibling {
+            parent: None,
+            sibling_order: 0,
+            before_node: None,
+            after_node: None,
+            side: None,
+            indicator_start: CanvasPoint::new(0., 60.),
+            indicator_end: CanvasPoint::new(100., 60.),
+        },
+        None,
+        None,
+    );
+    let drop_position = |store: &GraphStore| {
+        let size = spec(4).size_hint;
+        root_drop_position(store, &preview, &LayoutGeometry::default(), size, size, 5.)
+    };
+    assert_eq!(drop_position(&store), Some(CanvasPoint::new(0., 65.)));
+    store.set_container_collapsed(id(1), false).unwrap();
+    assert_eq!(drop_position(&store), Some(CanvasPoint::new(0., 145.)));
+}
+
+#[test]
+fn wrap_clearance_uses_the_expanded_top_left_of_a_folded_branch_frame() {
+    let mut policy = right();
+    policy.spacing.nodesep = 0.;
+    let folded = placed(2, 1, 400., 200.)
+        .with_origin((0.5, 0.5))
+        .with_is_container(true)
+        .with_container_collapsed(true)
+        .with_fixed_size(CanvasSize::new(120., 400.));
+    let base = graph([
+        placed(1, 0, 160., 0.).with_fixed_size(CanvasSize::new(100., 16.)),
+        folded,
+    ]);
+    let mut parent = PendingNodeSpec::new(id(10000), CanvasSize::new(100., 16.));
+    parent.sizing = NodeSizing::fixed_size(parent.size_hint);
+    let command = Cmd::WrapSelection {
+        targets: vec![id(1)],
+        parent,
+        side: None,
+    };
+    let header = |store: &GraphStore| {
+        let mut view = CanvasView::new();
+        view.sync_graph(store);
+        view.node_rect(store, id(2)).unwrap()
+    };
+    let mut baseline = GraphStore::new(base.clone());
+    commit(&mut baseline, &policy, &command).unwrap();
+    let baseline_header = header(&baseline);
+
+    for (offset, blocks_header) in [(0., true), (178., false)] {
+        let origin = baseline_header.origin + CanvasPoint::new(0., offset);
+        let size = CanvasSize::new(100., 5.);
+        let mut graph = base.clone();
+        graph.add_node(placed(3, 0, origin.x, origin.y).with_fixed_size(size));
+        let mut store = GraphStore::new(graph);
+        commit(&mut store, &policy, &command).unwrap();
+        let rect = header(&store);
+        assert_eq!(rect != baseline_header, blocks_header);
+        let obstacle = CanvasRect::new(origin, size);
+        assert!(rect.bottom() <= obstacle.top() || rect.top() >= obstacle.bottom());
+        assert_eq!(pos(&store, 3), origin);
+    }
+}
+
+#[test]
 fn wide_wrap_has_linear_edits_and_one_reversible_summary_change() {
     const N: usize = 1024;
     let targets: Vec<_> = (2..N as u64 + 2).collect();

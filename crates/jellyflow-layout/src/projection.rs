@@ -33,6 +33,8 @@ pub(crate) struct PreparedNode {
     pub pinned: bool,
     #[cfg(feature = "force")]
     pub fixed_bounds: bool,
+    #[cfg(feature = "force")]
+    pub extent: NodeExtent,
     pub branch_parent: Option<NodeId>,
     pub sibling_order: i64,
     pub branch_side: BranchSide,
@@ -228,6 +230,7 @@ impl PreparedRun {
         } = projection;
         let scope = expand_scope(source, &request.scope, hierarchical, work)?;
         let scoped = scope.is_some();
+        let mut visibility = ContainerVisibility::default();
 
         let mut occupied_containers = HashSet::new();
         if compound && !scoped && !include_containers {
@@ -235,7 +238,7 @@ impl PreparedRun {
             occupied_containers.extend(swimlanes.iter().copied());
             let mut root_frames = HashSet::new();
             let mut visible = HashSet::new();
-            visit_nodes(source, None, geometry, work, |node, work| {
+            visibility.visit_nodes(source, None, geometry, work, |node, work| {
                 visible.insert(node.id);
                 // Shoal adds branch edges after pruning. Keep both endpoints of
                 // visible links just as we would for authored structural edges.
@@ -257,9 +260,9 @@ impl PreparedRun {
             })?;
             root_frames.retain(|id| !occupied_containers.contains(id));
             if !root_frames.is_empty() {
-                visit_edges(source, work, |edge| {
-                    if !edge.hidden
-                        && let Some((from, to)) = geometry.edge_endpoints(edge.source, edge.target)
+                visit_edges(source, work, |edge, work| {
+                    if let Some((from, to)) =
+                        visibility.edge_endpoints(source, &edge, geometry, work)?
                     {
                         for (frame, other) in [(from, to), (to, from)] {
                             if root_frames.contains(&frame) && visible.contains(&other) {
@@ -267,6 +270,7 @@ impl PreparedRun {
                             }
                         }
                     }
+                    Ok(())
                 })?;
             }
         }
@@ -276,7 +280,6 @@ impl PreparedRun {
         let mut visible = HashSet::new();
         let mut prepared = Vec::new();
         let mut summaries = HashMap::new();
-        let mut visibility = ContainerVisibility::default();
         visit_document_nodes(source, scope.as_deref(), work, |node, work| {
             if hierarchical && let Some(summary) = node.branch_summary {
                 work.charge(summary.targets.len())?;
@@ -333,6 +336,8 @@ impl PreparedRun {
                     pinned,
                     #[cfg(feature = "force")]
                     fixed_bounds: pinned && node.is_container && !collapsed,
+                    #[cfg(feature = "force")]
+                    extent: node.extent,
                     branch_parent: if hierarchical {
                         node.hierarchy_parent()
                     } else {
@@ -411,9 +416,8 @@ impl PreparedRun {
         validate_scoped_members(source, scoped_frames, &visible, geometry, work)?;
 
         let mut edges = Vec::new();
-        let mut add_edge = |edge: EdgeFacts<'_>| {
-            if !edge.hidden
-                && let Some((from, to)) = geometry.edge_endpoints(edge.source, edge.target)
+        let mut add_edge = |edge: EdgeFacts<'_>, work: &mut WorkBudget| {
+            if let Some((from, to)) = visibility.edge_endpoints(source, &edge, geometry, work)?
                 && visible.contains(&from)
                 && visible.contains(&to)
             {
@@ -440,16 +444,45 @@ impl PreparedRun {
                     ),
                 });
             }
+            Ok(())
         };
         let need_edges = request.compute_edge_routes || read_edges;
-        if need_edges && scoped && source.index_capabilities().node_edges {
+        let document_folds = geometry.visible_nodes.is_none()
+            && prepared.iter().any(|node| node.expanded_size.is_some());
+        let indexes = source.index_capabilities();
+        if need_edges
+            && scoped
+            && indexes.node_edges
+            && (!document_folds || indexes.container_children)
+        {
+            let mut endpoints: BTreeSet<_> = prepared.iter().map(|node| node.id).collect();
+            if document_folds {
+                let mut pending: Vec<_> = prepared
+                    .iter()
+                    .filter_map(|node| node.expanded_size.is_some().then_some(node.id))
+                    .collect();
+                while let Some(parent) = pending.pop() {
+                    let mut result = Ok(());
+                    source.for_each_container_child(parent, &mut |child| {
+                        if result.is_ok() {
+                            result = work.charge(1);
+                            if result.is_ok() && endpoints.insert(child) {
+                                pending.push(child);
+                            }
+                        }
+                    });
+                    result?;
+                }
+            }
             let mut ids = BTreeSet::new();
             work.charge(geometry.endpoint_proxies.len())?;
-            let proxied = geometry
-                .endpoint_proxies
-                .iter()
-                .filter_map(|(&id, proxy)| visible.contains(proxy).then_some(id));
-            for node in prepared.iter().map(|node| node.id).chain(proxied) {
+            endpoints.extend(
+                geometry
+                    .endpoint_proxies
+                    .iter()
+                    .filter_map(|(&id, proxy)| visible.contains(proxy).then_some(id)),
+            );
+            for node in endpoints {
                 let mut result = Ok(());
                 source.for_each_node_edge(node, &mut |edge| {
                     if result.is_ok() {
@@ -463,7 +496,7 @@ impl PreparedRun {
             }
             for id in ids {
                 if let Some(edge) = source.edge(id) {
-                    add_edge(edge);
+                    add_edge(edge, work)?;
                 }
             }
         } else if need_edges && !visible.is_empty() {
@@ -962,47 +995,43 @@ fn validate_scoped_members<S: GraphSource + ?Sized>(
 fn visit_edges<S: GraphSource + ?Sized>(
     source: &S,
     work: &mut WorkBudget,
-    mut visit: impl FnMut(EdgeFacts<'_>),
+    mut visit: impl FnMut(EdgeFacts<'_>, &mut WorkBudget) -> Result<(), LayoutError>,
 ) -> Result<(), LayoutError> {
     let mut result = Ok(());
     source.for_each_edge(&mut |edge| {
         if result.is_ok() {
-            result = work.charge(1);
-            if result.is_ok() {
-                visit(edge);
-            }
+            result = work.charge(1).and_then(|()| visit(edge, work));
         }
     });
     result
 }
 
-pub(crate) fn visit_nodes<S: GraphSource + ?Sized>(
-    source: &S,
-    scope: Option<&BTreeSet<NodeId>>,
-    geometry: &LayoutGeometry,
-    work: &mut WorkBudget,
-    mut visit: impl FnMut(NodeFacts<'_>, &mut WorkBudget) -> Result<(), LayoutError>,
-) -> Result<(), LayoutError> {
-    let mut visibility = ContainerVisibility::default();
-    visit_document_nodes(source, scope, work, |node, work| {
-        if visibility.is_visible(source, &node, geometry, work)? {
-            visit(node, work)
-        } else {
-            Ok(())
-        }
-    })
-}
-
-/// Document-only geometry still hides members of authored collapsed containers. Cache their
-/// ancestor paths so a scoped layout can inspect just the owners of participating nodes.
+/// Caches the outermost fold at or above each visited container.
 #[derive(Default)]
 pub(crate) struct ContainerVisibility {
-    folded: HashMap<NodeId, bool>,
-    path: Vec<NodeId>,
+    folded: HashMap<NodeId, Option<NodeId>>,
+    path: Vec<(NodeId, bool)>,
     visiting: HashSet<NodeId>,
 }
 
 impl ContainerVisibility {
+    pub(crate) fn visit_nodes<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        scope: Option<&BTreeSet<NodeId>>,
+        geometry: &LayoutGeometry,
+        work: &mut WorkBudget,
+        mut visit: impl FnMut(NodeFacts<'_>, &mut WorkBudget) -> Result<(), LayoutError>,
+    ) -> Result<(), LayoutError> {
+        visit_document_nodes(source, scope, work, |node, work| {
+            if self.is_visible(source, &node, geometry, work)? {
+                visit(node, work)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
     pub(crate) fn is_visible<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -1013,33 +1042,95 @@ impl ContainerVisibility {
         if !geometry.is_visible(node) {
             return Ok(false);
         }
-        let Some(mut parent) = node.container.filter(|_| geometry.visible_nodes.is_none()) else {
-            return Ok(true);
+        Ok(self
+            .collapsed_ancestor(source, node, geometry, work)?
+            .is_none())
+    }
+
+    pub(crate) fn edge_endpoints<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        edge: &EdgeFacts<'_>,
+        geometry: &LayoutGeometry,
+        work: &mut WorkBudget,
+    ) -> Result<Option<(NodeId, NodeId)>, LayoutError> {
+        if edge.hidden {
+            return Ok(None);
+        }
+        let Some(from) = self.project_endpoint(source, edge.source, geometry, work)? else {
+            return Ok(None);
         };
-        let folded = loop {
+        let to = if edge.source == edge.target {
+            from
+        } else if let Some(to) = self.project_endpoint(source, edge.target, geometry, work)? {
+            to
+        } else {
+            return Ok(None);
+        };
+        let container_proxy = from != edge.source
+            && (geometry.visible_nodes.is_none()
+                || geometry.collapsed_containers.contains_key(&from));
+        Ok((from != to || (edge.source == edge.target && !container_proxy)).then_some((from, to)))
+    }
+
+    fn project_endpoint<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        id: NodeId,
+        geometry: &LayoutGeometry,
+        work: &mut WorkBudget,
+    ) -> Result<Option<NodeId>, LayoutError> {
+        if let Some(&proxy) = geometry.endpoint_proxies.get(&id) {
+            return Ok(Some(proxy));
+        }
+        if geometry.visible_nodes.is_some() {
+            return Ok(Some(id));
+        }
+        work.charge(1)?;
+        let Some(node) = source.node(id).filter(|node| !node.hidden) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.collapsed_ancestor(source, &node, geometry, work)?
+                .unwrap_or(id),
+        ))
+    }
+
+    fn collapsed_ancestor<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        node: &NodeFacts<'_>,
+        geometry: &LayoutGeometry,
+        work: &mut WorkBudget,
+    ) -> Result<Option<NodeId>, LayoutError> {
+        let Some(mut parent) = node.container.filter(|_| geometry.visible_nodes.is_none()) else {
+            return Ok(None);
+        };
+        let mut folded = loop {
             if let Some(&folded) = self.folded.get(&parent) {
                 break folded;
             }
             if !self.visiting.insert(parent) {
-                break false;
+                break None;
             }
             work.charge(1)?;
-            self.path.push(parent);
             let Some(owner) = source.node(parent) else {
-                break false;
+                self.folded.insert(parent, None);
+                break None;
             };
-            if geometry.is_container_collapsed(&owner) {
-                break true;
-            }
+            self.path
+                .push((parent, geometry.is_container_collapsed(&owner)));
             let Some(next) = owner.container else {
-                break false;
+                break None;
             };
             parent = next;
         };
         self.visiting.clear();
-        self.folded
-            .extend(self.path.drain(..).map(|id| (id, folded)));
-        Ok(!folded)
+        for (id, collapsed) in self.path.drain(..).rev() {
+            folded = folded.or_else(|| collapsed.then_some(id));
+            self.folded.insert(id, folded);
+        }
+        Ok(folded)
     }
 }
 

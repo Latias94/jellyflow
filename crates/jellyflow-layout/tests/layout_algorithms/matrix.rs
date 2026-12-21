@@ -42,6 +42,86 @@ fn matrix(graph: &Graph, options: MatrixOptions) -> (LayoutResult, MatrixGeometr
 }
 
 #[test]
+fn zero_gap_fractional_tracks_share_dividers_and_hit_boundaries() {
+    let graph: Graph = Graph::new();
+    for (count, width, margin) in [(3, 100.1, 32.), (4, 200.7, 40.)] {
+        for horizontal in [false, true] {
+            let options = MatrixOptions::default()
+                .with_rows(if horizontal { 1 } else { count })
+                .with_cols(if horizontal { count } else { 1 })
+                .with_min_cell_size(CanvasSize::new(width, width))
+                .with_col_gap(0.)
+                .with_row_gap(0.);
+            let request = LayoutRequest::matrix(options.clone()).with_constraints(
+                LayoutConstraints::default().with_margin(CanvasSize::new(margin, margin)),
+            );
+            let geometry = compute_matrix_geometry(&graph, &request, &options).unwrap();
+            assert_eq!(
+                layout(&graph, &request).unwrap().matrix,
+                Some(geometry.clone())
+            );
+            let (dividers, tracks) = if horizontal {
+                (&geometry.col_dividers, &geometry.cols)
+            } else {
+                (&geometry.row_dividers, &geometry.rows)
+            };
+            let point = |coord| {
+                if horizontal {
+                    CanvasPoint::new(coord, margin)
+                } else {
+                    CanvasPoint::new(margin, coord)
+                }
+            };
+            let cell = |index| if horizontal { (0, index) } else { (index, 0) };
+            for (index, &seam) in dividers.iter().enumerate() {
+                let previous = tracks[index].track_rect;
+                let next = tracks[index + 1].track_rect;
+                let (end, start) = if horizontal {
+                    (previous.right(), next.left())
+                } else {
+                    (previous.bottom(), next.top())
+                };
+                assert_eq!(end, seam);
+                assert_eq!(seam, start);
+                assert_eq!(
+                    seam,
+                    (f64::from(margin) + (index + 1) as f64 * f64::from(width)) as f32
+                );
+                assert_eq!(
+                    geometry.cell_at_point(point(seam.next_down())),
+                    Some(cell(index))
+                );
+                assert_eq!(geometry.cell_at_point(point(seam)), Some(cell(index + 1)));
+            }
+            assert!(dividers.windows(2).all(|seam| seam[0] < seam[1]));
+        }
+    }
+}
+
+#[test]
+fn zero_header_gap_uses_the_rounded_header_end_on_both_axes() {
+    let mut graph: Graph = Graph::new();
+    let mut node = card(40., 30.);
+    node.pos = CanvasPoint::new(70.4, 70.4);
+    let anchor = graph.add_node(node);
+    let options = MatrixOptions::comparison(1, 1)
+        .with_row_header_width(200.7)
+        .with_col_header_height(200.7)
+        .with_header_gap(0.);
+    let request = LayoutRequest::matrix(options.clone())
+        .with_constraints(LayoutConstraints::default().with_anchor_node(anchor));
+    let geometry = compute_matrix_geometry(&graph, &request, &options).unwrap();
+    assert_eq!(
+        layout(&graph, &request).unwrap().matrix,
+        Some(geometry.clone())
+    );
+    let corner = geometry.corner_header_rect.unwrap();
+    let cell = geometry.cell(0, 0).unwrap().rect;
+    assert_eq!(cell.origin, corner.checked_max().unwrap());
+    assert_eq!(geometry.cell_at_point(cell.origin), Some((0, 0)));
+}
+
+#[test]
 fn comparison_matrix_sizes_shared_tracks_and_headers() {
     let mut graph: Graph = Graph::new();
     let [tall, short, wide, regular, unassigned] = [
