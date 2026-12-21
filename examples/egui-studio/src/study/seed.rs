@@ -27,7 +27,7 @@ pub(super) fn build_seed_study_store() -> StudyStore {
         104.0,
         StudyCard {
             title: "Spatial Knowledge Engine".to_owned(),
-            citation: "v0.7".to_owned(),
+            citation: "v0.15".to_owned(),
             excerpt: "Tri-axis mindmap + spatial frames + renderer-agnostic zero-lag canvas."
                 .to_owned(),
             tags: vec!["Core".to_owned()],

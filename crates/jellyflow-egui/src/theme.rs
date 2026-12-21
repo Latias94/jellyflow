@@ -288,14 +288,14 @@ impl MiniMapStyle {
             .with_corner_radius(12.0)
             .with_viewport_corner_radius(4.0)
             .with_shadow(MiniMapShadow::subtle_dark())
-            .with_top_rim(Color32::from_white_alpha(32))
+            .with_top_rim(Color32::from_white_alpha(18))
     }
     pub fn floating_light() -> Self {
         Self::default()
             .with_corner_radius(12.0)
             .with_viewport_corner_radius(4.0)
             .with_shadow(MiniMapShadow::subtle_light())
-            .with_top_rim(Color32::from_white_alpha(220))
+            .with_top_rim(Color32::from_white_alpha(180))
     }
     pub const fn with_insets(mut self, value: ViewInsets) -> Self {
         self.insets = Some(value);

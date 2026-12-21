@@ -120,6 +120,14 @@ impl ResearchScene {
         }
     }
 
+    pub fn active_zoom(&self) -> f32 {
+        self.diagrams[self.active as usize]
+            .canvas
+            .engine
+            .viewport()
+            .zoom
+    }
+
     pub fn status(&self) -> &'static str {
         match self.active {
             ResearchArchetype::ExtractionTree => {
@@ -363,8 +371,6 @@ impl Diagram {
         let mut canvas = FlowCanvasState::new(crate::canvas_profile(profile))
             .with_appearance(crate::canvas_appearance());
         canvas.appearance.theme = CanvasTheme::light();
-        canvas.appearance.theme.grid = Color32::from_gray(219);
-        canvas.appearance.theme.grid_major = Color32::from_gray(202);
         Self {
             store: Store::new(graph),
             canvas,
@@ -745,20 +751,25 @@ fn surface(p: &Painter, r: Rect, z: f32, color: Color32, featured: bool) {
             p.rect_filled(
                 r.expand(gap * z),
                 (14. * z) as u8,
-                color.gamma_multiply(0.08),
+                color.gamma_multiply(0.07),
             );
         }
     } else {
         p.rect_filled(
-            r.translate(vec2(0., 3. * z)),
+            r.expand(1. * z).translate(vec2(0., 1.5 * z)),
+            (11. * z) as u8,
+            INK.gamma_multiply(0.03),
+        );
+        p.rect_filled(
+            r.translate(vec2(0., 2.5 * z)),
             (10. * z) as u8,
-            INK.gamma_multiply(0.07),
+            INK.gamma_multiply(0.055),
         );
     }
     let (fill, border) = if featured {
-        (tint(color, 0.09), color)
+        (tint(color, 0.085), color)
     } else {
-        (WHITE, tint(color, 0.38))
+        (WHITE, tint(color, 0.30))
     };
     p.rect(
         r,

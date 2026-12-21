@@ -246,22 +246,37 @@ fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, 
     let p = ui.painter();
     let c = n.data.accent;
     if n.is_container {
+        let radius = (10. * z).clamp(4., 14.) as u8;
         p.rect(
             r,
-            8,
-            tint(c, 0.055),
-            Stroke::new(1., tint(c, 0.35)),
+            radius,
+            tint(c, 0.045),
+            Stroke::new(1., tint(c, 0.28)),
             StrokeKind::Inside,
         );
         let heading = Rect::from_min_size(r.min, vec2(r.width(), 52. * z));
+        p.rect_filled(
+            heading.shrink2(vec2(1., 1.)),
+            egui::CornerRadius {
+                nw: radius.saturating_sub(1),
+                ne: radius.saturating_sub(1),
+                sw: 0,
+                se: 0,
+            },
+            tint(c, 0.105),
+        );
         line(
             p,
             heading.shrink2(vec2(10. * z, 0.)),
             n.data.title,
-            15. * z,
+            14.5 * z,
             c,
         );
-        p.hline(r.x_range(), heading.bottom(), Stroke::new(2. * z, c));
+        p.hline(
+            r.x_range(),
+            heading.bottom(),
+            Stroke::new(1.25 * z, tint(c, 0.38)),
+        );
         return;
     }
     surface(p, r, z, c, n.kind == "hypothesis");

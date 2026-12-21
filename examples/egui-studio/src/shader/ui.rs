@@ -226,8 +226,8 @@ impl ShaderScene {
                     nc.item.screen_size.height.max(50.0),
                 );
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                let bg = Color32::from_rgba_unmultiplied(36, 46, 66, (104.0 * alpha) as u8);
-                let border = data.accent().gamma_multiply(alpha * 0.7);
+                let bg = Color32::from_rgba_unmultiplied(24, 30, 42, (112.0 * alpha) as u8);
+                let border = data.accent().gamma_multiply(alpha * 0.52);
                 ui.painter()
                     .rect(rect, 10, bg, Stroke::new(1.0, border), StrokeKind::Inside);
                 ui.painter()
@@ -339,22 +339,28 @@ impl ShaderScene {
 
                     let w = nc.item.screen_size.width.max(150.0 * zoom);
                     let border = if nc.item.selected {
-                        Color32::from_rgb(82, 198, 255)
+                        Color32::from_rgb(102, 184, 246)
                     } else if nc.item.hovered {
                         data.accent()
                     } else {
-                        Color32::from_rgb(56, 65, 84)
+                        Color32::from_rgb(48, 55, 72)
                     }
                     .gamma_multiply(alpha);
                     let radius = (8.0 * zoom).clamp(3.0, 12.0) as u8;
                     let pad = (7.0 * zoom).max(2.5);
 
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(26, 30, 42).gamma_multiply(alpha))
+                        .fill(Color32::from_rgb(26, 30, 39).gamma_multiply(alpha))
                         .stroke(Stroke::new(
                             if nc.item.selected { 1.8 } else { 1.0 },
                             border,
                         ))
+                        .shadow(egui::Shadow {
+                            offset: [0, (4.0 * zoom).round() as i8],
+                            blur: (14.0 * zoom).clamp(4.0, 22.0) as u8,
+                            spread: 0,
+                            color: Color32::from_black_alpha((84.0 * alpha) as u8),
+                        })
                         .corner_radius(radius)
                         .inner_margin(pad)
                         .show(ui, |ui| {
