@@ -9,23 +9,37 @@ use jellyflow::{
     MAX_STROKE_WIDTH_PX, SpacingGuide, ViewPoint, ViewRect, ViewportTransform,
 };
 
-use super::drop_preview::{paint_canvas_box, paint_drop_preview};
+use super::drop_preview::{CanvasBoxPaint, paint_canvas_box, paint_drop_preview};
 
 /// Paints interactive overlays on top of cards: handles, connection wire, guides, marquee, lasso,
 /// knife cut stroke and semantic drop preview.
 ///
 /// Returns `true` when an active visible connection preview wire requested flow animation.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_overlays(
-    bounds: Bounds<Pixels>,
-    frame: &FramePlan,
-    appearance: &CanvasAppearance,
-    preview_style: Option<EdgeStyle>,
-    edge_anim_phase: f32,
-    show_drop_preview: bool,
-    attach_label: Option<ViewRect>,
+pub(in crate::shared) struct OverlayPaintContext<'a> {
+    pub bounds: Bounds<Pixels>,
+    pub frame: &'a FramePlan,
+    pub appearance: &'a CanvasAppearance,
+    pub preview_style: Option<EdgeStyle>,
+    pub edge_anim_phase: f32,
+    pub reduce_motion: bool,
+    pub show_drop_preview: bool,
+    pub attach_label: Option<ViewRect>,
+}
+
+pub(in crate::shared) fn paint_overlays(
+    context: OverlayPaintContext<'_>,
     window: &mut Window,
 ) -> bool {
+    let OverlayPaintContext {
+        bounds,
+        frame,
+        appearance,
+        preview_style,
+        edge_anim_phase,
+        reduce_motion,
+        show_drop_preview,
+        attach_label,
+    } = context;
     let viewport = frame.viewport;
     let presentation = &frame.presentation;
     if !viewport.is_valid() {
@@ -60,15 +74,15 @@ pub(crate) fn paint_overlays(
             .map(|(_, decision)| decision.is_allowed());
         let color = match valid {
             Some(false) => theme.connection_invalid,
-            Some(true) => custom_style.stroke_color.unwrap_or(theme.connection_valid),
-            None => custom_style.stroke_color.unwrap_or(theme.edge_selected),
+            Some(true) => custom_style.color.unwrap_or(theme.connection_valid),
+            None => custom_style.color.unwrap_or(theme.edge_selected),
         };
         let target_color = if valid == Some(false) {
             None
         } else {
-            custom_style.target_color
+            custom_style.gradient_end_color
         };
-        let stroke_width = positive(custom_style.stroke_width)
+        let stroke_width = positive(custom_style.width)
             .unwrap_or(2.6)
             .min(MAX_STROKE_WIDTH_PX);
         let default_dash = if valid == Some(true) {
@@ -83,20 +97,22 @@ pub(crate) fn paint_overlays(
             target: target_color,
             width: stroke_width,
             end_width: positive(custom_style.end_width).map(|width| width.min(MAX_STROKE_WIDTH_PX)),
-            halo: Some(EdgeHalo::new(
-                Hsla {
+            halo: Some(
+                EdgeHalo::new(Hsla {
                     a: opacity(color.a) * 0.24,
                     ..color
-                },
-                5.0,
-            )),
+                })
+                .with_width(5.0),
+            ),
             dash: default_dash,
             phase: 0.,
             source_marker: EdgeMarkerKind::None,
             target_marker: EdgeMarkerKind::None,
             target_marker_backoff: 0.0,
+            hide_markers: false,
+            simplified: false,
         };
-        let (wire, animated) = wire.resolve(valid != Some(false), edge_anim_phase);
+        let (wire, animated) = wire.resolve(valid != Some(false), reduce_motion, edge_anim_phase);
         preview_animated = wire.paint(bounds, viewport, path, &[], window) && animated;
     }
 
@@ -152,11 +168,13 @@ pub(crate) fn paint_overlays(
             origin,
             viewport,
             rect,
-            theme.marquee_fill,
-            theme.marquee_stroke,
-            chrome.marquee_border_width,
-            chrome.marquee_corner_radius,
-            BorderStyle::Solid,
+            CanvasBoxPaint {
+                bg: theme.marquee_fill,
+                border: theme.marquee_stroke,
+                border_width: chrome.marquee_border_width,
+                radius: chrome.marquee_corner_radius,
+                border_style: BorderStyle::Solid,
+            },
             window,
         );
     }
@@ -327,7 +345,11 @@ pub(crate) fn paint_overlays(
             theme.edge_selected,
         );
     }
-    for h in &frame.connect_handles {
+    for h in frame
+        .connect_handles
+        .iter()
+        .chain(frame.active_connect_handle.as_ref())
+    {
         handle(
             HitTarget::Connect(h.node, h.side),
             h.screen_pos,

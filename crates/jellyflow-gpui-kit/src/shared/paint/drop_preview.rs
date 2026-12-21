@@ -42,14 +42,16 @@ fn paint_side_badge(
         origin,
         viewport,
         badge,
-        fill_color,
-        border_color,
-        if active { 2.0 } else { 1.5 },
-        chrome.drop_side_badge_corner_radius,
-        if active {
-            BorderStyle::Solid
-        } else {
-            BorderStyle::Dashed
+        CanvasBoxPaint {
+            bg: fill_color,
+            border: border_color,
+            border_width: if active { 2.0 } else { 1.5 },
+            radius: chrome.drop_side_badge_corner_radius,
+            border_style: if active {
+                BorderStyle::Solid
+            } else {
+                BorderStyle::Dashed
+            },
         },
         window,
     );
@@ -138,17 +140,19 @@ pub(super) fn paint_drop_preview(
                     origin,
                     viewport,
                     rect,
-                    Hsla {
-                        a: 0.08,
-                        ..theme.drop_attach
+                    CanvasBoxPaint {
+                        bg: Hsla {
+                            a: 0.08,
+                            ..theme.drop_attach
+                        },
+                        border: theme.drop_attach,
+                        border_width: chrome.drop_ring_border_width,
+                        radius: chrome.drop_ring_corner_radius,
+                        border_style: BorderStyle::Solid,
                     },
-                    theme.drop_attach,
-                    chrome.drop_ring_border_width,
-                    chrome.drop_ring_corner_radius,
-                    BorderStyle::Solid,
                     window,
                 );
-                if preview.badge_rect.is_some() {
+                if preview.badge_rect.is_some() || painted_side_badge {
                     return;
                 }
                 let anchor_x = match side {
@@ -191,11 +195,13 @@ pub(super) fn paint_drop_preview(
                     origin,
                     viewport,
                     rect,
-                    theme.drop_merge_fill,
-                    theme.drop_merge_stroke,
-                    2.5,
-                    chrome.drop_merge_corner_radius,
-                    BorderStyle::Solid,
+                    CanvasBoxPaint {
+                        bg: theme.drop_merge_fill,
+                        border: theme.drop_merge_stroke,
+                        border_width: 2.5,
+                        radius: chrome.drop_merge_corner_radius,
+                        border_style: BorderStyle::Solid,
+                    },
                     window,
                 );
             }
@@ -206,11 +212,13 @@ pub(super) fn paint_drop_preview(
                     origin,
                     viewport,
                     rect,
-                    theme.drop_container_fill,
-                    theme.drop_container_stroke,
-                    chrome.drop_ring_border_width,
-                    chrome.drop_container_corner_radius,
-                    BorderStyle::Dashed,
+                    CanvasBoxPaint {
+                        bg: theme.drop_container_fill,
+                        border: theme.drop_container_stroke,
+                        border_width: chrome.drop_ring_border_width,
+                        radius: chrome.drop_container_corner_radius,
+                        border_style: BorderStyle::Dashed,
+                    },
                     window,
                 );
             }
@@ -333,16 +341,19 @@ pub(super) fn paint_drop_preview(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct CanvasBoxPaint {
+    pub bg: Hsla,
+    pub border: Hsla,
+    pub border_width: f32,
+    pub radius: f32,
+    pub border_style: BorderStyle,
+}
+
 pub(super) fn paint_canvas_box(
     origin: Point<Pixels>,
     viewport: ViewportTransform,
     rect: CanvasRect,
-    bg: Hsla,
-    border: Hsla,
-    border_width: f32,
-    radius: f32,
-    border_style: BorderStyle,
+    paint: CanvasBoxPaint,
     window: &mut Window,
 ) {
     let Some(tl) = canvas_to_window(origin, viewport, rect.origin) else {
@@ -355,10 +366,10 @@ pub(super) fn paint_canvas_box(
     }
     window.paint_quad(PaintQuad {
         bounds: Bounds::new(tl, Size::new(px(w), px(h))),
-        corner_radii: Corners::all(px(radius)),
-        background: bg.into(),
-        border_widths: Edges::all(px(border_width)),
-        border_color: border,
-        border_style,
+        corner_radii: Corners::all(px(paint.radius)),
+        background: paint.bg.into(),
+        border_widths: Edges::all(px(paint.border_width)),
+        border_color: paint.border,
+        border_style: paint.border_style,
     });
 }

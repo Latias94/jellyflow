@@ -58,6 +58,8 @@ struct Wire {
     source_marker: EdgeMarkerKind,
     target_marker: EdgeMarkerKind,
     target_marker_backoff: f32,
+    hide_markers: bool,
+    simplified: bool,
 }
 
 type ScreenPoint = Point<Pixels>;
@@ -75,7 +77,7 @@ mod markers;
 mod minimap;
 mod stroke;
 
-pub(super) use edges::{ResolvedEdgeStyles, paint_edges};
+pub(super) use edges::{EdgePaintContext, ResolvedEdgeStyles, paint_edges};
 pub(super) use grid::paint_background_and_grid;
-pub(super) use interaction::paint_overlays;
+pub(super) use interaction::{OverlayPaintContext, paint_overlays};
 pub(super) use minimap::paint_minimap;

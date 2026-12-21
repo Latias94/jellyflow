@@ -55,7 +55,7 @@ impl Render for CanvasWithSidePane {
                     .flex_shrink_0()
                     .track_focus(&self.side_focus)
                     .on_drag(
-                        ExternalDragPayload::new("excerpt", "Title", "Body"),
+                        ExternalDragPayload::new("excerpt", "Title").with_body("Body"),
                         |_, _, _, cx| cx.new(|_| EmptyView),
                     ),
             )
@@ -90,7 +90,8 @@ fn appearance_and_external_payload_builders_are_ergonomic() {
     let light = CanvasTheme::light();
     assert!(light.background.l > 0.9);
 
-    let payload = ExternalDragPayload::new("p1", "Section 2.1", "Measured variable height")
+    let payload = ExternalDragPayload::new("p1", "Section 2.1")
+        .with_body("Measured variable height")
         .with_source_ref("p. 4, para 2");
     assert_eq!(payload.id, "p1");
     assert_eq!(payload.source_ref.as_deref(), Some("p. 4, para 2"));
@@ -1102,7 +1103,8 @@ fn edge_style_resolver_supports_gradients_and_animated_flow_with_zero_idle_ticks
                         anim_calls_c.set(anim_calls_c.get() + 1);
                         EdgeStyle::default()
                             .with_gradient(hsla(0.43, 0.72, 0.56, 1.0), hsla(0.72, 0.88, 0.72, 1.0))
-                            .with_animated(48.0)
+                            .with_animated(true)
+                            .with_speed(48.0)
                     },
                 )),
                 cx,
@@ -2082,7 +2084,7 @@ fn unfolding_spawns_only_revealed_descendants_and_settles(cx: &mut TestAppContex
         .detach();
         cx.set_reduce_motion(false);
         canvas.update(cx, |c, cx| {
-            c.toggle_collapse(root, window, cx);
+            c.toggle_view_collapsed(root, window, cx);
             let engine = c.engine();
             assert!(engine.view().is_node_effectively_visible(child));
             assert!(!engine.view().is_node_effectively_visible(folded));
@@ -2141,8 +2143,8 @@ fn unfolding_spawns_only_revealed_descendants_and_settles(cx: &mut TestAppContex
     vcx.update(|window, cx| {
         cx.set_reduce_motion(true);
         canvas.update(cx, |c, cx| {
-            c.toggle_collapse(root, window, cx);
-            c.toggle_collapse(root, window, cx);
+            c.toggle_view_collapsed(root, window, cx);
+            c.toggle_view_collapsed(root, window, cx);
             assert!(c.engine().view().is_node_effectively_visible(child));
             assert!(!c.engine().needs_tick());
         });
@@ -2331,7 +2333,7 @@ fn imperative_external_drag_survives_frames_syncs_modifiers_and_emits_full_previ
     let committed = vcx.update(|window, cx| {
         canvas.update(cx, |c, cx| {
             c.commit_external_drag(
-                ExternalDragPayload::new("pdf-excerpt", "Excerpt", "Quote"),
+                ExternalDragPayload::new("pdf-excerpt", "Excerpt").with_body("Quote"),
                 body_pos,
                 Modifiers::alt(),
                 window,
@@ -3470,7 +3472,7 @@ mod wave2 {
                 );
                 assert!(
                     c.commit_external_drag(
-                        ExternalDragPayload::new("text", "title", "body"),
+                        ExternalDragPayload::new("text", "title").with_body("body"),
                         card,
                         Modifiers::default(),
                         w,
@@ -3509,8 +3511,8 @@ mod wave2 {
         let style = EdgeStyle::default()
             .with_taper(8.0, 1.5)
             .with_gradient(hsla(0.6, 0.7, 0.5, 1.0), hsla(0.4, 0.7, 0.5, 1.0))
-            .with_halo(hsla(0.5, 0.8, 0.6, 0.25), 4.0)
-            .with_line_cap(StrokeCap::Round)
+            .with_halo(jellyflow_gpui::EdgeHalo::new(hsla(0.5, 0.8, 0.6, 0.25)).with_width(4.0))
+            .with_cap(StrokeCap::Round)
             .with_source_marker(EdgeMarkerKind::Circle)
             .with_target_marker(EdgeMarkerKind::Arrow)
             .with_marker_scale(1.5)
@@ -3553,11 +3555,11 @@ mod wave2 {
                     c.set_edge_style_resolver(
                         Some(edge_style_resolver(move |_, _, _| {
                             let mut next = style
-                                .with_line_cap(cap)
-                                .with_dash(10.0, 8.0)
+                                .with_cap(cap)
+                                .with_dashed(10.0, 8.0)
                                 .without_halo()
                                 .with_source_marker(EdgeMarkerKind::None);
-                            next.target_color = None;
+                            next.gradient_end_color = None;
                             next
                         })),
                         cx,
@@ -3809,7 +3811,7 @@ fn external_drop_has_one_commit_or_one_host_fallback(cx: &mut TestAppContext) {
         vcx.update(|window, cx| {
             canvas.update(cx, |c, cx| {
                 let result = c.commit_external_drag(
-                    ExternalDragPayload::new(id, "card", "text"),
+                    ExternalDragPayload::new(id, "card").with_body("text"),
                     point(px(520.), px(230.)),
                     Modifiers::default(),
                     window,
@@ -3966,9 +3968,9 @@ fn summary_bracket_and_mixed_fork_use_independent_styles(cx: &mut TestAppContext
                 EdgeStyle::default()
                     .with_color(ink)
                     .with_width(3.)
-                    .with_dash(8., 4.)
-                    .with_line_cap(StrokeCap::Square)
-                    .with_halo(ink, 2.)
+                    .with_dashed(8., 4.)
+                    .with_cap(StrokeCap::Square)
+                    .with_halo(jellyflow_gpui::EdgeHalo::new(ink).with_width(2.))
                     .with_target_marker(EdgeMarkerKind::Circle)
             }
             EdgeStyleTarget::Edge { target, .. } if target == fork => EdgeStyle::default()
@@ -4625,9 +4627,12 @@ mod measured_canvas {
                     .with_label_knockout(3.)
                     .with_taper(10., 2.)
                     .with_gradient(hsla(0., 1., 0.5, 1.), hsla(0.6, 1., 0.5, 1.))
-                    .with_halo(hsla(0.2, 1., 0.5, 0.4), 5.)
-                    .with_dash(12., 4.)
-                    .with_animated(36.)
+                    .with_halo(
+                        jellyflow_gpui::EdgeHalo::new(hsla(0.2, 1., 0.5, 0.4)).with_width(5.),
+                    )
+                    .with_dashed(12., 4.)
+                    .with_animated(true)
+                    .with_speed(36.)
             }))
         });
         vcx.read(|cx| {
@@ -4779,11 +4784,11 @@ mod measured_canvas {
                 draw.set(corner);
                 let color = hsla(0.6, 0.7, 0.5, 0.5);
                 frame.paint_path_commands(
+                    window,
                     hull.path(),
                     Some(color),
                     Some((color, 2.)),
                     (frame.layer() == CanvasPaintLayer::AboveBackdrop).then_some((6., 4.)),
-                    window,
                 );
             }));
             assert!(c.set_container_hull(owner, Some(HullOptions::new(12., 8.)), cx));
@@ -5269,7 +5274,7 @@ fn imperative_drag_requires_release_after_reload_and_update_after_cancel(cx: &mu
     });
     let pos = point(px(340.), px(245.));
     let mods = Modifiers::default();
-    let payload = || ExternalDragPayload::new("card", "Card", "Text");
+    let payload = || ExternalDragPayload::new("card", "Card").with_body("Text");
     vcx.update(|w, cx| w.focus(&canvas.read(cx).focus_handle(cx), cx));
     vcx.refresh().unwrap();
     vcx.update(|w, cx| {

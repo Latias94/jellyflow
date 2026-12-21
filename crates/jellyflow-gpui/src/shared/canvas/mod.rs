@@ -8,6 +8,8 @@ mod picking;
 mod tests;
 mod viewport;
 
+pub use actions::key_sample_from_keystroke;
+
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -60,6 +62,9 @@ pub trait TextSelectionHost: 'static {
 
 /// Commits a validated drop synchronously. Only Unhandled permits fallback.
 pub type DropHandler<S> = dyn Fn(&mut S, DropRequest) -> DropCommitOutcome;
+
+/// Checks domain compatibility between an output port and an input port during an atomic splice.
+pub type EdgeSpliceResolver<S> = dyn Fn(&S, jellyflow::PortId, jellyflow::PortId) -> bool;
 
 /// Computes a ghost slot from the dispatch's borrowed view, before speculative motion.
 pub type DragPreviewHandler<S> =
@@ -163,6 +168,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
     minimap_overlay_painter: Option<Rc<MiniMapOverlayPainter<S>>>,
     drop_handler: Option<Box<DropHandler<S>>>,
+    edge_splice_resolver: Option<Box<EdgeSpliceResolver<S>>>,
     drag_preview: Option<Box<DragPreviewHandler<S>>>,
     last_document: Option<DocumentKey>,
     graph_clipboard_at: Option<(DocumentKey, u64)>,
@@ -173,6 +179,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     focus_before_press: Option<FocusHandle>,
     press_over_child: Rc<Cell<bool>>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
+    frame_stats: Rc<Cell<jellyflow::FrameStats>>,
     pick_source: Rc<RefCell<picking::PickSource>>,
     tick_scheduled: Rc<Cell<bool>>,
     edge_anim_scheduled: Rc<Cell<bool>>,
@@ -231,6 +238,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             minimap_style_resolver: None,
             minimap_overlay_painter: None,
             drop_handler: None,
+            edge_splice_resolver: None,
             drag_preview: None,
             graph_clipboard_at: None,
             text_selection_host: Rc::new(BackendTextSelection::default()),
@@ -240,6 +248,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             focus_before_press: None,
             press_over_child: Rc::new(Cell::new(false)),
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
+            frame_stats: Rc::new(Cell::new(jellyflow::FrameStats::default())),
             pick_source: Rc::new(RefCell::new(picking::PickSource::new(last_document))),
             tick_scheduled: Rc::new(Cell::new(false)),
             edge_anim_scheduled: Rc::new(Cell::new(false)),
@@ -545,6 +554,17 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self
     }
 
+    /// Installs domain port compatibility for the default atomic splice handler.
+    /// A custom drop handler runs first; only `Unhandled` permits this fallback.
+    #[must_use]
+    pub fn with_edge_splice_resolver(
+        mut self,
+        compatible: impl Fn(&S, jellyflow::PortId, jellyflow::PortId) -> bool + 'static,
+    ) -> Self {
+        self.edge_splice_resolver = Some(Box::new(compatible));
+        self
+    }
+
     /// Use the supplied view directly. The engine is already borrowed during dispatch.
     pub fn on_drag_preview(
         &mut self,
@@ -709,6 +729,18 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         }
         self.publish_effects(effects, cx);
         self.publish_pending_events(cx);
+    }
+
+    #[must_use]
+    pub fn with_tool_mode(mut self, mode: ToolMode) -> Self {
+        self.cursor = self.engine.borrow_mut().set_tool_mode(mode).cursor;
+        self
+    }
+
+    /// Work represented by the most recently completed frame.
+    #[must_use]
+    pub fn frame_stats(&self) -> jellyflow::FrameStats {
+        self.frame_stats.get()
     }
 
     #[must_use]

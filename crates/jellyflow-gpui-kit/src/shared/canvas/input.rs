@@ -26,9 +26,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         }
         self.sync_reduce_motion(cx);
         self.sync_minimap();
-        let mut engine = self.engine.borrow_mut();
         self.source.update(cx, |source, cx| {
-            let effects = engine.dispatch_with_handlers(
+            let effects = self.engine.borrow_mut().dispatch_with_handlers(
                 source,
                 input,
                 context,
@@ -37,9 +36,21 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                         .as_ref()
                         .and_then(|handler| handler(source, view, preview, roots))
                 },
-                |source, request| match &self.drop_handler {
-                    Some(handler) => handler(source, request),
-                    None => DropCommitOutcome::Unhandled,
+                |source, request| {
+                    let outcome = self
+                        .drop_handler
+                        .as_ref()
+                        .map_or(DropCommitOutcome::Unhandled, |handler| {
+                            handler(source, request.clone())
+                        });
+                    if outcome != DropCommitOutcome::Unhandled {
+                        return outcome;
+                    }
+                    self.edge_splice_resolver
+                        .as_ref()
+                        .map_or(DropCommitOutcome::Unhandled, |compatible| {
+                            jellyflow::commit_splice_drop(source, request, compatible)
+                        })
                 },
             );
             if matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_))) {
