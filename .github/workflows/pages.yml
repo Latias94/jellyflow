@@ -29,7 +29,8 @@ jobs:
         with:
           workspaces: examples/egui-studio -> target
 
-      - name: Install matching wasm-bindgen CLI
+      - name: Detect locked wasm-bindgen version
+        id: wasm_bindgen
         shell: bash
         run: |
           version=$(python3 - <<'PY'
@@ -43,7 +44,12 @@ jobs:
           print(versions.pop())
           PY
           )
-          cargo install wasm-bindgen-cli --version "=$version" --locked
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install prebuilt wasm-bindgen CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@${{ steps.wasm_bindgen.outputs.version }}
 
       - name: Build the WASM demo
         run: |

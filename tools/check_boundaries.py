@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Verify headless SPDX/dependency boundaries and GPUI backend crate isolation."""
+"""Verify headless SPDX/dependency boundaries, GPUI isolation, license files, and version parity."""
 
 from __future__ import annotations
 
+import argparse
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 FORBIDDEN_HEADLESS_CRATES = re.compile(
@@ -17,14 +19,30 @@ PERMISSIVE_LICENSES = {
     "Unlicense", "Zlib",
 }
 
+ALL_PUBLISHABLE_CRATES: tuple[str, ...] = (
+    "jellyflow",
+    "jellyflow-layout",
+    "jellyflow-mindmap",
+    "jellyflow-egui",
+    "jellyflow-gpui",
+    "jellyflow-gpui-kit",
+)
+
+EXAMPLE_NAMES: tuple[str, ...] = (
+    "study-canvas",
+    "shader-graph",
+    "egui-studio",
+    "gpui-minimal",
+)
+
 HEADLESS_CONFIGS: list[list[str]] = [
-    ["-p", "jellyflow"],
     ["-p", "jellyflow", "--no-default-features"],
     ["-p", "jellyflow-layout"],
     ["-p", "jellyflow-layout", "--no-default-features"],
-    ["-p", "jellyflow-mindmap"],
-    ["-p", "jellyflow-mindmap", "--features", "shoal"],
+    ["-p", "jellyflow-layout", "--features", "dagre"],
+    ["-p", "jellyflow-layout", "--features", "force"],
     ["-p", "jellyflow-mindmap", "--no-default-features"],
+    ["-p", "jellyflow-mindmap", "--features", "shoal"],
 ]
 
 GPUI_ISOLATION_CONFIGS: list[tuple[list[str], list[re.Pattern[str]], re.Pattern[str]]] = [
@@ -145,7 +163,55 @@ def forbids_unsafe_code(source: str) -> bool:
     return False
 
 
+def verify_version_parity() -> str:
+    root = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+    ws_ver: str = root["workspace"]["package"]["version"]
+    for name in ("jellyflow", "jellyflow-layout"):
+        dep_ver = root["workspace"]["dependencies"][name]["version"]
+        if dep_ver != ws_ver:
+            raise SystemExit(
+                f"FAIL workspace.dependencies.{name}.version ({dep_ver}) != workspace.package.version ({ws_ver})"
+            )
+
+    kit_path = Path("crates/jellyflow-gpui-kit/Cargo.toml")
+    kit = tomllib.loads(kit_path.read_text(encoding="utf-8"))
+    if kit["package"]["version"] != ws_ver:
+        raise SystemExit(
+            f"FAIL {kit_path} version ({kit['package']['version']}) != workspace.package.version ({ws_ver})"
+        )
+    kit_dep = kit["dependencies"]["jellyflow"]["version"]
+    if kit_dep != ws_ver:
+        raise SystemExit(
+            f"FAIL {kit_path} jellyflow dep ({kit_dep}) != workspace.package.version ({ws_ver})"
+        )
+
+    for example in EXAMPLE_NAMES:
+        manifest = Path("examples") / example / "Cargo.toml"
+        ex_ver = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"]
+        if ex_ver != ws_ver:
+            raise SystemExit(
+                f"FAIL {manifest} version ({ex_ver}) != workspace.package.version ({ws_ver})"
+            )
+    return ws_ver
+
+
+def verify_crate_licenses() -> None:
+    expected = {
+        name: Path(name).read_bytes()
+        for name in ("LICENSE-APACHE", "LICENSE-MIT")
+    }
+    for crate in ALL_PUBLISHABLE_CRATES:
+        crate_dir = Path("crates") / crate
+        for lic_name, root_bytes in expected.items():
+            lic_path = crate_dir / lic_name
+            if not lic_path.is_file():
+                raise SystemExit(f"FAIL {crate_dir}: missing {lic_name} for crates.io packaging")
+            if lic_path.read_bytes() != root_bytes:
+                raise SystemExit(f"FAIL {lic_path}: diverges from repository root {lic_name}")
+
+
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
 
 def run_tree(args: list[str]) -> list[tuple[str, str]]:
     cmd = [
@@ -175,12 +241,30 @@ def run_tree(args: list[str]) -> list[tuple[str, str]]:
     return rows
 
 
-def main() -> int:
-    for name in sorted({cfg[1] for cfg in HEADLESS_CONFIGS}):
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify Jellyflow workspace boundaries.")
+    parser.add_argument(
+        "--print-version",
+        action="store_true",
+        help="Verify cross-manifest version parity and print only the workspace version.",
+    )
+    args = parser.parse_args(argv)
+
+    ws_ver = verify_version_parity()
+    if args.print_version:
+        print(ws_ver)
+        return 0
+    print(f"OK version-parity {ws_ver}")
+
+    verify_crate_licenses()
+    print(f"OK licenses ({len(ALL_PUBLISHABLE_CRATES)} crates)")
+
+    for name in ALL_PUBLISHABLE_CRATES:
         root = Path("crates") / name / "src" / "lib.rs"
         if not forbids_unsafe_code(root.read_text(encoding="utf-8-sig")):
             print(f"FAIL {root}: missing #![forbid(unsafe_code)]", file=sys.stderr)
             return 1
+    print(f"OK forbid(unsafe_code) ({len(ALL_PUBLISHABLE_CRATES)} crates)")
 
     for cfg in HEADLESS_CONFIGS:
         rows = run_tree(cfg)

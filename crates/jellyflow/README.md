@@ -8,7 +8,7 @@ Headless Rust node-graph engine for typed editors and native UI adapters. The sy
 - Use `dispatch_with_drop_handler` to extend `DropRequest::default_batch`, submit it once, and return a `DropCommitOutcome`. The gesture and domain changes share one undo step.
 - `CanvasView` can also be used on its own for headless geometry, routing, visibility, and navigation queries.
 
-The core denies unsafe code and has no UI dependencies. Enable the `json` feature for `GraphStore` JSON import and export. [Architecture](../../ARCHITECTURE.md) · [Immediate-mode adapter example](tests/adapter_contract.rs)
+The core denies unsafe code and has no UI dependencies. Enable the `json` feature for `GraphStore` JSON import and export. [Architecture](https://github.com/Latias94/jellyflow/blob/main/ARCHITECTURE.md) · [Best Practices](https://github.com/Latias94/jellyflow/blob/main/docs/best-practices.md)
 
 ## View Projections And Export
 

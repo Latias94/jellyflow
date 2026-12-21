@@ -1,0 +1,6 @@
+# Mechanical gate: headless crates must remain deterministic and clock/sleep-free.
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "Headless crates are clock-free; host supplies dt_secs." },
+    { path = "std::time::Instant::now", reason = "Headless crates are clock-free; host supplies dt_secs." },
+    { path = "std::thread::sleep", reason = "Headless crates are synchronous and non-blocking." },
+]

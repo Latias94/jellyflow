@@ -29,3 +29,6 @@ serde_json.workspace = true
 [[bench]]
 name = "engine_bench"
 harness = false
+
+[package.metadata.docs.rs]
+all-features = true

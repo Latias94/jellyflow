@@ -19,3 +19,6 @@ rustc-hash.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+
+[package.metadata.docs.rs]
+all-features = true

@@ -4,7 +4,10 @@ description = "Interactive PBR Shader Graph Studio showcase for Jellyflow over g
 version = "0.15.0"
 edition = "2024"
 rust-version = "1.95"
+license = "MIT OR Apache-2.0"
 publish = false
+
+[workspace]
 
 [features]
 default = ["gpui-pre"]
@@ -20,3 +23,19 @@ rustc-hash = "2"
 
 [dev-dependencies]
 gpui-kit = { version = "1.0.0", default-features = false, features = ["test-support"] }
+
+[profile.dev]
+opt-level = 1
+debug = 1
+codegen-units = 16
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.dev.build-override]
+codegen-units = 16
+
+[profile.test]
+debug = 1

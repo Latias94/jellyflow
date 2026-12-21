@@ -1,0 +1,6 @@
+# Mechanical gate: headless mindmap crate must remain deterministic and clock/sleep-free.
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "Headless mindmap crate is clock-free." },
+    { path = "std::time::Instant::now", reason = "Headless mindmap crate is clock-free." },
+    { path = "std::thread::sleep", reason = "Headless mindmap crate is synchronous and non-blocking." },
+]

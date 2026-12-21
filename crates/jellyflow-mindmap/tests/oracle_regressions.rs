@@ -774,6 +774,7 @@ fn five_thousand_node_drop_zero_edge_reads_and_exact_undo() {
     )
     .unwrap();
     assert!(meter.reads.get() >= 5000);
+    #[allow(clippy::disallowed_methods, reason = "timing log in scale test")]
     let start = std::time::Instant::now();
     let result = drop_commit(&mut s, r);
     eprintln!(

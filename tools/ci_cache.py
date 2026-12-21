@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -13,15 +14,38 @@ import shutil
 import subprocess
 import sys
 
-CACHE_SCHEMA = "jf-v5"
+CACHE_SCHEMA = "jf-v6"
+
+# All workspace and standalone Cargo manifests (used for cache-key hashing and target discovery).
+ALL_MANIFESTS: tuple[str, ...] = (
+    "Cargo.toml",
+    "crates/jellyflow/Cargo.toml",
+    "crates/jellyflow-layout/Cargo.toml",
+    "crates/jellyflow-mindmap/Cargo.toml",
+    "crates/jellyflow-gpui/Cargo.toml",
+    "crates/jellyflow-egui/Cargo.toml",
+    "crates/jellyflow-gpui-kit/Cargo.toml",
+    "examples/study-canvas/Cargo.toml",
+    "examples/shader-graph/Cargo.toml",
+    "examples/egui-studio/Cargo.toml",
+    "examples/gpui-minimal/Cargo.toml",
+)
+
+STANDALONE_ROOT_MANIFESTS: tuple[str | None, ...] = (
+    None,
+    "crates/jellyflow-gpui-kit/Cargo.toml",
+    "examples/study-canvas/Cargo.toml",
+    "examples/shader-graph/Cargo.toml",
+    "examples/egui-studio/Cargo.toml",
+    "examples/gpui-minimal/Cargo.toml",
+)
 
 # Lockfiles and manifests that govern dependency resolution per cache slot.
 SLOT_INPUTS: dict[str, tuple[str, ...]] = {
     "native": (
+        *ALL_MANIFESTS,
         "Cargo.lock",
-        "Cargo.toml",
         "crates/jellyflow-gpui-kit/Cargo.lock",
-        "crates/jellyflow-gpui-kit/Cargo.toml",
         "examples/study-canvas/Cargo.lock",
         "examples/shader-graph/Cargo.lock",
         "examples/egui-studio/Cargo.lock",
@@ -30,13 +54,17 @@ SLOT_INPUTS: dict[str, tuple[str, ...]] = {
     "wasm": (
         "Cargo.lock",
         "Cargo.toml",
+        "crates/jellyflow/Cargo.toml",
+        "crates/jellyflow-layout/Cargo.toml",
+        "crates/jellyflow-mindmap/Cargo.toml",
+        "crates/jellyflow-egui/Cargo.toml",
+        "examples/egui-studio/Cargo.toml",
         "examples/egui-studio/Cargo.lock",
     ),
 }
 
-# Workspace & example crate prefixes pruned before saving shared dependency caches
-# so archives stay compact and never hold stale first-party test binaries.
-FIRST_PARTY_PREFIXES = (
+# Minimal fallback prefixes if metadata discovery is ever unavailable.
+FALLBACK_FIRST_PARTY_PREFIXES: tuple[str, ...] = (
     "jellyflow",
     "libjellyflow",
     "study_canvas",
@@ -47,35 +75,41 @@ FIRST_PARTY_PREFIXES = (
     "egui-studio",
     "gpui_minimal",
     "gpui-minimal",
-    "adapter_contract",
-    "adapter_smoke",
-    "branch_motion_and_routing",
-    "branch_summaries",
-    "branch_transactions",
-    "camera_hud",
-    "drop_geometry",
-    "engine_bench",
-    "flextree_and_shoal",
-    "frame_contract",
-    "headless_engine",
-    "interaction_contract",
-    "layout_algorithms",
-    "mindmap",
-    "mindmap_canvas",
-    "mixed_forest",
-    "oracle_regressions",
-    "projection_access",
-    "request_regressions",
-    "scale_stress",
-    "stateful_v1",
-    "study_mindmap_parity",
-    "summary_edits",
-    "summary_packing",
-    "summary_transactions",
-    "summary_view",
-    "transaction_receipts",
-    "v1_architecture",
 )
+
+
+def discover_first_party_prefixes() -> tuple[str, ...]:
+    """Discover every workspace/example package and target prefix via cargo metadata."""
+    prefixes: set[str] = set(FALLBACK_FIRST_PARTY_PREFIXES)
+    for manifest in STANDALONE_ROOT_MANIFESTS:
+        cmd = ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"]
+        if manifest is not None:
+            cmd.extend(["--manifest-path", manifest])
+        try:
+            out = subprocess.check_output(cmd, text=True)
+            meta = json.loads(out)
+        except (OSError, subprocess.CalledProcessError, json.JSONDecodeError) as err:
+            print(
+                f"WARN: cargo metadata failed for {manifest or 'root'} ({err}); keeping partial prefixes",
+                file=sys.stderr,
+            )
+            continue
+
+        members = set(meta.get("workspace_members", ()))
+        for pkg in meta.get("packages", ()):
+            if members and pkg.get("id") not in members:
+                continue
+            names: set[str] = {pkg["name"]}
+            for target in pkg.get("targets", ()):
+                names.add(target["name"])
+            for raw in names:
+                lower = raw.lower()
+                underscored = lower.replace("-", "_")
+                dashed = lower.replace("_", "-")
+                prefixes.add(underscored)
+                prefixes.add(dashed)
+                prefixes.add(f"lib{underscored}")
+    return tuple(sorted(prefixes))
 
 
 def rustc_fingerprint() -> str:
@@ -152,9 +186,12 @@ def dir_size_bytes(root: Path) -> int:
     return total
 
 
-def is_first_party(name: str) -> bool:
+def is_first_party(name: str, prefixes: tuple[str, ...]) -> bool:
     lower = name.lower()
-    return any(lower.startswith(prefix) for prefix in FIRST_PARTY_PREFIXES)
+    for prefix in prefixes:
+        if lower == prefix or lower.startswith(f"{prefix}-") or lower.startswith(f"{prefix}."):
+            return True
+    return False
 
 
 def remove_path(path: Path, dry_run: bool) -> None:
@@ -174,6 +211,7 @@ def prune_target(target_dir: Path, dry_run: bool) -> int:
         print(f"Target dir does not exist, nothing to prune: {target_dir}")
         return 0
 
+    prefixes = discover_first_party_prefixes()
     before = dir_size_bytes(target_dir)
     removed_entries = 0
 
@@ -190,7 +228,7 @@ def prune_target(target_dir: Path, dry_run: bool) -> int:
         if candidate.is_dir():
             profile_dirs.append(candidate)
     for child in target_dir.iterdir():
-        if child.is_dir() and child.name not in ("debug", "release", "doc", "package", "tmp"):
+        if child.is_dir() and child.name not in ("debug", "release", "doc", "package", "tmp", "nextest"):
             for sub in (child / "debug", child / "release"):
                 if sub.is_dir():
                     profile_dirs.append(sub)
@@ -212,7 +250,7 @@ def prune_target(target_dir: Path, dry_run: bool) -> int:
             if not sub.is_dir():
                 continue
             for item in list(sub.iterdir()):
-                if is_first_party(item.name):
+                if is_first_party(item.name, prefixes):
                     remove_path(item, dry_run)
                     removed_entries += 1
 
@@ -226,7 +264,8 @@ def prune_target(target_dir: Path, dry_run: bool) -> int:
 
     after = before if dry_run else dir_size_bytes(target_dir)
     print(
-        f"{'[dry-run] ' if dry_run else ''}Pruned {removed_entries} entries in {target_dir}: "
+        f"{'[dry-run] ' if dry_run else ''}Pruned {removed_entries} entries "
+        f"({len(prefixes)} first-party prefixes) in {target_dir}: "
         f"{before / 1048576:.1f} MiB -> {after / 1048576:.1f} MiB"
     )
     return 0

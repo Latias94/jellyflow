@@ -111,6 +111,7 @@ fn large_graph_2000_nodes_viewport_culling_typing_fast_path_and_stationary_edge_
 
     // 1. Content-only typing edits bump only `content` revision -> 200 syncs are O(1)!
     let revs_before = store.revisions();
+    #[allow(clippy::disallowed_methods, reason = "stress harness timing")]
     let t_typing = Instant::now();
     for i in 0..200 {
         store
@@ -197,6 +198,7 @@ fn large_graph_2000_nodes_viewport_culling_typing_fast_path_and_stationary_edge_
         down.capture,
         PointerCaptureEffect::Capture(PointerButton::Left)
     );
+    #[allow(clippy::disallowed_methods, reason = "stress harness timing")]
     let t_drag = Instant::now();
     for step in 1..=20 {
         let sample = pointer(
@@ -260,6 +262,7 @@ fn scale_5000_nodes_two_phase_pipeline_emphasis_knife_cut_and_live_port_compat()
     let context = InputContext::default();
 
     // The two-phase frame virtualizes over 98% of cards in this viewport.
+    #[allow(clippy::disallowed_methods, reason = "stress harness timing")]
     let t_frame = Instant::now();
     let mount = engine.begin_frame(&store, vp_size);
     let mounted = mount.foreground_nodes.len();
