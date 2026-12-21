@@ -9,23 +9,24 @@ mod node;
 mod paint;
 mod theme;
 
-pub use canvas::{ExternalDragPayload, ExternalDrop, FlowCanvasResponse, FlowCanvasState};
+pub use canvas::{ExternalDrop, FlowCanvasResponse, FlowCanvasState};
 pub use ime::{ImeState, ime_state};
+pub use input::key_sample_from_event;
 pub use jellyflow::{
     self, AxisInputPolicy, CanvasPaintLayer, CanvasPart, CanvasProfile,
-    DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, DropCommitOutcome, DropRequest, EmphasisMode, GesturePhase,
-    GridStyle, HitDetail, HostPartId, InputPreset, MiniMapPlacement, RevealOptions, RevealOutcome,
-    RevealPlan, RevealRestore, RevealTarget, RevealZoomPolicy, StrokeCap, ToolMode, ViewEdgeId,
-    ViewportSettled, WheelSource,
+    DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, DropCommitOutcome, DropRequest, EdgeVisualRole,
+    EmphasisMode, ExternalDragPayload, GesturePhase, GridStyle, HitDetail, HostPartId, InputPreset,
+    MiniMapPlacement, PopoverPlacement, RevealOptions, RevealOutcome, RevealPlan, RevealRestore,
+    RevealTarget, RevealZoomPolicy, StrokeCap, ToolMode, ViewEdgeId, ViewportSettled, WheelSource,
 };
 pub use node::{
     CanvasCallbacks, CanvasLayerPainter, CanvasPaintContext, DragPreviewHandler, DropHandler,
     DropPreviewContext, DropPreviewPainter, EdgeHalo, EdgeHoverActionContext, EdgeLabelContext,
-    EdgeSpliceResolver, EdgeStyle, EdgeStyleResolver, EdgeStyleTarget, FlowCanvasCallbacks,
-    FlowCanvasCallbacksWithMinimap, LabelSizeResolver, MiniMapNodeStyle, MiniMapNodeTarget,
-    MiniMapOverlayPainter, MiniMapPaintContext, MiniMapStyleResolver, NodeAdornment,
-    NodeAdornmentContext, NodeAdornments, NodeHoverChromeContext, NodeRenderContext, NodeRenderer,
-    ScreenOverlay, ScreenOverlaySizeResolver, SelectionOverlayContext,
+    EdgeSpliceResolver, EdgeStyle, EdgeStyleResolver, EdgeStyleTarget, EdgeVisualStyleResolver,
+    FlowCanvasCallbacks, FlowCanvasCallbacksWithMinimap, LabelSizeResolver, MiniMapNodeStyle,
+    MiniMapNodeTarget, MiniMapOverlayPainter, MiniMapPaintContext, MiniMapStyleResolver,
+    NodeAdornment, NodeAdornmentContext, NodeAdornments, NodeHoverChromeContext, NodeRenderContext,
+    NodeRenderer, ScreenOverlay, ScreenOverlaySizeResolver, SelectionOverlayContext,
 };
 pub use theme::{
     BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasBackground, CanvasChromeStyle,

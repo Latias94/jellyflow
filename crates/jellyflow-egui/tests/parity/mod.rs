@@ -1,3 +1,5 @@
+mod host;
+mod programmatic;
 mod state;
 
 use super::*;
@@ -354,7 +356,8 @@ fn attachment_tracks_only_the_measured_slot_and_clears_on_leave_and_cancel() {
             assert_eq!(highlighted, slot.into_iter().collect::<Vec<_>>());
             assert_eq!(
                 rings,
-                slot.map(|i| labels[i].expand(2.))
+                slot.filter(|_| !custom)
+                    .map(|i| labels[i].expand(2.))
                     .into_iter()
                     .collect::<Vec<_>>()
             );

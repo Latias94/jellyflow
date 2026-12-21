@@ -3,7 +3,7 @@
 use egui::{Color32, Pos2, RawInput, Rect, Sense, vec2};
 use jellyflow::{
     CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, Edge, Graph, GraphStore, HandlePosition,
-    MiniMapPlacement, Node, NodeSizing, Port, PortDirection, ViewSize, ViewportTransition,
+    MiniMapPlacement, Node, NodeSizing, Port, PortDirection, ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasAppearance, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks, FlowCanvasState,
@@ -126,9 +126,8 @@ fn best_practices_egui_integration_recipe_compiles_and_runs() {
                 frame_1_passes += 1;
                 if !moved_once {
                     moved_once = true;
-                    assert!(canvas.fit_content_avoiding_panel(
+                    assert!(canvas.fit_content_avoiding_minimap(
                         &store,
-                        ViewSize::new(800.0, 520.0),
                         24.0,
                         Some(ViewportTransition::SPRING),
                     ));

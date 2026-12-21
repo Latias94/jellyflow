@@ -13,15 +13,6 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
     let theme = appearance.theme;
     let chrome = appearance.chrome;
     if let Some(drop) = presentation.drop_preview {
-        if let Some(rect) = label_rect {
-            painter.rect(
-                rect.expand(2.),
-                rect.height() * 0.5,
-                theme.accent.gamma_multiply(0.12),
-                Stroke::new(2., theme.accent),
-                StrokeKind::Inside,
-            );
-        }
         if let Some(custom) = callbacks.drop_preview_painter.as_mut()
             && custom(
                 painter,
@@ -35,6 +26,15 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
             )
         {
             return;
+        }
+        if let Some(rect) = label_rect {
+            painter.rect(
+                rect.expand(2.),
+                rect.height() * 0.5,
+                theme.accent.gamma_multiply(0.12),
+                Stroke::new(2., theme.accent),
+                StrokeKind::Inside,
+            );
         }
         let mut painted_side_badge = false;
         for badge in drop.side_badges_iter() {
@@ -67,6 +67,16 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
             }
         }
         match drop.intent {
+            DropIntent::Canvas { pos } => {
+                if let Some(point) = projection.canvas(pos) {
+                    painter.circle(
+                        point,
+                        6.0,
+                        theme.valid.gamma_multiply(0.16),
+                        Stroke::new(1.5, theme.valid),
+                    );
+                }
+            }
             DropIntent::InsertSibling {
                 indicator_start,
                 indicator_end,

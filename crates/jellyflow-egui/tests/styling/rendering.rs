@@ -1,6 +1,209 @@
 use std::cell::Cell;
 
 use super::*;
+
+#[test]
+fn edge_lod_simplifies_fades_and_hides_markers_independently() {
+    use jellyflow::{CanvasProfile, EdgeLodPolicy, EdgeMarkerKind, EdgeVisualRole};
+    let ctx = egui::Context::default();
+    let mut graph = Graph::new();
+    let [left, right] = [40., 520.].map(|x| {
+        graph.add_node(
+            Node::new("card", CanvasPoint::new(x, 160.), ())
+                .with_fixed_size(CanvasSize::new(80., 60.)),
+        )
+    });
+    let edge = graph.add_edge(
+        Edge::between_nodes(left, right)
+            .with_route(EdgeRoute::Straight)
+            .with_target_marker(EdgeMarkerKind::Circle),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::default();
+    profile.scene.edge_lod_policy = EdgeLodPolicy::adaptive();
+    let mut canvas = FlowCanvasState::new(profile)
+        .with_appearance(CanvasAppearance::default().with_grid(GridStyle::None));
+    for (time, zoom, selected, simplified, marker, fade) in [
+        (0., 0.5, false, false, true, 1.0),
+        (0.1, 0.4, false, false, false, 1.0),
+        (0.2, 0.3, false, true, false, 1.0),
+        (0.3, 0.2, false, true, false, 0.45),
+        (0.4, 0.2, true, false, true, 1.0),
+    ] {
+        let mut selection = Selection::default();
+        if selected {
+            selection.select_edge(edge, SelectionMode::Replace);
+        }
+        canvas.engine.set_selection(&store, selection);
+        canvas.navigate_to(
+            ViewportTransform::new(CanvasPoint::default(), zoom).unwrap(),
+            None,
+        );
+        let out = run_frame(&ctx, raw_frame(time, vec![]), |ui| {
+            let mut node = card;
+            let mut style = |_: &GraphStore, target: jellyflow_egui::EdgeStyleTarget, role| {
+                assert_eq!(target.authored_edge(), Some(edge));
+                assert_eq!(
+                    role,
+                    if selected {
+                        EdgeVisualRole::Selected
+                    } else {
+                        EdgeVisualRole::Default
+                    }
+                );
+                EdgeStyle::default()
+                    .with_color(Color32::BLUE)
+                    .with_marker_color(Color32::RED)
+                    .with_target_marker(EdgeMarkerKind::Circle)
+                    .with_opacity(0.7)
+                    .with_dash(5., 5.)
+                    .with_animated(24.)
+            };
+            let mut callbacks =
+                FlowCanvasCallbacks::new(&mut node).with_edge_visual_style_resolver(&mut style);
+            assert_eq!(
+                canvas.show(ui, &mut store, &mut callbacks).animated,
+                !simplified
+            );
+        });
+        let shapes = out
+            .shapes
+            .iter()
+            .find_map(|entry| match &entry.shape {
+                Shape::Vec(shapes) if !shapes.is_empty() => Some(shapes),
+                _ => None,
+            })
+            .unwrap();
+        let shaft = Color32::BLUE.gamma_multiply(0.7 * fade);
+        let marker_color = Color32::RED.gamma_multiply(0.7 * fade);
+        assert_eq!(
+            shapes
+                .iter()
+                .any(|s| matches!(s, Shape::Circle(c) if c.fill == marker_color)),
+            marker
+        );
+        if simplified {
+            let [Shape::Path(path)] = shapes.as_slice() else {
+                panic!("expected one solid LOD stroke");
+            };
+            assert_eq!(path.points.len(), 2);
+            assert_eq!(path.stroke.color, egui::epaint::ColorMode::Solid(shaft));
+            assert!(path.points[0].distance(path.points[1]) > 70.);
+        } else {
+            assert!(shapes.iter().any(
+                |s| matches!(s, Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == shaft))
+            ));
+        }
+    }
+}
+
+#[test]
+fn behind_backdrop_reads_the_live_hull_and_preserves_both_clips() {
+    use CanvasPaintLayer::{AboveBackdrop, AboveForeground, BehindBackdrop};
+    let ctx = egui::Context::default();
+    let mut graph = Graph::new();
+    let frame = graph.add_node(
+        Node::container_frame(
+            "group",
+            CanvasRect::new(CanvasPoint::new(32., 40.), CanvasSize::new(400., 280.)),
+            (),
+        )
+        .with_z_index(-10),
+    );
+    let member = graph.add_node(
+        Node::new("member", CanvasPoint::new(100., 100.), ())
+            .with_fixed_size(CanvasSize::new(120., 64.))
+            .with_container(frame),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::default()
+        .with_appearance(CanvasAppearance::default().with_grid(GridStyle::None));
+    canvas.engine.sync(&store);
+    assert!(canvas.set_container_hull(frame, Some(jellyflow::HullOptions::new(16., 8.))));
+    let draw = |canvas: &mut FlowCanvasState, store: &mut GraphStore, time| {
+        let mut anchors = Vec::new();
+        let output = run_frame(&ctx, raw_frame(time, vec![]), |ui| {
+            let mut node =
+                |ui: &mut egui::Ui, source: &GraphStore, n: &mut NodeRenderContext<'_>| {
+                    card(ui, source, n);
+                    ui.painter().rect_filled(
+                        n.rect,
+                        6.,
+                        if n.id() == frame {
+                            Color32::BLUE
+                        } else {
+                            Color32::GOLD
+                        },
+                    );
+                };
+            let mut layer = |p: &egui::Painter, _: &GraphStore, context: &CanvasPaintContext| {
+                let hull = context.container_hull(frame).unwrap();
+                let anchor = context.canvas_to_screen(hull.top_right_anchor()).unwrap();
+                anchors.push((context.layer, anchor));
+                let colors = match context.layer {
+                    BehindBackdrop => [Color32::RED, Color32::LIGHT_RED],
+                    AboveBackdrop => [Color32::GREEN, Color32::LIGHT_GREEN],
+                    AboveForeground => return,
+                    _ => unreachable!(),
+                };
+                p.circle_filled(anchor, 7., colors[0]);
+                p.with_clip_rect(p.clip_rect().shrink(24.))
+                    .circle_filled(anchor, 4., colors[1]);
+            };
+            let mut callbacks = FlowCanvasCallbacks::new(&mut node);
+            canvas.show(ui, store, callbacks.on_paint_layer(&mut layer));
+        });
+        let [a, b, c] = anchors.as_slice() else {
+            panic!("expected three paint layers");
+        };
+        assert_eq!(
+            [a.0, b.0, c.0],
+            [BehindBackdrop, AboveBackdrop, AboveForeground]
+        );
+        assert_eq!(a.1, b.1);
+        assert_eq!(a.1, c.1);
+        let circle_index = |fill| {
+            output
+                .shapes
+                .iter()
+                .position(|s| matches!(s.shape, Shape::Circle(c) if c.fill == fill))
+                .unwrap()
+        };
+        let card_index = |fill| {
+            output
+                .shapes
+                .iter()
+                .position(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == fill))
+                .unwrap()
+        };
+        let indices = [
+            circle_index(Color32::RED),
+            circle_index(Color32::LIGHT_RED),
+            card_index(Color32::BLUE),
+            circle_index(Color32::GREEN),
+            circle_index(Color32::LIGHT_GREEN),
+            card_index(Color32::GOLD),
+        ];
+        assert!(indices.windows(2).all(|i| i[0] < i[1]));
+        assert_eq!(
+            output.shapes[indices[0]].clip_rect.shrink(24.),
+            output.shapes[indices[1]].clip_rect
+        );
+        assert_eq!(
+            output.shapes[indices[3]].clip_rect.shrink(24.),
+            output.shapes[indices[4]].clip_rect
+        );
+        a.1
+    };
+    let before = draw(&mut canvas, &mut store, 0.);
+    canvas.apply_layout_animated(&mut store, |s| {
+        s.move_nodes([(member, CanvasPoint::new(240., 150.))])
+            .unwrap()
+    });
+    assert_eq!(draw(&mut canvas, &mut store, 10.), before);
+    let live = draw(&mut canvas, &mut store, 10.016);
+    assert!(live.x > before.x && live.x < before.x + 140.);
+}
 use jellyflow::{AlignmentAxis, GraphSource, ViewInsets};
 use jellyflow_egui::{
     EdgeHoverActionContext, EdgeStyleTarget, MiniMapNodeStyle, MiniMapNodeTarget,
@@ -22,8 +225,11 @@ fn minimap_overlay_projects_extra_bounds_between_the_scene_and_safe_lens() {
         CanvasAppearance::default()
             .with_grid(GridStyle::None)
             .with_minimap(MiniMapPlacement::BottomRight)
-            .with_minimap_min_viewport(Vec2::ZERO)
-            .with_minimap_style(MiniMapStyle::default().with_edge_width(2.5)),
+            .with_minimap_style(
+                MiniMapStyle::default()
+                    .with_min_viewport(Vec2::ZERO)
+                    .with_edge_width(2.5),
+            ),
     );
     canvas.set_safe_insets(ViewInsets::new(12., 40., 18., 28.));
     let ctx = egui::Context::default();
@@ -51,7 +257,7 @@ fn minimap_overlay_projects_extra_bounds_between_the_scene_and_safe_lens() {
                     Color32::BLUE
                 })
             };
-            let mut callbacks = FlowCanvasCallbacks::new(&mut render).with_minimap_overlay(
+            let mut callbacks = FlowCanvasCallbacks::new(&mut render).with_minimap_overlay_painter(
                 |painter: &egui::Painter, _: &GraphStore, map: &MiniMapPaintContext| {
                     assert_eq!(
                         map.view_rect_to_screen(map.projection.panel_rect),

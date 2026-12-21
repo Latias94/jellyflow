@@ -1,7 +1,7 @@
 use super::*;
 use jellyflow::{
-    BranchAttachment, BranchConnectorStyle, BranchSummary, FloatingStrategy, NodeEmphasis,
-    PathCommand,
+    BranchAttachment, BranchConnectorStyle, BranchSummary, EdgeVisualOptions, EdgeVisualRole,
+    EdgeVisualSpec, FloatingStrategy, NodeEmphasis, PathCommand, resolve_edge_visual_spec,
 };
 use jellyflow_egui::{EdgeHalo, StrokeCap};
 
@@ -57,6 +57,15 @@ fn tapered() -> EdgeStyle {
     EdgeStyle::default()
         .with_taper(6.0, 1.8)
         .with_line_cap(StrokeCap::Butt)
+}
+
+fn structural_spec(zoom: f32, width: f32, end: f32, role: EdgeVisualRole) -> EdgeVisualSpec {
+    resolve_edge_visual_spec(
+        EdgeVisualOptions::new(EdgeKind::Structural, zoom, width)
+            .with_end_width(end)
+            .with_role(role),
+    )
+    .unwrap()
 }
 
 fn core(mesh: &egui::Mesh) -> impl Iterator<Item = &egui::epaint::Vertex> {
@@ -125,8 +134,8 @@ fn bottom_underline_shares_the_cubic_join_and_tapers_to_the_far_corner() {
         let start = pos2(100., 60.) * zoom;
         let join = pos2(240., 180.) * zoom;
         let end = pos2(320., 180.) * zoom;
-        let start_width = 6.0 * zoom.sqrt();
-        let end_width = (1.8 * zoom.sqrt()).max(1.0);
+        let spec = structural_spec(zoom, 6., 1.8, EdgeVisualRole::Default);
+        let (start_width, end_width) = (spec.width_px, spec.end_width_px);
         assert!(has_section(mesh, start, start_width));
         assert!(has_section(mesh, end, end_width));
         assert_eq!(components(mesh), 1);
@@ -167,8 +176,8 @@ fn floating_radial_ribbons_meet_both_rectangles_in_each_quadrant() {
     for zoom in ZOOMS {
         let shapes = draw(&mut canvas(), &mut store, zoom, vec![], |_| tapered());
         assert_eq!(shapes.len(), directions.len());
-        let start_width = 6.0 * zoom.sqrt();
-        let end_width = (1.8 * zoom.sqrt()).max(1.0);
+        let spec = structural_spec(zoom, 6., 1.8, EdgeVisualRole::Default);
+        let (start_width, end_width) = (spec.width_px, spec.end_width_px);
         for dir in directions {
             let start = (pos2(240., 180.) + vec2(25., 20.) * dir) * zoom;
             let end = (pos2(240., 180.) + vec2(125., 100.) * dir) * zoom;
@@ -218,7 +227,7 @@ fn only_fork_members_contribute_to_the_shared_stroke() {
             EdgeStyle::default().with_color(color).with_width(width)
         });
         let joint = pos2(128., 160.) * zoom;
-        let width = 4.0 * zoom.sqrt();
+        let width = structural_spec(zoom, 4., 4., EdgeVisualRole::Default).resting_width_px;
         for shape in &shapes[..3] {
             let Shape::Mesh(mesh) = shape else {
                 panic!("missing fork trunk")
@@ -249,11 +258,11 @@ fn summary_bracket_resolves_once_and_follows_summary_node_state() {
         .add_node(topic(340., 120.).with_branch_summary(BranchSummary::new(parent, [first, last])));
     let mut store = GraphStore::new(graph);
     for zoom in ZOOMS {
-        for (selected, hovered, emphasis, width_factor) in [
-            (false, false, NodeEmphasis::Normal, 1.0),
-            (true, false, NodeEmphasis::Normal, 1.45),
-            (false, true, NodeEmphasis::Normal, 1.25),
-            (false, false, NodeEmphasis::Dimmed, 1.0),
+        for (selected, hovered, emphasis, role) in [
+            (false, false, NodeEmphasis::Normal, EdgeVisualRole::Default),
+            (true, false, NodeEmphasis::Normal, EdgeVisualRole::Selected),
+            (false, true, NodeEmphasis::Normal, EdgeVisualRole::Hovered),
+            (false, false, NodeEmphasis::Dimmed, EdgeVisualRole::Dimmed),
         ] {
             let mut canvas = canvas();
             let mut events = Vec::new();
@@ -305,14 +314,18 @@ fn summary_bracket_resolves_once_and_follows_summary_node_state() {
                 panic!("missing bracket or halo")
             };
             let start = pos2(276., 40.) * zoom;
-            let width = 3.0 * zoom.sqrt() * width_factor;
+            let spec = structural_spec(zoom, 3., 3., role);
+            let width = spec.width_px;
             assert!(has_section(stroke, start, width));
             assert!(has_section(halo, start, width));
             if selected || hovered {
-                assert_eq!(halo.vertices[0].color, Color32::GOLD.gamma_multiply(0.24));
+                assert_eq!(
+                    halo.vertices[0].color,
+                    Color32::GOLD.gamma_multiply(spec.halo_alpha)
+                );
                 assert_eq!(stroke.vertices[0].color, Color32::GOLD);
                 let apex = pos2(340., 140.) * zoom;
-                for (mesh, fringe) in [(stroke, 0.65), (halo, 5.5)] {
+                for (mesh, fringe) in [(stroke, 0.65), (halo, spec.halo_width_px)] {
                     let right = mesh.calc_bounds().right();
                     let expected = apex.x + width * 0.5 + fringe;
                     assert!((expected - 0.1..=expected + 0.001).contains(&right));

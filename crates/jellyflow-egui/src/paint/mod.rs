@@ -16,13 +16,12 @@ use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
 };
 use jellyflow::{
-    AlignmentAxis, CanvasPoint, CanvasView, ConnectionPolicy, DEFAULT_ANIMATED_DASH_PATTERN,
-    DEFAULT_AS_CHILD_STUB_PX, DropIntent, EdgeAnchor, EdgeFlattenOptions, EdgeKind, EdgeMarkerKind,
-    EdgePaintPlan, EdgePath, ForkWingAccumulator, FramePlan, GraphSource, GridOctave,
-    HandlePosition, HitTarget, InteractionPresentation, MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES,
-    MiniMapScene, NodeEmphasis, PathCommand, ViewPoint, ViewRect, ViewSize, ViewportTransform,
-    clip_segment_to_rect_f64, compute_grid_octaves, flatten_edge_path, sanitize_dash_pattern,
-    sanitize_dash_pattern_min, walk_visible_stroke_runs,
+    AlignmentAxis, CanvasPoint, CanvasView, DEFAULT_AS_CHILD_STUB_PX, DropIntent,
+    EdgeFlattenOptions, EdgeKind, EdgeMarkerKind, EdgePaintPlan, EdgePath, ForkWingAccumulator,
+    FramePlan, GraphSource, GridOctave, HandlePosition, HitTarget, InteractionPresentation,
+    MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, MiniMapScene, NodeEmphasis, PathCommand, ViewPoint,
+    ViewRect, ViewSize, ViewportTransform, clip_segment_to_rect_f64, compute_grid_octaves,
+    flatten_edge_path, sanitize_dash_pattern_min, walk_visible_stroke_runs,
 };
 
 use rustc_hash::FxHashMap;
@@ -63,27 +62,18 @@ impl Projection {
         )
     }
 
-    /// Clip after minimum-size expansion. At the clip boundary, pass the already
-    /// clipped rectangle to FrameHits so it cannot grow back outside the parent UI.
+    /// Constrain minimum-size expansion to the visible part of the canvas.
     pub fn hit_region(self, visual: ViewRect, clip: Rect, minimum: Vec2) -> (ViewRect, ViewSize) {
-        let clip = self.rect.intersect(clip);
-        if !visual.is_positive_finite() || !self.screen_rect(visual).intersect(clip).is_positive() {
-            return (ViewRect::default(), ViewSize::default());
-        }
-        let min = ViewSize::new(minimum.x, minimum.y);
-        let expanded = self.screen_rect(visual.expand_to_min_size(min));
-        if clip.contains_rect(expanded) {
-            (visual, min)
-        } else {
-            (
-                self.local_rect(expanded.intersect(clip)),
-                ViewSize::default(),
-            )
-        }
+        jellyflow::clip_hit_rect(
+            visual,
+            self.local_rect(self.rect.intersect(clip)),
+            ViewSize::new(minimum.x, minimum.y),
+        )
     }
 
     pub fn canvas(self, point: CanvasPoint) -> Option<Pos2> {
-        Some(self.screen(self.viewport.screen_point_for_canvas(point)?))
+        let position = self.screen(self.viewport.screen_point_for_canvas(point)?);
+        position.is_finite().then_some(position)
     }
 
     pub fn clamp_to_canvas(self, desired: Rect, margin: f32) -> Rect {

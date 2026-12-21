@@ -47,7 +47,9 @@ fn paint_layers_share_the_world_projection_and_bracket_native_shapes() {
         CanvasAppearance::default()
             .with_grid(GridStyle::None)
             .with_minimap(MiniMapPlacement::BottomRight)
-            .with_minimap_min_viewport(Vec2::ZERO),
+            .with_minimap_style(
+                jellyflow_egui::MiniMapStyle::default().with_min_viewport(Vec2::ZERO),
+            ),
     );
     canvas.select_node(&store, Some(left));
     let viewport = ViewportTransform::new(CanvasPoint::new(8., -4.), 1.25).unwrap();
@@ -200,7 +202,10 @@ fn marker_colors_resolve_per_endpoint_and_hollow_shapes_mask_the_shaft() {
     assert_eq!(ring.center, pos2(147.6, 150.));
     assert_eq!(ring.radius + ring.stroke.width * 0.5, 7.6);
     assert_eq!(ring.fill, bg);
-    assert_eq!(ring.stroke, Stroke::new(3.2, Color32::RED));
+    let outline = |kind| {
+        jellyflow::resolve_marker_stroke_width(kind, jellyflow::marker_metrics(kind, 1., 2.), 2.)
+    };
+    assert_eq!(ring.stroke, Stroke::new(outline(CircleOpen), Color32::RED));
     assert_eq!(
         diamond.points,
         [
@@ -213,7 +218,7 @@ fn marker_colors_resolve_per_endpoint_and_hollow_shapes_mask_the_shaft() {
     assert_eq!(diamond.fill, bg);
     assert_eq!(
         diamond.stroke,
-        egui::epaint::PathStroke::new(3., Color32::BLUE)
+        egui::epaint::PathStroke::new(outline(DiamondOpen), Color32::BLUE)
     );
     let bars = base.with_source_marker(Bar).with_target_marker(Bar);
     for (time, style, colors) in [
@@ -254,7 +259,7 @@ fn marker_colors_resolve_per_endpoint_and_hollow_shapes_mask_the_shaft() {
     assert_eq!(ring.stroke.color, Color32::RED.gamma_multiply(0.5));
     assert_eq!(
         diamond.stroke,
-        egui::epaint::PathStroke::new(3., Color32::BLUE.gamma_multiply(0.5))
+        egui::epaint::PathStroke::new(outline(DiamondOpen), Color32::BLUE.gamma_multiply(0.5))
     );
     let dimmed_bg = bg.gamma_multiply(0.5);
     assert_eq!((ring.fill, diamond.fill), (dimmed_bg, dimmed_bg));
