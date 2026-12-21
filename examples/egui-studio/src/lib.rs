@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod gif_recorder;
 mod mindmap;
 pub mod research;
 mod shader;

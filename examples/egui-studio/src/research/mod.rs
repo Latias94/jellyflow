@@ -208,6 +208,48 @@ impl ResearchScene {
             }
         });
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_node_by_title(&self, title: &str) -> NodeId {
+        let d = &self.diagrams[self.active as usize];
+        d.store
+            .graph()
+            .nodes
+            .values()
+            .find(|n| n.data.title == title)
+            .unwrap_or_else(|| panic!("missing research node titled '{title}'"))
+            .id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_adornment_center(&self, node: NodeId) -> Option<ViewPoint> {
+        let d = &self.diagrams[self.active as usize];
+        let view = d.canvas.engine.view();
+        let rect = view.node_rect(&d.store, node)?;
+        let vp = d.canvas.engine.viewport();
+        let hp = d.canvas.engine.hit_plan()?;
+        let cy = rect.center()?.y;
+        for dx in [0.0_f32, 6.0, -6.0, 12.0, -12.0] {
+            for base_x in [rect.right(), rect.left()] {
+                if let Some(pt) = vp.screen_point_for_canvas(CanvasPoint::new(base_x + dx, cy))
+                    && matches!(
+                        hp.pick(view, &d.store, pt),
+                        jellyflow::HitTarget::NodeAdornment(hit, _) if hit == node
+                    )
+                {
+                    return Some(pt);
+                }
+            }
+        }
+        vp.screen_point_for_canvas(CanvasPoint::new(rect.right(), cy))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_node_center_view(&self, node: NodeId) -> Option<ViewPoint> {
+        let d = &self.diagrams[self.active as usize];
+        let center = d.canvas.engine.view().node_rect(&d.store, node)?.center()?;
+        d.canvas.engine.viewport().screen_point_for_canvas(center)
+    }
 }
 
 const INK: Color32 = Color32::from_rgb(30, 45, 65);
