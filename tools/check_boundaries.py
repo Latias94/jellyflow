@@ -145,10 +145,14 @@ def forbids_unsafe_code(source: str) -> bool:
     return False
 
 
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
 def run_tree(args: list[str]) -> list[tuple[str, str]]:
     cmd = [
         "cargo",
         "tree",
+        "--color",
+        "never",
         "--locked",
         "--target",
         "all",
@@ -163,7 +167,7 @@ def run_tree(args: list[str]) -> list[tuple[str, str]]:
     out = subprocess.check_output(cmd, text=True)
     rows: list[tuple[str, str]] = []
     for raw in out.splitlines():
-        line = raw.strip()
+        line = ANSI_ESCAPE_RE.sub("", raw).strip()
         if not line:
             continue
         pkg, _, lic = line.partition("|||")

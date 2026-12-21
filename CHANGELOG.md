@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+---
+
+## [0.13.0] - 2026-12-21
+
 Major multi-paradigm expansion, first-class mindmap & timeline engines, lazy edge routing, fluid spatial interaction primitives, and a full-workspace architectural modularization across all 6 crates (`jellyflow`, `jellyflow-layout`, `jellyflow-mindmap`, `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`) and all flagship studios.
 
 ![Jellyflow Multi-Paradigm Spatial Canvas Engine — Extraction Tree, Bidirectional Knowledge Graph, Academic Genealogy Timeline, and PBR Shader Graph](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/jellyflow-hero.png)
@@ -349,7 +353,8 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
-[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/Latias94/jellyflow/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/Latias94/jellyflow/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/Latias94/jellyflow/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/Latias94/jellyflow/compare/v0.10.0...v0.11.0
