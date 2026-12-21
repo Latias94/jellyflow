@@ -431,6 +431,10 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphCommandTarget for GraphStore<N
         GraphStore::paste_from_clipboard(self, step)
     }
 
+    fn paste_clipboard_at(&mut self, target_center: CanvasPoint) -> PasteOutcome {
+        GraphStore::paste_from_clipboard_at(self, target_center)
+    }
+
     fn duplicate_selection(
         &mut self,
         nodes: &[NodeId],

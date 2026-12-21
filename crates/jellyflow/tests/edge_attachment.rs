@@ -114,7 +114,7 @@ fn hit_details_report_expanded_bounds_for_each_native_part() {
 #[test]
 fn edge_policy_defaults_and_round_trip() {
     let mut policy: DropPolicy = serde_json::from_str(r#"{"enable_edge_splice":true}"#).unwrap();
-    assert_eq!(policy.edge_drop_mode, EdgeDropMode::Disabled);
+    assert_eq!(policy.edge_drop_mode, EdgeDropMode::Splice);
     assert!(policy.external_allow_edge_attach);
     policy.edge_drop_mode = EdgeDropMode::Attach;
     policy.external_allow_edge_attach = false;

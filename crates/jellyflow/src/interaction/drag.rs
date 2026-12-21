@@ -290,14 +290,15 @@ pub(super) fn expand_drag_carry<S: GraphSource + ?Sized>(
 ) {
     let mut seen: FxHashSet<NodeId> = moving_ids.iter().copied().collect();
     let mut queue: VecDeque<NodeId> = moving_ids.iter().copied().collect();
+    let mut visited_containers = FxHashSet::default();
     while let Some(seed) = queue.pop_front() {
         if view.is_container_collapsed(seed) {
-            for child in view.container_descendants(seed) {
+            visit_container_subtree(view, seed, &mut visited_containers, |child| {
                 if !view.is_node_effectively_visible(child) && seen.insert(child) {
                     moving_ids.push(child);
                     queue.push_back(child);
                 }
-            }
+            });
         }
         if config.carry_container_members && source.node(seed).is_some_and(|n| n.is_container) {
             for child in view.nodes_contained_in(source, seed) {
@@ -324,6 +325,33 @@ pub(super) fn expand_drag_carry<S: GraphSource + ?Sized>(
         }
     }
 }
+
+fn visit_container_subtree(
+    view: &CanvasView,
+    root: NodeId,
+    visited: &mut FxHashSet<NodeId>,
+    mut visit: impl FnMut(NodeId),
+) {
+    if !visited.insert(root) {
+        return;
+    }
+    let mut stack: Vec<_> = view
+        .container_children(root)
+        .iter()
+        .rev()
+        .copied()
+        .collect();
+    while let Some(child) = stack.pop() {
+        if visited.insert(child) {
+            visit(child);
+            stack.extend(view.container_children(child).iter().rev().copied());
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/v015/wave23_drag_private.rs"]
+mod wave23_drag_private;
 
 pub(super) fn detached_containers<S: GraphSource + ?Sized>(
     source: &S,

@@ -173,8 +173,12 @@ impl CanvasView {
             let item_lod = if measure_only {
                 NodeLod::Full
             } else {
-                options.item_lod(self, id, lod, selected)
+                options.item_lod(self, id, lod, selected, Some(known_size))
             };
+            let screen_size = ViewSize::new(
+                known_size.width * viewport.zoom,
+                known_size.height * viewport.zoom,
+            );
             let item = NodeLayoutItem {
                 id,
                 layer,
@@ -188,16 +192,17 @@ impl CanvasView {
                 screen_top_left: viewport
                     .screen_point_for_canvas(rect.origin)
                     .unwrap_or_default(),
-                screen_size: ViewSize::new(
-                    known_size.width * viewport.zoom,
-                    known_size.height * viewport.zoom,
-                ),
+                screen_size,
                 z_index: node.z_index,
                 selected,
                 hovered: presentation.hovered_node == Some(id),
                 resizable: !container_collapsed && policy.node_resizable(&node),
                 resizing: resize.is_some() || group_rect.is_some(),
                 animating_size: animated_size.is_some(),
+                zoom_measurement_frozen: options.zoom_measurement_policy
+                    == super::ZoomMeasurementPolicy::FreezeMeasuredDuringZoom
+                    && presentation.is_zooming()
+                    && self.node_size(id).is_some(),
                 moving: presentation.dragging_nodes.contains(&id)
                     || presentation.node_visual_overrides.contains_key(&id),
                 is_container: node.is_container,

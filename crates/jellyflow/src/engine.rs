@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 use crate::interaction::CanvasController;
 use crate::view::LiveGeometry;
 use crate::{
-    CanvasEffects, CanvasPoint, CanvasProfile, CanvasSize, CanvasView, EmphasisMode,
+    CanvasEffects, CanvasPoint, CanvasProfile, CanvasSize, CanvasView, DocumentStamp, EmphasisMode,
     GraphCommandTarget, GraphId, GraphPolicy, GraphRevisions, GraphSource, HitPlan,
     InteractionPresentation, LayoutAnimator, LayoutSnapshot, MiniMapProjection, NodeId, NodeLod,
     PointerButton, PointerSample, PortId, SceneSettings, Selection, SelectionMode, ToolMode,
@@ -72,24 +72,11 @@ impl HeldPointer {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct DocumentStamp {
-    key: crate::DocumentKey,
-    revisions: Option<GraphRevisions>,
-}
-
 impl DocumentStamp {
-    fn from_source<S: GraphSource + ?Sized>(source: &S) -> Self {
-        Self {
-            key: source.document_key(),
-            revisions: source.revisions(),
-        }
-    }
-
     fn spatial_key(self) -> (crate::DocumentKey, Option<(u64, u64)>) {
         (
             self.key,
-            self.revisions.map(|rev| (rev.topology, rev.geometry)),
+            self.known_revisions().map(|rev| rev.spatial_key()),
         )
     }
 }
@@ -157,6 +144,7 @@ pub struct CanvasEngine {
     edit: Option<EditState>,
     clicks: ClickTracker,
     animator: ViewportAnimator,
+    viewport_settle: crate::ViewportSettleTracker,
     motion_origin: crate::ChangeOrigin,
     viewport_history: ViewportHistory,
     camera_preview_start: Option<crate::ViewportTransform>,
@@ -206,6 +194,8 @@ impl CanvasEngine {
         view.set_min_node_hit_size(profile.scene.min_node_hit_size_px);
         view.set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
         view.set_collapsed_container_sizing(profile.scene.collapsed_container_sizing);
+        let mut viewport_settle = crate::ViewportSettleTracker::default();
+        viewport_settle.reset(view.viewport(), ViewSize::default());
         Self {
             view,
             controller: CanvasController::new(profile),
@@ -228,6 +218,7 @@ impl CanvasEngine {
             edit: None,
             clicks: ClickTracker::default(),
             animator: ViewportAnimator::default(),
+            viewport_settle,
             motion_origin: crate::ChangeOrigin::Programmatic,
             viewport_history: ViewportHistory::default(),
             camera_preview_start: None,
@@ -382,6 +373,9 @@ impl CanvasEngine {
             .camera_settings(fresh.viewport_size)
             .constrain(self.viewport())
             .unwrap_or(fresh.viewport());
+        fresh
+            .viewport_settle
+            .reset(fresh.viewport(), fresh.viewport_size);
         *self = fresh;
     }
 
@@ -515,6 +509,75 @@ impl CanvasEngine {
                 .is_some_and(|(sample, panel)| self.auto_pan_active(sample, panel))
     }
 
+    #[must_use]
+    pub fn viewport_motion_kind(&self) -> crate::ViewportMotionKind {
+        use crate::ViewportMotionKind;
+        let tracked = self.viewport_settle.viewport_motion_kind();
+        let animated = self.animator.viewport_motion_kind();
+        if tracked == ViewportMotionKind::Zooming || animated == ViewportMotionKind::Zooming {
+            ViewportMotionKind::Zooming
+        } else if self.is_viewport_moving() || tracked == ViewportMotionKind::Panning {
+            ViewportMotionKind::Panning
+        } else {
+            ViewportMotionKind::Idle
+        }
+    }
+
+    #[must_use]
+    pub fn is_zooming(&self) -> bool {
+        self.viewport_motion_kind() == crate::ViewportMotionKind::Zooming
+    }
+
+    #[must_use]
+    pub fn is_panning(&self) -> bool {
+        self.viewport_motion_kind() == crate::ViewportMotionKind::Panning
+    }
+
+    #[must_use]
+    pub const fn settled_zoom(&self) -> f32 {
+        self.viewport_settle.settled_zoom()
+    }
+
+    #[must_use]
+    pub fn zoom_scale_ratio(&self) -> f32 {
+        let ratio = self.viewport().zoom / self.settled_zoom();
+        if ratio.is_finite() && ratio > 0.0 {
+            ratio
+        } else {
+            1.0
+        }
+    }
+
+    /// Deliver the latest host timer requested by `CanvasEffects::viewport_settle`.
+    pub fn on_viewport_settle_timer_elapsed(&mut self) -> CanvasEffects {
+        let settled = self.viewport_settle.on_timer_elapsed(
+            self.viewport(),
+            self.viewport_size,
+            self.lod(),
+            self.is_viewport_moving(),
+        );
+        let mut effects = CanvasEffects::default();
+        if let Some(settled) = settled {
+            effects.viewport_settle = crate::ViewportSettleAction::Settled(settled);
+            effects.redraw = true;
+            self.invalidate_frame();
+        }
+        self.finish_effects(effects)
+    }
+
+    #[must_use]
+    pub fn has_active_modal_state(&self) -> bool {
+        self.pointer.is_some()
+            || !self.controller.is_idle()
+            || self.is_text_editing()
+            || self.is_peek_reveal_active()
+    }
+
+    #[must_use]
+    pub fn hovered_part(&self) -> Option<crate::CanvasPart> {
+        self.controller.hovered_part()
+    }
+
     /// `true` while [`LayoutAnimator`] is interpolating node positions or container sizes.
     #[must_use]
     pub fn is_layout_animating(&self) -> bool {
@@ -526,6 +589,11 @@ impl CanvasEngine {
     pub fn lod(&self) -> NodeLod {
         self.layout_options(self.viewport_size)
             .resolve_lod(self.view.viewport.zoom)
+    }
+
+    #[must_use]
+    pub fn lod_for_zoom(&self, zoom: f32) -> NodeLod {
+        self.profile().scene.resolve_lod(zoom)
     }
 
     fn layout_options(&self, size: ViewSize) -> crate::RenderLayoutOptions {
@@ -585,7 +653,9 @@ impl CanvasEngine {
     /// Synchronizes the view; changing document invalidates all document-bound transient state.
     /// The next dispatch releases any previously requested native capture.
     pub fn sync<S: GraphSource + ?Sized>(&mut self, source: &S) {
-        let stamp = DocumentStamp::from_source(source);
+        let stamp = DocumentStamp::of(source);
+        let revisions = stamp.known_revisions();
+        let spatial = Some(stamp.spatial_key());
         if self.document != Some(stamp.key) {
             self.spatial_stamp = None;
             self.pending_events
@@ -593,6 +663,8 @@ impl CanvasEngine {
             self.cancel_gesture();
             self.controller.on_pointer_leave();
             self.animator.cancel();
+            self.viewport_settle
+                .reset(self.viewport(), self.viewport_size);
             self.layout_animator.clear();
             self.preview_animator.clear();
             self.viewport_history.clear();
@@ -609,7 +681,7 @@ impl CanvasEngine {
             }
             self.document = Some(stamp.key);
         }
-        if self.synced_revisions != stamp.revisions
+        if self.synced_revisions != revisions
             && matches!(
                 self.pointer,
                 Some(HeldPointer::Click {
@@ -625,20 +697,20 @@ impl CanvasEngine {
         let policy = source.policy();
         // An unversioned sync closes publication. Keep the last snapshot readable
         // until the full spatial diff or the host invalidates its geometry.
-        if stamp.revisions.is_none() {
+        if revisions.is_none() {
             self.last_frame_rev = None;
         }
-        if self.graph_policy != Some(policy) || self.synced_revisions != stamp.revisions {
+        if self.graph_policy != Some(policy) || self.synced_revisions != revisions {
             self.invalidate_native_hits();
         }
         if policy.is_read_only() && self.controller.has_document_gesture() {
             self.cancel_gesture();
         }
-        if self.spatial_stamp != Some(stamp.spatial_key()) || stamp.revisions.is_none() {
+        if self.spatial_stamp != spatial || revisions.is_none() {
             self.prune_layout_roots(source);
         }
         self.view.sync_graph(source);
-        if self.view.scene_rev() != before || self.spatial_stamp != Some(stamp.spatial_key()) {
+        if self.view.scene_rev() != before || self.spatial_stamp != spatial {
             self.text_surface = None;
         }
         if self.probed_labels != self.view.label_generation {
@@ -647,9 +719,9 @@ impl CanvasEngine {
                 self.drop_probe_dirty = true;
             }
         }
-        if self.spatial_stamp != Some(stamp.spatial_key())
+        if self.spatial_stamp != spatial
             || self.view.scene_rev() != before
-            || self.synced_revisions != stamp.revisions
+            || self.synced_revisions != revisions
             || self.graph_policy != Some(policy)
             || self.drop_probe_dirty
         {
@@ -657,8 +729,8 @@ impl CanvasEngine {
             self.invalidate_frame();
         }
         self.graph_policy = Some(policy);
-        self.spatial_stamp = Some(stamp.spatial_key());
-        self.synced_revisions = stamp.revisions;
+        self.spatial_stamp = spatial;
+        self.synced_revisions = revisions;
         self.prune_transients(source);
     }
 
@@ -714,6 +786,7 @@ impl CanvasEngine {
         if size.is_positive_finite() && size != self.viewport_size {
             self.text_surface = None;
             self.viewport_size = size;
+            self.viewport_settle.set_viewport_size(size);
             if let Some((sample, _)) = &mut self.last_sample {
                 sample.viewport_size = size;
             }
@@ -757,6 +830,9 @@ impl CanvasEngine {
             presentation.branch_reconnect = Some((child, pos));
         }
         presentation.is_viewport_moving = self.is_viewport_moving();
+        presentation.viewport_motion_kind = self.viewport_motion_kind();
+        presentation.settled_zoom = self.settled_zoom();
+        presentation.zoom_scale_ratio = self.zoom_scale_ratio();
         presentation.is_layout_animating = self.is_layout_animating();
         if self.is_layout_animating() || !self.view.drag_preview_overrides.is_empty() {
             for (id, pos) in self.preview_animator.visual_overrides() {
@@ -827,7 +903,9 @@ impl CanvasEngine {
     }
 
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
-        if self.apply_reduce_motion(reduce_motion).redraw {
+        let mut effects = self.apply_reduce_motion(reduce_motion);
+        self.reconcile_viewport_motion(&mut effects, false);
+        if effects.redraw {
             self.invalidate_frame();
         }
     }

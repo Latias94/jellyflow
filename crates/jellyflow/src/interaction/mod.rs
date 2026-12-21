@@ -43,7 +43,7 @@ use self::snap::{AlignmentSnapLocks, auto_pan_velocity};
 pub use self::types::{
     AlignmentAxis, AlignmentGuide, CanvasEvent, CanvasKeyAction, CanvasPressAction, ChangeOrigin,
     ConnectionPreview, CursorHint, CustomPointerEvent, CustomPointerPhase, DropCommitOutcome,
-    DropRequest, EdgeBendPreview, EdgeLabelDragPreview, GroupResizePreview,
+    DropRequest, EdgeBendPreview, EdgeLabelDragPreview, ExternalDragPayload, GroupResizePreview,
     InteractionPresentation, NodeResizePreview, ResizeHandle, SpacingGuide, ToolMode, WireDrop,
 };
 
@@ -852,6 +852,10 @@ impl CanvasController {
         )
     }
 
+    pub(crate) const fn hovered_part(&self) -> Option<crate::CanvasPart> {
+        self.hovered_part
+    }
+
     /// Projects active interaction state into render-ready overlays.
     #[must_use]
     pub fn presentation<S: GraphSource + ?Sized>(
@@ -884,6 +888,8 @@ impl CanvasController {
                 _ => None,
             },
             pointer_view_pos: self.hovered_pointer_pos,
+            settled_zoom: view.viewport().zoom,
+            zoom_scale_ratio: 1.0,
             cursor: self.cursor_hint(),
             ..InteractionPresentation::default()
         };
@@ -1021,6 +1027,7 @@ impl CanvasController {
         });
         presentation.connection_preview = Some(ConnectionPreview {
             from: *from,
+            from_position: start_anchor,
             reconnecting_edge: reconnecting.map(|(edge, _)| edge),
             target: snapped_target.clone(),
             kind: *kind,

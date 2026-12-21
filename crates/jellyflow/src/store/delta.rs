@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::{Edge, Graph};
 
-use super::history::{RevisionChanges, UndoOp};
+use super::history::UndoOp;
 use super::source::{edge_to_facts, node_to_facts, port_to_facts};
-use super::{EdgeFacts, GraphDelta, GraphSource, NodeFacts, PortFacts};
+use super::{EdgeFacts, GraphDelta, GraphSource, NodeFacts, PortFacts, RevisionDelta};
 
 /// Equality witnesses supplied only by callers that can compare opaque data.
 pub(super) struct PayloadEq<N, E, P> {
@@ -22,7 +22,7 @@ impl GraphDelta {
         graph: &Graph<N, E, P>,
         ops: &[UndoOp<N, E, P>],
         eq: Option<PayloadEq<N, E, P>>,
-    ) -> (Self, RevisionChanges) {
+    ) -> (Self, RevisionDelta) {
         let mut before = BeforeChanges {
             graph,
             nodes: BTreeMap::new(),
@@ -317,7 +317,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
         }
     }
 
-    fn into_delta(self, eq: Option<PayloadEq<N, E, P>>) -> (GraphDelta, RevisionChanges) {
+    fn into_delta(self, eq: Option<PayloadEq<N, E, P>>) -> (GraphDelta, RevisionDelta) {
         let mut delta = GraphDelta::default();
         let mut port_content = false;
         for (id, before) in self.ports {
@@ -334,7 +334,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
         let port_structure = delta.ports_changed;
         delta.ports_changed |= port_content;
         let mut revisions =
-            RevisionChanges {
+            RevisionDelta {
                 content: port_content
                     || self.payloads.into_iter().any(|(id, before)| {
                         self.graph.nodes.get(&id).is_some_and(|n| {
@@ -346,7 +346,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                             eq.as_ref().is_none_or(|cmp| !(cmp.edge)(before, &e.data))
                         })
                     }),
-                ..RevisionChanges::default()
+                ..RevisionDelta::default()
             };
         for (id, before) in self.nodes {
             match (before, self.graph.node(id)) {
@@ -390,7 +390,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
     }
 }
 
-impl RevisionChanges {
+impl RevisionDelta {
     fn compare_node(&mut self, mut before: NodeFacts<'_>, after: NodeFacts<'_>) {
         // Compare the remaining facts independently of canceled geometry edits.
         self.geometry |= before.pos != after.pos
@@ -410,7 +410,7 @@ impl RevisionChanges {
         self.geometry |= before.route != after.route
             || before.waypoints != after.waypoints
             || before.label_placement != after.label_placement;
-        let labels = RevisionChanges::labels(&before.extra_labels, &after.extra_labels);
+        let labels = Self::labels(&before.extra_labels, &after.extra_labels);
         self.content |= labels.content;
         self.geometry |= labels.geometry;
         before.extra_labels = after.extra_labels.clone();

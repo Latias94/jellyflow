@@ -67,6 +67,7 @@ impl CanvasView {
             .then(|| self.cached_emphasis(source))
             .flatten();
         let viewport = self.viewport;
+        let hide_labels = options.edge_lod_policy.hides_labels(viewport.zoom);
         let view_rect = viewport_rect(options.viewport_size);
         let label_view_rect = edge_label_view_rect(options.viewport_size);
         let show_chrome = viewport.is_valid()
@@ -78,13 +79,14 @@ impl CanvasView {
             };
             let selected = self.selection.edges.contains(&edge);
             let hovered = presentation.hovered_edge == Some(edge);
-            let has_label = options.include_unlabeled_edge_labels
-                || facts.label.as_deref().is_some_and(|text| !text.is_empty());
-            if !(selected
-                || has_label
-                || !facts.extra_labels.is_empty()
-                || (show_chrome && hovered))
-            {
+            let show_labels = !hide_labels
+                || selected
+                || hovered
+                || super::edge_paint::keeps_edge_detail(presentation, edge);
+            let has_labels = options.include_unlabeled_edge_labels
+                || facts.label.as_deref().is_some_and(|text| !text.is_empty())
+                || !facts.extra_labels.is_empty();
+            if !(selected || (show_labels && has_labels) || (show_chrome && hovered)) {
                 continue;
             }
             let route = match live {
@@ -122,7 +124,12 @@ impl CanvasView {
                     });
                 }
             }
-            for (label_index, anchor) in route.label_anchors.iter().enumerate() {
+            for (label_index, anchor) in route
+                .label_anchors
+                .iter()
+                .enumerate()
+                .take_while(|_| show_labels)
+            {
                 if !options.include_unlabeled_edge_labels
                     && facts
                         .label_at(label_index)

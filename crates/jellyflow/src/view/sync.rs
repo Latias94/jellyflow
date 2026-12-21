@@ -30,6 +30,17 @@ impl CanvasView {
         self.sync_full(source, document, spatial_key);
     }
 
+    pub(super) fn sync_if_cold_or_stale<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        if !self.synced_indexes
+            || source.revisions().is_some()
+            || self
+                .last_sync
+                .is_none_or(|(doc, _)| doc != source.document_key())
+        {
+            self.sync_graph(source);
+        }
+    }
+
     pub(crate) fn resync_graph<S: GraphSource + ?Sized>(&mut self, source: &S) {
         self.sync_full(
             source,
@@ -53,6 +64,7 @@ impl CanvasView {
         let mut moved_or_changed_nodes = FxHashSet::default();
         let mut hierarchy_dirty = switching_document || self.last_sync.is_none();
         self.last_sync = Some((document, spatial_key));
+        self.synced_indexes = true;
         let mut bounds_dirty = switching_document;
         let mut scene_dirty = hierarchy_dirty;
 
@@ -122,6 +134,7 @@ impl CanvasView {
         }
         if bounds_dirty {
             self.cached_content_bounds = None;
+            self.summary_bounds_cache.invalidate();
         }
 
         self.prune_node_selection();
@@ -396,8 +409,14 @@ impl CanvasView {
             self.sync_full(source, document, spatial_key);
             return;
         }
+        let previous_topology = self
+            .last_sync
+            .and_then(|(_, key)| key.map(|(topology, _)| topology));
+        if !hierarchy.is_empty() || previous_topology != spatial_key.map(|(topology, _)| topology) {
+            self.invalidate_emphasis();
+        }
         self.last_sync = Some((document, spatial_key));
-        self.invalidate_emphasis();
+        self.synced_indexes = true;
         self.touch_scene();
         let mut changed = FxHashSet::default();
         let mut geometry = FxHashSet::default();
@@ -774,7 +793,10 @@ impl CanvasView {
         self.bookmarks.clear();
         self.draw_order.clear();
         self.selection.clear();
-        if matches!(self.emphasis_mode, EmphasisMode::Custom { .. }) {
+        if matches!(
+            self.emphasis_mode,
+            EmphasisMode::Custom { .. } | EmphasisMode::CustomWithPrimary { .. }
+        ) {
             self.emphasis_mode = EmphasisMode::None;
         }
         self.node_ports.clear();

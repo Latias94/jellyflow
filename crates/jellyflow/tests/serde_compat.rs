@@ -5,10 +5,9 @@
 //! carrying removed legacy keys like `enable_edge_splice` / `preset_splice`)
 //! still deserialize cleanly without breaking user files.
 
-#![cfg(feature = "json")]
-
 use jellyflow::{
     ChangeBatch, CollapsedContainerSizing, DropIntent, DropPolicy, EdgeDropMode, EdgeRoute, Graph,
+    NodeId, ViewState,
 };
 
 #[test]
@@ -157,6 +156,79 @@ fn frozen_v013_drop_policy_with_removed_legacy_fields_deserializes_cleanly() {
     // Minimal empty JSON object falls back cleanly to defaults.
     let empty: DropPolicy = serde_json::from_str("{}").unwrap();
     assert_eq!(empty, DropPolicy::default());
+}
+
+#[test]
+fn frozen_v013_splice_flags_preserve_conflicting_choices() {
+    use EdgeDropMode::{Attach, AttachOnLabelSpliceOnWire, Disabled, Splice};
+
+    // v0.13 let either workflow preset switch veto a splice. On the regular
+    // profile, the legacy opt-in could enable a splice when the mode was disabled.
+    for (wire, expected) in [
+        (
+            r#"{"edge_drop_mode":"splice","preset_splice":true,"enable_edge_splice":false}"#,
+            Disabled,
+        ),
+        (
+            r#"{"edge_drop_mode":"disabled","preset_splice":true,"enable_edge_splice":true}"#,
+            Disabled,
+        ),
+        (
+            r#"{"edge_drop_mode":"disabled","enable_edge_splice":true}"#,
+            Splice,
+        ),
+        (
+            r#"{"edge_drop_mode":"disabled","preset_splice":false,"enable_edge_splice":true}"#,
+            Splice,
+        ),
+        (
+            r#"{"edge_drop_mode":"splice","preset_splice":false,"enable_edge_splice":false}"#,
+            Splice,
+        ),
+        (
+            r#"{"edge_drop_mode":"attach","preset_splice":true,"enable_edge_splice":false}"#,
+            Attach,
+        ),
+        (
+            r#"{"edge_drop_mode":"attach_on_label_splice_on_wire","preset_splice":false,"enable_edge_splice":true}"#,
+            AttachOnLabelSpliceOnWire,
+        ),
+        (r#"{"enable_edge_splice":true}"#, Splice),
+        (r#"{"edge_drop_mode":"splice"}"#, Splice),
+        (r#"{"edge_drop_mode":"disabled"}"#, Disabled),
+    ] {
+        let migrated: DropPolicy = serde_json::from_str(wire).unwrap();
+        assert_eq!(migrated.edge_drop_mode, expected, "{wire}");
+        let encoded = serde_json::to_value(migrated).unwrap();
+        assert!(encoded.get("enable_edge_splice").is_none());
+        assert!(encoded.get("preset_splice").is_none());
+        assert_eq!(
+            serde_json::from_value::<DropPolicy>(encoded).unwrap(),
+            migrated
+        );
+    }
+}
+
+#[test]
+fn frozen_view_state_defaults_container_folds_and_hidden_nodes() {
+    let wire = r#"{
+        "viewport":{"pan":{"x":20.0,"y":-10.0},"zoom":1.25},
+        "selection":{"nodes":[],"edges":[]},
+        "draw_order":["00000000-0000-0000-0000-000000000001"],
+        "fold_overrides":{"00000000-0000-0000-0000-000000000001":true},
+        "focus_root":"00000000-0000-0000-0000-000000000001"
+    }"#;
+    let state: ViewState = serde_json::from_str(wire).unwrap();
+    let root = NodeId::from_u64(1);
+    assert!(state.container_fold_overrides.is_empty());
+    assert!(state.view_hidden_nodes.is_empty());
+    assert_eq!(state.fold_overrides.get(&root), Some(&true));
+    assert_eq!(state.focus_root, Some(root));
+    assert_eq!(state.viewport.zoom, 1.25);
+    assert_eq!(
+        serde_json::from_value::<ViewState>(serde_json::to_value(&state).unwrap()).unwrap(),
+        state
+    );
 }
 
 #[test]

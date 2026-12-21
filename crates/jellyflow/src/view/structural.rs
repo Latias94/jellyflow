@@ -1,10 +1,42 @@
+use std::sync::{Arc, RwLock};
+
 use super::{CanvasView, LiveNodeRects, LiveStructuralRoutes, visual_node_ids};
 use crate::{
     BranchAttachment, BranchLayoutMode, BranchSide, CanvasPoint, CanvasRect, EdgeKind, EdgePath,
     EdgePosition, EdgeRoute, FlattenedEdgePath, InteractionPresentation, NodeId,
     StructuralConnectorMode, handle_anchor_position, resolve_edge_path,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+#[derive(Debug, Default)]
+pub(super) struct SummaryBoundsCache {
+    revision: u64,
+    resting: RwLock<Option<Arc<SummaryBounds>>>,
+    preview: RwLock<Option<Arc<SummaryBounds>>>,
+}
+
+impl SummaryBoundsCache {
+    pub(super) fn invalidate(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+impl Clone for SummaryBoundsCache {
+    fn clone(&self) -> Self {
+        Self {
+            revision: self.revision,
+            resting: RwLock::new(self.resting.read().ok().and_then(|entry| entry.clone())),
+            preview: RwLock::default(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SummaryBounds {
+    revision: u64,
+    live: LiveNodeRects,
+    subtrees: FxHashMap<NodeId, CanvasRect>,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct BranchContext {
@@ -89,7 +121,9 @@ impl CanvasView {
     }
 
     pub(super) fn update_branch_context(&mut self, id: NodeId) {
-        let node = &self.nodes[&id];
+        let Some(node) = self.nodes.get(&id) else {
+            return;
+        };
         let mut branch = BranchContext::default();
         if self.outline_cycle_roots.binary_search(&id).is_err()
             && let Some(parent) = node.hierarchy_parent().and_then(|p| self.nodes.get(&p))
@@ -187,6 +221,12 @@ impl CanvasView {
     }
 
     pub(super) fn refresh_structural_nodes(&mut self, ids: impl IntoIterator<Item = NodeId>) {
+        let mut ids = ids.into_iter().peekable();
+        if ids.peek().is_none() {
+            return;
+        }
+        // These nodes changed geometry, hierarchy membership, or visibility.
+        self.summary_bounds_cache.invalidate();
         if self.derived_route().is_none() {
             return;
         }
@@ -421,21 +461,20 @@ impl CanvasView {
         })
     }
 
-    pub(crate) fn summary_brackets(
-        &self,
-        live: &LiveNodeRects,
-        viewport: Option<CanvasRect>,
-    ) -> Vec<crate::SummaryBracketPaintItem> {
-        if self.summaries_by_parent.is_empty() {
-            return Vec::new();
-        }
-        let viewport = viewport.and_then(|r| r.expand(128.0 / self.viewport.zoom));
-        let rect = |id| {
-            live.get(&id)
-                .copied()
-                .unwrap_or_else(|| self.nodes.get(&id).map(|node| node.rect))
+    fn summary_bounds(&self, live: &LiveNodeRects) -> Arc<SummaryBounds> {
+        let cache = if live.is_empty() {
+            &self.summary_bounds_cache.resting
+        } else {
+            &self.summary_bounds_cache.preview
         };
-        // Visit the union of target subtrees once, including nested summaries.
+        if let Ok(entry) = cache.read()
+            && let Some(bounds) = entry.as_ref()
+            && bounds.revision == self.summary_bounds_cache.revision
+            && bounds.live == *live
+        {
+            return Arc::clone(bounds);
+        }
+        // Accumulate bottom-up across the union of target subtrees.
         let mut stack: Vec<_> = self
             .summaries_by_target
             .keys()
@@ -443,12 +482,12 @@ impl CanvasView {
             .map(|id| (id, false))
             .collect();
         let mut visited = FxHashSet::default();
-        let mut subtrees = rustc_hash::FxHashMap::default();
+        let mut subtrees = FxHashMap::default();
         while let Some((id, expanded)) = stack.pop() {
             if expanded {
                 let own = self
                     .is_node_effectively_visible(id)
-                    .then(|| rect(id))
+                    .then(|| self.summary_node_rect(live, id))
                     .flatten();
                 let bounds = own
                     .into_iter()
@@ -465,12 +504,42 @@ impl CanvasView {
                 stack.extend(self.hierarchy_children(id).map(|&child| (child, false)));
             }
         }
+        let bounds = Arc::new(SummaryBounds {
+            revision: self.summary_bounds_cache.revision,
+            live: live.clone(),
+            subtrees,
+        });
+        if let Ok(mut entry) = cache.write() {
+            *entry = Some(Arc::clone(&bounds));
+        }
+        bounds
+    }
+
+    fn summary_node_rect(&self, live: &LiveNodeRects, id: NodeId) -> Option<CanvasRect> {
+        live.get(&id)
+            .copied()
+            .unwrap_or_else(|| self.nodes.get(&id).map(|node| node.rect))
+    }
+
+    pub(crate) fn summary_brackets(
+        &self,
+        live: &LiveNodeRects,
+        viewport: Option<CanvasRect>,
+    ) -> Vec<crate::SummaryBracketPaintItem> {
+        if self.summaries_by_parent.is_empty() {
+            return Vec::new();
+        }
+        let viewport = viewport.and_then(|r| r.expand(128.0 / self.viewport.zoom));
+        let cached = self.summary_bounds(live);
         let mut items = Vec::new();
         for &id in self.summaries_by_parent.values().flatten() {
             if self.focus_root == Some(id) || !self.is_node_effectively_visible(id) {
                 continue;
             }
-            let Some(summary) = &self.nodes[&id].branch_summary else {
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            let Some(summary) = &node.branch_summary else {
                 continue;
             };
             let parent = summary.parent;
@@ -486,13 +555,15 @@ impl CanvasView {
             let layout_mode = self.orientation_for(parent, self.orientation);
             let axes = layout_mode.resolve_axes(self.child_wing(parent, Some(first), Some(live)));
             let bounds = targets
-                .filter_map(|target| subtrees.get(&target).copied())
+                .filter_map(|target| cached.subtrees.get(&target).copied())
                 .reduce(|left, right| left.union(right).unwrap_or(left));
             let Some(bounds) = bounds else {
                 continue;
             };
-            let Some(card) = rect(id) else { continue };
-            let branch = self.nodes[&id].branch;
+            let Some(card) = self.summary_node_rect(live, id) else {
+                continue;
+            };
+            let branch = node.branch;
             let attachment = if layout_mode.is_radial() {
                 BranchAttachment::SideCenter
             } else {
@@ -618,6 +689,10 @@ impl CanvasView {
         ids
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/v015/wave23_summary_private.rs"]
+mod wave23_summary_private;
 
 fn indent_outline_rail_path(source: CanvasPoint, target: CanvasPoint) -> Option<EdgePath> {
     if !source.is_finite() || !target.is_finite() {

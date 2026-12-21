@@ -110,6 +110,9 @@ pub struct DropRequest {
     pub drag_delta: CanvasPoint,
     pub raw_delta: CanvasPoint,
     pub external_payload_id: Option<String>,
+    /// Actual release point, independent of the snapped or routed placement in the intent.
+    pub drop_canvas_pos: Option<CanvasPoint>,
+    pub drop_view_pos: Option<ViewPoint>,
     pub default_batch: crate::ChangeBatch,
 }
 
@@ -131,8 +134,52 @@ impl DropRequest {
             drag_delta,
             raw_delta,
             external_payload_id,
+            drop_canvas_pos: None,
+            drop_view_pos: None,
             default_batch,
         }
+    }
+}
+
+/// Host-neutral metadata for an item dragged into a canvas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExternalDragPayload {
+    pub id: String,
+    pub title: String,
+    pub body: Option<String>,
+    pub source_ref: Option<String>,
+    pub kind: Option<String>,
+}
+
+impl ExternalDragPayload {
+    #[must_use]
+    pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            body: None,
+            source_ref: None,
+            kind: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_body(mut self, body: impl Into<String>) -> Self {
+        self.body = Some(body.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_source_ref(mut self, source_ref: impl Into<String>) -> Self {
+        self.source_ref = Some(source_ref.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_kind(mut self, kind: impl Into<String>) -> Self {
+        self.kind = Some(kind.into());
+        self
     }
 }
 
@@ -169,6 +216,7 @@ impl DropCommitOutcome {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum CanvasEvent {
+    ShortcutRequested(crate::HostShortcut),
     CustomPointer(CustomPointerEvent),
     EdgeLabelClicked {
         edge: EdgeId,
@@ -502,6 +550,7 @@ pub struct WireDrop {
 #[non_exhaustive]
 pub struct ConnectionPreview {
     pub from: ConnectionEndpoint,
+    pub(crate) from_position: Option<crate::EdgeEndpointPosition>,
     pub reconnecting_edge: Option<EdgeId>,
     pub target: Option<(ConnectionEndpoint, ConnectionDecision)>,
     pub kind: EdgeKind,
@@ -582,6 +631,9 @@ pub struct InteractionPresentation {
     /// `true` while the camera is actively panning, minimap-dragging, edge auto-panning, or
     /// running a [`crate::ViewportAnimator`] transition.
     pub is_viewport_moving: bool,
+    pub viewport_motion_kind: crate::ViewportMotionKind,
+    pub(crate) settled_zoom: f32,
+    pub(crate) zoom_scale_ratio: f32,
     /// `true` while [`crate::LayoutAnimator`] is interpolating node positions or container sizes.
     pub is_layout_animating: bool,
     pub cursor: CursorHint,
@@ -604,6 +656,45 @@ impl super::DropIntent {
 }
 
 impl InteractionPresentation {
+    #[must_use]
+    pub const fn viewport_motion_kind(&self) -> crate::ViewportMotionKind {
+        self.viewport_motion_kind
+    }
+
+    #[must_use]
+    pub const fn is_zooming(&self) -> bool {
+        matches!(
+            self.viewport_motion_kind,
+            crate::ViewportMotionKind::Zooming
+        )
+    }
+
+    #[must_use]
+    pub const fn is_panning(&self) -> bool {
+        matches!(
+            self.viewport_motion_kind,
+            crate::ViewportMotionKind::Panning
+        )
+    }
+
+    #[must_use]
+    pub fn settled_zoom(&self) -> f32 {
+        if self.settled_zoom.is_finite() && self.settled_zoom > 0.0 {
+            self.settled_zoom
+        } else {
+            1.0
+        }
+    }
+
+    #[must_use]
+    pub fn zoom_scale_ratio(&self) -> f32 {
+        if self.zoom_scale_ratio.is_finite() && self.zoom_scale_ratio > 0.0 {
+            self.zoom_scale_ratio
+        } else {
+            1.0
+        }
+    }
+
     #[must_use]
     pub fn is_edge_marked_for_cut(&self, edge: crate::ViewEdgeId) -> bool {
         match edge {

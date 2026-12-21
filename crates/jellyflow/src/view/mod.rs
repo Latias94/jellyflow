@@ -73,6 +73,8 @@ pub enum NodeEmphasis {
     /// Part of the active focus set (selection neighborhood, upstream/downstream lineage, search
     /// hits, or custom filter).
     Highlighted,
+    /// The current match within a set of highlighted results.
+    Primary,
     /// Outside the active focus set; adapters typically dim opacity so highlighted subgraphs pop.
     Dimmed,
 }
@@ -80,9 +82,11 @@ pub enum NodeEmphasis {
 /// Result of a headless subgraph traversal (`upstream_subgraph`, `downstream_subgraph`, or
 /// `connected_neighborhood`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SubgraphReach {
     pub nodes: BTreeSet<NodeId>,
     pub edges: BTreeSet<EdgeId>,
+    pub primary: Option<NodeId>,
 }
 
 /// View-scoped focus/emphasis policy projecting [`NodeEmphasis`] onto nodes, edges, labels, and
@@ -103,6 +107,12 @@ pub enum EmphasisMode {
     Custom {
         nodes: BTreeSet<NodeId>,
         edges: BTreeSet<EdgeId>,
+    },
+    /// Custom emphasis with one node in the primary tier.
+    CustomWithPrimary {
+        nodes: BTreeSet<NodeId>,
+        edges: BTreeSet<EdgeId>,
+        primary: NodeId,
     },
 }
 
@@ -138,6 +148,10 @@ pub struct ViewState {
     pub draw_order: Vec<NodeId>,
     #[serde(default)]
     pub fold_overrides: BTreeMap<NodeId, bool>,
+    #[serde(default)]
+    pub container_fold_overrides: BTreeMap<NodeId, bool>,
+    #[serde(default)]
+    pub view_hidden_nodes: BTreeSet<NodeId>,
     #[serde(default)]
     pub focus_root: Option<NodeId>,
     #[serde(default)]
@@ -303,6 +317,7 @@ pub struct CanvasView {
     branch_children: FxHashMap<Option<NodeId>, Vec<NodeId>>,
     summaries_by_parent: FxHashMap<NodeId, Vec<NodeId>>,
     summaries_by_target: FxHashMap<NodeId, Vec<NodeId>>,
+    summary_bounds_cache: structural::SummaryBoundsCache,
     outline_cycle_roots: Vec<NodeId>,
     container_children: FxHashMap<NodeId, Vec<NodeId>>,
     fold_overrides: FxHashMap<NodeId, bool>,
@@ -342,6 +357,7 @@ pub struct CanvasView {
     cached_content_bounds: Option<Option<CanvasRect>>,
     extra_content_bounds: Option<CanvasRect>,
     projection_dirty: bool,
+    synced_indexes: bool,
     last_sync: Option<(crate::DocumentKey, Option<(u64, u64)>)>,
 }
 
@@ -375,6 +391,7 @@ impl CanvasView {
             branch_children: FxHashMap::default(),
             summaries_by_parent: FxHashMap::default(),
             summaries_by_target: FxHashMap::default(),
+            summary_bounds_cache: structural::SummaryBoundsCache::default(),
             outline_cycle_roots: Vec::new(),
             container_children: FxHashMap::default(),
             fold_overrides: FxHashMap::default(),
@@ -414,6 +431,7 @@ impl CanvasView {
             cached_content_bounds: None,
             extra_content_bounds: None,
             projection_dirty: false,
+            synced_indexes: false,
             last_sync: None,
         }
     }
@@ -552,6 +570,12 @@ impl CanvasView {
             selection: self.selection.clone(),
             draw_order: self.draw_order.clone(),
             fold_overrides,
+            container_fold_overrides: self
+                .container_fold_overrides
+                .iter()
+                .map(|(&id, &collapsed)| (id, collapsed))
+                .collect(),
+            view_hidden_nodes: self.view_hidden_nodes.iter().copied().collect(),
             focus_root: self.focus_root,
             bookmarks: self.bookmarks.clone(),
         }
@@ -573,6 +597,16 @@ impl CanvasView {
             .fold_overrides
             .into_iter()
             .filter(|(id, _)| self.nodes.contains_key(id))
+            .collect();
+        self.container_fold_overrides = state
+            .container_fold_overrides
+            .into_iter()
+            .filter(|(id, _)| self.nodes.contains_key(id))
+            .collect();
+        self.view_hidden_nodes = state
+            .view_hidden_nodes
+            .into_iter()
+            .filter(|id| self.nodes.contains_key(id))
             .collect();
         if self.focus_root != state.focus_root {
             self.replace_resting(None, FxHashMap::default());

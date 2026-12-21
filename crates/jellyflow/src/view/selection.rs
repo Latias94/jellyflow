@@ -72,7 +72,9 @@ impl SubgraphReach {
 
     #[must_use]
     pub fn node_emphasis(&self, node: NodeId) -> NodeEmphasis {
-        if self.nodes.contains(&node) {
+        if self.primary == Some(node) {
+            NodeEmphasis::Primary
+        } else if self.nodes.contains(&node) {
             NodeEmphasis::Highlighted
         } else {
             NodeEmphasis::Dimmed
@@ -105,10 +107,7 @@ impl EmphasisMode {
 
     #[must_use]
     pub fn custom_nodes(nodes: impl IntoIterator<Item = NodeId>) -> Self {
-        Self::Custom {
-            nodes: nodes.into_iter().collect(),
-            edges: BTreeSet::new(),
-        }
+        Self::custom(nodes, [])
     }
 
     #[must_use]
@@ -119,6 +118,22 @@ impl EmphasisMode {
         Self::Custom {
             nodes: nodes.into_iter().collect(),
             edges: edges.into_iter().collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn custom_with_primary(
+        nodes: impl IntoIterator<Item = NodeId>,
+        edges: impl IntoIterator<Item = EdgeId>,
+        primary: Option<NodeId>,
+    ) -> Self {
+        match primary {
+            Some(primary) => Self::CustomWithPrimary {
+                nodes: nodes.into_iter().collect(),
+                edges: edges.into_iter().collect(),
+                primary,
+            },
+            None => Self::custom(nodes, edges),
         }
     }
 }
@@ -514,54 +529,64 @@ impl CanvasView {
                 Some(reach)
             }
             EmphasisMode::Custom { nodes, edges } => {
-                if nodes.is_empty() && edges.is_empty() {
-                    return None;
+                self.custom_emphasis(source, nodes, edges, None)
+            }
+            EmphasisMode::CustomWithPrimary {
+                nodes,
+                edges,
+                primary,
+            } => self.custom_emphasis(source, nodes, edges, Some(*primary)),
+        }
+    }
+
+    fn custom_emphasis<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        nodes: &BTreeSet<NodeId>,
+        edges: &BTreeSet<EdgeId>,
+        primary: Option<NodeId>,
+    ) -> Option<SubgraphReach> {
+        if nodes.is_empty() && edges.is_empty() && primary.is_none() {
+            return None;
+        }
+        let primary = primary.and_then(|id| self.visible_endpoint_or_proxy(id));
+        let mut reach = SubgraphReach {
+            nodes: nodes
+                .iter()
+                .filter_map(|&id| self.visible_endpoint_or_proxy(id))
+                .chain(primary)
+                .collect(),
+            edges: edges.clone(),
+            primary,
+        };
+        if edges.is_empty() && !reach.nodes.is_empty() {
+            let mut highlight = |edge: crate::EdgeFacts<'_>| {
+                if !edge.hidden
+                    && let (Some(src), Some(dst)) = (
+                        self.visible_endpoint_or_proxy(edge.source),
+                        self.visible_endpoint_or_proxy(edge.target),
+                    )
+                    && reach.nodes.contains(&src)
+                    && reach.nodes.contains(&dst)
+                {
+                    reach.edges.insert(edge.id);
                 }
-                let mut reach = SubgraphReach {
-                    nodes: nodes
-                        .iter()
-                        .filter_map(|&id| self.visible_endpoint_or_proxy(id))
-                        .collect(),
-                    edges: edges.clone(),
-                };
-                if edges.is_empty() && !reach.nodes.is_empty() {
-                    if self.last_sync.is_some() {
-                        for &nid in &reach.nodes {
-                            if let Some(incident) = self.node_route_edges.get(&nid) {
-                                for &eid in incident {
-                                    if let Some(edge) = source.edge(eid)
-                                        && !edge.hidden
-                                        && let (Some(src), Some(dst)) = (
-                                            self.visible_endpoint_or_proxy(edge.source),
-                                            self.visible_endpoint_or_proxy(edge.target),
-                                        )
-                                        && reach.nodes.contains(&src)
-                                        && reach.nodes.contains(&dst)
-                                    {
-                                        reach.edges.insert(eid);
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        source.for_each_edge(&mut |edge| {
-                            if edge.hidden {
-                                return;
-                            }
-                            if let (Some(src), Some(dst)) = (
-                                self.visible_endpoint_or_proxy(edge.source),
-                                self.visible_endpoint_or_proxy(edge.target),
-                            ) && reach.nodes.contains(&src)
-                                && reach.nodes.contains(&dst)
-                            {
-                                reach.edges.insert(edge.id);
-                            }
-                        });
-                    }
+            };
+            if self.last_sync.is_some() {
+                for edge in reach
+                    .nodes
+                    .iter()
+                    .filter_map(|node| self.node_route_edges.get(node))
+                    .flatten()
+                    .filter_map(|&edge| source.edge(edge))
+                {
+                    highlight(edge);
                 }
-                Some(reach)
+            } else {
+                source.for_each_edge(&mut highlight);
             }
         }
+        Some(reach)
     }
 
     /// Returns nodes with incoming edges targeting `node`.
@@ -672,6 +697,10 @@ impl CanvasView {
         None
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/v015/wave23_emphasis_private.rs"]
+mod wave23_emphasis_private;
 
 #[cfg(test)]
 mod tests {

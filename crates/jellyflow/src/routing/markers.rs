@@ -11,20 +11,22 @@ use crate::model::EdgeMarkerKind;
 pub struct MarkerMetrics {
     /// Effective screen-space scale factor (`zoom.sqrt().clamp(0.75, 1.35) * marker_scale`).
     pub scale: f32,
-    /// Tip-to-base length for directional polygons (`Arrow`, `ArrowClosed`, `Diamond`, `DiamondOpen`).
+    /// Axial distance from `tip` to the rear of a directional marker.
+    /// For `CrowFoot`, the rear is the junction of the three tines.
     pub length_px: f32,
     /// Half-width / wing span perpendicular to the marker axis.
     pub wing_px: f32,
     /// Circle radius for `Circle` and `CircleOpen`.
     pub radius_px: f32,
-    /// Arc-length distance back from `tip` used to align curved arrowheads symmetrically
+    /// Arc-length distance back from `tip` used to align directional markers symmetrically
     /// around the incoming shaft (`direction = normalize(tip - point_at_chord)`).
     pub chord_length_px: f32,
-    /// Distance to trim the painted shaft inward from `tip` so strokes meet solid markers
+    /// Distance to trim the painted shaft inward from `tip` so strokes meet markers
     /// cleanly without protruding through sharp tips or hollow interiors.
     pub shaft_trim_px: f32,
     /// Inward offset from `tip` to the center of border-tangent shapes (`Circle`, `CircleOpen`,
     /// `Bar`) so foreground cards never slice markers in half.
+    /// For `CrowFoot`, the inset locates the outer end of the middle tine.
     pub center_inset_px: f32,
 }
 
@@ -156,6 +158,18 @@ pub fn marker_metrics(kind: EdgeMarkerKind, zoom: f32, marker_scale: f32) -> Mar
             shaft_trim_px: 1.5 * scale,
             center_inset_px: 1.5 * scale,
         },
+        EdgeMarkerKind::CrowFoot => {
+            let length_px = 10.0 * scale;
+            MarkerMetrics {
+                scale,
+                length_px,
+                wing_px: 4.0 * scale,
+                radius_px: 0.0,
+                chord_length_px: length_px,
+                shaft_trim_px: length_px,
+                center_inset_px: 2.0 * scale,
+            }
+        }
     };
     if metrics.is_visible() {
         metrics

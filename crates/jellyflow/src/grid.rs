@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
+/// Maximum number of world-aligned ticks in one axis of a grid layer.
+pub const MAX_GRID_TICKS: usize = 4096;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -89,6 +92,7 @@ pub fn compute_grid_octaves(
 impl GridOctave {
     /// Preserve the exact projected world step even when the public pixel step
     /// cannot be converted back to its original spacing without rounding.
+    /// An axis that would exceed [`MAX_GRID_TICKS`] yields no ticks.
     #[must_use]
     pub fn axis_ticks(
         self,
@@ -145,7 +149,8 @@ impl Iterator for GridAxisTicks {
 }
 
 /// Ticks in the half-open local extent, translated by `origin_offset_px` for painting.
-/// A zero major interval disables major ticks.
+/// A zero major interval disables major ticks. An axis that would exceed
+/// [`MAX_GRID_TICKS`] yields no ticks.
 #[must_use]
 pub fn grid_axis_ticks(
     pan_canvas: f32,
@@ -191,7 +196,12 @@ fn ticks_at_step(
         && step > 0.0;
     let start = offset.rem_euclid(step);
     let count = if valid {
-        ((f64::from(extent_px) - start) / step).ceil() as usize
+        let count = ((f64::from(extent_px) - start) / step).ceil();
+        if count > MAX_GRID_TICKS as f64 {
+            0
+        } else {
+            count as usize
+        }
     } else {
         0
     };
