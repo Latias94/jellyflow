@@ -35,7 +35,7 @@ Every diagram paradigm below ships as a **self-contained, runnable reference mod
 - **Unrestricted visual styling freedom & view-owned derived routes.** Paint custom world-space layers (`CanvasPaintLayer::{BehindBackdrop, AboveBackdrop, AboveForeground}`), fold world overlays natively into `fit_view` / `back_to_content` / minimap bounds via `set_extra_content_bounds` + `MiniMapPaintContext` overlays, keep DAG corridors kink-free with view-owned `DerivedEdgeRoute`s and native rounded `EdgeRoute::Polyline`, fan parallel edges with `EdgeRoute::Arc`, drag `BendHandle` to reshape curves 1:1 or drag edge labels along paths (`resolve_edge_label_rects` auto-staggers paired bidirectional labels and clears obstacles), keep mindmap handles uncluttered with `NodeConnectHandleRolePolicy::AvoidBranchAxes` + `NearestSideOnHover`, and export any scene headlessly via pure-Rust `export_svg`.
 - **First-class layout solvers & one-source multi-view projection.** Pack variable-height trees in `O(N)` with `FlexTree` (`Bilateral`, `Right`, `Left`, `TopDown`, `IndentOutline`) and `ReflowPolicy::LocalSlackFirst`, arrange 360° `Radial` trees, solve collision-free swimlane timelines (`LayoutAlgorithm::Timeline` + `TimelineGeometry`), align variable-size cards into 2D comparison matrices & 2×2 quadrants (`LayoutAlgorithm::Matrix` + `MatrixGeometry`), or route compound DAGs with `Shoal 0.13.1`. Project any `LayoutResult` non-destructively with `to_view_positions` without overwriting manual whiteboard coordinates.
 - **Fluid, non-disruptive desktop interactions.** Keep native camera physics (pan inertia, `WheelMode::AUTO`, pinch, Space-pan) while delegating primary pointer input to host drawing/lasso tools via `ToolMode::Custom`; fence inline host text editors with `set_external_text_editing(bool)`; keep narrow split-pane `ExternalSideBadge` targets inside the safe area; resize multi-node selections atomically with `GroupResize` and equal-gap `SpacingGuide`s; attach excerpts onto authored relation edges with exact arc-length `DropIntent::AttachToEdge.progress`; and preview search/outline hits via `PeekReveal` + truthful `RevealOutcome`.
-- **Same-frame two-phase measurement, `CanvasPart` picking & accessible hit targets.** Measure wrapped cards, typed ports, and multi-anchor edge labels in Phase A/B, publish exact hit rects atomically with configurable logical minimum hit sizes (`FrameHits::push_*_with_min_hit` / `CanvasAppearance::with_min_hit_size`), and disambiguate clicks via `CanvasPart` + `HitDetail`—zero 1-frame lag, zero missed clicks on small fold buttons or narrow pills.
+- **Zoom-stable measurement, adaptive edge LOD & same-frame two-phase picking.** Measure wrapped cards, typed ports, and multi-anchor edge labels in Phase A/B with `ZoomMeasurementPolicy::FreezeMeasuredDuringZoom` (default: eliminates font-hinting height jitter during active zoom while measuring unmeasured cards on frame 0), optional per-card pixel LOD (`compact_min_extent_px`/`overview_min_extent_px`), `EdgeLodPolicy::adaptive()`, zoom-aware `NodeRenderContext` helpers, safe-area auto-flipping popovers (`place_popover_in_safe_area`), accessible minimum hit targets (`with_min_hit_size`), and `CanvasPart` + `HitDetail` picking—zero 1-frame lag, zero missed clicks on small fold buttons or narrow pills.
 - **Lazy edge routing, safety & zero-idle ticks.** Two-stage coarse-indexed edge routing cuts 5,000-node / 9,850-edge cold first-frame route solves by **98.8%** (`9,850 → 119` routes). All headless crates enforce `#![forbid(unsafe_code)]`, compile cleanly on `wasm32-unknown-unknown` (including `--no-default-features`), accept host-supplied `dt_secs`, and stop ticking completely once motion settles.
 
 ### Text selection and editing
@@ -321,19 +321,24 @@ cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets 
 cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
 cargo clippy -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --all-targets --no-default-features --locked -- -D warnings
 cargo check -p jellyflow --target wasm32-unknown-unknown --no-default-features --locked
+cargo check -p jellyflow --target wasm32-unknown-unknown --features json --locked
 cargo check -p jellyflow-layout --target wasm32-unknown-unknown --locked
 cargo check -p jellyflow-layout --target wasm32-unknown-unknown --no-default-features --locked
-cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --locked
+cargo check -p jellyflow-layout --target wasm32-unknown-unknown --all-features --locked
 cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --no-default-features --locked
+cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --features shoal --locked
 cargo check -p jellyflow-egui --target wasm32-unknown-unknown --locked
 cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --locked -- -D warnings
-cargo test --manifest-path examples/study-canvas/Cargo.toml --locked
+cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
+cargo nextest run --config-file .config/nextest.toml --manifest-path examples/study-canvas/Cargo.toml --locked
 cargo clippy --manifest-path examples/shader-graph/Cargo.toml --all-targets --locked -- -D warnings
-cargo test --manifest-path examples/shader-graph/Cargo.toml --locked
+cargo clippy --manifest-path examples/shader-graph/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
+cargo nextest run --config-file .config/nextest.toml --manifest-path examples/shader-graph/Cargo.toml --locked
 cargo clippy --manifest-path examples/egui-studio/Cargo.toml --all-targets --locked -- -D warnings
-cargo test --manifest-path examples/egui-studio/Cargo.toml --locked
+cargo nextest run --manifest-path examples/egui-studio/Cargo.toml --locked
 cargo check --manifest-path examples/egui-studio/Cargo.toml --target wasm32-unknown-unknown --lib --locked
 cargo clippy --manifest-path examples/gpui-minimal/Cargo.toml --all-targets --locked -- -D warnings
+cargo nextest run --config-file .config/nextest.toml --manifest-path examples/gpui-minimal/Cargo.toml --locked
 cargo bench -p jellyflow --no-run --locked
 ```
 
