@@ -59,6 +59,7 @@ pub struct NodeLayoutItem {
     pub resizing: bool,
     /// Whether this item is showing an in-flight visual size animation from [`crate::LayoutAnimator`].
     pub animating_size: bool,
+    pub zoom_measurement_frozen: bool,
     /// Whether this item is translated by an active drag or layout animation.
     pub moving: bool,
     pub is_container: bool,
@@ -102,6 +103,7 @@ impl NodeLayoutItem {
         matches!(self.lod, NodeLod::Full)
             && !self.resizing
             && !self.animating_size
+            && !self.zoom_measurement_frozen
             && !self.moving
             && !self.container_collapsed
     }
@@ -223,6 +225,9 @@ pub struct EdgePaintItem {
     pub hovered: bool,
     pub emphasis: NodeEmphasis,
     pub source_marker: EdgeMarkerKind,
+    pub simplified_lod: bool,
+    pub hide_markers: bool,
+    pub lod_opacity: f32,
     pub target_marker: EdgeMarkerKind,
     pub target_marker_backoff_px: f32,
     pub path: EdgePathRef,
@@ -271,7 +276,12 @@ pub struct SummaryBracketPaintItem {
 impl SummaryBracketPaintItem {
     #[must_use]
     pub const fn is_elevated(&self) -> bool {
-        self.selected || self.hovered || matches!(self.emphasis, NodeEmphasis::Highlighted)
+        self.selected
+            || self.hovered
+            || matches!(
+                self.emphasis,
+                NodeEmphasis::Highlighted | NodeEmphasis::Primary
+            )
     }
 
     pub fn new(summary_node: NodeId, parent: NodeId, side: HandlePosition, path: EdgePath) -> Self {

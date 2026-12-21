@@ -18,9 +18,10 @@ pub struct ViewportSettled {
     pub lod: NodeLod,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
 pub enum ViewportSettleAction {
+    #[default]
     None,
     /// Replace the host's outstanding one-shot timer with this delay.
     ScheduleAfterSecs(f32),
@@ -42,6 +43,16 @@ pub struct ViewportSettleTracker {
     delay_secs: f32,
     last: Option<(ViewportTransform, ViewSize)>,
     state: SettleState,
+    settled_zoom: f32,
+    motion_kind: ViewportMotionKind,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ViewportMotionKind {
+    #[default]
+    Idle,
+    Panning,
+    Zooming,
 }
 
 impl Default for ViewportSettleTracker {
@@ -57,6 +68,8 @@ impl ViewportSettleTracker {
             delay_secs: 0.0,
             last: None,
             state: SettleState::Idle,
+            settled_zoom: 1.0,
+            motion_kind: ViewportMotionKind::Idle,
         };
         tracker.set_delay_secs(delay_secs);
         tracker
@@ -78,6 +91,32 @@ impl ViewportSettleTracker {
     pub fn reset(&mut self, viewport: ViewportTransform, size: ViewSize) {
         self.last = Some((viewport, size));
         self.state = SettleState::Idle;
+        self.settled_zoom = zoom_or_one(viewport.zoom);
+        self.motion_kind = ViewportMotionKind::Idle;
+    }
+
+    pub(crate) fn set_viewport_size(&mut self, size: ViewSize) {
+        if let Some((_, last_size)) = &mut self.last {
+            *last_size = size;
+        }
+    }
+
+    #[must_use]
+    pub const fn viewport_motion_kind(&self) -> ViewportMotionKind {
+        self.motion_kind
+    }
+
+    #[must_use]
+    pub const fn settled_zoom(&self) -> f32 {
+        self.settled_zoom
+    }
+
+    pub(crate) fn mark_motion(&mut self, kind: ViewportMotionKind) {
+        if kind == ViewportMotionKind::Zooming
+            || self.motion_kind != ViewportMotionKind::Zooming && kind != ViewportMotionKind::Idle
+        {
+            self.motion_kind = kind;
+        }
     }
 
     #[must_use]
@@ -97,7 +136,17 @@ impl ViewportSettleTracker {
         debounce_input: bool,
     ) -> ViewportSettleAction {
         let last = self.last.replace((viewport, size));
+        if let Some((previous, _)) = last {
+            if previous.zoom != viewport.zoom {
+                self.mark_motion(ViewportMotionKind::Zooming);
+            } else if previous.pan != viewport.pan {
+                self.mark_motion(ViewportMotionKind::Panning);
+            }
+        } else {
+            self.settled_zoom = zoom_or_one(viewport.zoom);
+        }
         if is_engine_moving {
+            self.mark_motion(ViewportMotionKind::Panning);
             self.state = SettleState::Moving;
             return ViewportSettleAction::None;
         }
@@ -112,6 +161,8 @@ impl ViewportSettleTracker {
             return ViewportSettleAction::ScheduleAfterSecs(self.delay_secs);
         }
         self.state = SettleState::Idle;
+        self.settled_zoom = zoom_or_one(viewport.zoom);
+        self.motion_kind = ViewportMotionKind::Idle;
         ViewportSettleAction::Settled(ViewportSettled {
             viewport,
             viewport_size: size,
@@ -131,17 +182,56 @@ impl ViewportSettleTracker {
         if !self.is_pending() {
             return None;
         }
-        self.reset(viewport, size);
         if is_engine_moving {
             self.state = SettleState::Moving;
             return None;
         }
+        self.reset(viewport, size);
         Some(ViewportSettled {
             viewport,
             viewport_size: size,
             lod,
         })
     }
+}
+
+fn zoom_or_one(zoom: f32) -> f32 {
+    if valid_zoom(zoom) { zoom } else { 1.0 }
+}
+
+/// Rounds to the nearest positive multiple of a zoom step.
+/// Invalid zooms use 1.0 and invalid steps leave the resolved zoom unchanged.
+#[must_use]
+pub fn quantize_zoom_step(zoom: f32, step: f32) -> f32 {
+    let zoom = zoom_or_one(zoom);
+    if !step.is_finite() || step <= 0.0 {
+        return zoom;
+    }
+    let quantized = (f64::from(zoom) / f64::from(step)).round().max(1.0) * f64::from(step);
+    let quantized = quantized as f32;
+    if quantized.is_finite() && quantized > 0.0 {
+        quantized
+    } else {
+        zoom
+    }
+}
+
+/// Returns the nearest finite positive level. Ties favor the smaller level.
+/// If no level is usable, returns the input zoom when valid or 1.0 otherwise.
+#[must_use]
+pub fn quantize_zoom_levels(zoom: f32, levels: &[f32]) -> f32 {
+    let zoom = zoom_or_one(zoom);
+    levels
+        .iter()
+        .copied()
+        .filter(|level| level.is_finite() && *level > 0.0)
+        .min_by(|left, right| {
+            (f64::from(*left) - f64::from(zoom))
+                .abs()
+                .total_cmp(&(f64::from(*right) - f64::from(zoom)).abs())
+                .then_with(|| left.total_cmp(right))
+        })
+        .unwrap_or(zoom)
 }
 
 /// Geometry to bring into the visible part of a canvas.
@@ -749,6 +839,74 @@ impl ViewportBookmark {
     }
 }
 
+/// Bounded LIFO history of reveal return points and host-owned payloads.
+#[derive(Debug, Clone)]
+pub struct RevealReturnStack<T = ()> {
+    entries: VecDeque<(RevealRestore, T)>,
+    max_len: usize,
+}
+
+impl<T> Default for RevealReturnStack<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> RevealReturnStack<T> {
+    pub const MAX_LEN: usize = 64;
+
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_max_len(Self::MAX_LEN)
+    }
+
+    #[must_use]
+    pub const fn with_max_len(max_len: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            max_len,
+        }
+    }
+
+    pub fn push(&mut self, restore: RevealRestore, payload: T) {
+        if self.max_len == 0 {
+            return;
+        }
+        if self.len() == self.max_len {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((restore, payload));
+    }
+
+    pub fn pop(&mut self) -> Option<(RevealRestore, T)> {
+        self.entries.pop_back()
+    }
+
+    #[must_use]
+    pub fn peek(&self) -> Option<&(RevealRestore, T)> {
+        self.entries.back()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[must_use]
+    pub const fn max_len(&self) -> usize {
+        self.max_len
+    }
+}
+
 /// Back and forward camera stops, bounded to 32 entries per direction.
 #[derive(Debug, Default, Clone)]
 pub struct ViewportHistory {
@@ -1162,6 +1320,24 @@ pub struct ViewportAnimator {
 }
 
 impl ViewportAnimator {
+    #[must_use]
+    pub fn viewport_motion_kind(&self) -> ViewportMotionKind {
+        match self.motion.as_ref() {
+            None => ViewportMotionKind::Idle,
+            Some(ViewportMotion::Coast { .. }) => ViewportMotionKind::Panning,
+            Some(
+                ViewportMotion::EaseOut { flight, .. } | ViewportMotion::Spring { flight, .. },
+            ) if flight.from.zoom != flight.target.zoom
+                || flight
+                    .incoming
+                    .is_some_and(|velocity| velocity.log_zoom != 0.0) =>
+            {
+                ViewportMotionKind::Zooming
+            }
+            Some(_) => ViewportMotionKind::Panning,
+        }
+    }
+
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.motion.is_some()

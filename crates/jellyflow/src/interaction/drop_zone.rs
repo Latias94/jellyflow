@@ -70,9 +70,8 @@ pub enum EdgeDropMode {
 }
 
 /// Rules for resolving semantic drops. Probe distances are in screen pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[non_exhaustive]
-#[serde(default)]
 pub struct DropPolicy {
     pub orientation: BranchLayoutMode,
     pub hysteresis_px: f32,
@@ -81,11 +80,9 @@ pub struct DropPolicy {
     pub emit_blank_canvas_drop_request: bool,
     pub merge_mode: DropMergeMode,
     pub child_zone: ChildDropZoneMode,
-    #[serde(default)]
     pub side_badge_overflow: SideBadgeOverflowPolicy,
     pub enable_sibling_reorder: bool,
     pub enable_container_drop: bool,
-    #[serde(default)]
     pub edge_drop_mode: EdgeDropMode,
     /// Allow external excerpts to attach whenever the edge mode supports it.
     pub external_allow_edge_attach: bool,
@@ -101,6 +98,60 @@ pub struct DropPolicy {
     pub external_allow_merge: bool,
     /// Overrides `child_zone` for external payloads when set.
     pub external_child_zone: Option<ChildDropZoneMode>,
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "DropPolicy", default = "DropPolicy::default")]
+struct DropPolicyFields {
+    orientation: BranchLayoutMode,
+    hysteresis_px: f32,
+    enable_detach_zone: bool,
+    detach_distance_px: f32,
+    emit_blank_canvas_drop_request: bool,
+    merge_mode: DropMergeMode,
+    child_zone: ChildDropZoneMode,
+    side_badge_overflow: SideBadgeOverflowPolicy,
+    enable_sibling_reorder: bool,
+    enable_container_drop: bool,
+    edge_drop_mode: EdgeDropMode,
+    external_allow_edge_attach: bool,
+    edge_splice_radius_px: f32,
+    single_node_reparent_only: bool,
+    single_node_merge_only: bool,
+    sibling_band_ratio: f32,
+    gap_probe_margin_px: f32,
+    external_allow_merge: bool,
+    external_child_zone: Option<ChildDropZoneMode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename = "DropPolicy")]
+struct DropPolicyWire {
+    #[serde(flatten, with = "DropPolicyFields")]
+    policy: DropPolicy,
+    enable_edge_splice: Option<bool>,
+    preset_splice: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for DropPolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if !deserializer.is_human_readable() {
+            return DropPolicyFields::deserialize(deserializer);
+        }
+        let DropPolicyWire {
+            mut policy,
+            enable_edge_splice,
+            preset_splice,
+        } = DropPolicyWire::deserialize(deserializer)?;
+        let enabled = enable_edge_splice.unwrap_or(false);
+        let preset = preset_splice.unwrap_or(false);
+        policy.edge_drop_mode = match policy.edge_drop_mode {
+            EdgeDropMode::Splice if preset && !enabled => EdgeDropMode::Disabled,
+            EdgeDropMode::Disabled if enabled && !preset => EdgeDropMode::Splice,
+            mode => mode,
+        };
+        Ok(policy)
+    }
 }
 
 impl Default for DropPolicy {

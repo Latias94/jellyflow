@@ -64,7 +64,9 @@ impl CanvasView {
         if !in_scope {
             return (false, None, None);
         }
-        let node = &self.nodes[&id];
+        let Some(node) = self.nodes.get(&id) else {
+            return (false, None, inherited);
+        };
         let eligible = !node.doc_hidden && !self.is_view_hidden(id);
         let block = inherited.or_else(|| self.summary_block(id));
         let visible = eligible && block.is_none() && node.container_block.is_none();
@@ -166,6 +168,7 @@ impl CanvasView {
         source: &S,
         updates: impl IntoIterator<Item = (NodeId, Option<bool>)>,
     ) -> bool {
+        self.sync_if_cold_or_stale(source);
         let mut roots = FxHashSet::default();
         for (node, collapsed) in updates {
             if !self.nodes.contains_key(&node) {
@@ -208,6 +211,7 @@ impl CanvasView {
         source: &S,
         node: NodeId,
     ) -> bool {
+        self.sync_if_cold_or_stale(source);
         self.next_fold_state(node)
             .is_some_and(|next| self.set_view_collapsed(source, node, Some(next)))
     }
@@ -219,6 +223,7 @@ impl CanvasView {
 
     /// Clears all view-local fold overrides so every branch inherits document defaults.
     pub fn clear_view_fold_overrides<S: GraphSource + ?Sized>(&mut self, source: &S) -> bool {
+        self.sync_if_cold_or_stale(source);
         if self.fold_overrides.is_empty() {
             return false;
         }
@@ -249,6 +254,7 @@ impl CanvasView {
         source: &S,
         root: Option<NodeId>,
     ) -> bool {
+        self.sync_if_cold_or_stale(source);
         let next = root.filter(|id| self.nodes.contains_key(id));
         if self.focus_root == next {
             return false;
@@ -604,6 +610,7 @@ impl CanvasView {
     }
 
     pub(super) fn recompute_visibility_and_folds<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        self.focus_root = self.focus_root.filter(|id| self.nodes.contains_key(id));
         self.touch_scene();
         let cross_axis = !self.collapsed_containers.is_empty();
         let mut changed = FxHashSet::default();
@@ -847,13 +854,18 @@ impl CanvasView {
         visited: &mut FxHashSet<NodeId>,
     ) {
         while let Some((id, collapsed_proxy)) = stack.pop() {
+            let Some(in_focus_scope) = self.nodes.get(&id).map(|node| node.in_focus_scope) else {
+                continue;
+            };
             if !visited.insert(id) {
                 continue;
             }
             self.update_branch_context(id);
             let (visible, block, next_proxy) =
-                self.branch_visibility(id, self.nodes[&id].in_focus_scope, collapsed_proxy);
-            let node = self.nodes.get_mut(&id).unwrap();
+                self.branch_visibility(id, in_focus_scope, collapsed_proxy);
+            let Some(node) = self.nodes.get_mut(&id) else {
+                continue;
+            };
             node.effectively_visible = visible;
             node.visibility_block = block;
             if let Some(VisibilityBlock::Folded(proxy)) = block

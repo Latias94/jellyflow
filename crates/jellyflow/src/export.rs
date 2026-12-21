@@ -2,22 +2,300 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::fmt::Write;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::geometry::include_canvas_rect;
 use crate::{
-    CanvasPoint, CanvasRect, CanvasSize, CanvasView, EdgeMarkerKind, GraphSource,
-    InteractionPresentation, NodeFacts, NodeId, PathCommand,
+    CanvasPoint, CanvasRect, CanvasSize, CanvasView, EdgeFlattenOptions, EdgeId,
+    EdgeLabelCandidate, EdgeMarkerKind, EdgePaintItem, EdgePath, EdgePathRef, FlattenedEdgePath,
+    ForkTrunkPaintItem, ForkWingAccumulator, GraphSource, HierarchicalSpatialIndex,
+    InteractionPresentation, NodeFacts, NodeId, PathCommand, ViewEdgeId, ViewPoint, ViewRect,
+    ViewSize, ViewportTransform, flatten_edge_path, knockout_polyline_spans,
+    resolve_edge_label_rects,
 };
+
+/// The effectively visible document content to export.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub enum SvgExportScope {
+    #[default]
+    AllVisible,
+    /// Selected nodes, selected connectors, and connectors between selected visible endpoints.
+    /// Selecting an edge alone does not implicitly select its endpoint cards.
+    Selection,
+    /// World-space crop. Content is clipped to this rectangle, excluding export padding.
+    CanvasRect(CanvasRect),
+    /// The screen rectangle at `(0, 0)` with this size, unprojected through the view's camera.
+    Viewport(ViewSize),
+}
+
+impl SvgExportScope {
+    #[must_use]
+    pub const fn rect(rect: CanvasRect) -> Self {
+        Self::CanvasRect(rect)
+    }
+
+    #[must_use]
+    pub const fn viewport(size: ViewSize) -> Self {
+        Self::Viewport(size)
+    }
+}
+
+/// A trusted replacement for a node body. The default node label is suppressed unless requested.
+/// Fragments use world coordinates; report any overflow beyond the card through `with_bounds`.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SvgNodeOverride {
+    pub svg: String,
+    pub draw_default_label: bool,
+    pub bounds: Option<CanvasRect>,
+}
+
+impl SvgNodeOverride {
+    #[must_use]
+    pub fn new(svg: impl Into<String>) -> Self {
+        Self::replace(svg)
+    }
+
+    #[must_use]
+    pub fn replace(svg: impl Into<String>) -> Self {
+        Self {
+            svg: svg.into(),
+            draw_default_label: false,
+            bounds: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_default_label(svg: impl Into<String>) -> Self {
+        Self::replace(svg).with_label(true)
+    }
+
+    #[must_use]
+    pub const fn with_label(mut self, include: bool) -> Self {
+        self.draw_default_label = include;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_bounds(mut self, bounds: CanvasRect) -> Self {
+        self.bounds = Some(bounds);
+        self
+    }
+}
+
+impl From<String> for SvgNodeOverride {
+    fn from(svg: String) -> Self {
+        Self::replace(svg)
+    }
+}
+
+impl From<&str> for SvgNodeOverride {
+    fn from(svg: &str) -> Self {
+        Self::replace(svg)
+    }
+}
+
+/// Optional overrides for a world-space stroke. An unset color inherits the export stroke color.
+/// Unset or invalid widths use 1.5. Unset or non-finite opacity uses 1.
+/// Widths are capped at the core's `MAX_STROKE_WIDTH_PX`.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct SvgEdgeStyle {
+    pub stroke_color: Option<String>,
+    pub stroke_width: Option<f32>,
+    /// An SVG `stroke-dasharray` value, escaped when written to the document.
+    pub dash_array: Option<String>,
+    pub opacity: Option<f32>,
+    pub gradient_end_color: Option<String>,
+    dash_offset: f32,
+}
+
+impl SvgEdgeStyle {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_stroke_color(mut self, color: impl Into<String>) -> Self {
+        self.stroke_color = Some(color.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_gradient(mut self, source: impl Into<String>, target: impl Into<String>) -> Self {
+        self.stroke_color = Some(source.into());
+        self.gradient_end_color = Some(target.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_stroke_width(mut self, width: f32) -> Self {
+        self.stroke_width = Some(width);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = Some(opacity);
+        self
+    }
+
+    #[must_use]
+    pub fn with_dash_array(mut self, value: impl Into<String>) -> Self {
+        self.dash_array = Some(value.into());
+        self
+    }
+
+    /// Writes numeric dash lengths as an SVG array. Invalid patterns use a solid stroke.
+    #[must_use]
+    pub fn with_dash_pattern(mut self, pattern: impl IntoIterator<Item = f32>) -> Self {
+        let mut array = String::new();
+        let mut has_positive_length = false;
+        self.dash_array = None;
+        for length in pattern {
+            if !length.is_finite() || length < 0.0 {
+                return self;
+            }
+            has_positive_length |= length > 0.0;
+            if !array.is_empty() {
+                array.push(' ');
+            }
+            write!(array, "{length}").unwrap();
+        }
+        self.dash_array = has_positive_length.then_some(array);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_dash_offset(mut self, offset: f32) -> Self {
+        self.dash_offset = offset;
+        self
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct ResolvedSvgEdgeStyle<'a> {
+    stroke_color: Cow<'a, str>,
+    stroke_width: f32,
+    dash_array: Option<String>,
+    opacity: f32,
+    gradient_end_color: Option<String>,
+    dash_offset: f32,
+}
+
+impl<'a> ResolvedSvgEdgeStyle<'a> {
+    fn new(style: SvgEdgeStyle, fallback_color: &'a str) -> Self {
+        Self {
+            stroke_color: style
+                .stroke_color
+                .map_or(Cow::Borrowed(fallback_color), Cow::Owned),
+            stroke_width: style
+                .stroke_width
+                .filter(|width| width.is_finite() && *width > 0.0)
+                .unwrap_or(1.5)
+                .min(crate::MAX_STROKE_WIDTH_PX),
+            dash_array: style.dash_array.filter(|array| !array.trim().is_empty()),
+            opacity: style
+                .opacity
+                .filter(|opacity| opacity.is_finite())
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0),
+            gradient_end_color: style.gradient_end_color,
+            dash_offset: if style.dash_offset.is_finite() {
+                style.dash_offset
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+/// Borrowed host drawing callbacks. Pass trusted world-space SVG markup to the fragment callbacks.
+/// `node_override` takes precedence over the String-returning `custom_node_svg` callback.
+/// Layer callbacks receive the final padded SVG bounds and run exactly once, even for an empty crop.
+#[derive(Clone, Copy, Default)]
+#[non_exhaustive]
+#[allow(clippy::type_complexity)]
+pub struct SvgExportCallbacks<'a> {
+    pub node_label: Option<&'a dyn Fn(NodeId, &NodeFacts<'_>) -> String>,
+    pub custom_node_svg: Option<&'a dyn Fn(NodeId, CanvasRect, &NodeFacts<'_>) -> Option<String>>,
+    pub node_override:
+        Option<&'a dyn Fn(NodeId, CanvasRect, &NodeFacts<'_>) -> Option<SvgNodeOverride>>,
+    /// Called once per selection-eligible connector, including derived structural connectors.
+    /// Crops are applied after resolving stroke width, so thick strokes can enter the crop.
+    pub edge_style: Option<&'a dyn Fn(&EdgePaintItem) -> SvgEdgeStyle>,
+    pub backdrop_svg: Option<&'a dyn Fn(CanvasRect) -> String>,
+    pub foreground_svg: Option<&'a dyn Fn(CanvasRect) -> String>,
+}
+
+impl<'a> SvgExportCallbacks<'a> {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_node_label(
+        mut self,
+        callback: &'a dyn Fn(NodeId, &NodeFacts<'_>) -> String,
+    ) -> Self {
+        self.node_label = Some(callback);
+        self
+    }
+
+    #[must_use]
+    pub fn with_node_svg(
+        mut self,
+        callback: &'a dyn Fn(NodeId, CanvasRect, &NodeFacts<'_>) -> Option<String>,
+    ) -> Self {
+        self.custom_node_svg = Some(callback);
+        self
+    }
+
+    #[must_use]
+    pub fn with_node_override(
+        mut self,
+        callback: &'a dyn Fn(NodeId, CanvasRect, &NodeFacts<'_>) -> Option<SvgNodeOverride>,
+    ) -> Self {
+        self.node_override = Some(callback);
+        self
+    }
+
+    #[must_use]
+    pub fn with_edge_style(mut self, callback: &'a dyn Fn(&EdgePaintItem) -> SvgEdgeStyle) -> Self {
+        self.edge_style = Some(callback);
+        self
+    }
+
+    #[must_use]
+    pub fn with_backdrop_svg(mut self, callback: &'a dyn Fn(CanvasRect) -> String) -> Self {
+        self.backdrop_svg = Some(callback);
+        self
+    }
+
+    #[must_use]
+    pub fn with_foreground_svg(mut self, callback: &'a dyn Fn(CanvasRect) -> String) -> Self {
+        self.foreground_svg = Some(callback);
+        self
+    }
+}
 
 /// Styles and layer switches for a world-space SVG snapshot. Invalid numeric options use defaults.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SvgExportOptions {
+    pub scope: SvgExportScope,
     pub padding: f32,
     pub background: Option<String>,
     pub include_edges: bool,
     pub include_labels: bool,
+    /// Opts custom node bodies into the default label pass.
+    pub include_custom_node_labels: bool,
     pub include_hulls: bool,
     pub stroke_color: String,
     pub card_fill: String,
@@ -32,10 +310,12 @@ pub struct SvgExportOptions {
 impl Default for SvgExportOptions {
     fn default() -> Self {
         Self {
+            scope: SvgExportScope::AllVisible,
             padding: 24.0,
             background: None,
             include_edges: true,
             include_labels: true,
+            include_custom_node_labels: false,
             include_hulls: true,
             stroke_color: "#64748b".into(),
             card_fill: "#ffffff".into(),
@@ -53,6 +333,26 @@ impl SvgExportOptions {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn dark() -> Self {
+        Self {
+            background: Some("#0f172a".into()),
+            stroke_color: "#94a3b8".into(),
+            card_fill: "#1e293b".into(),
+            card_stroke: "#475569".into(),
+            container_fill: "#172033".into(),
+            container_stroke: "#64748b".into(),
+            text_color: "#f1f5f9".into(),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub const fn with_scope(mut self, scope: SvgExportScope) -> Self {
+        self.scope = scope;
+        self
     }
 
     #[must_use]
@@ -76,6 +376,12 @@ impl SvgExportOptions {
     #[must_use]
     pub const fn with_labels(mut self, include: bool) -> Self {
         self.include_labels = include;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_custom_node_labels(mut self, include: bool) -> Self {
+        self.include_custom_node_labels = include;
         self
     }
 
@@ -134,19 +440,20 @@ impl SvgExportOptions {
     }
 }
 
-/// Exports all effectively visible nodes, using their kind as the default node label.
-/// The supplied view is never mutated; viewport zoom and pan do not affect the world-space output.
+/// Exports the configured scope, using node kinds as labels and a copy of the supplied view.
+/// All SVG geometry is world-space. Camera zoom and pan determine the viewport crop.
 #[must_use]
 pub fn export_svg<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
     options: &SvgExportOptions,
 ) -> String {
-    export_svg_with_callbacks(source, view, options, |_, node| node.kind.to_string(), None)
+    export_svg_with(source, view, options, &SvgExportCallbacks::default())
 }
 
-/// Exports custom labels and optional node bodies. Custom fragments are trusted raw SVG;
-/// the exporter XML-escapes all labels and style attributes, but does not sanitize those fragments.
+/// Exports custom labels and optional node bodies while retaining String-returning callbacks.
+/// Custom bodies replace the default label unless `with_custom_node_labels(true)` is requested.
+/// For per-node label opt-in, stroke styles, or host layers, use `export_svg_with`.
 #[must_use]
 #[allow(clippy::type_complexity)]
 pub fn export_svg_with_callbacks<S: GraphSource + ?Sized>(
@@ -155,6 +462,22 @@ pub fn export_svg_with_callbacks<S: GraphSource + ?Sized>(
     options: &SvgExportOptions,
     node_label: impl Fn(NodeId, &NodeFacts<'_>) -> String,
     custom_node_svg: Option<&dyn Fn(NodeId, CanvasRect, &NodeFacts<'_>) -> Option<String>>,
+) -> String {
+    let mut callbacks = SvgExportCallbacks::new().with_node_label(&node_label);
+    callbacks.custom_node_svg = custom_node_svg;
+    export_svg_with(source, view, options, &callbacks)
+}
+
+/// Exports a deterministic resting snapshot with host node, stroke, and world-space layer hooks.
+/// Labels and style attributes are escaped. Supply trusted SVG for custom fragments.
+/// Register host overflow with `CanvasView::set_extra_content_bounds` for all-visible exports.
+/// Invalid rectangle and viewport scopes export an empty crop.
+#[must_use]
+pub fn export_svg_with<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    options: &SvgExportOptions,
+    callbacks: &SvgExportCallbacks<'_>,
 ) -> String {
     let mut view = view.clone();
     view.sync_graph(source);
@@ -168,12 +491,48 @@ pub fn export_svg_with_callbacks<S: GraphSource + ?Sized>(
     } else {
         SvgExportOptions::default().padding
     };
-    let mut bounds = view.content_bounds(source, false);
-    let mut containers = String::new();
-    let mut cards = String::new();
-    let mut labels = String::new();
+    let scope = ExportScope::new(options.scope, &view);
+    let mut scene = SvgScene {
+        bounds: if matches!(options.scope, SvgExportScope::AllVisible) {
+            view.extra_content_bounds()
+        } else {
+            None
+        },
+        ..SvgScene::default()
+    };
+    let obstacles = paint_nodes(
+        source, &view, &scope, options, callbacks, font_size, &mut scene,
+    );
+    if options.include_edges && !matches!(scope, ExportScope::Empty) {
+        paint_edges(
+            source, &mut view, &scope, &obstacles, options, callbacks, font_size, &mut scene,
+        );
+    }
+    scene.finish(&scope, options, callbacks, padding)
+}
+
+#[derive(Default)]
+struct SvgScene {
+    bounds: Option<CanvasRect>,
+    backdrop: String,
+    foreground: String,
+    edges: String,
+    labels: String,
+    definitions: String,
+}
+
+fn paint_nodes<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    scope: &ExportScope,
+    options: &SvgExportOptions,
+    callbacks: &SvgExportCallbacks<'_>,
+    font_size: f32,
+    scene: &mut SvgScene,
+) -> Vec<ViewRect> {
+    let mut obstacles = Vec::new();
     for &id in &view.draw_order {
-        if !view.is_node_effectively_visible(id) {
+        if !view.is_node_effectively_visible(id) || !scope.includes_node(view, id) {
             continue;
         }
         let Some(node) = source.node(id) else {
@@ -185,23 +544,72 @@ pub fn export_svg_with_callbacks<S: GraphSource + ?Sized>(
         else {
             continue;
         };
-        let output = if node.is_container {
-            &mut containers
-        } else {
-            &mut cards
-        };
         let (fill, stroke) = if node.is_container {
             (&options.container_fill, &options.container_stroke)
         } else {
             (&options.card_fill, &options.card_stroke)
         };
         let hull = view.container_hull(id).filter(|_| options.include_hulls);
+        let custom = callbacks
+            .node_override
+            .and_then(|callback| callback(id, rect, &node))
+            .or_else(|| {
+                callbacks
+                    .custom_node_svg
+                    .and_then(|callback| callback(id, rect, &node))
+                    .map(SvgNodeOverride::from)
+            });
+        let visual_bounds = match &custom {
+            Some(custom) => custom
+                .bounds
+                .filter(|bounds| bounds.is_positive_finite())
+                .and_then(|bounds| bounds.union(rect))
+                .unwrap_or(rect),
+            None => hull.map_or(rect, crate::RoundedHull::bounds),
+        };
+        let mut visual_bounds = visual_bounds.expand(0.5).unwrap_or(visual_bounds);
+        let label = if options.include_labels
+            && custom.as_ref().is_none_or(|custom| {
+                custom.draw_default_label || options.include_custom_node_labels
+            }) {
+            let label = callbacks
+                .node_label
+                .map_or_else(|| node.kind.to_string(), |callback| callback(id, &node));
+            let center = if let Some(hull) = hull.filter(|_| custom.is_none()) {
+                let anchor = hull.top_right_anchor();
+                CanvasPoint::new(
+                    anchor.x - text_width(&label, font_size) * 0.5 - 4.0,
+                    anchor.y + font_size * 0.6,
+                )
+            } else if node.is_container && !view.is_container_collapsed(id) {
+                CanvasPoint::new(rect.left() + rect.size.width * 0.5, rect.top() + 20.0)
+            } else {
+                rect.center().unwrap()
+            };
+            text_bounds(center, &label, font_size).map(|label_bounds| {
+                visual_bounds = visual_bounds.union(label_bounds).unwrap_or(visual_bounds);
+                (label, center)
+            })
+        } else {
+            None
+        };
+        if !scope.intersects(visual_bounds) {
+            continue;
+        }
+        include_canvas_rect(&mut scene.bounds, visual_bounds);
+        if !node.is_container || view.is_container_collapsed(id) {
+            obstacles.extend(rect.to_view_rect(ViewportTransform::default()));
+        }
+        let output = if node.z_index < 0 {
+            &mut scene.backdrop
+        } else {
+            &mut scene.foreground
+        };
         writeln!(output, "<g data-node=\"{id}\">").unwrap();
-        if let Some(custom) = custom_node_svg.and_then(|callback| callback(id, rect, &node)) {
-            output.push_str(&custom);
+        if let Some(custom) = &custom {
+            output.push_str(&custom.svg);
             output.push('\n');
         } else if let Some(hull) = hull {
-            include_canvas_rect(&mut bounds, hull.bounds());
             writeln!(
                 output,
                 "<path data-hull=\"{id}\" d=\"{}Z\" fill=\"{}\" stroke=\"{}\"/>",
@@ -219,145 +627,478 @@ pub fn export_svg_with_callbacks<S: GraphSource + ?Sized>(
                 if node.is_container { 10 } else { 8 },
             );
         }
+        if let Some((label, center)) = label {
+            text_element(output, center, &label, font_size, options);
+        }
         output.push_str("</g>\n");
-        if options.include_labels {
-            let label = node_label(id, &node);
-            let center = if let Some(hull) = hull {
-                let anchor = hull.top_right_anchor();
-                CanvasPoint::new(
-                    anchor.x - text_width(&label, font_size) * 0.5 - 4.0,
-                    anchor.y + font_size * 0.6,
-                )
-            } else if node.is_container && !view.is_container_collapsed(id) {
-                CanvasPoint::new(rect.left() + rect.size.width * 0.5, rect.top() + 20.0)
-            } else {
-                rect.center().unwrap()
-            };
-            text_element(
-                &mut labels,
-                &mut bounds,
-                center,
-                &label,
-                font_size,
-                options,
-                false,
+    }
+    obstacles
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_edges<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &mut CanvasView,
+    scope: &ExportScope,
+    obstacles: &[ViewRect],
+    options: &SvgExportOptions,
+    callbacks: &SvgExportCallbacks<'_>,
+    font_size: f32,
+    scene: &mut SvgScene,
+) {
+    let mut ids = Vec::new();
+    source.for_each_edge(&mut |edge| {
+        if !matches!(scope, ExportScope::Selection)
+            || view.selection().edges.contains(&edge.id)
+            || view
+                .visible_endpoint_or_proxy(edge.source)
+                .zip(view.visible_endpoint_or_proxy(edge.target))
+                .is_some_and(|(source, target)| scope.includes_node_pair(view, source, target))
+        {
+            ids.push((edge.z_index.unwrap_or_default(), edge.id));
+        }
+    });
+    ids.sort_unstable();
+    let ids: Vec<_> = ids.into_iter().map(|(_, id)| id).collect();
+    let plan =
+        view.build_edge_paint_plan_for_edges(source, &InteractionPresentation::default(), &ids);
+    let items: Vec<_> = plan
+        .resting_edges
+        .iter()
+        .chain(&plan.elevated_edges)
+        .filter(|item| scope.includes_edge(view, item))
+        .collect();
+    let knockouts = edge_labels(
+        source,
+        view,
+        &items,
+        scope,
+        obstacles,
+        options,
+        font_size,
+        &mut scene.labels,
+        &mut scene.bounds,
+    );
+    let fallback_color = options.stroke_color.as_str();
+    let default_style = ResolvedSvgEdgeStyle::new(SvgEdgeStyle::default(), fallback_color);
+    let styles = callbacks.edge_style.map(|style| {
+        items
+            .iter()
+            .map(|item| ResolvedSvgEdgeStyle::new(style(item), fallback_color))
+            .collect::<Vec<_>>()
+    });
+    let style_at = |slot: usize| {
+        styles
+            .as_ref()
+            .map_or(&default_style, |styles| &styles[slot])
+    };
+    let mut wings = ForkWingAccumulator::new();
+    for (slot, item) in items.iter().enumerate() {
+        let style = style_at(slot);
+        wings.record_edge_item(item, style, style.stroke_width);
+    }
+    let selected_trunks;
+    let trunks = if matches!(scope, ExportScope::Selection) {
+        selected_trunks = selection_trunks(view, &items);
+        &selected_trunks
+    } else {
+        &plan.fork_trunks
+    };
+    for (slot, trunk) in trunks.iter().enumerate() {
+        let (style, width, _) = wings.resolve(
+            trunk.parent,
+            trunk.side,
+            &default_style,
+            default_style.stroke_width,
+        );
+        let mut style = style.clone();
+        style.stroke_width = width;
+        let commands = [
+            PathCommand::MoveTo(trunk.start),
+            PathCommand::LineTo(trunk.end),
+        ];
+        let path = export_path(commands.to_vec());
+        let id = trunk.parent.to_string();
+        let key = format!("trunk-{slot}");
+        paint_path(
+            scene,
+            &path,
+            None,
+            scope,
+            &knockouts,
+            &style,
+            options,
+            SvgPathTag::new("data-trunk", &id, &key),
+        );
+    }
+    for bracket in &plan.summary_brackets {
+        if !scope.includes_node(view, bracket.summary_node) {
+            continue;
+        }
+        let id = bracket.summary_node.to_string();
+        let key = format!("summary-{id}");
+        paint_path(
+            scene,
+            &bracket.path,
+            None,
+            scope,
+            &knockouts,
+            &default_style,
+            options,
+            SvgPathTag::new("data-summary", &id, &key),
+        );
+    }
+    for (slot, edge) in items.iter().enumerate() {
+        let Some(path) = edge.path.path(view) else {
+            continue;
+        };
+        let (attribute, id, key, flattened) = match edge.view_edge {
+            ViewEdgeId::Authored(id) => (
+                "data-edge",
+                id.to_string(),
+                format!("edge-{id}"),
+                view.edge_route(id).map(|route| &route.flattened),
+            ),
+            ViewEdgeId::Structural(id) => (
+                "data-structural",
+                id.to_string(),
+                format!("structural-{id}"),
+                view.structural_route(id).map(|route| &route.flattened),
+            ),
+        };
+        let flattened = if matches!(edge.path, EdgePathRef::Dynamic(_)) {
+            None
+        } else {
+            flattened
+        };
+        paint_path(
+            scene,
+            path,
+            flattened,
+            scope,
+            &knockouts,
+            style_at(slot),
+            options,
+            SvgPathTag {
+                markers: [edge.source_marker, edge.target_marker],
+                ..SvgPathTag::new(attribute, &id, &key)
+            },
+        );
+    }
+}
+
+impl SvgScene {
+    fn finish(
+        self,
+        scope: &ExportScope,
+        options: &SvgExportOptions,
+        callbacks: &SvgExportCallbacks<'_>,
+        padding: f32,
+    ) -> String {
+        let bounds = scope
+            .clip()
+            .or(self.bounds)
+            .filter(|rect| rect.is_positive_finite())
+            .unwrap_or_else(empty_bounds);
+        let bounds = bounds.expand(padding).unwrap_or(bounds);
+        let mut svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{} {} {} {}\">\n",
+            bounds.left(),
+            bounds.top(),
+            bounds.size.width,
+            bounds.size.height
+        );
+        if options.include_edges {
+            marker_definitions(&mut svg, &options.stroke_color);
+        }
+        if !self.definitions.is_empty() {
+            svg.push_str("<defs>\n");
+            svg.push_str(&self.definitions);
+            svg.push_str("</defs>\n");
+        }
+        if let Some(background) = &options.background {
+            rect_element(&mut svg, bounds, background, None, 0);
+        }
+        if let Some(clip) = scope.clip() {
+            svg.push_str(
+                "<defs><clipPath id=\"jf-export-clip\" clipPathUnits=\"userSpaceOnUse\">\n",
             );
+            rect_element(&mut svg, clip, "#ffffff", None, 0);
+            svg.push_str("</clipPath></defs>\n<g clip-path=\"url(#jf-export-clip)\">\n");
+        } else if matches!(scope, ExportScope::Empty) {
+            svg.push_str("<g display=\"none\">\n");
+        }
+        if let Some(callback) = callbacks.backdrop_svg {
+            layer_element(&mut svg, "backdrop", &callback(bounds));
+        }
+        layer_element(&mut svg, "backdrop-nodes", &self.backdrop);
+        layer_element(&mut svg, "edges", &self.edges);
+        layer_element(&mut svg, "foreground-nodes", &self.foreground);
+        layer_element(&mut svg, "edge-labels", &self.labels);
+        if let Some(callback) = callbacks.foreground_svg {
+            layer_element(&mut svg, "foreground", &callback(bounds));
+        }
+        if matches!(scope, ExportScope::Clip(_) | ExportScope::Empty) {
+            svg.push_str("</g>\n");
+        }
+        svg.push_str("</svg>\n");
+        svg
+    }
+}
+
+enum ExportScope {
+    AllVisible,
+    Selection,
+    Clip(CanvasRect),
+    Empty,
+}
+
+impl ExportScope {
+    fn new(scope: SvgExportScope, view: &CanvasView) -> Self {
+        match scope {
+            SvgExportScope::AllVisible => Self::AllVisible,
+            SvgExportScope::Selection => Self::Selection,
+            SvgExportScope::CanvasRect(rect) if rect.is_positive_finite() => Self::Clip(rect),
+            SvgExportScope::CanvasRect(_) => Self::Empty,
+            SvgExportScope::Viewport(size) => ViewRect::new(ViewPoint::default(), size)
+                .to_canvas_rect(view.viewport())
+                .map_or(Self::Empty, Self::Clip),
         }
     }
-    let mut edges = String::new();
-    if options.include_edges {
-        let mut ids = Vec::new();
-        source.for_each_edge(&mut |edge| ids.push((edge.z_index.unwrap_or_default(), edge.id)));
-        ids.sort_unstable();
-        let ids: Vec<_> = ids.into_iter().map(|(_, id)| id).collect();
-        let plan =
-            view.build_edge_paint_plan_for_edges(source, &InteractionPresentation::default(), &ids);
-        for trunk in plan.fork_trunks {
-            let commands = [
-                PathCommand::MoveTo(trunk.start),
-                PathCommand::LineTo(trunk.end),
-            ];
-            path_element(
-                &mut edges,
-                &commands,
-                "data-trunk",
-                &trunk.parent.to_string(),
-                options,
-                EdgeMarkerKind::None,
-                EdgeMarkerKind::None,
-            );
-            include_path_bounds(&mut bounds, &commands);
+
+    fn clip(&self) -> Option<CanvasRect> {
+        match self {
+            Self::Clip(rect) => Some(*rect),
+            _ => None,
         }
-        for bracket in plan.summary_brackets {
-            path_element(
-                &mut edges,
-                &bracket.path.commands,
-                "data-summary",
-                &bracket.summary_node.to_string(),
-                options,
-                EdgeMarkerKind::None,
-                EdgeMarkerKind::None,
-            );
-            include_path_bounds(&mut bounds, &bracket.path.commands);
+    }
+
+    fn includes_node(&self, view: &CanvasView, id: NodeId) -> bool {
+        match self {
+            Self::AllVisible | Self::Clip(_) => true,
+            Self::Selection => view.selection().nodes.contains(&id),
+            Self::Empty => false,
         }
-        for edge in plan.resting_edges.iter().chain(&plan.elevated_edges) {
-            let Some(path) = edge.path.path(&view) else {
+    }
+
+    fn includes_edge(&self, view: &CanvasView, edge: &EdgePaintItem) -> bool {
+        match self {
+            Self::AllVisible | Self::Clip(_) => return true,
+            Self::Empty => return false,
+            Self::Selection => {}
+        }
+        let selection = view.selection();
+        let selected = match edge.view_edge {
+            ViewEdgeId::Authored(id) => selection.edges.contains(&id),
+            ViewEdgeId::Structural(child) => selection.structural_branches.contains(&child),
+        };
+        selected || self.includes_node_pair(view, edge.effective_source, edge.effective_target)
+    }
+
+    fn includes_node_pair(&self, view: &CanvasView, source: NodeId, target: NodeId) -> bool {
+        self.includes_node(view, source) && self.includes_node(view, target)
+    }
+
+    fn intersects(&self, rect: CanvasRect) -> bool {
+        match self {
+            Self::Clip(clip) => clip.intersects(rect),
+            Self::Empty => false,
+            _ => true,
+        }
+    }
+}
+
+fn selection_trunks(view: &CanvasView, edges: &[&EdgePaintItem]) -> Vec<ForkTrunkPaintItem> {
+    let mut stems = FxHashSet::default();
+    let mut spines = FxHashMap::default();
+    let mut trunks = Vec::<ForkTrunkPaintItem>::new();
+    // Match the paint plan's tolerance while rebuilding the union from selected legs.
+    let key = |point: CanvasPoint| {
+        (
+            (f64::from(point.x) * 1024.0).round() as i64,
+            (f64::from(point.y) * 1024.0).round() as i64,
+        )
+    };
+    for edge in edges {
+        let segment = match edge.view_edge {
+            ViewEdgeId::Authored(id) => view.edge_route(id).and_then(|route| route.trunk_segment),
+            ViewEdgeId::Structural(id) => view
+                .structural_route(id)
+                .and_then(|route| route.trunk_segment),
+        };
+        let Some((start, junction)) = segment else {
+            continue;
+        };
+        let parent = edge.effective_source;
+        let side = edge.source_side;
+        if start != junction && stems.insert((parent, side, key(start), key(junction))) {
+            trunks.push(ForkTrunkPaintItem {
+                parent,
+                side,
+                start,
+                end: junction,
+            });
+        }
+        let Some(&PathCommand::MoveTo(leg)) =
+            edge.path.path(view).and_then(|path| path.commands.first())
+        else {
+            continue;
+        };
+        if leg == junction {
+            continue;
+        }
+        let ray = (
+            parent,
+            side,
+            key(junction),
+            leg.x.total_cmp(&junction.x),
+            leg.y.total_cmp(&junction.y),
+        );
+        let slot = *spines.entry(ray).or_insert_with(|| {
+            trunks.push(ForkTrunkPaintItem {
+                parent,
+                side,
+                start: junction,
+                end: leg,
+            });
+            trunks.len() - 1
+        });
+        let trunk = &mut trunks[slot];
+        if junction.distance_to(leg) > junction.distance_to(trunk.end) {
+            trunk.end = leg;
+        }
+    }
+    trunks
+}
+
+fn empty_bounds() -> CanvasRect {
+    CanvasRect::new(CanvasPoint::default(), CanvasSize::new(1.0, 1.0))
+}
+
+fn layer_element(output: &mut String, name: &str, svg: &str) {
+    writeln!(output, "<g data-layer=\"{name}\">").unwrap();
+    output.push_str(svg);
+    output.push_str("\n</g>\n");
+}
+
+struct ExportLabel {
+    edge: EdgeId,
+    slot: usize,
+    text: String,
+    candidate: EdgeLabelCandidate,
+}
+
+#[derive(Default)]
+struct LabelKnockouts {
+    rects: Vec<CanvasRect>,
+    index: HierarchicalSpatialIndex<usize>,
+}
+
+impl LabelKnockouts {
+    fn push(&mut self, rect: CanvasRect) {
+        self.index.upsert(self.rects.len(), rect);
+        self.rects.push(rect);
+    }
+
+    fn overlapping(&self, bounds: CanvasRect) -> Vec<CanvasRect> {
+        let mut candidates = self.index.query_rect(bounds.expand(1.0).unwrap_or(bounds));
+        candidates.sort_unstable();
+        candidates
+            .into_iter()
+            .filter_map(|slot| self.rects[slot].expand(1.0))
+            .filter(|rect| rect.intersects(bounds))
+            .collect()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edge_labels<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    items: &[&EdgePaintItem],
+    scope: &ExportScope,
+    obstacles: &[ViewRect],
+    options: &SvgExportOptions,
+    font_size: f32,
+    output: &mut String,
+    bounds: &mut Option<CanvasRect>,
+) -> LabelKnockouts {
+    if !options.include_labels {
+        return LabelKnockouts::default();
+    }
+    let mut labels = Vec::new();
+    for item in items {
+        let Some(id) = item.authored_edge() else {
+            continue;
+        };
+        let Some(facts) = source.edge(id) else {
+            continue;
+        };
+        let Some(route) = view.edge_route(id) else {
+            continue;
+        };
+        for (slot, anchor) in route.label_anchors.iter().enumerate() {
+            let Some((text, placement)) = facts.label_at(slot) else {
                 continue;
             };
-            let (attribute, id) = match edge.view_edge {
-                crate::ViewEdgeId::Authored(id) => ("data-edge", id.to_string()),
-                crate::ViewEdgeId::Structural(id) => ("data-structural", id.to_string()),
+            let Some(rect) = text_bounds(anchor.point, text, font_size)
+                .and_then(|rect| rect.expand(3.0))
+                .filter(|rect| scope.intersects(*rect))
+                .and_then(|rect| rect.to_view_rect(ViewportTransform::default()))
+            else {
+                continue;
             };
-            path_element(
-                &mut edges,
-                &path.commands,
-                attribute,
-                &id,
-                options,
-                edge.source_marker,
-                edge.target_marker,
-            );
-            include_path_bounds(&mut bounds, &path.commands);
-            if options.include_labels
-                && let Some(id) = edge.authored_edge()
-                && let Some(facts) = source.edge(id)
-                && let Some(route) = view.edge_route(id)
-            {
-                if let Some(label) = &facts.label
-                    && let Some(anchor) = route.label_anchors.first()
-                {
-                    text_element(
-                        &mut labels,
-                        &mut bounds,
-                        anchor.point,
-                        label,
-                        font_size,
-                        options,
-                        true,
-                    );
-                }
-                for (slot, label) in facts.extra_labels.iter().enumerate() {
-                    if let Some(anchor) = route.label_anchors.get(slot + 1) {
-                        text_element(
-                            &mut labels,
-                            &mut bounds,
-                            anchor.point,
-                            &label.text,
-                            font_size,
-                            options,
-                            true,
-                        );
-                    }
-                }
-            }
+            labels.push(ExportLabel {
+                edge: id,
+                slot,
+                text: text.into(),
+                candidate: EdgeLabelCandidate::new(
+                    ViewPoint::new(anchor.point.x, anchor.point.y),
+                    rect.size,
+                )
+                .with_pinned(!placement.is_auto()),
+            });
         }
     }
-    let bounds = bounds
-        .filter(|rect| rect.is_positive_finite())
-        .unwrap_or(CanvasRect::new(
-            CanvasPoint::default(),
-            CanvasSize::new(1.0, 1.0),
-        ));
-    let bounds = bounds.expand(padding).unwrap_or(bounds);
-    let mut svg = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{} {} {} {}\">\n",
-        bounds.left(),
-        bounds.top(),
-        bounds.size.width,
-        bounds.size.height
-    );
-    if options.include_edges {
-        marker_definitions(&mut svg, &options.stroke_color);
+    let candidates: Vec<_> = labels.iter().map(|label| label.candidate).collect();
+    let viewport = scope
+        .clip()
+        .and_then(|rect| rect.to_view_rect(ViewportTransform::default()))
+        .unwrap_or_default();
+    let placements = resolve_edge_label_rects(viewport, &candidates, obstacles);
+    let mut knockouts = LabelKnockouts::default();
+    for (label, rect) in labels.iter().zip(placements) {
+        let Some(rect) = rect.and_then(|rect| rect.to_canvas_rect(ViewportTransform::default()))
+        else {
+            continue;
+        };
+        let Some(center) = rect.center() else {
+            continue;
+        };
+        writeln!(
+            output,
+            "<g data-edge-label=\"{}\" data-label-slot=\"{}\">",
+            label.edge, label.slot
+        )
+        .unwrap();
+        rect_element(output, rect, &options.card_fill, None, 3);
+        text_element(output, center, &label.text, font_size, options);
+        output.push_str("</g>\n");
+        include_canvas_rect(bounds, rect);
+        knockouts.push(rect);
     }
-    if let Some(background) = &options.background {
-        rect_element(&mut svg, bounds, background, None, 0);
+    knockouts
+}
+
+fn export_path(commands: Vec<PathCommand>) -> EdgePath {
+    EdgePath {
+        commands,
+        label: crate::EdgePathLabel {
+            point: CanvasPoint::default(),
+            offset_x: 0.0,
+            offset_y: 0.0,
+        },
     }
-    svg.push_str(&containers);
-    svg.push_str(&edges);
-    svg.push_str(&cards);
-    svg.push_str(&labels);
-    svg.push_str("</svg>\n");
-    svg
 }
 
 fn xml(value: &str) -> String {
@@ -400,23 +1141,6 @@ fn path_data(commands: &[PathCommand]) -> String {
     data
 }
 
-fn include_path_bounds(bounds: &mut Option<CanvasRect>, commands: &[PathCommand]) {
-    let path = crate::EdgePath {
-        commands: commands.to_vec(),
-        label: crate::EdgePathLabel {
-            point: CanvasPoint::default(),
-            offset_x: 0.0,
-            offset_y: 0.0,
-        },
-    };
-    if let Some(rect) = path
-        .conservative_bounds()
-        .and_then(|rect| rect.expand(10.0))
-    {
-        include_canvas_rect(bounds, rect);
-    }
-}
-
 fn rect_element(
     output: &mut String,
     rect: CanvasRect,
@@ -449,38 +1173,33 @@ fn text_width(text: &str, font_size: f32) -> f32 {
         * 0.65
 }
 
-fn text_element(
-    output: &mut String,
-    bounds: &mut Option<CanvasRect>,
-    center: CanvasPoint,
-    text: &str,
-    font_size: f32,
-    options: &SvgExportOptions,
-    knockout: bool,
-) {
+fn text_bounds(center: CanvasPoint, text: &str, font_size: f32) -> Option<CanvasRect> {
     if text.is_empty() || !center.is_finite() {
-        return;
+        return None;
     }
-    let lines: Vec<_> = text.lines().collect();
-    let line_height = font_size * 1.2;
-    let height = line_height * lines.len() as f32;
+    let height = font_size * 1.2 * text.lines().count() as f32;
     let width = text_width(text, font_size);
     let rect = CanvasRect::new(
         CanvasPoint::new(center.x - width * 0.5, center.y - height * 0.5),
         CanvasSize::new(width, height),
     );
-    if !rect.is_positive_finite() {
-        return;
-    }
-    include_canvas_rect(bounds, rect);
-    if knockout && let Some(padded) = rect.expand(3.0) {
-        rect_element(output, padded, &options.card_fill, None, 3);
-        include_canvas_rect(bounds, padded);
-    }
+    rect.is_positive_finite().then_some(rect)
+}
+
+fn text_element(
+    output: &mut String,
+    center: CanvasPoint,
+    text: &str,
+    font_size: f32,
+    options: &SvgExportOptions,
+) {
+    let lines = text.lines();
+    let line_count = lines.clone().count();
+    let line_height = font_size * 1.2;
     write!(output, "<text text-anchor=\"middle\" dominant-baseline=\"central\" fill=\"{}\" font-family=\"{}\" font-size=\"{font_size}\">",
         xml(&options.text_color), xml(&options.font_family)).unwrap();
-    for (index, line) in lines.iter().enumerate() {
-        let baseline = center.y + (index as f32 - (lines.len() as f32 - 1.0) * 0.5) * line_height;
+    for (index, line) in lines.enumerate() {
+        let baseline = center.y + (index as f32 - (line_count as f32 - 1.0) * 0.5) * line_height;
         write!(
             output,
             "<tspan x=\"{}\" y=\"{baseline}\">{}</tspan>",
@@ -492,24 +1211,191 @@ fn text_element(
     output.push_str("</text>\n");
 }
 
+struct SvgPathTag<'a> {
+    attribute: &'a str,
+    id: &'a str,
+    key: &'a str,
+    markers: [EdgeMarkerKind; 2],
+}
+
+impl<'a> SvgPathTag<'a> {
+    fn new(attribute: &'a str, id: &'a str, key: &'a str) -> Self {
+        Self {
+            attribute,
+            id,
+            key,
+            markers: [EdgeMarkerKind::None; 2],
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn path_element(
-    output: &mut String,
-    commands: &[PathCommand],
-    attribute: &str,
-    id: &str,
+fn paint_path(
+    scene: &mut SvgScene,
+    path: &EdgePath,
+    flattened: Option<&FlattenedEdgePath>,
+    scope: &ExportScope,
+    knockouts: &LabelKnockouts,
+    style: &ResolvedSvgEdgeStyle<'_>,
     options: &SvgExportOptions,
-    source: EdgeMarkerKind,
-    target: EdgeMarkerKind,
+    tag: SvgPathTag<'_>,
 ) {
-    write!(output, "<path {attribute}=\"{id}\" d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"",
-        path_data(commands), xml(&options.stroke_color)).unwrap();
+    let SvgPathTag {
+        attribute,
+        id,
+        key,
+        markers: [source, target],
+    } = tag;
+    let shaft_radius = style.stroke_width * 0.5;
+    let Some(shaft_bounds) = path
+        .conservative_bounds()
+        .and_then(|rect| rect.expand(shaft_radius))
+    else {
+        return;
+    };
+    let start = path.commands.first().map(command_endpoint);
+    let end = path.commands.last().map(command_endpoint);
+    let marker_bounds =
+        [(source, start, true), (target, end, false)].map(|(kind, tip, is_start)| {
+            if kind == EdgeMarkerKind::None {
+                return None;
+            }
+            let tangent = if is_start {
+                path.source_tangent().map(|tangent| tangent.scale(-1.0))
+            } else {
+                path.target_tangent()
+            };
+            marker_paint_bounds(tip?, tangent, style.stroke_width)
+        });
+    if !scope.intersects(shaft_bounds)
+        && !marker_bounds
+            .iter()
+            .flatten()
+            .any(|&marker| scope.intersects(marker))
+    {
+        return;
+    }
+    let paint_bounds = marker_bounds
+        .iter()
+        .flatten()
+        .fold(shaft_bounds, |bounds, &marker| {
+            bounds.union(marker).unwrap_or(bounds)
+        });
+    if style.opacity > 0.0 {
+        include_canvas_rect(&mut scene.bounds, paint_bounds);
+    }
+    let output = &mut scene.edges;
+    let definitions = &mut scene.definitions;
+    let local_knockouts = knockouts.overlapping(paint_bounds);
+    let needs_mask = !local_knockouts.is_empty()
+        && (marker_bounds
+            .iter()
+            .flatten()
+            .any(|marker| local_knockouts.iter().any(|rect| rect.intersects(*marker)))
+            || match flattened {
+                Some(flattened) => cuts_labels(flattened, shaft_radius, &local_knockouts),
+                None => flatten_edge_path(path, EdgeFlattenOptions::default())
+                    .ok()
+                    .is_none_or(|flat| cuts_labels(&flat, shaft_radius, &local_knockouts)),
+            });
+    let stroke = if let Some(target_color) = &style.gradient_end_color {
+        let (start, end) = match (start, end) {
+            (Some(start), Some(end)) if start != end => (start, end),
+            _ => (
+                paint_bounds.origin,
+                CanvasPoint::new(paint_bounds.right(), paint_bounds.bottom()),
+            ),
+        };
+        writeln!(definitions, "<linearGradient id=\"jf-{key}-gradient\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"><stop offset=\"0\" stop-color=\"{}\"/><stop offset=\"1\" stop-color=\"{}\"/></linearGradient>",
+            start.x, start.y, end.x, end.y, xml(&style.stroke_color), xml(target_color)).unwrap();
+        format!("url(#jf-{key}-gradient)")
+    } else {
+        xml(&style.stroke_color)
+    };
+    write!(output, "<path {attribute}=\"{id}\" d=\"{}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{}\" opacity=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"",
+        path_data(&path.commands), style.stroke_width, style.opacity).unwrap();
+    if let Some(array) = &style.dash_array {
+        write!(
+            output,
+            " stroke-dasharray=\"{}\" stroke-dashoffset=\"{}\"",
+            xml(array),
+            style.dash_offset
+        )
+        .unwrap();
+    }
+    if needs_mask {
+        // Mask the original path so its cubic geometry, dash phase, and endpoint markers survive.
+        writeln!(definitions, "<mask id=\"jf-{key}-labels\" maskUnits=\"userSpaceOnUse\" maskContentUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" style=\"mask-type:luminance\">",
+            paint_bounds.left(), paint_bounds.top(), paint_bounds.size.width,
+            paint_bounds.size.height).unwrap();
+        rect_element(definitions, paint_bounds, "white", None, 0);
+        for rect in &local_knockouts {
+            rect_element(definitions, *rect, "black", None, 0);
+        }
+        definitions.push_str("</mask>\n");
+        write!(output, " mask=\"url(#jf-{key}-labels)\"").unwrap();
+    }
     for (endpoint, marker) in [("start", source), ("end", target)] {
         if let Some(name) = marker_name(marker) {
-            write!(output, " marker-{endpoint}=\"url(#jf-{name})\"").unwrap();
+            let color = if endpoint == "end" {
+                style
+                    .gradient_end_color
+                    .as_deref()
+                    .unwrap_or(&style.stroke_color)
+            } else {
+                &style.stroke_color
+            };
+            if color == options.stroke_color {
+                write!(output, " marker-{endpoint}=\"url(#jf-{name})\"").unwrap();
+            } else {
+                let prefix = format!("jf-{key}-{endpoint}");
+                marker_definition(definitions, &prefix, marker, color);
+                write!(output, " marker-{endpoint}=\"url(#{prefix}-{name})\"").unwrap();
+            }
         }
     }
     output.push_str("/>\n");
+}
+
+fn marker_paint_bounds(
+    tip: CanvasPoint,
+    tangent: Option<CanvasPoint>,
+    width: f32,
+) -> Option<CanvasRect> {
+    let Some(tangent) = tangent else {
+        return CanvasRect::from_points(tip, tip)?.expand(width * 10.5);
+    };
+    // The square marker viewBox is centered at (-4, 0) and uses stroke-width units.
+    let center = tip - tangent.scale(4.0 * width);
+    let radius = 5.0 * width * (tangent.x.abs() + tangent.y.abs());
+    CanvasRect::from_points(center, center)?.expand(radius)
+}
+
+fn cuts_labels(path: &FlattenedEdgePath, shaft_radius: f32, knockouts: &[CanvasRect]) -> bool {
+    let clearance = shaft_radius + crate::routing::DEFAULT_EDGE_FLATTEN_ERROR;
+    let knockouts: Vec<_> = knockouts
+        .iter()
+        .filter_map(|rect| rect.expand(clearance))
+        .filter_map(|rect| rect.to_view_rect(ViewportTransform::default()))
+        .collect();
+    path.segments.iter().any(|segment| {
+        if segment.from == segment.to {
+            return false;
+        }
+        let points = [
+            ViewPoint::new(segment.from.x, segment.from.y),
+            ViewPoint::new(segment.to.x, segment.to.y),
+        ];
+        let spans = knockout_polyline_spans(&points, &[0.0, 1.0], &knockouts);
+        !matches!(spans.as_slice(), [(_, distances)] if distances.as_slice() == [0.0, 1.0])
+    })
+}
+
+fn command_endpoint(command: &PathCommand) -> CanvasPoint {
+    match command {
+        PathCommand::MoveTo(point) | PathCommand::LineTo(point) => *point,
+        PathCommand::CubicTo { to, .. } => *to,
+    }
 }
 
 fn marker_name(marker: EdgeMarkerKind) -> Option<&'static str> {
@@ -522,23 +1408,43 @@ fn marker_name(marker: EdgeMarkerKind) -> Option<&'static str> {
         EdgeMarkerKind::Diamond => Some("diamond"),
         EdgeMarkerKind::DiamondOpen => Some("diamond-open"),
         EdgeMarkerKind::Bar => Some("bar"),
+        EdgeMarkerKind::CrowFoot => Some("crow-foot"),
     }
 }
 
 fn marker_definitions(output: &mut String, color: &str) {
     output.push_str("<defs>\n");
-    for (name, shape, filled) in [
-        ("arrow", "<path d=\"M-7 -4L0 0L-7 4\"/>", false),
-        ("arrow-closed", "<path d=\"M-7 -4L0 0L-7 4Z\"/>", true),
-        ("circle", "<circle cx=\"-3\" r=\"3\"/>", true),
-        ("circle-open", "<circle cx=\"-3\" r=\"3\"/>", false),
-        ("diamond", "<path d=\"M0 0L-4 -3L-8 0L-4 3Z\"/>", true),
-        ("diamond-open", "<path d=\"M0 0L-4 -3L-8 0L-4 3Z\"/>", false),
-        ("bar", "<path d=\"M0 -4L0 4\"/>", false),
+    for marker in [
+        EdgeMarkerKind::Arrow,
+        EdgeMarkerKind::ArrowClosed,
+        EdgeMarkerKind::Circle,
+        EdgeMarkerKind::CircleOpen,
+        EdgeMarkerKind::Diamond,
+        EdgeMarkerKind::DiamondOpen,
+        EdgeMarkerKind::Bar,
+        EdgeMarkerKind::CrowFoot,
     ] {
-        let color = xml(color);
-        writeln!(output, "<marker id=\"jf-{name}\" viewBox=\"-9 -5 10 10\" refX=\"0\" refY=\"0\" markerWidth=\"10\" markerHeight=\"10\" orient=\"auto-start-reverse\" markerUnits=\"strokeWidth\"><g stroke=\"{color}\" fill=\"{}\">{shape}</g></marker>",
-            if filled { &color } else { "none" }).unwrap();
+        marker_definition(output, "jf", marker, color);
     }
     output.push_str("</defs>\n");
+}
+
+fn marker_definition(output: &mut String, prefix: &str, marker: EdgeMarkerKind, color: &str) {
+    let Some(name) = marker_name(marker) else {
+        return;
+    };
+    let (shape, filled) = match marker {
+        EdgeMarkerKind::None => return,
+        EdgeMarkerKind::Arrow => ("<path d=\"M-7 -4L0 0L-7 4\"/>", false),
+        EdgeMarkerKind::ArrowClosed => ("<path d=\"M-7 -4L0 0L-7 4Z\"/>", true),
+        EdgeMarkerKind::Circle => ("<circle cx=\"-3\" r=\"3\"/>", true),
+        EdgeMarkerKind::CircleOpen => ("<circle cx=\"-3\" r=\"3\"/>", false),
+        EdgeMarkerKind::Diamond => ("<path d=\"M0 0L-4 -3L-8 0L-4 3Z\"/>", true),
+        EdgeMarkerKind::DiamondOpen => ("<path d=\"M0 0L-4 -3L-8 0L-4 3Z\"/>", false),
+        EdgeMarkerKind::Bar => ("<path d=\"M0 -4L0 4\"/>", false),
+        EdgeMarkerKind::CrowFoot => ("<path d=\"M0 -4L-8 0L0 4M-8 0H0\"/>", false),
+    };
+    let color = xml(color);
+    writeln!(output, "<marker id=\"{prefix}-{name}\" viewBox=\"-9 -5 10 10\" refX=\"0\" refY=\"0\" markerWidth=\"10\" markerHeight=\"10\" orient=\"auto-start-reverse\" markerUnits=\"strokeWidth\"><g stroke=\"{color}\" fill=\"{}\">{shape}</g></marker>",
+        if filled { &color } else { "none" }).unwrap();
 }

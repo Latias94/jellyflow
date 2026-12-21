@@ -66,6 +66,7 @@ impl CanvasEngine {
             input,
             CanvasInput::Tick { .. } | CanvasInput::Wheel(_) | CanvasInput::Pinch(_)
         );
+        let camera_input = matches!(input, CanvasInput::Wheel(_) | CanvasInput::Pinch(_));
         let dropping = self.controller.has_drop_preview();
         let previous_drop = self.controller.active_drop().map(|(preview, _)| preview);
         self.sync(target);
@@ -90,7 +91,7 @@ impl CanvasEngine {
         {
             self.refresh_occlusion();
         }
-        let current = DocumentStamp::from_source(target);
+        let current = DocumentStamp::of(target);
         let stamp = match &input {
             CanvasInput::PointerDown(_)
             | CanvasInput::PointerMove(_)
@@ -101,6 +102,13 @@ impl CanvasEngine {
             _ => current,
         };
         let old_capture = self.captured_button();
+        let drop_view_pos = match &input {
+            CanvasInput::PointerUp(sample)
+            | CanvasInput::ExternalDrag(ExternalDragInput::Drop(sample)) => {
+                sample.view_pos.is_finite().then_some(sample.view_pos)
+            }
+            _ => None,
+        };
         let keyboard = matches!(input, CanvasInput::Key(_));
         let selection_before = matches!(
             input,
@@ -131,6 +139,9 @@ impl CanvasEngine {
             }
             CanvasInput::PointerLeave => {
                 self.text_surface = None;
+                if self.pointer.is_none() {
+                    self.last_sample = None;
+                }
                 let mut effects = self.controller.on_pointer_leave();
                 if self.controller.is_external_dragging() {
                     self.last_sample = None;
@@ -183,7 +194,7 @@ impl CanvasEngine {
             self.preview_slot = None;
             effects.redraw |= self.clear_drag_preview_overrides(false);
         }
-        self.resolve_changes(target, &mut effects, stamp, &mut on_drop);
+        self.resolve_changes(target, &mut effects, stamp, drop_view_pos, &mut on_drop);
         if let Some(before) = selection_before {
             let selection = &self.view.selection;
             let mut emit = before != *selection;
@@ -236,6 +247,17 @@ impl CanvasEngine {
         // targets themselves changed. Keep the current hit geometry available to hosts
         // registering overlays between pointer samples.
         let paint_only = hover && effects.events.is_empty() && !connect_side_changed;
+        let debounce = camera_input
+            && effects.events.iter().any(|event| {
+                matches!(
+                    event,
+                    CanvasEvent::ViewportChanged {
+                        origin: ChangeOrigin::User,
+                        ..
+                    }
+                )
+            });
+        self.reconcile_viewport_motion(&mut effects, debounce);
         self.complete_effects(effects, paint_only)
     }
 
@@ -312,8 +334,32 @@ impl CanvasEngine {
     }
 
     pub(super) fn finish_effects(&mut self, mut effects: CanvasEffects) -> CanvasEffects {
+        self.reconcile_viewport_motion(&mut effects, false);
         self.controller.flush_hover(&mut effects);
         self.complete_effects(effects, false)
+    }
+
+    pub(super) fn reconcile_viewport_motion(
+        &mut self,
+        effects: &mut CanvasEffects,
+        debounce: bool,
+    ) {
+        self.viewport_settle
+            .mark_motion(self.animator.viewport_motion_kind());
+        let settle = self.viewport_settle.reconcile(
+            self.viewport(),
+            self.viewport_size,
+            self.lod(),
+            self.is_viewport_moving(),
+            debounce,
+        );
+        if !matches!(settle, crate::ViewportSettleAction::None) {
+            if matches!(settle, crate::ViewportSettleAction::Settled(_)) {
+                effects.redraw = true;
+                self.invalidate_frame();
+            }
+            effects.viewport_settle = settle;
+        }
     }
 
     fn complete_effects(&mut self, mut effects: CanvasEffects, paint_only: bool) -> CanvasEffects {
@@ -747,6 +793,22 @@ impl CanvasEngine {
         target: &mut T,
         shortcut: HostShortcut,
     ) -> CanvasEffects {
+        if self.profile().bindings.host_shortcut_policy == crate::HostShortcutPolicy::EmitEvent
+            && matches!(
+                shortcut,
+                HostShortcut::Undo
+                    | HostShortcut::Redo
+                    | HostShortcut::Copy
+                    | HostShortcut::Cut
+                    | HostShortcut::Paste
+            )
+        {
+            return CanvasEffects {
+                consumed: true,
+                events: vec![CanvasEvent::ShortcutRequested(shortcut)],
+                ..Default::default()
+            };
+        }
         if target.policy().is_read_only()
             && matches!(
                 shortcut,

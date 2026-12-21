@@ -384,6 +384,15 @@ pub enum HostShortcut {
     FitView,
 }
 
+/// Who handles Undo, Redo, Copy, Cut and Paste shortcuts when the canvas owns the input.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HostShortcutPolicy {
+    #[default]
+    HandleInEngine,
+    EmitEvent,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KeyBinding {
@@ -491,6 +500,7 @@ impl PanButtons {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct InputBindings {
+    pub host_shortcut_policy: HostShortcutPolicy,
     pub pan_button: PanButtons,
     pub wheel_mode: WheelMode,
     pub space_left_pan: bool,
@@ -510,6 +520,7 @@ impl InputBindings {
     #[must_use]
     pub const fn for_preset(preset: InputPreset) -> Self {
         Self {
+            host_shortcut_policy: HostShortcutPolicy::HandleInEngine,
             pan_button: match preset {
                 InputPreset::Auto | InputPreset::Mouse | InputPreset::Dify => PanButtons::Middle,
                 InputPreset::Trackpad => PanButtons::None,
@@ -675,6 +686,18 @@ pub struct ContextMenuRequest {
 }
 
 impl ContextMenuRequest {
+    /// Finds the existing node represented by the context menu target.
+    #[must_use]
+    pub fn owner_node<S: crate::GraphSource + ?Sized>(&self, source: &S) -> Option<crate::NodeId> {
+        if !self.is_valid_for(source) {
+            return None;
+        }
+        match self.part {
+            crate::CanvasPart::SummaryBracket(node) => Some(node),
+            _ => self.target.owner_node(source),
+        }
+    }
+
     // Slots are positional. Keep a compact identity for the label that occupied
     // the slot when this Copy request was issued. An absent primary can be valid.
     pub(crate) fn label_identity<S: crate::GraphSource + ?Sized>(
@@ -718,6 +741,9 @@ impl ContextMenuRequest {
 #[derive(Debug, Default, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct CanvasEffects {
+    /// Schedule a host timer when wheel or pinch motion awaits debounced settlement.
+    /// Deliver only the latest timer via [`crate::CanvasEngine::on_viewport_settle_timer_elapsed`].
+    pub viewport_settle: crate::ViewportSettleAction,
     /// Suppress host external-drop fallback when the engine or handler consumed this drop.
     pub drop_handled: bool,
     pub capture: PointerCaptureEffect,

@@ -3,9 +3,14 @@ mod delta;
 mod history;
 mod ops;
 mod source;
+mod splice;
+mod stamp;
 mod transaction;
 mod z_order;
 
+pub use clipboard::{GraphFragment, PasteReceipt};
+pub use splice::{build_splice_changes, commit_splice_drop, resolve_splice_ports};
+pub use stamp::{DocumentStamp, RevisionDelta};
 pub use z_order::{bring_nodes_to_front_changes, send_nodes_to_back_changes};
 
 use std::borrow::Cow;
@@ -610,6 +615,18 @@ pub trait GraphCommandTarget: GraphSource {
         }
     }
 
+    /// Pastes around an absolute canvas center when supported. Legacy targets retain their
+    /// stepped paste behavior and return their original outcome, including native fallback.
+    fn paste_clipboard_at(&mut self, target_center: CanvasPoint) -> PasteOutcome {
+        if self.policy().is_read_only() {
+            return PasteOutcome::Rejected(CommitError::ReadOnly);
+        }
+        if !target_center.is_finite() {
+            return PasteOutcome::Rejected(StoreError::InvalidGeometry.into());
+        }
+        self.paste_clipboard(crate::DEFAULT_PASTE_OFFSET)
+    }
+
     fn duplicate_selection(
         &mut self,
         _nodes: &[NodeId],
@@ -690,6 +707,7 @@ pub struct GraphStore<N = (), E = (), P = ()> {
     default_edge_source_marker: Option<EdgeMarkerKind>,
     default_edge_target_marker: Option<EdgeMarkerKind>,
     revisions: GraphRevisions,
+    history_epoch: u64,
     undo_stack: VecDeque<UndoEntry<N, E, P>>,
     redo_stack: Vec<UndoEntry<N, E, P>>,
     clipboard: Option<GraphClipboard<N, E, P>>,
@@ -759,6 +777,7 @@ impl<N, E, P> GraphStore<N, E, P> {
             default_edge_source_marker: None,
             default_edge_target_marker: None,
             revisions: GraphRevisions::default(),
+            history_epoch: 0,
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             clipboard: None,
@@ -908,8 +927,7 @@ impl<N, E, P> GraphStore<N, E, P> {
         self.instance_id = next_instance_id();
         self.graph = graph;
         self.index = GraphIndex::rebuild(&self.graph);
-        self.undo_stack.clear();
-        self.redo_stack.clear();
+        self.clear_history();
         for bump in RevisionBump::ALL {
             self.bump_revision(bump);
         }
@@ -1082,6 +1100,7 @@ macro_rules! __delegate_graph {
             cut_selection(&mut, batch: &$crate::ChangeBatch) -> $crate::ApplyOutcome;
             copy_selection(&mut, nodes: &[$crate::NodeId]) -> bool;
             paste_clipboard(&mut, step: $crate::CanvasPoint) -> $crate::PasteOutcome;
+            paste_clipboard_at(&mut, target_center: $crate::CanvasPoint) -> $crate::PasteOutcome;
             duplicate_selection(&mut, nodes: &[$crate::NodeId], offset: $crate::CanvasPoint)
                 -> Option<(Vec<$crate::NodeId>, Vec<$crate::EdgeId>)>;
             duplicate_selection_outcome(&mut, nodes: &[$crate::NodeId], offset: $crate::CanvasPoint) -> $crate::PasteOutcome;

@@ -17,11 +17,11 @@ use edge_paint::reconnecting_edge;
 
 pub(crate) use frame::minimap_panel;
 pub use frame::{
-    FramePlan, MountPlan, NodeMeasurement, PortMeasurement, resolve_minimap_panel_rect,
+    FramePlan, FrameStats, MountPlan, NodeMeasurement, PortMeasurement, resolve_minimap_panel_rect,
 };
 pub use hit::{
     AdornmentPlacement, CanvasPart, FrameHits, HitDetail, HitPlan, HitTarget, HostPartId,
-    NodeConnectHandleItem, OverlayId,
+    NodeConnectHandleItem, OverlayId, clip_hit_rect,
 };
 pub(crate) use hit::{nearest_connect_handle_side, project_rect};
 pub use items::{
@@ -30,7 +30,7 @@ pub use items::{
     RenderLayoutPlan, ResizeHandleItem, SummaryBracketPaintItem,
 };
 pub use labels::{EdgeLabelCandidate, resolve_edge_label_rect, resolve_edge_label_rects};
-pub use lod::{NodeLod, RenderLayoutOptions};
+pub use lod::{NodeLod, RenderLayoutOptions, ZoomMeasurementPolicy};
 pub use minimap::{
     MiniMapNodeRect, MiniMapOptions, MiniMapPlacement, MiniMapProjection, MiniMapScene,
     build_minimap_scene,

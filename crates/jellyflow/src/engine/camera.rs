@@ -502,8 +502,7 @@ impl CanvasEngine {
             return true;
         }
         if source.revisions().is_some() {
-            return self.spatial_stamp
-                == Some(super::DocumentStamp::from_source(source).spatial_key());
+            return self.spatial_stamp == Some(super::DocumentStamp::of(source).spatial_key());
         }
         // Unversioned sources require the same full spatial diff as sync, without mutating the view.
         let mut probe = self.view.clone();
@@ -560,15 +559,19 @@ impl CanvasEngine {
             self.prune_transients(source);
             self.drop_probe_dirty = true;
         }
-        if plan.exit_focus_root {
-            changed |= self.set_focus_root(source, None);
-        }
+        let focus_changed = plan.exit_focus_root && self.set_focus_root(source, None);
         let mut effects = if plan.moved {
             self.move_viewport(plan.target_viewport, transition, ChangeOrigin::Programmatic)
         } else {
             CanvasEffects::default()
         };
-        effects.redraw |= changed || plan.moved;
+        if focus_changed {
+            effects.events.push(CanvasEvent::FocusRootChanged {
+                root: self.view.focus_root(),
+                origin: ChangeOrigin::Programmatic,
+            });
+        }
+        effects.redraw |= changed || focus_changed || plan.moved;
         (plan.outcome, self.finish_effects(effects))
     }
 
@@ -690,12 +693,14 @@ impl CanvasEngine {
             self.prune_transients(source);
             self.drop_probe_dirty = true;
         }
-        if let Some(Some(previous)) = restore.previous_focus_root
+        let focus_changed = if let Some(Some(previous)) = restore.previous_focus_root
             && self.view.focus_root().is_none()
             && source.node(previous).is_some()
         {
-            changed |= self.set_focus_root(source, Some(previous));
-        }
+            self.set_focus_root(source, Some(previous))
+        } else {
+            false
+        };
         if let Some(layout) = &restore.previous_layout
             && self.view.focus_root() == restore.layout_focus
             && layout != self.view.view_layout_overrides()
@@ -704,6 +709,12 @@ impl CanvasEngine {
         }
         let mut effects =
             self.move_viewport(restore.viewport, transition, ChangeOrigin::Programmatic);
+        if focus_changed {
+            effects.events.push(CanvasEvent::FocusRootChanged {
+                root: self.view.focus_root(),
+                origin: ChangeOrigin::Programmatic,
+            });
+        }
         if let Some(selection) = restore.pruned_previous_selection(source) {
             self.view.selection = selection;
             self.view.prune_structural_selection();
@@ -718,7 +729,7 @@ impl CanvasEngine {
                 origin: ChangeOrigin::Programmatic,
             });
         }
-        effects.redraw |= changed;
+        effects.redraw |= changed || focus_changed;
         self.finish_effects(effects)
     }
 
@@ -1081,7 +1092,9 @@ impl CanvasEngine {
         let anchor = bounds
             .center()
             .and_then(|p| target.screen_point_for_canvas(p));
-        self.navigate_anchored(target, anchor, transition, ChangeOrigin::Programmatic);
+        let mut effects =
+            self.navigate_anchored(target, anchor, transition, ChangeOrigin::Programmatic);
+        self.reconcile_viewport_motion(&mut effects, false);
         true
     }
 
@@ -1112,7 +1125,9 @@ impl CanvasEngine {
         let Some((target, anchor)) = self.fit_target(bounds, viewport_size, insets) else {
             return false;
         };
-        self.navigate_anchored(target, Some(anchor), transition, ChangeOrigin::Programmatic);
+        let mut effects =
+            self.navigate_anchored(target, Some(anchor), transition, ChangeOrigin::Programmatic);
+        self.reconcile_viewport_motion(&mut effects, false);
         true
     }
 
@@ -1272,8 +1287,12 @@ impl CanvasEngine {
         insets: ViewInsets,
         transition: Option<ViewportTransition>,
     ) -> bool {
-        self.center_effects(viewport_size, world, zoom, insets, transition)
-            .is_some()
+        let Some(mut effects) = self.center_effects(viewport_size, world, zoom, insets, transition)
+        else {
+            return false;
+        };
+        self.reconcile_viewport_motion(&mut effects, false);
+        true
     }
 
     fn center_effects(
@@ -1317,7 +1336,9 @@ impl CanvasEngine {
         let Some(target) = self.anchored_zoom_from(base, center, zoom) else {
             return false;
         };
-        self.move_anchored(target, Some(center), transition, ChangeOrigin::Programmatic);
+        let mut effects =
+            self.move_anchored(target, Some(center), transition, ChangeOrigin::Programmatic);
+        self.reconcile_viewport_motion(&mut effects, false);
         true
     }
 
@@ -1665,12 +1686,13 @@ impl CanvasEngine {
             target = fallback;
         }
         self.set_viewport_size(viewport_size);
-        self.navigate_anchored(
+        let mut effects = self.navigate_anchored(
             target,
             Some(screen_center),
             transition,
             ChangeOrigin::Programmatic,
         );
+        self.reconcile_viewport_motion(&mut effects, false);
         true
     }
 }

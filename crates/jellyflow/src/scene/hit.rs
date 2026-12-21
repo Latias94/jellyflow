@@ -160,6 +160,25 @@ pub enum HitTarget {
 }
 
 impl HitTarget {
+    /// Returns the existing node directly represented by a node part or port.
+    #[must_use]
+    pub fn owner_node<S: GraphSource + ?Sized>(&self, source: &S) -> Option<NodeId> {
+        let node = match *self {
+            Self::Node(node)
+            | Self::Resize(node, _)
+            | Self::Connect(node, _)
+            | Self::NodeAdornment(node, _)
+            | Self::DropBadge(node, _) => node,
+            Self::Port(port) => source.port(port)?.node,
+            Self::StructuralBranch(child) => {
+                source.node(child)?.branch_parent?;
+                return Some(child);
+            }
+            _ => return None,
+        };
+        source.node(node).map(|_| node)
+    }
+
     /// Check document membership for graph targets. Host overlays are view-local.
     #[must_use]
     pub fn exists_in<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
@@ -540,10 +559,13 @@ impl HitPlan {
 
     pub(crate) fn shows_ports(&self, view: &CanvasView, id: NodeId) -> bool {
         let geometry = &self.geometry;
-        geometry
-            .options
-            .item_lod(view, id, geometry.lod, view.selection().nodes.contains(&id))
-            != NodeLod::Overview
+        geometry.options.item_lod(
+            view,
+            id,
+            geometry.lod,
+            view.selection().nodes.contains(&id),
+            geometry.node_size(view, id),
+        ) != NodeLod::Overview
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1085,7 +1107,13 @@ impl HitPlan {
             view.sort_nodes_for_paint(&mut ids);
             for node in ids {
                 if !view.selection().nodes.contains(&node)
-                    || options.item_lod(view, node, geometry.lod, true) != NodeLod::Full
+                    || options.item_lod(
+                        view,
+                        node,
+                        geometry.lod,
+                        true,
+                        geometry.node_size(view, node),
+                    ) != NodeLod::Full
                     || view.is_container_collapsed(node)
                 {
                     continue;
@@ -1369,9 +1397,7 @@ pub(crate) fn nearest_connect_handle_side<S: GraphSource + ?Sized>(
     let facts = source.node(node).filter(|facts| facts.z_index >= 0)?;
     let card = project_rect(view.viewport, view.node_rect(source, node)?)?;
     let mask = effective_connect_handle_sides(view, source, &facts, profile);
-    let radius = positive_px(connection.node_connect_handle_radius_px);
-    let hit_radius = positive_px(connection.node_connect_handle_hit_radius_px).max(radius);
-    let offset = positive_px(connection.node_connect_handle_offset_px).max(hit_radius + 1.0);
+    let (_, hit_radius, offset) = connect_handle_metrics(connection);
     let candidates = card_connect_handle_positions(card, mask, offset);
     pick_nearest_side_in_proximity(card, &candidates, pointer, offset, hit_radius)
         .map(|(side, _)| side)
@@ -1418,9 +1444,7 @@ pub(super) fn connect_handles<S: GraphSource + ?Sized>(
         return Vec::new();
     };
     let mask = effective_connect_handle_sides(view, source, &facts, profile);
-    let radius = positive_px(connection.node_connect_handle_radius_px);
-    let hit_radius = positive_px(connection.node_connect_handle_hit_radius_px).max(radius);
-    let offset = positive_px(connection.node_connect_handle_offset_px).max(hit_radius + 1.0);
+    let (radius, hit_radius, offset) = connect_handle_metrics(connection);
     let candidates = card_connect_handle_positions(card, mask, offset);
     let resolved: Vec<(HandlePosition, ViewPoint)> = match connection.node_connect_handle_visibility
     {
@@ -1452,6 +1476,76 @@ fn positive_px(value: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+fn connect_handle_metrics(connection: &crate::ConnectionPolicy) -> (f32, f32, f32) {
+    let radius = positive_px(connection.node_connect_handle_radius_px);
+    let hit_radius = positive_px(connection.node_connect_handle_hit_radius_px).max(radius);
+    let offset = positive_px(connection.node_connect_handle_offset_px).max(hit_radius + 1.0);
+    (radius, hit_radius, offset)
+}
+
+pub(super) fn active_connect_handle(
+    profile: &CanvasProfile,
+    viewport: ViewportTransform,
+    presentation: &InteractionPresentation,
+) -> Option<NodeConnectHandleItem> {
+    let connection = &profile.connection;
+    let wire = presentation.connection_preview.as_ref()?;
+    if !connection.show_node_connect_handles
+        || wire.reconnecting_edge.is_some()
+        || wire.from.anchor.port_id().is_some()
+    {
+        return None;
+    }
+    let anchor = wire.from_position?;
+    let side = anchor.position;
+    let mut screen_pos = viewport.screen_point_for_canvas(anchor.point)?;
+    let (radius_px, hit_radius_px, offset) = connect_handle_metrics(connection);
+    match side {
+        HandlePosition::Left => screen_pos.x -= offset,
+        HandlePosition::Right => screen_pos.x += offset,
+        HandlePosition::Top => screen_pos.y -= offset,
+        HandlePosition::Bottom => screen_pos.y += offset,
+    }
+    screen_pos.is_finite().then_some(NodeConnectHandleItem {
+        node: wire.from.node,
+        side,
+        screen_pos,
+        radius_px,
+        hit_radius_px,
+    })
+}
+
+/// Clips painted bounds and limits the centered minimum hit size to the clip.
+/// Completely clipped parts return empty bounds and no hit expansion.
+#[must_use]
+pub fn clip_hit_rect(
+    visible: ViewRect,
+    clip: ViewRect,
+    min_hit_size: ViewSize,
+) -> (ViewRect, ViewSize) {
+    let Some(rect) = visible.intersect(clip) else {
+        return (ViewRect::default(), ViewSize::default());
+    };
+    let fit = |requested: f32, size: f32, before: f32, after: f32| {
+        positive_px(requested).min(size + 2.0 * before.min(after).max(0.0))
+    };
+    let min_size = ViewSize::new(
+        fit(
+            min_hit_size.width,
+            rect.size.width,
+            rect.left() - clip.left(),
+            clip.right() - rect.right(),
+        ),
+        fit(
+            min_hit_size.height,
+            rect.size.height,
+            rect.top() - clip.top(),
+            clip.bottom() - rect.bottom(),
+        ),
+    );
+    (rect, min_size)
 }
 
 fn closest<'a, T: 'a>(
@@ -1512,12 +1606,22 @@ fn bridge_between(card: ViewRect, chrome: ViewRect) -> ViewRect {
 }
 
 impl HitGeometry {
+    fn node_size(&self, view: &CanvasView, id: NodeId) -> Option<crate::CanvasSize> {
+        match self.node_overrides.get(&id) {
+            Some(rect) => rect.map(|rect| rect.size),
+            None => view.visible_node_geometry(id).map(|(_, _, rect)| rect.size),
+        }
+    }
+
     fn adornment_owner(&self, view: &CanvasView, id: NodeId) -> bool {
         view.is_node_effectively_visible(id)
             && !self.node_overrides.contains_key(&id)
-            && self
-                .options
-                .item_lod(view, id, self.lod, view.selection().nodes.contains(&id))
-                == NodeLod::Full
+            && self.options.item_lod(
+                view,
+                id,
+                self.lod,
+                view.selection().nodes.contains(&id),
+                self.node_size(view, id),
+            ) == NodeLod::Full
     }
 }

@@ -396,6 +396,10 @@ pub struct SceneSettings {
     pub collapsed_container_sizing: CollapsedContainerSizing,
     pub compact_zoom: Option<f32>,
     pub overview_zoom: Option<f32>,
+    pub compact_min_extent_px: Option<f32>,
+    pub overview_min_extent_px: Option<f32>,
+    pub zoom_measurement_policy: crate::scene::ZoomMeasurementPolicy,
+    pub edge_lod_policy: EdgeLodPolicy,
     /// Half-width of the zoom deadband around each semantic LOD threshold.
     pub lod_hysteresis: f32,
     pub keep_selected_full_lod: bool,
@@ -425,6 +429,10 @@ impl Default for SceneSettings {
             collapsed_container_sizing: CollapsedContainerSizing::default(),
             compact_zoom: None,
             overview_zoom: None,
+            compact_min_extent_px: None,
+            overview_min_extent_px: None,
+            zoom_measurement_policy: crate::scene::ZoomMeasurementPolicy::default(),
+            edge_lod_policy: EdgeLodPolicy::default(),
             lod_hysteresis: 0.0,
             keep_selected_full_lod: false,
             overscan_px: 128.0,
@@ -449,12 +457,32 @@ impl Default for SceneSettings {
 
 impl SceneSettings {
     #[must_use]
+    pub const fn with_node_min_extent_px(
+        mut self,
+        compact: Option<f32>,
+        overview: Option<f32>,
+    ) -> Self {
+        self.compact_min_extent_px = compact;
+        self.overview_min_extent_px = overview;
+        self
+    }
+
+    #[must_use]
+    pub fn resolve_lod(&self, zoom: f32) -> crate::NodeLod {
+        self.layout_options(ViewSize::default()).resolve_lod(zoom)
+    }
+
+    #[must_use]
     pub fn layout_options(self, viewport_size: ViewSize) -> RenderLayoutOptions {
         RenderLayoutOptions {
             viewport_size,
             cull_margin_px: self.overscan_px,
             compact_zoom_threshold: self.compact_zoom,
             overview_zoom_threshold: self.overview_zoom,
+            compact_min_extent_px: self.compact_min_extent_px,
+            overview_min_extent_px: self.overview_min_extent_px,
+            zoom_measurement_policy: self.zoom_measurement_policy,
+            edge_lod_policy: self.edge_lod_policy,
             lod_hysteresis: self.lod_hysteresis,
             keep_selected_full_lod: self.keep_selected_full_lod,
             include_unmeasured_offscreen: self.include_unmeasured_offscreen,
@@ -467,6 +495,55 @@ impl SceneSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum EdgeLodPolicy {
+    #[default]
+    Full,
+    SimplifyBelow {
+        simplify_zoom: f32,
+        hide_markers_below: f32,
+        hide_labels_below: f32,
+        fade_non_selected_below: f32,
+    },
+}
+
+impl EdgeLodPolicy {
+    #[must_use]
+    pub const fn adaptive() -> Self {
+        Self::SimplifyBelow {
+            simplify_zoom: 0.35,
+            hide_markers_below: 0.45,
+            hide_labels_below: 0.55,
+            fade_non_selected_below: 0.25,
+        }
+    }
+
+    pub(crate) fn hides_labels(self, zoom: f32) -> bool {
+        matches!(self, Self::SimplifyBelow { hide_labels_below, .. } if zoom < hide_labels_below)
+    }
+}
+
+/// Placement of a graph clipboard paste.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum PastePlacement {
+    StepOffset(crate::CanvasPoint),
+    AtPointerOrViewportCenter,
+}
+
+impl Default for PastePlacement {
+    fn default() -> Self {
+        Self::StepOffset(crate::DEFAULT_PASTE_OFFSET)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub struct InteractionSettings {
+    pub paste_placement: PastePlacement,
+}
+
 /// The complete input, camera, interaction, and scene policy for one canvas.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -477,6 +554,7 @@ pub struct CanvasProfile {
     pub connection: ConnectionPolicy,
     pub drop: DropPolicy,
     pub text: TextDragPolicy,
+    pub interaction: InteractionSettings,
     pub scene: SceneSettings,
 }
 
@@ -512,6 +590,7 @@ impl CanvasProfile {
                 ..DropPolicy::default()
             },
             text: TextDragPolicy::DragCardUnlessEditing,
+            interaction: InteractionSettings::default(),
             scene: SceneSettings::default(),
         }
     }

@@ -46,7 +46,7 @@ impl CanvasView {
         source: &S,
         updates: impl IntoIterator<Item = (NodeId, Option<bool>)>,
     ) -> bool {
-        self.sync_graph(source);
+        self.sync_if_cold_or_stale(source);
         let updates: FxHashMap<_, _> = updates.into_iter().collect();
         let mut changed = false;
         for (id, value) in updates {
@@ -71,7 +71,7 @@ impl CanvasView {
         source: &S,
         container: NodeId,
     ) -> bool {
-        self.sync_graph(source);
+        self.sync_if_cold_or_stale(source);
         let collapsed = self.is_container_collapsed(container);
         (collapsed
             || self
@@ -86,7 +86,7 @@ impl CanvasView {
         &mut self,
         source: &S,
     ) -> bool {
-        self.sync_graph(source);
+        self.sync_if_cold_or_stale(source);
         if self.container_fold_overrides.is_empty() {
             return false;
         }
@@ -102,7 +102,7 @@ impl CanvasView {
         container: NodeId,
         size: Option<CanvasSize>,
     ) -> bool {
-        self.sync_graph(source);
+        self.sync_if_cold_or_stale(source);
         let Some(node) = self.nodes.get(&container) else {
             return false;
         };

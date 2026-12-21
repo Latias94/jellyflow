@@ -146,6 +146,8 @@ pub enum EdgeMarkerKind {
     DiamondOpen,
     /// Stop bar perpendicular to the path.
     Bar,
+    /// Open three-pronged marker with the tines pointing toward the endpoint.
+    CrowFoot,
 }
 
 /// Controls where an edge's label anchor is resolved along or near its routed path.

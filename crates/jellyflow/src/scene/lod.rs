@@ -1,4 +1,12 @@
-use crate::{CanvasView, NodeId, ViewSize};
+use crate::{CanvasSize, CanvasView, NodeId, ViewSize};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ZoomMeasurementPolicy {
+    #[default]
+    FreezeMeasuredDuringZoom,
+    Live,
+}
 
 /// Semantic Level-of-Detail tier assigned to mounted nodes so toolkits without GPU subtree scaling
 /// (such as upstream GPUI / `gpui-kit`, `egui`, and `iced`) stay crisp and fast across zoom levels.
@@ -23,6 +31,10 @@ pub struct RenderLayoutOptions {
     pub compact_zoom_threshold: Option<f32>,
     /// Zoom below this threshold switches cards to [`NodeLod::Overview`].
     pub overview_zoom_threshold: Option<f32>,
+    pub compact_min_extent_px: Option<f32>,
+    pub overview_min_extent_px: Option<f32>,
+    pub zoom_measurement_policy: ZoomMeasurementPolicy,
+    pub edge_lod_policy: crate::profile::EdgeLodPolicy,
     pub lod_hysteresis: f32,
     pub previous_lod: Option<NodeLod>,
     pub keep_selected_full_lod: bool,
@@ -45,6 +57,10 @@ impl Default for RenderLayoutOptions {
             include_unmeasured_offscreen: false,
             compact_zoom_threshold: None,
             overview_zoom_threshold: None,
+            compact_min_extent_px: None,
+            overview_min_extent_px: None,
+            zoom_measurement_policy: ZoomMeasurementPolicy::default(),
+            edge_lod_policy: crate::profile::EdgeLodPolicy::default(),
             lod_hysteresis: 0.0,
             previous_lod: None,
             keep_selected_full_lod: false,
@@ -61,6 +77,23 @@ impl Default for RenderLayoutOptions {
 }
 
 impl RenderLayoutOptions {
+    #[must_use]
+    pub const fn with_node_min_extent_px(
+        mut self,
+        compact: Option<f32>,
+        overview: Option<f32>,
+    ) -> Self {
+        self.compact_min_extent_px = compact;
+        self.overview_min_extent_px = overview;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_zoom_measurement_policy(mut self, policy: ZoomMeasurementPolicy) -> Self {
+        self.zoom_measurement_policy = policy;
+        self
+    }
+
     #[must_use]
     pub fn with_viewport_size(mut self, viewport_size: ViewSize) -> Self {
         self.viewport_size = viewport_size;
@@ -153,16 +186,32 @@ impl RenderLayoutOptions {
         id: NodeId,
         lod: NodeLod,
         selected: bool,
+        size: Option<CanvasSize>,
     ) -> NodeLod {
         if let Some(override_lod) = view.node_lod_override(id) {
             override_lod
-        } else if self.keep_selected_full_lod
-            && lod == NodeLod::Compact
-            && (selected || self.editing_node == Some(id))
-        {
+        } else if lod == NodeLod::Overview {
+            NodeLod::Overview
+        } else if self.editing_node == Some(id) || self.keep_selected_full_lod && selected {
             NodeLod::Full
         } else {
-            lod
+            let zoom = view.viewport().zoom;
+            let below = |threshold: Option<f32>| {
+                size.is_some_and(|size| {
+                    threshold.is_some_and(|threshold| {
+                        threshold.is_finite()
+                            && threshold > 0.0
+                            && (size.width * zoom).min(size.height * zoom) < threshold
+                    })
+                })
+            };
+            if below(self.overview_min_extent_px) {
+                NodeLod::Overview
+            } else if lod == NodeLod::Full && below(self.compact_min_extent_px) {
+                NodeLod::Compact
+            } else {
+                lod
+            }
         }
     }
 }

@@ -789,6 +789,114 @@ impl ViewRect {
     }
 }
 
+/// Preferred side of a screen-space popover relative to its anchor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PopoverPlacement {
+    Top,
+    Bottom,
+    Left,
+    Right,
+    #[default]
+    AutoAroundPoint,
+}
+
+/// Place a popover inside a safe rectangle, centered on the anchor across the chosen side.
+/// An explicit side flips if it overflows and its opposite has more room.
+/// Automatic placement tries bottom, top, right, and left, prioritizing fit.
+///
+/// The returned size is limited to the safe area, and both axes are clamped. Zero-size anchors
+/// are allowed for pointer locations. Negative gaps and margins are treated as zero.
+/// Invalid geometry or an exhausted inset returns an empty rectangle.
+#[must_use]
+pub fn place_popover_in_safe_area(
+    anchor: ViewRect,
+    size: ViewSize,
+    safe: ViewRect,
+    placement: PopoverPlacement,
+    gap_px: f32,
+    margin_px: f32,
+) -> ViewRect {
+    if !safe.is_positive_finite()
+        || !size.is_positive_finite()
+        || !anchor.origin.is_finite()
+        || anchor.size.width < 0.0
+        || anchor.size.height < 0.0
+        || !anchor.right().is_finite()
+        || !anchor.bottom().is_finite()
+        || !gap_px.is_finite()
+        || !margin_px.is_finite()
+    {
+        return ViewRect::default();
+    }
+
+    let Some(area) = safe.shrink(margin_px.max(0.0)) else {
+        return ViewRect::default();
+    };
+    let size = ViewSize::new(
+        size.width.min(area.size.width),
+        size.height.min(area.size.height),
+    );
+    let (width, height) = (f64::from(size.width), f64::from(size.height));
+    let (safe_width, safe_height) = (f64::from(area.size.width), f64::from(area.size.height));
+    // Work relative to the safe area's origin to retain subpixel local extents.
+    let x = f64::from(anchor.left()) - f64::from(area.left());
+    let y = f64::from(anchor.top()) - f64::from(area.top());
+    let anchor_width = f64::from(anchor.size.width);
+    let anchor_height = f64::from(anchor.size.height);
+    let gap = f64::from(gap_px.max(0.0));
+    let centered_x = x + (anchor_width - width) * 0.5;
+    let centered_y = y + (anchor_height - height) * 0.5;
+    let above_end = y - gap;
+    let below_start = y + anchor_height + gap;
+    let left_end = x - gap;
+    let right_start = x + anchor_width + gap;
+    let fit = |available: f64, extent: f64| (available / extent).min(1.0);
+    let above = (centered_x, above_end - height, fit(above_end, height));
+    let below = (
+        centered_x,
+        below_start,
+        fit(safe_height - below_start, height),
+    );
+    let left = (left_end - width, centered_y, fit(left_end, width));
+    let right = (
+        right_start,
+        centered_y,
+        fit(safe_width - right_start, width),
+    );
+    let candidates: &[_] = match placement {
+        PopoverPlacement::Top => &[above, below],
+        PopoverPlacement::Bottom => &[below, above],
+        PopoverPlacement::Left => &[left, right],
+        PopoverPlacement::Right => &[right, left],
+        PopoverPlacement::AutoAroundPoint => &[below, above, right, left],
+    };
+    let mut best = candidates[0];
+    for &candidate in &candidates[1..] {
+        if candidate.2 > best.2 {
+            best = candidate;
+        }
+    }
+
+    let clamp = |desired: f64, origin: f32, travel: f64| {
+        let min = f64::from(origin);
+        let position = (min + desired.clamp(0.0, travel)) as f32;
+        if f64::from(position) > min + travel {
+            // Rounding up at the far edge would push the child outside.
+            position.next_down()
+        } else {
+            position
+        }
+    };
+    ViewRect::new(
+        ViewPoint::new(
+            clamp(best.0, area.left(), safe_width - width),
+            clamp(best.1, area.top(), safe_height - height),
+        ),
+        size,
+    )
+}
+
 fn representable_f32(value: f64) -> Option<f32> {
     (value.is_finite() && value >= f64::from(f32::MIN) && value <= f64::from(f32::MAX))
         .then_some(value as f32)

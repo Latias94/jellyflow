@@ -10,7 +10,7 @@ use crate::view::{CanvasView, MeasuredPort, MeasurementKind};
 use crate::viewport::ViewportTransform;
 
 use super::MiniMapPlacement;
-use super::hit::connect_handles;
+use super::hit::{active_connect_handle, connect_handles};
 use super::{
     BendHandleItem, EdgeLabelItem, EdgePaintPlan, HitPlan, MiniMapProjection,
     NodeConnectHandleItem, NodeLayoutItem, NodeLod, ReconnectKnobItem, RenderLayoutOptions,
@@ -87,10 +87,24 @@ impl MountPlan {
     }
 }
 
+/// Work represented by a completed frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FrameStats {
+    /// Backdrop and foreground cards attached to the scene.
+    pub mounted_nodes: usize,
+    /// Authored edge candidates and visible derived branches.
+    pub visible_edges: usize,
+    /// Authored and derived edges with a paintable route in this frame.
+    pub routed_edges: usize,
+    pub lod: NodeLod,
+}
+
 /// Phase B. Post-measurement geometry and the corresponding paint and input plans.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct FramePlan {
+    pub stats: FrameStats,
     /// This frame's accepted measurements changed canonical geometry.
     pub geometry_measured: bool,
     pub viewport: ViewportTransform,
@@ -109,6 +123,8 @@ pub struct FramePlan {
     /// Parent handles for selected derived branches, in logical screen pixels.
     pub branch_reconnect_knobs: Vec<(NodeId, crate::ViewPoint)>,
     pub connect_handles: Vec<NodeConnectHandleItem>,
+    /// Source affordance for a wire drawn from a node side.
+    pub active_connect_handle: Option<NodeConnectHandleItem>,
     pub edge_labels: Vec<EdgeLabelItem>,
     pub selection_screen_bounds: Option<ViewRect>,
     pub hovered_node_rect: Option<(NodeId, ViewRect)>,
@@ -118,6 +134,11 @@ pub struct FramePlan {
 }
 
 impl FramePlan {
+    #[must_use]
+    pub const fn stats(&self) -> FrameStats {
+        self.stats
+    }
+
     /// Right-align hover chrome above the card, leaving a four-pixel gap.
     #[must_use]
     pub fn place_node_hover_chrome(
@@ -355,8 +376,22 @@ impl CanvasView {
             &presentation,
             &layout.visible_edges,
             viewport_rect(options.viewport_size).to_canvas_rect(self.viewport),
+            options.edge_lod_policy,
         );
         let handles = connect_handles(self, source, policy, profile, &layout, &presentation);
+        let active_connect_handle = active_connect_handle(profile, layout.viewport, &presentation);
+        let routed_branches = edge_plan
+            .resting_edges
+            .iter()
+            .chain(&edge_plan.elevated_edges)
+            .filter(|item| matches!(item.view_edge, crate::ViewEdgeId::Structural(_)))
+            .count();
+        let stats = FrameStats {
+            mounted_nodes: layout.foreground_nodes.len() + layout.backdrop_nodes.len(),
+            visible_edges: layout.visible_edges.len() + routed_branches,
+            routed_edges: edge_plan.resting_edges.len() + edge_plan.elevated_edges.len(),
+            lod: layout.lod,
+        };
         let hit_plan = HitPlan::build(
             live,
             options,
@@ -378,6 +413,7 @@ impl CanvasView {
                 .map(|rect| (id, rect))
         });
         FramePlan {
+            stats,
             geometry_measured: false,
             viewport: layout.viewport,
             viewport_size: layout.viewport_size,
@@ -394,6 +430,7 @@ impl CanvasView {
             reconnect_knobs: layout.reconnect_knobs,
             branch_reconnect_knobs: hit_plan.branch_handles().to_vec(),
             connect_handles: handles,
+            active_connect_handle,
             edge_labels: layout.edge_labels,
             selection_screen_bounds: layout.selection_screen_bounds,
             hovered_node_rect,
