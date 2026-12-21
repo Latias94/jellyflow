@@ -158,7 +158,7 @@ pub enum EmptyWireDropPolicy {
     Disconnect,
 }
 
-/// How node perimeter connect handles choose their endpoint [`EdgeAnchor`].
+/// How node perimeter connect handles choose their endpoint [`crate::EdgeAnchor`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NodeConnectAnchorMode {
@@ -166,7 +166,7 @@ pub enum NodeConnectAnchorMode {
     /// edge kinds. Prevents backward hairpin U-turns when mindmap or knowledge nodes move.
     #[default]
     AutoByKind,
-    /// Always use [`EdgeAnchor::Floating`] (`NearestSide`) on node perimeter connect handles.
+    /// Always use [`crate::EdgeAnchor::Floating`] (`NearestSide`) on node perimeter connect handles.
     FloatingNearestSide,
     /// Always pin the clicked side (`EdgeAnchor::side(side)`), matching strict flowchart editors.
     PinHandleSide,
