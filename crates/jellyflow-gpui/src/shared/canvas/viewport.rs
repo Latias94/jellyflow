@@ -157,6 +157,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let mut engine = self.engine.borrow_mut();
         engine.sync(self.source.read(cx));
         engine.save_bookmark(name);
+        drop(engine);
         cx.notify();
     }
 
@@ -222,6 +223,108 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     pub fn minimap_window_bounds(&self) -> Option<Bounds<Pixels>> {
         self.minimap_bounds()
             .map(|rect| self.view_rect_to_window(rect))
+    }
+
+    /// Places a popover by the live node rectangle inside the unobstructed safe area.
+    #[must_use]
+    pub fn place_popover_for_node(
+        &self,
+        node: NodeId,
+        size: ViewSize,
+        placement: jellyflow::PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+    ) -> Option<ViewRect> {
+        let engine = self.engine.borrow();
+        if !engine.view().is_node_effectively_visible(node) {
+            return None;
+        }
+        let presentation = engine.presentation(&*self.pick_source.borrow());
+        let anchor = engine
+            .view()
+            .effective_node_rect(node, &presentation)?
+            .to_view_rect(engine.viewport())?;
+        drop(engine);
+        Some(self.place_popover(anchor, size, placement, gap_px, margin_px))
+    }
+
+    /// Places a popover around a canvas-local logical pixel point.
+    #[must_use]
+    pub fn place_popover_at_point(
+        &self,
+        point: ViewPoint,
+        size: ViewSize,
+        placement: jellyflow::PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+    ) -> ViewRect {
+        self.place_popover(
+            ViewRect::new(point, ViewSize::default()),
+            size,
+            placement,
+            gap_px,
+            margin_px,
+        )
+    }
+
+    fn place_popover(
+        &self,
+        anchor: ViewRect,
+        size: ViewSize,
+        placement: jellyflow::PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+    ) -> ViewRect {
+        let Some(safe) = self.safe_insets().inset_rect(self.viewport_size()) else {
+            return ViewRect::default();
+        };
+        let place = |area| {
+            jellyflow::place_popover_in_safe_area(anchor, size, area, placement, gap_px, margin_px)
+        };
+        let preferred = place(safe);
+        let Some(panel) = self
+            .minimap_bounds()
+            .and_then(|panel| panel.intersect(safe))
+            .filter(|panel| panel.intersects(preferred))
+        else {
+            return preferred;
+        };
+        let strips = [
+            ViewRect::new(
+                safe.origin,
+                ViewSize::new(panel.left() - safe.left(), safe.size.height),
+            ),
+            ViewRect::new(
+                ViewPoint::new(panel.right(), safe.top()),
+                ViewSize::new(safe.right() - panel.right(), safe.size.height),
+            ),
+            ViewRect::new(
+                safe.origin,
+                ViewSize::new(safe.size.width, panel.top() - safe.top()),
+            ),
+            ViewRect::new(
+                ViewPoint::new(safe.left(), panel.bottom()),
+                ViewSize::new(safe.size.width, safe.bottom() - panel.bottom()),
+            ),
+        ];
+        strips
+            .into_iter()
+            .map(place)
+            .filter(|rect| rect.is_positive_finite())
+            .max_by(|left, right| {
+                let area =
+                    |rect: &ViewRect| f64::from(rect.size.width) * f64::from(rect.size.height);
+                area(left).total_cmp(&area(right)).then_with(|| {
+                    let distance = |rect: &ViewRect| rect.origin.distance_to(preferred.origin);
+                    distance(right).total_cmp(&distance(left))
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn is_minimap_dragging(&self) -> bool {
+        self.engine.borrow().is_minimap_dragging()
     }
 
     #[must_use]
@@ -680,16 +783,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.publish_pending_events(cx);
         let (result, effects) = {
             let mut engine = self.engine.borrow_mut();
-            let previous_root = engine.view().focus_root();
-            let (result, mut effects) = update(&mut engine, self.source.read(cx))?;
-            let root = engine.view().focus_root();
-            if root != previous_root {
-                effects.events.push(CanvasEvent::FocusRootChanged {
-                    root,
-                    origin: ChangeOrigin::Programmatic,
-                });
-            }
-            (result, effects)
+            update(&mut engine, self.source.read(cx))?
         };
         self.apply_effects(effects, window, cx);
         cx.notify();
@@ -847,7 +941,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         }
     }
 
-    pub fn toggle_collapse(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_view_collapsed(
+        &mut self,
+        node: NodeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.update_branch_fold(node, window, cx, |engine, source| {
             engine.toggle_view_collapsed(source, node)
         });
@@ -1121,12 +1220,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                         }
                         canvas.viewport_settle_task = None;
                         let engine = canvas.engine.borrow();
-                        if let Some(settled) = canvas.viewport_settle.on_timer_elapsed(
+                        let settled = canvas.viewport_settle.on_timer_elapsed(
                             engine.viewport(),
                             canvas.viewport_size(),
                             engine.lod(),
                             engine.is_viewport_moving(),
-                        ) {
+                        );
+                        drop(engine);
+                        if let Some(settled) = settled {
                             Self::emit_viewport_settled(settled, cx);
                             cx.notify();
                         }

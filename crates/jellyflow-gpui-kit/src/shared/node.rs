@@ -18,7 +18,7 @@ use jellyflow::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-pub use jellyflow::{CanvasPaintLayer, StrokeCap};
+pub use jellyflow::{CanvasPaintLayer, ExternalDragPayload, StrokeCap};
 
 /// Frame context passed to a [`CanvasLayerPainter`] during painting.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,8 +43,10 @@ impl CanvasPaintContext {
     /// Register it again on each paint. The last registration for an ID wins.
     pub fn register_host_part(&self, id: HostPartId, rect: Bounds<Pixels>) {
         let visual = local_rect(self.bounds.origin, rect);
-        let hit = clipped_hit_rect(visual, self.hit_clip, self.min_hit_size);
-        self.hits.borrow_mut().push_host_part(id, hit, self.layer);
+        let (hit, minimum) = jellyflow::clip_hit_rect(visual, self.hit_clip, self.min_hit_size);
+        self.hits
+            .borrow_mut()
+            .push_host_part_with_min_hit(id, hit, self.layer, minimum);
     }
 
     /// Live hull including this frame's drag, resize and layout previews.
@@ -172,35 +174,6 @@ pub(crate) fn local_rect(origin: Point<Pixels>, rect: Bounds<Pixels>) -> ViewRec
     )
 }
 
-pub(crate) fn clipped_hit_rect(visual: ViewRect, clip: ViewRect, minimum: ViewSize) -> ViewRect {
-    // Empty registrations remove any earlier hit for the same part or adornment.
-    if !visual.intersects(clip) {
-        return ViewRect::default();
-    }
-    let bounds = visual.expand_to_min_size(minimum);
-    let left = bounds.origin.x.max(clip.origin.x);
-    let top = bounds.origin.y.max(clip.origin.y);
-    let right = (bounds.origin.x + bounds.size.width).min(clip.origin.x + clip.size.width);
-    let bottom = (bounds.origin.y + bounds.size.height).min(clip.origin.y + clip.size.height);
-    ViewRect::new(
-        ViewPoint::new(left, top),
-        ViewSize::new(right - left, bottom - top),
-    )
-}
-
-#[test]
-fn host_part_and_adornment_hit_expansion_requires_visible_ink_and_stays_clipped() {
-    let rect = |x, y, w, h| ViewRect::new(ViewPoint::new(x, y), ViewSize::new(w, h));
-    let clip = rect(0., 5., 100., 80.);
-    let hit = |x, y| clipped_hit_rect(rect(x, y, 4., 4.), clip, ViewSize::new(32., 32.));
-    assert_eq!(hit(-8., 20.), ViewRect::default());
-    assert_eq!(hit(-4., 20.), ViewRect::default());
-    assert_eq!(hit(20., 0.), ViewRect::default());
-    assert_eq!(hit(-2., 3.), rect(0., 5., 16., 16.));
-    assert_eq!(hit(98., 83.), rect(84., 69., 16., 16.));
-    assert_eq!(hit(48., 38.), rect(34., 24., 32., 32.));
-}
-
 /// Paints each layer inside the canvas clip using the current frame's transform.
 pub type CanvasLayerPainter<S> = Rc<dyn Fn(&Entity<S>, &CanvasPaintContext, &mut Window, &mut App)>;
 
@@ -274,6 +247,10 @@ pub struct NodeRenderContext {
     /// `true` while the camera is actively panning, animating, or inside a brief wheel/pinch/resize
     /// settle window so heavy cards can defer high-res thumbnails or expensive relayouts.
     pub is_viewport_moving: bool,
+    is_zooming: bool,
+    is_panning: bool,
+    settled_zoom: f32,
+    zoom_scale_ratio: f32,
     pub drop_intent: Option<DropIntent>,
     /// Populated while the user is dragging or arming a connection wire anywhere on the canvas.
     pub active_connection: Option<ConnectionPreview>,
@@ -288,6 +265,19 @@ pub struct NodeRenderContext {
     press_over_child: Rc<Cell<bool>>,
     input_regions: InputRegions,
     editing: bool,
+}
+
+pub(crate) struct NodeRenderInputs<'a> {
+    pub viewport: ViewportTransform,
+    pub presentation: &'a jellyflow::InteractionPresentation,
+    pub selected_count: usize,
+    pub viewport_settle_pending: bool,
+    pub port_compat: Rc<FxHashMap<PortId, bool>>,
+    pub port_recorder: PortRecorder,
+    pub selection_highlight: Hsla,
+    pub press_over_child: Rc<Cell<bool>>,
+    pub input_regions: InputRegions,
+    pub editing_node: Option<NodeId>,
 }
 
 impl NodeRenderContext {
@@ -312,36 +302,43 @@ impl NodeRenderContext {
         self.is_connection_target
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        item: NodeLayoutItem,
-        viewport: ViewportTransform,
-        selected_count: usize,
-        is_dragged: bool,
-        is_drag_root: bool,
-        is_viewport_moving: bool,
-        drop_intent: Option<DropIntent>,
-        active_connection: Option<ConnectionPreview>,
-        hovered_connect_side: Option<HandlePosition>,
-        hovered_port: Option<PortId>,
-        port_compat: Rc<FxHashMap<PortId, bool>>,
-        port_recorder: PortRecorder,
-        selection_highlight: Hsla,
-        press_over_child: Rc<Cell<bool>>,
-        input_regions: InputRegions,
-        editing: bool,
-    ) -> Self {
+    pub(crate) fn new(item: NodeLayoutItem, inputs: NodeRenderInputs<'_>) -> Self {
+        let NodeRenderInputs {
+            viewport,
+            presentation,
+            selected_count,
+            viewport_settle_pending,
+            port_compat,
+            port_recorder,
+            selection_highlight,
+            press_over_child,
+            input_regions,
+            editing_node,
+        } = inputs;
+        let active_connection = presentation.connection_preview.clone();
         Self {
             item,
             zoom: viewport.zoom,
             viewport,
             selected_count,
-            is_dragged,
-            is_drag_root,
-            is_viewport_moving,
-            drop_intent,
-            hovered_connect_side,
-            hovered_port,
+            is_dragged: presentation.dragging_nodes.contains(&item.id),
+            is_drag_root: presentation.drag_roots.contains(&item.id),
+            is_viewport_moving: presentation.is_viewport_moving || viewport_settle_pending,
+            is_zooming: presentation.is_zooming(),
+            is_panning: presentation.is_panning(),
+            settled_zoom: presentation.settled_zoom(),
+            zoom_scale_ratio: presentation.zoom_scale_ratio(),
+            drop_intent: presentation
+                .drop_preview
+                .filter(|drop| drop.target_node == Some(item.id))
+                .map(|drop| drop.intent),
+            hovered_connect_side: match presentation.hovered_target {
+                jellyflow::HitTarget::Connect(node, side) if node == item.id => Some(side),
+                _ => None,
+            },
+            hovered_port: presentation
+                .hovered_port
+                .filter(|_| presentation.hovered_node == Some(item.id)),
             is_connection_target: active_connection
                 .as_ref()
                 .and_then(|c| c.target.as_ref())
@@ -352,8 +349,89 @@ impl NodeRenderContext {
             selection_highlight,
             press_over_child,
             input_regions,
-            editing,
+            editing: editing_node == Some(item.id),
         }
+    }
+
+    #[must_use]
+    pub const fn lod(&self) -> NodeLod {
+        self.item.lod
+    }
+
+    #[must_use]
+    pub const fn is_zooming(&self) -> bool {
+        self.is_zooming
+    }
+
+    #[must_use]
+    pub const fn is_panning(&self) -> bool {
+        self.is_panning
+    }
+
+    #[must_use]
+    pub const fn is_viewport_moving(&self) -> bool {
+        self.is_viewport_moving
+    }
+
+    #[must_use]
+    pub const fn settled_zoom(&self) -> f32 {
+        self.settled_zoom
+    }
+
+    #[must_use]
+    pub const fn zoom_scale_ratio(&self) -> f32 {
+        self.zoom_scale_ratio
+    }
+
+    #[must_use]
+    pub fn is_measuring_canonical(&self) -> bool {
+        self.item.accepts_canonical_measurement()
+    }
+
+    #[must_use]
+    pub fn scale_px(&self, canvas_px: f32) -> f32 {
+        canvas_px * self.zoom
+    }
+
+    #[must_use]
+    pub fn scale_clamped(&self, canvas_px: f32, min_px: f32, max_px: f32) -> f32 {
+        let minimum = if min_px.is_finite() {
+            min_px.max(0.0)
+        } else {
+            0.0
+        };
+        let maximum = if max_px.is_finite() {
+            max_px.max(minimum)
+        } else {
+            f32::MAX
+        };
+        self.scale_px(canvas_px).max(minimum).min(maximum)
+    }
+
+    /// Scales typographic points (4/3 logical pixels per point) within screen-space limits.
+    #[must_use]
+    pub fn font_px(&self, base_pt: f32, min_px: f32, max_px: f32) -> f32 {
+        self.scale_clamped(base_pt * (4.0 / 3.0), min_px, max_px)
+    }
+
+    /// Rounds zoom to the nearest positive step; invalid steps leave zoom unchanged.
+    #[must_use]
+    pub fn quantized_zoom(&self, step: f32) -> f32 {
+        if step.is_finite() && step > 0.0 {
+            ((f64::from(self.zoom) / f64::from(step)).round().max(1.0) * f64::from(step)) as f32
+        } else {
+            self.zoom
+        }
+    }
+
+    #[must_use]
+    pub fn fits_screen_px(&self, min_w: f32, min_h: f32) -> bool {
+        self.item.screen_size.width >= min_w && self.item.screen_size.height >= min_h
+    }
+
+    #[must_use]
+    pub const fn selected_count(&self) -> usize {
+        self.selected_count
     }
 
     #[must_use]
@@ -754,8 +832,11 @@ pub struct EdgeHalo {
 
 impl EdgeHalo {
     #[must_use]
-    pub const fn new(color: Hsla, width_px: f32) -> Self {
-        Self { color, width_px }
+    pub const fn new(color: Hsla) -> Self {
+        Self {
+            color,
+            width_px: 5.5,
+        }
     }
 
     #[must_use]
@@ -777,17 +858,17 @@ impl EdgeHalo {
 pub struct EdgeStyle {
     /// Alpha multiplier for the entire wire, including halos and markers (default 1.0).
     pub opacity: f32,
-    /// Overrides the primary stroke color (or source-end color when `target_color` is set).
-    pub stroke_color: Option<Hsla>,
+    /// Overrides the primary stroke color, or the source end of a gradient.
+    pub color: Option<Hsla>,
     /// Optional target-end color for smooth source→target type-cast gradients.
-    pub target_color: Option<Hsla>,
+    pub gradient_end_color: Option<Hsla>,
     /// Overrides the base stroke width in screen pixels at zoom 1.0.
-    pub stroke_width: Option<f32>,
+    pub width: Option<f32>,
     /// A positive target width enables a tapered ribbon.
     pub end_width: Option<f32>,
-    /// Inherit state highlighting, suppress it, or supply a custom halo.
-    pub halo: Option<Option<EdgeHalo>>,
-    pub line_cap: Option<StrokeCap>,
+    /// Custom halo; zero width suppresses the role's default halo.
+    pub halo: Option<EdgeHalo>,
+    pub cap: StrokeCap,
     pub source_marker: Option<EdgeMarkerKind>,
     pub target_marker: Option<EdgeMarkerKind>,
     pub marker_scale: Option<f32>,
@@ -800,26 +881,26 @@ pub struct EdgeStyle {
     pub source_backoff_px: f32,
     /// Distance to trim along the path from its target, in logical pixels.
     pub target_backoff_px: f32,
-    /// `Some(Some((dash_px, gap_px)))` forces dashed, `Some(None)` forces solid, `None` keeps default.
-    pub dash: Option<Option<(f32, f32)>>,
+    /// Explicit dash and gap lengths. A zero pattern forces a solid stroke.
+    pub dash_pattern: Option<(f32, f32)>,
     /// Clear the stroke under measured labels, with extra space in logical pixels.
     pub label_knockout_padding_px: Option<f32>,
     /// Enables smooth marching-dash flow animation along the wire.
     pub animated: bool,
     /// Flow animation speed in screen pixels per second (default `36.0`).
-    pub animation_speed_px_per_sec: f32,
+    pub speed: f32,
 }
 
 impl Default for EdgeStyle {
     fn default() -> Self {
         Self {
             opacity: 1.0,
-            stroke_color: None,
-            target_color: None,
-            stroke_width: None,
+            color: None,
+            gradient_end_color: None,
+            width: None,
             end_width: None,
             halo: None,
-            line_cap: None,
+            cap: StrokeCap::Round,
             source_marker: None,
             target_marker: None,
             marker_scale: None,
@@ -828,10 +909,10 @@ impl Default for EdgeStyle {
             target_marker_color: None,
             source_backoff_px: 0.0,
             target_backoff_px: 0.0,
-            dash: None,
+            dash_pattern: None,
             label_knockout_padding_px: None,
             animated: false,
-            animation_speed_px_per_sec: 36.0,
+            speed: 36.0,
         }
     }
 }
@@ -853,20 +934,20 @@ impl EdgeStyle {
 
     #[must_use]
     pub const fn with_taper(mut self, start_width_px: f32, end_width_px: f32) -> Self {
-        self.stroke_width = Some(start_width_px);
+        self.width = Some(start_width_px);
         self.end_width = Some(end_width_px);
         self
     }
 
     #[must_use]
-    pub const fn with_halo(mut self, color: Hsla, width_px: f32) -> Self {
-        self.halo = Some(Some(EdgeHalo::new(color, width_px)));
+    pub const fn with_halo(mut self, halo: EdgeHalo) -> Self {
+        self.halo = Some(halo);
         self
     }
 
     #[must_use]
     pub const fn without_halo(mut self) -> Self {
-        self.halo = Some(None);
+        self.halo = Some(EdgeHalo::new(Hsla::transparent_black()).with_width(0.0));
         self
     }
 
@@ -878,8 +959,8 @@ impl EdgeStyle {
     }
 
     #[must_use]
-    pub const fn with_line_cap(mut self, value: StrokeCap) -> Self {
-        self.line_cap = Some(value);
+    pub const fn with_cap(mut self, value: StrokeCap) -> Self {
+        self.cap = value;
         self
     }
 
@@ -921,39 +1002,44 @@ impl EdgeStyle {
 
     #[must_use]
     pub const fn with_color(mut self, color: Hsla) -> Self {
-        self.stroke_color = Some(color);
+        self.color = Some(color);
         self
     }
 
     #[must_use]
     pub const fn with_gradient(mut self, source_color: Hsla, target_color: Hsla) -> Self {
-        self.stroke_color = Some(source_color);
-        self.target_color = Some(target_color);
+        self.color = Some(source_color);
+        self.gradient_end_color = Some(target_color);
         self
     }
 
     #[must_use]
     pub const fn with_width(mut self, width_px: f32) -> Self {
-        self.stroke_width = Some(width_px);
+        self.width = Some(width_px);
         self
     }
 
     #[must_use]
-    pub const fn with_dash(mut self, dash_px: f32, gap_px: f32) -> Self {
-        self.dash = Some(Some((dash_px, gap_px)));
+    pub const fn with_dashed(mut self, dash_px: f32, gap_px: f32) -> Self {
+        self.dash_pattern = Some((dash_px, gap_px));
         self
     }
 
     #[must_use]
     pub const fn with_solid(mut self) -> Self {
-        self.dash = Some(None);
+        self.dash_pattern = Some((0.0, 0.0));
         self
     }
 
     #[must_use]
-    pub const fn with_animated(mut self, speed_px_per_sec: f32) -> Self {
-        self.animated = true;
-        self.animation_speed_px_per_sec = speed_px_per_sec;
+    pub const fn with_animated(mut self, animated: bool) -> Self {
+        self.animated = animated;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_speed(mut self, speed_px_per_sec: f32) -> Self {
+        self.speed = speed_px_per_sec;
         self
     }
 }
@@ -1093,41 +1179,6 @@ where
     F: Fn(&Entity<S>, &MiniMapNodeTarget, &App) -> MiniMapNodeStyle + 'static,
 {
     Rc::new(resolve)
-}
-
-/// Cross-pane GPUI drag payload recognized natively by [`crate::FlowCanvas`].
-///
-/// Any sibling GPUI pane (for example, a document reader or outline tree) can attach
-/// `.on_drag(ExternalDragPayload::new(...), ...)` to draggable blocks. Dragging over a
-/// [`crate::FlowCanvas`] dispatches [`jellyflow::ExternalDragInput`], displays
-/// live semantic drop previews (`InsertSibling`, `AsChild`, `MergeInto`, `SpliceEdge`,
-/// `InsideContainer`, `Canvas`), and emits [`crate::FlowCanvasEvent::ExternalDrop`] only
-/// when the drop handler leaves the request unhandled.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ExternalDragPayload {
-    pub id: String,
-    pub title: String,
-    pub body: String,
-    pub source_ref: Option<String>,
-}
-
-impl ExternalDragPayload {
-    #[must_use]
-    pub fn new(id: impl Into<String>, title: impl Into<String>, body: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            title: title.into(),
-            body: body.into(),
-            source_ref: None,
-        }
-    }
-
-    #[must_use]
-    pub fn with_source_ref(mut self, source_ref: impl Into<String>) -> Self {
-        self.source_ref = Some(source_ref.into());
-        self
-    }
 }
 
 /// Viewport-aware LRU cache for stateful GPUI card views (`Entity<V>`).

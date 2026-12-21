@@ -12,6 +12,8 @@ use jellyflow::{
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
+mod wave23;
+
 type Canvas = FlowCanvas<GraphStore>;
 
 fn card(x: f32, y: f32) -> Node<()> {

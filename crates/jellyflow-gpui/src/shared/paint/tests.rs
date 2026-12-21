@@ -1,4 +1,4 @@
-use super::edges::{StrokeState, default_edge_width, fork_path, paint_fork_trunks, styled_wire};
+use super::edges::{StrokeState, fork_path, paint_fork_trunks, styled_wire};
 use super::grid::vignette_panels;
 use super::stroke::{
     add_outline, gradient_bands, joint_backing, ribbon_builder, screen_length, screen_segments,
@@ -47,6 +47,68 @@ fn signed_area(points: &[ViewPoint]) -> f32 {
         .map(|(a, b)| a.x * b.y - a.y * b.x)
         .sum::<f32>()
         * 0.5
+}
+
+#[test]
+fn paint_path_commands_emits_fill_solid_stroke_and_dash_geometry() {
+    use crate::{CanvasPaintContext, CanvasPaintLayer};
+    use jellyflow::{CanvasEngine, CanvasProfile, FrameHits, Graph};
+    use std::{cell::RefCell, rc::Rc};
+
+    let graph: Graph = Graph::new();
+    let mut engine = CanvasEngine::new(CanvasProfile::default());
+    let viewport_size = ViewSize::new(700., 480.);
+    let mount = engine.begin_frame(&graph, viewport_size);
+    let frame = engine.finish_frame(&graph, mount, []);
+    let bounds = Bounds::new(pt(30., 40.), size(px(700.), px(480.)));
+    let context = CanvasPaintContext {
+        viewport: frame.viewport,
+        lod: frame.stats().lod,
+        frame: Rc::new(frame),
+        hits: Rc::new(RefCell::new(FrameHits::default())),
+        min_hit_size: ViewSize::default(),
+        hit_clip: ViewRect::new(ViewPoint::default(), viewport_size),
+        layer: CanvasPaintLayer::AboveForeground,
+        bounds,
+        viewport_size,
+        visible_canvas: None,
+    };
+    let commands = [
+        PathCommand::MoveTo(CanvasPoint::new(80., 90.)),
+        PathCommand::LineTo(CanvasPoint::new(380., 90.)),
+        PathCommand::LineTo(CanvasPoint::new(380., 190.)),
+        PathCommand::LineTo(CanvasPoint::new(80., 190.)),
+        PathCommand::LineTo(CanvasPoint::new(80., 90.)),
+    ];
+    let fill = hsla(0.3, 0.8, 0.45, 1.);
+    let stroke = hsla(0.6, 0.8, 0.45, 1.);
+    let render = |dash| {
+        let mut output = Vec::new();
+        context.for_each_command_path(
+            &commands,
+            Some(fill),
+            Some((stroke, 2.)),
+            dash,
+            |path, color| {
+                let painted = PaintedPath::new(path, 1., ContentMask { bounds }, color.into());
+                let mut paints = Vec::new();
+                let mut curves = Vec::new();
+                painted.append_to(&mut paints, &mut curves, &mut Vec::new());
+                assert!(painted.tile_count() > 0 && !curves.is_empty());
+                assert_eq!(paints[0].color, color.into());
+                output.push((color, curves.len()));
+            },
+        );
+        output
+    };
+    let solid = render(None);
+    let dashed = render(Some((8., 6.)));
+    assert_eq!([solid[0].0, solid[1].0], [fill, stroke]);
+    assert_eq!(dashed.len(), 2);
+    assert_eq!(dashed[0], solid[0]);
+    assert_eq!(dashed[1].0, stroke);
+    assert!(dashed[1].1 > solid[1].1);
+    assert_eq!(render(Some((0., 6.))), solid);
 }
 
 #[test]
@@ -244,7 +306,7 @@ fn invalid_end_widths_disable_taper_and_opacities_stay_finite() {
     for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0., -2.] {
         let style = EdgeStyle::default().with_taper(4., invalid);
         assert_eq!(positive(style.end_width), None);
-        assert_eq!(positive(style.stroke_width), Some(4.));
+        assert_eq!(positive(style.width), Some(4.));
         assert!((0.0..=1.0).contains(&opacity(invalid)));
     }
 }
@@ -277,7 +339,6 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
         &plan,
         &appearance,
         1.,
-        2.,
         |item| {
             EdgeStyle::default()
                 .with_color(if item.root_branch == Some(upper) {
@@ -293,7 +354,7 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
             } else {
                 (green, 3.)
             };
-            assert_eq!((color, width), (expected.0, expected.1 * 1.15));
+            assert_eq!((color, width), (expected.0, expected.1 * 1.12));
             painted.extend_from_slice(trunks);
         },
     );
@@ -312,7 +373,6 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
         &plan,
         &appearance,
         1.,
-        2.,
         |item| {
             let color = if item.root_branch == Some(upper) {
                 green
@@ -326,7 +386,7 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
         |trunks, color, width| {
             groups += 1;
             assert_eq!(trunks.len(), 3);
-            assert_eq!(width, 6. * 1.15);
+            assert_eq!(width, 6. * 1.12);
             if trunks[0].parent == root {
                 let mut expected = appearance.theme.edge_structural;
                 expected.a *= appearance.chrome.dimmed_edge_opacity;
@@ -439,7 +499,6 @@ fn mixed_siblings_cannot_recolor_or_narrow_the_fork() {
             &plan,
             &CanvasAppearance::default(),
             1.,
-            2.,
             |item| {
                 if item.has_fork_trunk {
                     EdgeStyle::default().with_color(green).with_width(5.)
@@ -450,7 +509,7 @@ fn mixed_siblings_cannot_recolor_or_narrow_the_fork() {
                 }
             },
             |trunks, color, width| {
-                assert_eq!((color, width), (green, 5. * 1.15));
+                assert_eq!((color, width), (green, 5. * 1.12));
                 painted += trunks.len();
             },
         );
@@ -465,7 +524,15 @@ fn summary_stroke_uses_structural_feedback_and_dims_custom_halos() {
     let item = &mut plan.summary_brackets[0];
     let appearance = CanvasAppearance::default();
     let stroke = |item: &SummaryBracketPaintItem, style| {
-        styled_wire(StrokeState::bracket(item), style, &appearance, 1., 2., 0.).0
+        styled_wire(
+            StrokeState::bracket(item),
+            style,
+            &appearance,
+            1.,
+            false,
+            0.,
+        )
+        .0
     };
     let resting = stroke(item, EdgeStyle::default());
     assert_eq!(resting.color, appearance.theme.edge_structural);
@@ -475,16 +542,16 @@ fn summary_stroke_uses_structural_feedback_and_dims_custom_halos() {
     let style = EdgeStyle::default()
         .with_color(ink)
         .with_width(4.)
-        .with_dash(6., 3.)
-        .with_halo(ink, 4.)
-        .with_line_cap(StrokeCap::Square);
+        .with_dashed(6., 3.)
+        .with_halo(crate::EdgeHalo::new(ink).with_width(4.))
+        .with_cap(StrokeCap::Square);
     let dim = stroke(item, style);
     let alpha = ink.a * appearance.chrome.dimmed_edge_opacity;
     assert_eq!(dim.color, Hsla { a: alpha, ..ink });
-    assert_eq!(dim.width, 4. * 0.85);
+    assert_eq!(dim.width, 4. * 0.9);
     assert_eq!(dim.dash, Some((6., 3.)));
-    assert_eq!(dim.style.halo.flatten().unwrap().color.a, alpha);
-    assert_eq!(dim.style.line_cap, Some(StrokeCap::Square));
+    assert_eq!(dim.style.halo.unwrap().color.a, alpha);
+    assert_eq!(dim.style.cap, StrokeCap::Square);
     item.hovered = true;
     let hover = stroke(item, EdgeStyle::default());
     assert_eq!(hover.color, appearance.theme.edge_hover);
@@ -525,11 +592,11 @@ fn tapered_underline_floating_and_summary_geometry_at_three_zooms() {
             EdgeStyle::default().with_taper(6., 1.8),
             &CanvasAppearance::default(),
             zoom,
-            2.,
+            false,
             0.,
         );
-        assert!((wire.width - 6. * zoom.sqrt() * 1.15).abs() < 1e-4);
-        assert!((wire.end_width.unwrap() - 1.8 * zoom.sqrt() * 1.15).abs() < 1e-4);
+        assert!((wire.width - (6. * zoom.sqrt()).max(1.) * 1.12).abs() < 1e-4);
+        assert!((wire.end_width.unwrap() - (1.8 * zoom.sqrt()).max(1.) * 1.12).abs() < 1e-4);
         for path in [&underline.path, &floating.path, &bracket.path] {
             assert!(path.is_finite());
             let segments = screen_segments(viewport, path).unwrap();
@@ -600,8 +667,6 @@ fn invalid_defaults_and_extreme_tapers_produce_finite_ribbons() {
     let zoom = 4.;
     for invalid in [f32::NAN, f32::INFINITY, -1., 0.] {
         let appearance = CanvasAppearance::default().with_edge_stroke_width(invalid);
-        let base = default_edge_width(&appearance, zoom);
-        assert_eq!(base, 4.);
         for style in [
             EdgeStyle::default(),
             EdgeStyle::default().with_taper(f32::MAX, f32::MAX),
@@ -611,7 +676,7 @@ fn invalid_defaults_and_extreme_tapers_produce_finite_ribbons() {
                 style,
                 &appearance,
                 zoom,
-                base,
+                false,
                 0.,
             );
             assert!(wire.width > 0. && wire.width <= MAX_STROKE_WIDTH_PX);
@@ -693,10 +758,11 @@ fn extreme_halos_and_dashes_are_bounded_and_follow_the_shaft() {
     for width in [1_000_000., f32::MAX] {
         let style = EdgeStyle::default()
             .with_width(220.)
-            .with_dash(1., 1.)
-            .with_animated(3.)
-            .with_halo(appearance.theme.edge_structural, width);
-        let (wire, _) = styled_wire(StrokeState::default(), style, &appearance, 1., 2., 1.);
+            .with_dashed(1., 1.)
+            .with_animated(true)
+            .with_speed(3.)
+            .with_halo(crate::EdgeHalo::new(appearance.theme.edge_structural).with_width(width));
+        let (wire, _) = styled_wire(StrokeState::default(), style, &appearance, 1., false, 1.);
         assert_eq!(wire.width, 220.);
         let extra = wire.halo().unwrap().width_px;
         assert_eq!(extra, MAX_HALO_WIDTH_PX);
@@ -752,11 +818,12 @@ fn knockout_keeps_absolute_dash_phase_gradient_and_taper_across_holes() {
             .with_source_marker(EdgeMarkerKind::Circle)
             .with_target_marker(EdgeMarkerKind::ArrowClosed)
             .with_endpoint_backoff(6., 4.)
-            .with_dash(6., 4.)
-            .with_animated(2.),
+            .with_dashed(6., 4.)
+            .with_animated(true)
+            .with_speed(2.),
         &CanvasAppearance::default(),
         1.,
-        2.,
+        false,
         1.,
     );
     assert!(animated);
@@ -838,23 +905,34 @@ fn animation_requires_visible_stroke_gradient_or_halo() {
             style,
             &CanvasAppearance::default(),
             1.,
-            2.,
+            false,
             0.,
         )
         .1
     };
-    let mut style = EdgeStyle::default().with_color(clear).with_animated(3.);
+    let mut style = EdgeStyle::default()
+        .with_color(clear)
+        .with_animated(true)
+        .with_speed(3.);
     assert!(!animated(style));
-    style.target_color = Some(clear);
-    assert!(!animated(style.with_halo(clear, 2.)));
-    assert!(animated(style.with_halo(ink, 2.)));
-    style.target_color = Some(ink);
+    style.gradient_end_color = Some(clear);
+    assert!(!animated(
+        style.with_halo(crate::EdgeHalo::new(clear).with_width(2.))
+    ));
+    assert!(animated(
+        style.with_halo(crate::EdgeHalo::new(ink).with_width(2.))
+    ));
+    style.gradient_end_color = Some(ink);
     assert!(animated(style));
-    assert!(!animated(style.with_opacity(0.).with_halo(ink, 3.)));
+    assert!(!animated(
+        style
+            .with_opacity(0.)
+            .with_halo(crate::EdgeHalo::new(ink).with_width(3.))
+    ));
     assert!(!animated(style.with_solid()));
     for invalid in [0., -1., f32::NAN, f32::INFINITY] {
-        assert!(!animated(style.with_dash(invalid, 1.)));
-        assert!(!animated(style.with_dash(1., invalid)));
+        assert!(!animated(style.with_dashed(invalid, 1.)));
+        assert!(!animated(style.with_dashed(1., invalid)));
     }
 }
 
@@ -892,7 +970,7 @@ fn marker_scale_and_port_backoff_apply_to_the_complete_shaft() {
                 .with_endpoint_backoff(3., 5.),
             &CanvasAppearance::default(),
             1.,
-            2.,
+            false,
             0.,
         );
         wire.target_marker_backoff = 7.;

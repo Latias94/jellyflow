@@ -11,10 +11,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     /// The precise part currently hovered by the engine, including label slots and host IDs.
     #[must_use]
     pub fn hovered_part(&self) -> Option<CanvasPart> {
-        self.engine
-            .borrow()
-            .presentation(&*self.pick_source.borrow())
-            .hovered_part
+        self.engine.borrow().hovered_part()
     }
 
     /// Picks a window-local point in the latest published frame. Bounds are canvas-relative.

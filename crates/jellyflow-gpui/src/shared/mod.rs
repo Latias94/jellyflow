@@ -3,8 +3,10 @@ mod node;
 mod paint;
 mod source;
 
-pub use canvas::{DragPreviewHandler, DropHandler, FlowCanvas, FlowCanvasEvent, TextSelectionHost};
-pub use node::DropPreviewRenderContext as DropOverlayContext;
+pub use canvas::{
+    DragPreviewHandler, DropHandler, EdgeSpliceResolver, FlowCanvas, FlowCanvasEvent,
+    TextSelectionHost, key_sample_from_keystroke,
+};
 pub use node::{
     CanvasLayerPainter, CanvasPaintContext, DropPreviewOverlay, DropPreviewRenderContext,
     DropPreviewRenderer, EdgeHalo, EdgeHoverActionContext, EdgeHoverActionRenderer,

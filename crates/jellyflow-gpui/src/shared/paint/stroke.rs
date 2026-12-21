@@ -2,17 +2,17 @@ use super::{
     ScreenPoint, ScreenSegment, Wire, canvas_to_window, opacity, positive, view_to_window,
 };
 use crate::backend::{
-    Background, Bounds, FillOptions, FillRule, Hsla, LineCap, LineJoin, LinearColorStop,
+    Background, Bounds, FillOptions, FillRule, Hsla, LineCap, LineJoin, LinearColorStop, Path,
     PathBuilder, PathStyle, Pixels, Rgba, StrokeOptions, Window, linear_color_stop,
     linear_gradient, point, px, size,
 };
 use crate::{EdgeHalo, StrokeCap};
 use jellyflow::{
-    CanvasPoint, DEFAULT_ANIMATED_DASH_PATTERN, EdgeFlattenOptions, EdgeMarkerKind, EdgePath,
-    EdgeStrokeInterval, MAX_HALO_WIDTH_PX, MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, PathCommand,
-    RibbonSection, StrokeSample, ViewPoint, ViewRect, ViewSize, ViewportTransform,
+    CanvasPoint, EdgeFlattenOptions, EdgeMarkerKind, EdgePath, EdgeStrokeInterval,
+    EdgeVisualOptions, EdgeVisualRole, MAX_HALO_WIDTH_PX, MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES,
+    PathCommand, RibbonSection, StrokeSample, ViewPoint, ViewRect, ViewSize, ViewportTransform,
     clip_segment_to_rect_f64, expand_knockout_rects, flatten_edge_path, knockout_margin_px,
-    resolve_edge_stroke_interval, ribbon_outline_polygon, sanitize_dash_pattern,
+    resolve_edge_stroke_interval_with_cap, resolve_edge_visual_spec, ribbon_outline_polygon,
     sanitize_dash_pattern_min, segments_intersect_rect, solve_ribbon_sections,
     walk_visible_stroke_runs,
 };
@@ -52,20 +52,33 @@ impl crate::CanvasPaintContext {
     /// Paint world-space commands with stroke width and dash lengths in logical pixels.
     pub fn paint_path_commands(
         &self,
+        window: &mut Window,
         commands: &[PathCommand],
         fill: Option<Hsla>,
         stroke: Option<(Hsla, f32)>,
         dash: Option<(f32, f32)>,
-        window: &mut Window,
     ) {
-        let paint = |mut builder: PathBuilder, color, window: &mut Window| {
+        self.for_each_command_path(commands, fill, stroke, dash, |path, color| {
+            window.paint_path(path, color);
+        });
+    }
+
+    pub(super) fn for_each_command_path(
+        &self,
+        commands: &[PathCommand],
+        fill: Option<Hsla>,
+        stroke: Option<(Hsla, f32)>,
+        dash: Option<(f32, f32)>,
+        mut paint: impl FnMut(Path, Hsla),
+    ) {
+        let build = |mut builder: PathBuilder| {
             append_commands(&mut builder, commands, |p| self.canvas_to_window(p));
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
-            }
+            builder.build()
         };
-        if let Some(color) = fill {
-            paint(PathBuilder::fill(), color, window);
+        if let Some(color) = fill
+            && let Ok(path) = build(PathBuilder::fill())
+        {
+            paint(path, color);
         }
         if let Some((color, width)) = stroke
             && width.is_finite()
@@ -73,7 +86,8 @@ impl crate::CanvasPaintContext {
         {
             let width = width.clamp(0.25, MAX_STROKE_WIDTH_PX);
             let mut builder = stroke_builder(width, StrokeCap::Round);
-            if let Some(pattern) = dash.and_then(|d| sanitize_dash_pattern_min(d, 0.25)) {
+            let path = if let Some(pattern) = dash.and_then(|d| sanitize_dash_pattern_min(d, 0.25))
+            {
                 // Expand only visible dashes, with the phase measured from the original path.
                 let path = EdgePath {
                     commands: commands.to_vec(),
@@ -96,11 +110,12 @@ impl crate::CanvasPaintContext {
                     MAX_VISIBLE_DASHES,
                     |run| append_run(&mut builder, self.bounds.origin, run),
                 );
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, color);
-                }
+                builder.build()
             } else {
-                paint(builder, color, window);
+                build(builder)
+            };
+            if let Ok(path) = path {
+                paint(path, color);
             }
         }
     }
@@ -170,7 +185,8 @@ pub(super) fn screen_segments(
     viewport: ViewportTransform,
     path: &EdgePath,
 ) -> Option<Vec<ScreenSegment>> {
-    let flat = flatten_edge_path(path, EdgeFlattenOptions::new(0.15 / viewport.zoom)).ok()?;
+    let flat =
+        flatten_edge_path(path, EdgeFlattenOptions::new(0.1).for_zoom(viewport.zoom)?).ok()?;
     let mut segments = Vec::with_capacity(flat.segments.len());
     for segment in flat.segments {
         let a = viewport.screen_point_for_canvas(segment.from)?;
@@ -202,9 +218,18 @@ pub(super) fn add_outline(builder: &mut PathBuilder, origin: ScreenPoint, points
 
 impl Wire {
     // Resolve explicit solids, invalid patterns and invisible ink before requesting ticks.
-    pub(super) fn resolve(mut self, allow_animation: bool, elapsed: f32) -> (Self, bool) {
+    pub(super) fn resolve(
+        mut self,
+        allow_animation: bool,
+        reduce_motion: bool,
+        elapsed: f32,
+    ) -> (Self, bool) {
         self.source_marker = self.style.source_marker.unwrap_or(self.source_marker);
         self.target_marker = self.style.target_marker.unwrap_or(self.target_marker);
+        if self.hide_markers {
+            self.source_marker = EdgeMarkerKind::None;
+            self.target_marker = EdgeMarkerKind::None;
+        }
         let alpha = opacity(self.style.opacity);
         let fade = |color: &mut Hsla| color.a = opacity(color.a) * alpha;
         fade(&mut self.color);
@@ -220,75 +245,48 @@ impl Wire {
         {
             fade(color);
         }
-        if let Some(halo) = self.style.halo.as_mut().unwrap_or(&mut self.halo) {
+        if let Some(halo) = self.style.halo.as_mut().or(self.halo.as_mut()) {
             fade(&mut halo.color);
         }
-        let speed = self.style.animation_speed_px_per_sec;
-        let moving =
-            allow_animation && self.style.animated && speed.is_finite() && speed.abs() > 1e-3;
-        self.dash = self
-            .style
-            .dash
-            .unwrap_or_else(|| {
-                self.dash
-                    .or(moving.then_some(DEFAULT_ANIMATED_DASH_PATTERN))
-            })
-            .and_then(sanitize_dash_pattern);
+        let mut options = EdgeVisualOptions::default();
+        options.role = if allow_animation {
+            EdgeVisualRole::Default
+        } else {
+            EdgeVisualRole::Dimmed
+        };
+        options.animated = self.style.animated && !self.simplified;
+        options.speed_px_per_sec = self.style.speed;
+        options.elapsed_secs = f64::from(elapsed);
+        options.reduce_motion = reduce_motion;
+        options.dash = if self.simplified {
+            Some(None)
+        } else {
+            self.style.dash_pattern.or(self.dash).map(Some)
+        };
+        let spec = resolve_edge_visual_spec(options).expect("valid unit zoom");
+        self.dash = spec.dash;
         let visible_ink = self.color.a > 0.
             || self.target.is_some_and(|c| c.a > 0.)
             || self.halo().is_some_and(|halo| halo.color.a > 0.);
-        let animated = moving && self.dash.is_some() && visible_ink;
-        if animated {
-            self.phase = f64::from(elapsed) * f64::from(speed);
-        }
+        let animated = spec.moving && visible_ink;
+        self.phase = if animated { spec.phase_px } else { 0.0 };
         (self, animated)
     }
 
-    fn backoffs(&self) -> (f64, f64) {
-        let mut end = f64::from(self.style.target_backoff_px.max(0.));
-        if self.target_marker != EdgeMarkerKind::None {
-            end += f64::from(self.target_marker_backoff.max(0.));
-        }
-        (f64::from(self.style.source_backoff_px.max(0.)), end)
-    }
-
     pub(super) fn stroke_interval(&self, total: f64, zoom: f32) -> Option<EdgeStrokeInterval> {
-        let (start, end) = self.backoffs();
-        let mut interval = resolve_edge_stroke_interval(
+        resolve_edge_stroke_interval_with_cap(
             total,
-            start,
-            end,
+            f64::from(self.style.source_backoff_px),
+            f64::from(self.style.target_backoff_px),
             zoom,
             self.style.marker_scale.unwrap_or(1.),
             self.source_marker,
             self.target_marker,
-        )?;
-        if self.style.line_cap.unwrap_or_default() != StrokeCap::Butt {
-            let end_width = self.end_width.unwrap_or(self.width);
-            let slope = f64::from(end_width - self.width) * 0.5 / total;
-            // Solve for the cap radius at the trimmed point, including any taper.
-            let cap_trim = |distance: f64, inward_slope: f64| {
-                let radius = f64::from(self.radius_at(distance, &interval, 0.0));
-                radius / (1.0_f64 - inward_slope).max(f64::EPSILON)
-            };
-            let mut shaft = interval.shaft.clone();
-            if matches!(
-                self.source_marker,
-                EdgeMarkerKind::Bar | EdgeMarkerKind::Arrow
-            ) && interval.source_metrics.is_visible()
-            {
-                shaft.start = (shaft.start + cap_trim(shaft.start, slope)).min(shaft.end);
-            }
-            if matches!(
-                self.target_marker,
-                EdgeMarkerKind::Bar | EdgeMarkerKind::Arrow
-            ) && interval.target_metrics.is_visible()
-            {
-                shaft.end = (shaft.end - cap_trim(shaft.end, -slope)).max(shaft.start);
-            }
-            interval.shaft = shaft;
-        }
-        Some(interval)
+            self.width,
+            self.end_width.unwrap_or(self.width),
+            self.style.cap,
+            self.target_marker_backoff,
+        )
     }
 
     pub(super) fn radius_at(
@@ -304,7 +302,7 @@ impl Wire {
     }
 
     pub(super) fn halo(&self) -> Option<EdgeHalo> {
-        let mut halo = self.style.halo.unwrap_or(self.halo)?;
+        let mut halo = self.style.halo.or(self.halo)?;
         halo.width_px = positive(Some(halo.width_px))?.min(MAX_HALO_WIDTH_PX);
         Some(halo)
     }
@@ -317,7 +315,17 @@ impl Wire {
         labels: &[ViewRect],
         window: &mut Window,
     ) -> bool {
-        let cap = self.style.line_cap.unwrap_or_default();
+        let simplified;
+        let path = if self.simplified {
+            let Some(path) = simplified_edge_path(path) else {
+                return false;
+            };
+            simplified = path;
+            &simplified
+        } else {
+            path
+        };
+        let cap = self.style.cap;
         let max_width = self.width.max(self.end_width.unwrap_or_default());
         let halo_width = self.halo().map_or(0., |halo| halo.width_px);
         let knockouts = self
@@ -331,7 +339,6 @@ impl Wire {
                 )
             })
             .unwrap_or_default();
-        let (start, backoff) = self.backoffs();
         let safe = stroke_clip(bounds, 4096.);
         let inside = |p| {
             viewport
@@ -341,8 +348,8 @@ impl Wire {
         let native = self.end_width.is_none()
             && self.target.is_none()
             && knockouts.is_empty()
-            && start == 0.
-            && backoff == 0.
+            && self.style.source_backoff_px.max(0.) == 0.
+            && self.style.target_backoff_px.max(0.) == 0.
             && self.source_marker == EdgeMarkerKind::None
             && self.target_marker == EdgeMarkerKind::None
             && self.phase == 0.
@@ -454,6 +461,20 @@ impl Wire {
         self.paint_markers(bounds.origin, path, &segments, &interval, window);
         visible
     }
+}
+
+pub(super) fn simplified_edge_path(path: &EdgePath) -> Option<EdgePath> {
+    let PathCommand::MoveTo(start) = *path.commands.first()? else {
+        return None;
+    };
+    let end = match *path.commands.last()? {
+        PathCommand::MoveTo(point) | PathCommand::LineTo(point) => point,
+        PathCommand::CubicTo { to, .. } => to,
+    };
+    Some(EdgePath {
+        commands: vec![PathCommand::MoveTo(start), PathCommand::LineTo(end)],
+        label: path.label,
+    })
 }
 
 // All contours follow the same winding. EvenOdd would subtract overlapping round caps.

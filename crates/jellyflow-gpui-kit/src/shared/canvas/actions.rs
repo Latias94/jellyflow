@@ -194,7 +194,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let (_, consumed) =
             self.insert_from_clipboard(window, cx, clipboard.as_ref(), |source, request| {
                 if prefer_graph {
-                    source.paste_clipboard(CanvasPoint::new(24., 24.))
+                    source.paste_clipboard(jellyflow::DEFAULT_PASTE_OFFSET)
                 } else {
                     external = Some(request);
                     PasteOutcome::Unhandled
@@ -401,9 +401,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 compute(source, engine.view())?,
             )
         };
-        let mut engine = self.engine.borrow_mut();
         let outcome = self.source.update(cx, |source, cx| {
-            let outcome = engine.command(source, changes);
+            let outcome = self.engine.borrow_mut().command(source, changes);
             if matches!(outcome, ApplyOutcome::Applied(_)) {
                 cx.notify();
             }
@@ -411,8 +410,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         });
         match &outcome {
             ApplyOutcome::Applied(_) => {
-                engine.animate_layout_from_rect_snapshot(&before, self.source.read(cx));
-                drop(engine);
+                self.engine
+                    .borrow_mut()
+                    .animate_layout_from_rect_snapshot(&before, self.source.read(cx));
                 self.ensure_tick_scheduled(window, cx);
                 cx.emit(FlowCanvasEvent::GraphMutated);
                 cx.notify();
@@ -506,12 +506,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(logical) = logical_key(&key.key) else {
+        let Some(mut sample) = key_sample_from_keystroke(key) else {
             return;
         };
+        sample.modifiers = convert_modifiers(key.modifiers, cx);
+        let logical = sample.key;
         // GPUI exposes character-input preference, but no marked range on key events.
         // Never turn a bubbling editor keystroke into a canvas command.
-        let sample = KeySample::new(logical, convert_modifiers(key.modifiers, cx))
+        let sample = sample
             .with_pressed(pressed)
             .with_repeat(repeat)
             .with_composing(prefer_character_input);
@@ -588,9 +590,11 @@ fn command_modifiers() -> ModifiersState {
     )
 }
 
-fn logical_key(key: &str) -> Option<LogicalKey> {
+/// Converts a native keystroke to a pressed sample with the build target's command modifier.
+#[must_use]
+pub fn key_sample_from_keystroke(keystroke: &Keystroke) -> Option<KeySample> {
     use LogicalKey as Key;
-    Some(match key {
+    let key = match keystroke.key.as_str() {
         "escape" => Key::Escape,
         "delete" => Key::Delete,
         "backspace" => Key::Backspace,
@@ -613,5 +617,20 @@ fn logical_key(key: &str) -> Option<LogicalKey> {
             }
             Key::Char(first)
         }
-    })
+    };
+    let modifiers = keystroke.modifiers;
+    Some(KeySample::new(
+        key,
+        ModifiersState::new(
+            modifiers.shift,
+            modifiers.alt,
+            modifiers.control,
+            modifiers.platform,
+            if cfg!(target_os = "macos") {
+                modifiers.platform
+            } else {
+                modifiers.control
+            },
+        ),
+    ))
 }
