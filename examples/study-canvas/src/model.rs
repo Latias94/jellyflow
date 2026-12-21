@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use gpui_kit::{Hsla, hsla};
 use jellyflow::{
     BranchSide, CanvasPoint, CanvasProfile, CanvasSize, DropMergeMode, Edge, EdgeAnchor, EdgeId,
-    EdgeKind, EdgeMarkerKind, EdgeRoute, Graph, Node, NodeId, NodeSizing,
+    EdgeKind, EdgeMarkerKind, EdgeRoute, Graph, Node, NodeId, NodeSizing, PanInertia,
 };
 use jellyflow_mindmap::MindmapTheme;
 
@@ -54,6 +54,10 @@ impl CanvasMode {
         profile.drop.external_allow_edge_attach = true;
         profile.text = jellyflow::TextDragPolicy::SelectWhenSelected;
         profile.bindings.context_menu = true;
+        profile.camera = profile
+            .camera
+            .with_pan_inertia(PanInertia::crisp())
+            .with_wheel_zoom_smoothing(0.10);
         profile.connection.default_port_edge_kind = EdgeKind::Reference;
         profile.scene.structural_connectors = theme.structural_connector_mode();
         profile.scene.lod_hysteresis = 0.04;
@@ -820,7 +824,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
     ] {
         let mut edge = Edge::between_nodes(src, dst);
         edge.kind = EdgeKind::Reference;
-        edge.route = EdgeRoute::Bezier { curvature };
+        edge.route = EdgeRoute::bezier_with_curvature(curvature);
         edge.source_anchor = src_anchor;
         edge.target_anchor = dst_anchor;
         edge.target_marker = EdgeMarkerKind::None;

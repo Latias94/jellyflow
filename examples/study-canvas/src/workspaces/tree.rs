@@ -7,7 +7,7 @@ use jellyflow::{
     StructuralConnectorMode,
 };
 use jellyflow_layout::{LayoutAlgorithm, LayoutScratch, TreeMode, TreeOptions};
-use jellyflow_mindmap::{MindmapPolicy, compact_view_for_fold, sync_fold_compaction};
+use jellyflow_mindmap::{MindmapPolicy, sync_fold_compaction_with_options, toggle_fold_compacted};
 
 pub(super) fn profile() -> CanvasProfile {
     let mut p = CanvasProfile::mindmap();
@@ -499,30 +499,31 @@ pub(super) fn policy() -> MindmapPolicy {
     policy
 }
 
-// With no folds, compaction returns to authored positions. The auto-height
-// excerpt still needs its measured layout even when the whole tree is visible.
-pub(super) fn layout_expanded(store: &Store, engine: &mut jellyflow::CanvasEngine) {
-    if !engine.view().view_layout_overrides().is_empty() {
-        return;
-    }
-    let Some(root) = engine.view().focus_root().or_else(|| {
-        store
-            .graph()
-            .nodes
-            .values()
-            .find(|n| n.data.face == Face::Chapter)
-            .map(|n| n.id)
-    }) else {
-        return;
-    };
-    if let Ok(map) = compact_view_for_fold(
-        store,
-        engine.view(),
-        &policy(),
-        root,
-        &mut LayoutScratch::default(),
-    ) {
-        engine.set_view_layout_overrides(root, map, false);
+pub(super) const fn compaction(animate: bool) -> CompactionOptions {
+    CompactionOptions::new(animate).with_preserve_measured_roots(true)
+}
+
+pub(super) fn toggle_fold(this: &Research, node: NodeId, cx: &mut Context<Research>) {
+    let changed = this.canvas.update(cx, |canvas, cx| {
+        canvas.sync_now(cx);
+        let mut engine = canvas.engine_mut();
+        engine.set_reduce_motion(cx.reduce_motion());
+        let changed = toggle_fold_compacted(
+            this.store.read(cx),
+            &mut engine,
+            &policy(),
+            &mut LayoutScratch::default(),
+            node,
+            compaction(true),
+        )
+        .unwrap_or(false);
+        if changed {
+            cx.notify();
+        }
+        changed
+    });
+    if changed {
+        cx.notify();
     }
 }
 
@@ -530,16 +531,16 @@ pub(super) fn reflow(this: &Research, cx: &mut Context<Research>) {
     this.canvas.update(cx, |canvas, cx| {
         let store = this.store.read(cx);
         let mut engine = canvas.engine_mut();
-        if sync_fold_compaction(
+        engine.set_reduce_motion(cx.reduce_motion());
+        if sync_fold_compaction_with_options(
             store,
             &mut engine,
             &policy(),
             &mut LayoutScratch::default(),
-            false,
+            compaction(true),
         )
-        .is_ok()
+        .unwrap_or(false)
         {
-            layout_expanded(store, &mut engine);
             cx.notify();
         }
     });

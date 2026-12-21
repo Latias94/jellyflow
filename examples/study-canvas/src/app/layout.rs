@@ -92,17 +92,35 @@ impl StudyCanvasWorkspace {
             _ => {} // A measurement-only startup still needs the normal LOD profile.
         }
         self.install_layout(candidate, window, cx);
-        self.refresh_fold_layout(cx);
         if let Some(before) = before {
-            self.canvas.update(cx, |canvas, cx| {
+            let animation = self.canvas.update(cx, |canvas, cx| {
                 let mut engine = canvas.engine_mut();
                 engine.set_reduce_motion(cx.reduce_motion());
-                engine.animate_layout_from_rect_snapshot(&before, self.store.read(cx));
+                let store = self.store.read(cx);
+                let mode = self.layout.borrow().mode;
+                let result = if mode == ActiveLayout::ShoalDag {
+                    Ok(engine.animate_layout_from_rect_snapshot(&before, store))
+                } else {
+                    sync_and_animate_from_snapshot(
+                        store,
+                        &mut engine,
+                        &mode.policy(),
+                        &mut LayoutScratch::default(),
+                        &before,
+                        false,
+                    )
+                };
                 // FlowCanvas schedules ticks from render after this notification.
                 cx.notify();
+                result
             });
             self.fit_layout(34., Some(ViewportTransition::FAST), window, cx);
-            self.status_banner = "Layout updated · Ctrl/Cmd+Shift+P to wrap selected cards".into();
+            self.status_banner = match animation {
+                Ok(_) => "Layout updated · Ctrl/Cmd+Shift+P to wrap selected cards".into(),
+                Err(error) => format!("Layout updated. Could not compact folded branches. {error}"),
+            };
+        } else {
+            self.refresh_fold_layout(cx);
         }
         cx.notify();
     }
@@ -160,6 +178,20 @@ impl StudyCanvasWorkspace {
             canvas.set_profile(profile, cx);
             canvas.sync_now(cx);
         });
+    }
+
+    pub(super) fn focus_branch(
+        &self,
+        root: Option<NodeId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let padding = self.canvas.update(cx, |canvas, cx| {
+            canvas.set_focus_root(root, false, window, cx);
+            canvas.profile().camera.fit_view_padding_px
+        });
+        self.refresh_fold_layout(cx);
+        self.fit_layout(padding, Some(ViewportTransition::FAST), window, cx);
     }
 
     pub(super) fn fit_layout(
@@ -318,7 +350,12 @@ impl StudyCanvasWorkspace {
             .values()
             .filter(|node| !node.is_container)
         {
-            let style = node_style(store, &preset.theme, node.id);
+            let (style, _) = preset.theme.resolve_node_style_in_layout(
+                store,
+                &mut store.palette.borrow_mut(),
+                node.id,
+                Some(layout.mode.orientation()),
+            );
             layout
                 .sizes
                 .insert(node.id, self.card_measurer.measure(node, style));

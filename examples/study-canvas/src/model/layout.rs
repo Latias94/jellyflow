@@ -42,7 +42,8 @@ pub enum ActiveLayout {
 impl ActiveLayout {
     pub fn orientation(self) -> BranchLayoutMode {
         match self {
-            Self::Bilateral | Self::Radial(_) => BranchLayoutMode::Bilateral,
+            Self::Bilateral => BranchLayoutMode::Bilateral,
+            Self::Radial(_) => BranchLayoutMode::Radial,
             Self::TopDown => BranchLayoutMode::TopDown,
             Self::Left => BranchLayoutMode::Left,
             Self::Right | Self::ShoalDag => BranchLayoutMode::Right,

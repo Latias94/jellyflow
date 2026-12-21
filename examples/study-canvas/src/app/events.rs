@@ -130,6 +130,9 @@ impl StudyCanvasWorkspace {
                     c.toggle_collapse(branch, window, cx);
                     c.engine().view().is_collapsed(branch)
                 });
+                if changed {
+                    self.refresh_fold_layout(cx);
+                }
                 self.fit_layout(24., None, window, cx);
                 if changed {
                     self.status_banner =
@@ -155,10 +158,7 @@ impl StudyCanvasWorkspace {
                         .into();
             }
             DemoState::Focus => {
-                let focus_root = self.focus_demo_id;
-                self.canvas.update(cx, |c, cx| {
-                    c.set_focus_root(Some(focus_root), true, window, cx);
-                });
+                self.focus_branch(Some(self.focus_demo_id), window, cx);
                 self.status_banner =
                     "Focus Hoist mode: isolated one study branch cleanly without mutating the underlying document."
                         .into();

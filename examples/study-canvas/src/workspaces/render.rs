@@ -358,7 +358,7 @@ pub(super) fn render_adornments(
     let (placement, layer, interactive, element) = if kind == ExtractionTree
         && (item.has_branch_children || item.collapsed)
     {
-        if !item.accepts_canonical_measurement() {
+        if !item.accepts_adornments() {
             return Vec::new();
         }
         (

@@ -64,7 +64,8 @@ pub fn build_study_card_renderer(
 ) -> NodeRenderer<StudyStore> {
     node_renderer(
         move |store: &Entity<StudyStore>, ctx: &NodeRenderContext, _window, cx| {
-            let theme = &layout.borrow().preset.theme;
+            let layout = layout.borrow();
+            let theme = &layout.preset.theme;
             let dark = theme.palette.surface.dark;
             let item = ctx.item;
             // Keep Full-LOD typography strictly proportional to actual `ctx.zoom` (no upper clamp)
@@ -85,8 +86,23 @@ pub fn build_study_card_renderer(
                 && node.container.is_none()
                 && node.branch_summary.is_none()
                 && !node.is_container;
-            let (mut style, underline) =
-                theme.resolve_node_style_for_node(store, &mut store.palette.borrow_mut(), item.id);
+            let mut palette = store.palette.borrow_mut();
+            let (mut style, _) = theme.resolve_node_style_in_layout(
+                store,
+                &mut palette,
+                item.id,
+                Some(layout.mode.orientation()),
+            );
+            let underline = if node.branch_summary.is_some()
+                && style.underlined
+                && !item.has_structural_underline
+            {
+                theme
+                    .resolve_node_style_for_node(store, &mut palette, item.id)
+                    .1
+            } else {
+                None
+            };
             let is_study_cards = style.shape == NodeShape::Card
                 && theme.skeleton.branch.color_mode == jellyflow_mindmap::BranchColorMode::ByDepth;
             if is_study_cards {

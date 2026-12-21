@@ -174,9 +174,7 @@ impl StudyCanvasWorkspace {
                     }
                 });
             }
-            StudyAction::Focus => self.canvas.update(cx, |canvas, cx| {
-                canvas.set_focus_root(node, true, window, cx);
-            }),
+            StudyAction::Focus => self.focus_branch(node, window, cx),
             StudyAction::Mute(mute) => self.set_flags(nodes, mute, true, cx),
             StudyAction::Lock(lock) => self.set_flags(nodes, lock, false, cx),
             StudyAction::Delete => self.canvas.update(cx, |canvas, cx| {

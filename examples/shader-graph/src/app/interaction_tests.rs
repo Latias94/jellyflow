@@ -5,7 +5,7 @@ use crate::model::{
 };
 use gpui_kit::{
     AppContext as _, Context, EntityInputHandler as _, Focusable as _, KeyDownEvent, Keystroke,
-    TestAppContext, Window,
+    TestAppContext, VisualTestContext, Window, px, size,
 };
 use jellyflow::{
     CanvasEvent, CanvasInput, CanvasPoint, CanvasProfile, EdgeRoute, GraphSource as _,
@@ -244,7 +244,7 @@ fn geometry_only_edits_keep_the_preview_and_wgsl(cx: &mut TestAppContext) {
 fn routing_follows_undo_redo_and_preserves_overrides(cx: &mut TestAppContext) {
     with_workspace(cx, ShaderDemoState::Default, |app, window, cx| {
         let id = app.cut_target_edges[0];
-        let route = EdgeRoute::Bezier { curvature: 0.44 };
+        let route = EdgeRoute::bezier_with_curvature(0.44);
         let path = vec![CanvasPoint::new(48., 50.)];
         app.store.update(cx, |s, _| {
             s.set_edge_route(id, route, Some(path.clone())).unwrap()
@@ -478,4 +478,50 @@ fn detached_editor_preserves_the_draft_without_blocking_canvas_shortcuts(cx: &mu
         app.begin_rename(id, window, cx);
         assert_eq!(app.rename_input.read(cx).value().as_ref(), "Detached");
     });
+}
+
+#[gpui_kit::test]
+fn rename_blur_suspends_the_draft_with_the_same_node_selected(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(size(px(1480.), px(900.)), |window, cx| {
+        ShaderGraphWorkspace::new(ShaderDemoState::Default, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, _| window.activate_window());
+    vcx.run_until_parked();
+    window
+        .update(&mut vcx, |app, window, cx| {
+            app.begin_rename(app.color_ramp_node, window, cx);
+            app.rename_input
+                .update(cx, |input, cx| input.set_value("Pearl", window, cx));
+        })
+        .unwrap();
+    vcx.run_until_parked();
+    window
+        .update(&mut vcx, |app, window, cx| {
+            assert!(
+                app.rename_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            app.focus_canvas(window, cx);
+        })
+        .unwrap();
+    vcx.run_until_parked();
+    window
+        .update(&mut vcx, |app, window, cx| {
+            assert_eq!(app.rename_target, None);
+            assert_eq!(app.canvas.read(cx).editing_node(), None);
+            assert!(
+                app.canvas
+                    .read(cx)
+                    .selection()
+                    .nodes
+                    .contains(&app.color_ramp_node)
+            );
+            app.begin_rename(app.color_ramp_node, window, cx);
+            assert_eq!(app.rename_input.read(cx).value().as_ref(), "Pearl");
+        })
+        .unwrap();
 }

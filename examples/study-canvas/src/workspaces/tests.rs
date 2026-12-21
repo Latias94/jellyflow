@@ -1,4 +1,5 @@
 use super::*;
+use jellyflow_mindmap::{reveal_node_compacted_with_options, sync_fold_compaction_with_options};
 pub(crate) fn assert_drag_before_return(
     store: &mut impl jellyflow::GraphCommandTarget,
     profile: CanvasProfile,
@@ -216,17 +217,20 @@ fn revealing_a_folded_leaf_and_returning_preserves_zoom_selection_and_history() 
     engine.set_view_collapsed(&store, branch, Some(true));
     engine.select_node(&store, Some(branch));
     let before = engine.viewport();
-    let restore = reveal_with_layout(
+    let (plan, _) = reveal_node_compacted_with_options(
         &store,
         &mut engine,
         &tree::policy(),
+        &mut LayoutScratch::default(),
         leaf,
-        RevealOptions::default(),
-        |engine| tree::layout_expanded(&store, engine),
+        RevealOptions::default().with_restore_selection(true),
+        tree::compaction(false),
+        None,
     )
+    .unwrap()
     .unwrap();
     let mut history = RevealHistory::default();
-    history.push(restore, Some(branch));
+    history.push(plan.restore, Some(branch));
     let safe = engine
         .safe_viewport_rect(size)
         .to_canvas_rect(engine.viewport())
@@ -237,7 +241,12 @@ fn revealing_a_folded_leaf_and_returning_preserves_zoom_selection_and_history() 
     assert!(engine.view().selection().nodes.contains(&branch));
     engine.select_node(&store, Some(leaf));
     assert_eq!(
-        history.restore(&store, &mut engine, &tree::policy()),
+        history.restore(
+            &store,
+            &mut engine,
+            &tree::policy(),
+            tree::compaction(false)
+        ),
         Some(Some(branch))
     );
     assert!(engine.view().selection().nodes.contains(&branch));
@@ -365,6 +374,34 @@ fn citation_labels_follow_cross_lane_arcs() {
             matches!(edge.label_placement,EdgeLabelPlacement::AlongPath{progress,normal_offset,..} if (0.1..0.9).contains(&progress)&&normal_offset!=0.)
         );
         assert!(matches!(edge.route, EdgeRoute::Arc { .. }));
+        let endpoint = jellyflow::resolve_anchor_position(
+            bounds(&g.nodes[&edge.target]),
+            edge.target_anchor,
+            bounds(&g.nodes[&edge.source]),
+            None,
+            jellyflow::HandlePosition::Left,
+        )
+        .unwrap();
+        let route = frame
+            .edge_plan
+            .resting_edges
+            .iter()
+            .find(|item| item.authored_edge() == Some(edge.id))
+            .unwrap();
+        let path = route.path.path(engine.view()).unwrap();
+        let tangent = path.target_tangent().unwrap();
+        let inward_component = match endpoint.position {
+            jellyflow::HandlePosition::Left => tangent.x,
+            jellyflow::HandlePosition::Right => -tangent.x,
+            jellyflow::HandlePosition::Top => tangent.y,
+            jellyflow::HandlePosition::Bottom => -tangent.y,
+        };
+        let angle = inward_component.clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(
+            angle < 50.,
+            "{} arrives at {angle:.1}°",
+            edge.label.as_deref().unwrap()
+        );
         labels += 1;
     }
     assert!(labels >= 4);
@@ -420,7 +457,9 @@ fn exterior_plus_click_preserves_canonical_size_and_position() {
     }
     let mut moving = *item;
     moving.moving = true;
-    assert!(
+    moving.animating_size = true;
+    assert!(!moving.accepts_canonical_measurement());
+    assert_eq!(
         render_adornments(
             ExtractionTree,
             false,
@@ -429,7 +468,8 @@ fn exterior_plus_click_preserves_canonical_size_and_position() {
             frame.viewport.zoom,
             None
         )
-        .is_empty()
+        .len(),
+        1
     );
     for kind in [
         KnowledgeGraph,
@@ -526,8 +566,14 @@ fn excerpt_reflows_in_both_directions_from_resting_measurements() {
             )],
         );
         assert_eq!(engine.view().node_size(leaf).unwrap().height, height);
-        engine.clear_view_layout_overrides(None, false);
-        tree::layout_expanded(&store, &mut engine);
+        sync_fold_compaction_with_options(
+            &store,
+            &mut engine,
+            &tree::policy(),
+            &mut LayoutScratch::default(),
+            tree::compaction(false),
+        )
+        .unwrap();
         let map = engine
             .view()
             .view_layout_overrides()

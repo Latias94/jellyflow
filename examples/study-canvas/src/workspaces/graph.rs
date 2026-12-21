@@ -115,7 +115,7 @@ pub(super) fn build() -> Scene {
         };
         let mut link = reference(hubs[a], hubs[b], color)
             .with_label(label)
-            .with_route(EdgeRoute::Arc { curvature });
+            .with_route(EdgeRoute::arc(curvature));
         // Diagonal links enter the central gutter before turning, clear of zone headings.
         match (a, b) {
             (0, 3) | (2, 1) => {

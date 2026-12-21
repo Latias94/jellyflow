@@ -19,7 +19,8 @@ use gpui_kit::{
 use jellyflow::{
     AdornmentPlacement, CanvasEvent, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, Edge,
     EdgeLabelPlacement, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph, GraphStore, Node,
-    NodeEmphasis, NodeId, NodeLayer, RevealOptions, ViewEdgeId, ViewPoint, ViewRect, ViewSize,
+    NodeEmphasis, NodeId, NodeLayer, PanInertia, RevealOptions, RevealTarget, ViewEdgeId,
+    ViewPoint, ViewRect, ViewSize,
 };
 use jellyflow_gpui_kit::{
     CanvasAppearance, CanvasPaintContext, CanvasPaintLayer, EdgeStyle, EdgeStyleTarget, FlowCanvas,
@@ -28,7 +29,10 @@ use jellyflow_gpui_kit::{
     node_hover_chrome_renderer, node_renderer,
 };
 use jellyflow_layout::{LayoutApplyOptions, LayoutRequest, LayoutScratch, layout};
-use jellyflow_mindmap::{MindmapPolicy, RevealReturnStack, reveal_node_compacted};
+use jellyflow_mindmap::{
+    CompactionOptions, MindmapPolicy, RevealReturnStack, begin_peek_reveal_compacted,
+    end_peek_reveal_compacted,
+};
 use render::{FOLD_SLOT, render_adornments, render_card};
 pub(crate) use render::{branch_tip, zoom_symbol};
 use std::collections::VecDeque;
@@ -111,6 +115,10 @@ impl WorkspaceKind {
         p.scene.overview_zoom = Some(0.16);
         p.scene.lod_hysteresis = 0.04;
         p.scene.keep_selected_full_lod = true;
+        p.camera = p
+            .camera
+            .with_pan_inertia(PanInertia::crisp())
+            .with_wheel_zoom_smoothing(0.10);
         let (top, bottom) = match self {
             ArgumentFlow => (56., 78.),
             GenealogyTimeline => (54., 68.),
@@ -125,7 +133,14 @@ impl WorkspaceKind {
     }
 }
 pub(crate) fn tabular() -> FontFeatures {
-    FontFeatures(vec![("tnum".into(), 1)].into())
+    #[cfg(feature = "gpui-fast")]
+    {
+        FontFeatures::new([(gpui_kit::FontFeatureTag::expect_valid(*b"tnum"), 1)])
+    }
+    #[cfg(not(feature = "gpui-fast"))]
+    {
+        FontFeatures(vec![("tnum".into(), 1)].into())
+    }
 }
 const BLUE: u32 = 0x4263ac;
 const TEAL: u32 = 0x147b66;
@@ -204,7 +219,7 @@ type Document = Graph<Card, Wire>;
 type Store = GraphStore<Card, Wire>;
 fn wire(a: NodeId, b: NodeId, color: u32) -> Edge<Wire> {
     let mut e = Edge::between_nodes(a, b)
-        .with_route(EdgeRoute::Bezier { curvature: 0.35 })
+        .with_route(EdgeRoute::bezier_with_curvature(0.35))
         .with_target_marker(EdgeMarkerKind::ArrowClosed);
     e.data = Wire {
         color,
@@ -406,63 +421,57 @@ fn escape_target(
     }
 }
 
-/// A focus change or unfold can move a target. Reframe it at rest without
-/// creating a second return point, and roll back both passes if either fails.
-pub(crate) fn begin_peek_with_layout<S: jellyflow::GraphCommandTarget + 'static>(
-    canvas: &mut FlowCanvas<S>,
-    node: NodeId,
-    cx: &mut Context<FlowCanvas<S>>,
-    reflow: impl FnOnce(&mut jellyflow::CanvasEngine, &gpui_kit::App) -> bool,
-) -> bool {
-    let target = jellyflow::RevealTarget::Node(node);
-    let options = RevealOptions::default()
+pub(crate) fn peek_options() -> RevealOptions {
+    RevealOptions::default()
         .with_allow_exit_focus_root(true)
-        .with_restore_selection(true);
-    if let Some(plan) = canvas.begin_peek_reveal(target, options, None, cx) {
-        if !plan.exit_focus_root && plan.unfolded_ancestors.is_empty() {
-            return true;
-        }
-        let ready = reflow(&mut canvas.engine_mut(), cx);
-        if ready
-            && canvas
-                .begin_peek_reveal(target, options, None, cx)
-                .is_some()
-        {
-            return true;
-        }
-    }
-    canvas.end_peek_reveal(None, cx);
-    false
+        .with_restore_selection(true)
 }
 
-/// Keep the revealed card in place when a workspace uses measured or DAG
-/// positions instead of the default expanded positions.
-pub(crate) fn reveal_with_layout<S: jellyflow::GraphSource>(
-    source: &S,
-    engine: &mut jellyflow::CanvasEngine,
+pub(crate) fn begin_peek_with_layout<S: jellyflow::GraphCommandTarget + 'static>(
+    canvas: &mut FlowCanvas<S>,
     policy: &MindmapPolicy,
     node: NodeId,
-    options: RevealOptions,
-    layout: impl FnOnce(&mut jellyflow::CanvasEngine),
-) -> Option<jellyflow::RevealRestore> {
-    let (plan, _) = reveal_node_compacted(
-        source,
-        engine,
+    compaction: CompactionOptions,
+    cx: &mut Context<FlowCanvas<S>>,
+) -> bool {
+    canvas.sync_now(cx);
+    let shown = begin_peek_reveal_compacted(
+        canvas.source().read(cx),
+        &mut canvas.engine_mut(),
         policy,
         &mut LayoutScratch::default(),
-        node,
-        options.with_restore_selection(true),
+        RevealTarget::Node(node),
+        peek_options(),
+        compaction,
         None,
     )
-    .ok()??;
-    if !plan.unfolded_ancestors.is_empty() || plan.exit_focus_root {
-        let before = engine.view().view_resting_pos(node);
-        layout(engine);
-        if let (Some(before), Some(after)) = (before, engine.view().view_resting_pos(node)) {
-            engine.compensate_world_shift(after - before);
-        }
+    .is_ok_and(|result| result.is_some());
+    if shown {
+        cx.notify();
     }
-    Some(plan.restore)
+    shown
+}
+
+pub(crate) fn end_peek_with_layout<S: jellyflow::GraphCommandTarget + 'static>(
+    canvas: &mut FlowCanvas<S>,
+    policy: &MindmapPolicy,
+    compaction: CompactionOptions,
+    cx: &mut Context<FlowCanvas<S>>,
+) -> bool {
+    canvas.sync_now(cx);
+    let ended = end_peek_reveal_compacted(
+        canvas.source().read(cx),
+        &mut canvas.engine_mut(),
+        policy,
+        &mut LayoutScratch::default(),
+        compaction,
+        None,
+    )
+    .is_ok_and(|result| result.is_some());
+    if ended {
+        cx.notify();
+    }
+    ended
 }
 
 /// Pair each core return point with the reader or sidebar state it belongs to.
@@ -492,12 +501,14 @@ impl<T> RevealHistory<T> {
         source: &S,
         engine: &mut jellyflow::CanvasEngine,
         policy: &MindmapPolicy,
+        compaction: CompactionOptions,
     ) -> Option<T> {
-        match self.stack.pop_and_restore(
+        match self.stack.pop_and_restore_with_options(
             source,
             engine,
             policy,
             &mut LayoutScratch::default(),
+            compaction,
             None,
         ) {
             Ok(Some(_)) => self.sidebar.pop_back(),
@@ -735,9 +746,7 @@ impl Research {
                 node,
                 slot: FOLD_SLOT,
                 ..
-            }) if this.kind == ExtractionTree => this
-                .canvas
-                .update(cx, |canvas, cx| canvas.toggle_collapse(*node, window, cx)),
+            }) if this.kind == ExtractionTree => tree::toggle_fold(this, *node, cx),
             FlowCanvasEvent::ViewportSettled { .. } if this.kind == GenealogyTimeline => {
                 cx.notify()
             }
@@ -753,12 +762,9 @@ impl Research {
                 this.review = selection.nodes.first().copied();
                 cx.notify();
             }
-            FlowCanvasEvent::Engine(CanvasEvent::NodeFoldToggled { .. })
-                if this.kind == ExtractionTree =>
-            {
-                tree::reflow(this, cx);
-                cx.notify();
-            }
+            FlowCanvasEvent::Engine(
+                CanvasEvent::NodeFoldToggled { .. } | CanvasEvent::FocusRootChanged { .. },
+            ) if this.kind == ExtractionTree => tree::reflow(this, cx),
             FlowCanvasEvent::GraphMutated => cx.notify(),
             FlowCanvasEvent::Engine(CanvasEvent::ViewportChanged { .. }) => cx.notify(),
             _ => {}
