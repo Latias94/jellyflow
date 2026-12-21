@@ -89,7 +89,6 @@ pub(crate) fn placements(
     let rank_gap = policy.spacing.ranksep;
     if policy.reflow != ReflowPolicy::LocalSlackFirst
         || policy.layout.is_radial()
-        || policy.container_fit.is_some()
         || policy.compute_edge_routes
         || !policy.default_card_size.is_positive_finite()
         || ![gap, rank_gap]

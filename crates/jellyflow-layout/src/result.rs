@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jellyflow::{
-    BranchSide, CanvasPoint, CanvasRect, CanvasSize, EdgeId, EdgeLabelPlacement, EdgeRoute,
-    GraphChange, GraphSource, NodeId, NodeSizing,
+    BranchSide, CanvasPoint, CanvasRect, CanvasSize, DerivedEdgeRoute, EdgeId, EdgeLabelPlacement,
+    EdgeRoute, GraphChange, GraphSource, NodeId, NodeSizing,
 };
 
-use crate::containers::{ProposedNode, ProposedNodes, fit_frames};
+use crate::containers::{ProposedNode, ProposedNodes, carry_collapsed_members, fit_frames};
 use crate::{ContainerFitOptions, LayoutGeometry};
 
 /// Placed position of one node returned by layout.
@@ -13,7 +13,9 @@ use crate::{ContainerFitOptions, LayoutGeometry};
 #[non_exhaustive]
 pub struct LayoutNodePosition {
     pub node: NodeId,
+    /// Document anchor, relative to the expanded size of a collapsed container.
     pub pos: CanvasPoint,
+    /// Center and size of the placed rectangle, including collapsed container headers.
     pub center: CanvasPoint,
     pub size: CanvasSize,
 }
@@ -70,6 +72,10 @@ pub struct LayoutApplyOptions<'a> {
     pub include_container_sizes: bool,
     /// Persist route hints as polylines with interior waypoints. Use with matching node placement.
     pub include_edge_routes: bool,
+    /// Corner radius in canvas units for persisted polylines.
+    pub edge_route_border_radius: f32,
+    /// Ignore position changes within this Euclidean distance when positive and finite.
+    pub position_epsilon: f32,
     /// Persist concrete bilateral wings without changing branch parents or sibling order.
     pub persist_resolved_sides: bool,
     /// Overrides the request's fitting policy when `include_container_sizes` is enabled.
@@ -95,6 +101,8 @@ impl<'a> LayoutApplyOptions<'a> {
             include_moves: true,
             include_container_sizes: true,
             include_edge_routes: false,
+            edge_route_border_radius: 0.0,
+            position_epsilon: 0.0,
             persist_resolved_sides: false,
             fit_containers: None,
         }
@@ -132,6 +140,18 @@ impl<'a> LayoutApplyOptions<'a> {
         self.include_edge_routes = include;
         self
     }
+
+    #[must_use]
+    pub const fn with_edge_route_border_radius(mut self, radius: f32) -> Self {
+        self.edge_route_border_radius = radius;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_position_epsilon(mut self, epsilon: f32) -> Self {
+        self.position_epsilon = epsilon;
+        self
+    }
 }
 
 /// Output of one layout pass.
@@ -147,6 +167,9 @@ pub struct LayoutResult {
     pub resolved_sides: BTreeMap<NodeId, BranchSide>,
     /// Containers whose dimensions were computed by the backend.
     pub solved_containers: BTreeSet<NodeId>,
+    /// Collapsed container header sizes captured for placement and fitting.
+    pub collapsed_containers: BTreeMap<NodeId, CanvasSize>,
+    pub(crate) visible_nodes: Option<BTreeSet<NodeId>>,
     pub(crate) pinned_nodes: BTreeSet<NodeId>,
     pub(crate) anchor_node: Option<NodeId>,
     pub(crate) container_fit: Option<(LayoutGeometry, ContainerFitOptions)>,
@@ -187,6 +210,12 @@ impl LayoutResult {
         self
     }
 
+    /// Converts solved routes to view-owned waypoints and label centers for matching placements.
+    #[must_use]
+    pub fn to_derived_edge_routes(&self, border_radius: f32) -> Vec<DerivedEdgeRoute> {
+        derived_edge_routes(&self.edge_routes, border_radius)
+    }
+
     /// Creates one batch of edits, omitting geometry and route values already present in `source`.
     /// The last placement or route for each ID wins. A fit takes precedence over its frame's
     /// placement, and pins inherited from the request take precedence over fitting.
@@ -196,7 +225,20 @@ impl LayoutResult {
         source: &S,
         options: &LayoutApplyOptions<'_>,
     ) -> Vec<GraphChange> {
-        let proposed = self.proposed_nodes(source);
+        let epsilon = options.position_epsilon;
+        let within_epsilon = |pos: CanvasPoint, current: CanvasPoint| {
+            epsilon.is_finite() && epsilon > 0.0 && (pos - current).length() <= epsilon
+        };
+        let mut proposed = self.proposed_nodes(source);
+        if epsilon.is_finite() && epsilon > 0.0 {
+            for (&id, placed) in &mut proposed {
+                if let Some(node) = source.node(id)
+                    && within_epsilon(placed.pos, node.pos)
+                {
+                    placed.pos = node.pos;
+                }
+            }
+        }
         let fit = if options.include_container_sizes {
             options
                 .fit_containers
@@ -210,6 +252,23 @@ impl LayoutResult {
             None
         };
         let fitted = fit.map_or_else(BTreeMap::new, |(geometry, fit)| {
+            let merged;
+            let geometry = if self
+                .collapsed_containers
+                .iter()
+                .any(|(id, size)| geometry.collapsed_containers.get(id) != Some(size))
+            {
+                merged = geometry.nodes_only().with_collapsed_containers(
+                    geometry
+                        .collapsed_containers
+                        .iter()
+                        .chain(&self.collapsed_containers)
+                        .map(|(&id, &size)| (id, size)),
+                );
+                &merged
+            } else {
+                geometry
+            };
             fit_frames(
                 source,
                 geometry,
@@ -239,6 +298,8 @@ impl LayoutResult {
                     options.include_container_sizes
                         && node.is_container
                         && self.solved_containers.contains(&id)
+                        && !self.collapsed_containers.contains_key(&id)
+                        && !fit.is_some_and(|(geometry, _)| geometry.is_container_collapsed(&node))
                 })
                 .map(NodeSizing::fixed_size);
             Some((node, pos, sizing))
@@ -251,7 +312,9 @@ impl LayoutResult {
         let mut changes = Vec::new();
         for (node, pos, sizing) in placements.chain(fitted_frames) {
             if options.include_moves
-                && let Some(pos) = pos.filter(|pos| pos.is_finite() && *pos != node.pos)
+                && let Some(pos) = pos.filter(|pos| {
+                    pos.is_finite() && *pos != node.pos && !within_epsilon(*pos, node.pos)
+                })
             {
                 moves.push((node.id, pos));
             }
@@ -265,6 +328,33 @@ impl LayoutResult {
             }
         }
         if !moves.is_empty() {
+            let geometry = fit.map(|(geometry, _)| geometry);
+            if carry_collapsed_members(
+                source,
+                &mut moves,
+                |id| {
+                    self.collapsed_containers.contains_key(&id)
+                        || geometry.is_some_and(|geometry| {
+                            source
+                                .node(id)
+                                .is_some_and(|node| geometry.is_container_collapsed(&node))
+                        })
+                },
+                |node| {
+                    node.hidden
+                        || self
+                            .visible_nodes
+                            .as_ref()
+                            .or_else(|| {
+                                geometry.and_then(|geometry| geometry.visible_nodes.as_ref())
+                            })
+                            .is_none_or(|nodes| !nodes.contains(&node.id))
+                },
+            )
+            .is_none()
+            {
+                return Vec::new();
+            }
             changes.insert(0, GraphChange::MoveNodes(moves));
         }
         if options.persist_resolved_sides {
@@ -283,14 +373,16 @@ impl LayoutResult {
             }
         }
         if options.include_edge_routes {
+            let polyline = polyline_route(options.edge_route_border_radius);
             for route in unique_routes(self.edge_routes) {
                 let Some(edge) = source.edge(route.edge) else {
                     continue;
                 };
                 if let Some(waypoints) = route.waypoints()
-                    && (edge.route != EdgeRoute::Polyline || edge.waypoints.as_ref() != waypoints)
+                    && (edge.route != polyline || edge.waypoints.as_ref() != waypoints)
                 {
-                    changes.push(route.polyline_change(waypoints));
+                    changes
+                        .push(route.polyline_change(waypoints, options.edge_route_border_radius));
                 }
                 if let Some(center) = route.label_center.filter(|point| point.is_finite()) {
                     let placement = EdgeLabelPlacement::CanvasPoint(center);
@@ -314,7 +406,8 @@ impl LayoutResult {
                     || source
                         .node(placed.node)
                         .is_some_and(|node| !node.is_container))
-                .then_some(placed.size);
+                .then_some(placed.size)
+                .filter(|_| !self.collapsed_containers.contains_key(&placed.node));
                 (
                     placed.node,
                     ProposedNode {
@@ -325,6 +418,41 @@ impl LayoutResult {
             })
             .collect()
     }
+}
+
+fn border_radius(radius: f32) -> f32 {
+    if radius.is_finite() && radius > 0.0 {
+        radius
+    } else {
+        0.0
+    }
+}
+
+fn polyline_route(radius: f32) -> EdgeRoute {
+    let radius = border_radius(radius);
+    if radius > 0.0 {
+        EdgeRoute::polyline_rounded(radius)
+    } else {
+        EdgeRoute::polyline()
+    }
+}
+
+pub(crate) fn derived_edge_routes(
+    routes: &[LayoutEdgeRoute],
+    radius: f32,
+) -> Vec<DerivedEdgeRoute> {
+    let radius = border_radius(radius);
+    routes
+        .iter()
+        .filter_map(|route| {
+            let waypoints = route.waypoints()?;
+            Some(
+                DerivedEdgeRoute::new(route.edge, waypoints.to_vec())
+                    .with_border_radius(radius)
+                    .with_label_center(route.label_center.filter(|point| point.is_finite())),
+            )
+        })
+        .collect()
 }
 
 pub(crate) fn unique_routes(routes: Vec<LayoutEdgeRoute>) -> impl Iterator<Item = LayoutEdgeRoute> {
@@ -346,10 +474,10 @@ impl LayoutEdgeRoute {
             .then_some(waypoints)
     }
 
-    pub(crate) fn polyline_change(&self, waypoints: &[CanvasPoint]) -> GraphChange {
+    pub(crate) fn polyline_change(&self, waypoints: &[CanvasPoint], radius: f32) -> GraphChange {
         GraphChange::SetEdgeRoute {
             edge: self.edge,
-            route: EdgeRoute::Polyline,
+            route: polyline_route(radius),
             waypoints: Some(waypoints.to_vec()),
         }
     }

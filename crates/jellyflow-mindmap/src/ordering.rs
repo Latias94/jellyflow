@@ -281,7 +281,11 @@ pub(crate) fn wrap_roots<S: GraphSource + ?Sized>(
         .sibling_axis
         == BranchAxis::Horizontal;
     let mut ordered = top_level(source, targets, |n| {
-        if n.is_container || n.branch_summary.is_some() || n.hidden {
+        if n.is_container
+            || n.branch_summary.is_some()
+            || n.hidden
+            || geometry.is_some_and(|g| !g.is_visible(n))
+        {
             return Err(MindmapError::Invalid("expected visible, ordinary cards"));
         }
         let measured = geometry.and_then(|g| g.node_sizes.get(&n.id).copied());

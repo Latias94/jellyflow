@@ -5,12 +5,14 @@ use crate::{
     planner::{finish_layout, prepare},
 };
 use jellyflow::{
-    CanvasEngine, CanvasPoint, CanvasSize, CanvasView, ChangeBatch, DropIntent, DropPreview,
-    DropRequest, GraphSource, LayoutSnapshot, NodeId,
+    CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, CanvasView, ChangeBatch, DropIntent,
+    DropPreview, DropRequest, GraphSource, LayoutSnapshot, NodeFacts, NodeId, StoreError,
+    node_bounds_checked,
 };
 use jellyflow_layout::{
-    BilateralBalancePolicy, LayoutAlgorithm, LayoutGeometry, LayoutRequest, LayoutResult,
-    LayoutScope, LayoutScratch, TreeForestPolicy, TreeMode, TreeOptions, layout_with_scratch,
+    BilateralBalancePolicy, LayoutAlgorithm, LayoutGeometry, LayoutNodePosition, LayoutRequest,
+    LayoutResult, LayoutScope, LayoutScratch, TreeForestPolicy, TreeMode, TreeOptions,
+    layout_with_scratch,
 };
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,7 +49,12 @@ fn layout_algorithm(policy: &MindmapPolicy, balance: BilateralBalancePolicy) -> 
         MindmapLayout::TopDown => TreeMode::TopDown,
         MindmapLayout::BottomUp => TreeMode::BottomUp,
         MindmapLayout::IndentOutline => TreeMode::IndentOutline,
-        MindmapLayout::Radial(options) => return LayoutAlgorithm::Radial(options),
+        MindmapLayout::Radial(mut options) => {
+            options.node_gap = policy.spacing.nodesep;
+            options.rank_gap = policy.spacing.ranksep;
+            options.component_gap = policy.spacing.edgesep;
+            return LayoutAlgorithm::Radial(options);
+        }
     };
     LayoutAlgorithm::Tree(
         TreeOptions::new(mode)
@@ -130,7 +137,10 @@ pub fn plan_ghost_slot(
                 .mode,
         );
     }
-    finish_layout(&mut draft, &local, geometry, scratch, &command, &mut plan).ok()?;
+    finish_layout(
+        &mut draft, &local, &geometry, scratch, &command, &mut plan, true,
+    )
+    .ok()?;
     if external {
         plan.preview_positions.remove(&moving[0]);
     }
@@ -363,16 +373,52 @@ fn visible_geometry<S: GraphSource + ?Sized>(
     view: &CanvasView,
     roots: &[NodeId],
 ) -> LayoutGeometry {
-    let visible = descendants(source, roots)
-        .into_iter()
-        .filter(|&id| view.is_node_effectively_visible(id));
-    let mut geometry = LayoutGeometry::default().with_visible_nodes(visible);
-    for &id in geometry.visible_nodes.as_ref().unwrap() {
-        if let Some(size) = view.node_size(id) {
-            geometry.node_sizes.insert(id, size);
+    let mut geometry = LayoutGeometry::default();
+    let mut visible = BTreeSet::new();
+    for id in descendants(source, roots) {
+        if view.is_node_effectively_visible(id) {
+            visible.insert(id);
+            if let Some(size) = view.node_size(id) {
+                geometry.node_sizes.insert(id, size);
+            }
+        } else if let Some(proxy) = view.visible_endpoint_or_proxy(id).filter(|&p| p != id) {
+            geometry.endpoint_proxies.insert(id, proxy);
+        }
+        if view.is_container_collapsed(id)
+            && let Some(rect) = view.node_rect(source, id)
+        {
+            geometry.collapsed_containers.insert(id, rect.size);
         }
     }
-    geometry
+    geometry.with_visible_nodes(visible)
+}
+
+pub(crate) fn obstacle_bounds(
+    node: &NodeFacts<'_>,
+    geometry: &LayoutGeometry,
+    fallback: CanvasSize,
+    placement: Option<&LayoutNodePosition>,
+) -> Result<Option<CanvasRect>, StoreError> {
+    if !geometry.is_visible(node) || (node.is_container && !geometry.is_container_collapsed(node)) {
+        return Ok(None);
+    }
+    let pos = placement.map_or(node.pos, |p| p.pos);
+    let size = placement.filter(|_| !node.is_container).map_or_else(
+        || {
+            node.sizing
+                .resolve(geometry.node_sizes.get(&node.id).copied(), fallback)
+        },
+        |p| p.size,
+    );
+    let expanded =
+        node_bounds_checked(pos, size, node.origin).ok_or(StoreError::InvalidGeometry)?;
+    let size = geometry
+        .collapsed_container_size(node, expanded.size)
+        .unwrap_or(expanded.size);
+    let rect = CanvasRect::new(expanded.origin, size);
+    rect.is_positive_finite()
+        .then_some(Some(rect))
+        .ok_or(StoreError::InvalidGeometry)
 }
 
 /// Walk occupied intervals outward from the insertion band on the sibling axis.
@@ -416,15 +462,13 @@ pub fn root_drop_position<S: GraphSource + ?Sized>(
     let mut intervals = Vec::new();
     let mut valid = true;
     source.for_each_node(&mut |node| {
-        if node.hidden {
-            return;
-        }
-        let size = node
-            .sizing
-            .resolve(geometry.node_sizes.get(&node.id).copied(), fallback);
-        let Some(bounds) = jellyflow::node_bounds_checked(node.pos, size, node.origin) else {
-            valid = false;
-            return;
+        let bounds = match obstacle_bounds(&node, geometry, fallback, None) {
+            Ok(Some(bounds)) => bounds,
+            Ok(None) => return,
+            Err(_) => {
+                valid = false;
+                return;
+            }
         };
         let (left, top) = axes(bounds.left(), bounds.top());
         let (right, bottom) = axes(bounds.right(), bounds.bottom());

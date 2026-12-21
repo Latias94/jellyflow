@@ -2,16 +2,17 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use jellyflow::{
-    CanvasRect, CanvasSize, EdgeAnchor, EdgeId, GraphSource, HandlePosition, NodeId,
-    resolve_anchor_position,
+    CanvasRect, CanvasSize, EdgeAnchor, EdgeId, FloatingStrategy, GraphSource, HandlePosition,
+    NodeId, resolve_anchor_position,
 };
 use kernel::ortho::{OrthogonalSpan, SpanRouteRequest, route_spans};
 use merman_layout_shoal as kernel;
 
 use crate::flextree::dense_len;
 use crate::projection::{
-    Centers, CoordinateFrame, Placements, Point64, PortConstraint, PreparedEdge, PreparedInput,
-    Route64, checked_f32, checked_point, resolved_rect, visit_nodes,
+    Centers, ContainerVisibility, CoordinateFrame, Placements, Point64, PortConstraint,
+    PreparedEdge, PreparedInput, Route64, checked_f32, checked_point, resolve_node_rect,
+    visit_nodes,
 };
 use crate::work::WorkBudget;
 use crate::{
@@ -38,9 +39,6 @@ impl ShoalScratch {
             options.include_branch_hierarchy,
             work,
             |graph, options, work| {
-                if graph.nodes.is_empty() && graph.groups.is_empty() {
-                    return Ok(kernel::LayoutGeometry::default());
-                }
                 kernel::layout_geometry_with_control(graph, options, &mut self.solver, work)
                     .map_err(map_error)
             },
@@ -82,6 +80,12 @@ fn solve(
     ) -> Result<kernel::LayoutGeometry, LayoutError>,
 ) -> Result<Placements, LayoutError> {
     let mut projected = CompoundGraph::prepare(input, swimlanes, include_branches, work)?;
+    if projected.graph.nodes.is_empty() && projected.graph.groups.is_empty() {
+        return Ok(Placements::new(
+            Centers::new(),
+            CoordinateFrame::NormalizeToMargin,
+        ));
+    }
     projected.graph.direction = match input.direction {
         LayoutDirection::TopToBottom => kernel::Direction::Down,
         LayoutDirection::BottomToTop => kernel::Direction::Up,
@@ -102,7 +106,7 @@ fn solve(
 struct CompoundGraph<'a> {
     graph: kernel::Graph,
     nodes: Vec<NodeId>,
-    groups: Vec<NodeId>,
+    groups: Vec<Option<NodeId>>,
     edges: &'a [PreparedEdge],
 }
 
@@ -119,14 +123,15 @@ impl<'a> CompoundGraph<'a> {
         let mut graph = kernel::Graph::default();
         let (mut nodes, mut groups) = (Vec::new(), Vec::new());
         let mut endpoints = HashMap::with_capacity(input.nodes.len());
-        let mut lane_candidates = HashSet::new();
+        let mut lane_candidates = HashMap::new();
+        let listed_lanes: HashSet<_> = swimlanes.iter().copied().collect();
         let limit = dense_len(input.nodes.len())?;
         for node in &input.nodes {
-            let endpoint = if node.is_container {
+            let endpoint = if node.is_group {
                 let id = kernel::GroupId(groups.len() as u32);
-                groups.push(node.id);
+                groups.push(Some(node.id));
                 if !swimlanes.is_empty() && node.container.is_none() {
-                    lane_candidates.insert(node.id);
+                    lane_candidates.insert(node.id, id);
                 }
                 kernel::Endpoint::Group(id)
             } else {
@@ -145,6 +150,7 @@ impl<'a> CompoundGraph<'a> {
             }
         }
         let padding = input.group_padding;
+        let mut collapsed_lanes = Vec::new();
         for (seq, node) in (0..limit).zip(&input.nodes) {
             let parent = match node.container.and_then(|id| endpoints.get(&id)) {
                 Some(kernel::Endpoint::Group(group)) => Some(*group),
@@ -154,16 +160,12 @@ impl<'a> CompoundGraph<'a> {
                 width: f64::from(node.size.width),
                 height: f64::from(node.size.height),
             };
-            if node.is_container {
-                let group_idx = match endpoints[&node.id] {
-                    kernel::Endpoint::Group(g) => g.0 as usize,
-                    kernel::Endpoint::Node(_) => 0,
-                };
+            if let kernel::Endpoint::Group(group) = endpoints[&node.id] {
                 let mut spec = kernel::GroupSpec::new(seq);
                 spec.parent = parent;
                 // Containers with members should shrink/hug their laid-out members cleanly rather
                 // than locking onto stale pre-layout dimensions; empty frames preserve their size.
-                spec.min_size = if group_has_members[group_idx] {
+                spec.min_size = if group_has_members[group.0 as usize] {
                     kernel::Size {
                         width: 0.0,
                         height: 0.0,
@@ -180,21 +182,31 @@ impl<'a> CompoundGraph<'a> {
                 graph.groups.push(spec);
             } else {
                 let mut spec = kernel::NodeSpec::new(size, seq);
-                spec.parent = parent;
+                spec.parent = if node.expanded_size.is_some()
+                    && node.container.is_none()
+                    && listed_lanes.contains(&node.id)
+                {
+                    // Lanes require group IDs. Wrap the header for placement while keeping
+                    // its edge endpoint and size on the leaf node.
+                    let group = kernel::GroupId(groups.len() as u32);
+                    groups.push(None);
+                    collapsed_lanes.push(kernel::GroupSpec::new(seq));
+                    lane_candidates.insert(node.id, group);
+                    Some(group)
+                } else {
+                    parent
+                };
                 graph.nodes.push(spec);
             }
         }
+        graph.groups.extend(collapsed_lanes);
         for lane in swimlanes {
-            match endpoints.get(lane) {
-                Some(&kernel::Endpoint::Group(group)) if lane_candidates.remove(lane) => {
-                    graph.lane_order.push(group)
-                }
-                _ => {
-                    return Err(LayoutError::InvalidOptions(
-                        "swimlane_order must name distinct visible root containers in the layout",
-                    ));
-                }
-            }
+            let Some(group) = lane_candidates.remove(lane) else {
+                return Err(LayoutError::InvalidOptions(
+                    "swimlane_order must name distinct visible root containers in the layout",
+                ));
+            };
+            graph.lane_order.push(group);
         }
         if !swimlanes.is_empty()
             && (graph
@@ -285,6 +297,7 @@ impl<'a> CompoundGraph<'a> {
                 .insert(node, Point64::new(center.x, center.y));
         }
         for (&node, group) in self.groups.iter().zip(&solved.groups) {
+            let Some(node) = node else { continue };
             let center = group.rect.center();
             placements
                 .nodes
@@ -476,9 +489,10 @@ pub(crate) fn route_edges<S: GraphSource + ?Sized>(
         geometry,
         &mut work,
         |node, _| {
-            if !node.is_container {
-                let (rect, _) =
-                    resolved_rect(&node, &geometry.node_sizes, geometry.default_node_size)?;
+            if !node.is_container || geometry.is_container_collapsed(&node) {
+                let rect =
+                    resolve_node_rect(&node, geometry.node_sizes.get(&node.id).copied(), geometry)?
+                        .rect;
                 cards.insert(
                     node.id,
                     EndpointRect {
@@ -495,6 +509,7 @@ pub(crate) fn route_edges<S: GraphSource + ?Sized>(
     let separation = f64::from(request.separation);
     let mut jobs = Vec::new();
     let mut seen = HashSet::new();
+    let mut visibility = ContainerVisibility::default();
     for &id in &request.edges {
         work.charge(1)?;
         let Some(edge) = source
@@ -503,10 +518,17 @@ pub(crate) fn route_edges<S: GraphSource + ?Sized>(
         else {
             continue;
         };
-        let Some(start_box) = endpoint_rect(source, &cards, edge.source, geometry)? else {
+        let Some((from, to)) = geometry.edge_endpoints(edge.source, edge.target) else {
             continue;
         };
-        let Some(end_box) = endpoint_rect(source, &cards, edge.target, geometry)? else {
+        let Some(start_box) =
+            endpoint_rect(source, &cards, from, geometry, &mut visibility, &mut work)?
+        else {
+            continue;
+        };
+        let Some(end_box) =
+            endpoint_rect(source, &cards, to, geometry, &mut visibility, &mut work)?
+        else {
             continue;
         };
         let resolve = |rect, anchor: EdgeAnchor, other, default_side, inward| {
@@ -534,24 +556,33 @@ pub(crate) fn route_edges<S: GraphSource + ?Sized>(
                 inward,
             })
         };
-        let self_loop = edge.source == edge.target;
+        let self_loop = from == to;
+        let proxy_anchor = EdgeAnchor::Floating(FloatingStrategy::NearestSide);
         let start = resolve(
             start_box.rect,
-            edge.source_anchor,
+            if from == edge.source {
+                edge.source_anchor
+            } else {
+                proxy_anchor
+            },
             end_box.rect,
             HandlePosition::Right,
             start_box.card_index.is_none()
                 && !self_loop
-                && is_container_ancestor(source, edge.source, edge.target, &mut work)?,
+                && is_container_ancestor(source, from, to, &mut work)?,
         )?;
         let end = resolve(
             end_box.rect,
-            edge.target_anchor,
+            if to == edge.target {
+                edge.target_anchor
+            } else {
+                proxy_anchor
+            },
             start_box.rect,
             HandlePosition::Left,
             end_box.card_index.is_none()
                 && !self_loop
-                && is_container_ancestor(source, edge.target, edge.source, &mut work)?,
+                && is_container_ancestor(source, to, from, &mut work)?,
         )?;
         jobs.push(PlacedEdge::new(
             id,
@@ -603,22 +634,23 @@ fn endpoint_rect<S: GraphSource + ?Sized>(
     cards: &HashMap<NodeId, EndpointRect>,
     node: NodeId,
     geometry: &LayoutGeometry,
+    visibility: &mut ContainerVisibility,
+    work: &mut WorkBudget,
 ) -> Result<Option<EndpointRect>, LayoutError> {
     if let Some(&endpoint) = cards.get(&node) {
         return Ok(Some(endpoint));
     }
-    source
-        .node(node)
-        .filter(|node| node.is_container && geometry.is_visible(node))
-        .map(|node| {
-            resolved_rect(&node, &geometry.node_sizes, geometry.default_node_size).map(
-                |(rect, _)| EndpointRect {
-                    rect,
-                    card_index: None,
-                },
-            )
-        })
-        .transpose()
+    let Some(node) = source.node(node).filter(|node| node.is_container) else {
+        return Ok(None);
+    };
+    if !visibility.is_visible(source, &node, geometry, work)? {
+        return Ok(None);
+    }
+    let rect = resolve_node_rect(&node, geometry.node_sizes.get(&node.id).copied(), geometry)?.rect;
+    Ok(Some(EndpointRect {
+        rect,
+        card_index: None,
+    }))
 }
 
 // Remove terminal cards from the shared guide list for this span. Terminals get their own

@@ -88,7 +88,9 @@ pub fn reveal_node_compacted_with_options<S: GraphSource + ?Sized>(
     let Some((first, mut effects)) = staged.reveal_node(source, node, options, transition) else {
         return Ok(None);
     };
-    let visibility_changed = !first.unfolded_ancestors.is_empty() || first.exit_focus_root;
+    let visibility_changed = !first.unfolded_ancestors.is_empty()
+        || !first.unfolded_containers.is_empty()
+        || first.exit_focus_root;
     let layout_changed = if !visibility_changed && let Some(layouts) = planned {
         staged.replace_all_resting_overrides(layouts?, compaction.animate);
         true
@@ -151,7 +153,9 @@ pub fn begin_peek_reveal_compacted<S: GraphSource + ?Sized>(
     else {
         return Ok(None);
     };
-    let visibility_changed = !first.unfolded_ancestors.is_empty() || first.exit_focus_root;
+    let visibility_changed = !first.unfolded_ancestors.is_empty()
+        || !first.unfolded_containers.is_empty()
+        || first.exit_focus_root;
     let layout_changed = if !visibility_changed && let Some(layouts) = planned {
         staged.replace_all_resting_overrides(layouts?, false);
         true
@@ -299,6 +303,7 @@ impl RevealReturnStack {
         };
         let mut effects = engine.restore_reveal(source, restore, transition);
         if !restore.unfolded_ancestors.is_empty()
+            || !restore.unfolded_containers.is_empty()
             || restore.previous_focus_root.is_some()
             || compaction.preserve_measured_roots
         {
@@ -341,7 +346,10 @@ pub fn navigate_branch(
     };
     if policy.layout.is_radial() || zone.mode.is_radial() || outgoing.mode.is_radial() {
         let center = view.node_rect(source, current)?.center()?;
-        let siblings = parent.map(|p| view.outline_children(p)).unwrap_or_default();
+        let siblings = parent.map_or_else(
+            || view.branch_children(None).to_vec(),
+            |p| view.outline_children(p),
+        );
         return parent
             .into_iter()
             .chain(view.outline_children(current))

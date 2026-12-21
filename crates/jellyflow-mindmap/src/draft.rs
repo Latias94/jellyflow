@@ -324,19 +324,22 @@ impl<'a, S: GraphSource + ?Sized> Draft<'a, S> {
         }
         Ok(())
     }
+    pub fn affect_container_chain(&mut self, mut container: Option<NodeId>) {
+        while let Some(id) = container {
+            if !self.affected_containers.insert(id) {
+                break;
+            }
+            container = self.node(id).and_then(|node| node.container);
+        }
+    }
+
     pub fn remove(&mut self, removed: FxHashSet<NodeId>) -> Result<Vec<NodeId>, MindmapError> {
         self.prune(&removed, true);
         let mut promoted_branches = FxHashMap::<_, Vec<_>>::default();
         for &id in &removed {
             let node = self.base.node(id).ok_or(StoreError::MissingNode(id))?;
             self.touched_parents.extend(node.branch_parent);
-            let mut frame = node.container;
-            while let Some(parent) = frame {
-                if !self.affected_containers.insert(parent) {
-                    break;
-                }
-                frame = self.base.node(parent).and_then(|n| n.container);
-            }
+            self.affect_container_chain(node.container);
             let survivors = children(self, Some(id));
             if survivors.iter().all(|child| removed.contains(child)) {
                 continue;

@@ -294,8 +294,12 @@ fn place_component(
     for &index in component {
         if let Some(parent) = forest.parent(index) {
             let offset = input.nodes[index as usize].branch_offset;
-            plan[index as usize].displacement =
-                plan[parent as usize].displacement.offset(offset.into());
+            let inherited = plan[parent as usize].displacement;
+            plan[index as usize].displacement = if offset.is_finite() {
+                inherited.offset(offset.into())
+            } else {
+                inherited
+            };
         }
     }
     let root_origin = if let Some(anchor) = anchor {
