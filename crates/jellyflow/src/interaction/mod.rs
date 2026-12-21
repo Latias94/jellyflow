@@ -376,11 +376,18 @@ impl CanvasController {
             return self.idle_output();
         }
         let target = part.target();
+        let policy = source.policy();
         let (node, edge, port, chrome_cursor) = match target {
             HitTarget::Background if matches!(part, crate::CanvasPart::Host(_)) => {
                 (None, None, None, Some(CursorHint::Pointer))
             }
-            HitTarget::Node(node) => (hover_bridge.or(Some(node)), None, None, None),
+            HitTarget::Node(node) => {
+                let interactive = source
+                    .node(node)
+                    .is_some_and(|n| policy.node_draggable(&n) || policy.node_selectable(&n));
+                let cursor = (!interactive).then_some(CursorHint::Default);
+                (hover_bridge.or(Some(node)), None, None, cursor)
+            }
             HitTarget::NodeAdornment(node, _) => {
                 (Some(node), None, None, Some(CursorHint::Pointer))
             }
@@ -392,7 +399,13 @@ impl CanvasController {
                 None,
             ),
             HitTarget::StructuralBranch(_) => (hover_bridge, None, None, Some(CursorHint::Pointer)),
-            HitTarget::Edge(edge) => (hover_bridge, Some(edge), None, None),
+            HitTarget::Edge(edge) => {
+                let interactive = source
+                    .edge(edge)
+                    .is_some_and(|e| policy.edge_selectable(&e));
+                let cursor = (!interactive).then_some(CursorHint::Default);
+                (hover_bridge, Some(edge), None, cursor)
+            }
             HitTarget::Resize(node, handle) => (Some(node), None, None, Some(handle.cursor_hint())),
             HitTarget::Bend(edge) => (None, Some(edge), None, Some(CursorHint::Move)),
             HitTarget::Reconnect(edge, _) => (None, Some(edge), None, Some(CursorHint::Crosshair)),

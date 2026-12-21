@@ -40,7 +40,7 @@ pub fn resolve_edge_path_ex(
         let mut points =
             polyline_points(endpoints.source.point, endpoints.target.point, waypoints)?;
         if offset != 0.0 {
-            points = offset_polyline(points, offset, route.supports_bend_handle(), None)?;
+            points = offset_polyline(points, offset, route.is_orthogonal_step(), None)?;
         }
         if let EdgeRoute::SmoothStep { border_radius, .. }
         | EdgeRoute::ForkSpine { border_radius, .. } = route
@@ -51,7 +51,9 @@ pub fn resolve_edge_path_ex(
         }
     } else {
         match route {
-            EdgeRoute::Arc { curvature } => arc_path(endpoints, curvature, f64::from(offset))?,
+            EdgeRoute::Arc { curvature, center } => {
+                arc_path(endpoints, curvature, center, f64::from(offset))?
+            }
             EdgeRoute::Straight => {
                 if offset != 0.0 {
                     offset_curve_edge_path(endpoints.source, endpoints.target, offset)?
@@ -59,9 +61,13 @@ pub fn resolve_edge_path_ex(
                     straight_edge_path(endpoints.source, endpoints.target)?
                 }
             }
-            EdgeRoute::Bezier { curvature } => {
-                bezier_edge_path_with_offset(endpoints.source, endpoints.target, curvature, offset)?
-            }
+            EdgeRoute::Bezier { curvature, center } => bezier_edge_path_with_offset(
+                endpoints.source,
+                endpoints.target,
+                curvature,
+                center,
+                offset,
+            )?,
             EdgeRoute::Orthogonal {
                 offset: step_offset,
                 step_position,
@@ -140,12 +146,47 @@ pub fn straight_edge_path(
     })
 }
 
-pub(crate) fn arc_path(endpoints: EdgePosition, curvature: f32, offset: f64) -> Option<EdgePath> {
-    if !EdgeRoute::arc(curvature).is_valid() {
+pub(crate) fn arc_path(
+    endpoints: EdgePosition,
+    curvature: f32,
+    center: Option<CanvasPoint>,
+    offset: f64,
+) -> Option<EdgePath> {
+    if !EdgeRoute::arc(curvature).with_center(center).is_valid() {
         return None;
     }
     let from = endpoints.source.point;
     let to = endpoints.target.point;
+    if let Some(mid) = center.filter(|p| p.is_finite()) {
+        // Degree elevation of the unique quadratic Bezier passing through `mid` at t = 0.5:
+        // Q = 2 * mid - 0.5 * (from + to).
+        let elevate = |a: f32, b: f32, m: f32| {
+            let (a, b, m) = (f64::from(a), f64::from(b), f64::from(m));
+            let q = 2.0 * m - 0.5 * (a + b);
+            (
+                (a + (2.0 / 3.0) * (q - a)) as f32,
+                (b + (2.0 / 3.0) * (q - b)) as f32,
+            )
+        };
+        let (x1, x2) = elevate(from.x, to.x, mid.x);
+        let (y1, y2) = elevate(from.y, to.y, mid.y);
+        let path = EdgePath {
+            commands: vec![
+                PathCommand::MoveTo(from),
+                PathCommand::CubicTo {
+                    control1: CanvasPoint::new(x1, y1),
+                    control2: CanvasPoint::new(x2, y2),
+                    to,
+                },
+            ],
+            label: EdgePathLabel {
+                point: mid,
+                offset_x: (mid.x - from.x).abs(),
+                offset_y: (mid.y - from.y).abs(),
+            },
+        };
+        return path.is_finite().then_some(path);
+    }
     let dx = f64::from(to.x) - f64::from(from.x);
     let dy = f64::from(to.y) - f64::from(from.y);
     let length = dx.hypot(dy);
@@ -221,13 +262,14 @@ pub fn bezier_edge_path(
     target: EdgeEndpointPosition,
     curvature: f32,
 ) -> Option<EdgePath> {
-    bezier_edge_path_with_offset(source, target, curvature, 0.0)
+    bezier_edge_path_with_offset(source, target, curvature, None, 0.0)
 }
 
 fn bezier_edge_path_with_offset(
     source: EdgeEndpointPosition,
     target: EdgeEndpointPosition,
     curvature: f32,
+    center: Option<CanvasPoint>,
     parallel_offset: f32,
 ) -> Option<EdgePath> {
     if !source.point.is_finite() || !target.point.is_finite() {
@@ -242,7 +284,14 @@ fn bezier_edge_path_with_offset(
         control_with_curvature(source.position, source.point, target.point, curvature);
     let mut control2 =
         control_with_curvature(target.position, target.point, source.point, curvature);
-    if parallel_offset.abs() > 1e-3 {
+    if let Some(mid) = center.filter(|p| p.is_finite()) {
+        // Shift both cubic controls by (4/3) * (mid - M0) so B(0.5) passes 1:1 through `mid`
+        // while keeping smooth relative handle spacing.
+        let m0 = bezier_label(source.point, control1, control2, target.point)?.point;
+        let shift = CanvasPoint::new((mid.x - m0.x) * (4.0 / 3.0), (mid.y - m0.y) * (4.0 / 3.0));
+        control1 = control1.offset(shift);
+        control2 = control2.offset(shift);
+    } else if parallel_offset.abs() > 1e-3 {
         let normal = chord_normal(source.point, target.point).scale(parallel_offset * 1.35);
         control1 = control1.offset(normal);
         control2 = control2.offset(normal);

@@ -1579,7 +1579,8 @@ fn edge_bend_handle_drag_grid_snap_single_undo_and_fit_nodes() {
 
     assert!(EdgeRoute::smooth_step().supports_bend_handle());
     assert!(EdgeRoute::orthogonal().supports_bend_handle());
-    assert!(!EdgeRoute::bezier().supports_bend_handle());
+    assert!(EdgeRoute::bezier().supports_bend_handle());
+    assert!(EdgeRoute::arc(0.22).supports_bend_handle());
     assert!(!EdgeRoute::Straight.supports_bend_handle());
 
     let mut store = GraphStore::new(graph);
@@ -2575,7 +2576,7 @@ fn paint_plan_uses_post_measurement_cached_paths_and_hides_reconnects() {
     let elevated = view.build_edge_paint_plan(&store, size, &presentation);
     assert!(elevated.resting_edges.is_empty());
     assert!(elevated.elevated_edges[0].hovered);
-    assert_eq!(elevated.elevated_edges[0].target_marker_backoff_px, 0.0);
+    assert_eq!(elevated.elevated_edges[0].target_marker_backoff_px, 13.5);
     assert!(matches!(
         elevated.elevated_edges[0].path,
         EdgePathRef::Dynamic(_)

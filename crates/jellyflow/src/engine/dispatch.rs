@@ -730,7 +730,11 @@ impl CanvasEngine {
                 };
                 self.anchored_zoom(center, self.profile().camera.zoom_range.clamp(zoom))
                     .map_or_else(CanvasEffects::default, |viewport| {
-                        self.move_viewport(viewport, None, ChangeOrigin::User)
+                        self.move_viewport(
+                            viewport,
+                            Some(ViewportTransition::FAST),
+                            ChangeOrigin::User,
+                        )
                     })
             }
         }

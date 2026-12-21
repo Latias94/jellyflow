@@ -71,7 +71,7 @@ pub use policy::{
 };
 pub use profile::{
     CameraSettings, CanvasProfile, ConnectTriggerMode, ConnectionPolicy, EmptyWireDropPolicy,
-    GestureSettings, SceneSettings, SideMask, TextDragPolicy,
+    GestureSettings, NodeConnectAnchorMode, SceneSettings, SideMask, TextDragPolicy,
 };
 pub use routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,
@@ -82,7 +82,7 @@ pub use routing::{
     fork_spine_edge_path, fork_spine_segments, handle_anchor_position, marker_metrics,
     mindmap_branch_edge_path, orthogonal_edge_path, polyline_edge_path, resolve_anchor_position,
     resolve_edge_path, resolve_edge_path_ex, resolve_floating_anchor, sample_polyline_marker_pose,
-    smoothstep_edge_path, straight_edge_path,
+    sample_polyline_marker_pose_with_tangent, smoothstep_edge_path, straight_edge_path,
 };
 pub use scene::{
     AdornmentPlacement, BendHandleItem, CanvasHitTarget, CanvasPart, EdgeLabelItem, EdgePaintItem,

@@ -1040,7 +1040,20 @@ fn outside_handle_click_cancels_and_drag_uses_a_node_side_and_the_validator() {
                 (edge.source, edge.target, edge.kind),
                 (from, to, EdgeKind::Reference)
             );
-            assert_eq!(edge.source_anchor, EdgeAnchor::side(HandlePosition::Right));
+            assert_eq!(
+                edge.source_anchor,
+                EdgeAnchor::Floating(jellyflow::FloatingStrategy::NearestSide)
+            );
+            // Opt-in PinHandleSide preserves the exact clicked side.
+            let mut pinned_profile = *engine.profile();
+            pinned_profile.connection.node_connect_anchor_mode =
+                jellyflow::NodeConnectAnchorMode::PinHandleSide;
+            assert_eq!(
+                pinned_profile
+                    .connection
+                    .resolve_node_handle_anchor(HandlePosition::Right, EdgeKind::Reference),
+                EdgeAnchor::side(HandlePosition::Right)
+            );
         } else {
             if end == invalid_target {
                 assert!(matches!(

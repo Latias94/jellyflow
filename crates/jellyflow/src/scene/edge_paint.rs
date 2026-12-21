@@ -141,7 +141,7 @@ impl CanvasView {
                 .as_ref()
                 .map_or(NodeEmphasis::Normal, |r| r.edge_emphasis(edge));
             let elevated = selected || hovered || emphasis == NodeEmphasis::Highlighted;
-            let target_backoff = if elevated || proxied {
+            let target_backoff = if proxied {
                 0.0
             } else {
                 facts

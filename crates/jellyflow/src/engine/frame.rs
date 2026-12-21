@@ -102,7 +102,7 @@ impl CanvasEngine {
                 .foreground_nodes
                 .iter()
                 .chain(&frame.backdrop_nodes)
-                .any(|item| item.id == node && item.accepts_canonical_measurement())
+                .any(|item| item.id == node && item.accepts_adornments())
         {
             self.cancel_gesture();
         }

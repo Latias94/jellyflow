@@ -38,7 +38,10 @@ fn opposite_arcs_separate_by_at_least_the_requested_spacing() {
 #[test]
 fn arc_handles_degenerate_and_extreme_chords_and_route_switches() {
     let arc = EdgeRoute::arc(EdgeRoute::DEFAULT_ARC_CURVATURE);
-    assert!(!arc.supports_bend_handle());
+    assert!(arc.supports_bend_handle());
+    let custom_mid = CanvasPoint::new(150., -90.);
+    let bent_arc = arc.with_center(Some(custom_mid));
+    assert_eq!(bent_arc.center(), Some(custom_mid));
     assert_eq!(
         serde_json::from_str::<EdgeRoute>(r#"{"kind":"arc"}"#).unwrap(),
         arc

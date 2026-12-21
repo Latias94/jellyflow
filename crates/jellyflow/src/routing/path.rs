@@ -131,6 +131,18 @@ impl EdgePath {
         bounds.finish().ok().flatten()
     }
 
+    /// Analytic unit source-to-target tangent at the path's start endpoint.
+    #[must_use]
+    pub fn source_tangent(&self) -> Option<CanvasPoint> {
+        source_tangent(self)
+    }
+
+    /// Analytic unit source-to-target tangent at the path's end endpoint.
+    #[must_use]
+    pub fn target_tangent(&self) -> Option<CanvasPoint> {
+        target_tangent(self)
+    }
+
     /// Samples a point and unit source-to-target tangent at a semantic arc-length anchor.
     pub fn sample(&self, anchor: EdgePathAnchor) -> Result<EdgePathSample, EdgePathSampleError> {
         self.sample_with_options(anchor, EdgeFlattenOptions::default())

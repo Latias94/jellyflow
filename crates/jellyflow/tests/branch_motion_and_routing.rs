@@ -269,3 +269,146 @@ fn subpixel_spring_preserves_positive_sizes() {
     assert_eq!(prev, to);
     assert!(!motion.is_active());
 }
+
+#[test]
+fn branch_connector_route_styles_outgoing_subtree_not_incoming_edge() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(
+        Node::new("root", CanvasPoint::new(200.0, 40.0), ())
+            .with_fixed_size(CanvasSize::new(120.0, 40.0)),
+    );
+    let reefs = graph.add_node(
+        Node::new("branch", CanvasPoint::new(200.0, 160.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 36.0))
+            .with_branch_parent(root, 0)
+            .with_branch_connector(BranchConnectorStyle::new().with_route(EdgeRoute::fork_spine())),
+    );
+    let coral = graph.add_node(
+        Node::new("leaf", CanvasPoint::new(120.0, 280.0), ())
+            .with_fixed_size(CanvasSize::new(90.0, 32.0))
+            .with_branch_parent(reefs, 0),
+    );
+    let mut profile = CanvasProfile::mindmap_derived();
+    profile.drop.orientation = BranchLayoutMode::TopDown;
+    let mut engine = CanvasEngine::new(profile);
+    engine.sync(&graph);
+    let root_to_reefs = engine.view().structural_route(reefs).unwrap();
+    let reefs_to_coral = engine.view().structural_route(coral).unwrap();
+    assert!(
+        root_to_reefs.trunk_segment.is_none(),
+        "branch_connector.route on Reefs must not turn Root -> Reefs into a ForkSpine"
+    );
+    assert!(
+        reefs_to_coral.trunk_segment.is_some(),
+        "branch_connector.route on Reefs must apply to Reefs's outgoing children"
+    );
+}
+
+#[test]
+fn radial_layout_suppresses_underlines_and_fork_spines() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(
+        Node::new("root", CanvasPoint::new(300.0, 300.0), ())
+            .with_fixed_size(CanvasSize::new(120.0, 44.0)),
+    );
+    let top_branch = graph.add_node(
+        Node::new("branch", CanvasPoint::new(310.0, 120.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 36.0))
+            .with_branch_parent(root, 0)
+            .with_branch_connector(BranchConnectorStyle::new().with_route(EdgeRoute::fork_spine())),
+    );
+    let leaf = graph.add_node(
+        Node::new("leaf", CanvasPoint::new(320.0, 20.0), ())
+            .with_fixed_size(CanvasSize::new(90.0, 32.0))
+            .with_branch_parent(top_branch, 0),
+    );
+    let mut profile = CanvasProfile::mindmap_derived();
+    profile.scene.structural_connectors = StructuralConnectorMode::derived_with_attachment(
+        EdgeRoute::mindmap_branch(),
+        BranchAttachment::bottom_underline(1),
+    );
+    profile.drop.orientation = BranchLayoutMode::Radial;
+    let mut engine = CanvasEngine::new(profile);
+    engine.sync(&graph);
+    assert!(!engine.view().has_structural_underline(top_branch));
+    assert!(!engine.view().has_structural_underline(leaf));
+    let route = engine.view().structural_route(leaf).unwrap();
+    assert!(route.trunk_segment.is_none());
+    assert_eq!(route.endpoints.source.position, HandlePosition::Top);
+    assert_eq!(route.endpoints.target.position, HandlePosition::Bottom);
+}
+
+#[test]
+fn indent_outline_routes_clean_vertical_rail_from_bottom_to_child_left() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(
+        Node::new("root", CanvasPoint::new(100.0, 40.0), ())
+            .with_fixed_size(CanvasSize::new(160.0, 40.0)),
+    );
+    let child = graph.add_node(
+        Node::new("child", CanvasPoint::new(136.0, 110.0), ())
+            .with_fixed_size(CanvasSize::new(120.0, 32.0))
+            .with_branch_parent(root, 0),
+    );
+    let mut profile = CanvasProfile::mindmap_derived();
+    profile.drop.orientation = BranchLayoutMode::IndentOutline;
+    let mut engine = CanvasEngine::new(profile);
+    engine.sync(&graph);
+    let route = engine.view().structural_route(child).unwrap();
+    assert_eq!(route.endpoints.source.position, HandlePosition::Bottom);
+    assert_eq!(route.endpoints.target.position, HandlePosition::Left);
+    assert!(
+        route.endpoints.source.point.x > 100.0 && route.endpoints.source.point.x < 136.0,
+        "rail_x should sit inside the indent gutter between parent.left and child.left, got {}",
+        route.endpoints.source.point.x
+    );
+    assert_eq!(route.endpoints.source.point.y, 80.0);
+    assert_eq!(route.endpoints.target.point.x, 136.0);
+}
+
+#[test]
+fn bezier_and_arc_routes_pass_directly_through_custom_bend_center() {
+    let endpoints = EdgePosition {
+        source: EdgeEndpointPosition {
+            point: CanvasPoint::new(100.0, 200.0),
+            position: HandlePosition::Right,
+        },
+        target: EdgeEndpointPosition {
+            point: CanvasPoint::new(360.0, 200.0),
+            position: HandlePosition::Left,
+        },
+    };
+    let dragged_mid = CanvasPoint::new(230.0, 95.0);
+    for route in [
+        EdgeRoute::reference_link().with_center(Some(dragged_mid)),
+        EdgeRoute::arc(0.22).with_center(Some(dragged_mid)),
+    ] {
+        assert!(route.supports_bend_handle());
+        assert_eq!(route.center(), Some(dragged_mid));
+        let path = resolve_edge_path(route, endpoints).unwrap();
+        assert!((path.label.point.x - dragged_mid.x).abs() < 1e-3);
+        assert!((path.label.point.y - dragged_mid.y).abs() < 1e-3);
+        let PathCommand::CubicTo {
+            control1,
+            control2,
+            to,
+        } = path.commands[1]
+        else {
+            panic!("expected cubic curve");
+        };
+        let b_half = CanvasPoint::new(
+            0.125 * endpoints.source.point.x
+                + 0.375 * control1.x
+                + 0.375 * control2.x
+                + 0.125 * to.x,
+            0.125 * endpoints.source.point.y
+                + 0.375 * control1.y
+                + 0.375 * control2.y
+                + 0.125 * to.y,
+        );
+        assert!(
+            (b_half.x - dragged_mid.x).abs() < 1e-3 && (b_half.y - dragged_mid.y).abs() < 1e-3,
+            "curve B(0.5) = {b_half:?} must match dragged center {dragged_mid:?}"
+        );
+    }
+}

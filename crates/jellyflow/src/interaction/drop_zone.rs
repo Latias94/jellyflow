@@ -664,7 +664,7 @@ fn probe_drop<S: GraphSource + ?Sized>(
         BranchLayoutMode::Bilateral => view.child_wing(id, None, overrides),
         BranchLayoutMode::Left => Some(BranchSide::Left),
         BranchLayoutMode::Right | BranchLayoutMode::IndentOutline => Some(BranchSide::Right),
-        BranchLayoutMode::TopDown | BranchLayoutMode::BottomUp => None,
+        BranchLayoutMode::TopDown | BranchLayoutMode::BottomUp | BranchLayoutMode::Radial => None,
     };
     let badges = |badge: BadgeGeometry, id, rect, active: Option<BranchSide>| {
         let mode = view.orientation_for(id, config.orientation);

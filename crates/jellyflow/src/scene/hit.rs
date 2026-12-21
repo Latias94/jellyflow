@@ -417,7 +417,7 @@ impl FrameHits {
             .foreground_nodes
             .iter()
             .chain(&frame.backdrop_nodes)
-            .filter(|item| item.accepts_canonical_measurement())
+            .filter(|item| item.accepts_adornments())
             .map(|item| item.id)
             .collect();
         self.adornments

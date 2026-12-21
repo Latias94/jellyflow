@@ -742,8 +742,10 @@ mod tests {
         let center = Some(CanvasPoint::new(-7000., 8100.));
         for route in [
             EdgeRoute::Straight,
-            EdgeRoute::Bezier { curvature: 2.0 },
+            EdgeRoute::bezier_with_curvature(2.0),
+            EdgeRoute::bezier_with_curvature(2.0).with_center(center),
             EdgeRoute::arc(-4.0),
+            EdgeRoute::arc(-4.0).with_center(center),
             EdgeRoute::mindmap_branch(),
             EdgeRoute::orthogonal().with_center(center),
             EdgeRoute::smooth_step().with_center(center),

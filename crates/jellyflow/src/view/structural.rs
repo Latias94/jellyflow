@@ -158,6 +158,14 @@ impl CanvasView {
         self.structural_routes.get(&child)
     }
 
+    /// Returns `true` when `node` currently receives a structural bottom-underline connector.
+    #[must_use]
+    pub fn has_structural_underline(&self, node: NodeId) -> bool {
+        self.structural_routes
+            .get(&node)
+            .is_some_and(|route| route.underline_end.is_some())
+    }
+
     pub(crate) fn prune_structural_selection(&mut self) {
         self.selection
             .structural_branches
@@ -255,7 +263,8 @@ impl CanvasView {
         if self.navigate_parent(child)? != parent {
             return None;
         }
-        let mut route = record.branch.route.unwrap_or(route);
+        let parent_context = self.nodes[&parent].branch;
+        let mut route = parent_context.route.unwrap_or(route);
         if !self.is_node_effectively_visible(child) || parent == child || !route.is_valid() {
             return None;
         }
@@ -264,60 +273,113 @@ impl CanvasView {
                 .copied()
                 .unwrap_or_else(|| self.nodes.get(&id).map(|n| n.rect))
         };
-        let axes = self
-            .orientation_for(parent, self.orientation)
-            .resolve_axes(self.child_wing(parent, Some(child), live));
+        let layout_mode = self.orientation_for(parent, self.orientation);
+        let axes = layout_mode.resolve_axes(self.child_wing(parent, Some(child), live));
         let parent_rect = rect(parent)?;
         let child_rect = rect(child)?;
-        let parent_context = self.nodes[&parent].branch;
-        let from = parent_context.attachment.unwrap_or(attachment);
-        let to = record.branch.attachment.unwrap_or(attachment);
-        let mut source = crate::routing::branch_endpoint(
-            parent_rect,
-            child_rect,
-            axes.growth_handle,
-            from,
-            parent_context.depth,
-        )?;
-        let target = crate::routing::branch_endpoint(
-            child_rect,
-            parent_rect,
-            axes.incoming_handle,
-            to,
-            record.branch.depth,
-        )?;
-        let underline = to.applies_underline_at(
-            record.branch.depth as usize,
-            axes.sibling_axis == crate::BranchAxis::Vertical,
-        );
+        let (from, to) = if layout_mode.is_radial() {
+            let floating = BranchAttachment::Floating(crate::FloatingStrategy::RectIntersection);
+            (floating, floating)
+        } else {
+            (
+                parent_context.attachment.unwrap_or(attachment),
+                record.branch.attachment.unwrap_or(attachment),
+            )
+        };
+        let underline = !layout_mode.is_radial()
+            && to.applies_underline_at(
+                record.branch.depth as usize,
+                axes.sibling_axis == crate::BranchAxis::Vertical,
+            );
         if underline && let EdgeRoute::MindmapBranch { underline, .. } = &mut route {
             *underline = false;
         }
-        if let Some(pos) = dragging_parent {
-            source.point = pos;
-        }
+        let (source, target, mut path, trunk_segment) = if layout_mode
+            == BranchLayoutMode::IndentOutline
+            && dragging_parent.is_none()
+        {
+            let rail_x = if child_rect.left() > parent_rect.left() + 6.0 {
+                parent_rect.left()
+                    + ((child_rect.left() - parent_rect.left()) * 0.45).clamp(8.0, 20.0)
+            } else {
+                parent_rect.left() - 12.0
+            };
+            let inset = match to {
+                BranchAttachment::BottomUnderline { inset_px, .. } if underline => {
+                    inset_px.clamp(0.0, child_rect.size.height)
+                }
+                _ => 0.0,
+            };
+            let target_y = if underline {
+                child_rect.bottom() - inset
+            } else {
+                child_rect.origin.y + child_rect.size.height * 0.5
+            };
+            let source = crate::EdgeEndpointPosition {
+                point: CanvasPoint::new(rail_x, parent_rect.bottom()),
+                position: crate::HandlePosition::Bottom,
+            };
+            let target = crate::EdgeEndpointPosition {
+                point: CanvasPoint::new(child_rect.left(), target_y),
+                position: crate::HandlePosition::Left,
+            };
+            let path = indent_outline_rail_path(source.point, target.point)?;
+            (source, target, path, None)
+        } else {
+            let mut source = crate::routing::branch_endpoint(
+                parent_rect,
+                child_rect,
+                axes.growth_handle,
+                from,
+                parent_context.depth,
+            )?;
+            let target = crate::routing::branch_endpoint(
+                child_rect,
+                parent_rect,
+                axes.incoming_handle,
+                to,
+                record.branch.depth,
+            )?;
+            if let Some(pos) = dragging_parent {
+                source.point = pos;
+            }
+            let endpoints = EdgePosition { source, target };
+            // A free endpoint or radial layout has no parent fork trunk to share.
+            let route = if layout_mode.is_radial() {
+                match route {
+                    EdgeRoute::MindmapBranch { curvature, .. } => EdgeRoute::MindmapBranch {
+                        curvature: curvature.min(0.35),
+                        underline: false,
+                    },
+                    EdgeRoute::Straight | EdgeRoute::Arc { .. } | EdgeRoute::Bezier { .. } => route,
+                    _ => EdgeRoute::MindmapBranch {
+                        curvature: 0.35,
+                        underline: false,
+                    },
+                }
+            } else if dragging_parent.is_some()
+                || (matches!(route, EdgeRoute::ForkSpine { .. })
+                    && (matches!(from, BranchAttachment::Floating(_))
+                        || matches!(to, BranchAttachment::Floating(_))))
+            {
+                EdgeRoute::mindmap_branch()
+            } else {
+                route
+            };
+            let (path, trunk_segment) = if let EdgeRoute::ForkSpine {
+                spine_offset,
+                border_radius,
+            } = route
+            {
+                let split =
+                    crate::routing::interactive_fork(source, target, spine_offset, border_radius)?;
+                (split.branch_path, split.trunk_segment)
+            } else {
+                (resolve_edge_path(route, endpoints)?, None)
+            };
+            (source, target, path, trunk_segment)
+        };
         let endpoints = EdgePosition { source, target };
-        // A free endpoint has no parent trunk to share.
-        let route = if dragging_parent.is_some()
-            || (matches!(route, EdgeRoute::ForkSpine { .. })
-                && (matches!(from, BranchAttachment::Floating(_))
-                    || matches!(to, BranchAttachment::Floating(_))))
-        {
-            EdgeRoute::mindmap_branch()
-        } else {
-            route
-        };
-        let (mut path, trunk_segment) = if let EdgeRoute::ForkSpine {
-            spine_offset,
-            border_radius,
-        } = route
-        {
-            let split =
-                crate::routing::interactive_fork(source, target, spine_offset, border_radius)?;
-            (split.branch_path, split.trunk_segment)
-        } else {
-            (resolve_edge_path(route, endpoints)?, None)
-        };
         let (flattened, curves) =
             crate::routing::flatten_for_queries(&path.commands, Default::default()).ok()?;
         let mut underline_end = None;
@@ -408,9 +470,8 @@ impl CanvasView {
             let Some(&first) = targets.peek() else {
                 continue;
             };
-            let axes = self
-                .orientation_for(parent, self.orientation)
-                .resolve_axes(self.child_wing(parent, Some(first), Some(live)));
+            let layout_mode = self.orientation_for(parent, self.orientation);
+            let axes = layout_mode.resolve_axes(self.child_wing(parent, Some(first), Some(live)));
             let bounds = targets
                 .filter_map(|target| subtrees.get(&target).copied())
                 .reduce(|left, right| left.union(right).unwrap_or(left));
@@ -419,17 +480,48 @@ impl CanvasView {
             };
             let Some(card) = rect(id) else { continue };
             let branch = self.nodes[&id].branch;
-            let attachment = branch
-                .attachment
-                .unwrap_or(match self.structural_connectors {
-                    StructuralConnectorMode::DerivedFromBranchHierarchy { attachment, .. } => {
-                        attachment
+            let attachment = if layout_mode.is_radial() {
+                BranchAttachment::SideCenter
+            } else {
+                branch
+                    .attachment
+                    .unwrap_or(match self.structural_connectors {
+                        StructuralConnectorMode::DerivedFromBranchHierarchy {
+                            attachment, ..
+                        } => attachment,
+                        _ => BranchAttachment::SideCenter,
+                    })
+            };
+            // In a radial layout the summary may sit on any side of its range.
+            // Pick the facing side so the brace never crosses the covered cards.
+            let axes = if layout_mode.is_radial() {
+                let (Some(cc), Some(bc)) = (card.center(), bounds.center()) else {
+                    continue;
+                };
+                if card.left() >= bounds.right() {
+                    BranchLayoutMode::Right.resolve_axes(None)
+                } else if card.right() <= bounds.left() {
+                    BranchLayoutMode::Left.resolve_axes(None)
+                } else if card.bottom() <= bounds.top() {
+                    BranchLayoutMode::BottomUp.resolve_axes(None)
+                } else if card.top() >= bounds.bottom() {
+                    BranchLayoutMode::TopDown.resolve_axes(None)
+                } else {
+                    let dx = cc.x - bc.x;
+                    let dy = cc.y - bc.y;
+                    if dx.abs() >= dy.abs() {
+                        if dx >= 0.0 {
+                            BranchLayoutMode::Right.resolve_axes(None)
+                        } else {
+                            BranchLayoutMode::Left.resolve_axes(None)
+                        }
+                    } else if dy >= 0.0 {
+                        BranchLayoutMode::TopDown.resolve_axes(None)
+                    } else {
+                        BranchLayoutMode::BottomUp.resolve_axes(None)
                     }
-                    _ => BranchAttachment::SideCenter,
-                });
-            // In a radial layout the summary may sit above or below its entire
-            // range. Use the facing edge when the nominal brace would cross it.
-            let axes = if matches!(attachment, BranchAttachment::SideCenter)
+                }
+            } else if matches!(attachment, BranchAttachment::SideCenter)
                 && axes.sibling_axis == crate::BranchAxis::Vertical
                 && card.left() < bounds.right()
                 && card.right() > bounds.left()
@@ -508,4 +600,52 @@ impl CanvasView {
         ids.dedup();
         ids
     }
+}
+
+fn indent_outline_rail_path(source: CanvasPoint, target: CanvasPoint) -> Option<EdgePath> {
+    if !source.is_finite() || !target.is_finite() {
+        return None;
+    }
+    let dx = target.x - source.x;
+    let dy = target.y - source.y;
+    let r = dx.abs().min(dy.abs()).min(10.0);
+    let corner = CanvasPoint::new(source.x, target.y);
+    let mut commands = Vec::with_capacity(4);
+    commands.push(crate::PathCommand::MoveTo(source));
+    if r > 0.5 && dx.abs() > 0.5 && dy.abs() > 0.5 {
+        let sy = dy.signum();
+        let sx = dx.signum();
+        let before = CanvasPoint::new(source.x, target.y - sy * r);
+        let after = CanvasPoint::new(source.x + sx * r, target.y);
+        // Quarter-circle cubic approximation (k = 0.5522847).
+        let k = 0.552_284_7 * r;
+        if (before.y - source.y).abs() > 0.25 {
+            commands.push(crate::PathCommand::LineTo(before));
+        }
+        commands.push(crate::PathCommand::CubicTo {
+            control1: CanvasPoint::new(source.x, before.y + sy * k),
+            control2: CanvasPoint::new(after.x - sx * k, target.y),
+            to: after,
+        });
+        if (target.x - after.x).abs() > 0.25 {
+            commands.push(crate::PathCommand::LineTo(target));
+        }
+    } else {
+        if corner != source {
+            commands.push(crate::PathCommand::LineTo(corner));
+        }
+        if target != corner {
+            commands.push(crate::PathCommand::LineTo(target));
+        }
+    }
+    let mid = CanvasPoint::new(source.x + dx * 0.5, target.y);
+    let path = EdgePath {
+        commands,
+        label: crate::EdgePathLabel {
+            point: mid,
+            offset_x: (mid.x - source.x).abs(),
+            offset_y: (mid.y - source.y).abs(),
+        },
+    };
+    path.is_finite().then_some(path)
 }

@@ -265,14 +265,18 @@ impl EdgeLabel {
 #[non_exhaustive]
 pub enum EdgeRoute {
     Straight,
-    /// Signed quadratic bulge as a fraction of chord length.
+    /// Signed quadratic bulge as a fraction of chord length, with an optional dragged midpoint.
     Arc {
         #[serde(default = "default_arc_curvature")]
         curvature: f32,
+        #[serde(default)]
+        center: Option<CanvasPoint>,
     },
     Bezier {
         #[serde(default = "default_bezier_curvature")]
         curvature: f32,
+        #[serde(default)]
+        center: Option<CanvasPoint>,
     },
     Orthogonal {
         #[serde(default = "default_orthogonal_offset")]
@@ -357,7 +361,10 @@ impl EdgeRoute {
 
     #[must_use]
     pub const fn arc(curvature: f32) -> Self {
-        Self::Arc { curvature }
+        Self::Arc {
+            curvature,
+            center: None,
+        }
     }
 
     pub const DEFAULT_BEZIER_CURVATURE: f32 = 0.48;
@@ -370,31 +377,52 @@ impl EdgeRoute {
     pub const fn bezier() -> Self {
         Self::Bezier {
             curvature: Self::DEFAULT_BEZIER_CURVATURE,
+            center: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn bezier_with_curvature(curvature: f32) -> Self {
+        Self::Bezier {
+            curvature,
+            center: None,
         }
     }
 
     /// Fluid Blender/Unreal-inspired Shader Graph & Blueprint spline wire (`curvature = 0.50`).
     #[must_use]
     pub const fn shader_noodle() -> Self {
-        Self::Bezier { curvature: 0.50 }
+        Self::Bezier {
+            curvature: 0.50,
+            center: None,
+        }
     }
 
     /// Low-curving taut Shader Graph wire for dense multi-port patches (`curvature = 0.18`).
     #[must_use]
     pub const fn shader_taut() -> Self {
-        Self::Bezier { curvature: 0.18 }
+        Self::Bezier {
+            curvature: 0.18,
+            center: None,
+        }
     }
 
     /// Clean medium-tension Bezier wire for AI workflows and pipelines (`curvature = 0.38`).
     #[must_use]
     pub const fn workflow_bezier() -> Self {
-        Self::Bezier { curvature: 0.38 }
+        Self::Bezier {
+            curvature: 0.38,
+            center: None,
+        }
     }
 
     /// Soft conceptual cross-link wire paired with floating perimeter anchors (`curvature = 0.32`).
     #[must_use]
     pub const fn reference_link() -> Self {
-        Self::Bezier { curvature: 0.32 }
+        Self::Bezier {
+            curvature: 0.32,
+            center: None,
+        }
     }
 
     /// Modern rounded orthogonal connector for structured workflows and architecture diagrams.
@@ -445,16 +473,28 @@ impl EdgeRoute {
 
     #[must_use]
     pub const fn supports_bend_handle(self) -> bool {
+        matches!(
+            self,
+            Self::Arc { .. }
+                | Self::Bezier { .. }
+                | Self::Orthogonal { .. }
+                | Self::SmoothStep { .. }
+        )
+    }
+
+    #[must_use]
+    pub const fn is_orthogonal_step(self) -> bool {
         matches!(self, Self::Orthogonal { .. } | Self::SmoothStep { .. })
     }
 
     #[must_use]
     pub const fn center(self) -> Option<CanvasPoint> {
         match self {
-            Self::Orthogonal { center, .. } | Self::SmoothStep { center, .. } => center,
+            Self::Arc { center, .. }
+            | Self::Bezier { center, .. }
+            | Self::Orthogonal { center, .. }
+            | Self::SmoothStep { center, .. } => center,
             Self::Straight
-            | Self::Arc { .. }
-            | Self::Bezier { .. }
             | Self::MindmapBranch { .. }
             | Self::ForkSpine { .. }
             | Self::Polyline => None,
@@ -465,7 +505,11 @@ impl EdgeRoute {
     pub fn is_valid(self) -> bool {
         match self {
             Self::Straight | Self::Polyline => true,
-            Self::Arc { curvature } => curvature.is_finite() && curvature.abs() <= 4.0,
+            Self::Arc { curvature, center } => {
+                curvature.is_finite()
+                    && curvature.abs() <= 4.0
+                    && center.is_none_or(CanvasPoint::is_finite)
+            }
             Self::ForkSpine {
                 spine_offset,
                 border_radius,
@@ -475,7 +519,11 @@ impl EdgeRoute {
                     && border_radius.is_finite()
                     && border_radius >= 0.0
             }
-            Self::Bezier { curvature } => curvature.is_finite() && curvature >= 0.0,
+            Self::Bezier { curvature, center } => {
+                curvature.is_finite()
+                    && curvature >= 0.0
+                    && center.is_none_or(CanvasPoint::is_finite)
+            }
             Self::MindmapBranch { curvature, .. } => {
                 curvature.is_finite() && (0.0..=1.0).contains(&curvature)
             }
@@ -510,6 +558,8 @@ impl EdgeRoute {
     #[must_use]
     pub const fn with_center(self, center: Option<CanvasPoint>) -> Self {
         match self {
+            Self::Arc { curvature, .. } => Self::Arc { curvature, center },
+            Self::Bezier { curvature, .. } => Self::Bezier { curvature, center },
             Self::Orthogonal {
                 offset,
                 step_position,

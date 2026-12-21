@@ -268,7 +268,9 @@ impl CanvasEngine {
                 target,
                 &self.view,
                 node,
-                EdgeAnchor::side(side),
+                profile
+                    .connection
+                    .resolve_node_handle_anchor(side, profile.connection.default_node_edge_kind),
                 profile.connection.default_node_edge_kind,
                 profile.connection.node_handle_trigger,
                 sample,

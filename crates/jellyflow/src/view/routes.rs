@@ -70,7 +70,10 @@ impl ParallelRankKey {
     ) -> Self {
         let direction = if source == pair.0 { 1.0 } else { -1.0 };
         let curvature = match route {
-            EdgeRoute::Arc { curvature } if waypoints.is_empty() && curvature.abs() > 1e-4 => {
+            EdgeRoute::Arc {
+                curvature,
+                center: None,
+            } if waypoints.is_empty() && curvature.abs() > 1e-4 => {
                 Some(direction * f64::from(curvature))
             }
             _ => None,
@@ -94,18 +97,30 @@ impl EdgeRouteFingerprint {
         let span = bounds.size.width.max(bounds.size.height);
         match self.route {
             EdgeRoute::Straight | EdgeRoute::Polyline => lane,
-            EdgeRoute::Arc { curvature } => {
-                // The elevated quadratic controls lie inside the hull of the
-                // endpoints and mid + normal * (curvature * chord + 2 * lane).
-                curvature.abs() * bounds.size.width.hypot(bounds.size.height) + 2.0 * lane
+            EdgeRoute::Arc { curvature, center } => {
+                if center.is_some() {
+                    // Elevated quadratic controls sit at (2/3) of Q = 2*mid - 0.5*(P0+P1),
+                    // bounded within one span of the box containing endpoints and center.
+                    span + 2.0 * lane
+                } else {
+                    // The elevated quadratic controls lie inside the hull of the
+                    // endpoints and mid + normal * (curvature * chord + 2 * lane).
+                    curvature.abs() * bounds.size.width.hypot(bounds.size.height) + 2.0 * lane
+                }
             }
-            EdgeRoute::Bezier { curvature } => {
+            EdgeRoute::Bezier { curvature, center } => {
                 // control_offset_2d: forward handles can spend the entire along
                 // distance inside the box. Backward handles start outside it.
                 let c = curvature.min(2.0);
                 let forward = (0.15 + 0.70 * c - 1.0).max(0.0) * span + 96.0 * c;
                 let backward = 28.0 * c * span.sqrt().max(1.0) + 0.22 * span * c;
-                forward.max(backward) + 1.35 * lane
+                let base = forward.max(backward) + 1.35 * lane;
+                if center.is_some() {
+                    // Shifting controls by (4/3) * (mid - M0) adds at most (4/3) * base + (1/3) * span.
+                    2.4 * base + 0.5 * span
+                } else {
+                    base
+                }
             }
             // Both control factors are <= 1. The 16-unit underline fits in
             // the minimum 24-unit reach even for coincident endpoints.
@@ -297,14 +312,14 @@ impl CanvasView {
         let spacing = f64::from(self.parallel_edge_spacing);
         let waypoints = translated_waypoints(&edge.waypoints, translation);
 
-        let (mut path, trunk_segment) = if let EdgeRoute::Arc { curvature } = route
+        let (mut path, trunk_segment) = if let EdgeRoute::Arc { curvature, center } = route
             && waypoints.is_empty()
         {
             let dx = f64::from(dst_ep.point.x) - f64::from(src_ep.point.x);
             let dy = f64::from(dst_ep.point.y) - f64::from(src_ep.point.y);
             let effective_spacing = spacing.min(1.5 * dx.hypot(dy));
             (
-                crate::routing::arc_path(endpoints, curvature, rank * effective_spacing)?,
+                crate::routing::arc_path(endpoints, curvature, center, rank * effective_spacing)?,
                 None,
             )
         } else if let EdgeRoute::ForkSpine {
@@ -482,10 +497,10 @@ impl CanvasView {
         }
         let rank = self.parallel_ranks.get(&id).copied().unwrap_or_default();
         let lane = (rank.abs() * f64::from(self.parallel_edge_spacing)) as f32;
-        let reach = fp.route_margin(bounds, lane);
         for point in fp.waypoints.iter().copied().chain(fp.route.center()) {
             bounds = bounds.union(point_rect(point)?)?;
         }
+        let reach = fp.route_margin(bounds, lane);
         let mut displacement = 0.0_f32;
         for &placement in std::iter::once(&fp.label_placement).chain(&fp.extra_placements) {
             if !placement.is_valid() {

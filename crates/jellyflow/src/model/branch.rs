@@ -24,6 +24,7 @@ pub enum BranchLayoutMode {
     TopDown,
     BottomUp,
     IndentOutline,
+    Radial,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,7 +49,7 @@ impl BranchLayoutMode {
         let growth_handle = match self {
             Self::Bilateral if matches!(effective_wing, Some(BranchSide::Left)) => Left,
             Self::Left => Left,
-            Self::Right | Self::Bilateral | Self::IndentOutline => Right,
+            Self::Right | Self::Bilateral | Self::IndentOutline | Self::Radial => Right,
             Self::TopDown => Bottom,
             Self::BottomUp => Top,
         };
@@ -60,6 +61,19 @@ impl BranchLayoutMode {
             growth_handle,
             incoming_handle: growth_handle.opposite(),
         }
+    }
+
+    #[must_use]
+    pub const fn is_radial(self) -> bool {
+        matches!(self, Self::Radial)
+    }
+
+    #[must_use]
+    pub const fn supports_underline(self) -> bool {
+        matches!(
+            self,
+            Self::Right | Self::Left | Self::Bilateral | Self::IndentOutline
+        )
     }
 }
 

@@ -177,6 +177,7 @@ impl CanvasView {
                 collapsed: self.is_collapsed(id),
                 collapsed_descendant_count: self.collapsed_descendant_count(id),
                 has_branch_children: self.has_branch_children(id),
+                has_structural_underline: self.has_structural_underline(id),
                 locked: !policy.node_draggable(&node),
                 muted: node.muted,
                 is_focus_root: self.focus_root() == Some(id),

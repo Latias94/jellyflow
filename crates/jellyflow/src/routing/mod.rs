@@ -27,7 +27,10 @@ pub use flatten::{
 pub(crate) use flatten::{QueryCurves, flatten_commands, flatten_for_queries};
 pub(crate) use fork::interactive_fork;
 pub use fork::{ForkSpineSegments, fork_spine_edge_path, fork_spine_segments};
-pub use markers::{MarkerMetrics, MarkerPose, marker_metrics, sample_polyline_marker_pose};
+pub use markers::{
+    MarkerMetrics, MarkerPose, marker_metrics, sample_polyline_marker_pose,
+    sample_polyline_marker_pose_with_tangent,
+};
 pub use orthogonal::{orthogonal_edge_path, smoothstep_edge_path};
 pub use path::{
     EdgePath, EdgePathAnchor, EdgePathLabel, EdgePathSample, EdgePathSampleError, PathCommand,

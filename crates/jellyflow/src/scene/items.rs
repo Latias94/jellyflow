@@ -65,6 +65,7 @@ pub struct NodeLayoutItem {
     pub collapsed: bool,
     pub collapsed_descendant_count: usize,
     pub has_branch_children: bool,
+    pub has_structural_underline: bool,
     pub locked: bool,
     pub muted: bool,
     pub is_focus_root: bool,
@@ -75,6 +76,22 @@ impl NodeLayoutItem {
     #[must_use]
     pub fn screen_rect(&self) -> ViewRect {
         ViewRect::new(self.screen_top_left, self.screen_size)
+    }
+
+    /// Returns whether this item should render full semantic card detail (`NodeLod::Full`).
+    ///
+    /// Use this predicate for choosing rich card rendering rather than
+    /// [`Self::accepts_canonical_measurement`], which also excludes animating/moving cards.
+    #[must_use]
+    pub const fn shows_full_detail(&self) -> bool {
+        matches!(self.lod, NodeLod::Full)
+    }
+
+    /// Returns whether host adornments (such as fold badges and hover tooltips) remain visible
+    /// and interactive on this item.
+    #[must_use]
+    pub const fn accepts_adornments(&self) -> bool {
+        matches!(self.lod, NodeLod::Full) && !self.resizing
     }
 
     /// Returns whether this item is eligible to report canonical (`Full`, resting) measurements.

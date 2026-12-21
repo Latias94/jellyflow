@@ -1263,10 +1263,14 @@ impl CanvasEngine {
     }
 
     pub(super) fn content_bounds<S: GraphSource + ?Sized>(&self, source: &S) -> Option<CanvasRect> {
-        if !self.has_live_geometry() {
+        if !self.has_live_gesture_geometry() {
             return self.view.content_bounds(source, false);
         }
         self.live_bounds(source, self.view.draw_order())
+    }
+
+    fn has_live_gesture_geometry(&self) -> bool {
+        !self.view.drag_preview_overrides.is_empty() || self.controller.has_live_node_geometry()
     }
 
     fn live_bounds<S: GraphSource + ?Sized>(
@@ -1288,12 +1292,6 @@ impl CanvasEngine {
             }
         }
         bounds
-    }
-
-    fn has_live_geometry(&self) -> bool {
-        self.is_layout_animating()
-            || !self.view.drag_preview_overrides.is_empty()
-            || self.controller.has_live_node_geometry()
     }
 
     pub(super) fn live_node_rect(&self, id: NodeId) -> Option<CanvasRect> {

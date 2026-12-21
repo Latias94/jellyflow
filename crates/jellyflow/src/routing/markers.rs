@@ -164,12 +164,20 @@ pub fn marker_metrics(kind: EdgeMarkerKind, zoom: f32, marker_scale: f32) -> Mar
     }
 }
 
+#[cfg(test)]
 fn polyline_point_and_tangent_at(
     segments: &[(ViewPoint, ViewPoint, f64)],
     dist: f64,
 ) -> Option<(ViewPoint, ViewPoint)> {
+    polyline_sample_with_index(segments, dist).map(|(pt, tan, _)| (pt, tan))
+}
+
+fn polyline_sample_with_index(
+    segments: &[(ViewPoint, ViewPoint, f64)],
+    dist: f64,
+) -> Option<(ViewPoint, ViewPoint, usize)> {
     let mut remaining = dist.max(0.0);
-    for &(a, b, len) in segments {
+    for (idx, &(a, b, len)) in segments.iter().enumerate() {
         if len == 0.0 || a == b {
             continue;
         }
@@ -179,17 +187,120 @@ fn polyline_point_and_tangent_at(
             let y = (1.0 - t) * f64::from(a.y) + t * f64::from(b.y);
             let pt = ViewPoint::new(x as f32, y as f32);
             let tan = ViewPoint::new(b.x - a.x, b.y - a.y);
-            return (pt.is_finite() && tan.is_finite()).then_some((pt, tan));
+            return (pt.is_finite() && tan.is_finite()).then_some((pt, tan, idx));
         }
         remaining -= len;
     }
     segments
         .iter()
-        .rfind(|(a, b, len)| a != b && *len > 0.0)
-        .and_then(|&(a, b, _)| {
+        .enumerate()
+        .rfind(|(_, (a, b, len))| a != b && *len > 0.0)
+        .and_then(|(idx, &(a, b, _))| {
             let tan = ViewPoint::new(b.x - a.x, b.y - a.y);
-            (b.is_finite() && tan.is_finite()).then_some((b, tan))
+            (b.is_finite() && tan.is_finite()).then_some((b, tan, idx))
         })
+}
+
+/// Walks back from `tip` along `segments` up to `chord` screen pixels, stopping before any sharp
+/// corner (`> ~41°` adjacent turn or `> 45°` cumulative turn from `tip_dir`) so arrowheads on
+/// short orthogonal / `SmoothStep` / Shoal stubs never tilt diagonally around 90° elbows.
+fn walk_corner_safe_chord_back(
+    segments: &[(ViewPoint, ViewPoint, f64)],
+    tip_idx: usize,
+    tip: ViewPoint,
+    tip_dir: ViewPoint,
+    chord: f64,
+    from_start: bool,
+) -> Option<ViewPoint> {
+    if chord <= 1e-3 {
+        return None;
+    }
+    // Direction pointing FROM tip BACK into the shaft (opposite of marker `tip_dir`).
+    let init_back = ViewPoint::new(-tip_dir.x, -tip_dir.y);
+    let mut prev_back = init_back;
+    let mut remaining = chord;
+    let mut current = tip;
+    let mut moved = 0.0_f64;
+
+    if from_start {
+        for &(a, b, len) in &segments[tip_idx..] {
+            if len <= 1e-6 || a == b {
+                continue;
+            }
+            let seg_dir = normalize_view_dir(
+                f64::from(b.x) - f64::from(a.x),
+                f64::from(b.y) - f64::from(a.y),
+            )?;
+            if moved > 1e-3 {
+                let adj_dot = f64::from(prev_back.x) * f64::from(seg_dir.x)
+                    + f64::from(prev_back.y) * f64::from(seg_dir.y);
+                let cum_dot = f64::from(init_back.x) * f64::from(seg_dir.x)
+                    + f64::from(init_back.y) * f64::from(seg_dir.y);
+                if adj_dot < 0.75 || cum_dot < 0.707 {
+                    break;
+                }
+            }
+            let avail = (f64::from(b.x) - f64::from(current.x))
+                .hypot(f64::from(b.y) - f64::from(current.y));
+            if avail <= 1e-6 {
+                prev_back = seg_dir;
+                continue;
+            }
+            if remaining <= avail {
+                let t = (remaining / avail).clamp(0.0, 1.0);
+                current = ViewPoint::new(
+                    (f64::from(current.x) + t * (f64::from(b.x) - f64::from(current.x))) as f32,
+                    (f64::from(current.y) + t * (f64::from(b.y) - f64::from(current.y))) as f32,
+                );
+                moved += remaining;
+                break;
+            }
+            current = b;
+            remaining -= avail;
+            moved += avail;
+            prev_back = seg_dir;
+        }
+    } else {
+        for &(a, b, len) in segments[..=tip_idx].iter().rev() {
+            if len <= 1e-6 || a == b {
+                continue;
+            }
+            // Moving backward from `b` toward `a`.
+            let seg_dir = normalize_view_dir(
+                f64::from(a.x) - f64::from(b.x),
+                f64::from(a.y) - f64::from(b.y),
+            )?;
+            if moved > 1e-3 {
+                let adj_dot = f64::from(prev_back.x) * f64::from(seg_dir.x)
+                    + f64::from(prev_back.y) * f64::from(seg_dir.y);
+                let cum_dot = f64::from(init_back.x) * f64::from(seg_dir.x)
+                    + f64::from(init_back.y) * f64::from(seg_dir.y);
+                if adj_dot < 0.75 || cum_dot < 0.707 {
+                    break;
+                }
+            }
+            let avail = (f64::from(a.x) - f64::from(current.x))
+                .hypot(f64::from(a.y) - f64::from(current.y));
+            if avail <= 1e-6 {
+                prev_back = seg_dir;
+                continue;
+            }
+            if remaining <= avail {
+                let t = (remaining / avail).clamp(0.0, 1.0);
+                current = ViewPoint::new(
+                    (f64::from(current.x) + t * (f64::from(a.x) - f64::from(current.x))) as f32,
+                    (f64::from(current.y) + t * (f64::from(a.y) - f64::from(current.y))) as f32,
+                );
+                moved += remaining;
+                break;
+            }
+            current = a;
+            remaining -= avail;
+            moved += avail;
+            prev_back = seg_dir;
+        }
+    }
+    (moved > 1e-3 && current.is_finite()).then_some(current)
 }
 
 fn normalize_view_dir(dx: f64, dy: f64) -> Option<ViewPoint> {
@@ -205,7 +316,8 @@ fn normalize_view_dir(dx: f64, dy: f64) -> Option<ViewPoint> {
 /// its axis along the arc-length chord back into the curve (`metrics.chord_length_px`).
 ///
 /// Using the chord from `tip` to `point_at_chord` keeps curved arrowheads symmetrically straddling
-/// tight S-curves and arcs instead of letting one wing overlap the bent shaft.
+/// tight S-curves and arcs instead of letting one wing overlap the bent shaft, while halting before
+/// sharp orthogonal corners (`> 45°`) so right-angle stubs stay strictly axial.
 #[must_use]
 pub fn sample_polyline_marker_pose(
     segments: &[(ViewPoint, ViewPoint, f64)],
@@ -214,6 +326,24 @@ pub fn sample_polyline_marker_pose(
     tip_dist: f64,
     from_start: bool,
     metrics: MarkerMetrics,
+) -> Option<MarkerPose> {
+    sample_polyline_marker_pose_with_tangent(
+        segments, span_start, span_end, tip_dist, from_start, metrics, None,
+    )
+}
+
+/// Like [`sample_polyline_marker_pose`], optionally supplying the path's exact analytic
+/// source-to-target endpoint tangent so zero-chord border markers (such as [`EdgeMarkerKind::Bar`])
+/// stay strictly aligned with card borders instead of tilting with coarse flattened polyline chords.
+#[must_use]
+pub fn sample_polyline_marker_pose_with_tangent(
+    segments: &[(ViewPoint, ViewPoint, f64)],
+    span_start: f64,
+    span_end: f64,
+    tip_dist: f64,
+    from_start: bool,
+    metrics: MarkerMetrics,
+    endpoint_tangent: Option<ViewPoint>,
 ) -> Option<MarkerPose> {
     if !metrics.is_visible()
         || !span_start.is_finite()
@@ -227,34 +357,45 @@ pub fn sample_polyline_marker_pose(
         return None;
     }
     let tip_dist = tip_dist.clamp(span_start, span_end);
-    let (tip, seg_tan) = polyline_point_and_tangent_at(segments, tip_dist)?;
-    let fallback = if from_start {
+    let (tip, seg_tan, tip_idx) = polyline_sample_with_index(segments, tip_dist)?;
+    let seg_dir = if from_start {
         normalize_view_dir(-f64::from(seg_tan.x), -f64::from(seg_tan.y))
     } else {
         normalize_view_dir(f64::from(seg_tan.x), f64::from(seg_tan.y))
     };
+    let analytic = endpoint_tangent.filter(|t| t.is_finite()).and_then(|t| {
+        if from_start {
+            normalize_view_dir(-f64::from(t.x), -f64::from(t.y))
+        } else {
+            normalize_view_dir(f64::from(t.x), f64::from(t.y))
+        }
+    });
     let chord = f64::from(metrics.chord_length_px.max(0.0));
-    let chord_dist = if from_start {
-        (tip_dist + chord).min(span_end)
+    let avail_span = if from_start {
+        (span_end - tip_dist).max(0.0)
     } else {
-        (tip_dist - chord).max(span_start)
+        (tip_dist - span_start).max(0.0)
     };
-    let has_chord = if from_start {
-        chord_dist > tip_dist + 1e-3
+    let effective_chord = chord.min(avail_span);
+    let near_endpoint = if from_start {
+        tip_dist <= span_start + f64::from(metrics.center_inset_px) + 2.5
     } else {
-        tip_dist > chord_dist + 1e-3
+        tip_dist >= span_end - f64::from(metrics.center_inset_px) - 2.5
     };
-    let direction = if has_chord {
-        polyline_point_and_tangent_at(segments, chord_dist)
-            .and_then(|(back, _)| {
+    let direction = if effective_chord > 1e-3 {
+        let tip_dir = seg_dir?;
+        walk_corner_safe_chord_back(segments, tip_idx, tip, tip_dir, effective_chord, from_start)
+            .and_then(|back| {
                 normalize_view_dir(
                     f64::from(tip.x) - f64::from(back.x),
                     f64::from(tip.y) - f64::from(back.y),
                 )
             })
-            .or(fallback)?
+            .unwrap_or(tip_dir)
+    } else if near_endpoint {
+        analytic.or(seg_dir)?
     } else {
-        fallback?
+        seg_dir?
     };
     Some(MarkerPose {
         tip,
@@ -340,5 +481,66 @@ mod marker_tests {
         let zoomed_in = marker_metrics(EdgeMarkerKind::ArrowClosed, 2.0, 1.0);
         assert!(zoomed_out.scale < 1.0 && zoomed_out.scale >= 0.75);
         assert!(zoomed_in.scale > 1.0 && zoomed_in.scale <= 1.35);
+    }
+
+    #[test]
+    fn bar_marker_uses_analytic_endpoint_tangent_for_parallel_border_alignment() {
+        let path = bezier_edge_path(
+            EdgeEndpointPosition {
+                point: CanvasPoint::new(0.0, 0.0),
+                position: HandlePosition::Right,
+            },
+            EdgeEndpointPosition {
+                point: CanvasPoint::new(102.0, -42.4),
+                position: HandlePosition::Left,
+            },
+            0.48,
+        )
+        .unwrap();
+        let flat = flatten_edge_path(&path, EdgeFlattenOptions::new(0.25)).unwrap();
+        let mut segments = Vec::new();
+        let mut total = 0.0;
+        for seg in flat.segments {
+            let a = ViewPoint::new(seg.from.x, seg.from.y);
+            let b = ViewPoint::new(seg.to.x, seg.to.y);
+            let len = (f64::from(b.x) - f64::from(a.x)).hypot(f64::from(b.y) - f64::from(a.y));
+            if len > 1e-4 {
+                segments.push((a, b, len));
+                total += len;
+            }
+        }
+        let metrics = marker_metrics(EdgeMarkerKind::Bar, 1.0, 1.35);
+        let target_tan = path.target_tangent().map(|t| ViewPoint::new(t.x, t.y));
+        let pose = sample_polyline_marker_pose_with_tangent(
+            &segments,
+            0.0,
+            total,
+            total - f64::from(metrics.center_inset_px),
+            false,
+            metrics,
+            target_tan,
+        )
+        .unwrap();
+        assert!(
+            pose.direction.x > 0.9999 && pose.direction.y.abs() < 1e-4,
+            "expected strictly horizontal arrival direction for vertical Bar, got {:?}",
+            pose.direction
+        );
+    }
+
+    #[test]
+    fn orthogonal_short_stub_markers_stay_axial_instead_of_tilting_around_corner() {
+        // 90-degree corner with a short 5px final horizontal stub (shorter than 11.5px Diamond chord).
+        let segments = vec![
+            (ViewPoint::new(0.0, 0.0), ViewPoint::new(0.0, 40.0), 40.0),
+            (ViewPoint::new(0.0, 40.0), ViewPoint::new(5.0, 40.0), 5.0),
+        ];
+        let metrics = marker_metrics(EdgeMarkerKind::Diamond, 1.0, 1.0);
+        let pose = sample_polyline_marker_pose(&segments, 0.0, 45.0, 45.0, false, metrics).unwrap();
+        assert!(
+            (pose.direction.x - 1.0).abs() < 1e-4 && pose.direction.y.abs() < 1e-4,
+            "short orthogonal stub marker tilted around 90° corner: {:?}",
+            pose.direction
+        );
     }
 }

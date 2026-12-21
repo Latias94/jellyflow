@@ -57,6 +57,18 @@ impl CanvasEngine {
         layouts: std::collections::BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
         animate: bool,
     ) -> bool {
+        if !animate {
+            for map in self.view.view_layout_overrides().values() {
+                for &id in map.keys() {
+                    self.layout_animator.cancel_node(id);
+                }
+            }
+            for map in layouts.values() {
+                for &id in map.keys() {
+                    self.layout_animator.cancel_node(id);
+                }
+            }
+        }
         let changes = self.view.replace_all_resting(layouts);
         self.apply_resting_changes(changes, animate)
     }

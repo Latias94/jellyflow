@@ -803,6 +803,20 @@ impl CanvasEngine {
         node: NodeId,
         collapsed: Option<bool>,
     ) -> bool {
+        self.set_view_collapsed_with_animation(source, node, collapsed, true)
+    }
+
+    /// Overrides a branch fold in this view with explicit control over descendant spawn animation.
+    ///
+    /// Pass `animate = false` when a compaction step will immediately recompute resting positions
+    /// before launching spawn animations (via [`Self::spawn_layout_from`]).
+    pub fn set_view_collapsed_with_animation<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        node: NodeId,
+        collapsed: Option<bool>,
+        animate: bool,
+    ) -> bool {
         self.sync(source);
         let Some(parent) = source.node(node) else {
             return false;
@@ -816,7 +830,13 @@ impl CanvasEngine {
             return false;
         }
         self.prune_transients(source);
-        self.animate_fold(source, node, expanding, descendants);
+        if animate {
+            self.animate_fold(source, node, expanding, descendants);
+        } else {
+            for id in descendants {
+                self.layout_animator.cancel_node(id);
+            }
+        }
         self.drop_probe_dirty = true;
         self.invalidate_frame();
         true
@@ -827,10 +847,46 @@ impl CanvasEngine {
         source: &S,
         node: NodeId,
     ) -> bool {
+        self.toggle_view_collapsed_with_animation(source, node, true)
+    }
+
+    pub fn toggle_view_collapsed_with_animation<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        node: NodeId,
+        animate: bool,
+    ) -> bool {
         self.sync(source);
-        self.view
-            .next_fold_state(node)
-            .is_some_and(|next| self.set_view_collapsed(source, node, Some(next)))
+        self.view.next_fold_state(node).is_some_and(|next| {
+            self.set_view_collapsed_with_animation(source, node, Some(next), animate)
+        })
+    }
+
+    /// Animates `revealed` nodes expanding outward from `anchor_node`'s current visual position to
+    /// their current resting positions (including any active view layout overrides).
+    pub fn spawn_layout_from<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        anchor_node: NodeId,
+        revealed: impl IntoIterator<Item = NodeId>,
+    ) {
+        self.sync(source);
+        let Some(parent) = source.node(anchor_node) else {
+            return;
+        };
+        let anchor = self.layout_animator.visual_pos(
+            anchor_node,
+            self.view
+                .view_resting_pos(anchor_node)
+                .unwrap_or(parent.pos),
+        );
+        let targets = revealed
+            .into_iter()
+            .filter(|&id| self.view.is_node_effectively_visible(id))
+            .filter_map(|id| self.view.view_resting_pos(id).map(|pos| (id, pos)));
+        self.layout_animator.animate_spawn_from(anchor, targets);
+        self.drop_probe_dirty = true;
+        self.invalidate_frame();
     }
 
     fn animate_fold<S: GraphSource + ?Sized>(

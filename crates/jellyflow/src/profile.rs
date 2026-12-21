@@ -158,6 +158,20 @@ pub enum EmptyWireDropPolicy {
     Disconnect,
 }
 
+/// How node perimeter connect handles choose their endpoint [`EdgeAnchor`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NodeConnectAnchorMode {
+    /// Floating nearest-side anchors for [`EdgeKind::Reference`], fixed side anchors for other
+    /// edge kinds. Prevents backward hairpin U-turns when mindmap or knowledge nodes move.
+    #[default]
+    AutoByKind,
+    /// Always use [`EdgeAnchor::Floating`] (`NearestSide`) on node perimeter connect handles.
+    FloatingNearestSide,
+    /// Always pin the clicked side (`EdgeAnchor::side(side)`), matching strict flowchart editors.
+    PinHandleSide,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct ConnectionPolicy {
@@ -167,12 +181,40 @@ pub struct ConnectionPolicy {
     pub default_node_edge_kind: EdgeKind,
     pub port_trigger: ConnectTriggerMode,
     pub node_handle_trigger: ConnectTriggerMode,
+    pub node_connect_anchor_mode: NodeConnectAnchorMode,
     pub empty_wire_drop: EmptyWireDropPolicy,
     pub show_node_connect_handles: bool,
     pub node_connect_handle_sides: SideMask,
     pub node_connect_handle_offset_px: f32,
     pub node_connect_handle_radius_px: f32,
     pub node_connect_handle_hit_radius_px: f32,
+}
+
+impl ConnectionPolicy {
+    #[must_use]
+    pub const fn with_node_connect_anchor_mode(mut self, mode: NodeConnectAnchorMode) -> Self {
+        self.node_connect_anchor_mode = mode;
+        self
+    }
+
+    #[must_use]
+    pub const fn resolve_node_handle_anchor(
+        self,
+        side: HandlePosition,
+        kind: EdgeKind,
+    ) -> crate::EdgeAnchor {
+        match self.node_connect_anchor_mode {
+            NodeConnectAnchorMode::AutoByKind if matches!(kind, EdgeKind::Reference) => {
+                crate::EdgeAnchor::Floating(crate::FloatingStrategy::NearestSide)
+            }
+            NodeConnectAnchorMode::FloatingNearestSide => {
+                crate::EdgeAnchor::Floating(crate::FloatingStrategy::NearestSide)
+            }
+            NodeConnectAnchorMode::AutoByKind | NodeConnectAnchorMode::PinHandleSide => {
+                crate::EdgeAnchor::side(side)
+            }
+        }
+    }
 }
 
 /// Card sides that expose connection handles. Horizontal means left and right.
@@ -218,6 +260,7 @@ impl Default for ConnectionPolicy {
             default_node_edge_kind: EdgeKind::Reference,
             port_trigger: ConnectTriggerMode::ClickOrDrag,
             node_handle_trigger: ConnectTriggerMode::DragOnly,
+            node_connect_anchor_mode: NodeConnectAnchorMode::AutoByKind,
             empty_wire_drop: EmptyWireDropPolicy::EmitWireDrop,
             show_node_connect_handles: false,
             node_connect_handle_sides: SideMask::ALL,

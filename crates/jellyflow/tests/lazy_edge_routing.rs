@@ -210,7 +210,7 @@ fn bezier_controls_and_same_node_detours_reach_outside_the_endpoint_box() {
     let a = graph.add_node(card(-130., -1970.));
     let b = graph.add_node(card(-130., 2030.));
     let id = graph.add_edge(
-        Edge::with_anchors(a, right, b, right, ()).with_route(EdgeRoute::Bezier { curvature: 2. }),
+        Edge::with_anchors(a, right, b, right, ()).with_route(EdgeRoute::bezier_with_curvature(2.)),
     );
     let midpoint = synced(&graph)
         .resolve_edge_route(&graph, id)
@@ -423,9 +423,8 @@ fn parallel_lanes_and_fallbacks_are_reindexed_after_spacing_changes() {
     let first = graph.add_edge(straight());
     let second = graph.add_edge(straight());
     let c = graph.add_node(card(7000., 0.));
-    let fallback = graph.add_edge(Edge::between_nodes(b, c).with_route(EdgeRoute::Bezier {
-        curvature: f32::NAN,
-    }));
+    let fallback = graph
+        .add_edge(Edge::between_nodes(b, c).with_route(EdgeRoute::bezier_with_curvature(f32::NAN)));
     let mut view = synced(&graph);
     let point = ViewPoint::new(80., 60.);
     assert_eq!(view.pick_edge(&graph, point, 4.), None);
