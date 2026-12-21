@@ -56,6 +56,7 @@ Avoid re-implementing engine infrastructure in host glue code:
 
 - **Uncontrolled (fastest start):** Use `GraphStore<N, E, P>`. It owns `Graph<N, E, P>`, executes atomic `GraphTransaction`s, tracks delta undo/redo with coalescing keys, manages clipboard copy/paste, and exposes typed `O(1)` mutators.
 - **Controlled (external database / CRDT / app entity):** Implement `GraphSource` and `GraphCommandTarget` directly (or wrap an internal `GraphStore` with `delegate_graph_source!` / `delegate_graph_command_target!`). For read-only previews, wrap any source in `ReadOnly::new(&source)`.
+  - **Revision discipline for custom stores:** Expose `Some(GraphRevisions { topology, geometry, content })` whenever possible. Bump **only `content`** on text/payload typing so `CanvasView::sync_graph` stays `O(1)` (`~0.30 µs`) without rescanning topology or invalidating edge routes; bump `geometry` on moves/resizes and `topology` on structural edits. If your source is unversioned (`revisions() == None`), call `canvas.request_resync_discard(ctx, reason)` in `egui` after payload-only host edits.
 
 ### Typed Edge Payloads & Revision Stamps
 
@@ -204,7 +205,7 @@ Keep `profile.drop.orientation` synchronized with your active layout mode (call 
 - **Frameless labels over grids:** Attach multiple labels via `Edge::extra_labels` and `EdgeLabelPlacement::along_path(progress).with_normal_offset(n).with_tangent_offset(t)`, and enable `EdgeStyle::with_label_knockout(padding_px)` so wires cleanly gap behind labels while canvas dot/line grids remain visible.
 - **Live organic clusters:** Mark a container with `HullOptions` to render live-morphing `RoundedHull`s that recompute smoothly as members drag.
 - **World-space custom layers:** Register `CanvasPaintLayer::{BehindBackdrop, AboveBackdrop, AboveForeground}` callbacks for stage chevrons, matrix hairlines, epoch bands, or custom annotations.
-- **Swimlane timelines:** Read `LayoutResult::timeline` (`TimelineGeometry`) for `lanes`, `tick_spans`, `coord_for_time`, `time_for_coord`, and `divider_before_time` — never re-derive column widths or era dividers from raw node positions.
+- **Swimlane timelines:** Read `LayoutResult::timeline` (`TimelineGeometry`) for `lanes`, `tick_spans`, `coord_for_time`, `time_for_coord`, and `divider_before_time` — never re-derive column widths or era dividers from raw node positions. `coord_for_time` / `time_for_coord` form a strictly monotonic bijection over tick **start** coordinates across both `Linear` and `Compressed` scales and both axes; read `TimelineTickSpan::{start, end, center(), width()}` when you need the full occupied card span at a tick.
 
 ---
 
@@ -287,8 +288,8 @@ canvas.sync_host_mutations(ui.ctx(), &store, "Sync host canvas mutations");
 ```
 
 #### `jellyflow-egui` Checklist
-- **Always call `canvas.sync_host_mutations(ctx, &store, reason)`** after handling `FlowCanvasResponse`, overlays, context menus, or HUD scrubbers — eliminates 100% of post-`show()` stale frames and stalled animations.
-- **Use `jellyflow_egui::ime_state(ctx)`** instead of scanning `i.raw.events` by hand.
+- **Always call `canvas.sync_host_mutations(ctx, &store, reason)`** after handling `FlowCanvasResponse`, overlays, context menus, or HUD scrubbers — checks `(viewport_id, frame_nr, pass_nr)` so it never loops on unrendered passes, falls back to `request_repaint()` if `egui` declines discard, and pauses motion repaints automatically while the window is unfocused. For payload-only edits on unversioned (`revisions() == None`) sources, call `canvas.request_resync_discard(ctx, reason)`.
+- **Use `jellyflow_egui::ime_state(ctx)`** instead of scanning `i.raw.events` by hand — shares the exact same viewport-scoped IME tracker as internal canvas suppression across `Preedit`, `Commit`, `Disabled`, and temporarily unmounted frames.
 - **Render hover captions outside labels via `egui::Tooltip::always_open(...)`**: `ScreenOverlay` child `Ui`s are clipped tightly to `ctx.rect`, so anything painted below `ctx.rect.bottom()` is clipped invisible.
 - **Use `canvas.fit_content_avoiding_panel(&store, viewport_size, padding, Some(ViewportTransition::SPRING))`** so fitted content stays clear of the minimap.
 - **Pair `nc.nodrag_response(&resp)` with `.on_hover_cursor(CursorIcon::PointingHand)`** on interactive buttons inside cards.
@@ -335,7 +336,7 @@ let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
 - **Wrap card controls in `ctx.nodrag(...)` and scrollable card bodies in `ctx.nowheel(...)`**, and use `ctx.is_port_hovered(pid)` for idle port hover rings.
 - **Split-pane external drags:** Forward the parent container's `.on_modifiers_changed` into `canvas.sync_modifiers(...)` so stationary `Alt` toggles live merge/detach previews while a sibling pane (e.g., document reader) holds focus.
 - **Focus hoist with fold compaction:** Pass `fit_after = false` to `canvas.set_focus_root(...)`, run fold compaction first, then call `canvas.fit_content_avoiding_minimap(padding, transition, window, cx)` (or `canvas.fit_view(...)`) so the camera frames compacted bounds rather than uncompacted `doc_pos`.
-- **Switch branch layouts without cancelling animations:** Use `canvas.set_branch_layout_mode(orientation, cx)` instead of cloning and replacing the entire `CanvasProfile`.
+- **Switch branch layouts & run engine helpers cleanly:** Use `canvas.set_branch_layout_mode(orientation, cx)` instead of replacing the entire `CanvasProfile` (preserves active animations), and prefer `canvas.with_engine_mut(cx, |engine, source| ...)` when invoking `jellyflow-mindmap` helpers so OS `reduce_motion` stays synced automatically.
 
 ---
 
@@ -379,3 +380,18 @@ let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
 | Paint hover tooltips inside `ScreenOverlay` below `ctx.rect.bottom()` (`egui`) | Render tooltips with `egui::Tooltip::always_open(...)` |
 | Render floating GPUI popups without `.occlude()` or `.on_mouse_down_out(...)` | Always add both `.occlude()` and `.on_mouse_down_out(...)` on canvas overlays |
 | Return opaque solid fills for container frames in `minimap_style` | Check `target.is_container` and return translucent tints so interior cards remain readable |
+
+---
+
+## 10. Migrating from `v0.13` to `v0.14`
+
+| Removed / Changed in `v0.14` | Replacement in `v0.14` |
+| --- | --- |
+| `DropPolicy::enable_edge_splice` / `preset_splice` / `effective_edge_drop_mode()` | Read/set single-source `profile.drop.edge_drop_mode` (`EdgeDropMode`) or `set_edge_drop_mode(...)` |
+| Implicit `WheelSource` override in `on_wheel` | Set `profile.bindings.wheel_mode` to `WheelMode::AUTO` (`InputPreset::Auto`), explicit `WheelMode::Zoom` (`InputPreset::Mouse`), or explicit `WheelMode::Pan` (`InputPreset::Trackpad`) |
+| `RevealOutcome::Blocked` on visible-but-clipped stationary cards & `RevealPlan::pan_delta_view` | Check `outcome.is_visible()` (`Unchanged \| Revealed \| Partial`), `plan.is_constrained()`, and `plan.requested_delta_view` |
+| `MindmapPolicy::{default_layout, layout_strategy}` & `MindmapSkeleton::{default_layout, layout_strategy}` | Single `policy.layout: MindmapLayout` (`with_layout`, `policy.sync_profile(&mut profile)`) and `theme.layout()` / `theme.skeleton.layout` |
+| `EditAnchorMode`, `ReflowAnchorPolicy`, `ReflowScopePolicy` | Single `policy.reflow: ReflowPolicy` (`KeepRoot`, `KeepEditedNode`, `LocalSlackFirst`) via `with_reflow(...)` |
+| `TimelineGeometry::coord_for_time` returning card centers | `coord_for_time` / `time_for_coord` now interpolate strictly monotonic tick **starts**; read `TimelineTickSpan::{start, end, center(), width()}` for card intervals |
+| Raw `EdgeRoute::Bezier { .. }` / `EdgeRoute::Arc { .. }` struct literals | Use constructors (`EdgeRoute::bezier()`, `EdgeRoute::bezier_with_curvature(c)`, `EdgeRoute::arc(c)`, `EdgeRoute::reference_link()`) |
+| `canvas.fit_content_avoiding_panel(canvas.minimap_bounds(), ...)` (GPUI) | `canvas.fit_content_avoiding_minimap(padding, transition, window, cx)` |

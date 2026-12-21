@@ -32,8 +32,8 @@ Every diagram paradigm below ships as a **self-contained, runnable reference mod
 ## Why Jellyflow?
 
 - **Tri-axis orthogonal topology.** Ordered branch hierarchies, spatial containers, and conceptual reference links remain completely independent—no tree cycles, no dummy layout nodes, and no collapsed cross-links silently vanishing.
-- **Unrestricted visual styling freedom.** Paint custom world-space layers (`CanvasPaintLayer::{BehindBackdrop, AboveBackdrop, AboveForeground}`), fan parallel edges with `EdgeRoute::Arc` + `parallel_edge_spacing`, drag `BendHandle` to reshape `Bezier` / `Arc` / `SmoothStep` curves 1:1 (double-click resets, labels clear automatically), keep mindmap cross-links hairpin-free with `NodeConnectAnchorMode::AutoByKind`, attach multiple labels (`Edge::extra_labels`) with same-frame `with_label_knockout` (keeping grid patterns visible behind frameless text while gradients and dashes stay continuous), mount border-straddling `NodeAdornment`s with `hovered_adornment_slot` feedback, and wrap organic clusters in live-morphing `RoundedHull`s. Both adapters share single-source core `EdgeVisualRole`, `EdgeStrokeInterval`, analytic-tangent `MarkerPose`, ribbon-join, and `GridOctave::axis_ticks` geometry.
-- **First-class layout solvers per diagram.** Pack variable-height trees in `O(N)` with `FlexTree` (`Bilateral`, `Right`, `Left`, `TopDown`, rounded-rail `IndentOutline`) and zero-drift `ReflowPolicy::LocalSlackFirst`, arrange 360° `BranchLayoutMode::Radial` trees with automatic underline/bracket adaptation, solve automatic collision-free swimlane timelines with `LayoutAlgorithm::Timeline` (`Linear` or `Compressed` scales, sub-tracks, undated buckets, and strictly monotonic `TimelineGeometry` coordinate transforms), or route compound DAGs with `Shoal 0.13.1` label clearance.
+- **Unrestricted visual styling freedom.** Paint custom world-space layers (`CanvasPaintLayer::{BehindBackdrop, AboveBackdrop, AboveForeground}`), fan parallel edges with `EdgeRoute::Arc` + `parallel_edge_spacing`, drag `BendHandle` to reshape `Bezier` / `Arc` / `Orthogonal` / `SmoothStep` curves 1:1 (double-click resets, labels lift, flip, and stack automatically via shared `resolve_edge_label_rect`), keep mindmap cross-links hairpin-free with `NodeConnectAnchorMode::AutoByKind`, attach multiple labels (`Edge::extra_labels`) with same-frame `with_label_knockout` (keeping grid patterns visible behind frameless text while gradients and dashes stay continuous), mount border-straddling `NodeAdornment`s with `hovered_adornment_slot` feedback, and wrap organic clusters in live-morphing `RoundedHull`s. Both adapters share single-source core `EdgeVisualRole`, `EdgeStrokeInterval`, analytic-tangent `MarkerPose`, ribbon-join, and `GridOctave::axis_ticks` geometry.
+- **First-class layout solvers & type-safe policies per diagram.** Pack variable-height trees in `O(N)` with `FlexTree` (`Bilateral`, `Right`, `Left`, `TopDown`, rounded-rail `IndentOutline`) and zero-drift `ReflowPolicy::LocalSlackFirst`, arrange 360° `MindmapLayout::Radial` trees with automatic underline/bracket adaptation, solve automatic collision-free swimlane timelines with `LayoutAlgorithm::Timeline` (`Linear` or `Compressed` scales, sub-tracks, undated buckets, and strictly monotonic `TimelineGeometry` coordinate transforms), or route compound DAGs with `Shoal 0.13.1` label clearance. Single-source algebraic enums (`WheelMode`, `EdgeDropMode`, `MindmapLayout`, `ReflowPolicy`) make contradictory policy combinations unrepresentable at compile time.
 - **Fluid, non-disruptive desktop interactions.** Attach excerpts onto authored relation edges or specific label slots via `EdgeDropMode` + `DropIntent::AttachToEdge`, group freeform cards into structured trees with `MindmapCommand::WrapSelection` (`0.0 px` drift on unselected cards), preview search/outline hits transiently with `PeekReveal` without polluting `ViewportHistory`, guard stale reveals via truthful `RevealOutcome` + `apply_reveal_checked`, separate card dragging from text copying with `TextDragPolicy::SelectWhenSelected`, lock edited cards on screen via `compensate_world_shift`, and protect inline drafts with `EditSession<T>`.
 - **Same-frame two-phase measurement, `CanvasPart` picking & accessible hit targets.** Measure wrapped cards, typed ports, and multi-anchor edge labels in Phase A/B, publish exact hit rects atomically with configurable logical minimum hit sizes (`FrameHits::push_*_with_min_hit` / `CanvasAppearance::with_min_hit_size`), and disambiguate clicks via `CanvasPart` + `HitDetail`—zero 1-frame lag, zero missed clicks on small fold buttons or narrow pills.
 - **Lazy edge routing, safety & zero-idle ticks.** Two-stage coarse-indexed edge routing cuts 5,000-node / 9,850-edge cold first-frame route solves by **98.8%** (`9,850 → 119` routes). All headless crates enforce `#![forbid(unsafe_code)]`, compile cleanly on `wasm32-unknown-unknown` (including `--no-default-features`), accept host-supplied `dt_secs`, and stop ticking completely once motion settles.
@@ -239,14 +239,14 @@ pub fn mount(graph: Graph<String>, cx: &mut App) -> Entity<FlowCanvas<GraphStore
 
 ### 4. `egui` Native + WebAssembly
 
-Use `egui 0.38`, `jellyflow`, and `jellyflow-egui`. Retain `FlowCanvasState` alongside your store and render each frame via `canvas.show(...)`.
+Use `egui 0.38`, `jellyflow`, and `jellyflow-egui`. Retain `FlowCanvasState` alongside your store, render each frame via `canvas.show(...)`, and end the block with `canvas.sync_host_mutations(...)` (guard host shortcuts with `jellyflow_egui::ime_state(ui.ctx())`).
 
 ```rust
 use jellyflow::{CanvasProfile, GraphStore, TextDragPolicy};
 use jellyflow_egui::{FlowCanvasCallbacks, FlowCanvasState, NodeRenderContext};
 
 pub fn new_canvas() -> FlowCanvasState {
-    let mut profile = CanvasProfile::mindmap();
+    let mut profile = CanvasProfile::mindmap().with_fluid_camera();
     // Dragging selectable_text on an already selected card selects text instead of dragging.
     profile.text = TextDragPolicy::SelectWhenSelected;
     FlowCanvasState::new(profile)
@@ -259,7 +259,8 @@ pub fn draw(ui: &mut egui::Ui, canvas: &mut FlowCanvasState, store: &mut GraphSt
         node.selectable_text(ui, title.as_str());
     };
     let mut callbacks = FlowCanvasCallbacks::new(&mut card);
-    canvas.show(ui, store, &mut callbacks);
+    let _response = canvas.show(ui, store, &mut callbacks);
+    canvas.sync_host_mutations(ui.ctx(), store, "Sync canvas mutations");
 }
 ```
 

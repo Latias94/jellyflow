@@ -8,6 +8,60 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.14.0] - 2026-12-21
+
+Type-driven API closure, interactive 1:1 curve bending, hairpin-free mindmap cross-links, atomic fold/snapshot/peek compaction, strictly monotonic swimlane timelines, cross-adapter edge-label clearance, and a comprehensive integration & best-practices guide across all 6 workspace crates (`jellyflow`, `jellyflow-layout`, `jellyflow-mindmap`, `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`).
+
+### Breaking Changes
+- **Single-source algebraic policy enums (`jellyflow`, `jellyflow-mindmap`)**:
+  - Replaced legacy `DropPolicy::{enable_edge_splice, preset_splice, effective_edge_drop_mode}` with single-source `DropPolicy::edge_drop_mode: EdgeDropMode` (legacy serialized keys remain safely ignored on `serde` deserialization).
+  - Replaced `WheelMode` + implicit `WheelSource` overrides with `WheelAction` and `WheelMode::{Zoom, Pan, Auto { unknown }}` + `InputPreset::Auto`. Physical wheel/trackpad streams now strictly honor explicit `WheelMode::Zoom` / `WheelMode::Pan` preferences without silent override, while `WheelMode::AUTO` keeps automatic mouse-zoom / trackpad-pan routing and skips discrete wheel smoothing on 120 Hz continuous precision/touch streams.
+  - Collapsed `MindmapPolicy::{default_layout, layout_strategy}` and `MindmapSkeleton::{default_layout, layout_strategy}` into one `MindmapLayout::{Bilateral, Right, Left, TopDown, BottomUp, IndentOutline, Radial(RadialOptions)}` enum (`policy.layout` / `theme.layout()` / `policy.sync_profile`).
+  - Collapsed `EditAnchorMode`, `ReflowAnchorPolicy`, and `ReflowScopePolicy` into one `ReflowPolicy::{KeepRoot, KeepEditedNode, LocalSlackFirst}` enum (`policy.reflow` / `with_reflow`).
+- **Truthful `RevealOutcome` & cleaned `RevealPlan` (`jellyflow`)**:
+  - Reserved `RevealOutcome::Blocked` strictly for `0 px` visible targets; visible-but-clipped targets (including oversized cards already at their optimal split-pane edge) now return `RevealOutcome::Partial` (`outcome.is_visible() == true`), with `RevealPlan::is_constrained()` flagging viewport-constraint clamping.
+  - Removed duplicate legacy field `RevealPlan::pan_delta_view` (use `RevealPlan::requested_delta_view`).
+- **Strictly monotonic `TimelineGeometry` (`jellyflow-layout`)**:
+  - `TimelineGeometry::coord_for_time` and `time_for_coord` now interpolate strictly increasing tick **start** coordinates across both `Linear` and `Compressed` scales and both `Horizontal` and `Vertical` axes, preventing wide-then-narrow lane cards from inverting tick order or dividers. Read `TimelineTickSpan::{start, end, center(), width()}` for card intervals.
+- **Route constructors & `EdgeRoute::center` (`jellyflow`)**:
+  - Added `center: Option<CanvasPoint>` to `EdgeRoute::{Bezier, Arc}` alongside `Orthogonal` / `SmoothStep`. Prefer constructors (`EdgeRoute::bezier()`, `EdgeRoute::bezier_with_curvature(c)`, `EdgeRoute::arc(c)`, `EdgeRoute::reference_link()`, `EdgeRoute::shader_noodle()`, `EdgeRoute::workflow_smooth_step()`) over raw struct literals.
+
+### Added
+- **Direct 1:1 curve shaping & hairpin-free mindmap cross-links (`jellyflow`, all adapters)**:
+  - Enabled midpoint `BendHandle` dragging on `Bezier`, `Arc`, `Orthogonal`, and `SmoothStep` edges with 1:1 cursor tracking, fixed-port two-segment `C1` spline guarding against backward port piercing, automatic `center` translation when both endpoints move together, clean `center` reset on `insert_node_onto_edge`, and single-undo **double-click reset** on the bend handle.
+  - Added `ConnectionPolicy::node_connect_anchor_mode` (`NodeConnectAnchorMode::{AutoByKind, FloatingNearestSide, PinHandleSide}`), defaulting `EdgeKind::Reference` perimeter connections to `Floating(NearestSide)` so cross-links stay hairpin-free across layout changes and card drags.
+  - Exported single-source `jellyflow::resolve_edge_label_rect(...)` used by both `jellyflow-egui` and `jellyflow-gpui` / `jellyflow-gpui-kit` to keep midpoint labels clear of `handle_hit_radius_px`, automatically flip below near the top viewport edge, and stack colliding sibling labels on the same edge cleanly across paint, knockout, and hit testing.
+- **Canonical LOD predicates, fluid camera preset & analytic marker tangents (`jellyflow`)**:
+  - Added `NodeLayoutItem::{shows_full_detail(), accepts_adornments()}` to separate full-body/adornment rendering from canonical measurement writeback protection (`accepts_canonical_measurement()`), plus `CanvasProfile::with_fluid_camera()`, `CanvasEngine::set_branch_layout_mode`, `CanvasView::scene_rev()`, and `sample_polyline_marker_pose_with_tangent` for `0.00°` border-parallel `Bar` alignment and corner-safe chords.
+- **Atomic `jellyflow-mindmap` operations & layout-aware theme resolution (`jellyflow-mindmap`)**:
+  - Added `CompactionOptions::with_preserve_measured_roots(true)`, `toggle_fold_compacted`, `sync_and_animate_from_snapshot`, `begin_peek_reveal_compacted`, `end_peek_reveal_compacted`, `reveal_node_compacted_with_options`, `RevealReturnStack::pop_and_restore_with_options`, `MindmapTheme::resolve_node_style_in_layout`, and `ResolvedNodeTheme::{underline_width_px, fallback_underline_width_px}`.
+- **First-class `TimelineGeometry` coordinate transforms (`jellyflow-layout`)**:
+  - Added `TimelineGeometry::{ticks, tick_spans, undated_start, axis_bounds, coord_for_time, time_for_coord, divider_before_time}` and `TimelineTickSpan` so hosts render era dividers and interactive scrubbers directly from solved layout geometry.
+- **Adapter ergonomics & host synchronization (`jellyflow-egui`, `jellyflow-gpui`, `jellyflow-gpui-kit`)**:
+  - Added `FlowCanvasState::{sync_host_mutations, request_resync_discard, request_repaint_if_needed, fit_content_avoiding_panel}`, unified viewport-scoped `jellyflow_egui::ime_state(ctx)`, and `NodeRenderContext::is_port_hovered(port_id)` in both backends.
+  - Added `FlowCanvas::{set_branch_layout_mode, fit_content_avoiding_minimap, with_engine_mut}` with automatic OS `reduce_motion` synchronization in `jellyflow-gpui` and `jellyflow-gpui-kit`.
+- **Integration guide & contract-driven gate test suites (`docs/`, `crates/`)**:
+  - Authored [docs/best-practices.md](docs/best-practices.md) covering crate boundaries, 8 diagram paradigms, two-phase LOD predicates, atomic mindmap operations, curve shaping/markers, adapter recipes, and a `v0.13 → v0.14` migration table, backed by compile-checked `best_practices_*` recipe tests across `jellyflow-egui`, `jellyflow-gpui`, and `jellyflow-mindmap`.
+  - Added 4 high-leverage regression layers: policy truth tables (`invariants_matrix`, 30-cell `6 Themes × 5 Layouts` matrix), deterministic `SplitMix64` state-machine fuzzing (`engine_state_machine_fuzz`), degenerate geometry torture tests (`degenerate_geometry`), and frozen prior-version `serde` compatibility tests (`serde_compat`), plus an opt-in 24 fps `egui-studio` showcase GIF recorder (`JELLYFLOW_RECORD_GIFS_DIR`).
+
+### Changed
+- **Organic mindmap routing across all layouts (`jellyflow`, `jellyflow-mindmap`, `examples/`)**:
+  - Adapted `Organic Underline` seamlessly across `Bilateral`, `Right`, `Left`, `TopDown`, `IndentOutline` (rounded descending L-rail flowing into bottom underlines with clamped rail bounds), and `Radial` (360° `Floating(RectIntersection)` curves, automatic underline/fork-spine suppression, and outer-gap summary bracket orientation).
+  - Updated all flagship examples (`study-canvas`, `shader-graph`, `egui-studio`, `gpui-minimal`) to adopt the unified Wave 20/21 abstractions (`MindmapLayout`, `ReflowPolicy`, `with_fluid_camera`, `fallback_underline_width_px`, `toggle_fold_compacted`, `sync_and_animate_from_snapshot`, `sync_host_mutations`, and `fit_content_avoiding_minimap`).
+
+### Fixed
+- **Core engine & interaction correctness (`jellyflow`)**:
+  - Eliminated split-brain `CanvasEngine::last_click_part` so double-clicking an unselected midpoint `EdgeLabel` works consistently on the first double-click.
+  - Fixed keyboard `ZoomIn`/`ZoomOut` and `zoom_by` to accumulate from `viewport_destination()`, widened coarse culling bounds for bent `Bezier` routes, checked real polyline endpoints for `Bar` markers past 90° corners, propagated `AutoByKind` symmetry to target card bodies, marked `drop_probe_dirty` on `set_branch_layout_mode`, and tracked motion cancellation in `replace_all_resting_overrides(..., false)`.
+  - Fixed `RevealCandidate::compare` preference ordering (`visible` -> unclipped -> min total clip -> zoom -> distance) and preserved Phase 1 `Revealed` status in `RevealPlan::compose_two_phase`.
+- **Layout, mindmap & adapter parity (`jellyflow-layout`, `jellyflow-mindmap`, `jellyflow-egui`, `jellyflow-gpui`, `jellyflow-gpui-kit`)**:
+  - Preserved Phase A `PendingFrame` mount tokens on no-op compacted peek/reveal calls in `jellyflow-mindmap`.
+  - Fixed `Extraction Tree` auto-height card fold/unfold reflow lag (`Sperling's Partial Report Paradigm`), `Synthesis Matrix` border-parallel `Bar` alignment, and thick `Bar` stroke clamping inside canonical insets in `jellyflow-egui`.
+  - Unified `jellyflow-egui` `ime_state` across `Preedit("")`, `Disabled`, `Commit`, and temporarily unmounted frames; guarded `sync_host_mutations` by `(viewport_id, frame_nr, pass_nr)` with `request_repaint()` fallback when `egui` declines discard; paused motion repaints while the window is unfocused.
+  - Restored un-hovered non-fork sibling anti-pollution coverage in GPUI fork-trunk tests.
+
+---
+
 ## [0.13.0] - 2026-12-21
 
 Major multi-paradigm expansion, first-class mindmap & timeline engines, lazy edge routing, fluid spatial interaction primitives, and a full-workspace architectural modularization across all 6 crates (`jellyflow`, `jellyflow-layout`, `jellyflow-mindmap`, `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`) and all flagship studios.
@@ -353,7 +407,8 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
-[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/Latias94/jellyflow/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/Latias94/jellyflow/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/Latias94/jellyflow/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/Latias94/jellyflow/compare/v0.11.0...v0.11.1
