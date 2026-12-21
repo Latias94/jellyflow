@@ -5,6 +5,8 @@ pub(super) struct CardRenderer<'a> {
     pub(super) presentation: &'a InteractionPresentation,
     pub(super) projection: Projection,
     pub(super) is_viewport_moving: bool,
+    pub(super) motion_kind: jellyflow::ViewportMotionKind,
+    pub(super) settled_zoom: f32,
     pub(super) suppress_text: bool,
     pub(super) canvas_id: Id,
 }
@@ -51,6 +53,16 @@ impl CardRenderer<'_> {
             is_dragged: self.presentation.dragging_nodes.contains(&item.id),
             is_drag_root: self.presentation.drag_roots.contains(&item.id),
             is_viewport_moving: self.is_viewport_moving,
+            is_zooming: self.motion_kind == jellyflow::ViewportMotionKind::Zooming,
+            is_panning: self.motion_kind == jellyflow::ViewportMotionKind::Panning,
+            settled_zoom: self.settled_zoom,
+            selected_count: self.engine.view().selection().nodes.len(),
+            drop_intent: self
+                .presentation
+                .drop_preview
+                .filter(|preview| preview.target_node == Some(item.id))
+                .map(|preview| preview.intent),
+            active_connection: self.presentation.connection_preview.as_ref(),
             suppress_text: self.suppress_text,
             ports: PortMeasurement::Empty,
             widgets: WidgetRegions::default(),

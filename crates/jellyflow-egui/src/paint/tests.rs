@@ -175,11 +175,14 @@ fn nearly_collinear_tapered_bends_have_finite_vertices() {
         &mut shapes,
         Rect::EVERYTHING,
         &segments,
-        &ink,
         &untrimmed(length),
-        0.,
-        &[],
-        Pos2::ZERO
+        ribbon::RibbonPaintStyle {
+            ink: &ink,
+            phase: 0.,
+            labels: &[],
+            origin: Pos2::ZERO,
+            simplified: false
+        }
     ));
     let [Shape::Mesh(mesh)] = shapes.as_slice() else {
         panic!("missing ribbon")
@@ -213,11 +216,14 @@ fn foldback_rounds_the_tip_at_the_same_gradient_and_taper_stop() {
         &mut shapes,
         Rect::EVERYTHING,
         &[stroke_segment(a, b), stroke_segment(b, a)],
-        &ink,
         &untrimmed(100.),
-        0.,
-        &[],
-        Pos2::ZERO
+        ribbon::RibbonPaintStyle {
+            ink: &ink,
+            phase: 0.,
+            labels: &[],
+            origin: Pos2::ZERO,
+            simplified: false
+        }
     ));
     let [Shape::Mesh(mesh)] = shapes.as_slice() else {
         panic!("missing ribbon")
@@ -320,7 +326,7 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
         assert!(
             mesh.vertices
                 .iter()
-                .any(|v| v.color == expected && v.pos == pos2(joint.x + 3., joint.y))
+                .any(|v| v.color == expected && v.pos == pos2(joint.x + 6.0 * 1.12 * 0.5, joint.y))
         );
         // A point just off the center avoids sampling a shared triangle boundary.
         let sample = pos2(joint.x + 0.25, joint.y + 0.125);

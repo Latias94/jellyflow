@@ -261,7 +261,7 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
     };
     let stem = |s: &Shape| {
         matches!(s, Shape::Mesh(mesh) if {
-            let radius = canvas.appearance.edge_width * 0.5;
+            let radius = jellyflow::resolve_edge_visual_spec(jellyflow::EdgeVisualOptions::new(EdgeKind::Structural, 1., canvas.appearance.edge_width)).unwrap().resting_width_px * 0.5;
             has_core(mesh, Color32::GOLD, pos2(180., 200.))
                 && has_core(mesh, Color32::GOLD, pos2(208., 200.))
                 && has_core(mesh, Color32::GOLD, pos2(180., 200. - radius))
@@ -522,6 +522,13 @@ fn fork_strokes_cover_both_arms_and_stems_on_mixed_and_uniform_wings() {
         (100., 240., canvas.appearance.theme.structural, 3.),
         (300., 140., Color32::GREEN, 3.),
     ] {
+        let width = jellyflow::resolve_edge_visual_spec(jellyflow::EdgeVisualOptions::new(
+            EdgeKind::Structural,
+            1.,
+            width,
+        ))
+        .unwrap()
+        .resting_width_px;
         let junction = pos2(x + 28., y);
         let mut arms = [false; 3];
         for shape in shapes {
@@ -571,12 +578,38 @@ fn fork_strokes_cover_both_arms_and_stems_on_mixed_and_uniform_wings() {
 
 #[test]
 fn edge_splice_composes_with_drag_preview_and_undo() {
+    exercise_splice(false, true);
+}
+
+#[test]
+fn typed_edge_splice_uses_the_resolved_ports_in_one_atomic_commit() {
+    exercise_splice(true, true);
+    exercise_splice(true, false);
+}
+
+fn exercise_splice(typed: bool, compatible: bool) {
     let ctx = egui::Context::default();
     let mut graph: Graph = Graph::new();
     let left = graph.add_node(topic(40., 200.));
     let right = graph.add_node(topic(480., 200.));
     let moving = graph.add_node(topic(260., 60.));
-    let edge = graph.add_edge(Edge::between_nodes(left, right));
+    let (edge, anchors) = if typed {
+        let from = graph.add_port(Port::new(left, "out", PortDirection::Out));
+        let to = graph.add_port(Port::new(right, "in", PortDirection::In));
+        graph.add_port(Port::new(moving, "other input", PortDirection::In));
+        let input = graph.add_port(Port::new(moving, "chosen input", PortDirection::In));
+        let output = graph.add_port(Port::new(moving, "chosen output", PortDirection::Out));
+        let input = if compatible { input } else { output };
+        (
+            graph.add_edge(Edge::between_ports(left, from, right, to)),
+            (EdgeAnchor::port(input), EdgeAnchor::port(output)),
+        )
+    } else {
+        (
+            graph.add_edge(Edge::between_nodes(left, right)),
+            (EdgeAnchor::default(), EdgeAnchor::default()),
+        )
+    };
     let mut store = GraphStore::new(graph.clone());
     let mut canvas = FlowCanvasState::new(CanvasProfile::shader_graph());
     let drop = pos2(300., 220.);
@@ -609,18 +642,35 @@ fn edge_splice_composes_with_drag_preview_and_undo() {
             let mut splice = |_: &GraphStore, id, node| {
                 assert_eq!((id, node), (edge, moving));
                 commits += 1;
-                Some((EdgeAnchor::default(), EdgeAnchor::default()))
+                Some(anchors)
             };
             callbacks.edge_splice = Some(&mut splice);
             let response = canvas.show(ui, &mut store, callbacks.on_drag_preview(&mut preview));
             if time == 0.15 {
-                assert!(response.drop_committed());
+                assert_eq!(response.drop_committed(), compatible);
+                assert!(response.drop_handled());
             }
         });
     }
     assert_eq!((previews, commits), (1, 1));
-    assert_eq!(store.graph().edges.len(), 2);
-    assert!(store.undo());
+    if compatible {
+        assert_eq!(store.graph().edges.len(), 2);
+        assert!(
+            store
+                .graph()
+                .edges
+                .values()
+                .any(|edge| edge.target == moving && edge.target_anchor == anchors.0)
+        );
+        assert!(
+            store
+                .graph()
+                .edges
+                .values()
+                .any(|edge| edge.source == moving && edge.source_anchor == anchors.1)
+        );
+        assert!(store.undo());
+    }
     assert_eq!(store.graph(), &graph);
     assert!(!store.can_undo());
 }

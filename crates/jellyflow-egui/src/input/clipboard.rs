@@ -1,7 +1,7 @@
 use egui::{Context, Event, Id, Key};
 use jellyflow::{HostShortcut, InputBindings, KeyBinding};
 
-use super::{CanvasOwner, key_sample};
+use super::{CanvasOwner, key_sample_from_event};
 
 #[derive(Clone, Copy)]
 pub(super) enum PasteAction {
@@ -62,7 +62,8 @@ impl PasteScope {
         let mut actions = Vec::new();
         for event in events {
             let key_paste = || {
-                key_sample(event).and_then(|sample| bindings.resolve(sample.with_pressed(true)))
+                key_sample_from_event(event)
+                    .and_then(|sample| bindings.resolve(sample.with_pressed(true)))
                     == Some(KeyBinding::Shortcut(HostShortcut::Paste))
             };
             let (owner, action) = match event {
@@ -223,7 +224,11 @@ pub(super) fn paste_actions(
         return Vec::new();
     }
     scope.pass = Some(pass);
-    if cancel_pending && scope.focus.is_some_and(|owner| owner.widget == canvas.widget) {
+    if cancel_pending
+        && scope
+            .focus
+            .is_some_and(|owner| owner.widget == canvas.widget)
+    {
         scope.set_focus(None);
     }
     let actions = ctx.input(|input| {

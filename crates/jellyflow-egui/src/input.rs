@@ -57,7 +57,8 @@ pub(crate) fn cursor_icon(hint: CursorHint) -> CursorIcon {
     }
 }
 
-fn key_sample(event: &Event) -> Option<KeySample> {
+/// Converts a supported native key or clipboard event into a core key sample.
+pub fn key_sample_from_event(event: &Event) -> Option<KeySample> {
     let command = ModifiersState::new(false, false, false, false, true);
     let (key, pressed, repeat, mods) = match *event {
         Event::Key {
@@ -334,6 +335,13 @@ impl NativeInput {
 
     pub(crate) fn cancel_pending_paste(&mut self) {
         self.paste_fence_dirty = true;
+    }
+
+    pub(crate) fn end_edit(&mut self, ctx: &Context) {
+        self.cancel_pending_paste();
+        self.copy_key = false;
+        self.cut_key = false;
+        crate::ime::reset_ime(ctx);
     }
 }
 
@@ -847,7 +855,7 @@ impl NativeInput {
         let has_key = |shortcut| {
             events.iter().any(|event| {
                 matches!(event, Event::Key { .. })
-                    && key_sample(event).and_then(|sample| bindings.resolve(sample))
+                    && key_sample_from_event(event).and_then(|sample| bindings.resolve(sample))
                         == Some(KeyBinding::Shortcut(shortcut))
             })
         };
@@ -987,7 +995,8 @@ impl NativeInput {
         event: &Event,
         clipboard_echo: bool,
     ) {
-        let Some(sample) = key_sample(event).map(|sample| sample.with_composing(frame.composing))
+        let Some(sample) =
+            key_sample_from_event(event).map(|sample| sample.with_composing(frame.composing))
         else {
             return;
         };
@@ -1351,7 +1360,7 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
                     self.callbacks.edge_splice.as_mut(),
                     request.preview.intent,
                     request.drag_roots.as_slice(),
-                    request.external_payload_id,
+                    request.external_payload_id.as_ref(),
                 ) else {
                     return DropCommitOutcome::Unhandled;
                 };
@@ -1360,6 +1369,23 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
                         "No available ports for this splice".into(),
                     ));
                 };
+                if let (Some(input), Some(output), Some(original)) =
+                    (in_anchor.port_id(), out_anchor.port_id(), target.edge(edge))
+                    && let (Some(from), Some(to)) = (
+                        original.source_anchor.port_id(),
+                        original.target_anchor.port_id(),
+                    )
+                {
+                    return jellyflow::commit_splice_drop(
+                        target,
+                        request,
+                        |_, source, destination| {
+                            (source, destination) == (from, input)
+                                || (source, destination) == (output, to)
+                        },
+                    );
+                }
+                // Node-anchored edges can also be spliced when the graph permits those anchors.
                 let mut batch = request.default_batch;
                 batch.changes.push(GraphChange::SpliceNodeOntoEdge {
                     edge,
@@ -1368,7 +1394,8 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
                     out_anchor,
                     allow_replace_existing: false,
                 });
-                DropCommitOutcome::from_apply(target.apply_change_batch(&batch), true)
+                let outcome = target.apply_change_batch(&batch);
+                DropCommitOutcome::from_apply(outcome, target.edge(edge).is_none())
             },
         );
         let consumed = effects.consumed;
@@ -1464,7 +1491,7 @@ mod tests {
             repeat: true,
             modifiers: Modifiers::NONE,
         };
-        assert!(key_sample(&event).unwrap().repeat);
-        assert!(!key_sample(&Event::Copy).unwrap().repeat);
+        assert!(key_sample_from_event(&event).unwrap().repeat);
+        assert!(!key_sample_from_event(&Event::Copy).unwrap().repeat);
     }
 }

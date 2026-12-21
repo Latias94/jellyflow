@@ -1,4 +1,4 @@
-use egui::{Color32, Vec2, vec2};
+use egui::{Color32, Vec2};
 use jellyflow::{GridStyle, MiniMapOptions, MiniMapPlacement, ViewInsets};
 
 pub(crate) fn finite_opacity(value: f32, fallback: f32) -> f32 {
@@ -91,13 +91,10 @@ pub struct CanvasAppearance {
     pub adornment_min_hit_size: Vec2,
     /// Minimum edge label hit size in logical points. Zero preserves visual bounds.
     pub edge_label_min_hit_size: Vec2,
+    /// Screen-space gap for selection overlays and node hover chrome.
+    pub overlay_margin_px: f32,
     /// Opt in to a corner placement. The egui adapter starts with the minimap hidden.
     pub minimap: MiniMapPlacement,
-    /// Legacy fallback. Explicit style overrides take priority, then non-default scene settings.
-    pub minimap_size: Vec2,
-    /// Minimum canvas viewport size in screen points required to display the minimap
-    /// (defaults to `420 × 260`). Automatically hides the minimap in cramped split panes.
-    pub minimap_min_viewport: Vec2,
     pub minimap_options: MiniMapOptions,
 }
 
@@ -114,9 +111,8 @@ impl Default for CanvasAppearance {
             host_part_min_hit_size: Vec2::ZERO,
             adornment_min_hit_size: Vec2::ZERO,
             edge_label_min_hit_size: Vec2::ZERO,
+            overlay_margin_px: 6.0,
             minimap: MiniMapPlacement::Hidden,
-            minimap_size: vec2(154.0, 98.0),
-            minimap_min_viewport: vec2(420.0, 260.0),
             minimap_options: MiniMapOptions::default(),
         }
     }
@@ -184,16 +180,6 @@ impl CanvasAppearance {
 
     pub const fn with_minimap(mut self, placement: MiniMapPlacement) -> Self {
         self.minimap = placement;
-        self
-    }
-
-    pub const fn with_minimap_size(mut self, size: Vec2) -> Self {
-        self.minimap_size = size;
-        self
-    }
-
-    pub const fn with_minimap_min_viewport(mut self, min_size: Vec2) -> Self {
-        self.minimap_min_viewport = min_size;
         self
     }
 }

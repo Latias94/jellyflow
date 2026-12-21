@@ -20,42 +20,36 @@ pub(super) fn marker(
     let wing = perp * m.wing_px;
     let inset_center = pose.inset_center();
     let center = pos2(inset_center.x, inset_center.y);
+    let stroke_w = jellyflow::resolve_marker_stroke_width(kind, m, stroke_width);
+    let stroke = Stroke::new(stroke_w, color);
     let shape = match kind {
-        EdgeMarkerKind::Arrow => Shape::line(
-            vec![back + wing, tip, back - wing],
-            Stroke::new(stroke_width.clamp(1.4 * m.scale, 2.4 * m.scale), color),
-        ),
+        EdgeMarkerKind::Arrow => Shape::line(vec![back + wing, tip, back - wing], stroke),
         EdgeMarkerKind::ArrowClosed => {
             Shape::convex_polygon(vec![tip, back + wing, back - wing], color, Stroke::NONE)
         }
         EdgeMarkerKind::Circle => Shape::circle_filled(center, m.radius_px, color),
-        EdgeMarkerKind::CircleOpen => {
-            let stroke_w = 1.6 * m.scale;
-            Shape::Circle(egui::epaint::CircleShape {
-                center,
-                radius: (m.radius_px - stroke_w * 0.5).max(0.5),
-                fill: bg_fill,
-                stroke: Stroke::new(stroke_w, color),
-            })
-        }
+        EdgeMarkerKind::CircleOpen => Shape::Circle(egui::epaint::CircleShape {
+            center,
+            radius: (m.radius_px - stroke_w * 0.5).max(0.5),
+            fill: bg_fill,
+            stroke,
+        }),
         EdgeMarkerKind::Diamond | EdgeMarkerKind::DiamondOpen => {
             let mid = tip - dir * (m.length_px * 0.5);
             let (fill, stroke) = if kind == EdgeMarkerKind::DiamondOpen {
-                (bg_fill, Stroke::new(1.5 * m.scale, color))
+                (bg_fill, stroke)
             } else {
                 (color, Stroke::NONE)
             };
             Shape::convex_polygon(vec![tip, mid + wing, back, mid - wing], fill, stroke)
         }
-        EdgeMarkerKind::Bar => {
-            let minimum = 1.8 * m.scale;
-            // Leave room for antialiasing between the stroke and the attachment border.
-            let maximum = (2.0 * m.center_inset_px - m.scale).max(minimum);
-            Shape::line_segment(
-                [center + wing, center - wing],
-                Stroke::new(stroke_width.max(minimum).min(maximum), color),
-            )
-        }
+        EdgeMarkerKind::Bar => Shape::line_segment([center + wing, center - wing], stroke),
+        EdgeMarkerKind::CrowFoot => Shape::Vec(
+            [center + wing, center, center - wing]
+                .into_iter()
+                .map(|end| Shape::line_segment([back, end], stroke))
+                .collect(),
+        ),
         _ => return None,
     };
     Some(shape)

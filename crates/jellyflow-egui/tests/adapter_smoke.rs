@@ -395,7 +395,9 @@ fn retained_edge_action_tracks_the_animated_wire_midpoint() {
         .move_nodes([(right, CanvasPoint::new(500., 100.))])
         .unwrap();
     assert!(canvas.animate_layout_from(&before, &store));
-    let anchor = step(&mut canvas, &mut store, 0.04, midpoint + vec2(0., 12.));
+    let pointer = midpoint + vec2(0., 12.);
+    assert_point(step(&mut canvas, &mut store, 0.04, pointer), midpoint);
+    let anchor = step(&mut canvas, &mut store, 0.06, pointer);
     let live = canvas.engine.presentation(&store).node_visual_overrides[&right];
     assert!(live.x > 340. && live.x < 500.);
     assert_point(anchor, pos2((140. + live.x) * 0.5, 140.));
@@ -1971,7 +1973,9 @@ fn center_on_and_minimap_click_center_target_world_point() {
     let mut canvas = FlowCanvasState::default().with_appearance(
         CanvasAppearance::default()
             .with_minimap(jellyflow_egui::MiniMapPlacement::BottomRight)
-            .with_minimap_size(vec2(160.0, 100.0)),
+            .with_minimap_style(
+                jellyflow_egui::MiniMapStyle::default().with_size(vec2(160.0, 100.0)),
+            ),
     );
     let egui = egui::Context::default();
     let mut draw = |ui: &mut egui::Ui, _: &GraphStore, ctx: &mut NodeRenderContext<'_>| {
@@ -2042,8 +2046,11 @@ fn minimap_hit_uses_the_current_viewport_size_and_placement() {
     let mut canvas = FlowCanvasState::default().with_appearance(
         CanvasAppearance::default()
             .with_minimap(MiniMapPlacement::BottomRight)
-            .with_minimap_size(vec2(160.0, 100.0))
-            .with_minimap_min_viewport(vec2(560.0, 300.0)),
+            .with_minimap_style(
+                jellyflow_egui::MiniMapStyle::default()
+                    .with_size(vec2(160.0, 100.0))
+                    .with_min_viewport(vec2(560.0, 300.0)),
+            ),
     );
     let mut step = |canvas: &mut FlowCanvasState, time, width, click: Option<Pos2>| {
         let events = click.map_or_else(Vec::new, |pos| {
@@ -2932,7 +2939,9 @@ fn double_click_defers_to_release_cancels_on_drag_and_minimap_hides_in_narrow_vi
         CanvasAppearance::default()
             .with_grid(GridStyle::None)
             .with_minimap(MiniMapPlacement::BottomRight)
-            .with_minimap_min_viewport(vec2(560.0, 300.0)),
+            .with_minimap_style(
+                jellyflow_egui::MiniMapStyle::default().with_min_viewport(vec2(560.0, 300.0)),
+            ),
     );
     let egui = egui::Context::default();
 
@@ -3525,11 +3534,8 @@ fn styled_minimap_matches_all_corners_and_frozen_custom_padding() {
         .with_top_rim(Color32::RED)
         .with_show_edges(true)
         .with_edge_width(2.5);
-    let mut canvas = FlowCanvasState::default().with_appearance(
-        CanvasAppearance::default()
-            .with_minimap_min_viewport(Vec2::splat(900.0))
-            .with_minimap_style(style),
-    );
+    let mut canvas = FlowCanvasState::default()
+        .with_appearance(CanvasAppearance::default().with_minimap_style(style));
     canvas.appearance.minimap_options.show_edges = false;
     let offset = vec2(30.0, 20.0);
     let size = ViewSize::new(600.0, 440.0);
@@ -4451,7 +4457,7 @@ fn wire_preview_advances_and_schedules_repaint_unless_motion_is_reduced() {
         canvas.reduce_motion = reduce;
         let out = run_frame(&ctx, raw_frame(time, vec![]), |ui| {
             let mut resolve = |_: &GraphStore, target| {
-                assert!(matches!(target, EdgeStyleTarget::Wire { .. }));
+                assert!(matches!(target, EdgeStyleTarget::ConnectionPreview { .. }));
                 EdgeStyle::default()
                     .with_color(Color32::MAGENTA)
                     .with_dash(8.0, 6.0)

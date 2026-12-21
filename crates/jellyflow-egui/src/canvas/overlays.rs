@@ -1,34 +1,136 @@
 use super::*;
 use crate::{MiniMapOverlayPainter, MiniMapPaintContext};
 use egui::pos2;
-use jellyflow::{EdgeLabelCandidate, ViewPoint, resolve_edge_label_rects};
+use jellyflow::{
+    EdgeLabelCandidate, PopoverPlacement, place_popover_in_safe_area, resolve_edge_label_rects,
+};
 
 impl FlowCanvasState {
+    /// Clamps a canvas-local overlay origin to the safe area around the minimap.
+    pub fn clamp_overlay_pos(&self, pos: ViewPoint, size: ViewSize, margin_px: f32) -> ViewPoint {
+        self.place_overlay(size, |safe| {
+            safe.clamp_child(ViewRect::new(pos, size), margin_px)
+        })
+        .map_or(pos, |rect| rect.origin)
+    }
+
+    /// Places a canvas-local popover beside the node's current visible rectangle.
+    pub fn place_popover_for_node<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        node: NodeId,
+        size: ViewSize,
+        placement: PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+    ) -> Option<ViewRect> {
+        if self.engine.document_key() != Some(source.document_key()) {
+            return None;
+        }
+        let presentation = self.engine.presentation(source);
+        let anchor = self
+            .engine
+            .view()
+            .effective_node_rect(node, &presentation)?
+            .to_view_rect(self.engine.viewport())?;
+        self.place_popover(anchor, size, placement, gap_px, margin_px)
+    }
+
+    /// Places a popover around a canvas-local point, flipping sides if needed.
+    pub fn place_popover_at_point(
+        &self,
+        pos: ViewPoint,
+        size: ViewSize,
+        placement: PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+    ) -> Option<ViewRect> {
+        self.place_popover(
+            ViewRect::new(pos, ViewSize::default()),
+            size,
+            placement,
+            gap_px,
+            margin_px,
+        )
+    }
+
+    fn place_popover(
+        &self,
+        anchor: ViewRect,
+        size: ViewSize,
+        placement: PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+    ) -> Option<ViewRect> {
+        self.place_overlay(size, |safe| {
+            place_popover_in_safe_area(anchor, size, safe, placement, gap_px, margin_px)
+        })
+    }
+
+    fn place_overlay(
+        &self,
+        size: ViewSize,
+        place: impl Fn(ViewRect) -> ViewRect,
+    ) -> Option<ViewRect> {
+        let safe = self.safe_insets().inset_rect(self.camera_size()?)?;
+        let preferred = place(safe);
+        if !preferred.is_positive_finite() {
+            return None;
+        }
+        let Some(panel) = self
+            .minimap_bounds()
+            .and_then(|panel| safe.intersect(panel))
+            .filter(|panel| preferred.intersects(*panel))
+        else {
+            return Some(preferred);
+        };
+
+        // These strips cover every axis-aligned placement that avoids the panel.
+        [
+            ViewRect::new(
+                safe.origin,
+                ViewSize::new(panel.left() - safe.left(), safe.size.height),
+            ),
+            ViewRect::new(
+                ViewPoint::new(panel.right(), safe.top()),
+                ViewSize::new(safe.right() - panel.right(), safe.size.height),
+            ),
+            ViewRect::new(
+                safe.origin,
+                ViewSize::new(safe.size.width, panel.top() - safe.top()),
+            ),
+            ViewRect::new(
+                ViewPoint::new(safe.left(), panel.bottom()),
+                ViewSize::new(safe.size.width, safe.bottom() - panel.bottom()),
+            ),
+        ]
+        .into_iter()
+        .filter(|area| area.is_positive_finite())
+        .map(place)
+        .filter(|rect| rect.is_positive_finite() && !rect.intersects(panel))
+        .max_by(|a, b| {
+            let fit = |rect: &ViewRect| {
+                (rect.size.width / size.width).min(rect.size.height / size.height)
+            };
+            fit(a).total_cmp(&fit(b)).then_with(|| {
+                b.origin
+                    .distance_to(preferred.origin)
+                    .total_cmp(&a.origin.distance_to(preferred.origin))
+            })
+        })
+    }
+
     pub(super) fn sync_scene_settings(&mut self, viewport: ViewSize) {
         let scene = self.engine.profile().scene;
         let style = self.appearance.minimap_style;
-        let defaults = SceneSettings::default();
-        let resolve = |override_size: Option<Vec2>, value: ViewSize, default, legacy| {
-            override_size.unwrap_or_else(|| {
-                if value == default {
-                    legacy
-                } else {
-                    vec2(value.width, value.height)
-                }
-            })
-        };
-        let size = resolve(
-            style.size,
-            scene.minimap_size,
-            defaults.minimap_size,
-            self.appearance.minimap_size,
-        );
-        let min = resolve(
-            style.min_viewport,
-            scene.minimap_min_viewport,
-            defaults.minimap_min_viewport,
-            self.appearance.minimap_min_viewport,
-        );
+        let size = style
+            .size
+            .map(|size| ViewSize::new(size.x, size.y))
+            .unwrap_or(scene.minimap_size);
+        let min = style
+            .min_viewport
+            .map(|size| ViewSize::new(size.x, size.y))
+            .unwrap_or(scene.minimap_min_viewport);
         let insets = style.insets.or(scene.minimap_insets).or_else(|| {
             scene
                 .minimap_margin_px
@@ -36,13 +138,7 @@ impl FlowCanvasState {
                 .then(|| ViewInsets::all(scene.minimap_margin_px))
         });
         let panel = insets.and_then(|insets| {
-            resolve_minimap_panel_rect(
-                viewport,
-                self.appearance.minimap,
-                ViewSize::new(size.x, size.y),
-                ViewSize::new(min.x, min.y),
-                insets,
-            )
+            resolve_minimap_panel_rect(viewport, self.appearance.minimap, size, min, insets)
         });
         // Freeze only visible-to-visible changes. Removing a panel releases capture
         // before input dispatch, including a release in this very frame.
@@ -231,25 +327,12 @@ impl OverlayPainter<'_> {
             } else {
                 projection.local_rect(visible)
             };
-            // Limit centered hit expansion to the clip while preserving the painted rectangle.
-            let slack = (visible.min - clip.min).min(clip.max - visible.max);
-            let cap = visible.size() + slack * 2.0;
-            let min = |requested: f32, cap| {
-                if requested.is_finite() {
-                    requested.min(cap)
-                } else {
-                    0.0
-                }
-            };
-            hits.push_label_with_min_hit(
-                item.edge,
-                item.label_index,
-                Some(visual),
-                ViewSize::new(
-                    min(self.label_min_hit_size.x, cap.x),
-                    min(self.label_min_hit_size.y, cap.y),
-                ),
+            let (_, minimum) = jellyflow::clip_hit_rect(
+                visual,
+                projection.local_rect(clip),
+                ViewSize::new(self.label_min_hit_size.x, self.label_min_hit_size.y),
             );
+            hits.push_label_with_min_hit(item.edge, item.label_index, Some(visual), minimum);
             if attach_target {
                 attach_rect = Some(visible);
             }
@@ -347,7 +430,9 @@ impl OverlayPainter<'_> {
                     zoom,
                 };
                 let extent = overlay.measure(self.ui.painter(), source, &context);
-                if let Some(panel) = frame.place_selection_overlay(safe, size(extent), 0.) {
+                if let Some(panel) =
+                    frame.place_selection_overlay(safe, size(extent), self.overlay_margin_px)
+                {
                     context.rect = projection.screen_rect(panel);
                     self.paint(
                         "selection-overlay",
@@ -377,7 +462,9 @@ impl OverlayPainter<'_> {
                 zoom,
             };
             let extent = overlay.measure(self.ui.painter(), source, &context);
-            if let Some((_, _, panel)) = frame.place_node_hover_chrome(safe, size(extent), 0.) {
+            if let Some((_, _, panel)) =
+                frame.place_node_hover_chrome(safe, size(extent), self.overlay_margin_px)
+            {
                 context.rect = projection.screen_rect(panel);
                 self.paint(
                     ("node-hover-chrome", node),
@@ -424,6 +511,7 @@ pub(super) struct OverlayPainter<'a> {
     pub(super) edge_action: &'a mut Option<(EdgeId, Rect)>,
     pub(super) label_min_hit_size: Vec2,
     pub(super) bend_handle_radius: f32,
+    pub(super) overlay_margin_px: f32,
     pub(super) engine: &'a mut CanvasEngine,
     pub(super) widgets: &'a mut WidgetRegions,
 }
@@ -491,7 +579,7 @@ pub(super) fn paint_drag_ghost(
         response.id.with("jellyflow-external-drag-ghost"),
     ));
     let galley = painter.layout_no_wrap(
-        payload.label.clone(),
+        payload.title.clone(),
         FontId::proportional(11.5),
         Color32::WHITE,
     );
