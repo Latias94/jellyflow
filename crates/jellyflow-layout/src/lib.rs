@@ -29,6 +29,7 @@ mod flextree;
 mod force;
 mod freeform;
 mod geometry;
+mod matrix;
 mod mind_map;
 mod projection;
 mod request;
@@ -45,6 +46,10 @@ pub use align::{
 };
 pub use containers::{ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, fit_containers};
 pub use geometry::LayoutGeometry;
+pub use matrix::{
+    MatrixCellBand, MatrixCellPacking, MatrixCellSpec, MatrixGeometry, MatrixOptions,
+    MatrixTrackBand, compute_matrix_geometry,
+};
 pub use request::{
     BilateralBalancePolicy, DagreOptions, ForceOptions, FreeformOptions, GridOptions,
     LayoutAlgorithm, LayoutBudget, LayoutConstraints, LayoutDirection, LayoutRequest, LayoutScope,
@@ -126,6 +131,9 @@ pub fn layout_with_scratch<S: GraphSource + ?Sized>(
         LayoutAlgorithm::Freeform(_) => solve_layout(source, request, freeform::run),
         LayoutAlgorithm::Timeline(options) => solve_layout(source, request, |input, work| {
             timeline::run(input, options, work)
+        }),
+        LayoutAlgorithm::Matrix(options) => solve_layout(source, request, |input, work| {
+            matrix::run(input, options, work)
         }),
         #[cfg(feature = "shoal")]
         LayoutAlgorithm::Shoal(options) => solve_layout(source, request, |input, work| {

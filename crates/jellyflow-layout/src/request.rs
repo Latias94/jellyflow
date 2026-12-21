@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use jellyflow::{CanvasSize, NodeId};
 use serde::{Deserialize, Serialize};
 
-use crate::{ContainerFitOptions, GroupPadding, LayoutGeometry};
+use crate::{ContainerFitOptions, GroupPadding, LayoutGeometry, MatrixCellSpec, MatrixOptions};
 
 const DEFAULT_MARGIN: CanvasSize = CanvasSize::new(32.0, 32.0);
 
@@ -18,6 +18,8 @@ pub enum LayoutAlgorithm {
     Freeform(FreeformOptions),
     /// Shared time axis with measured cards packed into swimlanes.
     Timeline(TimelineOptions),
+    /// Comparison matrix with shared row heights and column widths.
+    Matrix(MatrixOptions),
     /// Compound layered layout. Requires the `shoal` feature.
     Shoal(ShoalOptions),
     /// Measured card grid. Requires the `shoal` feature.
@@ -597,7 +599,7 @@ impl LayoutScope {
 }
 
 /// Placement and frame fitting constraints for a layout pass.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct LayoutConstraints {
     /// Pins keep authored positions, and pinned containers keep their bounds. Radial, Freeform,
@@ -607,11 +609,25 @@ pub struct LayoutConstraints {
     pub pinned_nodes: BTreeSet<NodeId>,
     /// Keep this exact authored position. A frame used as an anchor can grow around that position.
     pub anchor_node: Option<NodeId>,
+    /// Offset of the outer matrix bounds for an unscoped, unanchored matrix request.
+    pub margin: CanvasSize,
     /// Padding used by compound solvers.
     pub group_padding: GroupPadding,
     /// Default fitting policy when applying a result with container sizes enabled. An explicit
     /// [`crate::LayoutApplyOptions::fitted`] takes precedence.
     pub container_fit: Option<ContainerFitOptions>,
+}
+
+impl Default for LayoutConstraints {
+    fn default() -> Self {
+        Self {
+            pinned_nodes: BTreeSet::new(),
+            anchor_node: None,
+            margin: DEFAULT_MARGIN,
+            group_padding: GroupPadding::default(),
+            container_fit: None,
+        }
+    }
 }
 
 impl LayoutConstraints {
@@ -624,6 +640,12 @@ impl LayoutConstraints {
     #[must_use]
     pub const fn with_anchor_node(mut self, node: NodeId) -> Self {
         self.anchor_node = Some(node);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_margin(mut self, margin: CanvasSize) -> Self {
+        self.margin = margin;
         self
     }
 
@@ -709,6 +731,17 @@ impl LayoutRequest {
     #[must_use]
     pub fn timeline(options: TimelineOptions) -> Self {
         Self::new(LayoutAlgorithm::Timeline(options))
+    }
+
+    #[must_use]
+    pub fn matrix(options: MatrixOptions) -> Self {
+        Self::new(LayoutAlgorithm::Matrix(options))
+    }
+
+    /// Place cards in a matrix with two equally sized rows and columns by default.
+    #[must_use]
+    pub fn quadrant(items: impl IntoIterator<Item = (NodeId, MatrixCellSpec)>) -> Self {
+        Self::matrix(MatrixOptions::quadrant().with_items(items))
     }
 
     #[must_use]

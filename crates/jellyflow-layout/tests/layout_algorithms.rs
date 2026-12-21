@@ -1,3 +1,5 @@
+#[path = "layout_algorithms/matrix.rs"]
+mod matrix;
 #[path = "layout_algorithms/timeline.rs"]
 mod timeline;
 

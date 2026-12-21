@@ -51,6 +51,11 @@ impl Default for GroupPadding {
 
 impl GroupPadding {
     #[must_use]
+    pub const fn all(padding: f32) -> Self {
+        Self::new(padding, padding, padding, padding)
+    }
+
+    #[must_use]
     pub const fn new(top: f32, right: f32, bottom: f32, left: f32) -> Self {
         Self {
             top,

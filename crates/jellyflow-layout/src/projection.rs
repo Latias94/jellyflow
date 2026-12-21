@@ -11,7 +11,8 @@ use crate::GroupPadding;
 use crate::work::WorkBudget;
 use crate::{
     LayoutAlgorithm, LayoutDirection, LayoutEdgeRoute, LayoutError, LayoutGeometry,
-    LayoutNodePosition, LayoutRequest, LayoutResult, LayoutScope, LayoutSpacing, TreeSource,
+    LayoutNodePosition, LayoutRequest, LayoutResult, LayoutScope, LayoutSpacing, MatrixOptions,
+    TreeSource,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -151,6 +152,7 @@ pub(crate) struct Route64 {
 
 pub(crate) struct Placements {
     pub timeline: Option<crate::timeline::TimelinePlan>,
+    pub matrix: Option<crate::matrix::MatrixPlan>,
     pub nodes: Centers,
     pub sizes: HashMap<NodeId, CanvasSize>,
     pub edge_routes: Vec<Route64>,
@@ -162,6 +164,7 @@ impl Placements {
     pub fn new(nodes: Centers, frame: CoordinateFrame) -> Self {
         Self {
             timeline: None,
+            matrix: None,
             nodes,
             sizes: HashMap::new(),
             edge_routes: Vec::new(),
@@ -182,33 +185,47 @@ impl PreparedRun {
         request: &LayoutRequest,
         work: &mut WorkBudget,
     ) -> Result<Self, LayoutError> {
+        Self::prepare_with_options(
+            source,
+            request,
+            ProjectionOptions::for_request(request),
+            work,
+        )
+    }
+
+    pub(crate) fn prepare_matrix<S: GraphSource + ?Sized>(
+        source: &S,
+        request: &LayoutRequest,
+        options: &MatrixOptions,
+        work: &mut WorkBudget,
+    ) -> Result<Self, LayoutError> {
+        let projection = ProjectionOptions::matrix(options, request.constraints.margin);
+        Self::prepare_with_options(source, request, projection, work)
+    }
+
+    fn prepare_with_options<S: GraphSource + ?Sized>(
+        source: &S,
+        request: &LayoutRequest,
+        projection: ProjectionOptions<'_>,
+        work: &mut WorkBudget,
+    ) -> Result<Self, LayoutError> {
+        validate_options(request, &projection)?;
         let geometry = &request.geometry;
         let constraints = &request.constraints;
-        let (direction, spacing, margin, include_containers) =
-            placement_options(&request.algorithm);
-        validate_options(request, spacing, margin)?;
-        let compound = matches!(
-            request.algorithm,
-            LayoutAlgorithm::Shoal(_) | LayoutAlgorithm::Grid(_) | LayoutAlgorithm::Force(_)
-        );
-        let supports_pins = matches!(
-            request.algorithm,
-            LayoutAlgorithm::Tree(_)
-                | LayoutAlgorithm::Radial(_)
-                | LayoutAlgorithm::Freeform(_)
-                | LayoutAlgorithm::Force(_)
-        );
-        let (swimlanes, include_branches) = match &request.algorithm {
-            LayoutAlgorithm::Shoal(options) => (
-                options.swimlane_order.as_slice(),
-                options.include_branch_hierarchy,
-            ),
-            _ => (&[][..], false),
-        };
-        let hierarchical = matches!(
-            request.algorithm,
-            LayoutAlgorithm::Tree(_) | LayoutAlgorithm::Radial(_)
-        );
+        let ProjectionOptions {
+            direction,
+            spacing,
+            margin,
+            include_containers,
+            compound,
+            supports_pins,
+            swimlanes,
+            include_branches,
+            tree,
+            hierarchical,
+            read_edges,
+            matrix,
+        } = projection;
         let scope = expand_scope(source, &request.scope, hierarchical, work)?;
         let scoped = scope.is_some();
 
@@ -271,10 +288,15 @@ impl PreparedRun {
             let collapsed = geometry.is_container_collapsed(&node);
             if !node.is_container
                 || collapsed
-                || include_containers
-                || scoped
-                || occupied_containers.contains(&node.id)
-                || (compound && node.container.is_some())
+                || matrix.map_or_else(
+                    || {
+                        include_containers
+                            || scoped
+                            || occupied_containers.contains(&node.id)
+                            || (compound && node.container.is_some())
+                    },
+                    |options| options.items.contains_key(&node.id),
+                )
             {
                 if !visible.insert(node.id) {
                     return Err(LayoutError::InvalidNodeGeometry(node.id));
@@ -311,10 +333,7 @@ impl PreparedRun {
                     pinned,
                     #[cfg(feature = "force")]
                     fixed_bounds: pinned && node.is_container && !collapsed,
-                    branch_parent: if matches!(
-                        request.algorithm,
-                        LayoutAlgorithm::Tree(_) | LayoutAlgorithm::Radial(_)
-                    ) {
+                    branch_parent: if hierarchical {
                         node.hierarchy_parent()
                     } else {
                         node.branch_parent
@@ -335,9 +354,7 @@ impl PreparedRun {
 
         // A scoped child may sit between two omitted summary targets. Query the
         // parent index once per affected sibling list, including omitted owners.
-        if matches!(request.algorithm, LayoutAlgorithm::Tree(_))
-            && matches!(request.scope, LayoutScope::Nodes(_))
-        {
+        if tree && matches!(request.scope, LayoutScope::Nodes(_)) {
             let mut parents = BTreeSet::new();
             for node in &prepared {
                 if let Some(parent) = node.branch_parent.filter(|id| visible.contains(id)) {
@@ -424,13 +441,7 @@ impl PreparedRun {
                 });
             }
         };
-        let need_edges = request.compute_edge_routes
-            || match &request.algorithm {
-                LayoutAlgorithm::Tree(options) => options.source != TreeSource::BranchHierarchy,
-                LayoutAlgorithm::Radial(options) => options.source != TreeSource::BranchHierarchy,
-                LayoutAlgorithm::Timeline(_) => false,
-                _ => true,
-            };
+        let need_edges = request.compute_edge_routes || read_edges;
         if need_edges && scoped && source.index_capabilities().node_edges {
             let mut ids = BTreeSet::new();
             work.charge(geometry.endpoint_proxies.len())?;
@@ -460,9 +471,7 @@ impl PreparedRun {
         }
 
         Ok(Self {
-            tree_routes: matches!(request.algorithm, LayoutAlgorithm::Tree(_))
-                && request.compute_edge_routes
-                && !edges.is_empty(),
+            tree_routes: tree && request.compute_edge_routes && !edges.is_empty(),
             input: PreparedInput {
                 direction,
                 spacing,
@@ -516,10 +525,11 @@ impl PreparedRun {
             nodes.push((node, center, size));
         }
 
+        let has_bands = placements.timeline.is_some() || placements.matrix.is_some();
         let shift = anchor.unwrap_or_else(|| match placements.frame {
-            // The first band starts at zero, including padding and leading empty lanes.
+            // Banded layouts start at zero, including headers, padding, and empty tracks.
             CoordinateFrame::NormalizeToMargin
-                if placements.timeline.is_some() && (!self.input.scoped || nodes.is_empty()) =>
+                if has_bands && (!self.input.scoped || nodes.is_empty()) =>
             {
                 Point64::new(
                     f64::from(self.input.margin.width),
@@ -559,7 +569,7 @@ impl PreparedRun {
                 .map(|rect| CanvasRect::new(rect.origin, size))
                 .filter(|rect| rect.is_positive_finite())
                 .ok_or_else(|| {
-                    if placements.timeline.is_some() {
+                    if has_bands {
                         LayoutError::InvalidBounds
                     } else {
                         geometry_error()
@@ -569,6 +579,9 @@ impl PreparedRun {
                 collapsed_containers.insert(node.id, size);
             }
             if let Some(plan) = &mut placements.timeline {
+                plan.record_rect(rect);
+            }
+            if let Some(plan) = &mut placements.matrix {
                 plan.record_rect(rect);
             }
             bounds = Some(match bounds {
@@ -621,6 +634,10 @@ impl PreparedRun {
                 .timeline
                 .map(|plan| plan.finish(shift))
                 .transpose()?,
+            matrix: placements
+                .matrix
+                .map(|plan| plan.finish(shift))
+                .transpose()?,
             nodes: nodes_out,
             edge_routes,
             bounds,
@@ -632,66 +649,115 @@ impl PreparedRun {
     }
 }
 
-fn placement_options(
-    algorithm: &LayoutAlgorithm,
-) -> (LayoutDirection, LayoutSpacing, CanvasSize, bool) {
-    let gaps = |nodesep, ranksep, edgesep| LayoutSpacing {
-        nodesep,
-        ranksep,
-        edgesep,
-    };
-    match algorithm {
-        LayoutAlgorithm::Tree(options) => (
-            LayoutDirection::default(),
-            gaps(options.node_gap, options.rank_gap, options.component_gap),
-            options.margin,
-            options.include_containers,
-        ),
-        LayoutAlgorithm::Radial(options) => (
-            options.direction,
-            gaps(options.node_gap, options.rank_gap, options.component_gap),
-            options.margin,
-            options.include_containers,
-        ),
-        LayoutAlgorithm::Freeform(options) => (
-            options.direction,
-            gaps(options.node_gap, 0.0, 0.0),
-            CanvasSize::default(),
-            options.include_containers,
-        ),
-        LayoutAlgorithm::Timeline(options) => (
-            match options.axis {
-                crate::TimelineAxis::Horizontal => LayoutDirection::LeftToRight,
-                crate::TimelineAxis::Vertical => LayoutDirection::TopToBottom,
+#[derive(Default)]
+struct ProjectionOptions<'a> {
+    direction: LayoutDirection,
+    spacing: LayoutSpacing,
+    margin: CanvasSize,
+    include_containers: bool,
+    compound: bool,
+    supports_pins: bool,
+    swimlanes: &'a [NodeId],
+    include_branches: bool,
+    tree: bool,
+    hierarchical: bool,
+    read_edges: bool,
+    matrix: Option<&'a MatrixOptions>,
+}
+
+impl<'a> ProjectionOptions<'a> {
+    fn matrix(options: &'a MatrixOptions, margin: CanvasSize) -> Self {
+        Self {
+            margin,
+            matrix: Some(options),
+            ..Self::default()
+        }
+    }
+
+    fn for_request(request: &'a LayoutRequest) -> Self {
+        let gaps = |nodesep, ranksep, edgesep| LayoutSpacing {
+            nodesep,
+            ranksep,
+            edgesep,
+        };
+        match &request.algorithm {
+            LayoutAlgorithm::Tree(options) => Self {
+                spacing: gaps(options.node_gap, options.rank_gap, options.component_gap),
+                margin: options.margin,
+                include_containers: options.include_containers,
+                supports_pins: true,
+                tree: true,
+                hierarchical: true,
+                read_edges: options.source != TreeSource::BranchHierarchy,
+                ..Self::default()
             },
-            gaps(options.item_gap, options.track_gap, options.lane_gap),
-            options.margin,
-            false,
-        ),
-        LayoutAlgorithm::Shoal(options) => (
-            options.direction,
-            options.spacing,
-            options.margin,
-            options.include_containers,
-        ),
-        LayoutAlgorithm::Grid(options) => (
-            options.direction,
-            options.spacing,
-            options.margin,
-            options.include_containers,
-        ),
-        LayoutAlgorithm::Dagre(options) => (
-            options.direction,
-            options.spacing,
-            options.margin,
-            options.include_containers,
-        ),
-        LayoutAlgorithm::Force(options) => (
-            options.direction,
-            gaps(options.node_gap, options.ideal_edge_length, 0.0),
-            options.margin,
-            options.include_containers,
-        ),
+            LayoutAlgorithm::Radial(options) => Self {
+                direction: options.direction,
+                spacing: gaps(options.node_gap, options.rank_gap, options.component_gap),
+                margin: options.margin,
+                include_containers: options.include_containers,
+                supports_pins: true,
+                hierarchical: true,
+                read_edges: options.source != TreeSource::BranchHierarchy,
+                ..Self::default()
+            },
+            LayoutAlgorithm::Freeform(options) => Self {
+                direction: options.direction,
+                spacing: gaps(options.node_gap, 0.0, 0.0),
+                include_containers: options.include_containers,
+                supports_pins: true,
+                read_edges: true,
+                ..Self::default()
+            },
+            LayoutAlgorithm::Timeline(options) => Self {
+                direction: match options.axis {
+                    crate::TimelineAxis::Horizontal => LayoutDirection::LeftToRight,
+                    crate::TimelineAxis::Vertical => LayoutDirection::TopToBottom,
+                },
+                spacing: gaps(options.item_gap, options.track_gap, options.lane_gap),
+                margin: options.margin,
+                ..Self::default()
+            },
+            LayoutAlgorithm::Matrix(options) => Self::matrix(options, request.constraints.margin),
+            LayoutAlgorithm::Shoal(options) => Self {
+                direction: options.direction,
+                spacing: options.spacing,
+                margin: options.margin,
+                include_containers: options.include_containers,
+                compound: true,
+                swimlanes: &options.swimlane_order,
+                include_branches: options.include_branch_hierarchy,
+                read_edges: true,
+                ..Self::default()
+            },
+            LayoutAlgorithm::Grid(options) => Self {
+                direction: options.direction,
+                spacing: options.spacing,
+                margin: options.margin,
+                include_containers: options.include_containers,
+                compound: true,
+                read_edges: true,
+                ..Self::default()
+            },
+            LayoutAlgorithm::Dagre(options) => Self {
+                direction: options.direction,
+                spacing: options.spacing,
+                margin: options.margin,
+                include_containers: options.include_containers,
+                read_edges: true,
+                ..Self::default()
+            },
+            LayoutAlgorithm::Force(options) => Self {
+                direction: options.direction,
+                spacing: gaps(options.node_gap, options.ideal_edge_length, 0.0),
+                margin: options.margin,
+                include_containers: options.include_containers,
+                compound: true,
+                supports_pins: true,
+                read_edges: true,
+                ..Self::default()
+            },
+        }
     }
 }
 
@@ -1036,10 +1102,13 @@ fn port_constraint<S: GraphSource + ?Sized>(
 
 fn validate_options(
     request: &LayoutRequest,
-    spacing: LayoutSpacing,
-    margin: CanvasSize,
+    projection: &ProjectionOptions<'_>,
 ) -> Result<(), LayoutError> {
-    if let LayoutAlgorithm::Tree(options) = &request.algorithm
+    let ProjectionOptions {
+        spacing, margin, ..
+    } = projection;
+    if projection.tree
+        && let LayoutAlgorithm::Tree(options) = &request.algorithm
         && !non_negative(options.summary_gap)
     {
         return Err(LayoutError::InvalidOptions(

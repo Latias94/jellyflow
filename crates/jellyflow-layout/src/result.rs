@@ -163,6 +163,8 @@ pub struct LayoutResult {
     pub bounds: Option<CanvasRect>,
     /// Solved bands and ticks for a timeline, in the same canvas frame as the nodes.
     pub timeline: Option<crate::TimelineGeometry>,
+    /// Solved cells and headers for a matrix, in the same canvas frame as the nodes.
+    pub matrix: Option<crate::MatrixGeometry>,
     /// Concrete wing assignments for direct children of each bilateral root.
     pub resolved_sides: BTreeMap<NodeId, BranchSide>,
     /// Containers whose dimensions were computed by the backend.
