@@ -35,9 +35,12 @@ impl CanvasPaintContext<'_> {
     /// Register an interactive part in egui screen points for this frame and paint layer.
     /// Reuse the same ID across frames. The last registration of an ID wins.
     pub fn register_host_part(&self, id: HostPartId, rect: Rect) {
-        let (bounds, min) =
-            self.projection()
-                .hit_region(rect, self.clip, self.host_part_min_hit_size);
+        let projection = self.projection();
+        let (bounds, min) = projection.hit_region(
+            projection.local_rect(rect),
+            self.clip,
+            self.host_part_min_hit_size,
+        );
         self.hits
             .borrow_mut()
             .push_host_part_with_min_hit(id, bounds, self.layer, min);
@@ -723,7 +726,7 @@ impl NodeAdornments<'_> {
         self.foreground.push(draw(rect));
         let (bounds, min) = self
             .projection
-            .hit_region(rect, self.clip, self.min_hit_size);
+            .hit_region(bounds, self.clip, self.min_hit_size);
         self.hits
             .push_adornment_with_min_hit(self.item.id, slot, bounds, min);
     }

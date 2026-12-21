@@ -1,6 +1,10 @@
 use super::*;
 use jellyflow::{CanvasProfile, EdgeDropMode, EdgeId, EdgeLabelPlacement, NodeId, ViewSize};
 use jellyflow_egui::{CanvasPart, EdgeLabelContext, ExternalDragPayload, ToolMode};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 fn labeled_graph() -> (GraphStore, NodeId, EdgeId) {
     let mut graph = Graph::new();
@@ -53,6 +57,97 @@ fn post_show_host_edits_discard_the_stale_pass() {
         assert_eq!(passes, 2);
     }
     assert!(!canvas.request_repaint_if_needed(&ctx));
+}
+
+#[test]
+fn post_show_host_sync_skips_passes_without_a_canvas() {
+    let ctx = egui::Context::default();
+    let (mut store, _, edge) = labeled_graph();
+    let mut canvas = FlowCanvasState::default();
+    let mut passes = 0;
+    run_frame(&ctx, raw_frame(0., vec![]), |ui| {
+        if passes == 0 {
+            canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+            ui.ctx().request_discard("Change the mounted UI");
+        } else {
+            store.update_edge_data(edge, |_| ()).unwrap();
+            assert!(!canvas.sync_host_mutations(ui.ctx(), &store, "Host edit"));
+            assert!(!canvas.request_resync_discard(ui.ctx(), "Host payload edit"));
+        }
+        passes += 1;
+    });
+    assert_eq!(passes, 2);
+
+    let out = run_frame(&ctx, raw_frame(0.1, vec![]), |ui| {
+        assert!(!canvas.sync_host_mutations(ui.ctx(), &store, "Still unmounted"));
+        assert!(!canvas.request_resync_discard(ui.ctx(), "Host payload edit"));
+    });
+    assert_eq!(out.platform_output.num_completed_passes, 1);
+    assert!(!out.platform_output.requested_discard());
+}
+
+fn count_repaints(ctx: &egui::Context) -> Arc<AtomicUsize> {
+    let requested = Arc::new(AtomicUsize::new(0));
+    let observed = requested.clone();
+    ctx.set_repaint_observer(move |_| {
+        observed.fetch_add(1, Ordering::Relaxed);
+    });
+    requested
+}
+
+#[test]
+fn rejected_host_discard_requests_a_repaint() {
+    let ctx = egui::Context::default();
+    ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+    let requested = count_repaints(&ctx);
+    let (mut store, _, edge) = labeled_graph();
+    let mut canvas = FlowCanvasState::default();
+    let out = run_frame(&ctx, raw_frame(0., vec![]), |ui| {
+        canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+        assert!(!canvas.engine.needs_tick());
+        store.update_edge_data(edge, |_| ()).unwrap();
+        let before = requested.load(Ordering::Relaxed);
+        assert!(canvas.sync_host_mutations(ui.ctx(), &store, "Host edit"));
+        assert!(!ui.ctx().will_discard());
+        assert_eq!(requested.load(Ordering::Relaxed), before + 1);
+    });
+    assert_eq!(out.platform_output.num_completed_passes, 1);
+    assert!(out.platform_output.requested_discard());
+
+    run_frame(&ctx, raw_frame(0.1, vec![]), |ui| {
+        canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+        assert!(!canvas.sync_host_mutations(ui.ctx(), &store, "Already refreshed"));
+        let before = requested.load(Ordering::Relaxed);
+        assert!(canvas.request_resync_discard(ui.ctx(), "Host payload edit"));
+        assert_eq!(requested.load(Ordering::Relaxed), before + 1);
+    });
+}
+
+#[test]
+fn unfocused_window_does_not_request_motion_repaints() {
+    let ctx = egui::Context::default();
+    let requested = count_repaints(&ctx);
+    let mut canvas = FlowCanvasState::default();
+    let target = ViewportTransform::new(CanvasPoint::new(20., 30.), 1.5).unwrap();
+    canvas.navigate_to(target, Some(ViewportTransition::millis(250)));
+    assert!(canvas.engine.needs_tick());
+
+    for (time, focused, events, expected) in [
+        (0., false, vec![], false),
+        (0.1, true, vec![Event::WindowFocused(false)], false),
+        (0.2, true, vec![], true),
+    ] {
+        let mut raw = raw_frame(time, events);
+        raw.focused = focused;
+        run_frame(&ctx, raw, |ui| {
+            let before = requested.load(Ordering::Relaxed);
+            assert_eq!(canvas.request_repaint_if_needed(ui.ctx()), expected);
+            assert_eq!(
+                requested.load(Ordering::Relaxed) - before,
+                usize::from(expected)
+            );
+        });
+    }
 }
 
 #[test]
@@ -379,6 +474,70 @@ fn edge_action_owns_center_and_boundary_over_label_and_blocks_palette_drop() {
         draw(&mut canvas, 0.7, vec![Event::PointerMoved(center)], false).hovered_part(),
         Some(CanvasPart::EdgeLabel { edge, slot: 0 })
     );
+}
+
+#[test]
+fn labels_flip_below_the_hit_radius_and_stack_on_the_same_edge() {
+    let ctx = egui::Context::default();
+    let mut graph: Graph = Graph::new();
+    let [left, right] = [40., 500.].map(|x| {
+        graph.add_node(
+            Node::new("card", CanvasPoint::new(x, 4.), ())
+                .with_fixed_size(CanvasSize::new(80., 20.)),
+        )
+    });
+    let edge = graph.add_edge(
+        Edge::between_nodes(left, right)
+            .with_route(EdgeRoute::orthogonal())
+            .with_label("first")
+            .with_extra_label(jellyflow::EdgeLabel::new("second")),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::default();
+    let hit_radius = 36.;
+    profile.scene.handle_hit_radius_px = hit_radius;
+    let mut canvas = FlowCanvasState::new(profile);
+    let mut selection = Selection::default();
+    selection.select_edge(edge, SelectionMode::Replace);
+    canvas.engine.set_selection(&store, selection);
+    let mut labels = [Rect::NOTHING; 2];
+    let mut bend = Pos2::ZERO;
+    let out = run_frame(&ctx, raw_frame(0., vec![]), |ui| {
+        let origin = ui.min_rect().min.to_vec2();
+        let mut label = |ui: &mut egui::Ui, _: &GraphStore, c: EdgeLabelContext| {
+            assert!(c.item.has_bend_handle);
+            bend = pos2(c.item.screen_pos.x, c.item.screen_pos.y) + origin;
+            labels[c.item.label_index] = c.rect;
+            ui.painter().rect_filled(c.rect, 4, Color32::LIGHT_GREEN);
+        };
+        let mut render = card;
+        let mut callbacks = FlowCanvasCallbacks::new(&mut render);
+        callbacks.edge_label = Some(ScreenOverlay::new(vec2(60., 20.), &mut label));
+        canvas.show(ui, &mut store, &mut callbacks);
+    });
+
+    assert_eq!(bend.y, 14.);
+    assert_eq!(
+        canvas.pick_detail(&store, bend).unwrap().part,
+        CanvasPart::EdgeBendHandle { edge, waypoint: 0 }
+    );
+    assert!(labels[0].top() >= bend.y + hit_radius + 1.);
+    assert!(labels[1].top() >= labels[0].bottom() + 4.);
+    for (slot, rect) in labels.into_iter().enumerate() {
+        let hit = canvas.engine.edge_label_bounds_at(edge, slot).unwrap();
+        assert_eq!(hit.origin, ViewPoint::new(rect.left(), rect.top()));
+        assert_eq!(hit.size, ViewSize::new(rect.width(), rect.height()));
+        assert_eq!(
+            canvas
+                .pick_detail(&store, pos2(rect.center().x, rect.top() + 0.5))
+                .unwrap()
+                .part,
+            CanvasPart::EdgeLabel { edge, slot }
+        );
+        assert!(out.shapes.iter().any(|entry| {
+            matches!(&entry.shape, Shape::Rect(shape) if shape.rect == rect && shape.fill == Color32::LIGHT_GREEN)
+        }));
+    }
 }
 
 #[test]

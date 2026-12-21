@@ -7,15 +7,17 @@ use super::{
 
 impl FlowCanvasState {
     /// Run after applying host-side document or camera changes following [`Self::show`].
-    /// Returns whether egui was asked to discard the rendered pass and lay out again.
-    /// Also schedules a repaint if the engine needs to tick.
+    /// Returns whether the current pass needed a discard. If egui declines it, schedules a
+    /// repaint instead. Also schedules a repaint while the focused canvas needs to tick.
+    /// For unversioned sources, detects changes to core geometry or scene state. Call
+    /// [`Self::request_resync_discard`] after payload-only changes to an unversioned source.
     pub fn sync_host_mutations<S: GraphSource + ?Sized>(
         &mut self,
         ctx: &egui::Context,
         source: &S,
         discard_reason: &'static str,
     ) -> bool {
-        let discard = self.last_rendered.is_some_and(|rendered| {
+        let discard = self.rendered_in_pass(ctx).is_some_and(|rendered| {
             let revisions = source.revisions();
             let source_changed =
                 rendered.document != source.document_key() || rendered.revisions != revisions;
@@ -28,19 +30,38 @@ impl FlowCanvasState {
                 || self.engine.hit_plan().is_none()
         });
         if discard {
-            ctx.request_discard(discard_reason);
+            discard_or_repaint(ctx, discard_reason);
         }
         self.request_repaint_if_needed(ctx);
         discard
     }
 
-    /// Request a repaint while the engine has active motion, returning whether one was requested.
+    /// Refresh the canvas after a host edit that has no revision or scene change to detect.
+    /// Call after showing the canvas in the current pass. Returns whether a refresh was requested.
+    pub fn request_resync_discard(&mut self, ctx: &egui::Context, reason: &'static str) -> bool {
+        if self.rendered_in_pass(ctx).is_none() {
+            return false;
+        }
+        discard_or_repaint(ctx, reason);
+        true
+    }
+
+    fn rendered_in_pass(&self, ctx: &egui::Context) -> Option<RenderedFrame> {
+        self.last_rendered.filter(|rendered| {
+            rendered.viewport_id == ctx.viewport_id()
+                && rendered.frame_nr == ctx.cumulative_frame_nr()
+                && rendered.pass_nr == ctx.cumulative_pass_nr()
+        })
+    }
+
+    /// Request a repaint while the focused window's canvas has active motion.
     pub fn request_repaint_if_needed(&self, ctx: &egui::Context) -> bool {
-        let needs_tick = self.engine.needs_tick();
-        if needs_tick {
+        let should_repaint =
+            self.engine.needs_tick() && ctx.input(|i| i.focused && input::window_focused(&i.raw));
+        if should_repaint {
             ctx.request_repaint();
         }
-        needs_tick
+        should_repaint
     }
 
     pub(super) fn show_frame<T: GraphCommandTarget + ?Sized>(
@@ -326,6 +347,9 @@ impl FlowCanvasState {
             );
         }
         self.last_rendered = Some(RenderedFrame {
+            frame_nr: ui.ctx().cumulative_frame_nr(),
+            pass_nr: ui.ctx().cumulative_pass_nr(),
+            viewport_id: ui.ctx().viewport_id(),
             document: target.document_key(),
             revisions: target.revisions(),
             scene_rev: self.engine.view().scene_rev(),
@@ -344,6 +368,13 @@ impl FlowCanvasState {
             viewport_settled,
             external_release: input.external_release,
         }
+    }
+}
+
+fn discard_or_repaint(ctx: &egui::Context, reason: &'static str) {
+    ctx.request_discard(reason);
+    if !ctx.will_discard() {
+        ctx.request_repaint();
     }
 }
 

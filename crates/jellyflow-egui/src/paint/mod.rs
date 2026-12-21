@@ -65,16 +65,15 @@ impl Projection {
 
     /// Clip after minimum-size expansion. At the clip boundary, pass the already
     /// clipped rectangle to FrameHits so it cannot grow back outside the parent UI.
-    pub fn hit_region(self, visual: Rect, clip: Rect, minimum: Vec2) -> (ViewRect, ViewSize) {
+    pub fn hit_region(self, visual: ViewRect, clip: Rect, minimum: Vec2) -> (ViewRect, ViewSize) {
         let clip = self.rect.intersect(clip);
-        if !visual.is_finite() || !visual.intersect(clip).is_positive() {
+        if !visual.is_positive_finite() || !self.screen_rect(visual).intersect(clip).is_positive() {
             return (ViewRect::default(), ViewSize::default());
         }
-        let bounds = self.local_rect(visual);
         let min = ViewSize::new(minimum.x, minimum.y);
-        let expanded = self.screen_rect(bounds.expand_to_min_size(min));
+        let expanded = self.screen_rect(visual.expand_to_min_size(min));
         if clip.contains_rect(expanded) {
-            (bounds, min)
+            (visual, min)
         } else {
             (
                 self.local_rect(expanded.intersect(clip)),

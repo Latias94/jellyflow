@@ -2699,6 +2699,91 @@ fn measured_label_edges_pick_the_wire_away_from_its_path(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn edge_labels_flip_below_the_hit_radius_and_stack(cx: &mut TestAppContext) {
+    use jellyflow::{
+        CanvasPart, CanvasProfile, EdgeLabel, EdgeRoute, ViewPoint, ViewRect, ViewSize,
+    };
+    use jellyflow_gpui::edge_label_renderer;
+
+    let mut graph: Graph = Graph::new();
+    let [left, right] = [40., 500.].map(|x| {
+        graph.add_node(
+            Node::new("card", CanvasPoint::new(x, 4.), ()).with_sizing(NodeSizing::fixed(80., 20.)),
+        )
+    });
+    let edge = graph.add_edge(
+        Edge::between_nodes(left, right)
+            .with_route(EdgeRoute::orthogonal())
+            .with_label("first")
+            .with_extra_label(EdgeLabel::new("second")),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+    let hit_radius = 36.;
+    let measured = Rc::new(RefCell::new([None; 2]));
+    let painted = measured.clone();
+    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        let mut profile = CanvasProfile::default();
+        profile.scene.handle_hit_radius_px = hit_radius;
+        FlowCanvas::new(
+            "label-clearance",
+            store,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+        .with_profile(profile)
+        .with_edge_label_renderer(edge_label_renderer(move |_, label, _, _| {
+            let painted = painted.clone();
+            let item = label.item;
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    window.paint_quad(gpui::fill(bounds, hsla(0.4, 0.7, 0.5, 1.)));
+                    painted.borrow_mut()[item.label_index] = Some((bounds, item));
+                },
+            )
+            .w(px(60.))
+            .h(px(20.))
+        }))
+    });
+    vcx.update(|_, cx| canvas.update(cx, |c, cx| assert!(c.select_edge(Some(edge), cx))));
+    vcx.refresh().unwrap();
+
+    vcx.read(|cx| {
+        let canvas = canvas.read(cx);
+        let engine = canvas.engine();
+        let mut previous_bottom = None;
+        for (slot, label) in measured.borrow().iter().enumerate() {
+            let (painted, item) = label.unwrap();
+            assert!(item.has_bend_handle);
+            assert_eq!(item.screen_pos.y, 14.);
+            let bend = point(px(item.screen_pos.x), px(item.screen_pos.y));
+            assert_eq!(
+                canvas.pick_detail(bend).unwrap().part,
+                CanvasPart::EdgeBendHandle { edge, waypoint: 0 }
+            );
+            let rect = engine.edge_label_bounds_at(edge, slot).unwrap();
+            assert_eq!(
+                rect,
+                ViewRect::new(
+                    ViewPoint::new(painted.origin.x.as_f32(), painted.origin.y.as_f32()),
+                    ViewSize::new(painted.size.width.as_f32(), painted.size.height.as_f32()),
+                )
+            );
+            assert!(rect.origin.y >= item.screen_pos.y + hit_radius + 1.);
+            if let Some(bottom) = previous_bottom {
+                assert!(rect.origin.y >= bottom + 4.);
+            }
+            previous_bottom = Some(rect.origin.y + rect.size.height);
+            let top_of_label = point(px(rect.center().unwrap().x), px(rect.origin.y + 0.5));
+            assert_eq!(
+                canvas.pick_detail(top_of_label).unwrap().part,
+                CanvasPart::EdgeLabel { edge, slot }
+            );
+        }
+    });
+}
+
+#[gpui::test]
 fn reveals_preserve_keyboard_focus_and_world_shift_settles_only_on_change(cx: &mut TestAppContext) {
     use jellyflow::{CanvasRect, CanvasSize, NodeLod};
     use jellyflow_gpui::{
@@ -5038,6 +5123,60 @@ fn direct_camera_changes_settle_once_and_preview_history_survives_scrubbing(
             let panel = c.minimap_bounds();
             assert!(c.fit_content_avoiding_panel(panel, 20., None, w, cx));
         })
+    });
+}
+
+#[gpui::test]
+fn branch_orientation_preserves_motion_and_minimap_fit_reads_the_os_preference(
+    cx: &mut TestAppContext,
+) {
+    use jellyflow::{BranchLayoutMode, GraphSource, fit_viewport_avoiding_panel};
+
+    let mut graph: Graph = Graph::new();
+    graph.add_node(
+        Node::new("topic", CanvasPoint::new(100., 100.), ())
+            .with_sizing(NodeSizing::fixed(600., 400.)),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+    let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new("minimap-fit", store, node_renderer(|_, _, _, _| div()), cx)
+    });
+    let transition = Some(ViewportTransition::millis(250));
+    vcx.update(|window, cx| {
+        cx.set_reduce_motion(false);
+        canvas.update(cx, |c, cx| {
+            c.set_zoom(1.5, transition, window, cx);
+            assert!(c.engine().needs_tick());
+            c.set_branch_layout_mode(BranchLayoutMode::TopDown, cx);
+            assert_eq!(c.profile().drop.orientation, BranchLayoutMode::TopDown);
+            assert!(c.engine().needs_tick());
+        });
+
+        cx.set_reduce_motion(true);
+        canvas.update(cx, |c, cx| {
+            let panel = c.minimap_bounds().unwrap();
+            let viewport_size = c.viewport_size();
+            let camera = c.profile().camera;
+            let content = c.with_engine_mut(cx, |engine, source| {
+                assert!(engine.reduce_motion() && !engine.needs_tick());
+                assert_eq!(source.node_count(), 1);
+                engine.view().content_bounds(source, false).unwrap()
+            });
+            let expected = fit_viewport_avoiding_panel(
+                content,
+                viewport_size,
+                camera.safe_insets,
+                Some(panel),
+                20.,
+                camera.zoom_range.min(),
+                camera.zoom_range.max(),
+                camera.constraints,
+            )
+            .unwrap();
+            assert!(c.fit_content_avoiding_minimap(20., transition, window, cx));
+            assert_eq!(c.viewport(), expected);
+            assert!(!c.engine().needs_tick());
+        });
     });
 }
 

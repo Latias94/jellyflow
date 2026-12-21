@@ -208,6 +208,9 @@ pub struct FlowCanvasState {
 
 #[derive(Clone, Copy)]
 struct RenderedFrame {
+    frame_nr: u64,
+    pass_nr: u64,
+    viewport_id: egui::ViewportId,
     document: DocumentKey,
     revisions: Option<GraphRevisions>,
     scene_rev: u64,

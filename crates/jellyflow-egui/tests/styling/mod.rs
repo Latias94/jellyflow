@@ -597,7 +597,7 @@ fn reveal_uses_moves_and_folds_before_next_show() {
         .move_nodes([(child, CanvasPoint::new(3000., 80.))])
         .unwrap();
     let plan = canvas.reveal_node(&store, child, options, None).unwrap();
-    assert!(plan.pan_delta_view.x < -1000.);
+    assert!(plan.requested_delta_view.x < -1000.);
     store.set_collapsed(root, true).unwrap();
     assert!(
         canvas
