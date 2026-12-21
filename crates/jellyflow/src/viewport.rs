@@ -18,9 +18,10 @@ pub struct ViewportSettled {
     pub lod: NodeLod,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
 pub enum ViewportSettleAction {
+    #[default]
     None,
     /// Replace the host's outstanding one-shot timer with this delay.
     ScheduleAfterSecs(f32),
@@ -42,6 +43,16 @@ pub struct ViewportSettleTracker {
     delay_secs: f32,
     last: Option<(ViewportTransform, ViewSize)>,
     state: SettleState,
+    settled_zoom: f32,
+    motion_kind: ViewportMotionKind,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ViewportMotionKind {
+    #[default]
+    Idle,
+    Panning,
+    Zooming,
 }
 
 impl Default for ViewportSettleTracker {
@@ -57,6 +68,8 @@ impl ViewportSettleTracker {
             delay_secs: 0.0,
             last: None,
             state: SettleState::Idle,
+            settled_zoom: 1.0,
+            motion_kind: ViewportMotionKind::Idle,
         };
         tracker.set_delay_secs(delay_secs);
         tracker
@@ -78,6 +91,32 @@ impl ViewportSettleTracker {
     pub fn reset(&mut self, viewport: ViewportTransform, size: ViewSize) {
         self.last = Some((viewport, size));
         self.state = SettleState::Idle;
+        self.settled_zoom = zoom_or_one(viewport.zoom);
+        self.motion_kind = ViewportMotionKind::Idle;
+    }
+
+    pub(crate) fn set_viewport_size(&mut self, size: ViewSize) {
+        if let Some((_, last_size)) = &mut self.last {
+            *last_size = size;
+        }
+    }
+
+    #[must_use]
+    pub const fn viewport_motion_kind(&self) -> ViewportMotionKind {
+        self.motion_kind
+    }
+
+    #[must_use]
+    pub const fn settled_zoom(&self) -> f32 {
+        self.settled_zoom
+    }
+
+    pub(crate) fn mark_motion(&mut self, kind: ViewportMotionKind) {
+        if kind == ViewportMotionKind::Zooming
+            || self.motion_kind != ViewportMotionKind::Zooming && kind != ViewportMotionKind::Idle
+        {
+            self.motion_kind = kind;
+        }
     }
 
     #[must_use]
@@ -97,7 +136,17 @@ impl ViewportSettleTracker {
         debounce_input: bool,
     ) -> ViewportSettleAction {
         let last = self.last.replace((viewport, size));
+        if let Some((previous, _)) = last {
+            if previous.zoom != viewport.zoom {
+                self.mark_motion(ViewportMotionKind::Zooming);
+            } else if previous.pan != viewport.pan {
+                self.mark_motion(ViewportMotionKind::Panning);
+            }
+        } else {
+            self.settled_zoom = zoom_or_one(viewport.zoom);
+        }
         if is_engine_moving {
+            self.mark_motion(ViewportMotionKind::Panning);
             self.state = SettleState::Moving;
             return ViewportSettleAction::None;
         }
@@ -112,6 +161,8 @@ impl ViewportSettleTracker {
             return ViewportSettleAction::ScheduleAfterSecs(self.delay_secs);
         }
         self.state = SettleState::Idle;
+        self.settled_zoom = zoom_or_one(viewport.zoom);
+        self.motion_kind = ViewportMotionKind::Idle;
         ViewportSettleAction::Settled(ViewportSettled {
             viewport,
             viewport_size: size,
@@ -131,17 +182,56 @@ impl ViewportSettleTracker {
         if !self.is_pending() {
             return None;
         }
-        self.reset(viewport, size);
         if is_engine_moving {
             self.state = SettleState::Moving;
             return None;
         }
+        self.reset(viewport, size);
         Some(ViewportSettled {
             viewport,
             viewport_size: size,
             lod,
         })
     }
+}
+
+fn zoom_or_one(zoom: f32) -> f32 {
+    if valid_zoom(zoom) { zoom } else { 1.0 }
+}
+
+/// Rounds to the nearest positive multiple of a zoom step.
+/// Invalid zooms use 1.0 and invalid steps leave the resolved zoom unchanged.
+#[must_use]
+pub fn quantize_zoom_step(zoom: f32, step: f32) -> f32 {
+    let zoom = zoom_or_one(zoom);
+    if !step.is_finite() || step <= 0.0 {
+        return zoom;
+    }
+    let quantized = (f64::from(zoom) / f64::from(step)).round().max(1.0) * f64::from(step);
+    let quantized = quantized as f32;
+    if quantized.is_finite() && quantized > 0.0 {
+        quantized
+    } else {
+        zoom
+    }
+}
+
+/// Returns the nearest finite positive level. Ties favor the smaller level.
+/// If no level is usable, returns the input zoom when valid or 1.0 otherwise.
+#[must_use]
+pub fn quantize_zoom_levels(zoom: f32, levels: &[f32]) -> f32 {
+    let zoom = zoom_or_one(zoom);
+    levels
+        .iter()
+        .copied()
+        .filter(|level| level.is_finite() && *level > 0.0)
+        .min_by(|left, right| {
+            (f64::from(*left) - f64::from(zoom))
+                .abs()
+                .total_cmp(&(f64::from(*right) - f64::from(zoom)).abs())
+                .then_with(|| left.total_cmp(right))
+        })
+        .unwrap_or(zoom)
 }
 
 /// Geometry to bring into the visible part of a canvas.
@@ -166,9 +256,19 @@ pub enum RevealZoomPolicy {
     FitIfOversized,
 }
 
+/// Geometry used when planning a reveal during an interaction or layout transition.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RevealGeometrySource {
+    #[default]
+    Resting,
+    Presented,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct RevealOptions {
+    pub geometry_source: RevealGeometrySource,
     pub margin_px: f32,
     pub insets: Option<ViewInsets>,
     pub zoom_policy: RevealZoomPolicy,
@@ -181,6 +281,7 @@ pub struct RevealOptions {
 impl Default for RevealOptions {
     fn default() -> Self {
         Self {
+            geometry_source: RevealGeometrySource::Resting,
             margin_px: 24.0,
             insets: None,
             zoom_policy: RevealZoomPolicy::Preserve,
@@ -193,6 +294,11 @@ impl Default for RevealOptions {
 }
 
 impl RevealOptions {
+    #[must_use]
+    pub const fn with_geometry_source(mut self, source: RevealGeometrySource) -> Self {
+        self.geometry_source = source;
+        self
+    }
     #[must_use]
     pub const fn with_restore_selection(mut self, restore: bool) -> Self {
         self.restore_selection = restore;
@@ -246,8 +352,12 @@ pub struct RevealRestore {
     /// A missing entry or None inherits the document fold state, including undo and redo.
     /// When combining reveals, append both ancestor IDs and overrides in reveal order.
     pub previous_fold_overrides: Vec<(NodeId, Option<bool>)>,
+    #[serde(default)]
+    pub previous_container_fold_overrides: Vec<(NodeId, Option<bool>)>,
     pub viewport: ViewportTransform,
     pub unfolded_ancestors: Vec<NodeId>,
+    #[serde(default)]
+    pub unfolded_containers: Vec<NodeId>,
     /// The outer option records whether the reveal changed focus.
     pub previous_focus_root: Option<Option<NodeId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -312,6 +422,7 @@ pub struct RevealPlan {
     pub moved: bool,
     pub oversized: bool,
     pub unfolded_ancestors: Vec<NodeId>,
+    pub unfolded_containers: Vec<NodeId>,
     pub exit_focus_root: bool,
     pub restore: RevealRestore,
 }
@@ -365,6 +476,26 @@ impl RevealRestore {
                 .copied()
                 .filter(|&(id, _)| seen.insert(id)),
         );
+        seen.clear();
+        seen.extend(self.unfolded_containers.iter().copied());
+        self.unfolded_containers.extend(
+            next.unfolded_containers
+                .iter()
+                .copied()
+                .filter(|id| seen.insert(*id)),
+        );
+        seen.clear();
+        seen.extend(
+            self.previous_container_fold_overrides
+                .iter()
+                .map(|&(id, _)| id),
+        );
+        self.previous_container_fold_overrides.extend(
+            next.previous_container_fold_overrides
+                .iter()
+                .copied()
+                .filter(|&(id, _)| seen.insert(id)),
+        );
         if self.previous_layout.is_none() {
             self.layout_focus = next.layout_focus;
             self.previous_layout.clone_from(&next.previous_layout);
@@ -396,6 +527,9 @@ impl RevealPlan {
         initial
             .unfolded_ancestors
             .clone_from(&initial.restore.unfolded_ancestors);
+        initial
+            .unfolded_containers
+            .clone_from(&initial.restore.unfolded_containers);
         initial.target_viewport = final_plan.target_viewport;
         initial.moved = initial.target_viewport != initial.start_viewport;
         let sum = |a: ViewPoint, b: ViewPoint| ViewPoint::new(a.x + b.x, a.y + b.y);
@@ -411,6 +545,7 @@ impl RevealPlan {
                 if initial.moved
                     || initial.exit_focus_root
                     || !initial.unfolded_ancestors.is_empty()
+                    || !initial.unfolded_containers.is_empty()
                 {
                     RevealOutcome::Revealed
                 } else {
@@ -609,6 +744,76 @@ impl ViewportTransform {
     }
 }
 
+/// Viewport geometry and reserved screen space at a given camera transform.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct ViewportMetrics {
+    pub viewport: ViewportTransform,
+    pub viewport_size: ViewSize,
+    pub safe_insets: ViewInsets,
+}
+
+impl ViewportMetrics {
+    #[must_use]
+    pub const fn new(
+        viewport: ViewportTransform,
+        viewport_size: ViewSize,
+        safe_insets: ViewInsets,
+    ) -> Self {
+        Self {
+            viewport,
+            viewport_size,
+            safe_insets,
+        }
+    }
+
+    #[must_use]
+    pub fn full_view_rect(self) -> Option<ViewRect> {
+        let rect = ViewRect::new(ViewPoint::default(), self.viewport_size);
+        rect.is_positive_finite().then_some(rect)
+    }
+
+    #[must_use]
+    pub fn safe_view_rect(self) -> Option<ViewRect> {
+        self.safe_insets.inset_rect(self.viewport_size)
+    }
+
+    #[must_use]
+    pub fn effective_safe_view_rect(self) -> Option<ViewRect> {
+        self.safe_view_rect().or_else(|| self.full_view_rect())
+    }
+
+    #[must_use]
+    pub fn safe_canvas_rect(self) -> Option<CanvasRect> {
+        self.view_rect_to_canvas(self.safe_view_rect()?)
+    }
+
+    #[must_use]
+    pub fn full_canvas_rect(self) -> Option<CanvasRect> {
+        self.view_rect_to_canvas(self.full_view_rect()?)
+    }
+
+    #[must_use]
+    pub fn canvas_to_view(self, point: CanvasPoint) -> Option<ViewPoint> {
+        point.to_view_point(self.viewport)
+    }
+
+    #[must_use]
+    pub fn view_to_canvas(self, point: ViewPoint) -> Option<CanvasPoint> {
+        point.to_canvas_point(self.viewport)
+    }
+
+    #[must_use]
+    pub fn canvas_rect_to_view(self, rect: CanvasRect) -> Option<ViewRect> {
+        rect.to_view_rect(self.viewport)
+    }
+
+    #[must_use]
+    pub fn view_rect_to_canvas(self, rect: ViewRect) -> Option<CanvasRect> {
+        rect.to_canvas_rect(self.viewport)
+    }
+}
+
 /// Named viewport and view-local focus to restore together.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ViewportBookmark {
@@ -631,6 +836,74 @@ impl ViewportBookmark {
     pub const fn with_focus_root(mut self, focus_root: Option<NodeId>) -> Self {
         self.focus_root = focus_root;
         self
+    }
+}
+
+/// Bounded LIFO history of reveal return points and host-owned payloads.
+#[derive(Debug, Clone)]
+pub struct RevealReturnStack<T = ()> {
+    entries: VecDeque<(RevealRestore, T)>,
+    max_len: usize,
+}
+
+impl<T> Default for RevealReturnStack<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> RevealReturnStack<T> {
+    pub const MAX_LEN: usize = 64;
+
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_max_len(Self::MAX_LEN)
+    }
+
+    #[must_use]
+    pub const fn with_max_len(max_len: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            max_len,
+        }
+    }
+
+    pub fn push(&mut self, restore: RevealRestore, payload: T) {
+        if self.max_len == 0 {
+            return;
+        }
+        if self.len() == self.max_len {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((restore, payload));
+    }
+
+    pub fn pop(&mut self) -> Option<(RevealRestore, T)> {
+        self.entries.pop_back()
+    }
+
+    #[must_use]
+    pub fn peek(&self) -> Option<&(RevealRestore, T)> {
+        self.entries.back()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[must_use]
+    pub const fn max_len(&self) -> usize {
+        self.max_len
     }
 }
 
@@ -715,6 +988,7 @@ pub struct TranslateExtent {
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct ViewportConstraints {
     pub translate_extent: Option<TranslateExtent>,
+    pub world_extent: Option<CanvasRect>,
 }
 
 impl ViewportConstraints {
@@ -722,6 +996,7 @@ impl ViewportConstraints {
     pub const fn unconstrained() -> Self {
         Self {
             translate_extent: None,
+            world_extent: None,
         }
     }
 
@@ -732,7 +1007,28 @@ impl ViewportConstraints {
                 viewport_size,
                 extent,
             }),
+            world_extent: None,
         }
+    }
+
+    /// Sets a world-space extent resolved using the current viewport dimensions.
+    #[must_use]
+    pub const fn with_world_extent(extent: CanvasRect) -> Self {
+        Self {
+            translate_extent: None,
+            world_extent: Some(extent),
+        }
+    }
+
+    #[must_use]
+    pub fn for_viewport(mut self, viewport_size: ViewSize) -> Self {
+        if let Some(extent) = self.world_extent.take() {
+            self.translate_extent = Some(TranslateExtent {
+                viewport_size,
+                extent,
+            });
+        }
+        self
     }
 }
 
@@ -842,7 +1138,7 @@ impl PanInertia {
 
 // Derivatives of pan and ln(zoom) are independent of the screen anchor. This lets
 // successive moves hand off velocity even when they use different anchors.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Velocity {
     x: f64,
     y: f64,
@@ -859,6 +1155,7 @@ struct Flight {
     elapsed: f64,
     incoming: Option<Velocity>,
     velocity: Velocity,
+    transition: ViewportTransition,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1024,6 +1321,24 @@ pub struct ViewportAnimator {
 
 impl ViewportAnimator {
     #[must_use]
+    pub fn viewport_motion_kind(&self) -> ViewportMotionKind {
+        match self.motion.as_ref() {
+            None => ViewportMotionKind::Idle,
+            Some(ViewportMotion::Coast { .. }) => ViewportMotionKind::Panning,
+            Some(
+                ViewportMotion::EaseOut { flight, .. } | ViewportMotion::Spring { flight, .. },
+            ) if flight.from.zoom != flight.target.zoom
+                || flight
+                    .incoming
+                    .is_some_and(|velocity| velocity.log_zoom != 0.0) =>
+            {
+                ViewportMotionKind::Zooming
+            }
+            Some(_) => ViewportMotionKind::Panning,
+        }
+    }
+
+    #[must_use]
     pub fn is_active(&self) -> bool {
         self.motion.is_some()
     }
@@ -1105,6 +1420,15 @@ impl ViewportAnimator {
             constrain_viewport(v, constraints)
         };
         let target = constrain(target)?;
+        let anchor_screen = anchor_screen.into().filter(|p| p.is_finite());
+        if self.flight().is_some_and(|flight| {
+            flight.target == target
+                && flight.anchor_screen == anchor_screen
+                && flight.transition == transition
+                && flight.zoom_range == zoom_range
+        }) {
+            return constrain(from);
+        }
         let incoming = self.motion.take().and_then(ViewportMotion::velocity);
         let Some(from) = constrain(from) else {
             return Some(target);
@@ -1123,10 +1447,11 @@ impl ViewportAnimator {
             target,
             zoom_range,
             is_wheel_smooth: false,
-            anchor_screen: anchor_screen.into().filter(|p| p.is_finite()),
+            anchor_screen,
             elapsed: 0.0,
             incoming,
             velocity: Velocity::default(),
+            transition,
         };
         self.motion = Some(match transition.curve {
             CameraCurve::EaseOutCubic
@@ -1206,6 +1531,7 @@ impl ViewportAnimator {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return None;
         }
+        let constraints = constraints.for_viewport(viewport_size);
         let mut motion = self.motion.take()?;
         let dt = f64::from(dt_secs);
         let (flight, response, spring) = match &mut motion {
@@ -1274,6 +1600,80 @@ impl ViewportAnimator {
 
     pub fn cancel(&mut self) -> bool {
         self.motion.take().is_some()
+    }
+
+    /// Re-clamps the destination and velocity while preserving the remaining flight time.
+    pub(crate) fn reconstrain(
+        &mut self,
+        current: ViewportTransform,
+        constraints: ViewportConstraints,
+    ) {
+        let Some(mut motion) = self.motion.take() else {
+            return;
+        };
+        let incoming = motion.velocity().unwrap_or_default();
+        match &mut motion {
+            ViewportMotion::EaseOut {
+                flight,
+                duration: remaining,
+            }
+            | ViewportMotion::Spring {
+                flight,
+                max_elapsed_secs: remaining,
+                ..
+            } => {
+                let Some(from) = constrain_viewport(current, constraints) else {
+                    return;
+                };
+                let Some(target) = constrain_viewport(flight.target, constraints) else {
+                    return;
+                };
+                let Some([x, y]) = pan_bounds(from.zoom, constraints) else {
+                    return;
+                };
+                let velocity = Velocity {
+                    x: bounded_velocity(f64::from(from.pan.x), incoming.x, x),
+                    y: bounded_velocity(f64::from(from.pan.y), incoming.y, y),
+                    log_zoom: incoming.log_zoom,
+                };
+                if from == target && velocity == Velocity::default() {
+                    return;
+                }
+                if from != current || target != flight.target || incoming != velocity {
+                    *remaining -= flight.elapsed;
+                    *flight = Flight {
+                        from,
+                        target,
+                        elapsed: 0.0,
+                        incoming: Some(velocity),
+                        velocity,
+                        ..*flight
+                    };
+                }
+            }
+            ViewportMotion::Coast {
+                pan,
+                zoom,
+                velocity,
+                ..
+            } => {
+                let Some(bounds) = pan_bounds(*zoom, constraints) else {
+                    return;
+                };
+                for ((position, speed), limits) in pan
+                    .iter_mut()
+                    .zip([&mut velocity.x, &mut velocity.y])
+                    .zip(bounds)
+                {
+                    *position = position.clamp(limits.0, limits.1);
+                    *speed = bounded_velocity(*position, *speed, limits);
+                }
+                if velocity.x == 0.0 && velocity.y == 0.0 {
+                    return;
+                }
+            }
+        }
+        self.motion = Some(motion);
     }
 }
 

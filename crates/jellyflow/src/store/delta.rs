@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::{Edge, Graph};
 
-use super::history::{RevisionChanges, UndoOp};
+use super::history::UndoOp;
 use super::source::{edge_to_facts, node_to_facts, port_to_facts};
-use super::{EdgeFacts, GraphDelta, GraphSource, NodeFacts, PortFacts};
+use super::{EdgeFacts, GraphDelta, GraphSource, NodeFacts, PortFacts, RevisionDelta};
 
 /// Equality witnesses supplied only by callers that can compare opaque data.
 pub(super) struct PayloadEq<N, E, P> {
@@ -22,7 +22,7 @@ impl GraphDelta {
         graph: &Graph<N, E, P>,
         ops: &[UndoOp<N, E, P>],
         eq: Option<PayloadEq<N, E, P>>,
-    ) -> (Self, RevisionChanges) {
+    ) -> (Self, RevisionDelta) {
         let mut before = BeforeChanges {
             graph,
             nodes: BTreeMap::new(),
@@ -85,6 +85,13 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                     }
                 }
             }
+            UndoOp::SetNodesZIndex(records) => {
+                for &(id, z_index, _) in records {
+                    if let Some(node) = self.node(id) {
+                        node.z_index = z_index;
+                    }
+                }
+            }
             UndoOp::ResizeNode { node, before, .. } => {
                 if let Some(node) = self.node(*node) {
                     node.sizing = *before;
@@ -143,6 +150,11 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
             UndoOp::SetCollapsed { node, before, .. } => {
                 if let Some(node) = self.node(*node) {
                     node.collapsed = *before;
+                }
+            }
+            UndoOp::SetContainerCollapsed { node, before, .. } => {
+                if let Some(node) = self.node(*node) {
+                    node.container_collapsed = *before;
                 }
             }
             UndoOp::SetNodesMuted { nodes, muted } => {
@@ -305,7 +317,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
         }
     }
 
-    fn into_delta(self, eq: Option<PayloadEq<N, E, P>>) -> (GraphDelta, RevisionChanges) {
+    fn into_delta(self, eq: Option<PayloadEq<N, E, P>>) -> (GraphDelta, RevisionDelta) {
         let mut delta = GraphDelta::default();
         let mut port_content = false;
         for (id, before) in self.ports {
@@ -322,7 +334,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
         let port_structure = delta.ports_changed;
         delta.ports_changed |= port_content;
         let mut revisions =
-            RevisionChanges {
+            RevisionDelta {
                 content: port_content
                     || self.payloads.into_iter().any(|(id, before)| {
                         self.graph.nodes.get(&id).is_some_and(|n| {
@@ -334,7 +346,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                             eq.as_ref().is_none_or(|cmp| !(cmp.edge)(before, &e.data))
                         })
                     }),
-                ..RevisionChanges::default()
+                ..RevisionDelta::default()
             };
         for (id, before) in self.nodes {
             match (before, self.graph.node(id)) {
@@ -350,6 +362,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                         || before.branch_side_locked != after.branch_side_locked
                         || before.container != after.container
                         || before.collapsed != after.collapsed
+                        || before.container_collapsed != after.container_collapsed
                         || before.hidden != after.hidden;
                     revisions.compare_node(before, after);
                 }
@@ -372,21 +385,24 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
             || port_structure
             || !delta.added_edges.is_empty()
             || !delta.removed_edges.is_empty();
+        delta.geometry_changed = revisions.geometry;
         (delta, revisions)
     }
 }
 
-impl RevisionChanges {
+impl RevisionDelta {
     fn compare_node(&mut self, mut before: NodeFacts<'_>, after: NodeFacts<'_>) {
         // Compare the remaining facts independently of canceled geometry edits.
         self.geometry |= before.pos != after.pos
             || before.sizing != after.sizing
             || before.branch_connector != after.branch_connector
-            || before.branch_offset != after.branch_offset;
+            || before.branch_offset != after.branch_offset
+            || before.z_index != after.z_index;
         before.branch_connector = after.branch_connector;
         before.pos = after.pos;
         before.sizing = after.sizing;
         before.branch_offset = after.branch_offset;
+        before.z_index = after.z_index;
         self.topology |= before != after;
     }
 
@@ -394,7 +410,7 @@ impl RevisionChanges {
         self.geometry |= before.route != after.route
             || before.waypoints != after.waypoints
             || before.label_placement != after.label_placement;
-        let labels = RevisionChanges::labels(&before.extra_labels, &after.extra_labels);
+        let labels = Self::labels(&before.extra_labels, &after.extra_labels);
         self.content |= labels.content;
         self.geometry |= labels.geometry;
         before.extra_labels = after.extra_labels.clone();

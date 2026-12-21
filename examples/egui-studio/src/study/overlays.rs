@@ -40,10 +40,13 @@ impl StudyScene {
         // Dismiss actions for a renamed card while allowing unrelated document edits.
         self.context_menu = self.context_menu.take().filter(|menu| {
             menu.popup.valid(&self.store)
-                && menu
-                    .card
-                    .as_ref()
-                    .is_none_or(|(id, title)| self.store.graph().nodes[id].data.title == *title)
+                && menu.card.as_ref().is_none_or(|(id, title)| {
+                    self.store
+                        .graph()
+                        .nodes
+                        .get(id)
+                        .is_some_and(|node| node.data.title == *title)
+                })
         });
         if let Some(open) = &self.context_menu {
             let crate::CanvasMenu { request: menu, pos } = open.popup;
@@ -57,7 +60,10 @@ impl StudyScene {
                         ui.set_min_width(150.0);
                         match card_id {
                             Some(nid) => {
-                                let card = &self.store.graph().nodes[&nid];
+                                let Some(card) = self.store.graph().nodes.get(&nid) else {
+                                    close = true;
+                                    return;
+                                };
                                 let editable = !card.is_container && !card.data.is_frame;
                                 if editable && ui.button("Rename (F2)").clicked() {
                                     self.start_rename(nid);

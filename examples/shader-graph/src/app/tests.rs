@@ -1,14 +1,15 @@
 use super::commands::dissolve_shader_nodes;
 use super::editing::{rename_shader_node, shader_search_hits};
-use super::wires::{commit_shader_splice, find_compatible_splice_ports};
 use crate::model::{
     NodeTemplate, PortType, ShaderNodeKind, ShaderStore, build_initial_shader_graph,
-    evaluate_pbr_preview_sphere, generate_wgsl, generate_wgsl_with_diagnostics,
+    compatible_shader_ports, evaluate_pbr_preview_sphere, generate_wgsl,
+    generate_wgsl_with_diagnostics,
 };
 use jellyflow::{
     ApplyOutcome, CanvasEffects, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint,
     CanvasProfile, CommitError, ConnectionEndpoint, EdgeAnchor, EdgeId, EdgeKind, EdgePathAnchor,
     InputContext, ModifiersState, NodeId, PointerButton, PointerSample, PortDirection, ViewSize,
+    commit_splice_drop, resolve_splice_ports,
 };
 
 fn drag_onto_wire(store: &mut ShaderStore, node: NodeId, edge: EdgeId) -> CanvasEffects {
@@ -55,7 +56,7 @@ fn drag_onto_wire(store: &mut ShaderStore, node: NodeId, edge: EdgeId) -> Canvas
         store,
         CanvasInput::PointerUp(pointer(target, 1.2)),
         context,
-        commit_shader_splice,
+        |store, request| commit_splice_drop(store, request, compatible_shader_ports),
     )
 }
 
@@ -135,8 +136,13 @@ fn drop_on_edge_splice_prefers_free_slot_and_rejects_already_occupied_inputs() {
         .expect("add multiply node");
 
     // Fresh Multiply selects slot 0 (`a`) deterministically.
-    let (in_p, _) = find_compatible_splice_ports(seed.store.graph(), edge_id, mul_id)
-        .expect("multiply node must be splice-compatible with Float wire");
+    let resolve = |store: &ShaderStore| {
+        resolve_splice_ports(store, edge_id, mul_id, |out, input| {
+            compatible_shader_ports(store, out, input)
+        })
+    };
+    let (in_p, _) =
+        resolve(&seed.store).expect("multiply node must be splice-compatible with Float wire");
     assert_eq!(in_p, mul_in_a, "must select free slot 0 first");
 
     // If slot 0 (`a`) is already wired, splice skips to free slot 1 (`b`) non-destructively!
@@ -149,8 +155,7 @@ fn drop_on_edge_splice_prefers_free_slot_and_rejects_already_occupied_inputs() {
             EdgeKind::Flow,
         )
         .expect("wire slot a");
-    let (in_p2, _) = find_compatible_splice_ports(seed.store.graph(), edge_id, mul_id)
-        .expect("must fall back to free slot b");
+    let (in_p2, _) = resolve(&seed.store).expect("must fall back to free slot b");
     assert_eq!(
         in_p2, mul_in_b,
         "must skip occupied slot a and use free slot b"
@@ -166,7 +171,7 @@ fn drop_on_edge_splice_prefers_free_slot_and_rejects_already_occupied_inputs() {
         )
         .expect("wire slot b");
     assert!(
-        find_compatible_splice_ports(seed.store.graph(), edge_id, mul_id).is_none(),
+        resolve(&seed.store).is_none(),
         "must refuse destructive splice when all compatible single inputs are wired"
     );
 

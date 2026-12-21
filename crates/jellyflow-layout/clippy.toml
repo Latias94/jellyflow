@@ -1,0 +1,6 @@
+# Mechanical gate: headless layout crate must remain deterministic and clock/sleep-free.
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "Headless layout crate is clock-free." },
+    { path = "std::time::Instant::now", reason = "Headless layout crate is clock-free." },
+    { path = "std::thread::sleep", reason = "Headless layout crate is synchronous and non-blocking." },
+]

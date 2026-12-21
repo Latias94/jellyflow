@@ -8,6 +8,263 @@ use jellyflow_layout::{
 };
 
 use super::assert_no_pairwise_overlap;
+use jellyflow::{GraphChange, NodeSizing};
+use jellyflow_layout::TimelineLane;
+
+#[test]
+fn lane_containers_apply_band_geometry_atomically_with_items() {
+    for axis in [TimelineAxis::Horizontal, TimelineAxis::Vertical] {
+        let mut graph: Graph = Graph::new();
+        let frame = |name, horizontal| {
+            Node::container_frame(
+                name,
+                CanvasRect::new(
+                    CanvasPoint::new(horizontal, 400.),
+                    CanvasSize::new(600., 300.),
+                ),
+                (),
+            )
+        };
+        let first = graph.add_node(frame("Bound lane", 500.).with_origin((0.5, 0.5)));
+        let unbound = graph.add_node(frame("Unbound frame", 1200.));
+        let empty = graph.add_node(frame("Empty bound lane", 1900.));
+        let left = graph.add_node(
+            Node::new("First event", CanvasPoint::new(520., 420.), ())
+                .with_fixed_size(CanvasSize::new(120., 50.))
+                .with_container(first),
+        );
+        let right = graph.add_node(
+            Node::new("Later event", CanvasPoint::new(600., 420.), ())
+                .with_fixed_size(CanvasSize::new(100., 40.))
+                .with_container(first),
+        );
+        let other = graph.add_node(
+            Node::new("Unbound event", CanvasPoint::new(1250., 430.), ())
+                .with_fixed_size(CanvasSize::new(110., 45.))
+                .with_container(unbound),
+        );
+        let options = TimelineOptions::default()
+            .with_axis(axis)
+            .with_lanes([
+                TimelineLane::default().with_container(first),
+                TimelineLane::default(),
+                TimelineLane::default().with_container(empty),
+            ])
+            .with_items([
+                Item::new(left, 0, Point(0.)),
+                Item::new(right, 0, Point(1.)),
+                Item::new(other, 1, Point(0.)),
+            ]);
+        let mut store = GraphStore::new(graph);
+        let before = store.graph().clone();
+        let request = LayoutRequest::timeline(options);
+        let result = layout(&store, &request).unwrap();
+        assert_eq!(result.timeline_bands().len(), 3);
+        assert_eq!(result.nodes.len(), 5);
+        assert_eq!(result.solved_containers, [first, empty].into());
+        assert!(result.nodes.iter().all(|placed| placed.node != unbound));
+        let positions = result.try_to_view_positions(&store).unwrap();
+        let changes = result
+            .try_into_changes(&store, &LayoutApplyOptions::geometry())
+            .unwrap();
+        let fit_geometry = LayoutGeometry::default();
+        let fitted_changes = result
+            .try_into_changes(
+                &store,
+                &LayoutApplyOptions::fitted(
+                    &fit_geometry,
+                    jellyflow_layout::ContainerFitOptions::default(),
+                ),
+            )
+            .unwrap();
+        let mut fitted_store = GraphStore::new(before.clone());
+        fitted_store.apply_changes(&fitted_changes).unwrap();
+        for (id, lane) in [(first, 0), (empty, 2)] {
+            let band = result.timeline_bands()[lane].rect;
+            assert_eq!(
+                fitted_store.graph().nodes[&id].sizing,
+                NodeSizing::fixed_size(band.size)
+            );
+            assert_eq!(fitted_store.graph().nodes[&id].pos, positions[&id]);
+        }
+        assert_eq!(
+            result
+                .clone()
+                .into_changes(&store, &LayoutApplyOptions::geometry()),
+            changes
+        );
+        let moved: Vec<_> = changes
+            .iter()
+            .filter_map(|change| {
+                if let GraphChange::MoveNodes(nodes) = change {
+                    Some(nodes)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].len(), 5);
+        assert_eq!(
+            changes
+                .iter()
+                .filter(|change| matches!(change, GraphChange::ResizeNode { .. }))
+                .count(),
+            2
+        );
+        store.apply_changes(&changes).unwrap();
+        for (id, lane) in [(first, 0), (empty, 2)] {
+            let band = result.timeline_bands()[lane].rect;
+            let placed = result
+                .nodes
+                .iter()
+                .find(|placed| placed.node == id)
+                .unwrap();
+            assert_eq!(store.graph().nodes[&id].pos, positions[&id]);
+            assert_eq!(store.graph().nodes[&id].pos, placed.pos);
+            assert_eq!(
+                store.graph().nodes[&id].sizing,
+                NodeSizing::fixed_size(band.size)
+            );
+            assert_eq!(placed.center, band.center().unwrap());
+        }
+        assert_eq!(store.graph().nodes[&unbound], before.nodes[&unbound]);
+        for placed in &result.nodes {
+            assert_eq!(store.graph().nodes[&placed.node].pos, placed.pos);
+        }
+        let mut view = jellyflow::CanvasView::new();
+        view.sync_graph(&store);
+        for (id, lane) in [(first, 0), (empty, 2)] {
+            assert_eq!(
+                view.node_rect(&store, id),
+                Some(result.timeline_bands()[lane].rect)
+            );
+        }
+        let svg = jellyflow::export_svg(&store, &view, &jellyflow::SvgExportOptions::default());
+        if let Some(directory) = std::env::var_os("JELLYFLOW_LAYOUT_ARTIFACT_DIR") {
+            std::fs::write(
+                std::path::Path::new(&directory).join(format!("timeline-{axis:?}.svg")),
+                svg,
+            )
+            .unwrap();
+        }
+        assert!(store.undo());
+        assert_eq!(store.graph(), &before);
+        assert!(store.redo());
+        assert_eq!(
+            result
+                .try_into_changes(&store, &LayoutApplyOptions::geometry())
+                .unwrap(),
+            []
+        );
+    }
+}
+
+#[test]
+fn lane_bindings_validate_ownership_visibility_and_constraints() {
+    let mut graph: Graph = Graph::new();
+    let container = graph.add_node(Node::container_frame(
+        "lane",
+        CanvasRect::new(CanvasPoint::default(), CanvasSize::new(400., 300.)),
+        (),
+    ));
+    let item = graph.add_node(Node::new("item", CanvasPoint::default(), ()));
+    let bound = TimelineLane::default().with_container(container);
+    for options in [
+        TimelineOptions::default().with_lanes([bound, bound]),
+        TimelineOptions::default()
+            .with_lanes([bound])
+            .with_items([Item::new(container, 0, Point(0.))]),
+        TimelineOptions::default().with_lanes([TimelineLane::default().with_container(item)]),
+        TimelineOptions::default()
+            .with_lanes([TimelineLane::default().with_container(NodeId::from_u64(900))]),
+    ] {
+        assert!(matches!(
+            layout(&graph, &LayoutRequest::timeline(options)),
+            Err(LayoutError::InvalidOptions(_))
+        ));
+    }
+    let request = LayoutRequest::timeline(TimelineOptions::default().with_lanes([bound]));
+    assert_eq!(
+        layout(
+            &graph,
+            &request
+                .clone()
+                .with_constraints(LayoutConstraints::default().with_pinned_nodes([container]))
+        ),
+        Err(LayoutError::UnsupportedPin(container))
+    );
+    for geometry in [
+        LayoutGeometry::default().with_visible_nodes([item]),
+        LayoutGeometry::default()
+            .with_collapsed_containers([(container, CanvasSize::new(100., 28.))]),
+    ] {
+        assert!(matches!(
+            layout(&graph, &request.clone().with_geometry(geometry)),
+            Err(LayoutError::InvalidOptions(_))
+        ));
+    }
+}
+
+#[test]
+fn fractional_lane_anchors_share_the_applied_band_snapshot() {
+    for axis in [TimelineAxis::Horizontal, TimelineAxis::Vertical] {
+        for origin in [(0., 0.), (0.5, 0.5), (0.37, 0.61), (1., 1.)] {
+            for margin in [32., 0.1] {
+                let mut graph: Graph = Graph::new();
+                let container = graph.add_node(
+                    Node::container_frame(
+                        "lane",
+                        CanvasRect::new(CanvasPoint::new(600., 400.), CanvasSize::new(900., 700.)),
+                        (),
+                    )
+                    .with_origin(origin),
+                );
+                let item = graph.add_node(
+                    Node::new("event", CanvasPoint::new(620., 420.), ())
+                        .with_fixed_size(CanvasSize::new(120.4, 50.2))
+                        .with_container(container),
+                );
+                let options = TimelineOptions::default()
+                    .with_axis(axis)
+                    .with_margin(CanvasSize::new(margin, margin))
+                    .with_lane_padding(CanvasSize::new(20.2, 20.3))
+                    .with_lanes([TimelineLane::default().with_container(container)])
+                    .with_items([Item::new(item, 0, Point(0.))]);
+                let request = LayoutRequest::timeline(options);
+                let mut store = GraphStore::new(graph);
+                let result = layout(&store, &request).unwrap();
+                store
+                    .apply_changes(
+                        &result
+                            .try_into_changes(&store, &LayoutApplyOptions::geometry())
+                            .unwrap(),
+                    )
+                    .unwrap();
+                let mut view = jellyflow::CanvasView::new();
+                view.sync_graph(&store);
+                let applied = view.node_rect(&store, container).unwrap();
+                assert_eq!(result.timeline_bands()[0].rect, applied);
+                assert_eq!(
+                    result.bounds,
+                    view.node_rect(&store, item).unwrap().union(applied)
+                );
+                let placed = result
+                    .nodes
+                    .iter()
+                    .find(|placed| placed.node == container)
+                    .unwrap();
+                assert_eq!(placed.pos, store.graph().nodes[&container].pos);
+                assert_eq!(Some(placed.center), applied.center());
+                assert_eq!(placed.size, applied.size);
+                assert_eq!(
+                    compute_timeline_bands(&store, &request, &result)[0].rect,
+                    applied
+                );
+            }
+        }
+    }
+}
 
 fn rect(result: &LayoutResult, id: NodeId) -> CanvasRect {
     let n = result.nodes.iter().find(|n| n.node == id).unwrap();

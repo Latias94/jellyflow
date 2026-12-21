@@ -125,6 +125,8 @@ impl crate::TextSelectionHost for BackendTextSelection {
 
 // Root binds Copy before raw key listeners and trims its own clipboard payload.
 // Resolve the action at the focused canvas before it bubbles up to Root.
+// GPUI dispatches keyboard actions only when it prefers key bindings over character input.
+// The canvas listener also checks its editor fence for host-dispatched Copy actions.
 pub(crate) fn bind_copy_action(
     element: Stateful<Div>,
     copy: impl Fn(&(), &mut Window, &mut App) + 'static,

@@ -19,8 +19,8 @@ use gpui_kit::{
 use jellyflow::{
     AdornmentPlacement, CanvasEvent, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, Edge,
     EdgeLabelPlacement, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph, GraphStore, Node,
-    NodeEmphasis, NodeId, NodeLayer, RevealOptions, RevealTarget, ViewEdgeId, ViewPoint, ViewRect,
-    ViewSize,
+    NodeEmphasis, NodeId, NodeLayer, RevealOptions, RevealReturnStack, RevealTarget, ViewEdgeId,
+    ViewPoint, ViewRect, ViewSize,
 };
 use jellyflow_gpui_kit::{
     CanvasAppearance, CanvasPaintContext, CanvasPaintLayer, EdgeStyle, EdgeStyleTarget, FlowCanvas,
@@ -30,12 +30,11 @@ use jellyflow_gpui_kit::{
 };
 use jellyflow_layout::{LayoutApplyOptions, LayoutRequest, LayoutScratch, layout};
 use jellyflow_mindmap::{
-    CompactionOptions, MindmapPolicy, RevealReturnStack, begin_peek_reveal_compacted,
-    end_peek_reveal_compacted,
+    CompactionOptions, MindmapPolicy, begin_peek_reveal_compacted, end_peek_reveal_compacted,
+    pop_reveal_return_compacted,
 };
 use render::{FOLD_SLOT, render_adornments, render_card};
 pub(crate) use render::{branch_tip, zoom_symbol};
-use std::collections::VecDeque;
 #[cfg(test)]
 pub(crate) use tests::assert_drag_before_return;
 
@@ -100,7 +99,7 @@ impl WorkspaceKind {
             ArgumentFlow => argument::build(measure),
             SynthesisMatrix => matrix::build(),
             GenealogyTimeline => timeline::build(),
-            Clusters => unreachable!("Clusters uses the reader document"),
+            Clusters => Scene::new(Document::new(), "Reader workspace"),
         }
     }
     fn profile(self) -> CanvasProfile {
@@ -229,6 +228,7 @@ fn bounds(n: &Node<Card>) -> CanvasRect {
 }
 struct Scene {
     graph: Document,
+    derived_routes: Vec<jellyflow::DerivedEdgeRoute>,
     filters: Vec<(&'static str, Vec<NodeId>)>,
     legend: &'static str,
     timeline: Option<timeline::Axis>,
@@ -238,6 +238,7 @@ impl Scene {
     fn new(graph: Document, legend: &'static str) -> Self {
         Self {
             graph,
+            derived_routes: vec![],
             legend,
             filters: vec![],
             timeline: None,
@@ -251,9 +252,9 @@ fn apply_layout(graph: Document, result: jellyflow_layout::LayoutResult, routes:
         &LayoutApplyOptions::geometry().with_edge_routes(routes),
     );
     let mut store = Store::new(graph);
-    store
-        .apply_changes(&changes)
-        .expect("consistent layout geometry");
+    if let Err(error) = store.apply_changes(&changes) {
+        eprintln!("Could not apply research layout: {error}");
+    }
     store.graph().clone()
 }
 
@@ -471,53 +472,6 @@ pub(crate) fn end_peek_with_layout<S: jellyflow::GraphCommandTarget + 'static>(
     ended
 }
 
-/// Pair each core return point with the reader or sidebar state it belongs to.
-#[derive(Default)]
-pub(crate) struct RevealHistory<T> {
-    stack: RevealReturnStack,
-    sidebar: VecDeque<T>,
-}
-
-impl<T> RevealHistory<T> {
-    pub fn is_empty(&self) -> bool {
-        self.stack.is_empty()
-    }
-
-    pub fn sidebar_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.sidebar.iter_mut()
-    }
-
-    pub fn push(&mut self, restore: jellyflow::RevealRestore, state: T) {
-        self.stack.push(restore);
-        self.sidebar.push_back(state);
-        self.sidebar.drain(..self.sidebar.len() - self.stack.len());
-    }
-
-    pub fn restore<S: jellyflow::GraphSource>(
-        &mut self,
-        source: &S,
-        engine: &mut jellyflow::CanvasEngine,
-        policy: &MindmapPolicy,
-        compaction: CompactionOptions,
-    ) -> Option<T> {
-        match self.stack.pop_and_restore_with_options(
-            source,
-            engine,
-            policy,
-            &mut LayoutScratch::default(),
-            compaction,
-            None,
-        ) {
-            Ok(Some(_)) => self.sidebar.pop_back(),
-            Ok(None) => {
-                self.sidebar.clear();
-                None
-            }
-            Err(_) => None,
-        }
-    }
-}
-
 pub(crate) struct Research {
     kind: WorkspaceKind,
     store: Entity<Store>,
@@ -525,7 +479,7 @@ pub(crate) struct Research {
     filters: Vec<(&'static str, Vec<NodeId>)>,
     active: usize,
     legend: &'static str,
-    returns: RevealHistory<Option<NodeId>>,
+    returns: RevealReturnStack<Option<NodeId>>,
     review: Option<NodeId>,
     peek: Option<NodeId>,
     editor: Option<tree::Editor>,
@@ -538,6 +492,7 @@ impl Research {
     pub fn new(kind: WorkspaceKind, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let Scene {
             graph,
+            derived_routes,
             filters,
             legend,
             paint,
@@ -583,10 +538,13 @@ impl Research {
                 .with_profile(kind.profile())
                 .with_node_adornment_renderer(node_adornment_renderer(
                     move |store: &Entity<Store>, ctx: &NodeAdornmentContext, _, cx| {
+                        let Some(node) = store.read(cx).graph().nodes.get(&ctx.item.id) else {
+                            return Vec::new();
+                        };
                         render_adornments(
                             kind,
                             ctx.is_slot_hovered(FOLD_SLOT),
-                            &store.read(cx).graph().nodes[&ctx.item.id].data,
+                            &node.data,
                             &ctx.item,
                             ctx.zoom,
                             ctx.hull_top_right,
@@ -633,8 +591,12 @@ impl Research {
                         else {
                             return EdgeStyle::default();
                         };
-                        let a = graph.nodes[&source].data.color;
-                        let b = graph.nodes[&target].data.color;
+                        let Some((source, target)) =
+                            graph.nodes.get(&source).zip(graph.nodes.get(&target))
+                        else {
+                            return EdgeStyle::default();
+                        };
+                        let (a, b) = (source.data.color, target.data.color);
                         let wire = match view_edge {
                             ViewEdgeId::Authored(id) => graph.edges.get(&id).map(|e| &e.data),
                             _ => None,
@@ -650,7 +612,7 @@ impl Research {
                             _ => style,
                         };
                         if wire.is_some_and(|w| w.dashed) {
-                            style.with_dash(7., 5.)
+                            style.with_dashed(7., 5.)
                         } else {
                             style.with_solid()
                         }
@@ -661,7 +623,9 @@ impl Research {
                         let Some(label) = ctx.label.as_deref() else {
                             return div().into_any_element();
                         };
-                        let e = &store.read(cx).graph().edges[&ctx.item.edge];
+                        let Some(e) = store.read(cx).graph().edges.get(&ctx.item.edge) else {
+                            return div().into_any_element();
+                        };
                         let (a, b, c) = (e.source, e.target, e.data.color);
                         let z = ctx.zoom;
                         let size = if kind == ArgumentFlow {
@@ -727,6 +691,9 @@ impl Research {
                     },
                 ));
             }
+            if !derived_routes.is_empty() {
+                canvas.set_derived_edge_routes(derived_routes, cx);
+            }
             if let Some(id) = graph::cluster_c(store.read(cx).graph()) {
                 canvas.set_container_hull(id, Some(jellyflow::HullOptions::new(26., 20.)), cx);
             }
@@ -774,7 +741,7 @@ impl Research {
             legend,
             filters,
             active: 0,
-            returns: RevealHistory::default(),
+            returns: RevealReturnStack::new(),
             review: None,
             peek: None,
             timeline,

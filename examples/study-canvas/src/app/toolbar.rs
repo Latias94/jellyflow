@@ -86,7 +86,7 @@ impl StudyCanvasWorkspace {
             .h(px(40.))
             .border_b_1()
             .border_color(border)
-            .bg(gpui_kit::rgb(if dark { 0x181d2a } else { 0xf8f9fc }))
+            .bg(gpui_kit::rgb(if dark { 0x14171d } else { 0xf6f5f0 }))
             .child(
                 div()
                     .id("tool-strip")
@@ -169,7 +169,7 @@ impl StudyCanvasWorkspace {
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
                                     this.canvas.update(cx, |c, cx| {
-                                        c.toggle_collapse(fold_target, window, cx)
+                                        c.toggle_view_collapsed(fold_target, window, cx)
                                     });
                                     cx.notify();
                                 },
@@ -206,15 +206,15 @@ impl StudyCanvasWorkspace {
             .flex_none()
             .px(px(14.0))
             .bg(if dark {
-                hsla(0.62, 0.20, 0.11, 1.0)
+                hsla(0.61, 0.16, 0.095, 1.0)
             } else {
-                hsla(0.60, 0.20, 0.96, 1.0)
+                hsla(0.11, 0.16, 0.955, 1.0)
             })
             .border_t_1()
             .border_color(if dark {
-                hsla(0.62, 0.16, 0.22, 1.0)
+                hsla(0.61, 0.14, 0.20, 1.0)
             } else {
-                hsla(0.60, 0.16, 0.88, 1.0)
+                hsla(0.11, 0.10, 0.87, 1.0)
             })
             .flex()
             .items_center()

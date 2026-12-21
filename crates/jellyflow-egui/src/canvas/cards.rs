@@ -5,6 +5,8 @@ pub(super) struct CardRenderer<'a> {
     pub(super) presentation: &'a InteractionPresentation,
     pub(super) projection: Projection,
     pub(super) is_viewport_moving: bool,
+    pub(super) motion_kind: jellyflow::ViewportMotionKind,
+    pub(super) settled_zoom: f32,
     pub(super) suppress_text: bool,
     pub(super) canvas_id: Id,
 }
@@ -51,6 +53,16 @@ impl CardRenderer<'_> {
             is_dragged: self.presentation.dragging_nodes.contains(&item.id),
             is_drag_root: self.presentation.drag_roots.contains(&item.id),
             is_viewport_moving: self.is_viewport_moving,
+            is_zooming: self.motion_kind == jellyflow::ViewportMotionKind::Zooming,
+            is_panning: self.motion_kind == jellyflow::ViewportMotionKind::Panning,
+            settled_zoom: self.settled_zoom,
+            selected_count: self.engine.view().selection().nodes.len(),
+            drop_intent: self
+                .presentation
+                .drop_preview
+                .filter(|preview| preview.target_node == Some(item.id))
+                .map(|preview| preview.intent),
+            active_connection: self.presentation.connection_preview.as_ref(),
             suppress_text: self.suppress_text,
             ports: PortMeasurement::Empty,
             widgets: WidgetRegions::default(),
@@ -87,7 +99,12 @@ impl CardRenderer<'_> {
         if sizing_pass {
             builder = builder.sizing_pass().invisible();
         }
-        let clip_rect = projection.rect.intersect(ui.clip_rect());
+        let mut clip_rect = projection.rect.intersect(ui.clip_rect());
+        if item.container_collapsed || item.zoom_measurement_frozen {
+            // Egui's layout bounds are a hint. Keep overflowing native content inside collapsed headers
+            // and frozen zoom-pass cards (matching GPUI's overflow_hidden wrapper).
+            clip_rect = clip_rect.intersect(node_rect);
+        }
         let mut child_ui = ui.new_child(builder);
         let spacing = child_ui.spacing_mut();
         spacing.item_spacing *= zoom;

@@ -1,6 +1,6 @@
 use super::*;
 use ReflowPolicy::{KeepEditedNode, KeepRoot, LocalSlackFirst};
-use jellyflow_layout::{ContainerFitMode, ContainerFitOptions};
+use jellyflow_layout::{ContainerFitMode, ContainerFitOptions, LayoutBudget, LayoutError};
 
 fn policy(mode: Mode) -> MindmapPolicy {
     MindmapPolicy::default()
@@ -58,6 +58,103 @@ fn fixed_spec(i: u64) -> PendingNodeSpec {
     let mut node = spec(i);
     node.sizing = NodeSizing::fixed_size(node.size_hint);
     node
+}
+
+#[test]
+fn local_reflow_errors_abort_preview_and_commit() {
+    let g = graph([placed(1, 0, 0., 0.), placed(2, 1, 186., 0.)]);
+    let mut store = GraphStore::new(g.clone());
+    let rev = store.revisions();
+    let command = Cmd::InsertChild {
+        parent: id(1),
+        new_node: fixed_spec(3),
+        side: None,
+    };
+    let policy = policy(Mode::Right);
+    assert!(preview(&store, &policy, &LayoutGeometry::default(), &command).used_local_slack);
+    let mut invalid = policy.clone();
+    invalid.spacing.nodesep = f32::INFINITY;
+    for (policy, expected) in [
+        (
+            policy.with_budget(LayoutBudget::steps(8)),
+            LayoutError::WorkBudgetExceeded,
+        ),
+        (invalid, LayoutError::InvalidGeometry),
+    ] {
+        let sizes = LayoutGeometry::default();
+        let mut scratch = LayoutScratch::default();
+        let error = MindmapError::Layout(expected);
+        assert_eq!(
+            plan_mindmap_command(&store, &policy, &sizes, &mut scratch, &command),
+            Err(error.clone())
+        );
+        assert_eq!(
+            apply_mindmap_command(&mut store, &policy, &sizes, &mut scratch, &command, |_| {
+                card(3, 0, Auto)
+            }),
+            Err(error),
+        );
+        assert_eq!(store.graph(), &g);
+        assert_eq!(store.revisions(), rev);
+        assert!(!store.can_undo());
+    }
+}
+
+#[test]
+fn container_fit_fallback_spends_only_the_remaining_budget() {
+    let frame = placed(4, 0, 0., 0.)
+        .with_is_container(true)
+        .with_fixed_size(CanvasSize::new(800., 500.));
+    let g = graph([
+        placed(1, 0, 0., 0.),
+        placed(2, 1, 186., 0.).with_container(id(4)),
+        frame,
+    ]);
+    let mut store = GraphStore::new(g.clone());
+    let command = resize(2);
+    let mut policy = policy(Mode::Right);
+    policy.container_fit = Some(ContainerFitOptions::default());
+    let full = policy.clone().with_reflow(KeepEditedNode);
+    let plan = |policy: &MindmapPolicy, steps| {
+        plan_mindmap_command(
+            &store,
+            &policy.clone().with_budget(LayoutBudget::steps(steps)),
+            &LayoutGeometry::default(),
+            &mut LayoutScratch::default(),
+            &command,
+        )
+    };
+    let mut fail = 0_u64;
+    let mut pass = 4096_u64;
+    assert!(plan(&full, pass).is_ok());
+    while pass - fail > 1 {
+        let steps = fail.midpoint(pass);
+        match plan(&full, steps) {
+            Ok(_) => pass = steps,
+            Err(MindmapError::Layout(LayoutError::WorkBudgetExceeded)) => fail = steps,
+            other => panic!("unexpected full solve outcome: {other:?}"),
+        }
+    }
+    assert_eq!(
+        plan(&policy, pass),
+        Err(MindmapError::Layout(LayoutError::WorkBudgetExceeded))
+    );
+    let policy = policy.with_budget(LayoutBudget::steps(4096));
+    let expected = preview(&store, &full, &LayoutGeometry::default(), &command);
+    let (plan, outcome) = apply_mindmap_command_with_plan(
+        &mut store,
+        &policy,
+        &LayoutGeometry::default(),
+        &mut LayoutScratch::default(),
+        &command,
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert!(!plan.used_local_slack);
+    assert_eq!(plan, expected);
+    assert!(matches!(outcome, ApplyOutcome::Applied(_)));
+    assert_ne!(store.graph().nodes[&id(4)].sizing, g.nodes[&id(4)].sizing);
+    undo(&mut store, &g);
 }
 
 #[test]

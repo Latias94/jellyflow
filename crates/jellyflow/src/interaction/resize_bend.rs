@@ -28,7 +28,11 @@ impl CanvasController {
         let Some(edge) = source.edge(edge_id) else {
             return self.idle_output();
         };
-        if !edge_effectively_visible(view, &edge) || !edge.route.supports_bend_handle() {
+        if !edge_effectively_visible(view, &edge)
+            || !policy.edge_bendable(&edge)
+            || !edge.route.supports_bend_handle()
+            || view.has_active_derived_route(edge_id)
+        {
             return self.idle_output();
         }
         let Some(start_canvas) = pos.to_canvas_point(view.viewport) else {
@@ -84,7 +88,10 @@ impl CanvasController {
         let Some(facts) = source.node(node) else {
             return self.idle_output();
         };
-        if !policy.node_resizable(&facts) || !view.is_node_effectively_visible(node) {
+        if !policy.node_resizable(&facts)
+            || !view.is_node_effectively_visible(node)
+            || view.is_container_collapsed(node)
+        {
             return self.idle_output();
         }
         let Some(initial_rect) = view.node_rect(source, node) else {

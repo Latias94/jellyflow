@@ -159,7 +159,7 @@ pub(super) fn build() -> Diagram {
     profile.scene.parallel_edge_spacing = 68.;
     let mut diagram = Diagram::new(g, profile, render);
     diagram.canvas.appearance.theme.background = Color32::from_rgb(249, 250, 252);
-    let mut extent = zone(0).union(zone(3)).unwrap();
+    let mut extent = zone(0).union(zone(3)).unwrap_or_else(|| zone(0));
     extent.size.height += 32.;
     diagram.decoration = Some(extent);
     diagram.canvas.engine.sync(&diagram.store);
@@ -221,7 +221,10 @@ fn cluster_badge(p: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut N
     if !ctx.item.is_container {
         return;
     }
-    let card = &s.graph().nodes[&ctx.item.id].data;
+    let Some(node) = s.graph().nodes.get(&ctx.item.id) else {
+        return;
+    };
+    let card = &node.data;
     let z = ctx.zoom;
     let offset =
         ctx.hull_top_right.unwrap_or(ctx.node_rect.right_top()) - ctx.node_rect.right_top();

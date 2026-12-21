@@ -2,9 +2,10 @@ use crate::input::ContextMenuRequest;
 use crate::interaction::{CanvasPressAction, GestureHits};
 use crate::{
     CanvasEffects, CanvasEvent, CanvasPart, ChangeBatch, ChangeOrigin, ConnectTriggerMode,
-    EdgeAnchor, FocusEffect, GraphChange, GraphCommandTarget, GraphSource, HitTarget, InputContext,
-    MiniMapProjection, NodeId, PointerButton, PointerSample, SelectionMode, TextDragPolicy,
-    ToolMode, ViewPoint, ViewRect, ViewportTransform,
+    CustomPointerEvent, CustomPointerPhase, EdgeAnchor, FocusEffect, GraphChange,
+    GraphCommandTarget, GraphSource, HitTarget, InputContext, MiniMapProjection, NodeId,
+    PointerButton, PointerSample, SelectionMode, TextDragPolicy, ToolMode, ViewPoint, ViewRect,
+    ViewportTransform,
 };
 
 use super::{CanvasEngine, DocumentStamp, HeldPointer};
@@ -24,6 +25,15 @@ impl CanvasEngine {
         modifiers: crate::ModifiersState,
         ctx: InputContext,
     ) -> PressOwner {
+        if self.tool_mode() == ToolMode::Custom {
+            if ctx.child_owns_press() {
+                return PressOwner::Child;
+            }
+            if matches!(hit, HitTarget::Node(node) if self.editing_node() == Some(node)) {
+                return PressOwner::Editor;
+            }
+            return PressOwner::Canvas;
+        }
         if self.has_active_gesture()
             || self.tool_mode() == ToolMode::Passthrough
             || !matches!(
@@ -96,9 +106,11 @@ impl CanvasEngine {
         ctx: InputContext,
         stamp: DocumentStamp,
     ) -> CanvasEffects {
-        if ctx.over_occluder
-            || !ctx.allow_drag
-            || self.occluded(sample.view_pos)
+        if ctx.over_occluder || self.occluded(sample.view_pos) {
+            self.record_text_surface(HitTarget::Occluder, sample, ctx);
+            return CanvasEffects::default();
+        }
+        if !ctx.allow_drag
             || self.pointer.is_some()
             || self.controller.is_external_dragging()
             || !sample.view_pos.is_finite()
@@ -106,7 +118,6 @@ impl CanvasEngine {
         {
             return CanvasEffects::default();
         }
-        self.animator.cancel();
         self.set_viewport_size(sample.viewport_size);
         let (part, hover_owner) = self.input_hit(target, sample.view_pos, ctx);
         let hit = part.target();
@@ -124,37 +135,58 @@ impl CanvasEngine {
             hit_node(target, hit) == Some(node)
                 || (matches!(hit, HitTarget::Overlay(_)) && hover_owner == Some(node))
         });
-        let edit_ended = self.editing_node().is_some() && !editing_here;
-        if edit_ended {
-            self.set_editing_node(None);
-        }
         let policy = target.policy();
         let profile = *self.profile();
         let selection = profile.bindings.selection_mode(sample.modifiers);
         let is_pan = if primary {
-            self.space_held || self.tool_mode() == ToolMode::Hand
+            self.space_held
+                || self.tool_mode() == ToolMode::Hand
+                || profile.bindings.pan_button.contains(sample.button)
         } else {
             profile.bindings.pan_button.contains(sample.button)
         };
         let right_cut = sample.button == PointerButton::Right
             && sample.modifiers.control
-            && profile.bindings.right_ctrl_cut;
+            && profile.bindings.right_ctrl_cut
+            && self.tool_mode() != ToolMode::Custom;
         let tool = self.tool_mode();
         self.record_text_surface(hit, sample, ctx);
         let owner = if primary {
             self.primary_owner(hit, sample.modifiers, ctx)
-        } else if ctx.child_owns_press() && !is_pan {
+        } else if ctx.child_owns_press() && (!is_pan || tool == ToolMode::Custom) {
             PressOwner::Child
         } else {
             PressOwner::Canvas
         };
 
-        let mut effects = if matches!(hit, HitTarget::Overlay(_) | HitTarget::Occluder)
+        if matches!(hit, HitTarget::Overlay(_) | HitTarget::Occluder)
             || owner != PressOwner::Canvas
+            || (tool == ToolMode::Custom && editing_here)
         {
             self.clicks.clear();
-            CanvasEffects::default()
-        } else if primary && hit == HitTarget::MiniMap {
+            return CanvasEffects {
+                focus: if primary && owner == PressOwner::Text && !ctx.has_keyboard_focus {
+                    FocusEffect::RequestCanvas
+                } else {
+                    FocusEffect::NoChange
+                },
+                ..CanvasEffects::default()
+            };
+        }
+        if primary
+            && tool == ToolMode::Custom
+            && self.external_text_editing
+            && !is_pan
+            && hit != HitTarget::MiniMap
+        {
+            return CanvasEffects::default();
+        }
+        self.animator.cancel();
+        let edit_ended = self.editing_node().is_some() && !editing_here;
+        if edit_ended {
+            self.set_editing_node(None);
+        }
+        let mut effects = if primary && hit == HitTarget::MiniMap {
             self.clicks.clear();
             self.start_minimap(target, sample, ctx.minimap_rect)
         } else if right_cut || (primary && tool == ToolMode::Cut && !is_pan) {
@@ -196,6 +228,28 @@ impl CanvasEngine {
                 &policy,
                 hit,
             )
+        } else if primary && tool == ToolMode::Custom {
+            self.clicks.clear();
+            let Some(canvas_pos) = sample.view_pos.to_canvas_point(self.viewport()) else {
+                return CanvasEffects::default();
+            };
+            self.pointer = Some(HeldPointer::CustomPrimary {
+                doc: stamp.key,
+                last_view: sample.view_pos,
+                last_canvas: canvas_pos,
+                modifiers: sample.modifiers,
+            });
+            let mut effects = CanvasEffects::default();
+            effects
+                .events
+                .push(CanvasEvent::CustomPointer(CustomPointerEvent::new(
+                    CustomPointerPhase::Down,
+                    stamp.key,
+                    sample.view_pos,
+                    canvas_pos,
+                    sample.modifiers,
+                )));
+            effects
         } else if primary
             && tool == ToolMode::Select
             && !self.controller.is_connecting()
@@ -221,10 +275,7 @@ impl CanvasEngine {
             effects.consumed = true;
             effects.redraw = true;
         }
-        if (effects.consumed || (owner == PressOwner::Text && !ctx.child_owns_press()))
-            && primary
-            && !ctx.has_keyboard_focus
-        {
+        if effects.consumed && primary && !ctx.has_keyboard_focus {
             effects.focus = FocusEffect::RequestCanvas;
         }
         effects.suppress_text_selection = primary && effects.consumed;
@@ -304,6 +355,17 @@ impl CanvasEngine {
                     &policy,
                 )
             }
+            HitTarget::GroupResize(handle) if !connect_tool && !connection_active => {
+                let presentation = self.presentation(target);
+                self.controller.on_group_resize_down(
+                    target,
+                    &self.view,
+                    &presentation,
+                    handle,
+                    sample,
+                    &policy,
+                )
+            }
             HitTarget::Node(node) => self.node_press(target, node, sample, selection, editing_here),
             HitTarget::Port(port) => target
                 .port(port)
@@ -338,6 +400,15 @@ impl CanvasEngine {
                     && (matches!(part, CanvasPart::Host(_) | CanvasPart::EdgeLabel { .. })
                         || matches!(hit, HitTarget::Edge(id) if target.edge(id).is_some_and(|facts| policy.edge_selectable(&facts)))) =>
             {
+                if let HitTarget::EdgeLabel(edge, label_index) = part.precise_target() {
+                    self.controller.arm_edge_label_drag(
+                        target,
+                        &self.view,
+                        edge,
+                        label_index,
+                        sample,
+                    );
+                }
                 self.pointer = Some(HeldPointer::Click {
                     part,
                     start: sample.view_pos,
@@ -361,8 +432,12 @@ impl CanvasEngine {
             && (self.controller.is_pointer_captured() || self.pointer.is_some());
         match hit {
             HitTarget::Background | HitTarget::Edge(_) if track => {
-                self.clicks
-                    .begin(hit, part, sample, profile.gestures.canvas_drag_threshold_px);
+                let threshold = if matches!(part, CanvasPart::EdgeLabel { .. }) {
+                    profile.gestures.node_drag_threshold_px
+                } else {
+                    profile.gestures.canvas_drag_threshold_px
+                };
+                self.clicks.begin(hit, part, sample, threshold);
             }
             HitTarget::Node(_) | HitTarget::Bend(_) if track => {
                 let threshold = if matches!(hit, HitTarget::Node(node) if self.container_interior(target, node, sample))
@@ -452,8 +527,35 @@ impl CanvasEngine {
             return CanvasEffects::default();
         }
         self.set_viewport_size(sample.viewport_size);
-        self.clicks.moved(sample);
         self.last_sample = Some((sample, ctx.minimap_rect));
+        if let Some(HeldPointer::CustomPrimary { doc, .. }) = self.pointer {
+            let Some(canvas_pos) = sample.view_pos.to_canvas_point(self.viewport()) else {
+                return CanvasEffects::default();
+            };
+            self.pointer = Some(HeldPointer::CustomPrimary {
+                doc,
+                last_view: sample.view_pos,
+                last_canvas: canvas_pos,
+                modifiers: sample.modifiers,
+            });
+            let mut effects = CanvasEffects {
+                consumed: true,
+                ..CanvasEffects::default()
+            };
+            effects
+                .events
+                .push(CanvasEvent::CustomPointer(CustomPointerEvent::new(
+                    CustomPointerPhase::Move,
+                    doc,
+                    sample.view_pos,
+                    canvas_pos,
+                    sample.modifiers,
+                )));
+            return effects;
+        }
+        if self.tool_mode() != ToolMode::Custom {
+            self.clicks.moved(sample);
+        }
         if self.awaiting_drop_label(target) {
             return CanvasEffects {
                 consumed: true,
@@ -477,6 +579,7 @@ impl CanvasEngine {
                     ..CanvasEffects::default()
                 };
             }
+            Some(HeldPointer::Click { .. }) if self.controller.is_pointer_captured() => {}
             Some(HeldPointer::Adornment { .. } | HeldPointer::Click { .. }) => {
                 return CanvasEffects {
                     consumed: true,
@@ -539,6 +642,28 @@ impl CanvasEngine {
             return self.cancel_gesture();
         }
         self.set_viewport_size(sample.viewport_size);
+        if let HeldPointer::CustomPrimary { doc, .. } = pointer {
+            let Some(canvas_pos) = sample.view_pos.to_canvas_point(self.viewport()) else {
+                return self.cancel_gesture();
+            };
+            self.pointer = None;
+            self.last_sample = Some((sample, ctx.minimap_rect));
+            let mut effects = CanvasEffects {
+                consumed: true,
+                redraw: true,
+                ..CanvasEffects::default()
+            };
+            effects
+                .events
+                .push(CanvasEvent::CustomPointer(CustomPointerEvent::new(
+                    CustomPointerPhase::Up,
+                    doc,
+                    sample.view_pos,
+                    canvas_pos,
+                    sample.modifiers,
+                )));
+            return effects;
+        }
         self.clicks.moved(sample);
         let (part, bridge) = if self.clicks.is_pressed()
             || ctx.over_selectable_text
@@ -630,8 +755,16 @@ impl CanvasEngine {
                 }
                 (effects, false)
             }
-            HeldPointer::Click { part: pressed, .. } => (CanvasEffects::default(), pressed == part),
+            HeldPointer::Click { part: pressed, .. } => {
+                if self.controller.is_pointer_captured() {
+                    let (effects, click) = self.release_machine(target, sample, ctx);
+                    (effects, click && pressed == part)
+                } else {
+                    (CanvasEffects::default(), pressed == part)
+                }
+            }
             HeldPointer::Gesture(_) => self.release_machine(target, sample, ctx),
+            HeldPointer::CustomPrimary { .. } => unreachable!("custom stroke was released above"),
         };
         let click = if confirmed {
             self.clicks.release(hit, part, sample)
@@ -652,6 +785,20 @@ impl CanvasEngine {
                     canvas_pos,
                     modifiers,
                 });
+                if let CanvasPart::EdgeLabel { edge, slot } = part {
+                    effects.events.push(CanvasEvent::EdgeLabelClicked {
+                        edge,
+                        label_index: slot,
+                        view_pos: sample.view_pos,
+                    });
+                    if double {
+                        effects.events.push(CanvasEvent::EdgeLabelDoubleClicked {
+                            edge,
+                            label_index: slot,
+                            view_pos: sample.view_pos,
+                        });
+                    }
+                }
                 if double {
                     effects.events.push(CanvasEvent::PartDoubleClicked {
                         part,
@@ -661,7 +808,7 @@ impl CanvasEngine {
                 }
             }
         } else if let (
-            Some((HitTarget::Edge(_), origin_part @ CanvasPart::EdgeLabel { .. }, true)),
+            Some((HitTarget::Edge(_), origin_part @ CanvasPart::EdgeLabel { edge, slot }, true)),
             HeldPointer::Gesture(_),
         ) = (click, pointer)
             && let Some(canvas_pos) = sample.view_pos.to_canvas_point(self.viewport())
@@ -672,6 +819,11 @@ impl CanvasEngine {
                 part: origin_part,
                 canvas_pos,
                 modifiers: sample.modifiers,
+            });
+            effects.events.push(CanvasEvent::EdgeLabelDoubleClicked {
+                edge,
+                label_index: slot,
+                view_pos: sample.view_pos,
             });
         }
         self.pointer = None;
@@ -712,7 +864,7 @@ impl CanvasEngine {
                 layout: layout.as_ref(),
             },
         );
-        let camera = self.profile().camera;
+        let camera = self.camera_settings(self.viewport_size);
         if !self.reduce_motion()
             && let (Some(velocity), Some(inertia)) = (velocity, camera.pan_inertia)
         {
@@ -775,8 +927,8 @@ impl CanvasEngine {
                 }
             }
             HitTarget::Bend(edge) => {
-                if !source.policy().is_read_only()
-                    && let Some(facts) = source.edge(edge)
+                if let Some(facts) = source.edge(edge)
+                    && source.policy().edge_bendable(&facts)
                     && facts.route.center().is_some()
                 {
                     effects.batch = ChangeBatch::new(vec![GraphChange::SetEdgeRoute {
@@ -860,7 +1012,11 @@ impl CanvasEngine {
     ) -> CanvasEffects {
         let viewport = self.viewport();
         let center = projection.minimap_to_canvas(sample.view_pos);
-        let pan = projection.viewport_pan_for_center(center, viewport, sample.viewport_size);
+        let pan = projection.viewport_pan_for_center_in_rect(
+            center,
+            viewport,
+            self.safe_viewport_rect(sample.viewport_size),
+        );
         let mut effects = self.move_viewport(
             ViewportTransform { pan, ..viewport },
             None,

@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -53,6 +54,31 @@ def is_version_published(crate_name: str, version: str, timeout: float = 20.0) -
         if entry.get("vers") == version:
             return True
     return False
+
+
+def wait_for_sparse_index(
+    crate_name: str,
+    version: str,
+    timeout_secs: float = 180.0,
+    poll_secs: float = 5.0,
+) -> bool:
+    deadline = time.monotonic() + timeout_secs
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            if is_version_published(crate_name, version):
+                print(
+                    f"Confirmed {crate_name} v{version} visible in crates.io sparse index "
+                    f"(attempt {attempt})."
+                )
+                return True
+        except RuntimeError as err:
+            print(f"WARN: sparse index probe failed (attempt {attempt}): {err}", file=sys.stderr)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return False
+        time.sleep(min(poll_secs, remaining))
 
 
 def publishable_crates_for_manifest(manifest_path: str | None) -> list[tuple[str, str]]:
@@ -113,8 +139,11 @@ def main(argv: list[str] | None = None) -> int:
 
     root_published: list[str] = []
     root_pending: list[str] = []
+    jellyflow_version: str | None = None
     jellyflow_published = False
     for name, version in root_crates:
+        if name == "jellyflow":
+            jellyflow_version = version
         if is_version_published(name, version):
             print(f"SKIP {name} v{version} (already published on crates.io)")
             root_published.append(name)
@@ -168,6 +197,15 @@ def main(argv: list[str] | None = None) -> int:
 
     # 2. Standalone crates (e.g. `crates/jellyflow-gpui-kit/Cargo.toml`).
     targets = standalone_entries if args.dry_run else standalone_pending
+    if not args.dry_run and targets and not jellyflow_published and jellyflow_version is not None:
+        print(f"Waiting for jellyflow v{jellyflow_version} in crates.io sparse index...")
+        if not wait_for_sparse_index("jellyflow", jellyflow_version):
+            print(
+                f"ERROR: Timed out waiting for jellyflow v{jellyflow_version} on crates.io sparse index.",
+                file=sys.stderr,
+            )
+            return 1
+
     for manifest, name, version in targets:
         if args.dry_run:
             if jellyflow_published:

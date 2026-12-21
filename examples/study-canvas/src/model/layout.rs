@@ -9,7 +9,7 @@ use jellyflow_layout::{
     LayoutGeometry, LayoutRequest, LayoutScope, LayoutSpacing, RadialOptions, ShoalOptions,
     TreeForestPolicy, TreeMode, TreeOptions, fit_containers, layout,
 };
-use jellyflow_mindmap::{MindmapLayout, MindmapPolicy};
+use jellyflow_mindmap::{MindmapLayout, MindmapPolicy, MindmapRadialOptions};
 
 use super::{StudyGraph, StudyPreset};
 
@@ -36,7 +36,7 @@ pub enum ActiveLayout {
     Outline,
     ShoalDag,
     TopDown,
-    Radial(RadialOptions),
+    Radial(MindmapRadialOptions),
 }
 
 impl ActiveLayout {
@@ -62,7 +62,11 @@ impl ActiveLayout {
             Self::Radial(options) => MindmapLayout::Radial(options),
         };
         policy.default_card_size = CARD_SIZE;
-        policy.spacing = SPACING;
+        policy.spacing = if policy.layout.is_radial() {
+            LayoutSpacing::default()
+        } else {
+            SPACING
+        };
         policy.container_fit = Some(ContainerFitOptions::new(
             ContainerFitMode::Tight,
             FRAME_PADDING,
@@ -74,7 +78,18 @@ impl ActiveLayout {
         let mode = match self {
             Self::Bilateral => TreeMode::Bilateral,
             Self::TopDown => TreeMode::TopDown,
-            Self::Radial(options) => return LayoutAlgorithm::Radial(options),
+            Self::Radial(options) => {
+                let spacing = self.policy().spacing;
+                let mut radial = RadialOptions::default()
+                    .with_direction(options.direction)
+                    .with_source(options.source);
+                radial.node_gap = spacing.nodesep;
+                radial.rank_gap = spacing.ranksep;
+                radial.component_gap = spacing.edgesep;
+                radial.margin = options.margin;
+                radial.include_containers = options.include_containers;
+                return LayoutAlgorithm::Radial(radial);
+            }
             Self::Right => TreeMode::Right,
             Self::Left => TreeMode::Left,
             Self::Outline => TreeMode::IndentOutline,

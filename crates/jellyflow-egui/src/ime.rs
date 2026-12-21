@@ -33,6 +33,16 @@ pub fn ime_state(ctx: &Context) -> ImeState {
     ctx.input(|input| tracker.record(&input.raw, pass, repeat))
 }
 
+pub(crate) fn reset_ime(ctx: &Context) {
+    ctx.plugin_or_default::<ImeTracker>()
+        .lock()
+        .viewports
+        .insert(
+            ctx.viewport_id(),
+            (ctx.cumulative_pass_nr(), ImeState::default()),
+        );
+}
+
 #[derive(Default)]
 struct ImeTracker {
     viewports: ViewportIdMap<(u64, ImeState)>,

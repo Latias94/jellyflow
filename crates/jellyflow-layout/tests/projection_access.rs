@@ -79,6 +79,10 @@ impl GraphSource for Counted<'_> {
         self.children.set(self.children.get() + 1);
         self.source.for_each_branch_child(parent, f);
     }
+    fn for_each_container_child(&self, parent: NodeId, f: &mut dyn FnMut(NodeId)) {
+        assert!(self.caps.container_children);
+        self.source.for_each_container_child(parent, f);
+    }
     fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
         self.edge_lookups.set(self.edge_lookups.get() + 1);
         self.source.edge(id)
@@ -103,6 +107,91 @@ fn card(id: u64) -> Node {
 
 fn branch(root: NodeId) -> LayoutRequest {
     LayoutRequest::default().with_scope(LayoutScope::Branches(vec![root]))
+}
+
+#[test]
+fn scoped_edge_projection_discovers_hidden_members_without_inventing_flow_parents() {
+    let mut graph: Graph = Graph::new();
+    let frame = graph.add_node(
+        Node::container_frame(
+            "folded",
+            CanvasRect::new(CanvasPoint::default(), CanvasSize::new(180.0, 140.0)),
+            (),
+        )
+        .with_id(NodeId::from_u64(1))
+        .with_container_collapsed(true),
+    );
+    let nested = graph.add_node(
+        card(5)
+            .with_is_container(true)
+            .with_container(frame)
+            .with_container_collapsed(true),
+    );
+    let hidden = graph.add_node(card(2).with_container(nested));
+    let other_hidden = graph.add_node(card(3).with_container(frame));
+    let outside = graph.add_node(card(4));
+    let edge = graph.add_edge(Edge::between_nodes(hidden, outside).with_id(EdgeId::from_u64(1)));
+    graph.add_edge(Edge::between_nodes(hidden, other_hidden));
+    graph.add_edge(Edge::between_nodes(frame, other_hidden));
+    graph.add_edge(Edge::between_nodes(hidden, hidden));
+    let native_loop =
+        graph.add_edge(Edge::between_nodes(frame, frame).with_id(EdgeId::from_u64(2)));
+    let store = GraphStore::new(graph);
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let geometry = LayoutGeometry::from_view(&store, &view);
+    // The same projection also works with a caller-supplied visibility and proxy table.
+    let manual = LayoutGeometry::default()
+        .with_visible_nodes([frame, outside])
+        .with_collapsed_containers(geometry.collapsed_containers.clone())
+        .with_endpoint_proxies(geometry.endpoint_proxies.clone());
+    let document = LayoutGeometry::default();
+    for source in [store.graph() as &dyn GraphSource, &store] {
+        for geometry in [&geometry, &manual, &document] {
+            for scope in [
+                LayoutScope::All,
+                LayoutScope::nodes([frame, outside]),
+                LayoutScope::Branches(vec![frame, outside]),
+            ] {
+                let scoped = !matches!(scope, LayoutScope::All);
+                let request = LayoutRequest::tree(TreeMode::Right)
+                    .with_geometry(geometry.clone())
+                    .with_scope(scope);
+                let branch = layout(source, &request).unwrap();
+                let mut fallback = request;
+                fallback.algorithm = LayoutAlgorithm::Tree(
+                    TreeOptions::new(TreeMode::Right)
+                        .with_source(TreeSource::BranchWithFlowFallback),
+                );
+                let counted = Counted::new(source);
+                let result = layout(&counted, &fallback).unwrap();
+                assert_eq!(branch.nodes, result.nodes);
+                assert_eq!(
+                    result
+                        .edge_routes
+                        .iter()
+                        .map(|route| route.edge)
+                        .collect::<std::collections::BTreeSet<_>>(),
+                    [edge, native_loop].into_iter().collect()
+                );
+                let centers = result
+                    .nodes
+                    .iter()
+                    .map(|p| (p.node, p.center))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                let route = result
+                    .edge_routes
+                    .iter()
+                    .find(|route| route.edge == edge)
+                    .unwrap();
+                assert_eq!(route.points, [centers[&frame], centers[&outside]]);
+                if scoped && counted.caps.node_edges {
+                    assert_eq!(counted.edge_scans.get(), 0);
+                    assert_eq!(counted.incident.get(), 5);
+                }
+            }
+        }
+    }
 }
 
 #[test]

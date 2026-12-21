@@ -12,6 +12,7 @@ use crate::routing::{
 };
 use crate::store::{EdgeFacts, GraphSource};
 
+use super::derived_routes::{RouteEndpoints, relative_port_offset};
 use super::{CachedEdgeRoute, CanvasView, EdgeRouteFingerprint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -34,6 +35,18 @@ impl ParallelAnchor {
 }
 
 pub(super) type ParallelPair = (ParallelAnchor, ParallelAnchor);
+
+pub(super) fn effective_route_anchor(
+    node: NodeId,
+    original: NodeId,
+    anchor: EdgeAnchor,
+) -> EdgeAnchor {
+    if node == original {
+        anchor
+    } else {
+        EdgeAnchor::Floating(FloatingStrategy::NearestSide)
+    }
+}
 
 /// Geometry changes can invalidate an already coarse-indexed edge again. Only drain
 /// these new invalidations before a query, never scan the offscreen backlog.
@@ -96,7 +109,7 @@ impl EdgeRouteFingerprint {
         }
         let span = bounds.size.width.max(bounds.size.height);
         match self.route {
-            EdgeRoute::Straight | EdgeRoute::Polyline => lane,
+            EdgeRoute::Straight | EdgeRoute::Polyline { .. } => lane,
             EdgeRoute::Arc { curvature, center } => {
                 if center.is_some() {
                     // Elevated quadratic controls sit at (2/3) of Q = 2*mid - 0.5*(P0+P1),
@@ -185,6 +198,30 @@ impl CanvasView {
         self.edge_route(edge)
     }
 
+    /// Projects a world point onto the resting edge, using normalized arc length along its
+    /// flattened source-to-target segments. Offscreen routes are resolved on demand.
+    #[must_use]
+    pub fn project_point_on_edge<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        edge: EdgeId,
+        point: CanvasPoint,
+    ) -> Option<crate::EdgePathProjection> {
+        let facts = source.edge(edge)?;
+        if self.last_sync
+            == Some((
+                source.document_key(),
+                source.revisions().map(|rev| rev.spatial_key()),
+            ))
+            && let Some(route) = self.cached_edge_route(edge)
+        {
+            return route.flattened.project_point(point);
+        }
+        self.resolve_edge_with_route(source, &facts, facts.route)?
+            .flattened
+            .project_point(point)
+    }
+
     /// Flushes any pending dirty edge routes immediately.
     pub fn refresh_routes<S: GraphSource + ?Sized>(&mut self, source: &S) {
         self.index_dirty_edges();
@@ -215,6 +252,23 @@ impl CanvasView {
             source,
             edge,
             Some(route_override),
+            route_override == edge.route,
+            |id| self.node_rect(source, id),
+            |_| None,
+        )
+    }
+
+    pub(crate) fn resolve_bend_preview<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        edge: &EdgeFacts<'_>,
+        route: EdgeRoute,
+    ) -> Option<CachedEdgeRoute> {
+        self.resolve_edge_live(
+            source,
+            edge,
+            Some(route),
+            false,
             |id| self.node_rect(source, id),
             |_| None,
         )
@@ -228,41 +282,25 @@ impl CanvasView {
         source: &S,
         edge: &EdgeFacts<'_>,
         route_override: Option<EdgeRoute>,
+        allow_derived: bool,
         rect_for_node: impl Fn(NodeId) -> Option<CanvasRect>,
         delta_for_node: impl Fn(NodeId) -> Option<CanvasPoint>,
     ) -> Option<CachedEdgeRoute> {
-        let (eff_src, eff_dst, hidden) = self.resolve_effective_edge_endpoints(edge);
-        if hidden {
-            return None;
-        }
-        let eff_src = eff_src?;
-        let eff_dst = eff_dst?;
-        let proxied_src = eff_src != edge.source;
-        let proxied_dst = eff_dst != edge.target;
-        let proxied = proxied_src || proxied_dst;
+        let (eff_src, eff_dst) = self.resolve_effective_edge_endpoints(edge)?;
+        let proxied = eff_src != edge.source || eff_dst != edge.target;
 
         let src_rect = rect_for_node(eff_src)?;
         let dst_rect = rect_for_node(eff_dst)?;
 
-        let src_anchor_spec = if proxied_src {
-            EdgeAnchor::Floating(FloatingStrategy::NearestSide)
-        } else {
-            edge.source_anchor
-        };
-        let dst_anchor_spec = if proxied_dst {
-            EdgeAnchor::Floating(FloatingStrategy::NearestSide)
-        } else {
-            edge.target_anchor
-        };
+        let src_anchor_spec = effective_route_anchor(eff_src, edge.source, edge.source_anchor);
+        let dst_anchor_spec = effective_route_anchor(eff_dst, edge.target, edge.target_anchor);
 
-        let src_port_anchor = src_anchor_spec.port_id().and_then(|pid| {
-            self.port_geometry_for_rect(pid, eff_src, src_rect)
-                .map(|port| port.anchor)
-        });
-        let dst_port_anchor = dst_anchor_spec.port_id().and_then(|pid| {
-            self.port_geometry_for_rect(pid, eff_dst, dst_rect)
-                .map(|port| port.anchor)
-        });
+        let src_port = src_anchor_spec
+            .port_id()
+            .and_then(|pid| self.port_geometry_for_rect(pid, eff_src, src_rect));
+        let dst_port = dst_anchor_spec
+            .port_id()
+            .and_then(|pid| self.port_geometry_for_rect(pid, eff_dst, dst_rect));
 
         let src_fallback = src_anchor_spec
             .port_id()
@@ -277,14 +315,14 @@ impl CanvasView {
             src_rect,
             src_anchor_spec,
             dst_rect,
-            src_port_anchor,
+            src_port.map(|port| port.anchor),
             src_fallback,
         )?;
         let dst_ep = resolve_anchor_position(
             dst_rect,
             dst_anchor_spec,
             src_rect,
-            dst_port_anchor,
+            dst_port.map(|port| port.anchor),
             dst_fallback,
         )?;
 
@@ -311,7 +349,49 @@ impl CanvasView {
             .copied()
             .unwrap_or_default();
         let spacing = f64::from(self.parallel_edge_spacing);
-        let waypoints = translated_waypoints(&edge.waypoints, translation);
+        let derived = if allow_derived
+            && self
+                .last_sync
+                .is_some_and(|(doc, _)| doc == source.document_key())
+        {
+            self.active_derived_route(
+                edge.id,
+                RouteEndpoints {
+                    src_node: eff_src,
+                    dst_node: eff_dst,
+                    src_rect,
+                    dst_rect,
+                    src_anchor: src_anchor_spec,
+                    dst_anchor: dst_anchor_spec,
+                    src_port_offset: relative_port_offset(
+                        src_anchor_spec,
+                        src_rect,
+                        src_port,
+                        src_fallback,
+                    ),
+                    dst_port_offset: relative_port_offset(
+                        dst_anchor_spec,
+                        dst_rect,
+                        dst_port,
+                        dst_fallback,
+                    ),
+                    route,
+                },
+                !edge.waypoints.is_empty() || route.center().is_some(),
+            )
+        } else {
+            None
+        };
+        let (waypoints, lane) = if let Some((derived, delta)) = derived {
+            route = EdgeRoute::polyline_rounded(derived.border_radius);
+            let translation = (delta != CanvasPoint::default()).then_some(delta);
+            (translated_waypoints(&derived.waypoints, translation), 0.0)
+        } else {
+            (
+                translated_waypoints(&edge.waypoints, translation),
+                (rank * spacing) as f32,
+            )
+        };
 
         let (mut path, trunk_segment) = if let EdgeRoute::Arc { curvature, center } = route
             && waypoints.is_empty()
@@ -334,7 +414,7 @@ impl CanvasView {
             (split.branch_path, split.trunk_segment)
         } else {
             (
-                resolve_edge_path_ex(route, endpoints, &waypoints, (rank * spacing) as f32)?,
+                resolve_edge_path_ex(route, endpoints, &waypoints, lane)?,
                 None,
             )
         };
@@ -347,11 +427,30 @@ impl CanvasView {
         } else {
             crate::routing::label_tangent(&flattened, geometry_midpoint)
         };
-        let auto = EdgePathSample {
+        let midpoint = EdgePathSample {
             point: geometry_midpoint,
             tangent,
         };
         let mut lengths = None;
+        let auto = self
+            .auto_label_progress
+            .get(&edge.id)
+            .filter(|_| {
+                edge.label.as_deref().is_some_and(|label| !label.is_empty())
+                    || !edge.extra_labels.is_empty()
+            })
+            .and_then(|&canonical_t| {
+                let local_t = if eff_src <= eff_dst {
+                    canonical_t
+                } else {
+                    1.0 - canonical_t
+                };
+                lengths
+                    .insert(PathLengths::new(&path, &flattened))
+                    .sample(local_t)
+                    .ok()
+            })
+            .unwrap_or(midpoint);
         let mut resolve = |placement: EdgeLabelPlacement| {
             let mut anchor = auto;
             match placement {
@@ -381,9 +480,15 @@ impl CanvasView {
                 auto
             }
         };
-        let label_anchors: Vec<_> = std::iter::once(edge.label_placement)
-            .chain(edge.extra_labels.iter().map(|l| l.placement))
-            .map(&mut resolve)
+        let mut primary_anchor = resolve(edge.label_placement);
+        if edge.label_placement.is_auto()
+            && let Some((derived, delta)) = derived
+            && let Some(center) = derived.label_center
+        {
+            primary_anchor.point = center + delta;
+        }
+        let label_anchors: Vec<_> = std::iter::once(primary_anchor)
+            .chain(edge.extra_labels.iter().map(|l| resolve(l.placement)))
             .collect();
         path.label.point = label_anchors[0].point;
         let mut bounds = flattened
@@ -394,6 +499,12 @@ impl CanvasView {
             && let Some(stem) = CanvasRect::from_points(a, b)
         {
             bounds = bounds.union(stem).unwrap_or(bounds);
+        }
+
+        if let Some((derived, delta)) = derived {
+            for point in derived.points() {
+                bounds = bounds.union(CanvasRect::from_points(point + delta, point + delta)?)?;
+            }
         }
 
         // Include displaced labels in broad-phase queries only. The segments stay unchanged.
@@ -416,6 +527,7 @@ impl CanvasView {
             path,
             flattened,
             curves,
+            derived: derived.is_some(),
             bounds,
             interaction_width: edge
                 .interaction_width
@@ -436,12 +548,7 @@ impl CanvasView {
         if moving_nodes.is_empty() || (delta.x == 0.0 && delta.y == 0.0) || edge.hidden {
             return None;
         }
-        let (eff_src, eff_dst, hidden) = self.resolve_effective_edge_endpoints(edge);
-        if hidden {
-            return None;
-        }
-        let eff_src = eff_src?;
-        let eff_dst = eff_dst?;
+        let (eff_src, eff_dst) = self.resolve_effective_edge_endpoints(edge)?;
         let translation = |node| moving_nodes.contains(&node).then_some(delta);
         if !moving_nodes.contains(&eff_src)
             && !moving_nodes.contains(&eff_dst)
@@ -453,6 +560,7 @@ impl CanvasView {
             source,
             edge,
             None,
+            true,
             |nid| {
                 let rect = self.node_rect(source, nid)?;
                 if moving_nodes.contains(&nid) {
@@ -501,7 +609,14 @@ impl CanvasView {
         for point in fp.waypoints.iter().copied().chain(fp.route.center()) {
             bounds = bounds.union(point_rect(point)?)?;
         }
-        let reach = fp.route_margin(bounds, lane);
+        let reach = if let Some((derived, delta)) = self.active_resting_derived_route(id, fp) {
+            for point in derived.points() {
+                bounds = bounds.union(point_rect(point + delta)?)?;
+            }
+            0.0
+        } else {
+            fp.route_margin(bounds, lane)
+        };
         let mut displacement = 0.0_f32;
         for &placement in std::iter::once(&fp.label_placement).chain(&fp.extra_placements) {
             if !placement.is_valid() {
@@ -537,6 +652,9 @@ impl CanvasView {
     pub(super) fn index_dirty_edges(&mut self) {
         if self.dirty_edges.pending.is_empty() {
             return;
+        }
+        if self.prune_stale_derived_routes() {
+            self.touch_scene();
         }
         for id in std::mem::take(&mut self.dirty_edges.pending) {
             self.routes.remove(&id);
@@ -615,22 +733,14 @@ impl CanvasView {
     pub(crate) fn resolve_effective_edge_endpoints(
         &self,
         edge: &EdgeFacts<'_>,
-    ) -> (Option<NodeId>, Option<NodeId>, bool) {
+    ) -> Option<(NodeId, NodeId)> {
         if edge.hidden || self.suppresses(edge.kind) {
-            return (None, None, true);
+            return None;
         }
-        let Some(eff_src) = self.visible_endpoint_or_proxy(edge.source) else {
-            return (None, None, true);
-        };
-        let Some(eff_dst) = self.visible_endpoint_or_proxy(edge.target) else {
-            return (None, None, true);
-        };
+        let eff_src = self.visible_endpoint_or_proxy(edge.source)?;
+        let eff_dst = self.visible_endpoint_or_proxy(edge.target)?;
         let proxied = eff_src != edge.source || eff_dst != edge.target;
-        // Hide edges whose endpoints both collapsed into the exact same ancestor node.
-        if proxied && eff_src == eff_dst {
-            return (None, None, true);
-        }
-        (Some(eff_src), Some(eff_dst), false)
+        (!(proxied && eff_src == eff_dst)).then_some((eff_src, eff_dst))
     }
 
     pub(super) fn edge_fingerprint<S: GraphSource + ?Sized>(
@@ -638,8 +748,7 @@ impl CanvasView {
         source: &S,
         edge: &EdgeFacts<'_>,
     ) -> EdgeRouteFingerprint {
-        let (effective_source, effective_target, hidden) =
-            self.resolve_effective_edge_endpoints(edge);
+        let endpoints = self.resolve_effective_edge_endpoints(edge);
         let port_side = |anchor: EdgeAnchor| {
             anchor
                 .port_id()
@@ -649,8 +758,8 @@ impl CanvasView {
         EdgeRouteFingerprint {
             source: edge.source,
             target: edge.target,
-            effective_source,
-            effective_target,
+            effective_source: endpoints.map(|(src, _)| src),
+            effective_target: endpoints.map(|(_, dst)| dst),
             source_anchor: edge.source_anchor,
             target_anchor: edge.target_anchor,
             route: edge.route,
@@ -659,7 +768,7 @@ impl CanvasView {
             extra_placements: edge.extra_labels.iter().map(|l| l.placement).collect(),
             waypoints: edge.waypoints.to_vec(),
             interaction_width: edge.interaction_width,
-            hidden,
+            hidden: endpoints.is_none(),
             src_port_side: port_side(edge.source_anchor),
             dst_port_side: port_side(edge.target_anchor),
         }
@@ -785,6 +894,7 @@ impl CanvasView {
         self.update_route_nodes(id, [None; 4]);
         self.routes.remove(&id);
         self.edge_fingerprints.remove(&id);
+        self.derived_routes.remove(&id);
         self.edge_index.remove(id);
         self.dirty_edges.bounds.remove(&id);
         self.dirty_edges.pending.remove(&id);
@@ -794,6 +904,26 @@ impl CanvasView {
     }
 
     pub(super) fn invalidate_parallel_routes(&mut self, changed: FxHashSet<ParallelPair>) {
+        let label_pairs: FxHashSet<_> = changed
+            .iter()
+            .map(|pair| (pair.0.node, pair.1.node))
+            .collect();
+        for pair in label_pairs {
+            let Some(group) = self.label_pairs.get(&pair) else {
+                continue;
+            };
+            self.dirty_edges.extend(group.iter().copied());
+            if group.len() == 1 {
+                self.auto_label_progress.remove(group.first().unwrap());
+            } else {
+                let center = (group.len() - 1) as f32 * 0.5;
+                for (index, &edge) in group.iter().enumerate() {
+                    let canonical_rank = index as f32 - center;
+                    self.auto_label_progress
+                        .insert(edge, (0.5 + canonical_rank * 0.16).clamp(0.28, 0.72));
+                }
+            }
+        }
         for pair in changed {
             let Some(group) = self.edge_pairs.get(&pair) else {
                 continue;
@@ -831,11 +961,23 @@ impl CanvasView {
     fn insert_edge_into_pair(&mut self, edge: EdgeId, pair: ParallelPair) {
         self.edge_pair_of.insert(edge, pair);
         self.edge_pairs.entry(pair).or_default().insert(edge);
+        self.label_pairs
+            .entry((pair.0.node, pair.1.node))
+            .or_default()
+            .insert(edge);
     }
 
     fn remove_edge_from_pair(&mut self, edge: EdgeId, pair: ParallelPair) {
         self.edge_pair_of.remove(&edge);
         self.parallel_ranks.remove(&edge);
+        self.auto_label_progress.remove(&edge);
+        let label_pair = (pair.0.node, pair.1.node);
+        if let Some(group) = self.label_pairs.get_mut(&label_pair) {
+            group.remove(&edge);
+            if group.is_empty() {
+                self.label_pairs.remove(&label_pair);
+            }
+        }
         if let Some(group) = self.edge_pairs.get_mut(&pair) {
             group.remove(&edge);
             if group.is_empty() {

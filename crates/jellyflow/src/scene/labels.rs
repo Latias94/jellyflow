@@ -1,15 +1,48 @@
-//! Viewport-aware edge label placement that clears bend handles and sibling labels.
+//! Viewport-aware placement shared by native edge label renderers.
 
-use crate::{ViewPoint, ViewRect, ViewSize};
+use rustc_hash::FxHashSet;
+
+use crate::{HierarchicalSpatialIndex, ViewPoint, ViewRect, ViewSize, ViewportTransform};
 
 const LABEL_EDGE_MARGIN_PX: f32 = 4.0;
-const SIBLING_LABEL_GAP_PX: f32 = 4.0;
+const LABEL_GAP_PX: f32 = 4.0;
+const MAX_SEARCH_STEPS: usize = 12;
 
-/// Resolves an edge label's final view-local rectangle so it:
-/// 1. Clears any active bend handle on the same edge by `clearance_px` (preferring
-///    above the handle, flipping below when lifting above would violate the top margin).
-/// 2. Stacks cleanly clear of already-placed sibling labels on the same edge.
-/// 3. Clamps cleanly inside `viewport` when `viewport` is positive and finite.
+/// A measured edge label ready for placement in view coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeLabelCandidate {
+    pub center: ViewPoint,
+    pub size: ViewSize,
+    pub bend_handle: Option<(ViewPoint, f32)>,
+    pub pinned: bool,
+}
+
+impl EdgeLabelCandidate {
+    pub const fn new(center: ViewPoint, size: ViewSize) -> Self {
+        Self {
+            center,
+            size,
+            bend_handle: None,
+            pinned: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_bend_handle(mut self, bend_handle: Option<(ViewPoint, f32)>) -> Self {
+        self.bend_handle = bend_handle;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_pinned(mut self, pinned: bool) -> Self {
+        self.pinned = pinned;
+        self
+    }
+}
+
+/// Resolves the clamped label rectangle, clearing its bend handle and previously placed labels
+/// when the viewport admits a collision-free position.
 #[must_use]
 pub fn resolve_edge_label_rect(
     center: ViewPoint,
@@ -18,157 +51,250 @@ pub fn resolve_edge_label_rect(
     bend_handle: Option<(ViewPoint, f32)>,
     placed_same_edge: &[ViewRect],
 ) -> Option<ViewRect> {
+    solve_label(
+        viewport,
+        EdgeLabelCandidate::new(center, size).with_bend_handle(bend_handle),
+        |rect| {
+            let mut span = None;
+            for &obstacle in placed_same_edge {
+                include_blocker(&mut span, rect, obstacle, LABEL_GAP_PX);
+            }
+            span
+        },
+    )
+}
+
+/// Places pinned labels first, then settles auto labels against nearby labels and card bounds.
+/// The return slots follow the input order. In crowded regions the search uses a bounded number
+/// of local queries and falls back to the clamped anchor when no position is found.
+#[must_use]
+pub fn resolve_edge_label_rects(
+    viewport: ViewRect,
+    candidates: &[EdgeLabelCandidate],
+    obstacles: &[ViewRect],
+) -> Vec<Option<ViewRect>> {
+    let mut occupied = Vec::new();
+    let mut index = HierarchicalSpatialIndex::default();
+    let identity = ViewportTransform::default();
+    let insert = |index: &mut HierarchicalSpatialIndex<usize>,
+                  occupied: &mut Vec<ViewRect>,
+                  rect: ViewRect| {
+        if let Some(bounds) = rect.to_canvas_rect(identity) {
+            index.upsert(occupied.len(), bounds);
+            occupied.push(rect);
+        }
+    };
+    for &rect in obstacles {
+        insert(&mut index, &mut occupied, rect);
+    }
+    let mut results = vec![None; candidates.len()];
+    let mut nearby = Vec::new();
+    let mut seen = FxHashSet::default();
+    for pinned in [true, false] {
+        for (slot, &candidate) in candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.pinned == pinned)
+        {
+            let rect = solve_label(viewport, candidate, |rect| {
+                let bounds = rect.to_canvas_rect(identity)?.expand(LABEL_GAP_PX)?;
+                let mut span = None;
+                index.query_rect_into(bounds, &mut nearby, &mut seen);
+                for &key in &nearby {
+                    include_blocker(&mut span, rect, occupied[key], LABEL_GAP_PX);
+                }
+                span
+            });
+            if let Some(rect) = rect {
+                insert(&mut index, &mut occupied, rect);
+            }
+            results[slot] = rect;
+        }
+    }
+    results
+}
+
+fn solve_label(
+    viewport: ViewRect,
+    candidate: EdgeLabelCandidate,
+    mut blockers: impl FnMut(ViewRect) -> Option<(f32, f32)>,
+) -> Option<ViewRect> {
+    let EdgeLabelCandidate {
+        center,
+        size,
+        bend_handle,
+        pinned,
+    } = candidate;
     if !center.is_finite() || !size.is_positive_finite() {
         return None;
     }
-    let has_viewport = viewport.is_positive_finite();
-    let min_x = if has_viewport {
-        viewport.origin.x + LABEL_EDGE_MARGIN_PX
+    let mut initial = ViewRect::new(
+        ViewPoint::new(center.x - size.width * 0.5, center.y - size.height * 0.5),
+        size,
+    );
+    let (min_y, max_y) = if viewport.is_positive_finite() {
+        initial = viewport.clamp_child(initial, LABEL_EDGE_MARGIN_PX);
+        let min = viewport.top() + LABEL_EDGE_MARGIN_PX;
+        let max = (viewport.bottom() - LABEL_EDGE_MARGIN_PX - size.height).max(min);
+        (min, max)
     } else {
-        f32::NEG_INFINITY
+        (f32::NEG_INFINITY, f32::INFINITY)
     };
-    let max_x = if has_viewport {
-        (viewport.origin.x + viewport.size.width - LABEL_EDGE_MARGIN_PX - size.width).max(min_x)
-    } else {
-        f32::INFINITY
-    };
-    let min_y = if has_viewport {
-        viewport.origin.y + LABEL_EDGE_MARGIN_PX
-    } else {
-        f32::NEG_INFINITY
-    };
-    let max_y = if has_viewport {
-        (viewport.origin.y + viewport.size.height - LABEL_EDGE_MARGIN_PX - size.height).max(min_y)
-    } else {
-        f32::INFINITY
-    };
-
-    let mut left = center.x - size.width * 0.5;
-    if has_viewport {
-        left = left.clamp(min_x, max_x);
+    if !initial.is_positive_finite() {
+        return None;
     }
-    let mut top = center.y - size.height * 0.5;
-    let make = |t: f32| ViewRect::new(ViewPoint::new(left, t), size);
-
-    let hits_handle = |rect: ViewRect| {
-        bend_handle.is_some_and(|(hpos, clearance)| {
-            let c = if clearance.is_finite() {
+    if pinned {
+        return Some(initial);
+    }
+    let mut blocked = |rect: ViewRect| {
+        let mut span = blockers(rect);
+        if let Some((point, clearance)) = bend_handle.filter(|(point, _)| point.is_finite()) {
+            let gap = if clearance.is_finite() {
                 clearance.max(0.0)
             } else {
                 0.0
             };
-            hpos.is_finite()
-                && hpos.x >= rect.origin.x - c
-                && hpos.x <= rect.origin.x + rect.size.width + c
-                && hpos.y >= rect.origin.y - c
-                && hpos.y <= rect.origin.y + rect.size.height + c
-        })
+            let top = point.y - gap;
+            let bottom = point.y + gap;
+            if point.x >= rect.left() - gap
+                && point.x <= rect.right() + gap
+                && rect.top() < bottom
+                && rect.bottom() > top
+            {
+                extend_span(&mut span, top, bottom);
+            }
+        }
+        span
     };
-    let overlaps_sibling = |rect: ViewRect, other: ViewRect| {
-        rect.origin.x < other.origin.x + other.size.width
-            && other.origin.x < rect.origin.x + rect.size.width
-            && rect.origin.y < other.origin.y + other.size.height + SIBLING_LABEL_GAP_PX
-            && other.origin.y < rect.origin.y + rect.size.height + SIBLING_LABEL_GAP_PX
+    let Some((top, bottom)) = blocked(initial) else {
+        return Some(initial);
     };
-    let hits_sibling = |rect: ViewRect| {
-        placed_same_edge
-            .iter()
-            .any(|&other| overlaps_sibling(rect, other))
-    };
-
-    // 1. Clear BendHandle: prefer lifting above; flip below if top margin would push it back.
-    if let Some((hpos, clearance)) = bend_handle
-        && hpos.is_finite()
-        && hits_handle(make(top))
-    {
-        let c = if clearance.is_finite() {
-            clearance.max(0.0)
-        } else {
-            0.0
-        };
-        let above = hpos.y - c - size.height;
-        let below = hpos.y + c;
-        if !has_viewport || above >= min_y {
-            top = above;
-        } else if below <= max_y {
-            top = below;
-        } else {
-            top = if (hpos.y - min_y) >= (max_y + size.height - hpos.y) {
-                min_y
+    let mut best: Option<(f32, ViewRect)> = None;
+    for up in [true, false] {
+        let (mut top, mut bottom) = (top, bottom);
+        for _ in 0..MAX_SEARCH_STEPS {
+            let mut y = if up { top - size.height } else { bottom };
+            if up {
+                while y.is_finite() && y + size.height > top {
+                    y = y.next_down();
+                }
             } else {
-                max_y
+                while y.is_finite() && y < bottom {
+                    y = y.next_up();
+                }
+            }
+            if y < min_y || y > max_y || !y.is_finite() {
+                break;
+            }
+            let rect = ViewRect::new(ViewPoint::new(initial.left(), y), size);
+            if !rect.is_positive_finite() {
+                break;
+            }
+            let Some(next_span) = blocked(rect) else {
+                let displacement = (rect.top() - initial.top()).abs();
+                let better = best
+                    .as_ref()
+                    .is_none_or(|(best_dist, _)| displacement + 1e-3 < *best_dist);
+                if better {
+                    best = Some((displacement, rect));
+                }
+                break;
             };
+            (top, bottom) = next_span;
         }
     }
+    Some(best.map_or(initial, |(_, rect)| rect))
+}
 
-    // 2. Stack clear of already-placed sibling labels on the same edge while preserving handle clearance.
-    if hits_sibling(make(top)) {
-        let mut up = top;
-        let mut down = top;
-        let mut chosen = None;
-        for _ in 0..8 {
-            if let Some(blocker) = placed_same_edge
-                .iter()
-                .copied()
-                .find(|&other| overlaps_sibling(make(up), other))
-            {
-                up = blocker.origin.y - SIBLING_LABEL_GAP_PX - size.height;
-            }
-            let r_up = make(up);
-            if (!has_viewport || up >= min_y) && !hits_handle(r_up) && !hits_sibling(r_up) {
-                chosen = Some(up);
-                break;
-            }
-            if let Some(blocker) = placed_same_edge
-                .iter()
-                .copied()
-                .find(|&other| overlaps_sibling(make(down), other))
-            {
-                down = blocker.origin.y + blocker.size.height + SIBLING_LABEL_GAP_PX;
-            }
-            let r_down = make(down);
-            if (!has_viewport || down <= max_y) && !hits_handle(r_down) && !hits_sibling(r_down) {
-                chosen = Some(down);
-                break;
-            }
-            if let Some((hpos, clearance)) = bend_handle
-                && hpos.is_finite()
-                && hits_handle(r_down)
-            {
-                let c = if clearance.is_finite() {
-                    clearance.max(0.0)
-                } else {
-                    0.0
-                };
-                down = hpos.y + c;
-            }
-            if let Some((hpos, clearance)) = bend_handle
-                && hpos.is_finite()
-                && hits_handle(r_up)
-            {
-                let c = if clearance.is_finite() {
-                    clearance.max(0.0)
-                } else {
-                    0.0
-                };
-                up = hpos.y - c - size.height;
-            }
-        }
-        if let Some(y) = chosen {
-            top = y;
-        }
+fn include_blocker(span: &mut Option<(f32, f32)>, rect: ViewRect, obstacle: ViewRect, gap: f32) {
+    let top = obstacle.top() - gap;
+    let bottom = obstacle.bottom() + gap;
+    if obstacle.is_positive_finite()
+        && rect.left() < obstacle.right()
+        && rect.right() > obstacle.left()
+        && rect.top() < bottom
+        && rect.bottom() > top
+    {
+        extend_span(span, top, bottom);
     }
+}
 
-    if has_viewport {
-        top = top.clamp(min_y, max_y);
-    }
-    let rect = ViewRect::new(ViewPoint::new(left, top), size);
-    rect.is_positive_finite().then_some(rect)
+fn extend_span(span: &mut Option<(f32, f32)>, top: f32, bottom: f32) {
+    *span = Some(span.map_or((top, bottom), |(a, b)| (a.min(top), b.max(bottom))));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn label_lifts_past_a_blocker_when_subtraction_rounds_up() {
+        let viewport = ViewRect::new(ViewPoint::default(), ViewSize::new(100.0, 75.0));
+        let size = ViewSize::new(20.0, 9.4);
+        let obstacle = ViewRect::new(ViewPoint::new(40.0, 60.2), ViewSize::new(20.0, 10.0));
+        let top = obstacle.top() - LABEL_GAP_PX;
+        let rounded_y = top - size.height;
+        assert!(rounded_y + size.height > top);
+        let rect = resolve_edge_label_rect(
+            ViewPoint::new(50.0, 60.0),
+            size,
+            viewport,
+            None,
+            &[obstacle],
+        )
+        .unwrap();
+        assert_eq!(rect.top(), rounded_y.next_down());
+        assert!(rect.bottom() <= top);
+    }
+
+    #[test]
+    fn bend_handle_clearance_uses_the_same_rounded_boundaries_in_both_directions() {
+        for (point_y, clearance, label_height, viewport_height, up) in [
+            (26.0, 1.1, 8.7, 38.0, true),
+            (24.4, 4.2, 8.0, 38.0, true),
+            (10.1, 6.2, 18.0, 80.0, false),
+        ] {
+            let viewport =
+                ViewRect::new(ViewPoint::default(), ViewSize::new(100.0, viewport_height));
+            let handle = ViewPoint::new(50.0, point_y);
+            let rect = resolve_edge_label_rect(
+                handle,
+                ViewSize::new(20.0, label_height),
+                viewport,
+                Some((handle, clearance)),
+                &[],
+            )
+            .unwrap();
+            if up {
+                assert!(rect.bottom() <= point_y - clearance, "{rect:?}");
+            } else {
+                assert_eq!(rect.top(), point_y + clearance);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dense_spatial_cell_keeps_the_intersecting_blocker() {
+        let viewport = ViewRect::new(ViewPoint::default(), ViewSize::new(500.0, 500.0));
+        let blockers = (0..1024).map(|index| {
+            ViewRect::new(
+                ViewPoint::new(
+                    30.0 + (index % 32) as f32 * 2.0,
+                    100.0 + (index / 32) as f32 * 2.0,
+                ),
+                ViewSize::new(1.0, 1.0),
+            )
+        });
+        let card = ViewRect::new(ViewPoint::new(195.0, 95.0), ViewSize::new(20.0, 10.0));
+        let obstacles: Vec<_> = blockers.chain([card]).collect();
+        let candidate =
+            EdgeLabelCandidate::new(ViewPoint::new(200.0, 100.0), ViewSize::new(20.0, 12.0));
+        let rect = resolve_edge_label_rects(viewport, &[candidate], &obstacles)[0].unwrap();
+        assert!(
+            rect.bottom() <= card.top() - LABEL_GAP_PX
+                || rect.top() >= card.bottom() + LABEL_GAP_PX
+        );
+    }
 
     #[test]
     fn flips_below_bend_handle_near_top_and_stacks_sibling_labels() {
@@ -207,8 +333,31 @@ mod tests {
         )
         .unwrap();
         assert!(
-            second.origin.y + second.size.height <= lifted.origin.y - SIBLING_LABEL_GAP_PX + 1e-3
+            second.origin.y + second.size.height <= lifted.origin.y - LABEL_GAP_PX + 1e-3
                 || second.origin.y >= 150.0 + 12.0 - 1e-3
         );
+    }
+
+    #[test]
+    fn prefers_smaller_vertical_displacement_over_jumping_past_tall_card() {
+        let vp = ViewRect::new(ViewPoint::default(), ViewSize::new(800.0, 500.0));
+        let size = ViewSize::new(120.0, 22.0);
+        // A tall card sits right above the label's initial collision, whereas downward space is open.
+        let card_above = ViewRect::new(ViewPoint::new(320.0, 120.0), ViewSize::new(150.0, 72.0));
+        let sibling_label = ViewRect::new(ViewPoint::new(330.0, 194.0), size);
+        let resolved = resolve_edge_label_rects(
+            vp,
+            &[
+                EdgeLabelCandidate::new(ViewPoint::new(390.0, 205.0), size).with_pinned(true),
+                EdgeLabelCandidate::new(ViewPoint::new(390.0, 204.0), size),
+            ],
+            &[card_above],
+        );
+        let settled = resolved[1].expect("auto label should settle");
+        assert!(!settled.intersects(card_above));
+        assert!(!settled.intersects(sibling_label));
+        // Settles tightly below the sibling (~220px) instead of vaulting above the tall card (< 120px).
+        assert!(settled.top() >= sibling_label.bottom() + LABEL_GAP_PX - 1e-3);
+        assert!(settled.top() < 240.0);
     }
 }

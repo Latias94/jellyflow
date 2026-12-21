@@ -15,27 +15,35 @@ struct Stop {
     color: Color32,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct RibbonPaintStyle<'a> {
+    pub ink: &'a Ink,
+    pub phase: f64,
+    pub labels: &'a [ViewRect],
+    pub origin: Pos2,
+    pub simplified: bool,
+}
+
 pub(super) fn paint(
     shapes: &mut Vec<Shape>,
     clip: Rect,
     segments: &[(ViewPoint, ViewPoint, f64)],
-    ink: &Ink,
     interval: &jellyflow::EdgeStrokeInterval,
-    phase: f64,
-    labels: &[ViewRect],
-    origin: Pos2,
+    style: RibbonPaintStyle<'_>,
 ) -> bool {
-    let cap = ink.style.line_cap.unwrap_or_default();
+    let RibbonPaintStyle {
+        ink,
+        phase,
+        labels,
+        origin,
+        simplified,
+    } = style;
+    let cap = ink.style.cap.unwrap_or_default();
     let halo = ink
         .halo
         .filter(|h| h.width_px.is_finite() && h.width_px > 0.0)
-        .map(|h| h.with_width_px(h.width_px.min(MAX_HALO_WIDTH_PX)));
+        .map(|h| h.with_width(h.width_px.min(MAX_HALO_WIDTH_PX)));
     let clip = clip.expand(ink.width.max(ink.end_width) + halo.map_or(AA, |h| h.width_px.max(AA)));
 
-    let mut stroke = Mesh::default();
-    let mut glow = Mesh::default();
-    let mut run = Vec::<Stop>::new();
     let mut holes = Vec::new();
     if let Some(pad) = ink
         .style
@@ -55,6 +63,34 @@ pub(super) fn paint(
         }
     }
     let clip = screen_clip(clip);
+    if simplified {
+        return walk_visible_stroke_runs(
+            segments,
+            interval.shaft.clone(),
+            clip,
+            &holes,
+            None,
+            0.0,
+            MAX_VISIBLE_DASHES,
+            |samples| {
+                let points: Vec<_> = samples.iter().map(|s| pos2(s.point.x, s.point.y)).collect();
+                let width = (ink.width + ink.end_width) * 0.5;
+                if let Some(halo) = halo {
+                    shapes.push(Shape::line(
+                        points.clone(),
+                        Stroke::new(width + 2.0 * halo.width_px, halo.color),
+                    ));
+                }
+                shapes.push(Shape::line(
+                    points,
+                    Stroke::new(width, blend(ink.start, ink.end, 0.5)),
+                ));
+            },
+        );
+    }
+    let mut stroke = Mesh::default();
+    let mut glow = Mesh::default();
+    let mut run = Vec::<Stop>::new();
     let emitted = walk_visible_stroke_runs(
         segments,
         interval.shaft.clone(),
@@ -442,7 +478,7 @@ mod tests {
 
     fn ink() -> Ink {
         Ink {
-            style: EdgeStyle::default().with_line_cap(StrokeCap::Butt),
+            style: EdgeStyle::default().with_cap(StrokeCap::Butt),
             halo: None,
             marker_fill: Color32::TRANSPARENT,
             width: 12.,
@@ -466,11 +502,14 @@ mod tests {
             &mut shapes,
             clip,
             &segments,
-            ink,
             &super::super::tests::untrimmed(total),
-            0.,
-            &[],
-            Pos2::ZERO,
+            RibbonPaintStyle {
+                ink,
+                phase: 0.,
+                labels: &[],
+                origin: Pos2::ZERO,
+                simplified: false,
+            },
         );
         shapes
     }
@@ -487,7 +526,6 @@ mod tests {
                 &mut shapes,
                 Rect::EVERYTHING,
                 &segments,
-                &ink,
                 &jellyflow::resolve_edge_stroke_interval(
                     40.,
                     start,
@@ -498,9 +536,13 @@ mod tests {
                     EdgeMarkerKind::None
                 )
                 .unwrap(),
-                3.,
-                &[],
-                Pos2::ZERO
+                RibbonPaintStyle {
+                    ink: &ink,
+                    phase: 3.,
+                    labels: &[],
+                    origin: Pos2::ZERO,
+                    simplified: false
+                }
             ));
             shapes
         };

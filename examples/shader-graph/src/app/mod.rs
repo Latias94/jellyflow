@@ -8,8 +8,8 @@ use editing::RenameExit;
 use gpui_kit::base::input::InputState;
 use gpui_kit::{Context, Entity, FocusHandle, Focusable as _, Hsla, Window};
 use jellyflow::{
-    CanvasEvent, CanvasPoint, ContextMenuRequest, DocumentKey, DropIntent, EdgeId, GraphRevisions,
-    GraphSource as _, NodeId, ViewPoint,
+    CanvasEvent, CanvasPoint, ContextMenuRequest, DocumentStamp, DropIntent, EdgeId, NodeId,
+    ViewPoint,
 };
 use jellyflow_gpui_kit::{FlowCanvas, FlowCanvasEvent};
 use jellyflow_layout::GroupPadding;
@@ -75,25 +75,6 @@ enum StudioAction {
     Fit,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct DocumentVersion {
-    key: DocumentKey,
-    rev: GraphRevisions,
-}
-
-impl DocumentVersion {
-    fn of(store: &ShaderStore) -> Self {
-        Self {
-            key: store.document_key(),
-            rev: store.revisions(),
-        }
-    }
-
-    fn pristine(self, store: &ShaderStore) -> bool {
-        self == Self::of(store) && !store.can_undo() && !store.can_redo()
-    }
-}
-
 pub struct ShaderGraphWorkspace {
     store: Entity<ShaderStore>,
     canvas: Entity<FlowCanvas<ShaderStore>>,
@@ -102,7 +83,8 @@ pub struct ShaderGraphWorkspace {
     initial_preview: Option<NodeId>,
     rename_target: Option<NodeId>,
     rename_drafts: FxHashMap<NodeId, String>,
-    initial_document: DocumentVersion,
+    initial_document: DocumentStamp,
+    initial_history_epoch: u64,
     last_param_step: Option<std::time::Instant>,
     quick_add: Option<QuickAddMenu>,
     quick_add_focus: FocusHandle,
@@ -120,7 +102,7 @@ pub struct ShaderGraphWorkspace {
     color_ramp_node: NodeId,
     cut_target_edges: Vec<EdgeId>,
     // Cached preview sphere & WGSL keyed by store revisions.
-    synced: DocumentVersion,
+    synced: DocumentStamp,
     cached_sphere: Vec<Option<Hsla>>,
     cached_wgsl: String,
     cached_has_cycle: bool,
@@ -128,6 +110,11 @@ pub struct ShaderGraphWorkspace {
 }
 
 impl ShaderGraphWorkspace {
+    fn can_settle_initial_state(&self, store: &ShaderStore) -> bool {
+        self.initial_document == DocumentStamp::of(store)
+            && self.initial_history_epoch == store.history_epoch()
+    }
+
     fn inspector_node(&self, cx: &Context<Self>) -> Option<NodeId> {
         self.canvas
             .read(cx)
@@ -140,15 +127,14 @@ impl ShaderGraphWorkspace {
     }
 
     fn reconcile_document(&mut self, cx: &mut Context<Self>) {
-        let version = DocumentVersion::of(self.store.read(cx));
-        let previous = self.synced;
-        if previous == version {
+        let version = DocumentStamp::of(self.store.read(cx));
+        let delta = version.changed_since(&self.synced);
+        if delta.is_empty() {
             return;
         }
+        let replaced = self.synced.key != version.key;
         self.synced = version;
-        let replaced = previous.key != version.key;
-        let topology = replaced || previous.rev.topology != version.rev.topology;
-        if topology {
+        if delta.topology {
             let graph = self.store.read(cx).graph();
             if replaced
                 || self
@@ -169,10 +155,10 @@ impl ShaderGraphWorkspace {
                 .retain(|id, _| !replaced && graph.nodes.contains_key(id));
             self.canvas.update(cx, |canvas, cx| canvas.sync_now(cx));
         }
-        if topology || previous.rev.geometry != version.rev.geometry {
+        if delta.topology_or_geometry_changed() {
             self.sync_wire_style(cx);
         }
-        if topology || previous.rev.content != version.rev.content {
+        if delta.topology || delta.content {
             let graph = self.store.read(cx).graph();
             self.cached_sphere = evaluate_pbr_preview_sphere(graph, SPHERE_GRID_SIZE);
             let codegen = generate_wgsl_with_diagnostics(graph);
@@ -192,7 +178,7 @@ impl ShaderGraphWorkspace {
         match event {
             FlowCanvasEvent::GeometryMeasured => {
                 if self.initial_settle_pass < 2 {
-                    if !self.initial_document.pristine(self.store.read(cx)) {
+                    if !self.can_settle_initial_state(self.store.read(cx)) {
                         self.initial_settle_pass = 2;
                         return;
                     }

@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 use jellyflow::{CanvasSize, NodeId};
 use serde::{Deserialize, Serialize};
 
-use crate::{ContainerFitOptions, GroupPadding, LayoutGeometry};
+use crate::{
+    ContainerFitOptions, GroupPadding, LayoutGeometry, MatrixCellSpec, MatrixOptions, TimelineLane,
+};
 
 const DEFAULT_MARGIN: CanvasSize = CanvasSize::new(32.0, 32.0);
 
@@ -18,6 +20,8 @@ pub enum LayoutAlgorithm {
     Freeform(FreeformOptions),
     /// Shared time axis with measured cards packed into swimlanes.
     Timeline(TimelineOptions),
+    /// Comparison matrix with shared row heights and column widths.
+    Matrix(MatrixOptions),
     /// Compound layered layout. Requires the `shoal` feature.
     Shoal(ShoalOptions),
     /// Measured card grid. Requires the `shoal` feature.
@@ -338,6 +342,8 @@ pub struct TimelineOptions {
     /// Minimum lane count, including empty lanes before, between and after cards.
     /// Dense output is limited to 65,536 lanes, including those implied by item indices.
     pub lane_count: Option<usize>,
+    /// Optional lane definitions in index order. Bound containers receive the solved band geometry.
+    pub lanes: Vec<TimelineLane>,
     /// Minimum separation along a track.
     pub item_gap: f32,
     /// Separation between parallel tracks in the same lane.
@@ -361,6 +367,7 @@ impl Default for TimelineOptions {
             scale: TimelineScale::default(),
             items: Vec::new(),
             lane_count: None,
+            lanes: Vec::new(),
             item_gap: 28.0,
             track_gap: 18.0,
             lane_gap: 32.0,
@@ -374,6 +381,12 @@ impl Default for TimelineOptions {
 }
 
 impl TimelineOptions {
+    #[must_use]
+    pub fn with_lanes(mut self, lanes: impl IntoIterator<Item = TimelineLane>) -> Self {
+        self.lanes = lanes.into_iter().collect();
+        self
+    }
+
     #[must_use]
     pub fn with_items(mut self, items: impl IntoIterator<Item = TimelineItemSpec>) -> Self {
         self.items = items.into_iter().collect();
@@ -577,7 +590,8 @@ impl Default for ForceOptions {
 }
 
 /// Which visible nodes may participate in placement.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum LayoutScope {
     #[default]
@@ -597,7 +611,8 @@ impl LayoutScope {
 }
 
 /// Placement and frame fitting constraints for a layout pass.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct LayoutConstraints {
     /// Pins keep authored positions, and pinned containers keep their bounds. Radial, Freeform,
@@ -607,11 +622,25 @@ pub struct LayoutConstraints {
     pub pinned_nodes: BTreeSet<NodeId>,
     /// Keep this exact authored position. A frame used as an anchor can grow around that position.
     pub anchor_node: Option<NodeId>,
+    /// Offset of the outer matrix bounds for an unscoped, unanchored matrix request.
+    pub margin: CanvasSize,
     /// Padding used by compound solvers.
     pub group_padding: GroupPadding,
     /// Default fitting policy when applying a result with container sizes enabled. An explicit
     /// [`crate::LayoutApplyOptions::fitted`] takes precedence.
     pub container_fit: Option<ContainerFitOptions>,
+}
+
+impl Default for LayoutConstraints {
+    fn default() -> Self {
+        Self {
+            pinned_nodes: BTreeSet::new(),
+            anchor_node: None,
+            margin: DEFAULT_MARGIN,
+            group_padding: GroupPadding::default(),
+            container_fit: None,
+        }
+    }
 }
 
 impl LayoutConstraints {
@@ -624,6 +653,12 @@ impl LayoutConstraints {
     #[must_use]
     pub const fn with_anchor_node(mut self, node: NodeId) -> Self {
         self.anchor_node = Some(node);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_margin(mut self, margin: CanvasSize) -> Self {
+        self.margin = margin;
         self
     }
 
@@ -641,7 +676,8 @@ impl LayoutConstraints {
 }
 
 /// Optional limit on work charged by projection and the selected solver or router.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct LayoutBudget {
     pub max_work_steps: Option<u64>,
@@ -657,7 +693,8 @@ impl LayoutBudget {
 }
 
 /// Inputs for one layout pass. The default is a right-facing branch tree.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct LayoutRequest {
     pub algorithm: LayoutAlgorithm,
@@ -709,6 +746,17 @@ impl LayoutRequest {
     #[must_use]
     pub fn timeline(options: TimelineOptions) -> Self {
         Self::new(LayoutAlgorithm::Timeline(options))
+    }
+
+    #[must_use]
+    pub fn matrix(options: MatrixOptions) -> Self {
+        Self::new(LayoutAlgorithm::Matrix(options))
+    }
+
+    /// Place cards in a matrix with two equally sized rows and columns by default.
+    #[must_use]
+    pub fn quadrant(items: impl IntoIterator<Item = (NodeId, MatrixCellSpec)>) -> Self {
+        Self::matrix(MatrixOptions::quadrant().with_items(items))
     }
 
     #[must_use]

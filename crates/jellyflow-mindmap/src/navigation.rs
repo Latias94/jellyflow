@@ -1,16 +1,14 @@
 use crate::{
-    CompactionOptions, MindmapError, MindmapPolicy,
+    CompactionOptions, MindmapError, MindmapPolicy, RevealReturnStack,
     ordering::{BranchIndex, Measurements},
     queries::{RestingLayouts, plan_fold_compaction},
     sync_fold_compaction_with_options,
 };
 use jellyflow::{
-    BranchLayoutMode as Mode, BranchSide, CanvasEffects, CanvasEngine, CanvasView, DocumentKey,
-    GraphSource, HandlePosition, NodeId, RevealOptions, RevealPlan, RevealRestore, RevealTarget,
-    ViewportTransition,
+    BranchLayoutMode as Mode, BranchSide, CanvasEffects, CanvasEngine, CanvasView, GraphSource,
+    HandlePosition, NodeId, RevealOptions, RevealPlan, RevealTarget, ViewportTransition,
 };
 use jellyflow_layout::LayoutScratch;
-use std::collections::VecDeque;
 
 fn reveal_target_is_visible<S: GraphSource + ?Sized>(
     source: &S,
@@ -88,7 +86,9 @@ pub fn reveal_node_compacted_with_options<S: GraphSource + ?Sized>(
     let Some((first, mut effects)) = staged.reveal_node(source, node, options, transition) else {
         return Ok(None);
     };
-    let visibility_changed = !first.unfolded_ancestors.is_empty() || first.exit_focus_root;
+    let visibility_changed = !first.unfolded_ancestors.is_empty()
+        || !first.unfolded_containers.is_empty()
+        || first.exit_focus_root;
     let layout_changed = if !visibility_changed && let Some(layouts) = planned {
         staged.replace_all_resting_overrides(layouts?, compaction.animate);
         true
@@ -151,7 +151,9 @@ pub fn begin_peek_reveal_compacted<S: GraphSource + ?Sized>(
     else {
         return Ok(None);
     };
-    let visibility_changed = !first.unfolded_ancestors.is_empty() || first.exit_focus_root;
+    let visibility_changed = !first.unfolded_ancestors.is_empty()
+        || !first.unfolded_containers.is_empty()
+        || first.exit_focus_root;
     let layout_changed = if !visibility_changed && let Some(layouts) = planned {
         staged.replace_all_resting_overrides(layouts?, false);
         true
@@ -210,105 +212,36 @@ pub fn end_peek_reveal_compacted<S: GraphSource + ?Sized>(
     Ok(Some(effects))
 }
 
-/// Return points for one document instance, retaining the latest 64 stops.
-/// Use [Self::push] for nested navigation or [Self::push_merged] for a series
-/// of reveals that should be undone together.
-#[derive(Default, Clone, Debug)]
-pub struct RevealReturnStack {
-    entries: VecDeque<RevealRestore>,
-}
-
-impl RevealReturnStack {
-    pub const MAX_LEN: usize = 64;
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+/// Restore the latest return point and recompact its folds or focus scope.
+/// Returns the entry's payload. A document switch clears stale history. On
+/// layout failure the view has returned and the entry remains available for retry.
+pub fn pop_reveal_return_compacted<S: GraphSource + ?Sized, T>(
+    stack: &mut RevealReturnStack<T>,
+    source: &S,
+    engine: &mut CanvasEngine,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    compaction: CompactionOptions,
+    transition: Option<ViewportTransition>,
+) -> Result<Option<(CanvasEffects, T)>, MindmapError> {
+    let Some((restore, _)) = stack.peek() else {
+        return Ok(None);
+    };
+    if source.document_key() != restore.document_key() {
+        stack.clear();
+        return Ok(None);
     }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
+    let mut effects = engine.restore_reveal(source, restore, transition);
+    if !restore.unfolded_ancestors.is_empty()
+        || !restore.unfolded_containers.is_empty()
+        || restore.previous_focus_root.is_some()
+        || compaction.preserve_measured_roots
+    {
+        effects.redraw |=
+            sync_fold_compaction_with_options(source, engine, policy, scratch, compaction)?;
+        effects.needs_tick = engine.needs_tick();
     }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    /// Discard old stops when switching documents or reloading the same graph.
-    pub fn sync_document(&mut self, key: DocumentKey) {
-        if self
-            .entries
-            .back()
-            .is_some_and(|top| top.document_key() != key)
-        {
-            self.clear();
-        }
-    }
-
-    pub fn push(&mut self, restore: RevealRestore) {
-        self.sync_document(restore.document_key());
-        if self.len() == Self::MAX_LEN {
-            self.entries.pop_front();
-        }
-        self.entries.push_back(restore);
-    }
-
-    /// Extend the latest stop, keeping its original viewport and first observed state.
-    pub fn push_merged(&mut self, restore: RevealRestore) {
-        if !self
-            .entries
-            .back_mut()
-            .is_some_and(|top| top.merge(&restore))
-        {
-            self.push(restore);
-        }
-    }
-
-    /// Restore a matching stop and recompact any restored folds or focus scope.
-    /// On layout failure the view has already returned. Keep the stop for retry.
-    pub fn pop_and_restore<S: GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-        engine: &mut CanvasEngine,
-        policy: &MindmapPolicy,
-        scratch: &mut LayoutScratch,
-        transition: Option<ViewportTransition>,
-    ) -> Result<Option<CanvasEffects>, MindmapError> {
-        self.pop_and_restore_with_options(
-            source,
-            engine,
-            policy,
-            scratch,
-            CompactionOptions::new(transition.is_some()),
-            transition,
-        )
-    }
-
-    /// Restore a stop and recompute its resting layout with the requested compaction options.
-    pub fn pop_and_restore_with_options<S: GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-        engine: &mut CanvasEngine,
-        policy: &MindmapPolicy,
-        scratch: &mut LayoutScratch,
-        compaction: CompactionOptions,
-        transition: Option<ViewportTransition>,
-    ) -> Result<Option<CanvasEffects>, MindmapError> {
-        self.sync_document(source.document_key());
-        let Some(restore) = self.entries.back() else {
-            return Ok(None);
-        };
-        let mut effects = engine.restore_reveal(source, restore, transition);
-        if !restore.unfolded_ancestors.is_empty()
-            || restore.previous_focus_root.is_some()
-            || compaction.preserve_measured_roots
-        {
-            effects.redraw |=
-                sync_fold_compaction_with_options(source, engine, policy, scratch, compaction)?;
-            effects.needs_tick = engine.needs_tick();
-        }
-        self.entries.pop_back();
-        Ok(Some(effects))
-    }
+    Ok(stack.pop().map(|(_, payload)| (effects, payload)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -341,7 +274,10 @@ pub fn navigate_branch(
     };
     if policy.layout.is_radial() || zone.mode.is_radial() || outgoing.mode.is_radial() {
         let center = view.node_rect(source, current)?.center()?;
-        let siblings = parent.map(|p| view.outline_children(p)).unwrap_or_default();
+        let siblings = parent.map_or_else(
+            || view.branch_children(None).to_vec(),
+            |p| view.outline_children(p),
+        );
         return parent
             .into_iter()
             .chain(view.outline_children(current))

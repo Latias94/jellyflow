@@ -4,7 +4,7 @@ use super::*;
 use jellyflow::EdgeLabelPlacement;
 use jellyflow_layout::{
     LayoutAlgorithm, LayoutRequest, LayoutScope, TimelineAxis, TimelineGeometry, TimelineItemSpec,
-    TimelineOptions, TimelinePosition, layout,
+    TimelineLane, TimelineOptions, TimelinePosition, layout,
 };
 
 const ERAS: [&str; 4] = [
@@ -24,12 +24,12 @@ fn track<const N: usize>(
     g: &mut Document,
     track: usize,
     entries: [(&'static str, &'static str); N],
-) -> [NodeId; N] {
+) -> (NodeId, [NodeId; N]) {
     let (title, color) = TRACKS[track];
     let mut backdrop = container(title, color, [0., 0., 1., 1.]);
     backdrop.sibling_order = track as i64;
     let frame = g.add_node(backdrop);
-    entries.map(|(name, year)| {
+    let cards = entries.map(|(name, year)| {
         let featured = year == "2017";
         let (kind, c, w) = if featured {
             ("breakthrough", VIOLET, 194.)
@@ -39,13 +39,14 @@ fn track<const N: usize>(
         let mut node = card(kind, name, year, c, [0., 0., w, 60.]).with_container(frame);
         node.sibling_order = g.nodes.len() as i64;
         g.add_node(node)
-    })
+    });
+    (frame, cards)
 }
 
 pub(super) fn build() -> Diagram {
     let mut g = Document::new();
-    let [word, glove] = track(&mut g, 0, [("Word2Vec", "2013"), ("GloVe", "2014")]);
-    let [seq, attention, transformer] = track(
+    let (first, [word, glove]) = track(&mut g, 0, [("Word2Vec", "2013"), ("GloVe", "2014")]);
+    let (second, [seq, attention, transformer]) = track(
         &mut g,
         1,
         [
@@ -54,7 +55,7 @@ pub(super) fn build() -> Diagram {
             ("Transformer", "2017"),
         ],
     );
-    let [elmo, bert, gpt1, gpt3, instruct] = track(
+    let (third, [elmo, bert, gpt1, gpt3, instruct]) = track(
         &mut g,
         2,
         [
@@ -65,7 +66,7 @@ pub(super) fn build() -> Diagram {
             ("InstructGPT", "2022"),
         ],
     );
-    let [chain, tree, models] = track(
+    let (fourth, [chain, tree, models]) = track(
         &mut g,
         3,
         [
@@ -78,8 +79,8 @@ pub(super) fn build() -> Diagram {
         .nodes
         .values()
         .filter_map(|n| {
-            let lane = g.nodes[&n.container?].sibling_order as usize;
-            let year = n.data.detail.parse().expect("milestone year");
+            let lane = g.nodes.get(&n.container?)?.sibling_order as usize;
+            let year = n.data.detail.parse().ok()?;
             Some(
                 TimelineItemSpec::new(n.id, lane, TimelinePosition::Point(year))
                     .with_tie_break(n.sibling_order),
@@ -89,27 +90,34 @@ pub(super) fn build() -> Diagram {
     let scope = LayoutScope::nodes(items.iter().map(|item| item.node));
     let options = TimelineOptions::default()
         .with_axis(TimelineAxis::Horizontal)
-        .with_lane_count(TRACKS.len())
+        .with_lanes(
+            [first, second, third, fourth].map(|id| TimelineLane::default().with_container(id)),
+        )
         .with_items(items)
         .with_column_gap(56.)
         .with_track_gap(22.)
         .with_lane_gap(14.)
         .with_lane_padding(CanvasSize::new(56., 48.))
         .with_min_lane_breadth(172.);
-    let result = layout(
+    let result = match layout(
         &g,
         &LayoutRequest::new(LayoutAlgorithm::Timeline(options)).with_scope(scope),
-    )
-    .expect("dated milestones");
-    for n in g.nodes.values_mut().filter(|n| n.is_container) {
-        let band = result.timeline_bands()[n.sibling_order as usize].rect;
-        n.pos = band.origin;
-        n.sizing = jellyflow::NodeSizing::fixed_size(band.size);
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("Could not lay out the research timeline: {error}");
+            return Diagram::new(g, CanvasProfile::workflow(), render);
+        }
+    };
+    for placed in result.nodes {
+        if let Some(node) = g.nodes.get_mut(&placed.node) {
+            node.pos = placed.pos;
+            if result.solved_containers.contains(&node.id) {
+                node.sizing = jellyflow::NodeSizing::fixed_size(placed.size);
+            }
+        }
     }
-    for p in result.nodes {
-        g.nodes.get_mut(&p.node).unwrap().pos = p.pos;
-    }
-    let axis = result.timeline.unwrap();
+    let axis = result.timeline;
     // The label offsets leave the diagonal corridor between tracks clear.
     for (from, to, text, progress, offset) in [
         (word, glove, "", 0.5, 0.),
@@ -127,8 +135,11 @@ pub(super) fn build() -> Diagram {
         (chain, tree, "", 0.5, 0.),
         (tree, models, "", 0.5, 0.),
     ] {
-        let mut link = wire(from, to, g.nodes[&from].data.accent);
-        if g.nodes[&from].container != g.nodes[&to].container {
+        let Some((source, target)) = g.nodes.get(&from).zip(g.nodes.get(&to)) else {
+            continue;
+        };
+        let mut link = wire(from, to, source.data.accent);
+        if source.container != target.container {
             link.route = EdgeRoute::arc(-0.14);
             link.data = link.data.with_dash(7., 4.).with_label_knockout(5.);
         }
@@ -164,14 +175,19 @@ pub(super) fn build() -> Diagram {
         g.add_edge(link);
     }
     let mut d = Diagram::new(g, CanvasProfile::workflow(), render);
-    let first = axis.lanes[0].rect;
-    d.timeline = Some(axis);
-    d.hud = Some(Hud::Scrubber);
+    if let Some(first) = axis
+        .as_ref()
+        .and_then(|axis| axis.lanes.first())
+        .map(|lane| lane.rect)
+    {
+        d.hud = Some(Hud::Scrubber);
+        d.decoration = Some(CanvasRect::new(
+            CanvasPoint::new(first.left(), first.top() - 68.),
+            CanvasSize::new(first.size.width, 68.),
+        ));
+    }
+    d.timeline = axis;
     d.adorn = Some(star);
-    d.decoration = Some(CanvasRect::new(
-        CanvasPoint::new(first.left(), first.top() - 68.),
-        CanvasSize::new(first.size.width, 68.),
-    ));
     d.filters = vec![
         ("All Eras", EmphasisMode::None),
         (
@@ -197,14 +213,18 @@ pub(super) fn epochs(p: &Painter, axis: &TimelineGeometry, f: &CanvasPaintContex
         return;
     }
     let z = f.zoom();
-    let first = axis.lanes[0].rect;
-    let last = axis.lanes.last().unwrap().rect;
-    let dividers =
-        [2012., 2015., 2018., 2022., 2026.].map(|year| axis.divider_before_time(year).unwrap());
+    let Some((first_lane, last_lane)) = axis.lanes.first().zip(axis.lanes.last()) else {
+        return;
+    };
+    let (first, last) = (first_lane.rect, last_lane.rect);
+    let dividers = [2012., 2015., 2018., 2022., 2026.].map(|year| axis.divider_before_time(year));
     for (i, (text, span)) in ERAS.iter().zip(dividers.windows(2)).enumerate() {
+        let [Some(left), Some(right)] = span else {
+            continue;
+        };
         let era = CanvasRect::new(
-            CanvasPoint::new(span[0], first.top() - 66.),
-            CanvasSize::new(span[1] - span[0], last.bottom() - first.top() + 66.),
+            CanvasPoint::new(*left, first.top() - 66.),
+            CanvasSize::new(right - left, last.bottom() - first.top() + 66.),
         );
         let Some(r) = f.canvas_rect_to_screen(era) else {
             continue;
@@ -257,7 +277,11 @@ fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, 
             },
             c,
         );
-        let (track, name) = n.data.title.split_once(": ").unwrap();
+        let (track, name) = n
+            .data
+            .title
+            .split_once(": ")
+            .unwrap_or(("Track", n.data.title));
         let text = p.layout_no_wrap(track.into(), FontId::proportional(16. * z), WHITE);
         let origin = strip.center() + vec2(-text.size().y, text.size().x) * 0.5;
         p.add(
@@ -293,7 +317,12 @@ fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, 
 }
 
 fn star(_: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut NodeAdornments<'_>) {
-    if s.graph().nodes[&ctx.item.id].kind != "breakthrough" {
+    if !s
+        .graph()
+        .nodes
+        .get(&ctx.item.id)
+        .is_some_and(|node| node.kind == "breakthrough")
+    {
         return;
     }
     let z = ctx.zoom;

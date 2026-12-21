@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jellyflow::{
-    CanvasPoint, CanvasRect, CanvasSize, CanvasView, GraphChange, GraphSource, NodeId, NodeSizing,
-    fit_container_rect, model::valid_origin,
+    CanvasPoint, CanvasRect, CanvasSize, CanvasView, GraphChange, GraphSource, NodeExtent,
+    NodeFacts, NodeId, NodeSizing, fit_container_rect, model::valid_origin,
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +14,7 @@ use crate::{GroupPadding, LayoutGeometry, LayoutResult};
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ContainerFitMode {
-    /// Fit tightly around visible members and padding.
+    /// Fit tightly around visible members and padding. Empty frames retain their existing size.
     #[default]
     Tight,
     /// Include the frame's authored bounds in the fit, preserving manually reserved room.
@@ -22,7 +22,8 @@ pub enum ContainerFitMode {
 }
 
 /// Controls frame fitting independently of placement.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct ContainerFitOptions {
     pub mode: ContainerFitMode,
@@ -75,6 +76,12 @@ impl ContainerFitGeometry {
         }
     }
 
+    /// Uses a layout's measurements, effective visibility, and collapsed header sizes.
+    #[must_use]
+    pub fn from_geometry(geometry: &LayoutGeometry) -> Self {
+        Self::new(geometry.nodes_only())
+    }
+
     /// Fits against the canonical sizes and effective visibility of a synchronized view.
     #[must_use]
     pub fn from_view<S: GraphSource + ?Sized>(source: &S, view: &CanvasView) -> Self {
@@ -112,6 +119,7 @@ impl ContainerFitGeometry {
                         ProposedNode {
                             pos: node.pos,
                             size: None,
+                            preserve_frame: false,
                         },
                     ))
                 })
@@ -132,7 +140,16 @@ impl ContainerFitGeometry {
         geometry.proposed = Some(
             moves
                 .iter()
-                .map(|&(id, pos)| (id, ProposedNode { pos, size: None }))
+                .map(|&(id, pos)| {
+                    (
+                        id,
+                        ProposedNode {
+                            pos,
+                            size: None,
+                            preserve_frame: false,
+                        },
+                    )
+                })
                 .collect(),
         );
         geometry.restore_pinned_moves = true;
@@ -147,8 +164,15 @@ impl ContainerFitGeometry {
         base_geometry: &LayoutGeometry,
         result: &LayoutResult,
     ) -> Self {
+        let mut base = base_geometry.nodes_only();
+        base.collapsed_containers.extend(
+            result
+                .collapsed_containers
+                .iter()
+                .map(|(&id, &size)| (id, size)),
+        );
         Self {
-            base: base_geometry.nodes_only(),
+            base,
             proposed: Some(result.proposed_nodes(source)),
             pinned_nodes: result.pinned_nodes.clone(),
             anchor_node: result.anchor_node,
@@ -165,9 +189,10 @@ impl ContainerFitGeometry {
 }
 
 /// Fits affected visible frames around their visible members, innermost first. Stationary members
-/// contribute their current bounds. Pinned frames contribute their authored bounds. Hidden frames
-/// carry visible member bounds through to their visible ancestors. Invalid member geometry skips
-/// fitting its frame and ancestors.
+/// contribute their current bounds. Pinned frames contribute their authored bounds. Visible
+/// collapsed frames contribute their header, or their expanded bounds when constrained to their
+/// parent. Hidden frames carry visible member bounds through to their visible ancestors.
+/// Invalid member geometry skips fitting its frame and ancestors.
 #[must_use]
 pub fn fit_containers<S: GraphSource + ?Sized>(
     source: &S,
@@ -224,6 +249,7 @@ pub fn fit_containers<S: GraphSource + ?Sized>(
 pub(crate) struct ProposedNode {
     pub pos: CanvasPoint,
     pub size: Option<CanvasSize>,
+    pub preserve_frame: bool,
 }
 
 pub(crate) type ProposedNodes = BTreeMap<NodeId, ProposedNode>;
@@ -254,6 +280,7 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
     let mut cards = Vec::new();
     source.for_each_node(&mut |node| {
         let visible = base.is_visible(&node);
+        let collapsed = base.is_container_collapsed(&node);
         if !node.is_container && (!visible || node.container.is_none()) {
             return;
         }
@@ -277,11 +304,12 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
                 let size = placed
                     .size
                     .filter(|_| {
-                        node.is_container
-                            || base
-                                .node_sizes
-                                .get(&node.id)
-                                .is_none_or(|size| !size.is_positive_finite())
+                        !collapsed
+                            && (node.is_container
+                                || base
+                                    .node_sizes
+                                    .get(&node.id)
+                                    .is_none_or(|size| !size.is_positive_finite()))
                     })
                     .unwrap_or(rect.size);
                 rect_at(pos, size, node.origin)
@@ -289,19 +317,31 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
             _ => current,
         };
         if node.is_container {
+            let contribution = |expanded: CanvasRect| {
+                let size = if node.extent == NodeExtent::Container {
+                    expanded.size
+                } else {
+                    base.collapsed_container_size(&node, expanded.size)
+                        .unwrap_or(expanded.size)
+                };
+                let rect = CanvasRect::new(expanded.origin, size);
+                rect.is_positive_finite().then_some(rect)
+            };
             frame_indices.insert(node.id, frames.len());
             frames.push(Frame {
                 id: node.id,
                 parent: node.container,
-                current,
-                proposed: rect,
+                current: current.and_then(contribution),
+                proposed: rect.and_then(contribution),
                 pos: node.pos,
                 sizing: node.sizing,
                 origin: node.origin,
                 visible,
+                collapsed,
                 pinned,
                 anchored,
                 dirty,
+                preserve_frame: placed.is_some_and(|placed| placed.preserve_frame),
                 members: MemberBounds::default(),
             });
         } else if let Some(parent) = node.container {
@@ -309,17 +349,31 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
         }
     });
 
-    for (parent, rect, dirty) in cards {
-        if let Some(&index) = frame_indices.get(&parent) {
-            frames[index].members.add(rect, dirty);
-        }
-    }
     let parents: Vec<_> = frames
         .iter()
         .map(|frame| frame.parent.and_then(|id| frame_indices.get(&id).copied()))
         .collect();
+    let order = children_first(&parents);
+    let mut blocked = vec![false; frames.len()];
+    if base.visible_nodes.is_none() {
+        for &index in order.iter().rev() {
+            blocked[index] = parents[index].is_some_and(|p| blocked[p] || frames[p].collapsed);
+        }
+    }
+    for (parent, rect, dirty) in cards {
+        if let Some(&index) = frame_indices.get(&parent)
+            && !blocked[index]
+            && (!frames[index].collapsed
+                || (base.visible_nodes.is_some() && !frames[index].visible))
+        {
+            frames[index].members.add(rect, dirty);
+        }
+    }
     let mut fitted = BTreeMap::new();
-    for index in children_first(&parents) {
+    for index in order {
+        if blocked[index] {
+            continue;
+        }
         let frame = &frames[index];
         let occupied = frame.members.invalid || frame.members.rect.is_some();
         let dirty = frame.dirty || frame.members.dirty;
@@ -327,6 +381,8 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
             frame.members.rect
         } else if frame.pinned {
             frame.current
+        } else if frame.collapsed || frame.preserve_frame {
+            frame.proposed
         } else if dirty && occupied {
             let fit = frame.fit(options);
             let rect = fit.as_ref().map(|(_, rect)| *rect);
@@ -339,6 +395,7 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
         };
         if (frame.visible || occupied)
             && let Some(parent) = parents[index]
+            && (!frames[parent].collapsed || !frames[parent].visible)
         {
             frames[parent].members.add(rect, dirty);
         }
@@ -355,9 +412,11 @@ struct Frame {
     sizing: NodeSizing,
     origin: (f32, f32),
     visible: bool,
+    collapsed: bool,
     pinned: bool,
     anchored: bool,
     dirty: bool,
+    preserve_frame: bool,
     members: MemberBounds,
 }
 
@@ -429,6 +488,80 @@ impl MemberBounds {
 
 fn padding_edges(padding: GroupPadding) -> [f32; 4] {
     [padding.left, padding.top, padding.right, padding.bottom]
+}
+
+/// Extend document moves with the descendants carried by each collapsed frame. An outer frame
+/// owns a nested translation, so a hidden descendant receives the shift only once.
+pub(crate) fn carry_collapsed_members<S: GraphSource + ?Sized>(
+    source: &S,
+    moves: &mut Vec<(NodeId, CanvasPoint)>,
+    collapsed: impl Fn(NodeId) -> bool,
+    hidden: impl Fn(&NodeFacts<'_>) -> bool,
+) -> Option<()> {
+    let owners: BTreeMap<_, _> = moves
+        .iter()
+        .copied()
+        .filter(|&(id, _)| collapsed(id))
+        .collect();
+    if owners.is_empty() {
+        return Some(());
+    }
+    let indexed = source.index_capabilities().container_children;
+    let mut children = HashMap::<_, Vec<_>>::new();
+    if !indexed {
+        source.for_each_node(&mut |node| {
+            if let Some(parent) = node.container {
+                children.entry(parent).or_default().push(node.id);
+            }
+        });
+    }
+    let mut carried = BTreeMap::new();
+    let mut pending = Vec::new();
+    let mut visited = HashSet::new();
+    for (&id, &pos) in &owners {
+        let owner = source.node(id)?;
+        let mut ancestor = owner.container;
+        let mut seen = HashSet::from([id]);
+        while let Some(parent) =
+            ancestor.filter(|parent| seen.insert(*parent) && !owners.contains_key(parent))
+        {
+            ancestor = source.node(parent).and_then(|node| node.container);
+        }
+        if ancestor.is_some() {
+            continue;
+        }
+
+        let delta_x = f64::from(pos.x) - f64::from(owner.pos.x);
+        let delta_y = f64::from(pos.y) - f64::from(owner.pos.y);
+        pending.push(id);
+        while let Some(child) = pending.pop() {
+            if !visited.insert(child) {
+                continue;
+            }
+            if indexed {
+                source.for_each_container_child(child, &mut |id| pending.push(id));
+            } else if let Some(children) = children.get(&child) {
+                pending.extend(children);
+            }
+            if child != id
+                && let Some(node) = source.node(child)
+                && hidden(&node)
+            {
+                let pos = checked_point(
+                    f64::from(node.pos.x) + delta_x,
+                    f64::from(node.pos.y) + delta_y,
+                )?;
+                carried.insert(child, (pos, node.pos));
+            }
+        }
+    }
+    moves.retain(|(id, _)| !carried.contains_key(id));
+    moves.extend(
+        carried
+            .into_iter()
+            .filter_map(|(id, (pos, previous))| (pos != previous).then_some((id, pos))),
+    );
+    Some(())
 }
 
 pub(crate) fn children_first(parents: &[Option<usize>]) -> Vec<usize> {

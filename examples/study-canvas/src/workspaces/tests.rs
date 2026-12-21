@@ -26,7 +26,7 @@ pub(crate) fn assert_drag_before_return(
         .unwrap();
     engine.apply_reveal(store, &plan, None);
     let mut stops = RevealReturnStack::default();
-    stops.push(plan.restore);
+    stops.push(plan.restore, ());
     assert_ne!(engine.viewport(), before);
     let frame = engine.begin_frame(store, size);
     engine.finish_frame(store, frame, []);
@@ -85,16 +85,17 @@ pub(crate) fn assert_drag_before_return(
         assert_eq!(stops.len(), 1);
     }
     assert!(escape(&engine));
-    stops
-        .pop_and_restore(
-            store,
-            &mut engine,
-            &tree::policy(),
-            &mut LayoutScratch::default(),
-            None,
-        )
-        .unwrap()
-        .unwrap();
+    pop_reveal_return_compacted(
+        &mut stops,
+        store,
+        &mut engine,
+        &tree::policy(),
+        &mut LayoutScratch::default(),
+        CompactionOptions::new(false),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert!(stops.is_empty());
     assert_eq!(engine.viewport(), before);
 }
@@ -138,9 +139,13 @@ fn reference_graphs_validate_and_fit_at_full_lod() {
 #[test]
 fn routed_labels_clear_cards_and_each_other_at_initial_fit() {
     for kind in [KnowledgeGraph, ArgumentFlow, GenealogyTimeline] {
-        let graph = kind.build(measure).graph;
+        let scene = kind.build(measure);
+        let graph = scene.graph;
         let screen = jellyflow::ViewSize::new(1480., 780.);
         let mut engine = jellyflow::CanvasEngine::new(kind.profile());
+        if !scene.derived_routes.is_empty() {
+            engine.set_derived_edge_routes(&graph, scene.derived_routes);
+        }
         engine.fit_view(&graph, screen, 36., None);
         let mount = engine.begin_frame(&graph, screen);
         let frame = engine.finish_frame(&graph, mount, []);
@@ -229,7 +234,7 @@ fn revealing_a_folded_leaf_and_returning_preserves_zoom_selection_and_history() 
     )
     .unwrap()
     .unwrap();
-    let mut history = RevealHistory::default();
+    let mut history = RevealReturnStack::new();
     history.push(plan.restore, Some(branch));
     let safe = engine
         .safe_viewport_rect(size)
@@ -241,12 +246,17 @@ fn revealing_a_folded_leaf_and_returning_preserves_zoom_selection_and_history() 
     assert!(engine.view().selection().nodes.contains(&branch));
     engine.select_node(&store, Some(leaf));
     assert_eq!(
-        history.restore(
+        pop_reveal_return_compacted(
+            &mut history,
             &store,
             &mut engine,
             &tree::policy(),
-            tree::compaction(false)
-        ),
+            &mut LayoutScratch::default(),
+            tree::compaction(false),
+            None,
+        )
+        .unwrap()
+        .map(|(_, review)| review),
         Some(Some(branch))
     );
     assert!(engine.view().selection().nodes.contains(&branch));
@@ -257,16 +267,25 @@ fn revealing_a_folded_leaf_and_returning_preserves_zoom_selection_and_history() 
 }
 
 #[test]
-fn shoal_persists_solved_pill_centers_clear_of_cards_and_other_pills() {
-    let g = argument::build(measure).graph;
+fn shoal_derives_solved_pill_centers_clear_of_cards_and_other_pills() {
+    let scene = argument::build(measure);
+    let g = scene.graph;
+    let derived: std::collections::BTreeMap<_, _> = scene
+        .derived_routes
+        .into_iter()
+        .map(|route| (route.edge, route))
+        .collect();
     let mut placed = vec![];
     assert_eq!(g.nodes.values().filter(|n| n.is_container).count(), 2);
     for edge in g.edges.values() {
         let label = edge.label.as_deref().unwrap();
+        assert!(matches!(edge.route, EdgeRoute::SmoothStep { .. }));
+        assert_eq!(edge.label_placement, EdgeLabelPlacement::Auto);
         let s = measure(label);
-        let EdgeLabelPlacement::CanvasPoint(pos) = edge.label_placement else {
-            panic!("missing center for {label}")
-        };
+        let pos = derived
+            .get(&edge.id)
+            .and_then(|route| route.label_center)
+            .unwrap_or_else(|| panic!("missing derived label center for {label}"));
         let r = rect(
             pos.x - s.width / 2.,
             pos.y - s.height / 2.,
@@ -717,7 +736,7 @@ fn scrubber_steps_pan_to_era_and_stop_ticking() {
         let index = timeline::next(era, right);
         era = Some(index);
         let before = engine.viewport();
-        let target = axis.center(index);
+        let target = axis.center(index).unwrap();
         engine.center_on_with_insets(
             SCREEN,
             target,

@@ -33,20 +33,21 @@ use gpui_kit::{
 #[cfg(test)]
 use jellyflow::Graph;
 use jellyflow::{
-    ApplyOutcome, CanvasEvent, CanvasPoint, ContextMenuRequest, DocumentKey, DropIntent, EdgeId,
-    EdgeKind, EdgeRoute, EditSession, EmphasisMode, GraphChange, GraphRevisions, GraphSource, Node,
-    NodeId, NodeLod, ToolMode, ViewportTransition,
+    ApplyOutcome, CanvasEvent, CanvasPoint, ContextMenuRequest, DocumentKey, DocumentStamp,
+    DropIntent, EdgeId, EdgeKind, EdgeRoute, EditSession, EmphasisMode, ExternalDragPayload,
+    GraphChange, GraphSource, Node, NodeId, NodeLod, RevealReturnStack, ToolMode,
+    ViewportTransition,
 };
 use jellyflow_gpui_kit::{
-    ExternalDragPayload, FlowCanvas, FlowCanvasEvent, GridStyle, MiniMapNodeStyle,
-    edge_label_renderer, edge_style_resolver, minimap_style_resolver, node_hover_chrome_renderer,
+    FlowCanvas, FlowCanvasEvent, GridStyle, MiniMapNodeStyle, edge_label_renderer,
+    edge_style_resolver, minimap_style_resolver, node_hover_chrome_renderer,
     selection_overlay_renderer,
 };
 use jellyflow_layout::{EdgeRouteRequest, LayoutGeometry, LayoutScratch, route_edges};
 use jellyflow_mindmap::{
     CollectorTarget, CompactionOptions, MindmapCommand, PendingNodeSpec, SiblingPosition,
-    plan_ghost_slot, plan_mindmap_command, reveal_node_compacted_with_options,
-    sync_and_animate_from_snapshot, sync_fold_compaction,
+    plan_ghost_slot, plan_mindmap_command, pop_reveal_return_compacted,
+    reveal_node_compacted_with_options, sync_and_animate_from_snapshot, sync_fold_compaction,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -60,8 +61,7 @@ use crate::model::{
 };
 use crate::model::{Occurrences, PendingExcerpt};
 use crate::workspaces::{
-    Research, RevealHistory, WorkspaceKind, begin_peek_with_layout, end_peek_with_layout,
-    peek_options, tabular,
+    Research, WorkspaceKind, begin_peek_with_layout, end_peek_with_layout, peek_options, tabular,
 };
 #[cfg(test)]
 use jellyflow::RevealOptions;
@@ -89,11 +89,12 @@ pub struct StudyCanvasWorkspace {
     pinned_collector: Option<CollectorTarget>,
     pending_drag: Rc<RefCell<Option<PendingExcerpt>>>,
     occurrences: Occurrences<usize>,
-    indexed_passages: (DocumentKey, Option<GraphRevisions>),
+    indexed_passages: DocumentStamp,
     passage: Option<usize>,
     chooser: Option<usize>,
     reader_scroll: gpui_kit::ScrollHandle,
-    returns: RevealHistory<ReaderState>,
+    returns: RevealReturnStack<ReaderState>,
+    selection_epoch: u64,
     reveal_selection: Option<jellyflow::Selection>,
     peek: Option<navigation::Peek>,
     revealed: Rc<std::cell::Cell<Option<NodeId>>>,
@@ -160,7 +161,7 @@ impl StudyCanvasWorkspace {
                 move |node_id, window, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         this.canvas.update(cx, |c, cx| {
-                            c.toggle_collapse(node_id, window, cx);
+                            c.toggle_view_collapsed(node_id, window, cx);
                         });
                         this.status_banner =
                             "Toggled branch collapse from card badge — cross-links proxy onto ancestor."
@@ -429,7 +430,7 @@ impl StudyCanvasWorkspace {
             kind,
             research,
             occurrences: Occurrences::index(store.read(cx).graph(), &passages),
-            indexed_passages: (store.read(cx).document_key(), store.read(cx).revisions()),
+            indexed_passages: DocumentStamp::of(store.read(cx)),
             store,
             canvas,
             passages,
@@ -438,7 +439,8 @@ impl StudyCanvasWorkspace {
             passage: None,
             chooser: None,
             reader_scroll: Default::default(),
-            returns: RevealHistory::default(),
+            returns: RevealReturnStack::new(),
+            selection_epoch: 0,
             reveal_selection: None,
             peek: None,
             revealed,

@@ -1,5 +1,7 @@
 //! Shared canvas presets and behavior settings.
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     CanvasRect, CanvasSize, ChildDropZoneMode, DropMergeMode, DropPolicy, EdgeKind, HandlePosition,
     InputBindings, InputPreset, PanInertia, RenderLayoutOptions, ViewInsets, ViewPoint, ViewSize,
@@ -181,6 +183,44 @@ pub enum NodeConnectAnchorMode {
     PinHandleSide,
 }
 
+/// How node perimeter connect handles choose which sides are eligible based on each node's
+/// topological role (free whiteboard card vs. mindmap branch node).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum NodeConnectHandleRolePolicy {
+    /// Expose `node_connect_handle_sides` on every eligible foreground node.
+    #[default]
+    AllNodes,
+    /// Hybrid whiteboard + mindmap mode: free cards expose all configured sides, while mindmap
+    /// branch nodes automatically omit their incoming parent-attachment side and outward
+    /// growth/fold side so connect handles never collide with branch trunks or `+/-` adornments.
+    AvoidBranchAxes,
+    /// Pure mindmap restraint: only free (non-branch) nodes expose perimeter connect handles;
+    /// mindmap branch nodes rely on toolbar or `ToolMode::Connect` for cross-links.
+    FreeNodesOnly,
+}
+
+/// When eligible perimeter connect handles appear around a card.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum NodeConnectHandleVisibility {
+    /// Show all eligible sides on the hovered card or single-selected card.
+    #[default]
+    HoveredOrSelected,
+    /// Show all eligible sides on the single-selected card only (zero hover noise while moving
+    /// across dense maps).
+    SelectedOnly,
+    /// Proximity mode: illuminate only the single eligible side nearest to the pointer while
+    /// hovering or approaching the hovered/single-selected card.
+    NearestSideOnHover,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct ConnectionPolicy {
@@ -194,6 +234,8 @@ pub struct ConnectionPolicy {
     pub empty_wire_drop: EmptyWireDropPolicy,
     pub show_node_connect_handles: bool,
     pub node_connect_handle_sides: SideMask,
+    pub node_connect_handle_role_policy: NodeConnectHandleRolePolicy,
+    pub node_connect_handle_visibility: NodeConnectHandleVisibility,
     pub node_connect_handle_offset_px: f32,
     pub node_connect_handle_radius_px: f32,
     pub node_connect_handle_hit_radius_px: f32,
@@ -203,6 +245,24 @@ impl ConnectionPolicy {
     #[must_use]
     pub const fn with_node_connect_anchor_mode(mut self, mode: NodeConnectAnchorMode) -> Self {
         self.node_connect_anchor_mode = mode;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_node_connect_handle_role_policy(
+        mut self,
+        policy: NodeConnectHandleRolePolicy,
+    ) -> Self {
+        self.node_connect_handle_role_policy = policy;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_node_connect_handle_visibility(
+        mut self,
+        visibility: NodeConnectHandleVisibility,
+    ) -> Self {
+        self.node_connect_handle_visibility = visibility;
         self
     }
 
@@ -273,6 +333,8 @@ impl Default for ConnectionPolicy {
             empty_wire_drop: EmptyWireDropPolicy::EmitWireDrop,
             show_node_connect_handles: false,
             node_connect_handle_sides: SideMask::ALL,
+            node_connect_handle_role_policy: NodeConnectHandleRolePolicy::AllNodes,
+            node_connect_handle_visibility: NodeConnectHandleVisibility::HoveredOrSelected,
             node_connect_handle_offset_px: 16.0,
             node_connect_handle_radius_px: 4.0,
             node_connect_handle_hit_radius_px: 8.0,
@@ -291,12 +353,53 @@ pub enum TextDragPolicy {
     SelectWithModifier,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Default size of a folded container header in canvas units.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CollapsedContainerSizing {
+    HeaderHeight { height: f32 },
+    Fixed { width: f32, height: f32 },
+}
+
+impl Default for CollapsedContainerSizing {
+    fn default() -> Self {
+        Self::HeaderHeight {
+            height: Self::FALLBACK,
+        }
+    }
+}
+
+impl CollapsedContainerSizing {
+    const FALLBACK: f32 = 44.0;
+
+    pub(crate) fn resolve(self, expanded: CanvasSize) -> CanvasSize {
+        let dimension = |value: f32| {
+            if value.is_finite() && value > 0.0 {
+                value
+            } else {
+                Self::FALLBACK
+            }
+        };
+        match self {
+            Self::HeaderHeight { height } => CanvasSize::new(expanded.width, dimension(height)),
+            Self::Fixed { width, height } => CanvasSize::new(dimension(width), dimension(height)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(default)]
 pub struct SceneSettings {
     pub structural_connectors: crate::StructuralConnectorMode,
+    pub collapsed_container_sizing: CollapsedContainerSizing,
     pub compact_zoom: Option<f32>,
     pub overview_zoom: Option<f32>,
+    pub compact_min_extent_px: Option<f32>,
+    pub overview_min_extent_px: Option<f32>,
+    pub zoom_measurement_policy: crate::scene::ZoomMeasurementPolicy,
+    pub edge_lod_policy: EdgeLodPolicy,
     /// Half-width of the zoom deadband around each semantic LOD threshold.
     pub lod_hysteresis: f32,
     pub keep_selected_full_lod: bool,
@@ -315,6 +418,7 @@ pub struct SceneSettings {
     pub include_unlabeled_edge_labels: bool,
     pub show_resize_handles: bool,
     pub show_bend_handles: bool,
+    pub draggable_edge_labels: bool,
     pub show_reconnect_knobs: bool,
 }
 
@@ -322,8 +426,13 @@ impl Default for SceneSettings {
     fn default() -> Self {
         Self {
             structural_connectors: crate::StructuralConnectorMode::ExplicitEdges,
+            collapsed_container_sizing: CollapsedContainerSizing::default(),
             compact_zoom: None,
             overview_zoom: None,
+            compact_min_extent_px: None,
+            overview_min_extent_px: None,
+            zoom_measurement_policy: crate::scene::ZoomMeasurementPolicy::default(),
+            edge_lod_policy: EdgeLodPolicy::default(),
             lod_hysteresis: 0.0,
             keep_selected_full_lod: false,
             overscan_px: 128.0,
@@ -340,6 +449,7 @@ impl Default for SceneSettings {
             include_unlabeled_edge_labels: false,
             show_resize_handles: true,
             show_bend_handles: true,
+            draggable_edge_labels: true,
             show_reconnect_knobs: true,
         }
     }
@@ -347,12 +457,32 @@ impl Default for SceneSettings {
 
 impl SceneSettings {
     #[must_use]
+    pub const fn with_node_min_extent_px(
+        mut self,
+        compact: Option<f32>,
+        overview: Option<f32>,
+    ) -> Self {
+        self.compact_min_extent_px = compact;
+        self.overview_min_extent_px = overview;
+        self
+    }
+
+    #[must_use]
+    pub fn resolve_lod(&self, zoom: f32) -> crate::NodeLod {
+        self.layout_options(ViewSize::default()).resolve_lod(zoom)
+    }
+
+    #[must_use]
     pub fn layout_options(self, viewport_size: ViewSize) -> RenderLayoutOptions {
         RenderLayoutOptions {
             viewport_size,
             cull_margin_px: self.overscan_px,
             compact_zoom_threshold: self.compact_zoom,
             overview_zoom_threshold: self.overview_zoom,
+            compact_min_extent_px: self.compact_min_extent_px,
+            overview_min_extent_px: self.overview_min_extent_px,
+            zoom_measurement_policy: self.zoom_measurement_policy,
+            edge_lod_policy: self.edge_lod_policy,
             lod_hysteresis: self.lod_hysteresis,
             keep_selected_full_lod: self.keep_selected_full_lod,
             include_unmeasured_offscreen: self.include_unmeasured_offscreen,
@@ -365,6 +495,55 @@ impl SceneSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum EdgeLodPolicy {
+    #[default]
+    Full,
+    SimplifyBelow {
+        simplify_zoom: f32,
+        hide_markers_below: f32,
+        hide_labels_below: f32,
+        fade_non_selected_below: f32,
+    },
+}
+
+impl EdgeLodPolicy {
+    #[must_use]
+    pub const fn adaptive() -> Self {
+        Self::SimplifyBelow {
+            simplify_zoom: 0.35,
+            hide_markers_below: 0.45,
+            hide_labels_below: 0.55,
+            fade_non_selected_below: 0.25,
+        }
+    }
+
+    pub(crate) fn hides_labels(self, zoom: f32) -> bool {
+        matches!(self, Self::SimplifyBelow { hide_labels_below, .. } if zoom < hide_labels_below)
+    }
+}
+
+/// Placement of a graph clipboard paste.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum PastePlacement {
+    StepOffset(crate::CanvasPoint),
+    AtPointerOrViewportCenter,
+}
+
+impl Default for PastePlacement {
+    fn default() -> Self {
+        Self::StepOffset(crate::DEFAULT_PASTE_OFFSET)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub struct InteractionSettings {
+    pub paste_placement: PastePlacement,
+}
+
 /// The complete input, camera, interaction, and scene policy for one canvas.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -375,6 +554,7 @@ pub struct CanvasProfile {
     pub connection: ConnectionPolicy,
     pub drop: DropPolicy,
     pub text: TextDragPolicy,
+    pub interaction: InteractionSettings,
     pub scene: SceneSettings,
 }
 
@@ -410,6 +590,7 @@ impl CanvasProfile {
                 ..DropPolicy::default()
             },
             text: TextDragPolicy::DragCardUnlessEditing,
+            interaction: InteractionSettings::default(),
             scene: SceneSettings::default(),
         }
     }
@@ -431,6 +612,10 @@ impl CanvasProfile {
         profile.gestures.carry_branch_subtree = true;
         profile.gestures.alt_disables_drag_carry = false;
         profile.gestures.structural_edge_delete_detaches_branch = true;
+        profile.connection.node_connect_handle_role_policy =
+            NodeConnectHandleRolePolicy::AvoidBranchAxes;
+        profile.connection.node_connect_handle_visibility =
+            NodeConnectHandleVisibility::NearestSideOnHover;
         profile.drop.merge_mode = DropMergeMode::Disabled;
         profile.drop.orientation = crate::BranchLayoutMode::Bilateral;
         profile.drop.emit_blank_canvas_drop_request = true;

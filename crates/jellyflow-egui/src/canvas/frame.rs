@@ -4,6 +4,7 @@ use super::{
     cards::CardRenderer,
     overlays::{OverlayPainter, paint_drag_ghost},
 };
+use crate::MiniMapOverlayPainter;
 
 impl FlowCanvasState {
     /// Run after applying host-side document or camera changes following [`Self::show`].
@@ -69,9 +70,11 @@ impl FlowCanvasState {
         ui: &mut Ui,
         target: &mut T,
         callbacks: &mut FlowCanvasCallbacks<'_, T>,
+        minimap_overlay: Option<&mut MiniMapOverlayPainter<'_, T>>,
     ) -> FlowCanvasResponse {
         let available = ui.available_size().max(Vec2::splat(1.0));
         let (rect, response) = ui.allocate_exact_size(available, Sense::focusable_noninteractive());
+        self.canvas_id = Some(response.id);
         if rect.is_finite() && rect.is_positive() {
             self.last_viewport_rect = Some(rect);
         }
@@ -104,6 +107,12 @@ impl FlowCanvasState {
         let viewport_settled =
             self.reconcile_viewport_settle(projection.size(), input.now, input.viewport_debounced);
         let viewport_moving = self.is_viewport_moving();
+        let motion_kind = if self.engine.is_viewport_moving() {
+            self.engine.viewport_motion_kind()
+        } else {
+            self.settle.viewport_motion_kind()
+        };
+        let settled_zoom = self.settle.settled_zoom();
 
         let mut mount = self.engine.begin_frame(target, projection.size());
         let projection = Projection {
@@ -115,6 +124,8 @@ impl FlowCanvasState {
             presentation: &mount.presentation,
             projection,
             is_viewport_moving: viewport_moving,
+            motion_kind,
+            settled_zoom,
             suppress_text: input.suppress_text,
             canvas_id,
         };
@@ -151,6 +162,8 @@ impl FlowCanvasState {
             presentation: &mount.presentation,
             projection,
             is_viewport_moving: viewport_moving,
+            motion_kind,
+            settled_zoom,
             suppress_text: input.suppress_text,
             canvas_id,
         };
@@ -159,31 +172,33 @@ impl FlowCanvasState {
         let painter = ui.painter_at(rect);
         let lod = mount.lod;
         let hits = RefCell::new(jellyflow::FrameHits::default());
-        let paint_layer =
-            |callbacks: &mut FlowCanvasCallbacks<'_, T>, layer, frame: Option<&FramePlan>| {
-                if let Some(paint) = &mut callbacks.paint_layer {
-                    paint(
-                        &painter,
-                        target,
-                        &CanvasPaintContext {
-                            layer,
-                            frame,
-                            hits: &hits,
-                            host_part_min_hit_size: self.appearance.host_part_min_hit_size,
-                            clip: painter.clip_rect(),
-                            rect,
-                            viewport: projection.viewport,
-                            viewport_size: projection.size(),
-                            lod,
-                            visible_canvas: projection
-                                .local_rect(rect)
-                                .to_canvas_rect(projection.viewport),
-                        },
-                    );
-                }
-            };
+        let paint_layer = |callbacks: &mut FlowCanvasCallbacks<'_, T>,
+                           layer,
+                           projection: Projection,
+                           frame: &FramePlan| {
+            if let Some(paint) = &mut callbacks.paint_layer {
+                paint(
+                    &painter,
+                    target,
+                    &CanvasPaintContext {
+                        layer,
+                        frame,
+                        hits: &hits,
+                        host_part_min_hit_size: self.appearance.host_part_min_hit_size,
+                        clip: painter.clip_rect(),
+                        rect,
+                        viewport: projection.viewport,
+                        viewport_size: projection.size(),
+                        lod,
+                        visible_canvas: projection
+                            .local_rect(rect)
+                            .to_canvas_rect(projection.viewport),
+                    },
+                );
+            }
+        };
         paint::background(&painter, projection, self.appearance);
-        paint_layer(callbacks, CanvasPaintLayer::BehindBackdrop, None);
+        let behind_backdrop_slot = painter.add(Shape::Noop);
         for item in &mount.backdrop_nodes {
             measurements.extend(card_painter.render(
                 ui,
@@ -209,6 +224,22 @@ impl FlowCanvasState {
             rect,
             viewport: frame.viewport,
         };
+        self.visible_node_ids = frame
+            .backdrop_nodes
+            .iter()
+            .chain(&frame.foreground_nodes)
+            .map(|item| item.id)
+            .collect();
+        let first_behind = painter
+            .ctx()
+            .graphics_mut(|graphics| graphics.entry(painter.layer_id()).next_idx());
+        paint_layer(
+            callbacks,
+            CanvasPaintLayer::BehindBackdrop,
+            projection,
+            &frame,
+        );
+        insert_backdrop_art(&painter, behind_backdrop_slot, first_behind);
         let edge_painter = EdgePainter {
             projection,
             clip: painter.clip_rect(),
@@ -219,7 +250,12 @@ impl FlowCanvasState {
         let first_art = painter
             .ctx()
             .graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
-        paint_layer(callbacks, CanvasPaintLayer::AboveBackdrop, Some(&frame));
+        paint_layer(
+            callbacks,
+            CanvasPaintLayer::AboveBackdrop,
+            projection,
+            &frame,
+        );
         let (backdrop, foreground) = cards::adornments(
             target,
             &frame,
@@ -240,11 +276,17 @@ impl FlowCanvasState {
             edge_action: &mut self.edge_action,
             label_min_hit_size: self.appearance.edge_label_min_hit_size,
             bend_handle_radius: self.appearance.chrome.bend_handle_radius,
+            overlay_margin_px: self.appearance.overlay_margin_px,
             widgets: &mut widgets,
         };
         let (label_bounds, attach_rect) =
             overlays.paint_edge_labels(target, &frame, callbacks, &mut hits.borrow_mut());
-        paint_layer(callbacks, CanvasPaintLayer::AboveForeground, Some(&frame));
+        paint_layer(
+            callbacks,
+            CanvasPaintLayer::AboveForeground,
+            projection,
+            &frame,
+        );
         let published = overlays
             .engine
             .publish_frame_hits(&mut frame, hits.into_inner());
@@ -280,7 +322,6 @@ impl FlowCanvasState {
             self.appearance,
             &frame,
             hovered,
-            overlays.engine.profile().connection,
             || {
                 paint::drop_preview(
                     &painter,
@@ -303,7 +344,14 @@ impl FlowCanvasState {
         }
 
         self.input.finish_frame(widgets);
-        self.paint_minimap(&painter, target, &frame, projection, callbacks);
+        self.paint_minimap(
+            &painter,
+            target,
+            &frame,
+            projection,
+            callbacks,
+            minimap_overlay,
+        );
         if let (Some(payload), Some(pos)) = (self.active_external_drag(), input.hover_pos)
             && !matches!(
                 self.hovered_part,
@@ -321,13 +369,7 @@ impl FlowCanvasState {
             projection,
             self.engine.view(),
         );
-        let cursor = if matches!(hovered, HitTarget::Connect(..))
-            && !frame.presentation.has_active_gesture()
-        {
-            jellyflow::CursorHint::Crosshair
-        } else {
-            input.cursor.unwrap_or(frame.presentation.cursor)
-        };
+        let cursor = input.cursor.unwrap_or(frame.presentation.cursor);
         if self.engine.captured_button().is_some()
             || self.active_external_drag().is_some()
             || (response.contains_pointer()
@@ -356,6 +398,7 @@ impl FlowCanvasState {
         });
         let mut paste_requests = input.paste_requests.into_iter();
         FlowCanvasResponse {
+            stats: frame.stats,
             response,
             events: input.events,
             changed: input.changed,
@@ -395,13 +438,33 @@ impl egui::Plugin for BackdropOrder {
 
     fn output_hook(&mut self, _: &egui::Context, output: &mut egui::FullOutput) {
         let shapes = &mut output.shapes;
+        let mut insertions = Vec::new();
         for i in 0..shapes.len() {
             if let Shape::Callback(marker) = &shapes[i].shape
                 && let Some(&BackdropRange { offset, count }) = marker.callback.downcast_ref()
             {
                 shapes[i].shape = Shape::Noop;
-                shapes[i..i + offset + count].rotate_right(count);
+                if let Some(range) =
+                    shapes.get_mut(i..i.saturating_add(offset).saturating_add(count))
+                {
+                    debug_assert_eq!(range.len(), offset + count);
+                    // Extract every source before moving any slot. Two delayed layers may span
+                    // each other's destination slots on the same paint list.
+                    let art: Vec<_> = range[offset..]
+                        .iter_mut()
+                        .map(|entry| {
+                            std::mem::replace(
+                                entry,
+                                egui::epaint::ClippedShape::new(Rect::NOTHING, Shape::Noop),
+                            )
+                        })
+                        .collect();
+                    insertions.push((i, art));
+                }
             }
+        }
+        for (slot, art) in insertions.into_iter().rev() {
+            shapes.splice(slot..=slot, art);
         }
     }
 }
@@ -455,5 +518,68 @@ fn insert_backdrop_art(
                 callback: std::sync::Arc::new(range),
             }),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{FullOutput, PaintCallback, Plugin, epaint::ClippedShape};
+    use std::sync::Arc;
+
+    fn marker(offset: usize, count: usize) -> ClippedShape {
+        ClippedShape::new(
+            Rect::EVERYTHING,
+            Shape::Callback(PaintCallback {
+                rect: Rect::EVERYTHING,
+                callback: Arc::new(BackdropRange { offset, count }),
+            }),
+        )
+    }
+
+    fn circle(color: Color32, inset: f32) -> ClippedShape {
+        ClippedShape::new(
+            Rect::from_min_size(Pos2::ZERO, Vec2::splat(160.)).shrink(inset),
+            Shape::circle_filled(Pos2::ZERO, 4., color),
+        )
+    }
+
+    #[test]
+    fn pruned_backdrop_output_and_overflowing_offsets_are_safe() {
+        for (offset, count) in [(2, 1), (usize::MAX, 2), (1, usize::MAX)] {
+            let mut output = FullOutput {
+                shapes: vec![marker(offset, count), circle(Color32::BLUE, 0.)],
+                ..FullOutput::default()
+            };
+            let card = output.shapes[1].clone();
+            BackdropOrder.output_hook(&egui::Context::default(), &mut output);
+            assert_eq!(output.shapes[0].shape, Shape::Noop);
+            assert_eq!(output.shapes[1], card);
+        }
+    }
+
+    #[test]
+    fn delayed_layers_keep_their_own_clip_and_order_when_ranges_overlap() {
+        let a = circle(Color32::RED, 0.);
+        let b = circle(Color32::GREEN, 20.);
+        let cards = [circle(Color32::BLUE, 0.), circle(Color32::GOLD, 0.)];
+        let mut output = FullOutput {
+            shapes: vec![
+                marker(4, 1),
+                cards[0].clone(),
+                marker(3, 1),
+                cards[1].clone(),
+                a.clone(),
+                b.clone(),
+            ],
+            ..FullOutput::default()
+        };
+        BackdropOrder.output_hook(&egui::Context::default(), &mut output);
+        let ink: Vec<_> = output
+            .shapes
+            .into_iter()
+            .filter(|shape| shape.shape != Shape::Noop)
+            .collect();
+        assert_eq!(ink, [a, cards[0].clone(), b, cards[1].clone()]);
     }
 }

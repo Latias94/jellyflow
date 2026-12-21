@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use rustc_hash::FxHashSet;
 
 use crate::model::{EdgeKind, EdgeMarkerKind};
+use crate::profile::EdgeLodPolicy;
 use crate::view::{
     LiveGeometry, NodeEmphasis, has_visual_override, shared_edge_translation, visual_node_ids,
 };
@@ -31,6 +32,7 @@ impl CanvasView {
             presentation,
             &scene_edges,
             view_rect.to_canvas_rect(self.viewport),
+            EdgeLodPolicy::Full,
         )
     }
 
@@ -44,7 +46,14 @@ impl CanvasView {
     ) -> EdgePaintPlan {
         self.resolve_dirty_edge_ids(source, edges.iter().copied());
         let live = self.live_geometry(source, presentation);
-        self.paint_edges(&live, source, presentation, edges, None)
+        self.paint_edges(
+            &live,
+            source,
+            presentation,
+            edges,
+            None,
+            EdgeLodPolicy::Full,
+        )
     }
 
     pub(super) fn paint_edges<S: GraphSource + ?Sized>(
@@ -54,6 +63,7 @@ impl CanvasView {
         presentation: &InteractionPresentation,
         edges: &[EdgeId],
         bounds: Option<CanvasRect>,
+        lod_policy: EdgeLodPolicy,
     ) -> EdgePaintPlan {
         let emphasis_reach = self.cached_emphasis(source);
         let mut plan = EdgePaintPlan::default();
@@ -137,6 +147,11 @@ impl CanvasView {
             };
             let selected = self.selection.edges.contains(&edge);
             let hovered = presentation.hovered_edge == Some(edge);
+            let (simplified_lod, hide_markers, lod_opacity) = edge_lod(
+                lod_policy,
+                self.viewport.zoom,
+                selected || hovered || keeps_edge_detail(presentation, edge),
+            );
             let emphasis = emphasis_reach
                 .as_ref()
                 .map_or(NodeEmphasis::Normal, |r| r.edge_emphasis(edge));
@@ -163,6 +178,9 @@ impl CanvasView {
                 proxied,
                 selected,
                 hovered,
+                simplified_lod,
+                hide_markers,
+                lod_opacity,
                 emphasis,
                 source_marker: facts.source_marker,
                 target_marker: facts.target_marker,
@@ -211,8 +229,17 @@ impl CanvasView {
                 let (branch_depth, root_branch) = self.branch_metadata(child);
                 let selected = self.selection.structural_branches.contains(&child);
                 let hovered = presentation.hovered_structural_branch == Some(child);
+                let (simplified_lod, hide_markers, lod_opacity) =
+                    edge_lod(lod_policy, self.viewport.zoom, selected || hovered);
                 let emphasis = emphasis_reach.as_ref().map_or(NodeEmphasis::Normal, |r| {
-                    if !matches!(self.emphasis_mode(),crate::EmphasisMode::Custom{edges,..} if !edges.is_empty()) && r.nodes.contains(&parent) && r.nodes.contains(&child) {
+                    if !matches!(
+                        self.emphasis_mode(),
+                        crate::EmphasisMode::Custom { edges, .. }
+                            | crate::EmphasisMode::CustomWithPrimary { edges, .. }
+                            if !edges.is_empty()
+                    ) && r.nodes.contains(&parent)
+                        && r.nodes.contains(&child)
+                    {
                         NodeEmphasis::Highlighted
                     } else {
                         NodeEmphasis::Dimmed
@@ -231,6 +258,9 @@ impl CanvasView {
                     root_branch,
                     selected,
                     hovered,
+                    simplified_lod,
+                    hide_markers,
+                    lod_opacity,
                     emphasis,
                     proxied: false,
                     source_marker: EdgeMarkerKind::None,
@@ -322,6 +352,14 @@ impl CanvasView {
         let eff_src = self.visible_endpoint_or_proxy(edge.source)?;
         let eff_dst = self.visible_endpoint_or_proxy(edge.target)?;
         let translation = |nid| {
+            if let Some(rect) = presentation
+                .group_resize
+                .as_ref()
+                .and_then(|group| group.nodes.get(&nid))
+            {
+                let old = self.node_rect(source, nid)?;
+                return (old.size == rect.size).then_some(rect.origin - old.origin);
+            }
             if presentation.resizing_node.is_some_and(|r| r.node == nid)
                 || presentation.node_size_overrides.contains_key(&nid)
             {
@@ -346,6 +384,7 @@ impl CanvasView {
             source,
             edge,
             bend.map(|b| b.route),
+            bend.is_none(),
             |nid| self.effective_node_rect(nid, presentation),
             translation,
         )
@@ -386,4 +425,34 @@ pub(super) fn reconnecting_edge(presentation: &InteractionPresentation) -> Optio
         .connection_preview
         .as_ref()
         .and_then(|preview| preview.reconnecting_edge)
+}
+
+pub(super) fn keeps_edge_detail(presentation: &InteractionPresentation, edge: EdgeId) -> bool {
+    use crate::DropIntent;
+    presentation.drop_preview.is_some_and(|preview| {
+        matches!(preview.intent,
+            DropIntent::SpliceEdge { edge: target, .. } | DropIntent::AttachToEdge { edge: target, .. }
+            if target == edge)
+    }) || presentation.bending_edge.is_some_and(|bend| bend.edge == edge)
+        || presentation.dragging_edge_label.is_some_and(|label| label.edge == edge)
+}
+
+fn edge_lod(policy: EdgeLodPolicy, zoom: f32, full_detail: bool) -> (bool, bool, f32) {
+    match policy {
+        EdgeLodPolicy::SimplifyBelow {
+            simplify_zoom,
+            hide_markers_below,
+            fade_non_selected_below,
+            ..
+        } if !full_detail => (
+            zoom < simplify_zoom,
+            zoom < hide_markers_below,
+            if zoom < fade_non_selected_below {
+                0.45
+            } else {
+                1.0
+            },
+        ),
+        _ => (false, false, 1.0),
+    }
 }

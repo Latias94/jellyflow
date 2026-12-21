@@ -1,0 +1,18 @@
+# Nextest profile configuration for Jellyflow workspace.
+# Nested standalone workspaces (crates/jellyflow-gpui-kit, examples/egui-studio)
+# carry matching configs so `--manifest-path` runs inherit identical guardrails.
+
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 4 }
+fail-fast = false
+
+[profile.fast]
+inherits = "default"
+default-filter = "not test(/scale_stress|fuzz/)"
+slow-timeout = { period = "20s", terminate-after = 3 }
+
+[profile.ci]
+inherits = "default"
+retries = 0
+fail-fast = false
+slow-timeout = { period = "45s", terminate-after = 4 }

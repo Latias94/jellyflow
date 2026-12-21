@@ -26,9 +26,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         }
         self.sync_reduce_motion(cx);
         self.sync_minimap();
-        let mut engine = self.engine.borrow_mut();
         self.source.update(cx, |source, cx| {
-            let effects = engine.dispatch_with_handlers(
+            let effects = self.engine.borrow_mut().dispatch_with_handlers(
                 source,
                 input,
                 context,
@@ -37,9 +36,21 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                         .as_ref()
                         .and_then(|handler| handler(source, view, preview, roots))
                 },
-                |source, request| match &self.drop_handler {
-                    Some(handler) => handler(source, request),
-                    None => DropCommitOutcome::Unhandled,
+                |source, request| {
+                    let outcome = self
+                        .drop_handler
+                        .as_ref()
+                        .map_or(DropCommitOutcome::Unhandled, |handler| {
+                            handler(source, request.clone())
+                        });
+                    if outcome != DropCommitOutcome::Unhandled {
+                        return outcome;
+                    }
+                    self.edge_splice_resolver
+                        .as_ref()
+                        .map_or(DropCommitOutcome::Unhandled, |compatible| {
+                            jellyflow::commit_splice_drop(source, request, compatible)
+                        })
                 },
             );
             if matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_))) {
@@ -61,13 +72,37 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     ) {
         let cursor_changed = self.cursor != effects.cursor;
         self.cursor = effects.cursor;
-        for event in effects.events {
+        if effects.capture == PointerCaptureEffect::Release {
+            self.capture_focus = None;
+        }
+        self.publish_events(effects.events, cx);
+        if matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_))) {
+            cx.emit(FlowCanvasEvent::GraphMutated);
+        }
+        self.reconcile_viewport_settle(debounce_viewport_settle, cx);
+        if effects.redraw || cursor_changed {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn publish_pending_events(&mut self, cx: &mut Context<Self>) {
+        let events = self.engine.borrow_mut().drain_pending_events();
+        self.publish_events(events, cx);
+    }
+
+    fn publish_events(
+        &mut self,
+        events: impl IntoIterator<Item = CanvasEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        for event in events {
             if matches!(event, CanvasEvent::FocusRootChanged { .. }) {
                 self.reset_input_streams();
             }
             let event = match event {
                 CanvasEvent::WireDropped(wire) => FlowCanvasEvent::WireDropped(wire),
                 CanvasEvent::ContextMenuRequested(request) => FlowCanvasEvent::ContextMenu(request),
+                CanvasEvent::CustomPointer(event) => FlowCanvasEvent::CustomPointer(event),
                 CanvasEvent::PartClicked {
                     part: CanvasPart::EdgeLabel { edge, slot },
                     canvas_pos,
@@ -118,13 +153,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 event => FlowCanvasEvent::Engine(event),
             };
             cx.emit(event);
-        }
-        if matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_))) {
-            cx.emit(FlowCanvasEvent::GraphMutated);
-        }
-        self.reconcile_viewport_settle(debounce_viewport_settle, cx);
-        if effects.redraw || cursor_changed {
-            cx.notify();
         }
     }
 

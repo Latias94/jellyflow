@@ -11,7 +11,8 @@ use crate::GroupPadding;
 use crate::work::WorkBudget;
 use crate::{
     LayoutAlgorithm, LayoutDirection, LayoutEdgeRoute, LayoutError, LayoutGeometry,
-    LayoutNodePosition, LayoutRequest, LayoutResult, LayoutScope, LayoutSpacing, TreeSource,
+    LayoutNodePosition, LayoutRequest, LayoutResult, LayoutScope, LayoutSpacing, MatrixOptions,
+    TreeSource,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -24,12 +25,16 @@ pub(crate) enum CoordinateFrame {
 pub(crate) struct PreparedNode {
     pub id: NodeId,
     pub size: CanvasSize,
+    /// The authored anchor remains relative to this size when the header is collapsed.
+    pub expanded_size: Option<CanvasSize>,
     pub origin: (f32, f32),
     pub pos: CanvasPoint,
     pub current_center: Point64,
     pub pinned: bool,
     #[cfg(feature = "force")]
     pub fixed_bounds: bool,
+    #[cfg(feature = "force")]
+    pub extent: NodeExtent,
     pub branch_parent: Option<NodeId>,
     pub sibling_order: i64,
     pub branch_side: BranchSide,
@@ -39,7 +44,23 @@ pub(crate) struct PreparedNode {
     #[cfg(any(feature = "shoal", feature = "force"))]
     pub container: Option<NodeId>,
     #[cfg(any(feature = "shoal", feature = "force"))]
-    pub is_container: bool,
+    pub is_group: bool,
+}
+
+impl PreparedNode {
+    fn position_offset(self, size: CanvasSize) -> Point64 {
+        self.expanded_size.map_or_else(
+            || origin_offset(size, self.origin),
+            |expanded| {
+                Point64::new(
+                    f64::from(expanded.width) * f64::from(self.origin.0)
+                        - f64::from(size.width) * 0.5,
+                    f64::from(expanded.height) * f64::from(self.origin.1)
+                        - f64::from(size.height) * 0.5,
+                )
+            },
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +69,7 @@ pub(crate) struct PreparedEdge {
     pub source: NodeId,
     pub target: NodeId,
     pub kind: EdgeKind,
+    pub proxied: bool,
     #[cfg(feature = "shoal")]
     pub label_size: Option<CanvasSize>,
     #[cfg(feature = "shoal")]
@@ -132,6 +154,7 @@ pub(crate) struct Route64 {
 
 pub(crate) struct Placements {
     pub timeline: Option<crate::timeline::TimelinePlan>,
+    pub matrix: Option<crate::matrix::MatrixPlan>,
     pub nodes: Centers,
     pub sizes: HashMap<NodeId, CanvasSize>,
     pub edge_routes: Vec<Route64>,
@@ -143,6 +166,7 @@ impl Placements {
     pub fn new(nodes: Centers, frame: CoordinateFrame) -> Self {
         Self {
             timeline: None,
+            matrix: None,
             nodes,
             sizes: HashMap::new(),
             edge_routes: Vec::new(),
@@ -163,42 +187,72 @@ impl PreparedRun {
         request: &LayoutRequest,
         work: &mut WorkBudget,
     ) -> Result<Self, LayoutError> {
+        Self::prepare_with_options(
+            source,
+            request,
+            ProjectionOptions::for_request(request),
+            work,
+        )
+    }
+
+    pub(crate) fn prepare_matrix<S: GraphSource + ?Sized>(
+        source: &S,
+        request: &LayoutRequest,
+        options: &MatrixOptions,
+        work: &mut WorkBudget,
+    ) -> Result<Self, LayoutError> {
+        let projection = ProjectionOptions::matrix(options, request.constraints.margin);
+        Self::prepare_with_options(source, request, projection, work)
+    }
+
+    fn prepare_with_options<S: GraphSource + ?Sized>(
+        source: &S,
+        request: &LayoutRequest,
+        projection: ProjectionOptions<'_>,
+        work: &mut WorkBudget,
+    ) -> Result<Self, LayoutError> {
+        validate_options(request, &projection)?;
         let geometry = &request.geometry;
         let constraints = &request.constraints;
-        let (direction, spacing, margin, include_containers) =
-            placement_options(&request.algorithm);
-        validate_options(request, spacing, margin)?;
-        let compound = matches!(
-            request.algorithm,
-            LayoutAlgorithm::Shoal(_) | LayoutAlgorithm::Grid(_) | LayoutAlgorithm::Force(_)
-        );
-        let supports_pins = matches!(
-            request.algorithm,
-            LayoutAlgorithm::Tree(_)
-                | LayoutAlgorithm::Radial(_)
-                | LayoutAlgorithm::Freeform(_)
-                | LayoutAlgorithm::Force(_)
-        );
-        let (swimlanes, include_branches) = match &request.algorithm {
-            LayoutAlgorithm::Shoal(options) => (
-                options.swimlane_order.as_slice(),
-                options.include_branch_hierarchy,
-            ),
-            _ => (&[][..], false),
-        };
-        let hierarchical = matches!(
-            request.algorithm,
-            LayoutAlgorithm::Tree(_) | LayoutAlgorithm::Radial(_)
-        );
+        let ProjectionOptions {
+            direction,
+            spacing,
+            margin,
+            include_containers,
+            compound,
+            supports_pins,
+            swimlanes,
+            include_branches,
+            tree,
+            hierarchical,
+            read_edges,
+            matrix,
+        } = projection;
         let scope = expand_scope(source, &request.scope, hierarchical, work)?;
         let scoped = scope.is_some();
+        let mut visibility = ContainerVisibility::default();
+        let mut pins = BTreeMap::new();
+        for &id in &constraints.pinned_nodes {
+            work.charge(1)?;
+            let owner = visibility.constraint_owner(source, id, geometry, work)?;
+            pins.insert(owner, id);
+        }
+        let anchor_node = constraints
+            .anchor_node
+            .map(|id| {
+                work.charge(1)?;
+                visibility.constraint_owner(source, id, geometry, work)
+            })
+            .transpose()?;
 
         let mut occupied_containers = HashSet::new();
         if compound && !scoped && !include_containers {
             work.charge(swimlanes.len())?;
             occupied_containers.extend(swimlanes.iter().copied());
             let mut root_frames = HashSet::new();
-            visit_nodes(source, None, geometry, work, |node, work| {
+            let mut visible = HashSet::new();
+            visibility.visit_nodes(source, None, geometry, work, |node, work| {
+                visible.insert(node.id);
                 // Shoal adds branch edges after pruning. Keep both endpoints of
                 // visible links just as we would for authored structural edges.
                 if include_branches && let Some(parent) = node.branch_parent {
@@ -212,27 +266,24 @@ impl PreparedRun {
                 }
                 if let Some(container) = node.container {
                     occupied_containers.insert(container);
-                } else if node.is_container {
+                } else if node.is_container && !geometry.is_container_collapsed(&node) {
                     root_frames.insert(node.id);
                 }
                 Ok(())
             })?;
             root_frames.retain(|id| !occupied_containers.contains(id));
             if !root_frames.is_empty() {
-                visit_edges(source, work, |edge| {
-                    if !edge.hidden {
-                        for (frame, other) in
-                            [(edge.source, edge.target), (edge.target, edge.source)]
-                        {
-                            if root_frames.contains(&frame)
-                                && source
-                                    .node(other)
-                                    .is_some_and(|node| geometry.is_visible(&node))
-                            {
+                visit_edges(source, work, |edge, work| {
+                    if let Some((from, to)) =
+                        visibility.edge_endpoints(source, &edge, geometry, work)?
+                    {
+                        for (frame, other) in [(from, to), (to, from)] {
+                            if root_frames.contains(&frame) && visible.contains(&other) {
                                 occupied_containers.insert(frame);
                             }
                         }
                     }
+                    Ok(())
                 })?;
             }
         }
@@ -242,55 +293,75 @@ impl PreparedRun {
         let mut visible = HashSet::new();
         let mut prepared = Vec::new();
         let mut summaries = HashMap::new();
+        let mut timeline_containers = HashSet::new();
+        if matrix.is_none()
+            && let LayoutAlgorithm::Timeline(options) = &request.algorithm
+        {
+            work.charge(options.lanes.len())?;
+            timeline_containers.extend(options.lanes.iter().filter_map(|lane| lane.container));
+        }
         visit_document_nodes(source, scope.as_deref(), work, |node, work| {
+            if timeline_containers.contains(&node.id) {
+                return Ok(());
+            }
             if hierarchical && let Some(summary) = node.branch_summary {
                 work.charge(summary.targets.len())?;
                 summaries.insert(node.id, summary.clone());
             }
-            if !geometry.is_visible(&node) {
+            if !visibility.is_visible(source, &node, geometry, work)? {
                 return Ok(());
             }
+            let collapsed = geometry.is_container_collapsed(&node);
             if !node.is_container
-                || include_containers
-                || scoped
-                || occupied_containers.contains(&node.id)
-                || (compound && node.container.is_some())
+                || collapsed
+                || matrix.map_or_else(
+                    || {
+                        include_containers
+                            || scoped
+                            || occupied_containers.contains(&node.id)
+                            || (compound && node.container.is_some())
+                    },
+                    |options| options.items.contains_key(&node.id),
+                )
             {
                 if !visible.insert(node.id) {
                     return Err(LayoutError::InvalidNodeGeometry(node.id));
                 }
-                let pinned = constraints.pinned_nodes.contains(&node.id);
+                let pinned = pins.contains_key(&node.id);
                 if pinned && !supports_pins {
-                    return Err(LayoutError::UnsupportedPin(node.id));
+                    return Err(LayoutError::UnsupportedPin(pins[&node.id]));
                 }
                 if compound && scoped {
-                    if node.is_container {
+                    if node.is_container && !collapsed {
                         scoped_frames.push(node.id);
                     }
                     if node.extent == NodeExtent::Container {
                         constrained_parents.push(node.container);
                     }
                 }
-                let (rect, origin) = resolve_node_rect(
-                    &node,
-                    sizes.get(&node.id).copied(),
-                    geometry.default_node_size,
-                )?;
-                let current_center =
-                    Point64::from(node.pos).difference(origin_offset(rect.size, origin));
+                let ResolvedNodeRect {
+                    rect,
+                    origin,
+                    expanded_size,
+                } = resolve_node_rect(&node, sizes.get(&node.id).copied(), geometry)?;
+                let current_center = if expanded_size.is_some() {
+                    Point64::from(rect.origin).offset(origin_offset(rect.size, (1.0, 1.0)))
+                } else {
+                    Point64::from(node.pos).difference(origin_offset(rect.size, origin))
+                };
                 prepared.push(PreparedNode {
                     id: node.id,
                     size: rect.size,
+                    expanded_size,
                     origin,
                     pos: node.pos,
                     current_center,
                     pinned,
                     #[cfg(feature = "force")]
-                    fixed_bounds: pinned && node.is_container,
-                    branch_parent: if matches!(
-                        request.algorithm,
-                        LayoutAlgorithm::Tree(_) | LayoutAlgorithm::Radial(_)
-                    ) {
+                    fixed_bounds: pinned && node.is_container && !collapsed,
+                    #[cfg(feature = "force")]
+                    extent: node.extent,
+                    branch_parent: if hierarchical {
                         node.hierarchy_parent()
                     } else {
                         node.branch_parent
@@ -303,7 +374,7 @@ impl PreparedRun {
                     #[cfg(any(feature = "shoal", feature = "force"))]
                     container: node.container,
                     #[cfg(any(feature = "shoal", feature = "force"))]
-                    is_container: node.is_container,
+                    is_group: node.is_container && !collapsed,
                 });
             }
             Ok(())
@@ -311,9 +382,7 @@ impl PreparedRun {
 
         // A scoped child may sit between two omitted summary targets. Query the
         // parent index once per affected sibling list, including omitted owners.
-        if matches!(request.algorithm, LayoutAlgorithm::Tree(_))
-            && matches!(request.scope, LayoutScope::Nodes(_))
-        {
+        if tree && matches!(request.scope, LayoutScope::Nodes(_)) {
             let mut parents = BTreeSet::new();
             for node in &prepared {
                 if let Some(parent) = node.branch_parent.filter(|id| visible.contains(id)) {
@@ -370,13 +439,17 @@ impl PreparedRun {
         validate_scoped_members(source, scoped_frames, &visible, geometry, work)?;
 
         let mut edges = Vec::new();
-        let mut add_edge = |edge: EdgeFacts<'_>| {
-            if !edge.hidden && visible.contains(&edge.source) && visible.contains(&edge.target) {
+        let mut add_edge = |edge: EdgeFacts<'_>, work: &mut WorkBudget| {
+            if let Some((from, to)) = visibility.edge_endpoints(source, &edge, geometry, work)?
+                && visible.contains(&from)
+                && visible.contains(&to)
+            {
                 edges.push(PreparedEdge {
                     id: edge.id,
-                    source: edge.source,
-                    target: edge.target,
+                    source: from,
+                    target: to,
                     kind: edge.kind,
+                    proxied: from != edge.source || to != edge.target,
                     #[cfg(feature = "shoal")]
                     label_size: geometry
                         .edge_label_sizes
@@ -385,24 +458,56 @@ impl PreparedRun {
                         .filter(|size| size.is_positive_finite()),
                     #[cfg(feature = "shoal")]
                     ports: (
-                        port_constraint(source, edge.source_anchor, geometry),
-                        port_constraint(source, edge.target_anchor, geometry),
+                        (from == edge.source)
+                            .then(|| port_constraint(source, edge.source_anchor, geometry))
+                            .flatten(),
+                        (to == edge.target)
+                            .then(|| port_constraint(source, edge.target_anchor, geometry))
+                            .flatten(),
                     ),
                 });
             }
+            Ok(())
         };
-        let need_edges = request.compute_edge_routes
-            || match &request.algorithm {
-                LayoutAlgorithm::Tree(options) => options.source != TreeSource::BranchHierarchy,
-                LayoutAlgorithm::Radial(options) => options.source != TreeSource::BranchHierarchy,
-                LayoutAlgorithm::Timeline(_) => false,
-                _ => true,
-            };
-        if need_edges && scoped && source.index_capabilities().node_edges {
+        let need_edges = request.compute_edge_routes || read_edges;
+        let document_folds = geometry.visible_nodes.is_none()
+            && prepared.iter().any(|node| node.expanded_size.is_some());
+        let indexes = source.index_capabilities();
+        if need_edges
+            && scoped
+            && indexes.node_edges
+            && (!document_folds || indexes.container_children)
+        {
+            let mut endpoints: BTreeSet<_> = prepared.iter().map(|node| node.id).collect();
+            if document_folds {
+                let mut pending: Vec<_> = prepared
+                    .iter()
+                    .filter_map(|node| node.expanded_size.is_some().then_some(node.id))
+                    .collect();
+                while let Some(parent) = pending.pop() {
+                    let mut result = Ok(());
+                    source.for_each_container_child(parent, &mut |child| {
+                        if result.is_ok() {
+                            result = work.charge(1);
+                            if result.is_ok() && endpoints.insert(child) {
+                                pending.push(child);
+                            }
+                        }
+                    });
+                    result?;
+                }
+            }
             let mut ids = BTreeSet::new();
-            for node in &prepared {
+            work.charge(geometry.endpoint_proxies.len())?;
+            endpoints.extend(
+                geometry
+                    .endpoint_proxies
+                    .iter()
+                    .filter_map(|(&id, proxy)| visible.contains(proxy).then_some(id)),
+            );
+            for node in endpoints {
                 let mut result = Ok(());
-                source.for_each_node_edge(node.id, &mut |edge| {
+                source.for_each_node_edge(node, &mut |edge| {
                     if result.is_ok() {
                         result = work.charge(1);
                         if result.is_ok() {
@@ -414,7 +519,7 @@ impl PreparedRun {
             }
             for id in ids {
                 if let Some(edge) = source.edge(id) {
-                    add_edge(edge);
+                    add_edge(edge, work)?;
                 }
             }
         } else if need_edges && !visible.is_empty() {
@@ -422,9 +527,7 @@ impl PreparedRun {
         }
 
         Ok(Self {
-            tree_routes: matches!(request.algorithm, LayoutAlgorithm::Tree(_))
-                && request.compute_edge_routes
-                && !edges.is_empty(),
+            tree_routes: tree && request.compute_edge_routes && !edges.is_empty(),
             input: PreparedInput {
                 direction,
                 spacing,
@@ -435,18 +538,27 @@ impl PreparedRun {
                 summaries,
                 edges,
                 compute_edge_routes: request.compute_edge_routes,
-                anchor: constraints.anchor_node,
+                anchor: anchor_node,
                 scoped,
             },
         })
     }
 
-    pub fn finish(self, mut placements: Placements) -> Result<LayoutResult, LayoutError> {
+    pub fn finish(
+        self,
+        mut placements: Placements,
+        work: &mut WorkBudget,
+    ) -> Result<LayoutResult, LayoutError> {
+        work.charge(self.input.nodes.len())?;
         let mut origin = (f64::INFINITY, f64::INFINITY);
         let mut old_origin = origin;
         let mut anchor = None;
         let mut nodes = Vec::with_capacity(self.input.nodes.len());
+        let mut pinned_nodes = BTreeSet::new();
         for node in self.input.nodes {
+            if node.pinned {
+                pinned_nodes.insert(node.id);
+            }
             let center = placements
                 .nodes
                 .get(&node.id)
@@ -461,26 +573,28 @@ impl PreparedRun {
             origin.0 = origin.0.min(left);
             origin.1 = origin.1.min(top);
             if self.input.scoped {
-                old_origin.0 = old_origin.0.min(
-                    f64::from(node.pos.x) - f64::from(node.size.width) * f64::from(node.origin.0),
-                );
-                old_origin.1 = old_origin.1.min(
-                    f64::from(node.pos.y) - f64::from(node.size.height) * f64::from(node.origin.1),
-                );
+                let current = node.current_center;
+                old_origin.0 = old_origin
+                    .0
+                    .min(current.x - f64::from(node.size.width) * 0.5);
+                old_origin.1 = old_origin
+                    .1
+                    .min(current.y - f64::from(node.size.height) * 0.5);
             }
             if self.input.anchor == Some(node.id)
                 && matches!(placements.frame, CoordinateFrame::NormalizeToMargin)
             {
-                let pos = center.offset(origin_offset(size, node.origin));
+                let pos = center.offset(node.position_offset(size));
                 anchor = Some(Point64::from(node.pos).difference(pos));
             }
             nodes.push((node, center, size));
         }
 
+        let has_bands = placements.timeline.is_some() || placements.matrix.is_some();
         let shift = anchor.unwrap_or_else(|| match placements.frame {
-            // The first band starts at zero, including padding and leading empty lanes.
+            // Banded layouts start at zero, including headers, padding, and empty tracks.
             CoordinateFrame::NormalizeToMargin
-                if placements.timeline.is_some() && (!self.input.scoped || nodes.is_empty()) =>
+                if has_bands && (!self.input.scoped || nodes.is_empty()) =>
             {
                 Point64::new(
                     f64::from(self.input.margin.width),
@@ -501,7 +615,9 @@ impl PreparedRun {
             _ => Point64::default(),
         });
         let mut bounds: Option<CanvasRect> = None;
+        work.charge(nodes.len())?;
         let mut nodes_out = Vec::with_capacity(nodes.len());
+        let mut collapsed_containers = BTreeMap::new();
         for (node, center, size) in nodes {
             let geometry_error = || LayoutError::InvalidNodeGeometry(node.id);
             // Preserve exact authored coordinates, including subpixel roots whose
@@ -512,19 +628,26 @@ impl PreparedRun {
             let pos = if unchanged || node.pinned || self.input.anchor == Some(node.id) {
                 node.pos
             } else {
-                let pos = center
-                    .offset(shift)
-                    .offset(origin_offset(size, node.origin));
+                let pos = center.offset(shift).offset(node.position_offset(size));
                 checked_point(pos.x, pos.y).ok_or_else(geometry_error)?
             };
-            let rect = rect_at(pos, size, node.origin).ok_or_else(|| {
-                if placements.timeline.is_some() {
-                    LayoutError::InvalidBounds
-                } else {
-                    geometry_error()
-                }
-            })?;
+            let rect = rect_at(pos, node.expanded_size.unwrap_or(size), node.origin)
+                .map(|rect| CanvasRect::new(rect.origin, size))
+                .filter(|rect| rect.is_positive_finite())
+                .ok_or_else(|| {
+                    if has_bands {
+                        LayoutError::InvalidBounds
+                    } else {
+                        geometry_error()
+                    }
+                })?;
+            if node.expanded_size.is_some() {
+                collapsed_containers.insert(node.id, size);
+            }
             if let Some(plan) = &mut placements.timeline {
+                plan.record_rect(rect);
+            }
+            if let Some(plan) = &mut placements.matrix {
                 plan.record_rect(rect);
             }
             bounds = Some(match bounds {
@@ -543,6 +666,7 @@ impl PreparedRun {
             .edge_routes
             .into_iter()
             .map(|route| {
+                work.charge(route.points.len().saturating_add(1))?;
                 let to_canvas = |point: Point64| {
                     let point = point.offset(shift);
                     checked_point(point.x, point.y).ok_or(LayoutError::InvalidBounds)
@@ -557,6 +681,7 @@ impl PreparedRun {
             })
             .collect::<Result<_, LayoutError>>()?;
         if self.tree_routes {
+            work.charge(self.input.edges.len())?;
             // A route may join independently translated trees. Use the final canvas
             // centers after origin conversion and rounding, exactly as returned.
             let endpoint = |id| {
@@ -575,78 +700,134 @@ impl PreparedRun {
         Ok(LayoutResult {
             timeline: placements
                 .timeline
-                .map(|plan| plan.finish(shift))
+                .map(|plan| plan.finish(shift, work))
+                .transpose()?,
+            matrix: placements
+                .matrix
+                .map(|plan| plan.finish(shift, work))
                 .transpose()?,
             nodes: nodes_out,
             edge_routes,
             bounds,
             resolved_sides: placements.resolved_sides,
             solved_containers: placements.sizes.into_keys().collect(),
+            collapsed_containers,
+            pinned_nodes,
+            anchor_node: self.input.anchor,
             ..LayoutResult::default()
         })
     }
 }
 
-fn placement_options(
-    algorithm: &LayoutAlgorithm,
-) -> (LayoutDirection, LayoutSpacing, CanvasSize, bool) {
-    let gaps = |nodesep, ranksep, edgesep| LayoutSpacing {
-        nodesep,
-        ranksep,
-        edgesep,
-    };
-    match algorithm {
-        LayoutAlgorithm::Tree(options) => (
-            LayoutDirection::default(),
-            gaps(options.node_gap, options.rank_gap, options.component_gap),
-            options.margin,
-            options.include_containers,
-        ),
-        LayoutAlgorithm::Radial(options) => (
-            options.direction,
-            gaps(options.node_gap, options.rank_gap, options.component_gap),
-            options.margin,
-            options.include_containers,
-        ),
-        LayoutAlgorithm::Freeform(options) => (
-            options.direction,
-            gaps(options.node_gap, 0.0, 0.0),
-            CanvasSize::default(),
-            options.include_containers,
-        ),
-        LayoutAlgorithm::Timeline(options) => (
-            match options.axis {
-                crate::TimelineAxis::Horizontal => LayoutDirection::LeftToRight,
-                crate::TimelineAxis::Vertical => LayoutDirection::TopToBottom,
+#[derive(Default)]
+struct ProjectionOptions<'a> {
+    direction: LayoutDirection,
+    spacing: LayoutSpacing,
+    margin: CanvasSize,
+    include_containers: bool,
+    compound: bool,
+    supports_pins: bool,
+    swimlanes: &'a [NodeId],
+    include_branches: bool,
+    tree: bool,
+    hierarchical: bool,
+    read_edges: bool,
+    matrix: Option<&'a MatrixOptions>,
+}
+
+impl<'a> ProjectionOptions<'a> {
+    fn matrix(options: &'a MatrixOptions, margin: CanvasSize) -> Self {
+        Self {
+            margin,
+            matrix: Some(options),
+            ..Self::default()
+        }
+    }
+
+    fn for_request(request: &'a LayoutRequest) -> Self {
+        let gaps = |nodesep, ranksep, edgesep| LayoutSpacing {
+            nodesep,
+            ranksep,
+            edgesep,
+        };
+        match &request.algorithm {
+            LayoutAlgorithm::Tree(options) => Self {
+                spacing: gaps(options.node_gap, options.rank_gap, options.component_gap),
+                margin: options.margin,
+                include_containers: options.include_containers,
+                supports_pins: true,
+                tree: true,
+                hierarchical: true,
+                read_edges: options.source != TreeSource::BranchHierarchy,
+                ..Self::default()
             },
-            gaps(options.item_gap, options.track_gap, options.lane_gap),
-            options.margin,
-            false,
-        ),
-        LayoutAlgorithm::Shoal(options) => (
-            options.direction,
-            options.spacing,
-            options.margin,
-            options.include_containers,
-        ),
-        LayoutAlgorithm::Grid(options) => (
-            options.direction,
-            options.spacing,
-            options.margin,
-            options.include_containers,
-        ),
-        LayoutAlgorithm::Dagre(options) => (
-            options.direction,
-            options.spacing,
-            options.margin,
-            options.include_containers,
-        ),
-        LayoutAlgorithm::Force(options) => (
-            options.direction,
-            gaps(options.node_gap, options.ideal_edge_length, 0.0),
-            options.margin,
-            options.include_containers,
-        ),
+            LayoutAlgorithm::Radial(options) => Self {
+                direction: options.direction,
+                spacing: gaps(options.node_gap, options.rank_gap, options.component_gap),
+                margin: options.margin,
+                include_containers: options.include_containers,
+                supports_pins: true,
+                hierarchical: true,
+                read_edges: options.source != TreeSource::BranchHierarchy,
+                ..Self::default()
+            },
+            LayoutAlgorithm::Freeform(options) => Self {
+                direction: options.direction,
+                spacing: gaps(options.node_gap, 0.0, 0.0),
+                include_containers: options.include_containers,
+                supports_pins: true,
+                read_edges: true,
+                ..Self::default()
+            },
+            LayoutAlgorithm::Timeline(options) => Self {
+                direction: match options.axis {
+                    crate::TimelineAxis::Horizontal => LayoutDirection::LeftToRight,
+                    crate::TimelineAxis::Vertical => LayoutDirection::TopToBottom,
+                },
+                spacing: gaps(options.item_gap, options.track_gap, options.lane_gap),
+                margin: options.margin,
+                ..Self::default()
+            },
+            LayoutAlgorithm::Matrix(options) => Self::matrix(options, request.constraints.margin),
+            LayoutAlgorithm::Shoal(options) => Self {
+                direction: options.direction,
+                spacing: options.spacing,
+                margin: options.margin,
+                include_containers: options.include_containers,
+                compound: true,
+                swimlanes: &options.swimlane_order,
+                include_branches: options.include_branch_hierarchy,
+                read_edges: true,
+                ..Self::default()
+            },
+            LayoutAlgorithm::Grid(options) => Self {
+                direction: options.direction,
+                spacing: options.spacing,
+                margin: options.margin,
+                include_containers: options.include_containers,
+                compound: true,
+                read_edges: true,
+                ..Self::default()
+            },
+            LayoutAlgorithm::Dagre(options) => Self {
+                direction: options.direction,
+                spacing: options.spacing,
+                margin: options.margin,
+                include_containers: options.include_containers,
+                read_edges: true,
+                ..Self::default()
+            },
+            LayoutAlgorithm::Force(options) => Self {
+                direction: options.direction,
+                spacing: gaps(options.node_gap, options.ideal_edge_length, 0.0),
+                margin: options.margin,
+                include_containers: options.include_containers,
+                compound: true,
+                supports_pins: true,
+                read_edges: true,
+                ..Self::default()
+            },
+        }
     }
 }
 
@@ -851,34 +1032,165 @@ fn validate_scoped_members<S: GraphSource + ?Sized>(
 fn visit_edges<S: GraphSource + ?Sized>(
     source: &S,
     work: &mut WorkBudget,
-    mut visit: impl FnMut(EdgeFacts<'_>),
+    mut visit: impl FnMut(EdgeFacts<'_>, &mut WorkBudget) -> Result<(), LayoutError>,
 ) -> Result<(), LayoutError> {
     let mut result = Ok(());
     source.for_each_edge(&mut |edge| {
         if result.is_ok() {
-            result = work.charge(1);
-            if result.is_ok() {
-                visit(edge);
-            }
+            result = work.charge(1).and_then(|()| visit(edge, work));
         }
     });
     result
 }
 
-pub(crate) fn visit_nodes<S: GraphSource + ?Sized>(
-    source: &S,
-    scope: Option<&BTreeSet<NodeId>>,
-    geometry: &LayoutGeometry,
-    work: &mut WorkBudget,
-    mut visit: impl FnMut(NodeFacts<'_>, &mut WorkBudget) -> Result<(), LayoutError>,
-) -> Result<(), LayoutError> {
-    visit_document_nodes(source, scope, work, |node, work| {
-        if geometry.is_visible(&node) {
-            visit(node, work)
-        } else {
-            Ok(())
+/// Caches the outermost fold at or above each visited container.
+#[derive(Default)]
+pub(crate) struct ContainerVisibility {
+    folded: HashMap<NodeId, Option<NodeId>>,
+    path: Vec<(NodeId, bool)>,
+    visiting: HashSet<NodeId>,
+}
+
+impl ContainerVisibility {
+    fn constraint_owner<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        id: NodeId,
+        geometry: &LayoutGeometry,
+        work: &mut WorkBudget,
+    ) -> Result<NodeId, LayoutError> {
+        let Some(node) = source.node(id) else {
+            return Ok(id);
+        };
+        if self.is_visible(source, &node, geometry, work)? {
+            return Ok(id);
         }
-    })
+        let Some(owner) = self.collapsed_ancestor(source, &node, geometry, work)? else {
+            return Ok(id);
+        };
+        Ok(source
+            .node(owner)
+            .filter(|owner| geometry.is_visible(owner))
+            .map_or(id, |owner| owner.id))
+    }
+
+    pub(crate) fn visit_nodes<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        scope: Option<&BTreeSet<NodeId>>,
+        geometry: &LayoutGeometry,
+        work: &mut WorkBudget,
+        mut visit: impl FnMut(NodeFacts<'_>, &mut WorkBudget) -> Result<(), LayoutError>,
+    ) -> Result<(), LayoutError> {
+        visit_document_nodes(source, scope, work, |node, work| {
+            if self.is_visible(source, &node, geometry, work)? {
+                visit(node, work)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    pub(crate) fn is_visible<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        node: &NodeFacts<'_>,
+        geometry: &LayoutGeometry,
+        work: &mut WorkBudget,
+    ) -> Result<bool, LayoutError> {
+        if geometry.visible_nodes.is_some() || !geometry.is_visible(node) {
+            return Ok(geometry.is_visible(node));
+        }
+        Ok(self
+            .collapsed_ancestor(source, node, geometry, work)?
+            .is_none())
+    }
+
+    pub(crate) fn edge_endpoints<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        edge: &EdgeFacts<'_>,
+        geometry: &LayoutGeometry,
+        work: &mut WorkBudget,
+    ) -> Result<Option<(NodeId, NodeId)>, LayoutError> {
+        if edge.hidden {
+            return Ok(None);
+        }
+        let Some(from) = self.project_endpoint(source, edge.source, geometry, work)? else {
+            return Ok(None);
+        };
+        let to = if edge.source == edge.target {
+            from
+        } else if let Some(to) = self.project_endpoint(source, edge.target, geometry, work)? {
+            to
+        } else {
+            return Ok(None);
+        };
+        let container_proxy = from != edge.source
+            && (geometry.visible_nodes.is_none()
+                || geometry.collapsed_containers.contains_key(&from));
+        Ok((from != to || (edge.source == edge.target && !container_proxy)).then_some((from, to)))
+    }
+
+    fn project_endpoint<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        id: NodeId,
+        geometry: &LayoutGeometry,
+        work: &mut WorkBudget,
+    ) -> Result<Option<NodeId>, LayoutError> {
+        if let Some(&proxy) = geometry.endpoint_proxies.get(&id) {
+            return Ok(Some(proxy));
+        }
+        if geometry.visible_nodes.is_some() {
+            return Ok(Some(id));
+        }
+        work.charge(1)?;
+        let Some(node) = source.node(id).filter(|node| !node.hidden) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.collapsed_ancestor(source, &node, geometry, work)?
+                .unwrap_or(id),
+        ))
+    }
+
+    fn collapsed_ancestor<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        node: &NodeFacts<'_>,
+        geometry: &LayoutGeometry,
+        work: &mut WorkBudget,
+    ) -> Result<Option<NodeId>, LayoutError> {
+        let Some(mut parent) = node.container else {
+            return Ok(None);
+        };
+        let mut folded = loop {
+            if let Some(&folded) = self.folded.get(&parent) {
+                break folded;
+            }
+            if !self.visiting.insert(parent) {
+                break None;
+            }
+            work.charge(1)?;
+            let Some(owner) = source.node(parent) else {
+                self.folded.insert(parent, None);
+                break None;
+            };
+            self.path
+                .push((parent, geometry.is_container_collapsed(&owner)));
+            let Some(next) = owner.container else {
+                break None;
+            };
+            parent = next;
+        };
+        self.visiting.clear();
+        for (id, collapsed) in self.path.drain(..).rev() {
+            folded = folded.or_else(|| collapsed.then_some(id));
+            self.folded.insert(id, folded);
+        }
+        Ok(folded)
+    }
 }
 
 fn visit_document_nodes<S: GraphSource + ?Sized>(
@@ -940,10 +1252,13 @@ fn port_constraint<S: GraphSource + ?Sized>(
 
 fn validate_options(
     request: &LayoutRequest,
-    spacing: LayoutSpacing,
-    margin: CanvasSize,
+    projection: &ProjectionOptions<'_>,
 ) -> Result<(), LayoutError> {
-    if let LayoutAlgorithm::Tree(options) = &request.algorithm
+    let ProjectionOptions {
+        spacing, margin, ..
+    } = projection;
+    if projection.tree
+        && let LayoutAlgorithm::Tree(options) = &request.algorithm
         && !non_negative(options.summary_gap)
     {
         return Err(LayoutError::InvalidOptions(
@@ -995,10 +1310,44 @@ pub(crate) fn resolved_rect(
     node_sizes: &BTreeMap<NodeId, CanvasSize>,
     fallback: CanvasSize,
 ) -> Result<(CanvasRect, (f32, f32)), LayoutError> {
-    resolve_node_rect(node, node_sizes.get(&node.id).copied(), fallback)
+    expanded_rect(node, node_sizes.get(&node.id).copied(), fallback)
 }
 
-fn resolve_node_rect(
+pub(crate) struct ResolvedNodeRect {
+    pub rect: CanvasRect,
+    origin: (f32, f32),
+    expanded_size: Option<CanvasSize>,
+}
+
+pub(crate) fn resolve_node_rect(
+    node: &NodeFacts<'_>,
+    measured: Option<CanvasSize>,
+    geometry: &LayoutGeometry,
+) -> Result<ResolvedNodeRect, LayoutError> {
+    let collapsed = geometry.is_container_collapsed(node);
+    let (expanded, origin) = expanded_rect(node, measured, geometry.default_node_size)?;
+    if !collapsed {
+        return Ok(ResolvedNodeRect {
+            rect: expanded,
+            origin,
+            expanded_size: None,
+        });
+    }
+    let size = geometry
+        .collapsed_container_size(node, expanded.size)
+        .unwrap_or(expanded.size);
+    let rect = CanvasRect::new(expanded.origin, size);
+    if !rect.is_positive_finite() {
+        return Err(LayoutError::InvalidNodeGeometry(node.id));
+    }
+    Ok(ResolvedNodeRect {
+        rect,
+        origin,
+        expanded_size: Some(expanded.size),
+    })
+}
+
+fn expanded_rect(
     node: &NodeFacts<'_>,
     measured: Option<CanvasSize>,
     fallback: CanvasSize,
@@ -1067,4 +1416,64 @@ pub(crate) fn checked_f32(value: f64) -> Option<f32> {
 
 pub(crate) fn checked_point(x: f64, y: f64) -> Option<CanvasPoint> {
     Some(CanvasPoint::new(checked_f32(x)?, checked_f32(y)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{TimelineOptions, matrix, timeline};
+    use jellyflow::{Graph, Node};
+
+    #[test]
+    fn finish_charges_node_projection_and_banded_geometry_from_the_remaining_budget() {
+        let mut graph: Graph = Graph::new();
+        for id in 1..=2 {
+            graph.add_node(
+                Node::new("card", CanvasPoint::default(), ())
+                    .with_id(NodeId::from_u64(id))
+                    .with_fixed_size(CanvasSize::new(40., 30.)),
+            );
+        }
+        for request in [
+            LayoutRequest::timeline(TimelineOptions::default()).with_edge_routes(false),
+            LayoutRequest::matrix(MatrixOptions::default()).with_edge_routes(false),
+        ] {
+            for steps in [0, 4] {
+                let mut work = WorkBudget::new(None);
+                let prepared = PreparedRun::prepare(&graph, &request, &mut work).unwrap();
+                let placements = match &request.algorithm {
+                    LayoutAlgorithm::Timeline(options) => {
+                        timeline::run(&prepared.input, options, &mut work)
+                    }
+                    LayoutAlgorithm::Matrix(options) => {
+                        matrix::run(&prepared.input, options, &mut work)
+                    }
+                    _ => unreachable!(),
+                }
+                .unwrap();
+                assert_eq!(
+                    prepared.finish(placements, &mut WorkBudget::new(Some(steps))),
+                    Err(LayoutError::BudgetExceeded)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn finish_charges_route_points_before_converting_them() {
+        let graph: Graph = Graph::new();
+        let mut work = WorkBudget::new(None);
+        let prepared = PreparedRun::prepare(&graph, &LayoutRequest::default(), &mut work).unwrap();
+        let mut placements =
+            Placements::new(Centers::new(), CoordinateFrame::PreserveCanvasCoordinates);
+        placements.edge_routes.push(Route64 {
+            edge: EdgeId::from_u64(1),
+            points: vec![Point64::default(); 4096],
+            label_center: None,
+        });
+        assert_eq!(
+            prepared.finish(placements, &mut WorkBudget::new(Some(4096))),
+            Err(LayoutError::BudgetExceeded)
+        );
+    }
 }

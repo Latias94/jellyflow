@@ -1,3 +1,5 @@
+mod containers;
+mod derived_routes;
 mod geometry;
 mod hierarchy;
 mod hulls;
@@ -16,7 +18,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-use crate::NodeLod;
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize};
 use crate::ids::{EdgeId, GraphId, NodeId, PortId};
 use crate::model::{BranchSide, EdgeAnchor, EdgeRoute, HandlePosition, NodeSizing};
@@ -26,6 +27,7 @@ use crate::routing::{
 use crate::spatial::HierarchicalSpatialIndex;
 use crate::store::GraphSource;
 use crate::viewport::{ViewportBookmark, ViewportTransform};
+use crate::{CollapsedContainerSizing, NodeLod};
 
 pub(crate) use self::geometry::{has_visual_override, visual_node_ids, visual_position_size};
 pub(crate) use self::queries::flattened_touches_rect as branch_touches_rect;
@@ -36,6 +38,9 @@ use self::routes::{DirtyEdges, ParallelPair};
 
 const DEFAULT_FALLBACK_NODE_SIZE: CanvasSize = CanvasSize::new(220.0, 120.0);
 
+pub use derived_routes::DerivedEdgeRoute;
+use derived_routes::StampedDerivedRoute;
+pub use hierarchy::OutlineOptions;
 pub use structural::CachedStructuralRoute;
 pub(crate) type LiveStructuralRoutes = FxHashMap<NodeId, Option<CachedStructuralRoute>>;
 pub(crate) type LiveNodeRects = FxHashMap<NodeId, Option<CanvasRect>>;
@@ -68,6 +73,8 @@ pub enum NodeEmphasis {
     /// Part of the active focus set (selection neighborhood, upstream/downstream lineage, search
     /// hits, or custom filter).
     Highlighted,
+    /// The current match within a set of highlighted results.
+    Primary,
     /// Outside the active focus set; adapters typically dim opacity so highlighted subgraphs pop.
     Dimmed,
 }
@@ -75,9 +82,11 @@ pub enum NodeEmphasis {
 /// Result of a headless subgraph traversal (`upstream_subgraph`, `downstream_subgraph`, or
 /// `connected_neighborhood`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SubgraphReach {
     pub nodes: BTreeSet<NodeId>,
     pub edges: BTreeSet<EdgeId>,
+    pub primary: Option<NodeId>,
 }
 
 /// View-scoped focus/emphasis policy projecting [`NodeEmphasis`] onto nodes, edges, labels, and
@@ -98,6 +107,12 @@ pub enum EmphasisMode {
     Custom {
         nodes: BTreeSet<NodeId>,
         edges: BTreeSet<EdgeId>,
+    },
+    /// Custom emphasis with one node in the primary tier.
+    CustomWithPrimary {
+        nodes: BTreeSet<NodeId>,
+        edges: BTreeSet<EdgeId>,
+        primary: NodeId,
     },
 }
 
@@ -133,6 +148,10 @@ pub struct ViewState {
     pub draw_order: Vec<NodeId>,
     #[serde(default)]
     pub fold_overrides: BTreeMap<NodeId, bool>,
+    #[serde(default)]
+    pub container_fold_overrides: BTreeMap<NodeId, bool>,
+    #[serde(default)]
+    pub view_hidden_nodes: BTreeSet<NodeId>,
     #[serde(default)]
     pub focus_root: Option<NodeId>,
     #[serde(default)]
@@ -206,6 +225,7 @@ pub struct CachedEdgeRoute {
     pub path: EdgePath,
     pub flattened: FlattenedEdgePath,
     pub(crate) curves: crate::routing::QueryCurves,
+    pub(crate) derived: bool,
     pub bounds: CanvasRect,
     pub interaction_width: f32,
     pub trunk_segment: Option<(CanvasPoint, CanvasPoint)>,
@@ -218,6 +238,7 @@ struct InternalNode {
     branch: structural::BranchContext,
     pos: CanvasPoint,
     rect: CanvasRect,
+    expanded_rect: CanvasRect,
     canonical_size: Option<CanvasSize>,
     sizing: NodeSizing,
     origin: (f32, f32),
@@ -229,6 +250,9 @@ struct InternalNode {
     sibling_order: i64,
     branch_side: BranchSide,
     doc_collapsed: bool,
+    doc_container_collapsed: bool,
+    container_block: Option<NodeId>,
+    collapsed_member_count: usize,
     container: Option<NodeId>,
     is_container: bool,
     doc_hidden: bool,
@@ -293,9 +317,15 @@ pub struct CanvasView {
     branch_children: FxHashMap<Option<NodeId>, Vec<NodeId>>,
     summaries_by_parent: FxHashMap<NodeId, Vec<NodeId>>,
     summaries_by_target: FxHashMap<NodeId, Vec<NodeId>>,
+    summary_bounds_cache: structural::SummaryBoundsCache,
     outline_cycle_roots: Vec<NodeId>,
     container_children: FxHashMap<NodeId, Vec<NodeId>>,
     fold_overrides: FxHashMap<NodeId, bool>,
+    container_fold_overrides: FxHashMap<NodeId, bool>,
+    collapsed_container_sizes: FxHashMap<NodeId, CanvasSize>,
+    collapsed_containers: FxHashSet<NodeId>,
+    collapsed_container_sizing: CollapsedContainerSizing,
+    view_hidden_nodes: FxHashSet<NodeId>,
     node_lod_overrides: FxHashMap<NodeId, NodeLod>,
     focus_root: Option<NodeId>,
     bookmarks: Vec<ViewportBookmark>,
@@ -308,6 +338,8 @@ pub struct CanvasView {
     edge_fingerprints: FxHashMap<EdgeId, EdgeRouteFingerprint>,
     edge_pairs: FxHashMap<ParallelPair, FxHashSet<EdgeId>>,
     parallel_ranks: FxHashMap<EdgeId, f64>,
+    label_pairs: FxHashMap<(NodeId, NodeId), BTreeSet<EdgeId>>,
+    auto_label_progress: FxHashMap<EdgeId, f32>,
     edge_pair_of: FxHashMap<EdgeId, ParallelPair>,
     node_route_edges: FxHashMap<NodeId, FxHashSet<EdgeId>>,
     max_edge_interaction_width: f32,
@@ -315,6 +347,7 @@ pub struct CanvasView {
     node_index: HierarchicalSpatialIndex<NodeId>,
     edge_index: HierarchicalSpatialIndex<EdgeId>,
     dirty_edges: DirtyEdges,
+    derived_routes: FxHashMap<EdgeId, StampedDerivedRoute>,
     unbounded_dirty_edges: FxHashSet<EdgeId>,
     port_index: HierarchicalSpatialIndex<PortId>,
     pub(crate) label_generation: u64,
@@ -322,7 +355,9 @@ pub struct CanvasView {
     scene_rev: u64,
     emphasis_cache: selection::EmphasisCache,
     cached_content_bounds: Option<Option<CanvasRect>>,
+    extra_content_bounds: Option<CanvasRect>,
     projection_dirty: bool,
+    synced_indexes: bool,
     last_sync: Option<(crate::DocumentKey, Option<(u64, u64)>)>,
 }
 
@@ -356,9 +391,15 @@ impl CanvasView {
             branch_children: FxHashMap::default(),
             summaries_by_parent: FxHashMap::default(),
             summaries_by_target: FxHashMap::default(),
+            summary_bounds_cache: structural::SummaryBoundsCache::default(),
             outline_cycle_roots: Vec::new(),
             container_children: FxHashMap::default(),
             fold_overrides: FxHashMap::default(),
+            container_fold_overrides: FxHashMap::default(),
+            collapsed_container_sizes: FxHashMap::default(),
+            collapsed_containers: FxHashSet::default(),
+            collapsed_container_sizing: CollapsedContainerSizing::default(),
+            view_hidden_nodes: FxHashSet::default(),
             node_lod_overrides: FxHashMap::default(),
             focus_root: None,
             bookmarks: Vec::new(),
@@ -371,6 +412,8 @@ impl CanvasView {
             edge_fingerprints: FxHashMap::default(),
             edge_pairs: FxHashMap::default(),
             parallel_ranks: FxHashMap::default(),
+            label_pairs: FxHashMap::default(),
+            auto_label_progress: FxHashMap::default(),
             edge_pair_of: FxHashMap::default(),
             node_route_edges: FxHashMap::default(),
             max_edge_interaction_width: DEFAULT_EDGE_INTERACTION_WIDTH,
@@ -378,6 +421,7 @@ impl CanvasView {
             node_index: HierarchicalSpatialIndex::default(),
             edge_index: HierarchicalSpatialIndex::default(),
             dirty_edges: DirtyEdges::default(),
+            derived_routes: FxHashMap::default(),
             unbounded_dirty_edges: FxHashSet::default(),
             port_index: HierarchicalSpatialIndex::default(),
             label_generation: 0,
@@ -385,7 +429,9 @@ impl CanvasView {
             scene_rev: 0,
             emphasis_cache: Default::default(),
             cached_content_bounds: None,
+            extra_content_bounds: None,
             projection_dirty: false,
+            synced_indexes: false,
             last_sync: None,
         }
     }
@@ -453,7 +499,7 @@ impl CanvasView {
     /// Sets back-to-front order, dropping missing and duplicate IDs and appending omitted nodes.
     pub fn set_draw_order(&mut self, order: Vec<NodeId>) {
         self.draw_order = order;
-        self.sync_draw_order();
+        self.sync_draw_order(true);
         self.touch_scene();
     }
 
@@ -485,7 +531,15 @@ impl CanvasView {
 
     pub(crate) fn authored_node_rect(&self, node: &crate::NodeFacts<'_>) -> CanvasRect {
         let size = node.sizing.resolve(None, self.default_node_size);
-        geometry::node_rect_from_facts(node, size)
+        let expanded = geometry::node_rect_from_facts(node, size);
+        if node.container_collapsed {
+            CanvasRect::new(
+                expanded.origin,
+                self.collapsed_container_sizing.resolve(size),
+            )
+        } else {
+            expanded
+        }
     }
 
     /// Move the document-local state into a cold view. Retain identity for the
@@ -495,9 +549,15 @@ impl CanvasView {
         self.selection = std::mem::take(&mut previous.selection);
         self.draw_order = std::mem::take(&mut previous.draw_order);
         self.fold_overrides = std::mem::take(&mut previous.fold_overrides);
+        self.container_fold_overrides = std::mem::take(&mut previous.container_fold_overrides);
+        self.collapsed_container_sizes = std::mem::take(&mut previous.collapsed_container_sizes);
+        self.view_hidden_nodes = std::mem::take(&mut previous.view_hidden_nodes);
+        self.derived_routes = std::mem::take(&mut previous.derived_routes);
+        self.extra_content_bounds = previous.extra_content_bounds;
         self.focus_root = previous.focus_root;
         self.bookmarks = std::mem::take(&mut previous.bookmarks);
         self.emphasis_mode = std::mem::take(&mut previous.emphasis_mode);
+        self.node_lod_overrides = std::mem::take(&mut previous.node_lod_overrides);
     }
 
     /// Exports sanitized persistent view state.
@@ -511,6 +571,12 @@ impl CanvasView {
             selection: self.selection.clone(),
             draw_order: self.draw_order.clone(),
             fold_overrides,
+            container_fold_overrides: self
+                .container_fold_overrides
+                .iter()
+                .map(|(&id, &collapsed)| (id, collapsed))
+                .collect(),
+            view_hidden_nodes: self.view_hidden_nodes.iter().copied().collect(),
             focus_root: self.focus_root,
             bookmarks: self.bookmarks.clone(),
         }
@@ -533,6 +599,16 @@ impl CanvasView {
             .into_iter()
             .filter(|(id, _)| self.nodes.contains_key(id))
             .collect();
+        self.container_fold_overrides = state
+            .container_fold_overrides
+            .into_iter()
+            .filter(|(id, _)| self.nodes.contains_key(id))
+            .collect();
+        self.view_hidden_nodes = state
+            .view_hidden_nodes
+            .into_iter()
+            .filter(|id| self.nodes.contains_key(id))
+            .collect();
         if self.focus_root != state.focus_root {
             self.replace_resting(None, FxHashMap::default());
         }
@@ -544,7 +620,7 @@ impl CanvasView {
                 b.viewport.is_valid() && b.focus_root.is_none_or(|id| self.nodes.contains_key(&id))
             })
             .collect();
-        self.sync_draw_order();
+        self.sync_draw_order(true);
         self.recompute_visibility_and_folds(source);
     }
 
@@ -574,13 +650,20 @@ impl CanvasView {
         self.bookmarks.iter().find(|bookmark| bookmark.name == name)
     }
 
-    /// Brings `node` to the top of `draw_order`. Returns `true` if the order changed.
+    /// Raises the node within its authored z-index. Returns whether the paint order changed.
     pub fn bring_to_front(&mut self, node: NodeId) -> bool {
+        let Some(z_index) = self.nodes.get(&node).map(|n| n.z_index) else {
+            return false;
+        };
         if let Some(pos) = self.draw_order.iter().position(|&id| id == node)
-            && pos + 1 < self.draw_order.len()
+            && let Some(top) = self
+                .draw_order
+                .iter()
+                .rposition(|id| self.nodes[id].z_index == z_index)
+            && pos < top
         {
             let id = self.draw_order.remove(pos);
-            self.draw_order.push(id);
+            self.draw_order.insert(top, id);
             let rank = self.next_draw_rank;
             self.next_draw_rank = self.next_draw_rank.saturating_add(1);
             if let Some(internal) = self.nodes.get_mut(&id) {
@@ -602,7 +685,7 @@ impl CanvasView {
         self.next_draw_rank = self.draw_order.len() as u64;
     }
 
-    fn sync_draw_order(&mut self) {
+    fn sync_draw_order(&mut self, reset_ranks: bool) {
         let mut seen = FxHashSet::default();
         self.draw_order
             .retain(|id| self.nodes.contains_key(id) && seen.insert(*id));
@@ -614,7 +697,25 @@ impl CanvasView {
             .collect();
         added.sort_unstable();
         self.draw_order.extend(added);
-        self.rebuild_draw_ranks();
+        if reset_ranks {
+            self.rebuild_draw_ranks();
+        } else {
+            for id in &self.draw_order {
+                let node = self.nodes.get_mut(id).unwrap();
+                if node.draw_rank == u64::MAX {
+                    node.draw_rank = self.next_draw_rank;
+                    self.next_draw_rank += 1;
+                }
+            }
+        }
+        self.sort_draw_order();
+    }
+
+    fn sort_draw_order(&mut self) {
+        self.draw_order.sort_unstable_by_key(|id| {
+            let node = &self.nodes[id];
+            (node.z_index, node.draw_rank, *id)
+        });
     }
 
     pub(crate) fn sort_nodes_for_paint(&self, nodes: &mut [NodeId]) {
@@ -755,7 +856,7 @@ mod tests {
                 spine_offset: 5000.,
                 border_radius: 80.,
             },
-            EdgeRoute::Polyline,
+            EdgeRoute::polyline(),
         ] {
             for target_side in [
                 HandlePosition::Left,
@@ -771,7 +872,7 @@ mod tests {
                 )
                 .with_route(route)
                 .with_label_placement(EdgeLabelPlacement::along_path(0.4).with_normal_offset(130.));
-                if route == EdgeRoute::Polyline {
+                if route == EdgeRoute::polyline() {
                     edge.waypoints = vec![
                         CanvasPoint::new(-9000., 6000.),
                         CanvasPoint::new(1200., -390.),
@@ -900,5 +1001,48 @@ mod tests {
             panic!("Translated waypoints must be owned");
         };
         assert_eq!(shifted, waypoints.map(|point| point + shift));
+    }
+
+    #[test]
+    fn cold_inherited_view_sync_delta_and_geometry_update_populate_indexes() {
+        let mut graph: crate::Graph = crate::Graph::new();
+        let a = graph.add_node(
+            crate::Node::new("a", CanvasPoint::new(40.0, 100.0), ())
+                .with_sizing(crate::NodeSizing::auto()),
+        );
+        let b = graph.add_node(
+            crate::Node::new("b", CanvasPoint::new(240.0, 100.0), ())
+                .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+        );
+        let edge = graph.add_edge(crate::Edge::between_nodes(a, b));
+        let store = crate::GraphStore::new(graph);
+
+        let mut parent = CanvasView::new();
+        parent.sync_graph(&store);
+        parent.set_node_lod_override(a, Some(crate::NodeLod::Compact));
+
+        let mut delta_view = CanvasView::new();
+        let mut parent_a = parent.clone();
+        delta_view.inherit_state(&mut parent_a);
+        assert_eq!(
+            delta_view.node_lod_override(a),
+            Some(crate::NodeLod::Compact)
+        );
+        delta_view.sync_delta(&store, &crate::GraphDelta::default());
+        assert!(delta_view.is_node_effectively_visible(a));
+        assert!(delta_view.is_node_effectively_visible(b));
+
+        let mut geom_view = CanvasView::new();
+        let mut parent_b = parent;
+        geom_view.inherit_state(&mut parent_b);
+        assert!(geom_view.update_node_geometry(
+            &store,
+            a,
+            CanvasRect::new(CanvasPoint::new(40.0, 100.0), CanvasSize::new(140.0, 72.0)),
+            None,
+            crate::MeasurementKind::Canonical,
+        ));
+        assert!(geom_view.dirty_edges.pending.contains(&edge));
+        assert_eq!(geom_view.node_size(a), Some(CanvasSize::new(140.0, 72.0)));
     }
 }

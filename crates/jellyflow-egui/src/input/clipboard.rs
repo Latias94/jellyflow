@@ -1,7 +1,7 @@
 use egui::{Context, Event, Id, Key};
 use jellyflow::{HostShortcut, InputBindings, KeyBinding};
 
-use super::{CanvasOwner, key_sample};
+use super::{CanvasOwner, key_sample_from_event};
 
 #[derive(Clone, Copy)]
 pub(super) enum PasteAction {
@@ -47,13 +47,11 @@ impl PasteScope {
     fn observe(
         &mut self,
         events: &[Event],
-        focus: Option<CanvasOwner>,
+        eligible: Option<CanvasOwner>,
         bindings: InputBindings,
-        composing: bool,
     ) -> Vec<Option<PasteAction>> {
-        let stable_focus = focus == self.focus;
-        self.set_focus(focus);
-        let eligible = focus.filter(|_| !composing);
+        let stable_focus = eligible == self.focus;
+        self.set_focus(eligible);
         let has_external = events.iter().any(|event| {
             matches!(event, Event::PasteImage(_))
                 || matches!(event, Event::Paste(text) if !text.is_empty())
@@ -64,7 +62,8 @@ impl PasteScope {
         let mut actions = Vec::new();
         for event in events {
             let key_paste = || {
-                key_sample(event).and_then(|sample| bindings.resolve(sample.with_pressed(true)))
+                key_sample_from_event(event)
+                    .and_then(|sample| bindings.resolve(sample.with_pressed(true)))
                     == Some(KeyBinding::Shortcut(HostShortcut::Paste))
             };
             let (owner, action) = match event {
@@ -193,7 +192,8 @@ pub(super) fn paste_actions(
     events: &[Event],
     bindings: InputBindings,
     window_focused: bool,
-    composing: bool,
+    keyboard_blocked: bool,
+    cancel_pending: bool,
 ) -> Vec<(usize, PasteAction)> {
     let id = Id::unique(("jellyflow-paste", ctx.viewport_id()));
     let pass = ctx.cumulative_pass_nr();
@@ -209,7 +209,7 @@ pub(super) fn paste_actions(
         ctx.data_mut(|data| data.insert_temp(id, scope));
         return Vec::new();
     }
-    // Only the focused canvas knows its current document, bindings and IME state.
+    // Only the focused canvas knows its document, bindings and keyboard ownership.
     if widget.is_some_and(|id| id != canvas.widget) {
         if scope
             .focus
@@ -224,10 +224,18 @@ pub(super) fn paste_actions(
         return Vec::new();
     }
     scope.pass = Some(pass);
+    if cancel_pending
+        && scope
+            .focus
+            .is_some_and(|owner| owner.widget == canvas.widget)
+    {
+        scope.set_focus(None);
+    }
     let actions = ctx.input(|input| {
         // Observe raw releases even if another widget consumed them.
         let raw = &input.raw.events;
-        let actions = scope.observe(raw, widget.map(|_| canvas), bindings, composing);
+        let eligible = widget.filter(|_| !keyboard_blocked).map(|_| canvas);
+        let actions = scope.observe(raw, eligible, bindings);
         let mut available = events
             .iter()
             .enumerate()

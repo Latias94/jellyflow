@@ -421,6 +421,7 @@ fn studio_canvases_settle_and_capture() {
                 edge,
                 label_slot: None,
                 position: CanvasPoint::default(),
+                progress: 0.5,
             });
             study.store.clear_history();
             annotated = Some(edge);

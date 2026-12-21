@@ -3,15 +3,18 @@ mod node;
 mod paint;
 mod source;
 
-pub use canvas::{DragPreviewHandler, DropHandler, FlowCanvas, FlowCanvasEvent, TextSelectionHost};
+pub use canvas::{
+    DragPreviewHandler, DropHandler, EdgeSpliceResolver, FlowCanvas, FlowCanvasEvent,
+    TextSelectionHost, key_sample_from_keystroke,
+};
 pub use node::{
     CanvasLayerPainter, CanvasPaintContext, DropPreviewOverlay, DropPreviewRenderContext,
     DropPreviewRenderer, EdgeHalo, EdgeHoverActionContext, EdgeHoverActionRenderer,
     EdgeLabelRenderContext, EdgeLabelRenderer, EdgeStyle, EdgeStyleResolver, EdgeStyleTarget,
     EdgeVisualStyleResolver, ExternalDragPayload, MiniMapNodeStyle, MiniMapNodeTarget,
-    MiniMapStyleResolver, NodeAdornment, NodeAdornmentContext, NodeAdornmentRenderer,
-    NodeHoverChromeContext, NodeHoverChromeRenderer, NodeRenderContext, NodeRenderer,
-    NodeViewCache, SelectionOverlayContext, SelectionOverlayRenderer, StrokeCap,
+    MiniMapPaintContext, MiniMapStyleResolver, NodeAdornment, NodeAdornmentContext,
+    NodeAdornmentRenderer, NodeHoverChromeContext, NodeHoverChromeRenderer, NodeRenderContext,
+    NodeRenderer, NodeViewCache, SelectionOverlayContext, SelectionOverlayRenderer, StrokeCap,
     canvas_layer_painter, drop_preview_renderer, edge_hover_action_renderer, edge_label_renderer,
     edge_style_resolver, minimap_style_resolver, node_adornment_renderer,
     node_hover_chrome_renderer, node_renderer, selection_overlay_renderer,

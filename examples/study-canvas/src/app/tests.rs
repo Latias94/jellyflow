@@ -468,12 +468,19 @@ fn temporary_reveal_reflows_and_reframes_then_restores_fold_compaction() {
         .to_canvas_rect(engine.viewport())
         .unwrap();
     assert!(safe.contains_rect(engine.view().node_rect(&store, target).unwrap()));
-    let mut returns = jellyflow_mindmap::RevealReturnStack::default();
-    returns.push(plan.restore);
-    returns
-        .pop_and_restore(&store, &mut engine, &policy, &mut scratch, None)
-        .unwrap()
-        .unwrap();
+    let mut returns = RevealReturnStack::new();
+    returns.push(plan.restore, ());
+    pop_reveal_return_compacted(
+        &mut returns,
+        &store,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        CompactionOptions::new(false),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert!(engine.view().is_collapsed(branch));
     assert!(!engine.view().is_node_effectively_visible(target));
     assert_eq!(engine.view().view_layout_overrides(), &compact);
@@ -515,7 +522,7 @@ fn engine_merge_keeps_multiple_titles_text_provenance_and_reference_edges() {
     outgoing.label = Some("supports".into());
     outgoing.source_anchor = EdgeAnchor::Port(port);
     outgoing.target_anchor = EdgeAnchor::side(HandlePosition::Bottom);
-    outgoing.route = EdgeRoute::Polyline;
+    outgoing.route = EdgeRoute::polyline();
     outgoing.waypoints = vec![CanvasPoint::new(400.0, 345.0)];
     outgoing.target_marker = EdgeMarkerKind::Diamond;
     let outgoing = graph.add_edge(outgoing);
@@ -890,6 +897,7 @@ fn attach_excerpt_and_card_are_stamped_undoable_annotations() {
             edge,
             label_slot: external.then_some(0),
             position,
+            progress: 0.5,
         };
         let roots = if external { vec![] } else { vec![card.id] };
         let request = DropRequest::new(
@@ -987,6 +995,7 @@ fn attach_to_edge_preserves_distinct_passage_provenance_and_tracks_moved_wire() 
                     edge,
                     label_slot: None,
                     position,
+                    progress: 0.5,
                 },
                 edge,
             ),

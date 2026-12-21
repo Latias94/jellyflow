@@ -4,9 +4,13 @@ use jellyflow::{
     CanvasSize, CanvasView, EdgeEndpointPosition, EdgeId, GraphSource, HandlePosition, NodeFacts,
     NodeId, PortId,
 };
+use serde::{Deserialize, Serialize};
+
+use crate::{projection::ContainerVisibility, work::WorkBudget};
 
 /// View measurements and visibility used for placement, fitting, and obstacle routing.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct LayoutGeometry {
     pub default_node_size: CanvasSize,
@@ -14,11 +18,64 @@ pub struct LayoutGeometry {
     /// Measured canvas sizes for labels that Shoal should reserve space for.
     pub edge_label_sizes: HashMap<EdgeId, CanvasSize>,
     /// Exact measured canvas contacts and outward sides.
+    #[serde(with = "port_anchors_serde")]
     pub port_anchors: HashMap<PortId, EdgeEndpointPosition>,
     /// Measured offsets along port faces, normalized to `0.0..=1.0`.
     pub port_ratios: HashMap<PortId, f32>,
     /// Effective view visibility, independent of viewport clipping. `None` uses document visibility.
     pub visible_nodes: Option<BTreeSet<NodeId>>,
+    /// Effective sizes of collapsed container headers, separate from canonical measurements.
+    pub collapsed_containers: BTreeMap<NodeId, CanvasSize>,
+    /// Visible stand-ins for hidden edge endpoints.
+    pub endpoint_proxies: BTreeMap<NodeId, NodeId>,
+}
+
+mod port_anchors_serde {
+    use super::*;
+    use jellyflow::CanvasPoint;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Anchor {
+        point: CanvasPoint,
+        position: HandlePosition,
+    }
+
+    pub fn serialize<S: Serializer>(
+        anchors: &HashMap<PortId, EdgeEndpointPosition>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        anchors
+            .iter()
+            .map(|(&id, anchor)| {
+                (
+                    id,
+                    Anchor {
+                        point: anchor.point,
+                        position: anchor.position,
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<HashMap<PortId, EdgeEndpointPosition>, D::Error> {
+        Ok(BTreeMap::<PortId, Anchor>::deserialize(deserializer)?
+            .into_iter()
+            .map(|(id, anchor)| {
+                (
+                    id,
+                    EdgeEndpointPosition {
+                        point: anchor.point,
+                        position: anchor.position,
+                    },
+                )
+            })
+            .collect())
+    }
 }
 
 impl Default for LayoutGeometry {
@@ -30,6 +87,8 @@ impl Default for LayoutGeometry {
             port_anchors: HashMap::new(),
             port_ratios: HashMap::new(),
             visible_nodes: None,
+            collapsed_containers: BTreeMap::new(),
+            endpoint_proxies: BTreeMap::new(),
         }
     }
 }
@@ -83,16 +142,23 @@ impl LayoutGeometry {
     }
 
     pub(crate) fn from_view_nodes<S: GraphSource + ?Sized>(source: &S, view: &CanvasView) -> Self {
-        let mut visible = Vec::new();
+        let mut geometry = Self::sizes_from_view(view);
+        let mut visible = BTreeSet::new();
         source.for_each_node(&mut |node| {
-            if !node.hidden && view.is_node_effectively_visible(node.id) {
-                visible.push(node.id);
+            let id = node.id;
+            if view.is_container_collapsed(id)
+                && let Some(rect) = view.node_rect(source, id)
+            {
+                geometry.collapsed_containers.insert(id, rect.size);
+            }
+            if view.is_node_effectively_visible(id) {
+                visible.insert(id);
+            } else if let Some(proxy) = view.visible_endpoint_or_proxy(id).filter(|&p| p != id) {
+                geometry.endpoint_proxies.insert(id, proxy);
             }
         });
-        Self {
-            visible_nodes: Some(visible.into_iter().collect()),
-            ..Self::sizes_from_view(view)
-        }
+        geometry.visible_nodes = Some(visible);
+        geometry
     }
 
     pub(crate) fn nodes_only(&self) -> Self {
@@ -100,16 +166,63 @@ impl LayoutGeometry {
             default_node_size: self.default_node_size,
             node_sizes: self.node_sizes.clone(),
             visible_nodes: self.visible_nodes.clone(),
+            collapsed_containers: self.collapsed_containers.clone(),
+            endpoint_proxies: self.endpoint_proxies.clone(),
             ..Self::default()
         }
     }
 
-    pub(crate) fn is_visible(&self, node: &NodeFacts<'_>) -> bool {
+    /// Tests a node against the visibility supplied with this geometry.
+    #[must_use]
+    pub fn is_visible(&self, node: &NodeFacts<'_>) -> bool {
         !node.hidden
-            && self
-                .visible_nodes
-                .as_ref()
-                .is_none_or(|ids| ids.contains(&node.id))
+            && self.visible_nodes.as_ref().map_or_else(
+                || !self.endpoint_proxies.contains_key(&node.id),
+                |ids| ids.contains(&node.id),
+            )
+    }
+
+    /// Visits visible nodes, including only the exposed headers of document-collapsed containers
+    /// when no view visibility is supplied.
+    pub fn for_each_visible_node<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        mut visit: impl FnMut(NodeFacts<'_>),
+    ) {
+        ContainerVisibility::default()
+            .visit_nodes(
+                source,
+                self.visible_nodes.as_ref(),
+                self,
+                &mut WorkBudget::new(None),
+                |node, _| {
+                    visit(node);
+                    Ok(())
+                },
+            )
+            .expect("an unlimited work budget cannot be exceeded");
+    }
+
+    /// View visibility carries the effective fold state. Document geometry inherits authored folds.
+    #[must_use]
+    pub fn is_container_collapsed(&self, node: &NodeFacts<'_>) -> bool {
+        self.collapsed_containers.contains_key(&node.id)
+            || (self.visible_nodes.is_none() && node.container_collapsed)
+    }
+
+    /// Resolves a collapsed header's size using its expanded width for the document default.
+    #[must_use]
+    pub fn collapsed_container_size(
+        &self,
+        node: &NodeFacts<'_>,
+        expanded_size: CanvasSize,
+    ) -> Option<CanvasSize> {
+        self.is_container_collapsed(node).then(|| {
+            self.collapsed_containers
+                .get(&node.id)
+                .copied()
+                .unwrap_or_else(|| CanvasSize::new(expanded_size.width, 44.0))
+        })
     }
 
     #[must_use]
@@ -152,5 +265,44 @@ impl LayoutGeometry {
     pub fn with_visible_nodes(mut self, nodes: impl IntoIterator<Item = NodeId>) -> Self {
         self.visible_nodes = Some(nodes.into_iter().collect());
         self
+    }
+
+    #[must_use]
+    pub fn with_collapsed_containers(
+        mut self,
+        sizes: impl IntoIterator<Item = (NodeId, CanvasSize)>,
+    ) -> Self {
+        self.collapsed_containers = sizes.into_iter().collect();
+        self
+    }
+
+    #[must_use]
+    pub fn with_endpoint_proxies(
+        mut self,
+        proxies: impl IntoIterator<Item = (NodeId, NodeId)>,
+    ) -> Self {
+        self.endpoint_proxies = proxies.into_iter().collect();
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nodes_only_preserves_fold_and_proxy_tables() {
+        let frame = NodeId::from_u64(1);
+        let member = NodeId::from_u64(2);
+        let geometry = LayoutGeometry::default()
+            .with_collapsed_containers([(frame, CanvasSize::new(100.0, 44.0))])
+            .with_endpoint_proxies([(member, frame)])
+            .with_visible_nodes([frame])
+            .with_edge_label_sizes([(EdgeId::from_u64(1), CanvasSize::new(20.0, 10.0))]);
+        let nodes = geometry.nodes_only();
+        assert_eq!(nodes.collapsed_containers, geometry.collapsed_containers);
+        assert_eq!(nodes.endpoint_proxies, geometry.endpoint_proxies);
+        assert_eq!(nodes.visible_nodes, geometry.visible_nodes);
+        assert!(nodes.edge_label_sizes.is_empty());
     }
 }

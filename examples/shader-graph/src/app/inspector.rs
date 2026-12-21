@@ -6,7 +6,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, div, hsla, prelude::FluentBuilder as _, px,
 };
 use jellyflow::NodeId;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // A burst of clicks on one stepper is one edit. A pause starts another undo step.
 const STEP_BURST: Duration = Duration::from_millis(500);
@@ -35,7 +35,7 @@ impl ShaderGraphWorkspace {
         let Some(value) = stepped_value(&node.data, is_param_b, delta_sign) else {
             return;
         };
-        let now = Instant::now();
+        let now = cx.background_executor().now();
         let key = format!("shader:{node_id:?}:{is_param_b}:{delta_sign}");
         let result = self.store.update(cx, |store, cx| {
             if store.can_redo()

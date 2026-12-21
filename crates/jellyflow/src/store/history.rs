@@ -5,8 +5,8 @@ use crate::model::{
     EdgeLabelPlacement, EdgeRoute, Graph, Node, NodeSizing, Port,
 };
 
-use super::GraphStore;
 use super::source::GraphIndex;
+use super::{GraphStore, RevisionDelta};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RevisionBump {
@@ -15,14 +15,7 @@ pub(super) enum RevisionBump {
     Content,
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct RevisionChanges {
-    pub(super) topology: bool,
-    pub(super) geometry: bool,
-    pub(super) content: bool,
-}
-
-impl RevisionChanges {
+impl RevisionDelta {
     pub(super) fn labels(before: &[crate::EdgeLabel], after: &[crate::EdgeLabel]) -> Self {
         Self {
             topology: false,
@@ -60,6 +53,7 @@ pub(super) struct NodeLockState {
 #[derive(Clone)]
 pub(super) enum UndoOp<N, E, P> {
     MoveNodes(Vec<(NodeId, CanvasPoint, CanvasPoint)>),
+    SetNodesZIndex(Vec<(NodeId, i32, i32)>),
     ResizeNode {
         node: NodeId,
         before: NodeSizing,
@@ -120,6 +114,11 @@ pub(super) enum UndoOp<N, E, P> {
         after: bool,
     },
     SetCollapsed {
+        node: NodeId,
+        before: bool,
+        after: bool,
+    },
+    SetContainerCollapsed {
         node: NodeId,
         before: bool,
         after: bool,
@@ -196,10 +195,10 @@ pub(super) enum UndoOp<N, E, P> {
     },
     Batch {
         ops: Vec<UndoOp<N, E, P>>,
-        revisions: RevisionChanges,
+        revisions: RevisionDelta,
     },
     Snapshot {
-        revisions: RevisionChanges,
+        revisions: RevisionDelta,
         before: Box<Graph<N, E, P>>,
         after: Box<Graph<N, E, P>>,
     },
@@ -212,11 +211,12 @@ impl<N, E, P> UndoOp<N, E, P> {
                 bump == RevisionBump::Content
             }
             Self::SetEdgeExtraLabels { before, after, .. } => {
-                RevisionChanges::labels(before, after).includes(bump)
+                RevisionDelta::labels(before, after).includes(bump)
             }
             Self::TranslateEdgeExtraLabels { .. }
             | Self::SetBranchOffset { .. }
             | Self::MoveNodes(_)
+            | Self::SetNodesZIndex(_)
             | Self::ResizeNode { .. }
             | Self::SetBranchConnector { .. }
             | Self::SetEdgeLabelPlacement { .. }
@@ -237,20 +237,46 @@ pub(super) struct UndoEntry<N, E, P> {
 impl<N, E, P> GraphStore<N, E, P> {
     #[must_use]
     pub fn with_max_history(mut self, max_history: usize) -> Self {
+        if self.max_history == max_history {
+            return self;
+        }
         self.max_history = max_history;
         if max_history == 0 {
             self.clear_history();
         } else {
             self.undo_stack
                 .drain(..self.undo_stack.len().saturating_sub(max_history));
+            self.bump_history_epoch();
         }
         self
     }
 
-    /// Clears undo and redo history in O(1) without cloning or re-indexing the graph.
+    /// Clears undo and redo history without cloning or re-indexing the graph.
     pub fn clear_history(&mut self) {
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.bump_history_epoch();
+    }
+
+    #[must_use]
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    #[must_use]
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    /// Wrapping counter for recorded edits (including coalescing), successful undo/redo,
+    /// history resets, retention changes, and explicit coalescing boundaries.
+    #[must_use]
+    pub const fn history_epoch(&self) -> u64 {
+        self.history_epoch
+    }
+
+    fn bump_history_epoch(&mut self) {
+        self.history_epoch = self.history_epoch.wrapping_add(1);
     }
 
     #[must_use]
@@ -265,8 +291,10 @@ impl<N, E, P> GraphStore<N, E, P> {
 
     /// Breaks coalescing on the latest undo entry so the next gesture starts a fresh undo group.
     pub fn seal_undo_group(&mut self) {
-        if let Some(last) = self.undo_stack.back_mut() {
-            last.coalesce_key = None;
+        if let Some(last) = self.undo_stack.back_mut()
+            && last.coalesce_key.take().is_some()
+        {
+            self.bump_history_epoch();
         }
     }
 
@@ -313,6 +341,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             op: entry.op,
             coalesce_key: None,
         });
+        self.bump_history_epoch();
         true
     }
 
@@ -335,6 +364,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             op: entry.op,
             coalesce_key: None,
         });
+        self.bump_history_epoch();
         true
     }
 
@@ -432,6 +462,13 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     }
                 }
             }
+            UndoOp::SetNodesZIndex(records) => {
+                for (id, _, after) in records {
+                    if let Some(node) = self.graph.nodes.get_mut(&id) {
+                        node.z_index = after;
+                    }
+                }
+            }
             UndoOp::ResizeNode { node, after, .. } => {
                 if let Some(n) = self.graph.nodes.get_mut(&node) {
                     n.sizing = after;
@@ -499,6 +536,11 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             UndoOp::SetCollapsed { node, after, .. } => {
                 if let Some(n) = self.graph.nodes.get_mut(&node) {
                     n.collapsed = after;
+                }
+            }
+            UndoOp::SetContainerCollapsed { node, after, .. } => {
+                if let Some(n) = self.graph.nodes.get_mut(&node) {
+                    n.container_collapsed = after;
                 }
             }
             UndoOp::SetNodesMuted { nodes, muted } => {
@@ -666,6 +708,13 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     }
                 }
             }
+            UndoOp::SetNodesZIndex(records) => {
+                for (id, before, _) in records {
+                    if let Some(node) = self.graph.nodes.get_mut(&id) {
+                        node.z_index = before;
+                    }
+                }
+            }
             UndoOp::ResizeNode { node, before, .. } => {
                 if let Some(n) = self.graph.nodes.get_mut(&node) {
                     n.sizing = before;
@@ -733,6 +782,11 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             UndoOp::SetCollapsed { node, before, .. } => {
                 if let Some(n) = self.graph.nodes.get_mut(&node) {
                     n.collapsed = before;
+                }
+            }
+            UndoOp::SetContainerCollapsed { node, before, .. } => {
+                if let Some(n) = self.graph.nodes.get_mut(&node) {
+                    n.container_collapsed = before;
                 }
             }
             UndoOp::SetNodesMuted { nodes, muted } => {
@@ -896,6 +950,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         if self.max_history == 0 {
             return;
         }
+        self.bump_history_epoch();
 
         if let Some(key) = &coalesce_key
             && let Some(last) = self.undo_stack.back_mut()

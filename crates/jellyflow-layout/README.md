@@ -1,12 +1,12 @@
 # jellyflow-layout
 
 Headless graph placement, frame fitting, alignment, and edge routing for
-[`jellyflow`](../jellyflow). `layout` accepts any `GraphSource` and returns
+[`jellyflow`](https://docs.rs/jellyflow). `layout` accepts any `GraphSource` and returns
 geometry that callers can turn into a batch of graph edits.
 
 | Layout request | Cargo feature |
 | --- | --- |
-| `Tree`, `Radial`, `Freeform`, `Timeline` | Available in every build |
+| `Tree`, `Radial`, `Freeform`, `Timeline`, `Matrix`, `Quadrant` | Available in every build |
 | `Shoal`, `Grid`, obstacle routing | `shoal` (default) |
 | `Dagre` | `dagre` |
 | `Force` | `force` |
@@ -53,6 +53,10 @@ separation, the layout returns `LayoutError::InvalidBounds`.
 `TimelineGeometry::coord_for_time` and `time_for_coord` interpolate between strictly increasing
 tick starts. Exact tick times round-trip even when card spans overlap on a linear scale.
 `tick_spans` describe the actual occupied card intervals, and dividers stay in tick order.
+Use `TimelineOptions::with_lanes` with `TimelineLane::default().with_container(id)`
+to bind an expanded, visible container to a lane. The result includes its band
+position and size, applied atomically with timeline cards by `LayoutApplyOptions::geometry()`.
+Unbound lanes remain view-only bands; binding does not change document membership.
 
 Use `LayoutGeometry::from_view` with a synchronized view to capture canonical
 sizes, exact measured port contacts, and effective fold and focus visibility.
@@ -65,7 +69,13 @@ and Force support multiple pins. Pinned frames keep their bounds. A
 participating pin passed to another solver returns `LayoutError::UnsupportedPin`.
 
 `LayoutResult::into_changes` can apply moves, solved frame sizes, and route
-waypoints. `LayoutApplyOptions::fitted` fits affected frames around their
+waypoints. Prefer `try_into_changes` and `try_to_view_positions` when handling
+untrusted or extreme geometry: collapsed-member translation overflow returns
+`LayoutError::InvalidGeometry` rather than silently dropping the batch. The
+infallible convenience methods panic on conversion errors. Hidden member pins
+and anchors constrain their visible collapsed header before solving, keeping
+placements, bounds, routes, and applied geometry in the same coordinate frame.
+`LayoutApplyOptions::fitted` fits affected frames around their
 members. A request can also specify a default fit in `LayoutConstraints`.
 `fit_containers` works independently with `ContainerFitGeometry` built from a
 view, measurements, proposed moves, or a layout result. `Tight` wraps visible

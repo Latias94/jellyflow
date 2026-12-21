@@ -120,6 +120,14 @@ impl ResearchScene {
         }
     }
 
+    pub fn active_zoom(&self) -> f32 {
+        self.diagrams[self.active as usize]
+            .canvas
+            .engine
+            .viewport()
+            .zoom
+    }
+
     pub fn status(&self) -> &'static str {
         match self.active {
             ResearchArchetype::ExtractionTree => {
@@ -347,6 +355,7 @@ struct Diagram {
     adorn: Option<Ornament>,
     hud: Option<Hud>,
     timeline: Option<jellyflow_layout::TimelineGeometry>,
+    matrix: Option<jellyflow_layout::MatrixGeometry>,
     excerpt: Option<tree::Excerpt>,
 }
 
@@ -362,8 +371,6 @@ impl Diagram {
         let mut canvas = FlowCanvasState::new(crate::canvas_profile(profile))
             .with_appearance(crate::canvas_appearance());
         canvas.appearance.theme = CanvasTheme::light();
-        canvas.appearance.theme.grid = Color32::from_gray(219);
-        canvas.appearance.theme.grid_major = Color32::from_gray(202);
         Self {
             store: Store::new(graph),
             canvas,
@@ -378,14 +385,17 @@ impl Diagram {
             adorn: None,
             hud: None,
             timeline: None,
+            matrix: None,
             excerpt: None,
             prepare: None,
         }
     }
 
     fn set_filter(&mut self, index: usize) {
-        self.filter = index;
-        self.canvas.set_emphasis_mode(self.filters[index].1.clone());
+        if let Some((_, mode)) = self.filters.get(index) {
+            self.filter = index;
+            self.canvas.set_emphasis_mode(mode.clone());
+        }
     }
 
     fn show(&mut self, ui: &mut Ui) -> Option<NodeId> {
@@ -442,18 +452,16 @@ impl Diagram {
                 rect.translate(ui.available_rect_before_wrap().min.to_vec2()),
             )
         });
+        let extra_bounds = self
+            .live_decoration
+            .filter(|_| self.guides)
+            .map(|bounds| bounds(&self.store))
+            .or(self.decoration);
+        self.canvas.set_extra_content_bounds(extra_bounds);
         if let Some(transition) = self.fit {
             let engine = &mut self.canvas.engine;
             engine.sync(&self.store);
-            if let Some(mut rect) = engine.view().content_bounds(&self.store, false) {
-                if let Some(extra) = self
-                    .live_decoration
-                    .filter(|_| self.guides)
-                    .map(|bounds| bounds(&self.store))
-                    .or(self.decoration)
-                {
-                    rect = rect.union(extra).unwrap();
-                }
+            if let Some(rect) = engine.view().content_bounds(&self.store, false) {
                 let pad = (size.width * 0.022).min(26.);
                 let mut insets = ViewInsets::all(pad);
                 if hud.is_some() {
@@ -465,7 +473,9 @@ impl Diagram {
         }
         let mut edit = None;
         let mut draw = |ui: &mut Ui, store: &Store, nc: &mut NodeRenderContext<'_>| {
-            let node = &store.graph().nodes[&nc.id()];
+            let Some(node) = store.graph().nodes.get(&nc.id()) else {
+                return;
+            };
             nc.set_accessible_label(node.data.title);
             let z = nc.zoom;
             let mut extent = nc.rect.size();
@@ -514,25 +524,40 @@ impl Diagram {
                 view_edge: jellyflow::ViewEdgeId::Structural(child),
                 ..
             } => EdgeStyle::default()
-                .with_color(s.graph().nodes[&child].data.accent)
+                .with_color(
+                    s.graph()
+                        .nodes
+                        .get(&child)
+                        .map_or(SLATE, |node| node.data.accent),
+                )
                 .with_width(2.),
             _ => target
                 .authored_edge()
-                .map(|id| s.graph().edges[&id].data)
-                .unwrap_or_default(),
+                .and_then(|id| s.graph().edges.get(&id))
+                .map_or_else(EdgeStyle::default, |edge| edge.data),
         };
         let mut layer = |p: &Painter, s: &Store, f: &CanvasPaintContext| {
             if let Some(axis) = &self.timeline {
                 timeline::epochs(p, axis, f);
+            } else if let Some(grid) = &self.matrix {
+                matrix::hairlines(p, s, grid, f);
             } else {
                 (self.layer)(p, s, f);
             }
         };
         let mut resolve_size = |p: &Painter, s: &Store, ctx: &EdgeLabelContext| {
-            label_extent(p, &ctx.text, ctx.zoom, s.graph().edges[&ctx.item.edge].data)
+            s.graph()
+                .edges
+                .get(&ctx.item.edge)
+                .map_or(Vec2::ZERO, |edge| {
+                    label_extent(p, &ctx.text, ctx.zoom, edge.data)
+                })
         };
         let mut label = |ui: &mut Ui, s: &Store, ctx: EdgeLabelContext| {
-            let style = s.graph().edges[&ctx.item.edge].data;
+            let Some(edge) = s.graph().edges.get(&ctx.item.edge) else {
+                return;
+            };
+            let style = edge.data;
             let mut p = ui.painter().clone();
             if ctx.item.emphasis == NodeEmphasis::Dimmed {
                 p.set_opacity(0.32);
@@ -566,8 +591,11 @@ impl Diagram {
         let mut adorn = |s: &Store, c: &NodeAdornmentContext, a: &mut NodeAdornments<'_>| {
             if let Some(draw) = self.adorn {
                 draw(&painter, s, c, a);
-                if c.is_slot_hovered(tree::FOLD) && c.item.accepts_adornments() {
-                    let center = if s.graph().nodes[&c.item.id].kind == "claim" {
+                if c.is_slot_hovered(tree::FOLD)
+                    && c.item.accepts_adornments()
+                    && let Some(node) = s.graph().nodes.get(&c.item.id)
+                {
+                    let center = if node.kind == "claim" {
                         c.node_rect.right_bottom()
                     } else {
                         c.node_rect.right_center()
@@ -599,13 +627,11 @@ impl Diagram {
             surface(ui.painter(), r, 1., SLATE, false);
             match kind {
                 Hud::Scorecard => argument::scorecard(ui, r),
-                Hud::Scrubber => timeline::scrubber(
-                    ui,
-                    r,
-                    &mut self.canvas,
-                    size,
-                    self.timeline.as_ref().unwrap(),
-                ),
+                Hud::Scrubber => {
+                    if let Some(axis) = &self.timeline {
+                        timeline::scrubber(ui, r, &mut self.canvas, size, axis);
+                    }
+                }
             }
         }
         if self.excerpt.is_some() {
@@ -725,20 +751,25 @@ fn surface(p: &Painter, r: Rect, z: f32, color: Color32, featured: bool) {
             p.rect_filled(
                 r.expand(gap * z),
                 (14. * z) as u8,
-                color.gamma_multiply(0.08),
+                color.gamma_multiply(0.07),
             );
         }
     } else {
         p.rect_filled(
-            r.translate(vec2(0., 3. * z)),
+            r.expand(1. * z).translate(vec2(0., 1.5 * z)),
+            (11. * z) as u8,
+            INK.gamma_multiply(0.03),
+        );
+        p.rect_filled(
+            r.translate(vec2(0., 2.5 * z)),
             (10. * z) as u8,
-            INK.gamma_multiply(0.07),
+            INK.gamma_multiply(0.055),
         );
     }
     let (fill, border) = if featured {
-        (tint(color, 0.09), color)
+        (tint(color, 0.085), color)
     } else {
-        (WHITE, tint(color, 0.38))
+        (WHITE, tint(color, 0.30))
     };
     p.rect(
         r,
@@ -880,11 +911,10 @@ mod tests {
 
         let mut pills: Vec<CanvasRect> = vec![];
         for e in graph.edges.values().filter(|e| e.label.is_some()) {
-            assert_eq!(e.route, EdgeRoute::Polyline);
-            let EdgeLabelPlacement::CanvasPoint(c) = e.label_placement else {
-                panic!("unsolved {:?}", e.label)
-            };
-            let extent = d
+            assert!(matches!(e.route, EdgeRoute::SmoothStep { .. }));
+            assert_eq!(e.label_placement, EdgeLabelPlacement::Auto);
+            assert!(d.canvas.engine.has_active_derived_route(e.id));
+            let pill = d
                 .canvas
                 .engine
                 .hit_plan()
@@ -892,12 +922,7 @@ mod tests {
                 .edge_label_bounds(e.id)
                 .unwrap()
                 .to_canvas_rect(d.canvas.engine.viewport())
-                .unwrap()
-                .size;
-            let pill = CanvasRect::new(
-                CanvasPoint::new(c.x - extent.width / 2., c.y - extent.height / 2.),
-                extent,
-            );
+                .unwrap();
             assert!(
                 graph
                     .nodes

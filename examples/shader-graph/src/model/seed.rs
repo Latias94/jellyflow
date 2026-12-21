@@ -1,10 +1,10 @@
 use super::types::{
-    NodeTemplate, PortType, ShaderGraph, ShaderNode, ShaderNodeKind, ShaderPort, ShaderStore,
-    validate_shader_connection,
+    NodeTemplate, PortType, ShaderGraph, ShaderNode, ShaderNodeKind, ShaderStore,
+    build_shader_ports, validate_shader_connection,
 };
 use jellyflow::{
-    CanvasPoint, Edge, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute, GraphPolicy, GraphStore,
-    HandlePosition, Node, NodeId, NodeSizing, Port, PortDirection, PortId,
+    CanvasPoint, Edge, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute, GraphPolicy, GraphStore, Node,
+    NodeId, NodeSizing, PortDirection, PortId,
 };
 use rustc_hash::FxHashMap;
 
@@ -75,30 +75,11 @@ pub fn build_initial_shader_graph() -> InitialShaderSeed {
         let mut node = Node::new(node_type, pos, data).with_sizing(NodeSizing::fixed_width(width));
         node.container = container;
         let nid = graph.add_node(node);
-        let mut pmap = FxHashMap::default();
-        let mut in_slot = 0_u16;
-        let mut out_slot = 0_u16;
-        for &(key, label, dir, ty) in ports {
-            let slot = match dir {
-                PortDirection::In => {
-                    let s = in_slot;
-                    in_slot += 1;
-                    s
-                }
-                PortDirection::Out => {
-                    let s = out_slot;
-                    out_slot += 1;
-                    s
-                }
-            };
-            let mut p = Port::with_data(nid, key, dir, ShaderPort::new(label, ty, slot));
-            p.side = Some(match dir {
-                PortDirection::In => HandlePosition::Left,
-                PortDirection::Out => HandlePosition::Right,
-            });
-            let pid = graph.add_port(p);
-            pmap.insert(key, pid);
-        }
+        let pmap = ports
+            .iter()
+            .zip(build_shader_ports(nid, ports))
+            .map(|(socket, port)| (socket.0, graph.add_port(port)))
+            .collect();
         (nid, pmap)
     }
 

@@ -1,7 +1,7 @@
 use gpui_kit::{Hsla, hsla};
 use jellyflow::{
     CanvasPoint, EdgeAnchor, EdgeKind, Graph, GraphStore, HandlePosition, Node, NodeId, NodeSizing,
-    Port, PortDirection,
+    Port, PortDirection, PortId,
 };
 
 /// Data type carried by a Shader Graph socket.
@@ -484,35 +484,44 @@ impl NodeTemplate {
             node.origin = (0.5, 0.5);
             node.resizable = Some(false);
         }
-        let nid = node.id;
-        let mut in_slot = 0_u16;
-        let mut out_slot = 0_u16;
-        let ports = self
-            .ports()
-            .into_iter()
-            .map(|(key, label, dir, ty)| {
-                let slot = match dir {
-                    PortDirection::In => {
-                        let s = in_slot;
-                        in_slot += 1;
-                        s
-                    }
-                    PortDirection::Out => {
-                        let s = out_slot;
-                        out_slot += 1;
-                        s
-                    }
-                };
-                let mut port = Port::with_data(nid, key, dir, ShaderPort::new(label, ty, slot));
-                port.side = Some(match dir {
-                    PortDirection::In => HandlePosition::Left,
-                    PortDirection::Out => HandlePosition::Right,
-                });
-                port
-            })
-            .collect();
+        let ports = build_shader_ports(node.id, &self.ports());
         (node, ports)
     }
+}
+
+pub(super) fn build_shader_ports(
+    node: NodeId,
+    sockets: &[(&str, &str, PortDirection, PortType)],
+) -> Vec<Port<ShaderPort>> {
+    // The splice resolver picks the lowest compatible ID. Allocate IDs in visual slot order.
+    let mut ids: Vec<_> = (0..sockets.len()).map(|_| PortId::new()).collect();
+    ids.sort_unstable();
+    let mut in_slot = 0;
+    let mut out_slot = 0;
+    sockets
+        .iter()
+        .zip(ids)
+        .map(|(&(key, label, direction, ty), id)| {
+            let (next_slot, side) = match direction {
+                PortDirection::In => (&mut in_slot, HandlePosition::Left),
+                PortDirection::Out => (&mut out_slot, HandlePosition::Right),
+            };
+            let mut port =
+                Port::with_data(node, key, direction, ShaderPort::new(label, ty, *next_slot));
+            *next_slot += 1;
+            port.id = id;
+            port.side = Some(side);
+            port
+        })
+        .collect()
+}
+
+pub(crate) fn compatible_shader_ports(store: &ShaderStore, output: PortId, input: PortId) -> bool {
+    let ports = &store.graph().ports;
+    ports
+        .get(&output)
+        .zip(ports.get(&input))
+        .is_some_and(|(from, to)| from.data.ty.can_connect_to(to.data.ty))
 }
 
 /// Validates shader socket connections using `PortType::can_connect_to`.

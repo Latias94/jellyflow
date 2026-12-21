@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 pub use crate::knockout::visible_segment_intervals_outside_rects_f64;
-use crate::{EdgePaintItem, HandlePosition, NodeEmphasis, NodeId, ViewPoint, ViewRect, ViewSize};
+use crate::{
+    EdgeKind, EdgeMarkerKind, EdgePaintItem, HandlePosition, MarkerMetrics, NodeEmphasis, NodeId,
+    SummaryBracketPaintItem, ViewPoint, ViewRect, ViewSize,
+};
 pub use ribbon::{
     RibbonJoin, RibbonJoinGroup, RibbonSection, ribbon_outer_arc_steps, ribbon_outline_polygon,
     solve_ribbon_inner_joins, solve_ribbon_joins_with_fringe, solve_ribbon_sections,
@@ -73,17 +76,243 @@ pub fn resolve_edge_visual_state(
         && item.authored_edge() == Some(id)
     {
         EdgeVisualRole::AttachTarget { label_slot }
-    } else if item.selected {
+    } else {
+        interaction_visual_role(item.selected, item.hovered, item.emphasis)
+    }
+}
+
+/// Summary brackets share edge selection, hover and emphasis without wire drop targets.
+#[must_use]
+pub fn resolve_summary_bracket_visual_state(item: &SummaryBracketPaintItem) -> EdgeVisualRole {
+    interaction_visual_role(item.selected, item.hovered, item.emphasis)
+}
+
+fn interaction_visual_role(
+    selected: bool,
+    hovered: bool,
+    emphasis: NodeEmphasis,
+) -> EdgeVisualRole {
+    if selected {
         EdgeVisualRole::Selected
-    } else if item.hovered {
+    } else if hovered {
         EdgeVisualRole::Hovered
     } else {
-        match item.emphasis {
-            NodeEmphasis::Highlighted => EdgeVisualRole::Emphasized,
+        match emphasis {
+            NodeEmphasis::Highlighted | NodeEmphasis::Primary => EdgeVisualRole::Emphasized,
             NodeEmphasis::Dimmed => EdgeVisualRole::Dimmed,
             NodeEmphasis::Normal => EdgeVisualRole::Default,
         }
     }
+}
+
+/// Renderer-neutral inputs. Widths are logical pixels at zoom one. Dash lengths
+/// and animation speed remain screen-space values at every zoom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeVisualOptions {
+    pub kind: EdgeKind,
+    pub proxied: bool,
+    pub role: EdgeVisualRole,
+    pub zoom: f32,
+    pub width_px: f32,
+    pub end_width_px: Option<f32>,
+    /// `None` inherits, `Some(None)` forces solid, and `Some(Some(_))` forces dashes.
+    pub dash: Option<Option<(f32, f32)>>,
+    pub animated: bool,
+    pub speed_px_per_sec: f32,
+    pub elapsed_secs: f64,
+    pub reduce_motion: bool,
+}
+
+impl Default for EdgeVisualOptions {
+    fn default() -> Self {
+        Self::new(EdgeKind::Flow, 1.0, 2.0)
+    }
+}
+
+impl EdgeVisualOptions {
+    #[must_use]
+    pub const fn new(kind: EdgeKind, zoom: f32, width_px: f32) -> Self {
+        Self {
+            kind,
+            proxied: false,
+            role: EdgeVisualRole::Default,
+            zoom,
+            width_px,
+            end_width_px: None,
+            dash: None,
+            animated: false,
+            speed_px_per_sec: 36.0,
+            elapsed_secs: 0.0,
+            reduce_motion: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_role(mut self, role: EdgeVisualRole) -> Self {
+        self.role = role;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_proxied(mut self, proxied: bool) -> Self {
+        self.proxied = proxied;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_end_width(mut self, end_width_px: f32) -> Self {
+        self.end_width_px = Some(end_width_px);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_dash(mut self, on_px: f32, off_px: f32) -> Self {
+        self.dash = Some(Some((on_px, off_px)));
+        self
+    }
+
+    #[must_use]
+    pub const fn without_dash(mut self) -> Self {
+        self.dash = Some(None);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_animation(mut self, speed_px_per_sec: f32, elapsed_secs: f64) -> Self {
+        self.animated = true;
+        self.speed_px_per_sec = speed_px_per_sec;
+        self.elapsed_secs = elapsed_secs;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_reduce_motion(mut self, reduce_motion: bool) -> Self {
+        self.reduce_motion = reduce_motion;
+        self
+    }
+}
+
+/// Canonical screen-space geometry and motion policy, independent of theme colors.
+/// Hosts apply `halo_alpha` to their resolved color unless a custom halo overrides it,
+/// and request animation ticks only when `moving` ink is actually visible.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeVisualSpec {
+    pub width_px: f32,
+    pub end_width_px: f32,
+    /// Width before interaction feedback, for shared fork trunks.
+    pub resting_width_px: f32,
+    pub halo_width_px: f32,
+    pub halo_alpha: f32,
+    pub dash: Option<(f32, f32)>,
+    pub phase_px: f64,
+    pub moving: bool,
+}
+
+/// Resolve shared adapter width, halo and dash policy. Invalid zoom returns `None`.
+/// Invalid widths fall back to two pixels (or the source width for a taper endpoint).
+/// Resting structural strokes use 1.12x width and dimmed strokes use 0.9x width.
+/// Reduced motion and every other non-moving state reset phase and never add implicit dashes.
+#[must_use]
+pub fn resolve_edge_visual_spec(options: EdgeVisualOptions) -> Option<EdgeVisualSpec> {
+    if !options.zoom.is_finite() || options.zoom <= 0.0 {
+        return None;
+    }
+    let valid_width = |width: f32| width.is_finite() && width > 0.0;
+    let width = if valid_width(options.width_px) {
+        options.width_px
+    } else {
+        2.0
+    };
+    let zoom_scale = options.zoom.sqrt();
+    let scaled = |width: f32| (width * zoom_scale).clamp(1.0, MAX_STROKE_WIDTH_PX);
+    let end_width = options.end_width_px.filter(|width| valid_width(*width));
+    let end_width = scaled(end_width.unwrap_or(width));
+    let width = scaled(width);
+    let resting_factor = if options.kind == EdgeKind::Structural {
+        1.12
+    } else {
+        1.0
+    };
+    let (factor, halo_alpha) = match options.role {
+        EdgeVisualRole::KnifeCut | EdgeVisualRole::SpliceTarget => (1.55, 0.28),
+        EdgeVisualRole::AttachTarget { .. } => (1.65, 0.32),
+        EdgeVisualRole::Selected => (1.45, 0.22),
+        EdgeVisualRole::Hovered => (1.25, 0.22),
+        EdgeVisualRole::Emphasized => (1.15, 0.14),
+        EdgeVisualRole::Dimmed => (0.9, 0.0),
+        EdgeVisualRole::Default => (resting_factor, 0.0),
+    };
+    let phase = options.elapsed_secs * f64::from(options.speed_px_per_sec);
+    let moving = options.animated
+        && !options.reduce_motion
+        && options.role.allows_dash_animation()
+        && options.speed_px_per_sec.is_finite()
+        && options.speed_px_per_sec.abs() > 1e-3
+        && phase.is_finite();
+    let default_dash = if options.proxied {
+        Some((4.0, 4.0))
+    } else if options.kind == EdgeKind::Reference {
+        Some((7.0, 5.0))
+    } else {
+        None
+    };
+    let dash = options
+        .dash
+        .unwrap_or(default_dash.or(moving.then_some(DEFAULT_ANIMATED_DASH_PATTERN)))
+        .and_then(sanitize_dash_pattern);
+    let moving = moving && dash.is_some();
+    Some(EdgeVisualSpec {
+        width_px: (width * factor).clamp(1.0, MAX_STROKE_WIDTH_PX),
+        end_width_px: (end_width * factor).clamp(1.0, MAX_STROKE_WIDTH_PX),
+        resting_width_px: (width * resting_factor).min(MAX_STROKE_WIDTH_PX),
+        halo_width_px: if halo_alpha > 0.0 { 5.5 } else { 0.0 },
+        halo_alpha,
+        dash,
+        phase_px: if moving { phase } else { 0.0 },
+        moving,
+    })
+}
+
+/// Maximum outline width for a marker. Filled markers and invalid metrics have no outline.
+/// The bar cap reserves antialias clearance at the attachment border, subject to its minimum width.
+#[must_use]
+pub fn marker_stroke_width_cap(kind: EdgeMarkerKind, metrics: MarkerMetrics) -> f32 {
+    if !metrics.is_visible() {
+        return 0.0;
+    }
+    let maximum = match kind {
+        EdgeMarkerKind::Arrow | EdgeMarkerKind::DiamondOpen | EdgeMarkerKind::CrowFoot => {
+            2.4 * metrics.scale
+        }
+        EdgeMarkerKind::CircleOpen => (metrics.radius_px * 0.6).max(1.4 * metrics.scale),
+        EdgeMarkerKind::Bar => {
+            (2.0 * metrics.center_inset_px - metrics.scale).max(1.8 * metrics.scale)
+        }
+        _ => return 0.0,
+    };
+    if maximum.is_finite() { maximum } else { 0.0 }
+}
+
+/// Uniformly clamp marker outlines independently of a thick or tapered shaft.
+/// Non-finite requested widths resolve to the nearest bound, with NaN using the minimum.
+#[must_use]
+pub fn resolve_marker_stroke_width(
+    kind: EdgeMarkerKind,
+    metrics: MarkerMetrics,
+    width_px: f32,
+) -> f32 {
+    let maximum = marker_stroke_width_cap(kind, metrics);
+    if maximum <= 0.0 {
+        return 0.0;
+    }
+    let minimum_scale = if kind == EdgeMarkerKind::Bar {
+        1.8
+    } else {
+        1.4
+    };
+    width_px.max(minimum_scale * metrics.scale).min(maximum)
 }
 
 /// Screen-space distances from the untrimmed path origin. Gradient, taper and dash
@@ -95,8 +324,8 @@ pub struct EdgeStrokeInterval {
     pub shaft: Range<f64>,
     pub source_tip_px: f64,
     pub target_tip_px: f64,
-    pub source_metrics: crate::MarkerMetrics,
-    pub target_metrics: crate::MarkerMetrics,
+    pub source_metrics: MarkerMetrics,
+    pub target_metrics: MarkerMetrics,
 }
 
 impl EdgeStrokeInterval {
@@ -115,8 +344,8 @@ pub fn resolve_edge_stroke_interval(
     end_trim: f64,
     zoom: f32,
     marker_scale: f32,
-    source: crate::EdgeMarkerKind,
-    target: crate::EdgeMarkerKind,
+    source: EdgeMarkerKind,
+    target: EdgeMarkerKind,
 ) -> Option<EdgeStrokeInterval> {
     if !total_len.is_finite() || !start_trim.is_finite() || !end_trim.is_finite() {
         return None;
@@ -138,6 +367,78 @@ pub fn resolve_edge_stroke_interval(
         source_metrics,
         target_metrics,
     })
+}
+
+/// Resolve marker trims and projecting caps using finalized screen-space widths.
+/// Pass the host trims separately from the scene backoff, which applies only when the target
+/// marker kind is present. Backoffs are clamped to zero individually.
+/// For open arrows, bars, and crow's feet, solve `cap_trim = radius / (1 - inward_slope)` at the
+/// original shaft endpoint so tapering caps meet the marker without protruding.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn resolve_edge_stroke_interval_with_cap(
+    total_len: f64,
+    start_trim: f64,
+    end_trim: f64,
+    zoom: f32,
+    marker_scale: f32,
+    source: EdgeMarkerKind,
+    target: EdgeMarkerKind,
+    start_width_px: f32,
+    end_width_px: f32,
+    cap: StrokeCap,
+    target_marker_backoff_px: f32,
+) -> Option<EdgeStrokeInterval> {
+    if !start_width_px.is_finite()
+        || !end_width_px.is_finite()
+        || !start_trim.is_finite()
+        || !end_trim.is_finite()
+        || (target != EdgeMarkerKind::None && !target_marker_backoff_px.is_finite())
+        || start_width_px < 0.0
+        || end_width_px < 0.0
+    {
+        return None;
+    }
+    let target_backoff = if target == EdgeMarkerKind::None {
+        0.0
+    } else {
+        f64::from(target_marker_backoff_px.max(0.0))
+    };
+    let mut interval = resolve_edge_stroke_interval(
+        total_len,
+        start_trim.max(0.0),
+        end_trim.max(0.0) + target_backoff,
+        zoom,
+        marker_scale,
+        source,
+        target,
+    )?;
+    if cap != StrokeCap::Butt {
+        let start_radius = f64::from(start_width_px) * 0.5;
+        let radius_delta = f64::from(end_width_px - start_width_px) * 0.5;
+        let slope = radius_delta / total_len;
+        let cap_trim = |distance: f64, inward_slope: f64| {
+            let radius = start_radius + radius_delta * interval.progress(distance);
+            radius / (1.0_f64 - inward_slope).max(f64::EPSILON)
+        };
+        let mut shaft = interval.shaft.clone();
+        if matches!(
+            source,
+            EdgeMarkerKind::Bar | EdgeMarkerKind::Arrow | EdgeMarkerKind::CrowFoot
+        ) && interval.source_metrics.is_visible()
+        {
+            shaft.start = (shaft.start + cap_trim(shaft.start, slope)).min(shaft.end);
+        }
+        if matches!(
+            target,
+            EdgeMarkerKind::Bar | EdgeMarkerKind::Arrow | EdgeMarkerKind::CrowFoot
+        ) && interval.target_metrics.is_visible()
+        {
+            shaft.end = (shaft.end - cap_trim(shaft.end, -slope)).max(shaft.start);
+        }
+        interval.shaft = shaft;
+    }
+    Some(interval)
 }
 
 /// A vertex and its absolute arc length, including clipped and hidden portions.
@@ -797,6 +1098,9 @@ mod tests {
             hovered: false,
             emphasis: NodeEmphasis::Dimmed,
             source_marker: crate::EdgeMarkerKind::None,
+            simplified_lod: false,
+            hide_markers: false,
+            lod_opacity: 1.0,
             target_marker: crate::EdgeMarkerKind::None,
             target_marker_backoff_px: 0.,
             path: crate::EdgePathRef::Structural(child),

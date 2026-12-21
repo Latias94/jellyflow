@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main]
   pull_request:
 
 permissions:
@@ -45,7 +45,7 @@ jobs:
           cargo fmt --manifest-path examples/egui-studio/Cargo.toml --check
           cargo fmt --manifest-path examples/gpui-minimal/Cargo.toml --check
 
-      - name: Dependency, SPDX & GPUI isolation boundary check
+      - name: Dependency, SPDX, license, version & GPUI isolation boundary check
         run: python3 tools/check_boundaries.py
 
       - name: Compute 4-tier wasm cache keys
@@ -67,10 +67,12 @@ jobs:
       - name: WASM32 headless & egui check
         run: |
           cargo check -p jellyflow --target wasm32-unknown-unknown --no-default-features --locked
+          cargo check -p jellyflow --target wasm32-unknown-unknown --features json --locked
           cargo check -p jellyflow-layout --target wasm32-unknown-unknown --locked
           cargo check -p jellyflow-layout --target wasm32-unknown-unknown --no-default-features --locked
-          cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --locked
+          cargo check -p jellyflow-layout --target wasm32-unknown-unknown --all-features --locked
           cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --no-default-features --locked
+          cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --features shoal --locked
           cargo check -p jellyflow-egui --target wasm32-unknown-unknown --locked
           cargo check --manifest-path examples/egui-studio/Cargo.toml --target wasm32-unknown-unknown --lib --locked
 
@@ -96,25 +98,9 @@ jobs:
           components: clippy
       - uses: taiki-e/install-action@nextest
 
-      - name: Install Linux system dependencies and lld
+      - name: Setup Linux system dependencies and lld
         if: matrix.label == 'linux'
-        shell: bash
-        run: |
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
-            lld \
-            pkg-config \
-            libfontconfig1-dev \
-            libfreetype6-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libwayland-dev \
-            libxcb1-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libgl1-mesa-dev
-          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+        uses: ./.github/actions/setup-linux-deps
 
       - name: Compute 4-tier native cache keys
         id: cache_keys
@@ -136,15 +122,15 @@ jobs:
           restore-keys: ${{ steps.cache_keys.outputs.restore_keys }}
 
       - name: Workspace tests (all-features)
-        run: cargo nextest run --workspace --all-features --locked --cargo-quiet
+        run: cargo nextest run --profile ci --workspace --all-features --locked --cargo-quiet
 
       - name: GPUI Kit backend tests (gpui-pre & gpui-fast)
         run: |
-          cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked --cargo-quiet
-          cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked --cargo-quiet
+          cargo nextest run --profile ci --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked --cargo-quiet
+          cargo nextest run --profile ci --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked --cargo-quiet
 
       - name: Headless tests (no-default-features)
-        run: cargo nextest run -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --no-default-features --locked --cargo-quiet
+        run: cargo nextest run --profile ci -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --no-default-features --locked --cargo-quiet
 
       - name: Workspace doctests, rustdoc, and bench compilation
         if: matrix.label == 'linux'
@@ -156,27 +142,30 @@ jobs:
           cargo bench -p jellyflow --no-run --locked
 
       - name: Workspace & GPUI Kit clippy
-        if: matrix.label == 'linux'
         run: |
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings
           cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
           cargo clippy -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --all-targets --no-default-features --locked -- -D warnings
 
-      - name: Study Canvas showcase clippy & tests
+      - name: Study Canvas showcase clippy (gpui-pre & gpui-fast) & tests
         run: |
           cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --locked -- -D warnings
-          cargo test --manifest-path examples/study-canvas/Cargo.toml --locked
+          cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
+          cargo nextest run --config-file .config/nextest.toml --profile ci --manifest-path examples/study-canvas/Cargo.toml --locked --cargo-quiet
 
-      - name: Shader Graph showcase clippy & tests
+      - name: Shader Graph showcase clippy (gpui-pre & gpui-fast) & tests
         run: |
           cargo clippy --manifest-path examples/shader-graph/Cargo.toml --all-targets --locked -- -D warnings
-          cargo test --manifest-path examples/shader-graph/Cargo.toml --locked
+          cargo clippy --manifest-path examples/shader-graph/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
+          cargo nextest run --config-file .config/nextest.toml --profile ci --manifest-path examples/shader-graph/Cargo.toml --locked --cargo-quiet
 
       - name: egui Studio showcase clippy & tests
         run: |
           cargo clippy --manifest-path examples/egui-studio/Cargo.toml --all-targets --locked -- -D warnings
-          cargo test --manifest-path examples/egui-studio/Cargo.toml --locked
+          cargo nextest run --profile ci --manifest-path examples/egui-studio/Cargo.toml --locked --cargo-quiet
 
-      - name: GPUI Minimal example clippy
-        run: cargo clippy --manifest-path examples/gpui-minimal/Cargo.toml --all-targets --locked -- -D warnings
+      - name: GPUI Minimal example clippy & tests
+        run: |
+          cargo clippy --manifest-path examples/gpui-minimal/Cargo.toml --all-targets --locked -- -D warnings
+          cargo nextest run --config-file .config/nextest.toml --profile ci --manifest-path examples/gpui-minimal/Cargo.toml --locked --cargo-quiet

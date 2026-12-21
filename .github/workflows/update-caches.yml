@@ -9,10 +9,11 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
-      - 'crates/jellyflow-gpui-kit/Cargo.toml'
+      - 'crates/**/Cargo.toml'
       - 'crates/jellyflow-gpui-kit/Cargo.lock'
       - 'examples/**/Cargo.toml'
       - 'examples/**/Cargo.lock'
+      - '.github/actions/setup-linux-deps/action.yml'
       - '.github/workflows/ci.yml'
       - '.github/workflows/release.yml'
       - '.github/workflows/update-caches.yml'
@@ -99,25 +100,9 @@ jobs:
         if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'native'
         uses: taiki-e/install-action@nextest
 
-      - name: Install Linux system dependencies and lld
+      - name: Setup Linux system dependencies and lld
         if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.label == 'linux' && matrix.slot == 'native'
-        shell: bash
-        run: |
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
-            lld \
-            pkg-config \
-            libfontconfig1-dev \
-            libfreetype6-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libwayland-dev \
-            libxcb1-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libgl1-mesa-dev
-          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+        uses: ./.github/actions/setup-linux-deps
 
       # Warm REAL test + clippy dependency codegen (.rlib & .rmeta) into the shared CARGO_TARGET_DIR.
       - name: Warm native workspace & GPUI Kit test dependencies
@@ -128,8 +113,8 @@ jobs:
           cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked --no-run --cargo-quiet
           cargo nextest run -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --no-default-features --locked --no-run --cargo-quiet
 
-      - name: Warm Linux workspace clippy and bench dependencies
-        if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'native' && matrix.label == 'linux'
+      - name: Warm workspace clippy and bench dependencies
+        if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'native'
         run: |
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings
@@ -141,21 +126,26 @@ jobs:
         if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'native'
         run: |
           cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --locked -- -D warnings
-          cargo test --manifest-path examples/study-canvas/Cargo.toml --locked --no-run
+          cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
+          cargo nextest run --config-file .config/nextest.toml --manifest-path examples/study-canvas/Cargo.toml --locked --no-run --cargo-quiet
           cargo clippy --manifest-path examples/shader-graph/Cargo.toml --all-targets --locked -- -D warnings
-          cargo test --manifest-path examples/shader-graph/Cargo.toml --locked --no-run
+          cargo clippy --manifest-path examples/shader-graph/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
+          cargo nextest run --config-file .config/nextest.toml --manifest-path examples/shader-graph/Cargo.toml --locked --no-run --cargo-quiet
           cargo clippy --manifest-path examples/egui-studio/Cargo.toml --all-targets --locked -- -D warnings
-          cargo test --manifest-path examples/egui-studio/Cargo.toml --locked --no-run
+          cargo nextest run --manifest-path examples/egui-studio/Cargo.toml --locked --no-run --cargo-quiet
           cargo clippy --manifest-path examples/gpui-minimal/Cargo.toml --all-targets --locked -- -D warnings
+          cargo nextest run --config-file .config/nextest.toml --manifest-path examples/gpui-minimal/Cargo.toml --locked --no-run --cargo-quiet
 
       - name: Warm WASM32 dependencies
         if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'wasm'
         run: |
           cargo check -p jellyflow --target wasm32-unknown-unknown --no-default-features --locked
+          cargo check -p jellyflow --target wasm32-unknown-unknown --features json --locked
           cargo check -p jellyflow-layout --target wasm32-unknown-unknown --locked
           cargo check -p jellyflow-layout --target wasm32-unknown-unknown --no-default-features --locked
-          cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --locked
+          cargo check -p jellyflow-layout --target wasm32-unknown-unknown --all-features --locked
           cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --no-default-features --locked
+          cargo check -p jellyflow-mindmap --target wasm32-unknown-unknown --features shoal --locked
           cargo check -p jellyflow-egui --target wasm32-unknown-unknown --locked
           cargo check --manifest-path examples/egui-studio/Cargo.toml --target wasm32-unknown-unknown --lib --locked
 

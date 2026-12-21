@@ -1,0 +1,13 @@
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 4 }
+fail-fast = false
+
+[profile.fast]
+inherits = "default"
+slow-timeout = { period = "20s", terminate-after = 3 }
+
+[profile.ci]
+inherits = "default"
+retries = 0
+fail-fast = false
+slow-timeout = { period = "45s", terminate-after = 4 }

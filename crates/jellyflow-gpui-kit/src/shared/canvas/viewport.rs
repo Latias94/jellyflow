@@ -1,8 +1,9 @@
 use jellyflow::{
-    CanvasEngine, CanvasEvent, CanvasPoint, CanvasRect, ChangeOrigin, GraphCommandTarget, NodeId,
-    NodeLod, RevealOptions, RevealOutcome, RevealPlan, RevealRestore, RevealTarget, ViewInsets,
-    ViewRect, ViewSize, ViewportBookmark, ViewportSettleAction, ViewportSettled, ViewportTransform,
-    ViewportTransition, zoom_viewport,
+    CanvasEffects, CanvasEngine, CanvasEvent, CanvasPoint, CanvasRect, ChangeOrigin,
+    DerivedEdgeRoute, GraphCommandTarget, GraphSource, NodeId, NodeLod, RevealOptions,
+    RevealOutcome, RevealPlan, RevealRestore, RevealTarget, ViewDelta, ViewInsets, ViewPoint,
+    ViewRect, ViewSize, ViewportBookmark, ViewportMetrics, ViewportSettleAction, ViewportSettled,
+    ViewportTransform, ViewportTransition,
 };
 use std::{cell::Ref, time::Duration};
 
@@ -21,6 +22,45 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     pub fn viewport_size(&self) -> ViewSize {
         let size = self.viewport_bounds.get().size;
         ViewSize::new(size.width.as_f32(), size.height.as_f32())
+    }
+
+    /// Current viewport transform, size, and safe-area insets.
+    #[must_use]
+    pub fn viewport_metrics(&self) -> ViewportMetrics {
+        self.engine.borrow().viewport_metrics(self.viewport_size())
+    }
+
+    #[must_use]
+    pub fn canvas_to_window(&self, point: CanvasPoint) -> Option<Point<Pixels>> {
+        Some(self.view_to_window(point.to_view_point(self.viewport())?))
+    }
+
+    #[must_use]
+    pub fn window_to_canvas(&self, point: Point<Pixels>) -> Option<CanvasPoint> {
+        self.window_to_view(point).to_canvas_point(self.viewport())
+    }
+
+    #[must_use]
+    pub fn view_to_window(&self, point: ViewPoint) -> Point<Pixels> {
+        view_to_window(self.viewport_bounds.get().origin, point)
+    }
+
+    #[must_use]
+    pub fn window_to_view(&self, point: Point<Pixels>) -> ViewPoint {
+        self.local_point(point)
+    }
+
+    #[must_use]
+    pub fn canvas_rect_to_window(&self, rect: CanvasRect) -> Option<Bounds<Pixels>> {
+        Some(self.view_rect_to_window(rect.to_view_rect(self.viewport())?))
+    }
+
+    #[must_use]
+    pub fn view_rect_to_window(&self, rect: ViewRect) -> Bounds<Pixels> {
+        Bounds::new(
+            self.view_to_window(rect.origin),
+            size(px(rect.size.width), px(rect.size.height)),
+        )
     }
 
     #[must_use]
@@ -62,6 +102,34 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.engine.borrow().can_navigate_forward()
     }
 
+    /// Moves to a camera transform and records the previous destination in navigation history.
+    pub fn navigate_to(
+        &mut self,
+        target: ViewportTransform,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_document(cx);
+        self.sync_reduce_motion(cx);
+        let effects = self.engine.borrow_mut().navigate_to(target, transition);
+        self.apply_effects(effects, window, cx);
+    }
+
+    /// Offsets the camera destination by a delta in logical view pixels.
+    pub fn pan_by(
+        &mut self,
+        delta: ViewDelta,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_document(cx);
+        self.sync_reduce_motion(cx);
+        let effects = self.engine.borrow_mut().pan_by(delta, transition);
+        self.apply_effects(effects, window, cx);
+    }
+
     pub fn navigate_back(
         &mut self,
         transition: Option<ViewportTransition>,
@@ -89,6 +157,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let mut engine = self.engine.borrow_mut();
         engine.sync(self.source.read(cx));
         engine.save_bookmark(name);
+        drop(engine);
         cx.notify();
     }
 
@@ -152,11 +221,131 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     #[must_use]
     pub fn minimap_window_bounds(&self) -> Option<Bounds<Pixels>> {
-        let rect = self.minimap_bounds()?;
-        Some(Bounds::new(
-            view_to_window(self.viewport_bounds.get().origin, rect.origin),
-            size(px(rect.size.width), px(rect.size.height)),
-        ))
+        self.minimap_bounds()
+            .map(|rect| self.view_rect_to_window(rect))
+    }
+
+    /// Places a popover by the live node rectangle inside the unobstructed safe area.
+    #[must_use]
+    pub fn place_popover_for_node(
+        &self,
+        node: NodeId,
+        size: ViewSize,
+        placement: jellyflow::PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+    ) -> Option<ViewRect> {
+        let engine = self.engine.borrow();
+        let pick_source = self.pick_source.borrow();
+        if engine.document_key() != Some(pick_source.document_key())
+            || !engine.view().is_node_effectively_visible(node)
+        {
+            return None;
+        }
+        let presentation = engine.presentation(&*pick_source);
+        let anchor = engine
+            .view()
+            .effective_node_rect(node, &presentation)?
+            .to_view_rect(engine.viewport())?;
+        drop(pick_source);
+        drop(engine);
+        self.place_popover(anchor, size, placement, gap_px, margin_px)
+    }
+
+    /// Places a popover around a canvas-local logical pixel point.
+    #[must_use]
+    pub fn place_popover_at_point(
+        &self,
+        point: ViewPoint,
+        size: ViewSize,
+        placement: jellyflow::PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+    ) -> Option<ViewRect> {
+        self.place_popover(
+            ViewRect::new(point, ViewSize::default()),
+            size,
+            placement,
+            gap_px,
+            margin_px,
+        )
+    }
+
+    fn place_popover(
+        &self,
+        anchor: ViewRect,
+        size: ViewSize,
+        placement: jellyflow::PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+    ) -> Option<ViewRect> {
+        self.place_overlay(size, |area| {
+            jellyflow::place_popover_in_safe_area(anchor, size, area, placement, gap_px, margin_px)
+        })
+    }
+
+    pub(super) fn place_overlay(
+        &self,
+        size: ViewSize,
+        place: impl Fn(ViewRect) -> ViewRect,
+    ) -> Option<ViewRect> {
+        let safe = self.safe_insets().inset_rect(self.viewport_size())?;
+        let preferred = place(safe);
+        if !preferred.is_positive_finite() {
+            return None;
+        }
+        let Some(panel) = self
+            .minimap_bounds()
+            .and_then(|panel| panel.intersect(safe))
+            .filter(|panel| panel.intersects(preferred))
+        else {
+            return Some(preferred);
+        };
+        let strips = [
+            ViewRect::new(
+                safe.origin,
+                ViewSize::new(panel.left() - safe.left(), safe.size.height),
+            ),
+            ViewRect::new(
+                ViewPoint::new(panel.right(), safe.top()),
+                ViewSize::new(safe.right() - panel.right(), safe.size.height),
+            ),
+            ViewRect::new(
+                safe.origin,
+                ViewSize::new(safe.size.width, panel.top() - safe.top()),
+            ),
+            ViewRect::new(
+                ViewPoint::new(safe.left(), panel.bottom()),
+                ViewSize::new(safe.size.width, safe.bottom() - panel.bottom()),
+            ),
+        ];
+        strips
+            .into_iter()
+            .filter(|area| area.is_positive_finite())
+            .map(place)
+            .filter(|rect| {
+                rect.is_positive_finite()
+                    && !rect.intersects(panel)
+                    && rect.left() >= safe.left()
+                    && rect.top() >= safe.top()
+                    && rect.right() <= safe.right()
+                    && rect.bottom() <= safe.bottom()
+            })
+            .max_by(|left, right| {
+                let fit = |rect: &ViewRect| {
+                    (rect.size.width / size.width).min(rect.size.height / size.height)
+                };
+                fit(left).total_cmp(&fit(right)).then_with(|| {
+                    let distance = |rect: &ViewRect| rect.origin.distance_to(preferred.origin);
+                    distance(right).total_cmp(&distance(left))
+                })
+            })
+            .or(Some(preferred))
+    }
+
+    #[must_use]
+    pub fn is_minimap_dragging(&self) -> bool {
+        self.engine.borrow().is_minimap_dragging()
     }
 
     #[must_use]
@@ -164,14 +353,33 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.engine.borrow().profile().camera.safe_insets
     }
 
-    /// Updates the camera profile, cancelling any active gesture or camera animation.
+    /// Updates the safe area while preserving gestures and camera motion.
     pub fn set_safe_insets(&mut self, insets: ViewInsets, cx: &mut Context<Self>) {
-        let mut profile = self.profile();
-        let insets = insets.sanitized();
-        if profile.camera.safe_insets != insets {
-            profile.camera.safe_insets = insets;
-            self.set_profile(profile, cx);
+        if self.engine.borrow_mut().set_safe_insets(insets) {
+            self.reconcile_viewport_settle(false, cx);
+            // Render rechecks needs_tick against the new auto-pan band before painting.
+            cx.notify();
         }
+    }
+
+    /// Includes host-painted world content in fitting and in the minimap projection.
+    pub fn set_extra_content_bounds(
+        &mut self,
+        bounds: Option<CanvasRect>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.sync_document(cx);
+        let changed = self.engine.borrow_mut().set_extra_content_bounds(bounds);
+        if changed {
+            cx.notify();
+        }
+        self.publish_pending_events(cx);
+        changed
+    }
+
+    #[must_use]
+    pub fn extra_content_bounds(&self) -> Option<CanvasRect> {
+        self.engine.borrow().extra_content_bounds()
     }
 
     #[must_use]
@@ -238,13 +446,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) -> bool {
         self.move_camera(window, cx, |engine, source, size| {
-            engine.sync(source);
-            engine
-                .view()
-                .content_bounds(source, false)
-                .is_some_and(|bounds| {
-                    engine.fit_bounds_avoiding_panel(bounds, size, panel, padding_px, transition)
-                })
+            engine.fit_content_avoiding_panel(source, size, panel, padding_px, transition)
         })
     }
 
@@ -301,6 +503,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     ) -> bool {
         self.move_camera(window, cx, |engine, _, size| {
             engine.center_on_with_insets(size, world, zoom, insets, transition)
+        })
+    }
+
+    /// Places a world point at the center of the current safe viewport.
+    pub fn center_on(
+        &mut self,
+        world: CanvasPoint,
+        zoom: f32,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.move_camera(window, cx, |engine, _, size| {
+            engine.center_on(size, world, zoom, transition)
         })
     }
 
@@ -380,38 +596,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Give the animator the same screen anchor as the zoom calculation, so a spring
-        // keeps the world point under an asymmetric safe area's center pinned throughout.
-        if transition.is_some() && self.safe_insets() != ViewInsets::ZERO {
-            self.move_camera(window, cx, |engine, _, size| {
-                engine.zoom_by(size, zoom / engine.viewport().zoom, transition)
-            });
-            return;
-        }
-        self.sync_reduce_motion(cx);
-        let viewport = self.viewport_size();
-        let Some(center) = self.engine.borrow().safe_viewport_rect(viewport).center() else {
-            return;
-        };
-        let effects = {
-            let mut engine = self.engine.borrow_mut();
-            let camera = engine.profile().camera;
-            let Some(target) = zoom_viewport(
-                engine.viewport_destination(),
-                center,
-                zoom,
-                camera.zoom_range.min(),
-                camera.zoom_range.max(),
-                camera.constraints,
-            ) else {
-                return;
-            };
-            match transition {
-                Some(transition) => engine.animate_viewport_to(target, transition),
-                None => engine.set_viewport(target),
-            }
-        };
-        self.apply_effects(effects, window, cx);
+        self.move_camera(window, cx, |engine, _, size| {
+            engine.set_zoom(size, zoom, transition)
+        });
     }
 
     pub fn reset_zoom(
@@ -430,11 +617,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let desired_zoom = {
-            let engine = self.engine.borrow();
-            engine.viewport_destination().zoom * factor
-        };
-        self.set_zoom(desired_zoom, transition, window, cx);
+        self.move_camera(window, cx, |engine, _, size| {
+            engine.zoom_by(size, factor, transition)
+        });
     }
 
     /// Brings a card into view while preserving keyboard focus and selection.
@@ -446,6 +631,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) -> Option<RevealPlan> {
         self.reveal_target(RevealTarget::Node(node), options, transition, cx)
+    }
+
+    /// Reveals a card and schedules any camera motion in the current window.
+    pub fn reveal_node_in_window(
+        &mut self,
+        node: NodeId,
+        options: RevealOptions,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<RevealPlan> {
+        self.update_reveal_in_window(window, cx, |engine, source| {
+            engine.reveal_node(source, node, options, transition)
+        })
     }
 
     /// Applies a reveal without taking keyboard focus. Keep the plan to restore the view.
@@ -512,6 +711,19 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx.notify();
     }
 
+    /// Restores a reveal and starts any return transition in the current window.
+    pub fn restore_reveal_in_window(
+        &mut self,
+        restore: &RevealRestore,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_reveal_in_window(window, cx, |engine, source| {
+            Some(((), engine.restore_reveal(source, restore, transition)))
+        });
+    }
+
     /// Temporarily reveal a target without taking keyboard focus. Further peeks
     /// retain the original return point until the peek ends or is committed.
     pub fn begin_peek_reveal(
@@ -534,6 +746,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         Some(plan)
     }
 
+    /// Begins a peek and starts any camera transition in the current window.
+    pub fn begin_peek_reveal_in_window(
+        &mut self,
+        target: RevealTarget,
+        options: RevealOptions,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<RevealPlan> {
+        self.update_reveal_in_window(window, cx, |engine, source| {
+            engine.begin_peek_reveal(source, target, options, transition)
+        })
+    }
+
     /// Restore the camera, folds and selection from the first peek.
     pub fn end_peek_reveal(
         &mut self,
@@ -550,6 +776,39 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.publish_effects(effects, cx);
         cx.notify();
         true
+    }
+
+    /// Ends a peek and schedules any return transition in the current window.
+    pub fn end_peek_reveal_in_window(
+        &mut self,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_reveal_in_window(window, cx, |engine, source| {
+            engine
+                .end_peek_reveal(source, transition)
+                .map(|effects| ((), effects))
+        })
+        .is_some()
+    }
+
+    fn update_reveal_in_window<R>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut CanvasEngine, &S) -> Option<(R, CanvasEffects)>,
+    ) -> Option<R> {
+        self.sync_document(cx);
+        self.sync_reduce_motion(cx);
+        self.publish_pending_events(cx);
+        let (result, effects) = {
+            let mut engine = self.engine.borrow_mut();
+            update(&mut engine, self.source.read(cx))?
+        };
+        self.apply_effects(effects, window, cx);
+        cx.notify();
+        Some(result)
     }
 
     /// Keep the destination and transfer the return point to the host's navigation stack.
@@ -637,6 +896,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             engine.sync(self.source.read(cx));
         }
         self.sync_minimap();
+        self.publish_pending_events(cx);
         self.publish_camera_change(before, cx);
         self.sync_reduce_motion(cx);
         cx.notify();
@@ -690,28 +950,160 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             .engine
             .borrow_mut()
             .focus_node(source, node, 0.65, transition);
-        if select {
+        self.apply_effects(effects, window, cx);
+        if select
+            && self
+                .engine
+                .borrow()
+                .view()
+                .is_node_effectively_visible(node)
+        {
             self.select_node(Some(node), cx);
         }
-        self.apply_effects(effects, window, cx);
     }
 
-    pub fn toggle_collapse(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_reduce_motion(cx);
-        let collapsed = {
-            let mut engine = self.engine.borrow_mut();
-            if !engine.toggle_view_collapsed(self.source.read(cx), node) {
-                return;
-            }
-            engine.view().is_collapsed(node)
-        };
-        self.ensure_tick_scheduled(window, cx);
-        cx.emit(FlowCanvasEvent::Engine(CanvasEvent::NodeFoldToggled {
-            node,
-            collapsed,
-            view_local: true,
-        }));
-        cx.notify();
+    pub fn toggle_view_collapsed(
+        &mut self,
+        node: NodeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_branch_fold(node, window, cx, |engine, source| {
+            engine.toggle_view_collapsed(source, node)
+        });
+    }
+
+    /// Sets or clears a view-local branch fold override and schedules any expansion motion.
+    pub fn set_view_collapsed_with_animation(
+        &mut self,
+        node: NodeId,
+        collapsed: Option<bool>,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_branch_fold(node, window, cx, |engine, source| {
+            engine.set_view_collapsed_with_animation(source, node, collapsed, animate)
+        })
+    }
+
+    fn update_branch_fold(
+        &mut self,
+        node: NodeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut CanvasEngine, &S) -> bool,
+    ) -> bool {
+        let (changed, fold) = self.with_engine_mut_and_tick(window, cx, |engine, source| {
+            engine.sync(source);
+            let before = engine.view().is_collapsed(node);
+            let changed = update(engine, source);
+            let after = engine.view().is_collapsed(node);
+            (changed, (before != after).then_some(after))
+        });
+        if let Some(collapsed) = fold {
+            cx.emit(FlowCanvasEvent::Engine(CanvasEvent::NodeFoldToggled {
+                node,
+                collapsed,
+                view_local: true,
+            }));
+        }
+        changed
+    }
+
+    /// Sets or clears a view-local container fold override.
+    pub fn set_view_container_collapsed_with_animation(
+        &mut self,
+        container: NodeId,
+        collapsed: Option<bool>,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.with_engine_mut_and_tick(window, cx, |engine, source| {
+            engine
+                .set_view_container_collapsed_with_animation(source, container, collapsed, animate)
+        })
+    }
+
+    /// Toggles a container fold in this view and optionally animates newly visible members.
+    pub fn toggle_view_container_collapsed(
+        &mut self,
+        container: NodeId,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.with_engine_mut_and_tick(window, cx, |engine, source| {
+            engine.sync(source);
+            let collapsed = engine.view().is_container_collapsed(container);
+            (collapsed
+                || source.node(container).is_some_and(|node| node.is_container)
+                || !engine.view().container_children(container).is_empty())
+                && engine.set_view_container_collapsed_with_animation(
+                    source,
+                    container,
+                    Some(!collapsed),
+                    animate,
+                )
+        })
+    }
+
+    /// Adds or updates view-owned edge routes, leaving authored edge routing intact.
+    pub fn set_derived_edge_routes(
+        &mut self,
+        routes: impl IntoIterator<Item = DerivedEdgeRoute>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_view_projection(cx, |engine, source| {
+            engine.set_derived_edge_routes(source, routes)
+        })
+    }
+
+    pub fn clear_derived_edge_routes(&mut self, cx: &mut Context<Self>) -> bool {
+        self.update_view_projection(cx, CanvasEngine::clear_derived_edge_routes)
+    }
+
+    /// Replaces the view-local filter for hidden nodes.
+    pub fn set_view_hidden_nodes(
+        &mut self,
+        hidden: impl IntoIterator<Item = NodeId>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_view_projection(cx, |engine, source| {
+            engine.set_view_hidden_nodes(source, hidden)
+        })
+    }
+
+    pub fn clear_view_hidden_nodes(&mut self, cx: &mut Context<Self>) -> bool {
+        self.update_view_projection(cx, CanvasEngine::clear_view_hidden_nodes)
+    }
+
+    /// Overrides the folded header size for one container in this view.
+    /// Pass `None` to fall back to `SceneSettings::collapsed_container_sizing`.
+    pub fn set_collapsed_container_size(
+        &mut self,
+        container: NodeId,
+        size: Option<jellyflow::CanvasSize>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_view_projection(cx, |engine, source| {
+            engine.set_collapsed_container_size(source, container, size)
+        })
+    }
+
+    fn update_view_projection(
+        &mut self,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut CanvasEngine, &S) -> bool,
+    ) -> bool {
+        self.sync_document(cx);
+        let changed = update(&mut self.engine.borrow_mut(), self.source.read(cx));
+        self.publish_pending_events(cx);
+        if changed {
+            cx.notify();
+        }
+        changed
     }
 
     pub fn set_focus_root(
@@ -727,7 +1119,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             return;
         }
         let changed = self.engine.borrow_mut().set_focus_root(source, root);
+        self.publish_pending_events(cx);
         if changed {
+            self.capture_focus = None;
             self.reset_input_streams();
             cx.emit(FlowCanvasEvent::Engine(CanvasEvent::FocusRootChanged {
                 root,
@@ -762,11 +1156,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut CanvasEngine, &S, ViewSize) -> bool,
     ) -> bool {
+        self.sync_document(cx);
         let size = self.viewport_size();
         let (changed, before) = self.with_engine_mut(cx, |engine, source| {
             let before = engine.viewport();
             (update(engine, source, size), before)
         });
+        self.publish_pending_events(cx);
         self.publish_camera_change(before, cx);
         if changed {
             self.ensure_tick_scheduled(window, cx);
@@ -831,7 +1227,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             self.cancel_settle_timer();
         }
         match action {
-            ViewportSettleAction::Settled(settled) => Self::emit_viewport_settled(settled, cx),
+            ViewportSettleAction::Settled(settled) => {
+                let effects = self.engine.borrow_mut().on_viewport_settle_timer_elapsed();
+                Self::emit_viewport_settled(settled, cx);
+                if effects.redraw {
+                    cx.notify();
+                }
+            }
             ViewportSettleAction::ScheduleAfterSecs(secs) => {
                 self.cancel_settle_timer();
                 let generation = self.viewport_settle_generation;
@@ -844,20 +1246,34 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                             return;
                         }
                         canvas.viewport_settle_task = None;
-                        let engine = canvas.engine.borrow();
-                        if let Some(settled) = canvas.viewport_settle.on_timer_elapsed(
-                            engine.viewport(),
-                            canvas.viewport_size(),
-                            engine.lod(),
-                            engine.is_viewport_moving(),
-                        ) {
+                        let (settled, redraw) = {
+                            let mut engine = canvas.engine.borrow_mut();
+                            let effects = engine.on_viewport_settle_timer_elapsed();
+                            let settled = canvas.viewport_settle.on_timer_elapsed(
+                                engine.viewport(),
+                                canvas.viewport_size(),
+                                engine.lod(),
+                                engine.is_viewport_moving(),
+                            );
+                            (settled, effects.redraw)
+                        };
+                        if let Some(settled) = settled {
                             Self::emit_viewport_settled(settled, cx);
+                            cx.notify();
+                        } else if redraw {
                             cx.notify();
                         }
                     });
                 }));
             }
-            _ => {}
+            _ => {
+                if !self.viewport_settle.is_pending() {
+                    let effects = self.engine.borrow_mut().on_viewport_settle_timer_elapsed();
+                    if effects.redraw {
+                        cx.notify();
+                    }
+                }
+            }
         }
     }
 

@@ -1,4 +1,4 @@
-use super::{Wire, canvas_to_window, opacity, positive, view_to_window};
+use super::{Wire, canvas_to_window, opacity, positive, view_rect_to_window, view_to_window};
 use crate::backend::{
     BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder, Pixels, Point, Window, fill,
     point, px, size,
@@ -6,26 +6,40 @@ use crate::backend::{
 use crate::{CanvasAppearance, EdgeHalo, EdgeStyle};
 use jellyflow::{
     AlignmentAxis, AlignmentGuide, CanvasPoint, EdgeMarkerKind, FramePlan, HitTarget,
-    MAX_STROKE_WIDTH_PX, ViewPoint, ViewRect, ViewportTransform,
+    MAX_STROKE_WIDTH_PX, SpacingGuide, ViewPoint, ViewRect, ViewportTransform,
 };
 
-use super::drop_preview::{paint_canvas_box, paint_drop_preview};
+use super::drop_preview::{CanvasBoxPaint, paint_canvas_box, paint_drop_preview};
 
 /// Paints interactive overlays on top of cards: handles, connection wire, guides, marquee, lasso,
 /// knife cut stroke and semantic drop preview.
 ///
 /// Returns `true` when an active visible connection preview wire requested flow animation.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_overlays(
-    bounds: Bounds<Pixels>,
-    frame: &FramePlan,
-    appearance: &CanvasAppearance,
-    preview_style: Option<EdgeStyle>,
-    edge_anim_phase: f32,
-    show_drop_preview: bool,
-    attach_label: Option<ViewRect>,
+pub(in crate::shared) struct OverlayPaintContext<'a> {
+    pub bounds: Bounds<Pixels>,
+    pub frame: &'a FramePlan,
+    pub appearance: &'a CanvasAppearance,
+    pub preview_style: Option<EdgeStyle>,
+    pub edge_anim_phase: f32,
+    pub reduce_motion: bool,
+    pub show_drop_preview: bool,
+    pub attach_label: Option<ViewRect>,
+}
+
+pub(in crate::shared) fn paint_overlays(
+    context: OverlayPaintContext<'_>,
     window: &mut Window,
 ) -> bool {
+    let OverlayPaintContext {
+        bounds,
+        frame,
+        appearance,
+        preview_style,
+        edge_anim_phase,
+        reduce_motion,
+        show_drop_preview,
+        attach_label,
+    } = context;
     let viewport = frame.viewport;
     let presentation = &frame.presentation;
     if !viewport.is_valid() {
@@ -36,9 +50,12 @@ pub(crate) fn paint_overlays(
     let chrome = &appearance.chrome;
     let mut preview_animated = false;
 
-    // 1. Alignment snap guides.
+    // 1. Alignment and equal-spacing guides.
     for guide in &presentation.alignment_guides {
         paint_guide(bounds, viewport, *guide, theme.guide, window);
+    }
+    for &guide in &presentation.spacing_guides {
+        paint_spacing_guide(origin, viewport, guide, theme.guide, window);
     }
 
     // 2. Semantic drop preview.
@@ -57,15 +74,15 @@ pub(crate) fn paint_overlays(
             .map(|(_, decision)| decision.is_allowed());
         let color = match valid {
             Some(false) => theme.connection_invalid,
-            Some(true) => custom_style.stroke_color.unwrap_or(theme.connection_valid),
-            None => custom_style.stroke_color.unwrap_or(theme.edge_selected),
+            Some(true) => custom_style.color.unwrap_or(theme.connection_valid),
+            None => custom_style.color.unwrap_or(theme.edge_selected),
         };
         let target_color = if valid == Some(false) {
             None
         } else {
-            custom_style.target_color
+            custom_style.gradient_end_color
         };
-        let stroke_width = positive(custom_style.stroke_width)
+        let stroke_width = positive(custom_style.width)
             .unwrap_or(2.6)
             .min(MAX_STROKE_WIDTH_PX);
         let default_dash = if valid == Some(true) {
@@ -80,20 +97,22 @@ pub(crate) fn paint_overlays(
             target: target_color,
             width: stroke_width,
             end_width: positive(custom_style.end_width).map(|width| width.min(MAX_STROKE_WIDTH_PX)),
-            halo: Some(EdgeHalo::new(
-                Hsla {
+            halo: Some(
+                EdgeHalo::new(Hsla {
                     a: opacity(color.a) * 0.24,
                     ..color
-                },
-                5.0,
-            )),
+                })
+                .with_width(5.0),
+            ),
             dash: default_dash,
             phase: 0.,
             source_marker: EdgeMarkerKind::None,
             target_marker: EdgeMarkerKind::None,
             target_marker_backoff: 0.0,
+            hide_markers: false,
+            simplified: false,
         };
-        let (wire, animated) = wire.resolve(valid != Some(false), edge_anim_phase);
+        let (wire, animated) = wire.resolve(valid != Some(false), reduce_motion, edge_anim_phase);
         preview_animated = wire.paint(bounds, viewport, path, &[], window) && animated;
     }
 
@@ -149,11 +168,13 @@ pub(crate) fn paint_overlays(
             origin,
             viewport,
             rect,
-            theme.marquee_fill,
-            theme.marquee_stroke,
-            chrome.marquee_border_width,
-            chrome.marquee_corner_radius,
-            BorderStyle::Solid,
+            CanvasBoxPaint {
+                bg: theme.marquee_fill,
+                border: theme.marquee_stroke,
+                border_width: chrome.marquee_border_width,
+                radius: chrome.marquee_corner_radius,
+                border_style: BorderStyle::Solid,
+            },
             window,
         );
     }
@@ -189,6 +210,25 @@ pub(crate) fn paint_overlays(
         }
     }
 
+    if let Some(rect) = frame.group_resize_bounds {
+        let alpha = if presentation.group_resize.is_some() {
+            0.9
+        } else {
+            0.55
+        };
+        window.paint_quad(PaintQuad {
+            bounds: view_rect_to_window(origin, rect),
+            corner_radii: Corners::all(px(0.0)),
+            background: Hsla::transparent_black().into(),
+            border_widths: Edges::all(px(1.0)),
+            border_color: Hsla {
+                a: theme.edge_selected.a * alpha,
+                ..theme.edge_selected
+            },
+            border_style: BorderStyle::Dashed,
+        });
+    }
+
     // Keep hover feedback visual only. The hit plan retains the resting hit radius.
     let mut handle = |target: HitTarget,
                       pos: ViewPoint,
@@ -198,7 +238,11 @@ pub(crate) fn paint_overlays(
                       bg: Hsla,
                       border: Hsla| {
         let center = view_to_window(origin, pos);
-        let hovered = presentation.hovered_target == target;
+        let hovered = presentation.hovered_target == target
+            || presentation
+                .group_resize
+                .as_ref()
+                .is_some_and(|resize| target == HitTarget::GroupResize(resize.handle));
         let r = base
             * if hovered {
                 chrome.handle_hover_scale
@@ -243,9 +287,19 @@ pub(crate) fn paint_overlays(
             }
         }
     };
-    for h in &frame.resize_handles {
+    let resize_handles = frame
+        .resize_handles
+        .iter()
+        .map(|h| (HitTarget::Resize(h.node, h.handle), h))
+        .chain(
+            frame
+                .group_resize_handles
+                .iter()
+                .map(|h| (HitTarget::GroupResize(h.handle), h)),
+        );
+    for (target, h) in resize_handles {
         handle(
-            HitTarget::Resize(h.node, h.handle),
+            target,
             h.screen_pos,
             chrome.resize_handle_radius,
             Some(chrome.resize_handle_corner_radius),
@@ -291,7 +345,11 @@ pub(crate) fn paint_overlays(
             theme.edge_selected,
         );
     }
-    for h in &frame.connect_handles {
+    for h in frame
+        .connect_handles
+        .iter()
+        .chain(frame.active_connect_handle.as_ref())
+    {
         handle(
             HitTarget::Connect(h.node, h.side),
             h.screen_pos,
@@ -304,6 +362,55 @@ pub(crate) fn paint_overlays(
     }
 
     preview_animated
+}
+
+fn paint_spacing_guide(
+    origin: Point<Pixels>,
+    viewport: ViewportTransform,
+    guide: SpacingGuide,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let horizontal = match guide.axis {
+        AlignmentAxis::Horizontal => true,
+        AlignmentAxis::Vertical => false,
+        _ => return,
+    };
+    let line_width = px(1.0);
+    let tick_half_length = px(3.0);
+    let mut paint_span = |start, cross, length, width| {
+        let bounds = if horizontal {
+            Bounds::new(point(start, cross), size(length, width))
+        } else {
+            Bounds::new(point(cross, start), size(width, length))
+        };
+        window.paint_quad(fill(bounds, color));
+    };
+    for (start, end) in [guide.span_a, guide.span_b] {
+        let (Some(start), Some(end)) = (
+            canvas_to_window(origin, viewport, start),
+            canvas_to_window(origin, viewport, end),
+        ) else {
+            continue;
+        };
+        let (a, b, cross) = if horizontal {
+            (start.x, end.x, start.y)
+        } else {
+            (start.y, end.y, start.x)
+        };
+        let length = a.max(b) - a.min(b);
+        if length > px(0.0) && length.as_f32().is_finite() {
+            paint_span(a.min(b), cross - line_width * 0.5, length, line_width);
+            for end in [a, b] {
+                paint_span(
+                    end - line_width * 0.5,
+                    cross - tick_half_length,
+                    line_width,
+                    tick_half_length * 2.0,
+                );
+            }
+        }
+    }
 }
 
 fn paint_guide(

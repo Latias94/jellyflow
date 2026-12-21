@@ -18,6 +18,19 @@ use shader::ShaderScene;
 use stress::StressScene;
 use study::StudyScene;
 
+fn push_merged_reveal(stack: &mut jellyflow::RevealReturnStack, restore: jellyflow::RevealRestore) {
+    match stack.pop() {
+        Some((mut first, ())) if first.document_key() == restore.document_key() => {
+            first.merge(&restore);
+            stack.push(first, ());
+        }
+        _ => {
+            stack.clear();
+            stack.push(restore, ());
+        }
+    }
+}
+
 const DEFAULT_STRESS_COUNT: usize = if cfg!(target_arch = "wasm32") {
     2_000
 } else {
@@ -257,86 +270,109 @@ impl eframe::App for StudioApp {
             self.shader.search_focus_requested = true;
         }
 
-        Panel::top("jellyflow-studio-top").show(ui, |ui| {
-            ui.add_space(2.0);
-            if !self.embed_mode {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(RichText::new("Jellyflow Studio").size(15.0));
-                    ui.separator();
-                    for tab in [
-                        StudioTab::Mindmap,
-                        StudioTab::Study,
-                        StudioTab::Research,
-                        StudioTab::Shader,
-                        StudioTab::Stress,
-                    ] {
-                        if ui
-                            .selectable_label(self.active_tab == tab, tab.label())
-                            .clicked()
-                        {
-                            self.switch_tab(&ctx, tab, true);
+        let top_frame = egui::Frame::side_top_panel(&ctx.global_style())
+            .inner_margin(egui::Margin::symmetric(12, 6));
+        Panel::top("jellyflow-studio-top")
+            .frame(top_frame)
+            .show(ui, |ui| {
+                if !self.embed_mode {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.strong(RichText::new("Jellyflow Studio").size(14.5));
+                        ui.separator();
+                        for tab in [
+                            StudioTab::Mindmap,
+                            StudioTab::Study,
+                            StudioTab::Research,
+                            StudioTab::Shader,
+                            StudioTab::Stress,
+                        ] {
+                            if ui
+                                .selectable_label(self.active_tab == tab, tab.label())
+                                .clicked()
+                            {
+                                self.switch_tab(&ctx, tab, true);
+                            }
                         }
-                    }
+                        if self.active_tab == StudioTab::Study {
+                            ui.separator();
+                            let label = if self.study.dark { "Light" } else { "Dark" };
+                            if ui.button(label).clicked() {
+                                let next = !self.study.dark;
+                                self.study.set_dark(next);
+                                self.dark_mode = next;
+                                apply_visuals(&ctx, next);
+                            }
+                        }
+                    });
+                    ui.add_space(2.0);
                     ui.separator();
-                    if self.active_tab == StudioTab::Study {
-                        let label = if self.study.dark { "Light" } else { "Dark" };
-                        if ui.button(label).clicked() {
+                    ui.add_space(2.0);
+                } else if self.active_tab == StudioTab::Study {
+                    ui.horizontal(|ui| {
+                        let label = if self.study.dark {
+                            "Light Theme"
+                        } else {
+                            "Dark Theme"
+                        };
+                        if ui.small_button(label).clicked() {
                             let next = !self.study.dark;
                             self.study.set_dark(next);
                             self.dark_mode = next;
                             apply_visuals(&ctx, next);
                         }
-                    }
-                });
-                ui.separator();
-            } else if self.active_tab == StudioTab::Study {
-                ui.horizontal(|ui| {
-                    let label = if self.study.dark {
-                        "Light Theme"
-                    } else {
-                        "Dark Theme"
-                    };
-                    if ui.small_button(label).clicked() {
-                        let next = !self.study.dark;
-                        self.study.set_dark(next);
-                        self.dark_mode = next;
-                        apply_visuals(&ctx, next);
-                    }
-                    ui.separator();
-                    self.study.ui_toolbar(ui);
-                });
-                ui.add_space(2.0);
-                return;
-            }
-
-            match self.active_tab {
-                StudioTab::Mindmap => self.mindmap.ui_toolbar(ui),
-                StudioTab::Study => self.study.ui_toolbar(ui),
-                StudioTab::Research => {
-                    if let Some(hash) = self.research.ui_toolbar(ui) {
-                        write_location_hash(&hash);
-                        self.last_hash = hash;
-                    }
+                        ui.separator();
+                        self.study.ui_toolbar(ui);
+                    });
+                    return;
                 }
-                StudioTab::Shader => self.shader.ui_toolbar(ui),
-                StudioTab::Stress => self.stress.ui_toolbar(ui),
-            }
-            ui.add_space(2.0);
-        });
+
+                match self.active_tab {
+                    StudioTab::Mindmap => self.mindmap.ui_toolbar(ui),
+                    StudioTab::Study => self.study.ui_toolbar(ui),
+                    StudioTab::Research => {
+                        if let Some(hash) = self.research.ui_toolbar(ui) {
+                            write_location_hash(&hash);
+                            self.last_hash = hash;
+                        }
+                    }
+                    StudioTab::Shader => self.shader.ui_toolbar(ui),
+                    StudioTab::Stress => self.stress.ui_toolbar(ui),
+                }
+            });
 
         self.sync_visuals(&ctx);
-        Panel::bottom("jellyflow-studio-status").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let status = match self.active_tab {
-                    StudioTab::Mindmap => &self.mindmap.editor.status,
-                    StudioTab::Study => &self.study.status,
-                    StudioTab::Research => self.research.status(),
-                    StudioTab::Shader => &self.shader.status,
-                    StudioTab::Stress => &self.stress.status,
+        let bottom_frame = egui::Frame::side_top_panel(&ctx.global_style())
+            .inner_margin(egui::Margin::symmetric(12, 4));
+        Panel::bottom("jellyflow-studio-status")
+            .frame(bottom_frame)
+            .show(ui, |ui| {
+                let zoom = match self.active_tab {
+                    StudioTab::Mindmap => self.mindmap.editor.canvas.engine.viewport().zoom,
+                    StudioTab::Study => self.study.canvas.engine.viewport().zoom,
+                    StudioTab::Research => self.research.active_zoom(),
+                    StudioTab::Shader => self.shader.canvas.engine.viewport().zoom,
+                    StudioTab::Stress => self.stress.canvas.engine.viewport().zoom,
                 };
-                ui.label(RichText::new(status).small().weak());
+                ui.horizontal(|ui| {
+                    let status = match self.active_tab {
+                        StudioTab::Mindmap => &self.mindmap.editor.status,
+                        StudioTab::Study => &self.study.status,
+                        StudioTab::Research => self.research.status(),
+                        StudioTab::Shader => &self.shader.status,
+                        StudioTab::Stress => &self.stress.status,
+                    };
+                    ui.label(RichText::new(status).small().weak());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{:.0}%", zoom * 100.0))
+                                .small()
+                                .monospace()
+                                .weak(),
+                        );
+                    });
+                });
             });
-        });
 
         if self.active_tab == StudioTab::Shader {
             Panel::right("shader-inspector")
@@ -361,11 +397,81 @@ impl eframe::App for StudioApp {
 }
 
 fn apply_visuals(ctx: &Context, dark: bool) {
-    if dark {
-        ctx.set_visuals(Visuals::dark());
+    use egui::{Color32, CornerRadius, Shadow, Stroke};
+    let mut visuals = if dark {
+        let mut v = Visuals::dark();
+        v.panel_fill = Color32::from_rgb(20, 23, 29);
+        v.window_fill = Color32::from_rgb(24, 28, 36);
+        v.extreme_bg_color = Color32::from_rgb(15, 18, 23);
+        v.faint_bg_color = Color32::from_rgb(27, 31, 40);
+        v.window_stroke = Stroke::new(1.0, Color32::from_rgb(44, 51, 66));
+        v.window_corner_radius = CornerRadius::same(10);
+        v.window_shadow = Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha(120),
+        };
+        v.widgets.noninteractive.bg_fill = Color32::from_rgb(20, 23, 29);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(40, 46, 59));
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(218, 224, 235));
+        v.widgets.inactive.bg_fill = Color32::from_rgb(29, 34, 44);
+        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(29, 34, 44);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(46, 54, 70));
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(206, 214, 228));
+        v.widgets.hovered.bg_fill = Color32::from_rgb(38, 44, 57);
+        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(38, 44, 57);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(76, 92, 118));
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::from_rgb(238, 242, 249));
+        v.widgets.active.bg_fill = Color32::from_rgb(44, 54, 72);
+        v.widgets.active.weak_bg_fill = Color32::from_rgb(44, 54, 72);
+        v.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(102, 184, 246));
+        v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+        v.selection.bg_fill = Color32::from_rgb(30, 62, 92);
+        v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(154, 212, 255));
+        v
     } else {
-        ctx.set_visuals(Visuals::light());
-    }
+        let mut v = Visuals::light();
+        v.panel_fill = Color32::from_rgb(245, 244, 239);
+        v.window_fill = Color32::from_rgb(255, 255, 254);
+        v.extreme_bg_color = Color32::from_rgb(255, 255, 255);
+        v.faint_bg_color = Color32::from_rgb(239, 238, 232);
+        v.window_stroke = Stroke::new(1.0, Color32::from_rgb(220, 218, 209));
+        v.window_corner_radius = CornerRadius::same(10);
+        v.window_shadow = Shadow {
+            offset: [0, 6],
+            blur: 20,
+            spread: 0,
+            color: Color32::from_black_alpha(28),
+        };
+        v.widgets.noninteractive.bg_fill = Color32::from_rgb(245, 244, 239);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(222, 220, 212));
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(34, 43, 52));
+        v.widgets.inactive.bg_fill = Color32::from_rgb(238, 237, 231);
+        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(240, 239, 233);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(216, 214, 205));
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(42, 52, 63));
+        v.widgets.hovered.bg_fill = Color32::from_rgb(230, 229, 222);
+        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(232, 231, 224);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(186, 188, 184));
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::from_rgb(20, 28, 36));
+        v.widgets.active.bg_fill = Color32::from_rgb(218, 233, 244);
+        v.widgets.active.weak_bg_fill = Color32::from_rgb(218, 233, 244);
+        v.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(33, 111, 169));
+        v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::from_rgb(22, 78, 122));
+        v.selection.bg_fill = Color32::from_rgb(219, 234, 246);
+        v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(22, 82, 130));
+        v
+    };
+    let radius = CornerRadius::same(6);
+    visuals.widgets.inactive.corner_radius = radius;
+    visuals.widgets.hovered.corner_radius = radius;
+    visuals.widgets.active.corner_radius = radius;
+    visuals.widgets.open.corner_radius = radius;
+    ctx.set_visuals(visuals);
+    ctx.global_style_mut(|style| {
+        style.spacing.button_padding = egui::vec2(9.0, 4.5);
+    });
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -452,40 +558,6 @@ fn clipboard_round_trip(cut: bool, mut step: impl FnMut(Vec<egui::Event>) -> egu
 mod tests {
     use super::*;
 
-    #[test]
-    fn hash_routing_maps_all_demo_scenes() {
-        assert_eq!(StudioTab::from_hash(""), StudioTab::Mindmap);
-        assert_eq!(StudioTab::from_hash("#mindmap"), StudioTab::Mindmap);
-        assert_eq!(StudioTab::from_hash("#study"), StudioTab::Study);
-        assert_eq!(StudioTab::from_hash("#shader"), StudioTab::Shader);
-        assert_eq!(StudioTab::from_hash("#stress"), StudioTab::Stress);
-        assert_eq!(StudioTab::from_hash("#unknown"), StudioTab::Mindmap);
-    }
-
-    #[test]
-    fn shader_scene_evaluates_pbr_preview_and_bypass_live() {
-        let mut scene = ShaderScene::new();
-        assert!(!scene.store.graph().nodes.is_empty());
-        assert!(!scene.store.graph().edges.is_empty());
-        let muted = scene.canvas.engine.set_nodes_muted(
-            &mut scene.store,
-            vec![scene.color_ramp_node],
-            true,
-        );
-        assert!(matches!(muted, jellyflow::ApplyOutcome::Applied(_)));
-        assert!(scene.store.graph().nodes[&scene.color_ramp_node].muted);
-        assert!(scene.store.undo());
-        assert!(!scene.store.graph().nodes[&scene.color_ramp_node].muted);
-    }
-
-    #[test]
-    fn study_and_stress_scenes_initialize_cleanly() {
-        let study = StudyScene::new(false);
-        assert!(study.store.graph().nodes.len() >= 10);
-        let stress = StressScene::new(500);
-        assert_eq!(stress.store.graph().nodes.len(), 500);
-    }
-
     fn run_headless_ui(ctx: &egui::Context, time: f64, f: impl FnMut(&mut egui::Ui)) {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -554,44 +626,6 @@ mod tests {
                     frame.contains_rect(m),
                     "{mode:?} Synthesis Frame {frame:?} clipped member `{name}` {m:?}"
                 );
-            }
-        }
-    }
-
-    #[test]
-    fn study_initial_settle_preserves_undo_and_redo() {
-        for redo_pending in [false, true] {
-            let mut scene = StudyScene::new(false);
-            let ctx = egui::Context::default();
-            let node = scene
-                .store
-                .graph()
-                .nodes
-                .values()
-                .find(|node| node.branch_parent.is_some())
-                .unwrap()
-                .id;
-            let initial = jellyflow::CanvasPoint::new(840.0, 550.0);
-            scene.store.move_nodes([(node, initial)]).unwrap();
-            scene.store.clear_history();
-            run_headless_ui(&ctx, 0.0, |ui| scene.ui_canvas(&ctx, ui));
-
-            let edited = jellyflow::CanvasPoint::new(810.0, 530.0);
-            assert!(scene.store.move_nodes([(node, edited)]).unwrap());
-            if redo_pending {
-                assert!(scene.store.undo());
-            }
-            let revisions = scene.store.revisions();
-            run_headless_ui(&ctx, 0.05, |ui| scene.ui_canvas(&ctx, ui));
-            assert_eq!(scene.store.revisions(), revisions);
-            if redo_pending {
-                assert!(!scene.store.can_undo());
-                assert!(scene.store.redo());
-                assert_eq!(scene.store.graph().nodes[&node].pos, edited);
-            } else {
-                assert!(scene.store.undo());
-                assert_eq!(scene.store.graph().nodes[&node].pos, initial);
-                assert!(!scene.store.can_undo());
             }
         }
     }

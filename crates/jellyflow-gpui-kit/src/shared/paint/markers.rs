@@ -2,7 +2,7 @@ use super::{ScreenPoint, ScreenSegment, Wire, view_to_window};
 use crate::StrokeCap;
 use crate::backend::{Bounds, Hsla, PathBuilder, Window, fill, point, px, size};
 use jellyflow::{
-    EdgeMarkerKind, EdgePath, EdgeStrokeInterval, ViewPoint,
+    EdgeMarkerKind, EdgePath, EdgeStrokeInterval, ViewPoint, resolve_marker_stroke_width,
     sample_polyline_marker_pose_with_tangent,
 };
 
@@ -19,7 +19,7 @@ impl Wire {
     ) {
         let start = interval.source_tip_px;
         let end = interval.target_tip_px;
-        let cap = self.style.line_cap.unwrap_or_default();
+        let cap = self.style.cap;
         if let Some(pose) = sample_polyline_marker_pose_with_tangent(
             segments,
             start,
@@ -32,14 +32,17 @@ impl Wire {
             paint_marker(
                 origin,
                 pose,
-                self.source_marker,
-                self.style
-                    .source_marker_color
-                    .or(self.style.marker_color)
-                    .unwrap_or(self.color),
-                self.bg_fill,
-                self.width,
-                cap,
+                MarkerPaint {
+                    kind: self.source_marker,
+                    color: self
+                        .style
+                        .source_marker_color
+                        .or(self.style.marker_color)
+                        .unwrap_or(self.color),
+                    bg_fill: self.bg_fill,
+                    stroke_width: self.width,
+                    cap,
+                },
                 window,
             );
         }
@@ -55,32 +58,52 @@ impl Wire {
             paint_marker(
                 origin,
                 pose,
-                self.target_marker,
-                self.style
-                    .target_marker_color
-                    .or(self.style.marker_color)
-                    .or(self.target)
-                    .unwrap_or(self.color),
-                self.bg_fill,
-                self.end_width.unwrap_or(self.width),
-                cap,
+                MarkerPaint {
+                    kind: self.target_marker,
+                    color: self
+                        .style
+                        .target_marker_color
+                        .or(self.style.marker_color)
+                        .or(self.target)
+                        .unwrap_or(self.color),
+                    bg_fill: self.bg_fill,
+                    stroke_width: self.end_width.unwrap_or(self.width),
+                    cap,
+                },
                 window,
             );
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_marker(
-    origin: ScreenPoint,
-    pose: jellyflow::MarkerPose,
+struct MarkerPaint {
     kind: EdgeMarkerKind,
     color: Hsla,
     bg_fill: Hsla,
     stroke_width: f32,
     cap: StrokeCap,
+}
+
+impl MarkerPaint {
+    fn outline_width(&self, metrics: jellyflow::MarkerMetrics) -> f32 {
+        resolve_marker_stroke_width(self.kind, metrics, self.stroke_width)
+    }
+}
+
+fn paint_marker(
+    origin: ScreenPoint,
+    pose: jellyflow::MarkerPose,
+    paint: MarkerPaint,
     window: &mut Window,
 ) {
+    let stroke_width = paint.outline_width(pose.metrics);
+    let MarkerPaint {
+        kind,
+        color,
+        bg_fill,
+        stroke_width: _,
+        cap,
+    } = paint;
     let m = pose.metrics;
     if !m.is_visible() {
         return;
@@ -101,9 +124,8 @@ fn paint_marker(
                 size(px(radius * 2.0), px(radius * 2.0)),
             );
             let circle = if kind == EdgeMarkerKind::CircleOpen {
-                let stroke_w = stroke_width.clamp(1.4 * m.scale, radius * 0.6);
                 fill(bounds, bg_fill)
-                    .border_widths(px(stroke_w))
+                    .border_widths(px(stroke_width))
                     .border_color(color)
             } else {
                 fill(bounds, color)
@@ -130,18 +152,31 @@ fn paint_marker(
             };
             if kind == EdgeMarkerKind::DiamondOpen {
                 diamond(PathBuilder::fill(), bg_fill);
-                diamond(stroke_builder(stroke_width.max(1.4 * m.scale), cap), color);
+                diamond(stroke_builder(stroke_width, cap), color);
             } else {
                 diamond(PathBuilder::fill(), color);
             }
         }
         EdgeMarkerKind::Bar => {
             let half = m.wing_px;
-            let mut builder = stroke_builder(stroke_width.max(1.6 * m.scale), cap);
+            let mut builder = stroke_builder(stroke_width, cap);
             builder.move_to(point(center.x - px(nx * half), center.y - px(ny * half)));
             builder.line_to(point(center.x + px(nx * half), center.y + px(ny * half)));
             if let Ok(path) = builder.build() {
                 window.paint_path(path, color);
+            }
+        }
+        EdgeMarkerKind::CrowFoot => {
+            let back = point(tip.x - px(ux * m.length_px), tip.y - px(uy * m.length_px));
+            let left = point(center.x + px(nx * m.wing_px), center.y + px(ny * m.wing_px));
+            let right = point(center.x - px(nx * m.wing_px), center.y - px(ny * m.wing_px));
+            for end in [left, center, right] {
+                let mut builder = stroke_builder(stroke_width, cap);
+                builder.move_to(back);
+                builder.line_to(end);
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
             }
         }
         EdgeMarkerKind::Arrow => {
@@ -180,5 +215,42 @@ fn paint_marker(
             }
         }
         _ => {}
+    }
+}
+
+#[test]
+fn marker_outlines_stay_within_the_border_cap_even_for_extreme_shafts() {
+    for zoom in [0.04, 0.25, 1., 8.] {
+        for scale in [0.1, 1., 4.] {
+            for width in [0., 2., 24., f32::MAX, f32::INFINITY, f32::NAN] {
+                for kind in [
+                    EdgeMarkerKind::Bar,
+                    EdgeMarkerKind::CrowFoot,
+                    EdgeMarkerKind::Arrow,
+                    EdgeMarkerKind::CircleOpen,
+                    EdgeMarkerKind::DiamondOpen,
+                ] {
+                    let metrics = jellyflow::marker_metrics(kind, zoom, scale);
+                    let paint = MarkerPaint {
+                        kind,
+                        color: Hsla::transparent_black(),
+                        bg_fill: Hsla::transparent_black(),
+                        stroke_width: width,
+                        cap: StrokeCap::Round,
+                    };
+                    let resolved = paint.outline_width(metrics);
+                    assert!(resolved.is_finite());
+                    assert!(resolved <= jellyflow::marker_stroke_width_cap(kind, metrics));
+                    if kind == EdgeMarkerKind::Bar && metrics.is_visible() {
+                        assert!(resolved >= 1.8 * metrics.scale);
+                        assert!(
+                            resolved
+                                <= (2. * metrics.center_inset_px - metrics.scale)
+                                    .max(1.8 * metrics.scale)
+                        );
+                    }
+                }
+            }
+        }
     }
 }

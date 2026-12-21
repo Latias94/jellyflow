@@ -1,16 +1,19 @@
 use super::*;
+use crate::{MiniMapOverlayPainter, MiniMapPaintContext};
 
 pub(crate) fn minimap<S: GraphSource + ?Sized>(
     painter: &Painter,
     source: &S,
-    projection: Projection,
-    map: MiniMapProjection,
+    context: MiniMapPaintContext,
     scene: MiniMapScene,
     appearance: CanvasAppearance,
     callbacks: &mut FlowCanvasCallbacks<'_, S>,
+    overlay: Option<&mut MiniMapOverlayPainter<'_, S>>,
 ) {
-    let rect = projection.screen_rect(map.panel_rect);
+    let rect = context.panel_rect;
     let panel = appearance.minimap_style;
+    let corner = clamp_decoration(panel.corner_radius, rect);
+    let border = clamp_decoration(panel.border_width, rect);
     if let Some(shadow) = panel.shadow {
         let shadow = egui::epaint::Shadow {
             offset: [shadow.offset_x.round() as i8, shadow.offset_y.round() as i8],
@@ -18,25 +21,22 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
             blur: shadow.blur_radius.round() as u8,
             color: shadow.color,
         };
-        painter.add(shadow.as_shape(rect, panel.corner_radius));
+        painter.add(shadow.as_shape(rect, corner));
     }
     let painter = painter.with_clip_rect(rect);
     let theme = appearance.theme;
     painter.rect(
         rect,
-        panel.corner_radius,
+        corner,
         theme.surface,
-        Stroke::new(panel.border_width, theme.grid),
+        Stroke::new(border, theme.grid),
         StrokeKind::Inside,
     );
     if let Some(color) = panel.top_rim {
-        let inset = panel
-            .corner_radius
-            .max(panel.border_width)
-            .min(rect.width() * 0.5);
+        let inset = corner.max(border);
         painter.hline(
             rect.left() + inset..=rect.right() - inset,
-            rect.top() + panel.border_width + 0.5,
+            (rect.top() + border + 0.5).min(rect.center().y),
             Stroke::new(1.0, color),
         );
     }
@@ -62,7 +62,7 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
         } else {
             1.0
         };
-        let rect = projection.screen_rect(node.rect);
+        let rect = context.view_rect_to_screen(node.rect);
         let min = if node.is_container {
             Vec2::splat(2.)
         } else {
@@ -73,12 +73,7 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
             (!node.is_container && (node.selected || node.emphasis == NodeEmphasis::Highlighted))
                 .then_some(theme.accent)
         });
-        let radius = if panel.node_corner_radius.is_finite() {
-            panel.node_corner_radius.max(0.0)
-        } else {
-            0.0
-        }
-        .min(rect.width().min(rect.height()) * 0.5);
+        let radius = clamp_decoration(panel.node_corner_radius, rect);
         painter.rect(
             rect,
             radius,
@@ -106,25 +101,45 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
     for node in scene.containers {
         paint_node(node);
     }
-    for (from, to) in scene.edges {
-        painter.line_segment(
-            [projection.screen(from), projection.screen(to)],
-            Stroke::new(panel.edge_width, theme.flow.gamma_multiply(0.45)),
+    if panel.edge_width.is_finite() && panel.edge_width > 0.0 {
+        let stroke = Stroke::new(
+            clamp_decoration(panel.edge_width, rect),
+            theme.flow.gamma_multiply(0.45),
         );
+        for (from, to) in scene.edges {
+            painter.line_segment(
+                [context.view_to_screen(from), context.view_to_screen(to)],
+                stroke,
+            );
+        }
     }
     for node in scene.nodes {
         paint_node(node);
     }
-    let lens = projection
-        .screen_rect(scene.viewport_rect)
+    if let Some(overlay) = overlay {
+        overlay(&painter, source, &context);
+    }
+    let lens = context
+        .view_rect_to_screen(scene.viewport_rect)
         .intersect(rect.shrink(2.0));
     if lens.width() > 2.0 && lens.height() > 2.0 {
         painter.rect(
             lens,
-            panel.viewport_corner_radius,
+            clamp_decoration(panel.viewport_corner_radius, lens),
             theme.accent.gamma_multiply(0.10),
-            Stroke::new(panel.viewport_border_width, theme.accent),
+            Stroke::new(
+                clamp_decoration(panel.viewport_border_width, lens),
+                theme.accent,
+            ),
             StrokeKind::Inside,
         );
+    }
+}
+
+fn clamp_decoration(value: f32, rect: Rect) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, (rect.size().min_elem() * 0.5).max(0.0))
+    } else {
+        0.0
     }
 }

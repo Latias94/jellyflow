@@ -105,7 +105,7 @@ pub(super) fn build() -> Diagram {
         (reply, synthesis, "", ROSE, Some(0.34), Some(0.66)),
         (reply, outlook, "", VIOLET, Some(0.66), None),
     ] {
-        let mut link = wire(from, to, c);
+        let mut link = wire(from, to, c).with_route(EdgeRoute::smooth_step());
         if let Some(ratio) = src_ratio {
             link.source_anchor =
                 jellyflow::EdgeAnchor::side_at(jellyflow::HandlePosition::Right, ratio);
@@ -142,37 +142,24 @@ fn solve(d: &mut Diagram, p: &Painter) {
             edgesep: 16.,
         };
     }
-    let mut result = layout(&d.store, &request).expect("valid argument DAG");
-    // Keep the solved endpoints and label centers. Sample each short quadratic
-    // bend into the stored polyline so picking follows the painted corners.
-    for route in &mut result.edge_routes {
-        let points = &route.points;
-        let mut rounded = vec![points[0]];
-        for triple in points.windows(3) {
-            let (a, b, c) = (triple[0], triple[1], triple[2]);
-            let radius = 14_f32
-                .min(a.distance_to(b) * 0.45)
-                .min(b.distance_to(c) * 0.45);
-            if radius < 0.1 || a.x == c.x || a.y == c.y {
-                rounded.push(b);
-                continue;
-            }
-            let start = b.lerp(a, radius / a.distance_to(b));
-            let end = b.lerp(c, radius / b.distance_to(c));
-            for i in 0..=6 {
-                let t = i as f32 / 6.;
-                rounded.push(start.lerp(b, t).lerp(b.lerp(end, t), t));
-            }
+    let result = match layout(&d.store, &request) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("Could not lay out the argument map: {error}");
+            return;
         }
-        rounded.push(*points.last().unwrap());
-        route.points = rounded;
+    };
+    // Keep semantic SmoothStep routes in the document and install Shoal's rounded
+    // orthogonal corridors as view-owned derived routes so dragging any card drops
+    // stale corridors cleanly without kinking back to the container wall.
+    let derived = result.to_derived_edge_routes(14.);
+    let changes = result.into_changes(&d.store, &LayoutApplyOptions::geometry());
+    if let Err(error) = d.store.apply_changes(&changes) {
+        eprintln!("Could not apply the argument layout: {error}");
+        return;
     }
-    let changes = result.into_changes(
-        &d.store,
-        &LayoutApplyOptions::geometry().with_edge_routes(true),
-    );
-    d.store.apply_changes(&changes).unwrap();
     d.store.clear_history();
+    d.canvas.set_derived_edge_routes(&d.store, derived);
     d.live_decoration = Some(|store| header_bounds(store).0);
 }
 

@@ -16,3 +16,6 @@ categories = ["gui", "visualization"]
 egui.workspace = true
 jellyflow.workspace = true
 rustc-hash.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

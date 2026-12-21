@@ -7,9 +7,9 @@ use egui::{
 };
 use jellyflow::{
     ApplyOutcome, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint, CommitError, CursorHint,
-    DocumentKey, DropCommitOutcome, DropIntent, ExternalDragInput, ExternalDragSession,
-    FocusEffect, GesturePhase, GraphChange, GraphCommandTarget, HostShortcut, InputContext,
-    KeyBinding, KeySample, LogicalKey, ModifiersState, PinchSample, PointerButton,
+    CustomPointerPhase, DocumentKey, DropCommitOutcome, DropIntent, ExternalDragInput,
+    ExternalDragSession, FocusEffect, GesturePhase, GraphChange, GraphCommandTarget, HostShortcut,
+    InputContext, KeyBinding, KeySample, LogicalKey, ModifiersState, PinchSample, PointerButton,
     PointerCaptureEffect, PointerSample, ToolMode, ViewDelta, ViewportTransform, WheelSample,
     WheelSource,
 };
@@ -57,7 +57,8 @@ pub(crate) fn cursor_icon(hint: CursorHint) -> CursorIcon {
     }
 }
 
-fn key_sample(event: &Event) -> Option<KeySample> {
+/// Converts a supported native key or clipboard event into a core key sample.
+pub fn key_sample_from_event(event: &Event) -> Option<KeySample> {
     let command = ModifiersState::new(false, false, false, false, true);
     let (key, pressed, repeat, mods) = match *event {
         Event::Key {
@@ -316,13 +317,32 @@ pub(crate) struct NativeInput {
     drag_session: ExternalDragSession<String>,
     pending_drag_cancel: Option<CanvasInput>,
     last_capture: Option<(PointerSample, ViewportTransform)>,
+    custom_capture: bool,
     last_modifiers: Option<ModifiersState>,
     time: Option<f64>,
     had_focus: bool,
     copy_key: bool,
     cut_key: bool,
+    paste_fence_dirty: bool,
     graph_clipboard_marker: Option<(DocumentKey, String)>,
     suppress_text: bool,
+}
+
+impl NativeInput {
+    pub(crate) fn clear_timebase(&mut self) {
+        self.time = None;
+    }
+
+    pub(crate) fn cancel_pending_paste(&mut self) {
+        self.paste_fence_dirty = true;
+    }
+
+    pub(crate) fn end_edit(&mut self, ctx: &Context) {
+        self.cancel_pending_paste();
+        self.copy_key = false;
+        self.cut_key = false;
+        crate::ime::reset_ime(ctx);
+    }
 }
 
 #[derive(Default)]
@@ -425,6 +445,7 @@ impl NativeInput {
         self.drag_session = ExternalDragSession::new();
         self.pending_drag_cancel = None;
         self.captured_minimap = false;
+        self.custom_capture = false;
         // Keep last_capture until handle can release the egui drag using its Response.
     }
 
@@ -469,6 +490,7 @@ impl NativeInput {
         }
         self.last_capture = None;
         self.captured_minimap = false;
+        self.custom_capture = false;
         self.suppress_text = false;
     }
 
@@ -485,6 +507,7 @@ impl NativeInput {
         callbacks: &mut FlowCanvasCallbacks<'_, T>,
     ) -> FrameInputEffects {
         let ctx = &response.ctx;
+        engine.set_viewport_size(projection.size());
         let mut frame = Dispatch {
             composing: crate::ime_state(ctx).blocked,
             engine,
@@ -494,6 +517,7 @@ impl NativeInput {
             projection,
             effects: FrameInputEffects::default(),
         };
+        let was_ticking = frame.engine.needs_tick();
         let (now, events, focused, hover_pos, pointer, mods, scroll, zoom, touch, any_touches) =
             ctx.input(|i| {
                 (
@@ -532,13 +556,20 @@ impl NativeInput {
             widget: response.id,
             document: frame.target.document_key(),
         };
+        let keyboard_blocked = frame.keyboard_blocked();
+        if keyboard_blocked {
+            self.copy_key = false;
+            self.cut_key = false;
+        }
+        let cancel_pending_paste = std::mem::take(&mut self.paste_fence_dirty);
         let paste = paste_actions(
             ctx,
             canvas,
             &events,
             frame.engine.profile().bindings,
             frame.effects.focused,
-            frame.composing,
+            keyboard_blocked,
+            cancel_pending_paste,
         );
         if !frame.effects.focused {
             touch_owner(ctx, canvas, any_touches, false);
@@ -554,7 +585,7 @@ impl NativeInput {
         }
         // egui can drop focus on Escape before a newly focused canvas has
         // installed its event filter. Route that key to the previous owner.
-        if !frame.composing
+        if !keyboard_blocked
             && frame.engine.tool_mode() != ToolMode::Passthrough
             && events.iter().any(|e| {
                 matches!(
@@ -590,7 +621,7 @@ impl NativeInput {
             let native_release = released
                 && ctx.dragged_id().is_none()
                 && ctx.drag_stopped_id() == Some(response.id);
-            let escape = !frame.composing
+            let escape = frame.owns_keyboard()
                 && events.iter().any(|event| {
                     matches!(
                         event,
@@ -601,12 +632,15 @@ impl NativeInput {
                         }
                     )
                 });
-            if touch_canceled || !(still_held || native_release || (escape && response.has_focus()))
-            {
+            if touch_canceled || !(still_held || native_release || escape) {
                 frame.send(CanvasInput::PointerCancel, InputContext::default());
                 self.reset_capture(response);
             }
         } else if self.last_capture.is_some() {
+            self.reset_capture(response);
+        }
+        if self.external.is_some() && self.custom_capture {
+            frame.send(CanvasInput::PointerCancel, InputContext::default());
             self.reset_capture(response);
         }
         frame.send_drag_cleanup(self.pending_drag_cancel.take());
@@ -686,21 +720,33 @@ impl NativeInput {
             self.handle_wheel(&mut frame, &events, hover_pos, scroll, zoom);
         }
         self.had_focus = response.has_focus();
-        if self.had_focus && frame.engine.tool_mode() != ToolMode::Passthrough {
-            ctx.memory_mut(|mem| {
-                mem.set_focus_lock_filter(
-                    response.id,
-                    EventFilter {
-                        tab: true,
-                        horizontal_arrows: true,
-                        vertical_arrows: true,
-                        escape: true,
-                    },
-                )
-            });
+        if self.had_focus {
+            // Retain focus during local IME composition. The dispatch fence leaves the
+            // keys available to the composer, including Escape.
+            let filter = if !frame.engine.is_external_text_editing()
+                && frame.engine.tool_mode() != ToolMode::Passthrough
+            {
+                EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                }
+            } else {
+                EventFilter::default()
+            };
+            ctx.memory_mut(|mem| mem.set_focus_lock_filter(response.id, filter));
         }
         if frame.engine.needs_tick() && dt > 0.0 {
-            frame.send(CanvasInput::Tick { dt_secs: dt }, InputContext::default());
+            // A transition has a destination. Inertial panning keeps moving after its
+            // gesture ends. Let newly started camera-only motion wait for the next repaint.
+            let camera_started = !was_ticking
+                && !frame.engine.is_layout_animating()
+                && (frame.engine.viewport_destination() != frame.engine.viewport()
+                    || (frame.engine.is_viewport_moving() && !frame.engine.has_active_gesture()));
+            if !camera_started {
+                frame.send(CanvasInput::Tick { dt_secs: dt }, InputContext::default());
+            }
         }
         frame.effects.suppress_text |= self.suppress_text;
         if frame.engine.captured_button().is_none() {
@@ -809,7 +855,7 @@ impl NativeInput {
         let has_key = |shortcut| {
             events.iter().any(|event| {
                 matches!(event, Event::Key { .. })
-                    && key_sample(event).and_then(|sample| bindings.resolve(sample))
+                    && key_sample_from_event(event).and_then(|sample| bindings.resolve(sample))
                         == Some(KeyBinding::Shortcut(shortcut))
             })
         };
@@ -820,8 +866,7 @@ impl NativeInput {
         for (index, event) in events.iter().enumerate() {
             if paste.peek().is_some_and(|(next, _)| *next == index) {
                 if let Some((_, action)) = paste.next()
-                    && !frame.composing
-                    && frame.response.has_focus()
+                    && frame.owns_keyboard()
                 {
                     match action {
                         PasteAction::Press => {
@@ -882,8 +927,14 @@ impl NativeInput {
                             frame.response.request_focus();
                             continue;
                         }
+                        let first_event = frame.effects.events.len();
                         frame.send(CanvasInput::PointerDown(sample), context);
                         if frame.engine.captured_button().is_some() {
+                            self.custom_capture =
+                                frame.effects.events[first_event..].iter().any(|event| {
+                                    matches!(event, CanvasEvent::CustomPointer(event)
+                                    if event.phase == CustomPointerPhase::Down)
+                                });
                             self.captured_minimap = button == PointerButton::Left
                                 && frame
                                     .engine
@@ -944,7 +995,8 @@ impl NativeInput {
         event: &Event,
         clipboard_echo: bool,
     ) {
-        let Some(sample) = key_sample(event).map(|sample| sample.with_composing(frame.composing))
+        let Some(sample) =
+            key_sample_from_event(event).map(|sample| sample.with_composing(frame.composing))
         else {
             return;
         };
@@ -958,8 +1010,11 @@ impl NativeInput {
                 _ => {}
             }
         }
-        // Let a held space-pan end, but leave composition keys for the native editor.
-        if sample.composing && (sample.pressed || sample.key != LogicalKey::Space) {
+        if !frame.owns_keyboard() {
+            // Release a previously held space-pan without consuming the editor's event.
+            if sample.composing && !sample.pressed && sample.key == LogicalKey::Space {
+                frame.send(CanvasInput::Key(sample), InputContext::default());
+            }
             return;
         }
         let binding = bindings.resolve(sample);
@@ -1040,9 +1095,10 @@ impl NativeInput {
                     release = Some((pos, modifiers(mods)));
                     break;
                 }
+                // A palette drag can start outside the canvas's keyboard focus.
                 Event::Key {
                     key: Key::Escape, ..
-                } if frame.composing => continue,
+                } if frame.keyboard_blocked() => continue,
                 Event::PointerGone
                 | Event::Key {
                     key: Key::Escape,
@@ -1157,6 +1213,14 @@ struct Dispatch<'a, 'b, T: ?Sized> {
 }
 
 impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
+    fn keyboard_blocked(&self) -> bool {
+        self.composing || self.engine.is_external_text_editing()
+    }
+
+    fn owns_keyboard(&self) -> bool {
+        self.response.has_focus() && !self.keyboard_blocked()
+    }
+
     fn wheel(
         &mut self,
         pos: Pos2,
@@ -1296,7 +1360,7 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
                     self.callbacks.edge_splice.as_mut(),
                     request.preview.intent,
                     request.drag_roots.as_slice(),
-                    request.external_payload_id,
+                    request.external_payload_id.as_ref(),
                 ) else {
                     return DropCommitOutcome::Unhandled;
                 };
@@ -1305,6 +1369,23 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
                         "No available ports for this splice".into(),
                     ));
                 };
+                if let (Some(input), Some(output), Some(original)) =
+                    (in_anchor.port_id(), out_anchor.port_id(), target.edge(edge))
+                    && let (Some(from), Some(to)) = (
+                        original.source_anchor.port_id(),
+                        original.target_anchor.port_id(),
+                    )
+                {
+                    return jellyflow::commit_splice_drop(
+                        target,
+                        request,
+                        |_, source, destination| {
+                            (source, destination) == (from, input)
+                                || (source, destination) == (output, to)
+                        },
+                    );
+                }
+                // Node-anchored edges can also be spliced when the graph permits those anchors.
                 let mut batch = request.default_batch;
                 batch.changes.push(GraphChange::SpliceNodeOntoEdge {
                     edge,
@@ -1313,7 +1394,8 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
                     out_anchor,
                     allow_replace_existing: false,
                 });
-                DropCommitOutcome::from_apply(target.apply_change_batch(&batch), true)
+                let outcome = target.apply_change_batch(&batch);
+                DropCommitOutcome::from_apply(outcome, target.edge(edge).is_none())
             },
         );
         let consumed = effects.consumed;
@@ -1409,7 +1491,7 @@ mod tests {
             repeat: true,
             modifiers: Modifiers::NONE,
         };
-        assert!(key_sample(&event).unwrap().repeat);
-        assert!(!key_sample(&Event::Copy).unwrap().repeat);
+        assert!(key_sample_from_event(&event).unwrap().repeat);
+        assert!(!key_sample_from_event(&Event::Copy).unwrap().repeat);
     }
 }

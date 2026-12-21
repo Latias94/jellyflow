@@ -365,7 +365,47 @@ impl<K: Ord> Occurrences<K> {
     }
 }
 
+/// Action offered by the reader for a passage's current canvas placements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExcerptView {
+    Unlinked,
+    Card(NodeId),
+    Link(EdgeId),
+    Placements(usize),
+}
+
+impl ExcerptView {
+    pub fn button_label(self) -> Option<String> {
+        match self {
+            Self::Unlinked => None,
+            Self::Card(_) | Self::Link(_) => Some("View".into()),
+            Self::Placements(count) => Some(format!("View · {count}")),
+        }
+    }
+}
+
 impl Occurrences<usize> {
+    pub fn excerpt_view(&self, ix: usize) -> ExcerptView {
+        match self.count_for_passage(&ix) {
+            0 => ExcerptView::Unlinked,
+            1 => self
+                .cards
+                .get(&ix)
+                .and_then(BTreeSet::first)
+                .copied()
+                .map(ExcerptView::Card)
+                .or_else(|| {
+                    self.edges
+                        .get(&ix)
+                        .and_then(BTreeSet::first)
+                        .copied()
+                        .map(ExcerptView::Link)
+                })
+                .unwrap_or(ExcerptView::Unlinked),
+            count => ExcerptView::Placements(count),
+        }
+    }
+
     pub fn index(graph: &StudyGraph, passages: &[ReaderPassage]) -> Self {
         let ids: BTreeMap<_, _> = passages
             .iter()
@@ -505,19 +545,20 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
     let mut initial_sizes: BTreeMap<NodeId, CanvasSize> = BTreeMap::new();
 
     // Central crisp white root hub
-    let root_node = Node::new(
+    let mut root_node = Node::new(
         "study.card",
         CanvasPoint::default(),
         StudyCard::topic("Spatial Note Engines", "", AccentColor::Indigo),
     )
     .with_sizing(NodeSizing::fixed_width(188.0));
-    let root_id = graph.add_node(root_node);
-    graph.nodes.get_mut(&root_id).unwrap().data.presentation = Some(Box::new(StudyPresentation {
+    let root_id = root_node.id;
+    root_node.data.presentation = Some(Box::new(StudyPresentation {
         root: root_id,
         mode: ActiveLayout::default(),
         preset: StudyPreset::study_cards().slug,
         routes: BTreeMap::new(),
     }));
+    graph.add_node(root_node);
     initial_sizes.insert(root_id, CanvasSize::new(188.0, 52.0));
 
     let add_cluster = |graph: &mut StudyGraph,
@@ -831,10 +872,10 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
 
     let mut initial_layout = StudyLayout::new(root_id);
     initial_layout.sizes.clone_from(&initial_sizes);
-    let changes = initial_layout
-        .layout_changes(&graph, Some(root_id), None)
-        .expect("valid initial study clusters");
-    apply_geometry_changes(&mut graph, changes);
+    match initial_layout.layout_changes(&graph, Some(root_id), None) {
+        Ok(changes) => apply_geometry_changes(&mut graph, changes),
+        Err(error) => eprintln!("Could not lay out the initial study workspace: {error}"),
+    }
 
     StudyWorkspaceSeed {
         store: StudyStore::new(graph),

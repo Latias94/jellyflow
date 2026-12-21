@@ -2,13 +2,11 @@ use super::commands::{is_shader_node, node_state_actions};
 use super::editing::RenameExit;
 use super::layout::{comment_fit_options, shoal_layout_changes};
 use super::render::{chrome_button, studio_panel};
-use super::wires::{WireStylePreset, commit_shader_splice};
-use super::{
-    DocumentVersion, SPHERE_GRID_SIZE, ShaderDemoState, ShaderGraphWorkspace, StudioAction,
-};
+use super::wires::WireStylePreset;
+use super::{SPHERE_GRID_SIZE, ShaderDemoState, ShaderGraphWorkspace, StudioAction};
 use crate::model::{
-    ShaderNodeKind, ShaderStore, build_initial_shader_graph, evaluate_pbr_preview_sphere,
-    generate_wgsl_with_diagnostics,
+    ShaderNodeKind, ShaderStore, build_initial_shader_graph, compatible_shader_ports,
+    evaluate_pbr_preview_sphere, generate_wgsl_with_diagnostics,
 };
 use crate::nodes::{AnimateFlowCell, build_shader_edge_style_resolver, build_shader_node_renderer};
 use gpui_kit::base::input::{InputEditorStyle, InputEvent, InputState};
@@ -17,8 +15,9 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, hsla, px,
 };
 use jellyflow::{
-    ApplyOutcome, CanvasInput, CanvasPoint, CanvasProfile, CanvasView, ChangeBatch, EdgePathAnchor,
-    InputContext, ModifiersState, PointerButton, PointerSample, ToolMode, ViewPoint, ViewSize,
+    ApplyOutcome, CanvasInput, CanvasPoint, CanvasProfile, CanvasView, ChangeBatch, DocumentStamp,
+    EdgePathAnchor, InputContext, ModifiersState, PointerButton, PointerSample, ToolMode,
+    ViewPoint, ViewSize,
 };
 use jellyflow_gpui_kit::{
     CanvasAppearance, CanvasTheme, FlowCanvas, MiniMapNodeStyle, edge_hover_action_renderer,
@@ -35,7 +34,8 @@ impl ShaderGraphWorkspace {
         let animate_flow: AnimateFlowCell =
             Rc::new(Cell::new(demo_state == ShaderDemoState::Animated));
 
-        let initial_document = DocumentVersion::of(&seed.store);
+        let initial_document = DocumentStamp::of(&seed.store);
+        let initial_history_epoch = seed.store.history_epoch();
         let initial_sphere = evaluate_pbr_preview_sphere(seed.store.graph(), SPHERE_GRID_SIZE);
         let initial_codegen = generate_wgsl_with_diagnostics(seed.store.graph());
 
@@ -134,7 +134,7 @@ impl ShaderGraphWorkspace {
                 .with_profile(profile)
                 .with_appearance(appearance)
                 .with_edge_style_resolver(edge_resolver)
-                .with_drop_handler(commit_shader_splice)
+                .with_edge_splice_resolver(compatible_shader_ports)
                 .with_minimap_style_resolver(minimap_resolver)
                 .with_selection_overlay_renderer(selection_renderer)
                 .with_edge_hover_action_renderer(wire_renderer)
@@ -188,6 +188,7 @@ impl ShaderGraphWorkspace {
             wire_preset: WireStylePreset::Noodle,
             initial_preview: Some(seed.color_ramp_node),
             initial_document,
+            initial_history_epoch,
             rename_target: None,
             rename_drafts: FxHashMap::default(),
             last_param_step: None,
@@ -214,10 +215,9 @@ impl ShaderGraphWorkspace {
     }
 
     pub(super) fn settle_initial_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let initial = self.initial_document;
         let shoal = self.demo_state == ShaderDemoState::Shoal;
         let result = self.store.update(cx, |store, store_cx| {
-            if !initial.pristine(store) {
+            if !self.can_settle_initial_state(store) {
                 return None;
             }
             // Keep the exclusive borrow through both writes and cleanup. No user command
@@ -226,7 +226,7 @@ impl ShaderGraphWorkspace {
                 let canvas = self.canvas.read(store_cx);
                 apply_startup_layout(store, canvas.engine().view(), shoal)
             };
-            if store.revisions() != initial.rev {
+            if store.revisions() != self.initial_document.revisions {
                 store.clear_history();
                 store_cx.notify();
             }

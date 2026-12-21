@@ -84,7 +84,7 @@ impl CanvasView {
 
     fn derive_hull(&self, id: NodeId, live: Option<&LiveNodeRects>) -> Option<RoundedHull> {
         let options = self.hulls.options.get(&id)?;
-        if !self.is_node_effectively_visible(id) {
+        if !self.is_node_effectively_visible(id) || self.is_container_collapsed(id) {
             return None;
         }
         let rects: Vec<_> = self

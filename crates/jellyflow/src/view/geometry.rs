@@ -35,6 +35,7 @@ impl CanvasView {
         kind: MeasurementKind,
     ) -> bool {
         let changed = self.update_node_geometry(source, node, bounds, ports, kind);
+        self.index_dirty_edges();
         self.refresh_hulls([]);
         changed
     }
@@ -53,6 +54,12 @@ impl CanvasView {
         let Some(facts) = source.node(node) else {
             return false;
         };
+        if self
+            .container_fold_override(node)
+            .unwrap_or(facts.container_collapsed)
+        {
+            return false;
+        }
 
         let resolved_size = facts
             .sizing
@@ -83,6 +90,7 @@ impl CanvasView {
                 let rect_changed = !rects_close(prev, canonical_rect, MEASURE_GEOMETRY_EPSILON);
                 if rect_changed {
                     internal.rect = canonical_rect;
+                    internal.expanded_rect = canonical_rect;
                     changed = true;
                 }
                 (Some(prev), internal.rect, internal.effectively_visible)
@@ -99,6 +107,7 @@ impl CanvasView {
                         branch_summary: facts.branch_summary.cloned(),
                         pos,
                         rect: canonical_rect,
+                        expanded_rect: canonical_rect,
                         canonical_size: Some(bounds.size),
                         sizing: facts.sizing,
                         origin: normalized_origin(facts.origin),
@@ -108,6 +117,9 @@ impl CanvasView {
                         sibling_order: facts.sibling_order,
                         branch_side: facts.branch_side,
                         doc_collapsed: facts.collapsed,
+                        doc_container_collapsed: facts.container_collapsed,
+                        container_block: None,
+                        collapsed_member_count: 0,
                         container: facts.container,
                         is_container: facts.is_container,
                         doc_hidden: facts.hidden,
@@ -220,7 +232,7 @@ impl CanvasView {
         if changed {
             self.touch_scene();
             self.refresh_structural_nodes([node]);
-            if self.last_sync.is_none() {
+            if !self.synced_indexes {
                 source.for_each_node_edge(node, &mut |edge| {
                     self.dirty_edges.insert(edge);
                 });
@@ -262,16 +274,33 @@ impl CanvasView {
         self.cached_content_bounds = None;
         self.touch_scene();
         let mut changed = Vec::new();
-        for (&id, node) in &mut self.nodes {
-            let next = node.sizing.resolve(node.canonical_size, size);
-            if node.rect.size == next {
-                continue;
+        let rects: Vec<_> = self
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| {
+                let size = node.sizing.resolve(node.canonical_size, size);
+                if node.expanded_rect.size == size {
+                    return None;
+                }
+                let expanded = rect_at(node.pos, node.origin, size);
+                let rect = if self.is_container_collapsed(id) {
+                    self.folded_rect(id, expanded)
+                } else {
+                    expanded
+                };
+                Some((id, expanded, rect))
+            })
+            .collect();
+        for (id, expanded, rect) in rects {
+            let node = self.nodes.get_mut(&id).unwrap();
+            node.expanded_rect = expanded;
+            if node.rect != rect {
+                node.rect = rect;
+                if node.effectively_visible {
+                    self.node_index.upsert(id, rect);
+                }
+                changed.push(id);
             }
-            node.rect = rect_at(node.pos, node.origin, next);
-            if node.effectively_visible {
-                self.node_index.upsert(id, node.rect);
-            }
-            changed.push(id);
         }
         self.refresh_hulls(changed.iter().copied());
         self.refresh_structural_nodes(changed.iter().copied());
@@ -314,7 +343,12 @@ impl CanvasView {
         }
         let facts = source.node(node)?;
         let size = facts.sizing.resolve(None, self.default_node_size);
-        Some(node_rect_from_facts(&facts, size))
+        let expanded = node_rect_from_facts(&facts, size);
+        Some(if facts.container_collapsed {
+            self.folded_rect(node, expanded)
+        } else {
+            expanded
+        })
     }
 
     /// Returns the current rectangle of an effectively visible node, including drag, resize,
@@ -325,16 +359,40 @@ impl CanvasView {
         node: NodeId,
         presentation: &InteractionPresentation,
     ) -> Option<CanvasRect> {
-        let (pos, origin, canonical) = self.visible_node_geometry(node)?;
-        let rect = if let Some(resize) = presentation.resizing_node.filter(|r| r.node == node) {
+        let (pos, _, canonical) = self.visible_node_geometry(node)?;
+        let rect = if let Some(rect) = presentation
+            .group_resize
+            .as_ref()
+            .and_then(|resize| resize.nodes.get(&node))
+        {
+            *rect
+        } else if let Some(resize) = presentation.resizing_node.filter(|r| r.node == node) {
             resize.rect
         } else if has_visual_override(presentation, node) {
             let (pos, size) = visual_position_size(presentation, node, pos, canonical.size);
-            rect_at(pos, origin, size)
+            self.visual_rect_at(node, pos, size)?
         } else {
             canonical
         };
         rect.is_finite().then_some(rect)
+    }
+
+    pub(crate) fn visual_rect_at(
+        &self,
+        id: NodeId,
+        pos: CanvasPoint,
+        size: CanvasSize,
+    ) -> Option<CanvasRect> {
+        let node = self.nodes.get(&id)?;
+        let rect = if self.is_container_collapsed(id) {
+            CanvasRect::new(
+                rect_at(pos, node.origin, node.expanded_rect.size).origin,
+                size,
+            )
+        } else {
+            rect_at(pos, node.origin, size)
+        };
+        rect.is_positive_finite().then_some(rect)
     }
 
     pub(crate) fn visible_node_geometry(
@@ -446,7 +504,25 @@ impl CanvasView {
         }
     }
 
-    /// Computes union bounds of all effectively visible nodes (cached in `O(1)` when `only_selected`
+    /// Sets world-space bounds for host-painted content in the current document.
+    /// Returns whether the bounds changed. Invalid rectangles are rejected.
+    pub fn set_extra_content_bounds(&mut self, bounds: Option<CanvasRect>) -> bool {
+        if bounds.is_some_and(|rect| !rect.is_positive_finite())
+            || self.extra_content_bounds == bounds
+        {
+            return false;
+        }
+        self.extra_content_bounds = bounds;
+        self.touch_scene();
+        true
+    }
+
+    #[must_use]
+    pub const fn extra_content_bounds(&self) -> Option<CanvasRect> {
+        self.extra_content_bounds
+    }
+
+    /// Computes union bounds of all effectively visible nodes and host content (cached in `O(1)` when `only_selected`
     /// is `false` and no geometry has changed).
     #[must_use]
     pub fn content_bounds<S: GraphSource + ?Sized>(
@@ -482,7 +558,7 @@ impl CanvasView {
         if let Some(cached) = self.cached_content_bounds {
             return cached;
         }
-        let mut union = None;
+        let mut union = self.extra_content_bounds;
         for (&id, internal) in &self.nodes {
             if internal.effectively_visible {
                 include_canvas_rect(&mut union, self.active_bounds(id, None, internal.rect));
@@ -579,12 +655,22 @@ pub(crate) fn visual_node_ids(
         .iter()
         .copied()
         .chain(presentation.resizing_node.map(|resize| resize.node))
+        .chain(
+            presentation
+                .group_resize
+                .iter()
+                .flat_map(|resize| resize.nodes.keys().copied()),
+        )
         .chain(presentation.node_visual_overrides.keys().copied())
         .chain(presentation.node_size_overrides.keys().copied())
 }
 
 pub(crate) fn has_visual_override(presentation: &InteractionPresentation, node: NodeId) -> bool {
     presentation.dragging_nodes.contains(&node)
+        || presentation
+            .group_resize
+            .as_ref()
+            .is_some_and(|resize| resize.nodes.contains_key(&node))
         || presentation
             .resizing_node
             .is_some_and(|resize| resize.node == node)

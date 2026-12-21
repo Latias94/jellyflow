@@ -6,11 +6,11 @@ use super::orthogonal::{coord, orthogonal_route_path, plan_orthogonal_route, rou
 use super::parallel::{chord_normal, offset_polyline};
 use super::path::{
     add_checked, edge_center_label, interpolate_f64, polyline_midpoint_label, polyline_path,
-    polyline_points, rounded_path, translate_checked,
+    polyline_points, rounded_path, rounded_polyline_path, translate_checked,
 };
 use super::{
     EdgeEndpointPosition, EdgePath, EdgePathLabel, EdgePosition, PathCommand, fork_spine_edge_path,
-    polyline_edge_path,
+    rounded_polyline_edge_path,
 };
 
 /// Resolves an [`EdgeRoute`] into a concrete [`EdgePath`].
@@ -33,7 +33,11 @@ pub fn resolve_edge_path_ex(
     } else {
         0.0
     };
-    if matches!(route, EdgeRoute::ForkSpine { .. }) && !route.is_valid() {
+    if matches!(
+        route,
+        EdgeRoute::ForkSpine { .. } | EdgeRoute::Polyline { .. }
+    ) && !route.is_valid()
+    {
         return None;
     }
     let path = if waypoints.iter().any(|point| point.is_finite()) {
@@ -46,6 +50,8 @@ pub fn resolve_edge_path_ex(
         | EdgeRoute::ForkSpine { border_radius, .. } = route
         {
             rounded_path(&points, polyline_midpoint_label(&points)?, border_radius)?
+        } else if let EdgeRoute::Polyline { border_radius } = route {
+            rounded_polyline_path(&points, border_radius)?
         } else {
             polyline_path(&points)?
         }
@@ -115,15 +121,25 @@ pub fn resolve_edge_path_ex(
                 underline,
                 offset,
             )?,
-            EdgeRoute::Polyline => {
+            EdgeRoute::Polyline { border_radius } => {
                 if offset != 0.0 {
                     let from = endpoints.source.point;
                     let to = endpoints.target.point;
                     let middle =
                         add_checked(from.lerp(to, 0.5), chord_normal(from, to).scale(offset))?;
-                    polyline_edge_path(endpoints.source, endpoints.target, &[middle])?
+                    rounded_polyline_edge_path(
+                        endpoints.source,
+                        endpoints.target,
+                        &[middle],
+                        border_radius,
+                    )?
                 } else {
-                    polyline_edge_path(endpoints.source, endpoints.target, &[])?
+                    rounded_polyline_edge_path(
+                        endpoints.source,
+                        endpoints.target,
+                        &[],
+                        border_radius,
+                    )?
                 }
             }
         }

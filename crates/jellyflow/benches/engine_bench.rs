@@ -59,6 +59,7 @@ fn build_grid_graph(cols: usize, rows: usize) -> (GraphStore<String>, Vec<jellyf
     )
 }
 
+#[allow(clippy::disallowed_methods, reason = "benchmark harness timing")]
 fn measure_us(iters: usize, mut f: impl FnMut()) -> (f64, f64) {
     for _ in 0..5 {
         f();

@@ -2,9 +2,7 @@ use super::commands::is_shader_node;
 use super::{COMMENT_PADDING, ShaderGraphWorkspace};
 use crate::model::{ShaderNode, ShaderNodeKind, ShaderStore};
 use gpui_kit::{Context, Window};
-use jellyflow::{
-    ApplyOutcome, CanvasSize, CanvasView, EdgeId, GraphChange, Node, NodeId, NodeSizing,
-};
+use jellyflow::{CanvasSize, CanvasView, EdgeId, GraphChange, Node, NodeId, NodeSizing};
 use jellyflow_layout::{
     ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, DistributeAxis, EdgeRouteRequest,
     EdgeRouteResult, LayoutAlgorithm, LayoutApplyOptions, LayoutConstraints, LayoutError,
@@ -15,10 +13,10 @@ use jellyflow_layout::{
 impl ShaderGraphWorkspace {
     pub(super) fn run_shoal_dag_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let result = self.canvas.update(cx, |c, cx| {
-            c.apply_layout_animated_report(window, cx, shoal_layout_changes)
+            c.apply_layout_animated(window, cx, shoal_layout_changes)
         });
         match result {
-            Ok(ApplyOutcome::Applied(_)) => {
+            Ok(true) => {
                 self.status_banner =
                     "Applied animated port-aware Shoal compound DAG auto-layout.".into();
                 self.reconcile_document(cx);
@@ -31,14 +29,14 @@ impl ShaderGraphWorkspace {
 
     pub(super) fn route_wire(&mut self, edge: EdgeId, window: &mut Window, cx: &mut Context<Self>) {
         let result = self.canvas.update(cx, |c, cx| {
-            c.apply_layout_animated_report(window, cx, |src, view| {
+            c.apply_layout_animated(window, cx, |src, view| {
                 let request = EdgeRouteRequest::new([edge])
                     .with_geometry(LayoutGeometry::from_view(src, view));
                 route_edges(src, &request).map(EdgeRouteResult::into_changes)
             })
         });
         match result {
-            Ok(ApplyOutcome::Applied(_)) => self.status_banner = "Routed wire around cards.".into(),
+            Ok(true) => self.status_banner = "Routed wire around cards.".into(),
             Err(error) => self.status_banner = format!("Cannot route wire: {error}"),
             _ => {}
         }

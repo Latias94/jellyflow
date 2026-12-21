@@ -485,7 +485,7 @@ fn layout_label_changes_are_opt_in_finite_and_independent_of_polyline_changes() 
     let b = graph.add_node(node(2, 100.0, 50.0));
     let edge = graph.add_edge(
         Edge::between_nodes(a, b)
-            .with_route(EdgeRoute::Polyline)
+            .with_route(EdgeRoute::polyline())
             .with_label_progress(0.3),
     );
     let route = LayoutEdgeRoute::new(
@@ -608,7 +608,7 @@ fn shoal_reserves_label_space_and_translates_and_persists_the_solved_center() {
     assert!(edits.contains(&GraphChange::SetEdgeLabelPlacement { edge, placement }));
     let mut store = GraphStore::new(graph);
     store.apply_changes(&edits).unwrap();
-    assert_eq!(store.graph().edges[&edge].route, EdgeRoute::Polyline);
+    assert_eq!(store.graph().edges[&edge].route, EdgeRoute::polyline());
     assert_eq!(store.graph().edges[&edge].label_placement, placement);
     assert!(measured.into_changes(&store, &options).is_empty());
     assert!(store.undo());
@@ -719,7 +719,7 @@ fn obstacle_routes_and_graph_changes_go_around_measured_cards() {
         edits,
         vec![GraphChange::SetEdgeRoute {
             edge,
-            route: EdgeRoute::Polyline,
+            route: EdgeRoute::polyline(),
             waypoints: Some(points[1..points.len() - 1].to_vec()),
         }]
     );
@@ -1393,6 +1393,58 @@ fn shoal_swimlanes_use_physical_order_and_share_ranks_for_disconnected_cards() {
 }
 
 #[cfg(feature = "shoal")]
+#[test]
+fn shoal_keeps_a_collapsed_root_in_swimlane_order_as_a_fixed_size_leaf() {
+    use jellyflow::CanvasView;
+    use jellyflow_layout::ShoalOptions;
+
+    let mut graph: Graph = Graph::new();
+    let upper = graph.add_node(frame(1).with_container_collapsed(true));
+    let lower = graph.add_node(frame(2));
+    let hidden = graph.add_node(node(3, 60.0, 50.0).with_container(upper));
+    let card = graph.add_node(node(4, 100.0, 70.0).with_container(lower));
+    let edge = graph.add_edge(Edge::between_nodes(hidden, card));
+    let mut view = CanvasView::new();
+    view.sync_graph(&graph);
+    let header = CanvasSize::new(90.0, 32.0);
+    assert!(view.set_collapsed_container_size(&graph, upper, Some(header)));
+    let geometry = LayoutGeometry::from_view(&graph, &view);
+    for lanes in [[upper, lower], [lower, upper]] {
+        let options = ShoalOptions::default().with_swimlane_order(lanes);
+        let result = layout(
+            &graph,
+            &LayoutRequest::new(LayoutAlgorithm::Shoal(options)).with_geometry(geometry.clone()),
+        )
+        .unwrap();
+        assert!(rect(&result, lanes[0]).bottom() <= rect(&result, lanes[1]).top());
+        assert_eq!(placed(&result, upper).size, header);
+        assert_eq!(
+            result.solved_containers.iter().copied().collect::<Vec<_>>(),
+            [lower]
+        );
+        assert!(result.edge_routes.iter().any(|route| route.edge == edge));
+    }
+}
+
+#[cfg(feature = "shoal")]
+#[test]
+fn shoal_and_grid_share_empty_input_behavior() {
+    let mut graph: Graph = Graph::new();
+    for include_node in [false, true] {
+        if include_node {
+            graph.add_node(node(1, 40.0, 40.0));
+        }
+        let geometry = LayoutGeometry::default().with_visible_nodes([]);
+        for request in [LayoutRequest::shoal(), LayoutRequest::grid()] {
+            assert_eq!(
+                layout(&graph, &request.with_geometry(geometry.clone())).unwrap(),
+                LayoutResult::default()
+            );
+        }
+    }
+}
+
+#[cfg(feature = "shoal")]
 fn assert_clear_segment(a: CanvasPoint, b: CanvasPoint, blocker: CanvasRect) {
     assert!(a.x == b.x || a.y == b.y, "diagonal segment {a:?} to {b:?}");
     let crosses = a.x.min(b.x) < blocker.right()
@@ -1402,6 +1454,82 @@ fn assert_clear_segment(a: CanvasPoint, b: CanvasPoint, blocker: CanvasRect) {
     assert!(
         !crosses,
         "{a:?} to {b:?} crosses the interior of {blocker:?}"
+    );
+}
+
+#[cfg(feature = "shoal")]
+#[test]
+fn routed_spans_detour_around_collapsed_headers_and_use_proxy_contacts() {
+    use jellyflow::{CanvasView, EdgeAnchor, HandlePosition};
+
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(node(1, 80.0, 38.0));
+    let b = graph.add_node(
+        Node::new("right", CanvasPoint::new(300.0, 0.0), ())
+            .with_fixed_size(CanvasSize::new(80.0, 38.0)),
+    );
+    let frame = graph.add_node(
+        Node::container_frame(
+            "folded",
+            CanvasRect::new(
+                CanvasPoint::new(175.0, 100.0),
+                CanvasSize::new(100.0, 200.0),
+            ),
+            (),
+        )
+        .with_origin((0.5, 0.5))
+        .with_container_collapsed(true),
+    );
+    let member = graph.add_node(node(2, 60.0, 100.0).with_container(frame));
+    let other_member = graph.add_node(node(3, 60.0, 100.0).with_container(frame));
+    let side = |side| EdgeAnchor::NodeSide { side, ratio: 0.5 };
+    let left = side(HandlePosition::Left);
+    let right = side(HandlePosition::Right);
+    let span = graph.add_edge(Edge::with_anchors(a, right, b, left, ()));
+    let proxied = graph.add_edge(Edge::with_anchors(member, right, a, right, ()));
+    let suppressed = graph.add_edge(Edge::between_nodes(member, other_member));
+    let hidden_loop = graph.add_edge(Edge::between_nodes(member, member));
+    let native_loop = graph.add_edge(Edge::with_anchors(frame, right, frame, right, ()));
+    let mut view = CanvasView::new();
+    view.sync_graph(&graph);
+    let header = view.node_rect(&graph, frame).unwrap();
+    assert_eq!(header.origin, CanvasPoint::new(125.0, 0.0));
+    let request = EdgeRouteRequest::new([span, proxied, suppressed, hidden_loop, native_loop]);
+    let result = route_edges(
+        &graph,
+        &request
+            .clone()
+            .with_geometry(LayoutGeometry::from_view(&graph, &view)),
+    )
+    .unwrap();
+    assert_eq!(
+        result
+            .routes
+            .iter()
+            .map(|route| route.edge)
+            .collect::<Vec<_>>(),
+        [span, proxied, native_loop]
+    );
+    assert!(result.routes[0].points.len() > 2);
+    assert_eq!(result.routes[1].points[0].x, header.left());
+    assert_eq!(route_edges(&graph, &request).unwrap(), result);
+    for route in &result.routes {
+        for pair in route.points.windows(2) {
+            assert_clear_segment(pair[0], pair[1], header);
+        }
+    }
+    assert!(view.set_view_container_collapsed(&graph, frame, Some(false)));
+    assert!(view.set_view_hidden_nodes(&graph, [member, other_member]));
+    let expanded = route_edges(
+        &graph,
+        &EdgeRouteRequest::new([span]).with_geometry(LayoutGeometry::from_view(&graph, &view)),
+    )
+    .unwrap();
+    assert!(
+        expanded.routes[0]
+            .points
+            .iter()
+            .all(|point| point.y == 19.0)
     );
 }
 
@@ -1428,7 +1556,7 @@ fn obstacle_edits_draw_orthogonal_leads_from_measured_ports_and_ignore_folded_ca
     let out = graph.add_port(Port::new(a, "out", PortDirection::Out));
     let input = graph.add_port(Port::new(b, "in", PortDirection::In));
     let edge = graph.add_edge(Edge::between_ports(a, out, b, input));
-    let hidden_edge = graph.add_edge(Edge::between_nodes(folded, b));
+    let proxied_edge = graph.add_edge(Edge::between_nodes(folded, b));
     let mut store = GraphStore::new(graph);
     let mut view = CanvasView::new();
     view.sync_graph(&store);
@@ -1453,11 +1581,21 @@ fn obstacle_edits_draw_orthogonal_leads_from_measured_ports_and_ignore_folded_ca
     let anchors = [out, input].map(|id| view.port_anchor(&store, id).unwrap());
     assert_eq!(anchors[0].point, CanvasPoint::new(96.0, 17.0));
     assert_eq!(anchors[1].point, CanvasPoint::new(287.0, 65.0));
-    let request = EdgeRouteRequest::new([edge, hidden_edge]).with_separation(16.0);
+    let request = EdgeRouteRequest::new([edge, proxied_edge]).with_separation(16.0);
     assert!(route_edges(&store, &request).is_err());
     let request = request.with_geometry(LayoutGeometry::from_view(&store, &view));
-    let changes = route_edges(&store, &request).unwrap().into_changes();
-    assert_eq!(changes.len(), 1);
+    let routed = route_edges(&store, &request).unwrap();
+    assert_eq!(routed.routes.len(), 2);
+    let proxy = routed
+        .routes
+        .iter()
+        .find(|r| r.edge == proxied_edge)
+        .unwrap();
+    assert_eq!(
+        proxy.points[0].x,
+        view.node_rect(&store, blocker).unwrap().right()
+    );
+    let changes = routed.into_changes();
     store.apply_changes(&changes).unwrap();
     view.sync_graph(&store);
     let paint = view.build_edge_paint_plan(
@@ -1626,8 +1764,70 @@ fn force_uses_the_lowest_id_descendant_proxy_for_group_endpoint_edges() {
     let nested = graph.add_node(frame(10).with_container(inner));
     for empty in [nested, standalone] {
         graph.edges.get_mut(&edge).unwrap().source = empty;
+        let result = layout(&graph, &options).unwrap();
+        let route = result
+            .edge_routes
+            .iter()
+            .find(|route| route.edge == edge)
+            .unwrap();
+        assert_force_contacts(result.nodes.as_slice(), route, [empty, out]);
+        assert!(!result.solved_containers.contains(&empty));
+    }
+}
+
+#[cfg(feature = "force")]
+#[test]
+fn force_routes_to_a_collapsed_leaf_and_can_proxy_its_owning_group_to_it() {
+    let mut graph: Graph = Graph::new();
+    let outer = graph.add_node(frame(1));
+    let folded = graph.add_node(
+        frame(2)
+            .with_container(outer)
+            .with_container_collapsed(true),
+    );
+    let hidden = graph.add_node(node(3, 60.0, 50.0).with_container(folded));
+    let empty = graph.add_node(frame(4).with_container(outer));
+    let other = graph.add_node(node(5, 90.0, 70.0));
+    let edges = [(hidden, other), (empty, other), (outer, other)]
+        .map(|(from, to)| graph.add_edge(Edge::between_nodes(from, to)));
+    let mut view = jellyflow::CanvasView::new();
+    view.sync_graph(&graph);
+    let geometry = LayoutGeometry::from_view(&graph, &view);
+    let request = LayoutRequest::force()
+        .with_geometry(geometry)
+        .with_scope(LayoutScope::nodes([outer, folded, empty, other]));
+    let result = layout(&GraphStore::new(graph), &request).unwrap();
+    assert_eq!(result.nodes.len(), 4);
+    assert_eq!(
+        result.solved_containers.iter().copied().collect::<Vec<_>>(),
+        [outer]
+    );
+    for (edge, from) in edges.into_iter().zip([folded, empty, outer]) {
+        let route = result
+            .edge_routes
+            .iter()
+            .find(|route| route.edge == edge)
+            .unwrap();
+        assert_force_contacts(result.nodes.as_slice(), route, [from, other]);
+    }
+}
+
+#[cfg(feature = "force")]
+fn assert_force_contacts(
+    nodes: &[LayoutNodePosition],
+    route: &jellyflow_layout::LayoutEdgeRoute,
+    endpoints: [NodeId; 2],
+) {
+    assert_eq!(route.points.len(), 2);
+    for (&point, id) in route.points.iter().zip(endpoints) {
+        let center = nodes
+            .iter()
+            .find(|placement| placement.node == id)
+            .unwrap()
+            .center;
         assert!(
-            matches!(layout(&graph, &options), Err(LayoutError::AlgorithmFailed(message)) if message.contains(&edge.to_string()) && message.contains("empty container"))
+            (point - center).length() < 1e-3,
+            "{point:?} should be at {center:?}"
         );
     }
 }

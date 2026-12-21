@@ -2,7 +2,7 @@ use crate::geometry::include_canvas_rect;
 use crate::view::{NodeEmphasis, visual_node_ids};
 use crate::{
     CanvasPoint, CanvasRect, CanvasSize, CanvasView, GraphSource, InteractionPresentation, NodeId,
-    ViewPoint, ViewRect, ViewSize, ViewportTransform,
+    ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportMetrics, ViewportTransform,
 };
 
 use super::edge_paint::reconnecting_edge;
@@ -69,7 +69,7 @@ impl MiniMapProjection {
         let content = if !has_live_motion {
             view.content_bounds(source, false)
         } else {
-            let mut acc = None::<CanvasRect>;
+            let mut acc = view.extra_content_bounds();
             for &id in &view.draw_order {
                 if let Some(rect) = view.effective_node_rect(id, presentation) {
                     include_canvas_rect(&mut acc, rect);
@@ -125,27 +125,50 @@ impl MiniMapProjection {
     }
 
     #[must_use]
+    pub fn viewport_pan_for_center_in_rect(
+        &self,
+        target_canvas_center: CanvasPoint,
+        viewport: ViewportTransform,
+        rect: ViewRect,
+    ) -> CanvasPoint {
+        let Some(center) = rect.center() else {
+            return viewport.pan;
+        };
+        Self::pan_to(target_canvas_center, viewport, center)
+    }
+
+    #[must_use]
     pub fn viewport_pan_for_center(
         &self,
         target_canvas_center: CanvasPoint,
         viewport: ViewportTransform,
         canvas_viewport_size: ViewSize,
     ) -> CanvasPoint {
-        if !viewport.is_valid()
-            || !target_canvas_center.is_finite()
-            || !canvas_viewport_size.width.is_finite()
+        if !canvas_viewport_size.width.is_finite()
             || !canvas_viewport_size.height.is_finite()
             || canvas_viewport_size.width < 0.0
             || canvas_viewport_size.height < 0.0
         {
             return viewport.pan;
         }
+        Self::pan_to(
+            target_canvas_center,
+            viewport,
+            ViewPoint::new(
+                canvas_viewport_size.width * 0.5,
+                canvas_viewport_size.height * 0.5,
+            ),
+        )
+    }
+
+    fn pan_to(target: CanvasPoint, viewport: ViewportTransform, anchor: ViewPoint) -> CanvasPoint {
+        if !viewport.is_valid() || !target.is_finite() {
+            return viewport.pan;
+        }
         let zoom = f64::from(viewport.zoom);
         let pan = CanvasPoint::new(
-            (f64::from(canvas_viewport_size.width) * 0.5 / zoom - f64::from(target_canvas_center.x))
-                as f32,
-            (f64::from(canvas_viewport_size.height) * 0.5 / zoom
-                - f64::from(target_canvas_center.y)) as f32,
+            (f64::from(anchor.x) / zoom - f64::from(target.x)) as f32,
+            (f64::from(anchor.y) / zoom - f64::from(target.y)) as f32,
         );
         if pan.is_finite() { pan } else { viewport.pan }
     }
@@ -161,12 +184,14 @@ pub struct MiniMapNodeRect {
     pub emphasis: NodeEmphasis,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct MiniMapOptions {
     pub show_edges: bool,
     /// Optional cap on rendered minimap edge lines to keep huge 5k+ graphs responsive.
     pub max_edges: Option<usize>,
+    /// Insets for the viewport lens. Use the camera's insets to align the lens with minimap navigation.
+    pub safe_insets: ViewInsets,
 }
 
 impl Default for MiniMapOptions {
@@ -174,16 +199,24 @@ impl Default for MiniMapOptions {
         Self {
             show_edges: true,
             max_edges: Some(2000),
+            safe_insets: ViewInsets::ZERO,
         }
     }
 }
 
 impl MiniMapOptions {
     #[must_use]
+    pub const fn with_safe_insets(mut self, safe_insets: ViewInsets) -> Self {
+        self.safe_insets = safe_insets;
+        self
+    }
+
+    #[must_use]
     pub const fn with_edges(show_edges: bool) -> Self {
         Self {
             show_edges,
             max_edges: Some(2000),
+            safe_insets: ViewInsets::ZERO,
         }
     }
 }
@@ -206,9 +239,11 @@ pub fn build_minimap_scene<S: GraphSource + ?Sized>(
     projection: MiniMapProjection,
     options: MiniMapOptions,
 ) -> MiniMapScene {
+    let metrics = ViewportMetrics::new(view.viewport, canvas_viewport_size, options.safe_insets);
     let mut scene = MiniMapScene {
-        viewport_rect: ViewRect::new(ViewPoint::default(), canvas_viewport_size)
-            .to_canvas_rect(view.viewport)
+        viewport_rect: metrics
+            .effective_safe_view_rect()
+            .and_then(|rect| metrics.view_rect_to_canvas(rect))
             .map_or_else(ViewRect::default, |rect| {
                 projection.canvas_rect_to_minimap(rect)
             }),
@@ -285,7 +320,7 @@ pub fn build_minimap_scene<S: GraphSource + ?Sized>(
             ) else {
                 return;
             };
-            if eff_src == eff_dst && (eff_src != edge.source || eff_dst != edge.target) {
+            if eff_src == eff_dst && edge.source != edge.target {
                 return;
             }
             let (Some(src_rect), Some(dst_rect)) = (

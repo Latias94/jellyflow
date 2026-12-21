@@ -59,11 +59,14 @@ pub struct NodeLayoutItem {
     pub resizing: bool,
     /// Whether this item is showing an in-flight visual size animation from [`crate::LayoutAnimator`].
     pub animating_size: bool,
+    pub zoom_measurement_frozen: bool,
     /// Whether this item is translated by an active drag or layout animation.
     pub moving: bool,
     pub is_container: bool,
     pub collapsed: bool,
     pub collapsed_descendant_count: usize,
+    pub container_collapsed: bool,
+    pub collapsed_member_count: usize,
     pub has_branch_children: bool,
     pub has_structural_underline: bool,
     pub locked: bool,
@@ -97,13 +100,19 @@ impl NodeLayoutItem {
     /// Returns whether this item is eligible to report canonical (`Full`, resting) measurements.
     #[must_use]
     pub const fn accepts_canonical_measurement(&self) -> bool {
-        matches!(self.lod, NodeLod::Full) && !self.resizing && !self.animating_size && !self.moving
+        matches!(self.lod, NodeLod::Full)
+            && !self.resizing
+            && !self.animating_size
+            && !self.zoom_measurement_frozen
+            && !self.moving
+            && !self.container_collapsed
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct ResizeHandleItem {
+    /// For a group handle, identifies the first resizable member of the selection.
     pub node: NodeId,
     pub handle: ResizeHandle,
     pub screen_pos: ViewPoint,
@@ -157,6 +166,8 @@ pub struct RenderLayoutPlan {
     /// frame without re-querying the edge spatial index.
     pub visible_edges: Vec<EdgeId>,
     pub resize_handles: Vec<ResizeHandleItem>,
+    pub group_resize_bounds: Option<ViewRect>,
+    pub group_resize_handles: Vec<ResizeHandleItem>,
     pub edge_labels: Vec<EdgeLabelItem>,
     pub bend_handles: Vec<BendHandleItem>,
     pub reconnect_knobs: Vec<ReconnectKnobItem>,
@@ -214,6 +225,9 @@ pub struct EdgePaintItem {
     pub hovered: bool,
     pub emphasis: NodeEmphasis,
     pub source_marker: EdgeMarkerKind,
+    pub simplified_lod: bool,
+    pub hide_markers: bool,
+    pub lod_opacity: f32,
     pub target_marker: EdgeMarkerKind,
     pub target_marker_backoff_px: f32,
     pub path: EdgePathRef,
@@ -262,7 +276,12 @@ pub struct SummaryBracketPaintItem {
 impl SummaryBracketPaintItem {
     #[must_use]
     pub const fn is_elevated(&self) -> bool {
-        self.selected || self.hovered || matches!(self.emphasis, NodeEmphasis::Highlighted)
+        self.selected
+            || self.hovered
+            || matches!(
+                self.emphasis,
+                NodeEmphasis::Highlighted | NodeEmphasis::Primary
+            )
     }
 
     pub fn new(summary_node: NodeId, parent: NodeId, side: HandlePosition, path: EdgePath) -> Self {

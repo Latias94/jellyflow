@@ -1,4 +1,4 @@
-use egui::{Color32, Vec2, vec2};
+use egui::{Color32, Vec2};
 use jellyflow::{GridStyle, MiniMapOptions, MiniMapPlacement, ViewInsets};
 
 pub(crate) fn finite_opacity(value: f32, fallback: f32) -> f32 {
@@ -32,36 +32,36 @@ impl CanvasTheme {
     pub const fn light() -> Self {
         Self {
             background: Color32::from_rgb(248, 247, 243),
-            grid: Color32::from_rgb(212, 211, 202),
-            grid_major: Color32::from_rgb(175, 177, 175),
-            structural: Color32::from_rgb(100, 113, 116),
-            flow: Color32::from_rgb(82, 101, 126),
-            reference: Color32::from_rgb(123, 102, 155),
+            grid: Color32::from_rgb(224, 223, 215),
+            grid_major: Color32::from_rgb(197, 196, 187),
+            structural: Color32::from_rgb(96, 108, 114),
+            flow: Color32::from_rgb(79, 99, 124),
+            reference: Color32::from_rgb(122, 100, 156),
             proxied: Color32::from_rgb(146, 125, 159),
             accent: Color32::from_rgb(33, 111, 169),
-            valid: Color32::from_rgb(26, 130, 94),
-            invalid: Color32::from_rgb(172, 79, 55),
-            cut: Color32::from_rgb(202, 39, 61),
-            surface: Color32::from_rgb(255, 254, 252),
-            text: Color32::from_rgb(38, 47, 50),
+            valid: Color32::from_rgb(24, 130, 93),
+            invalid: Color32::from_rgb(176, 76, 56),
+            cut: Color32::from_rgb(204, 41, 63),
+            surface: Color32::from_rgb(255, 255, 254),
+            text: Color32::from_rgb(30, 39, 46),
         }
     }
 
     pub const fn dark() -> Self {
         Self {
-            background: Color32::from_rgb(23, 26, 33),
-            grid: Color32::from_rgb(51, 57, 69),
-            grid_major: Color32::from_rgb(76, 86, 104),
-            structural: Color32::from_rgb(137, 156, 168),
-            flow: Color32::from_rgb(133, 160, 209),
-            reference: Color32::from_rgb(180, 146, 213),
-            proxied: Color32::from_rgb(160, 135, 187),
-            accent: Color32::from_rgb(110, 191, 248),
-            valid: Color32::from_rgb(116, 220, 166),
-            invalid: Color32::from_rgb(251, 170, 117),
-            cut: Color32::from_rgb(255, 79, 102),
-            surface: Color32::from_rgb(36, 40, 50),
-            text: Color32::from_rgb(225, 231, 241),
+            background: Color32::from_rgb(18, 20, 24),
+            grid: Color32::from_rgb(40, 45, 56),
+            grid_major: Color32::from_rgb(62, 70, 86),
+            structural: Color32::from_rgb(138, 156, 170),
+            flow: Color32::from_rgb(130, 160, 212),
+            reference: Color32::from_rgb(180, 146, 216),
+            proxied: Color32::from_rgb(162, 136, 190),
+            accent: Color32::from_rgb(102, 184, 246),
+            valid: Color32::from_rgb(106, 216, 162),
+            invalid: Color32::from_rgb(248, 164, 112),
+            cut: Color32::from_rgb(255, 82, 104),
+            surface: Color32::from_rgb(27, 30, 37),
+            text: Color32::from_rgb(232, 236, 243),
         }
     }
 }
@@ -91,13 +91,10 @@ pub struct CanvasAppearance {
     pub adornment_min_hit_size: Vec2,
     /// Minimum edge label hit size in logical points. Zero preserves visual bounds.
     pub edge_label_min_hit_size: Vec2,
+    /// Screen-space gap for selection overlays and node hover chrome.
+    pub overlay_margin_px: f32,
     /// Opt in to a corner placement. The egui adapter starts with the minimap hidden.
     pub minimap: MiniMapPlacement,
-    /// Legacy fallback. Explicit style overrides take priority, then non-default scene settings.
-    pub minimap_size: Vec2,
-    /// Minimum canvas viewport size in screen points required to display the minimap
-    /// (defaults to `420 × 260`). Automatically hides the minimap in cramped split panes.
-    pub minimap_min_viewport: Vec2,
     pub minimap_options: MiniMapOptions,
 }
 
@@ -114,9 +111,8 @@ impl Default for CanvasAppearance {
             host_part_min_hit_size: Vec2::ZERO,
             adornment_min_hit_size: Vec2::ZERO,
             edge_label_min_hit_size: Vec2::ZERO,
+            overlay_margin_px: 6.0,
             minimap: MiniMapPlacement::Hidden,
-            minimap_size: vec2(154.0, 98.0),
-            minimap_min_viewport: vec2(420.0, 260.0),
             minimap_options: MiniMapOptions::default(),
         }
     }
@@ -186,16 +182,6 @@ impl CanvasAppearance {
         self.minimap = placement;
         self
     }
-
-    pub const fn with_minimap_size(mut self, size: Vec2) -> Self {
-        self.minimap_size = size;
-        self
-    }
-
-    pub const fn with_minimap_min_viewport(mut self, min_size: Vec2) -> Self {
-        self.minimap_min_viewport = min_size;
-        self
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -212,16 +198,19 @@ impl MiniMapShadow {
     pub fn subtle_dark() -> Self {
         Self {
             offset_x: 0.0,
-            offset_y: 4.0,
-            blur_radius: 16.0,
-            spread_radius: 1.0,
-            color: Color32::from_black_alpha(96),
+            offset_y: 6.0,
+            blur_radius: 20.0,
+            spread_radius: 0.0,
+            color: Color32::from_black_alpha(112),
         }
     }
     pub fn subtle_light() -> Self {
         Self {
-            color: Color32::from_black_alpha(42),
-            ..Self::subtle_dark()
+            offset_x: 0.0,
+            offset_y: 4.0,
+            blur_radius: 18.0,
+            spread_radius: 0.0,
+            color: Color32::from_black_alpha(28),
         }
     }
     pub const fn with_offset(mut self, x: f32, y: f32) -> Self {
@@ -280,13 +269,13 @@ impl Default for MiniMapStyle {
             size: None,
             min_viewport: None,
             inner_padding_px: 8.0,
-            corner_radius: 5.0,
+            corner_radius: 10.0,
             border_width: 1.0,
             shadow: None,
             top_rim: None,
             node_corner_radius: 2.0,
-            viewport_corner_radius: 2.0,
-            viewport_border_width: 1.2,
+            viewport_corner_radius: 3.0,
+            viewport_border_width: 1.4,
             show_edges: None,
             edge_width: 0.75,
         }
@@ -296,15 +285,17 @@ impl Default for MiniMapStyle {
 impl MiniMapStyle {
     pub fn floating_dark() -> Self {
         Self::default()
-            .with_corner_radius(8.0)
+            .with_corner_radius(12.0)
+            .with_viewport_corner_radius(4.0)
             .with_shadow(MiniMapShadow::subtle_dark())
-            .with_top_rim(Color32::from_white_alpha(42))
+            .with_top_rim(Color32::from_white_alpha(18))
     }
     pub fn floating_light() -> Self {
         Self::default()
-            .with_corner_radius(8.0)
+            .with_corner_radius(12.0)
+            .with_viewport_corner_radius(4.0)
             .with_shadow(MiniMapShadow::subtle_light())
-            .with_top_rim(Color32::from_white_alpha(210))
+            .with_top_rim(Color32::from_white_alpha(180))
     }
     pub const fn with_insets(mut self, value: ViewInsets) -> Self {
         self.insets = Some(value);
@@ -527,22 +518,22 @@ impl Default for CanvasChromeStyle {
     fn default() -> Self {
         Self {
             resize_handle_radius: 3.5,
-            resize_handle_corner_radius: 1.0,
+            resize_handle_corner_radius: 2.0,
             resize_handle_border_width: 1.0,
             bend_handle_radius: 4.5,
             reconnect_knob_radius: 5.0,
             connect_handle_border_width: 1.25,
             connect_handle_show_plus: true,
             handle_hover_scale: 1.22,
-            marquee_corner_radius: 0.0,
-            marquee_border_width: 1.0,
-            drop_ring_corner_radius: 5.0,
+            marquee_corner_radius: 3.0,
+            marquee_border_width: 1.25,
+            drop_ring_corner_radius: 8.0,
             drop_ring_border_width: 2.0,
-            drop_merge_corner_radius: 6.0,
-            drop_container_corner_radius: 7.0,
-            drop_side_badge_corner_radius: 6.0,
-            dimmed_edge_opacity: 0.27,
-            dimmed_minimap_opacity: 0.35,
+            drop_merge_corner_radius: 10.0,
+            drop_container_corner_radius: 12.0,
+            drop_side_badge_corner_radius: 8.0,
+            dimmed_edge_opacity: 0.24,
+            dimmed_minimap_opacity: 0.28,
         }
     }
 }

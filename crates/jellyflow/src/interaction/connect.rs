@@ -613,6 +613,7 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
                     id,
                     options.resolve_lod(view.viewport.zoom),
                     view.selection().nodes.contains(&id),
+                    view.node_rect(source, id).map(|rect| rect.size),
                 ) != NodeLod::Overview
             },
             |plan| plan.shows_ports(view, id),

@@ -93,26 +93,25 @@ impl StudyCanvasWorkspace {
         }
         self.install_layout(candidate, window, cx);
         if let Some(before) = before {
+            let mode = self.layout.borrow().mode;
             let animation = self.canvas.update(cx, |canvas, cx| {
-                let mut engine = canvas.engine_mut();
-                engine.set_reduce_motion(cx.reduce_motion());
-                let store = self.store.read(cx);
-                let mode = self.layout.borrow().mode;
-                let result = if mode == ActiveLayout::ShoalDag {
-                    Ok(engine.animate_layout_from_rect_snapshot(&before, store))
+                if mode == ActiveLayout::ShoalDag {
+                    Ok(canvas.animate_layout_from_rect_snapshot(&before, window, cx))
                 } else {
-                    sync_and_animate_from_snapshot(
+                    let mut engine = canvas.engine_mut();
+                    engine.set_reduce_motion(cx.reduce_motion());
+                    let store = self.store.read(cx);
+                    let result = sync_and_animate_from_snapshot(
                         store,
                         &mut engine,
                         &mode.policy(),
                         &mut LayoutScratch::default(),
                         &before,
                         false,
-                    )
-                };
-                // FlowCanvas schedules ticks from render after this notification.
-                cx.notify();
-                result
+                    );
+                    cx.notify();
+                    result
+                }
             });
             self.fit_layout(34., Some(ViewportTransition::FAST), window, cx);
             self.status_banner = match animation {
@@ -240,7 +239,10 @@ impl StudyCanvasWorkspace {
                 }
             }
         } else {
-            let originals = &self.store.read(cx).presentation().unwrap().routes;
+            let Some(state) = self.store.read(cx).presentation() else {
+                return;
+            };
+            let originals = &state.routes;
             live_ref_edges
                 .into_iter()
                 .map(|edge| {

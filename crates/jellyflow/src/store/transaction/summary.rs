@@ -117,23 +117,20 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
 
     // Ranges may be temporarily incomplete. Reconcile once per owner against
     // the final parents so the undo log never retains intermediate target lists.
-    pub(super) fn prune_reparented(&mut self, checkpoint: usize) {
+    pub(super) fn prune_reparented(&mut self) {
         let owners: Vec<_> = self.summary_edits.keys().copied().collect();
         for owner in owners {
-            self.prune_owner(owner, checkpoint);
+            self.prune_owner(owner);
         }
     }
 
-    pub(super) fn prune_owner(&mut self, owner: NodeId, checkpoint: usize) {
+    pub(super) fn prune_owner(&mut self, owner: NodeId) {
         let nodes = &self.store.graph.nodes;
         let Some(range) = nodes.get(&owner).and_then(|n| n.branch_summary.as_ref()) else {
             return;
         };
         let mut detached = rustc_hash::FxHashSet::default();
         for &index in self.summary_edits[&owner].iter().rev() {
-            if index < checkpoint {
-                break;
-            }
             // An explicit assignment supersedes every earlier membership, even
             // when the new target list contains the same detached node.
             let UndoOp::ReparentBranch { node, .. } = &self.ops[index] else {

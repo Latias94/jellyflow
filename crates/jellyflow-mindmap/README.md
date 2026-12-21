@@ -54,6 +54,11 @@ the solver and direction together. Use
 single-card inserts and resizes without disturbing unrelated branches. Explicit tidy commands
 always solve in full with roots fixed.
 
+Radial layouts take their gaps from `MindmapPolicy::spacing`. Use `MindmapRadialOptions`
+to set the direction, hierarchy source, margin, or container participation.
+Set a deterministic work limit with `MindmapPolicy::with_budget(LayoutBudget::steps(n))`.
+A full solve after an inapplicable local reflow receives the remaining work allowance.
+
 ## Canvas and outline hosts
 
 - Pass `plan_ghost_slot` and `handle_mindmap_drop` through the two callbacks of
@@ -64,6 +69,9 @@ always solve in full with roots fixed.
   back to the host. Both paths share the drop transaction and receipt contract.
 - After a local fold, install `compact_view_for_fold` results with
   `CanvasView::set_view_layout_overrides` on that window alone. Synchronize the view before queries.
+- Save reveal return points with `RevealReturnStack::push(plan.restore, payload)` (use `()` for
+  history without an extra payload). Use `pop_reveal_return_compacted` to restore a stop, reflow the restored
+  view, and retrieve the payload.
 - Use `resolve_mindmap_key` with the active focus scope. For `CancelDragOrClearSelection`, cancel
   the gesture if present, otherwise clear selection. Resolve arrows through `navigate_branch`.
 - For continuous collection, keep `CollectorTarget::parent` fixed and advance `after_sibling` only

@@ -27,17 +27,16 @@ use egui::{
 };
 use jellyflow::{
     ApplyOutcome, BranchLayoutMode, BranchSide, CanvasEvent, CanvasPoint, CanvasProfile,
-    CanvasSize, CanvasView, DropCommitOutcome, DropIntent, DropMergeMode, DropPreview, DropRequest,
-    Edge, EdgeKind, EdgeRoute, EditPhase, EditReconcile, EditSession, EmphasisMode, Graph,
-    GraphChange, GraphPolicy, GraphRevisions, GraphSource, GraphStore, HitTarget, LayoutSnapshot,
-    Node, NodeEmphasis, NodeId, NodeLod, NodeSizing, RevealOptions, TextDragPolicy, ViewSize,
-    ViewportTransition,
+    CanvasSize, CanvasView, DocumentStamp, DropCommitOutcome, DropIntent, DropMergeMode,
+    DropPreview, DropRequest, Edge, EdgeKind, EdgeRoute, EditPhase, EditReconcile, EditSession,
+    EmphasisMode, ExternalDragPayload, Graph, GraphChange, GraphPolicy, GraphRevisions,
+    GraphSource, GraphStore, HitTarget, LayoutSnapshot, Node, NodeEmphasis, NodeId, NodeLod,
+    NodeSizing, RevealOptions, RevealReturnStack, TextDragPolicy, ViewSize, ViewportTransition,
 };
 use jellyflow_egui::{
-    CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, ExternalDragPayload,
-    FlowCanvasCallbacks, FlowCanvasResponse, FlowCanvasState, GridStyle, ImeState,
-    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement, MiniMapStyle, NodeRenderContext,
-    ScreenOverlay, SelectionOverlayContext,
+    CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks,
+    FlowCanvasResponse, FlowCanvasState, GridStyle, ImeState, MiniMapNodeStyle, MiniMapNodeTarget,
+    MiniMapPlacement, MiniMapStyle, NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
 };
 use jellyflow_layout::{
     ContainerFitMode, ContainerFitOptions, GroupPadding, LayoutAlgorithm, LayoutApplyOptions,
@@ -46,8 +45,8 @@ use jellyflow_layout::{
 };
 use jellyflow_mindmap::{
     BranchPaletteCache, CollectorTarget, MindmapCommand, MindmapLayout, MindmapPolicy,
-    MindmapTheme, NodeShape, ReflowPolicy, RevealReturnStack, plan_ghost_slot,
-    plan_mindmap_command, reveal_node_compacted,
+    MindmapRadialOptions, MindmapTheme, NodeShape, ReflowPolicy, plan_ghost_slot,
+    plan_mindmap_command, pop_reveal_return_compacted, reveal_node_compacted,
 };
 
 use self::drop::{EXCERPT, commit_drop};
@@ -140,7 +139,7 @@ pub struct StudyCard {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StudyLayoutMode {
     TopDown,
-    Radial(jellyflow_layout::RadialOptions),
+    Radial(MindmapRadialOptions),
     Bilateral,
     Right,
     Outline,
@@ -214,10 +213,14 @@ impl StudyLayoutMode {
         } else {
             (28.0, 68.0)
         };
-        policy.spacing = LayoutSpacing {
-            nodesep,
-            ranksep,
-            edgesep: 22.0,
+        policy.spacing = if policy.layout.is_radial() {
+            LayoutSpacing::default()
+        } else {
+            LayoutSpacing {
+                nodesep,
+                ranksep,
+                edgesep: 22.0,
+            }
         };
         policy.container_fit = Some(ContainerFitOptions::new(
             ContainerFitMode::ExpandOnly,
@@ -241,9 +244,7 @@ struct StudyMenu {
 struct FilterKey {
     query: String,
     tag: Option<String>,
-    document: jellyflow::DocumentKey,
-    topology: u64,
-    content: u64,
+    stamp: DocumentStamp,
 }
 
 pub struct StudyScene {
@@ -303,9 +304,7 @@ impl StudyScene {
         if dark {
             theme.palette = jellyflow_mindmap::ColorPalette::midnight_dark();
         }
-        let mut appearance = crate::canvas_appearance()
-            .with_minimap(MiniMapPlacement::BottomRight)
-            .with_minimap_size(vec2(160.0, 102.0));
+        let mut appearance = crate::canvas_appearance().with_minimap(MiniMapPlacement::BottomRight);
         styles::apply_palette(&mut appearance, &theme.palette);
 
         let mut profile = crate::canvas_profile(CanvasProfile::mindmap());

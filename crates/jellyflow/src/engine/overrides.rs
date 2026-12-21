@@ -1,7 +1,153 @@
 use super::{CanvasEngine, CanvasPoint, FxHashMap, NodeId};
-use crate::AnimationSource;
+use crate::{AnimationSource, CanvasEvent, GraphSource};
 
 impl CanvasEngine {
+    pub fn set_view_container_collapsed<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        container: NodeId,
+        collapsed: Option<bool>,
+    ) -> bool {
+        self.set_view_container_collapsed_with_animation(source, container, collapsed, true)
+    }
+
+    /// Takes events queued by view operations that return only a change flag.
+    pub fn drain_pending_events(&mut self) -> Vec<CanvasEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    /// Overrides the container-header state for this view and animates newly visible members.
+    pub fn set_view_container_collapsed_with_animation<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        container: NodeId,
+        collapsed: Option<bool>,
+        animate: bool,
+    ) -> bool {
+        self.sync(source);
+        let before = self.view.is_container_collapsed(container);
+        let mut members = self.view.container_descendants(container);
+        if before {
+            members.retain(|&id| !self.view.is_node_effectively_visible(id));
+        }
+        if !self
+            .view
+            .set_view_container_collapsed(source, container, collapsed)
+        {
+            return false;
+        }
+        let after = self.view.is_container_collapsed(container);
+        if before != after {
+            self.pending_events.push(CanvasEvent::ContainerFoldChanged {
+                node: container,
+                collapsed: after,
+            });
+            if animate {
+                self.animate_fold(source, container, before, members);
+            } else {
+                for id in members {
+                    self.layout_animator.cancel_node(id);
+                }
+            }
+        }
+        self.view_projection_changed(source, true)
+    }
+
+    pub fn set_view_hidden_nodes<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        hidden: impl IntoIterator<Item = NodeId>,
+    ) -> bool {
+        self.sync(source);
+        let changed = self.view.set_view_hidden_nodes(source, hidden);
+        self.view_projection_changed(source, changed)
+    }
+
+    pub fn set_view_node_hidden<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        node: NodeId,
+        hidden: bool,
+    ) -> bool {
+        self.sync(source);
+        let changed = self.view.set_view_node_hidden(source, node, hidden);
+        self.view_projection_changed(source, changed)
+    }
+
+    pub fn clear_view_hidden_nodes<S: GraphSource + ?Sized>(&mut self, source: &S) -> bool {
+        self.set_view_hidden_nodes(source, [])
+    }
+
+    /// Overrides the folded header size for one container in this view.
+    /// Pass `None` to fall back to `SceneSettings::collapsed_container_sizing`.
+    pub fn set_collapsed_container_size<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        container: NodeId,
+        size: Option<crate::CanvasSize>,
+    ) -> bool {
+        self.sync(source);
+        let changed = self
+            .view
+            .set_collapsed_container_size(source, container, size);
+        self.view_projection_changed(source, changed)
+    }
+
+    fn view_projection_changed<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        changed: bool,
+    ) -> bool {
+        if changed {
+            self.prune_transients(source);
+            self.drop_probe_dirty = true;
+            self.invalidate_frame();
+        }
+        changed
+    }
+
+    pub fn set_derived_edge_routes<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        routes: impl IntoIterator<Item = crate::DerivedEdgeRoute>,
+    ) -> bool {
+        self.sync(source);
+        let changed = self.view.set_derived_edge_routes(source, routes);
+        self.on_derived_routes_changed(changed)
+    }
+
+    pub fn replace_derived_edge_routes<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        routes: impl IntoIterator<Item = crate::DerivedEdgeRoute>,
+    ) -> bool {
+        self.sync(source);
+        let changed = self.view.replace_derived_edge_routes(source, routes);
+        self.on_derived_routes_changed(changed)
+    }
+
+    pub fn clear_derived_edge_routes<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+    ) -> bool {
+        self.sync(source);
+        let changed = self.view.clear_derived_edge_routes();
+        self.on_derived_routes_changed(changed)
+    }
+
+    #[must_use]
+    pub fn has_active_derived_route(&self, edge: crate::EdgeId) -> bool {
+        self.view.has_active_derived_route(edge)
+    }
+
+    fn on_derived_routes_changed(&mut self, changed: bool) -> bool {
+        if changed {
+            self.drop_probe_dirty = true;
+            self.invalidate_frame();
+        }
+        changed
+    }
+
     /// Cancel motions owned by a disappearing layout root, including surviving children.
     pub(super) fn prune_layout_roots<S: crate::GraphSource + ?Sized>(&mut self, source: &S) {
         if self

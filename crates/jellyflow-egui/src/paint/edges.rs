@@ -2,8 +2,9 @@ use super::*;
 
 use super::markers::marker;
 use jellyflow::{
-    EdgeStrokeInterval, EdgeVisualRole, StrokeCap, resolve_edge_stroke_interval,
-    resolve_edge_visual_state, sample_polyline_marker_pose_with_tangent,
+    EdgeStrokeInterval, EdgeVisualOptions, EdgeVisualRole, EdgeVisualSpec,
+    resolve_edge_stroke_interval_with_cap, resolve_edge_visual_spec, resolve_edge_visual_state,
+    resolve_summary_bracket_visual_state, sample_polyline_marker_pose_with_tangent,
 };
 
 pub(crate) type LabelBounds = FxHashMap<jellyflow::EdgeId, Vec<ViewRect>>;
@@ -31,26 +32,6 @@ impl EdgePainter {
         let theme = self.appearance.theme;
         let zoom = self.projection.viewport.zoom;
         let default_width = base_width(Some(self.appearance.edge_width), 2.0);
-        let mut resolve = |target, default_color, dash| {
-            let style = callbacks
-                .edge_style
-                .as_mut()
-                .map_or_else(EdgeStyle::default, |resolve| resolve(source, target));
-            let start = style.color.unwrap_or(default_color);
-            let width = base_width(style.width, default_width);
-            Ink {
-                style,
-                start,
-                end: style.target_color.unwrap_or(start),
-                width: scaled_width(width, zoom),
-                end_width: scaled_width(base_width(style.end_width, width), zoom),
-                dash,
-                halo: style.halo.flatten(),
-                marker_fill: theme.background,
-                markers: [EdgeMarkerKind::None; 2],
-                target_backoff: 0.0,
-            }
-        };
         // Reserve the back layer so even stateful resolvers run only once per branch.
         shapes.resize(plan.fork_trunks.len(), Shape::Noop);
         let mut wings = ForkWingAccumulator::new();
@@ -86,26 +67,41 @@ impl EdgePainter {
                         _ => theme.flow,
                     }
                 };
-                let mut ink = resolve(
-                    target,
-                    default,
-                    if item.proxied {
-                        Some((4., 4.))
-                    } else if item.kind == EdgeKind::Reference {
-                        Some((7., 5.))
-                    } else {
-                        None
-                    },
-                );
-                ink.markers = [item.source_marker, item.target_marker];
-                ink.target_backoff = item.target_marker_backoff_px;
-                wings.record_edge_item(item, ink.start, ink.width);
-                ink.apply_state(&self.appearance, role);
+                let mut style = callbacks.resolve_edge_style(source, target, role);
+                if item.simplified_lod {
+                    style.dash = Some(None);
+                }
+                let options =
+                    EdgeVisualOptions::new(item.kind, zoom, base_width(style.width, default_width))
+                        .with_role(role)
+                        .with_proxied(item.proxied);
+                let Some(spec) = self.visual_spec(style, options) else {
+                    continue;
+                };
+                let opacity = finite_opacity(style.opacity, 1.0) * item.lod_opacity;
+                let resting_color = style.color.unwrap_or(default).gamma_multiply(opacity);
+                wings.record_edge_item(item, resting_color, spec.resting_width_px);
+                let mut ink = self.ink(style, spec, role, default);
+                if item.hide_markers {
+                    ink.style.source_marker = None;
+                    ink.style.target_marker = None;
+                } else {
+                    ink.markers = [item.source_marker, item.target_marker];
+                    ink.target_backoff = item.target_marker_backoff_px;
+                }
+                ink.apply_opacity(opacity * self.role_opacity(role));
                 let bounds = target
                     .authored_edge()
                     .and_then(|id| labels.get(&id))
                     .map_or(&[][..], Vec::as_slice);
-                animated |= self.path(&mut shapes, path, ink, bounds);
+                animated |= self.path(
+                    &mut shapes,
+                    path,
+                    &ink,
+                    bounds,
+                    spec.phase_px,
+                    item.simplified_lod,
+                );
             }
             for item in &plan.summary_brackets {
                 if item.is_elevated() != elevated {
@@ -120,31 +116,32 @@ impl EdgePainter {
                     hovered: item.hovered,
                     emphasis: item.emphasis,
                 };
-                let mut ink = resolve(target, theme.structural, None);
-                let role = if item.selected {
-                    EdgeVisualRole::Selected
-                } else if item.hovered {
-                    EdgeVisualRole::Hovered
-                } else {
-                    match item.emphasis {
-                        NodeEmphasis::Highlighted => EdgeVisualRole::Emphasized,
-                        NodeEmphasis::Dimmed => EdgeVisualRole::Dimmed,
-                        _ => EdgeVisualRole::Default,
-                    }
-                };
-                ink.apply_state(&self.appearance, role);
-                animated |= self.path(&mut shapes, &item.path, ink, &[]);
+                let role = resolve_summary_bracket_visual_state(item);
+                let style = callbacks.resolve_edge_style(source, target, role);
+                let options = EdgeVisualOptions::new(
+                    EdgeKind::Structural,
+                    zoom,
+                    base_width(style.width, default_width),
+                )
+                .with_role(role);
+                if let Some(spec) = self.visual_spec(style, options) {
+                    let mut ink = self.ink(style, spec, role, theme.structural);
+                    ink.apply_opacity(finite_opacity(style.opacity, 1.0) * self.role_opacity(role));
+                    animated |= self.path(&mut shapes, &item.path, &ink, &[], spec.phase_px, false);
+                }
             }
         }
         let mut junctions = FxHashMap::default();
+        let trunk_width = resolve_edge_visual_spec(EdgeVisualOptions::new(
+            EdgeKind::Structural,
+            zoom,
+            default_width,
+        ))
+        .map_or(default_width, |spec| spec.resting_width_px);
         for (slot, trunk) in plan.fork_trunks.iter().enumerate() {
             let key = (trunk.parent, trunk.side);
-            let (mut color, width, dimmed) = wings.resolve(
-                trunk.parent,
-                trunk.side,
-                theme.structural,
-                scaled_width(default_width, zoom),
-            );
+            let (mut color, width, dimmed) =
+                wings.resolve(trunk.parent, trunk.side, theme.structural, trunk_width);
             if dimmed {
                 color = color.gamma_multiply(dimmed_opacity(&self.appearance));
             }
@@ -205,7 +202,7 @@ impl EdgePainter {
             return false;
         };
         let theme = self.appearance.theme;
-        let target = EdgeStyleTarget::Wire {
+        let target = EdgeStyleTarget::ConnectionPreview {
             from_port: wire.from.anchor.port_id(),
             target_port: wire
                 .target
@@ -213,45 +210,97 @@ impl EdgePainter {
                 .and_then(|(end, _)| end.anchor.port_id()),
             kind: wire.kind,
         };
-        let style = callbacks
-            .edge_style
-            .as_mut()
-            .map_or_else(EdgeStyle::default, |resolve| resolve(source, target));
+        let role = EdgeVisualRole::Default;
+        let mut style = callbacks.resolve_edge_style(source, target, role);
         let valid = wire
             .target
             .as_ref()
             .map(|(_, decision)| decision.is_allowed());
-        let color = match valid {
-            Some(true) => theme.valid,
-            Some(false) => theme.invalid,
-            None => style.color.unwrap_or(theme.accent),
+        if let Some(valid) = valid {
+            style.color = Some(if valid { theme.valid } else { theme.invalid });
+            style.target_color = None;
+            style.animated &= valid;
+        }
+        let options = EdgeVisualOptions::new(
+            wire.kind,
+            self.projection.viewport.zoom,
+            style.width.unwrap_or(2.0),
+        )
+        .with_dash(6.0, 4.0);
+        let Some(spec) = self.visual_spec(style, options) else {
+            return false;
         };
+        let mut ink = self.ink(style, spec, role, theme.accent);
+        ink.apply_opacity(finite_opacity(style.opacity, 1.0));
         let mut shapes = Vec::new();
-        let zoom = self.projection.viewport.zoom;
-        let width = base_width(style.width, 2.0);
-        let animated = self.path(
-            &mut shapes,
-            path,
-            Ink {
-                style,
-                halo: style.halo.flatten(),
-                marker_fill: theme.background,
-                end_width: scaled_width(base_width(style.end_width, width), zoom),
-                width: scaled_width(width, zoom),
-                start: color,
-                end: if valid.is_some() {
-                    color
-                } else {
-                    style.target_color.unwrap_or(color)
-                },
-                dash: Some((6.0, 4.0)),
-                markers: [EdgeMarkerKind::None; 2],
-                target_backoff: 0.0,
-            },
-            &[],
-        );
+        let animated = self.path(&mut shapes, path, &ink, &[], spec.phase_px, false);
         painter.extend(shapes);
         animated
+    }
+
+    fn visual_spec(
+        &self,
+        style: EdgeStyle,
+        mut options: EdgeVisualOptions,
+    ) -> Option<EdgeVisualSpec> {
+        options.dash = style.dash.or(options.dash);
+        options.animated = style.animated;
+        options.end_width_px = style.end_width;
+        options.speed_px_per_sec = style.speed;
+        options.elapsed_secs = self.time;
+        resolve_edge_visual_spec(options.with_reduce_motion(self.reduce_motion))
+    }
+
+    fn ink(
+        &self,
+        mut style: EdgeStyle,
+        spec: EdgeVisualSpec,
+        role: EdgeVisualRole,
+        default: Color32,
+    ) -> Ink {
+        let theme = self.appearance.theme;
+        let feedback = match role {
+            EdgeVisualRole::KnifeCut => Some(theme.cut),
+            EdgeVisualRole::SpliceTarget => Some(theme.valid),
+            EdgeVisualRole::AttachTarget { .. } => Some(theme.accent),
+            _ => None,
+        };
+        let selected = matches!(role, EdgeVisualRole::Selected | EdgeVisualRole::Hovered);
+        let start =
+            feedback
+                .or(style.color)
+                .unwrap_or(if selected { theme.accent } else { default });
+        let end = feedback.or(style.target_color).unwrap_or(start);
+        if feedback.is_some() {
+            style.marker_color = None;
+            style.source_marker_color = None;
+            style.target_marker_color = None;
+        }
+        style.animated = spec.moving;
+        Ink {
+            style,
+            start,
+            end,
+            width: spec.width_px,
+            end_width: spec.end_width_px,
+            dash: spec.dash,
+            halo: style.halo.unwrap_or_else(|| {
+                (spec.halo_alpha > 0.0).then(|| {
+                    EdgeHalo::new(start.gamma_multiply(spec.halo_alpha), spec.halo_width_px)
+                })
+            }),
+            marker_fill: theme.background,
+            markers: [EdgeMarkerKind::None; 2],
+            target_backoff: 0.0,
+        }
+    }
+
+    fn role_opacity(&self, role: EdgeVisualRole) -> f32 {
+        if role == EdgeVisualRole::Dimmed {
+            dimmed_opacity(&self.appearance)
+        } else {
+            1.0
+        }
     }
 
     /// Paints the stroke and markers, returning whether the visible shaft needs another frame.
@@ -259,18 +308,14 @@ impl EdgePainter {
         &self,
         shapes: &mut Vec<Shape>,
         path: &EdgePath,
-        mut ink: Ink,
+        ink: &Ink,
         labels: &[ViewRect],
+        phase: f64,
+        simplified: bool,
     ) -> bool {
-        if !ink.width.is_finite()
-            || !ink.end_width.is_finite()
-            || ink.width.max(ink.end_width) <= 0.0
-        {
-            return false;
-        }
-        ink.width = ink.width.min(MAX_STROKE_WIDTH_PX);
-        ink.end_width = ink.end_width.min(MAX_STROKE_WIDTH_PX);
-        let Some(options) = EdgeFlattenOptions::new(0.1).for_zoom(self.projection.viewport.zoom)
+        let error_px = if simplified { 2.0 } else { 0.1 };
+        let Some(options) =
+            EdgeFlattenOptions::new(error_px).for_zoom(self.projection.viewport.zoom)
         else {
             return false;
         };
@@ -302,24 +347,21 @@ impl EdgePainter {
         let end = interval.target_tip_px;
         let source_metrics = interval.source_metrics;
         let target_metrics = interval.target_metrics;
-        let moving = ink.resolve_motion(self.reduce_motion);
-        let phase = if moving {
-            self.time * f64::from(ink.style.speed)
-        } else {
-            0.
-        };
         let has_visible_geometry = !interval.shaft.is_empty()
             && ribbon::paint(
                 shapes,
                 self.clip,
                 &segments,
-                &ink,
                 &interval,
-                phase,
-                labels,
-                self.projection.rect.min,
+                ribbon::RibbonPaintStyle {
+                    ink,
+                    phase,
+                    labels,
+                    origin: self.projection.rect.min,
+                    simplified,
+                },
             );
-        let animated = moving
+        let animated = ink.style.animated
             && has_visible_geometry
             && (ink.start.a() > 0
                 || ink.end.a() > 0
@@ -383,10 +425,6 @@ fn base_width(width: Option<f32>, fallback: f32) -> f32 {
         .unwrap_or(fallback)
 }
 
-fn scaled_width(width: f32, zoom: f32) -> f32 {
-    (width * zoom.sqrt()).clamp(1.0, MAX_STROKE_WIDTH_PX)
-}
-
 fn dimmed_opacity(appearance: &CanvasAppearance) -> f32 {
     finite_opacity(
         appearance.chrome.dimmed_edge_opacity,
@@ -402,114 +440,37 @@ impl Ink {
         source: EdgeMarkerKind,
         target: EdgeMarkerKind,
     ) -> Option<EdgeStrokeInterval> {
-        let mut end_trim = f64::from(self.style.target_backoff_px.max(0.0));
-        if target != EdgeMarkerKind::None {
-            end_trim += f64::from(self.target_backoff.max(0.0));
-        }
-        let mut interval = resolve_edge_stroke_interval(
+        resolve_edge_stroke_interval_with_cap(
             total,
-            f64::from(self.style.source_backoff_px.max(0.0)),
-            end_trim,
+            f64::from(self.style.source_backoff_px),
+            f64::from(self.style.target_backoff_px),
             zoom,
             self.style.marker_scale.unwrap_or(1.0),
             source,
             target,
-        )?;
-        if self.style.line_cap.unwrap_or_default() != StrokeCap::Butt {
-            let start_radius = f64::from(self.width) * 0.5;
-            let radius_delta = f64::from(self.end_width - self.width) * 0.5;
-            let slope = radius_delta / total;
-            // Solve for the cap radius at the trimmed point, including any taper.
-            let cap_trim = |distance: f64, inward_slope: f64| {
-                let radius = start_radius + radius_delta * interval.progress(distance);
-                radius / (1.0_f64 - inward_slope).max(f64::EPSILON)
-            };
-            let mut shaft = interval.shaft.clone();
-            if matches!(source, EdgeMarkerKind::Bar | EdgeMarkerKind::Arrow)
-                && interval.source_metrics.is_visible()
-            {
-                shaft.start = (shaft.start + cap_trim(shaft.start, slope)).min(shaft.end);
-            }
-            if matches!(target, EdgeMarkerKind::Bar | EdgeMarkerKind::Arrow)
-                && interval.target_metrics.is_visible()
-            {
-                shaft.end = (shaft.end - cap_trim(shaft.end, -slope)).max(shaft.start);
-            }
-            interval.shaft = shaft;
-        }
-        Some(interval)
+            self.width,
+            self.end_width,
+            self.style.cap.unwrap_or_default(),
+            self.target_backoff,
+        )
     }
 
-    fn resolve_motion(&mut self, reduce_motion: bool) -> bool {
-        let moving = self.style.animated
-            && !reduce_motion
-            && self.style.speed.is_finite()
-            && self.style.speed.abs() > 1e-3;
-        self.dash = self
-            .style
-            .dash
-            .unwrap_or_else(|| {
-                self.dash
-                    .or(moving.then_some(DEFAULT_ANIMATED_DASH_PATTERN))
-            })
-            .and_then(sanitize_dash_pattern);
-        moving && self.dash.is_some()
-    }
-
-    fn apply_state(&mut self, appearance: &CanvasAppearance, role: EdgeVisualRole) {
-        use EdgeVisualRole::*;
-        self.style.animated &= role.allows_dash_animation();
-        let theme = appearance.theme;
-        let (factor, halo_alpha) = match role {
-            KnifeCut | SpliceTarget | AttachTarget { .. } => {
-                let color = match role {
-                    KnifeCut => theme.cut,
-                    SpliceTarget => theme.valid,
-                    _ => theme.accent,
-                };
-                self.start = color;
-                self.end = color;
-                self.style.marker_color = None;
-                self.style.source_marker_color = None;
-                self.style.target_marker_color = None;
-                (1.55, 0.28)
-            }
-            Selected | Hovered => {
-                if self.style.color.is_none() {
-                    self.start = theme.accent;
-                }
-                if self.style.target_color.is_none() {
-                    self.end = self.start;
-                }
-                (if role == Selected { 1.45 } else { 1.25 }, 0.24)
-            }
-            Emphasized => (1.15, 0.14),
-            Dimmed => (1., 0.),
-            _ => return,
-        };
-        self.width *= factor;
-        self.end_width *= factor;
-        if halo_alpha > 0. && self.style.halo.is_none() {
-            self.halo = Some(EdgeHalo::new(self.start.gamma_multiply(halo_alpha), 5.5));
+    fn apply_opacity(&mut self, opacity: f32) {
+        self.start = self.start.gamma_multiply(opacity);
+        self.end = self.end.gamma_multiply(opacity);
+        self.marker_fill = self.marker_fill.gamma_multiply(opacity);
+        if let Some(halo) = &mut self.halo {
+            halo.color = halo.color.gamma_multiply(opacity);
         }
-        if role == Dimmed {
-            let opacity = dimmed_opacity(appearance);
-            self.start = self.start.gamma_multiply(opacity);
-            self.end = self.end.gamma_multiply(opacity);
-            self.marker_fill = self.marker_fill.gamma_multiply(opacity);
-            if let Some(halo) = &mut self.halo {
-                halo.color = halo.color.gamma_multiply(opacity);
-            }
-            for color in [
-                &mut self.style.marker_color,
-                &mut self.style.source_marker_color,
-                &mut self.style.target_marker_color,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                *color = color.gamma_multiply(opacity);
-            }
+        for color in [
+            &mut self.style.marker_color,
+            &mut self.style.source_marker_color,
+            &mut self.style.target_marker_color,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *color = color.gamma_multiply(opacity);
         }
     }
 }

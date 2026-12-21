@@ -250,7 +250,7 @@ impl StudyCanvasWorkspace {
                                                             cx.stop_propagation();
                                                             this.cancel_peek(cx);
                                                             this.canvas.update(cx, |c, cx| {
-                                                                c.toggle_collapse(
+                                                                c.toggle_view_collapsed(
                                                                     node_id, window, cx,
                                                                 );
                                                             });

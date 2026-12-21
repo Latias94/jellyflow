@@ -1,9 +1,9 @@
 use super::ShaderGraphWorkspace;
-use crate::model::{NodeTemplate, PortType, ShaderGraph, ShaderStore};
+use crate::model::{NodeTemplate, PortType, ShaderGraph};
 use gpui_kit::Context;
 use jellyflow::{
-    ApplyOutcome, CanvasPoint, ChangeBatch, CommitError, DropCommitOutcome, DropIntent,
-    DropRequest, EdgeAnchor, EdgeId, EdgeRoute, GraphChange, NodeId, PortCapacity, PortDirection,
+    ApplyOutcome, CanvasPoint, ChangeBatch, EdgeAnchor, EdgeId, EdgeRoute, GraphChange,
+    PortDirection,
 };
 
 impl ShaderGraphWorkspace {
@@ -175,96 +175,4 @@ impl WireStylePreset {
             Self::Step => EdgeRoute::workflow_smooth_step(),
         }
     }
-}
-
-pub(super) fn commit_shader_splice(
-    store: &mut ShaderStore,
-    request: DropRequest,
-) -> DropCommitOutcome {
-    let (None, DropIntent::SpliceEdge { edge, .. }) =
-        (request.external_payload_id, request.preview.intent)
-    else {
-        return DropCommitOutcome::Unhandled;
-    };
-    let &[node] = request.drag_roots.as_slice() else {
-        return DropCommitOutcome::Rejected(CommitError::Validation(
-            "Wire splicing requires exactly one shader node.".into(),
-        ));
-    };
-    let Some((input, output)) = find_compatible_splice_ports(store.graph(), edge, node) else {
-        return DropCommitOutcome::Rejected(CommitError::Validation(
-            "The node has no available compatible sockets for this wire.".into(),
-        ));
-    };
-    let mut batch = request.default_batch;
-    batch.changes.push(GraphChange::SpliceNodeOntoEdge {
-        edge,
-        node,
-        in_anchor: EdgeAnchor::Port(input),
-        out_anchor: EdgeAnchor::Port(output),
-        allow_replace_existing: false,
-    });
-    match store.apply_change_batch(&batch) {
-        ApplyOutcome::Applied(receipt) => DropCommitOutcome::Committed {
-            receipt,
-            semantic_completed: true,
-        },
-        ApplyOutcome::Rejected(error) => DropCommitOutcome::Rejected(error),
-        _ => DropCommitOutcome::Noop,
-    }
-}
-
-/// Finds a non-destructive, slot-ordered compatible `(in_port, out_port)` pair on `node_id` for
-/// splicing into `edge_id`.
-///
-/// Prefers unconnected compatible inputs in deterministic `(slot, id)` order and refuses to
-/// overwrite an already-wired `PortCapacity::Single` input so dragging a busy node over an
-/// unrelated wire never silently destroys its existing connections.
-pub(super) fn find_compatible_splice_ports(
-    graph: &crate::model::ShaderGraph,
-    edge_id: EdgeId,
-    node_id: NodeId,
-) -> Option<(jellyflow::PortId, jellyflow::PortId)> {
-    let edge = graph.edges.get(&edge_id)?;
-    if edge.source == node_id || edge.target == node_id {
-        return None;
-    }
-    let (EdgeAnchor::Port(sp), EdgeAnchor::Port(tp)) = (edge.source_anchor, edge.target_anchor)
-    else {
-        return None;
-    };
-    let src_ty = graph.ports.get(&sp)?.data.ty;
-    let dst_ty = graph.ports.get(&tp)?.data.ty;
-
-    let mut in_ports: Vec<_> = graph
-        .ports
-        .values()
-        .filter(|p| p.node == node_id && p.direction == PortDirection::In)
-        .collect();
-    let mut out_ports: Vec<_> = graph
-        .ports
-        .values()
-        .filter(|p| p.node == node_id && p.direction == PortDirection::Out)
-        .collect();
-    in_ports.sort_by_key(|p| (p.data.slot, p.id));
-    out_ports.sort_by_key(|p| (p.data.slot, p.id));
-
-    let is_port_wired = |pid: jellyflow::PortId| {
-        graph.edges.values().any(|e| {
-            e.id != edge_id
-                && (e.source_anchor == EdgeAnchor::Port(pid)
-                    || e.target_anchor == EdgeAnchor::Port(pid))
-        })
-    };
-
-    // Only accept inputs that are either free OR multi-capacity so splicing is non-destructive.
-    let matched_in = in_ports.iter().find(|p| {
-        src_ty.can_connect_to(p.data.ty)
-            && (p.capacity != PortCapacity::Single || !is_port_wired(p.id))
-    })?;
-    let matched_out = out_ports.iter().find(|p| {
-        p.data.ty.can_connect_to(dst_ty)
-            && (p.capacity != PortCapacity::Single || !is_port_wired(p.id))
-    })?;
-    Some((matched_in.id, matched_out.id))
 }

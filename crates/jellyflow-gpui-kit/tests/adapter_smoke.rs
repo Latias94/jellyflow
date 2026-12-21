@@ -329,7 +329,9 @@ fn kit_native_frame_callbacks_settle_a_layout_animation(cx: &mut TestAppContext)
         })
         .detach();
         cx.set_reduce_motion(false);
-        canvas.update(cx, |canvas, cx| canvas.toggle_collapse(root, window, cx));
+        canvas.update(cx, |canvas, cx| {
+            canvas.toggle_view_collapsed(root, window, cx)
+        });
     });
     assert!(vcx.read(|cx| canvas.read(cx).is_layout_animating()));
 
@@ -536,8 +538,8 @@ fn styled_panel_and_safe_camera_work_on_both_kit_backends(cx: &mut TestAppContex
             EdgeStyle::default()
                 .with_taper(5.0, 1.5)
                 .with_gradient(theme.edge_flow, theme.edge_reference)
-                .with_halo(theme.grid, 4.0)
-                .with_line_cap(StrokeCap::Round)
+                .with_halo(jellyflow_gpui_kit::EdgeHalo::new(theme.grid).with_width(4.0))
+                .with_cap(StrokeCap::Round)
                 .with_target_marker(EdgeMarkerKind::Arrow)
                 .with_endpoint_backoff(6.0, 8.0)
         }))
@@ -622,7 +624,7 @@ fn external_drop_has_one_commit_or_one_host_fallback(cx: &mut TestAppContext) {
         vcx.update(|window, cx| {
             canvas.update(cx, |c, cx| {
                 let result = c.commit_external_drag(
-                    ExternalDragPayload::new(id, "card", "text"),
+                    ExternalDragPayload::new(id, "card").with_body("text"),
                     point(px(520.), px(230.)),
                     Modifiers::default(),
                     window,
@@ -779,9 +781,9 @@ fn summary_bracket_and_mixed_fork_use_independent_styles(cx: &mut TestAppContext
                 EdgeStyle::default()
                     .with_color(ink)
                     .with_width(3.)
-                    .with_dash(8., 4.)
-                    .with_line_cap(StrokeCap::Square)
-                    .with_halo(ink, 2.)
+                    .with_dashed(8., 4.)
+                    .with_cap(StrokeCap::Square)
+                    .with_halo(jellyflow_gpui_kit::EdgeHalo::new(ink).with_width(2.))
                     .with_target_marker(EdgeMarkerKind::Circle)
             }
             EdgeStyleTarget::Edge { target, .. } if target == fork => EdgeStyle::default()
@@ -1358,9 +1360,12 @@ mod measured_canvas {
                     .with_label_knockout(3.)
                     .with_taper(10., 2.)
                     .with_gradient(hsla(0., 1., 0.5, 1.), hsla(0.6, 1., 0.5, 1.))
-                    .with_halo(hsla(0.2, 1., 0.5, 0.4), 5.)
-                    .with_dash(12., 4.)
-                    .with_animated(36.)
+                    .with_halo(
+                        jellyflow_gpui_kit::EdgeHalo::new(hsla(0.2, 1., 0.5, 0.4)).with_width(5.),
+                    )
+                    .with_dashed(12., 4.)
+                    .with_animated(true)
+                    .with_speed(36.)
             }))
         });
         vcx.read(|cx| {
@@ -1519,11 +1524,11 @@ mod measured_canvas {
                 draw.set(corner);
                 let color = hsla(0.6, 0.7, 0.5, 0.5);
                 frame.paint_path_commands(
+                    window,
                     hull.path(),
                     Some(color),
                     Some((color, 2.)),
                     (frame.layer() == CanvasPaintLayer::AboveBackdrop).then_some((6., 4.)),
-                    window,
                 );
             }));
             assert!(c.set_container_hull(owner, Some(HullOptions::new(12., 8.)), cx));
@@ -2091,4 +2096,26 @@ fn passthrough_copy_reaches_the_parent_action(cx: &mut TestAppContext) {
     assert!(handled.get());
     vcx.dispatch_keystroke(window.into(), measured_canvas::command("c"));
     assert!(!vcx.read(|cx| canvas.read(cx).source().read(cx).has_clipboard()));
+}
+
+#[gpui_kit::test]
+fn copy_action_respects_the_external_editor_fence(cx: &mut TestAppContext) {
+    let (window, mut vcx, canvas, node) = mount_canvas(cx, true);
+    vcx.update(|w, cx| {
+        w.focus(&canvas.read(cx).focus_handle(cx), cx);
+        canvas.update(cx, |canvas, cx| {
+            assert!(canvas.select_node(Some(node), cx));
+            canvas.set_external_text_editing(true, cx);
+        });
+    });
+    vcx.refresh().unwrap();
+    vcx.dispatch_action(gpui::base::input::Copy);
+    vcx.dispatch_keystroke(window, measured_canvas::command("c"));
+    assert!(!vcx.read(|cx| canvas.read(cx).source().read(cx).has_clipboard()));
+
+    vcx.update(|_, cx| {
+        canvas.update(cx, |canvas, cx| canvas.set_external_text_editing(false, cx));
+    });
+    vcx.dispatch_action(gpui::base::input::Copy);
+    assert!(vcx.read(|cx| canvas.read(cx).source().read(cx).has_clipboard()));
 }

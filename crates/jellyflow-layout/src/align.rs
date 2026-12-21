@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use jellyflow::{CanvasPoint, CanvasRect, CanvasSize, GraphChange, GraphSource, NodeId};
+use jellyflow::{
+    CanvasPoint, CanvasRect, CanvasSize, CanvasView, GraphChange, GraphSource, NodeFacts, NodeId,
+    model::normalized_origin,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::containers::padded_bounds;
+use crate::containers::{carry_collapsed_members, padded_bounds};
 use crate::projection::{checked_f32, resolved_rect};
 
 /// Edge or center alignment target for [`align_nodes`].
@@ -48,6 +51,11 @@ impl Default for GroupPadding {
 
 impl GroupPadding {
     #[must_use]
+    pub const fn all(padding: f32) -> Self {
+        Self::new(padding, padding, padding, padding)
+    }
+
+    #[must_use]
     pub const fn new(top: f32, right: f32, bottom: f32, left: f32) -> Self {
         Self {
             top,
@@ -74,21 +82,15 @@ impl GroupPadding {
 struct ResolvedNodeBox {
     id: NodeId,
     pos: CanvasPoint,
-    origin: (f32, f32),
+    anchor_offset: CanvasPoint,
     rect: CanvasRect,
 }
 
 fn resolve_boxes<S: GraphSource + ?Sized>(
     source: &S,
     nodes: impl IntoIterator<Item = NodeId>,
-    node_sizes: &BTreeMap<NodeId, CanvasSize>,
-    default_size: CanvasSize,
+    resolve: impl Fn(&NodeFacts<'_>) -> Option<(CanvasRect, CanvasSize)>,
 ) -> Vec<ResolvedNodeBox> {
-    let fallback = if default_size.is_positive_finite() {
-        default_size
-    } else {
-        CanvasSize::new(220.0, 120.0)
-    };
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for id in nodes {
@@ -101,16 +103,55 @@ fn resolve_boxes<S: GraphSource + ?Sized>(
         if facts.hidden || !facts.pos.is_finite() {
             continue;
         }
-        if let Ok((rect, origin)) = resolved_rect(&facts, node_sizes, fallback) {
+        if let Some((rect, expanded_size)) = resolve(&facts) {
+            let origin = normalized_origin(facts.origin);
             out.push(ResolvedNodeBox {
                 id,
                 pos: facts.pos,
-                origin,
+                anchor_offset: CanvasPoint::new(
+                    expanded_size.width * origin.0,
+                    expanded_size.height * origin.1,
+                ),
                 rect,
             });
         }
     }
     out
+}
+
+fn document_boxes<S: GraphSource + ?Sized>(
+    source: &S,
+    nodes: impl IntoIterator<Item = NodeId>,
+    node_sizes: &BTreeMap<NodeId, CanvasSize>,
+    default_size: CanvasSize,
+) -> Vec<ResolvedNodeBox> {
+    let fallback = if default_size.is_positive_finite() {
+        default_size
+    } else {
+        CanvasSize::new(220.0, 120.0)
+    };
+    resolve_boxes(source, nodes, |node| {
+        let (rect, _) = resolved_rect(node, node_sizes, fallback).ok()?;
+        Some((rect, rect.size))
+    })
+}
+
+fn view_boxes<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    nodes: impl IntoIterator<Item = NodeId>,
+) -> Vec<ResolvedNodeBox> {
+    resolve_boxes(source, nodes, |node| {
+        let id = node.id;
+        if !view.is_node_effectively_visible(id) {
+            return None;
+        }
+        let rect = view
+            .node_rect(source, id)
+            .filter(|rect| rect.is_positive_finite())?;
+        let size = view.expanded_node_rect(id)?.size;
+        Some((rect, size))
+    })
 }
 
 /// Aligns two or more nodes along `alignment`, returning an origin-preserving
@@ -123,7 +164,14 @@ pub fn align_nodes<S: GraphSource + ?Sized>(
     node_sizes: &BTreeMap<NodeId, CanvasSize>,
     default_size: CanvasSize,
 ) -> Option<GraphChange> {
-    let boxes = resolve_boxes(source, nodes, node_sizes, default_size);
+    let boxes = document_boxes(source, nodes, node_sizes, default_size);
+    align_boxes(boxes, alignment).map(GraphChange::MoveNodes)
+}
+
+fn align_boxes(
+    boxes: Vec<ResolvedNodeBox>,
+    alignment: NodeAlignment,
+) -> Option<Vec<(NodeId, CanvasPoint)>> {
     if boxes.len() < 2 {
         return None;
     }
@@ -149,32 +197,29 @@ pub fn align_nodes<S: GraphSource + ?Sized>(
     let center_y = (min_y + max_y) * 0.5;
 
     let mut moves = Vec::with_capacity(boxes.len());
-    let mut changed = false;
     for b in boxes {
-        let mut next_left = b.rect.origin.x;
-        let mut next_top = b.rect.origin.y;
+        let mut next_pos = b.pos;
         match alignment {
-            NodeAlignment::Left => next_left = min_x,
-            NodeAlignment::HorizontalCenter => next_left = center_x - b.rect.size.width * 0.5,
-            NodeAlignment::Right => next_left = max_x - b.rect.size.width,
-            NodeAlignment::Top => next_top = min_y,
-            NodeAlignment::VerticalCenter => next_top = center_y - b.rect.size.height * 0.5,
-            NodeAlignment::Bottom => next_top = max_y - b.rect.size.height,
+            NodeAlignment::Left => next_pos.x = min_x + b.anchor_offset.x,
+            NodeAlignment::HorizontalCenter => {
+                next_pos.x = center_x - b.rect.size.width * 0.5 + b.anchor_offset.x
+            }
+            NodeAlignment::Right => next_pos.x = max_x - b.rect.size.width + b.anchor_offset.x,
+            NodeAlignment::Top => next_pos.y = min_y + b.anchor_offset.y,
+            NodeAlignment::VerticalCenter => {
+                next_pos.y = center_y - b.rect.size.height * 0.5 + b.anchor_offset.y
+            }
+            NodeAlignment::Bottom => next_pos.y = max_y - b.rect.size.height + b.anchor_offset.y,
         }
-        let next_pos = CanvasPoint::new(
-            next_left + b.rect.size.width * b.origin.0,
-            next_top + b.rect.size.height * b.origin.1,
-        );
         if !next_pos.is_finite() {
             return None;
         }
         if (next_pos.x - b.pos.x).abs() > 1e-3 || (next_pos.y - b.pos.y).abs() > 1e-3 {
-            changed = true;
             moves.push((b.id, next_pos));
         }
     }
 
-    changed.then_some(GraphChange::MoveNodes(moves))
+    (!moves.is_empty()).then_some(moves)
 }
 
 /// Evenly distributes gaps between three or more nodes along `axis`, keeping the first and last
@@ -189,7 +234,14 @@ pub fn distribute_nodes<S: GraphSource + ?Sized>(
     node_sizes: &BTreeMap<NodeId, CanvasSize>,
     default_size: CanvasSize,
 ) -> Option<GraphChange> {
-    let mut boxes = resolve_boxes(source, nodes, node_sizes, default_size);
+    let boxes = document_boxes(source, nodes, node_sizes, default_size);
+    distribute_boxes(boxes, axis).map(GraphChange::MoveNodes)
+}
+
+fn distribute_boxes(
+    mut boxes: Vec<ResolvedNodeBox>,
+    axis: DistributeAxis,
+) -> Option<Vec<(NodeId, CanvasPoint)>> {
     if boxes.len() < 3 {
         return None;
     }
@@ -221,11 +273,10 @@ pub fn distribute_nodes<S: GraphSource + ?Sized>(
     let mut moves = Vec::new();
     for mut b in middle.iter().copied() {
         let (_, extent) = interval(&b);
-        let (pos, start, origin) = match axis {
-            DistributeAxis::Horizontal => (&mut b.pos.x, &mut b.rect.origin.x, b.origin.0),
-            DistributeAxis::Vertical => (&mut b.pos.y, &mut b.rect.origin.y, b.origin.1),
+        let (pos, start, offset) = match axis {
+            DistributeAxis::Horizontal => (&mut b.pos.x, &mut b.rect.origin.x, b.anchor_offset.x),
+            DistributeAxis::Vertical => (&mut b.pos.y, &mut b.rect.origin.y, b.anchor_offset.y),
         };
-        let offset = extent * origin;
         let next_pos = checked_f32(cursor + f64::from(offset))?;
         cursor += f64::from(extent) + gap;
         if (next_pos - *pos).abs() > 1e-3 {
@@ -243,7 +294,7 @@ pub fn distribute_nodes<S: GraphSource + ?Sized>(
         }
         previous = b;
     }
-    (compare(&previous, last).is_le() && !moves.is_empty()).then_some(GraphChange::MoveNodes(moves))
+    (compare(&previous, last).is_le() && !moves.is_empty()).then_some(moves)
 }
 
 /// Computes a padded canvas rectangle wrapping `nodes` (ideal for creating a `Node::group_frame`
@@ -256,10 +307,16 @@ pub fn group_bounds_for_nodes<S: GraphSource + ?Sized>(
     default_size: CanvasSize,
     padding: GroupPadding,
 ) -> Option<CanvasRect> {
+    bounds_for_boxes(
+        document_boxes(source, nodes, node_sizes, default_size),
+        padding,
+    )
+}
+
+fn bounds_for_boxes(boxes: Vec<ResolvedNodeBox>, padding: GroupPadding) -> Option<CanvasRect> {
     if !padding.is_valid() {
         return None;
     }
-    let boxes = resolve_boxes(source, nodes, node_sizes, default_size);
     let mut union: Option<CanvasRect> = None;
     for b in boxes {
         union = Some(match union {
@@ -270,38 +327,51 @@ pub fn group_bounds_for_nodes<S: GraphSource + ?Sized>(
     padded_bounds(union?, padding)
 }
 
-/// Convenience wrapper around [`align_nodes`] reading measured sizes directly from `view`.
+/// Aligns effectively visible nodes at their resting view rectangles, carrying folded members.
 #[must_use]
 pub fn align_nodes_in_view<S: GraphSource + ?Sized>(
     source: &S,
-    view: &jellyflow::CanvasView,
+    view: &CanvasView,
     nodes: impl IntoIterator<Item = NodeId>,
     alignment: NodeAlignment,
 ) -> Option<GraphChange> {
-    let sizes = view.measured_node_sizes();
-    align_nodes(source, nodes, alignment, &sizes, view.default_node_size())
+    let moves = align_boxes(view_boxes(source, view, nodes), alignment)?;
+    with_view_carry(source, view, moves)
 }
 
-/// Convenience wrapper around [`distribute_nodes`] reading measured sizes directly from `view`.
+/// Distributes effectively visible nodes from their resting view rectangles, carrying folded members.
 #[must_use]
 pub fn distribute_nodes_in_view<S: GraphSource + ?Sized>(
     source: &S,
-    view: &jellyflow::CanvasView,
+    view: &CanvasView,
     nodes: impl IntoIterator<Item = NodeId>,
     axis: DistributeAxis,
 ) -> Option<GraphChange> {
-    let sizes = view.measured_node_sizes();
-    distribute_nodes(source, nodes, axis, &sizes, view.default_node_size())
+    let moves = distribute_boxes(view_boxes(source, view, nodes), axis)?;
+    with_view_carry(source, view, moves)
 }
 
-/// Convenience wrapper around [`group_bounds_for_nodes`] reading measured sizes directly from `view`.
+/// Wraps the resting view rectangles of effectively visible nodes with padding.
 #[must_use]
 pub fn group_bounds_in_view<S: GraphSource + ?Sized>(
     source: &S,
-    view: &jellyflow::CanvasView,
+    view: &CanvasView,
     nodes: impl IntoIterator<Item = NodeId>,
     padding: GroupPadding,
 ) -> Option<CanvasRect> {
-    let sizes = view.measured_node_sizes();
-    group_bounds_for_nodes(source, nodes, &sizes, view.default_node_size(), padding)
+    bounds_for_boxes(view_boxes(source, view, nodes), padding)
+}
+
+fn with_view_carry<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    mut moves: Vec<(NodeId, CanvasPoint)>,
+) -> Option<GraphChange> {
+    carry_collapsed_members(
+        source,
+        &mut moves,
+        |id| view.is_container_collapsed(id),
+        |node| !view.is_node_effectively_visible(node.id),
+    )?;
+    Some(GraphChange::MoveNodes(moves))
 }

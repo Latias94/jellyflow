@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use jellyflow::{CanvasRect, CanvasSize, NodeId};
 use manatee::algo::fcose::{
@@ -24,12 +24,19 @@ pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placem
             CoordinateFrame::NormalizeToMargin,
         ));
     }
+    // The backend needs a simulation node for every leaf, including empty frames and
+    // collapsed headers. Build their indices before selecting representatives for edges.
+    let occupied: HashSet<_> = input
+        .nodes
+        .iter()
+        .filter_map(|node| node.container)
+        .collect();
     let (groups, mut cards): (Vec<_>, Vec<_>) = input
         .nodes
         .iter()
         .copied()
         .map(|node| input.pin_anchor(node))
-        .partition(|node| node.is_container);
+        .partition(|node| node.is_group && occupied.contains(&node.id));
     let group_indices: HashMap<_, _> = groups
         .iter()
         .enumerate()
@@ -88,7 +95,7 @@ pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placem
         let [to, alternate_target] = endpoints(edge.target);
         let (Some(mut source), Some(mut target)) = (from, to) else {
             return Err(LayoutError::AlgorithmFailed(format!(
-                "fCoSE edge {} has an empty container endpoint",
+                "fCoSE edge {} has no simulation endpoint",
                 edge.id
             )));
         };
@@ -111,13 +118,6 @@ pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placem
             ideal_length: length,
             elasticity: 0.0,
         });
-    }
-
-    // Represent empty frames as sized leaves so they still repel their siblings.
-    for (index, &node) in groups.iter().enumerate() {
-        if membership.empty[index] {
-            graph.nodes.push(simulation_node(node, Some(index)));
-        }
     }
 
     let options = IndexedFcoseOptions {
@@ -150,27 +150,9 @@ pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placem
             node.current_center = Point64::new(point.x, point.y);
         }
     }
-    let mut group_centers: Vec<_> = groups
-        .iter()
-        .zip(solved.compound_bounds)
-        .map(|(node, rect)| {
-            if node.pinned {
-                node.current_center
-            } else {
-                Point64::new(rect.left + rect.width * 0.5, rect.top + rect.height * 0.5)
-            }
-        })
-        .collect();
     let padding = input.group_padding;
     let (centers, frame) = if pinned {
-        let interiors = shift_into_pinned_frames(
-            &mut cards,
-            &groups,
-            &mut group_centers,
-            &membership,
-            padding,
-            work,
-        )?;
+        let interiors = shift_into_pinned_frames(&mut cards, &groups, &membership, padding, work)?;
         // Manatee has no absolute position constraints. Resolve collisions against fixed cards
         // after moving their siblings into the pinned frames' interiors.
         let centers = resolve_overlaps(
@@ -196,14 +178,7 @@ pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placem
         (centers, CoordinateFrame::NormalizeToMargin)
     };
     let mut placements = Placements::new(centers, frame);
-    place_groups(
-        &mut placements,
-        &cards,
-        &groups,
-        &group_centers,
-        &membership,
-        padding,
-    )?;
+    place_groups(&mut placements, &cards, &groups, &membership, padding)?;
     let mut result = placements_from_centers(placements.nodes, input.route_edges(), frame)?;
     result.sizes = placements.sizes;
     Ok(result)
@@ -233,7 +208,6 @@ struct Membership {
     groups: Vec<Option<usize>>,
     cards: Vec<Option<usize>>,
     order: Vec<usize>,
-    empty: Vec<bool>,
 }
 
 impl Membership {
@@ -244,15 +218,10 @@ impl Membership {
                 "container membership contains a cycle".into(),
             ));
         }
-        let mut empty = vec![true; groups.len()];
-        for &parent in groups.iter().chain(&cards).flatten() {
-            empty[parent] = false;
-        }
         Ok(Self {
             groups,
             cards,
             order,
-            empty,
         })
     }
 }
@@ -456,7 +425,6 @@ impl Interior {
 fn shift_into_pinned_frames(
     cards: &mut [PreparedNode],
     groups: &[PreparedNode],
-    group_centers: &mut [Point64],
     membership: &Membership,
     padding: GroupPadding,
     work: &mut WorkBudget,
@@ -469,9 +437,6 @@ fn shift_into_pinned_frames(
         let group = groups[index];
         let mut available =
             membership.groups[index].map_or_else(Interior::default, |parent| interiors[parent]);
-        if membership.empty[index] {
-            available.constrain(&mut shifts, group, group_centers[index])?;
-        }
         if group.pinned {
             let bounds = if group.fixed_bounds {
                 let rect = rect_at(group.pos, group.size, group.origin)
@@ -541,11 +506,6 @@ fn shift_into_pinned_frames(
             }
         }
     }
-    for (index, &parent) in membership.groups.iter().enumerate() {
-        if membership.empty[index] && !groups[index].pinned {
-            group_centers[index] = group_centers[index].offset(shift(parent));
-        }
-    }
     Ok(interiors)
 }
 
@@ -553,49 +513,49 @@ fn place_groups(
     placements: &mut Placements,
     cards: &[PreparedNode],
     groups: &[PreparedNode],
-    group_centers: &[Point64],
     membership: &Membership,
     padding: GroupPadding,
 ) -> Result<(), LayoutError> {
     let mut member_bounds = vec![None; groups.len()];
     for (card, &parent) in cards.iter().zip(&membership.cards) {
         if let Some(parent) = parent {
-            let rect = rect_at_center(placements.nodes[&card.id], card.size)
+            let mut rect = rect_at_center(placements.nodes[&card.id], card.size)
                 .ok_or(LayoutError::InvalidNodeGeometry(card.id))?;
+            if card.extent == jellyflow::NodeExtent::Container
+                && let Some(expanded) = card.expanded_size
+            {
+                rect.size = expanded;
+                if !rect.is_positive_finite() {
+                    return Err(LayoutError::InvalidNodeGeometry(card.id));
+                }
+            }
             add_bounds(&mut member_bounds[parent], rect)?;
         }
     }
     for &index in &membership.order {
         let node = groups[index];
-        let (rect, center) = if let Some(members) = member_bounds[index] {
-            let padded = padded_bounds(members, padding).ok_or(LayoutError::InvalidBounds)?;
-            let rect = if node.fixed_bounds {
-                rect_at(node.pos, node.size, node.origin)
-                    .filter(|&rect| {
-                        let (x, y) = rect_intervals(rect);
-                        let (padded_x, padded_y) = rect_intervals(padded);
-                        x.encloses(padded_x) && y.encloses(padded_y)
-                    })
-                    .ok_or_else(|| pinned_frame_error(node.id))?
-            } else if node.pinned {
-                anchored_bounds(node.pos, node.origin, node.size, padded)
-                    .ok_or_else(|| pinned_frame_error(node.id))?
-            } else {
-                padded
-            };
-            let center = Point64::new(
-                f64::from(rect.left()) + f64::from(rect.size.width) * 0.5,
-                f64::from(rect.top()) + f64::from(rect.size.height) * 0.5,
-            );
-            (rect, center)
+        let members = member_bounds[index].ok_or(LayoutError::InvalidNodeGeometry(node.id))?;
+        let padded = padded_bounds(members, padding).ok_or(LayoutError::InvalidBounds)?;
+        let rect = if node.fixed_bounds {
+            rect_at(node.pos, node.size, node.origin)
+                .filter(|&rect| {
+                    let (x, y) = rect_intervals(rect);
+                    let (padded_x, padded_y) = rect_intervals(padded);
+                    x.encloses(padded_x) && y.encloses(padded_y)
+                })
+                .ok_or_else(|| pinned_frame_error(node.id))?
+        } else if node.pinned {
+            anchored_bounds(node.pos, node.origin, node.size, padded)
+                .ok_or_else(|| pinned_frame_error(node.id))?
         } else {
-            let center = group_centers[index];
-            let rect = rect_at_center(center, node.size)
-                .ok_or(LayoutError::InvalidNodeGeometry(node.id))?;
-            (rect, center)
+            padded
         };
+        let center = Point64::new(
+            f64::from(rect.left()) + f64::from(rect.size.width) * 0.5,
+            f64::from(rect.top()) + f64::from(rect.size.height) * 0.5,
+        );
         placements.nodes.insert(node.id, center);
-        if !membership.empty[index] && !node.fixed_bounds {
+        if !node.fixed_bounds {
             placements.sizes.insert(node.id, rect.size);
         }
         if let Some(parent) = membership.groups[index] {

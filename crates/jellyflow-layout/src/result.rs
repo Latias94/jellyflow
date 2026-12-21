@@ -1,19 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jellyflow::{
-    BranchSide, CanvasPoint, CanvasRect, CanvasSize, EdgeId, EdgeLabelPlacement, EdgeRoute,
-    GraphChange, GraphSource, NodeId, NodeSizing,
+    BranchSide, CanvasPoint, CanvasRect, CanvasSize, DerivedEdgeRoute, EdgeId, EdgeLabelPlacement,
+    EdgeRoute, GraphChange, GraphSource, NodeFacts, NodeId, NodeSizing,
 };
 
-use crate::containers::{ProposedNode, ProposedNodes, fit_frames};
-use crate::{ContainerFitOptions, LayoutGeometry};
+use crate::containers::{ProposedNode, ProposedNodes, carry_collapsed_members, fit_frames};
+use crate::{ContainerFitOptions, LayoutError, LayoutGeometry};
 
 /// Placed position of one node returned by layout.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct LayoutNodePosition {
     pub node: NodeId,
+    /// Document anchor, relative to the expanded size of a collapsed container.
     pub pos: CanvasPoint,
+    /// Center and size of the placed rectangle, including collapsed container headers.
     pub center: CanvasPoint,
     pub size: CanvasSize,
 }
@@ -70,6 +72,10 @@ pub struct LayoutApplyOptions<'a> {
     pub include_container_sizes: bool,
     /// Persist route hints as polylines with interior waypoints. Use with matching node placement.
     pub include_edge_routes: bool,
+    /// Corner radius in canvas units for persisted polylines.
+    pub edge_route_border_radius: f32,
+    /// Ignore position changes within this Euclidean distance when positive and finite.
+    pub position_epsilon: f32,
     /// Persist concrete bilateral wings without changing branch parents or sibling order.
     pub persist_resolved_sides: bool,
     /// Overrides the request's fitting policy when `include_container_sizes` is enabled.
@@ -95,6 +101,8 @@ impl<'a> LayoutApplyOptions<'a> {
             include_moves: true,
             include_container_sizes: true,
             include_edge_routes: false,
+            edge_route_border_radius: 0.0,
+            position_epsilon: 0.0,
             persist_resolved_sides: false,
             fit_containers: None,
         }
@@ -132,6 +140,18 @@ impl<'a> LayoutApplyOptions<'a> {
         self.include_edge_routes = include;
         self
     }
+
+    #[must_use]
+    pub const fn with_edge_route_border_radius(mut self, radius: f32) -> Self {
+        self.edge_route_border_radius = radius;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_position_epsilon(mut self, epsilon: f32) -> Self {
+        self.position_epsilon = epsilon;
+        self
+    }
 }
 
 /// Output of one layout pass.
@@ -143,10 +163,15 @@ pub struct LayoutResult {
     pub bounds: Option<CanvasRect>,
     /// Solved bands and ticks for a timeline, in the same canvas frame as the nodes.
     pub timeline: Option<crate::TimelineGeometry>,
+    /// Solved cells and headers for a matrix, in the same canvas frame as the nodes.
+    pub matrix: Option<crate::MatrixGeometry>,
     /// Concrete wing assignments for direct children of each bilateral root.
     pub resolved_sides: BTreeMap<NodeId, BranchSide>,
     /// Containers whose dimensions were computed by the backend.
     pub solved_containers: BTreeSet<NodeId>,
+    /// Collapsed container header sizes captured for placement and fitting.
+    pub collapsed_containers: BTreeMap<NodeId, CanvasSize>,
+    pub(crate) visible_nodes: Option<BTreeSet<NodeId>>,
     pub(crate) pinned_nodes: BTreeSet<NodeId>,
     pub(crate) anchor_node: Option<NodeId>,
     pub(crate) container_fit: Option<(LayoutGeometry, ContainerFitOptions)>,
@@ -187,16 +212,104 @@ impl LayoutResult {
         self
     }
 
+    /// Converts solved routes to view-owned waypoints and label centers for matching placements.
+    #[must_use]
+    pub fn to_derived_edge_routes(&self, border_radius: f32) -> Vec<DerivedEdgeRoute> {
+        derived_edge_routes(&self.edge_routes, border_radius)
+    }
+
+    /// Extracts placed node positions for view-local layout overrides without mutating the document.
+    ///
+    /// Moved headers carry their hidden members into the view layout. Pins and anchors are
+    /// resolved before solving, so these positions match the returned placement snapshot.
+    ///
+    /// # Panics
+    /// Panics on invalid geometry. Use [`Self::try_to_view_positions`] to handle conversion errors.
+    #[must_use]
+    pub fn to_view_positions<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> BTreeMap<NodeId, CanvasPoint> {
+        self.try_to_view_positions(source)
+            .expect("invalid layout geometry; use try_to_view_positions to handle errors")
+    }
+
+    /// Extracts solved positions, rejecting non-finite placements or collapsed-member overflow.
+    pub fn try_to_view_positions<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> Result<BTreeMap<NodeId, CanvasPoint>, LayoutError> {
+        let proposed = self.proposed_nodes(source);
+        let geometry = self.container_fit.as_ref().map(|(geometry, _)| geometry);
+        validate_proposed(source, &proposed, geometry)?;
+        let mut moves = Vec::new();
+        for (&id, placed) in &proposed {
+            let Some(node) = source.node(id) else {
+                continue;
+            };
+            if placed.pos != node.pos {
+                moves.push((id, placed.pos));
+            }
+        }
+        self.carry_members(source, &mut moves, geometry)?;
+        validate_moves(source, &moves, &proposed, geometry)?;
+        let mut positions: BTreeMap<NodeId, CanvasPoint> = proposed
+            .into_iter()
+            .filter_map(|(id, placed)| {
+                source.node(id)?;
+                Some((id, placed.pos))
+            })
+            .collect();
+        for (id, pos) in moves {
+            positions.insert(id, pos);
+        }
+        Ok(positions)
+    }
+
     /// Creates one batch of edits, omitting geometry and route values already present in `source`.
     /// The last placement or route for each ID wins. A fit takes precedence over its frame's
     /// placement, and pins inherited from the request take precedence over fitting.
+    ///
+    /// # Panics
+    /// Panics on invalid geometry. Use [`Self::try_into_changes`] to handle conversion errors
+    /// without losing an entire atomic batch, including its container resizes.
     #[must_use]
     pub fn into_changes<S: GraphSource + ?Sized>(
         self,
         source: &S,
         options: &LayoutApplyOptions<'_>,
     ) -> Vec<GraphChange> {
-        let proposed = self.proposed_nodes(source);
+        self.try_into_changes(source, options)
+            .expect("invalid layout geometry; use try_into_changes to handle errors")
+    }
+
+    /// Creates an atomic batch, rejecting non-finite placements or collapsed-member overflow.
+    /// The result is borrowed so a failed conversion can be retried with different apply options.
+    pub fn try_into_changes<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        options: &LayoutApplyOptions<'_>,
+    ) -> Result<Vec<GraphChange>, LayoutError> {
+        let epsilon = options.position_epsilon;
+        let within_epsilon = |pos: CanvasPoint, current: CanvasPoint| {
+            epsilon.is_finite() && epsilon > 0.0 && (pos - current).length() <= epsilon
+        };
+        let mut proposed = self.proposed_nodes(source);
+        let base_geometry = options
+            .fit_containers
+            .as_ref()
+            .map(|(geometry, _)| *geometry)
+            .or_else(|| self.container_fit.as_ref().map(|(geometry, _)| geometry));
+        validate_proposed(source, &proposed, base_geometry)?;
+        if epsilon.is_finite() && epsilon > 0.0 {
+            for (&id, placed) in &mut proposed {
+                if let Some(node) = source.node(id)
+                    && within_epsilon(placed.pos, node.pos)
+                {
+                    placed.pos = node.pos;
+                }
+            }
+        }
         let fit = if options.include_container_sizes {
             options
                 .fit_containers
@@ -209,7 +322,25 @@ impl LayoutResult {
         } else {
             None
         };
+        let fit_geometry = fit.map(|(geometry, _)| geometry);
         let fitted = fit.map_or_else(BTreeMap::new, |(geometry, fit)| {
+            let merged;
+            let geometry = if self
+                .collapsed_containers
+                .iter()
+                .any(|(id, size)| geometry.collapsed_containers.get(id) != Some(size))
+            {
+                merged = geometry.nodes_only().with_collapsed_containers(
+                    geometry
+                        .collapsed_containers
+                        .iter()
+                        .chain(&self.collapsed_containers)
+                        .map(|(&id, &size)| (id, size)),
+                );
+                &merged
+            } else {
+                geometry
+            };
             fit_frames(
                 source,
                 geometry,
@@ -221,7 +352,7 @@ impl LayoutResult {
             )
         });
 
-        let placements = proposed.into_iter().filter_map(|(id, placed)| {
+        let placements = proposed.iter().filter_map(|(&id, placed)| {
             let node = source.node(id)?;
             if fitted.contains_key(&id) || self.pinned_nodes.contains(&id) {
                 return None;
@@ -239,6 +370,8 @@ impl LayoutResult {
                     options.include_container_sizes
                         && node.is_container
                         && self.solved_containers.contains(&id)
+                        && !self.collapsed_containers.contains_key(&id)
+                        && !fit.is_some_and(|(geometry, _)| geometry.is_container_collapsed(&node))
                 })
                 .map(NodeSizing::fixed_size);
             Some((node, pos, sizing))
@@ -251,7 +384,9 @@ impl LayoutResult {
         let mut changes = Vec::new();
         for (node, pos, sizing) in placements.chain(fitted_frames) {
             if options.include_moves
-                && let Some(pos) = pos.filter(|pos| pos.is_finite() && *pos != node.pos)
+                && let Some(pos) = pos.filter(|pos| {
+                    pos.is_finite() && *pos != node.pos && !within_epsilon(*pos, node.pos)
+                })
             {
                 moves.push((node.id, pos));
             }
@@ -265,10 +400,12 @@ impl LayoutResult {
             }
         }
         if !moves.is_empty() {
+            self.carry_members(source, &mut moves, fit_geometry)?;
+            validate_moves(source, &moves, &proposed, fit_geometry)?;
             changes.insert(0, GraphChange::MoveNodes(moves));
         }
         if options.persist_resolved_sides {
-            for (id, side) in self.resolved_sides {
+            for (&id, &side) in &self.resolved_sides {
                 let Some(node) = source.node(id) else {
                     continue;
                 };
@@ -283,14 +420,21 @@ impl LayoutResult {
             }
         }
         if options.include_edge_routes {
-            for route in unique_routes(self.edge_routes) {
+            let polyline = polyline_route(options.edge_route_border_radius);
+            let routes: BTreeMap<_, _> = self
+                .edge_routes
+                .iter()
+                .map(|route| (route.edge, route))
+                .collect();
+            for route in routes.into_values() {
                 let Some(edge) = source.edge(route.edge) else {
                     continue;
                 };
                 if let Some(waypoints) = route.waypoints()
-                    && (edge.route != EdgeRoute::Polyline || edge.waypoints.as_ref() != waypoints)
+                    && (edge.route != polyline || edge.waypoints.as_ref() != waypoints)
                 {
-                    changes.push(route.polyline_change(waypoints));
+                    changes
+                        .push(route.polyline_change(waypoints, options.edge_route_border_radius));
                 }
                 if let Some(center) = route.label_center.filter(|point| point.is_finite()) {
                     let placement = EdgeLabelPlacement::CanvasPoint(center);
@@ -303,7 +447,38 @@ impl LayoutResult {
                 }
             }
         }
-        changes
+        Ok(changes)
+    }
+
+    fn carry_members<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        moves: &mut Vec<(NodeId, CanvasPoint)>,
+        geometry: Option<&LayoutGeometry>,
+    ) -> Result<(), LayoutError> {
+        carry_collapsed_members(
+            source,
+            moves,
+            |id| {
+                self.collapsed_containers.contains_key(&id)
+                    || geometry.is_some_and(|geometry| {
+                        source
+                            .node(id)
+                            .is_some_and(|node| geometry.is_container_collapsed(&node))
+                    })
+            },
+            |node| self.is_hidden_member(node, geometry),
+        )
+        .ok_or(LayoutError::InvalidGeometry)
+    }
+
+    fn is_hidden_member(&self, node: &NodeFacts<'_>, geometry: Option<&LayoutGeometry>) -> bool {
+        node.hidden
+            || self
+                .visible_nodes
+                .as_ref()
+                .or_else(|| geometry.and_then(|geometry| geometry.visible_nodes.as_ref()))
+                .is_none_or(|nodes| !nodes.contains(&node.id))
     }
 
     pub(crate) fn proposed_nodes<S: GraphSource + ?Sized>(&self, source: &S) -> ProposedNodes {
@@ -314,17 +489,110 @@ impl LayoutResult {
                     || source
                         .node(placed.node)
                         .is_some_and(|node| !node.is_container))
-                .then_some(placed.size);
+                .then_some(placed.size)
+                .filter(|_| !self.collapsed_containers.contains_key(&placed.node));
                 (
                     placed.node,
                     ProposedNode {
                         pos: placed.pos,
                         size,
+                        preserve_frame: self.timeline.is_some()
+                            && self.solved_containers.contains(&placed.node),
                     },
                 )
             })
             .collect()
     }
+}
+
+fn validate_node_placement<S: GraphSource + ?Sized>(
+    source: &S,
+    id: NodeId,
+    pos: CanvasPoint,
+    size_override: Option<CanvasSize>,
+    geometry: Option<&LayoutGeometry>,
+) -> Result<(), LayoutError> {
+    if !pos.is_finite() || size_override.is_some_and(|size| !size.is_positive_finite()) {
+        return Err(LayoutError::InvalidGeometry);
+    }
+    let Some(node) = source.node(id) else {
+        return Ok(());
+    };
+    let sizing = size_override.map_or(node.sizing, NodeSizing::fixed_size);
+    let authored = sizing.resolve(None, CanvasSize::new(1.0, 1.0));
+    if jellyflow::node_bounds_checked(pos, authored, node.origin).is_none() {
+        return Err(LayoutError::InvalidGeometry);
+    }
+    let fallback = geometry.map_or(CanvasSize::new(1.0, 1.0), |g| g.default_node_size);
+    let resolved = size_override.unwrap_or_else(|| {
+        node.sizing.resolve(
+            geometry.and_then(|g| g.node_sizes.get(&id).copied()),
+            fallback,
+        )
+    });
+    if jellyflow::node_bounds_checked(pos, resolved, node.origin).is_none() {
+        return Err(LayoutError::InvalidGeometry);
+    }
+    Ok(())
+}
+
+fn validate_proposed<S: GraphSource + ?Sized>(
+    source: &S,
+    proposed: &ProposedNodes,
+    geometry: Option<&LayoutGeometry>,
+) -> Result<(), LayoutError> {
+    for (&id, placed) in proposed {
+        validate_node_placement(source, id, placed.pos, placed.size, geometry)?;
+    }
+    Ok(())
+}
+
+fn validate_moves<S: GraphSource + ?Sized>(
+    source: &S,
+    moves: &[(NodeId, CanvasPoint)],
+    proposed: &ProposedNodes,
+    geometry: Option<&LayoutGeometry>,
+) -> Result<(), LayoutError> {
+    for &(id, pos) in moves {
+        let size_override = proposed.get(&id).and_then(|placed| placed.size);
+        validate_node_placement(source, id, pos, size_override, geometry)?;
+    }
+    Ok(())
+}
+
+fn border_radius(radius: f32) -> f32 {
+    if radius.is_finite() && radius > 0.0 {
+        radius
+    } else {
+        0.0
+    }
+}
+
+fn polyline_route(radius: f32) -> EdgeRoute {
+    let radius = border_radius(radius);
+    if radius > 0.0 {
+        EdgeRoute::polyline_rounded(radius)
+    } else {
+        EdgeRoute::polyline()
+    }
+}
+
+pub(crate) fn derived_edge_routes(
+    routes: &[LayoutEdgeRoute],
+    radius: f32,
+) -> Vec<DerivedEdgeRoute> {
+    let radius = border_radius(radius);
+    routes
+        .iter()
+        .filter_map(|route| {
+            let waypoints = route.waypoints()?;
+            Some(
+                DerivedEdgeRoute::new(route.edge, waypoints.to_vec())
+                    .with_border_radius(radius)
+                    .with_label_center(route.label_center.filter(|point| point.is_finite())),
+            )
+        })
+        .collect()
 }
 
 pub(crate) fn unique_routes(routes: Vec<LayoutEdgeRoute>) -> impl Iterator<Item = LayoutEdgeRoute> {
@@ -346,11 +614,89 @@ impl LayoutEdgeRoute {
             .then_some(waypoints)
     }
 
-    pub(crate) fn polyline_change(&self, waypoints: &[CanvasPoint]) -> GraphChange {
+    pub(crate) fn polyline_change(&self, waypoints: &[CanvasPoint], radius: f32) -> GraphChange {
         GraphChange::SetEdgeRoute {
             edge: self.edge,
-            route: EdgeRoute::Polyline,
+            route: polyline_route(radius),
             waypoints: Some(waypoints.to_vec()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jellyflow::{CanvasSize, Graph, Node};
+
+    #[test]
+    fn try_conversions_reject_proposed_and_carried_bounds_overflow() {
+        let mut graph: Graph = Graph::new();
+        let container = graph.add_node(
+            Node::container_frame(
+                "frame",
+                CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(1.0e38, 120.0)),
+                (),
+            )
+            .with_container_collapsed(true),
+        );
+        let child = graph.add_node(
+            Node::new("child", CanvasPoint::new(100.0, 20.0), ())
+                .with_fixed_size(CanvasSize::new(120.0, 60.0))
+                .with_container(container),
+        );
+        let overflow_pos = CanvasPoint::new(f32::MAX, 0.0);
+        let result = LayoutResult {
+            nodes: vec![LayoutNodePosition::new(
+                container,
+                overflow_pos,
+                overflow_pos,
+                CanvasSize::new(1.0e38, 120.0),
+            )],
+            collapsed_containers: [(container, CanvasSize::new(140.0, 40.0))].into(),
+            ..LayoutResult::default()
+        };
+        assert!(matches!(
+            result.try_to_view_positions(&graph),
+            Err(LayoutError::InvalidGeometry)
+        ));
+        assert!(matches!(
+            result.try_into_changes(&graph, &LayoutApplyOptions::default()),
+            Err(LayoutError::InvalidGeometry)
+        ));
+
+        let mut carried_graph: Graph = Graph::new();
+        let carried_container = carried_graph.add_node(
+            Node::container_frame(
+                "frame",
+                CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(10.0, 10.0)),
+                (),
+            )
+            .with_container_collapsed(true),
+        );
+        let carried_child = carried_graph.add_node(
+            Node::new("child", CanvasPoint::new(1.0e38, 0.0), ())
+                .with_fixed_size(CanvasSize::new(1.0e38, 10.0))
+                .with_container(carried_container),
+        );
+        let near_max = CanvasPoint::new(2.0e38, 0.0);
+        let carried_result = LayoutResult {
+            nodes: vec![LayoutNodePosition::new(
+                carried_container,
+                near_max,
+                near_max,
+                CanvasSize::new(10.0, 10.0),
+            )],
+            collapsed_containers: [(carried_container, CanvasSize::new(10.0, 10.0))].into(),
+            ..LayoutResult::default()
+        };
+        let _ = (child, carried_child);
+        assert!(matches!(
+            carried_result.try_to_view_positions(&carried_graph),
+            Err(LayoutError::InvalidGeometry)
+        ));
+        assert!(matches!(
+            carried_result.try_into_changes(&carried_graph, &LayoutApplyOptions::default()),
+            Err(LayoutError::InvalidGeometry)
+        ));
     }
 }

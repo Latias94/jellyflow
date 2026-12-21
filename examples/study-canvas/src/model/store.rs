@@ -145,9 +145,10 @@ impl StudyStore {
             edge,
             label_slot,
             position,
+            progress,
         } = request.preview.intent
         {
-            return self.attach_to_edge(request, edge, label_slot, position, layout, pending);
+            return self.attach_to_edge(request, edge, label_slot, position, progress, pending);
         }
         let mut geometry = layout.geometry();
         let mut external = if let Some(id) = &request.external_payload_id {
@@ -254,7 +255,9 @@ impl StudyStore {
             &mut LayoutScratch::default(),
             request,
             |tx, request| {
-                let (target, data) = merged.expect("merge callback requires a merge intent");
+                let Some((target, data)) = merged else {
+                    return Err(CommitError::Validation("Missing merged card".into()).into());
+                };
                 tx.update_node_data(target, |card| *card = data)?;
                 for &source in &request.drag_roots {
                     tx.merge_node_topology(
@@ -280,7 +283,7 @@ impl StudyStore {
         edge: EdgeId,
         slot: Option<usize>,
         position: CanvasPoint,
-        layout: &StudyLayout,
+        progress: f32,
         pending: Option<PendingExcerpt>,
     ) -> DropCommitOutcome {
         use jellyflow::{EdgeKind, EdgeLabel, EdgeLabelPlacement as Placement};
@@ -301,13 +304,11 @@ impl StudyStore {
                 Some((text, placement)) if !text.trim().is_empty() => placement,
                 _ => return reject("The targeted label is unavailable."),
             },
-            None => Placement::along_path(wire_drop_progress(
-                self.graph(),
-                &layout.sizes,
-                relation.source,
-                relation.target,
-                position,
-            )),
+            None => Placement::along_path(if progress.is_finite() {
+                progress.clamp(0.0, 1.0)
+            } else {
+                0.5
+            }),
         };
         let mut append = |text: String| {
             let gap = 32. * (labels.len() + 1) as f32;
@@ -446,39 +447,6 @@ pub fn study_card(graph: &StudyGraph, id: NodeId) -> Result<&Node<StudyCard>, Co
         .get(&id)
         .filter(|node| !node.is_container && !node.data.is_frame && !node.hidden)
         .ok_or_else(|| CommitError::Validation(format!("Card {id} is unavailable")))
-}
-
-fn wire_drop_progress(
-    graph: &StudyGraph,
-    sizes: &std::collections::BTreeMap<NodeId, CanvasSize>,
-    source: NodeId,
-    target: NodeId,
-    position: CanvasPoint,
-) -> f32 {
-    let center = |id| {
-        let node = graph.nodes.get(&id)?;
-        let size = node
-            .sizing
-            .resolve(sizes.get(&id).copied(), CanvasSize::new(256., 110.));
-        let cx = f64::from(node.pos.x) + f64::from(size.width) * (0.5 - f64::from(node.origin.0));
-        let cy = f64::from(node.pos.y) + f64::from(size.height) * (0.5 - f64::from(node.origin.1));
-        (cx.is_finite() && cy.is_finite()).then_some((cx, cy))
-    };
-    let (Some((ax, ay)), Some((bx, by))) = (center(source), center(target)) else {
-        return 0.5;
-    };
-    let (abx, aby) = (bx - ax, by - ay);
-    let len_sq = abx * abx + aby * aby;
-    if !len_sq.is_finite() || len_sq <= 1e-3 {
-        return 0.5;
-    }
-    let (apx, apy) = (f64::from(position.x) - ax, f64::from(position.y) - ay);
-    let t = (apx * abx + apy * aby) / len_sq;
-    if t.is_finite() {
-        (t as f32).clamp(0.15, 0.85)
-    } else {
-        0.5
-    }
 }
 
 fn validate_merge(

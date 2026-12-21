@@ -13,8 +13,7 @@ use crate::view::{CanvasView, LiveGeometry, SelectionMode};
 
 use super::drop_zone::evaluate_drop_with_container;
 use super::{
-    CanvasController, CanvasEvent, ChangeOrigin, DragSubject, DropPolicy, DropPreview,
-    InteractionMode,
+    CanvasController, CanvasEvent, ChangeOrigin, DragSubject, DropPreview, InteractionMode,
 };
 
 impl CanvasController {
@@ -142,7 +141,7 @@ impl CanvasController {
             view,
             sample,
             &payload_id,
-            self.profile.drop,
+            self.profile,
             layout,
             None,
         ) else {
@@ -182,7 +181,7 @@ impl CanvasController {
             view,
             sample,
             payload_id,
-            self.profile.drop,
+            self.profile,
             layout,
             *drop_preview,
         ) else {
@@ -228,7 +227,7 @@ impl CanvasController {
             view,
             sample,
             &payload_id,
-            self.profile.drop,
+            self.profile,
             layout,
             held,
         ) {
@@ -257,7 +256,7 @@ fn external_preview<S: GraphSource + ?Sized>(
     view: &CanvasView,
     sample: PointerSample,
     payload_id: &str,
-    rules: DropPolicy,
+    profile: crate::CanvasProfile,
     layout: Option<&LiveGeometry>,
     held: Option<DropPreview>,
 ) -> Option<DropPreview> {
@@ -271,9 +270,10 @@ fn external_preview<S: GraphSource + ?Sized>(
             DragSubject::External(payload_id),
             &excluded,
             &excluded,
-            rules,
+            profile.drop,
             sample.modifiers,
             view.viewport.zoom,
+            super::safe_drop_rect(view, sample.viewport_size, profile.camera.safe_insets),
             layout,
             held,
         )
@@ -290,7 +290,16 @@ pub(super) fn expand_drag_carry<S: GraphSource + ?Sized>(
 ) {
     let mut seen: FxHashSet<NodeId> = moving_ids.iter().copied().collect();
     let mut queue: VecDeque<NodeId> = moving_ids.iter().copied().collect();
+    let mut visited_containers = FxHashSet::default();
     while let Some(seed) = queue.pop_front() {
+        if view.is_container_collapsed(seed) {
+            visit_container_subtree(view, seed, &mut visited_containers, |child| {
+                if !view.is_node_effectively_visible(child) && seen.insert(child) {
+                    moving_ids.push(child);
+                    queue.push_back(child);
+                }
+            });
+        }
         if config.carry_container_members && source.node(seed).is_some_and(|n| n.is_container) {
             for child in view.nodes_contained_in(source, seed) {
                 if source.node(child).is_some_and(|n| {
@@ -304,10 +313,10 @@ pub(super) fn expand_drag_carry<S: GraphSource + ?Sized>(
         }
         if config.carry_branch_subtree {
             for &child in view.hierarchy_children(seed) {
-                if seen.insert(child)
-                    && source
-                        .node(child)
-                        .is_some_and(|n| policy.node_draggable(&n))
+                if source
+                    .node(child)
+                    .is_some_and(|n| policy.node_draggable(&n))
+                    && seen.insert(child)
                 {
                     moving_ids.push(child);
                     queue.push_back(child);
@@ -316,6 +325,33 @@ pub(super) fn expand_drag_carry<S: GraphSource + ?Sized>(
         }
     }
 }
+
+fn visit_container_subtree(
+    view: &CanvasView,
+    root: NodeId,
+    visited: &mut FxHashSet<NodeId>,
+    mut visit: impl FnMut(NodeId),
+) {
+    if !visited.insert(root) {
+        return;
+    }
+    let mut stack: Vec<_> = view
+        .container_children(root)
+        .iter()
+        .rev()
+        .copied()
+        .collect();
+    while let Some(child) = stack.pop() {
+        if visited.insert(child) {
+            visit(child);
+            stack.extend(view.container_children(child).iter().rev().copied());
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/v015/wave23_drag_private.rs"]
+mod wave23_drag_private;
 
 pub(super) fn detached_containers<S: GraphSource + ?Sized>(
     source: &S,

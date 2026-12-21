@@ -1,6 +1,7 @@
 use super::*;
 use egui::{Event, Id};
-use jellyflow::{CanvasInput, InputContext, KeySample, LogicalKey, ModifiersState};
+use jellyflow::{CanvasInput, InputContext, KeySample};
+use jellyflow_egui::key_sample_from_event;
 use jellyflow_mindmap::{FocusScope, MindmapKeyIntent, resolve_mindmap_key};
 
 enum Action {
@@ -63,11 +64,13 @@ impl StudyScene {
             }
             if !self.reveal_return.is_empty() && escape() {
                 let policy = self.policy();
-                if let Err(error) = self.reveal_return.pop_and_restore(
+                if let Err(error) = pop_reveal_return_compacted(
+                    &mut self.reveal_return,
                     &self.store,
                     &mut self.canvas.engine,
                     &policy,
                     &mut self.layout_scratch,
+                    jellyflow_mindmap::CompactionOptions::new(false),
                     None,
                 ) {
                     self.status = error.to_string();
@@ -119,12 +122,8 @@ impl StudyScene {
             input.events.retain(|event| {
                 if !native_paste && matches!(event, Event::Paste(_)) {
                     // Some integrations send both the key and an empty payload.
-                    if !paste_key {
-                        let command = ModifiersState::new(false, false, false, false, true);
-                        intents.push(Action::Canvas(KeySample::new(
-                            LogicalKey::Char('v'),
-                            command,
-                        )));
+                    if !paste_key && let Some(sample) = key_sample_from_event(event) {
+                        intents.push(Action::Canvas(sample));
                     }
                     return false;
                 }
@@ -179,25 +178,21 @@ impl StudyScene {
                         return false;
                     }
                 }
-                let logical = match key {
-                    Key::Delete => LogicalKey::Delete,
-                    Key::Backspace => LogicalKey::Backspace,
-                    Key::D => LogicalKey::Char('d'),
-                    Key::A => LogicalKey::Char('a'),
-                    Key::F => LogicalKey::Char('f'),
-                    Key::V => LogicalKey::Char('v'),
-                    Key::Enter => LogicalKey::Enter,
-                    Key::Tab => LogicalKey::Tab,
-                    Key::ArrowUp => LogicalKey::ArrowUp,
-                    Key::ArrowDown => LogicalKey::ArrowDown,
-                    Key::ArrowLeft => LogicalKey::ArrowLeft,
-                    Key::ArrowRight => LogicalKey::ArrowRight,
-                    _ => return true,
+                let Some(mut sample) = key_sample_from_event(event) else {
+                    return true;
                 };
-                let modifiers = ModifiersState::new(m.shift, m.alt, m.ctrl, m.mac_cmd, command);
-                let sample = KeySample::new(logical, modifiers).with_repeat(*repeat);
+                sample.modifiers.secondary = command;
+                // Editing, Escape, and deletion are dispatched by the canvas.
                 if selected
-                    && !matches!(key, Key::Delete | Key::Backspace)
+                    && matches!(
+                        key,
+                        Key::Enter
+                            | Key::Tab
+                            | Key::ArrowUp
+                            | Key::ArrowDown
+                            | Key::ArrowLeft
+                            | Key::ArrowRight
+                    )
                     && let Some(intent) = resolve_mindmap_key(FocusScope::CanvasNode, sample)
                 {
                     intents.push(Action::Mindmap(intent));

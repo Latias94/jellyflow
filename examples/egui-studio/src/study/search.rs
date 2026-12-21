@@ -5,14 +5,13 @@ use jellyflow_mindmap::{
 
 impl StudyScene {
     pub(super) fn refresh_emphasis(&mut self) {
-        let document = self.store.document_key();
-        let rev = self.store.revisions();
+        let stamp = DocumentStamp::of(&self.store);
         if self.filter_key.as_ref().is_some_and(|k| {
+            let delta = stamp.changed_since(&k.stamp);
             k.query == self.search_query
                 && k.tag == self.active_tag
-                && k.document == document
-                && k.topology == rev.topology
-                && k.content == rev.content
+                && !delta.topology
+                && !delta.content
         }) {
             return;
         }
@@ -21,9 +20,7 @@ impl StudyScene {
         self.filter_key = Some(FilterKey {
             query: self.search_query.clone(),
             tag: self.active_tag.clone(),
-            document,
-            topology: rev.topology,
-            content: rev.content,
+            stamp,
         });
         let q = self.search_query.trim().to_ascii_lowercase();
         if q.is_empty() && self.active_tag.is_none() {
@@ -76,7 +73,7 @@ impl StudyScene {
                         || !plan.unfolded_ancestors.is_empty()
                         || plan.exit_focus_root =>
                 {
-                    self.reveal_return.push_merged(plan.restore);
+                    crate::push_merged_reveal(&mut self.reveal_return, plan.restore);
                 }
                 Err(error) => self.status = error.to_string(),
                 _ => {}
@@ -168,7 +165,7 @@ impl StudyScene {
     }
     pub(super) fn accept_peek(&mut self) {
         if let Some(restore) = self.canvas.commit_peek_reveal() {
-            self.reveal_return.push_merged(restore);
+            crate::push_merged_reveal(&mut self.reveal_return, restore);
         }
         self.peek = None;
     }

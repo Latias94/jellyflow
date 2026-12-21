@@ -24,7 +24,7 @@ use jellyflow::{CanvasPoint, Edge, Graph, GraphStore, Node, NodeSizing};
     target_os = "linux",
     target_os = "freebsd"
 ))]
-use jellyflow_gpui::{CanvasAppearance, CanvasTheme, FlowCanvas, node_renderer};
+use jellyflow_gpui::{CanvasAppearance, CanvasTheme, FlowCanvas, MiniMapStyle, node_renderer};
 
 #[cfg(any(
     test,
@@ -38,12 +38,12 @@ fn example_graph() -> GraphStore<&'static str, (), ()> {
     let mut add_card = |title, x, y| {
         graph.add_node(
             Node::new("card", CanvasPoint::new(x, y), title)
-                .with_sizing(NodeSizing::fixed(162.0, 60.0)),
+                .with_sizing(NodeSizing::fixed(176.0, 64.0)),
         )
     };
     let idea = add_card("Idea", 150.0, 225.0);
-    let sketch = add_card("Sketch", 440.0, 150.0);
-    add_card("Notes", 380.0, 340.0);
+    let sketch = add_card("Sketch", 450.0, 150.0);
+    add_card("Notes", 390.0, 340.0);
     graph.add_edge(Edge::between_nodes(idea, sketch));
     GraphStore::new(graph)
 }
@@ -58,7 +58,7 @@ fn main() {
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(800.0), px(550.0)), cx);
+            let bounds = Bounds::centered(None, size(px(860.0), px(580.0)), cx);
             let opening = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -66,35 +66,65 @@ fn main() {
                 },
                 |window, cx| {
                     window.set_window_title("Jellyflow GPUI Canvas");
-                    let theme = CanvasTheme::for_window_appearance(window.appearance());
+                    let appearance_kind = window.appearance();
+                    let theme = CanvasTheme::for_window_appearance(appearance_kind);
+                    let minimap_style = if theme.background.l < 0.5 {
+                        MiniMapStyle::floating_dark()
+                    } else {
+                        MiniMapStyle::floating_light()
+                    };
                     let store = cx.new(|_| example_graph());
                     let renderer = node_renderer(
                         move |store: &Entity<GraphStore<&'static str, (), ()>>, context, _, cx| {
-                            let title = store.read(cx).graph().nodes[&context.id()].data;
+                            let Some(node) = store.read(cx).graph().nodes.get(&context.id()) else {
+                                return div();
+                            };
                             let border = if context.item.selected {
                                 theme.handle_stroke
+                            } else if context.item.hovered {
+                                theme.edge_hover
                             } else {
                                 theme.minimap_border
                             };
-                            div()
+                            let card = div()
                                 .size_full()
                                 .flex()
-                                .justify_center()
                                 .items_center()
-                                .rounded(px(12.0 * context.zoom))
-                                .border_2()
-                                .border_color(border)
+                                .gap(px(context.scale_px(10.0)))
+                                .px(px(context.scale_px(14.0)))
+                                .rounded(px(context.scale_px(10.0)))
                                 .bg(theme.handle_fill)
-                                .text_color(theme.edge_label_text)
-                                .text_size(px(16.0 * context.zoom))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(title)
+                                .border_color(border)
+                                .shadow_sm()
+                                .child(
+                                    div()
+                                        .w(px(context.scale_clamped(3.5, 2.0, 6.0)))
+                                        .h(px(context.scale_px(24.0)))
+                                        .rounded_full()
+                                        .bg(theme.handle_stroke),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme.edge_label_text)
+                                        .text_size(px(context.font_px(14.5, 9.0, 24.0)))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(node.data),
+                                );
+                            if context.item.selected {
+                                card.border_2()
+                            } else {
+                                card.border_1()
+                            }
                         },
                     );
                     cx.new(|cx| {
                         FlowCanvas::new("spatial-canvas", store, renderer, cx)
                             .with_spatial_preset()
-                            .with_appearance(CanvasAppearance::default().with_theme(theme))
+                            .with_appearance(
+                                CanvasAppearance::default()
+                                    .with_theme(theme)
+                                    .with_minimap_style(minimap_style),
+                            )
                     })
                 },
             );

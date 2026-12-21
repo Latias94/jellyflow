@@ -32,10 +32,11 @@ impl StudyStore {
     }
 
     pub(super) fn notes(&self, edge: EdgeId, slot: usize) -> impl Iterator<Item = &Attachment> {
-        self.graph().edges[&edge]
-            .data
-            .attachments
-            .iter()
+        self.graph()
+            .edges
+            .get(&edge)
+            .into_iter()
+            .flat_map(|edge| &edge.data.attachments)
             .filter(move |a| {
                 // Wire notes share the primary label's display position.
                 a.slot.unwrap_or(0) == slot

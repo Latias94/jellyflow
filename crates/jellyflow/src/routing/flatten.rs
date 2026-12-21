@@ -113,6 +113,71 @@ pub struct FlattenedEdgePath {
     pub conservative_bounds: Option<CanvasRect>,
 }
 
+/// The closest point on a routed path and its source-to-target arc-length position.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EdgePathProjection {
+    pub point: CanvasPoint,
+    pub progress: f32,
+    pub tangent: CanvasPoint,
+    pub distance: f32,
+}
+
+impl EdgePathProjection {
+    #[must_use]
+    pub const fn new(
+        point: CanvasPoint,
+        progress: f32,
+        tangent: CanvasPoint,
+        distance: f32,
+    ) -> Self {
+        Self {
+            point,
+            progress,
+            tangent,
+            distance,
+        }
+    }
+}
+
+impl FlattenedEdgePath {
+    pub(crate) fn project_point(&self, point: CanvasPoint) -> Option<EdgePathProjection> {
+        if !point.is_finite() {
+            return None;
+        }
+        let (px, py) = (f64::from(point.x), f64::from(point.y));
+        let mut total = 0.0;
+        let mut best = None;
+        let mut min_distance = f64::INFINITY;
+        for segment in &self.segments {
+            let (x, y) = (f64::from(segment.from.x), f64::from(segment.from.y));
+            let (dx, dy) = (f64::from(segment.to.x) - x, f64::from(segment.to.y) - y);
+            let length = dx.hypot(dy);
+            if length == 0.0 {
+                continue;
+            }
+            let (tx, ty) = (dx / length, dy / length);
+            let along = ((px - x) * tx + (py - y) * ty).clamp(0.0, length);
+            let (cx, cy) = (x + tx * along, y + ty * along);
+            let distance = (px - cx).hypot(py - cy);
+            if distance < min_distance {
+                min_distance = distance;
+                best = Some((
+                    CanvasPoint::new(cx as f32, cy as f32),
+                    total + along,
+                    CanvasPoint::new(tx as f32, ty as f32),
+                ));
+            }
+            total += length;
+        }
+        let (point, along, tangent) = best?;
+        let distance = min_distance as f32;
+        distance
+            .is_finite()
+            .then(|| EdgePathProjection::new(point, (along / total) as f32, tangent, distance))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EdgePathFlattenError {
     #[error("edge path contains invalid geometry")]

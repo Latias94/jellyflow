@@ -2,13 +2,15 @@ use super::{Draft, Editor, Error, Result, finite, placement::document_sizes};
 use crate::{MindmapPolicy, PendingNodeSpec};
 use crate::{
     ordering::{BranchIndex, Measurements, descendants, facts, wrap_roots},
-    queries::solve,
+    queries::{obstacle_bounds, solve},
 };
 use jellyflow::{
-    BranchAxis, BranchLayoutMode as Mode, BranchSide as Side, CanvasPoint, CanvasRect, GraphSource,
-    HandlePosition, HierarchicalSpatialIndex, NodeId, StoreError, node_bounds_checked,
+    BranchAxis, BranchLayoutMode as Mode, BranchSide as Side, CanvasPoint, CanvasRect, CanvasSize,
+    GraphSource, HandlePosition, HierarchicalSpatialIndex, NodeId, StoreError, node_bounds_checked,
 };
-use jellyflow_layout::{BilateralBalancePolicy, LayoutGeometry, LayoutResult, LayoutScratch};
+use jellyflow_layout::{
+    BilateralBalancePolicy, LayoutGeometry, LayoutNodePosition, LayoutResult, LayoutScratch,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 impl Editor<'_, '_> {
@@ -97,17 +99,15 @@ pub(super) fn solve_at_selection(
     let mut authored = FxHashMap::default();
     let mut valid = true;
     source.for_each_node(&mut |n| {
-        if n.hidden || n.is_container || tree.contains(&n.id) {
+        if tree.contains(&n.id) {
             return;
         }
-        let size = n.sizing.resolve(
-            geometry.node_sizes.get(&n.id).copied(),
-            policy.default_card_size,
-        );
-        if let Some(rect) = node_bounds_checked(n.pos, size, n.origin) {
-            authored.insert(n.id, rect);
-        } else {
-            valid = false;
+        match obstacle_bounds(&n, geometry, policy.default_card_size, None) {
+            Ok(Some(rect)) => {
+                authored.insert(n.id, rect);
+            }
+            Ok(None) => {}
+            Err(_) => valid = false,
         }
     });
     if !valid {
@@ -132,8 +132,7 @@ pub(super) fn solve_at_selection(
         if authored.contains_key(&p.node) {
             old.insert(
                 p.node,
-                node_bounds_checked(p.pos, p.size, facts(source, p.node)?.origin)
-                    .ok_or(StoreError::InvalidGeometry)?,
+                placed_rect(source, p, &result, geometry, policy.default_card_size)?,
             );
         }
     }
@@ -173,7 +172,7 @@ pub(super) fn solve_at_selection(
         authored.extend(old);
         roots
     };
-    let bounds = tree_bounds(source, &tree, &result)?;
+    let bounds = tree_bounds(source, &tree, &result, geometry, policy.default_card_size)?;
     let horizontal = policy
         .layout
         .branch_layout_mode()
@@ -197,7 +196,7 @@ pub(super) fn solve_at_selection(
         result = place(source, roots)?;
     }
     // Verify rounded coordinates, including the second solve and any radial layout.
-    let bounds = tree_bounds(source, &tree, &result)?;
+    let bounds = tree_bounds(source, &tree, &result, geometry, policy.default_card_size)?;
     if authored.values().any(|&r| overlaps(bounds, r)) {
         return Err(Error::Invalid("wrapped tree overlaps an existing card"));
     }
@@ -212,17 +211,42 @@ fn tree_bounds(
     source: &Draft<'_>,
     tree: &FxHashSet<NodeId>,
     result: &LayoutResult,
+    geometry: &LayoutGeometry,
+    fallback: CanvasSize,
 ) -> Result<CanvasRect> {
     let mut bounds: Option<CanvasRect> = None;
     for p in result.nodes.iter().filter(|p| tree.contains(&p.node)) {
-        let r = node_bounds_checked(p.pos, p.size, facts(source, p.node)?.origin)
-            .ok_or(StoreError::InvalidGeometry)?;
+        let r = placed_rect(source, p, result, geometry, fallback)?;
         bounds = Some(match bounds {
             Some(b) => b.union(r).ok_or(StoreError::InvalidGeometry)?,
             None => r,
         });
     }
     bounds.ok_or(StoreError::InvalidGeometry.into())
+}
+
+fn placed_rect(
+    source: &Draft<'_>,
+    placement: &LayoutNodePosition,
+    result: &LayoutResult,
+    geometry: &LayoutGeometry,
+    fallback: CanvasSize,
+) -> Result<CanvasRect> {
+    let node = facts(source, placement.node)?;
+    let anchor_size = if result.collapsed_containers.contains_key(&node.id) {
+        let measured = geometry
+            .node_sizes
+            .get(&node.id)
+            .copied()
+            .filter(|size| size.is_positive_finite());
+        node.sizing.resolve(measured, fallback)
+    } else {
+        placement.size
+    };
+    node_bounds_checked(placement.pos, anchor_size, node.origin)
+        .map(|rect| CanvasRect::new(rect.origin, placement.size))
+        .filter(|rect| rect.is_positive_finite())
+        .ok_or(StoreError::InvalidGeometry.into())
 }
 
 fn open_slot(

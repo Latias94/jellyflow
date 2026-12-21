@@ -42,7 +42,6 @@ pub struct StressScene {
     pub filter_cluster: Option<u8>,
     pub status: String,
     last_visible_nodes: usize,
-    last_visible_edges: usize,
     initial_fit_done: bool,
 }
 
@@ -53,8 +52,7 @@ impl StressScene {
             .with_theme(CanvasTheme::dark())
             .with_grid(GridStyle::Dots)
             .with_minimap(MiniMapPlacement::BottomRight)
-            .with_minimap_style(MiniMapStyle::floating_dark())
-            .with_minimap_size(vec2(170.0, 104.0));
+            .with_minimap_style(MiniMapStyle::floating_dark().with_size(vec2(170.0, 104.0)));
         let mut profile = crate::canvas_profile(CanvasProfile::workflow());
         profile.camera.zoom_range = ZoomRange::new(0.04, profile.camera.zoom_range.max());
         profile.scene.compact_zoom = Some(0.55);
@@ -68,7 +66,6 @@ impl StressScene {
             filter_cluster: None,
             status: format!("Loaded {count} nodes with spatial culling + 3-tier Semantic LOD."),
             last_visible_nodes: 0,
-            last_visible_edges: 0,
             initial_fit_done: false,
         }
     }
@@ -221,11 +218,9 @@ impl StressScene {
     }
 
     pub fn ui_canvas(&mut self, ui: &mut Ui) {
-        let mut mounted = 0usize;
         let mut draw_node = |ui: &mut Ui,
                              store: &GraphStore<StressCard, (), ()>,
                              nc: &mut NodeRenderContext<'_>| {
-            mounted += 1;
             let Some(node) = store.graph().nodes.get(&nc.item.id) else {
                 return;
             };
@@ -342,17 +337,16 @@ impl StressScene {
         callbacks.edge_style = Some(&mut edge_style);
         callbacks.minimap_style = Some(&mut minimap_style);
 
-        let _ = self.canvas.show(ui, &mut self.store, &mut callbacks);
+        let response = self.canvas.show(ui, &mut self.store, &mut callbacks);
         let prev_vis = self.last_visible_nodes;
-        self.last_visible_nodes = mounted;
-        self.last_visible_edges = self.store.graph().edges.len();
+        self.last_visible_nodes = response.stats.mounted_nodes;
 
         if !self.initial_fit_done {
             self.initial_fit_done = self.canvas.fit_view(&self.store, 36.0, None);
             if self.initial_fit_done {
                 ui.ctx().request_repaint();
             }
-        } else if prev_vis != mounted {
+        } else if prev_vis != self.last_visible_nodes {
             ui.ctx().request_repaint();
         }
     }

@@ -19,6 +19,7 @@ fn source_changes_move_only_the_surviving_relations_notes_in_one_edit() {
                 edge: id,
                 label_slot: None,
                 position: CanvasPoint::default(),
+                progress: 0.5,
             });
         }
         let before = scene.store.graph().clone();
@@ -98,6 +99,7 @@ fn extra_label_retains_slot_one_without_a_primary_label() {
         edge,
         label_slot,
         position: CanvasPoint::default(),
+        progress: 0.5,
     };
     scene.apply_test_excerpt(intent(Some(1)));
     assert_eq!(scene.store.notes(edge, 1).count(), 1);
@@ -293,6 +295,7 @@ fn attach_to_label_or_wire_preserves_relation_and_undoes_once() {
             edge: relation.id,
             label_slot: slot,
             position: CanvasPoint::new(12., 16.),
+            progress: 0.5,
         };
         let req = DropRequest::new(
             DropPreview::new(intent, None, None),

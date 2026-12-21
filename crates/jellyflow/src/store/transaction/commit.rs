@@ -3,7 +3,8 @@ use crate::store::delta::PayloadEq;
 use crate::store::history::UndoOp;
 use crate::store::source::GraphIndex;
 use crate::store::{
-    ApplyOutcome, ChangeReceipt, GraphDelta, GraphSource, GraphStore, GraphTransaction, StoreError,
+    ApplyOutcome, ChangeReceipt, GraphDelta, GraphSource, GraphStore, GraphTransaction,
+    RevisionDelta, StoreError,
 };
 
 impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
@@ -25,7 +26,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         if self.graph == after {
             return Ok(out);
         }
-        let revisions = crate::store::history::RevisionChanges::between(&self.graph, &after);
+        let revisions = RevisionDelta::between(&self.graph, &after);
         let index = GraphIndex::rebuild(&after);
         let before = std::mem::replace(&mut self.graph, after.clone());
         self.index = index;
@@ -115,7 +116,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         });
         let tx = &mut guard.0;
         let value = f(tx)?;
-        tx.prune_reparented(0);
+        tx.prune_reparented();
         tx.validate_summaries()?;
         let (delta, revisions) = GraphDelta::from_undo_ops(tx.graph(), &tx.ops, eq);
         // Taking the log disarms the guard, including for a net no-op.

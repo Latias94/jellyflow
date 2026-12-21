@@ -2,8 +2,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use jellyflow::{
     ApplyOutcome, CanvasEvent, CanvasInput, CanvasPoint, CanvasView, ChangeOrigin, EdgeId,
-    GraphChange, GraphCommandTarget, HostShortcut, KeyBinding, KeySample, LogicalKey,
-    ModifiersState, NodeId, PasteOutcome, Selection,
+    GraphChange, GraphCommandTarget, HostShortcut, KeyBinding, KeySample, LayoutSnapshot,
+    LogicalKey, ModifiersState, NodeId, PasteOutcome, Selection,
 };
 
 use rustc_hash::FxHashMap;
@@ -119,6 +119,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.is_text_editing() || sample.composing {
+            return false;
+        }
         let mut context = jellyflow::InputContext::default();
         context.has_keyboard_focus = true;
         context.has_text_selection = self.has_text_selection(window, cx);
@@ -191,7 +194,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let (_, consumed) =
             self.insert_from_clipboard(window, cx, clipboard.as_ref(), |source, request| {
                 if prefer_graph {
-                    source.paste_clipboard(CanvasPoint::new(24., 24.))
+                    source.paste_clipboard(jellyflow::DEFAULT_PASTE_OFFSET)
                 } else {
                     external = Some(request);
                     PasteOutcome::Unhandled
@@ -261,10 +264,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     /// Registers an inline editor after the host has opened it, or clears it when it closes.
     pub fn set_editing_node(&mut self, node: Option<NodeId>, cx: &mut Context<Self>) {
-        let mut engine = self.engine.borrow_mut();
-        let before = engine.editing_node();
-        engine.set_editing_node(node);
-        if engine.editing_node() != before {
+        let changed = {
+            let mut engine = self.engine.borrow_mut();
+            let before = engine.editing_node();
+            engine.set_editing_node(node);
+            engine.editing_node() != before
+        };
+        self.publish_pending_events(cx);
+        if changed {
             cx.notify();
         }
     }
@@ -276,6 +283,39 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     pub fn end_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_editing_node(None, cx);
         window.focus(&self.focus_handle, cx);
+    }
+
+    /// Captures layout geometry, including presented sizes and the source document identity.
+    #[must_use]
+    pub fn capture_layout_rect_snapshot(&self, cx: &App) -> LayoutSnapshot {
+        self.engine
+            .borrow()
+            .capture_layout_rect_snapshot(self.source.read(cx))
+    }
+
+    /// Animates from a captured layout to the current geometry and schedules the first tick.
+    pub fn animate_layout_from_rect_snapshot(
+        &mut self,
+        snapshot: &LayoutSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.with_engine_mut_and_tick(window, cx, |engine, source| {
+            engine.animate_layout_from_rect_snapshot(snapshot, source)
+        })
+    }
+
+    /// Animates newly visible nodes outward from the parent's current visual position.
+    pub fn spawn_layout_from(
+        &mut self,
+        parent: NodeId,
+        nodes: impl IntoIterator<Item = NodeId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_engine_mut_and_tick(window, cx, |engine, source| {
+            engine.spawn_layout_from(source, parent, nodes);
+        });
     }
 
     /// Set resting positions for a view-local fold or focus layout.
@@ -361,9 +401,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 compute(source, engine.view())?,
             )
         };
-        let mut engine = self.engine.borrow_mut();
         let outcome = self.source.update(cx, |source, cx| {
-            let outcome = engine.command(source, changes);
+            let outcome = self.engine.borrow_mut().command(source, changes);
             if matches!(outcome, ApplyOutcome::Applied(_)) {
                 cx.notify();
             }
@@ -371,8 +410,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         });
         match &outcome {
             ApplyOutcome::Applied(_) => {
-                engine.animate_layout_from_rect_snapshot(&before, self.source.read(cx));
-                drop(engine);
+                self.engine
+                    .borrow_mut()
+                    .animate_layout_from_rect_snapshot(&before, self.source.read(cx));
                 self.ensure_tick_scheduled(window, cx);
                 cx.emit(FlowCanvasEvent::GraphMutated);
                 cx.notify();
@@ -404,7 +444,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) {
         if !self.focus_handle.is_focused(window)
-            || self.editing_node().is_some()
+            || self.is_text_editing()
             || self.tool_mode() == jellyflow::ToolMode::Passthrough
         {
             cx.propagate();
@@ -466,12 +506,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(logical) = logical_key(&key.key) else {
+        let Some(mut sample) = key_sample_from_keystroke(key) else {
             return;
         };
+        sample.modifiers = convert_modifiers(key.modifiers, cx);
+        let logical = sample.key;
         // GPUI exposes character-input preference, but no marked range on key events.
         // Never turn a bubbling editor keystroke into a canvas command.
-        let sample = KeySample::new(logical, convert_modifiers(key.modifiers, cx))
+        let sample = sample
             .with_pressed(pressed)
             .with_repeat(repeat)
             .with_composing(prefer_character_input);
@@ -484,8 +526,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             {
                 return;
             }
-            if self.editing_node().is_some() {
-                if logical == LogicalKey::Escape {
+            if self.is_text_editing() {
+                if logical == LogicalKey::Escape && !self.is_external_text_editing() {
                     self.end_edit(window, cx);
                     cx.stop_propagation();
                 }
@@ -548,9 +590,11 @@ fn command_modifiers() -> ModifiersState {
     )
 }
 
-fn logical_key(key: &str) -> Option<LogicalKey> {
+/// Converts a native keystroke to a pressed sample with the build target's command modifier.
+#[must_use]
+pub fn key_sample_from_keystroke(keystroke: &Keystroke) -> Option<KeySample> {
     use LogicalKey as Key;
-    Some(match key {
+    let key = match keystroke.key.as_str() {
         "escape" => Key::Escape,
         "delete" => Key::Delete,
         "backspace" => Key::Backspace,
@@ -573,5 +617,20 @@ fn logical_key(key: &str) -> Option<LogicalKey> {
             }
             Key::Char(first)
         }
-    })
+    };
+    let modifiers = keystroke.modifiers;
+    Some(KeySample::new(
+        key,
+        ModifiersState::new(
+            modifiers.shift,
+            modifiers.alt,
+            modifiers.control,
+            modifiers.platform,
+            if cfg!(target_os = "macos") {
+                modifiers.platform
+            } else {
+                modifiers.control
+            },
+        ),
+    ))
 }

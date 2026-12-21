@@ -1,12 +1,13 @@
 use std::cell::RefCell;
+use std::ops::{Deref, DerefMut};
 
-use egui::{Color32, Pos2, Rect, Response, Role, Sense, Ui, Vec2, WidgetInfo};
+use egui::{Color32, Pos2, Rect, Response, Role, Sense, Ui, Vec2, WidgetInfo, vec2};
 use jellyflow::{
-    CanvasPaintLayer, CanvasPoint, CanvasRect, CanvasSize, CanvasView, DropCommitOutcome,
-    DropPreview, DropRequest, EdgeAnchor, EdgeId, EdgeKind, EdgeLabelItem, EdgeMarkerKind,
-    HandlePosition, HostPartId, MeasuredPort, MiniMapNodeRect, NodeEmphasis, NodeId,
-    NodeLayoutItem, NodeLod, PortId, PortMeasurement, StrokeCap, ViewEdgeId, ViewSize,
-    ViewportTransform,
+    CanvasPaintLayer, CanvasPoint, CanvasRect, CanvasSize, CanvasView, ConnectionPreview,
+    DropCommitOutcome, DropIntent, DropPreview, DropRequest, EdgeAnchor, EdgeId, EdgeKind,
+    EdgeLabelItem, EdgeMarkerKind, EdgeVisualRole, HandlePosition, HostPartId, MeasuredPort,
+    MiniMapNodeRect, MiniMapProjection, NodeEmphasis, NodeId, NodeLayoutItem, NodeLod, PortId,
+    PortMeasurement, StrokeCap, ViewEdgeId, ViewPoint, ViewRect, ViewSize, ViewportTransform,
 };
 use rustc_hash::FxHashMap;
 
@@ -17,7 +18,7 @@ use crate::paint::Projection;
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct CanvasPaintContext<'a> {
-    pub(crate) frame: Option<&'a jellyflow::FramePlan>,
+    pub(crate) frame: &'a jellyflow::FramePlan,
     pub(crate) hits: &'a RefCell<jellyflow::FrameHits>,
     pub(crate) clip: Rect,
     pub(crate) host_part_min_hit_size: Vec2,
@@ -36,19 +37,17 @@ impl CanvasPaintContext<'_> {
     /// Reuse the same ID across frames. The last registration of an ID wins.
     pub fn register_host_part(&self, id: HostPartId, rect: Rect) {
         let projection = self.projection();
-        let (bounds, min) = projection.hit_region(
+        let (_, hit) = projection.hit_region(
             projection.local_rect(rect),
             self.clip,
             self.host_part_min_hit_size,
         );
-        self.hits
-            .borrow_mut()
-            .push_host_part_with_min_hit(id, bounds, self.layer, min);
+        self.hits.borrow_mut().push_host_part(id, hit, self.layer);
     }
 
-    /// Final hulls are available on both layers painted after measurement.
+    /// Live hulls are available on all three layers after measurement.
     pub fn container_hull(&self, node: NodeId) -> Option<&jellyflow::RoundedHull> {
-        self.frame?.container_hull(node)
+        self.frame.container_hull(node)
     }
 
     /// Project world paths. Fill applies to convex contours. Stroke and dash lengths use screen points.
@@ -78,12 +77,38 @@ impl CanvasPaintContext<'_> {
         }
     }
 
+    /// Projects a world point into egui screen points.
     pub fn canvas_to_screen(&self, point: CanvasPoint) -> Option<Pos2> {
-        self.projection().canvas(point)
+        self.projection()
+            .canvas(point)
+            .filter(|point| point.is_finite())
     }
 
+    /// Converts an egui screen point to a world point using this frame's camera.
+    pub fn screen_to_canvas(&self, point: Pos2) -> Option<CanvasPoint> {
+        self.viewport
+            .canvas_point_at_screen(self.screen_to_view(point))
+    }
+
+    /// Converts a canvas-local view point to an egui screen point.
+    pub fn view_to_screen(&self, point: ViewPoint) -> Pos2 {
+        self.projection().screen(point)
+    }
+
+    /// Converts an egui screen point to a canvas-local view point.
+    pub fn screen_to_view(&self, point: Pos2) -> ViewPoint {
+        self.projection().local(point)
+    }
+
+    /// Projects a positive world rectangle into egui screen points without clipping.
     pub fn canvas_rect_to_screen(&self, rect: CanvasRect) -> Option<Rect> {
-        crate::paint::project_rect(self.projection(), rect)
+        let screen = self.view_rect_to_screen(rect.to_view_rect(self.viewport)?);
+        screen.is_finite().then_some(screen)
+    }
+
+    /// Converts a canvas-local view rectangle into egui screen points without clipping.
+    pub fn view_rect_to_screen(&self, rect: ViewRect) -> Rect {
+        self.projection().screen_rect(rect)
     }
 }
 
@@ -104,6 +129,12 @@ pub struct NodeRenderContext<'a> {
     pub(crate) is_dragged: bool,
     pub(crate) is_drag_root: bool,
     pub(crate) is_viewport_moving: bool,
+    pub(crate) is_zooming: bool,
+    pub(crate) is_panning: bool,
+    pub(crate) settled_zoom: f32,
+    pub(crate) selected_count: usize,
+    pub(crate) drop_intent: Option<DropIntent>,
+    pub(crate) active_connection: Option<&'a ConnectionPreview>,
     pub(crate) suppress_text: bool,
     pub(crate) ports: PortMeasurement,
     pub(crate) widgets: WidgetRegions,
@@ -113,6 +144,89 @@ pub struct NodeRenderContext<'a> {
 }
 
 impl NodeRenderContext<'_> {
+    pub const fn lod(&self) -> NodeLod {
+        self.item.lod
+    }
+
+    pub const fn is_zooming(&self) -> bool {
+        self.is_zooming
+    }
+
+    pub const fn is_panning(&self) -> bool {
+        self.is_panning
+    }
+
+    pub const fn settled_zoom(&self) -> f32 {
+        self.settled_zoom
+    }
+
+    pub fn zoom_scale_ratio(&self) -> f32 {
+        let ratio = self.zoom / self.settled_zoom;
+        if ratio.is_finite() && ratio > 0.0 {
+            ratio
+        } else {
+            1.0
+        }
+    }
+
+    pub const fn is_measuring_canonical(&self) -> bool {
+        self.item.accepts_canonical_measurement()
+    }
+
+    pub fn scale_px(&self, canvas_px: f32) -> f32 {
+        canvas_px * self.zoom
+    }
+
+    pub fn scale_clamped(&self, canvas_px: f32, min_px: f32, max_px: f32) -> f32 {
+        let minimum = min_px.max(0.0);
+        let maximum = max_px.max(minimum);
+        self.scale_px(canvas_px).max(minimum).min(maximum)
+    }
+
+    pub fn font_px(&self, base_pt: f32, min_px: f32, max_px: f32) -> f32 {
+        self.scale_clamped(base_pt, min_px, max_px)
+    }
+
+    pub fn quantized_zoom(&self, step: f32) -> f32 {
+        if step.is_finite() && step > 0.0 {
+            let quantized = (self.zoom / step).round() * step;
+            if quantized.is_finite() {
+                quantized.max(step)
+            } else {
+                self.zoom
+            }
+        } else {
+            self.zoom
+        }
+    }
+
+    pub fn fits_screen_px(&self, min_w: f32, min_h: f32) -> bool {
+        min_w.is_finite()
+            && min_h.is_finite()
+            && self.item.screen_size.width >= min_w
+            && self.item.screen_size.height >= min_h
+    }
+
+    pub const fn selected_count(&self) -> usize {
+        self.selected_count
+    }
+
+    pub const fn is_drop_target(&self) -> bool {
+        self.drop_intent.is_some()
+    }
+
+    pub const fn drop_intent(&self) -> Option<DropIntent> {
+        self.drop_intent
+    }
+
+    pub const fn active_connection(&self) -> Option<&ConnectionPreview> {
+        self.active_connection
+    }
+
+    pub const fn is_connecting(&self) -> bool {
+        self.active_connection.is_some()
+    }
+
     pub const fn id(&self) -> NodeId {
         self.item.id
     }
@@ -334,7 +448,7 @@ impl EdgeHalo {
         self
     }
 
-    pub const fn with_width_px(mut self, value: f32) -> Self {
+    pub const fn with_width(mut self, value: f32) -> Self {
         self.width_px = value;
         self
     }
@@ -343,9 +457,10 @@ impl EdgeHalo {
 /// Edge widths, taper endpoints, halo, backoffs and dashes use logical egui points.
 /// Shaft width scales with the square root of zoom. Marker geometry follows
 /// [jellyflow::marker_metrics] at the current zoom.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct EdgeStyle {
+    pub opacity: f32,
     /// Extra screen-space clearance around each painted label.
     pub label_knockout_padding_px: Option<f32>,
     pub color: Option<Color32>,
@@ -354,7 +469,7 @@ pub struct EdgeStyle {
     pub end_width: Option<f32>,
     /// Inherit the selection/hover glow, suppress it, or supply a custom halo.
     pub halo: Option<Option<EdgeHalo>>,
-    pub line_cap: Option<StrokeCap>,
+    pub cap: Option<StrokeCap>,
     pub source_marker: Option<EdgeMarkerKind>,
     pub target_marker: Option<EdgeMarkerKind>,
     pub marker_scale: Option<f32>,
@@ -371,7 +486,38 @@ pub struct EdgeStyle {
     pub speed: f32,
 }
 
+impl Default for EdgeStyle {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            label_knockout_padding_px: None,
+            color: None,
+            target_color: None,
+            width: None,
+            end_width: None,
+            halo: None,
+            cap: None,
+            source_marker: None,
+            target_marker: None,
+            marker_scale: None,
+            marker_color: None,
+            source_marker_color: None,
+            target_marker_color: None,
+            source_backoff_px: 0.0,
+            target_backoff_px: 0.0,
+            dash: None,
+            animated: false,
+            speed: 0.0,
+        }
+    }
+}
+
 impl EdgeStyle {
+    pub const fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
+
     /// Invalid padding disables label knockout.
     pub fn with_label_knockout(mut self, padding_px: f32) -> Self {
         self.label_knockout_padding_px =
@@ -399,8 +545,8 @@ impl EdgeStyle {
         self
     }
 
-    pub const fn with_line_cap(mut self, value: StrokeCap) -> Self {
-        self.line_cap = Some(value);
+    pub const fn with_cap(mut self, value: StrokeCap) -> Self {
+        self.cap = Some(value);
         self
     }
 
@@ -496,7 +642,7 @@ pub enum EdgeStyleTarget {
         hovered: bool,
         emphasis: NodeEmphasis,
     },
-    Wire {
+    ConnectionPreview {
         from_port: Option<PortId>,
         target_port: Option<PortId>,
         kind: EdgeKind,
@@ -553,10 +699,74 @@ impl MiniMapNodeStyle {
     }
 }
 
+/// Geometry shared by the native minimap and a host-painted overlay.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct MiniMapPaintContext {
+    pub projection: MiniMapProjection,
+    /// Minimap panel in egui screen points, before clipping to the parent UI.
+    pub panel_rect: Rect,
+    /// The projection is held fixed during a minimap drag.
+    pub frozen: bool,
+    canvas_origin: Pos2,
+}
+
+impl MiniMapPaintContext {
+    /// Creates a context using the egui screen position of the canvas's top-left corner.
+    pub fn new(projection: MiniMapProjection, canvas_origin: Pos2, frozen: bool) -> Self {
+        let rect = projection.panel_rect;
+        Self {
+            projection,
+            panel_rect: Rect::from_min_size(
+                canvas_origin + vec2(rect.origin.x, rect.origin.y),
+                vec2(rect.size.width, rect.size.height),
+            ),
+            frozen,
+            canvas_origin,
+        }
+    }
+
+    /// Projects a world point onto the minimap in egui screen points.
+    pub fn canvas_to_screen(&self, point: CanvasPoint) -> Option<Pos2> {
+        let point = self.view_to_screen(self.projection.canvas_to_minimap(point));
+        point.is_finite().then_some(point)
+    }
+
+    /// Projects a positive world rectangle onto the minimap, preserving its scaled extent.
+    pub fn canvas_rect_to_screen(&self, rect: CanvasRect) -> Option<Rect> {
+        if !rect.is_positive_finite() {
+            return None;
+        }
+        let view = ViewRect::new(
+            self.projection.canvas_to_minimap(rect.origin),
+            rect.size.to_view_size(self.projection.scale)?,
+        );
+        let screen = self.view_rect_to_screen(view);
+        (view.is_positive_finite() && screen.is_finite()).then_some(screen)
+    }
+
+    /// Converts a minimap projection point from canvas-local view space to egui screen points.
+    pub fn view_to_screen(&self, point: ViewPoint) -> Pos2 {
+        self.canvas_origin + vec2(point.x, point.y)
+    }
+
+    /// Converts a minimap projection rectangle from canvas-local view space to egui screen points.
+    pub fn view_rect_to_screen(&self, rect: ViewRect) -> Rect {
+        Rect::from_min_size(
+            self.view_to_screen(rect.origin),
+            vec2(rect.size.width, rect.size.height),
+        )
+    }
+}
+
 pub type MiniMapNodeTarget = MiniMapNodeRect;
 pub type NodeRenderer<'a, S> = dyn FnMut(&mut Ui, &S, &mut NodeRenderContext<'_>) + 'a;
 pub type EdgeStyleResolver<'a, S> = dyn FnMut(&S, EdgeStyleTarget) -> EdgeStyle + 'a;
+pub type EdgeVisualStyleResolver<'a, S> =
+    dyn FnMut(&S, EdgeStyleTarget, EdgeVisualRole) -> EdgeStyle + 'a;
 pub type MiniMapStyleResolver<'a, S> = dyn FnMut(&S, MiniMapNodeTarget) -> MiniMapNodeStyle + 'a;
+/// Draws between the minimap scene and its viewport lens, using the minimap's clip rectangle.
+pub type MiniMapOverlayPainter<'a, S> = dyn FnMut(&egui::Painter, &S, &MiniMapPaintContext) + 'a;
 pub type EdgeSpliceResolver<'a, S> =
     dyn FnMut(&S, EdgeId, NodeId) -> Option<(EdgeAnchor, EdgeAnchor)> + 'a;
 pub type DropHandler<'a, S> = dyn FnMut(&mut S, DropRequest) -> DropCommitOutcome + 'a;
@@ -564,15 +774,17 @@ pub type DragPreviewHandler<'a, S> = dyn FnMut(&S, &CanvasView, &DropPreview, &[
     + 'a;
 type OverlayRenderer<'a, S, T> = dyn FnMut(&mut Ui, &S, T) + 'a;
 
-/// Resolves a label's screen extent without mounting widgets. The initial rect
-/// is a zero-size rectangle at the projected anchor, before viewport clamping.
-pub type LabelSizeResolver<'a, S> = dyn FnMut(&egui::Painter, &S, &EdgeLabelContext) -> Vec2 + 'a;
+/// Resolves an overlay's extent in egui screen points without mounting widgets.
+pub type ScreenOverlaySizeResolver<'a, S, T> = dyn FnMut(&egui::Painter, &S, &T) -> Vec2 + 'a;
+
+/// Resolves the extent of an edge label from its text and projected anchor.
+pub type LabelSizeResolver<'a, S> = ScreenOverlaySizeResolver<'a, S, EdgeLabelContext>;
 
 /// An overlay's extent in unzoomed screen points and its renderer. The canvas
 /// positions and clips this box before invoking the renderer.
 pub struct ScreenOverlay<'a, S: ?Sized, T> {
-    pub(crate) size: Vec2,
-    pub(crate) size_resolver: Option<&'a mut LabelSizeResolver<'a, S>>,
+    size: Vec2,
+    size_resolver: Option<&'a mut ScreenOverlaySizeResolver<'a, S, T>>,
     pub(crate) render: &'a mut OverlayRenderer<'a, S, T>,
 }
 
@@ -584,19 +796,24 @@ impl<'a, S: ?Sized, T> ScreenOverlay<'a, S, T> {
             render,
         }
     }
-}
 
-impl<'a, S: ?Sized> ScreenOverlay<'a, S, EdgeLabelContext> {
-    /// Measure each label at the final zoom before running its UI exactly once.
+    /// Measure each overlay at the final zoom before mounting its UI. For label and chrome
+    /// contexts, `rect` starts as a zero-size rectangle at the projected anchor.
     pub fn with_size_resolver(
-        size_resolver: &'a mut LabelSizeResolver<'a, S>,
-        render: &'a mut OverlayRenderer<'a, S, EdgeLabelContext>,
+        size_resolver: &'a mut ScreenOverlaySizeResolver<'a, S, T>,
+        render: &'a mut OverlayRenderer<'a, S, T>,
     ) -> Self {
         Self {
             size: Vec2::ZERO,
             size_resolver: Some(size_resolver),
             render,
         }
+    }
+
+    pub(crate) fn measure(&mut self, painter: &egui::Painter, source: &S, context: &T) -> Vec2 {
+        self.size_resolver
+            .as_mut()
+            .map_or(self.size, |resolve| resolve(painter, source, context))
     }
 }
 
@@ -724,11 +941,10 @@ impl NodeAdornments<'_> {
         };
         let rect = self.projection.screen_rect(bounds);
         self.foreground.push(draw(rect));
-        let (bounds, min) = self
+        let (_, hit) = self
             .projection
             .hit_region(bounds, self.clip, self.min_hit_size);
-        self.hits
-            .push_adornment_with_min_hit(self.item.id, slot, bounds, min);
+        self.hits.push_adornment(self.item.id, slot, hit);
     }
 }
 
@@ -745,7 +961,7 @@ pub struct DropPreviewContext {
     pub label_rect: Option<Rect>,
 }
 
-/// Return true to replace the default drop indicator. Edge and label emphasis remain visible.
+/// Return true to replace all default drop overlay ink, including the label highlight.
 pub type DropPreviewPainter<'a, S> = dyn FnMut(&egui::Painter, &S, DropPreviewContext) -> bool + 'a;
 
 /// Borrowed callbacks for one `show` call. Drop handlers run synchronously before
@@ -756,6 +972,7 @@ pub struct FlowCanvasCallbacks<'a, S: ?Sized> {
     pub node_adornments: Option<&'a mut NodeAdornment<'a, S>>,
     pub paint_layer: Option<&'a mut CanvasLayerPainter<'a, S>>,
     pub edge_style: Option<&'a mut EdgeStyleResolver<'a, S>>,
+    pub edge_visual_style: Option<&'a mut EdgeVisualStyleResolver<'a, S>>,
     pub minimap_style: Option<&'a mut MiniMapStyleResolver<'a, S>>,
     pub drop_preview_painter: Option<&'a mut DropPreviewPainter<'a, S>>,
     pub edge_splice: Option<&'a mut EdgeSpliceResolver<'a, S>>,
@@ -776,6 +993,7 @@ impl<'a, S: ?Sized> FlowCanvasCallbacks<'a, S> {
             node_adornments: None,
             paint_layer: None,
             edge_style: None,
+            edge_visual_style: None,
             minimap_style: None,
             drop_preview_painter: None,
             edge_splice: None,
@@ -785,6 +1003,41 @@ impl<'a, S: ?Sized> FlowCanvasCallbacks<'a, S> {
             selection_overlay: None,
             node_hover_chrome: None,
             edge_hover_action: None,
+        }
+    }
+
+    /// Paints custom world content after the minimap scene and before its viewport lens.
+    pub fn with_minimap_overlay_painter(
+        self,
+        painter: impl FnMut(&egui::Painter, &S, &MiniMapPaintContext) + 'a,
+    ) -> FlowCanvasCallbacksWithMinimap<'a, S> {
+        FlowCanvasCallbacksWithMinimap {
+            callbacks: self,
+            overlay: Box::new(painter),
+        }
+    }
+
+    /// Installs the resolver receiving the core interaction role, taking precedence over edge_style.
+    pub fn with_edge_visual_style_resolver(
+        mut self,
+        resolver: &'a mut EdgeVisualStyleResolver<'a, S>,
+    ) -> Self {
+        self.edge_visual_style = Some(resolver);
+        self
+    }
+
+    pub(crate) fn resolve_edge_style(
+        &mut self,
+        source: &S,
+        target: EdgeStyleTarget,
+        role: EdgeVisualRole,
+    ) -> EdgeStyle {
+        if let Some(resolve) = self.edge_visual_style.as_mut() {
+            resolve(source, target, role)
+        } else {
+            self.edge_style
+                .as_mut()
+                .map_or_else(EdgeStyle::default, |resolve| resolve(source, target))
         }
     }
 
@@ -801,5 +1054,75 @@ impl<'a, S: ?Sized> FlowCanvasCallbacks<'a, S> {
     pub fn on_drag_preview(&mut self, preview: &'a mut DragPreviewHandler<'a, S>) -> &mut Self {
         self.on_drag_preview = Some(preview);
         self
+    }
+}
+
+/// Canvas callbacks with an owned minimap overlay painter.
+pub struct FlowCanvasCallbacksWithMinimap<'a, S: ?Sized> {
+    callbacks: FlowCanvasCallbacks<'a, S>,
+    overlay: Box<MiniMapOverlayPainter<'a, S>>,
+}
+
+impl<'a, S: ?Sized> FlowCanvasCallbacksWithMinimap<'a, S> {
+    pub fn on_paint_layer(&mut self, painter: &'a mut CanvasLayerPainter<'a, S>) -> &mut Self {
+        self.callbacks.on_paint_layer(painter);
+        self
+    }
+
+    pub fn on_drop_handler(&mut self, handler: &'a mut DropHandler<'a, S>) -> &mut Self {
+        self.callbacks.on_drop_handler(handler);
+        self
+    }
+
+    pub fn on_drag_preview(&mut self, preview: &'a mut DragPreviewHandler<'a, S>) -> &mut Self {
+        self.callbacks.on_drag_preview(preview);
+        self
+    }
+}
+
+impl<'a, S: ?Sized> Deref for FlowCanvasCallbacksWithMinimap<'a, S> {
+    type Target = FlowCanvasCallbacks<'a, S>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.callbacks
+    }
+}
+
+impl<S: ?Sized> DerefMut for FlowCanvasCallbacksWithMinimap<'_, S> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.callbacks
+    }
+}
+
+/// Callbacks usable with [`FlowCanvasState::show`](crate::FlowCanvasState::show).
+pub trait CanvasCallbacks<'a, S: ?Sized> {
+    /// Borrows the canvas callbacks and optional overlay for one frame.
+    fn parts(
+        &mut self,
+    ) -> (
+        &mut FlowCanvasCallbacks<'a, S>,
+        Option<&mut MiniMapOverlayPainter<'a, S>>,
+    );
+}
+
+impl<'a, S: ?Sized> CanvasCallbacks<'a, S> for FlowCanvasCallbacks<'a, S> {
+    fn parts(
+        &mut self,
+    ) -> (
+        &mut FlowCanvasCallbacks<'a, S>,
+        Option<&mut MiniMapOverlayPainter<'a, S>>,
+    ) {
+        (self, None)
+    }
+}
+
+impl<'a, S: ?Sized> CanvasCallbacks<'a, S> for FlowCanvasCallbacksWithMinimap<'a, S> {
+    fn parts(
+        &mut self,
+    ) -> (
+        &mut FlowCanvasCallbacks<'a, S>,
+        Option<&mut MiniMapOverlayPainter<'a, S>>,
+    ) {
+        (&mut self.callbacks, Some(self.overlay.as_mut()))
     }
 }

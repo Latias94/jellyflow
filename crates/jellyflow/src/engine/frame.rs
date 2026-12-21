@@ -329,7 +329,9 @@ impl CanvasEngine {
             viewport: self.view.viewport(),
             size: self.viewport_size,
             editing_node: self.editing_node(),
-            presentation_active: !self.controller.is_idle() || self.is_layout_animating(),
+            presentation_active: (!self.controller.is_idle()
+                && !self.controller.is_pending_edge_label())
+                || self.is_layout_animating(),
         }
     }
 
@@ -349,7 +351,9 @@ impl CanvasEngine {
         hits.validate_owners(frame);
         let lost_press = match self.pointer {
             Some(HeldPointer::Adornment { node, slot, .. }) => !hits.has_adornment(node, slot),
-            Some(HeldPointer::Click { part, start, .. }) => !hits.retains_part(part, start),
+            Some(HeldPointer::Click { part, start, .. }) => {
+                !self.controller.is_dragging_edge_label() && !hits.retains_part(part, start)
+            }
             _ => false,
         };
         let lost_hover = self.last_sample.is_some_and(|(sample, _)| {
@@ -509,10 +513,13 @@ impl CanvasEngine {
         let minimap = self.resolve_minimap_panel(self.viewport_size, ctx.minimap_rect);
         let part = if ctx.over_occluder || self.occluded(pos) {
             CanvasPart::Occluder
+        } else if let Some(overlay) = ctx
+            .over_overlay
+            .or_else(|| plan.overlay_at(pos).map(|(id, _)| id))
+        {
+            CanvasPart::Overlay(overlay)
         } else if minimap.is_some_and(|rect| rect.contains_point(pos)) {
             CanvasPart::MiniMap
-        } else if let Some(overlay) = ctx.over_overlay {
-            CanvasPart::Overlay(overlay)
         } else {
             plan.pick_with_minimap(&self.view, source, pos, false).part
         };

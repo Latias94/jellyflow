@@ -1,5 +1,5 @@
 use super::*;
-use jellyflow_layout::{ContainerFitMode, ContainerFitOptions};
+use jellyflow_layout::{ContainerFitMode, ContainerFitOptions, GroupPadding, LayoutError};
 
 fn placed(i: u64, parent: u64, x: f32, y: f32) -> Node {
     let mut n = card(i, parent, Auto);
@@ -34,6 +34,473 @@ fn commit(
         cmd,
         |_| card(9999, 0, Auto),
     )
+}
+
+fn tight_fit() -> ContainerFitOptions {
+    ContainerFitOptions::new(ContainerFitMode::Tight, GroupPadding::new(0., 0., 0., 0.))
+}
+
+fn external_container_drop(
+    store: &mut GraphStore,
+    policy: &MindmapPolicy,
+    release: Option<CanvasPoint>,
+    node: Node,
+) -> DropCommitOutcome {
+    let mut drop = request(&[], DropIntent::InsideContainer { container: id(1) });
+    drop.external_payload_id = Some("external".into());
+    drop.drop_canvas_pos = release;
+    drop.default_batch = drop
+        .default_batch
+        .with_expected_geometry_rev(store.revisions().geometry);
+    let command = Cmd::Drop(drop.clone());
+    assert_eq!(
+        serde_json::from_value::<Cmd>(serde_json::to_value(&command).unwrap()).unwrap(),
+        command
+    );
+    handle_mindmap_drop(
+        store,
+        policy,
+        &LayoutGeometry::default(),
+        &mut LayoutScratch::default(),
+        drop,
+        |_, _| unreachable!(),
+        |_| Some(node),
+    )
+}
+
+#[test]
+fn external_container_release_places_and_clamps_the_card_anchor() {
+    let rect = CanvasRect::new(CanvasPoint::new(200., 100.), CanvasSize::new(300., 240.));
+    let g = graph([Node::container_frame("frame", rect, ()).with_id(id(1))]);
+    let mut policy = right();
+    policy.container_fit = Some(tight_fit().with_pinned_containers([id(1)]));
+    for (release, expected) in [
+        (Some((375., 250.)), (375., 250.)),
+        (Some((490., 330.)), (450., 280.)),
+        (Some((210., 102.)), (250., 120.)),
+        (Some((501., 101.)), (350., 200.)),
+        (None, (350., 200.)),
+    ] {
+        let mut store = GraphStore::new(g.clone());
+        let node = placed(2, 0, 220., 110.).with_origin((0.5, 0.25));
+        let result = external_container_drop(
+            &mut store,
+            &policy,
+            release.map(|(x, y)| CanvasPoint::new(x, y)),
+            node,
+        );
+        assert!(matches!(
+            result,
+            DropCommitOutcome::Committed {
+                semantic_completed: true,
+                ..
+            }
+        ));
+        assert_eq!(pos(&store, 2), CanvasPoint::new(expected.0, expected.1));
+        let placed = store.node(id(2)).unwrap();
+        assert_eq!(placed.container, Some(id(1)));
+        assert!(rect.contains_rect(placed.bounds_checked(policy.default_card_size).unwrap()));
+        undo(&mut store, &g);
+    }
+}
+
+#[test]
+fn external_container_extent_checks_see_final_fits_and_roll_back_failures() {
+    let rect = CanvasRect::new(CanvasPoint::new(200., 100.), CanvasSize::new(300., 240.));
+    let g = graph([Node::container_frame("frame", rect, ()).with_id(id(1))]);
+    let release = CanvasPoint::new(240., 140.);
+    for (pinned, extent, width) in [
+        (true, NodeExtent::Unbounded, 301.),
+        (true, NodeExtent::Container, 301.),
+        (
+            false,
+            NodeExtent::Rect(CanvasRect::new(release, CanvasSize::new(99., 80.))),
+            100.,
+        ),
+    ] {
+        let mut store = GraphStore::new(g.clone());
+        let revisions = store.revisions();
+        let mut policy = right();
+        policy.container_fit = Some(tight_fit().with_pinned_containers(pinned.then_some(id(1))));
+        // The factory can set membership itself, so no SetContainer change is required.
+        let mut node = placed(2, 0, 0., 0.)
+            .with_fixed_size(CanvasSize::new(width, 80.))
+            .with_container(id(1));
+        node.extent = extent;
+        let result = external_container_drop(&mut store, &policy, Some(release), node);
+        assert!(
+            matches!(result, DropCommitOutcome::Rejected(CommitError::Validation(ref message))
+            if message == "layout exceeds node extent"),
+            "{result:?}"
+        );
+        assert_eq!(store.graph(), &g);
+        assert_eq!(store.revisions(), revisions);
+        assert!(!store.can_undo());
+    }
+
+    let mut store = GraphStore::new(g.clone());
+    let mut node = placed(2, 0, 0., 0.).with_fixed_size(CanvasSize::new(350., 80.));
+    node.extent = NodeExtent::Container;
+    let result = external_container_drop(&mut store, &right(), Some(release), node);
+    assert!(matches!(result, DropCommitOutcome::Committed { .. }));
+    let bounds = |id| {
+        store
+            .node(id)
+            .unwrap()
+            .bounds_checked(right().default_card_size)
+            .unwrap()
+    };
+    assert!(bounds(id(1)).contains_rect(bounds(id(2))));
+    assert!(bounds(id(1)).size.width > rect.size.width);
+    undo(&mut store, &g);
+}
+
+#[test]
+fn collapsed_member_overflow_rejects_a_layout_before_topology_commits() {
+    let frame = placed(2, 1, -1.0e38, 0.)
+        .with_is_container(true)
+        .with_collapsed(true)
+        .with_container_collapsed(true);
+    let member = placed(3, 0, 3.0e38, 0.).with_container(id(2));
+    let before = graph([placed(1, 0, 0., 0.), frame, member, placed(4, 2, 0., 0.)]);
+    let mut store = GraphStore::new(before.clone());
+    let rev = store.revisions();
+    let command = Cmd::InsertChild {
+        parent: id(1),
+        new_node: spec(5),
+        side: None,
+    };
+    assert!(matches!(
+        commit(&mut store, &right(), &command),
+        Err(MindmapError::Layout(LayoutError::InvalidGeometry))
+    ));
+    assert_eq!(store.graph(), &before);
+    assert_eq!(store.revisions(), rev);
+    assert!(!store.can_undo());
+
+    let mut view = CanvasView::default();
+    view.sync_graph(&store);
+    assert_eq!(
+        compact_view_for_fold(
+            &store,
+            &view,
+            &right(),
+            id(1),
+            &mut LayoutScratch::default()
+        ),
+        Err(MindmapError::Layout(LayoutError::InvalidGeometry)),
+    );
+}
+
+#[test]
+fn local_slack_first_still_runs_with_a_container_fit_policy() {
+    let g = graph([
+        placed(1, 0, 0., 0.),
+        placed(2, 1, 180., 0.),
+        placed(3, 1, 180., 300.),
+    ]);
+    let mut store = GraphStore::new(g.clone());
+    let mut policy = right().with_reflow(ReflowPolicy::LocalSlackFirst);
+    policy.container_fit = Some(tight_fit());
+    let insertion = Cmd::InsertSibling {
+        anchor: id(2),
+        position: SiblingPosition::After,
+        new_node: spec(4),
+        side: None,
+    };
+    let (plan, _) = commit(&mut store, &policy, &insertion).unwrap();
+    assert!(plan.used_local_slack);
+    assert_eq!(pos(&store, 2), g.nodes[&id(2)].pos);
+    assert_eq!(pos(&store, 3), g.nodes[&id(3)].pos);
+    assert_eq!(children(&store, 1), [id(2), id(4), id(3)]);
+    undo(&mut store, &g);
+}
+
+#[test]
+fn container_drops_refit_vacated_and_destination_ancestor_chains() {
+    let frame = |i, x| {
+        placed(i, 0, x, 0.)
+            .with_is_container(true)
+            .with_fixed_size(CanvasSize::new(800., 500.))
+    };
+    let mut policy = right();
+    policy.container_fit = Some(tight_fit());
+    for external in [false, true] {
+        let g = graph([
+            frame(10, 0.),
+            frame(11, 0.).with_container(id(10)),
+            frame(20, 400.),
+            frame(21, 400.).with_container(id(20)),
+            placed(1, 0, 50., 50.).with_container(id(11)),
+            placed(2, 0, 500., 320.).with_container(id(11)),
+            placed(3, 0, 800., 45.).with_container(id(21)),
+        ]);
+        let mut store = GraphStore::new(g.clone());
+        let mut drop = request(&[2], DropIntent::InsideContainer { container: id(21) });
+        if external {
+            drop.external_payload_id = Some("external".into());
+        } else {
+            drop.default_batch = ChangeBatch::new(vec![GraphChange::SetContainer {
+                node: id(2),
+                container: Some(id(21)),
+            }]);
+        }
+        let (plan, _) = commit(&mut store, &policy, &Cmd::Drop(drop)).unwrap();
+        assert_eq!(store.node(id(2)).unwrap().container, Some(id(21)));
+        assert_eq!(plan.affected_roots.is_empty(), external);
+        let bounds = |i| {
+            store
+                .node(id(i))
+                .unwrap()
+                .bounds_checked(policy.default_card_size)
+                .unwrap()
+        };
+        for frame in [10, 11] {
+            assert_eq!(bounds(frame), bounds(1));
+        }
+        for frame in [20, 21] {
+            assert_eq!(bounds(frame), bounds(2).union(bounds(3)).unwrap());
+        }
+        for frame in [10, 11, 20, 21] {
+            assert_eq!(
+                plan.changes
+                    .iter()
+                    .filter(|change| matches!(change,
+                        GraphChange::ResizeNode { node, .. } if *node == id(frame)
+                    ))
+                    .count(),
+                1
+            );
+        }
+        undo(&mut store, &g);
+    }
+}
+
+#[test]
+fn tight_fit_retains_the_size_and_position_of_a_newly_empty_frame() {
+    let old = placed(10, 0, 25., 40.)
+        .with_is_container(true)
+        .with_fixed_size(CanvasSize::new(700., 500.));
+    let g = graph([
+        old.clone(),
+        placed(11, 0, 700., 0.).with_is_container(true),
+        placed(1, 0, 100., 100.).with_container(old.id),
+    ]);
+    let mut store = GraphStore::new(g);
+    let mut policy = right();
+    policy.container_fit = Some(tight_fit());
+    let mut drop = request(&[1], DropIntent::InsideContainer { container: id(11) });
+    drop.external_payload_id = Some("external".into());
+    let (plan, _) = commit(&mut store, &policy, &Cmd::Drop(drop)).unwrap();
+    assert_eq!(store.graph().nodes[&old.id], old);
+    assert_eq!(store.node(id(1)).unwrap().container, Some(id(11)));
+    assert!(plan.affected_roots.is_empty());
+    assert_eq!(
+        store.node(id(11)).unwrap().sizing,
+        store.node(id(1)).unwrap().sizing
+    );
+}
+
+#[test]
+fn insertion_and_wrapping_avoid_visible_collapsed_headers_only() {
+    let mut policy = right().with_reflow(ReflowPolicy::LocalSlackFirst);
+    policy.spacing.ranksep = 80.;
+    for wrapping in [false, true] {
+        let baseline = graph([placed(1, 0, 0., 0.), placed(2, 1, 180., 0.)]);
+        let (command, new) = if wrapping {
+            (wrap(&[2]), id(10000))
+        } else {
+            (
+                Cmd::InsertSibling {
+                    anchor: id(2),
+                    position: SiblingPosition::After,
+                    new_node: spec(3),
+                    side: None,
+                },
+                id(3),
+            )
+        };
+        let plan = |source: &dyn GraphSource, geometry: &LayoutGeometry| {
+            plan_mindmap_command(
+                source,
+                &policy,
+                geometry,
+                &mut LayoutScratch::default(),
+                &command,
+            )
+            .unwrap()
+        };
+        let initial = plan(&baseline, &LayoutGeometry::default()).preview_positions[&new];
+        for (container, folded, hidden) in [
+            (true, false, false),
+            (true, true, true),
+            (false, false, true),
+            (true, true, false),
+        ] {
+            let expanded = CanvasSize::new(100., 220.);
+            let expanded_anchor = initial + CanvasPoint::new(50., 110.);
+            let mut g = baseline.clone();
+            let obstacle = g.add_node(
+                placed(9, 0, expanded_anchor.x, expanded_anchor.y)
+                    .with_origin((0.5, 0.5))
+                    .with_is_container(container)
+                    .with_fixed_size(expanded),
+            );
+            let store = GraphStore::new(g);
+            let mut view = CanvasView::new();
+            view.sync_graph(&store);
+            if folded {
+                assert!(view.set_view_container_collapsed(&store, obstacle, Some(true)));
+                assert!(view.set_collapsed_container_size(
+                    &store,
+                    obstacle,
+                    Some(CanvasSize::new(100., 24.))
+                ));
+            }
+            if hidden {
+                assert!(view.set_view_node_hidden(&store, obstacle, true));
+            }
+            let result = plan(&store, &LayoutGeometry::from_view(&store, &view));
+            assert_eq!(result.preview_positions.get(&obstacle), None);
+            let actual = result.preview_positions[&new];
+            if folded && !hidden {
+                let header = view.node_rect(&store, obstacle).unwrap();
+                let rect = CanvasRect::new(actual, spec(100).size_hint);
+                assert_ne!(actual, initial);
+                assert!(!rect.intersects(header), "{rect:?} overlaps {header:?}");
+            } else {
+                assert_eq!(actual, initial);
+            }
+        }
+    }
+}
+
+#[test]
+fn root_drop_positions_skip_view_hidden_cards_and_expanded_frames() {
+    let mut store = GraphStore::new(graph([
+        placed(1, 0, 50., 180.)
+            .with_origin((0.5, 0.5))
+            .with_is_container(true)
+            .with_fixed_size(CanvasSize::new(100., 200.)),
+        placed(2, 0, 0., 60.).with_fixed_size(CanvasSize::new(100., 600.)),
+    ]));
+    let preview = DropPreview::new(
+        DropIntent::InsertSibling {
+            parent: None,
+            sibling_order: 0,
+            before_node: None,
+            after_node: None,
+            side: None,
+            indicator_start: CanvasPoint::new(0., 60.),
+            indicator_end: CanvasPoint::new(100., 60.),
+        },
+        None,
+        None,
+    );
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    assert!(view.set_view_node_hidden(&store, id(2), true));
+    let drop_position = |store: &GraphStore, view: &CanvasView| {
+        let size = spec(3).size_hint;
+        root_drop_position(
+            store,
+            &preview,
+            &LayoutGeometry::from_view(store, view),
+            size,
+            size,
+            5.,
+        )
+        .unwrap()
+    };
+    assert_eq!(drop_position(&store, &view), CanvasPoint::new(0., 65.));
+    store
+        .apply_changes(&[GraphChange::SetContainerCollapsed {
+            node: id(1),
+            collapsed: true,
+        }])
+        .unwrap();
+    view.sync_graph(&store);
+    assert!(view.set_collapsed_container_size(&store, id(1), Some(CanvasSize::new(100., 32.))));
+    assert_eq!(drop_position(&store, &view), CanvasPoint::new(0., 117.));
+}
+
+#[test]
+fn root_drop_positions_skip_document_folded_descendants() {
+    let mut store = GraphStore::new(graph([
+        placed(1, 0, 0., 0.)
+            .with_is_container(true)
+            .with_fixed_size(CanvasSize::new(180., 260.))
+            .with_container_collapsed(true),
+        placed(2, 0, 0., 50.)
+            .with_is_container(true)
+            .with_fixed_size(CanvasSize::new(150., 180.))
+            .with_container(id(1)),
+        placed(3, 0, 0., 60.).with_container(id(2)),
+    ]));
+    let preview = DropPreview::new(
+        DropIntent::InsertSibling {
+            parent: None,
+            sibling_order: 0,
+            before_node: None,
+            after_node: None,
+            side: None,
+            indicator_start: CanvasPoint::new(0., 60.),
+            indicator_end: CanvasPoint::new(100., 60.),
+        },
+        None,
+        None,
+    );
+    let drop_position = |store: &GraphStore| {
+        let size = spec(4).size_hint;
+        root_drop_position(store, &preview, &LayoutGeometry::default(), size, size, 5.)
+    };
+    assert_eq!(drop_position(&store), Some(CanvasPoint::new(0., 65.)));
+    store.set_container_collapsed(id(1), false).unwrap();
+    assert_eq!(drop_position(&store), Some(CanvasPoint::new(0., 145.)));
+}
+
+#[test]
+fn wrap_clearance_uses_the_expanded_top_left_of_a_folded_branch_frame() {
+    let mut policy = right();
+    policy.spacing.nodesep = 0.;
+    let folded = placed(2, 1, 400., 200.)
+        .with_origin((0.5, 0.5))
+        .with_is_container(true)
+        .with_container_collapsed(true)
+        .with_fixed_size(CanvasSize::new(120., 400.));
+    let base = graph([
+        placed(1, 0, 160., 0.).with_fixed_size(CanvasSize::new(100., 16.)),
+        folded,
+    ]);
+    let mut parent = PendingNodeSpec::new(id(10000), CanvasSize::new(100., 16.));
+    parent.sizing = NodeSizing::fixed_size(parent.size_hint);
+    let command = Cmd::WrapSelection {
+        targets: vec![id(1)],
+        parent,
+        side: None,
+    };
+    let header = |store: &GraphStore| {
+        let mut view = CanvasView::new();
+        view.sync_graph(store);
+        view.node_rect(store, id(2)).unwrap()
+    };
+    let mut baseline = GraphStore::new(base.clone());
+    commit(&mut baseline, &policy, &command).unwrap();
+    let baseline_header = header(&baseline);
+
+    for (offset, blocks_header) in [(0., true), (178., false)] {
+        let origin = baseline_header.origin + CanvasPoint::new(0., offset);
+        let size = CanvasSize::new(100., 5.);
+        let mut graph = base.clone();
+        graph.add_node(placed(3, 0, origin.x, origin.y).with_fixed_size(size));
+        let mut store = GraphStore::new(graph);
+        commit(&mut store, &policy, &command).unwrap();
+        let rect = header(&store);
+        assert_eq!(rect != baseline_header, blocks_header);
+        let obstacle = CanvasRect::new(origin, size);
+        assert!(rect.bottom() <= obstacle.top() || rect.top() >= obstacle.bottom());
+        assert_eq!(pos(&store, 3), origin);
+    }
 }
 
 #[test]
