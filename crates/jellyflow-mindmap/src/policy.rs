@@ -5,59 +5,75 @@ use serde::{Deserialize, Serialize};
 /// Placement algorithm shared by document edits and view-local compaction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
-pub enum MindmapLayoutStrategy {
+pub enum MindmapLayout {
     #[default]
-    Tree,
+    Bilateral,
+    Right,
+    Left,
+    TopDown,
+    BottomUp,
+    IndentOutline,
     Radial(RadialOptions),
 }
 
-/// Which world position to preserve for an edit without an explicit anchor.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum EditAnchorMode {
-    /// Preserve the root and let the initiating view compensate for the reported shift.
-    #[default]
-    KeepRootFixed,
-    /// Preserve the first node in the size-change command.
-    KeepEditedNodeFixed,
+impl MindmapLayout {
+    pub const fn branch_layout_mode(self) -> BranchLayoutMode {
+        match self {
+            Self::Bilateral => BranchLayoutMode::Bilateral,
+            Self::Right => BranchLayoutMode::Right,
+            Self::Left => BranchLayoutMode::Left,
+            Self::TopDown => BranchLayoutMode::TopDown,
+            Self::BottomUp => BranchLayoutMode::BottomUp,
+            Self::IndentOutline => BranchLayoutMode::IndentOutline,
+            Self::Radial(_) => BranchLayoutMode::Radial,
+        }
+    }
+
+    pub const fn is_radial(self) -> bool {
+        matches!(self, Self::Radial(_))
+    }
+
+    pub const fn radial_options(self) -> Option<RadialOptions> {
+        match self {
+            Self::Radial(options) => Some(options),
+            _ => None,
+        }
+    }
+
+    pub fn from_branch_mode(mode: BranchLayoutMode) -> Self {
+        match mode {
+            BranchLayoutMode::Bilateral => Self::Bilateral,
+            BranchLayoutMode::Right => Self::Right,
+            BranchLayoutMode::Left => Self::Left,
+            BranchLayoutMode::TopDown => Self::TopDown,
+            BranchLayoutMode::BottomUp => Self::BottomUp,
+            BranchLayoutMode::IndentOutline => Self::IndentOutline,
+            BranchLayoutMode::Radial => Self::Radial(RadialOptions::default()),
+            _ => Self::Right,
+        }
+    }
 }
 
-/// Which canvas position automatic reflow preserves. Explicit tidy commands
-/// always use the full, root-preserving layout.
+/// Anchor and solve scope for automatic reflow. Explicit tidy commands always
+/// use the full, root-preserving layout.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
-pub enum ReflowAnchorPolicy {
-    /// Honor the command anchor and the legacy [EditAnchorMode].
+pub enum ReflowPolicy {
+    /// Keep each affected tree root fixed (or honor an explicit per-command anchor on resize) and solve the full tree.
     #[default]
-    Auto,
-    /// Keep each affected root fixed, even for an explicitly anchored resize.
     KeepRoot,
-    /// Pin the command's focal node, falling back to the first resized card.
+    /// Pin the edited/focal node and solve the full tree around it.
     KeepEditedNode,
-    /// Pin the focal node and consume sibling slack on eligible single-card resizes and inserts.
+    /// Pin the edited/focal node and absorb local sibling slack on eligible single-card inserts/resizes before falling back to a full tree solve.
     LocalSlackFirst,
-}
-
-/// Scope override for hosts that temporarily need a full layout with the same anchor.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum ReflowScopePolicy {
-    /// Allow the selected [ReflowAnchorPolicy] to choose the scope.
-    #[default]
-    Auto,
-    /// Always solve each affected tree in full.
-    FullTree,
 }
 
 /// Stateless editor defaults. Authored choices belong to the graph's nodes.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct MindmapPolicy {
-    pub default_layout: BranchLayoutMode,
-    pub layout_strategy: MindmapLayoutStrategy,
-    pub edit_anchor_mode: EditAnchorMode,
-    pub reflow_anchor: ReflowAnchorPolicy,
-    pub reflow_scope: ReflowScopePolicy,
+    pub layout: MindmapLayout,
+    pub reflow: ReflowPolicy,
     pub spacing: LayoutSpacing,
     pub default_card_size: CanvasSize,
     pub blank_drag: BlankDragBehavior,
@@ -68,18 +84,15 @@ pub struct MindmapPolicy {
 impl MindmapPolicy {
     /// Synchronizes a [`jellyflow::CanvasProfile`]'s branch drop orientation with this policy.
     pub fn sync_profile(&self, profile: &mut jellyflow::CanvasProfile) {
-        profile.drop.orientation = self.default_layout;
+        profile.drop.orientation = self.layout.branch_layout_mode();
     }
 }
 
 impl Default for MindmapPolicy {
     fn default() -> Self {
         Self {
-            default_layout: BranchLayoutMode::Bilateral,
-            layout_strategy: MindmapLayoutStrategy::Tree,
-            edit_anchor_mode: EditAnchorMode::default(),
-            reflow_anchor: ReflowAnchorPolicy::Auto,
-            reflow_scope: ReflowScopePolicy::Auto,
+            layout: MindmapLayout::default(),
+            reflow: ReflowPolicy::default(),
             spacing: LayoutSpacing {
                 nodesep: 34.,
                 ranksep: 86.,
@@ -95,23 +108,14 @@ impl Default for MindmapPolicy {
 }
 impl MindmapPolicy {
     #[must_use]
-    pub fn with_reflow_anchor(mut self, anchor: ReflowAnchorPolicy) -> Self {
-        self.reflow_anchor = anchor;
+    pub const fn with_reflow(mut self, reflow: ReflowPolicy) -> Self {
+        self.reflow = reflow;
         self
     }
 
     #[must_use]
-    pub fn with_reflow_scope(mut self, scope: ReflowScopePolicy) -> Self {
-        self.reflow_scope = scope;
-        self
-    }
-
-    #[must_use]
-    pub fn with_layout_strategy(mut self, strategy: MindmapLayoutStrategy) -> Self {
-        if matches!(strategy, MindmapLayoutStrategy::Radial(_)) {
-            self.default_layout = BranchLayoutMode::Radial;
-        }
-        self.layout_strategy = strategy;
+    pub fn with_layout(mut self, layout: MindmapLayout) -> Self {
+        self.layout = layout;
         self
     }
 }

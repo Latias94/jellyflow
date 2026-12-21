@@ -31,13 +31,10 @@ fn setup() -> (GraphStore, [NodeId; 3]) {
 
 #[test]
 fn edit_stability_tracks_the_committed_card_in_world_and_view_coordinates() {
-    for mode in [
-        EditAnchorMode::KeepRootFixed,
-        EditAnchorMode::KeepEditedNodeFixed,
-    ] {
+    for mode in [ReflowPolicy::KeepRoot, ReflowPolicy::KeepEditedNode] {
         let (mut store, [root, edited, sibling]) = setup();
         let mut policy = MindmapPolicy::default();
-        policy.edit_anchor_mode = mode;
+        policy.reflow = mode;
         let mut geometry = LayoutGeometry::default();
         geometry
             .node_sizes
@@ -73,7 +70,7 @@ fn edit_stability_tracks_the_committed_card_in_world_and_view_coordinates() {
             before.iter().zip(&after).filter(|(a, b)| a != b).count()
         );
         assert!(plan.displaced_nodes > 0);
-        if mode == EditAnchorMode::KeepRootFixed {
+        if mode == ReflowPolicy::KeepRoot {
             assert_eq!(before[0], after[0]);
             assert_ne!(plan.anchor_world_delta.y, 0.);
             assert!(
@@ -95,7 +92,7 @@ fn edit_stability_tracks_the_committed_card_in_world_and_view_coordinates() {
 fn explicit_anchor_wins_and_insertions_exclude_new_nodes_from_displacement() {
     let (store, [root, first, second]) = setup();
     let mut policy = MindmapPolicy::default();
-    policy.edit_anchor_mode = EditAnchorMode::KeepEditedNodeFixed;
+    policy.reflow = ReflowPolicy::KeepEditedNode;
     let mut geometry = LayoutGeometry::default();
     geometry
         .node_sizes

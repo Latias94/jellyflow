@@ -316,8 +316,7 @@ fn connector_override_and_reset_preserve_positions() {
 #[test]
 fn radial_summary_occupies_an_outer_ring() {
     let mut store = GraphStore::new(summarized());
-    let policy = MindmapPolicy::default()
-        .with_layout_strategy(MindmapLayoutStrategy::Radial(Default::default()));
+    let policy = MindmapPolicy::default().with_layout(MindmapLayout::Radial(Default::default()));
     let plan = plan_mindmap_command(
         &store,
         &policy,

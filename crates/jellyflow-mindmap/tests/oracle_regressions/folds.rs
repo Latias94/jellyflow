@@ -48,6 +48,57 @@ fn revealing_a_visible_node_preserves_the_pending_mount() {
 }
 
 #[test]
+fn no_op_compacted_peeks_and_reveals_publish_pending_measurements() {
+    let store = GraphStore::new(graph([card(1, 0, Auto).with_sizing(NodeSizing::default())]));
+    let measured = CanvasSize::new(235., 97.);
+    for peek in [false, true] {
+        for preserve in [false, true] {
+            let mut engine = CanvasEngine::default();
+            let mount = engine.begin_frame(&store, ViewSize::new(800., 600.));
+            let compaction = CompactionOptions::new(false).with_preserve_measured_roots(preserve);
+            let result = if peek {
+                begin_peek_reveal_compacted(
+                    &store,
+                    &mut engine,
+                    &MindmapPolicy::default(),
+                    &mut LayoutScratch::default(),
+                    RevealTarget::Node(id(1)),
+                    RevealOptions::default(),
+                    compaction,
+                    None,
+                )
+            } else {
+                reveal_node_compacted_with_options(
+                    &store,
+                    &mut engine,
+                    &MindmapPolicy::default(),
+                    &mut LayoutScratch::default(),
+                    id(1),
+                    RevealOptions::default(),
+                    compaction,
+                    None,
+                )
+            };
+            let (plan, _) = result.unwrap().unwrap();
+            assert_eq!(plan.outcome, RevealOutcome::Unchanged);
+            let mut frame = engine.finish_frame(
+                &store,
+                mount,
+                [NodeMeasurement::new(
+                    id(1),
+                    measured,
+                    PortMeasurement::Empty,
+                )],
+            );
+            assert!(frame.geometry_measured, "peek={peek}, preserve={preserve}");
+            assert_eq!(engine.view().node_size(id(1)), Some(measured));
+            assert!(engine.publish_frame_hits(&mut frame, FrameHits::default()));
+            assert_eq!(engine.is_peek_reveal_active(), peek);
+        }
+    }
+}
+
+#[test]
 fn sync_tracks_only_active_roots_and_reports_even_stationary_maps() {
     let s = forest();
     let mut engine = CanvasEngine::default();

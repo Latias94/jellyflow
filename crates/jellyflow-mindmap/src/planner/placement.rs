@@ -1,8 +1,5 @@
 use super::{Change, Command, Draft, Error, Result, wrap};
-use crate::{
-    EditAnchorMode, MindmapPlan, MindmapPolicy, ReflowAnchorPolicy, ReflowScopePolicy,
-    ordering::facts, queries::solve,
-};
+use crate::{MindmapPlan, MindmapPolicy, ReflowPolicy, ordering::facts, queries::solve};
 use jellyflow::{
     BranchAxis, CanvasPoint, CanvasRect, DropIntent, GraphSource, NodeExtent, NodeId, StoreError,
     node_bounds_checked,
@@ -88,27 +85,19 @@ pub(crate) fn finish_layout(
     for p in &plan.create_nodes {
         sizes.node_sizes.insert(p.spec.id, p.spec.size_hint);
     }
-    let local = if policy.reflow_anchor == ReflowAnchorPolicy::LocalSlackFirst
-        && policy.reflow_scope == ReflowScopePolicy::Auto
-        && let [root] = plan.affected_roots.as_slice()
+    let local = if let [root] = plan.affected_roots.as_slice()
         && let Some(anchor) = plan.anchor_node
     {
         crate::local_reflow::placements(source, policy, &sizes, *root, anchor, command)
     } else {
         None
     };
-    let anchor = match policy.reflow_anchor {
-        ReflowAnchorPolicy::Auto => match command {
-            Command::ReflowOnSizeChange { anchor, .. } => match policy.edit_anchor_mode {
-                EditAnchorMode::KeepRootFixed => *anchor,
-                EditAnchorMode::KeepEditedNodeFixed => plan.anchor_node,
-            },
+    let anchor = match policy.reflow {
+        ReflowPolicy::KeepRoot => match command {
+            Command::ReflowOnSizeChange { anchor, .. } => *anchor,
             _ => None,
         },
-        ReflowAnchorPolicy::KeepRoot => None,
-        ReflowAnchorPolicy::KeepEditedNode | ReflowAnchorPolicy::LocalSlackFirst => {
-            plan.anchor_node
-        }
+        ReflowPolicy::KeepEditedNode | ReflowPolicy::LocalSlackFirst => plan.anchor_node,
     };
 
     let rebalance = matches!(
@@ -140,7 +129,7 @@ pub(crate) fn finish_layout(
             scratch,
         )?
     };
-    if policy.reflow_anchor == ReflowAnchorPolicy::LocalSlackFirst
+    if policy.reflow == ReflowPolicy::LocalSlackFirst
         && let Command::InsertChild { new_node, .. } | Command::InsertSibling { new_node, .. } =
             command
     {
@@ -311,9 +300,10 @@ fn clear_insertion(
         .ok_or(Error::Invalid("missing inserted node"))?;
     let gap = policy.spacing.nodesep;
     // Radial siblings are ordered by angle and have no linear order bounds.
-    let mut peers = match policy.layout_strategy {
-        crate::MindmapLayoutStrategy::Tree => children(source, Some(parent)),
-        crate::MindmapLayoutStrategy::Radial(_) => vec![id],
+    let mut peers = if policy.layout.is_radial() {
+        vec![id]
+    } else {
+        children(source, Some(parent))
     };
     if before {
         peers.reverse();

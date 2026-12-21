@@ -21,6 +21,8 @@ mod study;
 mod summaries;
 #[path = "oracle_regressions/theme.rs"]
 mod theme;
+#[path = "oracle_regressions/type_closure.rs"]
+mod type_closure;
 
 fn id(i: u64) -> NodeId {
     NodeId::from_u64(i)

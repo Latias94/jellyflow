@@ -9,7 +9,7 @@ fn placed(i: u64, parent: u64, x: f32, y: f32) -> Node {
 
 fn right() -> MindmapPolicy {
     let mut p = MindmapPolicy::default();
-    p.default_layout = Mode::Right;
+    p.layout = MindmapLayout::Right;
     p
 }
 
@@ -118,7 +118,7 @@ fn obstacle_in_the_only_local_gap_cannot_invert_sibling_order() {
             placed(5, 3, 372., 228.),
         ]);
         let mut s = GraphStore::new(g.clone());
-        let mut policy = right().with_reflow_anchor(ReflowAnchorPolicy::LocalSlackFirst);
+        let mut policy = right().with_reflow(ReflowPolicy::LocalSlackFirst);
         policy.spacing.nodesep = 34.;
         policy.spacing.ranksep = 86.;
         let cmd = Cmd::InsertSibling {
@@ -236,7 +236,7 @@ fn manual_offset_cannot_cover_a_new_sibling_or_child_on_full_fallback() {
             placed(1, 0, 0., 0.),
             placed(2, 1, 186., 114.).with_branch_offset(offset),
         ]));
-        let mut policy = right().with_reflow_anchor(ReflowAnchorPolicy::LocalSlackFirst);
+        let mut policy = right().with_reflow(ReflowPolicy::LocalSlackFirst);
         policy.spacing.nodesep = 34.;
         policy.compute_edge_routes = true;
         let cmd = if child {
@@ -266,7 +266,7 @@ fn wrap_uses_measured_leading_edges_on_both_axes() {
     for horizontal in [false, true] {
         let mut p = right();
         if horizontal {
-            p.default_layout = Mode::TopDown;
+            p.layout = MindmapLayout::TopDown;
         }
         let mut a = placed(1, 0, 100., 100.).with_sizing(NodeSizing::auto());
         a.origin = (1., 1.);
@@ -356,7 +356,7 @@ fn root_insert_respects_center_origins_and_rejects_nonfinite_or_overflowed_geome
 #[test]
 fn insertion_checks_measured_cards_outside_the_edited_tree() {
     for routes in [false, true] {
-        let mut policy = right().with_reflow_anchor(ReflowAnchorPolicy::LocalSlackFirst);
+        let mut policy = right().with_reflow(ReflowPolicy::LocalSlackFirst);
         policy.compute_edge_routes = routes;
         let mut other = placed(4, 0, 236., 40.).with_sizing(NodeSizing::auto());
         other.origin = (0.5, 0.5);

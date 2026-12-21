@@ -1,11 +1,11 @@
 use super::*;
-use ReflowAnchorPolicy::{Auto as Legacy, KeepEditedNode, KeepRoot, LocalSlackFirst};
+use ReflowPolicy::{KeepEditedNode, KeepRoot, LocalSlackFirst};
 use jellyflow_layout::{ContainerFitMode, ContainerFitOptions};
 
 fn policy(mode: Mode) -> MindmapPolicy {
-    let mut policy = MindmapPolicy::default().with_reflow_anchor(LocalSlackFirst);
-    policy.default_layout = mode;
-    policy
+    MindmapPolicy::default()
+        .with_reflow(LocalSlackFirst)
+        .with_layout(MindmapLayout::from_branch_mode(mode))
 }
 
 fn resize(i: u64) -> Cmd {
@@ -346,7 +346,7 @@ fn constrained_inserts_match_the_full_anchored_solver() {
         "container",
         "radial",
         "balance",
-        "scope",
+        "full-tree",
     ] {
         let mut p = policy(Mode::Right);
         let mut g = insert_board(114.).graph().clone();
@@ -375,22 +375,22 @@ fn constrained_inserts_match_the_full_anchored_solver() {
                 g.add_node(frame);
                 g.nodes.get_mut(&id(3)).unwrap().container = Some(id(9));
             }
-            "radial" => p.layout_strategy = MindmapLayoutStrategy::Radial(Default::default()),
+            "radial" => p.layout = MindmapLayout::Radial(Default::default()),
             "balance" => {
-                p.default_layout = Mode::Bilateral;
+                p.layout = MindmapLayout::Bilateral;
                 cmd = Cmd::InsertChild {
                     parent: id(1),
                     new_node: fixed_spec(8),
                     side: None,
                 };
             }
-            "scope" => p.reflow_scope = ReflowScopePolicy::FullTree,
+            "full-tree" => p.reflow = KeepEditedNode,
             _ => unreachable!(),
         }
         let mut s = GraphStore::new(g);
         let full = preview(
             &s,
-            &p.clone().with_reflow_anchor(KeepEditedNode),
+            &p.clone().with_reflow(KeepEditedNode),
             &Default::default(),
             &cmd,
         );
@@ -467,8 +467,8 @@ fn binary_scope_probe_counts_actual_displacements_with_and_without_slack() {
         spaced.nodes.get_mut(&id(focus)).unwrap().pos.y -= 176.;
         let spaced = GraphStore::new(spaced);
         for (label, s) in [("packed", &packed), ("slack", &spaced)] {
-            for anchor in [Legacy, KeepRoot, KeepEditedNode, LocalSlackFirst] {
-                let p = policy(Mode::Right).with_reflow_anchor(anchor);
+            for anchor in [KeepRoot, KeepEditedNode, LocalSlackFirst] {
+                let p = policy(Mode::Right).with_reflow(anchor);
                 let plan = preview(s, &p, &sizes, &resize(focus));
                 assert_eq!(plan.preview_positions.len(), n as usize);
                 let delta = |i| plan.preview_positions[&id(i)] - pos(s, i);
@@ -494,7 +494,7 @@ fn binary_scope_probe_counts_actual_displacements_with_and_without_slack() {
                 );
                 println!("{n} {label} {anchor:?} {impact:?} dy={}", delta(focus).y);
                 assert_eq!(impact.used_local_slack, anchor == LocalSlackFirst);
-                if matches!(anchor, Legacy | KeepRoot) {
+                if anchor == KeepRoot {
                     assert_eq!(delta(1), CanvasPoint::default());
                     assert_ne!(delta(focus).y, 0.);
                 } else {
@@ -696,24 +696,23 @@ fn overlapping_subtree_bounds_leave_disjoint_card_contours_in_place() {
 }
 
 #[test]
-fn explicit_tidy_and_scope_override_always_solve_in_full() {
+fn explicit_tidy_and_anchored_reflow_always_solve_in_full() {
     let (s, sizes) = binary(63);
     let p = policy(Mode::Right);
-    let root = p.clone().with_reflow_anchor(KeepRoot);
-    let edited = p.clone().with_reflow_anchor(KeepEditedNode);
-    let full = p.clone().with_reflow_scope(ReflowScopePolicy::FullTree);
+    let root = p.clone().with_reflow(KeepRoot);
+    let edited = p.clone().with_reflow(KeepEditedNode);
     let cmd = resize(32);
     let anchored = Cmd::ReflowOnSizeChange {
         changed_nodes: vec![id(32)],
         anchor: Some(id(32)),
     };
-    let legacy = p.clone().with_reflow_anchor(Legacy);
-    let fixed = preview(&s, &root, &sizes, &anchored);
-    assert_eq!(fixed, preview(&s, &legacy, &sizes, &cmd));
+    let fixed = preview(&s, &root, &sizes, &cmd);
+    assert!(!fixed.used_local_slack);
     assert_eq!(fixed.preview_positions[&id(1)], pos(&s, 1));
     let pinned = preview(&s, &edited, &sizes, &cmd);
-    assert_eq!(pinned, preview(&s, &legacy, &sizes, &anchored));
-    assert_eq!(pinned, preview(&s, &full, &sizes, &cmd));
+    assert_eq!(pinned, preview(&s, &root, &sizes, &anchored));
+    assert!(!pinned.used_local_slack);
+    assert_eq!(pinned.preview_positions[&id(32)], pos(&s, 32));
     assert_ne!(pinned.preview_positions[&id(1)], pos(&s, 1));
     for tidy in [
         tidy(),
@@ -768,7 +767,7 @@ fn summary_container_and_upstream_collision_fall_back_atomically() {
                     ));
                 }
             }
-            "radial" => p.layout_strategy = MindmapLayoutStrategy::Radial(Default::default()),
+            "radial" => p.layout = MindmapLayout::Radial(Default::default()),
             "multiple" => {
                 cmd = Cmd::ReflowOnSizeChange {
                     changed_nodes: vec![id(3), id(4)],
@@ -781,12 +780,7 @@ fn summary_container_and_upstream_collision_fall_back_atomically() {
         let mut initial = LayoutGeometry::default();
         initial.node_sizes.insert(id(3), CanvasSize::new(100., 80.));
         round_trip(&mut s, &p, &initial, &tidy());
-        let full = preview(
-            &s,
-            &p.clone().with_reflow_anchor(KeepEditedNode),
-            &sizes,
-            &cmd,
-        );
+        let full = preview(&s, &p.clone().with_reflow(KeepEditedNode), &sizes, &cmd);
         let plan = round_trip(&mut s, &p, &sizes, &cmd);
         assert!(!plan.used_local_slack, "{case}");
         assert_eq!(plan, full);
