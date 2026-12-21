@@ -263,12 +263,25 @@ pub struct RevealRestore {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum RevealOutcome {
+    /// Target is completely inside the unobstructed safe region and nothing changed.
     #[default]
     Unchanged,
+    /// Target is completely inside the unobstructed safe region after moving, unfolding, or unfocusing.
     Revealed,
+    /// Target is visible in the unobstructed region, though one or more edges remain clipped.
     Partial,
+    /// Target is completely occluded or locked outside every unobstructed region (0 px visible).
     Blocked,
+    /// Plan was invalidated by concurrent document, layout, occluder, or camera changes.
     Stale,
+}
+
+impl RevealOutcome {
+    /// Returns `true` when the target is at least partially visible at the planned destination.
+    #[must_use]
+    pub const fn is_visible(self) -> bool {
+        matches!(self, Self::Unchanged | Self::Revealed | Self::Partial)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -277,8 +290,7 @@ pub struct RevealPlan {
     pub source_id: GraphId,
     pub source_instance_id: Option<u64>,
     pub target_viewport: ViewportTransform,
-    /// Requested translation after anchored zoom, retained for existing callers.
-    pub pan_delta_view: ViewPoint,
+    /// Requested translation after anchored zoom in view pixels.
     pub requested_delta_view: ViewPoint,
     /// Translation from the zoomed camera to the constrained destination in view pixels.
     pub applied_delta_view: ViewPoint,
@@ -391,12 +403,36 @@ impl RevealPlan {
             initial.requested_delta_view,
             final_plan.requested_delta_view,
         );
-        initial.pan_delta_view = initial.requested_delta_view;
         initial.applied_delta_view = sum(initial.applied_delta_view, final_plan.applied_delta_view);
         initial.remaining_clip_px = final_plan.remaining_clip_px;
         initial.oversized = final_plan.oversized;
-        initial.outcome = final_plan.outcome;
+        initial.outcome = match final_plan.outcome {
+            RevealOutcome::Unchanged | RevealOutcome::Revealed => {
+                if initial.moved
+                    || initial.exit_focus_root
+                    || !initial.unfolded_ancestors.is_empty()
+                {
+                    RevealOutcome::Revealed
+                } else {
+                    RevealOutcome::Unchanged
+                }
+            }
+            other => other,
+        };
         initial
+    }
+
+    /// Returns `true` when the target is at least partially visible at the planned destination.
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        self.outcome.is_visible()
+    }
+
+    /// Returns `true` when viewport constraints clipped part or all of the requested pan.
+    #[must_use]
+    pub fn is_constrained(&self) -> bool {
+        (self.requested_delta_view.x - self.applied_delta_view.x).abs() > 1e-3
+            || (self.requested_delta_view.y - self.applied_delta_view.y).abs() > 1e-3
     }
 
     #[must_use]

@@ -277,7 +277,7 @@ fn exercise(source: &mut impl GraphCommandTarget) -> ImmediateCanvas {
     profile.gestures.grid_snap = Some(CanvasSize::new(16.0, 16.0));
     profile.gestures.alignment_snap_px = None;
     profile.drop.enable_container_drop = false;
-    profile.drop.enable_edge_splice = false;
+    profile.drop.edge_drop_mode = jellyflow::EdgeDropMode::Disabled;
     profile.scene.include_unmeasured_offscreen = true;
     let mut ui = ImmediateCanvas {
         engine: CanvasEngine::new(profile),

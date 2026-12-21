@@ -5,7 +5,7 @@ use crate::{
     CanvasEffects, CanvasEvent, CanvasPoint, CanvasRect, ChangeOrigin, GesturePhase, GraphSource,
     NodeId, PinchSample, RevealOptions, RevealOutcome, RevealPlan, RevealRestore, RevealTarget,
     RevealZoomPolicy, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportBookmark,
-    ViewportConstraints, ViewportTransform, ViewportTransition, WheelMode, WheelSample,
+    ViewportConstraints, ViewportTransform, ViewportTransition, WheelAction, WheelSample,
     WheelSource, fit_viewport_with_insets, pan_viewport, reveal_delta, zoom_viewport,
 };
 
@@ -83,8 +83,13 @@ impl RevealCandidate {
     fn compare(&self, other: &Self, current_zoom: f32) -> std::cmp::Ordering {
         let zoom_change = |c: &Self| (c.viewport.zoom - current_zoom).abs();
         let distance = |c: &Self| c.applied.x.hypot(c.applied.y);
-        (self.clip != ViewSize::default())
-            .cmp(&(other.clip != ViewSize::default()))
+        let total_clip = |c: &Self| c.clip.width + c.clip.height;
+        (!self.visible)
+            .cmp(&!other.visible)
+            .then_with(|| {
+                (self.clip != ViewSize::default()).cmp(&(other.clip != ViewSize::default()))
+            })
+            .then_with(|| total_clip(self).total_cmp(&total_clip(other)))
             .then_with(|| zoom_change(self).total_cmp(&zoom_change(other)))
             .then_with(|| distance(self).total_cmp(&distance(other)))
             .then_with(|| {
@@ -216,10 +221,10 @@ impl CanvasEngine {
             } else {
                 RevealOutcome::Unchanged
             }
-        } else if !best.visible || best.applied == ViewPoint::default() {
-            RevealOutcome::Blocked
-        } else {
+        } else if best.visible {
             RevealOutcome::Partial
+        } else {
+            RevealOutcome::Blocked
         };
         Some(RevealPlan {
             source_id: source.source_id(),
@@ -247,7 +252,6 @@ impl CanvasEngine {
             },
             start_viewport: current,
             target_viewport: best.viewport,
-            pan_delta_view: best.requested,
             requested_delta_view: best.requested,
             applied_delta_view: best.applied,
             remaining_clip_px: best.clip,
@@ -655,7 +659,7 @@ impl CanvasEngine {
         self.move_anchored(target, None, transition, origin)
     }
 
-    fn move_anchored(
+    pub(super) fn move_anchored(
         &mut self,
         target: ViewportTransform,
         anchor: Option<ViewPoint>,
@@ -1114,11 +1118,12 @@ impl CanvasEngine {
         let Some(center) = self.safe_viewport_rect(viewport_size).center() else {
             return false;
         };
-        let zoom = (f64::from(self.view.viewport.zoom) * f64::from(factor)).clamp(
+        let base = self.viewport_destination();
+        let zoom = (f64::from(base.zoom) * f64::from(factor)).clamp(
             f64::from(self.profile().camera.zoom_range.min()),
             f64::from(self.profile().camera.zoom_range.max()),
         ) as f32;
-        let Some(target) = self.anchored_zoom(center, zoom) else {
+        let Some(target) = self.anchored_zoom_from(base, center, zoom) else {
             return false;
         };
         self.move_anchored(target, Some(center), transition, ChangeOrigin::Programmatic);
@@ -1142,10 +1147,15 @@ impl CanvasEngine {
         Some((target, insets.inset_rect(size)?.center()?))
     }
 
-    pub(super) fn anchored_zoom(&self, anchor: ViewPoint, zoom: f32) -> Option<ViewportTransform> {
+    pub(super) fn anchored_zoom_from(
+        &self,
+        base: ViewportTransform,
+        anchor: ViewPoint,
+        zoom: f32,
+    ) -> Option<ViewportTransform> {
         let camera = self.profile().camera;
         camera.constrain(zoom_viewport(
-            self.view.viewport,
+            base,
             anchor,
             zoom,
             camera.zoom_range.min(),
@@ -1161,14 +1171,10 @@ impl CanvasEngine {
         }
         self.set_viewport_size(sample.viewport_size);
         let bindings = self.profile().bindings;
-        let mode = match sample.source {
-            WheelSource::Unknown => bindings.wheel_mode,
-            WheelSource::MouseWheel => WheelMode::Zoom,
-            WheelSource::Precision | WheelSource::Touch => WheelMode::Pan,
-        };
-        let zoom = match mode {
-            WheelMode::Zoom => !sample.modifiers.shift,
-            WheelMode::Pan => sample.modifiers.secondary || sample.modifiers.control,
+        let action = bindings.wheel_mode.resolve(sample.source);
+        let zoom = match action {
+            WheelAction::Zoom => !sample.modifiers.shift,
+            WheelAction::Pan => sample.modifiers.secondary || sample.modifiers.control,
         };
         if zoom {
             if !bindings.wheel_zoom_sensitivity.is_finite() || sample.delta_px.y == 0.0 {
@@ -1177,7 +1183,10 @@ impl CanvasEngine {
             let exponent =
                 f64::from(sample.delta_px.y) * f64::from(bindings.wheel_zoom_sensitivity);
             let smoothing = self.profile().camera.wheel_zoom_smoothing_secs;
-            let transition = (sample.phase != GesturePhase::Momentum
+            let discrete_source =
+                !matches!(sample.source, WheelSource::Precision | WheelSource::Touch);
+            let transition = (discrete_source
+                && sample.phase != GesturePhase::Momentum
                 && smoothing.is_finite()
                 && smoothing > 0.0
                 && !self.reduce_motion())

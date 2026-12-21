@@ -147,8 +147,6 @@ pub struct CanvasEngine {
     space_held: bool,
     edit: Option<EditState>,
     clicks: ClickTracker,
-    // The coarse tracker handles timing and thresholds. These parts also require exact identity.
-    last_click_part: Option<crate::CanvasPart>,
     animator: ViewportAnimator,
     motion_origin: crate::ChangeOrigin,
     viewport_history: ViewportHistory,
@@ -217,7 +215,6 @@ impl CanvasEngine {
             space_held: false,
             edit: None,
             clicks: ClickTracker::default(),
-            last_click_part: None,
             animator: ViewportAnimator::default(),
             motion_origin: crate::ChangeOrigin::Programmatic,
             viewport_history: ViewportHistory::default(),
@@ -281,6 +278,7 @@ impl CanvasEngine {
         if self.controller.profile.drop.orientation != orientation {
             self.controller.profile.drop.orientation = orientation;
             self.view.clear_drop_labels();
+            self.drop_probe_dirty = true;
             self.hit_stamp = None;
             self.view.configure_connectors(
                 self.controller.profile.scene.structural_connectors,

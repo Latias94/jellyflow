@@ -48,7 +48,7 @@ pub enum ChildDropZoneMode {
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeDropMode {
-    /// Disabled unless the legacy splice flag is set.
+    /// Edge drops are disabled.
     #[default]
     Disabled,
     /// Propose splitting the edge via [`DropIntent::SpliceEdge`].
@@ -73,13 +73,8 @@ pub struct DropPolicy {
     pub child_zone: ChildDropZoneMode,
     pub enable_sibling_reorder: bool,
     pub enable_container_drop: bool,
-    /// Legacy splice opt-in. Use [DropPolicy::set_edge_drop_mode] for explicit modes.
-    pub enable_edge_splice: bool,
     #[serde(default)]
     pub edge_drop_mode: EdgeDropMode,
-    // Workflow presets support disabling splice through either public field.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) preset_splice: bool,
     /// Allow external excerpts to attach whenever the edge mode supports it.
     pub external_allow_edge_attach: bool,
     pub edge_splice_radius_px: f32,
@@ -108,9 +103,7 @@ impl Default for DropPolicy {
             child_zone: ChildDropZoneMode::BodyEdgeRatio(0.36),
             enable_sibling_reorder: true,
             enable_container_drop: true,
-            enable_edge_splice: false,
             edge_drop_mode: EdgeDropMode::Disabled,
-            preset_splice: false,
             external_allow_edge_attach: true,
             edge_splice_radius_px: 18.0,
             single_node_reparent_only: false,
@@ -124,26 +117,9 @@ impl Default for DropPolicy {
 }
 
 impl DropPolicy {
-    /// Set the canonical mode, superseding legacy splice configuration.
+    /// Sets the edge-drop behavior (`Disabled`, `Splice`, `Attach`, or `AttachOnLabelSpliceOnWire`).
     pub fn set_edge_drop_mode(&mut self, mode: EdgeDropMode) {
-        self.preset_splice = false;
-        self.enable_edge_splice = false;
         self.edge_drop_mode = mode;
-    }
-
-    /// Explicit modes take precedence over the legacy flag. For the workflow
-    /// preset either the legacy flag or the mode can turn off splicing.
-    #[must_use]
-    pub const fn effective_edge_drop_mode(&self) -> EdgeDropMode {
-        match self.edge_drop_mode {
-            EdgeDropMode::Splice if self.preset_splice && !self.enable_edge_splice => {
-                EdgeDropMode::Disabled
-            }
-            EdgeDropMode::Disabled if self.enable_edge_splice && !self.preset_splice => {
-                EdgeDropMode::Splice
-            }
-            mode => mode,
-        }
     }
 }
 
@@ -454,9 +430,6 @@ pub(super) fn evaluate_drop_with_container<S: GraphSource + ?Sized>(
     live: Option<&LiveGeometry>,
     held: Option<DropPreview>,
 ) -> (DropPreview, Option<NodeId>) {
-    // Normalize legacy input once before either the relation or fallback probe.
-    let mut config = config;
-    config.set_edge_drop_mode(config.effective_edge_drop_mode());
     if let Some(preview) = probe_relation(source, view, pos, subject, branches, config, live) {
         return (preview, None);
     }

@@ -112,13 +112,11 @@ fn hit_details_report_expanded_bounds_for_each_native_part() {
 }
 
 #[test]
-fn edge_policy_defaults_and_legacy_splice_round_trip() {
+fn edge_policy_defaults_and_round_trip() {
     let mut policy: DropPolicy = serde_json::from_str(r#"{"enable_edge_splice":true}"#).unwrap();
     assert_eq!(policy.edge_drop_mode, EdgeDropMode::Disabled);
-    assert_eq!(policy.effective_edge_drop_mode(), EdgeDropMode::Splice);
     assert!(policy.external_allow_edge_attach);
     policy.edge_drop_mode = EdgeDropMode::Attach;
-    assert_eq!(policy.effective_edge_drop_mode(), EdgeDropMode::Attach);
     policy.external_allow_edge_attach = false;
     assert_eq!(
         serde_json::from_value::<DropPolicy>(serde_json::to_value(policy).unwrap()).unwrap(),
@@ -671,37 +669,26 @@ fn moves_during_publication_wait_for_labels_before_reprobing_or_releasing() {
 }
 
 #[test]
-fn workflow_presets_honor_legacy_splice_opt_out_and_explicit_modes() {
+fn workflow_presets_default_to_splice_and_round_trip_modes() {
     for mut rules in [
         CanvasProfile::workflow().drop,
         CanvasProfile::shader_graph().drop,
     ] {
-        assert_eq!(rules.effective_edge_drop_mode(), EdgeDropMode::Splice);
-        rules.enable_edge_splice = false;
-        assert_eq!(rules.effective_edge_drop_mode(), EdgeDropMode::Disabled);
+        assert_eq!(rules.edge_drop_mode, EdgeDropMode::Splice);
+        rules.set_edge_drop_mode(EdgeDropMode::Disabled);
+        assert_eq!(rules.edge_drop_mode, EdgeDropMode::Disabled);
         let mut restored: DropPolicy =
             serde_json::from_value(serde_json::to_value(rules).unwrap()).unwrap();
-        assert_eq!(restored.effective_edge_drop_mode(), EdgeDropMode::Disabled);
+        assert_eq!(restored.edge_drop_mode, EdgeDropMode::Disabled);
         for mode in [
             EdgeDropMode::Splice,
             EdgeDropMode::Attach,
             EdgeDropMode::AttachOnLabelSpliceOnWire,
         ] {
             restored.set_edge_drop_mode(mode);
-            assert_eq!(restored.effective_edge_drop_mode(), mode);
+            assert_eq!(restored.edge_drop_mode, mode);
         }
     }
-}
-
-#[test]
-fn disabling_workflow_splicing_does_not_revive_a_legacy_flag() {
-    let mut rules = CanvasProfile::workflow().drop;
-    assert_eq!(rules.effective_edge_drop_mode(), EdgeDropMode::Splice);
-    rules.edge_drop_mode = EdgeDropMode::Disabled;
-    assert_eq!(rules.effective_edge_drop_mode(), EdgeDropMode::Disabled);
-    rules.enable_edge_splice = true;
-    rules.set_edge_drop_mode(EdgeDropMode::Disabled);
-    assert_eq!(rules.effective_edge_drop_mode(), EdgeDropMode::Disabled);
 }
 
 #[test]

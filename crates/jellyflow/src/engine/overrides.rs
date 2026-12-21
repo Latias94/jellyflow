@@ -57,20 +57,27 @@ impl CanvasEngine {
         layouts: std::collections::BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
         animate: bool,
     ) -> bool {
+        let mut cancelled = false;
         if !animate {
             for map in self.view.view_layout_overrides().values() {
                 for &id in map.keys() {
-                    self.layout_animator.cancel_node(id);
+                    cancelled |= self.layout_animator.cancel_node(id);
                 }
             }
             for map in layouts.values() {
                 for &id in map.keys() {
-                    self.layout_animator.cancel_node(id);
+                    cancelled |= self.layout_animator.cancel_node(id);
                 }
             }
         }
         let changes = self.view.replace_all_resting(layouts);
-        self.apply_resting_changes(changes, animate)
+        let applied = self.apply_resting_changes(changes, animate);
+        if !applied && cancelled {
+            self.drop_probe_dirty = true;
+            self.invalidate_frame();
+            return true;
+        }
+        applied
     }
 
     fn apply_resting_changes(

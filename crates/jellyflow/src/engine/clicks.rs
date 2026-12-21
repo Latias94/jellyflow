@@ -1,10 +1,11 @@
-use crate::{HitTarget, PointerSample};
+use crate::{CanvasPart, HitTarget, PointerSample};
 
 const DOUBLE_CLICK_SECS: f64 = 0.5;
 
 #[derive(Debug, Clone, Copy)]
 struct Click {
     target: HitTarget,
+    part: CanvasPart,
     sample: PointerSample,
 }
 
@@ -20,7 +21,7 @@ impl Click {
 #[derive(Debug, Clone, Copy)]
 struct Press {
     click: Click,
-    double: Option<HitTarget>,
+    double: Option<(HitTarget, CanvasPart)>,
     threshold: f32,
 }
 
@@ -31,22 +32,42 @@ pub(super) struct ClickTracker {
 }
 
 impl ClickTracker {
-    pub(super) fn begin(&mut self, target: HitTarget, sample: PointerSample, threshold: f32) {
+    pub(super) fn begin(
+        &mut self,
+        target: HitTarget,
+        part: CanvasPart,
+        sample: PointerSample,
+        threshold: f32,
+    ) {
         let threshold = if threshold.is_finite() && threshold > 0.0 {
             threshold
         } else {
             4.0
         };
-        let click = Click { target, sample };
+        let click = Click {
+            target,
+            part,
+            sample,
+        };
         let double = self.completed.take().and_then(|last| {
             let mut second = click;
-            if matches!((last.target,click.target),(HitTarget::Edge(a),HitTarget::Bend(b)) if a == b) {
+            let edge_to_bend =
+                matches!((last.target, click.target), (HitTarget::Edge(a), HitTarget::Bend(b)) if a == b);
+            if edge_to_bend {
                 second.target = last.target;
             }
+            let same_specific_part = {
+                let specific = |p: CanvasPart| {
+                    matches!(p, CanvasPart::Host(_) | CanvasPart::EdgeLabel { .. }).then_some(p)
+                };
+                specific(last.part) == specific(click.part)
+            };
             let elapsed = sample.timestamp_secs - last.sample.timestamp_secs;
             (last.matches(second, threshold)
+                && (edge_to_bend || same_specific_part)
                 && ((0.0..=DOUBLE_CLICK_SECS).contains(&elapsed)
-                    || (!elapsed.is_finite() && sample.click_count == 2))).then_some(last.target)
+                    || (!elapsed.is_finite() && sample.click_count == 2)))
+            .then_some((last.target, last.part))
         });
         self.pressed = Some(Press {
             click,
@@ -67,15 +88,17 @@ impl ClickTracker {
         self.pressed.is_some()
     }
 
-    /// Returns the completed target and whether this release confirms a double click.
+    /// Returns the completed target, originating part, and whether this release confirms a double click.
     pub(super) fn release(
         &mut self,
         target: HitTarget,
+        part: CanvasPart,
         sample: PointerSample,
-    ) -> Option<(HitTarget, bool)> {
+    ) -> Option<(HitTarget, CanvasPart, bool)> {
         let press = self.pressed.take()?;
         let click = Click {
             target,
+            part,
             sample: PointerSample {
                 modifiers: press.click.sample.modifiers,
                 ..sample
@@ -85,7 +108,8 @@ impl ClickTracker {
             return None;
         }
         self.completed = press.double.is_none().then_some(click);
-        Some((press.double.unwrap_or(target), press.double.is_some()))
+        let (resolved_target, resolved_part) = press.double.unwrap_or((target, part));
+        Some((resolved_target, resolved_part, press.double.is_some()))
     }
 
     pub(super) fn clear(&mut self) {

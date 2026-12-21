@@ -286,11 +286,68 @@ fn bezier_edge_path_with_offset(
         control_with_curvature(target.position, target.point, source.point, curvature);
     if let Some(mid) = center.filter(|p| p.is_finite()) {
         // Shift both cubic controls by (4/3) * (mid - M0) so B(0.5) passes 1:1 through `mid`
-        // while keeping smooth relative handle spacing.
+        // while keeping smooth relative handle spacing. If that shift would invert either
+        // fixed handle behind its card border, route a C1 two-segment cubic through `mid`
+        // that honors both outward port tangents and passes through `mid` exactly.
         let m0 = bezier_label(source.point, control1, control2, target.point)?.point;
         let shift = CanvasPoint::new((mid.x - m0.x) * (4.0 / 3.0), (mid.y - m0.y) * (4.0 / 3.0));
-        control1 = control1.offset(shift);
-        control2 = control2.offset(shift);
+        let shifted1 = control1.offset(shift);
+        let shifted2 = control2.offset(shift);
+        let n0 = handle_dir(source.position);
+        let n1 = handle_dir(target.position);
+        let dot =
+            |a: CanvasPoint, b: CanvasPoint, n: CanvasPoint| (a.x - b.x) * n.x + (a.y - b.y) * n.y;
+        let keeps_source_outward = dot(shifted1, source.point, n0) >= 0.0;
+        let keeps_target_outward = dot(shifted2, target.point, n1) >= 0.0;
+        if keeps_source_outward && keeps_target_outward {
+            control1 = shifted1;
+            control2 = shifted2;
+        } else {
+            let d0 = source.point.distance_to(mid);
+            let d1 = mid.distance_to(target.point);
+            let chord_dx = target.point.x - source.point.x;
+            let chord_dy = target.point.y - source.point.y;
+            let chord_len = chord_dx.hypot(chord_dy);
+            let dir = if chord_len > 1e-3 {
+                CanvasPoint::new(chord_dx / chord_len, chord_dy / chord_len)
+            } else {
+                let mdx = mid.x - source.point.x;
+                let mdy = mid.y - source.point.y;
+                let mlen = mdx.hypot(mdy);
+                if mlen > 1e-3 {
+                    CanvasPoint::new(-mdy / mlen, mdx / mlen)
+                } else {
+                    CanvasPoint::new(1.0, 0.0)
+                }
+            };
+            let h0 = (d0 * 0.45).max(16.0 * curvature.max(0.25));
+            let h1 = (d1 * 0.45).max(16.0 * curvature.max(0.25));
+            let m_handle = (d0.min(d1) * 0.35).clamp(8.0, 120.0);
+            let a1 = source.point.offset(n0.scale(h0));
+            let a2 = mid.offset(dir.scale(-m_handle));
+            let b1 = mid.offset(dir.scale(m_handle));
+            let b2 = target.point.offset(n1.scale(h1));
+            return Some(EdgePath {
+                commands: vec![
+                    PathCommand::MoveTo(source.point),
+                    PathCommand::CubicTo {
+                        control1: a1,
+                        control2: a2,
+                        to: mid,
+                    },
+                    PathCommand::CubicTo {
+                        control1: b1,
+                        control2: b2,
+                        to: target.point,
+                    },
+                ],
+                label: EdgePathLabel {
+                    point: mid,
+                    offset_x: (mid.x - source.point.x).abs(),
+                    offset_y: (mid.y - source.point.y).abs(),
+                },
+            });
+        }
     } else if parallel_offset.abs() > 1e-3 {
         let normal = chord_normal(source.point, target.point).scale(parallel_offset * 1.35);
         control1 = control1.offset(normal);

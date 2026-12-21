@@ -60,7 +60,6 @@ fn movement_after_constraints() {
     let before = e.viewport();
     e.apply_reveal(&s, &a, None);
     let applied = (e.viewport().pan.x - before.pan.x) * before.zoom;
-    assert_eq!(a.pan_delta_view, a.requested_delta_view);
     assert_eq!(a.requested_delta_view.x, -210.);
     assert_eq!(a.applied_delta_view.x, applied);
     assert_eq!(applied, 0.);
@@ -344,7 +343,7 @@ fn combined_pinch_keeps_one_owner_and_updates_the_camera_once() {
 fn wheel_modes_and_ownership_survive_momentum_until_end_or_cancel() {
     let mut s = GraphStore::new(Graph::<()>::new());
     let mut profile = CanvasProfile::default();
-    profile.bindings = InputBindings::for_preset(InputPreset::Trackpad);
+    profile.bindings = InputBindings::for_preset(InputPreset::Auto);
     profile.camera.wheel_zoom_smoothing_secs = 0.2;
     let mut e = CanvasEngine::new(profile);
     e.set_minimap_override(Some(Some(pane(700., 0., 300., 700.))), None);
@@ -734,7 +733,6 @@ fn peek_exits_focus_using_document_position_and_restores_compaction() {
         composed.applied_delta_view.x,
         first.applied_delta_view.x + second.applied_delta_view.x
     );
-    assert_eq!(composed.pan_delta_view, composed.requested_delta_view);
     assert!(!e.begin_camera_preview());
     assert!(e.end_peek_reveal(&Graph::<()>::new(), None).is_none());
     assert!(e.end_peek_reveal(&store, None).is_some());

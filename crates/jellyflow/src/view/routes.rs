@@ -116,8 +116,9 @@ impl EdgeRouteFingerprint {
                 let backward = 28.0 * c * span.sqrt().max(1.0) + 0.22 * span * c;
                 let base = forward.max(backward) + 1.35 * lane;
                 if center.is_some() {
-                    // Shifting controls by (4/3) * (mid - M0) adds at most (4/3) * base + (1/3) * span.
-                    2.4 * base + 0.5 * span
+                    // Bounds both the shifted single-cubic controls (within 4/3 * base + span)
+                    // and the C1 two-segment fallback controls through `mid`.
+                    2.4 * base + span
                 } else {
                     base
                 }

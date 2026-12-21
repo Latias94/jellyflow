@@ -205,12 +205,6 @@ impl CanvasEngine {
             self.pointer = Some(press);
             CanvasEffects::default()
         } else if primary {
-            let specific =
-                matches!(part, CanvasPart::Host(_) | CanvasPart::EdgeLabel { .. }).then_some(part);
-            if self.last_click_part != specific {
-                self.clicks.clear();
-            }
-            self.last_click_part = specific;
             self.primary_press(target, sample, part, editing_here)
         } else {
             self.clicks.clear();
@@ -368,7 +362,7 @@ impl CanvasEngine {
         match hit {
             HitTarget::Background | HitTarget::Edge(_) if track => {
                 self.clicks
-                    .begin(hit, sample, profile.gestures.canvas_drag_threshold_px);
+                    .begin(hit, part, sample, profile.gestures.canvas_drag_threshold_px);
             }
             HitTarget::Node(_) | HitTarget::Bend(_) if track => {
                 let threshold = if matches!(hit, HitTarget::Node(node) if self.container_interior(target, node, sample))
@@ -379,7 +373,7 @@ impl CanvasEngine {
                 } else {
                     profile.gestures.node_drag_threshold_px
                 };
-                self.clicks.begin(hit, sample, threshold);
+                self.clicks.begin(hit, part, sample, threshold);
             }
             _ => self.clicks.clear(),
         }
@@ -640,12 +634,12 @@ impl CanvasEngine {
             HeldPointer::Gesture(_) => self.release_machine(target, sample, ctx),
         };
         let click = if confirmed {
-            self.clicks.release(hit, sample)
+            self.clicks.release(hit, part, sample)
         } else {
             self.clicks.clear();
             None
         };
-        if let (Some((_, double)), HeldPointer::Click { mode, .. }) = (click, pointer) {
+        if let (Some((_, _, double)), HeldPointer::Click { mode, .. }) = (click, pointer) {
             if let HitTarget::Edge(edge) = hit {
                 effects = self.select_edge(target, edge, sample, mode);
             }
@@ -666,13 +660,26 @@ impl CanvasEngine {
                     });
                 }
             }
+        } else if let (
+            Some((HitTarget::Edge(_), origin_part @ CanvasPart::EdgeLabel { .. }, true)),
+            HeldPointer::Gesture(_),
+        ) = (click, pointer)
+            && let Some(canvas_pos) = sample.view_pos.to_canvas_point(self.viewport())
+        {
+            // Click 1 on an unselected midpoint label spawned a bend handle under the cursor;
+            // Click 2 landing on that bend handle still completes the label double-click.
+            effects.events.push(CanvasEvent::PartDoubleClicked {
+                part: origin_part,
+                canvas_pos,
+                modifiers: sample.modifiers,
+            });
         }
         self.pointer = None;
         self.last_sample = Some((sample, ctx.minimap_rect));
         effects.redraw = true;
         effects.consumed = true;
-        if let Some((hit, true)) = click
-            && !matches!(part, CanvasPart::Host(_))
+        if let Some((hit, origin_part, true)) = click
+            && !matches!(origin_part, CanvasPart::Host(_))
         {
             self.double_click(target, hit, sample.view_pos, &mut effects);
         }

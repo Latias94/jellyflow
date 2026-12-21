@@ -729,18 +729,12 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
     if from_port.is_none()
         && let Some(hit_node) = node_hit()
     {
-        let anchor = if profile.connection.node_connect_anchor_mode
-            == crate::NodeConnectAnchorMode::PinHandleSide
-        {
-            node_rect(hit_node)
-                .and_then(|rect| rect.facing_side(canvas))
-                .map_or(
-                    EdgeAnchor::Floating(FloatingStrategy::NearestSide),
-                    EdgeAnchor::side,
-                )
-        } else {
-            EdgeAnchor::Floating(FloatingStrategy::NearestSide)
-        };
+        let anchor = node_rect(hit_node)
+            .and_then(|rect| rect.facing_side(canvas))
+            .map_or(
+                EdgeAnchor::Floating(FloatingStrategy::NearestSide),
+                |side| profile.connection.resolve_node_handle_anchor(side, kind),
+            );
         let ep = ConnectionEndpoint::new(hit_node, anchor);
         let decision = evaluate_connection_for_gesture(
             source,

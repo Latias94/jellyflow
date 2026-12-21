@@ -723,15 +723,17 @@ impl CanvasEngine {
                     .safe_viewport_rect(self.viewport_size)
                     .center()
                     .unwrap_or_default();
+                let base = self.viewport_destination();
                 let zoom = match shortcut {
-                    HostShortcut::ZoomIn => self.viewport().zoom * 1.2,
-                    HostShortcut::ZoomOut => self.viewport().zoom / 1.2,
+                    HostShortcut::ZoomIn => base.zoom * 1.2,
+                    HostShortcut::ZoomOut => base.zoom / 1.2,
                     _ => 1.0,
                 };
-                self.anchored_zoom(center, self.profile().camera.zoom_range.clamp(zoom))
+                self.anchored_zoom_from(base, center, self.profile().camera.zoom_range.clamp(zoom))
                     .map_or_else(CanvasEffects::default, |viewport| {
-                        self.move_viewport(
+                        self.move_anchored(
                             viewport,
+                            Some(center),
                             Some(ViewportTransition::FAST),
                             ChangeOrigin::User,
                         )

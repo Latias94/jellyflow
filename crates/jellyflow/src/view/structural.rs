@@ -123,6 +123,9 @@ impl CanvasView {
         id: NodeId,
         fallback: BranchLayoutMode,
     ) -> BranchLayoutMode {
+        if fallback.is_radial() {
+            return fallback;
+        }
         self.nodes
             .get(&id)
             .and_then(|n| n.branch.layout)
@@ -294,16 +297,10 @@ impl CanvasView {
         if underline && let EdgeRoute::MindmapBranch { underline, .. } = &mut route {
             *underline = false;
         }
-        let (source, target, mut path, trunk_segment) = if layout_mode
-            == BranchLayoutMode::IndentOutline
+        let outline_rail = if layout_mode == BranchLayoutMode::IndentOutline
             && dragging_parent.is_none()
+            && child_rect.left() > parent_rect.left()
         {
-            let rail_x = if child_rect.left() > parent_rect.left() + 6.0 {
-                parent_rect.left()
-                    + ((child_rect.left() - parent_rect.left()) * 0.45).clamp(8.0, 20.0)
-            } else {
-                parent_rect.left() - 12.0
-            };
             let inset = match to {
                 BranchAttachment::BottomUnderline { inset_px, .. } if underline => {
                     inset_px.clamp(0.0, child_rect.size.height)
@@ -315,6 +312,22 @@ impl CanvasView {
             } else {
                 child_rect.origin.y + child_rect.size.height * 0.5
             };
+            let min_rail = parent_rect.left() + 4.0;
+            let max_rail = (parent_rect.right() - 4.0).min(child_rect.left() - 4.0);
+            if target_y >= parent_rect.bottom() && min_rail <= max_rail {
+                let desired = parent_rect.left()
+                    + ((child_rect.left() - parent_rect.left()) * 0.45).clamp(8.0, 20.0);
+                let rail_x = desired.clamp(min_rail, max_rail);
+                Some((rail_x, target_y))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (source, target, mut path, trunk_segment) = if let Some((rail_x, target_y)) =
+            outline_rail
+        {
             let source = crate::EdgeEndpointPosition {
                 point: CanvasPoint::new(rail_x, parent_rect.bottom()),
                 position: crate::HandlePosition::Bottom,
@@ -498,14 +511,18 @@ impl CanvasView {
                 let (Some(cc), Some(bc)) = (card.center(), bounds.center()) else {
                     continue;
                 };
-                if card.left() >= bounds.right() {
-                    BranchLayoutMode::Right.resolve_axes(None)
-                } else if card.right() <= bounds.left() {
-                    BranchLayoutMode::Left.resolve_axes(None)
-                } else if card.bottom() <= bounds.top() {
-                    BranchLayoutMode::BottomUp.resolve_axes(None)
-                } else if card.top() >= bounds.bottom() {
-                    BranchLayoutMode::TopDown.resolve_axes(None)
+                let gaps = [
+                    (card.left() - bounds.right(), BranchLayoutMode::Right),
+                    (bounds.left() - card.right(), BranchLayoutMode::Left),
+                    (bounds.top() - card.bottom(), BranchLayoutMode::BottomUp),
+                    (card.top() - bounds.bottom(), BranchLayoutMode::TopDown),
+                ];
+                let best_gap = gaps
+                    .into_iter()
+                    .filter(|(gap, _)| *gap >= 0.0)
+                    .max_by(|(a, _), (b, _)| a.total_cmp(b));
+                if let Some((_, mode)) = best_gap {
+                    mode.resolve_axes(None)
                 } else {
                     let dx = cc.x - bc.x;
                     let dy = cc.y - bc.y;

@@ -113,12 +113,14 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         first.id = EdgeId::new();
         first.target = node_id;
         first.target_anchor = in_anchor;
+        first.route = first.route.with_center(None);
         first.waypoints = wp_first;
 
         let mut second = original;
         second.id = EdgeId::new();
         second.source = node_id;
         second.source_anchor = out_anchor;
+        second.route = second.route.with_center(None);
         second.waypoints = wp_second;
         second.label = None;
         second.label_placement = EdgeLabelPlacement::Auto;

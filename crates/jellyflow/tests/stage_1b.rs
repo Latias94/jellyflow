@@ -21,12 +21,12 @@ fn reveal_moves_only_the_clipped_axis_and_plans_from_the_destination() {
         .plan_reveal(&store, rect(100., 120., 20., 20.), SIZE, options)
         .unwrap();
     assert!(!visible.moved);
-    assert_eq!(visible.pan_delta_view, ViewPoint::default());
+    assert_eq!(visible.requested_delta_view, ViewPoint::default());
     assert!(!engine.apply_reveal(&store, &visible, None).redraw);
 
     let target = rect(600., 100., 60., 100.);
     let clipped = engine.plan_reveal(&store, target, SIZE, options).unwrap();
-    assert_eq!(clipped.pan_delta_view, ViewPoint::new(-26., 0.));
+    assert_eq!(clipped.requested_delta_view, ViewPoint::new(-26., 0.));
     assert_eq!(clipped.target_viewport.zoom, current.zoom);
     assert_eq!(
         clipped.target_viewport.pan,
@@ -59,7 +59,7 @@ fn reveal_avoids_edge_panels_and_keeps_a_safe_area_under_total_occlusion() {
     let options = RevealOptions::default();
     let target = rect(80., 570., 80., 60.);
     let plan = engine.plan_reveal(&store, target, SIZE, options).unwrap();
-    assert_eq!(plan.pan_delta_view, ViewPoint::new(40., 0.));
+    assert_eq!(plan.requested_delta_view, ViewPoint::new(40., 0.));
     assert!(
         !engine
             .plan_reveal(&store, target, SIZE, options.with_respect_occluders(false))
@@ -73,14 +73,14 @@ fn reveal_avoids_edge_panels_and_keeps_a_safe_area_under_total_occlusion() {
         engine
             .plan_reveal(&store, target, SIZE, options)
             .unwrap()
-            .pan_delta_view,
+            .requested_delta_view,
         ViewPoint::new(29., 24.)
     );
     assert_eq!(
         engine
             .plan_reveal(&store, target, SIZE, options.with_insets(ViewInsets::ZERO))
             .unwrap()
-            .pan_delta_view,
+            .requested_delta_view,
         ViewPoint::new(19., 14.)
     );
 }
@@ -103,7 +103,7 @@ fn subrect_is_relative_to_the_card_and_zoom_policy_respects_limits() {
     };
     let plan = engine.plan_reveal(&store, target, SIZE, options).unwrap();
     assert!(plan.oversized);
-    assert_eq!(plan.pan_delta_view, ViewPoint::new(-112., 0.));
+    assert_eq!(plan.requested_delta_view, ViewPoint::new(-112., 0.));
     let fit = engine
         .plan_reveal(
             &store,
@@ -124,7 +124,7 @@ fn subrect_is_relative_to_the_card_and_zoom_policy_respects_limits() {
             )
             .unwrap();
         assert_eq!(zoomed.target_viewport.zoom, expected);
-        assert_eq!(zoomed.pan_delta_view, ViewPoint::default());
+        assert_eq!(zoomed.requested_delta_view, ViewPoint::default());
         assert_eq!(zoomed.moved, expected != 1.);
         let mut camera = engine.clone();
         assert_eq!(
@@ -342,7 +342,7 @@ fn reveal_ignores_focus_and_geometry_from_another_document() {
             RevealOptions::default(),
         )
         .unwrap();
-    assert_eq!(plan.pan_delta_view.x, 74.);
+    assert_eq!(plan.requested_delta_view.x, 74.);
     assert_eq!(plan.restore.previous_focus_root, None);
     assert!(!plan.exit_focus_root);
 }
@@ -513,7 +513,7 @@ fn reveal_uses_nearest_clear_area_and_leaves_clear_targets_alone() {
         (rect(990., 50., 20., 30.), ViewPoint::new(-10., 0.)),
     ] {
         let plan = engine.plan_reveal(&store, target, SIZE, options).unwrap();
-        assert_eq!(plan.pan_delta_view, expected);
+        assert_eq!(plan.requested_delta_view, expected);
         assert_eq!(plan.moved, expected != ViewPoint::default());
         engine.apply_reveal(&store, &plan, None);
         assert!(

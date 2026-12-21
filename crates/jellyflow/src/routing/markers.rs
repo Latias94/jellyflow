@@ -377,10 +377,11 @@ pub fn sample_polyline_marker_pose_with_tangent(
         (tip_dist - span_start).max(0.0)
     };
     let effective_chord = chord.min(avail_span);
+    let total_len: f64 = segments.iter().map(|(_, _, len)| *len).sum();
     let near_endpoint = if from_start {
-        tip_dist <= span_start + f64::from(metrics.center_inset_px) + 2.5
+        tip_dist <= f64::from(metrics.center_inset_px) + 2.5
     } else {
-        tip_dist >= span_end - f64::from(metrics.center_inset_px) - 2.5
+        tip_dist >= total_len - f64::from(metrics.center_inset_px) - 2.5
     };
     let direction = if effective_chord > 1e-3 {
         let tip_dir = seg_dir?;

@@ -45,7 +45,7 @@ pub use input::{
     AxisInputPolicy, CanvasEffects, CanvasInput, ContextMenuRequest, ExternalDragInput,
     FocusEffect, GesturePhase, HostShortcut, InputBindings, InputContext, InputPreset, KeyBinding,
     KeySample, LogicalKey, ModifiersState, PanButtons, PasteRequest, PinchSample, PointerButton,
-    PointerCaptureEffect, PointerSample, WheelMode, WheelSample, WheelSource,
+    PointerCaptureEffect, PointerSample, WheelAction, WheelMode, WheelSample, WheelSource,
 };
 pub use interaction::ExternalDragSession;
 pub use interaction::{
@@ -92,7 +92,9 @@ pub use scene::{
     OverlayId, PortMeasurement, ReconnectKnobItem, RenderLayoutOptions, RenderLayoutPlan,
     ResizeHandleItem, SummaryBracketPaintItem, build_minimap_scene,
 };
-pub use scene::{CanvasPaintLayer, MiniMapPlacement, resolve_minimap_panel_rect};
+pub use scene::{
+    CanvasPaintLayer, MiniMapPlacement, resolve_edge_label_rect, resolve_minimap_panel_rect,
+};
 pub use spatial::HierarchicalSpatialIndex;
 pub use store::{
     ApplyOutcome, ChangeBatch, ChangeReceipt, ChangeSummary, CommitError, EdgeFacts, GraphChange,

@@ -392,9 +392,12 @@ pub enum KeyBinding {
     SpacePan(bool),
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum InputPreset {
+    /// Device-aware defaults: discrete mouse wheels zoom, precision trackpads/touch pan,
+    /// and unknown sources default to pan.
+    Auto,
     #[default]
     Mouse,
     Trackpad,
@@ -402,11 +405,66 @@ pub enum InputPreset {
     Blueprint,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Concrete canvas action executed for a plain scroll-wheel gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum WheelMode {
+pub enum WheelAction {
     Zoom,
     Pan,
+}
+
+/// Controls how plain scroll-wheel gestures map to canvas zoom vs. pan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WheelMode {
+    /// Always zoom on plain scroll (`Shift` pans), regardless of [`WheelSource`].
+    Zoom,
+    /// Always pan on plain scroll (`Ctrl`/`Cmd` zooms), regardless of [`WheelSource`].
+    Pan,
+    /// Route by physical [`WheelSource`] (`MouseWheel` zooms, `Precision`/`Touch` pans),
+    /// falling back to `unknown` only when the platform reports [`WheelSource::Unknown`].
+    Auto { unknown: WheelAction },
+}
+
+impl Default for WheelMode {
+    fn default() -> Self {
+        Self::AUTO
+    }
+}
+
+impl WheelMode {
+    /// Device-aware scroll routing whose `WheelSource::Unknown` fallback is pan.
+    pub const AUTO: Self = Self::Auto {
+        unknown: WheelAction::Pan,
+    };
+
+    /// Device-aware scroll routing whose `WheelSource::Unknown` fallback is zoom.
+    #[must_use]
+    pub const fn auto_prefer_zoom() -> Self {
+        Self::Auto {
+            unknown: WheelAction::Zoom,
+        }
+    }
+
+    /// Device-aware scroll routing whose `WheelSource::Unknown` fallback is pan.
+    #[must_use]
+    pub const fn auto_prefer_pan() -> Self {
+        Self::AUTO
+    }
+
+    /// Resolves the effective scroll action for a physical [`WheelSource`].
+    #[must_use]
+    pub const fn resolve(self, source: WheelSource) -> WheelAction {
+        match self {
+            Self::Zoom => WheelAction::Zoom,
+            Self::Pan => WheelAction::Pan,
+            Self::Auto { unknown } => match source {
+                WheelSource::Unknown => unknown,
+                WheelSource::MouseWheel => WheelAction::Zoom,
+                WheelSource::Precision | WheelSource::Touch => WheelAction::Pan,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,16 +511,17 @@ impl InputBindings {
     pub const fn for_preset(preset: InputPreset) -> Self {
         Self {
             pan_button: match preset {
-                InputPreset::Mouse | InputPreset::Dify => PanButtons::Middle,
+                InputPreset::Auto | InputPreset::Mouse | InputPreset::Dify => PanButtons::Middle,
                 InputPreset::Trackpad => PanButtons::None,
                 InputPreset::Blueprint => PanButtons::MiddleOrRight,
             },
             wheel_mode: match preset {
+                InputPreset::Auto => WheelMode::AUTO,
                 InputPreset::Mouse | InputPreset::Blueprint => WheelMode::Zoom,
                 InputPreset::Trackpad | InputPreset::Dify => WheelMode::Pan,
             },
             space_left_pan: true,
-            right_ctrl_cut: !matches!(preset, InputPreset::Dify),
+            right_ctrl_cut: !matches!(preset, InputPreset::Auto | InputPreset::Dify),
             branch_shortcuts: !matches!(preset, InputPreset::Blueprint),
             context_menu: false,
             wheel_zoom_sensitivity: 0.005,

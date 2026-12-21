@@ -5,6 +5,7 @@ mod edge_paint;
 mod frame;
 mod hit;
 mod items;
+mod labels;
 mod lod;
 mod minimap;
 mod node_layout;
@@ -28,6 +29,7 @@ pub use items::{
     EdgePathRef, ForkTrunkPaintItem, NodeLayer, NodeLayoutItem, ReconnectKnobItem,
     RenderLayoutPlan, ResizeHandleItem, SummaryBracketPaintItem,
 };
+pub use labels::resolve_edge_label_rect;
 pub use lod::{NodeLod, RenderLayoutOptions};
 pub use minimap::{
     MiniMapNodeRect, MiniMapOptions, MiniMapPlacement, MiniMapProjection, MiniMapScene,
