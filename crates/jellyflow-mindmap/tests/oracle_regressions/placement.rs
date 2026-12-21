@@ -1,5 +1,5 @@
 use super::*;
-use jellyflow_layout::{ContainerFitMode, ContainerFitOptions, GroupPadding};
+use jellyflow_layout::{ContainerFitMode, ContainerFitOptions, GroupPadding, LayoutError};
 
 fn placed(i: u64, parent: u64, x: f32, y: f32) -> Node {
     let mut n = card(i, parent, Auto);
@@ -38,6 +38,158 @@ fn commit(
 
 fn tight_fit() -> ContainerFitOptions {
     ContainerFitOptions::new(ContainerFitMode::Tight, GroupPadding::new(0., 0., 0., 0.))
+}
+
+fn external_container_drop(
+    store: &mut GraphStore,
+    policy: &MindmapPolicy,
+    release: Option<CanvasPoint>,
+    node: Node,
+) -> DropCommitOutcome {
+    let mut drop = request(&[], DropIntent::InsideContainer { container: id(1) });
+    drop.external_payload_id = Some("external".into());
+    drop.drop_canvas_pos = release;
+    drop.default_batch = drop
+        .default_batch
+        .with_expected_geometry_rev(store.revisions().geometry);
+    let command = Cmd::Drop(drop.clone());
+    assert_eq!(
+        serde_json::from_value::<Cmd>(serde_json::to_value(&command).unwrap()).unwrap(),
+        command
+    );
+    handle_mindmap_drop(
+        store,
+        policy,
+        &LayoutGeometry::default(),
+        &mut LayoutScratch::default(),
+        drop,
+        |_, _| unreachable!(),
+        |_| Some(node),
+    )
+}
+
+#[test]
+fn external_container_release_places_and_clamps_the_card_anchor() {
+    let rect = CanvasRect::new(CanvasPoint::new(200., 100.), CanvasSize::new(300., 240.));
+    let g = graph([Node::container_frame("frame", rect, ()).with_id(id(1))]);
+    let mut policy = right();
+    policy.container_fit = Some(tight_fit().with_pinned_containers([id(1)]));
+    for (release, expected) in [
+        (Some((375., 250.)), (375., 250.)),
+        (Some((490., 330.)), (450., 280.)),
+        (Some((210., 102.)), (250., 120.)),
+        (Some((501., 101.)), (350., 200.)),
+        (None, (350., 200.)),
+    ] {
+        let mut store = GraphStore::new(g.clone());
+        let node = placed(2, 0, 220., 110.).with_origin((0.5, 0.25));
+        let result = external_container_drop(
+            &mut store,
+            &policy,
+            release.map(|(x, y)| CanvasPoint::new(x, y)),
+            node,
+        );
+        assert!(matches!(
+            result,
+            DropCommitOutcome::Committed {
+                semantic_completed: true,
+                ..
+            }
+        ));
+        assert_eq!(pos(&store, 2), CanvasPoint::new(expected.0, expected.1));
+        let placed = store.node(id(2)).unwrap();
+        assert_eq!(placed.container, Some(id(1)));
+        assert!(rect.contains_rect(placed.bounds_checked(policy.default_card_size).unwrap()));
+        undo(&mut store, &g);
+    }
+}
+
+#[test]
+fn external_container_extent_checks_see_final_fits_and_roll_back_failures() {
+    let rect = CanvasRect::new(CanvasPoint::new(200., 100.), CanvasSize::new(300., 240.));
+    let g = graph([Node::container_frame("frame", rect, ()).with_id(id(1))]);
+    let release = CanvasPoint::new(240., 140.);
+    for (pinned, extent, width) in [
+        (true, NodeExtent::Unbounded, 301.),
+        (true, NodeExtent::Container, 301.),
+        (
+            false,
+            NodeExtent::Rect(CanvasRect::new(release, CanvasSize::new(99., 80.))),
+            100.,
+        ),
+    ] {
+        let mut store = GraphStore::new(g.clone());
+        let revisions = store.revisions();
+        let mut policy = right();
+        policy.container_fit = Some(tight_fit().with_pinned_containers(pinned.then_some(id(1))));
+        // The factory can set membership itself, so no SetContainer change is required.
+        let mut node = placed(2, 0, 0., 0.)
+            .with_fixed_size(CanvasSize::new(width, 80.))
+            .with_container(id(1));
+        node.extent = extent;
+        let result = external_container_drop(&mut store, &policy, Some(release), node);
+        assert!(
+            matches!(result, DropCommitOutcome::Rejected(CommitError::Validation(ref message))
+            if message == "layout exceeds node extent"),
+            "{result:?}"
+        );
+        assert_eq!(store.graph(), &g);
+        assert_eq!(store.revisions(), revisions);
+        assert!(!store.can_undo());
+    }
+
+    let mut store = GraphStore::new(g.clone());
+    let mut node = placed(2, 0, 0., 0.).with_fixed_size(CanvasSize::new(350., 80.));
+    node.extent = NodeExtent::Container;
+    let result = external_container_drop(&mut store, &right(), Some(release), node);
+    assert!(matches!(result, DropCommitOutcome::Committed { .. }));
+    let bounds = |id| {
+        store
+            .node(id)
+            .unwrap()
+            .bounds_checked(right().default_card_size)
+            .unwrap()
+    };
+    assert!(bounds(id(1)).contains_rect(bounds(id(2))));
+    assert!(bounds(id(1)).size.width > rect.size.width);
+    undo(&mut store, &g);
+}
+
+#[test]
+fn collapsed_member_overflow_rejects_a_layout_before_topology_commits() {
+    let frame = placed(2, 1, -1.0e38, 0.)
+        .with_is_container(true)
+        .with_collapsed(true)
+        .with_container_collapsed(true);
+    let member = placed(3, 0, 3.0e38, 0.).with_container(id(2));
+    let before = graph([placed(1, 0, 0., 0.), frame, member, placed(4, 2, 0., 0.)]);
+    let mut store = GraphStore::new(before.clone());
+    let rev = store.revisions();
+    let command = Cmd::InsertChild {
+        parent: id(1),
+        new_node: spec(5),
+        side: None,
+    };
+    assert!(matches!(
+        commit(&mut store, &right(), &command),
+        Err(MindmapError::Layout(LayoutError::InvalidGeometry))
+    ));
+    assert_eq!(store.graph(), &before);
+    assert_eq!(store.revisions(), rev);
+    assert!(!store.can_undo());
+
+    let mut view = CanvasView::default();
+    view.sync_graph(&store);
+    assert_eq!(
+        compact_view_for_fold(
+            &store,
+            &view,
+            &right(),
+            id(1),
+            &mut LayoutScratch::default()
+        ),
+        Err(MindmapError::Layout(LayoutError::InvalidGeometry)),
+    );
 }
 
 #[test]

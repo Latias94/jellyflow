@@ -1,6 +1,7 @@
 use super::{Change, Command, Draft, Error, Result, wrap};
 use crate::{
     MindmapPlan, MindmapPolicy, ReflowPolicy,
+    local_reflow::{LocalReflowOutcome, WorkBudget},
     ordering::facts,
     queries::{obstacle_bounds, solve},
 };
@@ -10,7 +11,8 @@ use jellyflow::{
 };
 use jellyflow_layout::{
     BilateralBalancePolicy, ContainerFitGeometry, ContainerFitMode, ContainerFitOptions,
-    LayoutApplyOptions, LayoutGeometry, LayoutNodePosition, LayoutScratch, fit_containers,
+    LayoutApplyOptions, LayoutError, LayoutGeometry, LayoutNodePosition, LayoutScratch,
+    fit_containers,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -40,16 +42,15 @@ pub(super) fn finish(
     command: &Command,
     plan: &mut MindmapPlan,
 ) -> Result<()> {
-    let mut destination = None;
-    if let Command::Drop(request) = command
-        && request.external_payload_id.is_some()
-        && let DropIntent::InsideContainer { container } = request.preview.intent
-    {
-        destination = Some(container);
-        for &id in &request.drag_roots {
-            plan.preview_positions.insert(id, facts(source, id)?.pos);
+    let destination = match command {
+        Command::Drop(request) if request.external_payload_id.is_some() => {
+            match request.preview.intent {
+                DropIntent::InsideContainer { container } => Some(container),
+                _ => None,
+            }
         }
-    }
+        _ => None,
+    };
     if destination.is_none() && !plan.affected_roots.is_empty() {
         if let Command::WrapSelection { parent, .. } = command {
             let result = wrap::solve_at_selection(
@@ -71,27 +72,26 @@ pub(super) fn finish(
         } else {
             finish_layout(source, policy, sizes, scratch, command, plan, false)?;
         }
-        return validate_extents(source, policy, sizes, plan);
+    } else {
+        let default_fit = destination
+            .map(|_| ContainerFitOptions::new(ContainerFitMode::ExpandOnly, Default::default()));
+        if let Some(fit) = policy.container_fit.as_ref().or(default_fit.as_ref())
+            && (destination.is_some() || !source.affected_containers.is_empty())
+        {
+            let geometry = ContainerFitGeometry::from_geometry(&frame_geometry(sizes, policy))
+                .with_affected_nodes(
+                    source,
+                    source
+                        .affected_containers
+                        .iter()
+                        .copied()
+                        .chain(destination),
+                );
+            plan.changes.extend(fit_containers(source, &geometry, fit));
+        }
+        finalize_placements(plan);
     }
-
-    let default_fit = destination
-        .map(|_| ContainerFitOptions::new(ContainerFitMode::ExpandOnly, Default::default()));
-    if let Some(fit) = policy.container_fit.as_ref().or(default_fit.as_ref())
-        && (destination.is_some() || !source.affected_containers.is_empty())
-    {
-        let geometry = ContainerFitGeometry::from_geometry(&frame_geometry(sizes, policy))
-            .with_affected_nodes(
-                source,
-                source
-                    .affected_containers
-                    .iter()
-                    .copied()
-                    .chain(destination),
-            );
-        plan.changes.extend(fit_containers(source, &geometry, fit));
-    }
-    finalize_placements(plan);
-    Ok(())
+    validate_extents(source, policy, sizes, plan, command, destination)
 }
 
 pub(crate) fn finish_layout(
@@ -111,12 +111,13 @@ pub(crate) fn finish_layout(
     for p in &plan.create_nodes {
         sizes.node_sizes.insert(p.spec.id, p.spec.size_hint);
     }
+    let mut work = WorkBudget::new(policy.budget);
     let local = if let [root] = plan.affected_roots.as_slice()
         && let Some(anchor) = plan.anchor_node
     {
-        crate::local_reflow::placements(source, policy, &sizes, *root, anchor, command)
+        crate::local_reflow::placements(source, policy, &sizes, *root, anchor, command, &mut work)
     } else {
-        None
+        LocalReflowOutcome::NotApplicable
     };
     let anchor = match policy.reflow {
         ReflowPolicy::KeepRoot => match command {
@@ -141,19 +142,26 @@ pub(crate) fn finish_layout(
     } else {
         BilateralBalancePolicy::KeepExistingSide
     };
-    let mut result = if let Some(positions) = local {
-        plan.used_local_slack = true;
-        jellyflow_layout::LayoutResult::default().with_nodes(positions)
-    } else {
-        solve(
-            source,
-            policy,
-            &mut sizes,
-            &plan.affected_roots,
-            anchor,
-            balance,
-            scratch,
-        )?
+    let mut result = match local {
+        LocalReflowOutcome::Applied(positions) => {
+            plan.used_local_slack = true;
+            jellyflow_layout::LayoutResult::default().with_nodes(positions)
+        }
+        LocalReflowOutcome::NotApplicable => {
+            let mut fallback = policy.clone();
+            fallback.budget = work.remaining();
+            solve(
+                source,
+                &fallback,
+                &mut sizes,
+                &plan.affected_roots,
+                anchor,
+                balance,
+                scratch,
+            )?
+        }
+        LocalReflowOutcome::InvalidGeometry => return Err(LayoutError::InvalidGeometry.into()),
+        LocalReflowOutcome::BudgetExceeded => return Err(LayoutError::WorkBudgetExceeded.into()),
     };
     if policy.reflow == ReflowPolicy::LocalSlackFirst
         && let Command::InsertChild { new_node, .. } | Command::InsertSibling { new_node, .. } =
@@ -235,7 +243,7 @@ fn apply_layout(
     let options = options
         .with_edge_routes(policy.compute_edge_routes)
         .with_persist_resolved_sides(persist);
-    let changes = result.into_changes(source, &options);
+    let changes = result.try_into_changes(source, &options)?;
     plan.changes.extend(changes);
     finalize_placements(plan);
     Ok(())
@@ -463,12 +471,14 @@ fn clear_insertion(
 }
 
 // Use the final transaction, including frame moves and resizes emitted by
-// LayoutResult::into_changes. A stale measurement cannot override a fixed fit.
+// LayoutResult::try_into_changes. A stale measurement cannot override a fixed fit.
 fn validate_extents(
     source: &Draft<'_>,
     policy: &MindmapPolicy,
     geometry: &LayoutGeometry,
     plan: &MindmapPlan,
+    command: &Command,
+    destination: Option<NodeId>,
 ) -> Result<()> {
     let mut resized = FxHashMap::default();
     let mut moved = FxHashSet::default();
@@ -479,10 +489,22 @@ fn validate_extents(
                 moved.insert(*node);
             }
             Change::MoveNodes(nodes) => moved.extend(nodes.iter().map(|&(id, _)| id)),
+            Change::SetContainer { node, .. } => {
+                moved.insert(*node);
+            }
             _ => {}
         }
     }
     moved.extend(plan.create_nodes.iter().map(|p| p.spec.id));
+    // The external factory stages these cards in the live transaction before
+    // planning. Membership may be their only change, or already be set.
+    let external = match command {
+        Command::Drop(request) if request.external_payload_id.is_some() => {
+            plan.next_selection.as_deref().unwrap_or_default()
+        }
+        _ => &[],
+    };
+    moved.extend(external.iter().copied());
     let bounds = |id| -> Result<CanvasRect> {
         let n = facts(source, id)?;
         let pos = plan.preview_positions.get(&id).copied().unwrap_or(n.pos);
@@ -498,6 +520,14 @@ fn validate_extents(
             .resolve(measured, policy.default_card_size);
         node_bounds_checked(pos, size, n.origin).ok_or(StoreError::InvalidGeometry.into())
     };
+    if let Some(container) = destination {
+        let frame = bounds(container)?;
+        for &id in external {
+            if !frame.contains_rect(bounds(id)?) {
+                return Err(Error::Invalid("layout exceeds node extent"));
+            }
+        }
+    }
     for id in moved {
         let node = facts(source, id)?;
         let extent = match node.extent {

@@ -17,6 +17,7 @@ mod theme;
 pub use collector::*;
 pub use command::*;
 pub use execute::*;
+pub use jellyflow::RevealReturnStack;
 pub use keymap::*;
 pub use navigation::*;
 pub use ordering::document_slot;

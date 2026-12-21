@@ -1,5 +1,4 @@
 use super::*;
-use jellyflow_layout::RadialOptions;
 
 #[test]
 fn layout_and_reflow_types_round_trip_without_independent_knobs() {
@@ -19,7 +18,7 @@ fn layout_and_reflow_types_round_trip_without_independent_knobs() {
         assert_eq!(layout.is_radial(), mode.is_radial());
         assert_eq!(
             layout.radial_options(),
-            mode.is_radial().then(RadialOptions::default)
+            mode.is_radial().then(MindmapRadialOptions::default)
         );
         assert_eq!(
             serde_json::from_slice::<MindmapLayout>(&serde_json::to_vec(&layout).unwrap()).unwrap(),
@@ -58,7 +57,7 @@ fn all_six_themes_by_five_layouts_preserve_geometry_and_style_invariants() {
         MindmapLayout::Right,
         MindmapLayout::TopDown,
         MindmapLayout::IndentOutline,
-        MindmapLayout::Radial(RadialOptions::default()),
+        MindmapLayout::Radial(MindmapRadialOptions::default()),
     ];
     let parents = [0, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 9];
     let mut cells = 0;
@@ -162,8 +161,8 @@ fn best_practices_mindmap_recipes_compile_and_run() {
     use jellyflow::{CanvasEngine, RevealOptions, RevealTarget, ViewSize, ViewportTransition};
     use jellyflow_mindmap::{
         CompactionOptions, PendingNodeSpec, RevealReturnStack, apply_mindmap_command,
-        begin_peek_reveal_compacted, end_peek_reveal_compacted, reveal_node_compacted_with_options,
-        sync_and_animate_from_snapshot, toggle_fold_compacted,
+        begin_peek_reveal_compacted, end_peek_reveal_compacted, pop_reveal_return_compacted,
+        reveal_node_compacted_with_options, sync_and_animate_from_snapshot, toggle_fold_compacted,
     };
 
     let mut store = GraphStore::new(graph([
@@ -254,16 +253,16 @@ fn best_practices_mindmap_recipes_compile_and_run() {
     )
     .unwrap()
     {
-        return_stack.push_merged(plan.restore);
-        let _ = return_stack
-            .pop_and_restore_with_options(
-                &store,
-                &mut engine,
-                &policy,
-                &mut scratch,
-                compaction,
-                Some(ViewportTransition::FAST),
-            )
-            .unwrap();
+        return_stack.push(plan.restore, ());
+        let _ = pop_reveal_return_compacted(
+            &mut return_stack,
+            &store,
+            &mut engine,
+            &policy,
+            &mut scratch,
+            compaction,
+            Some(ViewportTransition::FAST),
+        )
+        .unwrap();
     }
 }

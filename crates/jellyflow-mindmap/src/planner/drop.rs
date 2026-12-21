@@ -257,6 +257,9 @@ impl Editor<'_, '_> {
             DropIntent::InsideContainer { container } if r.external_payload_id.is_some() => {
                 for node in ids.into_iter().filter(|id| !nested.contains(id)) {
                     self.set_container(node, Some(container))?;
+                    self.plan
+                        .preview_positions
+                        .insert(node, facts(&self.draft, node)?.pos);
                 }
                 Ok(())
             }

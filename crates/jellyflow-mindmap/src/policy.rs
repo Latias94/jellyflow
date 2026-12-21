@@ -1,6 +1,57 @@
 use jellyflow::{BranchLayoutMode, CanvasSize};
-use jellyflow_layout::{ContainerFitOptions, LayoutSpacing, RadialOptions};
+use jellyflow_layout::{
+    ContainerFitOptions, LayoutBudget, LayoutDirection, LayoutSpacing, RadialOptions, TreeSource,
+};
 use serde::{Deserialize, Serialize};
+
+/// Radial-only controls. All gaps come from [`MindmapPolicy::spacing`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct MindmapRadialOptions {
+    pub direction: LayoutDirection,
+    pub source: TreeSource,
+    pub margin: CanvasSize,
+    pub include_containers: bool,
+}
+
+impl Default for MindmapRadialOptions {
+    fn default() -> Self {
+        let options = RadialOptions::default();
+        Self {
+            direction: options.direction,
+            source: options.source,
+            margin: options.margin,
+            include_containers: options.include_containers,
+        }
+    }
+}
+
+impl MindmapRadialOptions {
+    #[must_use]
+    pub const fn with_direction(mut self, direction: LayoutDirection) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_source(mut self, source: TreeSource) -> Self {
+        self.source = source;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_margin(mut self, margin: CanvasSize) -> Self {
+        self.margin = margin;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_include_containers(mut self, include: bool) -> Self {
+        self.include_containers = include;
+        self
+    }
+}
 
 /// Placement algorithm shared by document edits and view-local compaction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -13,7 +64,7 @@ pub enum MindmapLayout {
     TopDown,
     BottomUp,
     IndentOutline,
-    Radial(RadialOptions),
+    Radial(MindmapRadialOptions),
 }
 
 impl MindmapLayout {
@@ -33,7 +84,7 @@ impl MindmapLayout {
         matches!(self, Self::Radial(_))
     }
 
-    pub const fn radial_options(self) -> Option<RadialOptions> {
+    pub const fn radial_options(self) -> Option<MindmapRadialOptions> {
         match self {
             Self::Radial(options) => Some(options),
             _ => None,
@@ -48,7 +99,7 @@ impl MindmapLayout {
             BranchLayoutMode::TopDown => Self::TopDown,
             BranchLayoutMode::BottomUp => Self::BottomUp,
             BranchLayoutMode::IndentOutline => Self::IndentOutline,
-            BranchLayoutMode::Radial => Self::Radial(RadialOptions::default()),
+            BranchLayoutMode::Radial => Self::Radial(MindmapRadialOptions::default()),
             _ => Self::Right,
         }
     }
@@ -69,7 +120,8 @@ pub enum ReflowPolicy {
 }
 
 /// Stateless editor defaults. Authored choices belong to the graph's nodes.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct MindmapPolicy {
     pub layout: MindmapLayout,
@@ -80,6 +132,8 @@ pub struct MindmapPolicy {
     pub container_fit: Option<ContainerFitOptions>,
     pub compute_edge_routes: bool,
     pub balance_on_first_attach: bool,
+    /// Deterministic work limit shared by a local reflow attempt and its full-solve fallback.
+    pub budget: LayoutBudget,
 }
 impl MindmapPolicy {
     /// Synchronizes a [`jellyflow::CanvasProfile`]'s branch drop orientation with this policy.
@@ -103,10 +157,17 @@ impl Default for MindmapPolicy {
             container_fit: None,
             compute_edge_routes: false,
             balance_on_first_attach: true,
+            budget: LayoutBudget::default(),
         }
     }
 }
 impl MindmapPolicy {
+    #[must_use]
+    pub const fn with_budget(mut self, budget: LayoutBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
     #[must_use]
     pub const fn with_reflow(mut self, reflow: ReflowPolicy) -> Self {
         self.reflow = reflow;

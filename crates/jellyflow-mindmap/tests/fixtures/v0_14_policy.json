@@ -1,0 +1,19 @@
+{
+  "layout": {
+    "Radial": {
+      "direction": "top_to_bottom",
+      "source": "branch_hierarchy",
+      "node_gap": -900,
+      "rank_gap": 90000,
+      "component_gap": -800,
+      "margin": { "width": 29, "height": 37 },
+      "include_containers": false
+    }
+  },
+  "reflow": "KeepEditedNode",
+  "spacing": { "nodesep": 57, "ranksep": 121, "edgesep": 285 },
+  "default_card_size": { "width": 168, "height": 92 },
+  "blank_drag": "DetachZone",
+  "container_fit": null,
+  "compute_edge_routes": false
+}

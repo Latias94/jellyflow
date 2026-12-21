@@ -11,8 +11,8 @@ use jellyflow::{
 };
 use jellyflow_layout::{
     BilateralBalancePolicy, LayoutAlgorithm, LayoutGeometry, LayoutNodePosition, LayoutRequest,
-    LayoutResult, LayoutScope, LayoutScratch, TreeForestPolicy, TreeMode, TreeOptions,
-    layout_with_scratch,
+    LayoutResult, LayoutScope, LayoutScratch, RadialOptions, TreeForestPolicy, TreeMode,
+    TreeOptions, layout_with_scratch,
 };
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +30,7 @@ pub(crate) fn solve<S: GraphSource + ?Sized>(
         .with_scope(LayoutScope::Branches(roots.to_vec()))
         // Reuse the measurement table for placement checks and any retry.
         .with_geometry(std::mem::take(geometry).with_default_node_size(policy.default_card_size))
+        .with_budget(policy.budget)
         .with_edge_routes(policy.compute_edge_routes);
     request.constraints.anchor_node = anchor;
     request
@@ -49,11 +50,16 @@ fn layout_algorithm(policy: &MindmapPolicy, balance: BilateralBalancePolicy) -> 
         MindmapLayout::TopDown => TreeMode::TopDown,
         MindmapLayout::BottomUp => TreeMode::BottomUp,
         MindmapLayout::IndentOutline => TreeMode::IndentOutline,
-        MindmapLayout::Radial(mut options) => {
-            options.node_gap = policy.spacing.nodesep;
-            options.rank_gap = policy.spacing.ranksep;
-            options.component_gap = policy.spacing.edgesep;
-            return LayoutAlgorithm::Radial(options);
+        MindmapLayout::Radial(options) => {
+            let mut radial = RadialOptions::default()
+                .with_direction(options.direction)
+                .with_source(options.source);
+            radial.node_gap = policy.spacing.nodesep;
+            radial.rank_gap = policy.spacing.ranksep;
+            radial.component_gap = policy.spacing.edgesep;
+            radial.margin = options.margin;
+            radial.include_containers = options.include_containers;
+            return LayoutAlgorithm::Radial(radial);
         }
     };
     LayoutAlgorithm::Tree(
@@ -215,32 +221,63 @@ pub fn sync_fold_compaction_with_options<S: GraphSource + ?Sized>(
 
 pub(crate) type RestingLayouts = BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>;
 
-pub(crate) fn plan_fold_compaction<S: GraphSource + ?Sized>(
+fn component_root(
+    mut node: NodeId,
+    memo: &mut FxHashMap<NodeId, Option<NodeId>>,
+    path: &mut Vec<NodeId>,
+    parent_of: impl Fn(NodeId) -> Option<NodeId>,
+) -> NodeId {
+    use std::collections::hash_map::Entry;
+
+    let root = loop {
+        match memo.entry(node) {
+            // An unresolved entry belongs to this path, so a malformed cycle
+            // also terminates with one representative for the component.
+            Entry::Occupied(entry) => break entry.get().unwrap_or(node),
+            Entry::Vacant(entry) => entry.insert(None),
+        };
+        path.push(node);
+        let Some(parent) = parent_of(node) else {
+            break node;
+        };
+        node = parent;
+    };
+    for node in path.drain(..) {
+        memo.insert(node, Some(root));
+    }
+    root
+}
+
+fn fold_compaction_roots<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
-    policy: &MindmapPolicy,
-    scratch: &mut LayoutScratch,
     options: CompactionOptions,
-) -> Result<RestingLayouts, MindmapError> {
+) -> BTreeSet<NodeId> {
     let mut roots = BTreeSet::new();
+    let mut memo = FxHashMap::default();
+    let mut path = Vec::new();
+    let focus = view.focus_root();
+    let parent_of = |id| {
+        source
+            .node(id)?
+            .hierarchy_parent()
+            .filter(|&parent| source.node(parent).is_some())
+    };
     source.for_each_node(&mut |node| {
         let id = node.id;
         if view.is_node_effectively_visible(id)
             && view.is_collapsed(id)
             && view.has_branch_children(id)
         {
-            // Outline depth skips hidden parents. A hoist alone changes the layout root.
+            // Authored ancestry includes hidden parents. Focus hoists its subtree.
             roots.insert(
-                view.focus_root()
-                    .or_else(|| view.ancestors(id).last().copied())
-                    .unwrap_or(id),
+                focus.unwrap_or_else(|| component_root(id, &mut memo, &mut path, parent_of)),
             );
         }
     });
     if options.preserve_measured_roots {
         // A visible root can need reflow even if its measurements match the
         // baseline. Compare all solved positions with the authored positions below.
-        let focus = view.focus_root();
         let candidates = focus
             .as_ref()
             .map_or_else(|| view.branch_children(None), std::slice::from_ref);
@@ -251,6 +288,17 @@ pub(crate) fn plan_fold_compaction<S: GraphSource + ?Sized>(
                 .filter(|&id| view.is_node_effectively_visible(id)),
         );
     }
+    roots
+}
+
+pub(crate) fn plan_fold_compaction<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    options: CompactionOptions,
+) -> Result<RestingLayouts, MindmapError> {
+    let roots = fold_compaction_roots(source, view, options);
     // Draft builds missing branch and summary indexes once, and delegates
     // indexed lookups to the source without copying its node records.
     let mut layouts = BTreeMap::new();
@@ -351,12 +399,17 @@ pub fn compact_view_for_fold<S: GraphSource + ?Sized>(
         BilateralBalancePolicy::KeepExistingSide,
         scratch,
     )?;
+    if local.container_fit.is_none() {
+        return Ok(result.try_to_view_positions(source)?.into_iter().collect());
+    }
     let mut positions: FxHashMap<_, _> = result
         .nodes
         .iter()
         .filter_map(|p| source.node(p.node).map(|n| (p.node, n.pos)))
         .collect();
-    for change in result.into_changes(source, &jellyflow_layout::LayoutApplyOptions::geometry()) {
+    for change in
+        result.try_into_changes(source, &jellyflow_layout::LayoutApplyOptions::geometry())?
+    {
         if let jellyflow::GraphChange::MoveNodes(moves) = change {
             positions.extend(moves);
         }
@@ -513,4 +566,67 @@ pub fn root_drop_position<S: GraphSource + ?Sized>(
     };
     let rect = jellyflow::node_bounds_checked(candidate, size, (0., 0.))?;
     (rect.right() > rect.left() && rect.bottom() > rect.top()).then_some(candidate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jellyflow::{EdgeFacts, EdgeId, Graph, GraphId, GraphRevisions, Node};
+    use std::cell::Cell;
+
+    #[test]
+    fn folded_comb_walks_each_ancestor_at_most_once() {
+        struct Counted<'a> {
+            graph: &'a Graph,
+            reads: Cell<usize>,
+        }
+
+        impl GraphSource for Counted<'_> {
+            fn source_id(&self) -> GraphId {
+                self.graph.source_id()
+            }
+            fn revisions(&self) -> Option<GraphRevisions> {
+                None
+            }
+            fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {
+                self.reads.set(self.reads.get() + 1);
+                self.graph.node(id)
+            }
+            fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>)) {
+                self.graph.for_each_node(f);
+            }
+            fn edge(&self, _: EdgeId) -> Option<EdgeFacts<'_>> {
+                None
+            }
+            fn for_each_edge(&self, _: &mut dyn FnMut(EdgeFacts<'_>)) {}
+        }
+
+        const DEPTH: u64 = 2048;
+        let id = NodeId::from_u64;
+        let card = |n| Node::new("card", CanvasPoint::default(), ()).with_id(id(n));
+        let mut graph = Graph::new();
+        graph.add_node(card(1));
+        for i in 1..=DEPTH {
+            let tooth = DEPTH + i + 1;
+            graph.add_node(card(i + 1).with_branch_parent(id(i), 0));
+            graph.add_node(
+                card(tooth)
+                    .with_branch_parent(id(i), 1)
+                    .with_collapsed(true),
+            );
+            graph.add_node(card(tooth + DEPTH).with_branch_parent(id(tooth), 0));
+        }
+        let mut view = CanvasView::default();
+        view.sync_graph(&graph);
+        let source = Counted {
+            graph: &graph,
+            reads: Cell::new(0),
+        };
+        assert_eq!(
+            fold_compaction_roots(&source, &view, CompactionOptions::new(false)),
+            BTreeSet::from([id(1)]),
+        );
+        // One lookup per visited node and one existence check per parent link.
+        assert_eq!(source.reads.get(), 4 * DEPTH as usize - 1);
+    }
 }

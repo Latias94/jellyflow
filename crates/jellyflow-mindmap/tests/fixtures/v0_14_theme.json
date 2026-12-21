@@ -1,0 +1,66 @@
+{
+  "skeleton": {
+    "name": "Radial Bloom",
+    "layout": {
+      "Radial": {
+        "direction": "left_to_right",
+        "source": "branch_hierarchy",
+        "node_gap": 48,
+        "rank_gap": 80,
+        "component_gap": 24,
+        "margin": { "width": 32, "height": 32 },
+        "include_containers": false
+      }
+    },
+    "branch": {
+      "route": { "kind": "mindmap_branch", "curvature": 0.35, "underline": false },
+      "attachment": { "floating": "rect_intersection" },
+      "root_width_px": 5, "min_width_px": 1.6, "depth_decay": 0.75, "taper_ratio": 0.65,
+      "color_mode": "RainbowByRootBranch"
+    },
+    "levels": [
+      {
+        "shape": "Pill", "font_size_px": 24, "font_weight": 700,
+        "padding_x_px": 24, "padding_y_px": 13, "border_width_px": 1,
+        "fill": null, "border": null, "text": null, "fill_tint_alpha": 0
+      },
+      {
+        "shape": { "RoundedRect": { "radius_px": 14 } }, "font_size_px": 18, "font_weight": 650,
+        "padding_x_px": 16, "padding_y_px": 9, "border_width_px": 1,
+        "fill": null, "border": null, "text": null, "fill_tint_alpha": 32
+      },
+      {
+        "shape": "Borderless", "font_size_px": 15, "font_weight": 500,
+        "padding_x_px": 6, "padding_y_px": 4, "border_width_px": 1,
+        "fill": null, "border": null, "text": null, "fill_tint_alpha": 0
+      }
+    ],
+    "reference_route": { "kind": "bezier", "curvature": 0.48, "center": null },
+    "reference_dashed": true
+  },
+  "palette": {
+    "name": "Midnight Dark",
+    "surface": {
+      "background": { "r": 16, "g": 22, "b": 35, "a": 255 },
+      "grid_kind": "Dots", "grid_color": { "r": 39, "g": 51, "b": 71, "a": 255 }, "dark": true
+    },
+    "root_fill": { "r": 184, "g": 206, "b": 255, "a": 255 },
+    "root_text": { "r": 16, "g": 24, "b": 49, "a": 255 },
+    "root_border": { "r": 212, "g": 228, "b": 255, "a": 255 },
+    "branch_colors": [
+      { "r": 135, "g": 181, "b": 255, "a": 255 },
+      { "r": 103, "g": 212, "b": 179, "a": 255 },
+      { "r": 255, "g": 178, "b": 114, "a": 255 },
+      { "r": 198, "g": 158, "b": 250, "a": 255 },
+      { "r": 255, "g": 146, "b": 178, "a": 255 },
+      { "r": 203, "g": 223, "b": 124, "a": 255 }
+    ],
+    "neutral_trunk": { "r": 137, "g": 157, "b": 187, "a": 255 },
+    "text_primary": { "r": 241, "g": 245, "b": 255, "a": 255 },
+    "text_secondary": { "r": 189, "g": 203, "b": 227, "a": 255 },
+    "card_surface": { "r": 27, "g": 37, "b": 56, "a": 255 },
+    "card_border": { "r": 66, "g": 82, "b": 108, "a": 255 },
+    "reference_edge": { "r": 196, "g": 170, "b": 223, "a": 255 },
+    "accent": { "r": 150, "g": 202, "b": 255, "a": 255 }
+  }
+}

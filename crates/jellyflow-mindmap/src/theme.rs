@@ -1,11 +1,10 @@
 //! Serializable mindmap styles. Colors use straight alpha and sRGB byte channels.
-use crate::MindmapLayout;
+use crate::{MindmapLayout, MindmapRadialOptions};
 use jellyflow::{
     BranchAttachment, BranchConnectorStyle, BranchLayoutMode, CanvasEngine, CanvasProfile,
     DocumentKey, EdgeRoute, FloatingStrategy, GraphSource, NodeFacts, NodeId,
     StructuralConnectorMode,
 };
-use jellyflow_layout::RadialOptions;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
@@ -858,7 +857,7 @@ impl MindmapSkeleton {
     pub fn radial_bloom() -> Self {
         Self::new(
             "Radial Bloom",
-            MindmapLayout::Radial(RadialOptions::default()),
+            MindmapLayout::Radial(MindmapRadialOptions::default()),
             BranchStrokeStyle::new(
                 curve(0.35),
                 BranchAttachment::Floating(FloatingStrategy::RectIntersection),

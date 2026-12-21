@@ -123,25 +123,25 @@ fn container_only_reveal_recompacts_and_return_recomputes_restored_layout() {
     assert_eq!(engine.viewport(), plan.target_viewport);
     assert_ne!(engine.view().view_resting_pos(id(4)), Some(pos(&store, 4)));
     assert!(engine.view().is_node_effectively_visible(id(4)));
-    let mut returns = RevealReturnStack::default();
-    returns.push(plan.restore);
+    let mut returns = RevealReturnStack::new();
+    returns.push(plan.restore, ());
     store
         .apply_changes(&[GraphChange::ResizeNode {
             node: id(1),
             sizing: NodeSizing::fixed(260., 80.),
         }])
         .unwrap();
-    returns
-        .pop_and_restore_with_options(
-            &store,
-            &mut engine,
-            &policy,
-            &mut scratch,
-            CompactionOptions::new(false),
-            None,
-        )
-        .unwrap()
-        .unwrap();
+    pop_reveal_return_compacted(
+        &mut returns,
+        &store,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        CompactionOptions::new(false),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert!(returns.is_empty());
     assert_eq!(engine.view().container_fold_override(id(9)), Some(true));
     assert!(!engine.view().is_node_effectively_visible(id(4)));
@@ -417,17 +417,24 @@ fn two_pass_reveal_reframes_then_restores_folds_camera_and_surviving_selection()
     );
     assert!(engine.view().is_node_effectively_visible(id(4)));
     assert!(engine.view().is_collapsed(id(3)));
-    returns.push(plan.restore);
+    returns.push(plan.restore, ());
     engine.select_node(&s, Some(id(4)));
     s.apply_changes(&[GraphChange::Delete {
         nodes: vec![id(9)],
         edges: vec![],
     }])
     .unwrap();
-    let effects = returns
-        .pop_and_restore(&s, &mut engine, &policy, &mut scratch, None)
-        .unwrap()
-        .unwrap();
+    let (effects, ()) = pop_reveal_return_compacted(
+        &mut returns,
+        &s,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        CompactionOptions::new(false),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert!(effects.redraw);
     assert!(
         effects
@@ -505,11 +512,18 @@ fn focus_only_reveals_and_returns_rebuild_hoisted_compaction() {
     assert!(plan.exit_focus_root && plan.unfolded_ancestors.is_empty());
     assert!(effects.needs_tick && effects.redraw);
     assert_eq!(roots(&engine), [id(1), id(6)]);
-    returns.push(plan.restore);
-    returns
-        .pop_and_restore(&s, &mut engine, &policy, &mut scratch, None)
-        .unwrap()
-        .unwrap();
+    returns.push(plan.restore, ());
+    pop_reveal_return_compacted(
+        &mut returns,
+        &s,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        CompactionOptions::new(false),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(engine.view().focus_root(), Some(id(2)));
     assert_eq!(roots(&engine), [id(2)]);
 }
@@ -536,32 +550,42 @@ fn nested_and_merged_returns_keep_the_earliest_state_and_schedule_motion() {
             )
             .unwrap()
             .unwrap();
-            if merged {
-                stack.push_merged(plan.restore)
+            let restore = if merged && let Some((mut earlier, ())) = stack.pop() {
+                assert!(earlier.merge(&plan.restore));
+                earlier
             } else {
-                stack.push(plan.restore)
-            }
+                plan.restore
+            };
+            stack.push(restore, ());
         }
         assert_eq!(stack.len(), if merged { 1 } else { 2 });
         if !merged {
-            stack
-                .pop_and_restore(&s, &mut engine, &policy, &mut scratch, None)
-                .unwrap()
-                .unwrap();
-            assert!(engine.view().is_collapsed(id(3)));
-            assert!(!engine.view().is_collapsed(id(2)));
-            assert!(engine.view().selection().nodes.contains(&id(4)));
-        }
-        let effects = stack
-            .pop_and_restore(
+            pop_reveal_return_compacted(
+                &mut stack,
                 &s,
                 &mut engine,
                 &policy,
                 &mut scratch,
-                Some(ViewportTransition::FAST),
+                CompactionOptions::new(false),
+                None,
             )
             .unwrap()
             .unwrap();
+            assert!(engine.view().is_collapsed(id(3)));
+            assert!(!engine.view().is_collapsed(id(2)));
+            assert!(engine.view().selection().nodes.contains(&id(4)));
+        }
+        let (effects, ()) = pop_reveal_return_compacted(
+            &mut stack,
+            &s,
+            &mut engine,
+            &policy,
+            &mut scratch,
+            CompactionOptions::new(true),
+            Some(ViewportTransition::FAST),
+        )
+        .unwrap()
+        .unwrap();
         assert!(effects.redraw && effects.needs_tick);
         assert!(engine.view().is_collapsed(id(2)) && engine.view().is_collapsed(id(3)));
         assert!(engine.view().selection().nodes.contains(&id(1)));
@@ -587,33 +611,34 @@ fn returns_are_bounded_and_cannot_cross_reloads() {
     };
     let first = restore(&s);
     let other = restore(&reload);
-    let mut stack = RevealReturnStack::default();
-    for _ in 0..=RevealReturnStack::MAX_LEN {
-        stack.push(first.clone());
+    let mut stack: jellyflow_mindmap::RevealReturnStack<u32> = jellyflow::RevealReturnStack::new();
+    for i in 0..=RevealReturnStack::<u32>::MAX_LEN as u32 {
+        stack.push(first.clone(), i);
     }
-    assert_eq!(stack.len(), RevealReturnStack::MAX_LEN);
-    stack.push_merged(other.clone());
-    assert_eq!(stack.len(), 1);
-    stack.sync_document(s.document_key());
-    assert!(stack.is_empty());
-    stack.push(first.clone());
-    stack.push(other);
-    assert_eq!(stack.len(), 1);
-    assert!(
-        stack
-            .pop_and_restore(
-                &s,
-                &mut engine,
-                &MindmapPolicy::default(),
-                &mut LayoutScratch::default(),
-                None
-            )
-            .unwrap()
-            .is_none()
+    assert_eq!(stack.len(), RevealReturnStack::<u32>::MAX_LEN);
+    assert_eq!(
+        stack.pop().unwrap().1,
+        RevealReturnStack::<u32>::MAX_LEN as u32
     );
+    stack.push(other, 100);
+    let policy = MindmapPolicy::default();
+    let mut scratch = LayoutScratch::default();
+    let mut pop = |stack: &mut RevealReturnStack<u32>| {
+        pop_reveal_return_compacted(
+            stack,
+            &s,
+            &mut engine,
+            &policy,
+            &mut scratch,
+            CompactionOptions::new(false),
+            None,
+        )
+        .unwrap()
+    };
+    assert!(pop(&mut stack).is_none());
     assert!(stack.is_empty());
-    stack.push(first);
-    stack.clear();
+    stack.push(first, 123);
+    assert_eq!(pop(&mut stack).unwrap().1, 123);
     assert!(stack.is_empty());
 }
 
@@ -995,12 +1020,19 @@ fn reveal_return_recomputes_auto_height_layout_after_an_edit() {
     assert_eq!(roots(&engine), [id(1)]);
     assert_ne!(engine.view().view_resting_pos(id(4)), Some(pos(&s, 4)));
     let mut returns = RevealReturnStack::default();
-    returns.push(plan.restore);
+    returns.push(plan.restore, ());
     measure_auto_height(&s, &mut engine, 260.);
-    returns
-        .pop_and_restore_with_options(&s, &mut engine, &policy, &mut scratch, preserve, None)
-        .unwrap()
-        .unwrap();
+    pop_reveal_return_compacted(
+        &mut returns,
+        &s,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        preserve,
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert!(!engine.view().is_node_effectively_visible(id(4)));
     assert_ne!(engine.view().view_layout_overrides(), &previous);
     assert_eq!(roots(&engine), [id(1)]);
