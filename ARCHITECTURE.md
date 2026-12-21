@@ -11,19 +11,22 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 |    GraphCommandTarget, atomic GraphTransaction, ApplyOutcome/ChangeReceipt,   |
 |    strict SpliceNodeOntoEdge / DissolveNode, delta Undo/Redo, GraphChange     |
 |  - Tri-Axis Topology: Ordered Branch Tree + Container Subflows + Edges        |
-|  - View & Queries (`src/view/`): CanvasView (InternalNode table, fold/hoist   |
-|    projection, proxy edge routing, OutlineProjection, traversal queries,      |
-|    spatial hash grid, EmphasisMode, zero-alloc off-screen visibility checks)  |
+|  - View & Queries (`src/view/`): CanvasView (InternalNode table, branch &     |
+|    container fold projection, proxy edges, view-hidden filter, derived layout |
+|    routes, extra content bounds, OutlineProjection, spatial hash grid,        |
+|    EmphasisMode, zero-alloc off-screen visibility checks, headless SVG export)|
 |  - Routing: Port / NodeSide / Floating anchors (`NodeConnectAnchorMode`),     |
 |    parallel edge offset, Bezier / Arc (1:1 BendHandle shaping) / Straight /   |
-|    Orthogonal / SmoothStep / MindmapBranch / ForkSpine / IndentOutline rail   |
+|    rounded Polyline / Orthogonal / SmoothStep / MindmapBranch / ForkSpine /   |
+|    IndentOutline rail, cross-edge label de-overlap & interactive label drag   |
 |  - Scene Planning (`src/scene/`): Two-phase MountPlan -> measurement flush    |
-|    -> FramePlan + HitPlan (multi-tier LOD, 4-side outside connect handles,    |
-|    zoom-invariant side drop badges, hover bridges, MiniMapProjection)         |
+|    -> FramePlan + HitPlan (multi-tier LOD, role-aware & proximity connect     |
+|    handles, safe-area-clamped side badges, GroupResize, SpacingGuide,         |
+|    MiniMapProjection with overlay context)                                    |
 |  - Single-Entry Engine (`src/engine/`, `src/interaction/`, `src/profile.rs`): |
 |    CanvasEngine, CanvasProfile (spatial_hypertext/mindmap/workflow/shader),   |
-|    TextDragPolicy, PointerSample, ToolMode (Select/Hand/Connect/Lasso/Cut),   |
-|    DropZoneArbitrator, ViewportAnimator, LayoutAnimator (positions + sizes)   |
+|    TextDragPolicy, external editing fence, ToolMode (Select/Hand/Connect/     |
+|    Lasso/Cut/Custom), DropZoneArbitrator, ViewportMetrics, Springs            |
 +---------------------------------------+---------------------------------------+
                                         |
             +---------------------------+---------------------------+
@@ -35,11 +38,12 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 |  - Native FlexTree (Tree/Radial/      |   |     canonical `src/shared/`)      |
 |    IndentOutline/Freeform), Timeline  |   |  - `jellyflow-gpui-kit`           |
 |    swimlanes (`TimelineGeometry`),    |   |    (gpui-kit 1.0: official gpui   |
-|    Shoal compound DAG & CardGrid,     |   |     0.3, SelectableText, Root)    |
-|    opt-in Dagre & Force               |   |  - `jellyflow-egui`               |
-|  - Single fit_containers (Tight /     |   |    (egui 0.38 Native + WASM,      |
-|    ExpandOnly) & route_edges          |   |     multi-touch, IME, AccessKit)  |
-|  - LayoutResult::into_changes         |   |                                   |
+|    Matrix & 2x2 Quadrant              |   |     0.3, SelectableText, Root)    |
+|    (`MatrixGeometry`), Shoal compound |   |  - `jellyflow-egui`               |
+|    DAG & CardGrid, opt-in Dagre/Force |   |    (egui 0.38 Native + WASM,      |
+|  - fit_containers, route_edges,       |   |     multi-touch, IME, AccessKit)  |
+|    into_changes, to_derived_edge_     |   |                                   |
+|    routes, to_view_positions          |   |                                   |
 +-------------------+-------------------+   +-----------------------------------+
                     v
 +---------------------------------------+
@@ -55,7 +59,7 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 - `crates/jellyflow/src/view/` — `CanvasView`, incremental `sync_graph` / `sync_delta`, fold/hoist visibility, proxy edges, `OutlineProjection`, live animation overrides, and spatial/traversal/off-screen queries.
 - `crates/jellyflow/src/scene/` — `MountPlan`, `FramePlan`, `HitPlan` (unified paint & hit visibility, hover bridges, outside-card connect handles, external side drop badges).
 - `crates/jellyflow/src/engine/` & `crates/jellyflow/src/interaction/` — `CanvasEngine` (`dispatch`, `dispatch_with_drop_handler`, `dispatch_with_handlers`, `begin_frame`, `finish_frame`, camera navigation, bookmarks, view-local fold/focus, `EditState`), `CanvasProfile`, `TextDragPolicy`, and gesture state machines.
-- `crates/jellyflow-layout/src/` — `LayoutRequest`, `LayoutGeometry`, `LayoutResult::into_changes`, `Tree` (`FlexTree`), `Timeline` (`TimelineGeometry` tick spans & coordinate transforms), `Shoal`, `Dagre`, `Force`, `Radial`, `Freeform`, `Grid`, `fit_containers`, `route_edges`, and selection alignment/distribution.
+- `crates/jellyflow-layout/src/` — `LayoutRequest`, `LayoutGeometry`, `LayoutResult::{into_changes, to_derived_edge_routes, to_view_positions}`, `Tree` (`FlexTree`), `Timeline` (`TimelineGeometry`), `Matrix` (`MatrixGeometry` & 2×2 quadrants), `Shoal`, `Dagre`, `Force`, `Radial`, `Freeform`, `Grid`, `fit_containers`, `route_edges`, and selection alignment/distribution.
 - `crates/jellyflow-mindmap/src/` — Headless ordered-forest editing with `MindmapCommand`, `MindmapPlan`, ghost slots, atomic fold compaction (`toggle_fold_compacted`, `sync_and_animate_from_snapshot`, `CompactionOptions`), peek reveal compaction, `MindmapTheme` (`resolve_node_style_in_layout`), keyboard navigation and collector targets.
 - `crates/jellyflow-gpui/src/` — Official Zed `gpui 0.3` adapter (`backend.rs` + canonical `shared/` canvas modules, `NodeRenderContext::hovered_port`, `BendHandle` shaping with label clearance).
 - `crates/jellyflow-gpui-kit/src/` — `gpui-kit 1.0` adapter (`backend.rs`, `kit_ext.rs` for `SelectableText` & `ThemeAppearance`, standalone lockfile, plus mirrored `shared/` verified by `tools/sync_gpui_sources.py --check`).
@@ -75,11 +79,12 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
    - **Phase A (`CanvasEngine::begin_frame`)** produces a `MountPlan` selecting visible nodes, assigning `NodeLod::{Full, Compact, Overview}`, and tracking canonical eligibility.
    - **Measurement Flush & Phase B (`CanvasEngine::finish_frame`)** ingests `NodeMeasurement` (`PortMeasurement::{Measured, Empty, Unreported}`), protects canonical bounds during resize previews, animations, and non-`Full` LOD passes, and returns both `FramePlan` and the synchronized `HitPlan` with zero 1-frame lag.
 4. **Semantic Interaction, External Drop & Motion (ADR-0003)**
-   - `CanvasEngine` arbitrates pointer, wheel, pinch, keyboard, tool modes (`Select | Hand | Connect | Lasso | Cut`), `TextDragPolicy`, outside-card connect handles, and external drag-in sessions.
+   - `CanvasEngine` arbitrates pointer, wheel, pinch, keyboard, tool modes (`Select | Hand | Connect | Lasso | Cut | Custom`), `TextDragPolicy`, external text-editing fences, role-aware & proximity connect handles, `GroupResize`, `SpacingGuide`, and external drag-in sessions.
    - Each dispatch returns `CanvasEffects` carrying `ApplyOutcome`, structured `CanvasEvent`s tagged with `ChangeOrigin::{User, Programmatic}`, text-selection suppression signals, `CursorHint`, capture/focus effects, and `needs_tick` / `redraw`.
    - `ViewportAnimator` and `LayoutAnimator` advance strictly from caller-supplied `dt_secs`, feed live animation overrides into both paint and hit/cut/drop queries, and stop ticking immediately upon settlement.
-5. **Hybrid Layout & Obstacle Routing (ADR-0004)**
-   - `jellyflow-layout` provides a single `layout(source, &LayoutRequest)` entry point over `FlexTree`, `Shoal`, `Dagre`, `Radial`, `Freeform`, `Grid`, and `Force`, alongside `fit_containers` (`Tight` / `ExpandOnly`) and `route_edges`.
+5. **Hybrid Layout, 2D Matrices, Obstacle Routing & Derived Corridors (ADR-0004, ADR-0006)**
+   - `jellyflow-layout` provides a single `layout(source, &LayoutRequest)` entry point over `FlexTree`, `Timeline`, `Matrix` (comparison matrices & 2×2 quadrants), `Shoal`, `Dagre`, `Radial`, `Freeform`, `Grid`, and `Force`, alongside `fit_containers` (`Tight` / `ExpandOnly`), `route_edges`, `to_derived_edge_routes`, and `to_view_positions`.
+   - Solver corridors live in view-owned `DerivedEdgeRoute`s stamped against live endpoint geometry so dragging a card drops stale wall-pinned corridors cleanly back to semantic routing; folded containers (`Node::container_collapsed`) anchor header bars at expanded top-left, proxy cross-container edges, and propagate move deltas atomically to hidden members.
 6. **Mindmap Editing and Fluid Geometry (ADR-0005)**
    - `jellyflow-mindmap` shares an edit plan between preview and commit. `dispatch_with_drop_handler` passes a validated `DropRequest` with a revision-stamped batch. `dispatch_with_handlers` also accepts a drag preview callback. Only `DropCommitOutcome::Unhandled` allows fallback.
    - In `StructuralConnectorMode::DerivedFromBranchHierarchy`, the view derives `ViewEdgeId::Structural(child)` from `branch_parent`. Only `ViewEdgeId::Authored(id)` has a stored edge. `ForkSpine` shares paint-only trunks per parent and side while each child leg remains interactive.

@@ -290,7 +290,7 @@ fn wire_cycle_sets_new_routes_without_managed_wires(cx: &mut TestAppContext) {
         );
         let path = vec![CanvasPoint::new(26., 40.)];
         app.store.update(cx, |s, _| {
-            s.set_edge_route(edge, EdgeRoute::Polyline, Some(path.clone()))
+            s.set_edge_route(edge, EdgeRoute::polyline(), Some(path.clone()))
                 .unwrap()
         });
         app.reconcile_document(cx);

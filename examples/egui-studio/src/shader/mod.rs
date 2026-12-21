@@ -219,15 +219,10 @@ impl ShaderScene {
         };
         let changes = result.into_changes(
             &self.store,
-            &LayoutApplyOptions::fitted(&request.geometry, ContainerFitOptions::default()),
+            &LayoutApplyOptions::fitted(&request.geometry, ContainerFitOptions::default())
+                .with_position_epsilon(LAYOUT_EPSILON),
         );
         let has_meaningful_delta = changes.iter().any(|chg| match chg {
-            GraphChange::MoveNodes(pairs) => pairs.iter().any(|&(id, pos)| {
-                self.store.graph().nodes.get(&id).is_some_and(|n| {
-                    (n.pos.x - pos.x).abs() > LAYOUT_EPSILON
-                        || (n.pos.y - pos.y).abs() > LAYOUT_EPSILON
-                })
-            }),
             GraphChange::ResizeNode { node, sizing } => self
                 .store
                 .graph()

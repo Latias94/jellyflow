@@ -1,9 +1,7 @@
 //! Compact topic editor built on the Study canvas and its mindmap commands.
 
 use egui::{Context, Ui};
-use jellyflow::{
-    BranchConnectorStyle, BranchSide, BranchSummary, Edge, EdgeRoute, NodeId, ViewportTransition,
-};
+use jellyflow::{BranchSide, BranchSummary, Edge, EdgeRoute, NodeId, ViewportTransition};
 use jellyflow_mindmap::{MindmapKeyIntent, SiblingPosition};
 
 use crate::study::{
@@ -37,13 +35,11 @@ fn ocean() -> StudyStore {
     };
     let (coasts, _) = branch(Left, "Coasts", ["Mangroves", "Salt marshes"]);
     let (climate, _) = branch(Right, "Climate", ["Heat", "Carbon"]);
-    let (reefs, _) = branch(Left, "Reefs", ["Corals", "Anemones"]);
+    branch(Left, "Reefs", ["Corals", "Anemones"]);
     branch(Left, "Deep sea", ["Trenches", "Hot vents"]);
     let (tides, forces) = branch(Right, "Tides", ["Moon", "Sun"]);
     branch(Right, "Wildlife", ["Whales", "Dolphins"]);
 
-    graph.nodes.get_mut(&reefs).unwrap().branch_connector =
-        Some(BranchConnectorStyle::new().with_route(EdgeRoute::fork_spine()));
     let gravity = topic(&mut graph, "Gravity", None, Right);
     graph.nodes.get_mut(&gravity).unwrap().branch_summary = Some(BranchSummary::new(tides, forces));
     topic(&mut graph, "Spring tides", Some(gravity), Right);
@@ -488,12 +484,7 @@ mod tests {
             .values()
             .filter(|n| n.branch_connector.is_some())
             .collect();
-        assert_eq!(forks.len(), 1);
-        assert_eq!(forks[0].branch_parent, Some(root));
-        assert_eq!(
-            forks[0].branch_connector.unwrap().route,
-            Some(EdgeRoute::fork_spine())
-        );
+        assert!(forks.is_empty());
         let summary = id(&scene, "Gravity");
         let range = graph.nodes[&summary].branch_summary.as_ref().unwrap();
         assert_eq!(range.parent, id(&scene, "Tides"));

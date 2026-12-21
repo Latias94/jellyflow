@@ -33,6 +33,7 @@ pub(super) fn commit_drop(
         edge,
         label_slot,
         position,
+        ..
     } = request.preview.intent
     {
         let reject = || {

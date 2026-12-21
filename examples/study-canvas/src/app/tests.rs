@@ -515,7 +515,7 @@ fn engine_merge_keeps_multiple_titles_text_provenance_and_reference_edges() {
     outgoing.label = Some("supports".into());
     outgoing.source_anchor = EdgeAnchor::Port(port);
     outgoing.target_anchor = EdgeAnchor::side(HandlePosition::Bottom);
-    outgoing.route = EdgeRoute::Polyline;
+    outgoing.route = EdgeRoute::polyline();
     outgoing.waypoints = vec![CanvasPoint::new(400.0, 345.0)];
     outgoing.target_marker = EdgeMarkerKind::Diamond;
     let outgoing = graph.add_edge(outgoing);
@@ -890,6 +890,7 @@ fn attach_excerpt_and_card_are_stamped_undoable_annotations() {
             edge,
             label_slot: external.then_some(0),
             position,
+            progress: 0.5,
         };
         let roots = if external { vec![] } else { vec![card.id] };
         let request = DropRequest::new(
@@ -987,6 +988,7 @@ fn attach_to_edge_preserves_distinct_passage_provenance_and_tracks_moved_wire() 
                     edge,
                     label_slot: None,
                     position,
+                    progress: 0.5,
                 },
                 edge,
             ),

@@ -12,8 +12,8 @@ This guide is the authoritative integration reference: it explains **what belong
 
 | Crate | Purpose | Features & Targets |
 | --- | --- | --- |
-| `jellyflow` | Core document (`Graph`), atomic undo/redo (`GraphStore`), tri-axis topology, view projection (`CanvasView`), lazy edge routing, marker/stroke/ribbon/grid geometry, interaction & camera physics (`CanvasEngine`) | `#![forbid(unsafe_code)]`, 0 UI deps, Native + `wasm32`. Optional `json` feature. |
-| `jellyflow-layout` | Headless layout solvers: `FlexTree`, `Radial`, `Timeline` (swimlanes + `TimelineGeometry`), `Shoal` compound DAG with label clearance, `Grid`, `Freeform`, `fit_containers`, `route_edges`, alignment/distribution | `#![forbid(unsafe_code)]`, 0 UI deps, Native + `wasm32`. `shoal` default; optional `dagre`, `force`. |
+| `jellyflow` | Core document (`Graph`), atomic undo/redo (`GraphStore`), tri-axis topology + container folding, view projection (`CanvasView`, derived layout routes, `extra_content_bounds`), lazy edge routing, cross-edge label de-overlap & drag, `ToolMode::Custom`, `GroupResize`, `SpacingGuide`, headless `export_svg`, camera physics (`CanvasEngine`) | `#![forbid(unsafe_code)]`, 0 UI deps, Native + `wasm32`. Optional `json` feature. |
+| `jellyflow-layout` | Headless layout solvers: `FlexTree`, `Radial`, `Timeline` (`TimelineGeometry`), `Matrix` & 2×2 Quadrant (`MatrixGeometry`), `Shoal` compound DAG with label clearance, `Grid`, `Freeform`, `fit_containers`, `route_edges`, `to_derived_edge_routes`, `to_view_positions`, alignment/distribution | `#![forbid(unsafe_code)]`, 0 UI deps, Native + `wasm32`. `shoal` default; optional `dagre`, `force`. |
 | `jellyflow-mindmap` | Ordered-forest editing (`MindmapCommand`), `WrapSelection`, `LocalSlackFirst` reflow, ghost drop slots, atomic fold/peek/snapshot compaction, `RevealReturnStack`, `BranchSummary`, `MindmapTheme` | `#![forbid(unsafe_code)]`, 0 UI deps, Native + `wasm32`. Optional `shoal`. |
 | `jellyflow-egui` | Immediate-mode `egui 0.38` adapter (`FlowCanvasState`, `ime_state`, `sync_host_mutations`, AccessKit, multi-touch, desktop + WASM) | Native + `wasm32`. |
 | `jellyflow-gpui` | Retained adapter for official Zed `gpui 0.3` (zero `gpui-kit` dependencies; custom `TextSelectionHost`) | Native desktop. |
@@ -43,8 +43,8 @@ Avoid re-implementing engine infrastructure in host glue code:
 | **Spatial Reading & Clusters** | `CanvasProfile::spatial_hypertext()` | Derived `MindmapBranch`; Reference `reference_link()` | `FlexTree Bilateral` + `fit_containers` (`ExpandOnly` on drag) | `TextDragPolicy::SelectWhenSelected`, `EdgeDropMode::Attach`, `EditSession<T>`, `WrapSelection` |
 | **Hierarchical Extraction Tree** | `CanvasProfile::mindmap_derived()` (set orientation to `Right`) | Derived `MindmapBranch` + per-node `BranchAttachment` | `FlexTree Right` + `ReflowPolicy::LocalSlackFirst` | `CompactionOptions::new(true).with_preserve_measured_roots(true)`, `NodeAdornment` fold badges |
 | **Bidirectional Knowledge Graph** | `CanvasProfile::spatial_hypertext()` | Authored `EdgeRoute::arc(±0.16..0.22)` | Manual / `Freeform` + live `RoundedHull` | `with_label_knockout`, `EmphasisMode::custom_nodes`, parallel `Arc` fan-out |
-| **Literature Synthesis Matrix** | `CanvasProfile::workflow()` | Authored `EdgeRoute::bezier()` | Grid / column containers | `AboveBackdrop` hairlines, `Circle` / `CircleOpen` / `Bar` markers (`0px` extra backoff) |
-| **Argumentation / Causal DAG** | `CanvasProfile::workflow()` | Authored `workflow_smooth_step()` / Shoal polyline | `LayoutAlgorithm::Shoal` (`edge_label_sizes`) | `BehindBackdrop` stage chevrons, `set_occluders` for floating HUDs |
+| **Literature Synthesis Matrix / 2×2 Quadrant** | `CanvasProfile::workflow()` | Authored `EdgeRoute::bezier()` / `Straight` | `LayoutAlgorithm::Matrix` (`MatrixOptions::comparison` / `quadrant`) | `MatrixGeometry::{row_dividers, col_dividers, cell_at_point, nearest_cell}`, `set_extra_content_bounds(Some(geom.bounds))` |
+| **Argumentation / Causal DAG** | `CanvasProfile::workflow()` | Semantic `EdgeRoute::smooth_step()` + view-owned `DerivedEdgeRoute` | `LayoutAlgorithm::Shoal` (`edge_label_sizes` + `to_derived_edge_routes(14.0)`) | `BehindBackdrop` stage chevrons, `set_extra_content_bounds`, `set_occluders` for floating HUDs |
 | **Swimlane Genealogy Timeline** | `CanvasProfile::workflow()` | Authored `EdgeRoute::arc(...)` | `LayoutAlgorithm::Timeline` | `TimelineGeometry::{lanes, coord_for_time, time_for_coord, divider_before_time}` |
 | **Shader / Blueprint Node Graph** | `CanvasProfile::shader_graph()` | Typed-port `EdgeRoute::shader_noodle()` / `shader_taut()` | `LayoutAlgorithm::Shoal` (`LeftToRight`) | `Port<P>`, `nc.is_port_hovered(pid)`, `SpliceNodeOntoEdge`, `dissolve_node`, `KnifeCut` |
 
@@ -206,6 +206,45 @@ Keep `profile.drop.orientation` synchronized with your active layout mode (call 
 - **Live organic clusters:** Mark a container with `HullOptions` to render live-morphing `RoundedHull`s that recompute smoothly as members drag.
 - **World-space custom layers:** Register `CanvasPaintLayer::{BehindBackdrop, AboveBackdrop, AboveForeground}` callbacks for stage chevrons, matrix hairlines, epoch bands, or custom annotations.
 - **Swimlane timelines:** Read `LayoutResult::timeline` (`TimelineGeometry`) for `lanes`, `tick_spans`, `coord_for_time`, `time_for_coord`, and `divider_before_time` — never re-derive column widths or era dividers from raw node positions. `coord_for_time` / `time_for_coord` form a strictly monotonic bijection over tick **start** coordinates across both `Linear` and `Compressed` scales and both axes; read `TimelineTickSpan::{start, end, center(), width()}` when you need the full occupied card span at a tick.
+
+### View-Owned Derived Layout Routes vs. Persisted Routes
+
+- **Keep semantic routes in the document; put solver corridors in `CanvasView`:**
+  Compound DAG (`Shoal`) and obstacle routers compute orthogonal corridors tailored to the *current* positions of containers and obstacles. Persisting those waypoints into `Graph` (`with_edge_routes(true)`) pins edges to old container walls if a user later drags a card. Instead, keep a semantic route (`EdgeRoute::smooth_step()` or `EdgeRoute::bezier()`) on the stored `Edge`, apply node geometry with `LayoutApplyOptions::geometry()`, and install solver corridors as view-owned `DerivedEdgeRoute`s:
+  ```rust,ignore
+  let result = jellyflow_layout::layout(&store, &request)?;
+  let derived = result.to_derived_edge_routes(14.0); // native quadratic corner radius
+  let changes = result.into_changes(&store, &LayoutApplyOptions::geometry());
+  store.apply_changes(&changes)?;
+  engine.set_derived_edge_routes(&store, derived);
+  ```
+  Whenever either endpoint moves or resizes, `CanvasView` detects the geometry mismatch and automatically drops the stale corridor back to live semantic routing—zero wall-pin kinks, zero stranded `CanvasPoint` labels, and zero manual polyline corner resampling.
+
+### Bend Handles, Role-Aware Connect Handles & Label De-Overlap
+
+- **Guard bend handles when your model does not persist `Bezier.center`:**
+  Set `GraphPolicy::default_bendable = false` (or `Edge::with_bendable(Some(false))`, or `profile.scene.show_bend_handles = false`) if your host only persists `Polyline` waypoints, preventing dead handles that reject `SetEdgeRoute`.
+- **Role-aware & proximity node connect handles:**
+  Configure `profile.connection.node_connect_handle_role_policy` (`AllNodes`, `AvoidBranchAxes`, `FreeNodesOnly`) and `node_connect_handle_visibility` (`HoveredOrSelected`, `SelectedOnly`, `NearestSideOnHover`), or override individual cards via `NodeFacts::connect_handle_sides`. `CanvasProfile::mindmap()` defaults to `AvoidBranchAxes + NearestSideOnHover` so mindmap branches never show redundant dots on their parent/growth sides while freeform cards expose all 4 sides cleanly.
+- **Cross-edge label de-overlap & interactive drag-to-reposition:**
+  Both adapters batch measured edge labels through `jellyflow::resolve_edge_label_rects(...)`, which staggers paired bidirectional `Auto` labels along canonical direction order, avoids card obstacles by choosing the closer vertical side, separates visual label bounds from expanded minimum hit boxes in `FrameHits`, and supports dragging any label directly along its edge (`DragEdgeLabel` -> `EdgeLabelPlacement::AlongPath`). On bare-wire drops, read `DropIntent::AttachToEdge.progress` directly for exact arc-length curve placement.
+
+### Container Folding, World Overlays, Custom Tools, 2D Matrices & Multi-View Projection
+
+- **First-class container folding (`Node::container_collapsed`):**
+  Toggle persistent folds with `GraphChange::SetContainerCollapsed { node, collapsed }` or view-local folds with `set_view_container_collapsed_with_animation` / `set_collapsed_container_size`. Collapsed containers anchor their header bar at `expanded_rect.origin`, proxy cross-container edges automatically (`EdgeStyleTarget::Edge { proxied, effective_source, effective_target, .. }`), and propagate drag/layout deltas atomically to hidden members.
+- **World-space overlays & custom minimap painters:**
+  Call `set_extra_content_bounds(Some(rect))` whenever you paint world-space ink strokes, timeline epochs, or matrix headers outside graph nodes so `fit_view`, `back_to_content`, `is_content_offscreen`, and `MiniMapProjection` frame them natively. Register `with_minimap_overlay` (`egui`) or `with_minimap_overlay_painter` (GPUI) using `MiniMapPaintContext` to mirror custom world artwork inside the minimap panel below the safe-viewport lens.
+- **Custom pointer tools (`ToolMode::Custom`):**
+  Switch to `ToolMode::Custom` for freehand ink, laser pointers, or custom lasso tools: wheel zoom, trackpad pan, pinch, Space-pan, middle-drag, minimap, and overlays continue working natively while primary-button presses emit `CanvasEvent::CustomPointer(CustomPointerEvent)` (`Down`, `Move`, `Up`, `Cancel`) in canvas coordinates with guaranteed single terminal cancellation.
+- **External text-editing fence (`set_external_text_editing(bool)`):**
+  Call `canvas.set_external_text_editing(true)` whenever an inline card editor, edge-label input, or sidebar search box holds text focus so Delete/Backspace/Escape/arrow keys/Cmd+Z never leak into canvas mutations while camera scroll/zoom stays responsive.
+- **2D Comparison Matrix / 2×2 Quadrant & One-Source Multi-View switching:**
+  Use `LayoutRequest::matrix(MatrixOptions::comparison(rows, cols))` or `LayoutRequest::quadrant(items)` and read `LayoutResult::matrix` (`MatrixGeometry::{bounds, row_dividers, col_dividers, cell_at_point, nearest_cell}`) to render headers, grid hairlines, and drag-drop cell reassignment. To project any `LayoutResult` (Tree, Timeline, Matrix, Force) onto a single document *without* overwriting manual whiteboard coordinates, use `LayoutResult::to_view_positions(&store)` + `engine.set_view_layout_overrides(anchor, positions.into_iter().collect(), true)` and restore manual positions anytime with `engine.clear_view_layout_overrides(None, true)`.
+- **Headless SVG export:**
+  Call `jellyflow::export_svg(&store, engine.view(), &SvgExportOptions::default())` (or `export_svg_with_callbacks` for domain styling) on native or `wasm32` to export cards, folded containers, rounded routes, markers, and knocked-out labels without a UI window.
+- **Non-destructive setters & async-host animation wrappers:**
+  Prefer `set_safe_insets`, `set_input_bindings`, `set_input_preset`, `set_branch_layout_mode`, `set_grid_snap`, `set_alignment_snap`, and `set_show_bend_handles` over replacing `CanvasProfile` so active springs and drags continue smoothly. For asynchronous/SQLite-backed GPUI hosts, call the window-aware `canvas.animate_layout_from_rect_snapshot(&snapshot, window, cx)`, `canvas.spawn_layout_from(parent, nodes, window, cx)`, and `canvas.set_view_collapsed_with_animation(...)` so ticks schedule on the exact call frame.
 
 ---
 
@@ -383,7 +422,18 @@ let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
 
 ---
 
-## 10. Migrating from `v0.13` to `v0.14`
+## 10. Migrating from `v0.14` to `v0.15`
+
+| Changed in `v0.15` | Replacement in `v0.15` |
+| --- | --- |
+| Unit variant `EdgeRoute::Polyline` | Struct variant `EdgeRoute::Polyline { border_radius }`; use `EdgeRoute::polyline()` or `EdgeRoute::polyline_rounded(radius)` (zero-radius JSON `{"kind":"polyline"}` stays unchanged) |
+| `DropIntent::AttachToEdge { edge, label_slot, position }` | Now includes `progress: f32` (exact arc-length curve projection in `[0.0, 1.0]`); match with `..` or read `progress` directly |
+| `CanvasProfile::mindmap()` showing 4 connect dots on every hovered branch | Defaults to `NodeConnectHandleRolePolicy::AvoidBranchAxes` + `NodeConnectHandleVisibility::NearestSideOnHover`; set `AllNodes` / `HoveredOrSelected` on `profile.connection` to restore legacy 4-dot behavior |
+| Persisting Shoal routes with `LayoutApplyOptions::with_edge_routes(true)` + manual corner resampling | Keep semantic `EdgeRoute::smooth_step()` in the document, apply `LayoutApplyOptions::geometry()`, and call `set_derived_edge_routes(&store, result.to_derived_edge_routes(14.0))` |
+| Rebuilding full `CanvasProfile` on safe-insets / bindings / snap changes | Call non-destructive setters (`set_safe_insets`, `set_input_bindings`, `set_grid_snap`, `set_alignment_snap`, `set_show_bend_handles`) |
+| Manual `fit_view` bounds union for world-space headers/ink | Call `set_extra_content_bounds(Some(rect))` once; `fit_view`, `back_to_content`, `is_content_offscreen`, and minimap honor it natively |
+
+## 11. Migrating from `v0.13` to `v0.14`
 
 | Removed / Changed in `v0.14` | Replacement in `v0.14` |
 | --- | --- |

@@ -1,7 +1,12 @@
-//! A comparison matrix uses containment for columns and independent edges for
-//! evidence. Socket shape and endpoint color carry separate information.
+//! A comparison matrix uses `LayoutAlgorithm::Matrix` for the 3×2 synthesis grid
+//! and independent edges for cross-paper evidence. Socket shape and endpoint color
+//! carry separate information.
 use super::*;
 use jellyflow::EdgeMarkerKind::{Bar, Circle, CircleOpen};
+use jellyflow_layout::{
+    GroupPadding, LayoutConstraints, LayoutRequest, LayoutScope, MatrixGeometry, MatrixOptions,
+    layout,
+};
 
 const MATRIX: &str = "SYNTHESIS THEMES & CROSS-PAPER MATRIX";
 const ROW: f32 = 146.;
@@ -60,6 +65,14 @@ pub(super) fn build() -> Diagram {
         methods_by_paper.push(method);
         connect(&mut g, paper, method, color, CircleOpen);
     }
+    let mut matrix_options = MatrixOptions::default()
+        .with_rows(3)
+        .with_cols(2)
+        .with_min_cell_size(CanvasSize::new(224., 180.))
+        .with_cell_padding(GroupPadding::new(42., 10., 28., 20.))
+        .with_row_gap(16.)
+        .with_col_gap(30.);
+    let mut matrix_nodes = Vec::new();
     let mut comparisons = Vec::new();
     for (i, (theme, claim, verdict, reason, c)) in [
         (
@@ -87,12 +100,16 @@ pub(super) fn build() -> Diagram {
     .into_iter()
     .enumerate()
     {
-        let y = 102. + i as f32 * 196.;
-        let theme = g
-            .add_node(card("theme", theme, claim, c, [724., y, 204., 110.]).with_container(themes));
-        let comparison = g.add_node(
-            card("comparison", verdict, reason, c, [978., y, 216., 110.]).with_container(themes),
+        let theme = g.add_node(
+            card("theme", theme, claim, c, [724., 102., 204., 110.]).with_container(themes),
         );
+        let comparison = g.add_node(
+            card("comparison", verdict, reason, c, [724., 102., 216., 110.]).with_container(themes),
+        );
+        matrix_options = matrix_options
+            .with_item(theme, i, 0)
+            .with_item(comparison, i, 1);
+        matrix_nodes.extend([theme, comparison]);
         connect(&mut g, methods_by_paper[i], theme, c, CircleOpen);
         connect(&mut g, methods_by_paper[i + 1], theme, SLATE, CircleOpen);
         connect(
@@ -114,13 +131,29 @@ pub(super) fn build() -> Diagram {
         }
         comparisons.push(comparison);
     }
+    let matrix_request = LayoutRequest::matrix(matrix_options)
+        .with_scope(LayoutScope::nodes(matrix_nodes))
+        .with_constraints(LayoutConstraints::default().with_margin(CanvasSize::new(704., 60.)));
+    let matrix_result = layout(&g, &matrix_request).expect("valid 3x2 synthesis matrix");
+    let matrix_geometry = matrix_result
+        .matrix
+        .clone()
+        .expect("matrix layout produces MatrixGeometry");
+    for placed in matrix_result.nodes {
+        g.nodes.get_mut(&placed.node).unwrap().pos = placed.pos;
+    }
+    let themes_frame = g.nodes.get_mut(&themes).unwrap();
+    let frame_w = matrix_geometry.cells_bounds.right() - themes_frame.pos.x + 12.;
+    themes_frame.sizing = jellyflow::NodeSizing::fixed(frame_w.max(510.), HEIGHT);
+    let verdicts_x = themes_frame.pos.x + frame_w.max(510.) + 66.;
+    g.nodes.get_mut(&verdicts).unwrap().pos.x = verdicts_x;
     let gap = g.add_node(
         card(
             "gap",
             "Evaluation gap",
             "Benchmarks may be familiar",
             ROSE,
-            [1300., 137., 252., 100.],
+            [verdicts_x + 20., 137., 252., 100.],
         )
         .with_container(verdicts),
     );
@@ -130,7 +163,7 @@ pub(super) fn build() -> Diagram {
             "H1 · Target Hypothesis",
             "Novel tasks narrow the scale advantage",
             GOLD,
-            [1296., 466., 260., 138.],
+            [verdicts_x + 16., 466., 260., 138.],
         )
         .with_container(verdicts),
     );
@@ -144,7 +177,7 @@ pub(super) fn build() -> Diagram {
         );
     }
     let mut d = Diagram::new(g, CanvasProfile::workflow(), render);
-    d.layer = hairlines;
+    d.matrix = Some(matrix_geometry);
     d
 }
 
@@ -173,7 +206,7 @@ fn connect(g: &mut Document, from: NodeId, to: NodeId, c: Color32, end: EdgeMark
     g.add_edge(link);
 }
 
-fn hairlines(p: &Painter, s: &Store, f: &CanvasPaintContext) {
+pub(super) fn hairlines(p: &Painter, s: &Store, matrix: &MatrixGeometry, f: &CanvasPaintContext) {
     if f.layer != CanvasPaintLayer::AboveBackdrop {
         return;
     }
@@ -185,14 +218,16 @@ fn hairlines(p: &Painter, s: &Store, f: &CanvasPaintContext) {
     };
     let z = f.zoom();
     let stroke = Stroke::new(1., GREEN.gamma_multiply(0.27));
-    for i in 1..=2 {
-        p.hline(r.x_range(), r.top() + (59. + 196. * i as f32) * z, stroke);
+    for &row_y in &matrix.row_dividers {
+        if let Some(pt) = f.canvas_to_screen(CanvasPoint::new(matrix.cells_bounds.left(), row_y)) {
+            p.hline(r.x_range(), pt.y, stroke);
+        }
     }
-    p.vline(
-        r.left() + r.width() * 0.49,
-        r.top() + 52. * z..=r.bottom(),
-        stroke,
-    );
+    for &col_x in &matrix.col_dividers {
+        if let Some(pt) = f.canvas_to_screen(CanvasPoint::new(col_x, matrix.cells_bounds.top())) {
+            p.vline(pt.x, r.top() + 52. * z..=r.bottom(), stroke);
+        }
+    }
 }
 
 fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, z: f32) {

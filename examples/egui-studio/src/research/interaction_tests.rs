@@ -739,3 +739,38 @@ fn ime_escape_does_not_close_report() {
     ]);
     assert!(f.diagram().canvas.editing_node().is_some());
 }
+
+#[test]
+fn dragging_rapid_feedback_drops_derived_wall_pin_route_without_kink() {
+    let mut f = Fixture::new(ArgumentFlow);
+    let rapid = f.scene.test_node_by_title("Rapid feedback");
+    let outgoing: Vec<_> = f
+        .diagram()
+        .store
+        .graph()
+        .edges
+        .values()
+        .filter(|e| e.source == rapid)
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(outgoing.len(), 2);
+    for &edge in &outgoing {
+        assert!(f.diagram().canvas.engine.has_active_derived_route(edge));
+    }
+    let start_view = f.scene.test_node_center_view(rapid).unwrap();
+    let start = pos2(start_view.x, start_view.y);
+    let end = start + vec2(0., 90.);
+    f.drag(start, end);
+    let d = f.diagram();
+    let rect = d.canvas.engine.view().node_rect(&d.store, rapid).unwrap();
+    for &edge in &outgoing {
+        assert!(
+            !d.canvas.engine.has_active_derived_route(edge),
+            "dragging Rapid feedback must drop its stale derived corridor"
+        );
+        let route = d.canvas.engine.view().edge_route(edge).unwrap();
+        let src = route.endpoints.source.point;
+        assert!((src.x - rect.right()).abs() < 1.5);
+        assert!(src.y >= rect.top() && src.y <= rect.bottom());
+    }
+}

@@ -153,3 +153,59 @@ fn best_practices_egui_integration_recipe_compiles_and_runs() {
     assert_eq!(frame_1_passes, 2);
     assert!(!canvas.is_content_offscreen(&store));
 }
+
+#[test]
+fn best_practices_v015_host_seams_and_export_recipe() {
+    use jellyflow::{DerivedEdgeRoute, EdgeRoute, SvgExportOptions, ToolMode, export_svg};
+
+    let mut graph: Graph<&'static str> = Graph::new();
+    let frame = graph.add_node(Node::container_frame(
+        "cluster",
+        CanvasRect::new(CanvasPoint::new(40.0, 40.0), CanvasSize::new(280.0, 200.0)),
+        "Cluster",
+    ));
+    let inner = graph.add_node(
+        Node::new("card", CanvasPoint::new(72.0, 96.0), "Inner")
+            .with_container(frame)
+            .with_sizing(NodeSizing::fixed(140.0, 64.0)),
+    );
+    let outer = graph.add_node(
+        Node::new("card", CanvasPoint::new(460.0, 96.0), "Outer")
+            .with_sizing(NodeSizing::fixed(140.0, 64.0)),
+    );
+    let edge = graph.add_edge(
+        Edge::between_nodes(inner, outer)
+            .with_route(EdgeRoute::smooth_step())
+            .with_label("supports"),
+    );
+    let store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::new(CanvasProfile::workflow());
+
+    // View-owned derived corridor with native rounded corners.
+    let derived = DerivedEdgeRoute::new(
+        edge,
+        vec![
+            CanvasPoint::new(340.0, 128.0),
+            CanvasPoint::new(390.0, 128.0),
+        ],
+    )
+    .with_border_radius(14.0);
+    assert!(canvas.set_derived_edge_routes(&store, [derived]));
+    assert!(canvas.engine.has_active_derived_route(edge));
+
+    // Container folding + custom header size + extra world bounds + editing fence + custom tool.
+    assert!(canvas.set_view_container_collapsed_with_animation(&store, frame, Some(true), false));
+    assert!(canvas.set_collapsed_container_size(&store, frame, Some(CanvasSize::new(220.0, 40.0))));
+    let extra = CanvasRect::new(CanvasPoint::new(0.0, -80.0), CanvasSize::new(620.0, 60.0));
+    assert!(canvas.set_extra_content_bounds(Some(extra)));
+    canvas.set_external_text_editing(true);
+    assert!(canvas.is_text_editing());
+    canvas.set_external_text_editing(false);
+    canvas.engine.set_tool_mode(ToolMode::Custom);
+    assert_eq!(canvas.engine.tool_mode(), ToolMode::Custom);
+
+    // Headless SVG export runs synchronously with zero UI dependency.
+    canvas.engine.sync(&store);
+    let svg = export_svg(&store, canvas.engine.view(), &SvgExportOptions::default());
+    assert!(svg.starts_with("<svg") && svg.contains("</svg>"));
+}

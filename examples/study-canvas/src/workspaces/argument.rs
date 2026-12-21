@@ -123,7 +123,11 @@ pub(super) fn build(measure: impl Fn(&str) -> CanvasSize) -> Scene {
         (rebuttal, synthesis, "qualifies", ROSE),
         (synthesis, outlook, "informs", PURPLE),
     ] {
-        g.add_edge(wire(source, target, c).with_label(label));
+        g.add_edge(
+            wire(source, target, c)
+                .with_route(EdgeRoute::smooth_step())
+                .with_label(label),
+        );
     }
     let sizes = g
         .edges
@@ -161,10 +165,12 @@ pub(super) fn build(measure: impl Fn(&str) -> CanvasSize) -> Scene {
             }
         }
     }
+    let derived = result.to_derived_edge_routes(14.);
     let mut scene = Scene::new(
-        apply_layout(g, result, true),
+        apply_layout(g, result, false),
         "Argument map    /    Green   Supporting evidence       Rose   Counterargument       Violet   Synthesis",
     );
+    scene.derived_routes = derived;
     scene.paint = header;
     scene
 }

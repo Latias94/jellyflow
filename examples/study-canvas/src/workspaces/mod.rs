@@ -229,6 +229,7 @@ fn bounds(n: &Node<Card>) -> CanvasRect {
 }
 struct Scene {
     graph: Document,
+    derived_routes: Vec<jellyflow::DerivedEdgeRoute>,
     filters: Vec<(&'static str, Vec<NodeId>)>,
     legend: &'static str,
     timeline: Option<timeline::Axis>,
@@ -238,6 +239,7 @@ impl Scene {
     fn new(graph: Document, legend: &'static str) -> Self {
         Self {
             graph,
+            derived_routes: vec![],
             legend,
             filters: vec![],
             timeline: None,
@@ -538,6 +540,7 @@ impl Research {
     pub fn new(kind: WorkspaceKind, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let Scene {
             graph,
+            derived_routes,
             filters,
             legend,
             paint,
@@ -726,6 +729,9 @@ impl Research {
                         branch_tip(item, visible)
                     },
                 ));
+            }
+            if !derived_routes.is_empty() {
+                canvas.set_derived_edge_routes(derived_routes, cx);
             }
             if let Some(id) = graph::cluster_c(store.read(cx).graph()) {
                 canvas.set_container_hull(id, Some(jellyflow::HullOptions::new(26., 20.)), cx);

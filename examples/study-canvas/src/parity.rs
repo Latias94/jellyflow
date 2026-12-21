@@ -144,7 +144,7 @@ fn study_mindmap_parity() {
     link.id = EdgeId::from_u64(1);
     link.source_anchor = EdgeAnchor::Port(port);
     link.label = Some("citation".into());
-    link.route = EdgeRoute::Polyline;
+    link.route = EdgeRoute::polyline();
     link.waypoints = vec![CanvasPoint::new(320., 580.)];
     let link = graph.add_edge(link);
     let mut layout = StudyLayout::new(root);

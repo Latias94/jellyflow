@@ -138,9 +138,13 @@ fn reference_graphs_validate_and_fit_at_full_lod() {
 #[test]
 fn routed_labels_clear_cards_and_each_other_at_initial_fit() {
     for kind in [KnowledgeGraph, ArgumentFlow, GenealogyTimeline] {
-        let graph = kind.build(measure).graph;
+        let scene = kind.build(measure);
+        let graph = scene.graph;
         let screen = jellyflow::ViewSize::new(1480., 780.);
         let mut engine = jellyflow::CanvasEngine::new(kind.profile());
+        if !scene.derived_routes.is_empty() {
+            engine.set_derived_edge_routes(&graph, scene.derived_routes);
+        }
         engine.fit_view(&graph, screen, 36., None);
         let mount = engine.begin_frame(&graph, screen);
         let frame = engine.finish_frame(&graph, mount, []);
@@ -257,16 +261,25 @@ fn revealing_a_folded_leaf_and_returning_preserves_zoom_selection_and_history() 
 }
 
 #[test]
-fn shoal_persists_solved_pill_centers_clear_of_cards_and_other_pills() {
-    let g = argument::build(measure).graph;
+fn shoal_derives_solved_pill_centers_clear_of_cards_and_other_pills() {
+    let scene = argument::build(measure);
+    let g = scene.graph;
+    let derived: std::collections::BTreeMap<_, _> = scene
+        .derived_routes
+        .into_iter()
+        .map(|route| (route.edge, route))
+        .collect();
     let mut placed = vec![];
     assert_eq!(g.nodes.values().filter(|n| n.is_container).count(), 2);
     for edge in g.edges.values() {
         let label = edge.label.as_deref().unwrap();
+        assert!(matches!(edge.route, EdgeRoute::SmoothStep { .. }));
+        assert_eq!(edge.label_placement, EdgeLabelPlacement::Auto);
         let s = measure(label);
-        let EdgeLabelPlacement::CanvasPoint(pos) = edge.label_placement else {
-            panic!("missing center for {label}")
-        };
+        let pos = derived
+            .get(&edge.id)
+            .and_then(|route| route.label_center)
+            .unwrap_or_else(|| panic!("missing derived label center for {label}"));
         let r = rect(
             pos.x - s.width / 2.,
             pos.y - s.height / 2.,

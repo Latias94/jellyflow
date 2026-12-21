@@ -8,6 +8,56 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.15.0] - 2026-12-21
+
+View-owned derived layout routes with native rounded polylines, first-class container/frame folding, 2D Comparison Matrix & 2×2 Quadrant layout, world-space extra content bounds & custom minimap overlays, `ToolMode::Custom`, role-aware & proximity mindmap connect handles, paired/adjacent edge-label de-overlap & interactive label drag, unified external text-editing fences, multi-node group resize & equal-spacing guides, headless SVG export, and cross-adapter zoom/setter/layout hardening across all 6 workspace crates (`jellyflow`, `jellyflow-layout`, `jellyflow-mindmap`, `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`).
+
+### Breaking Changes
+- **`EdgeRoute::Polyline { border_radius }` (`jellyflow`)**:
+  - Extended `EdgeRoute::Polyline` from a unit variant to `EdgeRoute::Polyline { #[serde(default, skip_serializing_if = "is_zero_f32")] border_radius: f32 }` with constructors `EdgeRoute::polyline()` and `EdgeRoute::polyline_rounded(radius)`. Serialized zero-radius JSON remains backward-compatible (`{"kind":"polyline"}`).
+- **`DropIntent::AttachToEdge.progress` (`jellyflow`)**:
+  - Added `progress: f32` (exact arc-length projection along the resolved route in `[0.0, 1.0]`) to `DropIntent::AttachToEdge`, removing the need for host straight-line center interpolation.
+- **Mindmap connect handle defaults (`jellyflow`)**:
+  - `CanvasProfile::mindmap()` now defaults `connection.node_connect_handle_role_policy` to `NodeConnectHandleRolePolicy::AvoidBranchAxes` and `connection.node_connect_handle_visibility` to `NodeConnectHandleVisibility::NearestSideOnHover` (freeform cards retain all 4 sides; restore legacy behavior via `AllNodes` + `HoveredOrSelected`).
+
+### Added
+- **View-owned derived layout routes & native rounded polylines (`jellyflow`, `jellyflow-layout`, all adapters)**:
+  - Added `DerivedEdgeRoute`, `CanvasView`/`CanvasEngine::{set_derived_edge_routes, replace_derived_edge_routes, clear_derived_edge_routes, has_active_derived_route}`, `LayoutResult::to_derived_edge_routes(border_radius)`, and `LayoutApplyOptions::{with_edge_route_border_radius, with_position_epsilon}`.
+  - Stamped derived corridors auto-invalidate cleanly whenever either endpoint moves, resizes, or edits its route/waypoints, falling back to live semantic routing (`EdgeRoute::SmoothStep` / `Bezier`) with zero wall-pin kinks or stranded `CanvasPoint` labels.
+- **First-class container / frame folding & view-local node filtering (`jellyflow`, `jellyflow-layout`, all adapters)**:
+  - Added `Node::container_collapsed`, `GraphChange::SetContainerCollapsed`, `CollapsedContainerSizing::{HeaderHeight { height }, Fixed(CanvasSize)}`, `CanvasEngine::{set_view_container_collapsed, set_view_container_collapsed_with_animation, set_collapsed_container_size}`, `CanvasView::expanded_node_rect`, `CanvasEvent::ContainerFoldChanged`, and symmetric `FlowCanvas` / `FlowCanvasState` wrappers.
+  - Folded containers anchor headers at expanded top-left regardless of `Node::origin`, hide container descendants, proxy cross-container edges to the visible header, and carry hidden descendants atomically across drags and `LayoutGeometry::{collapsed_containers, endpoint_proxies}`.
+  - Added `set_view_hidden_nodes` / `clear_view_hidden_nodes`, `OutlineOptions { include_containers }`, and `OutlineItem::visible_descendant_count`.
+- **First-class 2D Comparison Matrix & 2×2 Quadrant layout + non-destructive view projection (`jellyflow-layout`)**:
+  - Added `LayoutAlgorithm::Matrix(MatrixOptions)`, `LayoutRequest::{matrix, quadrant}`, `MatrixOptions::{comparison, quadrant}`, `MatrixCellSpec`, `MatrixCellPacking::{VerticalStack, HorizontalStack, WrapGrid}`, `MatrixGeometry::{bounds, cells_bounds, corner_header_rect, rows, cols, cells, row_dividers, col_dividers, cell, cell_at_point, nearest_cell}`, and `compute_matrix_geometry` (available with `--no-default-features` and on `wasm32`).
+  - Added `LayoutResult::to_view_positions(&source)` for non-destructive single-source multi-view layout projection without overwriting manual document coordinates.
+- **World-space extra content bounds, custom minimap overlays & `ToolMode::Custom` (`jellyflow`, all adapters)**:
+  - Added `set_extra_content_bounds(Option<CanvasRect>)` across core and both adapters so world-space ink, timeline epochs, and matrix headers participate natively in `fit_view`, `back_to_content`, `is_content_offscreen`, and `MiniMapProjection`, plus `MiniMapPaintContext` and `with_minimap_overlay` (`egui`) / `with_minimap_overlay_painter` (GPUI) hooks.
+  - Added `ToolMode::Custom` and `CanvasEvent::CustomPointer(CustomPointerEvent)` (`Down`, `Move`, `Up`, `Cancel`) with guaranteed single terminal cancellation while keeping wheel, pinch, Space-pan, middle-drag, minimap, and overlay priority native.
+- **Paired/adjacent edge-label de-overlap, interactive label drag & narrow split-pane badges (`jellyflow`, all adapters)**:
+  - Added `EdgeLabelCandidate`, `resolve_edge_label_rects(...)` (canonical-direction bidirectional staggering + closer-side obstacle avoidance), `EdgePathProjection`, interactive `DragEdgeLabel` committing `EdgeLabelPlacement::AlongPath`, and visual-vs-expanded hit separation in `FrameHits`.
+  - Added `SideBadgeOverflowPolicy::ClampInsideSafeArea` (`DropPolicy::side_badge_overflow`) and per-axis drag auto-pan so narrow split-pane `ExternalSideBadge` drop targets remain visible and reachable.
+- **Unified external text-editing fence, role-aware connect handles, group resize, spacing guides & SVG export (`jellyflow`, all adapters)**:
+  - Added `set_external_text_editing(bool)` / `is_text_editing()` across core, `jellyflow-gpui`, `jellyflow-gpui-kit`, and `jellyflow-egui`.
+  - Added `NodeConnectHandleRolePolicy`, `NodeConnectHandleVisibility`, and `NodeFacts::connect_handle_sides`.
+  - Added multi-node `HitTarget::GroupResize(ResizeHandle)` with atomic `ChangeBatch` scaling, equal-gap `SpacingGuide` alignment indicators, `GraphChange::SetNodesZIndex` + z-order helpers, `GraphPolicy::default_bendable` + `Edge::bendable`, and pure-Rust headless `export_svg` / `export_svg_with_callbacks` (`SvgExportOptions`).
+  - Added `ViewportMetrics`, symmetric `Canvas*` / `View*` / window-or-screen coordinate helpers, camera helpers (`pan_by`, `viewport_centered_on`, `is_rect_in_safe_viewport`), document-bound `LayoutSnapshot`, non-destructive policy setters (`set_safe_insets`, `set_input_bindings`, `set_input_preset`, `set_context_menu_enabled`, `set_grid_snap`, `set_alignment_snap`, `set_show_bend_handles`), and window/context-aware async-host layout animation wrappers (`animate_layout_from_rect_snapshot`, `spawn_layout_from`, `set_view_collapsed_with_animation`).
+
+### Changed
+- **Upgraded flagship showcases (`examples/egui-studio`, `examples/study-canvas`, `examples/shader-graph`)**:
+  - Migrated `Argument Flow` (`egui-studio` & `study-canvas`) to semantic `EdgeRoute::smooth_step()` + view-owned `DerivedEdgeRoute`s (`to_derived_edge_routes(14.0)`), fixing `Rapid feedback` wall-pin kinking on drag and removing manual quadratic corner resampling.
+  - Powered `Synthesis Matrix` (`egui-studio`) with `LayoutAlgorithm::Matrix` and `MatrixGeometry` dividers; adopted `set_extra_content_bounds`, `LayoutApplyOptions::with_position_epsilon`, `DropIntent::AttachToEdge.progress`, and window-aware snapshot animations; unified `#mindmap` initial seed connectors to organic curves (retaining `Subtree Connector` / `Shift+C` and `Org Chart` for `ForkSpine`).
+
+### Fixed
+- **Zoom, camera & interaction correctness (`jellyflow`, `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`)**:
+  - Fixed P1 quadratic zoom explosion in `FlowCanvas::set_zoom` / `zoom_by` / `reset_zoom` under non-zero `safe_insets` and aligned `focus_node`, `back_to_content`, and `egui` `set_zoom` / `reset_zoom` with `viewport_destination()` and single camera-writer tick arbitration.
+  - Fixed `ViewportConstraints::with_world_extent` dynamic resize clamping, `reveal_node` resting-target geometry (`RevealGeometrySource`), `focus_node` rejection of hidden nodes, deferred implicit `BranchSummary` pruning to outer transaction commit, `pointer_down` press ownership before animator cancel/edit close, and live bend-handle policy revocation.
+  - Fixed `egui` idle-to-active camera first-tick `dt`, deleted `focus_root` bookmark navigation returning `false`, and `ScreenOverlay::with_size_resolver` support on selection/node-hover/edge-hover chrome; exposed `DropOverlayContext::attach_label_rect` in GPUI.
+- **Layout & mindmap solver correctness (`jellyflow-layout`, `jellyflow-mindmap`)**:
+  - Fixed `LocalSlackFirst` reflow slack propagation, vacated container chain fitting across all `Editor::set_container` branches, `force::run` empty/collapsed container proxies before edge ingestion, `Radial` spacing propagation & multi-root sibling navigation, `shoal::card_grid` empty-graph guard, and `align_nodes_in_view` collapsed-header / visibility bounds.
+
+---
+
 ## [0.14.0] - 2026-12-21
 
 Type-driven API closure, interactive 1:1 curve bending, hairpin-free mindmap cross-links, atomic fold/snapshot/peek compaction, strictly monotonic swimlane timelines, cross-adapter edge-label clearance, and a comprehensive integration & best-practices guide across all 6 workspace crates (`jellyflow`, `jellyflow-layout`, `jellyflow-mindmap`, `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`).
@@ -407,7 +457,8 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
-[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/Latias94/jellyflow/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/Latias94/jellyflow/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/Latias94/jellyflow/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/Latias94/jellyflow/compare/v0.11.1...v0.12.0

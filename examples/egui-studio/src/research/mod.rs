@@ -347,6 +347,7 @@ struct Diagram {
     adorn: Option<Ornament>,
     hud: Option<Hud>,
     timeline: Option<jellyflow_layout::TimelineGeometry>,
+    matrix: Option<jellyflow_layout::MatrixGeometry>,
     excerpt: Option<tree::Excerpt>,
 }
 
@@ -378,6 +379,7 @@ impl Diagram {
             adorn: None,
             hud: None,
             timeline: None,
+            matrix: None,
             excerpt: None,
             prepare: None,
         }
@@ -442,18 +444,16 @@ impl Diagram {
                 rect.translate(ui.available_rect_before_wrap().min.to_vec2()),
             )
         });
+        let extra_bounds = self
+            .live_decoration
+            .filter(|_| self.guides)
+            .map(|bounds| bounds(&self.store))
+            .or(self.decoration);
+        self.canvas.set_extra_content_bounds(extra_bounds);
         if let Some(transition) = self.fit {
             let engine = &mut self.canvas.engine;
             engine.sync(&self.store);
-            if let Some(mut rect) = engine.view().content_bounds(&self.store, false) {
-                if let Some(extra) = self
-                    .live_decoration
-                    .filter(|_| self.guides)
-                    .map(|bounds| bounds(&self.store))
-                    .or(self.decoration)
-                {
-                    rect = rect.union(extra).unwrap();
-                }
+            if let Some(rect) = engine.view().content_bounds(&self.store, false) {
                 let pad = (size.width * 0.022).min(26.);
                 let mut insets = ViewInsets::all(pad);
                 if hud.is_some() {
@@ -524,6 +524,8 @@ impl Diagram {
         let mut layer = |p: &Painter, s: &Store, f: &CanvasPaintContext| {
             if let Some(axis) = &self.timeline {
                 timeline::epochs(p, axis, f);
+            } else if let Some(grid) = &self.matrix {
+                matrix::hairlines(p, s, grid, f);
             } else {
                 (self.layer)(p, s, f);
             }
@@ -880,11 +882,10 @@ mod tests {
 
         let mut pills: Vec<CanvasRect> = vec![];
         for e in graph.edges.values().filter(|e| e.label.is_some()) {
-            assert_eq!(e.route, EdgeRoute::Polyline);
-            let EdgeLabelPlacement::CanvasPoint(c) = e.label_placement else {
-                panic!("unsolved {:?}", e.label)
-            };
-            let extent = d
+            assert!(matches!(e.route, EdgeRoute::SmoothStep { .. }));
+            assert_eq!(e.label_placement, EdgeLabelPlacement::Auto);
+            assert!(d.canvas.engine.has_active_derived_route(e.id));
+            let pill = d
                 .canvas
                 .engine
                 .hit_plan()
@@ -892,12 +893,7 @@ mod tests {
                 .edge_label_bounds(e.id)
                 .unwrap()
                 .to_canvas_rect(d.canvas.engine.viewport())
-                .unwrap()
-                .size;
-            let pill = CanvasRect::new(
-                CanvasPoint::new(c.x - extent.width / 2., c.y - extent.height / 2.),
-                extent,
-            );
+                .unwrap();
             assert!(
                 graph
                     .nodes
