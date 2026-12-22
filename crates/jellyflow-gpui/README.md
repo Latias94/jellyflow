@@ -17,6 +17,10 @@ Use `with_drop_handler` to commit or reject a semantic drop, or `with_edge_splic
 
 For applications built on GPUI Kit, use the `jellyflow-gpui-kit` package.
 
+## v0.17.0 split panes
+
+Share the document entity across canvases. Observe `FlowCanvasEvent::DocumentCommitted` for edits and `MeasurementDelta` for local sizing. Call `NodeViewCache::sync_document` on document changes. Use `bookmark_cloned` to keep a bookmark across mutations and `try_engine_mut` when a callback may already hold a borrow. The frame pump resumes when a hidden window returns.
+
 ## Accessibility, motion and diagnostics
 
 Use `node_renderer_mut` to set a semantic title with `ctx.set_accessible_label(title)` during each mount.
@@ -26,6 +30,6 @@ GPUI exposes the title and card state when accessibility is active. Hosts can re
 
 After applying a remote edit to the source, call `sync_remote_receipt` or
 `sync_remote_receipt_animated` before notifying observers so the canvas can reconcile the previous revision.
-Use `set_motion_profile` to tune animations. The system reduced-motion preference takes priority.
+Use `set_motion_profile` to tune animations. `set_host_reduce_motion` combines the host preference with the system setting.
 `set_debug_overlay(jellyflow::DebugOverlayOptions::all(), cx)` enables click-through diagnostics.
 Use `DebugOverlayOptions::hud()` for counters alone and `DebugOverlayOptions::Off` to disable them.
