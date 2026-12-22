@@ -26,14 +26,14 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
     /// [`EdgeKind::Reference`] cross-links and self-loops are intentionally skipped rather than
     /// bridged. Rolls back cleanly to its checkpoint on any unexpected error.
     pub fn dissolve_node(&mut self, node_id: NodeId) -> Result<Vec<EdgeId>, StoreError> {
-        if self.store.policy.is_read_only() {
+        if !self.remote && self.store.policy.is_read_only() {
             return Err(StoreError::ReadOnly);
         }
         let node = self
             .store
             .node(node_id)
             .ok_or(StoreError::MissingNode(node_id))?;
-        if !self.store.policy.node_deletable(&node) {
+        if !self.remote && !self.store.policy.node_deletable(&node) {
             return Err(StoreError::NotDeletable(node_id));
         }
 
@@ -69,10 +69,13 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
                     }
                     let src_ep = ConnectionEndpoint::new(e_in.source, e_in.source_anchor);
                     let dst_ep = ConnectionEndpoint::new(e_out.target, e_out.target_anchor);
-                    let (src, dst) = match self
-                        .store
-                        .resolve_connection(src_ep, dst_ep, e_in.kind, None)
-                    {
+                    let (src, dst) = match self.store.resolve_connection_mode(
+                        src_ep,
+                        dst_ep,
+                        e_in.kind,
+                        None,
+                        self.remote,
+                    ) {
                         Ok((src, dst, replaced)) if replaced.is_empty() => (src, dst),
                         Ok(_) | Err(StoreError::ConnectionRejected(_)) => continue,
                         Err(other) => return Err(other),

@@ -56,6 +56,59 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         Ok(id)
     }
 
+    /// Inserts an edge preserving its host-assigned identity and complete record.
+    pub fn add_edge(&mut self, edge: Edge<E>) -> Result<EdgeId, StoreError> {
+        let id = edge.id;
+        let op = self.store.exec_insert_connection(edge, &[])?;
+        self.ops.push(op);
+        Ok(id)
+    }
+
+    pub fn set_node_hidden(&mut self, node: NodeId, hidden: bool) -> Result<bool, StoreError> {
+        let before = self
+            .graph()
+            .nodes
+            .get(&node)
+            .ok_or(StoreError::MissingNode(node))?
+            .hidden;
+        if before == hidden {
+            return Ok(false);
+        }
+        let op = UndoOp::SetNodeHidden {
+            node,
+            before,
+            after: hidden,
+        };
+        self.store.apply_redo_op(&op);
+        self.ops.push(op);
+        Ok(true)
+    }
+
+    pub fn set_edge_label(
+        &mut self,
+        edge: EdgeId,
+        label: Option<String>,
+    ) -> Result<bool, StoreError> {
+        let before = self
+            .graph()
+            .edges
+            .get(&edge)
+            .ok_or(StoreError::MissingEdge(edge))?
+            .label
+            .clone();
+        if before == label {
+            return Ok(false);
+        }
+        let op = UndoOp::SetEdgeLabel {
+            edge,
+            before,
+            after: label,
+        };
+        self.store.apply_redo_op(&op);
+        self.ops.push(op);
+        Ok(true)
+    }
+
     pub fn remove_port(&mut self, port: PortId) -> Result<Port<P>, StoreError> {
         let (removed, op) = self.store.exec_remove_port(port)?;
         self.ops.push(op);
@@ -295,7 +348,9 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         kind: EdgeKind,
         data: E,
     ) -> Result<(EdgeId, Vec<EdgeId>), StoreError> {
-        let ((id, replaced), op) = self.store.exec_connect_with_data(a, b, kind, data)?;
+        let ((id, replaced), op) =
+            self.store
+                .exec_connect_with_data(a, b, kind, data, self.remote)?;
         self.ops.push(op);
         Ok((id, replaced))
     }
@@ -306,7 +361,9 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         endpoint: EdgeEndpoint,
         target: ConnectionEndpoint,
     ) -> Result<Vec<EdgeId>, StoreError> {
-        let (replaced, op) = self.store.exec_reconnect(edge_id, endpoint, target)?;
+        let (replaced, op) = self
+            .store
+            .exec_reconnect(edge_id, endpoint, target, self.remote)?;
         if let Some(op) = op {
             self.ops.push(op);
         }
@@ -349,7 +406,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         nodes: impl IntoIterator<Item = NodeId>,
         edges: impl IntoIterator<Item = EdgeId>,
     ) -> ChangeSummary {
-        let (summary, op) = self.store.exec_delete(nodes, edges);
+        let (summary, op) = self.store.exec_delete(nodes, edges, self.remote);
         if let Some(op) = op {
             if let UndoOp::Delete {
                 nodes,

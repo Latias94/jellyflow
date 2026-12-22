@@ -1,10 +1,10 @@
 use crate::{
-    ApplyOutcome, CanvasEffects, CanvasEvent, ChangeBatch, ChangeReceipt, DropCommitOutcome,
-    DropIntent, DropRequest, GraphChange, GraphCommandTarget, GraphDelta, GraphSource, NodeId,
-    PasteOutcome, PastePlacement, ViewPoint,
+    ApplyOutcome, CanvasEffects, CanvasEvent, ChangeBatch, ChangeOrigin, ChangeReceipt,
+    DropCommitOutcome, DropIntent, DropRequest, GraphChange, GraphCommandTarget, GraphDelta,
+    GraphSource, NodeId, PasteOutcome, PastePlacement, ViewPoint,
 };
 
-use super::{CanvasEngine, DocumentStamp};
+use super::{CanvasEngine, DocumentStamp, HeldPointer};
 
 impl DocumentStamp {
     pub(super) fn stamp(self, batch: &mut ChangeBatch, geometry: bool) {
@@ -247,13 +247,20 @@ impl CanvasEngine {
             self.sync(target);
             return;
         }
+        self.sync_receipt_view(target, receipt, current);
+        self.refresh_drop_preview(target);
+        self.invalidate_frame();
+        self.prune_transients(target);
+    }
+
+    fn sync_receipt_view<S: GraphSource + ?Sized>(
+        &mut self,
+        target: &S,
+        receipt: &ChangeReceipt,
+        current: DocumentStamp,
+    ) {
         self.prune_layout_roots(target);
-        let continuous = !receipt.full_resync
-            && receipt.document == current.key.source_id()
-            && current.known_revisions() == Some(receipt.revisions)
-            && self.synced_revisions.is_some()
-            && receipt.base_revisions == self.synced_revisions;
-        if continuous {
+        if self.receipt_continues(receipt, current) {
             self.view.sync_delta(target, &receipt.delta);
         } else {
             self.view.resync_graph(target);
@@ -262,9 +269,215 @@ impl CanvasEngine {
         self.invalidate_native_hits();
         self.spatial_stamp = Some(current.spatial_key());
         self.synced_revisions = current.known_revisions();
-        self.refresh_drop_preview(target);
+    }
+
+    fn receipt_continues(&self, receipt: &ChangeReceipt, current: DocumentStamp) -> bool {
+        !receipt.full_resync
+            && receipt.document == current.key.source_id()
+            && current.known_revisions() == Some(receipt.revisions)
+            && self.synced_revisions.is_some()
+            && receipt.base_revisions == self.synced_revisions
+    }
+
+    /// Synchronizes a committed remote edit and reconciles gestures against the updated document.
+    pub fn sync_remote_receipt<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        receipt: &ChangeReceipt,
+    ) -> CanvasEffects {
+        self.sync_remote(source, receipt, false)
+    }
+
+    /// Synchronizes a remote edit and animates moved nodes outside the active gesture.
+    pub fn sync_remote_receipt_animated<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        receipt: &ChangeReceipt,
+    ) -> CanvasEffects {
+        self.sync_remote(source, receipt, true)
+    }
+
+    fn sync_remote<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        receipt: &ChangeReceipt,
+        animate: bool,
+    ) -> CanvasEffects {
+        let current = DocumentStamp::of(source);
+        if self.document != Some(current.key) {
+            self.sync(source);
+            return self.finish_effects(CanvasEffects {
+                redraw: true,
+                ..CanvasEffects::default()
+            });
+        }
+        let selection = self.view.selection().clone();
+        let focus = self.view.focus_root();
+        let gesture_nodes = self.controller.remote_sync_gesture_nodes(&self.view);
+        let group_resize = self.last_sample.and_then(|(sample, _)| {
+            self.controller
+                .group_resize_after_remote(source, &self.view, sample)
+        });
+        let folds = |view: &crate::CanvasView, node| {
+            (view.is_collapsed(node), view.is_container_collapsed(node))
+        };
+        let folded_since = |before: (bool, bool), after: (bool, bool)| {
+            (!before.0 && after.0) || (!before.1 && after.1)
+        };
+        let target_folds: Vec<_> = gesture_nodes
+            .iter()
+            .map(|&id| (id, folds(&self.view, id)))
+            .collect();
+        let editor = self.edit.map(|edit| (edit, folds(&self.view, edit.node)));
+        let from: Vec<_> = if animate && self.receipt_continues(receipt, current) {
+            receipt
+                .delta
+                .dirty_nodes
+                .iter()
+                .copied()
+                .filter_map(|id| {
+                    let resting = self.view.view_resting_pos(id)?;
+                    (self.view.is_node_effectively_visible(id)
+                        && !self.controller.has_visual_override(id))
+                    .then(|| (id, resting, self.layout_animator.visual_pos(id, resting)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        self.sync_receipt_view(source, receipt, current);
+        self.graph_policy = Some(source.policy());
+        if self
+            .view
+            .focus_root()
+            .is_some_and(|root| !self.view.is_node_effectively_visible(root))
+        {
+            self.view.set_focus_root(source, None);
+        }
+        self.view.prune_node_selection();
+        let mut selected_edges = std::mem::take(&mut self.view.selection.edges);
+        selected_edges.retain(|&id| {
+            source.edge(id).is_some_and(|edge| {
+                !edge.hidden && self.view.resolve_effective_edge_endpoints(&edge).is_some()
+            })
+        });
+        self.view.selection.edges = selected_edges;
+        self.edit = editor.and_then(|(edit, before)| {
+            let after = folds(&self.view, edit.node);
+            (self.view.is_node_effectively_visible(edit.node) && !folded_since(before, after))
+                .then_some(super::EditState {
+                    focus_root: self.view.focus_root(),
+                    collapsed: after.0,
+                    ..edit
+                })
+        });
+        let newly_folded = target_folds
+            .into_iter()
+            .filter_map(|(id, before)| folded_since(before, folds(&self.view, id)).then_some(id))
+            .collect();
+        let mut effects = self.reconcile_active_gesture_after_sync(
+            source,
+            &newly_folded,
+            &gesture_nodes,
+            &receipt.delta.dirty_nodes,
+            group_resize,
+        );
+        effects.redraw = true;
+        for (id, resting, from) in from {
+            if let Some(to) = self.view.view_resting_pos(id)
+                && to != resting
+                && self.view.is_node_effectively_visible(id)
+                && !self.controller.has_visual_override(id)
+            {
+                self.layout_animator.animate_node(id, from, to);
+            }
+        }
         self.invalidate_frame();
-        self.prune_transients(target);
+        self.prune_transients(source);
+        if focus != self.view.focus_root() {
+            effects.events.push(CanvasEvent::FocusRootChanged {
+                root: self.view.focus_root(),
+                origin: ChangeOrigin::Remote,
+            });
+        }
+        if self.view.selection() != &selection {
+            effects.events.push(CanvasEvent::SelectionChanged {
+                selection: self.view.selection().clone(),
+                origin: ChangeOrigin::Remote,
+            });
+        }
+        self.finish_effects(effects)
+    }
+
+    fn reconcile_active_gesture_after_sync<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        newly_folded: &std::collections::BTreeSet<NodeId>,
+        gesture_nodes: &[NodeId],
+        dirty_nodes: &[NodeId],
+        group_resize: Option<(
+            crate::ResizeHandle,
+            crate::PointerSample,
+            Option<crate::PointerSample>,
+        )>,
+    ) -> CanvasEffects {
+        let visible = |node| self.view.is_node_effectively_visible(node);
+        let label = match self.pointer {
+            Some(HeldPointer::Click { part, .. }) => match part.precise_target() {
+                crate::HitTarget::EdgeLabel(edge, index) => Some((edge, index)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let pointer_survives = match self.pointer {
+            Some(HeldPointer::Branch {
+                child,
+                can_reparent,
+                ..
+            }) => {
+                visible(child)
+                    && self.view.structural_route(child).is_some()
+                    && (!can_reparent
+                        || source
+                            .node(child)
+                            .is_some_and(|node| source.policy().node_draggable(&node)))
+            }
+            Some(HeldPointer::Adornment { node, .. }) => visible(node),
+            Some(HeldPointer::Click { part, .. }) => match part.precise_target() {
+                crate::HitTarget::Edge(edge) => source.edge(edge).is_some_and(|edge| {
+                    !edge.hidden && self.view.resolve_effective_edge_endpoints(&edge).is_some()
+                }),
+                crate::HitTarget::EdgeLabel(edge, index) => source.edge(edge).is_some_and(|edge| {
+                    !edge.hidden
+                        && edge.label_at(index).is_some()
+                        && self.view.resolve_effective_edge_endpoints(&edge).is_some()
+                }),
+                _ => true,
+            },
+            _ => true,
+        };
+        if !pointer_survives
+            || !self.controller.reconcile_remote_gesture(
+                source,
+                &self.view,
+                newly_folded,
+                gesture_nodes,
+                dirty_nodes,
+                label,
+            )
+        {
+            return self.cancel_gesture();
+        }
+        if let Some(group_resize) = group_resize {
+            self.controller
+                .resume_group_resize_after_remote(source, &self.view, group_resize);
+        }
+        self.refresh_drop_preview(source);
+        if self.has_active_gesture() {
+            self.gesture_stamp = Some(DocumentStamp::of(source));
+        }
+        CanvasEffects::default()
     }
 
     pub(super) fn report_outcome(&self, effects: &mut CanvasEffects, outcome: ApplyOutcome) {

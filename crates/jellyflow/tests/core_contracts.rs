@@ -31,6 +31,9 @@ mod transaction_receipts;
 #[path = "core_contracts/v015/mod.rs"]
 mod v015;
 
+#[path = "core_contracts/v016_store.rs"]
+mod v016_store;
+
 #[path = "core_contracts/v1_architecture.rs"]
 mod v1_architecture;
 

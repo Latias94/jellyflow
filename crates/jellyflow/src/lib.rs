@@ -116,13 +116,15 @@ pub use scene::{
 };
 pub use spatial::HierarchicalSpatialIndex;
 pub use store::{
-    ApplyOutcome, ChangeBatch, ChangeReceipt, ChangeSummary, CommitError, DocumentStamp, EdgeFacts,
-    GraphChange, GraphClipboard, GraphCommandTarget, GraphDelta, GraphFragment,
-    GraphIndexCapabilities, GraphRevisions, GraphSource, GraphStore, GraphTransaction,
-    MergeSelfLoopPolicy, MergeTopologyOptions, MergeTopologyReport, NodeFacts, PasteOutcome,
-    PasteReceipt, PortFacts, ReadOnly, RevisionDelta, StoreError, TransactionSource,
-    bring_nodes_to_front_changes, build_splice_changes, commit_splice_drop, resolve_splice_ports,
-    send_nodes_to_back_changes,
+    AlignAxis, ApplyOutcome, ChangeBatch, ChangeReceipt, ChangeSummary, CommitError,
+    DistributeAxis, DocumentStamp, EdgeFacts, GraphChange, GraphClipboard, GraphCommandTarget,
+    GraphDelta, GraphFragment, GraphIndexCapabilities, GraphRevisions, GraphSource, GraphStore,
+    GraphTransaction, GroupContainerPlan, MatchSizeAxis, MatchSizeTarget, MergeSelfLoopPolicy,
+    MergeTopologyOptions, MergeTopologyReport, NodeFacts, PasteOutcome, PasteReceipt, PortFacts,
+    ReadOnly, RevisionDelta, StoreError, TransactionSource, UndoOutcome,
+    bring_nodes_to_front_changes, build_splice_changes, commit_splice_drop, plan_align_nodes,
+    plan_distribute_nodes, plan_group_into_container, plan_match_size, plan_ungroup_container,
+    resolve_splice_ports, send_nodes_to_back_changes,
 };
 pub use stroke::ribbon::RibbonScratch;
 pub use stroke::{

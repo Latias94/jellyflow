@@ -2,14 +2,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewPoint};
 use crate::ids::{EdgeId, NodeId, PortId};
-use crate::model::{EdgeKind, EdgeRoute, NodeSizing, PortDirection};
-use crate::policy::{ConnectionDecision, ConnectionEndpoint};
+use crate::input::PointerSample;
+use crate::model::{EdgeEndpoint, EdgeKind, EdgeRoute, NodeSizing, PortDirection};
+use crate::policy::{ConnectionDecision, ConnectionEndpoint, GraphPolicy};
 use crate::routing::EdgePath;
-use crate::store::CommitError;
-use crate::view::Selection;
+use crate::store::{CommitError, GraphSource};
+use crate::view::{CanvasView, Selection};
 use crate::viewport::ViewportTransform;
 
-use super::DropPreview;
+use super::{CanvasController, DropPreview, InteractionMode, edge_effectively_visible};
 
 /// Active high-level canvas interaction tool.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -98,6 +99,345 @@ pub enum ChangeOrigin {
     #[default]
     User,
     Programmatic,
+    Remote,
+}
+
+impl CanvasController {
+    pub(crate) fn remote_sync_gesture_nodes(&self, view: &CanvasView) -> Vec<NodeId> {
+        match &self.mode {
+            InteractionMode::PendingClick { node, .. } => vec![*node],
+            InteractionMode::DraggingNodes(drag) => drag.primary_nodes.clone(),
+            InteractionMode::PendingResize { state, .. } | InteractionMode::ResizingNode(state) => {
+                vec![state.node]
+            }
+            InteractionMode::PendingGroupResize { .. } => {
+                view.selection().nodes.iter().copied().collect()
+            }
+            InteractionMode::ResizingGroup(state) => state
+                .preview
+                .nodes
+                .keys()
+                .copied()
+                .filter(|&id| view.is_node_effectively_visible(id))
+                .collect(),
+            InteractionMode::Connecting { from, .. } => vec![from.node],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Saves the current resize offset if a deleted follower requires rebuilding the group.
+    pub(crate) fn group_resize_after_remote<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view: &CanvasView,
+        sample: PointerSample,
+    ) -> Option<(ResizeHandle, PointerSample, Option<PointerSample>)> {
+        let (state, start_view) = match &self.mode {
+            InteractionMode::PendingGroupResize { state, start_view } => (state, Some(*start_view)),
+            InteractionMode::ResizingGroup(state) => (state, None),
+            _ => return None,
+        };
+        let lost_follower =
+            state.preview.nodes.keys().any(|&node| {
+                !view.is_node_effectively_visible(node) && source.node(node).is_none()
+            }) || (start_view.is_some()
+                && view.selection().nodes.iter().any(|&node| {
+                    view.is_container_collapsed(node)
+                        && view
+                            .container_descendants(node)
+                            .into_iter()
+                            .any(|id| source.node(id).is_none())
+                }));
+        if !lost_follower {
+            return None;
+        }
+        let handle = state.preview.handle;
+        let mut start = sample;
+        if let Some(pos) = start_view {
+            start.view_pos = pos;
+            return Some((handle, start, None));
+        }
+        let mut bounds = state
+            .preview
+            .nodes
+            .keys()
+            .copied()
+            .filter(|&id| view.is_node_effectively_visible(id))
+            .filter_map(|id| view.node_rect(source, id));
+        let first = bounds.next()?;
+        let initial = bounds.try_fold(first, CanvasRect::union)?;
+        let current = state.preview.bounds;
+        let dx = match handle {
+            ResizeHandle::TopLeft | ResizeHandle::Left | ResizeHandle::BottomLeft => {
+                current.left() - initial.left()
+            }
+            ResizeHandle::TopRight | ResizeHandle::Right | ResizeHandle::BottomRight => {
+                current.right() - initial.right()
+            }
+            _ => 0.0,
+        };
+        let dy = match handle {
+            ResizeHandle::TopLeft | ResizeHandle::Top | ResizeHandle::TopRight => {
+                current.top() - initial.top()
+            }
+            ResizeHandle::BottomLeft | ResizeHandle::Bottom | ResizeHandle::BottomRight => {
+                current.bottom() - initial.bottom()
+            }
+            _ => 0.0,
+        };
+        let zoom = view.viewport().zoom;
+        start.view_pos =
+            ViewPoint::new(sample.view_pos.x - dx * zoom, sample.view_pos.y - dy * zoom);
+        Some((handle, start, Some(sample)))
+    }
+
+    pub(crate) fn resume_group_resize_after_remote<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        (handle, start, latest): (ResizeHandle, PointerSample, Option<PointerSample>),
+    ) {
+        self.on_group_resize_down(
+            source,
+            view,
+            &InteractionPresentation::default(),
+            handle,
+            start,
+            &source.policy(),
+        );
+        if let Some(sample) = latest
+            && let Some(canvas) = sample.view_pos.to_canvas_point(view.viewport())
+            && let InteractionMode::PendingGroupResize { state, .. } = &mut self.mode
+        {
+            state.update(source, view, sample, canvas, self.profile.gestures);
+            let InteractionMode::PendingGroupResize { state, .. } =
+                std::mem::replace(&mut self.mode, InteractionMode::Idle)
+            else {
+                unreachable!()
+            };
+            self.mode = InteractionMode::ResizingGroup(state);
+            self.track_pointer(sample, view);
+        }
+    }
+
+    /// Revalidates live gesture references after the view has absorbed a remote receipt.
+    pub(crate) fn reconcile_remote_gesture<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        newly_folded: &BTreeSet<NodeId>,
+        group_targets: &[NodeId],
+        dirty_nodes: &[NodeId],
+        label: Option<(EdgeId, usize)>,
+    ) -> bool {
+        let policy = source.policy();
+        if policy.is_read_only() && self.mode.mutates_document() {
+            return false;
+        }
+        let visible =
+            |id| source.node(id).is_some_and(|n| !n.hidden) && view.is_node_effectively_visible(id);
+        let available = |id| visible(id) && !newly_folded.contains(&id);
+        let edge_visible = |id| {
+            source
+                .edge(id)
+                .is_some_and(|edge| !edge.hidden && edge_effectively_visible(view, &edge))
+        };
+        let endpoint_live = |endpoint: ConnectionEndpoint| {
+            available(endpoint.node)
+                && endpoint.anchor.port_id().is_none_or(|id| {
+                    source
+                        .port(id)
+                        .is_some_and(|port| port.node == endpoint.node)
+                })
+        };
+        let exists = |id| source.node(id).is_some();
+        let prune_baseline = |baseline: &mut Selection| {
+            baseline.nodes.retain(|id| visible(*id));
+            baseline.edges.retain(|id| edge_visible(*id));
+            baseline
+                .structural_branches
+                .retain(|id| view.structural_route(*id).is_some());
+        };
+        match &mut self.mode {
+            InteractionMode::PendingClick {
+                node, draggable, ..
+            } => {
+                available(*node)
+                    && (!*draggable
+                        || source
+                            .node(*node)
+                            .is_some_and(|n| policy.node_draggable(&n)))
+            }
+            InteractionMode::DraggingNodes(drag) => {
+                if drag.primary_nodes.iter().any(|&id| {
+                    !available(id) || !source.node(id).is_some_and(|n| policy.node_draggable(&n))
+                }) {
+                    return false;
+                }
+                drag.carried_followers.retain(|id| {
+                    exists(*id)
+                        && !visible(*id)
+                        && (view.container_ancestors(*id).iter().any(|&owner| {
+                            drag.moving_nodes.contains(&owner) && view.is_container_collapsed(owner)
+                        }) || (self.profile.gestures.carry_branch_subtree
+                            && source.node(*id).is_some_and(|n| !n.hidden)
+                            && view
+                                .ancestors(*id)
+                                .iter()
+                                .any(|owner| drag.moving_nodes.contains(owner))))
+                });
+                drag.moving_nodes.retain(|id| {
+                    drag.carried_followers.contains(id)
+                        || (available(*id)
+                            && source.node(*id).is_some_and(|n| policy.node_draggable(&n)))
+                });
+                drag.origins.retain_mut(|(id, pos)| {
+                    if drag.moving_nodes.contains(id)
+                        && let Some(resting) = view.view_resting_pos(*id)
+                    {
+                        *pos = resting;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                drag.branch_excluded.retain(|id| exists(*id));
+                drag.container_overrides.retain(|id, owner| {
+                    drag.moving_nodes.contains(id) && owner.is_none_or(visible)
+                });
+                drag.fitted_containers.retain(|id, _| visible(*id));
+                true
+            }
+            InteractionMode::PendingResize { state, .. } | InteractionMode::ResizingNode(state) => {
+                let node = state.node;
+                if !available(node) || view.is_container_collapsed(node) {
+                    return false;
+                }
+                let Some(facts) = source.node(node).filter(|n| policy.node_resizable(n)) else {
+                    return false;
+                };
+                if let (Some(rest), Some(rect)) =
+                    (view.view_resting_pos(node), view.node_rect(source, node))
+                {
+                    state.current_pos = rest + (state.current_pos - state.initial_view_anchor);
+                    state.initial_view_anchor = rest;
+                    state.initial_doc_pos = facts.pos;
+                    state.initial_rect = rect;
+                    state.initial_sizing = facts.sizing;
+                    state.initial_origin = facts.origin;
+                }
+                state.fitted_containers.retain(|id, _| visible(*id));
+                true
+            }
+            InteractionMode::PendingGroupResize { state, .. }
+            | InteractionMode::ResizingGroup(state) => {
+                state.preview.nodes.retain(|id, _| exists(*id));
+                group_targets.iter().all(|&id| {
+                    available(id)
+                        && (!dirty_nodes.contains(&id)
+                            || source.node(id).is_some_and(|n| {
+                                policy.node_draggable(&n) || policy.node_resizable(&n)
+                            }))
+                })
+            }
+            InteractionMode::PendingBend { state, .. } | InteractionMode::BendingEdge(state) => {
+                edge_visible(state.edge)
+                    && source
+                        .edge(state.edge)
+                        .is_some_and(|edge| policy.edge_bendable(&edge))
+            }
+            InteractionMode::PendingLabelDrag { .. } | InteractionMode::DraggingEdgeLabel(_) => {
+                label.is_some_and(|(id, index)| {
+                    edge_visible(id)
+                        && source.edge(id).is_some_and(|edge| {
+                            policy.edge_label_draggable(&edge) && edge.label_at(index).is_some()
+                        })
+                })
+            }
+            InteractionMode::PendingMarquee {
+                baseline,
+                container,
+                ..
+            }
+            | InteractionMode::PendingLasso {
+                baseline,
+                container,
+                ..
+            } => {
+                prune_baseline(baseline);
+                *container = container.filter(|&id| visible(id));
+                true
+            }
+            InteractionMode::Marquee { baseline, .. }
+            | InteractionMode::Lassoing { baseline, .. } => {
+                prune_baseline(baseline);
+                true
+            }
+            InteractionMode::CuttingEdges {
+                hit_edges,
+                hit_branches,
+                ..
+            } => {
+                hit_edges.retain(|&id| {
+                    edge_visible(id)
+                        && source
+                            .edge(id)
+                            .is_some_and(|edge| policy.edge_deletable(&edge))
+                });
+                hit_branches.retain(|&id| visible(id) && view.structural_route(id).is_some());
+                true
+            }
+            InteractionMode::Connecting {
+                from,
+                from_direction,
+                reconnecting,
+                snapped_target,
+                cycle_cache,
+                ..
+            } => {
+                if let Some((id, endpoint)) = *reconnecting {
+                    let Some(edge) = source.edge(id).filter(|edge| {
+                        edge_visible(id) && policy.edge_reconnectable(edge, endpoint)
+                    }) else {
+                        return false;
+                    };
+                    *from = match endpoint {
+                        EdgeEndpoint::Source => {
+                            ConnectionEndpoint::new(edge.target, edge.target_anchor)
+                        }
+                        EdgeEndpoint::Target => {
+                            ConnectionEndpoint::new(edge.source, edge.source_anchor)
+                        }
+                    };
+                }
+                if !endpoint_live(*from)
+                    || source
+                        .node(from.node)
+                        .is_some_and(|n| remote_node_locked(&policy, &n))
+                {
+                    return false;
+                }
+                *from_direction = from
+                    .anchor
+                    .port_id()
+                    .and_then(|id| source.port(id))
+                    .map(|port| port.direction);
+                *cycle_cache = None;
+                if snapped_target
+                    .as_ref()
+                    .is_some_and(|(endpoint, _)| !endpoint_live(*endpoint))
+                {
+                    *snapped_target = None;
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+}
+
+fn remote_node_locked(policy: &GraphPolicy, facts: &crate::NodeFacts<'_>) -> bool {
+    !policy.node_draggable(facts) && !policy.node_resizable(facts)
 }
 
 /// A spatial drop validated against the document on which the gesture began.
