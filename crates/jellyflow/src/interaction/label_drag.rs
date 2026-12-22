@@ -5,10 +5,11 @@ use crate::{
 
 use super::{CanvasController, InteractionMode, edge_effectively_visible};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct LabelDragState {
     edge: EdgeId,
     label_index: usize,
+    initial_label: crate::EdgeLabel,
     pub preview: Option<EdgeLabelDragPreview>,
 }
 
@@ -24,18 +25,27 @@ impl CanvasController {
         if !self.profile.scene.draggable_edge_labels || !self.is_idle() {
             return;
         }
+        let Some(facts) = source.edge(edge) else {
+            return;
+        };
+        if !source.policy().edge_label_draggable(&facts) || !edge_effectively_visible(view, &facts)
+        {
+            return;
+        }
+        let Some((text, placement)) = facts.label_at(label_index) else {
+            return;
+        };
         let state = LabelDragState {
+            initial_label: crate::EdgeLabel::new(text).with_placement(placement),
             edge,
             label_index,
             preview: None,
         };
-        if state.label_facts(source, view, &source.policy()).is_some() {
-            self.mode = InteractionMode::PendingLabelDrag {
-                start_view: sample.view_pos,
-                state,
-            };
-            self.track_pointer(sample, view);
-        }
+        self.mode = InteractionMode::PendingLabelDrag {
+            start_view: sample.view_pos,
+            state,
+        };
+        self.track_pointer(sample, view);
     }
 
     pub(crate) fn is_dragging_edge_label(&self) -> bool {
@@ -48,8 +58,8 @@ impl CanvasController {
 }
 
 impl LabelDragState {
-    fn label_facts<'a, S: GraphSource + ?Sized>(
-        self,
+    pub(super) fn label_facts<'a, S: GraphSource + ?Sized>(
+        &self,
         source: &'a S,
         view: &CanvasView,
         policy: &GraphPolicy,
@@ -57,7 +67,8 @@ impl LabelDragState {
         source.edge(self.edge).filter(|facts| {
             policy.edge_label_draggable(facts)
                 && edge_effectively_visible(view, facts)
-                && facts.label_at(self.label_index).is_some()
+                && facts.label_at(self.label_index)
+                    == Some((&self.initial_label.text, self.initial_label.placement))
         })
     }
 

@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 
 use crate::ids::{EdgeId, NodeId};
 use crate::model::{BranchSide, Edge, EdgeLabelPlacement, Graph, Node, Port};
-use crate::policy::ConnectionEndpoint;
+use crate::policy::{
+    ConnectionDecision, ConnectionEndpoint, ConnectionValidator, evaluate_connection,
+};
 
 use super::{GraphDelta, GraphIndex, GraphStore, NodeLockState, UndoOp};
 use crate::store::delta::PayloadEq;
@@ -24,6 +26,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         let mut staged = Staged {
             graph: self.graph.clone(),
             ops: Vec::new(),
+            gate: StagedPolicyGate::default(),
             eq: self.payload_eq.as_ref(),
         };
         staged.replay(op, undo)?;
@@ -31,6 +34,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         if revisions.is_empty() || staged.graph.validate().is_err() {
             return None;
         }
+        staged.gate.validate(self, &staged.graph)?;
         let index = GraphIndex::rebuild(&staged.graph);
         Some(GuardedReplay {
             index,
@@ -43,7 +47,40 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
     }
 }
 
+/// Check restored connections once their endpoints and all other batch edits are final.
+#[derive(Default)]
+struct StagedPolicyGate {
+    edges: BTreeSet<EdgeId>,
+}
+
+impl StagedPolicyGate {
+    fn validate<N, E, P>(&self, store: &GraphStore<N, E, P>, graph: &Graph<N, E, P>) -> Option<()> {
+        let custom = store
+            .validator
+            .as_ref()
+            .map(|v| move |from, to, kind| v(graph, from, to, kind));
+        for edge in self.edges.iter().filter_map(|id| graph.edges.get(id)) {
+            let decision = evaluate_connection(
+                graph,
+                &store.policy,
+                ConnectionEndpoint::new(edge.source, edge.source_anchor),
+                ConnectionEndpoint::new(edge.target, edge.target_anchor),
+                edge.kind,
+                Some(edge.id),
+                custom.as_ref().map(|f| f as ConnectionValidator<'_>),
+            );
+            // A replacement would evict a connection outside the history entry.
+            if !matches!(decision, ConnectionDecision::Allowed { replaced_edges, .. } if replaced_edges.is_empty())
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
+}
+
 struct Staged<'a, N, E, P> {
+    gate: StagedPolicyGate,
     graph: Graph<N, E, P>,
     ops: Vec<UndoOp<N, E, P>>,
     eq: Option<&'a PayloadEq<N, E, P>>,
@@ -99,7 +136,7 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
                 for (node, before, after) in records {
                     if let Some(record) = self.graph.nodes.get_mut(node) {
                         let target = *desired(undo, before, after);
-                        if !record.sizing.fits_at(target, record.origin) {
+                        if !target.is_finite() {
                             return None;
                         }
                         if target != record.pos {
@@ -142,7 +179,7 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
                     if before.height == after.height {
                         sizing.height = record.sizing.height;
                     }
-                    if !sizing.fits_at(record.pos, record.origin) {
+                    if !sizing.is_valid() {
                         return None;
                     }
                     if sizing != record.sizing {
@@ -285,12 +322,32 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
                 new_order,
                 new_side,
             } => {
-                self.set_branch(
-                    *node,
-                    *desired(undo, old_parent, new_parent),
-                    *desired(undo, old_order, new_order),
-                    *desired(undo, old_side, new_side),
-                );
+                if let Some(live) = self.graph.nodes.get(node) {
+                    let parent_changed = old_parent != new_parent;
+                    let order_changed = old_order != new_order;
+                    let side_changed = old_side != new_side;
+                    if order_changed && !parent_changed && live.branch_parent != *old_parent {
+                        return None;
+                    }
+                    self.set_branch(
+                        *node,
+                        if parent_changed {
+                            *desired(undo, old_parent, new_parent)
+                        } else {
+                            live.branch_parent
+                        },
+                        if order_changed {
+                            *desired(undo, old_order, new_order)
+                        } else {
+                            live.sibling_order
+                        },
+                        if side_changed {
+                            *desired(undo, old_side, new_side)
+                        } else {
+                            live.branch_side
+                        },
+                    );
+                }
             }
             UndoOp::ReorderSiblings { parent, records } => {
                 for (node, before, after) in records {
@@ -620,6 +677,7 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
         let source = endpoint(live_source, source);
         let target = endpoint(live_target, target);
         if (source, target) != (live_source, live_target) {
+            self.gate.edges.insert(id);
             record.source = source.node;
             record.source_anchor = source.anchor;
             record.target = target.node;
@@ -659,6 +717,7 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
         self.graph
             .edges
             .extend(edges.iter().map(|edge| (edge.id, edge.clone())));
+        self.gate.edges.extend(edges.iter().map(|edge| edge.id));
         self.ops.push(UndoOp::AddSubgraph {
             nodes: nodes.to_vec(),
             ports: ports.to_vec(),

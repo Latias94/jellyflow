@@ -9,7 +9,7 @@ use crate::geometry::{
 use crate::ids::NodeId;
 use crate::model::NodeExtent;
 use crate::profile::GestureSettings;
-use crate::store::GraphSource;
+use crate::store::{GraphSource, container_is_growable, effective_min_len};
 use crate::view::CanvasView;
 
 use super::container_fit::position_in_rect;
@@ -92,7 +92,11 @@ pub(super) fn clamp_drag_delta_to_extents<S: GraphSource + ?Sized>(
             NodeExtent::Unbounded => None,
             NodeExtent::Rect(bounds) => Some(bounds),
             NodeExtent::Container => container
-                .filter(|id| !moving.contains(id) && !node.expand_container)
+                .filter(|id| {
+                    !moving.contains(id)
+                        && !(node.expand_container
+                            && container_is_growable(source, view, &source.policy(), *id))
+                })
                 .and_then(|id| view.node_rect(source, id)),
         };
         if let (Some(bounds), Some(rect)) = (
@@ -575,12 +579,12 @@ pub(super) fn snap_resize_bounds<S: GraphSource + ?Sized>(
     let width = if moves_left || moves_right {
         (right - left).max(min_w)
     } else {
-        (right - left).max(1.0)
+        initial.size.width
     };
     let height = if moves_top || moves_bottom {
         (bottom - top).max(min_h)
     } else {
-        (bottom - top).max(1.0)
+        initial.size.height
     };
     (
         CanvasRect::new(CanvasPoint::new(left, top), CanvasSize::new(width, height)),
@@ -803,7 +807,7 @@ impl UniformResize {
             (rect.size.width, sizing.width, self.minimum.width),
             (rect.size.height, sizing.height, self.minimum.height),
         ] {
-            self.limits.min = self.limits.min.max(minimum / len);
+            self.limits.min = self.limits.min.max(effective_min_len(len, minimum) / len);
             if let crate::AxisSize::Range { min, max } = axis {
                 if let Some(lo) = min {
                     self.limits.min = self.limits.min.max(lo / len);
@@ -840,6 +844,46 @@ impl UniformResize {
         }
     }
 
+    /// A fixed card translates by its center displacement. A collapsed follower
+    /// translates by its owner's displacement, even when their centers differ.
+    pub fn constrain_translation(
+        &mut self,
+        rect: CanvasRect,
+        center: CanvasPoint,
+        extent: CanvasRect,
+        parent: Option<&super::group_resize::ResizeMember>,
+    ) {
+        let parent_center = parent
+            .filter(|p| p.movable)
+            .and_then(|p| p.rect.center())
+            .unwrap_or(self.anchor);
+        let (left, right, top, bottom) = if parent.is_some_and(|p| p.resizable) {
+            (extent.left(), extent.right(), extent.top(), extent.bottom())
+        } else {
+            (
+                parent_center.x,
+                parent_center.x,
+                parent_center.y,
+                parent_center.y,
+            )
+        };
+        for (distance, gap) in [
+            (left - center.x, rect.left() - extent.left()),
+            (center.x - right, extent.right() - rect.right()),
+            (top - center.y, rect.top() - extent.top()),
+            (center.y - bottom, extent.bottom() - rect.bottom()),
+        ] {
+            // Relative displacement must satisfy (scale - 1) * distance <= gap.
+            if distance > 0.0 {
+                self.limits.max = self.limits.max.min(1.0 + gap / distance);
+            } else if distance < 0.0 {
+                self.limits.min = self.limits.min.max(1.0 + gap / distance);
+            } else if gap < 0.0 {
+                self.limits.max = 0.0;
+            }
+        }
+    }
+
     pub fn scale(self) -> (CanvasPoint, f32) {
         (self.anchor, self.limits.clamp(self.desired).unwrap_or(1.0))
     }
@@ -864,6 +908,12 @@ pub(super) fn resize_extent<S: GraphSource + ?Sized>(
         }),
         NodeExtent::Container => {
             let parent = node.container?;
+            if members.is_none()
+                && node.expand_container
+                && container_is_growable(source, view, &source.policy(), parent)
+            {
+                return None;
+            }
             let member = members.and_then(|members| members.get(&parent));
             // A uniformly scaled parent and child preserve their relative bounds.
             if member.is_some_and(|m| m.resizable) {

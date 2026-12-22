@@ -61,6 +61,7 @@ enum ConnectPhase {
 struct NodeDrag {
     display_offsets: BTreeMap<NodeId, CanvasPoint>,
     primary_nodes: Vec<NodeId>,
+    carry_members: bool,
     has_locked_selection: bool,
     origins: Vec<(NodeId, CanvasPoint)>,
     branch_excluded: FxHashSet<NodeId>,
@@ -314,19 +315,17 @@ impl CanvasController {
         view: &CanvasView,
     ) {
         let InteractionMode::PendingClick {
-            node,
-            display_offsets,
-            ..
+            display_offsets, ..
         } = &mut self.mode
         else {
             return;
         };
         display_offsets.clear();
-        if animator.drop_position(*node).is_some() {
-            display_offsets.extend(animator.visual_node_ids().filter_map(|id| {
+        display_offsets.extend(
+            animator.visual_node_ids().filter_map(|id| {
                 Some((id, animator.drop_position(id)? - view.view_resting_pos(id)?))
-            }));
-        }
+            }),
+        );
     }
 
     pub(crate) fn drag_delta_for(&self, id: NodeId) -> Option<CanvasPoint> {
@@ -950,9 +949,14 @@ impl CanvasController {
                     .copied()
                     .filter(|id| !state.fitted_containers.contains_key(id))
                     .collect();
-                out.drag_delta = state.delta;
+                // A single moving card can express its entire display offset as a translation.
+                out.drag_delta = match state.origins.as_slice() {
+                    [(id, _)] => state.display_delta(*id),
+                    _ => state.delta,
+                };
                 for &id in state.display_offsets.keys() {
-                    if out.dragging_nodes.contains(&id)
+                    if state.origins.len() > 1
+                        && out.dragging_nodes.contains(&id)
                         && let Some(rest) = view.view_resting_pos(id)
                     {
                         out.node_visual_overrides

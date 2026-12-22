@@ -153,6 +153,7 @@ impl From<StoreError> for CommitError {
                 Self::SpliceWouldReplaceEdge { existing_edge }
             }
             StoreError::ConnectionRejected(_)
+            | StoreError::NotContainer(_)
             | StoreError::InvalidGeometry
             | StoreError::InvalidSummary(_)
             | StoreError::BranchCycle { .. }
@@ -319,6 +320,7 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
             } => {
                 self.set_edge_route(*edge, *route, waypoints.clone())?;
             }
+            GraphChange::UngroupContainer { container } => self.ungroup_container(*container)?,
             GraphChange::Delete { nodes, edges } => {
                 self.delete(nodes.iter().copied(), edges.iter().copied());
             }

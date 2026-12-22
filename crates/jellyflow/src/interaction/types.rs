@@ -103,120 +103,50 @@ pub enum ChangeOrigin {
 }
 
 impl CanvasController {
-    pub(crate) fn remote_sync_gesture_nodes(&self, view: &CanvasView) -> Vec<NodeId> {
+    pub(crate) fn remote_sync_gesture_nodes(&self) -> Vec<NodeId> {
         match &self.mode {
             InteractionMode::PendingClick { node, .. } => vec![*node],
             InteractionMode::DraggingNodes(drag) => drag.primary_nodes.clone(),
             InteractionMode::PendingResize { state, .. } | InteractionMode::ResizingNode(state) => {
                 vec![state.node]
             }
-            InteractionMode::PendingGroupResize { .. } => {
-                view.selection().nodes.iter().copied().collect()
-            }
-            InteractionMode::ResizingGroup(state) => state
-                .preview
-                .nodes
-                .keys()
-                .copied()
-                .filter(|&id| view.is_node_effectively_visible(id))
-                .collect(),
+            InteractionMode::PendingGroupResize { state, .. }
+            | InteractionMode::ResizingGroup(state) => state.member_ids().collect(),
             InteractionMode::Connecting { from, .. } => vec![from.node],
             _ => Vec::new(),
         }
     }
 
-    /// Saves the current resize offset if a deleted follower requires rebuilding the group.
-    pub(crate) fn group_resize_after_remote<S: GraphSource + ?Sized>(
-        &self,
-        source: &S,
-        view: &CanvasView,
-        sample: PointerSample,
-    ) -> Option<(ResizeHandle, PointerSample, Option<PointerSample>)> {
-        let (state, start_view) = match &self.mode {
-            InteractionMode::PendingGroupResize { state, start_view } => (state, Some(*start_view)),
-            InteractionMode::ResizingGroup(state) => (state, None),
-            _ => return None,
+    pub(crate) fn drag_positions_before_sync(&self) -> Vec<(NodeId, CanvasPoint)> {
+        let InteractionMode::DraggingNodes(drag) = &self.mode else {
+            return Vec::new();
         };
-        let lost_follower =
-            state.preview.nodes.keys().any(|&node| {
-                !view.is_node_effectively_visible(node) && source.node(node).is_none()
-            }) || (start_view.is_some()
-                && view.selection().nodes.iter().any(|&node| {
-                    view.is_container_collapsed(node)
-                        && view
-                            .container_descendants(node)
-                            .into_iter()
-                            .any(|id| source.node(id).is_none())
-                }));
-        if !lost_follower {
-            return None;
-        }
-        let handle = state.preview.handle;
-        let mut start = sample;
-        if let Some(pos) = start_view {
-            start.view_pos = pos;
-            return Some((handle, start, None));
-        }
-        let mut bounds = state
-            .preview
-            .nodes
-            .keys()
-            .copied()
-            .filter(|&id| view.is_node_effectively_visible(id))
-            .filter_map(|id| view.node_rect(source, id));
-        let first = bounds.next()?;
-        let initial = bounds.try_fold(first, CanvasRect::union)?;
-        let current = state.preview.bounds;
-        let dx = match handle {
-            ResizeHandle::TopLeft | ResizeHandle::Left | ResizeHandle::BottomLeft => {
-                current.left() - initial.left()
-            }
-            ResizeHandle::TopRight | ResizeHandle::Right | ResizeHandle::BottomRight => {
-                current.right() - initial.right()
-            }
-            _ => 0.0,
-        };
-        let dy = match handle {
-            ResizeHandle::TopLeft | ResizeHandle::Top | ResizeHandle::TopRight => {
-                current.top() - initial.top()
-            }
-            ResizeHandle::BottomLeft | ResizeHandle::Bottom | ResizeHandle::BottomRight => {
-                current.bottom() - initial.bottom()
-            }
-            _ => 0.0,
-        };
-        let zoom = view.viewport().zoom;
-        start.view_pos =
-            ViewPoint::new(sample.view_pos.x - dx * zoom, sample.view_pos.y - dy * zoom);
-        Some((handle, start, Some(sample)))
+        drag.origins
+            .iter()
+            .map(|&(id, origin)| (id, origin + drag.display_delta(id)))
+            .collect()
     }
 
-    pub(crate) fn resume_group_resize_after_remote<S: GraphSource + ?Sized>(
+    /// Reapply offsets after resnapping. Remote geometry can change both the origin and the delta.
+    pub(crate) fn restore_drag_positions(
         &mut self,
-        source: &S,
         view: &CanvasView,
-        (handle, start, latest): (ResizeHandle, PointerSample, Option<PointerSample>),
+        positions: Vec<(NodeId, CanvasPoint)>,
     ) {
-        self.on_group_resize_down(
-            source,
-            view,
-            &InteractionPresentation::default(),
-            handle,
-            start,
-            &source.policy(),
-        );
-        if let Some(sample) = latest
-            && let Some(canvas) = sample.view_pos.to_canvas_point(view.viewport())
-            && let InteractionMode::PendingGroupResize { state, .. } = &mut self.mode
-        {
-            state.update(source, view, sample, canvas, self.profile.gestures);
-            let InteractionMode::PendingGroupResize { state, .. } =
-                std::mem::replace(&mut self.mode, InteractionMode::Idle)
-            else {
-                unreachable!()
-            };
-            self.mode = InteractionMode::ResizingGroup(state);
-            self.track_pointer(sample, view);
+        let InteractionMode::DraggingNodes(drag) = &mut self.mode else {
+            return;
+        };
+        for (id, displayed) in positions {
+            if drag.moving_nodes.contains(&id)
+                && let Some(origin) = view.view_resting_pos(id)
+            {
+                let offset = displayed - (origin + drag.delta);
+                if offset == CanvasPoint::default() {
+                    drag.display_offsets.remove(&id);
+                } else {
+                    drag.display_offsets.insert(id, offset);
+                }
+            }
         }
     }
 
@@ -224,11 +154,11 @@ impl CanvasController {
     pub(crate) fn reconcile_remote_gesture<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
-        view: &CanvasView,
+        view: &mut CanvasView,
         newly_folded: &BTreeSet<NodeId>,
-        group_targets: &[NodeId],
-        dirty_nodes: &[NodeId],
-        label: Option<(EdgeId, usize)>,
+        sample: Option<PointerSample>,
+        spatial_changed: bool,
+        routes_in_motion: bool,
     ) -> bool {
         let policy = source.policy();
         if policy.is_read_only() && self.mode.mutates_document() {
@@ -250,7 +180,8 @@ impl CanvasController {
                         .is_some_and(|port| port.node == endpoint.node)
                 })
         };
-        let exists = |id| source.node(id).is_some();
+        let resizing_node = matches!(self.mode, InteractionMode::ResizingNode(_));
+        let resizing_group = matches!(self.mode, InteractionMode::ResizingGroup(_));
         let prune_baseline = |baseline: &mut Selection| {
             baseline.nodes.retain(|id| visible(*id));
             baseline.edges.retain(|id| edge_visible(*id));
@@ -274,39 +205,21 @@ impl CanvasController {
                 }) {
                     return false;
                 }
-                drag.carried_followers.retain(|id| {
-                    exists(*id)
-                        && !visible(*id)
-                        && (view.container_ancestors(*id).iter().any(|&owner| {
-                            drag.moving_nodes.contains(&owner) && view.is_container_collapsed(owner)
-                        }) || (self.profile.gestures.carry_branch_subtree
-                            && source.node(*id).is_some_and(|n| !n.hidden)
-                            && view
-                                .ancestors(*id)
-                                .iter()
-                                .any(|owner| drag.moving_nodes.contains(owner))))
-                });
-                drag.moving_nodes.retain(|id| {
-                    drag.carried_followers.contains(id)
-                        || (available(*id)
-                            && source.node(*id).is_some_and(|n| policy.node_draggable(&n)))
-                });
-                drag.origins.retain_mut(|(id, pos)| {
-                    if drag.moving_nodes.contains(id)
-                        && let Some(resting) = view.view_resting_pos(*id)
-                    {
-                        *pos = resting;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                drag.branch_excluded.retain(|id| exists(*id));
-                drag.container_overrides.retain(|id, owner| {
-                    drag.moving_nodes.contains(id) && owner.is_none_or(visible)
-                });
-                drag.fitted_containers.retain(|id, _| visible(*id));
-                true
+                if !spatial_changed
+                    && drag.moving_nodes.iter().all(|&id| {
+                        drag.carried_followers.contains(&id)
+                            || source.node(id).is_some_and(|n| policy.node_draggable(&n))
+                    })
+                {
+                    return true;
+                }
+                drag.rebuild_carry(
+                    source,
+                    view,
+                    &policy,
+                    self.profile.gestures,
+                    drag.primary_nodes.clone(),
+                )
             }
             InteractionMode::PendingResize { state, .. } | InteractionMode::ResizingNode(state) => {
                 let node = state.node;
@@ -316,29 +229,44 @@ impl CanvasController {
                 let Some(facts) = source.node(node).filter(|n| policy.node_resizable(n)) else {
                     return false;
                 };
-                if let (Some(rest), Some(rect)) =
+                let (Some(rest), Some(rect)) =
                     (view.view_resting_pos(node), view.node_rect(source, node))
-                {
-                    state.current_pos = rest + (state.current_pos - state.initial_view_anchor);
-                    state.initial_view_anchor = rest;
-                    state.initial_doc_pos = facts.pos;
-                    state.initial_rect = rect;
-                    state.initial_sizing = facts.sizing;
-                    state.initial_origin = facts.origin;
+                else {
+                    return false;
+                };
+                state.initial_view_anchor = rest;
+                state.initial_doc_pos = facts.pos;
+                state.initial_rect = rect;
+                state.initial_sizing = facts.sizing;
+                state.initial_origin = crate::model::normalized_origin(facts.origin);
+                state.current_rect = rect;
+                state.current_pos = rest;
+                state.current_sizing = facts.sizing;
+                state.fitted_containers.clear();
+                if resizing_node {
+                    let Some(sample) = sample else { return false };
+                    let Some(canvas) = sample.view_pos.to_canvas_point(view.viewport()) else {
+                        return false;
+                    };
+                    state.update(source, view, sample, canvas, self.profile.gestures);
                 }
-                state.fitted_containers.retain(|id, _| visible(*id));
                 true
             }
             InteractionMode::PendingGroupResize { state, .. }
             | InteractionMode::ResizingGroup(state) => {
-                state.preview.nodes.retain(|id, _| exists(*id));
-                group_targets.iter().all(|&id| {
-                    available(id)
-                        && (!dirty_nodes.contains(&id)
-                            || source.node(id).is_some_and(|n| {
-                                policy.node_draggable(&n) || policy.node_resizable(&n)
-                            }))
-                })
+                if state.member_ids().any(|id| !available(id))
+                    || (resizing_group && sample.is_none())
+                {
+                    return false;
+                }
+                state
+                    .group_resize_after_remote(
+                        source,
+                        view,
+                        sample.filter(|_| resizing_group),
+                        self.profile.gestures,
+                    )
+                    .is_some()
             }
             InteractionMode::PendingBend { state, .. } | InteractionMode::BendingEdge(state) => {
                 edge_visible(state.edge)
@@ -346,13 +274,9 @@ impl CanvasController {
                         .edge(state.edge)
                         .is_some_and(|edge| policy.edge_bendable(&edge))
             }
-            InteractionMode::PendingLabelDrag { .. } | InteractionMode::DraggingEdgeLabel(_) => {
-                label.is_some_and(|(id, index)| {
-                    edge_visible(id)
-                        && source.edge(id).is_some_and(|edge| {
-                            policy.edge_label_draggable(&edge) && edge.label_at(index).is_some()
-                        })
-                })
+            InteractionMode::PendingLabelDrag { state, .. }
+            | InteractionMode::DraggingEdgeLabel(state) => {
+                state.label_facts(source, view, &policy).is_some()
             }
             InteractionMode::PendingMarquee {
                 baseline,
@@ -374,17 +298,36 @@ impl CanvasController {
                 true
             }
             InteractionMode::CuttingEdges {
+                polyline,
                 hit_edges,
                 hit_branches,
-                ..
             } => {
-                hit_edges.retain(|&id| {
-                    edge_visible(id)
-                        && source
-                            .edge(id)
-                            .is_some_and(|edge| policy.edge_deletable(&edge))
-                });
-                hit_branches.retain(|&id| visible(id) && view.structural_route(id).is_some());
+                if !spatial_changed {
+                    hit_edges.retain(|&id| {
+                        edge_visible(id)
+                            && source
+                                .edge(id)
+                                .is_some_and(|edge| policy.edge_deletable(&edge))
+                    });
+                    return true;
+                }
+                // A moving route cannot be reconstructed at the time of each stroke sample.
+                if routes_in_motion {
+                    return false;
+                }
+                hit_edges.clear();
+                hit_branches.clear();
+                for pair in polyline.windows(2) {
+                    super::pointer_move::extend_cut_hits(
+                        source,
+                        view,
+                        &policy,
+                        [pair[0], pair[1]],
+                        None,
+                        hit_edges,
+                        hit_branches,
+                    );
+                }
                 true
             }
             InteractionMode::Connecting {

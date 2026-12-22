@@ -318,11 +318,8 @@ impl CanvasEngine {
         }
         let selection = self.view.selection().clone();
         let focus = self.view.focus_root();
-        let gesture_nodes = self.controller.remote_sync_gesture_nodes(&self.view);
-        let group_resize = self.last_sample.and_then(|(sample, _)| {
-            self.controller
-                .group_resize_after_remote(source, &self.view, sample)
-        });
+        let gesture_nodes = self.controller.remote_sync_gesture_nodes();
+        let continuous = self.receipt_continues(receipt, current);
         let folds = |view: &crate::CanvasView, node| {
             (view.is_collapsed(node), view.is_container_collapsed(node))
         };
@@ -334,7 +331,7 @@ impl CanvasEngine {
             .map(|&id| (id, folds(&self.view, id)))
             .collect();
         let editor = self.edit.map(|edit| (edit, folds(&self.view, edit.node)));
-        let from: Vec<_> = if animate && self.receipt_continues(receipt, current) {
+        let from: Vec<_> = if animate && continuous {
             receipt
                 .delta
                 .dirty_nodes
@@ -385,9 +382,8 @@ impl CanvasEngine {
         let mut effects = self.reconcile_active_gesture_after_sync(
             source,
             &newly_folded,
-            &gesture_nodes,
-            &receipt.delta.dirty_nodes,
-            group_resize,
+            continuous.then_some(&receipt.delta),
+            !from.is_empty() || self.layout_animator.is_active(),
         );
         effects.redraw = true;
         for (id, resting, from) in from {
@@ -420,22 +416,10 @@ impl CanvasEngine {
         &mut self,
         source: &S,
         newly_folded: &std::collections::BTreeSet<NodeId>,
-        gesture_nodes: &[NodeId],
-        dirty_nodes: &[NodeId],
-        group_resize: Option<(
-            crate::ResizeHandle,
-            crate::PointerSample,
-            Option<crate::PointerSample>,
-        )>,
+        delta: Option<&GraphDelta>,
+        routes_in_motion: bool,
     ) -> CanvasEffects {
         let visible = |node| self.view.is_node_effectively_visible(node);
-        let label = match self.pointer {
-            Some(HeldPointer::Click { part, .. }) => match part.precise_target() {
-                crate::HitTarget::EdgeLabel(edge, index) => Some((edge, index)),
-                _ => None,
-            },
-            _ => None,
-        };
         let pointer_survives = match self.pointer {
             Some(HeldPointer::Branch {
                 child,
@@ -454,34 +438,43 @@ impl CanvasEngine {
                 crate::HitTarget::Edge(edge) => source.edge(edge).is_some_and(|edge| {
                     !edge.hidden && self.view.resolve_effective_edge_endpoints(&edge).is_some()
                 }),
-                crate::HitTarget::EdgeLabel(edge, index) => source.edge(edge).is_some_and(|edge| {
-                    !edge.hidden
-                        && edge.label_at(index).is_some()
-                        && self.view.resolve_effective_edge_endpoints(&edge).is_some()
-                }),
+                // An unarmed click has no label snapshot. Reject an ambiguous slot on resync.
+                crate::HitTarget::EdgeLabel(edge, index) => {
+                    delta.is_some_and(|delta| {
+                        !delta.dirty_edges.contains(&edge) && !delta.added_edges.contains(&edge)
+                    }) && source.edge(edge).is_some_and(|edge| {
+                        !edge.hidden
+                            && edge.label_at(index).is_some()
+                            && self.view.resolve_effective_edge_endpoints(&edge).is_some()
+                    })
+                }
                 _ => true,
             },
             _ => true,
         };
+        let current = DocumentStamp::of(source);
+        let spatial_changed = delta.is_none()
+            || self
+                .gesture_stamp
+                .is_none_or(|before| current.topology_or_geometry_changed(&before));
+        let displayed = self.controller.drag_positions_before_sync();
         if !pointer_survives
             || !self.controller.reconcile_remote_gesture(
                 source,
-                &self.view,
+                &mut self.view,
                 newly_folded,
-                gesture_nodes,
-                dirty_nodes,
-                label,
+                self.last_sample.map(|(sample, _)| sample),
+                spatial_changed,
+                routes_in_motion,
             )
         {
             return self.cancel_gesture();
         }
-        if let Some(group_resize) = group_resize {
-            self.controller
-                .resume_group_resize_after_remote(source, &self.view, group_resize);
-        }
         self.refresh_drop_preview(source);
+        self.controller
+            .restore_drag_positions(&self.view, displayed);
         if self.has_active_gesture() {
-            self.gesture_stamp = Some(DocumentStamp::of(source));
+            self.gesture_stamp = Some(current);
         }
         CanvasEffects::default()
     }

@@ -466,11 +466,12 @@ fn accessibility_labels_include_counts_focus_and_fold_state() {
 }
 
 #[test]
-fn shift_respects_secondary_minimum_infeasible_bounds_and_alt_bypass() {
+fn shift_respects_secondary_minimum_extent_and_alt_bypass() {
     for (dx, min_height, alt, expected) in [
         (-95., 64., false, 96.),
         (19., 64., true, 139.),
-        (80., 100., false, 120.),
+        // The effective minimum stays at 80. The extent allows growth to 96.
+        (80., 100., false, 144.),
     ] {
         let mut g: Graph = Graph::new();
         let id = g.add_node(
@@ -566,4 +567,297 @@ fn stationary_text_cursor_follows_selection_without_a_pointer_move() {
         );
         assert_eq!(changed.cursor == CursorHint::Text, selection.is_some());
     }
+}
+
+#[test]
+fn horizontal_resize_preserves_untouched_sizing_and_fractional_height() {
+    for handle in [ResizeHandle::Left, ResizeHandle::Right] {
+        for height in [AxisSize::Auto, AxisSize::range(Some(50.), Some(100.))] {
+            let mut graph: Graph = Graph::new();
+            let id = graph.add_node(card(300., 100.).with_sizing(NodeSizing {
+                width: AxisSize::fixed(160.),
+                height,
+            }));
+            let mut store = GraphStore::new(graph);
+            let mut engine = CanvasEngine::new(CanvasProfile::workflow());
+            engine.select_node(&store, Some(id));
+            let mount = engine.begin_frame(&store, SIZE);
+            let plan = engine.finish_frame(
+                &store,
+                mount,
+                [NodeMeasurement::new(
+                    id,
+                    CanvasSize::new(160., 80.1),
+                    PortMeasurement::Unreported,
+                )],
+            );
+            let at = plan
+                .resize_handles
+                .iter()
+                .find(|h| h.handle == handle)
+                .unwrap()
+                .screen_pos;
+            send(
+                &mut engine,
+                &mut store,
+                CanvasInput::PointerDown(pointer(at, 1.)),
+            );
+            let end = pointer(ViewPoint::new(at.x + 25., at.y + 15.), 1.1);
+            send(&mut engine, &mut store, CanvasInput::PointerMove(end));
+            let preview = engine.presentation(&store).resizing_node.unwrap();
+            assert_eq!(preview.rect.size.height, 80.1);
+            assert_eq!(preview.sizing.height, height);
+            assert_ne!(preview.rect.size.width, 160.);
+            send(&mut engine, &mut store, CanvasInput::PointerUp(end));
+            assert_eq!(store.node(id).unwrap().sizing.height, height);
+            assert_eq!(
+                engine.view().node_rect(&store, id).unwrap().size.height,
+                80.1
+            );
+        }
+    }
+}
+
+fn unsnapped() -> CanvasProfile {
+    let mut profile = CanvasProfile::workflow();
+    profile.gestures.grid_snap = None;
+    profile.gestures.alignment_snap_px = None;
+    profile.gestures.min_node_size = CanvasSize::new(120., 64.);
+    profile
+}
+
+#[test]
+fn shift_small_cards_grow_from_current_size_in_single_and_group_resizes() {
+    for grouped in [false, true] {
+        let mut graph: Graph = Graph::new();
+        let [a, b] = [200., 360.]
+            .map(|x| graph.add_node(card(x, 200.).with_fixed_size(CanvasSize::new(40., 40.))));
+        let mut store = GraphStore::new(graph);
+        let mut engine = CanvasEngine::new(unsnapped());
+        let mut selection = Selection::default();
+        selection.nodes.insert(a);
+        if grouped {
+            selection.nodes.insert(b);
+        }
+        engine.set_selection(&store, selection);
+        let plan = frame(&mut engine, &store);
+        let at = if grouped {
+            plan.group_resize_handles
+                .iter()
+                .find(|h| h.handle == ResizeHandle::Right)
+                .unwrap()
+                .screen_pos
+        } else {
+            plan.resize_handles
+                .iter()
+                .find(|h| h.handle == ResizeHandle::Right)
+                .unwrap()
+                .screen_pos
+        };
+        let end = start(
+            &mut engine,
+            &mut store,
+            at,
+            if grouped { 50. } else { 10. },
+            0.,
+        );
+        send(&mut engine, &mut store, CanvasInput::PointerUp(end));
+        assert_eq!(store.node(a).unwrap().sizing, NodeSizing::fixed(50., 50.));
+        if grouped {
+            assert_eq!(store.node(b).unwrap().sizing, NodeSizing::fixed(50., 50.));
+        }
+    }
+}
+
+#[test]
+fn shift_expands_only_a_growable_parent() {
+    for grow in [false, true] {
+        let mut graph: Graph = Graph::new();
+        let bounds = CanvasRect::new(p(180., 160.), CanvasSize::new(160., 160.));
+        let parent =
+            graph.add_node(Node::container_frame("frame", bounds, ()).with_resizable(grow));
+        let id = graph.add_node(
+            card(200., 200.)
+                .with_container(parent)
+                .with_extent(NodeExtent::Container)
+                .with_expand_container(true),
+        );
+        let mut store = GraphStore::new(graph);
+        let mut engine = CanvasEngine::new(unsnapped());
+        engine.select_node(&store, Some(id));
+        let at = frame(&mut engine, &store)
+            .resize_handles
+            .iter()
+            .find(|h| h.handle == ResizeHandle::Right)
+            .unwrap()
+            .screen_pos;
+        let end = start(&mut engine, &mut store, at, 60., 0.);
+        let preview = engine.presentation(&store).resizing_node.unwrap();
+        close(preview.rect.size.width, if grow { 180. } else { 140. });
+        send(&mut engine, &mut store, CanvasInput::PointerUp(end));
+        let after = engine.view().node_rect(&store, parent).unwrap();
+        assert_eq!(after != bounds, grow);
+        assert!(after.contains_rect(preview.rect));
+    }
+}
+
+#[test]
+fn shift_group_intersects_fixed_member_and_hidden_follower_extents() {
+    for hidden in [false, true] {
+        let mut graph: Graph = Graph::new();
+        let [a, b] = [100., 300.].map(|x| graph.add_node(card(x, 160.)));
+        let extent = CanvasRect::new(p(400., 80.), CanvasSize::new(200., 300.));
+        let fixed = card(500., 160.)
+            .with_fixed_size(CanvasSize::new(60., 60.))
+            .with_resizable(false)
+            .with_extent(NodeExtent::Rect(extent));
+        let (owner, limited) = if hidden {
+            let frame = graph.add_node(
+                Node::container_frame(
+                    "frame",
+                    CanvasRect::new(p(470., 140.), CanvasSize::new(120., 120.)),
+                    (),
+                )
+                .with_container_collapsed(true),
+            );
+            (frame, graph.add_node(fixed.with_container(frame)))
+        } else {
+            let id = graph.add_node(fixed);
+            (id, id)
+        };
+        let mut store = GraphStore::new(graph);
+        let mut engine = CanvasEngine::new(unsnapped());
+        let mut selection = Selection::default();
+        selection.nodes.extend([a, b, owner]);
+        engine.set_selection(&store, selection);
+        let at = frame(&mut engine, &store)
+            .group_resize_handles
+            .iter()
+            .find(|h| h.handle == ResizeHandle::Right)
+            .unwrap()
+            .screen_pos;
+        let end = start(&mut engine, &mut store, at, 180., 0.);
+        let group = engine.presentation(&store).group_resize.unwrap();
+        assert!(group.nodes[&a].size.width > 120.);
+        assert!(extent.contains_rect(group.nodes[&limited]));
+        close(group.nodes[&limited].right(), extent.right());
+        send(&mut engine, &mut store, CanvasInput::PointerUp(end));
+        assert_eq!(
+            store.node(limited).unwrap().pos,
+            group.nodes[&limited].origin
+        );
+        assert_eq!(
+            store.node(limited).unwrap().sizing,
+            NodeSizing::fixed(60., 60.)
+        );
+    }
+}
+
+#[test]
+fn dragging_a_settled_card_takes_over_a_selected_peers_drop_offset() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(100., 100.));
+    let b = graph.add_node(card(420., 100.));
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::mindmap();
+    profile.gestures.alignment_snap_px = None;
+    let mut engine = CanvasEngine::new(profile);
+    frame(&mut engine, &store);
+    let at = |x, y| pointer(ViewPoint::new(x, y), 1.);
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown(at(460., 130.)),
+    );
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove(at(490., 240.)),
+    );
+    let target = p(520., 330.);
+    engine.dispatch_with_drop_handler(
+        &mut store,
+        CanvasInput::PointerUp(at(490., 240.)),
+        InputContext::default(),
+        |store, request| {
+            let mut batch = request.default_batch;
+            batch.changes = vec![GraphChange::MoveNodes(vec![(b, target)])];
+            DropCommitOutcome::from_apply(store.apply_change_batch(&batch), true)
+        },
+    );
+    assert_eq!(store.node(b).unwrap().pos, target);
+    let mut selection = Selection::default();
+    selection.nodes.extend([a, b]);
+    engine.set_selection(&store, selection);
+    frame(&mut engine, &store);
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown(at(140., 130.)),
+    );
+    send(&mut engine, &mut store, CanvasInput::Tick { dt_secs: 0.01 });
+    let before = engine.presented_pos(b).unwrap();
+    assert_ne!(before, target);
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerMove(at(170., 130.)),
+    );
+    assert_eq!(engine.presented_pos(a), Some(p(130., 100.)));
+    assert!(
+        engine
+            .presented_pos(b)
+            .unwrap()
+            .distance_to(before + p(30., 0.))
+            < 0.001
+    );
+    assert_eq!(store.node(b).unwrap().pos, target);
+}
+
+#[test]
+fn vertical_resize_keeps_auto_width_across_remote_geometry_rebase() {
+    let mut graph: Graph = Graph::new();
+    let id = graph.add_node(card(100., 200.).with_sizing(NodeSizing {
+        width: AxisSize::Auto,
+        height: AxisSize::fixed(100.),
+    }));
+    let mut store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::new(unsnapped());
+    engine.select_node(&store, Some(id));
+    let mount = engine.begin_frame(&store, SIZE);
+    let plan = engine.finish_frame(
+        &store,
+        mount,
+        [NodeMeasurement::new(
+            id,
+            CanvasSize::new(80.1, 100.),
+            PortMeasurement::Unreported,
+        )],
+    );
+    let at = plan
+        .resize_handles
+        .iter()
+        .find(|h| h.handle == ResizeHandle::Bottom)
+        .unwrap()
+        .screen_pos;
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown(pointer(at, 1.)),
+    );
+    let end = pointer(ViewPoint::new(at.x + 12., at.y + 20.), 1.1);
+    send(&mut engine, &mut store, CanvasInput::PointerMove(end));
+    let (_, receipt) = store
+        .remote_transaction(|tx| tx.move_nodes([(id, p(120., 240.))]))
+        .unwrap();
+    engine.sync_remote_receipt(&store, &receipt.unwrap());
+    let preview = engine.presentation(&store).resizing_node.unwrap();
+    assert_eq!(
+        preview.rect,
+        CanvasRect::new(p(120., 240.), CanvasSize::new(80.1, 120.))
+    );
+    assert_eq!(preview.sizing.width, AxisSize::Auto);
+    send(&mut engine, &mut store, CanvasInput::PointerUp(end));
+    assert_eq!(store.node(id).unwrap().sizing.width, AxisSize::Auto);
+    assert_eq!(store.node(id).unwrap().pos, p(120., 240.));
 }

@@ -401,6 +401,25 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         Ok(false)
     }
 
+    pub(super) fn ungroup_container(&mut self, container: NodeId) -> Result<(), StoreError> {
+        let node = self
+            .store
+            .node(container)
+            .ok_or(StoreError::MissingNode(container))?;
+        if !node.is_container {
+            return Err(StoreError::NotContainer(container));
+        }
+        if !self.remote && self.store.policy.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
+        if !self.remote && !self.store.policy.node_deletable(&node) {
+            return Err(StoreError::NotDeletable(container));
+        }
+        // Delete already promotes direct members to their nearest surviving ancestor.
+        self.delete([container], []);
+        Ok(())
+    }
+
     pub fn delete(
         &mut self,
         nodes: impl IntoIterator<Item = NodeId>,
