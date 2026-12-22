@@ -542,9 +542,10 @@ impl CanvasEngine {
         );
         if changed {
             self.prune_transients(source);
+            self.finish_projection(source, Default::default());
             self.drop_probe_dirty = true;
         }
-        let focus_changed = plan.exit_focus_root && self.set_focus_root(source, None);
+        let focus_changed = plan.exit_focus_root && self.project_focus_root(source, None);
         let mut effects = if plan.moved {
             self.move_viewport(plan.target_viewport, transition, ChangeOrigin::Programmatic)
         } else {
@@ -676,13 +677,14 @@ impl CanvasEngine {
         );
         if changed {
             self.prune_transients(source);
+            self.finish_projection(source, Default::default());
             self.drop_probe_dirty = true;
         }
         let focus_changed = if let Some(Some(previous)) = restore.previous_focus_root
             && self.view.focus_root().is_none()
             && source.node(previous).is_some()
         {
-            self.set_focus_root(source, Some(previous))
+            self.project_focus_root(source, Some(previous))
         } else {
             false
         };
@@ -774,7 +776,7 @@ impl CanvasEngine {
         };
         let end = self.viewport();
         if !start.nearly_equals(end) {
-            if transition.is_some() && !self.reduce_motion() {
+            if transition.is_some() && !self.motion_disabled() {
                 let origin = ChangeOrigin::Programmatic;
                 let rewind = self.move_viewport(start, None, origin);
                 let mut effects = self.navigate(end, transition, origin);
@@ -834,7 +836,7 @@ impl CanvasEngine {
             return CanvasEffects::default();
         };
         let before = self.view.viewport;
-        let target = match transition.filter(|_| !self.reduce_motion()) {
+        let target = match transition.filter(|_| !self.motion_disabled()) {
             Some(transition) => {
                 self.motion_origin = origin;
                 let from = camera.constrain(before).unwrap_or(target);
@@ -1005,7 +1007,7 @@ impl CanvasEngine {
         {
             return CanvasEffects::default();
         }
-        let changed = self.set_focus_root(source, bookmark.focus_root);
+        let changed = self.project_focus_root(source, bookmark.focus_root);
         let mut effects = self.navigate_to(bookmark.viewport, transition);
         if changed {
             effects.redraw = true;
@@ -1213,7 +1215,7 @@ impl CanvasEngine {
             .view
             .focus_root()
             .is_some_and(|root| root != node && !ancestors.contains(&root))
-            && self.set_focus_root(source, None);
+            && self.project_focus_root(source, None);
         let unfolded = self.expand_collapsed(source, ancestors);
         let mut effects = self
             .view
@@ -1397,19 +1399,18 @@ impl CanvasEngine {
             }
             let exponent =
                 f64::from(sample.delta_px.y) * f64::from(bindings.wheel_zoom_sensitivity);
-            let smoothing = self.profile().camera.wheel_zoom_smoothing_secs;
-            let discrete_source =
-                !matches!(sample.source, WheelSource::Precision | WheelSource::Touch);
-            let transition = (discrete_source
-                && sample.phase != GesturePhase::Momentum
-                && smoothing.is_finite()
-                && smoothing > 0.0
-                && !self.reduce_motion())
-            .then(|| ViewportTransition::seconds(smoothing));
+            let transition = if sample.pre_smoothed
+                || matches!(sample.source, WheelSource::Precision | WheelSource::Touch)
+                || sample.phase == GesturePhase::Momentum
+            {
+                None
+            } else {
+                self.effective_motion().wheel_zoom_smoothing
+            };
             return self.zoom_from_input(
                 sample.view_pos,
                 exponent.clamp(-4.0, 4.0).exp(),
-                self.animator.wheel_smoothing_target(),
+                transition.and_then(|_| self.animator.wheel_smoothing_target()),
                 ViewDelta::default(),
                 transition,
             );
@@ -1545,7 +1546,10 @@ impl CanvasEngine {
     pub(super) fn live_node_rect(&self, id: NodeId) -> Option<CanvasRect> {
         let (position, _, rect) = self.view.visible_node_geometry(id)?;
         let size = self.layout_animator.visual_size(id, rect.size);
-        let rect_at = |pos| self.view.visual_rect_at(id, pos, size);
+        let rect_at = |pos| {
+            self.view
+                .visual_rect_at(id, pos, size, self.layout_animator.folding(id))
+        };
         let rect = self
             .controller
             .visual_rect(id, rect_at(position)?)

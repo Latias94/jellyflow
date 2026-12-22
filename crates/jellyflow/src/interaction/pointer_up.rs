@@ -131,6 +131,17 @@ impl CanvasController {
                 false
             }
             InteractionMode::DraggingNodes(state) => {
+                // The final sample can move the drag even without a preceding move event.
+                if self.profile.motion.drop_settle.is_some() {
+                    effects.released_positions = state
+                        .origins
+                        .iter()
+                        .filter_map(|&(id, _)| {
+                            let pos = view.view_resting_pos(id)? + state.display_delta(id);
+                            (!state.fitted_containers.contains_key(&id)).then_some((id, pos))
+                        })
+                        .collect();
+                }
                 finish_drag(
                     source,
                     view,

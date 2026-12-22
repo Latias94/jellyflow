@@ -968,6 +968,7 @@ pub struct InteractionPresentation {
     pub node_visual_overrides: BTreeMap<NodeId, CanvasPoint>,
     /// Active interpolated visual sizes (e.g. smooth container frame reflow transitions).
     pub node_size_overrides: BTreeMap<NodeId, CanvasSize>,
+    pub(crate) folding_containers: BTreeSet<NodeId>,
     /// `true` while the camera is actively panning, minimap-dragging, edge auto-panning, or
     /// running a [`crate::ViewportAnimator`] transition.
     pub is_viewport_moving: bool,

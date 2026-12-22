@@ -1450,7 +1450,7 @@ pub(crate) fn nearest_connect_handle_side<S: GraphSource + ?Sized>(
         .map(|(side, _)| side)
 }
 
-pub(super) fn connect_handles<S: GraphSource + ?Sized>(
+pub(crate) fn connect_handles<S: GraphSource + ?Sized>(
     view: &CanvasView,
     source: &S,
     policy: &GraphPolicy,

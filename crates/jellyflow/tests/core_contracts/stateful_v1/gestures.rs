@@ -103,6 +103,14 @@ fn drag_roots_separates_carried_subtree_and_collapses_selected_descendants() {
             ..
         } if drag_roots == &[root] && dragging_nodes == &[root, child, leaf]
     )));
+    for _ in 0..20 {
+        engine.dispatch(
+            &mut store,
+            CanvasInput::Tick { dt_secs: 0.05 },
+            input_context(),
+        );
+    }
+    assert!(!engine.needs_tick());
     assert!(store.undo());
 
     // Selecting both root and its branch child collapses drag_roots to {root} when carrying subtrees.

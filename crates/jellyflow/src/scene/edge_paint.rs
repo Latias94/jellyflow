@@ -200,6 +200,8 @@ impl CanvasView {
                     .map_or(0.0, |pid| self.target_border_backoff_px(pid, presentation))
             };
             let item = EdgePaintItem {
+                hover_progress: f32::from(hovered),
+                emphasis_dim: f32::from(emphasis == NodeEmphasis::Dimmed),
                 has_fork_trunk,
                 view_edge: crate::ViewEdgeId::Authored(edge),
                 source: facts.source,
@@ -267,20 +269,11 @@ impl CanvasView {
                 let (simplified_lod, hide_markers, lod_opacity) =
                     edge_lod(lod_policy, self.viewport.zoom, selected || hovered);
                 let emphasis = emphasis_reach.as_ref().map_or(NodeEmphasis::Normal, |r| {
-                    if !matches!(
-                        self.emphasis_mode(),
-                        crate::EmphasisMode::Custom { edges, .. }
-                            | crate::EmphasisMode::CustomWithPrimary { edges, .. }
-                            if !edges.is_empty()
-                    ) && r.nodes.contains(&parent)
-                        && r.nodes.contains(&child)
-                    {
-                        NodeEmphasis::Highlighted
-                    } else {
-                        NodeEmphasis::Dimmed
-                    }
+                    r.structural_emphasis(self.emphasis_mode(), parent, child)
                 });
                 let item = EdgePaintItem {
+                    hover_progress: f32::from(hovered),
+                    emphasis_dim: f32::from(emphasis == NodeEmphasis::Dimmed),
                     has_fork_trunk: route.trunk_segment.is_some(),
                     view_edge: crate::ViewEdgeId::Structural(child),
                     source_side: route.endpoints.source.position,
@@ -572,5 +565,27 @@ fn edge_lod(policy: EdgeLodPolicy, zoom: f32, full_detail: bool) -> (bool, bool,
             },
         ),
         _ => (false, false, 1.0),
+    }
+}
+
+impl crate::SubgraphReach {
+    pub(crate) fn structural_emphasis(
+        &self,
+        mode: &crate::EmphasisMode,
+        parent: crate::NodeId,
+        child: crate::NodeId,
+    ) -> NodeEmphasis {
+        if !matches!(
+            mode,
+            crate::EmphasisMode::Custom { edges, .. }
+                | crate::EmphasisMode::CustomWithPrimary { edges, .. }
+                if !edges.is_empty()
+        ) && self.nodes.contains(&parent)
+            && self.nodes.contains(&child)
+        {
+            NodeEmphasis::Highlighted
+        } else {
+            NodeEmphasis::Dimmed
+        }
     }
 }

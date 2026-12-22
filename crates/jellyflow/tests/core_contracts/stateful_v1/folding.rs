@@ -39,7 +39,10 @@ fn spawn_motion_starts_at_the_anchor_and_settles_without_idle_ticks() {
     let halfway = engine.presentation(&store).node_visual_overrides[&node];
     assert!(anchor.x < halfway.x && halfway.x < target.x);
     assert_eq!(store.node(node).unwrap().pos, target);
-    assert!(!tick(&mut engine, &mut store, 1.0).needs_tick);
+    for _ in 0..19 {
+        tick(&mut engine, &mut store, 0.05);
+    }
+    assert!(!tick(&mut engine, &mut store, 0.05).needs_tick);
     assert!(engine.presentation(&store).node_visual_overrides.is_empty());
     assert_eq!(engine.capture_layout_snapshot(&store)[&node], target);
     assert!(!tick(&mut engine, &mut store, 0.10).redraw);
@@ -233,7 +236,10 @@ fn container_size_animation_protects_canonical_measurements_and_settles_without_
     assert_eq!(plan.backdrop_nodes[0].known_size, anim_size);
     assert_eq!(engine.view().node_size(fid), None);
 
-    assert!(!tick(&mut engine, &mut store, 1.0).needs_tick);
+    for _ in 0..19 {
+        tick(&mut engine, &mut store, 0.05);
+    }
+    assert!(!tick(&mut engine, &mut store, 0.05).needs_tick);
     assert!(!engine.needs_tick());
     assert!(!tick(&mut engine, &mut store, 0.10).redraw);
     let settled_plan = frame(&mut engine, &store, VIEWPORT);

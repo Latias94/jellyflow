@@ -417,6 +417,7 @@ impl CanvasController {
                 start_canvas,
                 draggable,
                 carry_members,
+                mut display_offsets,
                 ..
             } => {
                 if !draggable || !source.node(node).is_some_and(|n| policy.node_draggable(&n)) {
@@ -431,7 +432,9 @@ impl CanvasController {
                         policy,
                         settings,
                     )
-                    .map_or(InteractionMode::SuppressedClick, |drag| {
+                    .map_or(InteractionMode::SuppressedClick, |mut drag| {
+                        display_offsets.retain(|id, _| drag.moving_nodes.contains(id));
+                        drag.display_offsets = display_offsets;
                         InteractionMode::DraggingNodes(Box::new(drag))
                     })
                 }
@@ -482,6 +485,10 @@ pub(super) fn selection_changed(selection: &Selection) -> CanvasEvent {
 }
 
 impl NodeDrag {
+    pub(super) fn display_delta(&self, id: crate::NodeId) -> CanvasPoint {
+        self.delta + self.display_offsets.get(&id).copied().unwrap_or_default()
+    }
+
     pub(super) fn clear_drop(&mut self) {
         self.drop_preview = None;
         self.container_overrides.clear();
@@ -561,6 +568,7 @@ impl NodeDrag {
             }
         }
         Some(Self {
+            display_offsets: Default::default(),
             primary_nodes,
             has_locked_selection,
             origins,

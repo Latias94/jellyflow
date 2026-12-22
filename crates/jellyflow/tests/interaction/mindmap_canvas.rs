@@ -854,6 +854,11 @@ fn stationary_preview_does_not_probe_its_own_spring() {
     assert!(!engine.needs_tick());
     engine.dispatch(&mut store, CanvasInput::PointerCancel, input_context());
     assert!(engine.view().drag_preview_overrides().is_empty());
+    assert_eq!(engine.presented_pos(target), Some(ghost));
+    assert!(engine.needs_tick());
+    for _ in 0..20 {
+        tick(&mut engine, &mut store, 0.05);
+    }
     assert_eq!(engine.presented_pos(target), engine.drop_probe_pos(target));
     assert!(!tick(&mut engine, &mut store, 1.).needs_tick);
 }
@@ -1019,6 +1024,11 @@ fn history_tears_down_ghost_and_layout_even_during_external_drag() {
             ModifiersState::new(redo, false, false, false, true),
         );
         applied(effects.apply_outcome.unwrap());
+        assert!(effects.needs_tick);
+        assert!(engine.view().drag_preview_overrides().is_empty());
+        for _ in 0..20 {
+            tick(&mut engine, &mut store, 0.05);
+        }
         assert_eq!(
             engine.presented_pos(id),
             Some(CanvasPoint::new(if redo { 300. } else { 100. }, 100.))
@@ -1496,6 +1506,10 @@ fn programmatic_probe_changes_invalidate_stationary_slots_before_mount() {
             assert_eq!(preview.target_node, Some(id));
         } else {
             assert!(matches!(preview.intent, DropIntent::Canvas { .. }));
+        }
+        assert!(engine.view().drag_preview_overrides().is_empty());
+        for _ in 0..20 {
+            tick(&mut engine, &mut store, 0.05);
         }
         assert!(engine.view().drag_preview_overrides().is_empty());
         assert!(!engine.needs_tick());

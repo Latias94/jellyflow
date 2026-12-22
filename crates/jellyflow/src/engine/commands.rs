@@ -247,7 +247,8 @@ impl CanvasEngine {
             self.sync(target);
             return;
         }
-        self.sync_receipt_view(target, receipt, current);
+        let previous = self.snapshot_if_topology_changed(current);
+        self.sync_receipt_view(target, receipt, current, previous);
         self.refresh_drop_preview(target);
         self.invalidate_frame();
         self.prune_transients(target);
@@ -258,6 +259,7 @@ impl CanvasEngine {
         target: &S,
         receipt: &ChangeReceipt,
         current: DocumentStamp,
+        previous: Option<super::visual::Snapshot>,
     ) {
         self.prune_layout_roots(target);
         if self.receipt_continues(receipt, current) {
@@ -267,6 +269,9 @@ impl CanvasEngine {
         }
         self.text_surface = None;
         self.invalidate_native_hits();
+        if let Some(previous) = previous {
+            self.finish_projection(target, previous);
+        }
         self.spatial_stamp = Some(current.spatial_key());
         self.synced_revisions = current.known_revisions();
     }
@@ -346,7 +351,8 @@ impl CanvasEngine {
             Vec::new()
         };
 
-        self.sync_receipt_view(source, receipt, current);
+        let previous = self.snapshot_if_topology_changed(current);
+        self.sync_receipt_view(source, receipt, current, previous);
         self.graph_policy = Some(source.policy());
         if self
             .view
@@ -496,6 +502,17 @@ impl CanvasEngine {
         target: &mut T,
         undo: bool,
     ) -> CanvasEffects {
+        let snapshot = (!self.motion_disabled()).then(|| {
+            let mut before = self.capture_layout_rect_snapshot(target);
+            before
+                .positions
+                .retain(|&id, _| self.view.is_node_effectively_visible(id));
+            before
+                .sizes
+                .retain(|&id, _| self.view.is_node_effectively_visible(id));
+            before
+        });
+        let previous = self.snapshot_visible(crate::ExitGhostReason::Deleted);
         let mut effects = self.cancel_gesture();
         let before = DocumentStamp::of(target);
         let outcome = if if undo { target.undo() } else { target.redo() } {
@@ -505,12 +522,24 @@ impl CanvasEngine {
                 ChangeReceipt::new(target.source_id(), after.revisions, GraphDelta::default())
                     .with_full_resync(!unchanged);
             receipt.base_revisions = before.known_revisions();
-            if unchanged {
+            if unchanged || before.key != after.key {
                 self.sync(target);
             } else {
                 self.clear_view_layout_overrides(None, false);
                 self.layout_animator.clear();
-                self.sync_receipt(target, &receipt);
+                self.preview_animator.clear();
+                self.sync_receipt_view(target, &receipt, after, Some(previous));
+                self.prune_transients(target);
+                self.invalidate_frame();
+                if let Some(mut snapshot) = snapshot {
+                    snapshot
+                        .positions
+                        .retain(|&id, _| self.view.is_node_effectively_visible(id));
+                    snapshot
+                        .sizes
+                        .retain(|&id, _| self.view.is_node_effectively_visible(id));
+                    self.animate_layout_from_rect_snapshot(&snapshot, target);
+                }
             }
             ApplyOutcome::Applied(receipt)
         } else {

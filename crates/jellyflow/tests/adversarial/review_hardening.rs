@@ -344,7 +344,7 @@ fn wheel_modes_and_ownership_survive_momentum_until_end_or_cancel() {
     let mut s = GraphStore::new(Graph::<()>::new());
     let mut profile = CanvasProfile::default();
     profile.bindings = InputBindings::for_preset(InputPreset::Auto);
-    profile.camera.wheel_zoom_smoothing_secs = 0.2;
+    profile.motion.wheel_zoom_smoothing = Some(jellyflow::ViewportTransition::seconds(0.2));
     let mut e = CanvasEngine::new(profile);
     e.set_minimap_override(Some(Some(pane(700., 0., 300., 700.))), None);
     let ctx = InputContext::default();

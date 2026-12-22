@@ -196,7 +196,9 @@ fn cut_and_semantic_drops_follow_layout_animation_geometry() {
         engine.begin_frame(&store, VIEWPORT);
         assert!(engine.animate_layout_from_rect_snapshot(&from, &store));
         if dt > 0.0 {
-            engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: dt }, context);
+            for _ in 0..(dt * 20.0) as usize {
+                engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: 0.05 }, context);
+            }
         }
         let mount = engine.begin_frame(&store, VIEWPORT);
         let frame = engine.finish_frame(&store, mount, []);
@@ -1313,11 +1315,13 @@ fn invalid_zoom_limits_and_animations_share_safe_viewport_constraints() {
     engine.set_viewport(from);
     engine.animate_viewport_to(target, ViewportTransition::FAST);
     assert_eq!(engine.viewport_destination(), immediate);
-    engine.dispatch(
-        &mut store,
-        CanvasInput::Tick { dt_secs: 1.0 },
-        InputContext::default(),
-    );
+    for _ in 0..4 {
+        engine.dispatch(
+            &mut store,
+            CanvasInput::Tick { dt_secs: 0.05 },
+            InputContext::default(),
+        );
+    }
     assert_eq!(engine.viewport(), immediate);
     assert!(!engine.needs_tick());
 }

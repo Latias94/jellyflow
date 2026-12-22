@@ -113,6 +113,8 @@ pub struct WheelSample {
     pub phase: GesturePhase,
     pub modifiers: ModifiersState,
     pub viewport_size: ViewSize,
+    /// Set when the host has already smoothed the zoom sample.
+    pub pre_smoothed: bool,
 }
 
 impl WheelSample {
@@ -129,8 +131,15 @@ impl WheelSample {
             modifiers,
             viewport_size,
             source: WheelSource::Unknown,
+            pre_smoothed: false,
             phase: GesturePhase::None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_pre_smoothed(mut self, pre_smoothed: bool) -> Self {
+        self.pre_smoothed = pre_smoothed;
+        self
     }
 
     #[must_use]
@@ -752,12 +761,15 @@ pub struct CanvasEffects {
     pub events: Vec<CanvasEvent>,
     pub redraw: bool,
     pub needs_tick: bool,
+    /// Includes physical motion, optical transitions and paint-only exit snapshots.
+    pub needs_visual_frame: bool,
     pub consumed: bool,
     pub apply_outcome: Option<ApplyOutcome>,
     /// The canvas owns this primary press. Suppress native text selection for the press.
     pub suppress_text_selection: bool,
     pub clear_text_selection: bool,
     pub(crate) batch: ChangeBatch,
+    pub(crate) released_positions: rustc_hash::FxHashMap<crate::NodeId, crate::CanvasPoint>,
 }
 
 /// Host clipboard contents at the pointer or the center of the current viewport.

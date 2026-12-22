@@ -25,7 +25,36 @@ impl CanvasEngine {
         self.set_viewport_size(viewport_size);
         self.frame_rev = self.frame_rev.wrapping_add(1);
         self.last_frame_rev = None;
-        let mount = self.mount(source, viewport_size);
+        self.refresh_emphasis(source);
+        let mut mount = self.mount(source, viewport_size);
+        // Phase A needs the same handle owner as Phase B, even when only the
+        // nearest side changed. No layout vectors are needed for this query.
+        if mount.presentation.hovered_node.is_some() || self.view.selection.nodes.len() == 1 {
+            let layout = crate::RenderLayoutPlan {
+                viewport: mount.viewport,
+                viewport_size,
+                lod: mount.lod,
+                ..Default::default()
+            };
+            let handles = crate::scene::connect_handles(
+                &self.view,
+                source,
+                &source.policy(),
+                self.profile(),
+                &layout,
+                &mount.presentation,
+            );
+            self.optical.set_handles(handles.first().map(|h| h.node));
+        } else if mount.presentation.connection_preview.is_none() {
+            self.optical.set_handles(None);
+        }
+        for node in mount
+            .foreground_nodes
+            .iter_mut()
+            .chain(&mut mount.backdrop_nodes)
+        {
+            self.optical.paint_node(node);
+        }
         self.pending_frame.0 = Some(mount.token.clone());
         mount
     }
@@ -93,6 +122,7 @@ impl CanvasEngine {
         if !current {
             return frame;
         }
+        self.paint_visuals(&mut frame);
         self.overlays.clear();
         self.last_frame_rev = Some(frame.frame_rev);
         self.hit_stamp = Some(self.frame_hit_stamp());
@@ -200,7 +230,7 @@ impl CanvasEngine {
                 })
             {
                 self.preview_slot = None;
-                self.clear_drag_preview_overrides(false);
+                self.clear_drag_preview_overrides(true);
             }
         }
     }
@@ -226,11 +256,12 @@ impl CanvasEngine {
             self.controller.on_pointer_leave();
             self.controller.clear_occluded_targets();
             self.preview_slot = None;
-            self.clear_drag_preview_overrides(false);
+            self.clear_drag_preview_overrides(true);
             if self.controller.is_external_dragging() {
                 self.last_sample = None;
                 self.controller.pause_external_drag(None);
             }
+            self.refresh_optical();
         }
     }
 
@@ -393,6 +424,7 @@ impl CanvasEngine {
         self.awaiting_drop_label_publish = false;
         if lost_hover {
             self.controller.on_pointer_leave();
+            self.refresh_optical();
             frame.presentation.hovered_part = None;
             frame.presentation.hovered_target = crate::HitTarget::Background;
             frame.presentation.hovered_node = None;
