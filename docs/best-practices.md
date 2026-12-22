@@ -423,6 +423,8 @@ let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
 
 ## v0.17 host recipes
 
+The [executable v0.17 recipes](../crates/jellyflow/tests/core_contracts/best_practices_v017.rs) and black-box external-host contract suites ([core](../crates/jellyflow/tests/core_contracts/v017_blackbox_host.rs), [layout](../crates/jellyflow-layout/tests/blackbox_v017.rs), [mindmap](../crates/jellyflow-mindmap/tests/blackbox_v017.rs), [GPUI](../crates/jellyflow-gpui/src/shared/canvas/tests/blackbox_v017.rs), [egui](../crates/jellyflow-egui/tests/adapter_smoke/blackbox_v017.rs)) compile and run against the public crate boundary without `GraphStore` or a direct `rustc-hash` dependency.
+
 ### Implement a controlled store
 
 Keep your SQLite or CRDT model authoritative. Expose a synchronous `GraphSource` over a consistent snapshot. Return a stable `source_id()` and supply a fresh value from `instance_id()` for each loading. All panes editing that loading share the same `DocumentKey`. Publish `GraphRevisions` for topology, geometry and content. For a flat port table, implement `for_each_port` including disconnected ports. Advertise `index_capabilities().node_ports` only with an efficient `for_each_node_port`. Consumers call `visit_node_ports` in either case.
