@@ -67,6 +67,26 @@ impl EdgeRouteResult {
         derived_edge_routes(&self.routes, border_radius)
     }
 
+    /// Convert valid routes and their labels, omitting unchanged edits.
+    #[must_use]
+    pub fn into_changes_with_radius<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        border_radius: f32,
+    ) -> Vec<GraphChange> {
+        self.try_into_changes_strict(source, border_radius).changes
+    }
+
+    /// Report rejected geometry by edge ID. The last route for each ID wins.
+    #[must_use]
+    pub fn try_into_changes_strict<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        border_radius: f32,
+    ) -> crate::RouteConversionReport {
+        crate::result::route_changes(source, &self.routes, border_radius)
+    }
+
     /// Converts routes into polyline edits with their interior waypoints.
     #[must_use]
     pub fn into_changes(self) -> Vec<GraphChange> {

@@ -37,6 +37,7 @@ mod result;
 mod routing;
 #[cfg(feature = "shoal")]
 mod shoal;
+mod stamped;
 mod timeline;
 mod work;
 
@@ -46,8 +47,14 @@ pub use align::{
 };
 /// Axis shared by alignment and distribution policies.
 pub type AlignmentAxis = DistributeAxis;
-pub use containers::{ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, fit_containers};
+pub use containers::{
+    ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, FitContainersReport,
+    fit_containers, try_fit_containers,
+};
 pub use geometry::LayoutGeometry;
+pub use jellyflow::{
+    ContainerPadding, container_padding_all, container_padding_ltrb, container_padding_trbl,
+};
 pub use matrix::{
     MatrixCellBand, MatrixCellPacking, MatrixCellSpec, MatrixGeometry, MatrixOptions,
     MatrixTrackBand, compute_matrix_geometry,
@@ -58,8 +65,14 @@ pub use request::{
     LayoutSpacing, RadialOptions, ShoalOptions, TimelineAxis, TimelineItemSpec, TimelineOptions,
     TimelinePosition, TimelineScale, TreeForestPolicy, TreeMode, TreeOptions, TreeSource,
 };
-pub use result::{LayoutApplyOptions, LayoutEdgeRoute, LayoutNodePosition, LayoutResult};
+pub use result::{
+    LayoutApplyOptions, LayoutEdgeRoute, LayoutNodePosition, LayoutResult, RouteChangeError,
+    RouteConversionReport, ViewLayoutPatch,
+};
 pub use routing::{EdgeRouteRequest, EdgeRouteResult, route_edges};
+pub use stamped::{
+    LayoutEngine, StampedEdgeRouteResult, StampedLayoutResult, layout_stamped, route_edges_stamped,
+};
 pub use timeline::{
     TimelineBand, TimelineGeometry, TimelineLane, TimelineLaneBand, TimelineTickSpan,
     compute_timeline_bands,
@@ -185,6 +198,10 @@ fn solve_layout<S: GraphSource + ?Sized>(
             .map(|(&id, &size)| (id, size)),
     );
     if !result.collapsed_containers.is_empty() {
+        work.charge(request.geometry.view_positions.len())?;
+        result
+            .resting_positions
+            .clone_from(&request.geometry.view_positions);
         work.charge(
             request
                 .geometry
@@ -206,6 +223,7 @@ fn solve_layout<S: GraphSource + ?Sized>(
     if let Some(fit) = &constraints.container_fit {
         let geometry = &request.geometry;
         work.charge(geometry.node_sizes.len())?;
+        work.charge(geometry.view_positions.len())?;
         work.charge(
             geometry
                 .visible_nodes

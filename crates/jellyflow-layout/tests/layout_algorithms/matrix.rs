@@ -721,7 +721,7 @@ fn to_view_positions_projects_non_destructively_and_carries_collapsed_members() 
     // Applying the projected map to a CanvasEngine view leaves the stored graph untouched.
     let mut engine = jellyflow::CanvasEngine::default();
     engine.sync(&store);
-    assert!(engine.set_view_layout_overrides(pinned, positions.into_iter().collect(), false));
+    assert!(engine.set_view_layout_overrides(pinned, positions, false));
     assert_eq!(engine.view().view_resting_pos(frame), Some(frame_pos));
     assert_eq!(
         store.graph().nodes[&frame].pos,

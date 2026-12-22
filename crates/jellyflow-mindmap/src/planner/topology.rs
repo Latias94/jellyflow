@@ -5,7 +5,7 @@ use crate::{
 use jellyflow::{BranchSide as Side, BranchSummary, CanvasPoint, GraphSource, NodeId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-impl Editor<'_, '_> {
+impl<S: GraphSource + ?Sized> Editor<'_, '_, S> {
     pub(super) fn touch(&mut self, id: NodeId) -> Result<()> {
         self.plan.affected_roots.push(self.branches.get(id)?.root);
         Ok(())
@@ -89,16 +89,9 @@ impl Editor<'_, '_> {
     pub(super) fn record_creation(&mut self, spec: PendingNodeSpec) -> Result<()> {
         let id = spec.id;
         let n = facts(&self.draft, id)?;
-        self.plan.create_nodes.push(PendingNodePlacement {
-            spec,
-            pos: n.pos,
-            branch_parent: n.branch_parent,
-            sibling_order: n.sibling_order,
-            branch_side: n.branch_side,
-            branch_side_locked: n.branch_side_locked,
-            branch_connector: n.branch_connector,
-            branch_summary: n.branch_summary.cloned(),
-        });
+        self.plan
+            .create_nodes
+            .push(PendingNodePlacement::from_facts(spec, &n));
         self.plan.next_selection = Some(vec![id]);
         self.plan.edit_target = Some(id);
         Ok(())

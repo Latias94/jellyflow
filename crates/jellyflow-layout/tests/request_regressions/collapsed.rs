@@ -720,12 +720,7 @@ fn view_alignment_distribution_and_bounds_use_resting_headers_and_carry_members(
         .unwrap();
     view.sync_graph(&store);
     assert!(view.set_view_node_hidden(&store, filtered, true));
-    view.set_view_layout_overrides(
-        last,
-        [(last, CanvasPoint::new(300.0, 440.0))]
-            .into_iter()
-            .collect(),
-    );
+    view.set_view_layout_overrides(last, [(last, CanvasPoint::new(300.0, 440.0))]);
     let selection = [first, outer, last, filtered, hidden[1]];
     let padding = GroupPadding::new(0.0, 0.0, 0.0, 0.0);
     assert_eq!(

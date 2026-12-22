@@ -1139,3 +1139,190 @@ fn external_drop_with_expected_content_rev_validates_live_store_and_commits() {
     ));
     assert_eq!(store.graph().nodes[&new_id].branch_parent, Some(id(1)));
 }
+
+#[test]
+fn planned_insert_uses_the_original_loading_and_one_atomic_receipt() {
+    let original = graph([card(1, 0, Auto), card(2, 1, Right)]);
+    let mut store = GraphStore::new(original.clone());
+    let mut reload = GraphStore::new(original.clone());
+    let mut node = spec(3);
+    node.origin = (0.5, 0.25);
+    node.collapsed = true;
+    let command = Cmd::InsertSibling {
+        anchor: id(2),
+        position: SiblingPosition::After,
+        new_node: node,
+        side: Some(Right),
+    };
+    let planned = plan(&store, &MindmapPolicy::default(), &command);
+    assert_eq!(planned.base_stamp, Some(DocumentStamp::of(&store)));
+    assert_eq!(planned.base_document_key, Some(store.document_key()));
+    let batch = planned.into_stamped_batch();
+    assert_eq!(
+        batch.expected_geometry_rev,
+        Some(store.revisions().geometry)
+    );
+    assert!(matches!(
+        apply_mindmap_plan_to(&mut reload, &planned),
+        ApplyOutcome::Rejected(CommitError::StaleInstance)
+    ));
+    assert!(!reload.can_undo());
+    let expected = planned.create_nodes[0].into_node(());
+    assert!(matches!(
+        apply_mindmap_plan_to(&mut store, &planned),
+        ApplyOutcome::Applied(_)
+    ));
+    assert_eq!(store.graph().nodes[&id(3)], expected);
+    assert!(matches!(
+        store.commit_mindmap_plan(&planned),
+        ApplyOutcome::Rejected(CommitError::StaleRevision { .. })
+    ));
+    undo(&mut store, &original);
+}
+
+#[test]
+fn external_and_internal_drop_plans_share_placement_with_the_store_adapter() {
+    let original = graph([
+        card(1, 0, Auto).with_collapsed(true),
+        card(2, 1, Right),
+        card(3, 0, Auto),
+    ]);
+    let policy = MindmapPolicy::default();
+    for external in [false, true] {
+        let mut store = GraphStore::new(original.clone());
+        let mut adapter = GraphStore::new(original.clone());
+        let mut view = CanvasView::new();
+        view.sync_graph(&store);
+        let mut req = request(
+            if external { &[] } else { &[3] },
+            sibling(1, 2, 0, Some(Right)),
+        );
+        req.external_payload_id = external.then(|| "card".into());
+        let mut pending = spec(4);
+        pending.sizing = NodeSizing::fixed_size(pending.size_hint);
+        let mut scratch = LayoutScratch::default();
+        let source: &dyn GraphSource = &store;
+        let drop = plan_external_mindmap_drop(
+            source,
+            &view,
+            &req,
+            &policy,
+            &mut scratch,
+            external.then_some(pending),
+        )
+        .unwrap();
+        assert_eq!(drop.base_stamp, Some(DocumentStamp::of(&store)));
+        assert_eq!(store.graph(), &original);
+        assert!(matches!(
+            apply_mindmap_plan_to(&mut store, &drop),
+            ApplyOutcome::Applied(_)
+        ));
+        assert!(matches!(
+            handle_mindmap_drop(
+                &mut adapter,
+                &policy,
+                &LayoutGeometry::from_view(&original, &view),
+                &mut scratch,
+                req,
+                |_, _| unreachable!(),
+                |_| Some(card(4, 0, Auto))
+            ),
+            DropCommitOutcome::Committed { .. }
+        ));
+        let moved = if external { id(4) } else { id(3) };
+        assert_eq!(store.node(moved).unwrap().branch_parent, Some(id(1)));
+        assert_eq!(
+            store.node(moved).unwrap().pos,
+            adapter.node(moved).unwrap().pos
+        );
+        assert_eq!(
+            store.node(moved).unwrap().sibling_order,
+            adapter.node(moved).unwrap().sibling_order
+        );
+        undo(&mut store, &original);
+    }
+}
+
+#[test]
+fn controlled_drop_clamps_in_the_expanded_local_frame_and_commits_once() {
+    struct Host(Graph);
+    delegate_graph_source!(impl for Host => |this| &this.0;
+        overrides { fn instance_id(&self) -> Option<u64> { Some(17) } }
+    );
+    impl GraphCommandTarget for Host {
+        fn apply_change_batch(&mut self, _: &ChangeBatch) -> ApplyOutcome {
+            panic!("creation and membership must share a transaction")
+        }
+    }
+    impl MindmapCommitTarget for Host {
+        fn commit_mindmap_plan(&mut self, plan: &MindmapPlan) -> ApplyOutcome {
+            let batch = plan.into_stamped_batch();
+            batch.validate(self).unwrap();
+            let mut draft = self.0.clone();
+            let mut delta = GraphDelta::default();
+            for pending in &plan.create_nodes {
+                delta
+                    .added_nodes
+                    .push(draft.add_node(pending.into_node(())));
+            }
+            for change in batch.changes {
+                let GraphChange::SetContainer { node, container } = change else {
+                    panic!("unexpected edit on collapsed frame")
+                };
+                draft.nodes.get_mut(&node).unwrap().container = container;
+            }
+            self.0 = draft;
+            ApplyOutcome::Applied(
+                ChangeReceipt::new(self.source_id(), GraphRevisions::default(), delta)
+                    .with_instance_id(self.instance_id()),
+            )
+        }
+    }
+    let rect = CanvasRect::new(CanvasPoint::new(100., 100.), CanvasSize::new(300., 240.));
+    let frame = Node::container_frame("frame", rect, ())
+        .with_id(id(1))
+        .with_container_collapsed(true);
+    let mut host = Host(graph([frame]));
+    let mut view = CanvasView::new();
+    view.sync_graph(&host);
+    view.set_view_layout_overrides(id(1), [(id(1), CanvasPoint::new(700., 400.))]);
+    let mut req = request(&[], DropIntent::InsideContainer { container: id(1) });
+    req.external_payload_id = Some("card".into());
+    req.drop_canvas_pos = Some(CanvasPoint::new(705., 410.));
+    let mut pending = spec(2);
+    pending.origin = (0.5, 0.5);
+    pending.sizing = NodeSizing::fixed_size(pending.size_hint);
+    let policy = MindmapPolicy::default();
+    let mut scratch = LayoutScratch::default();
+    req.default_batch = ChangeBatch::default().with_expected_instance_id(16);
+    assert!(matches!(
+        try_plan_external_mindmap_drop(
+            &host,
+            &view,
+            &req,
+            &policy,
+            &mut scratch,
+            Some(pending.clone())
+        ),
+        Err(MindmapError::Commit(CommitError::StaleInstance))
+    ));
+    req.default_batch = ChangeBatch::default().with_expected_instance_id(17);
+    let plan =
+        try_plan_external_mindmap_drop(&host, &view, &req, &policy, &mut scratch, Some(pending))
+            .unwrap()
+            .unwrap();
+    assert_eq!(plan.base_stamp, Some(DocumentStamp::of(&host)));
+    assert_eq!(
+        plan,
+        serde_json::from_slice::<MindmapPlan>(&serde_json::to_vec(&plan).unwrap()).unwrap()
+    );
+    assert!(host.node(id(2)).is_none());
+    let target: &mut dyn MindmapCommitTarget = &mut host;
+    assert!(matches!(
+        apply_mindmap_plan_to(target, &plan),
+        ApplyOutcome::Applied(_)
+    ));
+    let child = host.node(id(2)).unwrap();
+    assert_eq!(child.container, Some(id(1)));
+    assert_eq!(child.pos, CanvasPoint::new(150., 140.));
+}

@@ -1,11 +1,11 @@
 use crate::{BranchDeleteMode, MindmapPolicy, SiblingDirection, SiblingPosition};
+use jellyflow::FxHashMap;
 use jellyflow::{
     BranchConnectorStyle, BranchLayoutMode, BranchSide, BranchSummary, CanvasPoint, CanvasSize,
     ChangeBatch, CommitError, DropPreview, DropRequest, GraphChange, GraphId, GraphRevisions,
     GraphSource, NodeExtent, NodeId, NodeSizing, StoreError,
 };
 use jellyflow_layout::LayoutError;
-use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -83,6 +83,50 @@ pub struct PendingNodePlacement {
     pub branch_connector: Option<BranchConnectorStyle>,
     #[serde(default)]
     pub branch_summary: Option<BranchSummary>,
+}
+
+impl PendingNodePlacement {
+    pub(crate) fn from_facts(spec: PendingNodeSpec, n: &jellyflow::NodeFacts<'_>) -> Self {
+        PendingNodePlacement {
+            spec,
+            pos: n.pos,
+            branch_parent: n.branch_parent,
+            sibling_order: n.sibling_order,
+            branch_side: n.branch_side,
+            branch_side_locked: n.branch_side_locked,
+            branch_connector: n.branch_connector,
+            branch_summary: n.branch_summary.cloned(),
+        }
+    }
+
+    /// Build a canonical mindmap card. Hosts can assign a domain-specific kind afterwards.
+    #[must_use]
+    pub fn into_node<N>(&self, data: N) -> jellyflow::Node<N> {
+        self.normalize(jellyflow::Node::new("mindmap", self.pos, data))
+    }
+
+    pub(crate) fn normalize<N>(&self, mut node: jellyflow::Node<N>) -> jellyflow::Node<N> {
+        node.id = self.spec.id;
+        node.hidden = false;
+        node.collapsed = self.spec.collapsed;
+        node.extent = self.spec.extent;
+        node.expand_container = self.spec.expand_container;
+        node.is_container = false;
+        node.origin = self.spec.origin;
+        node.sizing = self.spec.sizing;
+        node.container = self.spec.container;
+        node.pos = self.pos;
+        node.branch_parent = self.branch_parent;
+        node.branch_connector = self.branch_connector;
+        node.branch_summary.clone_from(&self.branch_summary);
+        node.sibling_order = self.sibling_order;
+        node.branch_side = self.branch_side;
+        node.branch_side_locked = self.branch_side_locked;
+        node.branch_layout = None;
+        node.branch_offset = CanvasPoint::default();
+        node.container_collapsed = false;
+        node
+    }
 }
 
 // Reconstruct the non-exhaustive core request through its public constructor.
@@ -324,7 +368,15 @@ impl ReflowImpact {
 #[non_exhaustive]
 pub struct MindmapPlan {
     pub base_source_id: GraphId,
+    #[serde(default, with = "plan_key")]
+    pub base_document_key: Option<jellyflow::DocumentKey>,
+    /// The loading and optional counters captured before the edit was planned.
+    #[serde(default, with = "plan_stamp")]
+    pub base_stamp: Option<jellyflow::DocumentStamp>,
     pub base_revisions: Option<GraphRevisions>,
+    /// Optional content guard inherited from a drop request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_content_rev: Option<u64>,
     pub create_nodes: Vec<PendingNodePlacement>,
     pub changes: Vec<GraphChange>,
     pub affected_roots: Vec<NodeId>,
@@ -344,9 +396,86 @@ pub struct MindmapPlan {
     pub edit_target: Option<NodeId>,
 }
 
+mod plan_key {
+    use super::*;
+    use jellyflow::DocumentKey;
+    pub fn serialize<S: serde::Serializer>(
+        key: &Option<DocumentKey>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        key.map(|key| (key.source_id(), key.instance_id()))
+            .serialize(serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<DocumentKey>, D::Error> {
+        Ok(Option::<(GraphId, Option<u64>)>::deserialize(deserializer)?
+            .map(|(id, instance)| DocumentKey::new(id, instance)))
+    }
+}
+
+mod plan_stamp {
+    use super::*;
+    use jellyflow::{DocumentKey, DocumentStamp};
+    pub fn serialize<S: serde::Serializer>(
+        stamp: &Option<DocumentStamp>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        stamp
+            .map(|s| (s.key.source_id(), s.key.instance_id(), s.known_revisions()))
+            .serialize(serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<DocumentStamp>, D::Error> {
+        // DocumentStamp::of is the public constructor for a loading without counters.
+        struct Loading(jellyflow::Graph, Option<u64>);
+        jellyflow::delegate_graph_source!(impl for Loading => |this| &this.0;
+            overrides { fn instance_id(&self) -> Option<u64> { self.1 } }
+        );
+        type Wire = (GraphId, Option<u64>, Option<GraphRevisions>);
+        Ok(
+            Option::<Wire>::deserialize(deserializer)?.map(|(id, instance, revisions)| {
+                match revisions {
+                    Some(rev) => DocumentStamp::new(DocumentKey::new(id, instance), rev),
+                    None => DocumentStamp::of(&Loading(jellyflow::Graph::with_id(id), instance)),
+                }
+            }),
+        )
+    }
+}
+
 impl MindmapPlan {
+    /// Existing-record edits only. Create all pending nodes in the same transaction.
+    #[must_use]
+    pub fn into_stamped_batch(&self) -> ChangeBatch {
+        self.stamp_batch(ChangeBatch::new(self.changes.clone()))
+    }
+
+    pub(crate) fn validate_for<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> Result<(), CommitError> {
+        self.stamp_batch(ChangeBatch::default()).validate(source)
+    }
+
+    fn stamp_batch(&self, mut batch: ChangeBatch) -> ChangeBatch {
+        batch.expected_content_rev = self.expected_content_rev;
+        if let Some(stamp) = self.base_stamp {
+            return batch.with_geometry_stamp(stamp);
+        }
+        let key = self
+            .base_document_key
+            .unwrap_or_else(|| jellyflow::DocumentKey::new(self.base_source_id, None));
+        batch.source_id = Some(key.source_id());
+        batch.expected_instance_id = key.instance_id();
+        batch.expected_topology_rev = self.base_revisions.map(|r| r.topology);
+        batch.expected_geometry_rev = self.base_revisions.map(|r| r.geometry);
+        batch
+    }
+
     /// Compute optional diagnostics against the same pre-edit document used to plan.
-    pub fn reflow_impact(&self, source: &dyn GraphSource) -> ReflowImpact {
+    pub fn reflow_impact<S: GraphSource + ?Sized>(&self, source: &S) -> ReflowImpact {
         let mut impact = ReflowImpact {
             moved_nodes: self.displaced_nodes,
             focal_displacement_px: self.anchor_world_delta.length(),

@@ -31,9 +31,9 @@ impl CollectorTarget {
         }
     }
     /// None directs the host to its free inbox. A stale cursor never becomes a new parent.
-    pub fn resolve(
+    pub fn resolve<S: GraphSource + ?Sized>(
         &self,
-        source: &dyn GraphSource,
+        source: &S,
         policy: &MindmapPolicy,
     ) -> Option<CollectorSlot> {
         let parent = if source.node(self.parent).is_some() {
@@ -69,9 +69,9 @@ impl CollectorTarget {
             index,
         })
     }
-    pub fn next_command(
+    pub fn next_command<S: GraphSource + ?Sized>(
         &self,
-        source: &dyn GraphSource,
+        source: &S,
         policy: &MindmapPolicy,
         new_node: PendingNodeSpec,
     ) -> Option<MindmapCommand> {

@@ -154,6 +154,64 @@ impl<'a> LayoutApplyOptions<'a> {
     }
 }
 
+/// A pane-local placement with exact frame rectangles for host drawing.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct ViewLayoutPatch {
+    pub positions: jellyflow::FxHashMap<NodeId, CanvasPoint>,
+    pub container_rects: jellyflow::FxHashMap<NodeId, CanvasRect>,
+    pub derived_routes: Vec<DerivedEdgeRoute>,
+}
+
+impl ViewLayoutPatch {
+    /// Merge the supplied anchors into this pane. The engine derives convex hulls from members.
+    /// Hosts drawing rectangular frames should use container_rects for their exact dimensions.
+    pub fn apply_to<S: GraphSource + ?Sized>(
+        &self,
+        engine: &mut jellyflow::CanvasEngine,
+        source: &S,
+        animate: bool,
+    ) {
+        engine.sync(source);
+        if let Some(&root) = self.positions.keys().min() {
+            let mut layouts = engine.view().view_layout_overrides().clone();
+            for map in layouts.values_mut() {
+                map.retain(|id, _| !self.positions.contains_key(id));
+            }
+            layouts
+                .entry(root)
+                .or_default()
+                .extend(self.positions.iter().map(|(&id, &pos)| (id, pos)));
+            engine.replace_all_resting_overrides(layouts, animate);
+        }
+        for (&id, &rect) in &self.container_rects {
+            let padding = engine
+                .view()
+                .container_children(id)
+                .iter()
+                .filter_map(|&child| {
+                    if !engine.view().is_node_effectively_visible(child) {
+                        return None;
+                    }
+                    let member = engine.view().node_rect(source, child)?;
+                    Some(
+                        (member.left() - rect.left())
+                            .min(member.top() - rect.top())
+                            .min(rect.right() - member.right())
+                            .min(rect.bottom() - member.bottom()),
+                    )
+                })
+                .reduce(f32::min)
+                .unwrap_or_default()
+                .max(0.0);
+            engine.set_container_hull(id, Some(jellyflow::HullOptions::new(padding, 0.0)));
+        }
+        if !self.derived_routes.is_empty() {
+            engine.set_derived_edge_routes(source, self.derived_routes.iter().cloned());
+        }
+    }
+}
+
 /// Output of one layout pass.
 #[derive(Debug, Default, Clone, PartialEq)]
 #[non_exhaustive]
@@ -171,6 +229,7 @@ pub struct LayoutResult {
     pub solved_containers: BTreeSet<NodeId>,
     /// Collapsed container header sizes captured for placement and fitting.
     pub collapsed_containers: BTreeMap<NodeId, CanvasSize>,
+    pub(crate) resting_positions: jellyflow::FxHashMap<NodeId, CanvasPoint>,
     pub(crate) visible_nodes: Option<BTreeSet<NodeId>>,
     pub(crate) pinned_nodes: BTreeSet<NodeId>,
     pub(crate) anchor_node: Option<NodeId>,
@@ -178,12 +237,18 @@ pub struct LayoutResult {
 }
 
 impl LayoutResult {
-    /// Borrow the solved timeline bands in lane order, or an empty slice for other layouts.
+    /// Borrow solved bands in lane order. Since 0.17, use unwrap_or_default for an empty fallback.
     #[must_use]
-    pub fn timeline_bands(&self) -> &[crate::TimelineLaneBand] {
+    pub fn timeline_bands(&self) -> Option<&[crate::TimelineBand]> {
         self.timeline
             .as_ref()
-            .map_or(&[], |geometry| &geometry.lanes)
+            .map(|geometry| geometry.lanes.as_slice())
+    }
+
+    /// Borrow the existing solve. Use compute_matrix_geometry for a new solve.
+    #[must_use]
+    pub fn matrix_geometry(&self) -> Option<&crate::MatrixGeometry> {
+        self.matrix.as_ref()
     }
 
     /// Sets node placements, for example when fitting frames around externally laid-out cards.
@@ -218,6 +283,45 @@ impl LayoutResult {
         derived_edge_routes(&self.edge_routes, border_radius)
     }
 
+    /// Extract solved and fitted geometry without editing document sizes or measurements.
+    pub fn to_view_layout_patch<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> Result<ViewLayoutPatch, LayoutError> {
+        let mut patch = ViewLayoutPatch {
+            positions: self.try_to_view_positions(source)?.into_iter().collect(),
+            derived_routes: self.to_derived_edge_routes(0.0),
+            ..Default::default()
+        };
+        for node in &self.nodes {
+            if self.solved_containers.contains(&node.node)
+                && !self.collapsed_containers.contains_key(&node.node)
+                && let Some(frame) = source.node(node.node).filter(|n| n.is_container)
+            {
+                let rect = jellyflow::node_bounds_checked(node.pos, node.size, frame.origin)
+                    .ok_or(LayoutError::InvalidGeometry)?;
+                patch.container_rects.insert(node.node, rect);
+            }
+        }
+        if let Some((geometry, options)) = &self.container_fit {
+            let proposed = self.proposed_nodes(source);
+            for (id, fitted) in fit_frames(
+                source,
+                geometry,
+                Some(&proposed),
+                options,
+                &self.pinned_nodes,
+                self.anchor_node,
+                true,
+            ) {
+                let frame = fitted.ok_or(LayoutError::InvalidGeometry)?;
+                patch.positions.insert(id, frame.pos);
+                patch.container_rects.insert(id, frame.rect);
+            }
+        }
+        Ok(patch)
+    }
+
     /// Extracts placed node positions for view-local layout overrides without mutating the document.
     ///
     /// Moved headers carry their hidden members into the view layout. Pins and anchors are
@@ -247,7 +351,7 @@ impl LayoutResult {
             let Some(node) = source.node(id) else {
                 continue;
             };
-            if placed.pos != node.pos {
+            if placed.pos != node.pos || self.collapsed_containers.contains_key(&id) {
                 moves.push((id, placed.pos));
             }
         }
@@ -420,32 +524,9 @@ impl LayoutResult {
             }
         }
         if options.include_edge_routes {
-            let polyline = polyline_route(options.edge_route_border_radius);
-            let routes: BTreeMap<_, _> = self
-                .edge_routes
-                .iter()
-                .map(|route| (route.edge, route))
-                .collect();
-            for route in routes.into_values() {
-                let Some(edge) = source.edge(route.edge) else {
-                    continue;
-                };
-                if let Some(waypoints) = route.waypoints()
-                    && (edge.route != polyline || edge.waypoints.as_ref() != waypoints)
-                {
-                    changes
-                        .push(route.polyline_change(waypoints, options.edge_route_border_radius));
-                }
-                if let Some(center) = route.label_center.filter(|point| point.is_finite()) {
-                    let placement = EdgeLabelPlacement::CanvasPoint(center);
-                    if edge.label_placement != placement {
-                        changes.push(GraphChange::SetEdgeLabelPlacement {
-                            edge: route.edge,
-                            placement,
-                        });
-                    }
-                }
-            }
+            changes.extend(
+                route_changes(source, &self.edge_routes, options.edge_route_border_radius).changes,
+            );
         }
         Ok(changes)
     }
@@ -466,6 +547,12 @@ impl LayoutResult {
                             .node(id)
                             .is_some_and(|node| geometry.is_container_collapsed(&node))
                     })
+            },
+            |node| {
+                self.resting_positions
+                    .get(&node.id)
+                    .copied()
+                    .unwrap_or(node.pos)
             },
             |node| self.is_hidden_member(node, geometry),
         )
@@ -558,6 +645,64 @@ fn validate_moves<S: GraphSource + ?Sized>(
         validate_node_placement(source, id, pos, size_override, geometry)?;
     }
     Ok(())
+}
+
+/// A route rejected during conversion. No label edit is emitted for that edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RouteChangeError {
+    #[error("edge {0} does not exist")]
+    MissingEdge(EdgeId),
+    #[error("edge {0} needs at least two finite points")]
+    InvalidPolyline(EdgeId),
+    #[error("edge {0} has a non-finite label center")]
+    InvalidLabelCenter(EdgeId),
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct RouteConversionReport {
+    pub changes: Vec<GraphChange>,
+    pub errors: Vec<RouteChangeError>,
+}
+
+pub(crate) fn route_changes<S: GraphSource + ?Sized>(
+    source: &S,
+    routes: &[LayoutEdgeRoute],
+    radius: f32,
+) -> RouteConversionReport {
+    let mut report = RouteConversionReport::default();
+    let polyline = polyline_route(radius);
+    let unique: BTreeMap<_, _> = routes.iter().map(|route| (route.edge, route)).collect();
+    for (id, route) in unique {
+        let Some(edge) = source.edge(id) else {
+            report.errors.push(RouteChangeError::MissingEdge(id));
+            continue;
+        };
+        let Some(waypoints) = route.waypoints() else {
+            report.errors.push(RouteChangeError::InvalidPolyline(id));
+            continue;
+        };
+        if edge.route != polyline || edge.waypoints.as_ref() != waypoints {
+            report
+                .changes
+                .push(route.polyline_change(waypoints, radius));
+        }
+        if let Some(center) = route.label_center {
+            if !center.is_finite() {
+                report.errors.push(RouteChangeError::InvalidLabelCenter(id));
+                continue;
+            }
+            let placement = EdgeLabelPlacement::CanvasPoint(center);
+            if edge.label_placement != placement {
+                report.changes.push(GraphChange::SetEdgeLabelPlacement {
+                    edge: id,
+                    placement,
+                });
+            }
+        }
+    }
+    report
 }
 
 fn border_radius(radius: f32) -> f32 {

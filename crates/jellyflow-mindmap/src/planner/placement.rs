@@ -34,8 +34,8 @@ fn frame_geometry(geometry: &LayoutGeometry, policy: &MindmapPolicy) -> LayoutGe
 }
 
 /// Convert the speculative edit into a complete, replayable transaction.
-pub(super) fn finish(
-    source: &mut Draft<'_>,
+pub(super) fn finish<S: GraphSource + ?Sized>(
+    source: &mut Draft<'_, S>,
     policy: &MindmapPolicy,
     sizes: &LayoutGeometry,
     scratch: &mut LayoutScratch,
@@ -73,8 +73,12 @@ pub(super) fn finish(
             finish_layout(source, policy, sizes, scratch, command, plan, false)?;
         }
     } else {
-        let default_fit = destination
-            .map(|_| ContainerFitOptions::new(ContainerFitMode::ExpandOnly, Default::default()));
+        let default_fit = destination.map(|_| {
+            ContainerFitOptions::new(
+                ContainerFitMode::ExpandOnly,
+                jellyflow_layout::GroupPadding::default(),
+            )
+        });
         if let Some(fit) = policy.container_fit.as_ref().or(default_fit.as_ref())
             && (destination.is_some() || !source.affected_containers.is_empty())
         {
@@ -94,8 +98,8 @@ pub(super) fn finish(
     validate_extents(source, policy, sizes, plan, command, destination)
 }
 
-pub(crate) fn finish_layout(
-    source: &mut Draft<'_>,
+pub(crate) fn finish_layout<S: GraphSource + ?Sized>(
+    source: &mut Draft<'_, S>,
     policy: &MindmapPolicy,
     geometry: &LayoutGeometry,
     scratch: &mut LayoutScratch,
@@ -192,8 +196,8 @@ pub(crate) fn finish_layout(
     )
 }
 
-fn apply_layout(
-    source: &Draft<'_>,
+fn apply_layout<S: GraphSource + ?Sized>(
+    source: &Draft<'_, S>,
     policy: &MindmapPolicy,
     geometry: &LayoutGeometry,
     plan: &mut MindmapPlan,
@@ -280,8 +284,8 @@ fn finalize_placements(plan: &mut MindmapPlan) {
 
 // Orient the sibling axis in the direction of insertion. A before-insertion
 // pushes earlier siblings toward smaller coordinates, keeping the anchor fixed.
-fn clear_insertion(
-    source: &Draft<'_>,
+fn clear_insertion<S: GraphSource + ?Sized>(
+    source: &Draft<'_, S>,
     policy: &MindmapPolicy,
     sizes: &LayoutGeometry,
     result: &mut jellyflow_layout::LayoutResult,
@@ -472,8 +476,8 @@ fn clear_insertion(
 
 // Use the final transaction, including frame moves and resizes emitted by
 // LayoutResult::try_into_changes. A stale measurement cannot override a fixed fit.
-fn validate_extents(
-    source: &Draft<'_>,
+fn validate_extents<S: GraphSource + ?Sized>(
+    source: &Draft<'_, S>,
     policy: &MindmapPolicy,
     geometry: &LayoutGeometry,
     plan: &MindmapPlan,
@@ -496,8 +500,7 @@ fn validate_extents(
         }
     }
     moved.extend(plan.create_nodes.iter().map(|p| p.spec.id));
-    // The external factory stages these cards in the live transaction before
-    // planning. Membership may be their only change, or already be set.
+    // Membership can be the only change to an external card, or already be set.
     let external = match command {
         Command::Drop(request) if request.external_payload_id.is_some() => {
             plan.next_selection.as_deref().unwrap_or_default()

@@ -354,7 +354,7 @@ impl MatrixGeometry {
 
 /// Solve matrix geometry with the request's measurements, scope, constraints, and budget.
 /// Use the same options in [`LayoutRequest::matrix`] to get matching placements. When a layout
-/// result is already available, borrow [`crate::LayoutResult::matrix`] to reuse the geometry.
+/// result is already available, borrow [`crate::LayoutResult::matrix_geometry`] to reuse the geometry.
 pub fn compute_matrix_geometry<S: GraphSource + ?Sized>(
     source: &S,
     request: &LayoutRequest,

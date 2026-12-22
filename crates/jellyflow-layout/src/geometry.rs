@@ -1,9 +1,8 @@
-use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use jellyflow::{
-    CanvasSize, CanvasView, EdgeEndpointPosition, EdgeId, GraphSource, HandlePosition, NodeFacts,
-    NodeId, PortId,
+    CanvasPoint, CanvasRect, CanvasSize, CanvasView, EdgeEndpointPosition, EdgeId, FxHashMap,
+    GraphSource, HandlePosition, NodeFacts, NodeId, PortId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +15,9 @@ use crate::{projection::ContainerVisibility, work::WorkBudget};
 pub struct LayoutGeometry {
     pub default_node_size: CanvasSize,
     pub node_sizes: BTreeMap<NodeId, CanvasSize>,
+    /// Resting anchors that differ from the document, excluding drag previews and animation.
+    #[serde(skip_serializing_if = "FxHashMap::is_empty")]
+    pub view_positions: FxHashMap<NodeId, CanvasPoint>,
     /// Measured canvas sizes for labels that Shoal should reserve space for.
     pub edge_label_sizes: HashMap<EdgeId, CanvasSize>,
     /// Exact measured canvas contacts and outward sides.
@@ -84,6 +86,7 @@ impl Default for LayoutGeometry {
         Self {
             default_node_size: CanvasSize::new(220.0, 120.0),
             node_sizes: BTreeMap::new(),
+            view_positions: FxHashMap::default(),
             edge_label_sizes: HashMap::new(),
             port_anchors: HashMap::new(),
             port_ratios: HashMap::new(),
@@ -147,6 +150,9 @@ impl LayoutGeometry {
         let mut visible = BTreeSet::new();
         source.for_each_node(&mut |node| {
             let id = node.id;
+            if let Some(pos) = view.view_resting_pos(id).filter(|&p| p != node.pos) {
+                geometry.view_positions.insert(id, pos);
+            }
             if view.is_container_collapsed(id)
                 && let Some(rect) = view.node_rect(source, id)
             {
@@ -166,11 +172,38 @@ impl LayoutGeometry {
         Self {
             default_node_size: self.default_node_size,
             node_sizes: self.node_sizes.clone(),
+            view_positions: self.view_positions.clone(),
             visible_nodes: self.visible_nodes.clone(),
             collapsed_containers: self.collapsed_containers.clone(),
             endpoint_proxies: self.endpoint_proxies.clone(),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn position_of(&self, node: &NodeFacts<'_>) -> CanvasPoint {
+        self.view_positions
+            .get(&node.id)
+            .copied()
+            .unwrap_or(node.pos)
+    }
+
+    /// Resolve an anchor in the same coordinate system as measured port contacts.
+    pub fn node_position<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        id: NodeId,
+    ) -> Option<CanvasPoint> {
+        Some(self.position_of(&source.node(id)?))
+    }
+
+    /// Resolve the resting rectangle, keeping collapsed headers at the expanded top left.
+    pub fn node_rect<S: GraphSource + ?Sized>(&self, source: &S, id: NodeId) -> Option<CanvasRect> {
+        let node = source.node(id)?;
+        Some(
+            crate::projection::resolve_node_rect(&node, self.node_sizes.get(&id).copied(), self)
+                .ok()?
+                .rect,
+        )
     }
 
     /// Tests a node against the visibility supplied with this geometry.

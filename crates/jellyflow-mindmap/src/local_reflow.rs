@@ -115,8 +115,8 @@ impl Card {
     }
 }
 
-pub(crate) fn placements(
-    source: &dyn GraphSource,
+pub(crate) fn placements<S: GraphSource + ?Sized>(
+    source: &S,
     policy: &MindmapPolicy,
     geometry: &LayoutGeometry,
     root: NodeId,
@@ -132,8 +132,8 @@ pub(crate) fn placements(
     }
 }
 
-fn try_placements(
-    source: &dyn GraphSource,
+fn try_placements<S: GraphSource + ?Sized>(
+    source: &S,
     policy: &MindmapPolicy,
     geometry: &LayoutGeometry,
     root: NodeId,
