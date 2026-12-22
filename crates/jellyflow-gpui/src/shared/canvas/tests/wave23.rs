@@ -160,6 +160,14 @@ fn edge_animation_uses_executor_time_and_reduced_motion_stops_it() {
     ui.update(|window, cx| window.simulate_next_frame(cx));
     assert_eq!(ui.read(|cx| canvas.read(cx).edge_anim_phase.get()), after);
     assert!(ui.read(|cx| canvas.read(cx).last_edge_anim_at.get().is_none()));
+    ui.update(|_, cx| {
+        cx.set_reduce_motion(false);
+        canvas.update(cx, |c, cx| {
+            c.set_motion_profile(jellyflow::MotionProfile::instant(), cx)
+        });
+    });
+    ui.refresh().unwrap();
+    assert!(!ui.read(|cx| canvas.read(cx).edge_anim_scheduled.get()));
 }
 
 #[test]
@@ -269,7 +277,7 @@ fn key_samples_expose_native_keys_and_platform_modifiers() {
     assert!(crate::key_sample_from_keystroke(&unsupported).is_none());
 }
 
-fn mount_custom(
+pub(super) fn mount_custom(
     graph: Graph,
     renderer: crate::NodeRenderer<GraphStore>,
     configure: impl FnOnce(Canvas) -> Canvas + 'static,
@@ -589,8 +597,10 @@ fn wheel_zoom_settle_unfreezes_canonical_measurement_in_core() {
                 }))
         }),
         |canvas| {
+            let mut profile = jellyflow::CanvasProfile::spatial_hypertext();
+            profile.motion.wheel_zoom_smoothing = None;
             canvas
-                .with_spatial_preset()
+                .with_profile(profile)
                 .with_viewport_settle_delay(Duration::from_millis(80))
         },
     );

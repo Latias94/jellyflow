@@ -36,6 +36,7 @@ pub(super) struct PickSource {
     revisions: Option<GraphRevisions>,
     pub(super) frame_rev: Option<u64>,
     pub(super) mounted: Vec<NodeId>,
+    pub(super) titles: FxHashMap<NodeId, super::CardTitle>,
     ports: FxHashMap<PortId, PortFacts<'static>>,
     by_node: FxHashMap<NodeId, Vec<PortId>>,
 }
@@ -47,6 +48,7 @@ impl PickSource {
             revisions: None,
             frame_rev: None,
             mounted: Vec::new(),
+            titles: FxHashMap::default(),
             ports: FxHashMap::default(),
             by_node: FxHashMap::default(),
         }

@@ -241,6 +241,8 @@ fn viewport_settled_and_moving_signals_cover_pan_animation_wheel_debounce_and_do
     });
 
     let mut profile = jellyflow::CanvasProfile::default();
+    // Exercise the one-shot debounce independently of the wheel spring.
+    profile.motion.wheel_zoom_smoothing = None;
     profile.scene.compact_zoom = Some(0.55);
     profile.scene.overview_zoom = Some(0.28);
     let (_window, mut vcx, canvas) = mount_canvas(cx, {

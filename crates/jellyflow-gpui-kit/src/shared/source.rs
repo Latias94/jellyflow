@@ -52,6 +52,81 @@ pub struct CanvasTheme {
 }
 
 impl CanvasTheme {
+    /// Opaque semantic ink with AAA contrast on white surfaces.
+    #[must_use]
+    pub fn high_contrast_light() -> Self {
+        Self::high_contrast(false)
+    }
+
+    /// Opaque semantic ink with AAA contrast on black surfaces.
+    #[must_use]
+    pub fn high_contrast_dark() -> Self {
+        Self::high_contrast(true)
+    }
+
+    #[must_use]
+    pub fn high_contrast_for_window_appearance(
+        appearance: crate::backend::WindowAppearance,
+    ) -> Self {
+        use crate::backend::WindowAppearance::*;
+        match appearance {
+            Dark | VibrantDark => Self::high_contrast_dark(),
+            Light | VibrantLight => Self::high_contrast_light(),
+        }
+    }
+
+    fn high_contrast(dark: bool) -> Self {
+        let ink = |light, night| Hsla::from(crate::backend::rgb(if dark { night } else { light }));
+        let surface = ink(0xffffff, 0x000000);
+        let text = ink(0x000000, 0xffffff);
+        let accent = ink(0x003e99, 0x68dcff);
+        let valid = ink(0x005032, 0x5fffa4);
+        let invalid = ink(0x881b00, 0xffb477);
+        let cut = ink(0x90002f, 0xff94b4);
+        let reference = ink(0x502079, 0xdbb2ff);
+        let fill = |color| Hsla { a: 0.12, ..color };
+        Self {
+            background: surface,
+            grid: Hsla { a: 0.12, ..text },
+            grid_major: Hsla { a: 0.23, ..text },
+            edge_structural: text,
+            edge_flow: ink(0x173465, 0xa9caff),
+            edge_reference: reference,
+            edge_proxied: ink(0x663600, 0xffdc75),
+            edge_hover: accent,
+            edge_selected: accent,
+            edge_label_bg: surface,
+            edge_label_border: text,
+            edge_label_text: text,
+            connection_valid: valid,
+            connection_invalid: invalid,
+            guide: accent,
+            marquee_fill: fill(accent),
+            marquee_stroke: accent,
+            lasso_fill: fill(reference),
+            lasso_stroke: reference,
+            drop_insert: accent,
+            drop_attach: valid,
+            drop_merge_fill: fill(valid),
+            drop_merge_stroke: valid,
+            drop_container_fill: fill(accent),
+            drop_container_stroke: accent,
+            drop_splice: valid,
+            cut_line: cut,
+            cut_edge: cut,
+            handle_fill: surface,
+            handle_stroke: accent,
+            minimap_bg: surface,
+            minimap_border: text,
+            minimap_container: fill(text),
+            minimap_node: text,
+            minimap_node_selected: accent,
+            minimap_edge: reference,
+            minimap_viewport_fill: fill(accent),
+            minimap_viewport_stroke: accent,
+        }
+    }
+
     /// Clean daylight study palette tuned for reading & mindmap annotation.
     #[must_use]
     pub fn light() -> Self {

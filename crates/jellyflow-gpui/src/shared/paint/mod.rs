@@ -7,6 +7,8 @@ use jellyflow::{CanvasPoint, EdgeMarkerKind, ViewPoint, ViewRect, ViewportTransf
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use interaction::shell_rect;
 
 /// Converts a canvas-space point into window-space pixels using `viewport` and `origin`.
 #[inline]
@@ -69,6 +71,7 @@ fn positive(value: Option<f32>) -> Option<f32> {
     value.filter(|v| v.is_finite() && *v > 0.0)
 }
 
+mod debug;
 mod drop_preview;
 mod edges;
 mod grid;
@@ -77,7 +80,10 @@ mod markers;
 mod minimap;
 mod stroke;
 
+pub(super) use debug::{DebugPaint, paint_debug};
 pub(super) use edges::{EdgePaintContext, ResolvedEdgeStyles, paint_edges};
 pub(super) use grid::paint_background_and_grid;
-pub(super) use interaction::{OverlayPaintContext, paint_overlays};
+pub(super) use interaction::{
+    OverlayPaintContext, paint_exiting_nodes, paint_indicators, paint_overlays,
+};
 pub(super) use minimap::paint_minimap;

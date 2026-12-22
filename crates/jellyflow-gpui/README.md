@@ -16,3 +16,16 @@ Register inline editors with `begin_edit`/`end_edit` (or `set_editing_node`) and
 Use `with_drop_handler` to commit or reject a semantic drop, or `with_edge_splice_resolver` for built-in typed wire splicing. For a custom wire splice, append `GraphChange::SpliceNodeOntoEdge` to `request.default_batch` and apply it once so the move and splice share one undo entry. Applied commands emit `GraphMutated`, and rejected commands carry a `CommitError` in `MutationRejected`.
 
 For applications built on GPUI Kit, use the `jellyflow-gpui-kit` package.
+
+## Accessibility, motion and diagnostics
+
+Use `node_renderer_mut` to set a semantic title with `ctx.set_accessible_label(title)` during each mount.
+GPUI exposes the title and card state when accessibility is active. Hosts can read
+`accessible_summary()`, `accessible_node_label(id)` and `selection_announcement()` for a live region.
+`CanvasTheme::high_contrast_for_window_appearance(window.appearance())` selects the high-contrast palette.
+
+After applying a remote edit to the source, call `sync_remote_receipt` or
+`sync_remote_receipt_animated` before notifying observers so the canvas can reconcile the previous revision.
+Use `set_motion_profile` to tune animations. The system reduced-motion preference takes priority.
+`set_debug_overlay(jellyflow::DebugOverlayOptions::all(), cx)` enables click-through diagnostics.
+Use `DebugOverlayOptions::hud()` for counters alone and `DebugOverlayOptions::Off` to disable them.

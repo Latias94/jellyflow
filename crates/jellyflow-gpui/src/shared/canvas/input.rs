@@ -61,15 +61,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub(super) fn publish_effects(&mut self, effects: CanvasEffects, cx: &mut Context<Self>) {
-        self.publish_effects_with_settle(effects, false, cx);
-    }
-
-    fn publish_effects_with_settle(
-        &mut self,
-        effects: CanvasEffects,
-        debounce_viewport_settle: bool,
-        cx: &mut Context<Self>,
-    ) {
         let cursor_changed = self.cursor != effects.cursor;
         self.cursor = effects.cursor;
         if effects.capture == PointerCaptureEffect::Release {
@@ -79,7 +70,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         if matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_))) {
             cx.emit(FlowCanvasEvent::GraphMutated);
         }
-        self.reconcile_viewport_settle(debounce_viewport_settle, cx);
+        if let jellyflow::ViewportSettleAction::Settled(settled) = effects.viewport_settle {
+            self.publish_settled(settled.viewport, settled.viewport_size, settled.lod, cx);
+        }
+        self.reconcile_viewport_settle(cx);
         if effects.redraw || cursor_changed {
             cx.notify();
         }
@@ -162,16 +156,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.apply_effects_with_settle(effects, false, window, cx);
-    }
-
-    fn apply_effects_with_settle(
-        &mut self,
-        effects: CanvasEffects,
-        debounce_viewport_settle: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         if effects.suppress_text_selection {
             self.text_selection_host.suppress(window, cx);
         }
@@ -192,10 +176,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             PointerCaptureEffect::Release => self.capture_focus = None,
             _ => {}
         }
-        if effects.needs_tick {
+        if effects.needs_visual_frame {
             self.ensure_tick_scheduled(window, cx);
         }
-        self.publish_effects_with_settle(effects, debounce_viewport_settle, cx);
+        self.publish_effects(effects, cx);
     }
 
     pub(super) fn forward(
@@ -205,15 +189,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let debounce = matches!(input, CanvasInput::Wheel(_) | CanvasInput::Pinch(_));
         let effects = self.dispatch_input(input, context, cx);
         let consumed = effects.consumed;
-        self.apply_effects_with_settle(effects, debounce, window, cx);
+        self.apply_effects(effects, window, cx);
         consumed
     }
 
     pub(super) fn ensure_tick_scheduled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.engine.borrow().needs_tick() || self.tick_scheduled.replace(true) {
+        if !self.engine.borrow().needs_visual_frame() || self.tick_scheduled.replace(true) {
             return;
         }
         let scheduled_at = cx.background_executor().now();

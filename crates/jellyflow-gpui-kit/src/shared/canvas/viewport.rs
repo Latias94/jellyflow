@@ -2,8 +2,7 @@ use jellyflow::{
     CanvasEffects, CanvasEngine, CanvasEvent, CanvasPoint, CanvasRect, ChangeOrigin,
     DerivedEdgeRoute, GraphCommandTarget, GraphSource, NodeId, NodeLod, RevealOptions,
     RevealOutcome, RevealPlan, RevealRestore, RevealTarget, ViewDelta, ViewInsets, ViewPoint,
-    ViewRect, ViewSize, ViewportBookmark, ViewportMetrics, ViewportSettleAction, ViewportSettled,
-    ViewportTransform, ViewportTransition,
+    ViewRect, ViewSize, ViewportBookmark, ViewportMetrics, ViewportTransform, ViewportTransition,
 };
 use std::{cell::Ref, time::Duration};
 
@@ -356,8 +355,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     /// Updates the safe area while preserving gestures and camera motion.
     pub fn set_safe_insets(&mut self, insets: ViewInsets, cx: &mut Context<Self>) {
         if self.engine.borrow_mut().set_safe_insets(insets) {
-            self.reconcile_viewport_settle(false, cx);
-            // Render rechecks needs_tick against the new auto-pan band before painting.
+            self.reconcile_viewport_settle(cx);
+            // Render rechecks needs_visual_frame against the new auto-pan band before painting.
             cx.notify();
         }
     }
@@ -391,7 +390,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     pub fn set_occluders(&mut self, rects: Vec<ViewRect>, cx: &mut Context<Self>) {
         if self.engine.borrow().occluders() != rects {
             self.engine.borrow_mut().set_occluders(rects);
-            self.reconcile_viewport_settle(false, cx);
+            self.reconcile_viewport_settle(cx);
             cx.notify();
         }
     }
@@ -831,7 +830,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.sync_document(cx);
         let started = self.engine.borrow_mut().begin_camera_preview();
         if started {
-            self.reconcile_viewport_settle(false, cx);
+            self.reconcile_viewport_settle(cx);
             cx.notify();
         }
         started
@@ -893,6 +892,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         {
             let mut engine = self.engine.borrow_mut();
             engine.reset_profile_preserving_view(profile);
+            engine.set_viewport_settle_delay_secs(self.viewport_settle_delay.as_secs_f32());
             engine.sync(self.source.read(cx));
         }
         self.sync_minimap();
@@ -1171,7 +1171,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         changed
     }
 
-    fn publish_camera_change(&mut self, before: ViewportTransform, cx: &mut Context<Self>) {
+    pub(super) fn publish_camera_change(
+        &mut self,
+        before: ViewportTransform,
+        cx: &mut Context<Self>,
+    ) {
         let viewport = self.viewport();
         if viewport != before {
             cx.emit(FlowCanvasEvent::Engine(CanvasEvent::ViewportChanged {
@@ -1179,18 +1183,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 origin: ChangeOrigin::Programmatic,
             }));
         }
-        self.reconcile_viewport_settle(false, cx);
-    }
-
-    pub(super) fn reset_viewport_settle_state(&mut self) {
-        self.cancel_settle_timer();
-        self.viewport_settle
-            .reset(self.viewport(), self.viewport_size());
-    }
-
-    fn cancel_settle_timer(&mut self) {
-        self.viewport_settle_generation = self.viewport_settle_generation.wrapping_add(1);
-        self.viewport_settle_task = None;
+        self.reconcile_viewport_settle(cx);
     }
 
     // Round away float noise at common millisecond deadlines (e.g. 150 ms).
@@ -1198,91 +1191,59 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         Duration::from_micros((secs as f64 * 1e6 + 0.5) as u64)
     }
 
-    pub(super) fn reconcile_viewport_settle(&mut self, debounce: bool, cx: &mut Context<Self>) {
-        let size = self.viewport_size();
-        if !size.is_positive_finite() {
-            return;
-        }
-        let action = {
-            let engine = self.engine.borrow();
-            // A captured pan starts on press, even if the pointer never moves. For
-            // direct manipulation compare the release against the pre-press camera.
-            // A pending timer or continuous motion still needs immediate reconciliation.
-            if engine.captured_button().is_some()
-                && engine.is_viewport_moving()
-                && !engine.needs_tick()
-                && !self.viewport_settle.is_pending()
-            {
-                return;
-            }
-            self.viewport_settle.reconcile(
-                engine.viewport(),
-                size,
-                engine.lod(),
-                engine.is_viewport_moving(),
-                debounce,
-            )
-        };
-        if self.viewport_settle_task.is_some() && !self.viewport_settle.is_pending() {
-            self.cancel_settle_timer();
-        }
-        match action {
-            ViewportSettleAction::Settled(settled) => {
-                let effects = self.engine.borrow_mut().on_viewport_settle_timer_elapsed();
-                Self::emit_viewport_settled(settled, cx);
-                if effects.redraw {
-                    cx.notify();
-                }
-            }
-            ViewportSettleAction::ScheduleAfterSecs(secs) => {
-                self.cancel_settle_timer();
-                let generation = self.viewport_settle_generation;
-                let delay = Self::settle_duration(secs);
-                self.viewport_settle_task = Some(cx.spawn(async move |weak, cx| {
-                    cx.background_executor().timer(delay).await;
-                    let _ = weak.update(cx, |canvas, cx| {
-                        canvas.sync_document(cx);
-                        if generation != canvas.viewport_settle_generation {
-                            return;
-                        }
-                        canvas.viewport_settle_task = None;
-                        let (settled, redraw) = {
-                            let mut engine = canvas.engine.borrow_mut();
-                            let effects = engine.on_viewport_settle_timer_elapsed();
-                            let settled = canvas.viewport_settle.on_timer_elapsed(
-                                engine.viewport(),
-                                canvas.viewport_size(),
-                                engine.lod(),
-                                engine.is_viewport_moving(),
-                            );
-                            (settled, effects.redraw)
-                        };
-                        if let Some(settled) = settled {
-                            Self::emit_viewport_settled(settled, cx);
-                            cx.notify();
-                        } else if redraw {
-                            cx.notify();
-                        }
-                    });
-                }));
-            }
-            _ => {
-                if !self.viewport_settle.is_pending() {
-                    let effects = self.engine.borrow_mut().on_viewport_settle_timer_elapsed();
-                    if effects.redraw {
-                        cx.notify();
-                    }
-                }
-            }
+    pub(super) fn publish_settled(
+        &mut self,
+        viewport: ViewportTransform,
+        viewport_size: ViewSize,
+        lod: NodeLod,
+        cx: &mut Context<Self>,
+    ) {
+        // Suppress unchanged pan releases even during unrelated visual animations.
+        if viewport_size.is_positive_finite() && self.last_announced_viewport != viewport {
+            self.last_announced_viewport = viewport;
+            cx.emit(FlowCanvasEvent::ViewportSettled {
+                viewport,
+                viewport_size,
+                lod,
+            });
         }
     }
 
-    fn emit_viewport_settled(settled: ViewportSettled, cx: &mut Context<Self>) {
-        cx.emit(FlowCanvasEvent::ViewportSettled {
-            viewport: settled.viewport,
-            viewport_size: settled.viewport_size,
-            lod: settled.lod,
+    pub(super) fn reconcile_viewport_settle(&mut self, cx: &mut Context<Self>) {
+        let wake = self.engine.borrow().pending_viewport_settle_wake();
+        let Some(wake) = wake else {
+            self.viewport_settle_task = None;
+            // Raw engine edits and bool-returning camera helpers can discard CanvasEffects.
+            if !self.engine().is_viewport_moving()
+                && self.last_announced_viewport != self.viewport()
+            {
+                self.publish_settled(self.viewport(), self.viewport_size(), self.lod(), cx);
+            }
+            return;
+        };
+        if self
+            .viewport_settle_task
+            .as_ref()
+            .is_some_and(|(current, _)| *current == wake)
+        {
+            return;
+        }
+        let delay = Self::settle_duration(wake.delay_secs);
+        let task = cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = weak.update(cx, |canvas, cx| {
+                canvas.sync_document(cx);
+                if canvas.engine().pending_viewport_settle_wake() != Some(wake) {
+                    canvas.reconcile_viewport_settle(cx);
+                    return;
+                }
+                let effects = canvas
+                    .engine_mut()
+                    .on_viewport_settle_timer_elapsed_for(wake.generation);
+                canvas.publish_effects(effects, cx);
+            });
         });
+        self.viewport_settle_task = Some((wake, task));
     }
 }
 

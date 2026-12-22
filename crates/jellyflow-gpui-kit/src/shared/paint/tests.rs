@@ -339,7 +339,7 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
         &plan,
         &appearance,
         1.,
-        |item| {
+        |_, item| {
             EdgeStyle::default()
                 .with_color(if item.root_branch == Some(upper) {
                     green
@@ -373,7 +373,7 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
         &plan,
         &appearance,
         1.,
-        |item| {
+        |_, item| {
             let color = if item.root_branch == Some(upper) {
                 green
             } else {
@@ -394,9 +394,15 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
             } else {
                 assert_eq!(color.a, 0.5);
             }
-            let path = fork_path(trunks, bounds, view.viewport(), width)
-                .build()
-                .unwrap();
+            let path = fork_path(
+                trunks,
+                bounds,
+                view.viewport(),
+                width,
+                &mut Default::default(),
+            )
+            .build()
+            .unwrap();
             let path = PaintedPath::new(path, 1., ContentMask { bounds }, color.into());
             let mut paints = Vec::new();
             path.append_to(&mut paints, &mut vec![], &mut vec![]);
@@ -499,7 +505,7 @@ fn mixed_siblings_cannot_recolor_or_narrow_the_fork() {
             &plan,
             &CanvasAppearance::default(),
             1.,
-            |item| {
+            |_, item| {
                 if item.has_fork_trunk {
                     EdgeStyle::default().with_color(green).with_width(5.)
                 } else if item.target == resting_floating.target {
@@ -1002,4 +1008,255 @@ fn minimap_lens_stays_inset_and_skips_empty_intersections() {
         Some(rect(90., 32., 48., 38.))
     );
     assert_eq!(lens(rect(139., 40., 20., 40.)), None);
+}
+
+#[test]
+fn high_contrast_palettes_have_aaa_text_and_semantic_ink() {
+    use crate::{
+        CanvasTheme,
+        backend::{Rgba, WindowAppearance},
+    };
+    fn luminance(color: Hsla) -> f64 {
+        assert_eq!(color.a, 1.);
+        let c = Rgba::from(color);
+        let linear = |channel: f32| {
+            let v = f64::from(channel);
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+    }
+    for (theme, appearances) in [
+        (
+            CanvasTheme::high_contrast_light(),
+            [WindowAppearance::Light, WindowAppearance::VibrantLight],
+        ),
+        (
+            CanvasTheme::high_contrast_dark(),
+            [WindowAppearance::Dark, WindowAppearance::VibrantDark],
+        ),
+    ] {
+        for appearance in appearances {
+            assert_eq!(
+                CanvasTheme::high_contrast_for_window_appearance(appearance),
+                theme
+            );
+        }
+        for surface in [
+            theme.background,
+            theme.edge_label_bg,
+            theme.handle_fill,
+            theme.minimap_bg,
+        ] {
+            let contrast = |color| {
+                let (a, b) = (luminance(surface), luminance(color));
+                (a.max(b) + 0.05) / (a.min(b) + 0.05)
+            };
+            assert!((contrast(theme.edge_label_text) - 21.).abs() < 1e-6);
+            for ink in [
+                theme.edge_structural,
+                theme.edge_flow,
+                theme.edge_reference,
+                theme.edge_proxied,
+                theme.edge_hover,
+                theme.edge_selected,
+                theme.edge_label_border,
+                theme.connection_valid,
+                theme.connection_invalid,
+                theme.guide,
+                theme.marquee_stroke,
+                theme.lasso_stroke,
+                theme.drop_insert,
+                theme.drop_attach,
+                theme.drop_merge_stroke,
+                theme.drop_container_stroke,
+                theme.drop_splice,
+                theme.cut_line,
+                theme.cut_edge,
+                theme.handle_stroke,
+                theme.minimap_edge,
+                theme.minimap_node,
+                theme.minimap_node_selected,
+                theme.minimap_border,
+                theme.minimap_viewport_stroke,
+            ] {
+                assert!(contrast(ink) >= 7., "{ink:?} on {surface:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn native_arrow_trim_inverts_screen_arc_at_both_ends() {
+    use super::stroke::Cubic;
+    let (wire, _) = styled_wire(
+        StrokeState::default(),
+        EdgeStyle::default()
+            .with_source_marker(EdgeMarkerKind::Arrow)
+            .with_target_marker(EdgeMarkerKind::Arrow)
+            .with_endpoint_backoff(12., 23.),
+        &CanvasAppearance::default(),
+        1.,
+        false,
+        0.,
+    );
+    assert!(wire.native_eligible(&[], &[]));
+    let p = ViewPoint::new;
+    let curve = Cubic([p(0., 0.), p(0., 100.), p(100., 100.), p(100., 0.)]);
+    assert!((curve.length() - 200.).abs() < 0.0001);
+    let interval = wire.stroke_interval(200., 1.).unwrap();
+    let shaft = curve.trim(200., interval.shaft.clone()).unwrap();
+    // For this arch |B'(t)| = 300(1 - 2t + 2t²). Invert its exact primitive independently.
+    let expected = |distance: f64| {
+        let (mut a, mut b) = (0., 1.);
+        for _ in 0..48 {
+            let t = (a + b) * 0.5;
+            if 300. * t - 300. * t * t + 200. * t * t * t < distance {
+                a = t;
+            } else {
+                b = t;
+            }
+        }
+        let t = a as f32;
+        p(100. * t * t * (3. - 2. * t), 300. * t * (1. - t))
+    };
+    assert!(shaft.0[0].distance_to(expected(interval.shaft.start)) < 0.002);
+    assert!(shaft.0[3].distance_to(expected(interval.shaft.end)) < 0.002);
+    assert!((shaft.length() - (interval.shaft.end - interval.shaft.start)).abs() < 0.002);
+    let stationary = Cubic([p(0., 0.), p(0., 0.), p(0., 0.), p(100., 0.)]);
+    let shaft = stationary.trim(100., 0.03..88.).unwrap();
+    assert!((shaft.0[0].x - 0.03).abs() < 0.001 && (shaft.0[3].x - 88.).abs() < 0.001);
+    assert!(stationary.trim(100., 50.0..50.0).is_none());
+}
+
+#[test]
+fn crossing_gaps_split_the_shaft_and_disable_native_curves() {
+    let (mut wire, _) = styled_wire(
+        StrokeState::default(),
+        EdgeStyle::default().with_target_marker(EdgeMarkerKind::Arrow),
+        &CanvasAppearance::default(),
+        1.,
+        false,
+        0.,
+    );
+    let gaps = [jellyflow::EdgeCrossingGap::new(
+        CanvasPoint::new(50., 0.),
+        0.5,
+        12.,
+    )];
+    assert!(!wire.native_eligible(&[], &gaps));
+    let clip = ViewRect::new(ViewPoint::new(-1., -1.), ViewSize::new(102., 2.));
+    assert!(!wire.native_eligible(&[clip], &[]));
+    let interval = wire.stroke_interval(100., 1.).unwrap();
+    let mut runs = Vec::new();
+    jellyflow::walk_visible_stroke_runs_with_gaps(
+        &[(ViewPoint::default(), ViewPoint::new(100., 0.), 100.)],
+        interval.shaft.clone(),
+        clip,
+        &[],
+        &jellyflow::resolve_crossing_arc_gaps(100., &gaps),
+        None,
+        0.,
+        MAX_VISIBLE_DASHES,
+        |run| runs.push((run[0].distance_px, run.last().unwrap().distance_px)),
+    );
+    assert_eq!(
+        runs,
+        [(interval.shaft.start, 44.), (56., interval.shaft.end)]
+    );
+    wire.dash = Some((3., 4.));
+    assert!(!wire.native_eligible(&[], &[]));
+    wire.dash = None;
+    wire.end_width = Some(3.);
+    assert!(!wire.native_eligible(&[], &[]));
+    wire.end_width = None;
+    wire.target = Some(wire.color);
+    assert!(!wire.native_eligible(&[], &[]));
+    wire.target = None;
+    wire.source_marker = EdgeMarkerKind::Circle;
+    assert!(!wire.native_eligible(&[], &[]));
+}
+
+#[test]
+fn merged_gradient_bounds_the_entire_span_including_alpha() {
+    let run = [
+        sample((ViewPoint::default(), 0.)),
+        sample((ViewPoint::new(1., 0.), 1.)),
+    ];
+    solve_ribbon_sections(
+        &run,
+        StrokeCap::Butt,
+        |_| 2.,
+        |pair| {
+            let sections: Vec<_> = (0..=100)
+                .map(|i| {
+                    let mut section = pair[0];
+                    section.distance_px = f64::from(i);
+                    section.center.x = i as f32;
+                    section.left.x = i as f32;
+                    section.right.x = i as f32;
+                    section
+                })
+                .collect();
+            for (a, b) in [
+                (hsla(0., 0., 0., 1.), hsla(0., 0., 0.08, 1.)),
+                (hsla(0., 0., 0., 0.9), hsla(0., 0., 0., 1.)),
+            ] {
+                let mut bands = 0;
+                let mut last = a;
+                gradient_bands(
+                    &sections,
+                    &untrimmed(100.),
+                    a,
+                    b,
+                    |outline, angle, from, to, _| {
+                        assert_eq!(from.color, last);
+                        last = to.color;
+                        assert!(angle.is_finite() && signed_area(outline) < 0.);
+                        let x = crate::backend::Rgba::from(from.color);
+                        let y = crate::backend::Rgba::from(to.color);
+                        for d in [x.r - y.r, x.g - y.g, x.b - y.b, x.a - y.a] {
+                            assert!(d.abs() <= 1. / 255. + 1e-6);
+                        }
+                        bands += 1;
+                    },
+                );
+                assert_eq!(last, b);
+                assert!(bands > 1 && bands < 100, "{bands} bands");
+            }
+        },
+    );
+}
+
+#[test]
+fn low_contrast_curve_merges_complete_joint_fans_without_losing_outline() {
+    let run = [
+        sample((ViewPoint::new(0., 0.), 0.)),
+        sample((ViewPoint::new(50., 0.), 50.)),
+        sample((ViewPoint::new(50., 50.), 100.)),
+    ];
+    let mut bands = 0;
+    solve_ribbon_sections(
+        &run,
+        StrokeCap::Round,
+        |_| 3.,
+        |sections| {
+            assert!(sections.len() > 3);
+            gradient_bands(
+                sections,
+                &untrimmed(100.),
+                hsla(0., 0., 0., 1.),
+                hsla(0., 0., 0.003, 1.),
+                |outline, angle, _, _, join| {
+                    assert_eq!(outline, ribbon_outline_polygon(sections));
+                    assert!(angle.is_finite() && join.is_none());
+                    bands += 1;
+                },
+            );
+        },
+    );
+    assert_eq!(bands, 1);
 }
