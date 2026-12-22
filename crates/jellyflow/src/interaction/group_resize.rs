@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 
 use crate::model::{AxisSize, normalized_origin};
 use crate::{
-    AlignmentAxis, CanvasEffects, CanvasPoint, CanvasRect, CanvasSize, CanvasView, GestureSettings,
-    GraphChange, GraphPolicy, GraphSource, GroupResizePreview, InteractionPresentation, NodeId,
-    PointerSample, ResizeHandle, ViewRect,
+    CanvasEffects, CanvasPoint, CanvasRect, CanvasSize, CanvasView, GestureSettings, GraphChange,
+    GraphPolicy, GraphSource, GroupResizePreview, InteractionPresentation, NodeId, PointerSample,
+    ResizeHandle, ViewRect,
 };
 
 use super::container_fit::position_in_rect;
-use super::snap::{min_resize_size, snap_resize_bounds};
+use super::snap::{UniformResize, min_resize_size, resize_extent, scaled_rect, snap_resize_bounds};
 use super::{CanvasController, InteractionMode};
 
 #[derive(Debug, Clone, Copy)]
@@ -16,7 +16,7 @@ pub(crate) struct ResizeMember {
     pub node: NodeId,
     pub rect: CanvasRect,
     pub resizable: bool,
-    movable: bool,
+    pub(super) movable: bool,
 }
 
 pub(crate) fn group_resize_selection<S: GraphSource + ?Sized>(
@@ -142,87 +142,61 @@ impl GroupResizeState {
         let moves_x = handle.moves_horizontal();
         let moves_y = handle.moves_vertical();
         let initial = self.bounds;
-        let min = min_resize_size(settings);
-        let mut minimum = CanvasSize::new(1.0, 1.0);
-        for node in self.members.values().filter(|member| member.resizable) {
-            minimum.width = minimum.width.max(
-                min.width.min(node.rect.size.width) / node.rect.size.width * initial.size.width,
-            );
-            minimum.height = minimum.height.max(
-                min.height.min(node.rect.size.height) / node.rect.size.height * initial.size.height,
-            );
-        }
         if sample.modifiers.alt {
             settings.alignment_snap_px = None;
             settings.grid_snap = None;
         }
-        let (mut bounds, mut guides) =
-            if (!moves_x || delta.x == 0.0) && (!moves_y || delta.y == 0.0) {
-                (initial, Vec::new())
-            } else {
-                snap_resize_bounds(
-                    settings,
-                    source,
-                    view,
-                    sample.viewport_size,
-                    |id| self.members.contains_key(&id),
-                    initial,
-                    handle,
-                    delta,
-                    minimum,
-                )
-            };
-        let scale = |rect: CanvasRect| {
-            CanvasPoint::new(
-                rect.size.width / initial.size.width,
-                rect.size.height / initial.size.height,
-            )
-        };
-        if sample.modifiers.shift && bounds != initial {
-            let factor = scale(bounds);
-            let x_primary = moves_x
-                && (!moves_y
-                    || (delta.x / initial.size.width).abs()
-                        >= (delta.y / initial.size.height).abs());
-            let uniform = if x_primary { factor.x } else { factor.y };
-            let uniform = uniform
-                .max(minimum.width / initial.size.width)
-                .max(minimum.height / initial.size.height);
-            let ax = if !moves_x {
-                0.5
-            } else if grows_left(handle) {
-                1.0
-            } else {
-                0.0
-            };
-            let ay = if !moves_y {
-                0.5
-            } else if grows_up(handle) {
-                1.0
-            } else {
-                0.0
-            };
-            let size = CanvasSize::new(initial.size.width * uniform, initial.size.height * uniform);
-            let anchor = position_in_rect(initial, (ax, ay));
-            bounds = CanvasRect::new(
-                anchor - CanvasPoint::new(size.width * ax, size.height * ay),
-                size,
-            );
-            guides.retain(|guide| {
-                let edge = match guide.axis {
-                    AlignmentAxis::Vertical if moves_x && grows_left(handle) => bounds.left(),
-                    AlignmentAxis::Vertical if moves_x => bounds.right(),
-                    AlignmentAxis::Horizontal if moves_y && grows_up(handle) => bounds.top(),
-                    AlignmentAxis::Horizontal if moves_y => bounds.bottom(),
-                    _ => return false,
+        let (bounds, guides, uniform) = if (!moves_x || delta.x == 0.0)
+            && (!moves_y || delta.y == 0.0)
+        {
+            (initial, Vec::new(), None)
+        } else if sample.modifiers.shift {
+            let mut resize = UniformResize::new(initial, handle, delta, settings);
+            for member in self.members.values().filter(|member| member.resizable) {
+                let Some(facts) = source.node(member.node) else {
+                    return;
                 };
-                (edge - guide.coordinate).abs() < 0.01
-            });
-        }
+                let extent = resize_extent(source, view, &facts, Some(&self.members));
+                resize.constrain(member.rect, facts.sizing, extent);
+            }
+            let (anchor, scale) = resize.scale();
+            (
+                scaled_rect(initial, anchor, scale),
+                Vec::new(),
+                Some((anchor, scale)),
+            )
+        } else {
+            let min = min_resize_size(settings);
+            let mut minimum = CanvasSize::new(1.0, 1.0);
+            for node in self.members.values().filter(|member| member.resizable) {
+                minimum.width = minimum.width.max(
+                    min.width.min(node.rect.size.width) / node.rect.size.width * initial.size.width,
+                );
+                minimum.height = minimum.height.max(
+                    min.height.min(node.rect.size.height) / node.rect.size.height
+                        * initial.size.height,
+                );
+            }
+            let (bounds, guides) = snap_resize_bounds(
+                settings,
+                source,
+                view,
+                sample.viewport_size,
+                |id| self.members.contains_key(&id),
+                initial,
+                handle,
+                delta,
+                minimum,
+            );
+            (bounds, guides, None)
+        };
         if !bounds.is_positive_finite() {
             return;
         }
-        let factor = scale(bounds);
+        let factor = CanvasPoint::new(
+            bounds.size.width / initial.size.width,
+            bounds.size.height / initial.size.height,
+        );
         let transformed = |point: CanvasPoint| {
             let d = point - initial.origin;
             bounds.origin + CanvasPoint::new(d.x * factor.x, d.y * factor.y)
@@ -232,6 +206,10 @@ impl GroupResizeState {
             let old = member.rect;
             let rect = if bounds == initial || !member.movable {
                 old
+            } else if member.resizable
+                && let Some((anchor, scale)) = uniform
+            {
+                scaled_rect(old, anchor, scale)
             } else if member.resizable {
                 CanvasRect::new(
                     transformed(old.origin),
@@ -314,18 +292,4 @@ impl GroupResizeState {
         changes.extend(resizes);
         changes
     }
-}
-
-fn grows_left(handle: ResizeHandle) -> bool {
-    matches!(
-        handle,
-        ResizeHandle::TopLeft | ResizeHandle::Left | ResizeHandle::BottomLeft
-    )
-}
-
-fn grows_up(handle: ResizeHandle) -> bool {
-    matches!(
-        handle,
-        ResizeHandle::TopLeft | ResizeHandle::Top | ResizeHandle::TopRight
-    )
 }

@@ -949,6 +949,8 @@ impl CanvasView {
         self.routes.clear();
         self.derived_routes.clear();
         self.edge_fingerprints.clear();
+        self.fan_out.reset();
+        self.lineage = None;
         self.edge_pairs.clear();
         self.parallel_ranks.clear();
         self.label_pairs.clear();

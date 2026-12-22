@@ -39,3 +39,9 @@ mod v1_architecture;
 
 #[path = "core_contracts/v016_perf.rs"]
 mod v016_perf;
+
+#[path = "core_contracts/v016_readability.rs"]
+mod v016_readability;
+
+#[path = "core_contracts/v016_nav_resize.rs"]
+mod v016_nav_resize;

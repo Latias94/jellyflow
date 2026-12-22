@@ -420,6 +420,9 @@ pub struct SceneSettings {
     pub show_bend_handles: bool,
     pub draggable_edge_labels: bool,
     pub show_reconnect_knobs: bool,
+    pub side_anchor_fan_out: SideAnchorFanOutPolicy,
+    pub edge_crossings: EdgeCrossingPolicy,
+    pub offscreen_indicators: OffscreenIndicatorPolicy,
 }
 
 impl Default for SceneSettings {
@@ -451,6 +454,9 @@ impl Default for SceneSettings {
             show_bend_handles: true,
             draggable_edge_labels: true,
             show_reconnect_knobs: true,
+            side_anchor_fan_out: SideAnchorFanOutPolicy::Off,
+            edge_crossings: EdgeCrossingPolicy::Off,
+            offscreen_indicators: OffscreenIndicatorPolicy::Off,
         }
     }
 }
@@ -490,6 +496,7 @@ impl SceneSettings {
             show_resize_handles: self.show_resize_handles,
             show_bend_handles: self.show_bend_handles,
             show_reconnect_knobs: self.show_reconnect_knobs,
+            edge_crossings: self.edge_crossings,
             ..RenderLayoutOptions::default()
         }
     }
@@ -629,6 +636,7 @@ impl CanvasProfile {
     #[must_use]
     pub fn workflow() -> Self {
         let mut profile = Self::spatial_hypertext();
+        profile.bindings.arrow_key_mode = crate::ArrowKeyMode::SpatialOnly;
         profile.bindings.branch_shortcuts = false;
         profile.drop.child_zone = ChildDropZoneMode::Disabled;
         profile.drop.edge_drop_mode = crate::EdgeDropMode::Splice;
@@ -655,5 +663,70 @@ impl CanvasProfile {
     pub fn with_fluid_camera(mut self) -> Self {
         self.camera = self.camera.with_fluid_motion();
         self
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SideAnchorFanOutPolicy {
+    #[default]
+    Off,
+    SpreadPeers {
+        corner_inset: f32,
+        preferred_spacing: f32,
+    },
+}
+impl SideAnchorFanOutPolicy {
+    #[must_use]
+    pub const fn balanced() -> Self {
+        Self::SpreadPeers {
+            corner_inset: 0.14,
+            preferred_spacing: 18.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum EdgeCrossingPolicy {
+    #[default]
+    Off,
+    Gap {
+        width_px: f32,
+        max_crossings: usize,
+    },
+}
+impl EdgeCrossingPolicy {
+    #[must_use]
+    pub const fn subtle() -> Self {
+        Self::Gap {
+            width_px: 10.0,
+            max_crossings: 256,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OffscreenIndicatorPolicy {
+    #[default]
+    Off,
+    Active {
+        max_indicators: usize,
+        cluster_distance_px: f32,
+        selected_only: bool,
+    },
+}
+impl OffscreenIndicatorPolicy {
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self::Active {
+            max_indicators: 8,
+            cluster_distance_px: 48.0,
+            selected_only: false,
+        }
     }
 }

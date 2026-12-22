@@ -734,3 +734,114 @@ mod tests {
         ));
     }
 }
+
+#[derive(Debug, Clone)]
+pub(super) struct LineageCursor {
+    anchor: NodeId,
+    upstream: bool,
+    peers: Vec<NodeId>,
+    active: usize,
+}
+
+impl CanvasView {
+    fn lineage_peers<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        policy: &crate::GraphPolicy,
+        anchor: NodeId,
+        upstream: bool,
+    ) -> Vec<NodeId> {
+        let mut peers = Vec::new();
+        for &id in self.node_document_edges.get(&anchor).into_iter().flatten() {
+            let Some(edge) = source.edge(id) else {
+                continue;
+            };
+            if edge.hidden || self.suppresses(edge.kind) {
+                continue;
+            }
+            let (from, to) = if upstream {
+                (edge.target, edge.source)
+            } else {
+                (edge.source, edge.target)
+            };
+            if from == anchor && to != anchor {
+                peers.push(to);
+            }
+        }
+        if self.derived_route().is_some() {
+            if upstream {
+                peers.extend(source.node(anchor).and_then(|node| node.branch_parent));
+            } else {
+                peers.extend_from_slice(self.branch_children(Some(anchor)));
+            }
+        }
+        peers.retain(|&id| {
+            self.is_node_effectively_visible(id)
+                && source.node(id).is_some_and(|n| policy.node_selectable(&n))
+        });
+        peers.sort_unstable_by(|a, b| {
+            let p = self.nodes[a].rect.origin;
+            let q = self.nodes[b].rect.origin;
+            p.y.total_cmp(&q.y).then(p.x.total_cmp(&q.x)).then(a.cmp(b))
+        });
+        peers.dedup();
+        peers
+    }
+
+    fn single_selected_node(&self) -> Option<NodeId> {
+        let id = *self.selection.nodes.first()?;
+        (self.selection.nodes.len() == 1
+            && self.selection.edges.is_empty()
+            && self.selection.structural_branches.is_empty()
+            && self.is_node_effectively_visible(id))
+        .then_some(id)
+    }
+
+    pub(super) fn prune_lineage(&mut self) {
+        if self
+            .lineage
+            .as_ref()
+            .is_some_and(|cursor| self.single_selected_node() != Some(cursor.peers[cursor.active]))
+        {
+            self.lineage = None;
+        }
+    }
+
+    pub(crate) fn navigate_lineage<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        policy: &crate::GraphPolicy,
+        upstream: bool,
+    ) -> Option<NodeId> {
+        let anchor = self.single_selected_node()?;
+        let peers = self.lineage_peers(source, policy, anchor, upstream);
+        let next = *peers.first()?;
+        self.lineage = (peers.len() > 1).then_some(LineageCursor {
+            anchor,
+            upstream,
+            peers,
+            active: 0,
+        });
+        Some(next)
+    }
+
+    pub(crate) fn cycle_lineage<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        policy: &crate::GraphPolicy,
+        reverse: bool,
+    ) -> Option<NodeId> {
+        self.prune_lineage();
+        let mut cursor = self.lineage.take()?;
+        if !self.is_node_effectively_visible(cursor.anchor)
+            || self.lineage_peers(source, policy, cursor.anchor, cursor.upstream) != cursor.peers
+        {
+            return None;
+        }
+        let count = cursor.peers.len();
+        cursor.active = (cursor.active + if reverse { count - 1 } else { 1 }) % count;
+        let next = cursor.peers[cursor.active];
+        self.lineage = Some(cursor);
+        Some(next)
+    }
+}

@@ -727,6 +727,167 @@ fn best_axis_snap(
     best
 }
 
+/// Intersect size and containment constraints before scaling either dimension.
+pub(super) struct UniformResize {
+    anchor: CanvasPoint,
+    desired: f32,
+    limits: AxisLimits,
+    minimum: CanvasSize,
+}
+
+impl UniformResize {
+    pub fn new(
+        initial: CanvasRect,
+        handle: ResizeHandle,
+        delta: CanvasPoint,
+        settings: GestureSettings,
+    ) -> Self {
+        use ResizeHandle::*;
+        let ax = match handle {
+            Left | TopLeft | BottomLeft => 1.0,
+            Top | Bottom => 0.5,
+            _ => 0.0,
+        };
+        let ay = match handle {
+            Top | TopLeft | TopRight => 1.0,
+            Left | Right => 0.5,
+            _ => 0.0,
+        };
+        let anchor = position_in_rect(initial, (ax, ay));
+        let x_primary = handle.moves_horizontal()
+            && (!handle.moves_vertical()
+                || (delta.x / initial.size.width).abs() >= (delta.y / initial.size.height).abs());
+        let grid = settings.grid_snap.filter(|g| g.is_positive_finite());
+        let (length, origin, displacement, fraction, step) = if x_primary {
+            (
+                initial.size.width,
+                anchor.x,
+                delta.x,
+                ax,
+                grid.map(|g| g.width),
+            )
+        } else {
+            (
+                initial.size.height,
+                anchor.y,
+                delta.y,
+                ay,
+                grid.map(|g| g.height),
+            )
+        };
+        let signed = if fraction == 1.0 { -length } else { length };
+        let desired = if let Some(step) = step {
+            (((origin + signed + displacement) / step).round() * step - origin) / signed
+        } else {
+            1.0 + displacement / signed
+        };
+        Self {
+            anchor,
+            desired,
+            limits: AxisLimits::unbounded(),
+            minimum: if settings.min_node_size.is_positive_finite() {
+                settings.min_node_size
+            } else {
+                min_resize_size(settings)
+            },
+        }
+    }
+
+    pub fn constrain(
+        &mut self,
+        rect: CanvasRect,
+        sizing: crate::NodeSizing,
+        extent: Option<ResizeExtent>,
+    ) {
+        for (len, axis, minimum) in [
+            (rect.size.width, sizing.width, self.minimum.width),
+            (rect.size.height, sizing.height, self.minimum.height),
+        ] {
+            self.limits.min = self.limits.min.max(minimum / len);
+            if let crate::AxisSize::Range { min, max } = axis {
+                if let Some(lo) = min {
+                    self.limits.min = self.limits.min.max(lo / len);
+                }
+                if let Some(hi) = max {
+                    self.limits.max = self.limits.max.min(hi / len);
+                }
+            }
+        }
+        if let Some(extent) = extent {
+            let bounds = extent.bounds;
+            // A fixed-size parent in the group translates with its center. In its
+            // moving coordinate system each child side scales about that center.
+            let a = if extent.moving {
+                bounds.center().unwrap_or(self.anchor)
+            } else {
+                self.anchor
+            };
+            // Each side imposes (side - anchor) * scale <= bound - anchor.
+            for (distance, available) in [
+                (a.x - rect.left(), a.x - bounds.left()),
+                (rect.right() - a.x, bounds.right() - a.x),
+                (a.y - rect.top(), a.y - bounds.top()),
+                (rect.bottom() - a.y, bounds.bottom() - a.y),
+            ] {
+                if distance > 0.0 {
+                    self.limits.max = self.limits.max.min(available / distance);
+                } else if distance < 0.0 {
+                    self.limits.min = self.limits.min.max(available / distance);
+                } else if available < 0.0 {
+                    self.limits.max = 0.0;
+                }
+            }
+        }
+    }
+
+    pub fn scale(self) -> (CanvasPoint, f32) {
+        (self.anchor, self.limits.clamp(self.desired).unwrap_or(1.0))
+    }
+}
+
+pub(super) struct ResizeExtent {
+    bounds: CanvasRect,
+    moving: bool,
+}
+
+pub(super) fn resize_extent<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    node: &crate::NodeFacts<'_>,
+    members: Option<&BTreeMap<NodeId, super::group_resize::ResizeMember>>,
+) -> Option<ResizeExtent> {
+    match node.extent {
+        NodeExtent::Unbounded => None,
+        NodeExtent::Rect(bounds) => Some(ResizeExtent {
+            bounds,
+            moving: false,
+        }),
+        NodeExtent::Container => {
+            let parent = node.container?;
+            let member = members.and_then(|members| members.get(&parent));
+            // A uniformly scaled parent and child preserve their relative bounds.
+            if member.is_some_and(|m| m.resizable) {
+                return None;
+            }
+            Some(ResizeExtent {
+                bounds: view.node_rect(source, parent)?,
+                moving: member.is_some_and(|m| m.movable),
+            })
+        }
+    }
+}
+
+pub(super) fn scaled_rect(rect: CanvasRect, anchor: CanvasPoint, scale: f32) -> CanvasRect {
+    if scale == 1.0 {
+        return rect;
+    }
+    let d = rect.origin - anchor;
+    CanvasRect::new(
+        anchor + CanvasPoint::new(d.x * scale, d.y * scale),
+        CanvasSize::new(rect.size.width * scale, rect.size.height * scale),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

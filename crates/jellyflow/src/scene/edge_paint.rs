@@ -51,6 +51,7 @@ impl CanvasView {
             &scene_edges,
             view_rect.to_canvas_rect(self.viewport),
             EdgeLodPolicy::Full,
+            crate::EdgeCrossingPolicy::Off,
         )
     }
 
@@ -71,9 +72,13 @@ impl CanvasView {
             edges: Default::default(),
         };
         if !live.nodes.is_empty() || presentation.bending_edge.is_some() {
+            let fan = self.live_fan_deltas(
+                &mut self.incident_route_ids(live.nodes.keys().copied()),
+                presentation,
+            );
             for &id in edges {
                 if let Some(facts) = source.edge(id) {
-                    self.live_route(source, &facts, presentation)
+                    self.live_route(source, &facts, presentation, fan.get(&id).copied())
                         .record(&mut live.edges, id);
                 }
             }
@@ -88,9 +93,11 @@ impl CanvasView {
             edges,
             None,
             EdgeLodPolicy::Full,
+            crate::EdgeCrossingPolicy::Off,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_edges<S: GraphSource + ?Sized>(
         &self,
         live: &LiveGeometry,
@@ -99,6 +106,7 @@ impl CanvasView {
         edges: &[EdgeId],
         bounds: Option<CanvasRect>,
         lod_policy: EdgeLodPolicy,
+        crossings: crate::EdgeCrossingPolicy,
     ) -> EdgePaintPlan {
         let emphasis_reach = self.cached_emphasis(source);
         let mut plan = EdgePaintPlan::default();
@@ -200,6 +208,7 @@ impl CanvasView {
                     .map_or(0.0, |pid| self.target_border_backoff_px(pid, presentation))
             };
             let item = EdgePaintItem {
+                crossing_gaps: Vec::new(),
                 has_fork_trunk,
                 view_edge: crate::ViewEdgeId::Authored(edge),
                 source: facts.source,
@@ -281,6 +290,7 @@ impl CanvasView {
                     }
                 });
                 let item = EdgePaintItem {
+                    crossing_gaps: Vec::new(),
                     has_fork_trunk: route.trunk_segment.is_some(),
                     view_edge: crate::ViewEdgeId::Structural(child),
                     source_side: route.endpoints.source.position,
@@ -314,7 +324,129 @@ impl CanvasView {
                 }
             }
         }
+        if let crate::EdgeCrossingPolicy::Gap {
+            width_px,
+            max_crossings,
+        } = crossings
+            && width_px.is_finite()
+            && width_px > 0.0
+            && max_crossings > 0
+        {
+            self.add_crossings(live, &mut plan, width_px, max_crossings);
+        }
         plan
+    }
+
+    fn add_crossings(
+        &self,
+        live: &LiveGeometry,
+        plan: &mut EdgePaintPlan,
+        width_px: f32,
+        mut remaining: usize,
+    ) {
+        use crate::ViewEdgeId;
+        let mut items: Vec<_> = plan
+            .resting_edges
+            .iter_mut()
+            .chain(&mut plan.elevated_edges)
+            .filter(|item| !item.simplified_lod && !item.hide_markers)
+            .filter_map(|item| {
+                let (flat, bounds) = match item.view_edge {
+                    ViewEdgeId::Authored(id) => {
+                        let route = live
+                            .edges
+                            .get(&id)
+                            .map_or_else(|| self.edge_route(id), Option::as_deref)?;
+                        (&route.flattened, route.bounds)
+                    }
+                    ViewEdgeId::Structural(child) => {
+                        let route = live
+                            .structural
+                            .get(&child)
+                            .map_or_else(|| self.structural_route(child), Option::as_ref)?;
+                        (&route.flattened, route.bounds)
+                    }
+                };
+                Some((item, flat, bounds))
+            })
+            .collect();
+        let mut sweep: Vec<_> = (0..items.len()).collect();
+        sweep.sort_unstable_by(|&a, &b| {
+            items[a]
+                .2
+                .left()
+                .total_cmp(&items[b].2.left())
+                .then(a.cmp(&b))
+        });
+        // Index the maximum right edge reached by each sweep prefix. Each lower
+        // edge can then skip expired prefixes and stop at the first later start.
+        // Buffer just one row of painter-order candidates, even on dense graphs.
+        let mut right = f32::NEG_INFINITY;
+        let max_right: Vec<_> = sweep
+            .iter()
+            .map(|&i| {
+                right = right.max(items[i].2.right());
+                right
+            })
+            .collect();
+        let mut candidates = Vec::new();
+        for lower in 0..items.len() {
+            let (ref first, lower_path, bounds) = items[lower];
+            let start = max_right.partition_point(|&x| x < bounds.left());
+            candidates.clear();
+            for &upper in &sweep[start..] {
+                let (ref second, _, other) = items[upper];
+                if other.left() > bounds.right() {
+                    break;
+                }
+                if upper <= lower
+                    || other.right() < bounds.left()
+                    || other.top() > bounds.bottom()
+                    || other.bottom() < bounds.top()
+                {
+                    continue;
+                }
+                // Structural fork siblings share the effective source (their parent).
+                if [first.effective_source, first.effective_target]
+                    .iter()
+                    .any(|&id| id == second.effective_source || id == second.effective_target)
+                {
+                    continue;
+                }
+                candidates.push(upper);
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+            candidates.sort_unstable();
+            let length = |s: &crate::routing::EdgePathSegment| {
+                (f64::from(s.to.x) - f64::from(s.from.x))
+                    .hypot(f64::from(s.to.y) - f64::from(s.from.y))
+            };
+            let total: f64 = lower_path.segments.iter().map(length).sum();
+            for &upper in &candidates {
+                let upper_path = items[upper].1;
+                let item = &mut items[lower].0;
+                let mut base = 0.0;
+                for a in &lower_path.segments {
+                    let len = length(a);
+                    for b in &upper_path.segments {
+                        if let Some((point, t)) = strict_crossing(a, b) {
+                            item.crossing_gaps.push(super::EdgeCrossingGap::new(
+                                point,
+                                ((base + t * len) / total) as f32,
+                                width_px,
+                            ));
+                            remaining -= 1;
+                            if remaining == 0 {
+                                return;
+                            }
+                        }
+                    }
+                    base += len;
+                }
+            }
+        }
     }
 
     pub(super) fn scene_edges<S: GraphSource + ?Sized>(
@@ -379,7 +511,8 @@ impl CanvasView {
     ) -> LiveGeometry {
         use crate::view::{DeferredEdge, DeferredEdges, LiveEdgeRoutes};
         let nodes = self.live_node_overrides(&presentation);
-        let active = self.incident_route_ids(nodes.keys().copied());
+        let mut active = self.incident_route_ids(nodes.keys().copied());
+        let fan = self.live_fan_deltas(&mut active, &presentation);
         let mut edges = LiveEdgeRoutes::default();
         let labels: FxHashSet<_> = self
             .drop_label_hits(source)
@@ -401,7 +534,7 @@ impl CanvasView {
                     },
                 );
             } else if let Some(facts) = source.edge(id) {
-                self.live_route(source, &facts, &presentation)
+                self.live_route(source, &facts, &presentation, fan.get(&id).copied())
                     .record(&mut edges, id);
             }
         }
@@ -429,6 +562,7 @@ impl CanvasView {
         let query = query
             .and_then(|r| r.expand(self.max_interaction_width().max(64.) / self.viewport.zoom));
         let mut active_edges = self.incident_route_ids(nodes.keys().copied());
+        let fan = self.live_fan_deltas(&mut active_edges, presentation);
         active_edges.extend(presentation.bending_edge.map(|bend| bend.edge));
         let mut edges = crate::view::LiveEdgeRoutes::default();
         for id in active_edges {
@@ -449,7 +583,7 @@ impl CanvasView {
             source
                 .edge(id)
                 .map_or(LiveRoute::CulledOffscreen, |facts| {
-                    self.live_route(source, &facts, presentation)
+                    self.live_route(source, &facts, presentation, fan.get(&id).copied())
                 })
                 .record(&mut edges, id);
         }
@@ -470,7 +604,8 @@ impl CanvasView {
         edge: &EdgeFacts<'_>,
         presentation: &InteractionPresentation,
     ) -> Option<Cow<'_, CachedEdgeRoute>> {
-        match self.live_route(source, edge, presentation) {
+        let fan = self.edge_fan_delta(edge.id, |id| self.effective_node_rect(id, presentation));
+        match self.live_route(source, edge, presentation, fan) {
             LiveRoute::ReuseResting => self.edge_route(edge.id).map(Cow::Borrowed),
             LiveRoute::Solved(route) => Some(Cow::Owned(*route)),
             LiveRoute::CulledOffscreen => None,
@@ -482,6 +617,7 @@ impl CanvasView {
         source: &S,
         edge: &EdgeFacts<'_>,
         presentation: &InteractionPresentation,
+        fan: Option<[f32; 2]>,
     ) -> LiveRoute {
         let Some((eff_src, eff_dst)) = self.resolve_effective_edge_endpoints(edge) else {
             return LiveRoute::CulledOffscreen;
@@ -491,6 +627,7 @@ impl CanvasView {
         let delta = shared_edge_translation(edge, translation);
         if !has_visual_override(presentation, eff_src)
             && !has_visual_override(presentation, eff_dst)
+            && fan.is_none()
             && bend.is_none()
             && delta.is_none()
         {
@@ -503,6 +640,7 @@ impl CanvasView {
             bend.is_none(),
             |nid| self.effective_node_rect(nid, presentation),
             translation,
+            fan.unwrap_or_else(|| self.fan_ratios(edge.id)),
         )
         .map_or(LiveRoute::CulledOffscreen, |route| {
             LiveRoute::Solved(Box::new(route))
@@ -573,4 +711,36 @@ fn edge_lod(policy: EdgeLodPolicy, zoom: f32, full_detail: bool) -> (bool, bool,
         ),
         _ => (false, false, 1.0),
     }
+}
+
+fn strict_crossing(
+    a: &crate::routing::EdgePathSegment,
+    b: &crate::routing::EdgePathSegment,
+) -> Option<(CanvasPoint, f64)> {
+    let diff = |p: CanvasPoint, q: CanvasPoint| {
+        (
+            f64::from(p.x) - f64::from(q.x),
+            f64::from(p.y) - f64::from(q.y),
+        )
+    };
+    let cross = |(x, y): (f64, f64), (u, v): (f64, f64)| x * v - y * u;
+    let r = diff(a.to, a.from);
+    let s = diff(b.to, b.from);
+    let d = diff(b.from, a.from);
+    let determinant = cross(r, s);
+    if determinant == 0.0 {
+        return None;
+    }
+    let t = cross(d, s) / determinant;
+    let u = cross(d, r) / determinant;
+    let interior = |v: f64| v > 1e-7 && v < 1.0 - 1e-7;
+    (interior(t) && interior(u)).then(|| {
+        (
+            CanvasPoint::new(
+                (f64::from(a.from.x) + t * r.0) as f32,
+                (f64::from(a.from.y) + t * r.1) as f32,
+            ),
+            t,
+        )
+    })
 }

@@ -224,6 +224,9 @@ fn shared_drag_nudge_and_copy_preserve_independent_slots_and_concurrent_edits() 
         absolute("edited", fixed + delta)
     );
     let before = target.node(a).unwrap().pos;
+    let mut bindings = engine.profile().bindings;
+    bindings.arrow_key_mode = jellyflow::ArrowKeyMode::NudgeSelection;
+    engine.set_input_bindings(bindings);
     target.edge_scans.set(0);
     applied(
         key(

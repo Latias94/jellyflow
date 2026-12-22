@@ -141,17 +141,16 @@ impl CanvasController {
 
 pub(super) fn compute_resized_sizing(
     initial: NodeSizing,
-    handle: ResizeHandle,
     before: CanvasRect,
     rect: CanvasRect,
 ) -> NodeSizing {
     NodeSizing {
-        width: if handle.moves_horizontal() && rect.size.width != before.size.width {
+        width: if rect.size.width != before.size.width {
             AxisSize::fixed(rect.size.width)
         } else {
             initial.width
         },
-        height: if handle.moves_vertical() && rect.size.height != before.size.height {
+        height: if rect.size.height != before.size.height {
             AxisSize::fixed(rect.size.height)
         } else {
             initial.height

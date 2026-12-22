@@ -803,6 +803,15 @@ pub enum CanvasKeyAction {
     ToggleCollapse,
     FocusSubtree,
     ExitFocus,
+    NavigateSpatial {
+        dx: i8,
+        dy: i8,
+    },
+    NavigateUpstream,
+    NavigateDownstream,
+    CycleLineagePeer {
+        reverse: bool,
+    },
 }
 
 /// Alignment guide axis.

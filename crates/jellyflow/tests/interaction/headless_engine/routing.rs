@@ -308,6 +308,7 @@ fn wave7_bent_edge_drag_nudge_paste_orthogonal_same_side_and_zoom_flatten() {
     let mut store = GraphStore::new(graph);
     let mut profile = CanvasProfile::workflow();
     profile.gestures.alignment_snap_px = None;
+    profile.bindings.arrow_key_mode = jellyflow::ArrowKeyMode::NudgeSelection;
     profile.gestures.nudge_step_canvas = 10.0;
     let mut engine = CanvasEngine::new(profile);
     pointer(

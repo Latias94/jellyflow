@@ -231,6 +231,7 @@ pub struct EdgePaintItem {
     pub target_marker: EdgeMarkerKind,
     pub target_marker_backoff_px: f32,
     pub path: EdgePathRef,
+    pub crossing_gaps: Vec<EdgeCrossingGap>,
 }
 
 impl EdgePaintItem {
@@ -307,4 +308,33 @@ pub struct EdgePaintPlan {
     pub fork_trunks: Vec<ForkTrunkPaintItem>,
     pub resting_edges: Vec<EdgePaintItem>,
     pub elevated_edges: Vec<EdgePaintItem>,
+}
+
+/// A screen-space interruption centered on the lower route's normalized arc length.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeCrossingGap {
+    pub center_canvas: CanvasPoint,
+    pub arc_fraction: f32,
+    pub width_px: f32,
+}
+impl EdgeCrossingGap {
+    #[must_use]
+    pub const fn new(center_canvas: CanvasPoint, arc_fraction: f32, width_px: f32) -> Self {
+        Self {
+            center_canvas,
+            arc_fraction,
+            width_px,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct OffscreenIndicatorItem {
+    pub screen_pos: ViewPoint,
+    pub direction: ViewPoint,
+    pub count: usize,
+    pub includes_selected: bool,
+    pub representative: NodeId,
 }

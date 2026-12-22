@@ -232,7 +232,10 @@ fn read_only_blocks_graph_gestures_and_history_but_keeps_selection_and_camera() 
     engine.select_node(&store, Some(a));
     for (logical, mods) in [
         (LogicalKey::Delete, ModifiersState::default()),
-        (LogicalKey::ArrowRight, ModifiersState::default()),
+        (
+            LogicalKey::ArrowRight,
+            ModifiersState::new(true, false, false, false, false),
+        ),
         (LogicalKey::Char('v'), ctrl),
         (LogicalKey::Char('d'), ctrl),
         (LogicalKey::Char('z'), ctrl),
@@ -601,7 +604,13 @@ fn edit_request_allows_shortcuts_until_mount_and_exits_when_the_node_leaves_scop
     assert_eq!(request.events, [CanvasEvent::EditRequested(node)]);
     assert_eq!(engine.editing_node(), None);
     assert!(matches!(
-        key(&mut engine, &mut store, LogicalKey::ArrowRight, none).apply_outcome,
+        key(
+            &mut engine,
+            &mut store,
+            LogicalKey::ArrowRight,
+            ModifiersState::new(true, false, false, false, false)
+        )
+        .apply_outcome,
         Some(ApplyOutcome::Applied(_))
     ));
     assert!(store.undo());

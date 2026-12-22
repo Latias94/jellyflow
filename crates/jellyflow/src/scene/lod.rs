@@ -47,6 +47,7 @@ pub struct RenderLayoutOptions {
     pub min_resize_handle_extent_px: f32,
     pub reconnect_knob_min_span_px: f32,
     pub reconnect_knob_inset_px: f32,
+    pub edge_crossings: crate::EdgeCrossingPolicy,
 }
 
 impl Default for RenderLayoutOptions {
@@ -72,6 +73,7 @@ impl Default for RenderLayoutOptions {
             min_resize_handle_extent_px: 28.0,
             reconnect_knob_min_span_px: 48.0,
             reconnect_knob_inset_px: 14.0,
+            edge_crossings: Default::default(),
         }
     }
 }

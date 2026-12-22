@@ -1060,6 +1060,9 @@ impl CanvasView {
         reverse: bool,
     ) -> Option<NodeId> {
         let mut nodes = self.navigation_nodes(source, policy);
+        if nodes.iter().any(|(_, _, foreground)| *foreground) {
+            nodes.retain(|(_, _, foreground)| *foreground);
+        }
         if reverse {
             nodes.reverse();
         }
@@ -1071,7 +1074,7 @@ impl CanvasView {
         Some(next.0)
     }
 
-    /// Finds the closest selectable visible node center within 45 degrees of `(dx, dy)`.
+    /// Prefers nearby facing edges in a 60-degree cone, then the forward half-plane.
     #[must_use]
     pub fn focus_directional_node<S: GraphSource + ?Sized>(
         &self,
@@ -1084,24 +1087,16 @@ impl CanvasView {
             return None;
         }
         let nodes = self.navigation_nodes(source, policy);
-        let selected = nodes
+        let Some(&(_, current, _)) = nodes
             .iter()
             .find(|(id, _, _)| self.selection.nodes.contains(id))
-            .and_then(|(_, rect, _)| rect.center())
-            .or_else(|| {
-                self.selection.nodes.iter().find_map(|&id| {
-                    let node = source.node(id)?;
-                    if policy.node_selectable(&node) && self.is_node_effectively_visible(id) {
-                        self.node_rect(source, id)?.center()
-                    } else {
-                        None
-                    }
-                })
-            });
-        let Some(origin) = selected else {
+        else {
             return nodes.first().map(|item| item.0);
         };
+        let origin = current.center()?;
         let (dx, dy) = (f64::from(dx), f64::from(dy));
+        let len = dx.hypot(dy);
+        let (dx, dy) = (dx / len, dy / len);
         nodes
             .into_iter()
             .filter_map(|(node, rect, _)| {
@@ -1109,11 +1104,31 @@ impl CanvasView {
                 let x = f64::from(point.x) - f64::from(origin.x);
                 let y = f64::from(point.y) - f64::from(origin.y);
                 let forward = x * dx + y * dy;
-                let perpendicular = (x * dy - y * dx).abs();
-                (forward > 0.0 && perpendicular <= forward).then_some((node, x * x + y * y))
+                if forward <= 0.0 {
+                    return None;
+                }
+                let lateral = (x * dy - y * dx).abs();
+                let gap_x = (rect.left() - current.right())
+                    .max(current.left() - rect.right())
+                    .max(0.0);
+                let gap_y = (rect.top() - current.bottom())
+                    .max(current.top() - rect.bottom())
+                    .max(0.0);
+                let gap = f64::from(gap_x).hypot(f64::from(gap_y));
+                Some((
+                    lateral * 3.0_f64.sqrt() > forward,
+                    gap + 0.05 * lateral,
+                    forward,
+                    node,
+                ))
             })
-            .min_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.cmp(b)))
-            .map(|(id, _)| id)
+            .min_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then(a.1.total_cmp(&b.1))
+                    .then(a.2.total_cmp(&b.2))
+                    .then(a.3.cmp(&b.3))
+            })
+            .map(|item| item.3)
     }
 
     fn navigation_nodes<S: GraphSource + ?Sized>(
@@ -1132,9 +1147,6 @@ impl CanvasView {
             {
                 nodes.push((id, internal.rect, internal.z_index >= 0));
             }
-        }
-        if nodes.iter().any(|(_, _, foreground)| *foreground) {
-            nodes.retain(|(_, _, foreground)| *foreground);
         }
         nodes.sort_by(|(a, ar, _), (b, br, _)| {
             (ar.origin.y / 32.0)
