@@ -39,3 +39,6 @@ mod v1_architecture;
 
 #[path = "core_contracts/v016_perf.rs"]
 mod v016_perf;
+
+#[path = "core_contracts/v016_motion.rs"]
+mod v016_motion;

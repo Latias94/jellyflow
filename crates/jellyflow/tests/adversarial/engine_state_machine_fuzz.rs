@@ -199,7 +199,8 @@ fn stateful_interleaved_sequence_fuzz_preserves_invariants_and_settles() {
     for seed in 1_u64..=120 {
         let mut rng = SplitMix64(seed);
         let mut store = build_seed_store();
-        let mut profile = CanvasProfile::mindmap().with_fluid_camera();
+        let mut profile =
+            CanvasProfile::mindmap().with_motion_preset(jellyflow::MotionPreset::Fluid);
         profile.scene.structural_connectors =
             StructuralConnectorMode::derived(EdgeRoute::mindmap_branch());
         let mut engine = CanvasEngine::new(profile);
@@ -213,12 +214,43 @@ fn stateful_interleaved_sequence_fuzz_preserves_invariants_and_settles() {
 
         for step in 0..55 {
             time += 0.04;
-            let op = rng.range(16);
+            let op = rng.range(22);
             match op {
                 0..=2 => {
                     // Two-phase frame sync + hit publish.
                     let mount = engine.begin_frame(&store, VIEW);
                     let mut frame = engine.finish_frame(&store, mount, []);
+                    for item in frame.foreground_nodes.iter().chain(&frame.backdrop_nodes) {
+                        assert!(item.screen_rect().is_positive_finite());
+                        for value in [
+                            item.hover_progress,
+                            item.emphasis_dim,
+                            item.drag_elevation,
+                            item.hover_handle_progress,
+                        ] {
+                            assert!((0.0..=1.0).contains(&value));
+                        }
+                    }
+                    for ghost in &frame.exiting_nodes {
+                        assert!(
+                            ghost.canvas_rect.is_positive_finite()
+                                && ghost.screen_top_left.is_finite()
+                                && ghost.scale.is_finite()
+                                && ghost.opacity.is_finite()
+                        );
+                    }
+                    for ghost in &frame.exiting_edges {
+                        assert!(ghost.path.label.point.is_finite() && ghost.opacity.is_finite());
+                    }
+                    for edge in frame
+                        .edge_plan
+                        .resting_edges
+                        .iter()
+                        .chain(&frame.edge_plan.elevated_edges)
+                    {
+                        assert!(edge.emphasis_dim.is_finite() && edge.hover_progress.is_finite());
+                    }
+                    assert!((0.0..=1.0).contains(&frame.drop_preview_opacity));
                     let mut hits = FrameHits::default();
                     for item in &frame.edge_labels {
                         hits.push_label(
@@ -363,6 +395,33 @@ fn stateful_interleaved_sequence_fuzz_preserves_invariants_and_settles() {
                     let _ = store.undo();
                     engine.sync(&store);
                 }
+                15 => engine.set_reduce_motion(rng.range(2) == 0),
+                16 => engine.set_motion_profile(match rng.range(3) {
+                    0 => jellyflow::MotionProfile::snappy(),
+                    1 => jellyflow::MotionProfile::fluid(),
+                    _ => jellyflow::MotionProfile::instant(),
+                }),
+                17 => {
+                    engine.set_emphasis_mode(jellyflow::EmphasisMode::selection_neighborhood(
+                        rng.range(3),
+                    ));
+                }
+                18 => {
+                    engine.dispatch(&mut store, CanvasInput::PointerLeave, focus_ctx);
+                }
+                19 => {
+                    engine.dispatch(
+                        &mut store,
+                        CanvasInput::Key(KeySample::new(
+                            LogicalKey::Char('z'),
+                            ModifiersState::new(rng.range(2) == 0, false, false, false, true),
+                        )),
+                        focus_ctx,
+                    );
+                }
+                20 => {
+                    engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: 5.0 }, focus_ctx);
+                }
                 _ => {
                     let _ = store.redo();
                     engine.sync(&store);
@@ -386,7 +445,7 @@ fn stateful_interleaved_sequence_fuzz_preserves_invariants_and_settles() {
             "seed={seed}: active interaction survived PointerCancel"
         );
         for _ in 0..400 {
-            if !engine.needs_tick() {
+            if !engine.needs_visual_frame() {
                 break;
             }
             let _ = engine.dispatch(
@@ -401,6 +460,7 @@ fn stateful_interleaved_sequence_fuzz_preserves_invariants_and_settles() {
             !engine.needs_tick(),
             "seed={seed}: engine failed to converge to zero idle ticks within 400 frames"
         );
+        assert!(!engine.needs_visual_frame());
         assert_finite_invariants(&engine, &store, seed, 999);
 
         // Fresh rebuild equivalence check on settled resting state:

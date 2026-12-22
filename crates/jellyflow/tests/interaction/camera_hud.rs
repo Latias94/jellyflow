@@ -275,7 +275,7 @@ fn wheel(anchor: ViewPoint) -> CanvasInput {
 fn flick_coasts_until_settled_or_interrupted_and_ignores_pauses() {
     let (mut store, _, _) = scene();
     let mut profile = CanvasProfile::default();
-    profile.camera = profile.camera.with_pan_inertia(PanInertia::smooth());
+    profile.motion.pan_inertia = Some(PanInertia::smooth());
     let mut engine = CanvasEngine::new(profile);
     assert!(!flick(&mut engine, &mut store, 0.14).needs_tick);
     assert!(flick(&mut engine, &mut store, 0.045).needs_tick);
@@ -328,7 +328,7 @@ fn smooth_wheel_accumulates_at_the_cursor_and_press_cancels() {
     let (mut store, _, _) = scene();
     let mut profile = CanvasProfile::default();
     profile.bindings.wheel_mode = WheelMode::Zoom;
-    profile.camera = profile.camera.with_wheel_zoom_smoothing(0.16);
+    profile.motion.wheel_zoom_smoothing = Some(ViewportTransition::seconds(0.16));
     let mut engine = CanvasEngine::new(profile);
     let cursor = ViewPoint::new(275.0, 185.0);
     let pinned = engine.viewport().canvas_point_at_screen(cursor).unwrap();
@@ -1056,7 +1056,7 @@ fn flick_history_coalesces_frame_bursts_and_rejects_reversed_or_invalid_time() {
     for time in [0.02, 0.005, f64::NAN, f64::INFINITY] {
         let (mut store, _, _) = scene();
         let mut profile = CanvasProfile::default();
-        profile.camera.pan_inertia = Some(PanInertia::default());
+        profile.motion.pan_inertia = Some(PanInertia::default());
         let mut engine = CanvasEngine::new(profile);
         send(
             &mut engine,
@@ -1100,7 +1100,7 @@ fn smooth_wheel_interrupts_fit_from_rendered_zoom_without_inheriting_velocity() 
     let (mut store, _, _) = scene();
     let mut profile = CanvasProfile::default();
     profile.bindings.wheel_mode = WheelMode::Zoom;
-    profile.camera.wheel_zoom_smoothing_secs = 0.16;
+    profile.motion.wheel_zoom_smoothing = Some(jellyflow::ViewportTransition::seconds(0.16));
     let mut engine = CanvasEngine::new(profile);
     assert!(engine.fit_view(&store, SIZE, 0.0, Some(ViewportTransition::SMOOTH)));
     send(&mut engine, &mut store, CanvasInput::Tick { dt_secs: 0.01 });

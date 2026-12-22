@@ -23,11 +23,11 @@ pub use hit::{
     AdornmentPlacement, CanvasPart, FrameHits, HitDetail, HitPlan, HitTarget, HostPartId,
     NodeConnectHandleItem, OverlayId, clip_hit_rect,
 };
-pub(crate) use hit::{nearest_connect_handle_side, project_rect};
+pub(crate) use hit::{connect_handles, nearest_connect_handle_side, project_rect};
 pub use items::{
     BendHandleItem, CanvasHitTarget, CanvasPaintLayer, EdgeLabelItem, EdgePaintItem, EdgePaintPlan,
-    EdgePathRef, ForkTrunkPaintItem, NodeLayer, NodeLayoutItem, ReconnectKnobItem,
-    RenderLayoutPlan, ResizeHandleItem, SummaryBracketPaintItem,
+    EdgePathRef, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem, ForkTrunkPaintItem, NodeLayer,
+    NodeLayoutItem, ReconnectKnobItem, RenderLayoutPlan, ResizeHandleItem, SummaryBracketPaintItem,
 };
 pub use labels::{EdgeLabelCandidate, resolve_edge_label_rect, resolve_edge_label_rects};
 pub use lod::{NodeLod, RenderLayoutOptions, ZoomMeasurementPolicy};

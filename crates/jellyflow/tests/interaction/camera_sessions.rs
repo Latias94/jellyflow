@@ -358,6 +358,8 @@ fn chained_peeks_restore_exact_view_state_and_both_history_directions() {
     engine.set_view_collapsed(&store, second, Some(true));
     engine.set_focus_root(&store, Some(focus));
     engine.select_node(&store, Some(focus));
+    // Establish the navigation baseline independently of the focus flight.
+    engine.set_viewport(camera(0.));
     engine.navigate_to(camera(45.), None);
     engine.navigate_to(camera(90.), None);
     engine.navigate_back(None);
@@ -392,11 +394,13 @@ fn chained_peeks_restore_exact_view_state_and_both_history_directions() {
         selection: before.selection.clone(),
         origin: ChangeOrigin::Programmatic,
     }));
-    engine.dispatch(
-        &mut store,
-        CanvasInput::Tick { dt_secs: 1. },
-        InputContext::default(),
-    );
+    for _ in 0..20 {
+        engine.dispatch(
+            &mut store,
+            CanvasInput::Tick { dt_secs: 0.05 },
+            InputContext::default(),
+        );
+    }
     assert!(!engine.needs_tick());
     assert_eq!(engine.view().save_state(), before);
     assert!(engine.end_peek_reveal(&store, None).is_none());

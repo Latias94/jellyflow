@@ -598,7 +598,13 @@ fn multi_tier_lod_lasso_selection_topological_keys_and_layout_animator() {
         .node_visual_overrides[&c];
     assert!(animated.x > 740.0 && animated.x < 900.0);
 
-    let settled = engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: 0.25 }, context);
+    let mut settled = mid;
+    for _ in 0..7 {
+        if !settled.needs_tick {
+            break;
+        }
+        settled = engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: 0.05 }, context);
+    }
     assert!(settled.redraw);
     assert!(!settled.needs_tick);
     assert!(!engine.needs_tick());

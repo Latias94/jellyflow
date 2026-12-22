@@ -151,7 +151,10 @@ impl CanvasView {
                 .or_else(|| effective_sizing.explicit_size());
             let known_size = rect.size;
             let origin = normalized_origin(node.origin);
-            let pos = if container_collapsed || group_rect.is_some() {
+            let pos = if container_collapsed
+                || group_rect.is_some()
+                || presentation.folding_containers.contains(&id)
+            {
                 crate::CanvasPoint::new(
                     rect.left() + known_size.width * origin.0,
                     rect.top() + known_size.height * origin.1,
@@ -179,7 +182,14 @@ impl CanvasView {
                 known_size.width * viewport.zoom,
                 known_size.height * viewport.zoom,
             );
+            let emphasis = emphasis_reach
+                .as_ref()
+                .map_or(NodeEmphasis::Normal, |r| r.node_emphasis(id));
             let item = NodeLayoutItem {
+                hover_progress: f32::from(presentation.hovered_node == Some(id)),
+                drag_elevation: f32::from(presentation.dragging_nodes.contains(&id)),
+                emphasis_dim: f32::from(emphasis == NodeEmphasis::Dimmed),
+                hover_handle_progress: 0.0,
                 id,
                 layer,
                 lod: item_lod,
@@ -215,9 +225,7 @@ impl CanvasView {
                 locked: !policy.node_draggable(&node),
                 muted: node.muted,
                 is_focus_root: self.focus_root() == Some(id),
-                emphasis: emphasis_reach
-                    .as_ref()
-                    .map_or(NodeEmphasis::Normal, |r| r.node_emphasis(id)),
+                emphasis,
             };
             match layer {
                 NodeLayer::Backdrop => plan.backdrop_nodes.push(item),

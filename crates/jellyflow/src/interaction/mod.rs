@@ -59,6 +59,7 @@ enum ConnectPhase {
 
 #[derive(Debug, Clone)]
 struct NodeDrag {
+    display_offsets: BTreeMap<NodeId, CanvasPoint>,
     primary_nodes: Vec<NodeId>,
     has_locked_selection: bool,
     origins: Vec<(NodeId, CanvasPoint)>,
@@ -140,6 +141,7 @@ enum InteractionMode {
         deferred_toggle_deselect: bool,
         draggable: bool,
         carry_members: bool,
+        display_offsets: BTreeMap<NodeId, CanvasPoint>,
     },
     SuppressedClick,
     DraggingNodes(Box<NodeDrag>),
@@ -304,9 +306,34 @@ impl CanvasController {
         matches!(self.mode, InteractionMode::Idle)
     }
 
+    /// A press may span several spring steps before crossing the drag threshold.
+    /// Sample again until activation, then keep this display offset out of the document delta.
+    pub(crate) fn prepare_drop_takeover(
+        &mut self,
+        animator: &crate::LayoutAnimator,
+        view: &CanvasView,
+    ) {
+        let InteractionMode::PendingClick {
+            node,
+            display_offsets,
+            ..
+        } = &mut self.mode
+        else {
+            return;
+        };
+        display_offsets.clear();
+        if animator.drop_position(*node).is_some() {
+            display_offsets.extend(animator.visual_node_ids().filter_map(|id| {
+                Some((id, animator.drop_position(id)? - view.view_resting_pos(id)?))
+            }));
+        }
+    }
+
     pub(crate) fn drag_delta_for(&self, id: NodeId) -> Option<CanvasPoint> {
         match &self.mode {
-            InteractionMode::DraggingNodes(d) if d.moving_nodes.contains(&id) => Some(d.delta),
+            InteractionMode::DraggingNodes(d) if d.moving_nodes.contains(&id) => {
+                Some(d.display_delta(id))
+            }
             _ => None,
         }
     }
@@ -515,6 +542,18 @@ impl CanvasController {
 
     pub(crate) fn take_connect_side_changed(&mut self) -> bool {
         std::mem::take(&mut self.connect_side_changed)
+    }
+
+    pub(crate) fn optical_hover(&self) -> (Option<NodeId>, Option<crate::ViewEdgeId>) {
+        (
+            self.hovered_node,
+            self.hovered_edge
+                .map(crate::ViewEdgeId::Authored)
+                .or_else(|| {
+                    self.hovered_structural_branch()
+                        .map(crate::ViewEdgeId::Structural)
+                }),
+        )
     }
 
     pub(crate) fn hovered_structural_branch(&self) -> Option<NodeId> {
@@ -788,7 +827,7 @@ impl CanvasController {
                     state
                         .moving_nodes
                         .contains(&node)
-                        .then(|| rect.translated(state.delta).unwrap_or(rect))
+                        .then(|| rect.translated(state.display_delta(node)).unwrap_or(rect))
                 })
             }
             InteractionMode::ResizingNode(state) => state.fitted_containers.get(&node).copied(),
@@ -912,6 +951,14 @@ impl CanvasController {
                     .filter(|id| !state.fitted_containers.contains_key(id))
                     .collect();
                 out.drag_delta = state.delta;
+                for &id in state.display_offsets.keys() {
+                    if out.dragging_nodes.contains(&id)
+                        && let Some(rest) = view.view_resting_pos(id)
+                    {
+                        out.node_visual_overrides
+                            .insert(id, rest + state.display_delta(id));
+                    }
+                }
                 out.alignment_guides = state.guides.clone();
                 out.spacing_guides = state.spacing.clone();
                 out.drop_preview = state.drop_preview;

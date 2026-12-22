@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CanvasRect, CanvasSize, ChildDropZoneMode, DropMergeMode, DropPolicy, EdgeKind, HandlePosition,
-    InputBindings, InputPreset, PanInertia, RenderLayoutOptions, ViewInsets, ViewPoint, ViewSize,
-    ViewportConstraints, ViewportTransform, ZoomRange, constrain_viewport,
+    InputBindings, InputPreset, MotionPreset, MotionProfile, RenderLayoutOptions, ViewInsets,
+    ViewPoint, ViewSize, ViewportConstraints, ViewportTransform, ZoomRange, constrain_viewport,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,8 +94,6 @@ pub struct CameraSettings {
     pub constraints: ViewportConstraints,
     pub fit_view_padding_px: f32,
     pub safe_insets: ViewInsets,
-    pub pan_inertia: Option<PanInertia>,
-    pub wheel_zoom_smoothing_secs: f32,
 }
 
 impl Default for CameraSettings {
@@ -105,8 +103,6 @@ impl Default for CameraSettings {
             constraints: ViewportConstraints::unconstrained(),
             fit_view_padding_px: 48.0,
             safe_insets: ViewInsets::ZERO,
-            pan_inertia: None,
-            wheel_zoom_smoothing_secs: 0.0,
         }
     }
 }
@@ -115,27 +111,6 @@ impl CameraSettings {
     #[must_use]
     pub fn with_safe_insets(mut self, insets: ViewInsets) -> Self {
         self.safe_insets = insets.sanitized();
-        self
-    }
-
-    #[must_use]
-    pub fn with_pan_inertia(mut self, inertia: impl Into<Option<PanInertia>>) -> Self {
-        self.pan_inertia = inertia.into();
-        self
-    }
-
-    #[must_use]
-    pub fn with_wheel_zoom_smoothing(mut self, seconds: f32) -> Self {
-        self.wheel_zoom_smoothing_secs = seconds;
-        self
-    }
-
-    /// Enables crisp inertial panning (`PanInertia::crisp()`) and `100 ms` pointer-anchored
-    /// wheel zoom smoothing for tactile desktop and web canvases.
-    #[must_use]
-    pub fn with_fluid_motion(mut self) -> Self {
-        self.pan_inertia = Some(PanInertia::crisp());
-        self.wheel_zoom_smoothing_secs = 0.10;
         self
     }
 
@@ -556,6 +531,7 @@ pub struct CanvasProfile {
     pub text: TextDragPolicy,
     pub interaction: InteractionSettings,
     pub scene: SceneSettings,
+    pub motion: MotionProfile,
 }
 
 impl Default for CanvasProfile {
@@ -592,6 +568,7 @@ impl CanvasProfile {
             text: TextDragPolicy::DragCardUnlessEditing,
             interaction: InteractionSettings::default(),
             scene: SceneSettings::default(),
+            motion: MotionProfile::snappy(),
         }
     }
 
@@ -609,6 +586,7 @@ impl CanvasProfile {
     #[must_use]
     pub fn mindmap() -> Self {
         let mut profile = Self::spatial_hypertext();
+        profile.motion = MotionProfile::fluid();
         profile.gestures.carry_branch_subtree = true;
         profile.gestures.alt_disables_drag_carry = false;
         profile.gestures.structural_edge_delete_detaches_branch = true;
@@ -650,10 +628,20 @@ impl CanvasProfile {
         profile
     }
 
-    /// Enables crisp inertial panning and smooth pointer-anchored wheel zoom on this profile.
+    /// Selects the fluid preset for the camera and all other motion channels.
     #[must_use]
-    pub fn with_fluid_camera(mut self) -> Self {
-        self.camera = self.camera.with_fluid_motion();
+    pub fn with_fluid_camera(self) -> Self {
+        self.with_motion_preset(MotionPreset::Fluid)
+    }
+
+    #[must_use]
+    pub fn with_motion(mut self, motion: MotionProfile) -> Self {
+        self.motion = motion;
         self
+    }
+
+    #[must_use]
+    pub fn with_motion_preset(self, preset: MotionPreset) -> Self {
+        self.with_motion(MotionProfile::for_preset(preset))
     }
 }

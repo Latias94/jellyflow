@@ -73,6 +73,10 @@ pub struct NodeLayoutItem {
     pub muted: bool,
     pub is_focus_root: bool,
     pub emphasis: NodeEmphasis,
+    pub hover_progress: f32,
+    pub emphasis_dim: f32,
+    pub drag_elevation: f32,
+    pub hover_handle_progress: f32,
 }
 
 impl NodeLayoutItem {
@@ -231,6 +235,8 @@ pub struct EdgePaintItem {
     pub target_marker: EdgeMarkerKind,
     pub target_marker_backoff_px: f32,
     pub path: EdgePathRef,
+    pub hover_progress: f32,
+    pub emphasis_dim: f32,
 }
 
 impl EdgePaintItem {
@@ -307,4 +313,42 @@ pub struct EdgePaintPlan {
     pub fork_trunks: Vec<ForkTrunkPaintItem>,
     pub resting_edges: Vec<EdgePaintItem>,
     pub elevated_edges: Vec<EdgePaintItem>,
+}
+
+/// Why a previously painted item is leaving the live scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ExitGhostReason {
+    BranchFold,
+    ContainerFold,
+    FocusHoist,
+    Deleted,
+}
+
+/// Paint-only snapshot. Screen geometry is reprojected each frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct ExitingNodeItem {
+    pub id: NodeId,
+    pub reason: ExitGhostReason,
+    pub is_container: bool,
+    pub canvas_rect: crate::CanvasRect,
+    pub screen_top_left: ViewPoint,
+    pub screen_size: ViewSize,
+    pub opacity: f32,
+    pub scale: f32,
+    pub branch_depth: u16,
+    pub root_branch: Option<NodeId>,
+}
+/// An owned canvas-space path that never participates in hit testing.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ExitingEdgeItem {
+    pub view_edge: crate::ViewEdgeId,
+    pub reason: ExitGhostReason,
+    pub kind: EdgeKind,
+    pub path: EdgePath,
+    pub opacity: f32,
+    pub branch_depth: u16,
+    pub root_branch: Option<NodeId>,
 }

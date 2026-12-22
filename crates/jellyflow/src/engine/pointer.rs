@@ -865,9 +865,7 @@ impl CanvasEngine {
             },
         );
         let camera = self.camera_settings(self.viewport_size);
-        if !self.reduce_motion()
-            && let (Some(velocity), Some(inertia)) = (velocity, camera.pan_inertia)
-        {
+        if let (Some(velocity), Some(inertia)) = (velocity, self.effective_motion().pan_inertia) {
             self.motion_origin = ChangeOrigin::User;
             self.animator
                 .start_coast(self.view.viewport, velocity, inertia, camera.constraints);

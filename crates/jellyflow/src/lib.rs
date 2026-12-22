@@ -21,6 +21,7 @@ pub(crate) mod input;
 pub(crate) mod interaction;
 pub mod knockout;
 pub mod model;
+pub mod motion;
 pub mod policy;
 pub mod profile;
 pub mod routing;
@@ -79,6 +80,10 @@ pub use model::{
     GraphValidationError, HandlePosition, Node, NodeExtent, NodeSizing, Port, PortCapacity,
     PortDirection, StructuralConnectorMode, node_bounds_checked,
 };
+pub use motion::{
+    ExitGhostPolicy, MotionPreset, MotionProfile, OpticalMotionPolicy, ViewportSettleWake,
+    exp_decay_factor,
+};
 pub use policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionRejection,
     ConnectionValidator, GraphPolicy, evaluate_connection, evaluate_port_connection,
@@ -103,12 +108,12 @@ pub use routing::{
 };
 pub use scene::{
     AdornmentPlacement, BendHandleItem, CanvasHitTarget, CanvasPart, EdgeLabelItem, EdgePaintItem,
-    EdgePaintPlan, EdgePathRef, ForkTrunkPaintItem, FrameHits, FramePlan, FrameStats, HitDetail,
-    HitPlan, HitTarget, HostPartId, MiniMapNodeRect, MiniMapOptions, MiniMapProjection,
-    MiniMapScene, MountPlan, NodeConnectHandleItem, NodeLayer, NodeLayoutItem, NodeLod,
-    NodeMeasurement, OverlayId, PortMeasurement, ReconnectKnobItem, RenderLayoutOptions,
-    RenderLayoutPlan, ResizeHandleItem, SummaryBracketPaintItem, ZoomMeasurementPolicy,
-    build_minimap_scene,
+    EdgePaintPlan, EdgePathRef, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem,
+    ForkTrunkPaintItem, FrameHits, FramePlan, FrameStats, HitDetail, HitPlan, HitTarget,
+    HostPartId, MiniMapNodeRect, MiniMapOptions, MiniMapProjection, MiniMapScene, MountPlan,
+    NodeConnectHandleItem, NodeLayer, NodeLayoutItem, NodeLod, NodeMeasurement, OverlayId,
+    PortMeasurement, ReconnectKnobItem, RenderLayoutOptions, RenderLayoutPlan, ResizeHandleItem,
+    SummaryBracketPaintItem, ZoomMeasurementPolicy, build_minimap_scene,
 };
 pub use scene::{
     CanvasPaintLayer, EdgeLabelCandidate, MiniMapPlacement, clip_hit_rect, resolve_edge_label_rect,

@@ -122,6 +122,8 @@ pub struct EdgeVisualOptions {
     pub speed_px_per_sec: f32,
     pub elapsed_secs: f64,
     pub reduce_motion: bool,
+    pub hover_progress: Option<f32>,
+    pub emphasis_dim: Option<f32>,
 }
 
 impl Default for EdgeVisualOptions {
@@ -145,9 +147,21 @@ impl EdgeVisualOptions {
             speed_px_per_sec: 36.0,
             elapsed_secs: 0.0,
             reduce_motion: false,
+            hover_progress: None,
+            emphasis_dim: None,
         }
     }
 
+    #[must_use]
+    pub const fn with_hover_progress(mut self, progress: f32) -> Self {
+        self.hover_progress = Some(progress);
+        self
+    }
+    #[must_use]
+    pub const fn with_emphasis_dim(mut self, progress: f32) -> Self {
+        self.emphasis_dim = Some(progress);
+        self
+    }
     #[must_use]
     pub const fn with_role(mut self, role: EdgeVisualRole) -> Self {
         self.role = role;
@@ -239,10 +253,22 @@ pub fn resolve_edge_visual_spec(options: EdgeVisualOptions) -> Option<EdgeVisual
         EdgeVisualRole::KnifeCut | EdgeVisualRole::SpliceTarget => (1.55, 0.28),
         EdgeVisualRole::AttachTarget { .. } => (1.65, 0.32),
         EdgeVisualRole::Selected => (1.45, 0.22),
-        EdgeVisualRole::Hovered => (1.25, 0.22),
         EdgeVisualRole::Emphasized => (1.15, 0.14),
-        EdgeVisualRole::Dimmed => (0.9, 0.0),
-        EdgeVisualRole::Default => (resting_factor, 0.0),
+        EdgeVisualRole::Dimmed | EdgeVisualRole::Default | EdgeVisualRole::Hovered => {
+            let progress = |value: Option<f32>, active| {
+                value
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(f32::from(active))
+                    .clamp(0.0, 1.0)
+            };
+            let hover = progress(
+                options.hover_progress,
+                options.role == EdgeVisualRole::Hovered,
+            );
+            let dim = progress(options.emphasis_dim, options.role == EdgeVisualRole::Dimmed);
+            let base = resting_factor * (1.0 - dim) + 0.9 * dim;
+            (base * (1.0 - hover) + 1.25 * hover, 0.22 * hover)
+        }
     };
     let phase = options.elapsed_secs * f64::from(options.speed_px_per_sec);
     let moving = options.animated
@@ -1083,6 +1109,8 @@ mod tests {
         let child = NodeId::from_u64(2);
         let side = HandlePosition::Top;
         let mut item = EdgePaintItem {
+            hover_progress: 0.0,
+            emphasis_dim: 0.0,
             has_fork_trunk: false,
             view_edge: crate::ViewEdgeId::Structural(child),
             source: NodeId::from_u64(3),

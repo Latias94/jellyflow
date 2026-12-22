@@ -348,6 +348,8 @@ fn restored_folded_ancestor_keeps_proxy_edges_live_through_drag_resize_and_anima
 
     let mut profile = CanvasProfile::mindmap();
     profile.gestures.alignment_snap_px = None;
+    // This contract exercises strictly monotone motion, including its last subpixel.
+    profile.motion.layout = jellyflow::MotionProfile::snappy().layout;
     let mut engine = CanvasEngine::new(profile);
     assert!(engine.restore_view_state(&target, state.clone()).redraw);
     let panned = ViewportTransform::new(CanvasPoint::new(-1100.0, 0.0), 1.0).unwrap();

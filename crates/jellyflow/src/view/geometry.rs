@@ -390,7 +390,12 @@ impl CanvasView {
             resize.rect
         } else if has_visual_override(presentation, node) {
             let (pos, size) = visual_position_size(presentation, node, pos, canonical.size);
-            self.visual_rect_at(node, pos, size)?
+            self.visual_rect_at(
+                node,
+                pos,
+                size,
+                presentation.folding_containers.contains(&node),
+            )?
         } else {
             canonical
         };
@@ -402,9 +407,10 @@ impl CanvasView {
         id: NodeId,
         pos: CanvasPoint,
         size: CanvasSize,
+        folding: bool,
     ) -> Option<CanvasRect> {
         let node = self.nodes.get(&id)?;
-        let rect = if self.is_container_collapsed(id) {
+        let rect = if folding || self.is_container_collapsed(id) {
             CanvasRect::new(
                 rect_at(pos, node.origin, node.expanded_rect.size).origin,
                 size,
@@ -705,7 +711,11 @@ pub(crate) fn visual_position_size(
     canonical_size: CanvasSize,
 ) -> (CanvasPoint, CanvasSize) {
     let pos = if presentation.dragging_nodes.contains(&node) {
-        canonical_pos.offset(presentation.drag_delta)
+        presentation
+            .node_visual_overrides
+            .get(&node)
+            .copied()
+            .unwrap_or_else(|| canonical_pos.offset(presentation.drag_delta))
     } else {
         presentation
             .node_visual_overrides

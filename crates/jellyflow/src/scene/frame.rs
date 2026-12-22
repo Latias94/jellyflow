@@ -146,6 +146,9 @@ pub struct FramePlan {
     pub hovered_edge_midpoint: Option<(EdgeId, ViewPoint)>,
     pub minimap_projection: Option<MiniMapProjection>,
     pub hit_plan: HitPlan,
+    pub drop_preview_opacity: f32,
+    pub exiting_nodes: Vec<super::ExitingNodeItem>,
+    pub exiting_edges: Vec<super::ExitingEdgeItem>,
 }
 
 impl FramePlan {
@@ -488,6 +491,9 @@ impl CanvasView {
                 .map(|rect| (id, rect))
         });
         FramePlan {
+            drop_preview_opacity: f32::from(presentation.drop_preview.is_some()),
+            exiting_nodes: Vec::new(),
+            exiting_edges: Vec::new(),
             stats,
             geometry_measured: false,
             viewport: layout.viewport,
