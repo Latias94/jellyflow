@@ -23,17 +23,12 @@ pub(crate) fn camera_at(
     camera
 }
 
-// Switching documents drops view-local state and cancels the current flight.
-// Resolve a cold document independently so failure leaves the previous one intact.
-pub(crate) fn cold_projection<S: GraphSource + ?Sized>(
+// Failed speculative solves must leave even an unsynchronized live view intact.
+pub(crate) fn fresh_projection<S: GraphSource + ?Sized>(
     source: &S,
     engine: &CanvasEngine,
 ) -> Option<Box<CanvasEngine>> {
-    (engine.document_key() != Some(source.document_key())).then(|| {
-        let mut cold = camera_at(engine, engine.viewport());
-        cold.sync(source);
-        cold
-    })
+    (!engine.is_spatially_synced_with(source)).then(|| engine.spatial_projection(source))
 }
 
 #[derive(Default)]
@@ -345,14 +340,28 @@ fn walk<S: GraphSource + ?Sized, T: Copy + Default>(
                     }
                     Mark::Visiting(start) => start,
                 };
-                let cycle = &mut path[start..];
+                let cycle = &path[start..];
                 let last = cycle
                     .iter()
                     .enumerate()
                     .min_by_key(|(_, id)| *id)
                     .unwrap()
                     .0;
-                cycle.rotate_left(last + 1);
+                // Walk from the synthetic root toward its children, then
+                // inherit from the actual cycle entry, not the final visit.
+                for &id in cycle[..=last]
+                    .iter()
+                    .rev()
+                    .chain(cycle[last + 1..].iter().rev())
+                {
+                    inherited = visit(&source.node(id).expect("visited cycle node"), inherited);
+                    marks.insert(id, Mark::Done(inherited));
+                }
+                let Mark::Done(entry) = marks[&path[start]] else {
+                    unreachable!()
+                };
+                inherited = entry;
+                path.truncate(start);
                 break;
             }
             let Some(facts) = source.node(id) else { break };

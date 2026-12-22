@@ -674,7 +674,7 @@ impl CanvasView {
         };
         let half_width = (safe.size.width * 0.5 - 14.0).max(0.0);
         let half_height = (safe.size.height * 0.5 - 14.0).max(0.0);
-        let mut clusters: Vec<(super::OffscreenIndicatorItem, f32)> = Vec::new();
+        let mut candidates = Vec::new();
         for &id in self.draw_order() {
             let selected = self.selection.nodes.contains(&id);
             if selected_only && !selected {
@@ -707,32 +707,35 @@ impl CanvasView {
             };
             let t = reach(half_width, direction.x).min(reach(half_height, direction.y));
             let screen_pos = ViewPoint::new(center.x + t * direction.x, center.y + t * direction.y);
-            let mut item = super::OffscreenIndicatorItem {
+            let item = super::OffscreenIndicatorItem {
                 screen_pos,
                 direction,
                 count: 1,
                 includes_selected: selected,
                 representative: id,
             };
-            if let Some((current, nearest)) = clusters.iter_mut().find(|(c, _)| {
-                (c.screen_pos.x - screen_pos.x).hypot(c.screen_pos.y - screen_pos.y)
+            candidates.push((item, distance));
+        }
+        // Choose representatives in priority order. Their positions never move,
+        // so joining a cluster cannot violate the spacing of earlier clusters.
+        candidates.sort_unstable_by(|(a, da), (b, db)| {
+            b.includes_selected
+                .cmp(&a.includes_selected)
+                .then(da.total_cmp(db))
+                .then(a.representative.cmp(&b.representative))
+        });
+        let mut clusters: Vec<super::OffscreenIndicatorItem> = Vec::new();
+        for (item, _) in candidates {
+            if let Some(current) = clusters.iter_mut().find(|c| {
+                (c.screen_pos.x - item.screen_pos.x).hypot(c.screen_pos.y - item.screen_pos.y)
                     <= cluster_distance_px.max(0.0)
             }) {
-                if (selected && !current.includes_selected)
-                    || (selected == current.includes_selected
-                        && (distance, id) < (*nearest, current.representative))
-                {
-                    item.count += current.count;
-                    *current = item;
-                    *nearest = distance;
-                } else {
-                    current.count += 1;
-                }
+                current.count += 1;
             } else {
-                clusters.push((item, distance));
+                clusters.push(item);
             }
         }
-        clusters.sort_unstable_by_key(|(item, _)| {
+        clusters.sort_unstable_by_key(|item| {
             (
                 !item.includes_selected,
                 std::cmp::Reverse(item.count),
@@ -740,6 +743,6 @@ impl CanvasView {
             )
         });
         clusters.truncate(max_indicators);
-        clusters.into_iter().map(|(item, _)| item).collect()
+        clusters
     }
 }

@@ -31,6 +31,39 @@ impl CanvasView {
         self.sync_full(source, document, spatial_key);
     }
 
+    // Seed only view-local inputs. The normal full sync builds indexes and
+    // applies the same fixed-to-auto measurement invalidation as the live view.
+    pub(crate) fn seed_projection<S: GraphSource + ?Sized>(&mut self, source: &S, previous: &Self) {
+        self.fold_overrides.clone_from(&previous.fold_overrides);
+        self.container_fold_overrides
+            .clone_from(&previous.container_fold_overrides);
+        self.collapsed_container_sizes
+            .clone_from(&previous.collapsed_container_sizes);
+        self.view_hidden_nodes
+            .clone_from(&previous.view_hidden_nodes);
+        self.focus_root = previous.focus_root;
+        self.default_node_size = previous.default_node_size;
+        for (&id, old) in &previous.nodes {
+            if old.canonical_size.is_some()
+                && let Some(node) = source.node(id)
+            {
+                self.insert_synced_node(&node);
+                let seed = self.nodes.get_mut(&id).unwrap();
+                seed.canonical_size = old.canonical_size;
+                seed.sizing = old.sizing;
+            }
+        }
+    }
+
+    /// True only for a known, synchronized document and spatial revision pair.
+    #[must_use]
+    pub fn is_spatially_synced_with<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
+        self.synced_indexes
+            && source.revisions().is_some_and(|rev| {
+                self.last_sync == Some((source.document_key(), Some(rev.spatial_key())))
+            })
+    }
+
     pub(super) fn sync_if_cold_or_stale<S: GraphSource + ?Sized>(&mut self, source: &S) {
         if !self.synced_indexes
             || source.revisions().is_some()
@@ -435,6 +468,9 @@ impl CanvasView {
             );
         }
         let prev_rect = existing.rect;
+        let layout_changed = existing.sizing != node.sizing
+            || existing.origin != normalized_origin(node.origin)
+            || existing.is_container != node.is_container;
         existing.expanded_rect = rect;
         existing.pos = pos;
         existing.doc_pos = node.pos;
@@ -465,7 +501,7 @@ impl CanvasView {
         }
         self.nodes.get_mut(&node.id).unwrap().rect = rect;
 
-        if prev_rect == rect {
+        if prev_rect == rect && !layout_changed {
             return false;
         }
         if visible {
@@ -790,7 +826,7 @@ impl CanvasView {
         }
     }
 
-    fn selection_size(&self) -> usize {
+    pub(super) fn selection_size(&self) -> usize {
         self.selection.nodes.len()
             + self.selection.edges.len()
             + self.selection.structural_branches.len()
@@ -985,6 +1021,7 @@ impl InternalNode {
             || self.branch_layout != node.branch_layout
             || self.doc_collapsed != node.collapsed
             || self.doc_container_collapsed != node.container_collapsed
+            || self.is_container != node.is_container
             || self.container != node.container
             || self.doc_hidden != node.hidden
     }

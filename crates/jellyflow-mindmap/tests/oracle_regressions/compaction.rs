@@ -382,3 +382,122 @@ fn peek_return_reflows_with_current_custom_header_size() {
     let expected = compact_view_for_fold(&s, engine.view(), &policy, id(1), &mut scratch).unwrap();
     assert_eq!(engine.view().view_layout_overrides()[&id(1)], expected);
 }
+
+#[test]
+fn unsynced_compaction_matches_explicit_sync_through_peek_and_restore() {
+    let mut s = fixture();
+    let mut actual = CanvasEngine::default();
+    let mut reference = CanvasEngine::default();
+    let policy = MindmapPolicy::default();
+    let options = RevealOptions::default().with_allow_exit_focus_root(true);
+    let compact = CompactionOptions::new(false);
+    let mut scratch = LayoutScratch::default();
+    for engine in [&mut actual, &mut reference] {
+        engine.set_viewport_size(ViewSize::new(800., 600.));
+        engine.set_view_collapsed_with_animation(&s, id(2), Some(false), false);
+        engine.set_view_container_collapsed_with_animation(&s, id(9), Some(true), false);
+        engine.set_view_node_hidden(&s, id(5), true);
+        engine.set_focus_root(&s, Some(id(1)));
+    }
+    for op in 0..4 {
+        s.apply_changes(&[GraphChange::MoveNodes(vec![(
+            id(4),
+            CanvasPoint::new(1600. + op as f32 * 100., 200.),
+        )])])
+        .unwrap();
+        assert!(!actual.is_spatially_synced_with(&s));
+        reference.sync(&s);
+        for engine in [&mut actual, &mut reference] {
+            match op {
+                0 => assert!(
+                    toggle_fold_compacted(&s, engine, &policy, &mut scratch, id(2), compact)
+                        .unwrap()
+                ),
+                1 => {
+                    let (plan, _) = reveal_node_compacted(
+                        &s,
+                        engine,
+                        &policy,
+                        &mut scratch,
+                        id(4),
+                        options,
+                        None,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(plan.unfolded_ancestors, [id(2)]);
+                }
+                2 => {
+                    let (plan, _) = begin_peek_reveal_compacted(
+                        &s,
+                        engine,
+                        &policy,
+                        &mut scratch,
+                        RevealTarget::Node(id(8)),
+                        options,
+                        compact,
+                        None,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(plan.unfolded_containers, [id(9)]);
+                }
+                _ => {
+                    end_peek_reveal_compacted(&s, engine, &policy, &mut scratch, compact, None)
+                        .unwrap()
+                        .unwrap();
+                }
+            }
+        }
+        assert_eq!(
+            actual.view().save_state(),
+            reference.view().save_state(),
+            "operation {op}"
+        );
+        assert_eq!(
+            actual.view().view_layout_overrides(),
+            reference.view().view_layout_overrides()
+        );
+        assert!(actual.view().is_view_hidden(id(5)));
+    }
+    assert_eq!(actual.view().focus_root(), Some(id(1)));
+    assert!(actual.view().is_container_collapsed(id(9)));
+}
+
+#[test]
+fn unversioned_new_child_and_failed_plan_leave_a_coherent_baseline() {
+    let mut g = graph([card(1, 0, Auto), card(2, 1, Right)]);
+    let mut e = CanvasEngine::default();
+    e.set_viewport_size(ViewSize::new(800., 600.));
+    e.sync(&g);
+    g.add_node(card(3, 2, Right));
+    let mut scratch = LayoutScratch::default();
+    let policy = MindmapPolicy::default();
+    let compact = CompactionOptions::new(false);
+    let limited = policy.clone().with_budget(LayoutBudget::steps(1));
+    let before = e.view().save_state();
+    assert!(toggle_fold_compacted(&g, &mut e, &limited, &mut scratch, id(2), compact).is_err());
+    assert_eq!(e.view().save_state(), before);
+    assert!(!e.view().has_branch_children(id(2)));
+    assert!(toggle_fold_compacted(&g, &mut e, &policy, &mut scratch, id(2), compact).unwrap());
+    assert!(!e.view().is_node_effectively_visible(id(3)));
+    g.nodes.get_mut(&id(3)).unwrap().pos.x += 900.;
+    begin_peek_reveal_compacted(
+        &g,
+        &mut e,
+        &policy,
+        &mut scratch,
+        RevealTarget::Node(id(3)),
+        RevealOptions::default(),
+        compact,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(e.view().is_node_effectively_visible(id(3)));
+    g.add_node(card(4, 2, Right));
+    end_peek_reveal_compacted(&g, &mut e, &policy, &mut scratch, compact, None)
+        .unwrap()
+        .unwrap();
+    assert!(e.view().is_collapsed(id(2)) && !e.view().is_node_effectively_visible(id(4)));
+}

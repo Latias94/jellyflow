@@ -171,6 +171,14 @@ struct PaintedNode {
     dimmed: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PaintedEdge {
+    id: ViewEdgeId,
+    source: NodeId,
+    target: NodeId,
+    dimmed: bool,
+}
+
 /// Keep only the identities of mounted cards and route references from the last paint.
 /// Cached paths are copied only at a projection boundary, before the view invalidates them.
 #[derive(Clone, Debug, Default)]
@@ -178,10 +186,15 @@ pub(super) struct ExitingScene {
     policy: ExitGhostPolicy,
     nodes: Vec<PaintedNode>,
     edges: Vec<crate::EdgePaintItem>,
+    emphasis_edges: Vec<PaintedEdge>,
     ghosts: VecDeque<Ghost>,
 }
 
 impl ExitingScene {
+    pub(super) fn clear_ghosts(&mut self) {
+        self.ghosts.clear();
+    }
+
     pub(super) fn active(&self) -> bool {
         !self.ghosts.is_empty()
     }
@@ -190,6 +203,7 @@ impl ExitingScene {
         self.policy = policy;
         if !self.enabled() {
             self.ghosts.clear();
+            self.edges.clear();
         }
         while self.ghosts.len() > policy.max_ghosts {
             self.ghosts.pop_front();
@@ -300,6 +314,8 @@ impl CanvasEngine {
         tracker.set_handles(handles);
         frame.drop_preview_opacity =
             tracker.value(Channel::Drop, frame.presentation.drop_preview.is_some());
+        let keep_paths = self.exiting.enabled();
+        let track_emphasis = tracker.can_dim();
         self.exiting.nodes.clear();
         for node in frame
             .foreground_nodes
@@ -307,13 +323,16 @@ impl CanvasEngine {
             .chain(&mut frame.backdrop_nodes)
         {
             tracker.paint_node(node);
-            self.exiting.nodes.push(PaintedNode {
-                id: node.id,
-                is_container: node.is_container,
-                dimmed: node.emphasis == NodeEmphasis::Dimmed,
-            });
+            if keep_paths || track_emphasis {
+                self.exiting.nodes.push(PaintedNode {
+                    id: node.id,
+                    is_container: node.is_container,
+                    dimmed: node.emphasis == NodeEmphasis::Dimmed,
+                });
+            }
         }
         self.exiting.edges.clear();
+        self.exiting.emphasis_edges.clear();
         for edge in frame
             .edge_plan
             .resting_edges
@@ -325,14 +344,25 @@ impl CanvasEngine {
                 Channel::EdgeDim(edge.view_edge),
                 edge.emphasis == NodeEmphasis::Dimmed,
             );
-            self.exiting.edges.push(edge.clone());
+            edge.protect_interaction(&frame.presentation);
+            if track_emphasis {
+                self.exiting.emphasis_edges.push(PaintedEdge {
+                    id: edge.view_edge,
+                    source: edge.source,
+                    target: edge.target,
+                    dimmed: edge.emphasis == NodeEmphasis::Dimmed,
+                });
+            }
+            if keep_paths {
+                self.exiting.edges.push(edge.clone());
+            }
         }
         self.exiting.project(frame);
     }
 
     pub(super) fn request_emphasis(&mut self) {
         self.optical.emphasis_pending = self.optical.can_dim()
-            && (!self.exiting.nodes.is_empty() || !self.exiting.edges.is_empty());
+            && (!self.exiting.nodes.is_empty() || !self.exiting.emphasis_edges.is_empty());
     }
 
     pub(super) fn refresh_emphasis<S: GraphSource + ?Sized>(&mut self, source: &S) {
@@ -354,21 +384,17 @@ impl CanvasEngine {
                 *old = dim;
             }
         }
-        for edge in &mut self.exiting.edges {
-            let dim = reach.as_ref().is_some_and(|r| match edge.view_edge {
+        for edge in &mut self.exiting.emphasis_edges {
+            let dim = reach.as_ref().is_some_and(|r| match edge.id {
                 ViewEdgeId::Authored(id) => r.edge_emphasis(id) == NodeEmphasis::Dimmed,
                 ViewEdgeId::Structural(_) => {
                     r.structural_emphasis(self.view.emphasis_mode(), edge.source, edge.target)
                         == NodeEmphasis::Dimmed
                 }
             });
-            if dim != (edge.emphasis == NodeEmphasis::Dimmed) {
-                self.optical.change(Channel::EdgeDim(edge.view_edge), dim);
-                edge.emphasis = if dim {
-                    NodeEmphasis::Dimmed
-                } else {
-                    NodeEmphasis::Normal
-                };
+            if dim != edge.dimmed {
+                self.optical.change(Channel::EdgeDim(edge.id), dim);
+                edge.dimmed = dim;
             }
         }
     }
@@ -431,10 +457,22 @@ impl CanvasEngine {
         source: &S,
         before: Snapshot,
     ) {
+        self.finish_projection_with_animation(source, before, true);
+    }
+
+    pub(super) fn finish_projection_with_animation<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        before: Snapshot,
+        animate: bool,
+    ) {
         let view = &self.view;
         let visible = |id| view.is_node_effectively_visible(id);
         let live_edge = |id| edge_visible(view, source, id);
         self.exiting.nodes.retain(|item| visible(item.id));
+        self.exiting
+            .emphasis_edges
+            .retain(|edge| live_edge(edge.id));
         self.exiting.edges.retain(|edge| live_edge(edge.view_edge));
         self.exiting.ghosts.retain(|ghost| match ghost {
             Ghost::Edge(edge) => !live_edge(edge.view_edge),
@@ -442,7 +480,8 @@ impl CanvasEngine {
                 if !visible(node.id) {
                     return true;
                 }
-                if let Some(to) = view.view_resting_pos(node.id)
+                if animate
+                    && let Some(to) = view.view_resting_pos(node.id)
                     && let Some((_, origin, rect)) = view.visible_node_geometry(node.id)
                 {
                     let mut from = to + (node.canvas_rect.origin - rect.origin);
@@ -470,5 +509,24 @@ impl CanvasEngine {
                 self.exiting.ghosts.push_back(ghost);
             }
         }
+    }
+}
+
+#[test]
+fn optical_only_paint_retains_no_wire_paths() {
+    use crate::{CanvasPoint, Edge, Graph, Node, ViewSize};
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(Node::new("card", CanvasPoint::new(10., 10.), ()));
+    let b = graph.add_node(Node::new("card", CanvasPoint::new(400., 150.), ()));
+    graph.add_edge(Edge::between_nodes(a, b));
+    let mut e = CanvasEngine::default();
+    for enabled in [true, false] {
+        let mut motion = e.effective_motion();
+        motion.exit_ghost.enabled = enabled;
+        e.set_motion_profile(motion);
+        let mount = e.begin_frame(&graph, ViewSize::new(800., 600.));
+        e.finish_frame(&graph, mount, []);
+        assert_eq!(e.exiting.edges.len(), usize::from(enabled));
+        assert_eq!(e.exiting.emphasis_edges.len(), 1);
     }
 }

@@ -95,12 +95,6 @@ impl ViewportSettleTracker {
         self.motion_kind = ViewportMotionKind::Idle;
     }
 
-    pub(crate) fn set_viewport_size(&mut self, size: ViewSize) {
-        if let Some((_, last_size)) = &mut self.last {
-            *last_size = size;
-        }
-    }
-
     #[must_use]
     pub const fn viewport_motion_kind(&self) -> ViewportMotionKind {
         self.motion_kind
@@ -151,7 +145,9 @@ impl ViewportSettleTracker {
             return ViewportSettleAction::None;
         }
         let ended = self.state == SettleState::Moving;
-        let resized = last.is_some_and(|(_, prev)| prev != size);
+        let resized = last.is_some_and(|(_, prev)| {
+            prev.is_positive_finite() && size.is_positive_finite() && prev != size
+        });
         let changed = resized || last.is_some_and(|(prev, _)| prev != viewport);
         if !ended && !changed && !(self.is_pending() && self.delay_secs == 0.0) {
             return ViewportSettleAction::None;

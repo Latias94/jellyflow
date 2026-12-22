@@ -685,3 +685,235 @@ fn edge_hover_and_edge_only_deletion_have_no_physical_motion() {
     drain(&mut engine, &mut store);
     assert!(frame(&mut engine, &store).exiting_edges.is_empty());
 }
+
+#[test]
+fn resize_settlement_replaces_wheel_deadlines_and_coalesces_with_flights() {
+    let (mut e, mut s, _, _) = scene();
+    assert_eq!(e.pending_viewport_settle_wake(), None);
+    assert!(!e.is_viewport_moving());
+    let wide = ViewSize::new(950., 620.);
+    e.set_viewport_size(wide);
+    let resize = e.pending_viewport_settle_wake().unwrap();
+    assert!(e.is_viewport_moving() && !e.needs_tick());
+    e.set_viewport_size(wide);
+    assert_eq!(e.pending_viewport_settle_wake(), Some(resize));
+    send(&mut e, &mut s, wheel(true));
+    let wheel = e.pending_viewport_settle_wake().unwrap();
+    e.set_viewport_size(wide);
+    let final_wake = e.pending_viewport_settle_wake().unwrap();
+    assert!(resize.generation < wheel.generation && wheel.generation < final_wake.generation);
+    assert_eq!(
+        e.on_viewport_settle_timer_elapsed_for(wheel.generation)
+            .viewport_settle,
+        ViewportSettleAction::None
+    );
+    let ViewportSettleAction::Settled(done) = e
+        .on_viewport_settle_timer_elapsed_for(final_wake.generation)
+        .viewport_settle
+    else {
+        panic!("resize did not settle")
+    };
+    assert_eq!(
+        (done.viewport, done.viewport_size, done.lod),
+        (e.viewport(), wide, e.lod())
+    );
+    assert!(!e.is_viewport_moving());
+    e.set_zoom(SIZE, 2., Some(ViewportTransition::FAST));
+    assert!(e.needs_tick() && e.pending_viewport_settle_wake().is_none());
+    let mut settlements = Vec::new();
+    for _ in 0..24 {
+        if let ViewportSettleAction::Settled(value) = tick(&mut e, &mut s, 0.02).viewport_settle {
+            settlements.push(value);
+        }
+    }
+    assert_eq!(settlements.len(), 1);
+    assert_eq!(settlements[0].viewport_size, SIZE);
+    assert_eq!(settlements[0].viewport.zoom, 2.);
+    e.set_viewport_settle_delay_secs(0.);
+    e.set_viewport_size(wide);
+    assert!(!e.is_viewport_moving());
+    let wake = e.pending_viewport_settle_wake().unwrap();
+    assert_eq!(wake.delay_secs, 0.0);
+    let immediate = e.on_viewport_settle_timer_elapsed_for(wake.generation);
+    assert!(
+        matches!(immediate.viewport_settle, ViewportSettleAction::Settled(v) if v.viewport_size == wide)
+    );
+    assert_eq!(
+        tick(&mut e, &mut s, 0.01).viewport_settle,
+        ViewportSettleAction::None
+    );
+}
+
+#[test]
+fn invalid_springs_cancel_each_existing_channel() {
+    let id = NodeId::from_u64(1);
+    for (response_secs, damping_ratio) in [
+        (0., 1.),
+        (-1., 1.),
+        (f32::NAN, 1.),
+        (f32::INFINITY, 1.),
+        (1., 0.),
+        (1., -1.),
+        (1., f32::NAN),
+        (1., f32::INFINITY),
+    ] {
+        let mut animator = LayoutAnimator::default();
+        let sizes = (CanvasSize::new(20., 20.), CanvasSize::new(80., 80.));
+        assert!(animator.animate_node(id, point(0., 0.), point(50., 50.)));
+        assert!(animator.animate_size(id, sizes.0, sizes.1));
+        animator.curve = LayoutMotionCurve::Spring {
+            response_secs,
+            damping_ratio,
+        };
+        assert!(!animator.animate_node(id, point(0., 0.), point(50., 50.)));
+        assert!(!animator.animate_size(id, sizes.0, sizes.1));
+        assert!(!animator.is_active());
+    }
+}
+
+#[test]
+fn instant_preset_allows_camera_override_and_snap_effects_are_delivered_once() {
+    for mode in 0..3 {
+        let (mut e, _, _, _) = scene();
+        let mut motion = MotionProfile::instant();
+        assert!(motion.is_instant());
+        motion.camera = ViewportTransition::SPRING;
+        assert!(!motion.is_instant() && motion.effective(true).is_instant());
+        e.set_motion_profile(motion);
+        e.set_zoom(SIZE, 1.5, Some(e.effective_motion().camera));
+        assert!(e.needs_tick());
+        let effects = match mode {
+            0 => e.set_motion_profile_with_effects(MotionProfile::instant()),
+            _ => {
+                if mode == 1 {
+                    e.set_motion_profile(MotionProfile::instant());
+                } else {
+                    e.set_reduce_motion(true);
+                }
+                let wake = e.pending_viewport_settle_wake().unwrap();
+                assert_eq!(wake.delay_secs, 0.);
+                e.on_viewport_settle_timer_elapsed_for(wake.generation)
+            }
+        };
+        assert!(
+            matches!(effects.viewport_settle, ViewportSettleAction::Settled(v) if v.viewport.zoom == 1.5)
+        );
+        assert_eq!(
+            effects
+                .events
+                .iter()
+                .filter(|event| matches!(event, CanvasEvent::ViewportChanged { .. }))
+                .count(),
+            1
+        );
+        assert!(e.drain_pending_events().is_empty() && !e.needs_tick());
+    }
+}
+
+#[test]
+fn ghost_cleanup_covers_ancestor_focus_restore_and_instant_unfold() {
+    for op in 0..4 {
+        let (mut e, mut s, a, b) = scene();
+        let saved = e.view().save_state();
+        e.set_view_collapsed(&s, a, Some(true));
+        tick(&mut e, &mut s, 0.04);
+        assert_eq!(frame(&mut e, &s).exiting_nodes.len(), 1);
+        match op {
+            0 => {
+                e.unfold_ancestors(&s, b);
+            }
+            1 => {
+                e.focus_node(&s, b, 1., None);
+            }
+            2 => {
+                e.restore_view_state(&s, saved);
+            }
+            _ => {
+                e.set_view_collapsed_with_animation(&s, a, Some(false), false);
+            }
+        }
+        let f = frame(&mut e, &s);
+        assert!(f.exiting_nodes.is_empty() && f.exiting_edges.is_empty());
+        assert!(f.foreground_nodes.iter().any(|n| n.id == b));
+        if op >= 2 {
+            assert!(!e.is_layout_animating());
+        }
+    }
+}
+
+#[test]
+fn centered_container_history_and_reveal_preserve_the_displayed_corner() {
+    let mut g: Graph = Graph::new();
+    let parent = g.add_node(
+        card(300., 250.)
+            .with_origin((0.5, 0.5))
+            .with_fixed_size(CanvasSize::new(400., 300.))
+            .with_is_container(true),
+    );
+    let child = g.add_node(card(140., 140.).with_container(parent));
+    let mut s = GraphStore::new(g);
+    let mut e = CanvasEngine::default();
+    let displayed = |e: &mut CanvasEngine, s: &GraphStore| {
+        let f = frame(e, s);
+        let n = f.foreground_nodes.iter().find(|n| n.id == parent).unwrap();
+        assert_eq!(n.screen_top_left, ViewPoint::new(100., 100.));
+        n.known_size
+    };
+    let expanded = displayed(&mut e, &s);
+    s.apply_changes(&[GraphChange::SetContainerCollapsed {
+        node: parent,
+        collapsed: true,
+    }])
+    .unwrap();
+    let header = displayed(&mut e, &s);
+    assert_ne!(header, expanded);
+    for (key_name, before, after) in [('z', header, expanded), ('y', expanded, header)] {
+        send(&mut e, &mut s, key(key_name));
+        assert_eq!(displayed(&mut e, &s), before);
+        tick(&mut e, &mut s, 0.04);
+        let partial = displayed(&mut e, &s);
+        assert_ne!(partial, before);
+        assert_ne!(partial, after);
+        if key_name == 'z' {
+            drain(&mut e, &mut s);
+            assert_eq!(displayed(&mut e, &s), after);
+        } else {
+            e.reveal_node(&s, child, RevealOptions::default(), None)
+                .unwrap();
+            assert_eq!(displayed(&mut e, &s), partial);
+            drain(&mut e, &mut s);
+            assert_eq!(displayed(&mut e, &s), expanded);
+        }
+    }
+}
+
+#[test]
+fn immediate_fit_can_be_delivered_without_an_input_and_only_once() {
+    let (mut e, mut s, _, _) = scene();
+    assert!(e.fit_view(&s, SIZE, 24., None));
+    let wake = e.pending_viewport_settle_wake().unwrap();
+    assert_eq!(wake.delay_secs, 0.);
+    assert!(!e.is_viewport_moving() && !e.needs_tick());
+    let hover = send(&mut e, &mut s, CanvasInput::PointerMove(pointer(40., 50.)));
+    assert_eq!(hover.viewport_settle, ViewportSettleAction::None);
+    // Optical work may tick before the host checks the wake.
+    assert_eq!(
+        tick(&mut e, &mut s, 0.01).viewport_settle,
+        ViewportSettleAction::None
+    );
+    assert_eq!(e.pending_viewport_settle_wake(), Some(wake));
+    let result = e.on_viewport_settle_timer_elapsed_for(wake.generation);
+    assert!(
+        matches!(result.viewport_settle,ViewportSettleAction::Settled(s) if s.viewport == e.viewport() && s.viewport_size == SIZE)
+    );
+    assert_eq!(e.pending_viewport_settle_wake(), None);
+    assert_eq!(
+        e.on_viewport_settle_timer_elapsed_for(wake.generation)
+            .viewport_settle,
+        ViewportSettleAction::None
+    );
+    assert_eq!(
+        tick(&mut e, &mut s, 0.01).viewport_settle,
+        ViewportSettleAction::None
+    );
+}

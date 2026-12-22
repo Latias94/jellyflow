@@ -1,6 +1,8 @@
 //! Framework-neutral two-phase scene planning, split at the adapter's geometry flush.
 
 mod a11y;
+mod debug;
+pub use debug::{DebugHitCircle, DebugLodBadge, DebugOverlayScene};
 mod chrome;
 mod edge_paint;
 mod frame;
@@ -50,5 +52,8 @@ fn viewport_rect(size: ViewSize) -> ViewRect {
     ViewRect::new(ViewPoint::default(), size)
 }
 
-pub use a11y::{format_canvas_a11y_label, format_node_a11y_label, format_selection_announcement};
+pub use a11y::{
+    format_canvas_a11y_label, format_node_a11y_label, format_node_item_a11y_label,
+    format_selection_announcement, format_selection_announcement_for,
+};
 pub use items::{EdgeCrossingGap, OffscreenIndicatorItem};

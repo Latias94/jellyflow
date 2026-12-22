@@ -62,6 +62,7 @@ pub(crate) struct DeferredEdges {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DeferredEdge {
+    pub fan: Option<[f32; 2]>,
     pub bounds: CanvasRect,
     pub route: std::sync::OnceLock<Option<Box<CachedEdgeRoute>>>,
 }

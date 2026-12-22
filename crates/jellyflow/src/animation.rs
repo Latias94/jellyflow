@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::geometry::{CanvasPoint, CanvasSize};
 use crate::ids::NodeId;
@@ -21,6 +21,7 @@ const MAX_SPRING_DURATION_SECS: f64 = 2.0;
 pub struct LayoutSnapshot {
     pub positions: FxHashMap<NodeId, CanvasPoint>,
     pub sizes: FxHashMap<NodeId, CanvasSize>,
+    pub collapsed_containers: FxHashSet<NodeId>,
     document_key: Option<crate::DocumentKey>,
 }
 
@@ -32,6 +33,7 @@ impl LayoutSnapshot {
         Self {
             positions,
             sizes,
+            collapsed_containers: Default::default(),
             document_key: None,
         }
     }
@@ -94,6 +96,12 @@ pub enum LayoutMotionCurve {
         damping_ratio: f32,
     },
     EaseOutCubic,
+}
+
+impl LayoutMotionCurve {
+    pub(crate) fn is_instant(self) -> bool {
+        matches!(self, Self::Spring { response_secs, damping_ratio } if !(response_secs.is_finite() && response_secs > 0.0 && damping_ratio.is_finite() && damping_ratio > 0.0))
+    }
 }
 
 impl Default for LayoutMotionCurve {
@@ -169,8 +177,8 @@ impl Motion {
                 if self.elapsed >= MAX_SPRING_DURATION_SECS {
                     return false;
                 }
-                let omega = std::f64::consts::TAU / f64::from(response_secs.max(0.02));
-                let damping = f64::from(damping_ratio.max(if size { 1.0 } else { 0.25 }));
+                let omega = std::f64::consts::TAU / f64::from(response_secs.clamp(0.01, 5.0));
+                let damping = f64::from(damping_ratio.clamp(0.15, 4.0));
                 let response = crate::motion::DampedSpringResponse::spring(dt, omega, damping);
                 for i in 0..2 {
                     let previous = self.current[i];
@@ -324,8 +332,14 @@ impl LayoutAnimator {
     ) -> LayoutSnapshot {
         let mut positions = FxHashMap::default();
         let mut sizes = FxHashMap::default();
+        let mut collapsed_containers = FxHashSet::default();
         source.for_each_node(&mut |node| {
             positions.insert(node.id, self.visual_pos(node.id, node.pos));
+            if view.map_or(node.container_collapsed, |v| {
+                v.is_container_collapsed(node.id)
+            }) {
+                collapsed_containers.insert(node.id);
+            }
             if let Some(sz) = view
                 .and_then(|v| v.node_rect(source, node.id).map(|rect| rect.size))
                 .or_else(|| node.sizing.explicit_size())
@@ -336,6 +350,7 @@ impl LayoutAnimator {
         LayoutSnapshot {
             positions,
             sizes,
+            collapsed_containers,
             document_key: Some(source.document_key()),
         }
     }
@@ -474,18 +489,18 @@ impl LayoutAnimator {
         from: CanvasSize,
         to: CanvasSize,
         curve: LayoutMotionCurve,
-    ) {
+    ) -> bool {
         let curve = match curve {
             LayoutMotionCurve::Spring {
                 response_secs,
                 damping_ratio,
-            } => LayoutMotionCurve::Spring {
+            } if damping_ratio.is_finite() && damping_ratio > 0.0 => LayoutMotionCurve::Spring {
                 response_secs,
                 damping_ratio: damping_ratio.max(1.0),
             },
-            LayoutMotionCurve::EaseOutCubic => curve,
+            _ => curve,
         };
-        self.retarget(
+        let active = self.retarget(
             id,
             [from.width, from.height],
             [to.width, to.height],
@@ -496,6 +511,7 @@ impl LayoutAnimator {
         if let Some(motion) = self.active_sizes.get_mut(&id) {
             motion.top_left_anchored = true;
         }
+        active
     }
 
     pub(crate) fn folding(&self, node: NodeId) -> bool {
@@ -543,7 +559,11 @@ impl LayoutAnimator {
         } else {
             &mut self.active
         };
-        if self.reduce_motion || !self.duration_secs.is_finite() || self.duration_secs <= 0.0 {
+        if self.reduce_motion
+            || !self.duration_secs.is_finite()
+            || self.duration_secs <= 0.0
+            || curve.is_instant()
+        {
             motions.remove(&node);
             return false;
         }

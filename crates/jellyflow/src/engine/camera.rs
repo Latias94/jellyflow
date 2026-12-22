@@ -532,19 +532,11 @@ impl CanvasEngine {
             return (RevealOutcome::Stale, CanvasEffects::default());
         }
         self.sync(source);
-        let mut changed = self.set_reveal_folds(
+        let changed = self.set_reveal_folds(
             source,
             plan.unfolded_ancestors.iter().map(|&id| (id, Some(false))),
-        );
-        changed |= self.view.set_container_fold_overrides_batch(
-            source,
             plan.unfolded_containers.iter().map(|&id| (id, Some(false))),
         );
-        if changed {
-            self.prune_transients(source);
-            self.finish_projection(source, Default::default());
-            self.drop_probe_dirty = true;
-        }
         let focus_changed = plan.exit_focus_root && self.project_focus_root(source, None);
         let mut effects = if plan.moved {
             self.move_viewport(plan.target_viewport, transition, ChangeOrigin::Programmatic)
@@ -661,25 +653,20 @@ impl CanvasEngine {
             .as_ref()
             .map(|_| self.view.selection().clone());
         self.sync(source);
-        let mut changed = self.set_reveal_folds(source, folds);
         let prior: FxHashMap<_, _> = restore
             .previous_container_fold_overrides
             .iter()
             .rev()
             .copied()
             .collect();
-        changed |= self.view.set_container_fold_overrides_batch(
+        let mut changed = self.set_reveal_folds(
             source,
+            folds,
             restore
                 .unfolded_containers
                 .iter()
                 .map(|&id| (id, prior.get(&id).copied().flatten())),
         );
-        if changed {
-            self.prune_transients(source);
-            self.finish_projection(source, Default::default());
-            self.drop_probe_dirty = true;
-        }
         let focus_changed = if let Some(Some(previous)) = restore.previous_focus_root
             && self.view.focus_root().is_none()
             && source.node(previous).is_some()
@@ -724,9 +711,38 @@ impl CanvasEngine {
         &mut self,
         source: &S,
         ancestors: impl IntoIterator<Item = (NodeId, Option<bool>)>,
+        containers: impl IntoIterator<Item = (NodeId, Option<bool>)>,
     ) -> bool {
-        let changed = self.view.set_fold_overrides_batch(source, ancestors);
+        let containers: Vec<_> = containers
+            .into_iter()
+            .map(|(id, value)| {
+                (
+                    id,
+                    value,
+                    self.view.is_container_collapsed(id),
+                    self.live_node_rect(id),
+                )
+            })
+            .collect();
+        let mut changed = self.view.set_fold_overrides_batch(source, ancestors);
+        changed |= self.view.set_container_fold_overrides_batch(
+            source,
+            containers.iter().map(|&(id, value, ..)| (id, value)),
+        );
         if changed {
+            for (id, _, before, display) in containers {
+                if before != self.view.is_container_collapsed(id)
+                    && let (Some(from), Some(to)) = (display, self.view.node_rect(source, id))
+                {
+                    self.layout_animator.animate_fold_size(
+                        id,
+                        from.size,
+                        to.size,
+                        self.effective_motion().container_fold,
+                    );
+                }
+            }
+            self.finish_projection(source, Default::default());
             self.prune_transients(source);
             self.drop_probe_dirty = true;
         }
@@ -1080,9 +1096,9 @@ impl CanvasEngine {
         let anchor = bounds
             .center()
             .and_then(|p| target.screen_point_for_canvas(p));
-        let mut effects =
+        let effects =
             self.navigate_anchored(target, anchor, transition, ChangeOrigin::Programmatic);
-        self.reconcile_viewport_motion(&mut effects, false);
+        self.reconcile_without_effects(effects);
         true
     }
 
@@ -1113,9 +1129,9 @@ impl CanvasEngine {
         let Some((target, anchor)) = self.fit_target(bounds, viewport_size, insets) else {
             return false;
         };
-        let mut effects =
+        let effects =
             self.navigate_anchored(target, Some(anchor), transition, ChangeOrigin::Programmatic);
-        self.reconcile_viewport_motion(&mut effects, false);
+        self.reconcile_without_effects(effects);
         true
     }
 
@@ -1192,7 +1208,7 @@ impl CanvasEngine {
     ) -> Vec<NodeId> {
         ancestors.retain(|&id| self.view.is_collapsed(id));
         if !ancestors.is_empty() {
-            self.set_reveal_folds(source, ancestors.iter().map(|&id| (id, Some(false))));
+            self.set_reveal_folds(source, ancestors.iter().map(|&id| (id, Some(false))), []);
             self.invalidate_frame();
         }
         ancestors
@@ -1275,11 +1291,11 @@ impl CanvasEngine {
         insets: ViewInsets,
         transition: Option<ViewportTransition>,
     ) -> bool {
-        let Some(mut effects) = self.center_effects(viewport_size, world, zoom, insets, transition)
+        let Some(effects) = self.center_effects(viewport_size, world, zoom, insets, transition)
         else {
             return false;
         };
-        self.reconcile_viewport_motion(&mut effects, false);
+        self.reconcile_without_effects(effects);
         true
     }
 
@@ -1324,9 +1340,9 @@ impl CanvasEngine {
         let Some(target) = self.anchored_zoom_from(base, center, zoom) else {
             return false;
         };
-        let mut effects =
+        let effects =
             self.move_anchored(target, Some(center), transition, ChangeOrigin::Programmatic);
-        self.reconcile_viewport_motion(&mut effects, false);
+        self.reconcile_without_effects(effects);
         true
     }
 
@@ -1676,13 +1692,13 @@ impl CanvasEngine {
             target = fallback;
         }
         self.set_viewport_size(viewport_size);
-        let mut effects = self.navigate_anchored(
+        let effects = self.navigate_anchored(
             target,
             Some(screen_center),
             transition,
             ChangeOrigin::Programmatic,
         );
-        self.reconcile_viewport_motion(&mut effects, false);
+        self.reconcile_without_effects(effects);
         true
     }
 }

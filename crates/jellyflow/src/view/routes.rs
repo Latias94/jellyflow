@@ -342,6 +342,8 @@ impl CanvasView {
         edge: EdgeId,
         rect: impl Fn(NodeId) -> Option<CanvasRect>,
     ) -> Option<[f32; 2]> {
+        #[cfg(test)]
+        SINGLE_FAN_QUERIES.set(SINGLE_FAN_QUERIES.get() + 1);
         self.fan_deltas(Default::default(), [edge], rect)
             .get(&edge)
             .copied()
@@ -1030,7 +1032,7 @@ impl CanvasView {
         self.max_edge_interaction_width
     }
 
-    pub(super) fn index_dirty_edges(&mut self) {
+    pub(crate) fn index_dirty_edges(&mut self) {
         if self.dirty_edges.pending.is_empty() && self.fan_out.pending.is_empty() {
             return;
         }
@@ -1460,4 +1462,46 @@ pub(super) fn edge_query_width(width: Option<f32>) -> f32 {
         .filter(|width| width.is_finite())
         .unwrap_or_default()
         .max(DEFAULT_EDGE_INTERACTION_WIDTH)
+}
+
+#[cfg(test)]
+thread_local! { static SINGLE_FAN_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[test]
+fn deferred_hub_cut_uses_one_batch_of_live_fan_ratios() {
+    use crate::{CanvasSize, Edge, Graph, InteractionPresentation, Node, SideAnchorFanOutPolicy};
+    let mut g: Graph = Graph::new();
+    let card = |x, y| {
+        Node::new("card", CanvasPoint::new(x, y), ()).with_fixed_size(CanvasSize::new(80., 60.))
+    };
+    let hub = g.add_node(card(0., 200.));
+    let mut live = InteractionPresentation::default();
+    for i in 0..128 {
+        let peer = g.add_node(card(600., i as f32 * 4.));
+        g.add_edge(Edge::between_nodes(hub, peer).with_route(crate::EdgeRoute::Straight));
+        live.node_visual_overrides
+            .insert(peer, CanvasPoint::new(600., (127 - i) as f32 * 4.));
+    }
+    let mut view = CanvasView::new();
+    view.set_side_anchor_fan_out(SideAnchorFanOutPolicy::balanced());
+    view.sync_graph(&g);
+    view.refresh_routes(&g);
+    let geometry = view.gesture_geometry(&g, live);
+    let deferred = geometry.edges.deferred.as_ref().unwrap();
+    assert_eq!(deferred.candidates.len(), 128);
+    assert!(
+        deferred
+            .candidates
+            .values()
+            .all(|item| item.fan.is_some() && item.route.get().is_none())
+    );
+    SINGLE_FAN_QUERIES.set(0);
+    let cut = view.live_edges_crossing_segment(
+        &g,
+        CanvasPoint::new(300., 0.),
+        CanvasPoint::new(300., 600.),
+        Some(&geometry.edges),
+    );
+    assert_eq!(cut.len(), 128);
+    assert_eq!(SINGLE_FAN_QUERIES.get(), 0);
 }
