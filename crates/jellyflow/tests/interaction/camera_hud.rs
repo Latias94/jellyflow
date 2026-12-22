@@ -1096,7 +1096,7 @@ fn flick_history_coalesces_frame_bursts_and_rejects_reversed_or_invalid_time() {
 }
 
 #[test]
-fn smooth_wheel_interrupts_fit_from_rendered_zoom_without_inheriting_velocity() {
+fn smooth_wheel_interrupts_fit_from_rendered_zoom_with_continuous_velocity() {
     let (mut store, _, _) = scene();
     let mut profile = CanvasProfile::default();
     profile.bindings.wheel_mode = WheelMode::Zoom;
@@ -1119,7 +1119,153 @@ fn smooth_wheel_interrupts_fit_from_rendered_zoom_without_inheriting_velocity() 
         &mut store,
         CanvasInput::Tick { dt_secs: 0.001 },
     );
-    assert!(engine.viewport().zoom < zoom);
+    assert!(engine.viewport().zoom > zoom);
+    let goal = engine.viewport_destination();
+    settle(&mut engine, &mut store);
+    assert_eq!(engine.viewport(), goal);
+}
+
+#[test]
+fn launch_floor_and_stop_speed_are_independent() {
+    let inertia = PanInertia::default()
+        .with_launch_speed(260.)
+        .with_stop_speed(12.);
+    let launch = |policy, speed| {
+        let mut animator = ViewportAnimator::default();
+        animator.start_coast(
+            ViewportTransform::default(),
+            ViewDelta::new(speed, 0.),
+            policy,
+            FREE,
+        );
+        animator
+    };
+    assert_eq!(PanInertia::default().launch_speed_px_per_sec, 180.);
+    assert_eq!(PanInertia::smooth().launch_speed_px_per_sec, 140.);
+    assert_eq!(PanInertia::crisp().launch_speed_px_per_sec, 200.);
+    for speed in [120., 260_f32.next_down()] {
+        assert!(!launch(inertia, speed).is_active());
+    }
+    assert!(launch(inertia, 260.).is_active());
+    assert!(launch(inertia.with_launch_speed(0.), 12.).is_active());
+    assert!(!launch(inertia.with_launch_speed(0.), 12_f32.next_down()).is_active());
+    for policy in [
+        inertia.with_launch_speed(f32::NAN),
+        inertia.with_launch_speed(-1.),
+        inertia.with_max_speed(259.),
+        inertia.with_stop_speed(0.),
+        inertia.with_decay_rate(f32::INFINITY),
+    ] {
+        let mut motion = jellyflow::MotionProfile::instant();
+        motion.pan_inertia = Some(policy);
+        assert!(motion.is_instant());
+        assert!(!launch(policy, 800.).is_active());
+    }
+    let mut animator = launch(inertia, 800.);
+    let dt = 0.005;
+    let mut last = 0.;
+    for step in 1..=120 {
+        let pos = animator.advance(dt, SIZE, FREE).unwrap().pan.x;
+        let speed = 800. * (-inertia.decay_rate * step as f32 * dt).exp();
+        assert!(((pos - last) / dt - speed).abs() < 0.03 * speed);
+        assert_eq!(animator.is_active(), speed >= 12.);
+        if !animator.is_active() {
+            assert!(speed > 11.);
+            return;
+        }
+        last = pos;
+    }
+    panic!("the coast did not settle");
+}
+
+#[test]
+fn smooth_wheel_brakes_a_flick_or_flight_without_reversing() {
+    for smoothing in [
+        ViewportTransition::spring(0.1, 1.),
+        ViewportTransition::FAST,
+    ] {
+        for (coast, capped) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (mut store, _, _) = scene();
+            let mut profile = CanvasProfile::default();
+            profile.bindings.wheel_mode = WheelMode::Zoom;
+            profile.motion.wheel_zoom_smoothing = Some(smoothing);
+            if capped {
+                profile.motion.pan_inertia = Some(PanInertia::default().with_decay_rate(80.));
+            }
+            let mut engine = CanvasEngine::new(profile);
+            frame(&mut engine, &store);
+            if coast {
+                assert!(flick(&mut engine, &mut store, 0.04).needs_tick);
+            } else {
+                let flight = if capped {
+                    ViewportTransition::seconds(0.06)
+                } else {
+                    ViewportTransition::SPRING
+                };
+                engine.pan_by(ViewDelta::new(400., 0.), Some(flight));
+            }
+            let tick = |engine: &mut CanvasEngine, store: &mut GraphStore, dt_secs| {
+                send(engine, store, CanvasInput::Tick { dt_secs });
+                engine.viewport().pan.x
+            };
+            let before = tick(&mut engine, &mut store, 0.025);
+            let start = tick(&mut engine, &mut store, 0.0001);
+            // The left edge isolates forward pan from the anchor's zoom translation.
+            assert!(send(&mut engine, &mut store, wheel(ViewPoint::new(0., 250.))).needs_tick);
+            let goal = engine.viewport_destination();
+            assert!(goal.zoom > 1. && goal.pan.x > start);
+            if !coast {
+                assert!(goal.pan.x <= 400.);
+                if capped {
+                    assert_eq!(goal.pan.x, 400.);
+                }
+            }
+            let mut last = tick(&mut engine, &mut store, 0.0001);
+            assert!(last > start && ((last - start) / (start - before) - 1.).abs() < 0.02);
+            for _ in 0..160 {
+                let x = tick(&mut engine, &mut store, 0.005);
+                assert!(x >= last && x <= goal.pan.x, "{last} -> {x}, goal {goal:?}");
+                last = x;
+                if !engine.needs_tick() {
+                    break;
+                }
+            }
+            assert!(!engine.is_viewport_moving());
+            assert_eq!(engine.viewport(), goal);
+        }
+    }
+}
+
+#[test]
+fn direct_zoom_cancels_coasting_without_carry() {
+    let anchor = ViewPoint::new(0., 120.);
+    let mut direct = WheelSample::new(
+        anchor,
+        ViewDelta::new(0., 40.),
+        ModifiersState::default(),
+        SIZE,
+    );
+    direct.pre_smoothed = true;
+    for input in [
+        CanvasInput::Pinch(PinchSample::new(anchor, 1.2, SIZE)),
+        CanvasInput::Wheel(direct),
+    ] {
+        let (mut store, _, _) = scene();
+        let mut profile = CanvasProfile::default();
+        profile.bindings.wheel_mode = WheelMode::Zoom;
+        let mut engine = CanvasEngine::new(profile);
+        assert!(flick(&mut engine, &mut store, 0.04).needs_tick);
+        let before = engine.viewport();
+        let effects = send(&mut engine, &mut store, input);
+        assert!(effects.consumed && !effects.needs_tick);
+        assert_eq!(engine.viewport().pan.x, before.pan.x);
+        assert!(engine.viewport().zoom > before.zoom);
+        assert!(!engine.is_camera_active());
+        let snapped = engine.viewport();
+        engine.on_viewport_settle_timer_elapsed();
+        assert!(!engine.is_viewport_moving());
+        assert_eq!(engine.viewport(), snapped);
+    }
 }
 
 #[test]

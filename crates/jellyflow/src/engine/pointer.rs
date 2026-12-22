@@ -177,7 +177,7 @@ impl CanvasEngine {
             && tool == ToolMode::Custom
             && self.external_text_editing
             && !is_pan
-            && hit != HitTarget::MiniMap
+            && !matches!(hit, HitTarget::MiniMap | HitTarget::OffscreenIndicator(_))
         {
             return CanvasEffects::default();
         }
@@ -189,6 +189,15 @@ impl CanvasEngine {
         let mut effects = if primary && hit == HitTarget::MiniMap {
             self.clicks.clear();
             self.start_minimap(target, sample, ctx.minimap_rect)
+        } else if primary && matches!(hit, HitTarget::OffscreenIndicator(_)) {
+            self.clicks
+                .begin(hit, part, sample, profile.gestures.canvas_drag_threshold_px);
+            self.pointer = Some(HeldPointer::Click {
+                part,
+                start: sample.view_pos,
+                mode: selection,
+            });
+            CanvasEffects::default()
         } else if right_cut || (primary && tool == ToolMode::Cut && !is_pan) {
             self.cancel_gesture();
             self.controller.on_canvas_pointer_down(
@@ -553,9 +562,7 @@ impl CanvasEngine {
                 )));
             return effects;
         }
-        if self.tool_mode() != ToolMode::Custom {
-            self.clicks.moved(sample);
-        }
+        self.clicks.moved(sample);
         if self.awaiting_drop_label(target) {
             return CanvasEffects {
                 consumed: true,
@@ -686,6 +693,7 @@ impl CanvasEngine {
                         HitTarget::Overlay(_)
                             | HitTarget::Occluder
                             | HitTarget::MiniMap
+                            | HitTarget::OffscreenIndicator(_)
                             | HitTarget::NodeAdornment(..)
                     )
                     && rect.contains_point(sample.view_pos);
@@ -773,6 +781,22 @@ impl CanvasEngine {
             None
         };
         if let (Some((_, _, double)), HeldPointer::Click { mode, .. }) = (click, pointer) {
+            if let HitTarget::OffscreenIndicator(representative) = hit
+                && let Some(item) = self.hit_plan.as_ref().and_then(|plan| {
+                    plan.offscreen_indicators()
+                        .iter()
+                        .find(|item| item.representative == representative)
+                })
+            {
+                effects.events.push(CanvasEvent::OffscreenIndicatorClicked {
+                    representative,
+                    count: item.count,
+                    includes_selected: item.includes_selected,
+                });
+                let options =
+                    crate::FocusOptions::default().with_transition(self.effective_motion().camera);
+                effects.merge(self.focus_node_with(target, representative, options));
+            }
             if let HitTarget::Edge(edge) = hit {
                 effects = self.select_edge(target, edge, sample, mode);
             }

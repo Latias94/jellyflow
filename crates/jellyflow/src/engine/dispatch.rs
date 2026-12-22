@@ -380,6 +380,12 @@ impl CanvasEngine {
         owner == CameraGestureOwner::Canvas
     }
 
+    /// Abandon the active gesture and release pointer capture without changing tools or focus.
+    pub fn cancel_active_gesture(&mut self) -> CanvasEffects {
+        let effects = self.cancel_gesture();
+        self.finish_effects(effects)
+    }
+
     pub(super) fn cancel_gesture(&mut self) -> CanvasEffects {
         self.awaiting_drop_label_publish = false;
         self.camera_owners.clear();
@@ -499,6 +505,7 @@ impl CanvasEngine {
                     crate::HitTarget::Overlay(_)
                         | crate::HitTarget::Occluder
                         | crate::HitTarget::MiniMap
+                        | crate::HitTarget::OffscreenIndicator(_)
                 )
             })
             && self.last_sample.is_none_or(|(sample, minimap)| {

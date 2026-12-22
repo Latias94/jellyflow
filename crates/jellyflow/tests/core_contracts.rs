@@ -51,3 +51,6 @@ mod v016_readability;
 
 #[path = "core_contracts/v016_nav_resize.rs"]
 mod v016_nav_resize;
+
+#[path = "core_contracts/v017_camera.rs"]
+mod v017_camera;

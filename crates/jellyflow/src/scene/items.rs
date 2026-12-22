@@ -379,6 +379,8 @@ impl EdgeCrossingGap {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct OffscreenIndicatorItem {
+    /// Canonical paint and hit bounds in logical pixels.
+    pub screen_rect: ViewRect,
     pub screen_pos: ViewPoint,
     pub direction: ViewPoint,
     pub count: usize,

@@ -196,7 +196,10 @@ impl MotionProfile {
                 !positive(pan.decay_rate)
                     || !positive(pan.stop_speed_px_per_sec)
                     || !positive(pan.max_speed_px_per_sec)
-                    || pan.max_speed_px_per_sec < pan.stop_speed_px_per_sec
+                    || !pan.launch_speed_px_per_sec.is_finite()
+                    || pan.launch_speed_px_per_sec < 0.0
+                    || pan.max_speed_px_per_sec
+                        < pan.launch_speed_px_per_sec.max(pan.stop_speed_px_per_sec)
             })
             && self.layout.is_instant()
             && self.preview.is_instant()

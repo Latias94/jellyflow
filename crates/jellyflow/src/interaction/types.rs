@@ -535,6 +535,11 @@ pub enum CanvasEvent {
         canvas_pos: CanvasPoint,
         modifiers: crate::ModifiersState,
     },
+    OffscreenIndicatorClicked {
+        representative: NodeId,
+        count: usize,
+        includes_selected: bool,
+    },
     NodeAdornmentClicked {
         node: NodeId,
         slot: u32,
