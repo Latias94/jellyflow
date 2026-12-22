@@ -163,7 +163,7 @@ impl MiniMapPaintContext {
     }
 }
 
-pub(crate) type MiniMapOverlayPainter<S> = dyn Fn(&S, &MiniMapPaintContext, &mut Window);
+pub type MiniMapOverlayPainter<S> = dyn Fn(&S, &MiniMapPaintContext, &mut Window);
 
 pub(crate) fn local_rect(origin: Point<Pixels>, rect: Bounds<Pixels>) -> ViewRect {
     ViewRect::new(
@@ -246,6 +246,12 @@ pub struct NodeRenderContext {
     /// `true` while the camera is actively panning, animating, or inside a brief wheel/pinch/resize
     /// settle window so heavy cards can defer high-res thumbnails or expensive relayouts.
     pub is_viewport_moving: bool,
+    pub is_camera_active: bool,
+    pub is_viewport_settling: bool,
+    pub can_drag: bool,
+    pub can_resize: bool,
+    pub is_locked: bool,
+    pub(crate) skip_ports: bool,
     is_zooming: bool,
     is_panning: bool,
     settled_zoom: f32,
@@ -328,6 +334,12 @@ impl NodeRenderContext {
         let active_connection = presentation.connection_preview.clone();
         Self {
             accessible_label: None,
+            is_camera_active: presentation.is_camera_active,
+            is_viewport_settling: presentation.is_viewport_settling,
+            can_drag: item.can_drag,
+            can_resize: item.can_resize,
+            is_locked: item.locked,
+            skip_ports: false,
             item,
             zoom: viewport.zoom,
             viewport,
@@ -478,8 +490,34 @@ impl NodeRenderContext {
         self.item.has_branch_children
     }
 
-    /// Returns `true` if the active policy prevents dragging this node.
+    /// Whether the current interaction policy allows this card to be dragged.
     #[must_use]
+    pub const fn can_drag(&self) -> bool {
+        self.can_drag
+    }
+
+    #[must_use]
+    pub const fn can_resize(&self) -> bool {
+        self.can_resize
+    }
+
+    #[must_use]
+    pub const fn is_camera_active(&self) -> bool {
+        self.is_camera_active
+    }
+
+    #[must_use]
+    pub const fn is_viewport_settling(&self) -> bool {
+        self.is_viewport_settling
+    }
+
+    /// Keep the last measured ports while asynchronous content is unavailable.
+    pub fn skip_port_measurement(&mut self) {
+        self.skip_ports = true;
+    }
+
+    #[must_use]
+    /// Authored lock state, independent of the current drag and resize policy.
     pub const fn is_locked(&self) -> bool {
         self.item.locked
     }
@@ -1220,6 +1258,7 @@ where
 /// on 5,000+ node graphs.
 #[derive(Debug)]
 pub struct NodeViewCache<V: 'static> {
+    document: Option<jellyflow::DocumentKey>,
     capacity: usize,
     entries: FxHashMap<NodeId, Entity<V>>,
     lru: VecDeque<NodeId>,
@@ -1227,9 +1266,19 @@ pub struct NodeViewCache<V: 'static> {
 }
 
 impl<V: 'static> NodeViewCache<V> {
+    /// Bind the cache before looking up a draft. Reloads invalidate pinned views too.
+    pub fn sync_document(&mut self, document: jellyflow::DocumentKey) {
+        if self.document.replace(document) != Some(document) {
+            self.entries.clear();
+            self.lru.clear();
+            self.pinned.clear();
+        }
+    }
+
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
+            document: None,
             capacity: capacity.max(16),
             entries: FxHashMap::default(),
             lru: VecDeque::new(),

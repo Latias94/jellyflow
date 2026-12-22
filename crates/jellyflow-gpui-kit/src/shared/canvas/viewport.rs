@@ -109,10 +109,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sync_document(cx);
-        self.sync_reduce_motion(cx);
-        let effects = self.engine.borrow_mut().navigate_to(target, transition);
-        self.apply_effects(effects, window, cx);
+        self.update_effects(Some(window), cx, |engine, _| {
+            engine.navigate_to(target, transition)
+        });
     }
 
     /// Offsets the camera destination by a delta in logical view pixels.
@@ -123,10 +122,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sync_document(cx);
-        self.sync_reduce_motion(cx);
-        let effects = self.engine.borrow_mut().pan_by(delta, transition);
-        self.apply_effects(effects, window, cx);
+        self.update_effects(Some(window), cx, |engine, _| {
+            engine.pan_by(delta, transition)
+        });
     }
 
     pub fn navigate_back(
@@ -135,9 +133,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sync_reduce_motion(cx);
-        let effects = self.engine.borrow_mut().navigate_back(transition);
-        self.apply_effects(effects, window, cx);
+        self.update_effects(Some(window), cx, |engine, _| {
+            engine.navigate_back(transition)
+        });
     }
 
     pub fn navigate_forward(
@@ -146,18 +144,16 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sync_reduce_motion(cx);
-        let effects = self.engine.borrow_mut().navigate_forward(transition);
-        self.apply_effects(effects, window, cx);
+        self.update_effects(Some(window), cx, |engine, _| {
+            engine.navigate_forward(transition)
+        });
     }
 
     pub fn save_bookmark(&mut self, name: impl Into<String>, cx: &mut Context<Self>) {
-        self.sync_document(cx);
-        let mut engine = self.engine.borrow_mut();
-        engine.sync(self.source.read(cx));
-        engine.save_bookmark(name);
-        drop(engine);
-        cx.notify();
+        self.with_engine_mut(cx, |engine, source| {
+            engine.sync(source);
+            engine.save_bookmark(name);
+        });
     }
 
     /// Borrows the engine until the returned guard is dropped.
@@ -173,12 +169,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub fn remove_bookmark(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
-        self.sync_document(cx);
-        let removed = self.engine.borrow_mut().remove_bookmark(name);
-        if removed {
-            cx.notify();
-        }
-        removed
+        self.with_engine_mut(cx, |engine, _| engine.remove_bookmark(name))
     }
 
     pub fn goto_bookmark(
@@ -188,28 +179,175 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.sync_reduce_motion(cx);
-        self.sync_document(cx);
-        let source = self.source.read(cx);
-        // Preserve the adapter's false result for a deleted focus root.
-        if self
-            .engine
-            .borrow()
-            .bookmark(name)
-            .and_then(|b| b.focus_root)
-            .is_some_and(|root| source.node(root).is_none())
-        {
-            return false;
+        self.mutate_engine(Some(window), cx, |canvas, engine, cx| {
+            let source = canvas.source.read(cx);
+            engine.sync(source);
+            let effects = engine
+                .bookmark(name)
+                .filter(|b| b.focus_root.is_none_or(|root| source.node(root).is_some()))
+                .cloned()
+                .map(|b| engine.restore_bookmark(source, &b, transition));
+            (effects.is_some(), effects)
+        })
+    }
+
+    #[must_use]
+    pub fn bookmark_cloned(&self, name: &str) -> Option<ViewportBookmark> {
+        self.engine().bookmark(name).cloned()
+    }
+
+    #[must_use]
+    pub fn bookmarks_snapshot(&self) -> Vec<ViewportBookmark> {
+        self.engine().bookmarks().to_vec()
+    }
+
+    #[must_use]
+    pub fn capture_bookmark(&self, name: impl Into<String>) -> Option<ViewportBookmark> {
+        Some(self.engine.try_borrow().ok()?.capture_bookmark(name))
+    }
+
+    pub fn restore_bookmark(
+        &mut self,
+        bookmark: &ViewportBookmark,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.mutate_engine(Some(window), cx, |canvas, engine, cx| {
+            let source = canvas.source.read(cx);
+            let valid = bookmark
+                .focus_root
+                .is_none_or(|id| source.node(id).is_some())
+                && bookmark.viewport.zoom.is_finite()
+                && bookmark.viewport.zoom > 0.
+                && bookmark.viewport.pan.is_finite();
+            (
+                valid,
+                valid.then(|| engine.restore_bookmark(source, bookmark, transition)),
+            )
+        })
+    }
+
+    #[must_use]
+    pub fn visible_canvas_rect(&self) -> Option<CanvasRect> {
+        self.engine().visible_canvas_rect(self.viewport_size())
+    }
+
+    #[must_use]
+    pub fn safe_canvas_rect(&self) -> Option<CanvasRect> {
+        self.engine().safe_canvas_rect(self.viewport_size())
+    }
+
+    #[must_use]
+    pub fn node_screen_bounds(&self, node: NodeId, cx: &App) -> Option<Bounds<Pixels>> {
+        self.canvas_rect_to_window(self.engine().presented_rect(self.source.read(cx), node)?)
+    }
+
+    #[must_use]
+    pub fn save_view_state(&self) -> Option<jellyflow::ViewState> {
+        Some(self.engine.try_borrow().ok()?.save_view_state())
+    }
+
+    pub fn try_restore_view_state(
+        &mut self,
+        state: &jellyflow::ViewState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), jellyflow::ViewStateMismatch> {
+        let result = self.mutate_engine(Some(window), cx, |canvas, engine, cx| {
+            match engine.try_restore_view_state(canvas.source.read(cx), state) {
+                Ok(effects) => (Ok(()), Some(effects)),
+                Err(e) => (Err(e), None),
+            }
+        });
+        if result.is_ok() {
+            self.reset_input_streams();
+            self.capture_focus = None;
         }
-        let Some(effects) = self
-            .engine
-            .borrow_mut()
-            .goto_bookmark(source, name, transition)
-        else {
-            return false;
-        };
-        self.apply_effects(effects, window, cx);
-        true
+        result
+    }
+
+    pub fn zoom_at(
+        &mut self,
+        anchor: Point<Pixels>,
+        zoom: f32,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let anchor = self.window_to_view(anchor);
+        self.move_camera(window, cx, |engine, _, size| {
+            engine.zoom_at(size, anchor, zoom, transition)
+        })
+    }
+
+    pub fn focus_node_with(
+        &mut self,
+        node: NodeId,
+        options: jellyflow::FocusOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_effects(Some(window), cx, |engine, source| {
+            engine.focus_node_with(source, node, options)
+        });
+    }
+
+    pub fn fit_subtree(
+        &mut self,
+        root: NodeId,
+        max_depth: Option<usize>,
+        min_zoom: Option<f32>,
+        transition: Option<ViewportTransition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_effects(Some(window), cx, |engine, source| {
+            engine.fit_subtree(source, root, max_depth, min_zoom, transition)
+        });
+    }
+
+    pub fn settle_animations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_effects(Some(window), cx, |engine, _| engine.settle_animations());
+    }
+
+    pub fn cancel_active_gesture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_input_streams();
+        self.update_effects(Some(window), cx, |engine, _| engine.cancel_active_gesture());
+    }
+
+    pub fn set_view_collapsed_to_depth(
+        &mut self,
+        max_depth: usize,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_effects(Some(window), cx, |engine, source| {
+            engine.set_view_collapsed_to_depth(source, max_depth, animate)
+        });
+    }
+
+    pub fn expand_all_view_folds(
+        &mut self,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_effects(Some(window), cx, |engine, source| {
+            engine.expand_all_view_folds(source, animate)
+        });
+    }
+
+    pub fn clear_view_fold_overrides(
+        &mut self,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_effects(Some(window), cx, |engine, source| {
+            engine.clear_view_fold_overrides(source, animate)
+        });
     }
 
     /// Canvas-local logical pixels occupied by the current minimap.
@@ -354,11 +492,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     /// Updates the safe area while preserving gestures and camera motion.
     pub fn set_safe_insets(&mut self, insets: ViewInsets, cx: &mut Context<Self>) {
-        if self.engine.borrow_mut().set_safe_insets(insets) {
-            self.reconcile_viewport_settle(cx);
-            // Render rechecks needs_visual_frame against the new auto-pan band before painting.
-            cx.notify();
-        }
+        self.with_engine_mut(cx, |engine, _| engine.set_safe_insets(insets));
     }
 
     /// Includes host-painted world content in fitting and in the minimap projection.
@@ -367,13 +501,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         bounds: Option<CanvasRect>,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.sync_document(cx);
-        let changed = self.engine.borrow_mut().set_extra_content_bounds(bounds);
-        if changed {
-            cx.notify();
-        }
-        self.publish_pending_events(cx);
-        changed
+        self.with_engine_mut(cx, |engine, _| engine.set_extra_content_bounds(bounds))
     }
 
     #[must_use]
@@ -388,10 +516,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     /// Replaces the host HUD hit regions in canvas-local logical pixels.
     pub fn set_occluders(&mut self, rects: Vec<ViewRect>, cx: &mut Context<Self>) {
-        if self.engine.borrow().occluders() != rects {
-            self.engine.borrow_mut().set_occluders(rects);
-            self.reconcile_viewport_settle(cx);
-            cx.notify();
+        if self.engine().occluders() != rects {
+            self.with_engine_mut(cx, |engine, _| engine.set_occluders(rects));
         }
     }
 
@@ -641,7 +767,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<RevealPlan> {
-        self.update_reveal_in_window(window, cx, |engine, source| {
+        self.update_reveal(Some(window), cx, |engine, source| {
             engine.reveal_node(source, node, options, transition)
         })
     }
@@ -666,11 +792,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         options: RevealOptions,
         cx: &mut Context<Self>,
     ) -> Option<RevealPlan> {
-        self.sync_reduce_motion(cx);
-        let source = self.source.read(cx);
-        let mut engine = self.engine.borrow_mut();
-        engine.sync(source);
-        engine.plan_reveal(source, target, self.viewport_size(), options)
+        let size = self.viewport_size();
+        self.with_engine_mut(cx, |engine, source| {
+            engine.sync(source);
+            engine.plan_reveal(source, target, size, options)
+        })
     }
 
     /// Applies a saved plan only if its document, geometry and camera are still current.
@@ -680,16 +806,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         transition: Option<ViewportTransition>,
         cx: &mut Context<Self>,
     ) -> RevealOutcome {
-        self.sync_reduce_motion(cx);
-        let (outcome, effects) =
-            self.engine
-                .borrow_mut()
-                .apply_reveal_checked(self.source.read(cx), plan, transition);
-        if outcome != RevealOutcome::Stale {
-            self.publish_effects(effects, cx);
-            cx.notify();
-        }
-        outcome
+        self.mutate_engine(None, cx, |canvas, engine, cx| {
+            let (outcome, effects) =
+                engine.apply_reveal_checked(canvas.source.read(cx), plan, transition);
+            (outcome, Some(effects))
+        })
     }
 
     /// Restores the camera, folds and focus root recorded by a reveal.
@@ -699,15 +820,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         transition: Option<ViewportTransition>,
         cx: &mut Context<Self>,
     ) {
-        self.sync_reduce_motion(cx);
-        let effects = {
-            let source = self.source.read(cx);
-            let mut engine = self.engine.borrow_mut();
-            engine.sync(source);
+        self.update_effects(None, cx, |engine, source| {
             engine.restore_reveal(source, restore, transition)
-        };
-        self.publish_effects(effects, cx);
-        cx.notify();
+        });
     }
 
     /// Restores a reveal and starts any return transition in the current window.
@@ -718,7 +833,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.update_reveal_in_window(window, cx, |engine, source| {
+        self.update_reveal(Some(window), cx, |engine, source| {
             Some(((), engine.restore_reveal(source, restore, transition)))
         });
     }
@@ -732,17 +847,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         transition: Option<ViewportTransition>,
         cx: &mut Context<Self>,
     ) -> Option<RevealPlan> {
-        self.sync_document(cx);
-        self.sync_reduce_motion(cx);
-        let (plan, effects) = self.engine.borrow_mut().begin_peek_reveal(
-            self.source.read(cx),
-            target,
-            options,
-            transition,
-        )?;
-        self.publish_effects(effects, cx);
-        cx.notify();
-        Some(plan)
+        self.update_reveal(None, cx, |engine, source| {
+            engine.begin_peek_reveal(source, target, options, transition)
+        })
     }
 
     /// Begins a peek and starts any camera transition in the current window.
@@ -754,7 +861,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<RevealPlan> {
-        self.update_reveal_in_window(window, cx, |engine, source| {
+        self.update_reveal(Some(window), cx, |engine, source| {
             engine.begin_peek_reveal(source, target, options, transition)
         })
     }
@@ -765,16 +872,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         transition: Option<ViewportTransition>,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.sync_document(cx);
-        self.sync_reduce_motion(cx);
-        let effects = self
-            .engine
-            .borrow_mut()
-            .end_peek_reveal(self.source.read(cx), transition);
-        let Some(effects) = effects else { return false };
-        self.publish_effects(effects, cx);
-        cx.notify();
-        true
+        self.update_reveal(None, cx, |engine, source| {
+            engine
+                .end_peek_reveal(source, transition)
+                .map(|effects| ((), effects))
+        })
+        .is_some()
     }
 
     /// Ends a peek and schedules any return transition in the current window.
@@ -784,7 +887,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.update_reveal_in_window(window, cx, |engine, source| {
+        self.update_reveal(Some(window), cx, |engine, source| {
             engine
                 .end_peek_reveal(source, transition)
                 .map(|effects| ((), effects))
@@ -792,31 +895,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         .is_some()
     }
 
-    fn update_reveal_in_window<R>(
+    fn update_reveal<R>(
         &mut self,
-        window: &mut Window,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut CanvasEngine, &S) -> Option<(R, CanvasEffects)>,
     ) -> Option<R> {
-        self.sync_document(cx);
-        self.sync_reduce_motion(cx);
-        self.publish_pending_events(cx);
-        let (result, effects) = {
-            let mut engine = self.engine.borrow_mut();
-            update(&mut engine, self.source.read(cx))?
-        };
-        self.apply_effects(effects, window, cx);
-        cx.notify();
-        Some(result)
+        self.mutate_engine(window, cx, |canvas, engine, cx| {
+            update(engine, canvas.source.read(cx)).unzip()
+        })
     }
 
     /// Keep the destination and transfer the return point to the host's navigation stack.
     pub fn commit_peek_reveal(&mut self, cx: &mut Context<Self>) -> Option<RevealRestore> {
-        self.sync_document(cx);
-        self.sync_reduce_motion(cx);
-        let restore = self.engine.borrow_mut().commit_peek_reveal()?;
-        cx.notify();
-        Some(restore)
+        self.with_engine_mut(cx, |engine, _| engine.commit_peek_reveal())
     }
 
     /// Remains true after the camera settles until the peek ends or is committed.
@@ -827,13 +919,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     /// Start a camera scrub that can be recorded as a single navigation.
     pub fn begin_camera_preview(&mut self, cx: &mut Context<Self>) -> bool {
-        self.sync_document(cx);
-        let started = self.engine.borrow_mut().begin_camera_preview();
-        if started {
-            self.reconcile_viewport_settle(cx);
-            cx.notify();
-        }
-        started
+        self.with_engine_mut(cx, |engine, _| engine.begin_camera_preview())
     }
 
     #[must_use]
@@ -847,9 +933,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sync_document(cx);
-        let effects = self.engine.borrow_mut().preview_viewport(target);
-        self.apply_effects(effects, window, cx);
+        self.update_effects(Some(window), cx, |engine, _| {
+            engine.preview_viewport(target)
+        });
     }
 
     pub fn commit_camera_preview(
@@ -858,11 +944,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sync_document(cx);
-        self.sync_reduce_motion(cx);
-        let effects = self.engine.borrow_mut().commit_camera_preview(transition);
-        self.apply_effects(effects, window, cx);
-        cx.notify();
+        self.update_effects(Some(window), cx, |engine, _| {
+            engine.commit_camera_preview(transition)
+        });
     }
 
     pub fn cancel_camera_preview(
@@ -871,11 +955,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sync_document(cx);
-        self.sync_reduce_motion(cx);
-        let effects = self.engine.borrow_mut().cancel_camera_preview(transition);
-        self.apply_effects(effects, window, cx);
-        cx.notify();
+        self.update_effects(Some(window), cx, |engine, _| {
+            engine.cancel_camera_preview(transition)
+        });
     }
 
     /// Rebuild transient state while retaining the current document's view.
@@ -884,22 +966,18 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         profile: jellyflow::CanvasProfile,
         cx: &mut Context<Self>,
     ) {
-        self.sync_document(cx);
         self.reset_input_streams();
         self.capture_focus = None;
         self.cursor = jellyflow::CursorHint::Default;
         let before = self.viewport();
-        {
-            let mut engine = self.engine.borrow_mut();
+        let delay = self.viewport_settle_delay.as_secs_f32();
+        self.with_engine_mut(cx, |engine, source| {
             engine.reset_profile_preserving_view(profile);
-            engine.set_viewport_settle_delay_secs(self.viewport_settle_delay.as_secs_f32());
-            engine.sync(self.source.read(cx));
-        }
+            engine.set_viewport_settle_delay_secs(delay);
+            engine.sync(source);
+        });
         self.sync_minimap();
-        self.publish_pending_events(cx);
         self.publish_camera_change(before, cx);
-        self.sync_reduce_motion(cx);
-        cx.notify();
     }
 
     /// Keeps translated world content at its previous screen position.
@@ -907,8 +985,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         if !world_delta.is_finite() || world_delta == CanvasPoint::default() {
             return;
         }
-        let effects = self.engine.borrow_mut().compensate_world_shift(world_delta);
-        self.publish_effects(effects, cx);
+        self.update_effects(None, cx, |engine, _| {
+            engine.compensate_world_shift(world_delta)
+        });
     }
 
     /// Overrides one node's presentation tier, returning whether the override changed.
@@ -918,17 +997,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         lod: Option<NodeLod>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let changed = self.engine.borrow_mut().set_node_lod_override(node, lod);
-        if changed {
-            cx.notify();
-        }
-        changed
+        self.with_engine_mut(cx, |engine, _| engine.set_node_lod_override(node, lod))
     }
 
     /// Returns all nodes to the scene's normal level-of-detail policy.
     pub fn clear_node_lod_overrides(&mut self, cx: &mut Context<Self>) {
-        self.engine.borrow_mut().clear_node_lod_overrides();
-        cx.notify();
+        self.with_engine_mut(cx, |engine, _| engine.clear_node_lod_overrides());
     }
 
     /// Reveals folded ancestors and centers the card in the viewport.
@@ -940,26 +1014,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sync_reduce_motion(cx);
-        self.sync_document(cx);
-        let source = self.source.read(cx);
-        if source.node(node).is_none() {
-            return;
-        }
-        let effects = self
-            .engine
-            .borrow_mut()
-            .focus_node(source, node, 0.65, transition);
-        self.apply_effects(effects, window, cx);
-        if select
-            && self
-                .engine
-                .borrow()
-                .view()
-                .is_node_effectively_visible(node)
-        {
-            self.select_node(Some(node), cx);
-        }
+        self.focus_node_with(
+            node,
+            jellyflow::FocusOptions::default()
+                .with_select(select)
+                .with_transition(transition),
+            window,
+            cx,
+        );
     }
 
     pub fn toggle_view_collapsed(
@@ -1097,13 +1159,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut CanvasEngine, &S) -> bool,
     ) -> bool {
-        self.sync_document(cx);
-        let changed = update(&mut self.engine.borrow_mut(), self.source.read(cx));
-        self.publish_pending_events(cx);
-        if changed {
-            cx.notify();
-        }
-        changed
+        self.with_engine_mut(cx, update)
     }
 
     pub fn set_focus_root(
@@ -1113,13 +1169,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sync_reduce_motion(cx);
-        let source = self.source.read(cx);
-        if root.is_some_and(|node| source.node(node).is_none()) {
+        if root.is_some_and(|node| self.source.read(cx).node(node).is_none()) {
             return;
         }
-        let changed = self.engine.borrow_mut().set_focus_root(source, root);
-        self.publish_pending_events(cx);
+        let changed = self.with_engine_mut_and_tick(window, cx, |engine, source| {
+            engine.set_focus_root(source, root)
+        });
         if changed {
             self.capture_focus = None;
             self.reset_input_streams();
@@ -1141,7 +1196,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     pub(super) fn sync_reduce_motion(&mut self, cx: &mut Context<Self>) {
         let reduce_motion = cx.reduce_motion();
-        if self.engine.borrow().reduce_motion() != reduce_motion {
+        if self.engine.borrow().system_reduce_motion() != reduce_motion {
             let effects = self
                 .engine
                 .borrow_mut()
@@ -1156,18 +1211,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut CanvasEngine, &S, ViewSize) -> bool,
     ) -> bool {
-        self.sync_document(cx);
         let size = self.viewport_size();
-        let (changed, before) = self.with_engine_mut(cx, |engine, source| {
+        let (changed, before) = self.with_engine_mut_and_tick(window, cx, |engine, source| {
             let before = engine.viewport();
             (update(engine, source, size), before)
         });
-        self.publish_pending_events(cx);
         self.publish_camera_change(before, cx);
-        if changed {
-            self.ensure_tick_scheduled(window, cx);
-            cx.notify();
-        }
         changed
     }
 

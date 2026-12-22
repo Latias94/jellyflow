@@ -261,6 +261,8 @@ impl Default for CanvasTheme {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct CanvasAppearance {
+    pub lock_simplified_lod_size: bool,
+    pub ui_scale: Option<f32>,
     pub theme: CanvasTheme,
     /// Overrides the legacy grid settings when provided.
     pub background: Option<CanvasBackground>,
@@ -289,6 +291,8 @@ impl Default for CanvasAppearance {
     fn default() -> Self {
         Self {
             theme: CanvasTheme::default(),
+            lock_simplified_lod_size: true,
+            ui_scale: None,
             background: None,
             chrome: CanvasChromeStyle::default(),
             minimap_style: MiniMapStyle::default(),
@@ -304,6 +308,24 @@ impl Default for CanvasAppearance {
 }
 
 impl CanvasAppearance {
+    #[must_use]
+    pub const fn with_lock_simplified_lod_size(mut self, lock: bool) -> Self {
+        self.lock_simplified_lod_size = lock;
+        self
+    }
+
+    #[must_use]
+    pub fn with_ui_scale(mut self, scale: impl Into<Option<f32>>) -> Self {
+        self.ui_scale = scale.into();
+        self
+    }
+
+    pub(super) fn resolved_ui_scale(&self, window: &crate::backend::Window) -> f32 {
+        self.ui_scale
+            .filter(|s| s.is_finite() && *s > 0.)
+            .unwrap_or_else(|| (window.rem_size().as_f32() / 16.).clamp(0.75, 2.5))
+    }
+
     #[must_use]
     pub const fn with_min_hit_size(mut self, size: ViewSize) -> Self {
         self.min_hit_size = size;

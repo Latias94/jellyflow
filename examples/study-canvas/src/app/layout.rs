@@ -7,32 +7,29 @@ impl StudyCanvasWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.canvas.update(cx, |canvas, cx| {
-            let mut engine = canvas.engine_mut();
-            engine.set_reduce_motion(cx.reduce_motion());
-            engine.animate_layout_from(before, self.store.read(cx));
-            cx.notify();
+            canvas.with_engine_mut(cx, |engine, store| {
+                engine.animate_layout_from(before, store)
+            });
         });
     }
 
     pub(super) fn refresh_fold_layout(&self, cx: &mut Context<Self>) {
         self.canvas.update(cx, |canvas, cx| {
             canvas.sync_now(cx);
-            let mut engine = canvas.engine_mut();
-            engine.set_reduce_motion(cx.reduce_motion());
-            let mode = self.layout.borrow().mode;
-            if mode == ActiveLayout::ShoalDag {
-                engine.clear_view_layout_overrides(None, false);
-            } else if sync_fold_compaction(
-                self.store.read(cx),
-                &mut engine,
-                &mode.policy(),
-                &mut LayoutScratch::default(),
-                true,
-            )
-            .unwrap_or(false)
-            {
-                cx.notify();
-            }
+            canvas.with_engine_mut(cx, |engine, store| {
+                let mode = self.layout.borrow().mode;
+                if mode == ActiveLayout::ShoalDag {
+                    engine.clear_view_layout_overrides(None, false);
+                } else {
+                    let _ = sync_fold_compaction(
+                        store,
+                        engine,
+                        &mode.policy(),
+                        &mut LayoutScratch::default(),
+                        true,
+                    );
+                }
+            });
         });
     }
 
@@ -64,12 +61,7 @@ impl StudyCanvasWorkspace {
                 return;
             }
         };
-        let before = animate.then(|| {
-            self.canvas
-                .read(cx)
-                .engine()
-                .capture_layout_rect_snapshot(store)
-        });
+        let before = animate.then(|| self.canvas.read(cx).capture_layout_rect_snapshot(cx));
         let result = self.store.update(cx, |store, cx| {
             let result = store.apply_presentation(&changes, Some(&candidate));
             if matches!(result, Ok(ApplyOutcome::Applied(_))) {
@@ -98,19 +90,16 @@ impl StudyCanvasWorkspace {
                 if mode == ActiveLayout::ShoalDag {
                     Ok(canvas.animate_layout_from_rect_snapshot(&before, window, cx))
                 } else {
-                    let mut engine = canvas.engine_mut();
-                    engine.set_reduce_motion(cx.reduce_motion());
-                    let store = self.store.read(cx);
-                    let result = sync_and_animate_from_snapshot(
-                        store,
-                        &mut engine,
-                        &mode.policy(),
-                        &mut LayoutScratch::default(),
-                        &before,
-                        false,
-                    );
-                    cx.notify();
-                    result
+                    canvas.with_engine_mut_and_tick(window, cx, |engine, store| {
+                        sync_and_animate_from_snapshot(
+                            store,
+                            engine,
+                            &mode.policy(),
+                            &mut LayoutScratch::default(),
+                            &before,
+                            false,
+                        )
+                    })
                 }
             });
             self.fit_layout(34., Some(ViewportTransition::FAST), window, cx);

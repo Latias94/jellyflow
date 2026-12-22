@@ -146,12 +146,9 @@ pub(super) fn node_state_actions(
     let all_muted = nodes
         .iter()
         .all(|id| graph.nodes.get(id).is_some_and(|node| node.muted));
-    let all_locked = nodes.iter().all(|id| {
-        graph
-            .nodes
-            .get(id)
-            .is_some_and(|node| node.draggable == Some(false))
-    });
+    let all_locked = nodes
+        .iter()
+        .all(|id| graph.nodes.get(id).is_some_and(|node| node.locked));
     [
         (
             if all_muted { "Unmute" } else { "Mute" },

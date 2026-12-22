@@ -4,8 +4,43 @@ pub(crate) use gpui_kit::base::{
 pub(crate) use gpui_kit::*;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+
+use crate::CanvasTheme;
+
+impl CanvasTheme {
+    /// Derives a canvas palette from the native window appearance.
+    #[must_use]
+    pub fn for_window_appearance(appearance: WindowAppearance) -> Self {
+        match appearance {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::dark(),
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::light(),
+        }
+    }
+}
+
+pub(crate) fn contain_selection(viewport: impl IntoElement) -> impl IntoElement {
+    use gpui_kit::base::ElementExt as _;
+    div()
+        .size_full()
+        .child(viewport)
+        .contain_text_selection("canvas-selection")
+}
+
+#[derive(Default)]
+struct SelectionOwners(HashMap<WindowId, std::rc::Weak<Cell<bool>>>);
+impl Global for SelectionOwners {}
+
+impl SelectionOwners {
+    fn owns(window: &Window, cx: &App, owner: &Rc<Cell<bool>>) -> bool {
+        owner.get()
+            && cx
+                .try_global::<Self>()
+                .and_then(|owners| owners.0.get(&window.window_handle().window_id()))
+                .is_some_and(|current| current.ptr_eq(&Rc::downgrade(owner)))
+    }
+}
 
 // The first standalone canvas installs the window listener before any canvas input
 // listeners. In bubble order every canvas then gets to suppress a press first.
@@ -48,26 +83,40 @@ impl crate::TextSelectionHost for BackendTextSelection {
             .then(|| StandaloneLayer.into_any_element())
     }
 
-    fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
+    fn paint_with_hitbox(&self, bounds: Bounds<Pixels>, hitbox: &Hitbox, window: &mut Window) {
         let owned = self.owned.clone();
+        let region = hitbox.clone();
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
             if phase.capture()
                 && event.pressed_button == Some(MouseButton::Left)
-                && owned.get() != bounds.contains(&event.position)
+                && SelectionOwners::owns(window, cx, &owned)
+                && !(region.is_hovered(window) && bounds.contains(&event.position))
             {
                 TextSelection::end(window, cx);
             }
         });
         let owned = self.owned.clone();
         let pressed = self.pressed_inside.clone();
+        let region = hitbox.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase.capture() && event.button == MouseButton::Left {
-                let inside = bounds.contains(&event.position);
-                if event.modifiers.shift && inside != owned.get() {
-                    TextSelection::end(window, cx);
+                let inside = region.is_hovered(window) && bounds.contains(&event.position);
+                let id = window.window_handle().window_id();
+                if inside {
+                    let owners = &mut cx.default_global::<SelectionOwners>().0;
+                    owners.retain(|_, owner| owner.strong_count() > 0);
+                    if let Some(previous) = owners
+                        .insert(id, Rc::downgrade(&owned))
+                        .and_then(|owner| owner.upgrade())
+                    {
+                        previous.set(false);
+                    }
+                    owned.set(TextSelection::is_selectable_at(event.position, window, cx));
+                } else if SelectionOwners::owns(window, cx, &owned) {
+                    owned.set(false);
+                    cx.default_global::<SelectionOwners>().0.remove(&id);
                 }
                 pressed.set(inside);
-                owned.set(inside && TextSelection::is_selectable_at(event.position, window, cx));
             }
         });
         let pressed = self.pressed_inside.clone();
@@ -93,7 +142,7 @@ impl crate::TextSelectionHost for BackendTextSelection {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        if !self.owned.get() {
+        if !SelectionOwners::owns(window, cx, &self.owned) {
             return false;
         }
         let selected = TextSelection::has_selection(window, cx);
@@ -110,13 +159,16 @@ impl crate::TextSelectionHost for BackendTextSelection {
     fn suppress(&self, window: &mut Window, cx: &mut App) {
         GlobalState::init(cx);
         GlobalState::suppress_text_selection(cx);
-        self.owned.set(false);
-        if self.pressed_inside.replace(false) {
+        if self.pressed_inside.replace(false) && SelectionOwners::owns(window, cx, &self.owned) {
+            self.owned.set(false);
             TextSelection::clear(window, cx);
         }
     }
 
     fn clear(&self, window: &mut Window, cx: &mut App) {
+        if !SelectionOwners::owns(window, cx, &self.owned) {
+            return;
+        }
         self.owned.set(false);
         self.pressed_inside.set(false);
         TextSelection::clear(window, cx);
@@ -132,4 +184,14 @@ pub(crate) fn bind_copy_action(
     copy: impl Fn(&(), &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     element.on_action(move |_: &gpui_kit::base::input::Copy, window, cx| copy(&(), window, cx))
+}
+
+#[cfg(feature = "gpui-fast")]
+pub(crate) fn tabular_features() -> FontFeatures {
+    FontFeatures::new([(FontFeatureTag::expect_valid(*b"tnum"), 1)])
+}
+
+#[cfg(not(feature = "gpui-fast"))]
+pub(crate) fn tabular_features() -> FontFeatures {
+    FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
 }

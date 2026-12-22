@@ -510,21 +510,17 @@ pub(super) const fn compaction(animate: bool) -> CompactionOptions {
 pub(super) fn toggle_fold(this: &Research, node: NodeId, cx: &mut Context<Research>) {
     let changed = this.canvas.update(cx, |canvas, cx| {
         canvas.sync_now(cx);
-        let mut engine = canvas.engine_mut();
-        engine.set_reduce_motion(cx.reduce_motion());
-        let changed = toggle_fold_compacted(
-            this.store.read(cx),
-            &mut engine,
-            &policy(),
-            &mut LayoutScratch::default(),
-            node,
-            compaction(true),
-        )
-        .unwrap_or(false);
-        if changed {
-            cx.notify();
-        }
-        changed
+        canvas.with_engine_mut(cx, |engine, store| {
+            toggle_fold_compacted(
+                store,
+                engine,
+                &policy(),
+                &mut LayoutScratch::default(),
+                node,
+                compaction(true),
+            )
+            .unwrap_or(false)
+        })
     });
     if changed {
         cx.notify();
@@ -533,20 +529,15 @@ pub(super) fn toggle_fold(this: &Research, node: NodeId, cx: &mut Context<Resear
 
 pub(super) fn reflow(this: &Research, cx: &mut Context<Research>) {
     this.canvas.update(cx, |canvas, cx| {
-        let store = this.store.read(cx);
-        let mut engine = canvas.engine_mut();
-        engine.set_reduce_motion(cx.reduce_motion());
-        if sync_fold_compaction_with_options(
-            store,
-            &mut engine,
-            &policy(),
-            &mut LayoutScratch::default(),
-            compaction(true),
-        )
-        .unwrap_or(false)
-        {
-            cx.notify();
-        }
+        canvas.with_engine_mut(cx, |engine, store| {
+            let _ = sync_fold_compaction_with_options(
+                store,
+                engine,
+                &policy(),
+                &mut LayoutScratch::default(),
+                compaction(true),
+            );
+        });
     });
 }
 pub(super) fn measured(this: &mut Research, window: &mut Window, cx: &mut Context<Research>) {
