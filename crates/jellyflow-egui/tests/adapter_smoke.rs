@@ -1,3 +1,6 @@
+#[path = "adapter_smoke/blackbox_v017.rs"]
+mod blackbox_v017;
+
 #[path = "adapter_smoke/camera.rs"]
 mod camera;
 
