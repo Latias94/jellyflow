@@ -33,13 +33,15 @@ impl CanvasEngine {
     fn mount<S: GraphSource + ?Sized>(&mut self, source: &S, viewport_size: ViewSize) -> MountPlan {
         let options = self.layout_options(viewport_size);
         let presentation = self.presentation(source);
-        let plan = self.view.mount_plan(
+        let mut plan = self.view.mount_plan(
             source,
             &source.policy(),
             options,
             self.frame_rev,
             presentation,
         );
+        plan.presentation_rev = self.presentation_rev;
+        plan.pointer_sample = self.last_sample.map(|(sample, _)| sample);
         self.last_lod = Some(plan.lod);
         plan
     }
@@ -70,9 +72,11 @@ impl CanvasEngine {
         self.sync(source);
         let current = self.pending_frame.0.is_some();
         let mut geometry_measured = false;
+        let mut canonical_status_changed = false;
         let mount = if current {
             self.pending_frame.0 = None;
-            geometry_measured = self.view.flush_measurements(source, &mount, measurements);
+            (geometry_measured, canonical_status_changed) =
+                self.view.flush_measurements(source, &mount, measurements);
             if geometry_measured {
                 self.text_surface = None;
                 self.refresh_drop_preview(source);
@@ -81,6 +85,9 @@ impl CanvasEngine {
         } else {
             self.mount(source, self.viewport_size)
         };
+        if geometry_measured || canonical_status_changed {
+            self.presentation_rev = self.presentation_rev.wrapping_add(1);
+        }
         let mut frame = self.assemble_frame(source, mount);
         frame.geometry_measured = geometry_measured;
         if !current {
@@ -107,6 +114,7 @@ impl CanvasEngine {
             self.cancel_gesture();
         }
         if self.last_frame_rev == Some(frame.frame_rev) {
+            self.last_stats = Some(frame.stats);
             self.hit_plan = Some(frame.hit_plan.clone());
         }
         frame
@@ -115,23 +123,25 @@ impl CanvasEngine {
     fn assemble_frame<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
-        mount: MountPlan,
+        mut mount: MountPlan,
     ) -> FramePlan {
-        let presentation = self.presentation(source);
+        let reuse = mount.presentation_rev == self.presentation_rev
+            && mount.scene_rev() == self.view.scene_rev()
+            && mount.presentation.hovered_part == self.hovered_part()
+            && mount.pointer_sample == self.last_sample.map(|(sample, _)| sample)
+            && (mount.revisions.is_some() || (self.controller.is_idle() && self.pointer.is_none()));
+        if !reuse {
+            mount.presentation = self.presentation(source);
+        }
         let profile = *self.profile();
-        let minimap = self.minimap_projection(source, &presentation, None);
-        let mut frame = self.view.complete_frame(
-            source,
-            &source.policy(),
-            &profile,
-            mount,
-            presentation,
-            minimap,
-        );
+        let minimap = self.minimap_projection(source, &mount.presentation, None);
+        let mut frame =
+            self.view
+                .complete_frame(source, &source.policy(), &profile, mount, reuse, minimap);
         frame.hit_plan.frame_rev = frame.frame_rev;
         frame
             .hit_plan
-            .set_brackets(&frame.edge_plan.summary_brackets);
+            .set_brackets(&mut self.view, &frame.edge_plan.summary_brackets);
         frame.hit_plan.occluders.clone_from(&self.occluders);
         frame
     }
@@ -209,6 +219,7 @@ impl CanvasEngine {
     }
 
     pub(super) fn refresh_occlusion(&mut self) {
+        self.presentation_rev = self.presentation_rev.wrapping_add(1);
         if self.last_sample.is_some_and(|(sample, panel)| {
             self.pointer_occluded(sample.view_pos, sample.viewport_size, panel)
         }) {
@@ -478,7 +489,7 @@ impl CanvasEngine {
                 let area = ViewRect::new(ViewPoint::default(), self.viewport_size)
                     .to_canvas_rect(self.viewport());
                 let brackets = self.view.summary_brackets(nodes, area);
-                plan.set_brackets(&brackets);
+                plan.set_brackets(&mut self.view, &brackets);
             }
             plan.occluders.clone_from(&self.occluders);
             if self.hit_stamp == Some(self.frame_hit_stamp()) {

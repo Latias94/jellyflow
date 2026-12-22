@@ -290,20 +290,66 @@ pub(super) fn rounded_polyline_path(
         return polyline_path(points);
     }
     let mut path = rounded_path(points, polyline_midpoint_label(points)?, border_radius)?;
-    if path
-        .commands
-        .iter()
-        .any(|cmd| matches!(cmd, PathCommand::CubicTo { .. }))
-    {
-        let first = *points.first()?;
-        let point = path.sample(EdgePathAnchor::Center).ok()?.point;
-        path.label = EdgePathLabel {
-            point,
-            offset_x: (point.x - first.x).abs(),
-            offset_y: (point.y - first.y).abs(),
-        };
+    if has_rounding(&path) {
+        let flattened = flatten_edge_path(&path, Default::default()).ok()?;
+        set_polyline_center(&mut path, &flattened, *points.first()?)?;
     }
     Some(path)
+}
+
+fn has_rounding(path: &EdgePath) -> bool {
+    path.commands
+        .iter()
+        .any(|cmd| matches!(cmd, PathCommand::CubicTo { .. }))
+}
+
+fn set_polyline_center(
+    path: &mut EdgePath,
+    flattened: &FlattenedEdgePath,
+    first: CanvasPoint,
+) -> Option<()> {
+    let point = PathLengths::new(path, flattened).sample(0.5).ok()?.point;
+    path.label = EdgePathLabel {
+        point,
+        offset_x: (point.x - first.x).abs(),
+        offset_y: (point.y - first.y).abs(),
+    };
+    Some(())
+}
+
+impl EdgePath {
+    /// Build the rounded route and its query data together. The center label
+    /// samples the exact segments subsequently used for hits and distances.
+    pub(crate) fn rounded_for_queries(
+        endpoints: super::EdgePosition,
+        waypoints: &[CanvasPoint],
+        lane: f32,
+        radius: f32,
+    ) -> Option<(Self, FlattenedEdgePath, super::QueryCurves)> {
+        if !EdgeRoute::polyline_rounded(radius).is_valid() {
+            return None;
+        }
+        let from = endpoints.source.point;
+        let to = endpoints.target.point;
+        let mut points = polyline_points(from, to, waypoints)?;
+        if lane.is_finite() && lane.abs() > 1e-3 {
+            if waypoints.iter().any(|p| p.is_finite()) {
+                points = super::parallel::offset_polyline(points, lane, false, None)?;
+            } else {
+                let mid = add_checked(
+                    from.lerp(to, 0.5),
+                    super::parallel::chord_normal(from, to).scale(lane),
+                )?;
+                points = polyline_points(from, to, &[mid])?;
+            }
+        }
+        let mut path = rounded_path(&points, polyline_midpoint_label(&points)?, radius)?;
+        let (flat, curves) = super::flatten_for_queries(&path.commands, Default::default()).ok()?;
+        if has_rounding(&path) {
+            set_polyline_center(&mut path, &flat, points[0])?;
+        }
+        path.is_finite().then_some((path, flat, curves))
+    }
 }
 
 pub(super) fn polyline_points(

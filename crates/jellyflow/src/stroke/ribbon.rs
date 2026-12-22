@@ -45,7 +45,7 @@ pub struct RibbonJoinGroup {
     pub bridge_to_next: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Vector {
     x: f32,
     y: f32,
@@ -87,7 +87,7 @@ impl Vector {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Leg {
     dir: Vector,
     len: f32,
@@ -119,8 +119,9 @@ fn inner_joins(
     radii: &[f32],
     legs: &[Leg],
     fringe: f32,
-) -> Vec<RibbonJoinGroup> {
-    let mut joins: Vec<RibbonJoinGroup> = Vec::with_capacity(legs.len() - 1);
+    joins: &mut Vec<RibbonJoinGroup>,
+) {
+    joins.clear();
     for i in 1..legs.len() {
         let next = legs[i].dir;
         let mut first = i;
@@ -196,7 +197,7 @@ fn inner_joins(
     }
     // Decide supports after folding, since a later turn may consume an
     // earlier anchor. Use the fringe for both clearance and bridge length.
-    for join in &mut joins {
+    for join in joins.iter_mut() {
         let i = join.last;
         if join.core == points[i] && legs[i - 1].dir.dot(legs[i].dir) > -0.2 {
             let radius = radii[i] + fringe;
@@ -217,7 +218,6 @@ fn inner_joins(
             && legs[i - 1].dir.dot(legs[i + 1].dir) > 0.999
             && legs[i].len <= radii[i].min(radii[i + 1]) + fringe;
     }
-    joins
 }
 
 /// Resolve all corners together using the outermost (fringe) clearance.
@@ -241,7 +241,9 @@ pub fn solve_ribbon_joins_with_fringe(
     let Some(legs) = legs(points) else {
         return Vec::new();
     };
-    inner_joins(points, radii, &legs, fringe_px)
+    let mut joins = Vec::new();
+    inner_joins(points, radii, &legs, fringe_px, &mut joins);
+    joins
 }
 
 /// Classify each interior vertex in order. Use +1 for the left side and -1
@@ -388,26 +390,56 @@ fn finite_sections(sections: &[RibbonSection]) -> bool {
         .all(|s| s.left.is_finite() && s.right.is_finite())
 }
 
-fn solve_strip(
+/// Reusable work storage for ribbon tessellation. One scratch can serve successive edges.
+#[derive(Debug, Default)]
+pub struct RibbonScratch {
+    points: Vec<ViewPoint>,
+    radii: Vec<f32>,
+    legs: Vec<Leg>,
+    joins: Vec<RibbonJoinGroup>,
+    sections: Vec<RibbonSection>,
+    strip: Vec<StrokeSample>,
+}
+
+/// Solve one continuous strip of samples with strictly increasing distances.
+pub fn solve_strip_with_scratch(
     run: &[StrokeSample],
     cap: StrokeCap,
     radius_at: &impl Fn(f64) -> f32,
     emit: &mut impl FnMut(&[RibbonSection]),
+    scratch: &mut RibbonScratch,
 ) {
     if run.len() < 2 {
         return;
     }
-    let points: Vec<_> = run.iter().map(|s| s.point).collect();
-    let radii: Vec<_> = run.iter().map(|s| radius_at(s.distance_px)).collect();
-    if !valid_radii(&radii) {
+    let RibbonScratch {
+        points,
+        radii,
+        legs,
+        joins,
+        sections,
+        ..
+    } = scratch;
+    points.clear();
+    radii.clear();
+    legs.clear();
+    sections.clear();
+    points.extend(run.iter().map(|s| s.point));
+    radii.extend(run.iter().map(|s| radius_at(s.distance_px)));
+    if !valid_radii(radii) {
         return;
     }
-    let Some(legs) = legs(&points) else { return };
+    for pair in points.windows(2) {
+        let Some(leg) = Leg::new(pair[0], pair[1]) else {
+            return;
+        };
+        legs.push(leg);
+    }
     let last = run.len() - 1;
-    let mut sections = Vec::with_capacity(run.len());
     sections.push(endpoint(run[0], legs[0].dir, radii[0], cap, -1.0));
     let mut bridge_end = false;
-    for join in inner_joins(&points, &radii, &legs, 0.0) {
+    inner_joins(points, radii, legs, 0.0, joins);
+    for &join in joins.iter() {
         for i in join.first..=join.last {
             let prev = legs[i - 1].dir;
             let next = legs[i].dir;
@@ -417,7 +449,7 @@ fn solve_strip(
                 sections.extend(support_section(run[i], run[i - 1], prev, t, radius_at));
             }
             if !bridge_end && !join.bridge_to_next {
-                add_fan(&mut sections, run[i], radii[i], prev, next, join);
+                add_fan(sections, run[i], radii[i], prev, next, join);
             }
             if i == join.last
                 && let Some(t) = join.support_after
@@ -434,8 +466,8 @@ fn solve_strip(
         cap,
         1.0,
     ));
-    if finite_sections(&sections) {
-        emit(&sections);
+    if finite_sections(sections) {
+        emit(sections);
     }
 }
 
@@ -446,7 +478,18 @@ pub fn solve_ribbon_sections(
     run: &[StrokeSample],
     cap: StrokeCap,
     radius_at: impl Fn(f64) -> f32,
+    emit: impl FnMut(&[RibbonSection]),
+) {
+    solve_ribbon_sections_with_scratch(run, cap, radius_at, emit, &mut RibbonScratch::default());
+}
+
+/// Like [solve_ribbon_sections], retaining temporary buffers between calls.
+pub fn solve_ribbon_sections_with_scratch(
+    run: &[StrokeSample],
+    cap: StrokeCap,
+    radius_at: impl Fn(f64) -> f32,
     mut emit: impl FnMut(&[RibbonSection]),
+    scratch: &mut RibbonScratch,
 ) {
     // Most dashes lie entirely on a single leg. Keep them on the stack.
     if let &[a, b] = run {
@@ -469,10 +512,11 @@ pub fn solve_ribbon_sections(
         }
         return;
     }
-    let mut strip = Vec::<StrokeSample>::with_capacity(run.len());
+    let mut strip = std::mem::take(&mut scratch.strip);
+    strip.clear();
     for &sample in run {
         if !sample.point.is_finite() || !sample.distance_px.is_finite() {
-            solve_strip(&strip, cap, &radius_at, &mut emit);
+            solve_strip_with_scratch(&strip, cap, &radius_at, &mut emit, scratch);
             strip.clear();
             continue;
         }
@@ -482,7 +526,7 @@ pub fn solve_ribbon_sections(
                 continue;
             }
             if length <= 0.001 || !length.is_finite() || sample.distance_px <= last.distance_px {
-                solve_strip(&strip, cap, &radius_at, &mut emit);
+                solve_strip_with_scratch(&strip, cap, &radius_at, &mut emit, scratch);
                 strip.clear();
             }
         }
@@ -504,7 +548,8 @@ pub fn solve_ribbon_sections(
         }
         strip.push(sample);
     }
-    solve_strip(&strip, cap, &radius_at, &mut emit);
+    solve_strip_with_scratch(&strip, cap, &radius_at, &mut emit, scratch);
+    scratch.strip = strip;
 }
 
 /// Closed, consistently wound outline, including the final edge back to the first vertex.

@@ -1,6 +1,6 @@
 //! Viewport-aware placement shared by native edge label renderers.
 
-use rustc_hash::FxHashSet;
+use crate::spatial::LabelLayoutScratch;
 
 use crate::{HierarchicalSpatialIndex, ViewPoint, ViewRect, ViewSize, ViewportTransform};
 
@@ -73,45 +73,69 @@ pub fn resolve_edge_label_rects(
     candidates: &[EdgeLabelCandidate],
     obstacles: &[ViewRect],
 ) -> Vec<Option<ViewRect>> {
-    let mut occupied = Vec::new();
-    let mut index = HierarchicalSpatialIndex::default();
-    let identity = ViewportTransform::default();
-    let insert = |index: &mut HierarchicalSpatialIndex<usize>,
-                  occupied: &mut Vec<ViewRect>,
-                  rect: ViewRect| {
-        if let Some(bounds) = rect.to_canvas_rect(identity) {
-            index.upsert(occupied.len(), bounds);
-            occupied.push(rect);
+    LabelLayoutScratch::default().resolve(viewport, candidates, obstacles)
+}
+
+impl LabelLayoutScratch {
+    /// Resolve slots in input order, retaining storage across passes. Keep every
+    /// obstacle reachable by the vertical search, including off-anchor cards.
+    pub fn resolve(
+        &mut self,
+        viewport: ViewRect,
+        candidates: &[EdgeLabelCandidate],
+        obstacles: &[ViewRect],
+    ) -> Vec<Option<ViewRect>> {
+        if candidates.is_empty() {
+            return Vec::new();
         }
-    };
-    for &rect in obstacles {
-        insert(&mut index, &mut occupied, rect);
-    }
-    let mut results = vec![None; candidates.len()];
-    let mut nearby = Vec::new();
-    let mut seen = FxHashSet::default();
-    for pinned in [true, false] {
-        for (slot, &candidate) in candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.pinned == pinned)
-        {
-            let rect = solve_label(viewport, candidate, |rect| {
-                let bounds = rect.to_canvas_rect(identity)?.expand(LABEL_GAP_PX)?;
-                let mut span = None;
-                index.query_rect_into(bounds, &mut nearby, &mut seen);
-                for &key in &nearby {
-                    include_blocker(&mut span, rect, occupied[key], LABEL_GAP_PX);
-                }
-                span
-            });
-            if let Some(rect) = rect {
-                insert(&mut index, &mut occupied, rect);
+        let Self {
+            index,
+            occupied,
+            query,
+        } = self;
+        let previous = occupied.len();
+        occupied.clear();
+        let identity = ViewportTransform::default();
+        let insert = |index: &mut HierarchicalSpatialIndex<usize>,
+                      occupied: &mut Vec<ViewRect>,
+                      rect: ViewRect| {
+            if let Some(bounds) = rect.to_canvas_rect(identity) {
+                index.upsert(occupied.len(), bounds);
+                occupied.push(rect);
             }
-            results[slot] = rect;
+        };
+        for &rect in obstacles {
+            insert(index, occupied, rect);
         }
+        // Keep unchanged obstacle buckets. Drop any tail (including previously
+        // placed labels) before the first query of this pass.
+        for stale in occupied.len()..previous {
+            index.remove(stale);
+        }
+        let mut results = vec![None; candidates.len()];
+
+        for pinned in [true, false] {
+            for (slot, &candidate) in candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.pinned == pinned)
+            {
+                let rect = solve_label(viewport, candidate, |rect| {
+                    let bounds = rect.to_canvas_rect(identity)?.expand(LABEL_GAP_PX)?;
+                    let mut span = None;
+                    for &key in index.query_rect_into_with_scratch(bounds, query) {
+                        include_blocker(&mut span, rect, occupied[key], LABEL_GAP_PX);
+                    }
+                    span
+                });
+                if let Some(rect) = rect {
+                    insert(index, occupied, rect);
+                }
+                results[slot] = rect;
+            }
+        }
+        results
     }
-    results
 }
 
 fn solve_label(

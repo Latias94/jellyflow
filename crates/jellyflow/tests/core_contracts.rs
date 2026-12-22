@@ -33,3 +33,6 @@ mod v015;
 
 #[path = "core_contracts/v1_architecture.rs"]
 mod v1_architecture;
+
+#[path = "core_contracts/v016_perf.rs"]
+mod v016_perf;

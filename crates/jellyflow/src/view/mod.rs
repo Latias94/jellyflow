@@ -42,10 +42,87 @@ pub use derived_routes::DerivedEdgeRoute;
 use derived_routes::StampedDerivedRoute;
 pub use hierarchy::OutlineOptions;
 pub use structural::CachedStructuralRoute;
-pub(crate) type LiveStructuralRoutes = FxHashMap<NodeId, Option<CachedStructuralRoute>>;
 pub(crate) type LiveNodeRects = FxHashMap<NodeId, Option<CanvasRect>>;
-pub(crate) type LiveEdgeRoutes = FxHashMap<EdgeId, Option<CachedEdgeRoute>>;
 
+/// Gesture queries can extend beyond the viewport. Defer distant routes until
+/// the actual knife, marquee or drop query is known. A solved route stays
+/// available for the drop's subsequent projection onto the very same shaft.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct LiveEdgeRoutes {
+    pub ready: FxHashMap<EdgeId, Option<Box<CachedEdgeRoute>>>,
+    pub culled: FxHashSet<EdgeId>,
+    pub deferred: Option<Box<DeferredEdges>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DeferredEdges {
+    pub presentation: crate::InteractionPresentation,
+    pub candidates: FxHashMap<EdgeId, DeferredEdge>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DeferredEdge {
+    pub bounds: CanvasRect,
+    pub route: std::sync::OnceLock<Option<Box<CachedEdgeRoute>>>,
+}
+
+impl LiveEdgeRoutes {
+    pub(crate) fn contains_key(&self, id: &EdgeId) -> bool {
+        self.culled.contains(id)
+            || self.ready.contains_key(id)
+            || self
+                .deferred
+                .as_ref()
+                .is_some_and(|d| d.candidates.contains_key(id))
+    }
+    pub(crate) fn get(&self, id: &EdgeId) -> Option<&Option<Box<CachedEdgeRoute>>> {
+        if self.culled.contains(id) {
+            return Some(&None);
+        }
+        self.ready
+            .get(id)
+            .or_else(|| self.deferred.as_ref()?.candidates.get(id)?.route.get())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct LiveStructuralRoutes {
+    pub ready: FxHashMap<NodeId, Option<CachedStructuralRoute>>,
+    pub culled: FxHashSet<NodeId>,
+    pub deferred: Option<Box<DeferredBranches>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct DeferredBranches {
+    pub nodes: LiveNodeRects,
+    pub candidates: FxHashMap<NodeId, std::sync::OnceLock<Box<Option<CachedStructuralRoute>>>>,
+}
+
+impl LiveStructuralRoutes {
+    pub(crate) fn contains_key(&self, id: &NodeId) -> bool {
+        self.culled.contains(id)
+            || self.ready.contains_key(id)
+            || self
+                .deferred
+                .as_ref()
+                .is_some_and(|d| d.candidates.contains_key(id))
+    }
+    pub(crate) fn get(&self, id: &NodeId) -> Option<&Option<CachedStructuralRoute>> {
+        if self.culled.contains(id) {
+            return Some(&None);
+        }
+        self.ready.get(id).or_else(|| {
+            self.deferred
+                .as_ref()?
+                .candidates
+                .get(id)?
+                .get()
+                .map(|r| r.as_ref())
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LiveGeometry {
     pub hulls: FrameHulls,
     pub structural: LiveStructuralRoutes,
@@ -264,6 +341,7 @@ struct InternalNode {
 
 #[derive(Debug, Clone, PartialEq)]
 struct EdgeRouteFingerprint {
+    kind: crate::EdgeKind,
     source: NodeId,
     target: NodeId,
     effective_source: Option<NodeId>,
@@ -289,6 +367,26 @@ struct DropLabels {
     hits: std::sync::Arc<crate::FrameHits>,
     viewport: ViewportTransform,
     revisions: Option<crate::GraphRevisions>,
+}
+
+/// Independent invalidation counters for host caches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ViewRevisions {
+    pub geometry: u64,
+    pub camera: u64,
+    pub selection: u64,
+    pub chrome: u64,
+}
+
+/// Work performed by the last graph synchronization.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SyncKind {
+    #[default]
+    Noop,
+    Delta,
+    Full,
 }
 
 /// Per-canvas view state and ephemeral geometry, fold/hoist, route, and spatial caches.
@@ -353,6 +451,13 @@ pub struct CanvasView {
     pub(crate) label_generation: u64,
     drop_labels: Option<DropLabels>,
     scene_rev: u64,
+    revisions: ViewRevisions,
+    last_sync_kind: SyncKind,
+    dirty_resolutions: u64,
+    edge_scratch: crate::spatial::SpatialQueryScratch<EdgeId>,
+    node_query: crate::spatial::SharedQuery<NodeId>,
+    edge_query: crate::spatial::SharedQuery<EdgeId>,
+    port_query: crate::spatial::SharedQuery<PortId>,
     emphasis_cache: selection::EmphasisCache,
     cached_content_bounds: Option<Option<CanvasRect>>,
     extra_content_bounds: Option<CanvasRect>,
@@ -427,6 +532,13 @@ impl CanvasView {
             label_generation: 0,
             drop_labels: None,
             scene_rev: 0,
+            revisions: ViewRevisions::default(),
+            last_sync_kind: SyncKind::Noop,
+            dirty_resolutions: 0,
+            edge_scratch: Default::default(),
+            node_query: Default::default(),
+            edge_query: Default::default(),
+            port_query: Default::default(),
             emphasis_cache: Default::default(),
             cached_content_bounds: None,
             extra_content_bounds: None,
@@ -447,7 +559,8 @@ impl CanvasView {
             return false;
         }
         self.viewport = viewport;
-        self.touch_scene();
+        self.clear_drop_labels();
+        self.advance_camera();
         true
     }
 
@@ -460,14 +573,14 @@ impl CanvasView {
         if previous == lod {
             return false;
         }
-        self.touch_scene();
+        self.touch_chrome();
         true
     }
 
     pub fn clear_node_lod_overrides(&mut self) {
         if !self.node_lod_overrides.is_empty() {
             self.node_lod_overrides.clear();
-            self.touch_scene();
+            self.touch_chrome();
         }
     }
 
@@ -482,7 +595,8 @@ impl CanvasView {
     }
 
     pub fn selection_mut(&mut self) -> &mut Selection {
-        self.touch_scene();
+        self.clear_drop_labels();
+        self.advance_selection();
         &mut self.selection
     }
 
@@ -500,7 +614,7 @@ impl CanvasView {
     pub fn set_draw_order(&mut self, order: Vec<NodeId>) {
         self.draw_order = order;
         self.sync_draw_order(true);
-        self.touch_scene();
+        self.touch_chrome();
     }
 
     #[must_use]
@@ -545,6 +659,9 @@ impl CanvasView {
     /// Move the document-local state into a cold view. Retain identity for the
     /// next document switch, but force the indexes to be populated on first sync.
     pub(crate) fn inherit_state(&mut self, previous: &mut Self) {
+        self.revisions = previous.revisions;
+        self.scene_rev = previous.scene_rev;
+        self.touch_scene();
         self.last_sync = previous.last_sync.map(|(key, _)| (key, None));
         self.selection = std::mem::take(&mut previous.selection);
         self.draw_order = std::mem::take(&mut previous.draw_order);
@@ -592,7 +709,9 @@ impl CanvasView {
             self.set_viewport(state.viewport);
             state
         };
-        self.selection = state.selection;
+        if self.selection != state.selection {
+            *self.selection_mut() = state.selection;
+        }
         self.draw_order = state.draw_order;
         self.fold_overrides = state
             .fold_overrides
@@ -735,12 +854,93 @@ impl CanvasView {
         self.scene_rev
     }
 
-    pub(crate) fn touch_scene(&mut self) {
+    #[must_use]
+    pub const fn revisions(&self) -> ViewRevisions {
+        self.revisions
+    }
+    #[must_use]
+    pub const fn last_sync_kind(&self) -> SyncKind {
+        self.last_sync_kind
+    }
+
+    fn touch_chrome(&mut self) {
         self.clear_drop_labels();
         self.advance_scene_rev();
     }
 
+    /// Camera destination and constraints are checked separately. Advancing
+    /// an in-flight camera must not expire a still-valid reveal plan.
+    pub(crate) fn reveal_revision(&self) -> u64 {
+        self.scene_rev.wrapping_sub(self.revisions.camera)
+    }
+
+    pub(crate) fn dirty_resolutions(&self) -> u64 {
+        self.dirty_resolutions
+    }
+    pub(crate) fn collect_diagnostics(&self, d: &mut crate::CanvasDiagnostics) {
+        d.revisions = self.revisions;
+        d.scene_rev = self.scene_rev;
+        d.last_sync_kind = self.last_sync_kind;
+        (d.total_nodes, d.total_edges) = self.scene_counts();
+        d.selected_nodes = self.selection.nodes.len();
+        d.selected_edges = self.selection.edges.len() + self.selection.structural_branches.len();
+        d.measured_nodes = self
+            .nodes
+            .values()
+            .filter(|n| n.canonical_size.is_some())
+            .count();
+        d.measured_ports = self.port_geometry.len();
+        d.cached_routes = self.routes.len() + self.structural_routes.len();
+        d.dirty_edges = self.dirty_edges.bounds.len()
+            + self.unbounded_dirty_edges.len()
+            + self
+                .dirty_edges
+                .pending
+                .iter()
+                .filter(|id| {
+                    !self.dirty_edges.bounds.contains_key(id)
+                        && !self.unbounded_dirty_edges.contains(id)
+                })
+                .count();
+        d.parallel_ranks = self.parallel_ranks.len();
+        d.content_bounds_cached = self.cached_content_bounds.is_some();
+        d.node_index_entries = self.node_index.entry_count();
+        d.edge_index_entries = self.edge_index.entry_count();
+        d.spatial_cells = self.node_index.cell_count()
+            + self.edge_index.cell_count()
+            + self.port_index.cell_count()
+            + self.structural_index.cell_count();
+        d.spatial_levels = self.node_index.level_count()
+            + self.edge_index.level_count()
+            + self.port_index.level_count()
+            + self.structural_index.level_count();
+    }
+
+    pub(crate) fn scene_counts(&self) -> (usize, usize) {
+        (
+            self.nodes.len(),
+            self.edge_fingerprints.len() + self.structural_routes.len(),
+        )
+    }
+
+    pub(crate) fn advance_camera(&mut self) {
+        self.revisions.camera = self.revisions.camera.wrapping_add(1);
+        self.scene_rev = self.scene_rev.wrapping_add(1);
+    }
+
+    pub(crate) fn advance_selection(&mut self) {
+        self.revisions.selection = self.revisions.selection.wrapping_add(1);
+        self.scene_rev = self.scene_rev.wrapping_add(1);
+    }
+
     pub(crate) fn advance_scene_rev(&mut self) {
+        self.revisions.chrome = self.revisions.chrome.wrapping_add(1);
+        self.scene_rev = self.scene_rev.wrapping_add(1);
+    }
+
+    pub(crate) fn touch_scene(&mut self) {
+        self.clear_drop_labels();
+        self.revisions.geometry = self.revisions.geometry.wrapping_add(1);
         self.cached_content_bounds = None;
         self.scene_rev = self.scene_rev.wrapping_add(1);
     }
