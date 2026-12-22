@@ -1,5 +1,6 @@
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use jellyflow::{
     BranchLayoutMode, BranchSide, CanvasPoint, CanvasRect, CanvasSize, EdgeFacts, EdgeId, EdgeKind,
@@ -90,7 +91,7 @@ pub(crate) struct PreparedInput {
     #[cfg(any(feature = "shoal", feature = "force"))]
     pub group_padding: GroupPadding,
     pub nodes: Vec<PreparedNode>,
-    pub summaries: HashMap<NodeId, jellyflow::BranchSummary>,
+    pub summaries: FxHashMap<NodeId, jellyflow::BranchSummary>,
     pub edges: Vec<PreparedEdge>,
     pub compute_edge_routes: bool,
     pub anchor: Option<NodeId>,
@@ -144,7 +145,7 @@ impl From<CanvasPoint> for Point64 {
     }
 }
 
-pub(crate) type Centers = HashMap<NodeId, Point64>;
+pub(crate) type Centers = FxHashMap<NodeId, Point64>;
 
 pub(crate) struct Route64 {
     pub edge: EdgeId,
@@ -156,7 +157,7 @@ pub(crate) struct Placements {
     pub timeline: Option<crate::timeline::TimelinePlan>,
     pub matrix: Option<crate::matrix::MatrixPlan>,
     pub nodes: Centers,
-    pub sizes: HashMap<NodeId, CanvasSize>,
+    pub sizes: FxHashMap<NodeId, CanvasSize>,
     pub edge_routes: Vec<Route64>,
     pub frame: CoordinateFrame,
     pub resolved_sides: BTreeMap<NodeId, BranchSide>,
@@ -168,7 +169,7 @@ impl Placements {
             timeline: None,
             matrix: None,
             nodes,
-            sizes: HashMap::new(),
+            sizes: FxHashMap::default(),
             edge_routes: Vec::new(),
             frame,
             resolved_sides: BTreeMap::new(),
@@ -245,12 +246,12 @@ impl PreparedRun {
             })
             .transpose()?;
 
-        let mut occupied_containers = HashSet::new();
+        let mut occupied_containers = FxHashSet::default();
         if compound && !scoped && !include_containers {
             work.charge(swimlanes.len())?;
             occupied_containers.extend(swimlanes.iter().copied());
-            let mut root_frames = HashSet::new();
-            let mut visible = HashSet::new();
+            let mut root_frames = FxHashSet::default();
+            let mut visible = FxHashSet::default();
             visibility.visit_nodes(source, None, geometry, work, |node, work| {
                 visible.insert(node.id);
                 // Shoal adds branch edges after pruning. Keep both endpoints of
@@ -290,10 +291,10 @@ impl PreparedRun {
         let mut scoped_frames = Vec::new();
         let mut constrained_parents = Vec::new();
         let sizes = prepare_sizes(&geometry.node_sizes, scope.as_deref(), work)?;
-        let mut visible = HashSet::new();
+        let mut visible = FxHashSet::default();
         let mut prepared = Vec::new();
-        let mut summaries = HashMap::new();
-        let mut timeline_containers = HashSet::new();
+        let mut summaries = FxHashMap::default();
+        let mut timeline_containers = FxHashSet::default();
         if matrix.is_none()
             && let LayoutAlgorithm::Timeline(options) = &request.algorithm
         {
@@ -847,8 +848,8 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
     }
     let caps = source.index_capabilities();
     let indexed = caps.branch_children && caps.branch_summaries;
-    let mut summary_targets = HashSet::new();
-    let mut children = HashMap::<_, Vec<_>>::new();
+    let mut summary_targets = FxHashSet::default();
+    let mut children = FxHashMap::<_, Vec<_>>::default();
     if !indexed {
         let mut result = Ok(());
         source.for_each_node(&mut |node| {
@@ -871,13 +872,13 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
         result?;
     }
     let mut pending = VecDeque::new();
-    let mut visited = HashSet::new();
+    let mut visited = FxHashSet::default();
     // Cache both the component root and whether this path crosses a summary
     // dependency. Siblings share the ancestor suffix, not their own membership.
-    let mut paths = HashMap::new();
-    let mut missing = HashSet::new();
+    let mut paths = FxHashMap::default();
+    let mut missing = FxHashSet::default();
     let mut chain = Vec::new();
-    let mut walking = HashSet::new();
+    let mut walking = FxHashSet::default();
     for &id in roots {
         if visited.contains(&id) {
             continue;
@@ -962,7 +963,7 @@ fn prepare_sizes(
     sizes: &BTreeMap<NodeId, CanvasSize>,
     scope: Option<&BTreeSet<NodeId>>,
     work: &mut WorkBudget,
-) -> Result<HashMap<NodeId, CanvasSize>, LayoutError> {
+) -> Result<FxHashMap<NodeId, CanvasSize>, LayoutError> {
     if let Some(scope) = scope.filter(|scope| scope.len() < sizes.len()) {
         work.charge(scope.len())?;
         return Ok(scope
@@ -977,7 +978,7 @@ fn prepare_sizes(
 fn validate_scoped_members<S: GraphSource + ?Sized>(
     source: &S,
     frames: Vec<NodeId>,
-    selected: &HashSet<NodeId>,
+    selected: &FxHashSet<NodeId>,
     geometry: &LayoutGeometry,
     work: &mut WorkBudget,
 ) -> Result<(), LayoutError> {
@@ -985,7 +986,7 @@ fn validate_scoped_members<S: GraphSource + ?Sized>(
         return Ok(());
     }
     let indexed = source.index_capabilities().container_children;
-    let mut members = HashMap::<NodeId, Vec<NodeId>>::new();
+    let mut members = FxHashMap::<NodeId, Vec<NodeId>>::default();
     if !indexed {
         // Include hidden containers too, since their visible descendants must be checked.
         visit_document_nodes(source, None, work, |node, _| {
@@ -996,7 +997,7 @@ fn validate_scoped_members<S: GraphSource + ?Sized>(
         })?;
     }
     let mut pending: Vec<_> = frames.into_iter().map(|frame| (frame, false)).collect();
-    let mut hidden = HashSet::new();
+    let mut hidden = FxHashSet::default();
     while let Some((frame, hidden_parent)) = pending.pop() {
         let mut result = Ok(());
         let mut visit = |child| {
@@ -1046,9 +1047,9 @@ fn visit_edges<S: GraphSource + ?Sized>(
 /// Caches the outermost fold at or above each visited container.
 #[derive(Default)]
 pub(crate) struct ContainerVisibility {
-    folded: HashMap<NodeId, Option<NodeId>>,
+    folded: FxHashMap<NodeId, Option<NodeId>>,
     path: Vec<(NodeId, bool)>,
-    visiting: HashSet<NodeId>,
+    visiting: FxHashSet<NodeId>,
 }
 
 impl ContainerVisibility {
@@ -1464,8 +1465,10 @@ mod tests {
         let graph: Graph = Graph::new();
         let mut work = WorkBudget::new(None);
         let prepared = PreparedRun::prepare(&graph, &LayoutRequest::default(), &mut work).unwrap();
-        let mut placements =
-            Placements::new(Centers::new(), CoordinateFrame::PreserveCanvasCoordinates);
+        let mut placements = Placements::new(
+            Centers::default(),
+            CoordinateFrame::PreserveCanvasCoordinates,
+        );
         placements.edge_routes.push(Route64 {
             edge: EdgeId::from_u64(1),
             points: vec![Point64::default(); 4096],

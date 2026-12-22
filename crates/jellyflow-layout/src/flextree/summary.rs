@@ -3,13 +3,14 @@ use crate::projection::{Point64, PreparedInput};
 use crate::work::WorkBudget;
 use crate::{BilateralBalancePolicy, LayoutError, TreeMode, TreeOptions};
 use jellyflow::{BranchSide, GraphSource, NodeId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeMap;
 
 #[derive(Default)]
 struct SummaryGroups {
     // Parity edges join target groups and force intervening siblings onto the opposite wing.
-    links: HashMap<u32, Vec<(u32, bool)>>,
-    forced: HashMap<u32, Vec<BranchSide>>,
+    links: FxHashMap<u32, Vec<(u32, bool)>>,
+    forced: FxHashMap<u32, Vec<BranchSide>>,
     ranges: BTreeMap<u32, Vec<u32>>,
 }
 
@@ -58,24 +59,26 @@ impl SummaryGroups {
         work: &mut WorkBudget,
     ) -> Result<Self, LayoutError> {
         let mut groups = Self::default();
-        let mut siblings = HashMap::<_, BTreeMap<_, _>>::new();
+        let mut siblings = FxHashMap::<_, BTreeMap<_, _>>::default();
         for summary in input.summaries.values() {
             if forest.indices.contains_key(&summary.parent) {
                 siblings.entry(summary.parent).or_default();
             }
         }
         // Document orders and concrete sides remain constraints even outside the projection.
+        let indexed = source.index_capabilities().branch_children;
+        let mut parents = Vec::new();
+        if indexed {
+            parents.extend(siblings.keys().copied());
+            parents.sort_unstable();
+        }
         let mut record = |node: jellyflow::NodeFacts<'_>| {
             if let Some(rows) = node.branch_parent.and_then(|id| siblings.get_mut(&id)) {
                 rows.insert((node.sibling_order, node.id), node.branch_side);
             }
         };
-        if source.index_capabilities().branch_children {
-            let parents: HashSet<_> = input.summaries.values().map(|s| s.parent).collect();
+        if indexed {
             for parent in parents {
-                if !forest.indices.contains_key(&parent) {
-                    continue;
-                }
                 let mut result = Ok(());
                 source.for_each_branch_child(Some(parent), &mut |id| {
                     if result.is_ok() {
@@ -102,8 +105,11 @@ impl SummaryGroups {
             result?;
         }
         // One parity component per canonical target list, independent of owner order.
-        let mut intervals = HashMap::new();
-        for (&id, summary) in &input.summaries {
+        let mut intervals = FxHashMap::default();
+        // Link order determines the traversal (and accumulation order) of wing weights.
+        let mut summaries: Vec<_> = input.summaries.iter().collect();
+        summaries.sort_unstable_by_key(|&(&id, _)| id);
+        for (&id, summary) in summaries {
             work.charge(1)?;
             let owner = forest.indices.get(&id).copied();
             let facts = source.node(id);
@@ -144,7 +150,7 @@ impl SummaryGroups {
             let representative = match entry {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let members: HashSet<_> = entry.key().1.iter().map(|&(_, id)| id).collect();
+                    let members: FxHashSet<_> = entry.key().1.iter().map(|&(_, id)| id).collect();
                     let mut representative = None;
                     let mut fixed = Vec::new();
                     for (&(_, child), &side) in rows.range(min..=max) {
@@ -200,7 +206,7 @@ impl SummaryGroups {
         weights: &[f64],
         sides: &mut BTreeMap<NodeId, BranchSide>,
     ) -> Result<(), LayoutError> {
-        let mut parity = HashMap::new();
+        let mut parity = FxHashMap::default();
         let mut load = [0.0; 2];
         let mut pending = Vec::new();
         for &first in children {
@@ -281,9 +287,9 @@ impl SummaryGroups {
             .copied()
             .filter(|id| !self.ranges.contains_key(id))
             .collect();
-        let indices: HashMap<_, _> = rows.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        let indices: FxHashMap<_, _> = rows.iter().enumerate().map(|(i, &id)| (id, i)).collect();
         let mut ends: Vec<_> = (0..rows.len()).collect();
-        let mut owners = HashMap::<_, Vec<_>>::new();
+        let mut owners = FxHashMap::<_, Vec<_>>::default();
         for &owner in children {
             if let Some(targets) = self.ranges.get(&owner) {
                 let mut first = rows.len();
@@ -494,7 +500,7 @@ impl FlexTreeScratch {
     ) -> Result<(), LayoutError> {
         let mut groups = SummaryGroups::collect(source, &self.forest, input, work)?;
         let mut weights = vec![0.0_f64; self.slots.len()];
-        let mut handled = HashSet::new();
+        let mut handled = FxHashSet::default();
         work.charge(self.slots.len())?;
         for component in self.forest.components() {
             if !component.iter().any(|&index| {

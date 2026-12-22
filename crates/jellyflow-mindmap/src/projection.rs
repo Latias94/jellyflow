@@ -1,0 +1,393 @@
+//! A read-only projection of visibility and candidate resting geometry.
+use crate::queries::RestingLayouts;
+use jellyflow::{
+    CanvasEngine, CanvasRect, CanvasSize, CanvasView, GraphSource, NodeFacts, NodeId, RevealPlan,
+    RevealRestore, RevealTarget, node_bounds_checked,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+#[cfg(test)]
+mod tests;
+
+// Rect-only plans need the camera settings and occluders, but no graph, indexes,
+// presentation or animation state. Keep this off the stack on small wasm hosts.
+pub(crate) fn camera_at(
+    engine: &CanvasEngine,
+    viewport: jellyflow::ViewportTransform,
+) -> Box<CanvasEngine> {
+    let mut camera = Box::new(CanvasEngine::new(*engine.profile()));
+    camera.set_viewport_size(engine.viewport_size());
+    camera.set_viewport(viewport);
+    camera.set_occluders(engine.occluders().to_vec());
+    camera.set_minimap_override(Some(engine.minimap_panel_rect()), None);
+    camera
+}
+
+// Switching documents drops view-local state and cancels the current flight.
+// Resolve a cold document independently so failure leaves the previous one intact.
+pub(crate) fn cold_projection<S: GraphSource + ?Sized>(
+    source: &S,
+    engine: &CanvasEngine,
+) -> Option<Box<CanvasEngine>> {
+    (engine.document_key() != Some(source.document_key())).then(|| {
+        let mut cold = camera_at(engine, engine.viewport());
+        cold.sync(source);
+        cold
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct Overrides {
+    folds: FxHashMap<NodeId, bool>,
+    containers: FxHashMap<NodeId, bool>,
+    focus: Option<Option<NodeId>>,
+}
+
+impl Overrides {
+    pub fn toggle(view: &CanvasView, id: NodeId) -> Self {
+        let mut changes = Self::default();
+        changes.folds.insert(id, !view.is_collapsed(id));
+        changes
+    }
+
+    pub fn reveal(plan: &RevealPlan) -> Self {
+        Self {
+            folds: plan
+                .unfolded_ancestors
+                .iter()
+                .map(|&id| (id, false))
+                .collect(),
+            containers: plan
+                .unfolded_containers
+                .iter()
+                .map(|&id| (id, false))
+                .collect(),
+            focus: plan.exit_focus_root.then_some(None),
+        }
+    }
+
+    pub fn restore<S: GraphSource + ?Sized>(
+        source: &S,
+        view: &CanvasView,
+        restore: &RevealRestore,
+    ) -> Self {
+        // The earliest override wins. Missing overrides inherit the current document.
+        let previous = |ids: &[NodeId],
+                        values: &[(NodeId, Option<bool>)],
+                        default: fn(&NodeFacts<'_>) -> bool| {
+            let prior: FxHashMap<_, _> = values.iter().rev().copied().collect();
+            ids.iter()
+                .filter_map(|&id| {
+                    let node = source.node(id)?;
+                    Some((
+                        id,
+                        prior
+                            .get(&id)
+                            .copied()
+                            .flatten()
+                            .unwrap_or_else(|| default(&node)),
+                    ))
+                })
+                .collect()
+        };
+        Self {
+            folds: previous(
+                &restore.unfolded_ancestors,
+                &restore.previous_fold_overrides,
+                |n| n.collapsed,
+            ),
+            containers: previous(
+                &restore.unfolded_containers,
+                &restore.previous_container_fold_overrides,
+                |n| n.container_collapsed,
+            ),
+            focus: restore
+                .previous_focus_root
+                .flatten()
+                .filter(|&id| view.focus_root().is_none() && source.node(id).is_some())
+                .map(Some),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.folds.is_empty() && self.containers.is_empty() && self.focus.is_none()
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Visibility {
+    eligible: bool,
+    container: Option<NodeId>,
+    // A hidden summary range can block descendants even without a visible proxy.
+    branch: Option<Option<NodeId>>,
+}
+
+impl Visibility {
+    fn visible(self) -> bool {
+        self.eligible && self.container.is_none() && self.branch.is_none()
+    }
+}
+
+pub(crate) struct SpeculativeView<'a> {
+    pub base: &'a CanvasView,
+    overrides: Overrides,
+    visibility: FxHashMap<NodeId, Visibility>,
+    restored_headers: std::cell::OnceCell<FxHashMap<NodeId, CanvasSize>>,
+}
+
+impl<'a> SpeculativeView<'a> {
+    pub fn live(base: &'a CanvasView) -> Self {
+        Self {
+            base,
+            overrides: Overrides::default(),
+            visibility: FxHashMap::default(),
+            restored_headers: Default::default(),
+        }
+    }
+
+    pub fn project<S: GraphSource + ?Sized>(
+        source: &S,
+        base: &'a CanvasView,
+        overrides: Overrides,
+    ) -> Self {
+        let mut view = Self {
+            overrides,
+            ..Self::live(base)
+        };
+        if view.overrides.is_empty() {
+            return view;
+        }
+        let focus = view.focus_root();
+        let scope = focus.map(|root| {
+            let mut ids = FxHashSet::from_iter(base.descendants(root));
+            ids.insert(root);
+            ids
+        });
+        let in_scope = |id| scope.as_ref().is_none_or(|ids| ids.contains(&id));
+        let mut visibility = FxHashMap::default();
+        // The outermost in-scope container fold propagates even through hidden
+        // or out-of-scope members, independently of the branch walk.
+        walk(
+            source,
+            |n| n.container,
+            |node, inherited: Option<NodeId>| {
+                if !in_scope(node.id) {
+                    return inherited;
+                }
+                visibility.insert(
+                    node.id,
+                    Visibility {
+                        eligible: !node.hidden && !base.is_view_hidden(node.id),
+                        container: inherited,
+                        branch: None,
+                    },
+                );
+                inherited.or_else(|| view.is_container_collapsed(node.id).then_some(node.id))
+            },
+        );
+        // Summary targets are siblings with the same inherited branch block.
+        // Their container eligibility is known before this pass starts.
+        walk(
+            source,
+            |n| n.hierarchy_parent().filter(|_| focus != Some(n.id)),
+            |node, (mut block, nearest): (Option<Option<NodeId>>, Option<NodeId>)| {
+                let id = node.id;
+                if !in_scope(id) {
+                    return (None, None);
+                }
+                if block.is_none()
+                    && focus != Some(id)
+                    && let Some(summary) = node.branch_summary
+                    && !summary.targets.iter().any(|id| {
+                        visibility
+                            .get(id)
+                            .is_some_and(|v| v.eligible && v.container.is_none())
+                    })
+                {
+                    block = Some(nearest);
+                }
+                let state = visibility.get_mut(&id).expect("in-scope node");
+                state.branch = block;
+                let nearest = state.visible().then_some(id).or(nearest);
+                let children =
+                    block.or_else(|| (state.eligible && view.is_collapsed(id)).then_some(Some(id)));
+                (children, nearest)
+            },
+        );
+        view.visibility = visibility;
+        view
+    }
+
+    pub fn focus_root(&self) -> Option<NodeId> {
+        self.overrides
+            .focus
+            .unwrap_or_else(|| self.base.focus_root())
+    }
+
+    pub fn is_collapsed(&self, id: NodeId) -> bool {
+        self.overrides
+            .folds
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| self.base.is_collapsed(id))
+    }
+
+    pub fn is_container_collapsed(&self, id: NodeId) -> bool {
+        self.overrides
+            .containers
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| self.base.is_container_collapsed(id))
+    }
+
+    pub fn is_node_effectively_visible(&self, id: NodeId) -> bool {
+        if self.overrides.is_empty() {
+            self.base.is_node_effectively_visible(id)
+        } else {
+            self.visibility.get(&id).is_some_and(|v| v.visible())
+        }
+    }
+
+    pub fn visible_endpoint_or_proxy(&self, id: NodeId) -> Option<NodeId> {
+        if self.overrides.is_empty() {
+            return self.base.visible_endpoint_or_proxy(id);
+        }
+        let mut pending = vec![id];
+        let mut seen = FxHashSet::default();
+        while let Some(next) = pending.pop() {
+            let Some(state) = self.visibility.get(&next) else {
+                continue;
+            };
+            if state.visible() {
+                return Some(next);
+            }
+            if state.eligible && seen.insert(next) {
+                pending.extend(state.branch.flatten());
+                pending.extend(state.container);
+            }
+        }
+        None
+    }
+
+    pub fn header_size<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        id: NodeId,
+    ) -> Option<CanvasSize> {
+        if !self.is_container_collapsed(id) {
+            return None;
+        }
+        if self.base.is_container_collapsed(id) {
+            return Some(self.base.node_rect(source, id)?.size);
+        }
+        // Only a peek return can refold a currently expanded frame. Core keeps
+        // per-frame header overrides private while expanded. Query them together
+        // on a detached view only if a solved component actually needs one.
+        self.restored_headers
+            .get_or_init(|| {
+                let ids = self
+                    .overrides
+                    .containers
+                    .iter()
+                    .filter_map(|(&id, &folded)| folded.then_some(id));
+                let mut headers = self.base.clone();
+                headers.set_container_fold_overrides_batch(
+                    source,
+                    ids.clone().map(|id| (id, Some(true))),
+                );
+                ids.filter_map(|id| Some((id, headers.node_rect(source, id)?.size)))
+                    .collect()
+            })
+            .get(&id)
+            .copied()
+    }
+
+    pub fn resting_target<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        layouts: &RestingLayouts,
+        target: RevealTarget,
+    ) -> Option<CanvasRect> {
+        let id = match target {
+            RevealTarget::CanvasRect(rect) => return Some(rect),
+            RevealTarget::Node(id) | RevealTarget::NodeSubRect { node: id, .. } => id,
+            _ => return None,
+        };
+        if !self.is_node_effectively_visible(id) {
+            return None;
+        }
+        let node = source.node(id)?;
+        // replace_all_resting_overrides gives the greatest overlapping root precedence.
+        let pos = layouts
+            .values()
+            .rev()
+            .find_map(|map| map.get(&id))
+            .copied()
+            .unwrap_or(node.pos);
+        let expanded =
+            node_bounds_checked(pos, self.base.expanded_node_rect(id)?.size, node.origin)?;
+        if let RevealTarget::NodeSubRect { local_rect, .. } = target {
+            return local_rect.translated(expanded.origin);
+        }
+        Some(CanvasRect::new(
+            expanded.origin,
+            self.header_size(source, id).unwrap_or(expanded.size),
+        ))
+    }
+}
+
+// Iterative parent-first evaluation shares ancestor suffixes on deep trees. As in
+// CanvasView, the lowest ID in a rootless cycle serves as a synthetic root.
+fn walk<S: GraphSource + ?Sized, T: Copy + Default>(
+    source: &S,
+    parent: impl Fn(&NodeFacts<'_>) -> Option<NodeId>,
+    mut visit: impl FnMut(&NodeFacts<'_>, T) -> T,
+) {
+    enum Mark<T> {
+        Visiting(usize),
+        Done(T),
+    }
+    let mut marks = FxHashMap::default();
+    let mut path = Vec::new();
+    source.for_each_node(&mut |node| {
+        if marks.contains_key(&node.id) {
+            return;
+        }
+        let mut cursor = parent(&node);
+        marks.insert(node.id, Mark::Visiting(0));
+        path.push(node.id);
+        let mut inherited = T::default();
+        while let Some(id) = cursor {
+            if let Some(mark) = marks.get(&id) {
+                let start = match *mark {
+                    Mark::Done(cached) => {
+                        inherited = cached;
+                        break;
+                    }
+                    Mark::Visiting(start) => start,
+                };
+                let cycle = &mut path[start..];
+                let last = cycle
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, id)| *id)
+                    .unwrap()
+                    .0;
+                cycle.rotate_left(last + 1);
+                break;
+            }
+            let Some(facts) = source.node(id) else { break };
+            marks.insert(id, Mark::Visiting(path.len()));
+            path.push(id);
+            cursor = parent(&facts);
+        }
+        for id in path.drain(..).rev() {
+            inherited = if id == node.id {
+                visit(&node, inherited)
+            } else {
+                visit(&source.node(id).expect("visited node"), inherited)
+            };
+            marks.insert(id, Mark::Done(inherited));
+        }
+    });
+}

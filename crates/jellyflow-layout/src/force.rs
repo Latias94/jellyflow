@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use jellyflow::{CanvasRect, CanvasSize, NodeId};
 use manatee::algo::fcose::{
@@ -20,13 +20,13 @@ pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placem
     work.charge(input.edges.len())?;
     if input.nodes.is_empty() {
         return Ok(Placements::new(
-            Centers::new(),
+            Centers::default(),
             CoordinateFrame::NormalizeToMargin,
         ));
     }
     // The backend needs a simulation node for every leaf, including empty frames and
     // collapsed headers. Build their indices before selecting representatives for edges.
-    let occupied: HashSet<_> = input
+    let occupied: FxHashSet<_> = input
         .nodes
         .iter()
         .filter_map(|node| node.container)
@@ -37,12 +37,12 @@ pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placem
         .copied()
         .map(|node| input.pin_anchor(node))
         .partition(|node| node.is_group && occupied.contains(&node.id));
-    let group_indices: HashMap<_, _> = groups
+    let group_indices: FxHashMap<_, _> = groups
         .iter()
         .enumerate()
         .map(|(index, node)| (node.id, index))
         .collect();
-    let card_indices: HashMap<_, _> = cards
+    let card_indices: FxHashMap<_, _> = cards
         .iter()
         .enumerate()
         .map(|(index, node)| (node.id, index))

@@ -3,6 +3,7 @@ use crate::{
     draft::Draft,
     ordering::{BranchIndex, Measurements, descendants, facts, root},
     planner::{finish_layout, prepare},
+    projection::{Overrides, SpeculativeView, cold_projection},
 };
 use jellyflow::{
     CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, CanvasView, ChangeBatch, DropIntent,
@@ -94,7 +95,7 @@ pub fn plan_ghost_slot(
     let hovered = view.focus_root().or_else(|| root(source, target).ok())?;
     let mut roots = vec![hovered];
     roots.extend_from_slice(drag_roots);
-    let mut geometry = visible_geometry(source, view, &roots);
+    let mut geometry = visible_geometry(source, &SpeculativeView::live(view), &roots);
     let mut staged;
     let mut moving = drag_roots.to_vec();
     let external = moving.is_empty();
@@ -211,12 +212,27 @@ pub fn sync_fold_compaction_with_options<S: GraphSource + ?Sized>(
 ) -> Result<bool, MindmapError> {
     let old_count = engine.view().view_layout_overrides().len();
     engine.sync(source);
-    let layouts = plan_fold_compaction(source, engine.view(), policy, scratch, options)?;
-    let changed = old_count != layouts.len() || engine.view().view_layout_overrides() != &layouts;
+    let layouts = plan_fold_compaction(
+        source,
+        &SpeculativeView::live(engine.view()),
+        policy,
+        scratch,
+        options,
+    )?;
+    Ok(commit_layouts(engine, layouts, options)
+        || old_count != engine.view().view_layout_overrides().len())
+}
+
+pub(crate) fn commit_layouts(
+    engine: &mut CanvasEngine,
+    layouts: RestingLayouts,
+    options: CompactionOptions,
+) -> bool {
+    let changed = engine.view().view_layout_overrides() != &layouts;
     if changed || (!options.animate && engine.is_layout_animating()) {
         engine.replace_all_resting_overrides(layouts, options.animate);
     }
-    Ok(changed)
+    changed
 }
 
 pub(crate) type RestingLayouts = BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>;
@@ -250,7 +266,7 @@ fn component_root(
 
 fn fold_compaction_roots<S: GraphSource + ?Sized>(
     source: &S,
-    view: &CanvasView,
+    view: &SpeculativeView<'_>,
     options: CompactionOptions,
 ) -> BTreeSet<NodeId> {
     let mut roots = BTreeSet::new();
@@ -267,7 +283,7 @@ fn fold_compaction_roots<S: GraphSource + ?Sized>(
         let id = node.id;
         if view.is_node_effectively_visible(id)
             && view.is_collapsed(id)
-            && view.has_branch_children(id)
+            && view.base.has_branch_children(id)
         {
             // Authored ancestry includes hidden parents. Focus hoists its subtree.
             roots.insert(
@@ -280,7 +296,7 @@ fn fold_compaction_roots<S: GraphSource + ?Sized>(
         // baseline. Compare all solved positions with the authored positions below.
         let candidates = focus
             .as_ref()
-            .map_or_else(|| view.branch_children(None), std::slice::from_ref);
+            .map_or_else(|| view.base.branch_children(None), std::slice::from_ref);
         roots.extend(
             candidates
                 .iter()
@@ -293,7 +309,7 @@ fn fold_compaction_roots<S: GraphSource + ?Sized>(
 
 pub(crate) fn plan_fold_compaction<S: GraphSource + ?Sized>(
     source: &S,
-    view: &CanvasView,
+    view: &SpeculativeView<'_>,
     policy: &MindmapPolicy,
     scratch: &mut LayoutScratch,
     options: CompactionOptions,
@@ -307,7 +323,7 @@ pub(crate) fn plan_fold_compaction<S: GraphSource + ?Sized>(
     if !roots.is_empty() {
         let hierarchy = Draft::new(source);
         for root in roots {
-            let map = compact_view_for_fold(&hierarchy, view, &local, root, scratch)?;
+            let map = compact_projected(&hierarchy, view, &local, root, scratch)?;
             if !map.is_empty()
                 && (!options.preserve_measured_roots
                     || map
@@ -331,25 +347,29 @@ pub fn toggle_fold_compacted<S: GraphSource + ?Sized>(
     node: NodeId,
     options: CompactionOptions,
 ) -> Result<bool, MindmapError> {
-    engine.sync(source);
-    let expanding = engine.view().is_collapsed(node);
-    if !expanding && !engine.view().has_branch_children(node) {
+    if source.node(node).is_none() {
         return Ok(false);
     }
+    let cold = cold_projection(source, engine);
+    let base = cold.as_deref().unwrap_or(engine).view();
+    let expanding = base.is_collapsed(node);
+    if !expanding && !base.has_branch_children(node) {
+        return Ok(false);
+    }
+    let view = SpeculativeView::project(source, base, Overrides::toggle(base, node));
+    let layouts = plan_fold_compaction(source, &view, policy, scratch, options)?;
     let mut revealed = Vec::new();
     if expanding && options.animate {
-        revealed = engine.view().descendants(node);
-        revealed.retain(|&id| !engine.view().is_node_effectively_visible(id));
+        revealed = base.descendants(node);
+        revealed.retain(|&id| !base.is_node_effectively_visible(id));
     }
-    let mut staged = engine.clone();
-    if !staged.toggle_view_collapsed_with_animation(source, node, false) {
+    if !engine.toggle_view_collapsed_with_animation(source, node, false) {
         return Ok(false);
     }
-    sync_fold_compaction_with_options(source, &mut staged, policy, scratch, options)?;
+    commit_layouts(engine, layouts, options);
     if !revealed.is_empty() {
-        staged.spawn_layout_from(source, node, revealed);
+        engine.spawn_layout_from(source, node, revealed);
     }
-    *engine = staged;
     Ok(true)
 }
 
@@ -380,12 +400,22 @@ pub fn compact_view_for_fold<S: GraphSource + ?Sized>(
     root: NodeId,
     scratch: &mut LayoutScratch,
 ) -> Result<FxHashMap<NodeId, CanvasPoint>, MindmapError> {
+    compact_projected(source, &SpeculativeView::live(view), policy, root, scratch)
+}
+
+fn compact_projected<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &SpeculativeView<'_>,
+    policy: &MindmapPolicy,
+    root: NodeId,
+    scratch: &mut LayoutScratch,
+) -> Result<FxHashMap<NodeId, CanvasPoint>, MindmapError> {
     facts(source, root)?;
     let mut geometry = visible_geometry(source, view, &[root]);
     let mut local = policy.clone();
     if !local.layout.is_radial() {
         local.layout = MindmapLayout::from_branch_mode(
-            BranchIndex::new(source, policy, Measurements::View(view))
+            BranchIndex::new(source, policy, Measurements::View(view.base))
                 .get(root)?
                 .mode,
         );
@@ -419,7 +449,7 @@ pub fn compact_view_for_fold<S: GraphSource + ?Sized>(
 
 fn visible_geometry<S: GraphSource + ?Sized>(
     source: &S,
-    view: &CanvasView,
+    view: &SpeculativeView<'_>,
     roots: &[NodeId],
 ) -> LayoutGeometry {
     let mut geometry = LayoutGeometry::default();
@@ -427,16 +457,14 @@ fn visible_geometry<S: GraphSource + ?Sized>(
     for id in descendants(source, roots) {
         if view.is_node_effectively_visible(id) {
             visible.insert(id);
-            if let Some(size) = view.node_size(id) {
+            if let Some(size) = view.base.node_size(id) {
                 geometry.node_sizes.insert(id, size);
             }
         } else if let Some(proxy) = view.visible_endpoint_or_proxy(id).filter(|&p| p != id) {
             geometry.endpoint_proxies.insert(id, proxy);
         }
-        if view.is_container_collapsed(id)
-            && let Some(rect) = view.node_rect(source, id)
-        {
-            geometry.collapsed_containers.insert(id, rect.size);
+        if let Some(size) = view.header_size(source, id) {
+            geometry.collapsed_containers.insert(id, size);
         }
     }
     geometry.with_visible_nodes(visible)
@@ -623,7 +651,11 @@ mod tests {
             reads: Cell::new(0),
         };
         assert_eq!(
-            fold_compaction_roots(&source, &view, CompactionOptions::new(false)),
+            fold_compaction_roots(
+                &source,
+                &SpeculativeView::live(&view),
+                CompactionOptions::new(false)
+            ),
             BTreeSet::from([id(1)]),
         );
         // One lookup per visited node and one existence check per parent link.

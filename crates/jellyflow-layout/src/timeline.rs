@@ -1,5 +1,6 @@
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::BinaryHeap;
 
 use jellyflow::{CanvasRect, CanvasSize, GraphSource, NodeId};
 use serde::{Deserialize, Serialize};
@@ -551,7 +552,7 @@ fn prepare(
     }
     work.charge(options.items.len())?;
     work.charge(input.nodes.len())?;
-    let mut specs = HashMap::new();
+    let mut specs = FxHashMap::default();
     specs
         .try_reserve(options.items.len())
         .map_err(|_| LayoutError::InvalidOptions("too many timeline items"))?;
@@ -657,7 +658,7 @@ pub(crate) fn run(
 ) -> Result<Placements, LayoutError> {
     let (mut plan, mut cards) = prepare(input, options, work)?;
     let (_, inset) = options.axis.dimensions(options.lane_padding);
-    let mut centers = Centers::new();
+    let mut centers = Centers::default();
     centers
         .try_reserve(cards.len())
         .map_err(|_| LayoutError::InvalidOptions("too many timeline cards"))?;
@@ -714,12 +715,12 @@ pub(crate) fn bind_containers<S: GraphSource + ?Sized>(
         return Ok(());
     }
     work.charge(options.items.len())?;
-    let items: HashMap<_, _> = options
+    let items: FxHashMap<_, _> = options
         .items
         .iter()
         .map(|item| (item.node, item.lane))
         .collect();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut visibility = crate::projection::ContainerVisibility::default();
     for (index, lane) in options.lanes.iter().enumerate() {
         let Some(id) = lane.container else { continue };
