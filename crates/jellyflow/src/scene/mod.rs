@@ -20,7 +20,8 @@ use edge_paint::reconnecting_edge;
 
 pub(crate) use frame::minimap_panel;
 pub use frame::{
-    FramePlan, FrameStats, MountPlan, NodeMeasurement, PortMeasurement, resolve_minimap_panel_rect,
+    FramePlan, FrameStats, MeasurementDelta, MountPlan, NodeMeasurement, PortMeasurement,
+    resolve_minimap_panel_rect,
 };
 pub use hit::{
     AdornmentPlacement, CanvasPart, FrameHits, HitDetail, HitPlan, HitTarget, HostPartId,
@@ -53,6 +54,8 @@ fn viewport_rect(size: ViewSize) -> ViewRect {
 }
 
 pub use a11y::{
+    BranchA11yContext, CanvasA11yFormatter, CanvasA11ySummary, DefaultCanvasA11yFormatter,
+    MiniMapA11ySummary, NodeA11yContext, PortA11yContext, SelectionA11yContext,
     format_canvas_a11y_label, format_node_a11y_label, format_node_item_a11y_label,
     format_selection_announcement, format_selection_announcement_for,
 };

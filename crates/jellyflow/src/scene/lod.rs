@@ -10,7 +10,8 @@ pub enum ZoomMeasurementPolicy {
 
 /// Semantic Level-of-Detail tier assigned to mounted nodes so toolkits without GPU subtree scaling
 /// (such as upstream GPUI / `gpui-kit`, `egui`, and `iced`) stay crisp and fast across zoom levels.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NodeLod {
     /// Full rich-text / interactive card rendering; measurements are canonical.
     #[default]

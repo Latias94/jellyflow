@@ -1064,6 +1064,16 @@ impl CanvasView {
         policy: &GraphPolicy,
         reverse: bool,
     ) -> Option<NodeId> {
+        self.tab_target(source, policy, reverse, true)
+    }
+
+    pub(crate) fn tab_target<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        policy: &GraphPolicy,
+        reverse: bool,
+        wrap: bool,
+    ) -> Option<NodeId> {
         let mut nodes = self.navigation_nodes(source, policy);
         if nodes.iter().any(|(_, _, foreground)| *foreground) {
             nodes.retain(|(_, _, foreground)| *foreground);
@@ -1071,11 +1081,13 @@ impl CanvasView {
         if reverse {
             nodes.reverse();
         }
-        let next = nodes
+        let next = match nodes
             .iter()
             .position(|(id, _, _)| self.selection.nodes.contains(id))
-            .and_then(|index| nodes.get(index + 1))
-            .or_else(|| nodes.first())?;
+        {
+            Some(i) if !wrap || i + 1 < nodes.len() => nodes.get(i + 1),
+            _ => nodes.first(),
+        }?;
         Some(next.0)
     }
 

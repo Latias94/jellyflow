@@ -393,8 +393,10 @@ pub enum HostShortcut {
     FitView,
 }
 
-/// Who handles Undo, Redo, Copy, Cut and Paste shortcuts when the canvas owns the input.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+/// Who handles Undo, Redo, Copy, Cut, Paste and Duplicate shortcuts when the canvas owns the input.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[non_exhaustive]
 pub enum HostShortcutPolicy {
     #[default]
@@ -424,7 +426,7 @@ pub enum InputPreset {
 }
 
 /// Concrete canvas action executed for a plain scroll-wheel gesture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum WheelAction {
     Zoom,
@@ -432,7 +434,7 @@ pub enum WheelAction {
 }
 
 /// Controls how plain scroll-wheel gestures map to canvas zoom vs. pan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum WheelMode {
     /// Always zoom on plain scroll (`Shift` pans), regardless of [`WheelSource`].
@@ -485,7 +487,7 @@ impl WheelMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum PanButtons {
     None,
@@ -517,8 +519,44 @@ pub enum ArrowKeyMode {
     NudgeSelection,
 }
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TabNavigationPolicy {
+    #[default]
+    CycleNodes,
+    ExitAtBoundary,
+    Host,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum EditEndReason {
+    Host,
+    Committed,
+    Cancelled,
+    FocusLost,
+    ClickedOutside,
+    FocusRootChanged,
+    DocumentChanged,
+    ViewRestored,
+    TargetHidden,
+}
+
+/// Native focus ownership is known to the host editor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum EndEditFocusPolicy {
+    Preserve,
+    #[default]
+    RestoreIfOwned,
+    RequestCanvas,
+}
+
 /// Maps physical inputs to canvas actions, independently from gesture behavior.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct InputBindings {
     pub host_shortcut_policy: HostShortcutPolicy,
@@ -529,6 +567,8 @@ pub struct InputBindings {
     pub branch_shortcuts: bool,
     pub context_menu: bool,
     pub wheel_zoom_sensitivity: f32,
+    #[serde(default)]
+    pub tab_navigation: TabNavigationPolicy,
     pub arrow_key_mode: ArrowKeyMode,
     pub auto_reveal_keyboard_selection: bool,
 }
@@ -540,6 +580,12 @@ impl Default for InputBindings {
 }
 
 impl InputBindings {
+    #[must_use]
+    pub const fn with_tab_navigation(mut self, policy: TabNavigationPolicy) -> Self {
+        self.tab_navigation = policy;
+        self
+    }
+
     #[must_use]
     pub const fn for_preset(preset: InputPreset) -> Self {
         Self {
@@ -559,6 +605,7 @@ impl InputBindings {
             branch_shortcuts: !matches!(preset, InputPreset::Blueprint),
             context_menu: false,
             wheel_zoom_sensitivity: 0.005,
+            tab_navigation: TabNavigationPolicy::CycleNodes,
             arrow_key_mode: if matches!(preset, InputPreset::Blueprint) {
                 ArrowKeyMode::SpatialOnly
             } else {
@@ -654,6 +701,7 @@ impl InputBindings {
             }
             Key::Delete | Key::Backspace if !modifiers.shift => Action::DeleteSelection,
             Key::F2 if !modifiers.shift => Action::EditSelection,
+            Key::Tab if self.tab_navigation == TabNavigationPolicy::Host => return None,
             Key::Tab => Action::FocusNext {
                 reverse: modifiers.shift,
             },
@@ -726,6 +774,26 @@ pub struct ContextMenuRequest {
 }
 
 impl ContextMenuRequest {
+    /// Capture the document and label identity at the time the menu opens.
+    #[must_use]
+    pub fn new<S: crate::GraphSource + ?Sized>(
+        source: &S,
+        target: HitTarget,
+        part: crate::CanvasPart,
+        canvas_pos: CanvasPoint,
+        view_pos: ViewPoint,
+    ) -> Self {
+        Self {
+            document: Some(source.document_key()),
+            revisions: source.revisions(),
+            target,
+            part,
+            label_identity: Self::label_identity(source, part),
+            canvas_pos,
+            view_pos,
+        }
+    }
+
     /// Finds the existing node represented by the context menu target.
     #[must_use]
     pub fn owner_node<S: crate::GraphSource + ?Sized>(&self, source: &S) -> Option<crate::NodeId> {
@@ -813,4 +881,56 @@ pub struct PasteRequest {
     pub text: Option<String>,
     pub has_image: bool,
     pub has_graph_clipboard: bool,
+}
+
+impl PasteRequest {
+    #[must_use]
+    pub fn new(
+        source_id: crate::GraphId,
+        canvas_pos: CanvasPoint,
+        view_pos: ViewPoint,
+        text: Option<String>,
+        has_image: bool,
+        has_graph_clipboard: bool,
+    ) -> Self {
+        Self {
+            source_id,
+            canvas_pos,
+            view_pos,
+            text,
+            has_image,
+            has_graph_clipboard,
+        }
+    }
+}
+
+impl CanvasEffects {
+    /// Append events in dispatch order. Later explicit host directives take precedence.
+    pub fn merge(&mut self, other: Self) {
+        self.redraw |= other.redraw;
+        self.consumed |= other.consumed;
+        self.needs_tick |= other.needs_tick;
+        self.needs_visual_frame |= other.needs_visual_frame;
+        self.drop_handled |= other.drop_handled;
+        self.suppress_text_selection |= other.suppress_text_selection;
+        self.clear_text_selection |= other.clear_text_selection;
+        self.events.extend(other.events);
+        self.cursor = other.cursor;
+        if other.viewport_settle != crate::ViewportSettleAction::None {
+            self.viewport_settle = other.viewport_settle;
+        }
+        if other.capture != PointerCaptureEffect::NoChange {
+            self.capture = other.capture;
+        }
+        if other.focus != FocusEffect::NoChange {
+            self.focus = other.focus;
+        }
+        if other.apply_outcome.is_some() {
+            self.apply_outcome = other.apply_outcome;
+        }
+        self.released_positions.extend(other.released_positions);
+        if !other.batch.is_empty() {
+            self.batch = other.batch;
+        }
+    }
 }

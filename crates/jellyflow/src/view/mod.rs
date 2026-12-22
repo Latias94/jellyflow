@@ -169,7 +169,8 @@ pub struct SubgraphReach {
 
 /// View-scoped focus/emphasis policy projecting [`NodeEmphasis`] onto nodes, edges, labels, and
 /// minimap rects without mutating the underlying graph or Undo history.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum EmphasisMode {
     /// No emphasis filtering (`O(1)` zero-allocation fast path; every element is `Normal`).
@@ -232,6 +233,14 @@ pub struct ViewState {
     pub view_hidden_nodes: BTreeSet<NodeId>,
     #[serde(default)]
     pub focus_root: Option<NodeId>,
+    #[serde(default)]
+    pub emphasis_mode: EmphasisMode,
+    #[serde(default)]
+    pub node_lod_overrides: BTreeMap<NodeId, NodeLod>,
+    #[serde(default)]
+    pub collapsed_container_sizes: BTreeMap<NodeId, CanvasSize>,
+    #[serde(default)]
+    pub container_hulls: BTreeMap<NodeId, crate::HullOptions>,
     #[serde(default)]
     pub bookmarks: Vec<ViewportBookmark>,
 }
@@ -317,6 +326,7 @@ struct InternalNode {
     pos: CanvasPoint,
     rect: CanvasRect,
     expanded_rect: CanvasRect,
+    measured_axes: [bool; 2],
     canonical_size: Option<CanvasSize>,
     sizing: NodeSizing,
     origin: (f32, f32),
@@ -338,6 +348,24 @@ struct InternalNode {
     effectively_visible: bool,
     collapsed_descendant_count: usize,
     visibility_block: Option<hierarchy::VisibilityBlock>,
+}
+
+impl InternalNode {
+    fn measured_size(&self) -> Option<CanvasSize> {
+        self.canonical_size
+            .filter(|_| self.measured_axes == [true; 2])
+    }
+
+    fn resolved_measurement(&self, fallback: CanvasSize) -> Option<CanvasSize> {
+        let mut size = self.canonical_size?;
+        if !self.measured_axes[0] {
+            size.width = fallback.width;
+        }
+        if !self.measured_axes[1] {
+            size.height = fallback.height;
+        }
+        Some(size)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -680,6 +708,9 @@ impl CanvasView {
         self.focus_root = previous.focus_root;
         self.bookmarks = std::mem::take(&mut previous.bookmarks);
         self.emphasis_mode = std::mem::take(&mut previous.emphasis_mode);
+        self.view_layout_overrides = std::mem::take(&mut previous.view_layout_overrides);
+        self.resting_roots = std::mem::take(&mut previous.resting_roots);
+        self.hulls = std::mem::take(&mut previous.hulls);
         self.node_lod_overrides = std::mem::take(&mut previous.node_lod_overrides);
     }
 
@@ -701,6 +732,23 @@ impl CanvasView {
                 .collect(),
             view_hidden_nodes: self.view_hidden_nodes.iter().copied().collect(),
             focus_root: self.focus_root,
+            emphasis_mode: self.emphasis_mode.clone(),
+            node_lod_overrides: self
+                .node_lod_overrides
+                .iter()
+                .map(|(&id, &lod)| (id, lod))
+                .collect(),
+            collapsed_container_sizes: self
+                .collapsed_container_sizes
+                .iter()
+                .map(|(&id, &size)| (id, size))
+                .collect(),
+            container_hulls: self
+                .hulls
+                .options
+                .iter()
+                .map(|(&id, &options)| (id, options))
+                .collect(),
             bookmarks: self.bookmarks.clone(),
         }
     }
@@ -719,12 +767,12 @@ impl CanvasView {
             *self.selection_mut() = state.selection;
         }
         self.draw_order = state.draw_order;
-        self.fold_overrides = state
+        let folds: FxHashMap<_, _> = state
             .fold_overrides
             .into_iter()
             .filter(|(id, _)| self.nodes.contains_key(id))
             .collect();
-        self.container_fold_overrides = state
+        let containers: FxHashMap<_, _> = state
             .container_fold_overrides
             .into_iter()
             .filter(|(id, _)| self.nodes.contains_key(id))
@@ -734,10 +782,35 @@ impl CanvasView {
             .into_iter()
             .filter(|id| self.nodes.contains_key(id))
             .collect();
-        if self.focus_root != state.focus_root {
+        let focus = state.focus_root.filter(|id| self.nodes.contains_key(id));
+        if self.focus_root != focus
+            || self.fold_overrides != folds
+            || self.container_fold_overrides != containers
+        {
             self.replace_resting(None, FxHashMap::default());
         }
-        self.focus_root = state.focus_root.filter(|id| self.nodes.contains_key(id));
+        self.focus_root = focus;
+        self.fold_overrides = folds;
+        self.container_fold_overrides = containers;
+        self.set_emphasis_mode(state.emphasis_mode);
+        self.node_lod_overrides = state
+            .node_lod_overrides
+            .into_iter()
+            .filter(|(id, _)| self.nodes.contains_key(id))
+            .collect();
+        self.collapsed_container_sizes = state
+            .collapsed_container_sizes
+            .into_iter()
+            .filter(|(id, size)| {
+                self.nodes.get(id).is_some_and(|n| {
+                    CanvasRect::new(n.expanded_rect.origin, *size).is_positive_finite()
+                })
+            })
+            .collect();
+        self.hulls = Default::default();
+        for (id, options) in state.container_hulls {
+            self.set_container_hull(id, Some(options));
+        }
         self.bookmarks = state
             .bookmarks
             .into_iter()
@@ -893,7 +966,7 @@ impl CanvasView {
         d.measured_nodes = self
             .nodes
             .values()
-            .filter(|n| n.canonical_size.is_some())
+            .filter(|n| n.measured_size().is_some())
             .count();
         d.measured_ports = self.port_geometry.len();
         d.cached_routes = self.routes.len() + self.structural_routes.len();
@@ -1242,13 +1315,17 @@ mod tests {
         let mut geom_view = CanvasView::new();
         let mut parent_b = parent;
         geom_view.inherit_state(&mut parent_b);
-        assert!(geom_view.update_node_geometry(
-            &store,
-            a,
-            CanvasRect::new(CanvasPoint::new(40.0, 100.0), CanvasSize::new(140.0, 72.0)),
-            None,
-            crate::MeasurementKind::Canonical,
-        ));
+        assert!(
+            geom_view
+                .update_node_geometry(
+                    &store,
+                    a,
+                    CanvasRect::new(CanvasPoint::new(40.0, 100.0), CanvasSize::new(140.0, 72.0)),
+                    None,
+                    crate::MeasurementKind::Canonical,
+                )
+                .geometry
+        );
         assert!(geom_view.dirty_edges.pending.contains(&edge));
         assert_eq!(geom_view.node_size(a), Some(CanvasSize::new(140.0, 72.0)));
     }

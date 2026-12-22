@@ -6,7 +6,7 @@ use crate::model::normalized_origin;
 use crate::routing::DEFAULT_EDGE_INTERACTION_WIDTH;
 use crate::store::{GraphDelta, GraphSource, NodeFacts};
 
-use super::geometry::{MEASURE_GEOMETRY_EPSILON, node_rect_from_facts, sizes_close};
+use super::geometry::{MEASURE_GEOMETRY_EPSILON, sizes_close};
 use super::routes::edge_query_width;
 use super::{CanvasView, EmphasisMode, InternalNode};
 
@@ -49,6 +49,7 @@ impl CanvasView {
             {
                 self.insert_synced_node(&node);
                 let seed = self.nodes.get_mut(&id).unwrap();
+                seed.measured_axes = old.measured_axes;
                 seed.canonical_size = old.canonical_size;
                 seed.sizing = old.sizing;
             }
@@ -109,8 +110,10 @@ impl CanvasView {
                         == super::geometry::rect_at(
                             old.pos,
                             old.origin,
-                            node.sizing
-                                .resolve(old.canonical_size, self.default_node_size),
+                            node.sizing.resolve(
+                                old.resolved_measurement(self.default_node_size),
+                                self.default_node_size,
+                            ),
                         )
             });
         });
@@ -220,6 +223,7 @@ impl CanvasView {
         if switching_document {
             self.reset_document_caches();
         }
+        let cold = self.nodes.is_empty() && self.last_sync.is_some();
         let mut live_nodes = FxHashSet::default();
         let mut moved_or_changed_nodes = FxHashSet::default();
         let mut hierarchy_dirty = switching_document || self.last_sync.is_none();
@@ -276,6 +280,26 @@ impl CanvasView {
         }
 
         // A cold profile reset can retain IDs without any cached node to remove.
+        if cold {
+            let missing: Vec<_> = self
+                .view_layout_overrides
+                .keys()
+                .chain(self.resting_roots.keys())
+                .filter(|id| !live_nodes.contains(id))
+                .copied()
+                .collect();
+            self.forget_overrides(&missing, false, &mut moved_or_changed_nodes);
+            let stale_hulls: Vec<_> = self
+                .hulls
+                .options
+                .keys()
+                .filter(|id| !self.nodes.get(id).is_some_and(|n| n.is_container))
+                .copied()
+                .collect();
+            for id in stale_hulls {
+                self.hulls.remove(id);
+            }
+        }
         self.fold_overrides.retain(|id, _| live_nodes.contains(id));
         self.container_fold_overrides
             .retain(|id, _| live_nodes.contains(id));
@@ -388,7 +412,9 @@ impl CanvasView {
 
     fn insert_synced_node(&mut self, node: &NodeFacts<'_>) {
         let expected_size = node.sizing.resolve(None, self.default_node_size);
-        let expanded_rect = node_rect_from_facts(node, expected_size);
+        let pos = self.resting_override(node.id).unwrap_or(node.pos);
+        let expanded_rect =
+            super::geometry::rect_at(pos, normalized_origin(node.origin), expected_size);
         let rect = if self
             .container_fold_override(node.id)
             .unwrap_or(node.container_collapsed)
@@ -403,9 +429,10 @@ impl CanvasView {
                 doc_pos: node.pos,
                 branch: Default::default(),
                 branch_layout: node.branch_layout,
-                pos: node.pos,
+                pos,
                 rect,
                 expanded_rect,
+                measured_axes: [false; 2],
                 canonical_size: None,
                 sizing: node.sizing,
                 origin: normalized_origin(node.origin),
@@ -444,23 +471,20 @@ impl CanvasView {
             existing.sizing.explicit_width().is_some() && node.sizing.explicit_width().is_none();
         let height_unfixed =
             existing.sizing.explicit_height().is_some() && node.sizing.explicit_height().is_none();
-        if width_unfixed && height_unfixed {
+        existing.measured_axes[0] &= !width_unfixed;
+        existing.measured_axes[1] &= !height_unfixed;
+        if existing.measured_axes == [false; 2] {
             existing.canonical_size = None;
-        } else if let Some(size) = existing.canonical_size.as_mut() {
-            if width_unfixed {
-                size.width = self.default_node_size.width;
-            }
-            if height_unfixed {
-                size.height = self.default_node_size.height;
-            }
         }
 
-        let expected_size = node
-            .sizing
-            .resolve(existing.canonical_size, self.default_node_size);
+        let expected_size = node.sizing.resolve(
+            existing.resolved_measurement(self.default_node_size),
+            self.default_node_size,
+        );
         let mut rect = super::geometry::rect_at(pos, normalized_origin(node.origin), expected_size);
         if !rect.is_positive_finite() {
             existing.canonical_size = None;
+            existing.measured_axes = [false; 2];
             rect = super::geometry::rect_at(
                 pos,
                 normalized_origin(node.origin),
@@ -507,7 +531,10 @@ impl CanvasView {
         if visible {
             self.node_index.upsert(node.id, rect);
         }
-        if !sizes_close(prev_rect.size, rect.size, MEASURE_GEOMETRY_EPSILON) {
+        if width_unfixed
+            || height_unfixed
+            || !sizes_close(prev_rect.size, rect.size, MEASURE_GEOMETRY_EPSILON)
+        {
             self.invalidate_node_ports(node.id);
         } else {
             self.reproject_node_ports(node.id, rect);

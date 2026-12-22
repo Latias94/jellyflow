@@ -115,6 +115,21 @@ pub struct FrameStats {
     pub lod: NodeLod,
 }
 
+/// Owners whose canonical card size or measured port set changed during this frame.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MeasurementDelta {
+    pub nodes: Vec<NodeId>,
+    pub ports: Vec<NodeId>,
+}
+
+impl MeasurementDelta {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.ports.is_empty()
+    }
+}
+
 /// Phase B. Post-measurement geometry and the corresponding paint and input plans.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -122,6 +137,7 @@ pub struct FramePlan {
     pub stats: FrameStats,
     /// This frame's accepted measurements changed canonical geometry.
     pub geometry_measured: bool,
+    pub measurement_delta: MeasurementDelta,
     pub viewport: ViewportTransform,
     pub viewport_size: ViewSize,
     pub lod: NodeLod,
@@ -317,17 +333,17 @@ impl CanvasView {
         source: &S,
         mount: &MountPlan,
         measurements: impl IntoIterator<Item = NodeMeasurement>,
-    ) -> (bool, bool) {
+    ) -> (bool, MeasurementDelta) {
         if mount.document != source.document_key()
             || mount.revisions != source.revisions()
             || mount.viewport != self.viewport()
             || mount.scene_rev() != self.scene_rev()
         {
-            return (false, false);
+            return Default::default();
         }
         let mut measurements = measurements.into_iter().peekable();
         if measurements.peek().is_none() {
-            return (false, false);
+            return Default::default();
         }
         let canonical: FxHashSet<_> = mount
             .foreground_nodes
@@ -338,7 +354,7 @@ impl CanvasView {
             .map(|item| item.id)
             .collect();
         let mut changed = false;
-        let mut first_canonical_measurement_recorded = false;
+        let mut delta = MeasurementDelta::default();
         for measurement in measurements {
             if !canonical.contains(&measurement.node) {
                 continue;
@@ -348,21 +364,30 @@ impl CanvasView {
                 PortMeasurement::Empty => Some(&[][..]),
                 PortMeasurement::Measured(ports) => Some(ports.as_slice()),
             };
-            let first = self.node_size(measurement.node).is_none();
-            changed |= self.update_node_geometry(
+            let before = self.node_size(measurement.node);
+            let update = self.update_node_geometry(
                 source,
                 measurement.node,
                 CanvasRect::new(CanvasPoint::default(), measurement.size),
                 ports,
                 MeasurementKind::Canonical,
             );
-            first_canonical_measurement_recorded |=
-                first && self.node_size(measurement.node).is_some();
+            changed |= update.geometry;
+            if before != self.node_size(measurement.node) {
+                delta.nodes.push(measurement.node);
+            }
+            if update.ports {
+                delta.ports.push(measurement.node);
+            }
         }
         if changed {
             self.refresh_hulls([]);
         }
-        (changed, first_canonical_measurement_recorded)
+        for owners in [&mut delta.nodes, &mut delta.ports] {
+            owners.sort_unstable();
+            owners.dedup();
+        }
+        (changed, delta)
     }
 
     pub(crate) fn complete_frame<S: GraphSource + ?Sized>(
@@ -400,8 +425,10 @@ impl CanvasView {
                 {
                     if let Some(node) = source.node(item.id) {
                         item.muted = node.muted;
-                        item.resizable = !item.container_collapsed && policy.node_resizable(&node);
-                        item.locked = !policy.node_draggable(&node);
+                        item.can_resize = policy.node_resizable(&node);
+                        item.can_drag = policy.node_draggable(&node);
+                        item.resizable = !item.container_collapsed && item.can_resize;
+                        item.locked = !item.can_drag;
                     }
                 }
             }
@@ -505,6 +532,7 @@ impl CanvasView {
             exiting_nodes: Vec::new(),
             exiting_edges: Vec::new(),
             stats,
+            measurement_delta: MeasurementDelta::default(),
             geometry_measured: false,
             viewport: layout.viewport,
             viewport_size: layout.viewport_size,

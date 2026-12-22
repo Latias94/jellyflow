@@ -1,5 +1,5 @@
 use super::{CanvasEngine, CanvasPoint, FxHashMap, NodeId};
-use crate::{AnimationSource, CanvasEvent, GraphSource};
+use crate::{AnimationSource, CanvasEvent, CanvasView, GraphSource};
 
 impl CanvasEngine {
     pub fn set_view_container_collapsed<S: GraphSource + ?Sized>(
@@ -210,10 +210,10 @@ impl CanvasEngine {
     pub fn set_view_layout_overrides(
         &mut self,
         root: NodeId,
-        map: FxHashMap<NodeId, CanvasPoint>,
+        map: impl IntoIterator<Item = (NodeId, CanvasPoint)>,
         animate: bool,
     ) -> bool {
-        self.update_resting(Some(root), map, animate)
+        self.update_resting(Some(root), map.into_iter().collect(), animate)
     }
 
     pub fn clear_view_layout_overrides(&mut self, root: Option<NodeId>, animate: bool) -> bool {
@@ -232,11 +232,12 @@ impl CanvasEngine {
 
     /// Replace the complete view-local layout in one pass. Nodes shared by
     /// multiple roots move directly to their final position.
-    pub fn replace_all_resting_overrides(
+    pub fn replace_all_resting_overrides<M: IntoIterator<Item = (NodeId, CanvasPoint)>>(
         &mut self,
-        layouts: std::collections::BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
+        layouts: impl IntoIterator<Item = (NodeId, M)>,
         animate: bool,
     ) -> bool {
+        let layouts = CanvasView::collect_layouts(layouts);
         let mut cancelled = false;
         if !animate {
             for map in self.view.view_layout_overrides().values() {
@@ -309,9 +310,10 @@ impl CanvasEngine {
     /// Keep preview motion separate so a layout spring on the same node continues to drive probing.
     pub fn set_drag_preview_overrides(
         &mut self,
-        mut map: FxHashMap<NodeId, CanvasPoint>,
+        map: impl IntoIterator<Item = (NodeId, CanvasPoint)>,
         animate: bool,
     ) -> bool {
+        let mut map: FxHashMap<_, _> = map.into_iter().collect();
         map.retain(|&id, p| p.is_finite() && self.view.is_node_effectively_visible(id));
         let changed = map != self.view.drag_preview_overrides
             || (!animate && self.preview_animator.is_active());
