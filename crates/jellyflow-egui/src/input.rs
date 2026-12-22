@@ -85,6 +85,8 @@ pub fn key_sample_from_event(event: &Event) -> Option<KeySample> {
         Key::ArrowLeft => LogicalKey::ArrowLeft,
         Key::ArrowRight => LogicalKey::ArrowRight,
         Key::Space => LogicalKey::Space,
+        Key::OpenBracket => LogicalKey::Char('['),
+        Key::CloseBracket => LogicalKey::Char(']'),
         Key::A => LogicalKey::Char('a'),
         Key::X => LogicalKey::Char('x'),
         Key::C => LogicalKey::Char('c'),
@@ -529,7 +531,7 @@ impl NativeInput {
             projection,
             effects: FrameInputEffects::default(),
         };
-        let was_ticking = frame.engine.needs_tick();
+        let was_visual = frame.engine.needs_visual_frame();
         let (now, events, focused, hover_pos, pointer, mods, scroll, zoom, touch, any_touches) =
             ctx.input(|i| {
                 (
@@ -749,16 +751,9 @@ impl NativeInput {
             };
             ctx.memory_mut(|mem| mem.set_focus_lock_filter(response.id, filter));
         }
-        if frame.engine.needs_visual_frame() && dt > 0.0 {
-            // A transition has a destination. Inertial panning keeps moving after its
-            // gesture ends. Let newly started camera-only motion wait for the next repaint.
-            let camera_started = !was_ticking
-                && !frame.engine.is_layout_animating()
-                && (frame.engine.viewport_destination() != frame.engine.viewport()
-                    || (frame.engine.is_viewport_moving() && !frame.engine.has_active_gesture()));
-            if !camera_started {
-                frame.send(CanvasInput::Tick { dt_secs: dt }, InputContext::default());
-            }
+        // Elapsed idle time predates any motion started by this batch of events.
+        if was_visual && frame.engine.needs_visual_frame() && dt > 0.0 {
+            frame.send(CanvasInput::Tick { dt_secs: dt }, InputContext::default());
         }
         frame.effects.suppress_text |= self.suppress_text;
         if frame.engine.captured_button().is_none() {

@@ -95,11 +95,8 @@ impl FlowCanvasState {
             viewport: self.engine.viewport(),
         };
         if previous != Some(document) {
-            self.resize_deadline = None;
             self.viewport_settle_deadline = None;
         }
-        let resized =
-            previous == Some(document) && self.engine.viewport_size() != projection.size();
         self.sync_scene_settings(projection.size());
         let was_moving = self.engine.is_viewport_moving();
         let mut input =
@@ -110,23 +107,12 @@ impl FlowCanvasState {
             .drain(..)
             .filter_map(|(key, event)| key.is_none_or(|key| key == document).then_some(event));
         input.events.splice(..0, pending);
-        let programmatic = input.events.iter().any(|event| {
-            matches!(
-                event,
-                CanvasEvent::ViewportChanged {
-                    origin: jellyflow::ChangeOrigin::Programmatic,
-                    ..
-                }
-            )
-        });
         let viewport_settled = self.reconcile_viewport_settle(
             document,
             input.now,
-            resized,
             input
                 .viewport_settled
                 .filter(|snapshot| was_moving || snapshot.viewport != projection.viewport),
-            programmatic,
         );
         let viewport_moving = self.is_viewport_moving();
         let motion_kind = self.engine.viewport_motion_kind();
@@ -294,6 +280,12 @@ impl FlowCanvasState {
             self.appearance.adornment_min_hit_size,
         );
         painter.extend(backdrop);
+        paint::emphasis_wash(
+            &painter,
+            projection,
+            self.appearance.theme,
+            &frame.backdrop_nodes,
+        );
         insert_backdrop_art(&painter, backdrop_art_slot, first_art);
         painter.extend(foreground);
         let mut overlays = OverlayPainter {
@@ -441,10 +433,7 @@ impl FlowCanvasState {
             ui.ctx().request_repaint();
         }
         if input.focused
-            && let Some(deadline) = self
-                .viewport_settle_deadline
-                .map(|(_, time)| time)
-                .or(self.resize_deadline)
+            && let Some((_, deadline)) = self.viewport_settle_deadline
         {
             let remaining = (deadline - input.now).max(0.001);
             ui.ctx().request_repaint_after(

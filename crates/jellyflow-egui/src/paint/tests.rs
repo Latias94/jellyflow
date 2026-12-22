@@ -418,6 +418,9 @@ fn high_contrast_themes_meet_wcag_aaa_on_both_surfaces() {
                 (a.max(b) + 0.05) / (a.min(b) + 0.05)
             };
             assert!(contrast(t.text) >= 20.0);
+            for grid in [t.grid, t.grid_major] {
+                assert!(contrast(grid) >= 3.0, "{grid:?} on {base:?}");
+            }
             for ink in [
                 t.structural,
                 t.flow,
@@ -434,6 +437,50 @@ fn high_contrast_themes_meet_wcag_aaa_on_both_surfaces() {
                     contrast(ink)
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
+    use jellyflow::{CanvasEngine, CanvasProfile, Graph, Node, OffscreenIndicatorPolicy};
+    let mut graph: Graph = Graph::new();
+    graph.add_node(Node::new("far", CanvasPoint::new(1400., 120.), ()));
+    let mut profile = CanvasProfile::default();
+    profile.scene.offscreen_indicators = OffscreenIndicatorPolicy::standard();
+    let mut engine = CanvasEngine::new(profile);
+    let projection = Projection {
+        rect: Rect::from_min_size(Pos2::ZERO, vec2(640., 480.)),
+        viewport: ViewportTransform::default(),
+    };
+    let mount = engine.begin_frame(&graph, projection.size());
+    let frame = engine.finish_frame(&graph, mount, []);
+    assert_eq!(frame.offscreen_indicators.len(), 1);
+    let ctx = egui::Context::default();
+    let host = Rect::from_min_max(pos2(100., 10.), pos2(630., 440.));
+    for safe in [
+        projection.rect.shrink(20.),
+        Rect::from_min_size(Pos2::ZERO, vec2(80., 80.)),
+    ] {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            indicators(
+                &ui.painter_at(host),
+                projection,
+                CanvasTheme::light(),
+                &frame,
+                safe,
+            );
+        });
+        out.textures_delta.clear();
+        let clips: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| matches!(&s.shape, Shape::Path(_)).then_some(s.clip_rect))
+            .collect();
+        if host.intersects(safe) {
+            assert_eq!(clips, [host.intersect(safe)]);
+        } else {
+            assert!(clips.is_empty());
         }
     }
 }

@@ -21,10 +21,8 @@ pub(super) fn describe_canvas(
     if ui.ctx().has_accesskit_node(response.id) {
         ui.ctx().accesskit_node_builder(response.id, |node| {
             let selection = view.selection();
-            node.set_description(jellyflow::format_selection_announcement(
-                selection.nodes.len(),
-                selection.edges.len(),
-                None,
+            node.set_description(jellyflow::format_selection_announcement_for(
+                selection, None,
             ));
         });
         let plan = &frame.edge_plan;
@@ -58,26 +56,8 @@ pub(super) fn describe_card(
 ) {
     if let Some(response) = ui.ctx().read_response(child_id) {
         response.widget_info(|| {
-            let base = accessible_label
-                .as_deref()
-                .filter(|label| !label.trim().is_empty())
-                .map_or_else(
-                    || std::borrow::Cow::Owned(format!("Node {}", item.id)),
-                    std::borrow::Cow::Borrowed,
-                );
-            let mut label = jellyflow::format_node_a11y_label(
-                &base,
-                None,
-                item.selected,
-                item.collapsed || item.container_collapsed,
-                item.collapsed_descendant_count + item.collapsed_member_count,
-            );
-            if item.muted {
-                label.push_str(", muted");
-            }
-            if item.locked {
-                label.push_str(", locked");
-            }
+            let label =
+                jellyflow::format_node_item_a11y_label(item, accessible_label.as_deref(), None);
             WidgetInfo::labeled(Role::Group, true, label)
         });
         ui.ctx()

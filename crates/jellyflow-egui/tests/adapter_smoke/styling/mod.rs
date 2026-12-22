@@ -273,7 +273,11 @@ fn marker_colors_resolve_per_endpoint_and_hollow_shapes_mask_the_shaft() {
         }
     }
     canvas.set_emphasis_mode(EmphasisMode::custom_nodes([left]));
-    let transition = draw(&mut canvas, 0.4, style);
+    let initial = draw(&mut canvas, 0.4, style);
+    assert!(
+        matches!(initial.as_slice(), [.., Shape::Circle(ring), _] if ring.stroke.color == Color32::RED)
+    );
+    let transition = draw(&mut canvas, 0.45, style);
     assert!(
         matches!(transition.as_slice(), [.., Shape::Circle(ring), _] if (129..255).contains(&ring.stroke.color.a()))
     );

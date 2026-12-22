@@ -74,6 +74,13 @@ fn deleted_card_and_edge_exit_without_host_callbacks_then_stop_repainting() {
     }
 }
 
+fn settle_selection(ctx: &egui::Context, canvas: &mut FlowCanvasState, store: &mut GraphStore) {
+    for i in 0..=10 {
+        step_canvas(ctx, canvas, store, i as f64 * 0.05, vec![]);
+    }
+    assert!(!canvas.engine.needs_visual_frame());
+}
+
 #[test]
 fn remote_receipts_reconcile_selection_and_animate_only_requested_moves() {
     let mut graph = Graph::new();
@@ -84,7 +91,7 @@ fn remote_receipts_reconcile_selection_and_animate_only_requested_moves() {
     assert_eq!(canvas.engine.profile().motion, MotionProfile::fluid());
     canvas.select_node(&store, Some(id));
     let ctx = egui::Context::default();
-    step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
+    settle_selection(&ctx, &mut canvas, &mut store);
     let start = CanvasPoint::new(160., 100.);
     let end = CanvasPoint::new(420., 110.);
     let receipt = remote(&mut store, GraphChange::MoveNodes(vec![(id, start)]));
@@ -97,8 +104,13 @@ fn remote_receipts_reconcile_selection_and_animate_only_requested_moves() {
             .needs_tick
     );
     assert_eq!(canvas.engine.presented_pos(id), Some(start));
+    step_canvas(&ctx, &mut canvas, &mut store, 1.0, vec![]);
+    assert_eq!(canvas.engine.presented_pos(id), Some(start));
+    step_canvas(&ctx, &mut canvas, &mut store, 1.01, vec![]);
+    let x = canvas.engine.presented_pos(id).unwrap().x;
+    assert!(start.x < x && x < end.x);
     for i in 1..40 {
-        step_canvas(&ctx, &mut canvas, &mut store, i as f64 * 0.05, vec![]);
+        step_canvas(&ctx, &mut canvas, &mut store, 1.0 + i as f64 * 0.05, vec![]);
     }
     assert_eq!(canvas.engine.presented_pos(id), Some(end));
     assert_eq!(canvas.diagnostics().selected_nodes, 1);
@@ -409,9 +421,23 @@ fn hover_only_repaints_until_the_optical_transition_finishes() {
         } else {
             vec![]
         };
-        let out = run_frame(&ctx, raw_frame(i as f64 * 0.02, events), |ui| {
-            canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+        let mut hover = None;
+        let out = run_frame(&ctx, raw_frame(0.5 + i as f64 * 0.02, events), |ui| {
+            let mut render =
+                |ui: &mut egui::Ui, store: &GraphStore, n: &mut NodeRenderContext<'_>| {
+                    if n.rect.contains(pos2(60., 225.)) {
+                        hover = Some(n.item.hover_progress);
+                    }
+                    card(ui, store, n);
+                };
+            canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut render));
         });
+        if i == 1 {
+            assert_eq!(hover, Some(0.));
+        } else if i == 2 {
+            let progress = hover.unwrap();
+            assert!(progress > 0. && progress < 1.);
+        }
         let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         assert!(!canvas.engine.needs_tick());
         if i <= 4 {
@@ -423,4 +449,122 @@ fn hover_only_repaints_until_the_optical_transition_finishes() {
             assert!(delay.as_secs_f32() > 1.);
         }
     }
+}
+
+#[test]
+fn native_delete_after_idle_paints_the_full_exit_snapshot_before_fading() {
+    let ctx = egui::Context::default();
+    let mut graph = Graph::new();
+    let id = graph.add_node(node(60., 120.));
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::default();
+    canvas.select_node(&store, Some(id));
+    settle_selection(&ctx, &mut canvas, &mut store);
+    canvas.request_focus(&ctx);
+    let mut ghost = |time, events| {
+        let out = run_frame(&ctx, raw_frame(time, events), |ui| {
+            canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+        });
+        assert!(store.graph().nodes.is_empty());
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Vec(shapes) => match shapes.as_slice() {
+                    [Shape::Rect(body), Shape::Rect(_)] => Some((body.rect.width(), body.fill.a())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("exit snapshot")
+    };
+    assert_eq!(
+        ghost(1.0, vec![key(Key::Delete, Modifiers::NONE, true)]),
+        (100., 255)
+    );
+    let (width, alpha) = ghost(1.01, vec![]);
+    assert!(width < 100. && (200..255).contains(&alpha));
+}
+
+#[test]
+fn native_brackets_cycle_downstream_peers_in_both_directions() {
+    let ctx = egui::Context::default();
+    let mut graph = Graph::new();
+    let root = graph.add_node(node(30., 190.));
+    let peers = [90., 200., 310.].map(|y| graph.add_node(node(300., y)));
+    for peer in peers {
+        graph.add_edge(Edge::between_nodes(root, peer));
+    }
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::new(CanvasProfile::workflow());
+    canvas.select_node(&store, Some(root));
+    step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
+    canvas.request_focus(&ctx);
+    for (time, k, mods, expected) in [
+        (0.1, Key::ArrowDown, Modifiers::ALT, peers[0]),
+        (0.2, Key::CloseBracket, Modifiers::NONE, peers[1]),
+        (0.3, Key::OpenBracket, Modifiers::NONE, peers[0]),
+        (0.4, Key::OpenBracket, Modifiers::NONE, peers[2]),
+    ] {
+        step_canvas(
+            &ctx,
+            &mut canvas,
+            &mut store,
+            time,
+            vec![key(k, mods, true), key(k, mods, false)],
+        );
+        assert_eq!(
+            canvas.engine.view().selection().nodes.first(),
+            Some(&expected)
+        );
+    }
+}
+
+#[test]
+fn dimmed_container_wash_precedes_edges_and_highlighted_children() {
+    let ctx = egui::Context::default();
+    let mut graph = Graph::new();
+    let group = graph.add_node(
+        Node::container_frame(
+            "group",
+            jellyflow::CanvasRect::new(CanvasPoint::new(20., 40.), CanvasSize::new(540., 300.)),
+            (),
+        )
+        .with_z_index(-1),
+    );
+    let children = [60., 360.].map(|x| graph.add_node(node(x, 120.).with_container(group)));
+    graph.add_edge(Edge::between_nodes(children[0], children[1]));
+    let mut store = GraphStore::new(graph);
+    let mut canvas = FlowCanvasState::default();
+    canvas.set_motion_profile(MotionProfile::instant());
+    canvas.engine.sync(&store);
+    canvas.set_emphasis_mode(jellyflow::EmphasisMode::custom_nodes(children));
+    let wash = canvas.appearance.theme.background.gamma_multiply(0.12);
+    let out = run_frame(&ctx, raw_frame(0., vec![]), |ui| {
+        let mut render = |ui: &mut egui::Ui, store: &GraphStore, n: &mut NodeRenderContext<'_>| {
+            let color = if n.id() == group {
+                Color32::DARK_GREEN
+            } else {
+                Color32::GOLD
+            };
+            ui.painter().rect_filled(n.rect, 0, color);
+            card(ui, store, n);
+        };
+        canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut render));
+    });
+    let index = |color| {
+        out.shapes
+            .iter()
+            .position(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == color))
+            .unwrap()
+    };
+    let edge = out.shapes.iter().position(|s| matches!(&s.shape, Shape::Vec(v) if v.iter().any(|shape| matches!(shape, Shape::Mesh(_))))).unwrap();
+    assert!(index(Color32::DARK_GREEN) < index(wash));
+    assert!(index(wash) < edge && edge < index(Color32::GOLD));
+    assert_eq!(
+        out.shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == wash))
+            .count(),
+        1
+    );
 }
