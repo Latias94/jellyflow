@@ -69,6 +69,44 @@ fn external_container_drop(
 }
 
 #[test]
+fn external_auto_card_expands_the_frame_to_its_size_hint() {
+    let rect = CanvasRect::new(CanvasPoint::new(200., 100.), CanvasSize::new(300., 240.));
+    let g = graph([Node::container_frame("frame", rect, ()).with_id(id(1))]);
+    let mut store = GraphStore::new(g.clone());
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    let mut drop = request(&[], DropIntent::InsideContainer { container: id(1) });
+    drop.external_payload_id = Some("external".into());
+    drop.drop_canvas_pos = rect.center();
+    let hint = CanvasSize::new(400., 80.);
+    let plan = try_plan_external_mindmap_drop(
+        &store,
+        &view,
+        &drop,
+        &MindmapPolicy::default(),
+        &mut LayoutScratch::default(),
+        Some(PendingNodeSpec::new(id(2), hint)),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        apply_mindmap_plan_to(&mut store, &plan),
+        ApplyOutcome::Applied(_)
+    ));
+    let card = store.node(id(2)).unwrap();
+    assert_eq!(card.sizing, NodeSizing::auto());
+    assert_eq!(card.container, Some(id(1)));
+    let frame = store
+        .node(id(1))
+        .unwrap()
+        .bounds_checked(rect.size)
+        .unwrap();
+    assert!(frame.contains_rect(rect));
+    assert!(frame.contains_rect(card.bounds_checked(hint).unwrap()));
+    undo(&mut store, &g);
+}
+
+#[test]
 fn external_container_release_places_and_clamps_the_card_anchor() {
     let rect = CanvasRect::new(CanvasPoint::new(200., 100.), CanvasSize::new(300., 240.));
     let g = graph([Node::container_frame("frame", rect, ()).with_id(id(1))]);

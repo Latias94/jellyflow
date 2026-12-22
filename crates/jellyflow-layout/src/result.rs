@@ -355,7 +355,12 @@ impl LayoutResult {
                 moves.push((id, placed.pos));
             }
         }
-        self.carry_members(source, &mut moves, geometry)?;
+        self.carry_members(source, &mut moves, geometry, |node| {
+            self.resting_positions
+                .get(&node.id)
+                .copied()
+                .unwrap_or(node.pos)
+        })?;
         validate_moves(source, &moves, &proposed, geometry)?;
         let mut positions: BTreeMap<NodeId, CanvasPoint> = proposed
             .into_iter()
@@ -504,7 +509,7 @@ impl LayoutResult {
             }
         }
         if !moves.is_empty() {
-            self.carry_members(source, &mut moves, fit_geometry)?;
+            self.carry_members(source, &mut moves, fit_geometry, |node| node.pos)?;
             validate_moves(source, &moves, &proposed, fit_geometry)?;
             changes.insert(0, GraphChange::MoveNodes(moves));
         }
@@ -536,6 +541,7 @@ impl LayoutResult {
         source: &S,
         moves: &mut Vec<(NodeId, CanvasPoint)>,
         geometry: Option<&LayoutGeometry>,
+        position: impl Fn(&NodeFacts<'_>) -> CanvasPoint,
     ) -> Result<(), LayoutError> {
         carry_collapsed_members(
             source,
@@ -548,12 +554,7 @@ impl LayoutResult {
                             .is_some_and(|node| geometry.is_container_collapsed(&node))
                     })
             },
-            |node| {
-                self.resting_positions
-                    .get(&node.id)
-                    .copied()
-                    .unwrap_or(node.pos)
-            },
+            position,
             |node| self.is_hidden_member(node, geometry),
         )
         .ok_or(LayoutError::InvalidGeometry)

@@ -143,6 +143,71 @@ fn a_collapsed_layout_move_carries_each_nested_member_once() {
 }
 
 #[test]
+fn persistent_collapsed_move_preserves_document_offsets_after_unfolding() {
+    let mut graph: Graph = Graph::new();
+    let outer = graph.add_node(frame(0., 0., 300., 240.).with_container_collapsed(true));
+    let direct = graph.add_node(card(20., 30.).with_container(outer));
+    let nested = graph.add_node(
+        frame(80., 70., 160., 120.)
+            .with_container(outer)
+            .with_container_collapsed(true),
+    );
+    let member = graph.add_node(card(105., 110.).with_container(nested));
+    let mut store = GraphStore::new(graph);
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    view.set_view_layout_overrides(
+        outer,
+        [
+            (outer, CanvasPoint::new(100., 50.)),
+            (direct, CanvasPoint::new(120., 80.)),
+            (nested, CanvasPoint::new(190., 130.)),
+            (member, CanvasPoint::new(220., 175.)),
+        ],
+    );
+    let request = LayoutRequest::freeform().with_geometry(LayoutGeometry::from_view(&store, &view));
+    let solve = jellyflow_layout::layout_stamped(&store, &request, None).unwrap();
+    let batch = solve.try_into_batch(&store).unwrap();
+    assert!(matches!(
+        store.apply_change_batch(&batch),
+        jellyflow::ApplyOutcome::Applied(_)
+    ));
+    store.set_container_collapsed(outer, false).unwrap();
+    store.set_container_collapsed(nested, false).unwrap();
+    let mut unfolded = CanvasView::new();
+    unfolded.sync_graph(&store);
+    for (id, expected) in [
+        (outer, CanvasPoint::new(100., 50.)),
+        (direct, CanvasPoint::new(120., 80.)),
+        (nested, CanvasPoint::new(180., 120.)),
+        (member, CanvasPoint::new(205., 160.)),
+    ] {
+        assert_eq!(node_pos(&store, id), expected);
+        assert_eq!(unfolded.node_rect(&store, id).unwrap().origin, expected);
+    }
+}
+
+#[test]
+fn collapsed_view_patch_preserves_resting_offsets() {
+    let (store, mut view, outer, [nested, member, _]) = folded_fixture();
+    view.set_view_layout_overrides(
+        outer,
+        [
+            (outer, CanvasPoint::new(520., 450.)),
+            (nested, CanvasPoint::new(450., 420.)),
+            (member, CanvasPoint::new(465., 440.)),
+        ],
+    );
+    let request = LayoutRequest::tree(TreeMode::Right)
+        .with_geometry(LayoutGeometry::from_view(&store, &view));
+    let result = layout(&store, &request).unwrap();
+    let patch = result.to_view_layout_patch(&store).unwrap();
+    let pos = patch.positions[&outer];
+    assert_eq!(patch.positions[&nested], pos - CanvasPoint::new(70., 30.));
+    assert_eq!(patch.positions[&member], pos - CanvasPoint::new(55., 10.));
+}
+
+#[test]
 fn a_pinned_or_anchored_hidden_member_holds_the_collapsed_header_in_place() {
     let (mut store, mut view, outer, [nested, member, hidden]) = folded_fixture();
     store.set_container_collapsed(outer, true).unwrap();

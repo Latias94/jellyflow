@@ -86,12 +86,11 @@ fn validate<S: GraphSource + ?Sized>(
         }
     };
     check_key(actual.key)?;
-    let expected = stamp.known_revisions();
-    if expected.is_some() != actual.known_revisions().is_some()
-        || stamp
-            .revisions
-            .topology_or_geometry_changed(&actual.revisions)
-    {
+    if let Some(key) = engine.and_then(CanvasEngine::document_key) {
+        check_key(key)?;
+    }
+    if actual.topology_or_geometry_changed(&stamp) {
+        let expected = stamp.known_revisions();
         return Err(CommitError::StaleRevision {
             expected_topology: expected.map(|r| r.topology),
             actual_topology: actual.revisions.topology,
@@ -99,20 +98,15 @@ fn validate<S: GraphSource + ?Sized>(
             actual_geometry: actual.revisions.geometry,
         });
     }
-    if let Some(engine) = engine {
-        if let Some(key) = engine.document_key() {
-            check_key(key)?;
-        }
-        if let Some(expected) = view
-            && generation(engine) != expected
-        {
-            return Err(CommitError::StaleRevision {
-                expected_topology: None,
-                actual_topology: actual.revisions.topology,
-                expected_geometry: Some(expected),
-                actual_geometry: generation(engine),
-            });
-        }
+    if let (Some(engine), Some(expected)) = (engine, view)
+        && generation(engine) != expected
+    {
+        return Err(CommitError::StaleRevision {
+            expected_topology: None,
+            actual_topology: actual.revisions.topology,
+            expected_geometry: Some(expected),
+            actual_geometry: generation(engine),
+        });
     }
     Ok(())
 }

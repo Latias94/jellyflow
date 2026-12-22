@@ -84,6 +84,43 @@ fn stamped_solves_reject_other_loadings_and_stale_geometry_before_installing() {
 }
 
 #[test]
+fn unversioned_graph_rejects_stamped_layout_and_routes() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(0., 0.));
+    let b = graph.add_node(card(300., 0.).with_branch_parent(a, 0));
+    let edge = graph.add_edge(Edge::between_nodes(a, b));
+    assert_eq!(graph.revisions(), None);
+    let mut engine = CanvasEngine::default();
+    engine.sync(&graph);
+    let solve = layout_stamped(&graph, &LayoutRequest::freeform(), Some(&engine)).unwrap();
+    let mut result = EdgeRouteResult::default();
+    result.routes.push(LayoutEdgeRoute::new(
+        edge,
+        vec![CanvasPoint::new(80., 30.), CanvasPoint::new(300., 30.)],
+    ));
+    let routes = StampedEdgeRouteResult::new(result, solve.stamp, solve.view_layout_generation);
+
+    assert!(!solve.is_fresh_for(&graph, Some(&engine)));
+    assert!(!routes.is_fresh_for(&graph, Some(&engine)));
+    for error in [
+        solve.try_into_batch(&graph).unwrap_err(),
+        routes.try_into_batch(&graph).unwrap_err(),
+        solve.try_install_routes(&mut engine, &graph).unwrap_err(),
+        routes.try_install_routes(&mut engine, &graph).unwrap_err(),
+    ] {
+        assert!(matches!(
+            error,
+            CommitError::StaleRevision {
+                expected_topology: None,
+                expected_geometry: None,
+                ..
+            }
+        ));
+    }
+    assert!(!engine.has_active_derived_route(edge));
+}
+
+#[test]
 fn invalid_polyline_never_writes_a_label_and_valid_routes_honor_radius() {
     let mut graph: Graph = Graph::new();
     let a = graph.add_node(card(0., 0.));
