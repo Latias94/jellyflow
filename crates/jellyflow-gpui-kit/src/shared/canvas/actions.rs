@@ -287,7 +287,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 )
                 .1;
         }
-        let text = clipboard.as_ref().and_then(ClipboardItem::text);
+        let text = clipboard
+            .as_ref()
+            .and_then(ClipboardItem::text)
+            .filter(|text| !text.is_empty());
         let has_image = clipboard.as_ref().is_some_and(|item| {
             item.entries()
                 .iter()
@@ -298,10 +301,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             self.run_command(Some(window), cx, ChangeOrigin::User, |engine, target| {
                 engine.handle_paste(target, text, has_image, |_, request| {
                     external = Some(request);
-                    PasteOutcome::Empty
+                    PasteOutcome::Unhandled
                 })
             });
-        if let Some(request) = external {
+        if !consumed && let Some(request) = external {
             let has_external = request.text.is_some() || request.has_image;
             cx.emit(FlowCanvasEvent::PasteRequested(request));
             return has_external;

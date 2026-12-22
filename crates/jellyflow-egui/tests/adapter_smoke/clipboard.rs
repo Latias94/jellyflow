@@ -8,6 +8,45 @@ use super::support::{
 };
 
 #[test]
+fn existing_image_yields_to_graph_copy_and_cut_until_pixels_change() {
+    let paste = |color| {
+        vec![
+            Event::ModifiersChanged(Modifiers::COMMAND),
+            Event::PasteImage(std::sync::Arc::new(egui::ColorImage::filled([2, 1], color))),
+            key(Key::V, Modifiers::COMMAND, false),
+            Event::ModifiersChanged(Modifiers::NONE),
+        ]
+    };
+    for observed in [false, true] {
+        for copy in [Event::Copy, Event::Cut] {
+            let ctx = egui::Context::default();
+            let mut canvas = FlowCanvasState::default();
+            let mut store = store_with_graph_clipboard();
+            canvas.select_all(&store);
+            step_canvas(&ctx, &mut canvas, &mut store, 0., vec![])
+                .response
+                .request_focus();
+            if observed {
+                let prior = step_canvas(&ctx, &mut canvas, &mut store, 0.1, paste(Color32::WHITE));
+                assert!(prior.paste_request.unwrap().has_image);
+            }
+            let copied = step_canvas(&ctx, &mut canvas, &mut store, 0.2, vec![copy]);
+            assert!(copied.events.contains(&CanvasEvent::ClipboardCopied));
+            let before = store.graph().nodes.len();
+            let graph = step_canvas(&ctx, &mut canvas, &mut store, 0.3, paste(Color32::WHITE));
+            assert!(
+                graph.changed && graph.paste_request.is_none() && graph.paste_images.is_empty()
+            );
+            assert_eq!(store.graph().nodes.len(), before + 1);
+            let external = step_canvas(&ctx, &mut canvas, &mut store, 0.4, paste(Color32::BLACK));
+            assert!(!external.changed && external.paste_request.unwrap().has_image);
+            assert_eq!(external.paste_images[0].pixels(), &[Color32::BLACK; 2]);
+            assert_eq!(store.graph().nodes.len(), before + 1);
+        }
+    }
+}
+
+#[test]
 fn clipboard_paste_uses_one_fixed_step_per_press_and_empty_keeps_selection() {
     let mut graph: Graph = Graph::new();
     let initial = CanvasPoint::new(80.0, 110.0);

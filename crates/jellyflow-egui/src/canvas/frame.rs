@@ -78,7 +78,26 @@ impl FlowCanvasState {
     ) -> FlowCanvasResponse {
         let available = ui.available_size().max(Vec2::splat(1.0));
         let sense = Sense::focusable_noninteractive();
-        let (rect, response) = if let Some(id) = id {
+        let widget = id.unwrap_or_else(|| ui.next_auto_id());
+        // egui resolves Tab when the widget registers, remembering the previous
+        // focusable widget for Shift+Tab. Let core decide before that registration.
+        let pending_tab = self.engine.profile().bindings.tab_navigation
+            == jellyflow::TabNavigationPolicy::ExitAtBoundary
+            && self.engine.tool_mode() != jellyflow::ToolMode::Passthrough
+            && !self.engine.is_text_editing()
+            && ui.is_enabled()
+            && ui.memory(|m| m.has_focus(widget) && m.allows_interaction(ui.layer_id()))
+            && ui.input(|input| input.key_pressed(egui::Key::Tab));
+        let prior = pending_tab
+            .then(|| ui.ctx().read_response(widget))
+            .flatten();
+        let defer_focus = prior.is_some();
+        let (rect, response) = if let Some(response) = prior {
+            // The focus lock may not yet be installed on a newly focused pane.
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            let (_, rect) = ui.allocate_space(available);
+            (rect, response)
+        } else if let Some(id) = id {
             let (_, rect) = ui.allocate_space(available);
             (rect, ui.interact(rect, id, sense))
         } else {
@@ -117,6 +136,11 @@ impl FlowCanvasState {
         let mut input =
             self.input
                 .handle(&response, projection, &mut self.engine, target, callbacks);
+        let response = if defer_focus {
+            ui.interact(rect, widget, sense)
+        } else {
+            response
+        };
         let pending = self
             .pending_motion_events
             .drain(..)

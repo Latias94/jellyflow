@@ -615,6 +615,66 @@ pub(in crate::shared) fn paint_exiting_nodes(
     }
 }
 
+// Find the closest gap along the edge. Sorting blocked spans keeps crowded
+// edges from requiring a full obstacle scan for each candidate position.
+fn indicator_gap(
+    safe: ViewRect,
+    pill: ViewRect,
+    vertical: bool,
+    obstacles: &[ViewRect],
+) -> Option<ViewRect> {
+    let span = |r: ViewRect| {
+        if vertical {
+            (r.top(), r.bottom())
+        } else {
+            (r.left(), r.right())
+        }
+    };
+    let (start, end) = span(safe);
+    let (desired, _) = span(pill);
+    let extent = if vertical {
+        pill.size.height
+    } else {
+        pill.size.width
+    };
+    let mut strip = pill;
+    if vertical {
+        strip.origin.y = start;
+        strip.size.height = safe.size.height;
+    } else {
+        strip.origin.x = start;
+        strip.size.width = safe.size.width;
+    }
+    let mut blocked: Vec<_> = obstacles
+        .iter()
+        .copied()
+        .filter(|r| strip.intersects(*r))
+        .map(span)
+        .map(|(lo, hi)| (lo - 2., hi + 2.))
+        .collect();
+    blocked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cursor = start;
+    let mut best = None;
+    let mut distance = f32::INFINITY;
+    for (lo, hi) in blocked.into_iter().chain([(end, end)]) {
+        if cursor <= lo - extent {
+            let pos = desired.clamp(cursor, lo - extent);
+            if (pos - desired).abs() < distance {
+                distance = (pos - desired).abs();
+                best = Some(pos);
+            }
+        }
+        cursor = cursor.max(hi);
+    }
+    let mut result = pill;
+    if vertical {
+        result.origin.y = best?;
+    } else {
+        result.origin.x = best?;
+    }
+    Some(result)
+}
+
 pub(in crate::shared) fn paint_indicators(
     origin: Point<Pixels>,
     frame: &FramePlan,
@@ -626,6 +686,27 @@ pub(in crate::shared) fn paint_indicators(
 ) {
     let theme = &appearance.theme;
     let scale = appearance.resolved_ui_scale(window);
+    let band = frame
+        .offscreen_indicators
+        .iter()
+        .map(|item| item.screen_rect.size.width * scale.max(1.))
+        .fold(0., f32::max);
+    let visible_edge_cards = frame
+        .foreground_nodes
+        .iter()
+        .map(|node| node.screen_rect())
+        .filter(|rect| {
+            safe.intersects(*rect)
+                && (rect.left() <= safe.left() + band
+                    || rect.right() >= safe.right() - band
+                    || rect.top() <= safe.top() + band
+                    || rect.bottom() >= safe.bottom() - band)
+        });
+    let mut obstacles: Vec<_> = visible_edge_cards.collect();
+    let cards = obstacles.len();
+    if let Some(projection) = frame.minimap_projection {
+        obstacles.push(projection.panel_rect);
+    }
     for item in &frame.offscreen_indicators {
         let hovered =
             frame.presentation.hovered_target == HitTarget::OffscreenIndicator(item.representative);
@@ -652,6 +733,37 @@ pub(in crate::shared) fn paint_indicators(
             ),
             0.,
         );
+        let rect = if obstacles.iter().any(|r| rect.intersects(*r)) {
+            let vertical = (rect.left() - safe.left()).min(safe.right() - rect.right())
+                < (rect.top() - safe.top()).min(safe.bottom() - rect.bottom());
+            // Try the projected edge first. If cards occupy the entire perimeter,
+            // keep the minimap and previously placed pills accessible first.
+            let place = |obstacles: &[ViewRect]| {
+                indicator_gap(safe, rect, vertical, obstacles).or_else(|| {
+                    [
+                        (ViewPoint::new(safe.left(), rect.top()), true),
+                        (ViewPoint::new(safe.right() - width, rect.top()), true),
+                        (ViewPoint::new(rect.left(), safe.top()), false),
+                        (ViewPoint::new(rect.left(), safe.bottom() - height), false),
+                    ]
+                    .into_iter()
+                    .filter_map(|(origin, axis)| {
+                        indicator_gap(safe, ViewRect::new(origin, rect.size), axis, obstacles)
+                    })
+                    .min_by(|a, b| {
+                        a.origin
+                            .distance_to(rect.origin)
+                            .total_cmp(&b.origin.distance_to(rect.origin))
+                    })
+                })
+            };
+            place(&obstacles)
+                .or_else(|| place(&obstacles[cards..]))
+                .unwrap_or(rect)
+        } else {
+            rect
+        };
+        obstacles.push(rect);
         hits.push_offscreen_indicator(item.representative, rect);
         let count = super::debug::shape(item.count.to_string(), 12. * scale, fg, window);
         let pill = view_rect_to_window(origin, rect);

@@ -207,6 +207,41 @@ fn widget_input_ownership() {
 }
 
 #[test]
+fn cancelling_a_pinch_requires_a_fresh_touch_start() {
+    let pos = pos2(140., 250.);
+    let mut lab = Lab::new(|_, _| {});
+    let initial = lab.start(pos);
+    let active = lab.spread(pos + vec2(20., 0.));
+    assert!(active.zoom > initial.zoom);
+    lab.canvas.cancel_active_gesture();
+    let stopped = lab.canvas.engine.viewport();
+    assert_eq!(
+        lab.step(vec![touch(2, Move, pos + vec2(130., 40.))]),
+        stopped
+    );
+    assert_eq!(lab.spread(pos + vec2(50., 0.)), stopped);
+    assert_eq!(
+        lab.step(vec![
+            touch(2, End, pos),
+            touch(3, Start, pos + vec2(90., 0.))
+        ]),
+        stopped
+    );
+    let replaced = lab.step(vec![touch(3, Move, pos + vec2(110., 0.))]);
+    assert!(replaced.zoom > stopped.zoom);
+    lab.canvas.cancel_active_gesture();
+    lab.step(vec![
+        touch(1, End, pos),
+        touch(3, End, pos),
+        button(pos, false),
+    ]);
+    lab.start(pos);
+    let resumed = lab.spread(pos + vec2(50., 0.));
+    assert!(resumed.zoom > replaced.zoom);
+    assert_ne!(resumed.pan, replaced.pan);
+}
+
+#[test]
 fn window_blur_ends_the_pinch_until_new_touches_begin() {
     let pos = pos2(140., 250.);
     let mut lab = Lab::new(|_, _| {});
