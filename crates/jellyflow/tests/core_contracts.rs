@@ -4,6 +4,9 @@ mod adapter_contract;
 #[path = "core_contracts/best_practices_v016.rs"]
 mod best_practices_v016;
 
+#[path = "core_contracts/best_practices_v017.rs"]
+mod best_practices_v017;
+
 #[path = "core_contracts/edge_styling.rs"]
 mod edge_styling;
 
@@ -54,3 +57,6 @@ mod v016_nav_resize;
 
 #[path = "core_contracts/v017_camera.rs"]
 mod v017_camera;
+
+#[path = "core_contracts/v017_blackbox_host.rs"]
+mod v017_blackbox_host;
