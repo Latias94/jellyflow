@@ -179,15 +179,14 @@ impl FlowCanvasState {
             if let Some(show) = self.appearance.minimap_style.show_edges {
                 options.show_edges = show;
             }
-            let scene = build_minimap_scene(
+            let frozen = self.input.captured_minimap && self.engine.captured_button().is_some();
+            let scene = self.engine.build_minimap_scene_cached(
                 target,
-                self.engine.view(),
                 &frame.presentation,
                 frame.viewport_size,
                 map,
                 options,
             );
-            let frozen = self.input.captured_minimap && self.engine.captured_button().is_some();
             let context = MiniMapPaintContext::new(map, projection.rect.min, frozen);
             paint::minimap(
                 painter,

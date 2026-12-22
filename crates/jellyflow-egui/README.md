@@ -20,3 +20,13 @@ Live interactive playground: <https://frankorz.com/jellyflow/demo/>
   - Camera history (`Alt+Left` / `Alt+Right`), `ViewportBookmark` capture/restore, `is_content_offscreen` / `back_to_content`, and smooth branch-unfold animation
   - Strict zero-idle repaint: `request_repaint()` is called only while animations or animated wires are active.
 - **`#![forbid(unsafe_code)]`** and `wasm32-unknown-unknown` ready.
+
+## Motion, collaboration and diagnostics
+
+Use `FlowCanvasState::set_motion_profile` to select a motion preset. The adapter forwards egui's smoothed wheel samples, advances paint-only transitions while the window is focused, and requests a delayed repaint for a pending viewport wake. Deleted cards fade as vector shells without invoking the host renderer.
+
+After applying a remote change to the document, pass the updated source and receipt to `sync_remote_receipt` or `sync_remote_receipt_animated`. Process the returned `CanvasEffects` for host notifications. The animated variant leaves actively dragged cards under pointer control.
+
+Use `CanvasTheme::high_contrast_light()` or `CanvasTheme::high_contrast_dark()` for AAA semantic colors. The host supplies egui fonts, including the monospace family for counts and diagnostics. Enable egui's `default_fonts` feature or install fonts with `Context::set_fonts`.
+
+Call `set_debug_overlay(jellyflow::DebugOverlayOptions::hud())` for live frame counters, `DebugOverlayOptions::all()` for geometry and hit regions, or `DebugOverlayOptions::Off` to disable the pass. These layers never register widgets. Use `diagnostics()` for an on-demand snapshot without an overlay.

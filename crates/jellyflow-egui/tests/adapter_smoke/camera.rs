@@ -189,6 +189,11 @@ fn layer_2c_chrome_f2_edit_history_bookmarks_and_branch_unfold() {
     // Branch fold + unfold triggers spawn animation.
     assert!(canvas.toggle_view_collapsed(&store, root));
     assert!(!canvas.engine.view().is_node_effectively_visible(child));
+    assert!(canvas.diagnostics().needs_tick.exit_ghost_animation);
+    for i in 1..=8 {
+        super::support::step_canvas(&egui, &mut canvas, &mut store, 0.5 + i as f64 * 0.1, vec![]);
+    }
+    assert!(!canvas.diagnostics().needs_tick.exit_ghost_animation);
     assert!(canvas.toggle_view_collapsed(&store, root));
     assert!(canvas.engine.view().is_node_effectively_visible(child));
     assert!(canvas.engine.needs_tick());
@@ -445,7 +450,17 @@ fn viewport_settled_and_moving_signals_cover_pan_wheel_resize_and_zero_idle_repa
     assert!(!canvas.is_viewport_moving());
     assert!(!canvas.engine.needs_tick());
     let (settled_1, _, _) = run_sized(&mut canvas, &mut store, 3.05, size_b, vec![]);
-    let (settled_2, _, delay) = run_sized(&mut canvas, &mut store, 3.10, size_b, vec![]);
+    for i in 1..=12 {
+        let (settled, _, _) = run_sized(
+            &mut canvas,
+            &mut store,
+            3.05 + i as f64 * 0.05,
+            size_b,
+            vec![],
+        );
+        assert_eq!(settled, None);
+    }
+    let (settled_2, _, delay) = run_sized(&mut canvas, &mut store, 3.75, size_b, vec![]);
     assert_eq!(settled_1, None);
     assert_eq!(settled_2, None);
     assert!(
@@ -459,7 +474,7 @@ fn safe_camera_spring_and_inertia_settle_on_last_tick() {
     use jellyflow::{CanvasRect, PanInertia, ViewInsets};
     let ctx = egui::Context::default();
     let mut profile = jellyflow::CanvasProfile::default();
-    profile.camera.pan_inertia = Some(PanInertia::crisp());
+    profile.motion.pan_inertia = Some(PanInertia::crisp());
     let mut canvas = FlowCanvasState::new(profile);
     let mut store = store_with_graph_clipboard();
     let bounds = CanvasRect::new(

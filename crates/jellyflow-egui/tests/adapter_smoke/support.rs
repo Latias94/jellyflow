@@ -136,3 +136,63 @@ pub(super) fn copied_text(out: &FullOutput) -> Option<&str> {
             _ => None,
         })
 }
+
+#[path = "mesh_runs.rs"]
+mod mesh_runs;
+pub(crate) use mesh_runs::mesh_runs;
+
+pub(crate) fn split_halo(mesh: &egui::Mesh) -> [egui::Mesh; 2] {
+    let runs = mesh_runs(mesh);
+    let halo = runs[0].vertices[0].color;
+    let mut layers = [egui::Mesh::default(), egui::Mesh::default()];
+    let mut shaft = false;
+    for run in runs {
+        let glow = run.vertices[0].color == halo;
+        assert!(!shaft || !glow, "halo after shaft");
+        shaft |= !glow;
+        layers[usize::from(shaft)].append(run);
+    }
+    assert!(layers.iter().all(|m| !m.is_empty()));
+    layers
+}
+
+pub(crate) fn mesh_with_color(out: &FullOutput, color: egui::Color32) -> &egui::Mesh {
+    let mut found = out.shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Mesh(m) if m.vertices.iter().any(|v| v.color == color) => Some(m.as_ref()),
+        _ => None,
+    });
+    let mesh = found.next().expect("missing mesh color");
+    assert!(
+        mesh.is_valid() && found.next().is_none(),
+        "expected one batch"
+    );
+    mesh
+}
+
+pub(crate) fn color_bounds(mesh: &egui::Mesh, color: egui::Color32) -> Rect {
+    let mut rect = Rect::NOTHING;
+    for v in &mesh.vertices {
+        if v.color == color {
+            rect.extend_with(v.pos);
+        }
+    }
+    assert!(rect.is_finite(), "missing color {color:?}");
+    rect
+}
+
+pub(crate) fn wire_index(mesh: &egui::Mesh, color: egui::Color32, width: f32) -> usize {
+    let points: Vec<_> = mesh
+        .vertices
+        .iter()
+        .filter(|v| v.color == color)
+        .map(|v| v.pos)
+        .collect();
+    assert_eq!(points.len(), 4);
+    // Epaint places the fully covered vertices half a pixel inside each boundary.
+    let span = points[1..]
+        .iter()
+        .map(|p| p.distance(points[0]))
+        .fold(f32::INFINITY, f32::min);
+    assert!((span + 1. - width).abs() < 0.001, "{points:?}");
+    mesh.vertices.iter().position(|v| v.color == color).unwrap()
+}

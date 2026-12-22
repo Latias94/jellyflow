@@ -42,3 +42,6 @@ mod styling;
 
 #[path = "adapter_smoke/support.rs"]
 mod support;
+
+#[path = "adapter_smoke/wave2b.rs"]
+mod wave2b;

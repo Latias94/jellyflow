@@ -175,6 +175,13 @@ fn floating_radial_ribbons_meet_both_rectangles_in_each_quadrant() {
     let mut store = GraphStore::new(graph);
     for zoom in ZOOMS {
         let shapes = draw(&mut canvas(), &mut store, zoom, vec![], |_| tapered());
+        let [Shape::Mesh(batch)] = shapes.as_slice() else {
+            panic!()
+        };
+        let shapes: Vec<_> = crate::support::mesh_runs(batch)
+            .into_iter()
+            .map(Shape::mesh)
+            .collect();
         assert_eq!(shapes.len(), directions.len());
         let spec = structural_spec(zoom, 6., 1.8, EdgeVisualRole::Default);
         let (start_width, end_width) = (spec.width_px, spec.end_width_px);
@@ -228,6 +235,13 @@ fn only_fork_members_contribute_to_the_shared_stroke() {
         });
         let joint = pos2(128., 160.) * zoom;
         let width = structural_spec(zoom, 4., 4., EdgeVisualRole::Default).resting_width_px;
+        let [Shape::Mesh(batch)] = shapes.as_slice() else {
+            panic!()
+        };
+        let shapes: Vec<_> = crate::support::mesh_runs(batch)
+            .into_iter()
+            .map(Shape::mesh)
+            .collect();
         for shape in &shapes[..3] {
             let Shape::Mesh(mesh) = shape else {
                 panic!("missing fork trunk")
@@ -240,6 +254,7 @@ fn only_fork_members_contribute_to_the_shared_stroke() {
             unreachable!()
         };
         assert!(has_section(stem, pos2(100., 160.) * zoom, width));
+        assert_eq!(shapes.len(), 7);
         assert!(
             shapes[3..]
                 .iter()
@@ -310,7 +325,21 @@ fn summary_bracket_resolves_once_and_follows_summary_node_state() {
                     emphasis,
                 }]
             );
-            let [.., Shape::Mesh(halo), Shape::Mesh(stroke)] = shapes.as_slice() else {
+            let Some(Shape::Mesh(batch)) = shapes.last() else {
+                panic!()
+            };
+            let mut layers = Vec::<egui::Mesh>::new();
+            for run in crate::support::mesh_runs(batch) {
+                if layers
+                    .last()
+                    .is_none_or(|m| m.vertices[0].color != run.vertices[0].color)
+                {
+                    layers.push(run);
+                } else {
+                    layers.last_mut().unwrap().append(run);
+                }
+            }
+            let [.., halo, stroke] = layers.as_slice() else {
                 panic!("missing bracket or halo")
             };
             let start = pos2(276., 40.) * zoom;

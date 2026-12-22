@@ -5,7 +5,7 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
     painter: &Painter,
     source: &S,
     context: MiniMapPaintContext,
-    scene: MiniMapScene,
+    scene: &MiniMapScene,
     appearance: CanvasAppearance,
     callbacks: &mut FlowCanvasCallbacks<'_, S>,
     overlay: Option<&mut MiniMapOverlayPainter<'_, S>>,
@@ -40,7 +40,14 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
             Stroke::new(1.0, color),
         );
     }
-    let mut paint_node = |node: jellyflow::MiniMapNodeRect| {
+    let mut mesh = egui::Mesh::default();
+    let mut tess = tessellator(&painter);
+    let snap = painter
+        .ctx()
+        .tessellation_options(|o| o.round_rects_to_pixels);
+    let mut paint_node = |node: jellyflow::MiniMapNodeRect,
+                          tess: &mut egui::epaint::Tessellator,
+                          mesh: &mut egui::Mesh| {
         let style = callbacks
             .minimap_style
             .as_mut()
@@ -69,19 +76,30 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
             vec2(3., 2.5)
         };
         let rect = Rect::from_min_size(rect.min, rect.size().max(min));
+        // Epaint draws thin strips as lines with different endpoint rounding.
+        // Snap the common parent first to keep their ends inside the card.
+        let rect = if snap {
+            use egui::emath::GuiRounding as _;
+            rect.round_to_pixels(painter.pixels_per_point())
+        } else {
+            rect
+        };
         let border = style.border.or_else(|| {
             (!node.is_container && (node.selected || node.emphasis == NodeEmphasis::Highlighted))
                 .then_some(theme.accent)
         });
         let radius = clamp_decoration(panel.node_corner_radius, rect);
-        painter.rect(
-            rect,
-            radius,
-            style.fill.unwrap_or(base).gamma_multiply(opacity),
-            border.map_or(Stroke::NONE, |color| {
-                Stroke::new(1.0, color.gamma_multiply(opacity))
-            }),
-            StrokeKind::Inside,
+        tess.tessellate_rect(
+            &egui::epaint::RectShape::new(
+                rect,
+                radius,
+                style.fill.unwrap_or(base).gamma_multiply(opacity),
+                border.map_or(Stroke::NONE, |color| {
+                    Stroke::new(1.0, color.gamma_multiply(opacity))
+                }),
+                StrokeKind::Inside,
+            ),
+            mesh,
         );
         if let Some(bar) = style.accent_bar
             && rect.height() >= 4.0
@@ -91,30 +109,37 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
             let strip_w = (rect.width() - 2.0 * inset).max(1.0);
             let strip_h = (rect.height() * 0.25).clamp(1.5, 2.0);
             let strip = Rect::from_min_size(rect.min + vec2(inset, top), vec2(strip_w, strip_h));
-            painter.rect_filled(
-                strip,
-                radius.min(strip_h * 0.5),
-                bar.gamma_multiply(opacity),
+            tess.tessellate_rect(
+                &egui::epaint::RectShape::filled(
+                    strip,
+                    radius.min(strip_h * 0.5),
+                    bar.gamma_multiply(opacity),
+                ),
+                mesh,
             );
         }
     };
-    for node in scene.containers {
-        paint_node(node);
+    for &node in &scene.containers {
+        paint_node(node, &mut tess, &mut mesh);
     }
     if panel.edge_width.is_finite() && panel.edge_width > 0.0 {
         let stroke = Stroke::new(
             clamp_decoration(panel.edge_width, rect),
             theme.flow.gamma_multiply(0.45),
         );
-        for (from, to) in scene.edges {
-            painter.line_segment(
+        for &(from, to) in &scene.edges {
+            tess.tessellate_line_segment(
                 [context.view_to_screen(from), context.view_to_screen(to)],
                 stroke,
+                &mut mesh,
             );
         }
     }
-    for node in scene.nodes {
-        paint_node(node);
+    for &node in &scene.nodes {
+        paint_node(node, &mut tess, &mut mesh);
+    }
+    if !mesh.is_empty() {
+        painter.add(Shape::mesh(mesh));
     }
     if let Some(overlay) = overlay {
         overlay(&painter, source, &context);

@@ -39,8 +39,19 @@ pub(crate) fn background(painter: &Painter, projection: Projection, appearance: 
     if projection.viewport.is_valid()
         && let Some(octaves) = compute_grid_octaves(spacing, projection.viewport.zoom, legacy, fade)
     {
+        let mut batch = (tessellator(painter), egui::Mesh::default());
         for octave in octaves {
-            grid_layer(painter, projection, pattern, appearance.theme, octave);
+            grid_layer(
+                painter,
+                projection,
+                pattern,
+                appearance.theme,
+                octave,
+                &mut batch,
+            );
+        }
+        if !batch.1.is_empty() {
+            painter.add(Shape::mesh(batch.1));
         }
     }
     if let Some(vignette) = appearance.background.and_then(|bg| bg.vignette) {
@@ -54,6 +65,7 @@ fn grid_layer(
     pattern: BackgroundPattern,
     theme: CanvasTheme,
     octave: GridOctave,
+    batch: &mut (egui::epaint::Tessellator, egui::Mesh),
 ) {
     let alpha = finite_opacity(octave.alpha, 0.0);
     if alpha == 0.0 {
@@ -114,19 +126,24 @@ fn grid_layer(
         }
         return;
     }
+    let (tess, mesh) = batch;
     for x in xs {
         for y in ys.clone() {
             let point = pos2(x.pos_px, y.pos_px);
             let stroke = ink(x.is_major && y.is_major);
             if let BackgroundPattern::Cross { arm_length, .. } = pattern {
                 for axis in [Vec2::X, Vec2::Y] {
-                    painter.line_segment(
+                    tess.tessellate_line_segment(
                         [point - axis * arm_length, point + axis * arm_length],
                         stroke,
+                        mesh,
                     );
                 }
             } else {
-                painter.circle_filled(point, stroke.width, stroke.color);
+                tess.tessellate_circle(
+                    egui::epaint::CircleShape::filled(point, stroke.width, stroke.color),
+                    mesh,
+                );
             }
         }
     }

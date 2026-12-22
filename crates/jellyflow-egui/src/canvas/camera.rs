@@ -15,7 +15,6 @@ impl FlowCanvasState {
     pub fn set_viewport_settle_delay(&mut self, delay: Duration) {
         self.settle_delay = delay;
         let secs = delay.as_secs_f32();
-        self.settle.set_delay_secs(secs);
         self.engine.set_viewport_settle_delay_secs(secs);
     }
 
@@ -29,7 +28,9 @@ impl FlowCanvasState {
     /// post-wheel/pinch/resize settle debounce window.
     #[must_use]
     pub fn is_viewport_moving(&self) -> bool {
-        self.engine.is_viewport_moving() || self.settle.is_pending()
+        self.engine.is_viewport_moving()
+            || self.engine.pending_viewport_settle_wake().is_some()
+            || self.resize_deadline.is_some()
     }
 
     #[must_use]
@@ -523,6 +524,7 @@ impl FlowCanvasState {
     pub(super) fn programmatic_change<R>(&mut self, update: impl FnOnce(&mut Self) -> R) -> R {
         let before = self.engine.viewport();
         let was_ticking = self.engine.needs_tick();
+        let was_visual = self.engine.needs_visual_frame();
         let event_start = self.pending_motion_events.len();
         self.sync_reduce_motion();
         let result = update(self);
@@ -536,6 +538,8 @@ impl FlowCanvasState {
         }
         if !was_ticking && self.engine.needs_tick() {
             self.input.clear_timebase();
+        }
+        if !was_visual && self.engine.needs_visual_frame() {
             self.wake_focused_canvas();
         }
         result
@@ -599,37 +603,62 @@ impl FlowCanvasState {
 
     pub(super) fn reconcile_viewport_settle(
         &mut self,
-        size: ViewSize,
+        document: DocumentKey,
         now: f64,
-        debounce: bool,
+        resized: bool,
+        immediate: Option<ViewportSettled>,
+        programmatic: bool,
     ) -> Option<ViewportSettled> {
-        let viewport = self.engine.viewport();
-        let lod = self.engine.lod();
-        let moving = self.engine.is_viewport_moving();
-        match self.settle.reconcile(viewport, size, lod, moving, debounce) {
-            ViewportSettleAction::ScheduleAfterSecs(secs) => {
-                self.viewport_settle_deadline = Some(now + f64::from(secs));
-            }
-            ViewportSettleAction::Settled(snapshot) => {
-                self.viewport_settle_deadline = None;
-                let _ = self.engine.on_viewport_settle_timer_elapsed();
-                return Some(snapshot);
-            }
-            _ if !self.settle.is_pending() => {
-                self.viewport_settle_deadline = None;
-                let _ = self.engine.on_viewport_settle_timer_elapsed();
-            }
-            _ if self
+        if let Some(wake) = self
+            .engine
+            .pending_viewport_settle_wake()
+            .filter(|wake| wake.document == Some(document))
+        {
+            self.resize_deadline = None;
+            let deadline = self
                 .viewport_settle_deadline
-                .is_some_and(|deadline| now + 1e-4 >= deadline) =>
-            {
-                self.viewport_settle_deadline = None;
-                let _ = self.engine.on_viewport_settle_timer_elapsed();
-                return self.settle.on_timer_elapsed(viewport, size, lod, moving);
+                .filter(|(generation, _)| *generation == wake.generation)
+                .map_or(now + f64::from(wake.delay_secs), |(_, deadline)| deadline);
+            if now + 1e-7 < deadline {
+                self.viewport_settle_deadline = Some((wake.generation, deadline));
+                return None;
             }
-            _ => {}
+            self.viewport_settle_deadline = None;
+            let effects = self
+                .engine
+                .on_viewport_settle_timer_elapsed_for(wake.generation);
+            return match effects.viewport_settle {
+                ViewportSettleAction::Settled(snapshot) => Some(snapshot),
+                _ => None,
+            };
         }
-        None
+        self.viewport_settle_deadline = None;
+        if self.engine.is_viewport_moving() || immediate.is_some() {
+            self.resize_deadline = None;
+            return immediate.filter(|_| !self.engine.is_viewport_moving());
+        }
+        // set_viewport_size updates the baseline without emitting a core wake.
+        if resized {
+            self.resize_deadline = Some(now + self.settle_delay.as_secs_f64());
+        }
+        if !programmatic && !self.resize_deadline.is_some_and(|due| now >= due) {
+            return None;
+        }
+        self.resize_deadline = None;
+        // Bool-returning camera helpers consume their effects. Construct the
+        // non-exhaustive snapshot without keeping a second camera history.
+        let mut snapshot = jellyflow::ViewportSettleTracker::new(0.0);
+        snapshot.reset(self.engine.viewport(), ViewSize::default());
+        match snapshot.reconcile(
+            self.engine.viewport(),
+            self.engine.viewport_size(),
+            self.engine.lod(),
+            false,
+            false,
+        ) {
+            ViewportSettleAction::Settled(value) => Some(value),
+            _ => None,
+        }
     }
 
     pub(super) fn queue_camera_effects(&mut self, effects: jellyflow::CanvasEffects) {

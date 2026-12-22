@@ -19,9 +19,8 @@ use jellyflow::{
     LayoutPositionSource, LayoutSnapshot, NodeId, NodeLayoutItem, NodeLod, NodeMeasurement,
     OverlayId, PortMeasurement, RevealOptions, RevealOutcome, RevealPlan, RevealRestore,
     RevealTarget, ToolMode, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportBookmark,
-    ViewportMetrics, ViewportSettleAction, ViewportSettleTracker, ViewportSettled,
-    ViewportTransform, ViewportTransition, WireDrop, build_minimap_scene,
-    resolve_minimap_panel_rect,
+    ViewportMetrics, ViewportSettleAction, ViewportSettled, ViewportTransform, ViewportTransition,
+    WireDrop, resolve_minimap_panel_rect,
 };
 use rustc_hash::FxHashMap;
 
@@ -200,12 +199,14 @@ pub struct FlowCanvasState {
     edge_action: Option<(EdgeId, Rect)>,
     // Preserve the exact Duration supplied to the public const getter.
     settle_delay: Duration,
-    settle: ViewportSettleTracker,
-    viewport_settle_deadline: Option<f64>,
+    viewport_settle_deadline: Option<(u64, f64)>,
+    resize_deadline: Option<f64>,
+    debug_overlay: jellyflow::DebugOverlayOptions,
 }
 
 #[derive(Clone, Copy)]
 struct RenderedFrame {
+    animated: bool,
     frame_nr: u64,
     pass_nr: u64,
     viewport_id: egui::ViewportId,
@@ -245,7 +246,8 @@ impl FlowCanvasState {
             settle_delay: Duration::from_millis(
                 (DEFAULT_VIEWPORT_SETTLE_DELAY_SECS * 1000.).round() as u64,
             ),
-            settle: ViewportSettleTracker::default(),
+            resize_deadline: None,
+            debug_overlay: jellyflow::DebugOverlayOptions::Off,
             viewport_settle_deadline: None,
         }
     }
@@ -439,10 +441,74 @@ impl FlowCanvasState {
         self.input.active_external_drag()
     }
 
+    /// Change motion defaults without resetting the document or selection.
+    pub fn set_motion_profile(&mut self, motion: jellyflow::MotionProfile) {
+        self.sync_reduce_motion();
+        if self.engine.profile().motion == motion {
+            return;
+        }
+        self.engine.set_motion_profile(motion);
+        self.wake_focused_canvas();
+    }
+
+    /// Reconcile a remote change and return its effects to the host.
+    pub fn sync_remote_receipt<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        receipt: &jellyflow::ChangeReceipt,
+    ) -> jellyflow::CanvasEffects {
+        self.sync_reduce_motion();
+        let effects = self.engine.sync_remote_receipt(source, receipt);
+        self.remote_effects(effects)
+    }
+
+    /// Reconcile a remote change, animating moves outside the active gesture.
+    pub fn sync_remote_receipt_animated<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        receipt: &jellyflow::ChangeReceipt,
+    ) -> jellyflow::CanvasEffects {
+        self.sync_reduce_motion();
+        let effects = self.engine.sync_remote_receipt_animated(source, receipt);
+        self.remote_effects(effects)
+    }
+
+    fn remote_effects(&mut self, effects: jellyflow::CanvasEffects) -> jellyflow::CanvasEffects {
+        if effects.capture == jellyflow::PointerCaptureEffect::Release {
+            self.input.reset_after_gesture_cancel();
+        }
+        if effects.redraw || effects.needs_visual_frame {
+            self.wake_focused_canvas();
+        }
+        effects
+    }
+
+    /// Toggle non-interactive diagnostics on the canvas.
+    pub fn set_debug_overlay(&mut self, overlay: jellyflow::DebugOverlayOptions) {
+        if self.debug_overlay != overlay {
+            self.debug_overlay = overlay;
+            self.wake_focused_canvas();
+        }
+    }
+
+    #[must_use]
+    pub const fn debug_overlay(&self) -> jellyflow::DebugOverlayOptions {
+        self.debug_overlay
+    }
+
+    #[must_use]
+    pub fn diagnostics(&self) -> jellyflow::CanvasDiagnostics {
+        self.engine.diagnostics()
+    }
+
     /// Replace the interaction profile and rebuild transient geometry on the next frame.
     pub fn reset_profile_preserving_view(&mut self, profile: CanvasProfile) {
         self.input.reset_after_gesture_cancel();
         self.engine.reset_profile_preserving_view(profile);
+        self.engine
+            .set_viewport_settle_delay_secs(self.settle_delay.as_secs_f32());
+        self.viewport_settle_deadline = None;
+        self.resize_deadline = None;
         self.drain_engine_events();
         self.sync_reduce_motion();
     }
