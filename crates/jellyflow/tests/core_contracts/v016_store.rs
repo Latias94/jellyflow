@@ -1604,3 +1604,731 @@ fn match_size_uses_the_current_floor_and_only_expands_permitted_frames() {
         assert_eq!(bounds.bottom() > 200., growable);
     }
 }
+
+#[test]
+fn transition_keys_and_read_only_preconditions_preserve_every_revision_axis() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(0., 0., 80., 40.));
+    let b = graph.add_node(card(150., 0., 80., 40.));
+    let edge = graph.add_edge(Edge::between_nodes(a, b));
+    let mut store = GraphStore::new(graph.clone()).with_policy(GraphPolicy::read_only());
+    let other = GraphStore::new(graph);
+    let stamp = DocumentStamp::of(&store);
+    let empty = ChangeReceipt::new(store.source_id(), store.revisions(), GraphDelta::default());
+    assert!(!empty.summary.changed && empty.content_delta.is_empty());
+    assert_eq!(
+        empty.with_instance_id(store.instance_id()).document_key(),
+        stamp.key
+    );
+    let batch = ChangeBatch::new(vec![GraphChange::SetEdgeExtraLabels {
+        edge,
+        labels: vec![EdgeLabel::new("queued")],
+    }])
+    .with_stamp(stamp);
+    assert_eq!(batch.expected_content_rev, Some(0));
+    assert_eq!(batch.expected_geometry_rev, Some(0));
+    assert_eq!(batch.validate(&store), Err(CommitError::ReadOnly));
+    assert_eq!(batch.validate_preconditions(&store), Ok(()));
+    assert_eq!(
+        batch.validate_preconditions(&other),
+        Err(CommitError::StaleInstance)
+    );
+    assert!(matches!(
+        batch.validate_preconditions(&GraphStore::<()>::default()),
+        Err(CommitError::StaleDocument { .. })
+    ));
+    for stale in [
+        batch.clone().with_expected_geometry_rev(1),
+        batch.clone().with_expected_topology_rev(1),
+    ] {
+        assert!(matches!(
+            stale.validate_preconditions(&store),
+            Err(CommitError::StaleRevision { .. })
+        ));
+    }
+    let (_, receipt) = store
+        .remote_transaction(|tx| tx.set_edge_label(edge, Some("live".into())))
+        .unwrap();
+    let receipt = receipt.unwrap();
+    assert_eq!(receipt.document_key(), stamp.key);
+    assert_eq!(receipt.content_delta.edges, [edge]);
+    let reconstructed = ChangeReceipt::from_transition(
+        stamp.key,
+        stamp.revisions,
+        store.revisions(),
+        receipt.delta.clone(),
+    )
+    .with_content_delta(receipt.content_delta.clone());
+    assert_eq!(reconstructed, receipt);
+    assert!(matches!(
+        store.apply_remote_batch(&batch),
+        ApplyOutcome::Rejected(CommitError::StaleContent {
+            expected: 0,
+            actual: 1
+        })
+    ));
+    assert!(store.graph().edges[&edge].extra_labels.is_empty());
+    let content = ChangeBatch::default().with_content_stamp(stamp);
+    assert_eq!(content.expected_geometry_rev, None);
+    assert!(matches!(
+        content.validate_preconditions(&store),
+        Err(CommitError::StaleContent { .. })
+    ));
+}
+
+#[test]
+fn remote_receipt_must_identify_the_loading_for_incremental_animation() {
+    let mut graph: Graph = Graph::new();
+    let id = graph.add_node(card(0., 0., 80., 40.));
+    let mut store = GraphStore::new(graph.clone());
+    let other = GraphStore::new(graph);
+    let mut engine = CanvasEngine::default();
+    engine.sync(&store);
+    let receipt = remote(
+        &mut store,
+        vec![GraphChange::MoveNodes(vec![(id, point(30., 10.))])],
+    );
+    let stale = receipt.clone().with_instance_id(other.instance_id());
+    let rejected = engine.sync_remote_receipt_animated(&store, &stale);
+    assert_eq!(
+        rejected.apply_outcome,
+        Some(ApplyOutcome::Rejected(CommitError::StaleInstance))
+    );
+    assert_eq!(engine.presented_pos(id), Some(point(0., 0.)));
+    let mut anonymous = receipt.with_instance_id(None);
+    anonymous.delta = GraphDelta::default();
+    engine.sync_remote_receipt_animated(&store, &anonymous);
+    assert!(!engine.is_layout_animating());
+    assert_eq!(engine.presented_pos(id), Some(point(30., 10.)));
+}
+
+#[test]
+fn content_delta_tracks_net_payloads_labels_and_port_owners_through_history() {
+    let mut graph: Graph<u32, u32, u32> = Graph::new();
+    let a = graph.add_node(Node::new("card", point(0., 0.), 0));
+    let b = graph.add_node(Node::new("card", point(100., 0.), 0));
+    let edge = graph.add_edge(Edge::between_nodes(a, b));
+    let port = graph.add_port(Port::new(a, "out", PortDirection::Out));
+    let mut store = GraphStore::new(graph);
+    let base = store.revisions();
+    let receipt = applied(
+        store
+            .try_transaction_receipt_eq::<StoreError>(|tx| {
+                tx.update_node_data(a, |n| *n = 7)?;
+                tx.update_node_data(b, |n| *n = 4)?;
+                tx.update_node_data(b, |n| *n = 0)?;
+                tx.update_edge_data(edge, |n| *n = 9)?;
+                tx.set_edge_label(edge, Some("new".into()))?;
+                let mut changed = tx.remove_port(port)?;
+                changed.data = 3;
+                tx.add_port(changed)?;
+                Ok(())
+            })
+            .unwrap(),
+    );
+    assert_eq!(receipt.content_delta.nodes, [a]);
+    assert_eq!(receipt.content_delta.edges, [edge]);
+    assert_eq!(receipt.content_delta.port_nodes, [a]);
+    assert_eq!(receipt.revisions.spatial_key(), base.spatial_key());
+    assert_eq!(receipt.revisions.content, base.content + 1);
+    assert_eq!(
+        replayed(store.undo_outcome(), 0).content_delta,
+        receipt.content_delta
+    );
+    assert_eq!(
+        replayed(store.redo_outcome(), 0).content_delta,
+        receipt.content_delta
+    );
+    let payload = applied(
+        store
+            .try_remote_transaction_receipt_eq::<StoreError>(|tx| {
+                tx.update_node_data(b, |n| *n = 3)
+            })
+            .unwrap(),
+    );
+    assert!(payload.delta.is_empty() && payload.summary.changed);
+    assert_eq!(payload.content_delta.nodes, [b]);
+    assert_eq!(
+        replayed(store.undo_receipt(), 0).content_delta,
+        receipt.content_delta
+    );
+    assert_eq!(store.graph().nodes[&b].data, 3);
+    assert_eq!(store.graph().ports[&port].data, 0);
+    assert_index(&store);
+}
+
+#[test]
+fn domain_errors_have_distinct_matchable_causes() {
+    let node = NodeId::new();
+    let parent = NodeId::new();
+    let port = PortId::new();
+    let edge = EdgeId::new();
+    for (error, expected) in [
+        (
+            StoreError::MissingNode(node),
+            CommitError::MissingNode(node),
+        ),
+        (
+            StoreError::MissingEdge(edge),
+            CommitError::MissingEdge(edge),
+        ),
+        (
+            StoreError::MissingPort(port),
+            CommitError::MissingPort(port),
+        ),
+        (
+            StoreError::BranchCycle { node, parent },
+            CommitError::BranchCycle,
+        ),
+        (
+            StoreError::ContainerCycle {
+                node,
+                container: parent,
+            },
+            CommitError::ContainerCycle,
+        ),
+        (
+            StoreError::NotContainer(node),
+            CommitError::NotContainer(node),
+        ),
+        (StoreError::InvalidGeometry, CommitError::InvalidGeometry),
+        (
+            StoreError::InvalidSummary(node),
+            CommitError::InvalidSummary,
+        ),
+        (
+            StoreError::ReconnectNotAllowed {
+                edge,
+                endpoint: EdgeEndpoint::Target,
+            },
+            CommitError::ReconnectNotAllowed,
+        ),
+        (
+            StoreError::ConnectionRejected(ConnectionRejection::CycleDetected),
+            CommitError::ConnectionRejected(ConnectionRejection::CycleDetected),
+        ),
+    ] {
+        assert_eq!(CommitError::from(error), expected);
+        assert!(!expected.to_string().is_empty());
+    }
+}
+
+#[test]
+fn legacy_node_json_and_guarded_replay_preserve_lock_and_handle_overrides() {
+    let legacy = r#"{"id":"00000000-0000-0000-0000-000000000001","kind":"card","pos":{"x":0,"y":0},"data":null}"#;
+    let inherited: Node = serde_json::from_str(legacy).unwrap();
+    assert!(!inherited.locked && inherited.connect_handle_sides.is_none());
+    let json = serde_json::to_value(&inherited).unwrap();
+    assert!(json.get("locked").is_none() && json.get("connect_handle_sides").is_none());
+    let mut custom = card(100., 0., 80., 40.)
+        .with_locked(true)
+        .with_resizable(true)
+        .with_connect_handle_sides(Some(SideMask::HORIZONTAL));
+    custom.draggable = Some(false);
+    let json = serde_json::to_value(&custom).unwrap();
+    assert_eq!(json["locked"], true);
+    assert_eq!(
+        json["connect_handle_sides"],
+        serde_json::json!(["right", "left"])
+    );
+    assert_eq!(serde_json::from_value::<Node>(json).unwrap(), custom);
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(inherited);
+    let b = graph.add_node(custom.with_locked(false));
+    let mut store = GraphStore::new(graph).with_policy(GraphPolicy::default().with_resizable(true));
+    let edits = vec![
+        GraphChange::SetNodesLocked {
+            nodes: vec![a, b],
+            locked: true,
+        },
+        GraphChange::SetNodeConnectHandleSides {
+            node: b,
+            sides: Some(SideMask::NONE),
+        },
+    ];
+    let edits = serde_json::from_str(&serde_json::to_string(&edits).unwrap()).unwrap();
+    let receipt = changes(&mut store, edits);
+    assert!(receipt.content_delta.nodes.contains(&b));
+    for id in [a, b] {
+        let facts = store.node(id).unwrap();
+        assert!(
+            facts.locked
+                && !store.policy().node_draggable(&facts)
+                && !store.policy().node_resizable(&facts)
+        );
+    }
+    remote(
+        &mut store,
+        vec![GraphChange::SetNodesMuted {
+            nodes: vec![a],
+            muted: true,
+        }],
+    );
+    replayed(store.undo_outcome(), 0);
+    assert!(store.node(a).unwrap().muted);
+    assert_eq!(
+        store.node(b).unwrap().connect_handle_sides,
+        Some(SideMask::HORIZONTAL)
+    );
+    replayed(store.redo_outcome(), 0);
+    assert_eq!(
+        store.node(b).unwrap().connect_handle_sides,
+        Some(SideMask::NONE)
+    );
+    store.set_nodes_locked([a, b], false).unwrap();
+    let inherited = store.node(a).unwrap();
+    let custom = store.node(b).unwrap();
+    assert_eq!((inherited.draggable, inherited.resizable), (None, None));
+    assert_eq!(
+        (custom.draggable, custom.resizable),
+        (Some(false), Some(true))
+    );
+    assert!(store.policy().node_draggable(&inherited) && store.policy().node_resizable(&inherited));
+    assert!(!store.policy().node_draggable(&custom) && store.policy().node_resizable(&custom));
+    store.set_policy(GraphPolicy::read_only());
+    assert!(!store.node(a).unwrap().locked);
+}
+
+#[test]
+fn controlled_cut_preflights_every_node_and_legacy_history_requests_resync() {
+    struct Legacy(GraphStore, Vec<NodeId>);
+    delegate_graph_source!(impl for Legacy => |host| &host.0;);
+    impl GraphCommandTarget for Legacy {
+        fn apply_change_batch(&mut self, batch: &ChangeBatch) -> ApplyOutcome {
+            self.0.apply_change_batch(batch)
+        }
+        fn copy_selection(&mut self, nodes: &[NodeId]) -> bool {
+            self.1 = nodes.to_vec();
+            true
+        }
+        fn undo(&mut self) -> bool {
+            self.0.undo()
+        }
+        fn redo(&mut self) -> bool {
+            self.0.redo()
+        }
+    }
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(0., 0., 50., 50.));
+    let mut protected = card(100., 0., 50., 50.);
+    protected.deletable = Some(false);
+    let b = graph.add_node(protected);
+    let mut host = Legacy(GraphStore::new(graph), vec![b]);
+    let delete = |nodes| {
+        ChangeBatch::new(vec![GraphChange::Delete {
+            nodes,
+            edges: vec![],
+        }])
+    };
+    assert_eq!(
+        host.cut_selection(&delete(vec![a, b])),
+        ApplyOutcome::Rejected(CommitError::NotDeletable(b))
+    );
+    assert_eq!(host.cut_selection(&delete(vec![])), ApplyOutcome::Noop);
+    assert!(matches!(
+        host.cut_selection(&delete(vec![a]).with_expected_geometry_rev(1)),
+        ApplyOutcome::Rejected(CommitError::StaleRevision { .. })
+    ));
+    assert_eq!(host.1, [b]);
+    assert_eq!(host.node_count(), 2);
+    applied(host.cut_selection(&delete(vec![a])));
+    assert_eq!(host.1, [a]);
+    for replay in [host.undo_outcome(), host.redo_outcome()] {
+        let receipt = replayed(replay, 0);
+        assert!(receipt.full_resync);
+        assert_eq!(receipt.document_key(), host.document_key());
+    }
+}
+
+#[test]
+fn direct_commands_bypass_text_and_shortcut_routing_but_preserve_receipts() {
+    struct Host(GraphStore);
+    delegate_graph_source!(impl for Host => |host| &host.0;);
+    delegate_graph_command_target!(impl for Host => |host| &mut host.0;);
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(0., 0., 50., 50.));
+    let mut host = Host(GraphStore::new(graph));
+    let mut profile = CanvasProfile::default();
+    profile.bindings.host_shortcut_policy = HostShortcutPolicy::EmitEvent;
+    profile.interaction.paste_placement = PastePlacement::StepOffset(point(8., 12.));
+    let mut engine = CanvasEngine::new(profile);
+    engine.select_node(&host, Some(a));
+    engine.set_external_text_editing(true);
+    assert!(
+        engine
+            .copy_selection(&mut host)
+            .events
+            .contains(&CanvasEvent::ClipboardCopied)
+    );
+    let native = engine.handle_paste(&mut host, None, false, |_, _| {
+        panic!("shortcut must be emitted")
+    });
+    assert!(
+        native.consumed
+            && native
+                .events
+                .contains(&CanvasEvent::ShortcutRequested(HostShortcut::Paste))
+    );
+    assert_eq!(host.node_count(), 1);
+    let paste = applied(
+        engine
+            .paste_graph_clipboard(&mut host)
+            .apply_outcome
+            .unwrap(),
+    );
+    assert!(!paste.full_resync);
+    assert_eq!(paste.document_key(), host.document_key());
+    let pasted = paste.delta.added_nodes[0];
+    assert_eq!(host.node(pasted).unwrap().pos, point(8., 12.));
+    let duplicate = applied(engine.duplicate_selection(&mut host).apply_outcome.unwrap());
+    let copy = duplicate.delta.added_nodes[0];
+    assert_eq!(
+        applied(engine.cut_selection(&mut host).apply_outcome.unwrap())
+            .delta
+            .removed_nodes,
+        [copy]
+    );
+    let undo = applied(engine.undo(&mut host).apply_outcome.unwrap());
+    assert_eq!(undo.delta.added_nodes, [copy]);
+    assert!(!undo.full_resync);
+    assert_eq!(
+        applied(engine.redo(&mut host).apply_outcome.unwrap())
+            .delta
+            .removed_nodes,
+        [copy]
+    );
+    engine.select_node(&host, Some(pasted));
+    assert_eq!(
+        applied(engine.delete_selection(&mut host).apply_outcome.unwrap())
+            .delta
+            .removed_nodes,
+        [pasted]
+    );
+    assert_eq!(host.node_count(), 1);
+    host.0.set_policy(GraphPolicy::read_only());
+    assert_eq!(
+        engine.undo(&mut host).apply_outcome,
+        Some(ApplyOutcome::Rejected(CommitError::ReadOnly))
+    );
+}
+
+#[test]
+fn direct_history_reports_exhausted_conflicts() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(0., 0., 40., 40.));
+    let mut store = GraphStore::new(graph);
+    store.move_nodes([(a, point(12., 4.))]).unwrap();
+    remote(
+        &mut store,
+        vec![GraphChange::Delete {
+            nodes: vec![a],
+            edges: vec![],
+        }],
+    );
+    let effects = CanvasEngine::default().undo(&mut store);
+    assert!(matches!(
+        effects.apply_outcome,
+        Some(ApplyOutcome::Rejected(_))
+    ));
+    assert!(
+        effects
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::MutationRejected(_)))
+    );
+}
+
+#[test]
+fn host_paste_returns_exact_transition_and_unhandled_uses_graph_placement() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(0., 0., 40., 40.));
+    let mut store = GraphStore::new(graph);
+    assert!(store.copy_to_clipboard([a]));
+    let mut profile = CanvasProfile::default();
+    profile.interaction.paste_placement = PastePlacement::StepOffset(point(12., 8.));
+    let mut engine = CanvasEngine::new(profile);
+    let mut exact = None;
+    let pasted = engine.handle_paste(&mut store, Some("host".into()), false, |store, _| {
+        let receipt = changes(
+            store,
+            vec![GraphChange::MoveNodes(vec![(a, point(15., 3.))])],
+        );
+        exact = Some(receipt.clone());
+        PasteOutcome::Committed {
+            receipt,
+            nodes: vec![a],
+            edges: vec![],
+        }
+    });
+    assert_eq!(applied(pasted.apply_outcome.unwrap()), exact.unwrap());
+    assert!(engine.view().selection().nodes.contains(&a));
+    assert_eq!(engine.presented_pos(a), Some(point(15., 3.)));
+    let fallback = engine.handle_paste(&mut store, Some("unrecognized".into()), false, |_, _| {
+        PasteOutcome::Unhandled
+    });
+    let receipt = applied(fallback.apply_outcome.unwrap());
+    assert!(!receipt.full_resync);
+    assert_eq!(
+        store.node(receipt.delta.added_nodes[0]).unwrap().pos,
+        point(12., 8.)
+    );
+}
+
+#[test]
+fn portable_fragments_remap_ports_hierarchy_and_absolute_points_without_clipboard_state() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(0., 0., 40., 40.).with_locked(true));
+    let b = graph.add_node(card(120., 0., 40., 40.).with_branch_parent(a, 0));
+    let out = graph.add_port(Port::new(a, "out", PortDirection::Out));
+    let input = graph.add_port(Port::new(b, "in", PortDirection::In));
+    graph.add_edge(Edge::between_ports(a, out, b, input).with_waypoints(vec![point(60., 5.)]));
+    let source = GraphStore::new(graph);
+    assert!(source.extract_fragment(&[]).is_none());
+    let fragment = source.extract_fragment(&[a, b]).unwrap();
+    let bytes = serde_json::to_vec(&fragment).unwrap();
+    let transfer: GraphFragment = serde_json::from_slice(&bytes).unwrap();
+    let mut target: GraphStore = GraphStore::default();
+    assert_eq!(
+        target.insert_fragment(&transfer, point(f32::NAN, 0.)),
+        Err(StoreError::InvalidGeometry)
+    );
+    let ids = target.insert_fragment(&transfer, point(5., 10.)).unwrap();
+    assert_eq!(
+        (ids.nodes.len(), ids.ports.len(), ids.edges.len()),
+        (2, 2, 1)
+    );
+    let edge = target.edge(ids.edges[0]).unwrap();
+    assert_eq!(edge.waypoints.as_ref(), [point(65., 15.)]);
+    assert_ne!(edge.source, a);
+    assert!(target.node(edge.source).unwrap().locked);
+    assert_eq!(
+        target.node(edge.target).unwrap().branch_parent,
+        Some(edge.source)
+    );
+    assert!(ids.ports.contains(&edge.source_anchor.port_id().unwrap()));
+    assert_eq!(transfer, fragment);
+    assert!(!source.has_clipboard() && !target.has_clipboard());
+    assert_index(&target);
+    assert!(target.undo() && target.node_count() == 0);
+}
+
+#[test]
+fn explicit_padding_orders_and_ungroup_plans_agree_on_sorted_direct_members() {
+    use jellyflow::store::{
+        UngroupContainerPlan, container_padding_all, container_padding_ltrb,
+        container_padding_trbl, plan_ungroup_container_details,
+    };
+    assert_eq!(container_padding_all(5.), [5.; 4]);
+    assert_eq!(
+        container_padding_ltrb(1., 2., 3., 4.),
+        container_padding_trbl(2., 3., 4., 1.)
+    );
+    let mut graph: Graph = Graph::new();
+    let parent = graph.add_node(Node::container_frame("outer", rect(0., 0., 400., 400.), ()));
+    let frame = graph.add_node(
+        Node::container_frame("inner", rect(20., 20., 300., 300.), ()).with_container(parent),
+    );
+    let a = graph.add_node(card(40., 40., 50., 50.).with_container(frame));
+    let b = graph.add_node(card(140., 40., 50., 50.).with_container(frame));
+    let mut store = GraphStore::new(graph);
+    let view = synced(&store);
+    let mut members = vec![b, a];
+    members.sort_unstable();
+    let group =
+        GroupContainerPlan::new(rect(20., 20., 300., 300.), 0, Some(parent), members.clone());
+    let plan = plan_ungroup_container_details(&store, &view, &store.policy(), frame).unwrap();
+    assert_eq!(
+        plan,
+        UngroupContainerPlan::new(frame, group.parent_container, members)
+    );
+    let batch = plan.into_change_batch(DocumentStamp::of(&store));
+    assert_eq!(
+        plan_ungroup_container(&store, &view, &store.policy(), frame),
+        Some(batch.clone())
+    );
+    applied(store.apply_change_batch(&batch));
+    for id in group.members {
+        assert_eq!(store.node(id).unwrap().container, Some(parent));
+    }
+    assert!(store.undo());
+    assert_eq!(store.node(a).unwrap().container, Some(frame));
+}
+
+#[test]
+fn unindexed_ports_and_node_anchors_share_splice_completion_checks() {
+    use jellyflow::store::{SpliceExpectation, verify_splice_commit};
+    struct Flat(GraphStore);
+    delegate_graph_source!(impl for Flat => |host| &host.0;
+        overrides {
+            fn index_capabilities(&self)->GraphIndexCapabilities { GraphIndexCapabilities::NONE }
+            fn for_each_node_port(&self,_:NodeId,_:&mut dyn FnMut(PortFacts<'_>)){ panic!("no per-node index") }
+        }
+    );
+    delegate_graph_command_target!(impl for Flat => |host| &mut host.0;);
+    for ports in [true, false] {
+        let mut graph: Graph = Graph::new();
+        let a = graph.add_node(card(0., 0., 40., 40.));
+        let b = graph.add_node(card(200., 0., 40., 40.));
+        let mid = graph.add_node(card(100., 0., 40., 40.));
+        let from = graph.add_port(Port::new(a, "from", PortDirection::Out));
+        let to = graph.add_port(Port::new(b, "to", PortDirection::In));
+        let input = graph.add_port(Port::new(mid, "input", PortDirection::In));
+        let output = graph.add_port(Port::new(mid, "output", PortDirection::Out));
+        let edge = graph.add_edge(if ports {
+            Edge::between_ports(a, from, b, to)
+        } else {
+            Edge::between_nodes(a, b)
+        });
+        let mut host = Flat(GraphStore::new(graph));
+        let mut found = Vec::new();
+        host.visit_node_ports(mid, &mut |port| found.push(port.id));
+        assert_eq!(found.len(), 2);
+        assert!(found.contains(&input) && found.contains(&output));
+        let (in_anchor, out_anchor) = if ports {
+            assert_eq!(
+                resolve_splice_ports(&host, edge, mid, |_, _| true),
+                Some((input, output))
+            );
+            (EdgeAnchor::port(input), EdgeAnchor::port(output))
+        } else {
+            (EdgeAnchor::default(), EdgeAnchor::default())
+        };
+        let expected = SpliceExpectation::new(
+            host.document_key(),
+            &host.edge(edge).unwrap(),
+            mid,
+            in_anchor,
+            out_anchor,
+        );
+        let request = DropRequest::new(
+            DropPreview::for_edge(
+                DropIntent::SpliceEdge {
+                    edge,
+                    canvas_pos: point(100., 0.),
+                },
+                edge,
+            ),
+            vec![mid],
+            vec![mid],
+            CanvasPoint::default(),
+            CanvasPoint::default(),
+            None,
+            ChangeBatch::default().with_geometry_stamp(DocumentStamp::of(&host)),
+        );
+        assert_eq!(
+            commit_splice_drop(&mut host, request.clone(), |_, _, _| false),
+            DropCommitOutcome::Rejected(CommitError::NoSplicePorts)
+        );
+        let mut receipt = if ports {
+            let DropCommitOutcome::Committed {
+                receipt,
+                semantic_completed: true,
+            } = commit_splice_drop(&mut host, request, |_, _, _| true)
+            else {
+                panic!("expected both halves")
+            };
+            receipt
+        } else {
+            changes(
+                &mut host.0,
+                vec![GraphChange::SpliceNodeOntoEdge {
+                    edge,
+                    node: mid,
+                    in_anchor,
+                    out_anchor,
+                    allow_replace_existing: false,
+                }],
+            )
+        };
+        assert!(verify_splice_commit(&host, &receipt, &expected));
+        let removed = receipt.delta.added_edges.pop().unwrap();
+        assert!(!verify_splice_commit(&host, &receipt, &expected));
+        receipt.full_resync = true;
+        assert!(verify_splice_commit(&host, &receipt, &expected));
+        changes(&mut host.0, vec![GraphChange::Disconnect(removed)]);
+        assert!(!verify_splice_commit(&host, &receipt, &expected));
+    }
+}
+
+#[test]
+fn route_transition_only_resets_implicit_waypoints_when_entering_an_arc() {
+    use jellyflow::store::resolve_edge_route_update;
+    let straight = EdgeRoute::Straight;
+    let arc = EdgeRoute::arc(0.25);
+    let old = [point(20., 30.)];
+    for (current, next) in [
+        (straight, straight),
+        (arc, arc),
+        (arc, straight),
+        (straight, arc),
+    ] {
+        let expected = if current == straight && next == arc {
+            vec![]
+        } else {
+            old.to_vec()
+        };
+        assert_eq!(
+            resolve_edge_route_update(current, next, None, &old),
+            expected
+        );
+        let explicit = vec![point(5., 6.)];
+        assert_eq!(
+            resolve_edge_route_update(current, next, Some(explicit.clone()), &old),
+            explicit
+        );
+    }
+}
+
+#[test]
+fn svg_measures_wide_and_multiline_labels_and_escapes_language_metadata() {
+    use jellyflow::export::{SvgTextDirection, SvgTextMeasurer};
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(0., 0., 10., 10.));
+    let options = SvgExportOptions::new().with_padding(0.).with_font_size(10.);
+    let width = |label: &str, measure: Option<&SvgTextMeasurer<'_>>| {
+        let labeler = |_: NodeId, _: &NodeFacts<'_>| label.to_owned();
+        let mut callbacks = SvgExportCallbacks::new().with_node_label(&labeler);
+        callbacks.measure_text = measure;
+        let svg = export_svg_with(&graph, &synced(&graph), &options, &callbacks);
+        svg.split_once("viewBox=\"")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(2)
+            .unwrap()
+            .parse::<f32>()
+            .unwrap()
+    };
+    assert_eq!(width("abcd", None), 24.);
+    assert_eq!(width("漢字Ａ🙂", None), 40.);
+    assert_eq!(width("漢字Ａ🙂", Some(&|_, _| f32::NAN)), 40.);
+    assert_eq!(
+        width(
+            "text\n漢字",
+            Some(&|line, size| if line == "text" { size * 7. } else { 35. })
+        ),
+        70.
+    );
+    let b = graph.add_node(card(260., 0., 10., 10.));
+    graph.add_edge(Edge::between_nodes(a, b).with_label("مرحبا"));
+    let measured = std::cell::Cell::new(false);
+    let measure = |text: &str, size: f32| {
+        if text == "مرحبا" {
+            measured.set(true);
+        }
+        size * 5.
+    };
+    let callbacks = SvgExportCallbacks::new().with_measure_text(&measure);
+    for (direction, value) in [
+        (SvgTextDirection::Ltr, "ltr"),
+        (SvgTextDirection::Rtl, "rtl"),
+        (SvgTextDirection::Auto, "auto"),
+    ] {
+        let options = options.clone().with_lang("ar\"&").with_direction(direction);
+        let svg = export_svg_with(&graph, &synced(&graph), &options, &callbacks);
+        let root = svg.lines().next().unwrap();
+        assert!(root.contains("lang=\"ar&quot;&amp;\""));
+        assert!(root.contains(&format!("direction=\"{value}\"")));
+        assert!(measured.get());
+    }
+}

@@ -145,6 +145,25 @@ impl<N, E, P> GraphStore<N, E, P> {
 }
 
 impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
+    /// Extracts a portable selection without touching the clipboard.
+    #[must_use]
+    pub fn extract_fragment(&self, nodes: &[NodeId]) -> Option<GraphFragment<N, E, P>> {
+        let fragment = self.copy_fragment(nodes.iter().copied());
+        (!fragment.is_empty()).then_some(fragment)
+    }
+
+    /// Imports a fragment with a single translation and fresh IDs in one undo step.
+    pub fn insert_fragment(
+        &mut self,
+        fragment: &GraphFragment<N, E, P>,
+        offset: CanvasPoint,
+    ) -> Result<PasteReceipt, StoreError> {
+        checked_point(offset)?;
+        self.paste_subgraph_translated(&fragment.nodes, &fragment.ports, &fragment.edges, |point| {
+            checked_point(point.offset(offset))
+        })
+    }
+
     /// Captures a reusable fragment using the same hierarchy filtering as the clipboard.
     #[must_use]
     pub fn copy_fragment(&self, nodes: impl IntoIterator<Item = NodeId>) -> GraphFragment<N, E, P> {

@@ -11,8 +11,26 @@ use crate::model::{
 };
 use crate::policy::{ConnectionDecision, ConnectionEndpoint, ConnectionRejection};
 
-use super::history::{NodeLockState, RevisionBump, UndoOp};
+use super::history::{RevisionBump, UndoOp};
 use super::{ChangeSummary, GraphSource, GraphStore, StoreError};
+
+/// Explicit waypoints win. Entering an arc clears implicit waypoints, while editing
+/// an existing arc or switching to another route preserves them.
+#[must_use]
+pub fn resolve_edge_route_update(
+    current: EdgeRoute,
+    next: EdgeRoute,
+    waypoints: Option<Vec<CanvasPoint>>,
+    current_waypoints: &[CanvasPoint],
+) -> Vec<CanvasPoint> {
+    waypoints.unwrap_or_else(|| {
+        if matches!(next, EdgeRoute::Arc { .. }) && !matches!(current, EdgeRoute::Arc { .. }) {
+            Vec::new()
+        } else {
+            current_waypoints.to_vec()
+        }
+    })
+}
 
 type ExecResult<T, N, E, P> = Result<(T, UndoOp<N, E, P>), StoreError>;
 type OptExecResult<T, N, E, P> = Result<(T, Option<UndoOp<N, E, P>>), StoreError>;
@@ -224,7 +242,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         self.transaction(|tx| tx.set_nodes_muted(nodes, muted))
     }
 
-    /// Overrides both drag and resize permissions in one undo step.
+    /// Toggles the drag and resize lock in one undo step.
     pub fn set_nodes_locked(
         &mut self,
         nodes: impl IntoIterator<Item = NodeId>,
@@ -871,18 +889,12 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         nodes: impl IntoIterator<Item = NodeId>,
         locked: bool,
     ) -> Result<Option<UndoOp<N, E, P>>, StoreError> {
-        let allowed = Some(!locked);
-        let before = self.collect_node_changes(nodes, |node| {
-            (node.draggable != allowed || node.resizable != allowed).then_some(NodeLockState {
-                node: node.id,
-                draggable: node.draggable,
-                resizable: node.resizable,
-            })
-        })?;
-        if before.is_empty() {
+        let nodes =
+            self.collect_node_changes(nodes, |node| (node.locked != locked).then_some(node.id))?;
+        if nodes.is_empty() {
             return Ok(None);
         }
-        let op = UndoOp::SetNodesLocked { before, locked };
+        let op = UndoOp::SetNodesLocked { nodes, locked };
         self.apply_redo_op(&op);
         Ok(Some(op))
     }
@@ -1177,15 +1189,8 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             .ok_or(StoreError::MissingEdge(edge_id))?;
         let before_route = edge.route;
         let before_waypoints = edge.waypoints.clone();
-        let after_waypoints = waypoints.unwrap_or_else(|| {
-            if matches!(route, EdgeRoute::Arc { .. })
-                && !matches!(before_route, EdgeRoute::Arc { .. })
-            {
-                Vec::new()
-            } else {
-                before_waypoints.clone()
-            }
-        });
+        let after_waypoints =
+            resolve_edge_route_update(before_route, route, waypoints, &before_waypoints);
         if before_route == route && before_waypoints == after_waypoints {
             return Ok(None);
         }

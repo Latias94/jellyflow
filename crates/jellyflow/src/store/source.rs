@@ -25,7 +25,7 @@ impl GraphRevisions {
 
 impl GraphDelta {
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.added_nodes.is_empty()
             && self.dirty_nodes.is_empty()
             && self.removed_nodes.is_empty()
@@ -74,6 +74,7 @@ impl<'a> NodeFacts<'a> {
             is_container: false,
             hidden: false,
             muted: false,
+            locked: false,
             draggable: None,
             selectable: None,
             deletable: None,
@@ -188,11 +189,12 @@ pub(super) fn node_to_facts<N>(node: &Node<N>) -> NodeFacts<'_> {
         is_container: node.is_container,
         hidden: node.hidden,
         muted: node.muted,
+        locked: node.locked,
         draggable: node.draggable,
         selectable: node.selectable,
         deletable: node.deletable,
         resizable: node.resizable,
-        connect_handle_sides: None,
+        connect_handle_sides: node.connect_handle_sides,
         z_index: node.z_index,
     }
 }

@@ -328,7 +328,32 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         Ok(false)
     }
 
-    /// Overrides both drag and resize permissions as part of this transaction.
+    /// Changes the per-node override for connection handle visibility.
+    pub fn set_node_connect_handle_sides(
+        &mut self,
+        node: NodeId,
+        sides: Option<crate::SideMask>,
+    ) -> Result<bool, StoreError> {
+        let record = self
+            .store
+            .graph
+            .nodes
+            .get_mut(&node)
+            .ok_or(StoreError::MissingNode(node))?;
+        let before = record.connect_handle_sides;
+        if before == sides {
+            return Ok(false);
+        }
+        self.ops.push(UndoOp::SetNodeConnectHandleSides {
+            node,
+            before,
+            after: sides,
+        });
+        record.connect_handle_sides = sides;
+        Ok(true)
+    }
+
+    /// Toggles the drag and resize lock as part of this transaction.
     pub fn set_nodes_locked(
         &mut self,
         nodes: impl IntoIterator<Item = NodeId>,
