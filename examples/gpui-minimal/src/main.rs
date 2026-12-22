@@ -121,6 +121,9 @@ fn main() {
                     cx.new(|cx| {
                         FlowCanvas::new("spatial-canvas", store, renderer, cx)
                             .with_spatial_preset()
+                            .with_offscreen_indicator_policy(
+                                jellyflow::OffscreenIndicatorPolicy::standard(),
+                            )
                             .with_appearance(
                                 CanvasAppearance::default()
                                     .with_theme(theme)

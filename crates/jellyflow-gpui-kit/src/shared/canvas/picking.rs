@@ -93,6 +93,11 @@ impl PickSource {
 }
 
 impl GraphSource for PickSource {
+    fn index_capabilities(&self) -> jellyflow::GraphIndexCapabilities {
+        let mut caps = jellyflow::GraphIndexCapabilities::NONE;
+        caps.node_ports = true;
+        caps
+    }
     fn source_id(&self) -> GraphId {
         self.document.source_id()
     }

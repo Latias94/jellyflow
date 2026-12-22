@@ -4,6 +4,7 @@ mod actions;
 mod element;
 mod input;
 mod picking;
+mod settings;
 #[cfg(test)]
 mod tests;
 mod viewport;
@@ -39,11 +40,16 @@ pub trait TextSelectionHost: 'static {
     fn standalone_layer(&self, _window: &Window) -> Option<AnyElement> {
         None
     }
+
     /// Install any window-wide press tracking needed to distinguish neighboring canvases.
     fn paint(&self, _bounds: Bounds<Pixels>, _window: &mut Window) {}
+    fn paint_with_hitbox(&self, bounds: Bounds<Pixels>, _hitbox: &Hitbox, window: &mut Window) {
+        self.paint(bounds, window);
+    }
     fn is_selectable_at(&self, _position: Point<Pixels>, _window: &Window, _cx: &mut App) -> bool {
         false
     }
+
     /// Only return true for selections anchored in this canvas, including whitespace.
     fn has_owned_text_selection(
         &self,
@@ -69,6 +75,10 @@ pub type EdgeSpliceResolver<S> = dyn Fn(&S, jellyflow::PortId, jellyflow::PortId
 /// Computes a ghost slot from the dispatch's borrowed view, before speculative motion.
 pub type DragPreviewHandler<S> =
     dyn Fn(&S, &CanvasView, &DropPreview, &[NodeId]) -> Option<FxHashMap<NodeId, CanvasPoint>>;
+
+/// Return true to consume a key before canvas bindings run.
+pub type KeyInterceptor<S> =
+    dyn Fn(&mut FlowCanvas<S>, &Keystroke, &mut Window, &mut Context<FlowCanvas<S>>) -> bool;
 
 /// Events emitted by [`FlowCanvas`] to its host GPUI application.
 #[derive(Debug, Clone)]
@@ -113,6 +123,12 @@ pub enum FlowCanvasEvent {
     },
     /// A Full LOD frame reported updated canonical node or port geometry.
     GeometryMeasured,
+    MeasurementDelta(jellyflow::MeasurementDelta),
+    DocumentCommitted {
+        document: DocumentKey,
+        receipt: jellyflow::ChangeReceipt,
+        origin: ChangeOrigin,
+    },
     /// The command target applied an undoable change.
     GraphMutated,
     /// The command target rejected a change.
@@ -150,6 +166,60 @@ impl DragHost {
     }
 }
 
+/// A late callback cannot consume its replacement, even at the same clock instant.
+#[derive(Clone, Default)]
+struct NextFrameLatch {
+    pending: Rc<Cell<Option<(WindowId, Instant, u64)>>>,
+    generation: Rc<Cell<u64>>,
+}
+impl NextFrameLatch {
+    fn is_scheduled(&self) -> bool {
+        self.pending.get().is_some()
+    }
+    fn clear(&self) {
+        if self.pending.take().is_some() {
+            self.generation.set(self.generation.get().wrapping_add(1));
+        }
+    }
+    fn schedule(
+        &self,
+        window: &mut Window,
+        cx: &App,
+        callback: impl FnOnce(&mut Window, &mut App, Duration) + 'static,
+    ) {
+        if !window.is_visible() {
+            self.clear();
+            return;
+        }
+        let id = window.window_handle().window_id();
+        let now = cx.background_executor().now();
+        if self.pending.get().is_some_and(|(owner, start, _)| {
+            owner != id || now.saturating_duration_since(start) > Duration::from_millis(250)
+        }) {
+            self.clear();
+        }
+        if self.is_scheduled() {
+            return;
+        }
+        let ticket = (id, now, self.generation.get());
+        self.pending.set(Some(ticket));
+        let latch = self.clone();
+        window.on_next_frame(move |window, cx| {
+            if latch.pending.get() != Some(ticket) {
+                return;
+            }
+            latch.clear();
+            if window.is_visible() && window.window_handle().window_id() == id {
+                let elapsed = cx
+                    .background_executor()
+                    .now()
+                    .saturating_duration_since(now);
+                callback(window, cx, elapsed);
+            }
+        });
+    }
+}
+
 /// Unstyled, retained GPUI canvas wrapping [`CanvasEngine`].
 pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     id: ElementId,
@@ -171,7 +241,11 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     edge_splice_resolver: Option<Box<EdgeSpliceResolver<S>>>,
     drag_preview: Option<Box<DragPreviewHandler<S>>>,
     last_document: Option<DocumentKey>,
-    graph_clipboard_at: Option<(DocumentKey, u64)>,
+    document_generation: u64,
+    a11y_formatter: Rc<dyn jellyflow::CanvasA11yFormatter>,
+    minimap_focus_handle: FocusHandle,
+    key_interceptor: Option<Rc<KeyInterceptor<S>>>,
+    subscribed_window: Option<WindowId>,
     text_selection_host: Rc<dyn TextSelectionHost>,
     last_pointer: Option<(Point<Pixels>, Modifiers)>,
     focus_handle: FocusHandle,
@@ -181,8 +255,8 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     frame_stats: Rc<Cell<jellyflow::FrameStats>>,
     pick_source: Rc<RefCell<picking::PickSource>>,
-    tick_scheduled: Rc<Cell<bool>>,
-    edge_anim_scheduled: Rc<Cell<bool>>,
+    tick_scheduled: NextFrameLatch,
+    edge_anim_scheduled: NextFrameLatch,
     edge_anim_phase: Rc<Cell<f32>>,
     last_edge_anim_at: Rc<Cell<Option<Instant>>>,
     input_started_at: Instant,
@@ -219,12 +293,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     #[must_use]
     pub fn accessible_summary(&self) -> String {
         let d = self.diagnostics();
-        jellyflow::format_canvas_a11y_label(
-            d.total_nodes,
-            d.selected_nodes,
-            d.total_edges,
-            self.viewport().zoom,
-        )
+        self.a11y_formatter
+            .canvas_summary(jellyflow::CanvasA11ySummary::new(
+                d.total_nodes,
+                d.selected_nodes,
+                d.total_edges,
+                self.viewport().zoom,
+            ))
     }
 
     /// Spoken title and state for a card on the last mounted frame.
@@ -235,11 +310,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         // Selection changes can be announced before the next prepaint.
         let mut item = card.item;
         item.selected = self.engine().view().selection().nodes.contains(&id);
-        Some(jellyflow::format_node_item_a11y_label(
-            &item,
-            card.title.as_deref(),
-            None,
-        ))
+        Some(
+            self.a11y_formatter
+                .node_label(jellyflow::NodeA11yContext::new(
+                    &item,
+                    card.title.as_deref(),
+                    None,
+                )),
+        )
     }
 
     /// Text for a host live region when selection changes.
@@ -253,7 +331,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             .first()
             .and_then(|id| cards.titles.get(id))
             .and_then(|card| card.title.as_deref());
-        jellyflow::format_selection_announcement_for(selection, focused_title)
+        self.a11y_formatter
+            .selection_announcement(jellyflow::SelectionA11yContext::new(
+                selection,
+                focused_title,
+            ))
     }
 
     /// Creates a canvas for `source`. The target supplies the graph policy and applies commands.
@@ -289,7 +371,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             drop_handler: None,
             edge_splice_resolver: None,
             drag_preview: None,
-            graph_clipboard_at: None,
+            document_generation: 0,
+            a11y_formatter: Rc::new(jellyflow::DefaultCanvasA11yFormatter),
+            minimap_focus_handle: cx.focus_handle(),
+            key_interceptor: None,
+            subscribed_window: None,
             text_selection_host: Rc::new(BackendTextSelection::default()),
             last_pointer: None,
             focus_handle: cx.focus_handle(),
@@ -299,8 +385,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             frame_stats: Rc::new(Cell::new(jellyflow::FrameStats::default())),
             pick_source: Rc::new(RefCell::new(picking::PickSource::new(last_document))),
-            tick_scheduled: Rc::new(Cell::new(false)),
-            edge_anim_scheduled: Rc::new(Cell::new(false)),
+            tick_scheduled: NextFrameLatch::default(),
+            edge_anim_scheduled: NextFrameLatch::default(),
             edge_anim_phase: Rc::new(Cell::new(0.0)),
             last_edge_anim_at: Rc::new(Cell::new(None)),
             input_started_at: cx.background_executor().now(),
@@ -333,15 +419,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub fn set_profile(&mut self, profile: CanvasProfile, cx: &mut Context<Self>) {
-        self.sync_document(cx);
-        self.sync_reduce_motion(cx);
         let changed = self.profile() != profile;
-        let effects = self.engine.borrow_mut().set_profile(profile);
+        self.update_effects(None, cx, |engine, _| engine.set_profile(profile));
         if changed {
             self.sync_minimap();
             self.reset_input_streams();
         }
-        self.publish_effects(effects, cx);
     }
 
     /// Updates the derived branch orientation while preserving active animations.
@@ -350,8 +433,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         orientation: BranchLayoutMode,
         cx: &mut Context<Self>,
     ) {
-        self.engine.borrow_mut().set_branch_layout_mode(orientation);
-        cx.notify();
+        self.with_engine_mut(cx, |engine, _| engine.set_branch_layout_mode(orientation));
     }
 
     #[must_use]
@@ -387,28 +469,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub fn set_context_menu_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.engine.borrow_mut().set_context_menu_enabled(enabled) {
-            cx.notify();
-        }
+        self.with_engine_mut(cx, |engine, _| engine.set_context_menu_enabled(enabled));
     }
 
     pub fn set_grid_snap(&mut self, snap: Option<CanvasSize>, cx: &mut Context<Self>) {
-        if self.engine.borrow_mut().set_grid_snap(snap) {
-            cx.notify();
-        }
+        self.with_engine_mut(cx, |engine, _| engine.set_grid_snap(snap));
     }
 
     pub fn set_alignment_snap(&mut self, tolerance_px: Option<f32>, cx: &mut Context<Self>) {
-        if self.engine.borrow_mut().set_alignment_snap(tolerance_px) {
-            cx.notify();
-        }
+        self.with_engine_mut(cx, |engine, _| engine.set_alignment_snap(tolerance_px));
     }
 
     /// Controls bend-handle visibility while preserving active gestures and animations.
     pub fn set_show_bend_handles(&mut self, show: bool, cx: &mut Context<Self>) {
-        if self.engine.borrow_mut().set_show_bend_handles(show) {
-            cx.notify();
-        }
+        self.with_engine_mut(cx, |engine, _| engine.set_show_bend_handles(show));
     }
 
     #[must_use]
@@ -424,9 +498,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub fn set_input_bindings(&mut self, bindings: InputBindings, cx: &mut Context<Self>) {
-        if self.engine.borrow_mut().set_input_bindings(bindings) {
-            cx.notify();
-        }
+        self.with_engine_mut(cx, |engine, _| engine.set_input_bindings(bindings));
     }
 
     /// Replaces the native text integration for this canvas.
@@ -464,11 +536,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         options: Option<jellyflow::HullOptions>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let changed = self.engine.borrow_mut().set_container_hull(node, options);
-        if changed {
-            cx.notify();
-        }
-        changed
+        self.with_engine_mut(cx, |engine, _| engine.set_container_hull(node, options))
     }
 
     /// Resting hull. Layer painters can read live geometry from CanvasPaintContext.
@@ -654,9 +722,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub fn set_emphasis_mode(&mut self, mode: EmphasisMode, cx: &mut Context<Self>) {
-        if self.engine.borrow_mut().set_emphasis_mode(mode) {
-            cx.notify();
-        }
+        self.with_engine_mut(cx, |engine, _| engine.set_emphasis_mode(mode));
     }
 
     #[must_use]
@@ -680,72 +746,111 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.engine.borrow_mut()
     }
 
-    /// Runs a custom engine update with the source and the current reduced-motion setting.
+    /// Returns an error when a borrowed bookmark or another engine guard is still live.
+    pub fn try_engine_mut(&self) -> Result<RefMut<'_, CanvasEngine>, std::cell::BorrowMutError> {
+        self.engine.try_borrow_mut()
+    }
+
+    // Release the engine borrow before publishing events or calling native focus handlers.
+    fn mutate_engine<R>(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(
+            &Self,
+            &mut CanvasEngine,
+            &mut Context<Self>,
+        ) -> (R, Option<jellyflow::CanvasEffects>),
+    ) -> R {
+        self.sync_document(cx);
+        self.sync_reduce_motion(cx);
+        let (result, effects) = update(self, &mut self.engine.borrow_mut(), cx);
+        self.publish_pending_events(cx);
+        match (window, effects) {
+            (Some(window), Some(effects)) => self.apply_effects(effects, window, cx),
+            (None, Some(effects)) => {
+                // A windowless change can start motion before the first native frame.
+                let mut effects = effects;
+                effects.redraw |=
+                    self.engine().needs_visual_frame() && !self.tick_scheduled.is_scheduled();
+                self.publish_effects(effects, cx);
+            }
+            (window, None) => {
+                self.reconcile_viewport_settle(cx);
+                if let Some(window) = window {
+                    self.ensure_tick_scheduled(window, cx);
+                }
+                cx.notify();
+            }
+        }
+        result
+    }
+
+    fn update_effects(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut CanvasEngine, &S) -> jellyflow::CanvasEffects,
+    ) {
+        self.mutate_engine(window, cx, |canvas, engine, cx| {
+            ((), Some(update(engine, canvas.source.read(cx))))
+        });
+    }
+
+    /// Synchronizes the document and motion preferences and drains queued events.
     pub fn with_engine_mut<R>(
         &mut self,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut CanvasEngine, &S) -> R,
     ) -> R {
-        self.sync_reduce_motion(cx);
-        f(&mut self.engine.borrow_mut(), self.source.read(cx))
+        self.mutate_engine(None, cx, |canvas, engine, cx| {
+            (f(engine, canvas.source.read(cx)), None)
+        })
     }
 
-    /// Runs a host engine update and requests the first animation tick immediately.
+    /// Also schedules the first visual frame in the supplied window.
     pub fn with_engine_mut_and_tick<R>(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut CanvasEngine, &S) -> R,
     ) -> R {
-        self.sync_document(cx);
-        let result = self.with_engine_mut(cx, f);
-        self.publish_pending_events(cx);
-        self.ensure_tick_scheduled(window, cx);
-        cx.notify();
-        result
+        self.mutate_engine(Some(window), cx, |canvas, engine, cx| {
+            (f(engine, canvas.source.read(cx)), None)
+        })
     }
 
-    /// Changes motion defaults without resetting selection or the current gesture.
     pub fn set_motion_profile(&mut self, motion: jellyflow::MotionProfile, cx: &mut Context<Self>) {
-        self.sync_document(cx);
-        self.sync_reduce_motion(cx);
-        let effects = self
-            .engine
-            .borrow_mut()
-            .set_motion_profile_with_effects(motion);
-        self.publish_effects(effects, cx);
-        // Render schedules the first visual tick with the current window.
+        self.update_effects(None, cx, |engine, _| {
+            engine.set_motion_profile_with_effects(motion)
+        });
         cx.notify();
     }
 
-    /// Reconcile an already committed remote edit before notifying source observers.
+    /// Reconcile a remote edit before notifying document observers.
     pub fn sync_remote_receipt(
         &mut self,
         receipt: &jellyflow::ChangeReceipt,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> jellyflow::CanvasEffects {
-        self.sync_document(cx);
-        let effects = self.with_engine_mut(cx, |engine, source| {
-            engine.sync_remote_receipt(source, receipt)
-        });
-        self.apply_effects(effects.clone(), window, cx);
-        effects
+        self.mutate_engine(Some(window), cx, |canvas, engine, cx| {
+            let effects = engine.sync_remote_receipt(canvas.source.read(cx), receipt);
+            (effects.clone(), Some(effects))
+        })
     }
 
-    /// Reconcile a remote edit and animate eligible moves outside the local gesture.
+    /// Reconcile a remote edit before notifying document observers.
     pub fn sync_remote_receipt_animated(
         &mut self,
         receipt: &jellyflow::ChangeReceipt,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> jellyflow::CanvasEffects {
-        self.sync_document(cx);
-        let effects = self.with_engine_mut(cx, |engine, source| {
-            engine.sync_remote_receipt_animated(source, receipt)
-        });
-        self.apply_effects(effects.clone(), window, cx);
-        effects
+        self.mutate_engine(Some(window), cx, |canvas, engine, cx| {
+            let effects = engine.sync_remote_receipt_animated(canvas.source.read(cx), receipt);
+            (effects.clone(), Some(effects))
+        })
     }
 
     /// Select paint-only diagnostics layers. Disabled by default.
@@ -840,14 +945,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub fn set_tool_mode(&mut self, mode: ToolMode, cx: &mut Context<Self>) {
-        self.sync_document(cx);
         let previous = self.tool_mode();
-        let effects = self.engine.borrow_mut().set_tool_mode(mode);
+        self.update_effects(None, cx, |engine, _| engine.set_tool_mode(mode));
         if previous != mode {
             self.reset_input_streams();
         }
-        self.publish_effects(effects, cx);
-        self.publish_pending_events(cx);
     }
 
     #[must_use]
@@ -869,10 +971,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     /// Gives a host-owned editor keyboard and clipboard input until it closes.
     pub fn set_external_text_editing(&mut self, active: bool, cx: &mut Context<Self>) {
-        self.sync_document(cx);
-        let effects = self.engine.borrow_mut().set_external_text_editing(active);
-        self.publish_effects(effects, cx);
-        self.publish_pending_events(cx);
+        self.update_effects(None, cx, |engine, _| {
+            engine.set_external_text_editing(active)
+        });
     }
 
     #[must_use]
@@ -960,7 +1061,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             self.hovered_payload = None;
             self.capture_focus = None;
             self.engine.borrow_mut().sync(self.source.read(cx));
-            self.graph_clipboard_at = None;
+            self.document_generation = self.document_generation.wrapping_add(1);
+            self.tick_scheduled.clear();
+            self.edge_anim_scheduled.clear();
+            self.last_edge_anim_at.set(None);
             self.viewport_settle_task = None;
             self.last_announced_viewport = self.viewport();
             self.last_announced_viewport_size = self.viewport_size();
@@ -972,9 +1076,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     /// Synchronizes with the source and notifies the host if synchronization pruned the selection.
     pub fn sync_now(&mut self, cx: &mut Context<Self>) {
         let before = self.selection();
-        self.sync_document(cx);
-        self.engine.borrow_mut().sync(self.source.read(cx));
-        self.publish_pending_events(cx);
+        self.with_engine_mut(cx, |engine, source| engine.sync(source));
         let selection = self.selection();
         if selection != before {
             cx.emit(FlowCanvasEvent::Engine(CanvasEvent::SelectionChanged {

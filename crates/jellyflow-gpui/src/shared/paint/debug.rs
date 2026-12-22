@@ -9,6 +9,9 @@ use rustc_hash::FxHashMap;
 
 pub(super) fn shape(text: String, font_size: f32, color: Hsla, window: &Window) -> ShapedLine {
     let mut font = window.text_style().font();
+    static TABULAR: std::sync::LazyLock<crate::backend::FontFeatures> =
+        std::sync::LazyLock::new(crate::backend::tabular_features);
+    font.features = TABULAR.clone();
     font.weight = FontWeight::SEMIBOLD;
     let run = TextRun {
         len: text.len(),
@@ -22,6 +25,7 @@ pub(super) fn shape(text: String, font_size: f32, color: Hsla, window: &Window) 
 }
 
 pub(in crate::shared) struct DebugPaint<'a> {
+    pub scale: f32,
     pub layers: DebugOverlayLayers,
     pub origin: ScreenPoint,
     pub engine: &'a CanvasEngine,
@@ -31,6 +35,7 @@ pub(in crate::shared) struct DebugPaint<'a> {
 }
 
 fn tag(
+    scale: f32,
     origin: ScreenPoint,
     lines: impl IntoIterator<Item = String>,
     window: &mut Window,
@@ -38,7 +43,7 @@ fn tag(
 ) {
     let lines: Vec<_> = lines
         .into_iter()
-        .map(|text| shape(text, 11., rgb(0xf0f9ff).into(), window))
+        .map(|text| shape(text, 11. * scale, rgb(0xf0f9ff).into(), window))
         .collect();
     let w = lines
         .iter()
@@ -50,19 +55,26 @@ fn tag(
     };
     window.paint_quad(
         fill(
-            Bounds::new(origin, size(px(w + 14.), px(lines.len() as f32 * 16. + 6.))),
+            Bounds::new(
+                origin,
+                size(
+                    px(w + 14. * scale),
+                    px((lines.len() as f32 * 16. + 6.) * scale),
+                ),
+            ),
             bg,
         )
-        .corner_radii(px(5.)),
+        .corner_radii(px(5. * scale)),
     );
     for (i, line) in lines.iter().enumerate() {
-        let pos = origin + point(px(7.), px(3. + 16. * i as f32));
-        let _ = line.paint(pos, px(16.), TextAlign::Left, None, window, cx);
+        let pos = origin + point(px(7. * scale), px((3. + 16. * i as f32) * scale));
+        let _ = line.paint(pos, px(16. * scale), TextAlign::Left, None, window, cx);
     }
 }
 
 pub(in crate::shared) fn paint_debug(context: DebugPaint<'_>, window: &mut Window, cx: &mut App) {
     let DebugPaint {
+        scale,
         layers,
         origin,
         engine,
@@ -98,6 +110,7 @@ pub(in crate::shared) fn paint_debug(context: DebugPaint<'_>, window: &mut Windo
     }
     for badge in scene.lod_badges {
         tag(
+            scale,
             view_to_window(origin, badge.position),
             [badge.label.into()],
             window,
@@ -123,6 +136,7 @@ pub(in crate::shared) fn paint_debug(context: DebugPaint<'_>, window: &mut Windo
     if !scene.stats_lines.is_empty() {
         let safe = engine.safe_viewport_rect(frame.viewport_size);
         tag(
+            scale,
             view_to_window(origin, safe.origin) + point(px(10.), px(10.)),
             scene.stats_lines,
             window,

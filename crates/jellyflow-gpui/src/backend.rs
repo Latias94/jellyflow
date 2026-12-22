@@ -24,3 +24,11 @@ pub(crate) fn bind_copy_action(
 ) -> Stateful<Div> {
     element
 }
+
+pub(crate) fn contain_selection(viewport: impl IntoElement) -> impl IntoElement {
+    viewport
+}
+
+pub(crate) fn tabular_features() -> FontFeatures {
+    FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+}

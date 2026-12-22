@@ -88,13 +88,14 @@ fn rename_and_card_flags_are_undoable_without_changing_other_cards() {
     let graph = seed.store.graph();
     assert_eq!(graph.nodes[&card].data.title, "Close reading");
     assert!(graph.nodes[&card].muted);
-    assert_eq!(graph.nodes[&card].draggable, Some(false));
+    assert!(graph.nodes[&card].locked);
+    assert_eq!(graph.nodes[&card].draggable, None);
     assert!(!graph.nodes[&other].muted);
-    assert_ne!(graph.nodes[&other].draggable, Some(false));
+    assert!(!graph.nodes[&other].locked);
 
     assert!(seed.store.undo());
     assert!(seed.store.graph().nodes[&card].muted);
-    assert_ne!(seed.store.graph().nodes[&card].draggable, Some(false));
+    assert!(!seed.store.graph().nodes[&card].locked);
     assert!(seed.store.undo());
     assert!(!seed.store.graph().nodes[&card].muted);
     assert!(seed.store.undo());
@@ -618,7 +619,7 @@ fn merge_rejects_invalid_targets_and_entire_source_sets() {
     protected.deletable = Some(false);
     let protected = graph.add_node(protected);
     let mut locked = card("Locked", 250.0, 300.0);
-    locked.draggable = Some(false);
+    locked.locked = true;
     let locked = graph.add_node(locked);
     let missing = NodeId::new();
     let original = graph.clone();

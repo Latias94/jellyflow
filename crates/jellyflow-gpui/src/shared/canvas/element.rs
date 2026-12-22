@@ -32,7 +32,38 @@ use super::{FlowCanvas, FlowCanvasEvent};
 
 impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.window_subscriptions.is_empty() {
+        let window_id = window.window_handle().window_id();
+        if self.subscribed_window != Some(window_id) {
+            self.window_subscriptions.clear();
+            if self.subscribed_window.replace(window_id).is_some() {
+                self.handle_focus_lost(window, cx);
+                self.last_pointer = None;
+                self.focus_before_press = None;
+                self.press_over_child.set(false);
+                self.drag_host = super::DragHost::Idle;
+            }
+            self.tick_scheduled.clear();
+            self.edge_anim_scheduled.clear();
+            self.last_edge_anim_at.set(None);
+            let weak = cx.entity().downgrade();
+            self.window_subscriptions
+                .push(
+                    window.observe_window_visibility(move |visibility, window, cx| {
+                        let _ = weak.update(cx, |canvas, cx| {
+                            if canvas.subscribed_window != Some(window_id) {
+                                return;
+                            }
+                            canvas.tick_scheduled.clear();
+                            canvas.edge_anim_scheduled.clear();
+                            canvas.last_edge_anim_at.set(None);
+                            if visibility.is_visible() {
+                                canvas.ensure_tick_scheduled(window, cx);
+                                // Animated edges are resolved during paint.
+                                cx.notify();
+                            }
+                        });
+                    }),
+                );
             self.window_subscriptions.push(cx.on_blur(
                 &self.focus_handle,
                 window,
@@ -46,25 +77,39 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
                     }
                 },
             ));
-            // The pane that started a native drag can still hold keyboard focus.
-            let window_id = window.window_handle().window_id();
             let weak = cx.entity().downgrade();
+            let focus = self.focus_handle.clone();
             self.window_subscriptions
                 .push(cx.intercept_keystrokes(move |event, window, cx| {
-                    if event.keystroke.key == "escape"
-                        && event.input_preference != InputPreference::CharacterInput
-                        && window.window_handle().window_id() == window_id
+                    if window.window_handle().window_id() != window_id
+                        || event.input_preference == InputPreference::CharacterInput
                     {
-                        let _ = weak.update(cx, |canvas, cx| {
-                            if !canvas.is_text_editing()
-                                && (canvas.focus_handle.is_focused(window)
-                                    || !canvas.focus_handle.contains_focused(window, cx))
-                                && canvas.cancel_external_drag(window, cx)
-                            {
-                                cx.stop_propagation();
-                            }
-                        });
+                        return;
                     }
+                    let escape = event.keystroke.key == "escape";
+                    let owned = focus.contains_focused(window, cx);
+                    if !owned && !escape {
+                        return;
+                    }
+                    let _ = weak.update(cx, |canvas, cx| {
+                        if owned
+                            && let Some(intercept) = canvas.key_interceptor.clone()
+                            && intercept(canvas, &event.keystroke, window, cx)
+                        {
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if !escape {
+                            return;
+                        }
+                        if !canvas.is_text_editing()
+                            && (focus.is_focused(window) || !owned)
+                            && canvas.cancel_external_drag(window, cx)
+                        {
+                            // The pane that started a native drag can still hold keyboard focus.
+                            cx.stop_propagation();
+                        }
+                    });
                 }));
         }
         self.sync_document(cx);
@@ -73,7 +118,13 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
         self.reconcile_viewport_settle(cx);
         self.ensure_tick_scheduled(window, cx);
 
+        let tab_stop =
+            self.profile().bindings.tab_navigation != jellyflow::TabNavigationPolicy::Host;
+        self.focus_handle = self.focus_handle.clone().tab_index(0).tab_stop(tab_stop);
         let viewport = FlowCanvasViewport {
+            formatter: self.a11y_formatter.clone(),
+            minimap_focus: self.minimap_focus_handle.clone(),
+            document_generation: self.document_generation,
             canvas: cx.entity().downgrade(),
             text_selection_host: self.text_selection_host.clone(),
             source: self.source.clone(),
@@ -128,7 +179,7 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
                 .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
                 .on_drag_move(cx.listener(Self::handle_external_drag_move))
                 .on_drop(cx.listener(Self::handle_external_drop))
-                .child(viewport),
+                .child(contain_selection(viewport)),
             )
     }
 }
@@ -154,7 +205,10 @@ struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     frame_stats: Rc<Cell<jellyflow::FrameStats>>,
     pick_source: Rc<RefCell<super::picking::PickSource>>,
-    edge_anim_scheduled: Rc<Cell<bool>>,
+    edge_anim_scheduled: super::NextFrameLatch,
+    formatter: Rc<dyn jellyflow::CanvasA11yFormatter>,
+    minimap_focus: FocusHandle,
+    document_generation: u64,
     edge_anim_phase: Rc<Cell<f32>>,
     last_edge_anim_at: Rc<Cell<Option<Instant>>>,
     press_over_child: Rc<Cell<bool>>,
@@ -310,19 +364,23 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             if item.layer != NodeLayer::MeasureOnly {
                 let title = context.accessible_label.filter(|s| !s.trim().is_empty());
                 if window.is_a11y_active() {
-                    card =
-                        card.role(Role::Group)
-                            .aria_label(jellyflow::format_node_item_a11y_label(
-                                &item,
-                                title.as_deref(),
-                                None,
-                            ));
+                    card = card.role(Role::Group).aria_label(self.formatter.node_label(
+                        jellyflow::NodeA11yContext::new(&item, title.as_deref(), None),
+                    ));
                 }
                 titles.insert(item.id, super::CardTitle { title, item });
             }
-            let mut wrapper = apply_node_sizing_for_layout(card, item, zoom)
-                .child(content)
-                .into_any_element();
+            let locked =
+                self.appearance.lock_simplified_lod_size && item.lod != jellyflow::NodeLod::Full;
+            let mut wrapper = if locked {
+                card.w(px(item.screen_size.width))
+                    .h(px(item.screen_size.height))
+                    .overflow_hidden()
+            } else {
+                apply_node_sizing_for_layout(card, item, zoom)
+            }
+            .child(content)
+            .into_any_element();
             let measured = wrapper.layout_as_root(node_available_space(item, zoom), window, cx);
             let measured = CanvasSize::new(
                 measured.width.as_f32() / zoom,
@@ -346,7 +404,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 bounds.origin.y + px(top_left.y),
             );
             window.with_content_mask(Some(mask), |window| wrapper.prepaint_at(origin, window, cx));
-            let ports = if canonical {
+            let ports = if canonical && !context.skip_ports {
                 let ports: Vec<_> = recorder
                     .take()
                     .into_iter()
@@ -424,20 +482,67 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         (state.drop_preview, state.show_default_drop_preview) =
             self.prepaint_drop_preview(&frame, mask, state.attach_label_rect, window, cx);
         state.chrome = self.prepaint_screen_chrome(&frame, mask, window, cx);
-        if self.layer_painter.is_some() {
+        let panel = self.engine.borrow().minimap_panel_rect();
+        if frame.minimap_projection.is_some()
+            && let Some(rect) = panel
+        {
+            let panel = crate::shared::paint::view_rect_to_window(bounds.origin, rect);
+            let label = self
+                .formatter
+                .minimap_label(jellyflow::MiniMapA11ySummary::new(
+                    self.frame_stats.get().visible_nodes,
+                    self.frame_stats.get().total_nodes,
+                    frame.viewport.zoom,
+                ));
+            let mut landmark = div()
+                .id("minimap-landmark")
+                .role(Role::Group)
+                .aria_label(label)
+                .track_focus(&self.minimap_focus)
+                // Leave pointer focus and capture to the canvas input handler.
+                .capture_any_mouse_down(|_, window, _| window.prevent_default())
+                .w(panel.size.width)
+                .h(panel.size.height)
+                .into_any_element();
+            landmark.layout_as_root(panel.size.map(AvailableSpace::Definite), window, cx);
+            window.with_content_mask(Some(mask), |window| {
+                landmark.prepaint_at(panel.origin, window, cx)
+            });
+            state.chrome.push(landmark);
+        }
+        if self.layer_painter.is_some() || !frame.offscreen_indicators.is_empty() {
             // Publishing a partial set here would cancel a held host press on every redraw.
             state.hits = Some(Rc::new(RefCell::new(hits)));
         } else {
             self.publish_hits(&mut frame, hits);
         }
-        if frame.geometry_measured {
+        if frame.geometry_measured || !frame.measurement_delta.is_empty() {
             let weak = self.canvas.clone();
-            window.on_next_frame(move |_, cx| {
-                let _ = weak.update(cx, |_, cx| {
-                    cx.emit(FlowCanvasEvent::GeometryMeasured);
+            let document = self.source.read(cx).document_key();
+            let generation = self.document_generation;
+            let measured = frame.geometry_measured;
+            let delta = frame.measurement_delta.clone();
+            let publish = move |cx: &mut App| {
+                let _ = weak.update(cx, |canvas, cx| {
+                    if canvas.document_generation != generation
+                        || canvas.source.read(cx).document_key() != document
+                        || canvas.last_document != Some(document)
+                    {
+                        return;
+                    }
+                    if measured {
+                        cx.emit(FlowCanvasEvent::GeometryMeasured);
+                    }
+                    cx.emit(FlowCanvasEvent::MeasurementDelta(delta));
                     cx.notify();
                 });
-            });
+            };
+            if window.is_visible() {
+                window.on_next_frame(move |_, cx| publish(cx));
+            } else {
+                // Measurements are document notifications and must survive a suspended frame pump.
+                cx.defer(publish);
+            }
         }
         state.frame = Some(Rc::new(frame));
         state
@@ -456,13 +561,12 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         let Some(frame) = &mut state.frame else {
             return;
         };
-        if let Some(hitbox) = state.camera_hitbox.take() {
-            self.install_camera_listeners(window, hitbox, &state.input_regions);
+        if let Some(hitbox) = &state.camera_hitbox {
+            self.install_camera_listeners(window, hitbox.clone(), &state.input_regions);
         }
         let edge_styles = self.resolve_edge_styles(frame, cx);
         let phase = self.edge_anim_phase.get();
-        let reduce_motion =
-            self.engine.borrow().effective_motion().preset == jellyflow::MotionPreset::Instant;
+        let reduce_motion = self.engine.borrow().is_motion_disabled();
         let visible_canvas = self.layer_painter.as_ref().and_then(|_| {
             ViewRect::new(ViewPoint::default(), frame.viewport_size).to_canvas_rect(frame.viewport)
         });
@@ -595,13 +699,16 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                     paint_scene(scene, window);
                 }
             }
-            if !frame.offscreen_indicators.is_empty() {
+            if !frame.offscreen_indicators.is_empty()
+                && let Some(hits) = &state.hits
+            {
                 let safe = self.engine.borrow().safe_viewport_rect(frame.viewport_size);
                 paint_indicators(
                     bounds.origin,
                     frame,
                     safe,
-                    &self.appearance.theme,
+                    &self.appearance,
+                    &mut hits.borrow_mut(),
                     window,
                     cx,
                 );
@@ -615,6 +722,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 paint_debug(
                     DebugPaint {
+                        scale: self.appearance.resolved_ui_scale(window),
                         layers,
                         origin: bounds.origin,
                         engine: &self.engine.borrow(),
@@ -634,7 +742,10 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 .update(cx, |canvas, cx| canvas.ensure_tick_scheduled(window, cx));
         }
         self.schedule_edge_animation(animated, window, cx);
-        self.text_selection_host.paint(bounds, window);
+        if let Some(hitbox) = &state.camera_hitbox {
+            self.text_selection_host
+                .paint_with_hitbox(bounds, hitbox, window);
+        }
         self.install_capture_listeners(window, cx);
     }
 }
@@ -1118,36 +1229,32 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
     }
 
     fn schedule_edge_animation(&self, animated: bool, window: &mut Window, cx: &App) {
-        if !animated || cx.reduce_motion() {
+        if !animated || self.engine.borrow().is_motion_disabled() {
             self.last_edge_anim_at.set(None);
-            return;
-        }
-        if self.edge_anim_scheduled.replace(true) {
+            self.edge_anim_scheduled.clear();
             return;
         }
         let weak = self.canvas.clone();
-        let scheduled = self.edge_anim_scheduled.clone();
-        window.on_next_frame(move |_, cx| {
-            scheduled.set(false);
-            let _ = weak.update(cx, |canvas, cx| {
-                if cx.reduce_motion()
-                    || canvas.engine().effective_motion().preset == jellyflow::MotionPreset::Instant
-                {
-                    canvas.last_edge_anim_at.set(None);
-                    return;
-                }
-                let now = cx.background_executor().now();
-                let dt = canvas
-                    .last_edge_anim_at
-                    .replace(Some(now))
-                    .map_or(1. / 60., |prev| {
-                        now.saturating_duration_since(prev).as_secs_f32().min(0.05)
-                    });
-                let phase = &canvas.edge_anim_phase;
-                phase.set((phase.get() + dt).rem_euclid(10_000.));
-                cx.notify();
+        self.edge_anim_scheduled
+            .schedule(window, cx, move |_, cx, _| {
+                let _ = weak.update(cx, |canvas, cx| {
+                    canvas.sync_reduce_motion(cx);
+                    if canvas.is_motion_disabled() {
+                        canvas.last_edge_anim_at.set(None);
+                        return;
+                    }
+                    let now = cx.background_executor().now();
+                    let dt = canvas
+                        .last_edge_anim_at
+                        .replace(Some(now))
+                        .map_or(1. / 60., |prev| {
+                            now.saturating_duration_since(prev).as_secs_f32().min(0.05)
+                        });
+                    let phase = &canvas.edge_anim_phase;
+                    phase.set((phase.get() + dt).rem_euclid(10_000.));
+                    cx.notify();
+                });
             });
-        });
     }
 
     fn install_camera_listeners(
@@ -1234,10 +1341,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 let _ = weak.update(cx, |canvas, cx| canvas.handle_mouse_exit(event, window, cx));
             }
         });
-        if self.has_native_external_drag && !cx.has_active_drag() {
+        if self.has_native_external_drag && !cx.has_active_drag() && window.is_visible() {
             let weak = self.canvas.clone();
             window.on_next_frame(move |window, cx| {
-                let _ = weak.update(cx, |canvas, cx| canvas.finish_external_drag(window, cx));
+                let _ = weak.update(cx, |canvas, cx| {
+                    if canvas.subscribed_window == Some(window.window_handle().window_id()) {
+                        canvas.finish_external_drag(window, cx);
+                    }
+                });
             });
         }
     }
@@ -1253,7 +1364,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 }
 
-fn sync_minimap_override(engine: &mut CanvasEngine, size: ViewSize, appearance: &CanvasAppearance) {
+pub(super) fn sync_minimap_override(
+    engine: &mut CanvasEngine,
+    size: ViewSize,
+    appearance: &CanvasAppearance,
+) {
     let style = appearance.minimap_style;
     let scene = engine.profile().scene;
     let insets = style.insets.or(scene.minimap_insets).or_else(|| {

@@ -11,52 +11,60 @@ use crate::backend::*;
 use super::{DragHost, FlowCanvas, FlowCanvasEvent};
 
 impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
-    pub(super) fn dispatch_input(
+    pub(super) fn dispatch_input<R>(
         &mut self,
         input: CanvasInput,
         context: InputContext,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
-    ) -> CanvasEffects {
-        self.sync_document(cx);
+        result: impl FnOnce(&CanvasEffects) -> R,
+    ) -> R {
         if matches!(
             input,
             CanvasInput::PointerCancel | CanvasInput::FocusLost | CanvasInput::WindowBlur
         ) {
             self.scroll_streams.clear();
         }
-        self.sync_reduce_motion(cx);
-        self.sync_minimap();
-        self.source.update(cx, |source, cx| {
-            let effects = self.engine.borrow_mut().dispatch_with_handlers(
-                source,
-                input,
-                context,
-                |source, view, preview, roots| {
-                    self.drag_preview
-                        .as_ref()
-                        .and_then(|handler| handler(source, view, preview, roots))
-                },
-                |source, request| {
-                    let outcome = self
-                        .drop_handler
-                        .as_ref()
-                        .map_or(DropCommitOutcome::Unhandled, |handler| {
-                            handler(source, request.clone())
-                        });
-                    if outcome != DropCommitOutcome::Unhandled {
-                        return outcome;
-                    }
-                    self.edge_splice_resolver
-                        .as_ref()
-                        .map_or(DropCommitOutcome::Unhandled, |compatible| {
-                            jellyflow::commit_splice_drop(source, request, compatible)
-                        })
-                },
+        self.mutate_engine(window, cx, |canvas, engine, cx| {
+            super::element::sync_minimap_override(
+                engine,
+                canvas.viewport_size(),
+                &canvas.appearance,
             );
-            if matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_))) {
-                cx.notify();
-            }
-            effects
+            let effects = canvas.source.update(cx, |source, _| {
+                engine.dispatch_with_handlers(
+                    source,
+                    input,
+                    context,
+                    |source, view, preview, roots| {
+                        canvas
+                            .drag_preview
+                            .as_ref()
+                            .and_then(|handler| handler(source, view, preview, roots))
+                    },
+                    |source, request| {
+                        let outcome = canvas
+                            .drop_handler
+                            .as_ref()
+                            .map_or(DropCommitOutcome::Unhandled, |handler| {
+                                handler(source, request.clone())
+                            });
+                        if outcome != DropCommitOutcome::Unhandled {
+                            return outcome;
+                        }
+                        match &canvas.edge_splice_resolver {
+                            Some(compatible) => commit_splice(source, request, compatible.as_ref()),
+                            None => DropCommitOutcome::Unhandled,
+                        }
+                    },
+                )
+            });
+            canvas.notify_commit(
+                effects.apply_outcome.as_ref(),
+                jellyflow::ChangeOrigin::User,
+                cx,
+            );
+            (result(&effects), Some(effects))
         })
     }
 
@@ -65,6 +73,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.cursor = effects.cursor;
         if effects.capture == PointerCaptureEffect::Release {
             self.capture_focus = None;
+        }
+        if self.is_motion_disabled() {
+            self.edge_anim_scheduled.clear();
+            self.last_edge_anim_at.set(None);
+        }
+        if !self.engine().needs_visual_frame() {
+            self.tick_scheduled.clear();
         }
         self.publish_events(effects.events, cx);
         if matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_))) {
@@ -176,10 +191,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             PointerCaptureEffect::Release => self.capture_focus = None,
             _ => {}
         }
-        if effects.needs_visual_frame {
-            self.ensure_tick_scheduled(window, cx);
-        }
         self.publish_effects(effects, cx);
+        self.ensure_tick_scheduled(window, cx);
     }
 
     pub(super) fn forward(
@@ -189,28 +202,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let effects = self.dispatch_input(input, context, cx);
-        let consumed = effects.consumed;
-        self.apply_effects(effects, window, cx);
-        consumed
+        self.dispatch_input(input, context, Some(window), cx, |effects| effects.consumed)
     }
 
     pub(super) fn ensure_tick_scheduled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.engine.borrow().needs_visual_frame() || self.tick_scheduled.replace(true) {
+        if !self.engine().needs_visual_frame() {
+            self.tick_scheduled.clear();
             return;
         }
-        let scheduled_at = cx.background_executor().now();
         let weak = cx.entity().downgrade();
-        let flag = self.tick_scheduled.clone();
-        window.on_next_frame(move |window, cx| {
-            flag.set(false);
-            let elapsed = cx
-                .background_executor()
-                .now()
-                .saturating_duration_since(scheduled_at);
-            let dt_secs = elapsed.as_secs_f32().min(0.05);
-            let _ = weak.update(cx, |this, cx| this.on_animation_frame(dt_secs, window, cx));
-        });
+        self.tick_scheduled
+            .schedule(window, cx, move |window, cx, elapsed| {
+                let dt_secs = elapsed.as_secs_f32().min(0.05);
+                let _ = weak.update(cx, |this, cx| this.on_animation_frame(dt_secs, window, cx));
+            });
     }
 
     fn on_animation_frame(&mut self, dt_secs: f32, window: &mut Window, cx: &mut Context<Self>) {
@@ -307,7 +312,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         context.over_interactive_child = self.press_over_child.get() || window.default_prevented();
         if button == PointerButton::Left {
             context.over_interactive_child |= !context.has_keyboard_focus
-                && window.focused(cx) != focus_before_press
+                && (window.focused(cx) != focus_before_press
+                    || self
+                        .editing_node()
+                        .and_then(|node| self.node_screen_bounds(node, cx))
+                        .is_some_and(|bounds| bounds.contains(&event.position)))
                 && self.focus_handle.contains_focused(window, cx);
         }
         // Leave the child override unset for native presses. The engine gives Space-pan,
@@ -759,43 +768,47 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let mut drop_effects = None;
         for input in inputs {
             if matches!(input, CanvasInput::ExternalDrag(ExternalDragInput::Drop(_))) {
-                drop_effects = Some(self.dispatch_input(input, InputContext::default(), cx));
+                drop_effects = self.dispatch_input(
+                    input,
+                    InputContext::default(),
+                    Some(window),
+                    cx,
+                    |effects| {
+                        if matches!(effects.apply_outcome, Some(ApplyOutcome::Rejected(_))) {
+                            return None;
+                        }
+                        effects.events.iter().find_map(|event| match event {
+                            CanvasEvent::DropRequested {
+                                preview,
+                                external_payload_id: Some(id),
+                                ..
+                            } if id == &payload.id => Some((*preview, effects.drop_handled)),
+                            _ => None,
+                        })
+                    },
+                );
             } else {
                 self.forward(input, InputContext::default(), window, cx);
             }
         }
         let _ = self.external_drag.end();
         self.drag_host = DragHost::Idle;
-        let effects = drop_effects?;
-        let accepted = if !matches!(effects.apply_outcome, Some(ApplyOutcome::Rejected(_)))
-            && let Some(preview) = effects.events.iter().find_map(|event| match event {
-                CanvasEvent::DropRequested {
-                    preview,
-                    external_payload_id: Some(id),
-                    ..
-                } if id == &payload.id => Some(*preview),
-                _ => None,
-            }) {
-            if !effects.drop_handled {
-                let canvas_pos = preview.intent.canvas_position(
-                    sample
-                        .view_pos
-                        .to_canvas_point(self.viewport())
-                        .unwrap_or_default(),
-                );
-                cx.emit(FlowCanvasEvent::ExternalDrop {
-                    payload: payload.clone(),
-                    preview,
-                    intent: preview.intent,
-                    canvas_pos,
-                });
-            }
-            Some(preview)
-        } else {
-            None
-        };
-        self.apply_effects(effects, window, cx);
-        accepted
+        let (preview, handled) = drop_effects?;
+        if !handled {
+            let canvas_pos = preview.intent.canvas_position(
+                sample
+                    .view_pos
+                    .to_canvas_point(self.viewport())
+                    .unwrap_or_default(),
+            );
+            cx.emit(FlowCanvasEvent::ExternalDrop {
+                payload: payload.clone(),
+                preview,
+                intent: preview.intent,
+                canvas_pos,
+            });
+        }
+        Some(preview)
     }
 }
 
@@ -844,4 +857,95 @@ pub(super) fn convert_cursor_hint(hint: CursorHint) -> CursorStyle {
         CursorHint::NotAllowed => CursorStyle::OperationNotAllowed,
         _ => CursorStyle::Arrow,
     }
+}
+
+/// Port-only splices use the core resolver. For a node endpoint, attach the new
+/// half to the inserted card's perimeter and keep the original endpoint intact.
+fn commit_splice<S: GraphCommandTarget>(
+    target: &mut S,
+    request: jellyflow::DropRequest,
+    compatible: &super::EdgeSpliceResolver<S>,
+) -> DropCommitOutcome {
+    use jellyflow::{CommitError, DropIntent, EdgeAnchor, GraphChange, SpliceExpectation};
+    let DropIntent::SpliceEdge { edge, .. } = request.preview.intent else {
+        return DropCommitOutcome::Unhandled;
+    };
+    if request.external_payload_id.is_some() {
+        return DropCommitOutcome::Unhandled;
+    }
+    let Some(original) = target.edge(edge) else {
+        return DropCommitOutcome::Rejected(CommitError::MissingEdge(edge));
+    };
+    let anchors = (
+        original.source_anchor.port_id(),
+        original.target_anchor.port_id(),
+    );
+    if anchors.0.is_some() && anchors.1.is_some() {
+        return jellyflow::commit_splice_drop(target, request, compatible);
+    }
+    let &[node] = request.drag_roots.as_slice() else {
+        return DropCommitOutcome::Rejected(CommitError::NoSplicePorts);
+    };
+    let mut batch = request.default_batch;
+    if let Err(error) = batch.validate(target) {
+        return DropCommitOutcome::Rejected(error);
+    }
+    let mut in_anchor = EdgeAnchor::default();
+    let mut out_anchor = EdgeAnchor::default();
+    if let Some(port) = anchors.0.or(anchors.1) {
+        // A mixed edge still has one typed half. Resolve it without replacing an occupied input.
+        let policy = target
+            .policy()
+            .with_connection_mode(jellyflow::ConnectionMode::Strict)
+            .with_replace_on_single_capacity(false);
+        let mut candidate = None;
+        target.visit_node_ports(node, &mut |p| {
+            use jellyflow::{ConnectionDecision, ConnectionEndpoint};
+            let inserted = ConnectionEndpoint::port(node, p.id);
+            let (from, to, output, input) = if anchors.0.is_some() {
+                (ConnectionEndpoint::port(original.source, port), inserted, port, p.id)
+            } else {
+                (inserted, ConnectionEndpoint::port(original.target, port), p.id, port)
+            };
+            let decision = jellyflow::evaluate_connection(
+                target, &policy, from, to, original.kind, Some(edge), None,
+            );
+            if matches!(decision, ConnectionDecision::Allowed { source, target, .. } if source == from && target == to)
+                && compatible(target, output, input)
+                && candidate.is_none_or(|id| p.id < id)
+            {
+                candidate = Some(p.id);
+            }
+        });
+        let Some(id) = candidate else {
+            return DropCommitOutcome::Rejected(CommitError::NoSplicePorts);
+        };
+        if anchors.0.is_some() {
+            in_anchor = EdgeAnchor::port(id);
+        } else {
+            out_anchor = EdgeAnchor::port(id);
+        }
+    }
+    let expected = SpliceExpectation::new(
+        target.document_key(),
+        &original,
+        node,
+        in_anchor,
+        out_anchor,
+    );
+    batch.changes.push(GraphChange::SpliceNodeOntoEdge {
+        edge,
+        node,
+        in_anchor,
+        out_anchor,
+        allow_replace_existing: false,
+    });
+    let outcome = target.apply_change_batch(&batch);
+    let completed = match &outcome {
+        ApplyOutcome::Applied(receipt) => {
+            jellyflow::verify_splice_commit(target, receipt, &expected)
+        }
+        _ => false,
+    };
+    DropCommitOutcome::from_apply(outcome, completed)
 }

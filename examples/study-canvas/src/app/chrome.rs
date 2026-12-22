@@ -258,11 +258,7 @@ impl StudyCanvasWorkspace {
             &mut GraphTransaction<'_, StudyCard, StudyEdgeData, ()>,
         ) -> Result<(NodeId, Option<NodeId>), StoreError>,
     ) {
-        let before = self
-            .canvas
-            .read(cx)
-            .engine()
-            .capture_layout_snapshot(self.store.read(cx));
+        let before = self.canvas.read(cx).capture_layout_snapshot(cx);
         let result = self.store.update(cx, |store, cx| {
             let result = store
                 .document_mut()
@@ -381,7 +377,7 @@ impl StudyCanvasWorkspace {
 
     pub(super) fn render_camera_tools(&self, dark: bool, cx: &mut Context<Self>) -> Div {
         let canvas = self.canvas.read(cx);
-        let bookmarked = canvas.bookmark(BOOKMARK_NAME).is_some();
+        let bookmarked = canvas.bookmark_cloned(BOOKMARK_NAME).is_some();
         let history_button = |id, label, enabled, forward| {
             toolbar_btn(id, label, false, dark).flex_none().when_else(
                 enabled,
@@ -484,12 +480,8 @@ impl StudyCanvasWorkspace {
                             true,
                         ),
                         (
-                            if card.draggable == Some(false) {
-                                "Unlock"
-                            } else {
-                                "Lock"
-                            },
-                            StudyAction::Lock(card.draggable != Some(false)),
+                            if card.locked { "Unlock" } else { "Lock" },
+                            StudyAction::Lock(!card.locked),
                             true,
                         ),
                         ("Delete", StudyAction::Delete, card.deletable != Some(false)),
@@ -700,7 +692,7 @@ pub(super) fn selection_bar(
         return div();
     }
     let muted = selected.iter().all(|node| node.muted);
-    let locked = selected.iter().all(|node| node.draggable == Some(false));
+    let locked = selected.iter().all(|node| node.locked);
     let has_branch = graph.nodes.values().any(|node| {
         node.branch_parent
             .is_some_and(|parent| nodes.contains(&parent))

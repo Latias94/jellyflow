@@ -619,53 +619,83 @@ pub(in crate::shared) fn paint_indicators(
     origin: Point<Pixels>,
     frame: &FramePlan,
     safe: ViewRect,
-    theme: &crate::CanvasTheme,
+    appearance: &CanvasAppearance,
+    hits: &mut jellyflow::FrameHits,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let theme = &appearance.theme;
+    let scale = appearance.resolved_ui_scale(window);
     for item in &frame.offscreen_indicators {
-        let (bg, fg) = if item.includes_selected {
+        let hovered =
+            frame.presentation.hovered_target == HitTarget::OffscreenIndicator(item.representative);
+        let (bg, fg) = if item.includes_selected || hovered {
             (theme.edge_selected, theme.background)
         } else {
             (theme.edge_label_bg, theme.edge_label_text)
         };
-        let count = super::debug::shape(item.count.to_string(), 12., fg, window);
-        let width = count.width.as_f32() + 30.;
+        let Some(center) = item.screen_rect.center() else {
+            continue;
+        };
+        let scale = scale
+            .min(safe.size.width / item.screen_rect.size.width)
+            .min(safe.size.height / item.screen_rect.size.height);
+        if !scale.is_finite() || scale <= 0. {
+            continue;
+        }
+        let width = item.screen_rect.size.width * scale;
+        let height = item.screen_rect.size.height * scale;
         let rect = safe.clamp_child(
             ViewRect::new(
-                ViewPoint::new(item.screen_pos.x - width * 0.5, item.screen_pos.y - 11.),
-                jellyflow::ViewSize::new(width, 22.),
+                ViewPoint::new(center.x - width * 0.5, center.y - height * 0.5),
+                jellyflow::ViewSize::new(width, height),
             ),
-            2.,
+            0.,
         );
+        hits.push_offscreen_indicator(item.representative, rect);
+        let count = super::debug::shape(item.count.to_string(), 12. * scale, fg, window);
         let pill = view_rect_to_window(origin, rect);
         window.paint_quad(
             fill(pill, bg)
-                .corner_radii(px(11.))
-                .border_color(if item.includes_selected {
+                .corner_radii(px(height * 0.5))
+                .border_color(if item.includes_selected || hovered {
                     theme.edge_selected
                 } else {
                     theme.edge_label_border
                 })
-                .border_widths(px(1.)),
+                .border_widths(px(if hovered { 2. } else { 1. } * scale)),
         );
         let d = item.direction;
         let arrow_right = d.x > 0.;
-        let center = pill.origin + point(px(if arrow_right { width - 11. } else { 11. }), px(11.));
+        let center = pill.origin
+            + point(
+                px(if arrow_right {
+                    width - 11. * scale
+                } else {
+                    11. * scale
+                }),
+                px(height * 0.5),
+            );
         let at = |along: f32, side: f32| {
+            let (along, side) = (along * scale, side * scale);
             center + point(px(d.x * along - d.y * side), px(d.y * along + d.x * side))
         };
-        let mut arrow = super::stroke::stroke_builder(2., crate::StrokeCap::Round);
+        let mut arrow = super::stroke::stroke_builder(2. * scale, crate::StrokeCap::Round);
         arrow.move_to(at(-2.5, -4.));
         arrow.line_to(at(2.5, 0.));
         arrow.line_to(at(-2.5, 4.));
         if let Ok(path) = arrow.build() {
             window.paint_path(path, fg);
         }
-        let pos = pill.origin + point(px(if arrow_right { 8. } else { 22. }), px(3.));
+        let pos = pill.origin
+            + point(
+                px((width - count.width.as_f32()) * 0.5
+                    + if arrow_right { -7. } else { 7. } * scale),
+                px(height * 0.5 - 8. * scale),
+            );
         let _ = count.paint(
             pos,
-            px(16.),
+            px(16. * scale),
             crate::backend::TextAlign::Left,
             None,
             window,
