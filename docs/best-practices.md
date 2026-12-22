@@ -1,10 +1,12 @@
 # Jellyflow Integration & Best-Practices Guide
 
-Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial knowledge workspaces, mindmaps, swimlane timelines, compound DAGs, and typed-port node-graph editors**. One headless document and interaction engine powers native official Zed `gpui 0.3`, `gpui-kit 1.0`, `egui 0.38` (desktop & WebAssembly), or custom renderers.
+Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial knowledge workspaces, mindmaps, swimlane timelines, compound DAGs, and typed-port node-graph editors**. One headless document and interaction engine powers native official `gpui 0.3`, `gpui-kit 1.0`, `egui 0.38` (desktop & WebAssembly), or custom renderers.
 
 This guide is the authoritative integration reference: it explains **what belongs in the library vs. your host application**, shows exact copy-paste integration patterns for `jellyflow-egui` and `jellyflow-gpui` / `jellyflow-gpui-kit`, and documents the invariants that keep canvases fluid, zero-lag, and free of subtle visual or frame-timing bugs.
 
 ---
+
+For v0.16, start with the [motion, editing, remote sync and diagnostics recipes](#v016-host-recipes).
 
 ## 1. Crate Map & Library vs. Host Ownership
 
@@ -13,10 +15,10 @@ This guide is the authoritative integration reference: it explains **what belong
 | Crate | Purpose | Features & Targets |
 | --- | --- | --- |
 | `jellyflow` | Core document (`Graph`), atomic undo/redo (`GraphStore`), tri-axis topology + container folding, view projection (`CanvasView`, derived layout routes, `extra_content_bounds`), lazy edge routing, zoom-stable LOD (`ZoomMeasurementPolicy`, `EdgeLodPolicy`), cross-edge label de-overlap & drag, `ToolMode::Custom`, `GroupResize`, `SpacingGuide`, safe-area popovers, `HostShortcutPolicy`, `DocumentStamp`, `RevealReturnStack<T>`, headless `export_svg_with`, camera physics (`CanvasEngine`) | `#![forbid(unsafe_code)]`, 0 UI deps, Native + `wasm32`. Optional `json` feature. |
-| `jellyflow-layout` | Headless layout solvers: `FlexTree`, `Radial`, `Timeline` (`TimelineGeometry`, `TimelineLane::with_container`), `Matrix` & 2×2 Quadrant (`MatrixGeometry`), `Shoal` compound DAG with label clearance, `Grid`, `Freeform`, `fit_containers`, `route_edges`, `to_derived_edge_routes`, `to_view_positions`, fallible `try_*` geometry conversion, alignment/distribution | `#![forbid(unsafe_code)]`, 0 UI deps, Native + `wasm32`. `shoal` default; optional `dagre`, `force`. |
+| `jellyflow-layout` | Headless layout solvers: the flextree algorithm, `Radial`, `Timeline` (`TimelineGeometry`, `TimelineLane::with_container`), `Matrix` & 2×2 Quadrant (`MatrixGeometry`), `Shoal` compound DAG with label clearance, `Grid`, `Freeform`, `fit_containers`, `route_edges`, `to_derived_edge_routes`, `to_view_positions`, fallible `try_*` geometry conversion, alignment/distribution | `#![forbid(unsafe_code)]`, 0 UI deps, Native + `wasm32`. `shoal` default; optional `dagre`, `force`. |
 | `jellyflow-mindmap` | Ordered-forest editing (`MindmapCommand`), `WrapSelection`, `LocalSlackFirst` reflow, ghost drop slots, atomic fold/peek/snapshot compaction, `pop_reveal_return_compacted`, `BranchSummary`, `MindmapTheme` | `#![forbid(unsafe_code)]`, 0 UI deps, Native + `wasm32`. Optional `shoal`. |
 | `jellyflow-egui` | Immediate-mode `egui 0.38` adapter (`FlowCanvasState`, `ime_state`, `sync_host_mutations`, AccessKit, multi-touch, desktop + WASM) | Native + `wasm32`. |
-| `jellyflow-gpui` | Retained adapter for official Zed `gpui 0.3` (zero `gpui-kit` dependencies; custom `TextSelectionHost`) | Native desktop. |
+| `jellyflow-gpui` | Retained adapter for official `gpui 0.3` (zero `gpui-kit` dependencies; custom `TextSelectionHost`) | Native desktop. |
 | `jellyflow-gpui-kit` | Retained adapter for `gpui-kit 1.0` (`SelectableText`, `ThemeAppearance`, `Root` layer arbitration) | `gpui-pre` default (official `gpui 0.3`); opt-in `gpui-fast`. |
 
 ### What Belongs in the Library vs. Your Host App
@@ -39,9 +41,9 @@ Avoid re-implementing engine infrastructure in host glue code:
 
 | Paradigm | `CanvasProfile` | Structural / Edge Route | Layout Solver | Key Extras |
 | --- | --- | --- | --- | --- |
-| **Mindmap / Topic Tree** | `CanvasProfile::mindmap()` + `with_fluid_camera` | Derived `MindmapBranch` / `ForkSpine`; Reference `reference_link()` | `FlexTree` (`Bilateral`, `Right`, `TopDown`, `IndentOutline`) or `Radial` | `MindmapTheme`, `BranchSummary`, `toggle_fold_compacted` |
-| **Spatial Reading & Clusters** | `CanvasProfile::spatial_hypertext()` | Derived `MindmapBranch`; Reference `reference_link()` | `FlexTree Bilateral` + `fit_containers` (`ExpandOnly` on drag) | `TextDragPolicy::SelectWhenSelected`, `EdgeDropMode::Attach`, `EditSession<T>`, `WrapSelection` |
-| **Hierarchical Extraction Tree** | `CanvasProfile::mindmap_derived()` (set orientation to `Right`) | Derived `MindmapBranch` + per-node `BranchAttachment` | `FlexTree Right` + `ReflowPolicy::LocalSlackFirst` | `CompactionOptions::new(true).with_preserve_measured_roots(true)`, `NodeAdornment` fold badges |
+| **Mindmap / Topic Tree** | `CanvasProfile::mindmap()` | Derived `MindmapBranch` / `ForkSpine`; Reference `reference_link()` | the flextree algorithm (`Bilateral`, `Right`, `TopDown`, `IndentOutline`) or `Radial` | `MindmapTheme`, `BranchSummary`, `toggle_fold_compacted` |
+| **Spatial Reading & Clusters** | `CanvasProfile::spatial_hypertext()` | Derived `MindmapBranch`; Reference `reference_link()` | `TreeMode::Bilateral` + `fit_containers` (`ExpandOnly` on drag) | `TextDragPolicy::SelectWhenSelected`, `EdgeDropMode::Attach`, `EditSession<T>`, `WrapSelection` |
+| **Hierarchical Extraction Tree** | `CanvasProfile::mindmap_derived()` (set orientation to `Right`) | Derived `MindmapBranch` + per-node `BranchAttachment` | `TreeMode::Right` + `ReflowPolicy::LocalSlackFirst` | `CompactionOptions::new(true).with_preserve_measured_roots(true)`, `NodeAdornment` fold badges |
 | **Bidirectional Knowledge Graph** | `CanvasProfile::spatial_hypertext()` | Authored `EdgeRoute::arc(±0.16..0.22)` | Manual / `Freeform` + live `RoundedHull` | `with_label_knockout`, `EmphasisMode::custom_nodes`, parallel `Arc` fan-out |
 | **Literature Synthesis Matrix / 2×2 Quadrant** | `CanvasProfile::workflow()` | Authored `EdgeRoute::bezier()` / `Straight` | `LayoutAlgorithm::Matrix` (`MatrixOptions::comparison` / `quadrant`) | `MatrixGeometry::{row_dividers, col_dividers, cell_at_point, nearest_cell}`, `set_extra_content_bounds(Some(geom.bounds))` |
 | **Argumentation / Causal DAG** | `CanvasProfile::workflow()` | Semantic `EdgeRoute::smooth_step()` + view-owned `DerivedEdgeRoute` | `LayoutAlgorithm::Shoal` (`edge_label_sizes` + `to_derived_edge_routes(14.0)`) | `BehindBackdrop` stage chevrons, `set_extra_content_bounds`, `set_occluders` for floating HUDs |
@@ -88,7 +90,7 @@ Never conflate **visual rendering detail** with **canonical measurement protecti
 | --- | --- | --- |
 | `item.shows_full_detail()` | `matches!(self.lod, NodeLod::Full)` | Choosing full card body vs. `Compact`/`Overview` rendering. **Always use this** so auto-height cards keep their full body during fold/layout springs instead of flashing blank placeholders! |
 | `item.accepts_adornments()` | `matches!(self.lod, NodeLod::Full) && !self.resizing` | Showing and retaining fold badges, hover tooltips, and border-straddling `NodeAdornment`s across smooth layout springs. |
-| `item.accepts_canonical_measurement()` | `Full && !resizing && !animating_size && !moving` | Internal canonical height writeback protection only (and checking whether a card should measure freely vs. lock to `rect.height()` during an active resize/size-animation). |
+| `item.accepts_canonical_measurement()` | `Full && !resizing && !animating_size && !zoom_measurement_frozen && !moving && !container_collapsed` | Internal canonical height writeback protection only (and checking whether a card should measure freely vs. lock to `rect.height()` during an active resize/size-animation). |
 | `item.has_structural_underline` | Core already painted a `BottomUnderline` stroke under this node | Avoiding duplicate foreground underlines and suppressing stray underlines when switching `Organic Underline` to `Radial` or `TopDown`. |
 
 ### Sizing & LOD Craft Rules
@@ -99,11 +101,11 @@ Never conflate **visual rendering detail** with **canonical measurement protecti
 
 ### Zoom Stability, Host Content Adaptation & Edge LOD
 
-Without GPU `SubtreeTransform`, continuous wheel/pinch zoom changes rasterized font metrics slightly on every tick. Jellyflow solves this in core and exposes uniform helpers on both `NodeRenderContext` types:
+Continuous wheel/pinch zoom changes rasterized font metrics slightly on every tick. Jellyflow solves this in core and exposes uniform helpers on both `NodeRenderContext` types:
 
-- **Default canonical freeze during zoom (`ZoomMeasurementPolicy::FreezeMeasuredDuringZoom`)**: First-time unmeasured cards still measure on frame 0 so new content mounts immediately; already-measured cards freeze `canonical_size` writeback while zooming until `ViewportSettled` fires — eliminating font-hinting height breathing, port invalidation, and `DerivedEdgeRoute` drops mid-zoom. Switch to `ZoomMeasurementPolicy::Live` only when cards dynamically change logical layout mid-zoom, and read `nc.is_measuring_canonical()` when choosing between free measurement and locked bounds.
+- **Default canonical freeze during zoom (`ZoomMeasurementPolicy::FreezeMeasuredDuringZoom`)**: First-time unmeasured cards still measure on frame 0 so new content mounts immediately; already-measured cards freeze canonical size writeback while zooming until `ViewportSettled` fires — eliminating font-hinting height breathing, port invalidation, and `DerivedEdgeRoute` drops mid-zoom. Switch to `ZoomMeasurementPolicy::Live` only when cards dynamically change logical layout mid-zoom, and read `nc.is_measuring_canonical()` when choosing between free measurement and locked bounds.
 - **Distinguish panning from zooming (`ViewportMotionKind`)**: Read `nc.is_zooming()`, `nc.is_panning()`, `nc.settled_zoom()`, and `nc.zoom_scale_ratio()` (also on `CanvasEngine` and `InteractionPresentation`). Pure panning keeps raster/PDF/thumbnail caches hot; active zooming can scale existing cached textures by `zoom_scale_ratio()` and re-render crisp bitmaps once `ViewportSettled` arrives.
-- **Zoom scaling & per-card pixel LOD**: Use `nc.scale_px(px)`, `nc.scale_clamped(px, min, max)`, `nc.font_px(base, min, max)`, `nc.quantized_zoom(step)` (or `quantize_zoom_step` / `quantize_zoom_levels`), and `nc.fits_screen_px(min_w, min_h)` to hide secondary chrome gracefully as cards shrink. Configure `profile.scene.with_node_min_extent_px(Some(compact_px), Some(overview_px))` to degrade individual small cards earlier than large cards at the same zoom, and query `profile.scene.resolve_lod(zoom)` / `engine.lod_for_zoom(zoom)`.
+- **Zoom scaling & per-card pixel LOD**: Use `nc.scale_px(px)`, `nc.scale_clamped(px, min, max)`, `nc.font_px(base, min, max)`, `nc.quantized_zoom(step)` (or `quantize_zoom_step` / `quantize_zoom_levels`), and `nc.fits_screen_px(min_w, min_h)` to hide secondary chrome gracefully as cards shrink. Configure `profile.scene = profile.scene.with_node_min_extent_px(Some(compact_px), Some(overview_px))` to degrade individual small cards earlier than large cards at the same zoom, and query `profile.scene.resolve_lod(zoom)` / `engine.lod_for_zoom(zoom)`.
 - **Adaptive edge simplification (`EdgeLodPolicy::adaptive()`)**: Set `profile.scene.edge_lod_policy = EdgeLodPolicy::adaptive()` (or custom `EdgeLodPolicy::SimplifyBelow { simplify_zoom, hide_markers_below, hide_labels_below, fade_non_selected_below }`) on dense multi-thousand-edge graphs to drop markers, bend handles, labels, and subtle background wires cleanly during wide overview zooms.
 
 ---
@@ -121,7 +123,7 @@ Keep `profile.drop.orientation` synchronized with your active layout mode (call 
 | `IndentOutline` | Rounded L-shaped vertical tree rail exiting `parent.bottom()` inside the indent gutter into `child.left()` (zero text crossing) | Yes (continues along child bottom) |
 | `Radial` | 360° `Floating(RectIntersection)` radial curves; suppresses underlines and `ForkSpine` brackets; summary braces orient dynamically to the outer facing side | No (degrades to `Borderless`) |
 
-- **Single-source mindmap layout & reflow policy:** `MindmapPolicy::layout` (`MindmapLayout::{Bilateral, Right, Left, TopDown, BottomUp, IndentOutline, Radial(MindmapRadialOptions)}`) and `MindmapPolicy::reflow` (`ReflowPolicy::{KeepRoot, KeepEditedNode, LocalSlackFirst}`) make tree-vs-radial and anchor-vs-scope contradictions unrepresentable at compile time (radial spacing is owned solely by `MindmapPolicy.spacing`). Call `policy.sync_profile(&mut profile)` or `engine.set_branch_layout_mode(policy.layout.branch_layout_mode())` (or `canvas.set_branch_layout_mode(...)` in GPUI) whenever switching layouts.
+- **Single-source mindmap layout & reflow policy:** `MindmapPolicy::layout` (`MindmapLayout::{Bilateral, Right, Left, TopDown, BottomUp, IndentOutline, Radial}` with `MindmapRadialOptions` for radial layouts) and `MindmapPolicy::reflow` (`ReflowPolicy::{KeepRoot, KeepEditedNode, LocalSlackFirst}`) make tree-vs-radial and anchor-vs-scope contradictions unrepresentable at compile time (radial spacing is owned solely by `MindmapPolicy.spacing`). Call `policy.sync_profile(&mut profile)` or `engine.set_branch_layout_mode(policy.layout.branch_layout_mode())` (or `canvas.set_branch_layout_mode(...)` in GPUI) whenever switching layouts.
 - **`BranchConnectorStyle` semantics:** `branch_connector.route` (e.g., `ForkSpine`) set on node `P` styles **`P`'s outgoing subtree (`P -> children` and descendants)** — never `P`'s own incoming edge from `P`'s parent. `branch_connector.attachment` applies per-node (`from = parent.attachment`, `to = child.attachment`) so mixed card/underline depths (like Extraction Tree's underlined claims feeding boxed excerpts) work cleanly.
 - **Layout-aware theme resolution:** Always call `theme.resolve_node_style_in_layout(source, &mut cache, node_id, Some(active_layout))` so switching `Organic Underline` to `Radial` or `TopDown` immediately turns `underlined = false` without mutating the preset (global `Radial` overrides local per-node `branch_layout`, while non-radial `active_layout` preserves local `TopDown` subtrees). Then use `style.fallback_underline_width_px(item.has_structural_underline)` so underlined summary/detached topics paint the exact theme stroke width while normal derived children never double-draw their connector underline.
 
@@ -153,7 +155,7 @@ Keep `profile.drop.orientation` synchronized with your active layout mode (call 
        preserve_measured_roots,
    )?;
    ```
-   *Why:* Calling animated `sync_fold_compaction(..., true)` *before* `animate_layout_from_rect_snapshot(&before)` seeds conflicting motions that cause `LayoutAnimator::retarget` to ignore `&before`. `sync_and_animate_from_snapshot` establishes settled post-compaction resting targets first, then launches one clean spring from `&before`.
+   *Why:* Calling animated `sync_fold_compaction(..., true)` *before* `animate_layout_from_rect_snapshot(&before)` seeds conflicting motions that cause the animator to retarget from its current presentation. `sync_and_animate_from_snapshot` establishes settled post-compaction resting targets first, then launches one clean spring from `&before`.
 
 3. **Transient Outline / Search Hover Preview (`begin_peek_reveal_compacted` & `end_peek_reveal_compacted`):**
    ```rust,ignore
@@ -247,7 +249,7 @@ Keep `profile.drop.orientation` synchronized with your active layout mode (call 
 - **Custom pointer tools (`ToolMode::Custom`):**
   Switch to `ToolMode::Custom` for freehand ink, laser pointers, or custom lasso tools: wheel zoom, trackpad pan, pinch, Space-pan, middle-drag, minimap, and overlays continue working natively while primary-button presses emit `CanvasEvent::CustomPointer(CustomPointerEvent)` (`Down`, `Move`, `Up`, `Cancel`) in canvas coordinates with guaranteed single terminal cancellation.
 - **External text-editing fence, shortcut delegation & modal queries:**
-  Call `canvas.set_external_text_editing(true)` whenever an inline card editor, edge-label input, or sidebar search box holds text focus so Delete/Backspace/Escape/arrow keys/Cmd+Z never leak into canvas mutations while camera scroll/zoom stays responsive. When the host owns global Undo/Redo/Copy/Cut/Paste routing, set `profile.bindings.host_shortcut_policy = HostShortcutPolicy::EmitEvent` so the engine emits `CanvasEvent::ShortcutRequested(HostShortcut)` instead of mutating directly. Poll `engine.has_active_modal_state()` before letting global `Esc` close sidebars or dialogs, and translate native key events via public `key_sample_from_event` (`egui`) / `key_sample_from_keystroke` (GPUI).
+  Call `canvas.set_external_text_editing(true)` in egui or `canvas.set_external_text_editing(true, cx)` in GPUI whenever an inline card editor, edge-label input, or sidebar search box holds text focus so Delete/Backspace/Escape/arrow keys/Cmd+Z never leak into canvas mutations while camera scroll/zoom stays responsive. When the host owns global Undo/Redo/Copy/Cut/Paste routing, set `profile.bindings.host_shortcut_policy = HostShortcutPolicy::EmitEvent` so the engine emits `CanvasEvent::ShortcutRequested(HostShortcut)` instead of mutating directly. Poll `engine.has_active_modal_state()` before letting global `Esc` close sidebars or dialogs, and translate native key events via public `key_sample_from_event` (`egui`) / `key_sample_from_keystroke` (GPUI).
 - **Safe-area Popovers, owner resolution, dual-tier search emphasis & telemetry:**
   Position floating inspectors and context menus inside `safe_insets` without clipping using `place_popover_in_safe_area` (core) or `place_popover_for_node` / `place_popover_at_point` / `clamp_overlay_pos` on both adapters (auto-flips across the primary axis when overflowing and clamps the cross axis). Map any `HitTarget` or `ContextMenuRequest` back to its owning card via `.owner_node(&store)`. Highlight search results with both a current primary match and secondary matches via `EmphasisMode::custom_with_primary(highlighted, [], Some(primary))` (`NodeEmphasis::Primary`). Read per-frame `FrameStats` (`mounted_nodes`, `visible_edges`, `routed_edges`, `lod`) from `FramePlan::stats`, `FlowCanvasResponse::stats`, or `FlowCanvas::frame_stats()`.
 - **2D Comparison Matrix / 2×2 Quadrant & One-Source Multi-View switching:**
@@ -271,7 +273,7 @@ use jellyflow_egui::{
 };
 
 // 1. Setup once (in app state):
-let profile = CanvasProfile::mindmap().with_fluid_camera();
+let profile = CanvasProfile::mindmap();
 
 let appearance = CanvasAppearance::default()
     .with_comfortable_hit_targets() // 28x28 logical min hit area on adornments, labels & host parts
@@ -333,7 +335,7 @@ let response = canvas.show(ui, &mut store, &mut cb);
 // 4. ALWAYS end the canvas block with one line:
 //    - Calls `ctx.request_discard` (with repaint fallback if declined) when document/view mutated
 //      after `show()` on the current frame
-//    - Calls `ctx.request_repaint` while `engine.needs_tick()` is active on a focused window
+//    - Calls `ctx.request_repaint` while `engine.needs_visual_frame()` is active on a focused window
 canvas.sync_host_mutations(ui.ctx(), &store, "Sync host canvas mutations");
 ```
 
@@ -351,7 +353,7 @@ canvas.sync_host_mutations(ui.ctx(), &store, "Sync host canvas mutations");
 
 ### B. `jellyflow-gpui` & `jellyflow-gpui-kit` (Native Desktop)
 
-- **Official Zed `gpui 0.3`:** Depend on `jellyflow-gpui` (zero `gpui-kit` deps; theme via `CanvasTheme::for_window_appearance`).
+- **Official `gpui 0.3`:** Depend on `jellyflow-gpui` (zero `gpui-kit` deps; theme via `CanvasTheme::for_window_appearance`).
 - **`gpui-kit 1.0`:** Depend on `jellyflow-gpui-kit` (`gpui-pre` default for official `gpui 0.3`, or `--no-default-features --features gpui-fast` for `gpui-fast 0.1.23`). Adds `NodeRenderContext::selectable_text`, `CanvasTheme::for_appearance(ThemeAppearance)`, and automatic text-selection arbitration with `Root`.
 
 ```rust,ignore
@@ -393,13 +395,13 @@ let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
 
 ## 8. Fluid Camera Physics, Wheel Routing, Reveal Outcomes & Performance
 
-1. **Enable fluid camera defaults on desktop/web apps:**
-   Use `CanvasProfile::mindmap().with_fluid_camera()` (or `profile.camera.with_fluid_motion()`, enabling `PanInertia::crisp()` and `100 ms` pointer-anchored wheel zoom smoothing for discrete mouse wheels while keeping 120 Hz precision trackpad/touch streams 1:1). Keyboard shortcuts (`Ctrl+` / `Ctrl-` / `Ctrl+0` / `FitView`) accumulate from `viewport_destination()` with `ViewportTransition::FAST` and snap immediately when OS `reduce_motion` is active.
+1. **Start with the scenario defaults**
+   `CanvasProfile::mindmap()` already uses fluid motion. Use `with_motion_preset(MotionPreset::Fluid)` to give another profile the same response. Mark pre-smoothed wheel input with `WheelSample::with_pre_smoothed(true)`. See [motion and the last frame](#motion-and-the-last-frame) for timer and repaint ownership.
 2. **Explicit scroll-wheel preferences (`WheelMode`):**
    `InputBindings::wheel_mode` is the single source of truth — physical `WheelSource` never silently overrides an explicit user preference:
    - `WheelMode::AUTO` (`InputPreset::Auto`, default for spatial/mindmap/workflow profiles): mouse wheels zoom, precision trackpads/touch pan, unknown sources pan (`WheelMode::auto_prefer_zoom()` falls back to zoom).
    - `WheelMode::Zoom` (`InputPreset::Mouse` / `Blueprint`): scroll always zooms regardless of device (`Shift+scroll` pans).
-   - `WheelMode::Pan` (`InputPreset::Trackpad` / `Dify`): scroll always pans regardless of device (`Ctrl/Cmd+scroll` zooms).
+   - `WheelMode::Pan` (`InputPreset::Trackpad`): scroll always pans regardless of device (`Ctrl/Cmd+scroll` zooms).
 3. **Truthful reveal outcomes (`RevealOutcome` & `RevealPlan`):**
    `RevealOutcome::Unchanged` / `Revealed` indicate `0 px` remaining clip; `RevealOutcome::Partial` indicates the target **is visible** (`outcome.is_visible() == true`) with some remaining clip (including oversized cards already at their optimal split-pane edge); `RevealOutcome::Blocked` is reserved strictly for `0 px` visible / fully occluded targets; `plan.is_constrained()` reports whether `ViewportConstraints` clipped the requested pan.
 4. **Distinguish initial silent fit from user-triggered Fit View:**
@@ -407,11 +409,218 @@ let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
 5. **Lost-viewport recovery:**
    Poll `canvas.is_content_offscreen()` in GPUI (or `canvas.is_content_offscreen(&store)` in `egui`, both zero allocation) to reveal a calm `"Back to content"` pill wired to `canvas.back_to_content(...)`.
 6. **Deterministic port ordering & live compatibility:**
-   Order ports by explicit `slot: u16` (never `PortId` UUID order). Read `ctx.port_compatibility(port_id)` during drags; core skips compatibility work at rest and uses `O(1)` `CycleReachCache` per port while connecting.
+   Order ports by explicit `slot: u16` (never `PortId` UUID order). Read `ctx.port_compatibility(port_id)` during drags; core skips compatibility work at rest and reuses cached cycle reachability while connecting.
 7. **Keep `EdgeStyle::animated` opt-in & verify zero idle ticks:**
    `CanvasEngine::needs_tick()` returns `false` the instant springs, inertia, and drag auto-pan settle. Never call `request_repaint()` unconditionally in a loop.
 8. **Multi-window tight-tree reflow:**
    Opt in to `ReflowPolicy::LocalSlackFirst` (`policy.with_reflow(ReflowPolicy::LocalSlackFirst)`) when you want local sibling slack to absorb card growth with zero unrelated branch drift (`ReflowPolicy::default()` is `KeepRoot`). Inspect `MindmapPlan::reflow_impact` (`max_displacement_screen_px(zoom)`) when coordinating sibling windows, falling back to `ReflowPolicy::KeepRoot` + per-window `compensate_world_shift` (`CanvasEngine::compensate_world_shift` / `FlowCanvas::compensate_world_shift` / `FlowCanvasState::compensate_world_shift`) if needed.
+
+---
+
+## v0.16 host recipes
+
+The [executable recipes](../crates/jellyflow/tests/core_contracts/best_practices_v016.rs) use the crate-root imports shown below and the default unit payloads. Run `cargo nextest run -p jellyflow --all-features --locked --test core_contracts best_practices_v016`. The adapters already drive their engines. Their [egui contracts](../crates/jellyflow-egui/tests/adapter_smoke/wave2b.rs) and [GPUI contracts](../crates/jellyflow-gpui/src/shared/canvas/tests.rs) exercise accessibility, remote sync and click-through overlays. Use the scheduling code below when you own the event loop.
+
+### Motion and the last frame
+
+| Start with | Default `MotionPreset` | Typical use |
+| --- | --- | --- |
+| `CanvasProfile::mindmap()` or `mindmap_derived()` | `Fluid` | Follow a branch through reflow |
+| `spatial_hypertext()`, `workflow()` or `shader_graph()` | `Snappy` | Keep frequent edits responsive |
+| Any profile with `with_motion_preset(MotionPreset::Instant)` | `Instant` | Immediate presentation or deterministic capture |
+
+For v0.15 migrations, keep constraints, zoom range, fit padding and safe insets on `CameraSettings`. Move inertia to `profile.motion.pan_inertia` and replace the old smoothing duration with `profile.motion.wheel_zoom_smoothing`, an `Option<ViewportTransition>`. Start with `MotionProfile::snappy()` or `MotionProfile::fluid()`, customize the channels, then call `CanvasEngine::set_motion_profile_with_effects`. Forward its events and redraw so an instant profile can finish an in-flight camera move. Forward OS preference changes through `set_reduce_motion_with_effects` and process the returned redraw. Enabling reduced motion snaps active motion and clears fades together. `effective_motion()` returns the instant projection until the preference clears.
+
+1. After dispatch, honor `redraw` even on the last frame. Request another animation callback while `needs_visual_frame()` is true. `needs_tick()` covers camera, layout, preview and drag auto-pan only. Hover and exit fades can still need time after it goes false.
+2. On a callback, advance once using elapsed seconds, apply the effects, then mount, measure and finish the frame. Positive finite steps are capped at 50 ms. The sample uses the default input context for headless ticks.
+3. Call `set_viewport_size` before checking `pending_viewport_settle_wake()`. The first positive finite size establishes the baseline. Later positive-to-positive resizes share the camera debounce, even with unchanged pan and zoom. Deliver zero-delay wakes immediately. For a positive delay, arm one timer for `wake.delay_secs`, replace it when the generation changes and cancel it on `None`. Preserve the original deadline across unrelated paints. Deliver the captured wake even if animation is idle. Handle `ViewportSettleAction::Settled` and repaint when requested so frozen measurements can resume.
+
+```rust
+use jellyflow::*;
+
+fn advance(
+    engine: &mut CanvasEngine,
+    store: &mut GraphStore,
+    dt_secs: f32,
+) -> Option<CanvasEffects> {
+    engine.needs_visual_frame().then(|| {
+        engine.dispatch(
+            store,
+            CanvasInput::Tick { dt_secs },
+            InputContext::default(),
+        )
+    })
+}
+
+fn timer_fired(engine: &mut CanvasEngine, wake: ViewportSettleWake) -> CanvasEffects {
+    engine.on_viewport_settle_timer_elapsed_for(wake.generation)
+}
+```
+
+Paint `FramePlan::exiting_nodes` and `exiting_edges` as non-interactive vector shells. The internal `ExitingScene` reprojects world geometry during camera movement. Only mounted live cards go to the host `NodeRenderer`, so a deleted ID needs no payload lookup or placeholder widget.
+
+### Dense workflows and keyboard navigation
+
+```rust
+use jellyflow::*;
+
+fn workflow() -> CanvasProfile {
+    let mut profile = CanvasProfile::workflow();
+    profile.scene.side_anchor_fan_out = SideAnchorFanOutPolicy::balanced();
+    profile.scene.parallel_edge_spacing = 12.0;
+    profile.scene.edge_crossings = EdgeCrossingPolicy::subtle();
+    profile.scene.offscreen_indicators = OffscreenIndicatorPolicy::standard();
+    profile.bindings.arrow_key_mode = ArrowKeyMode::SpatialOnly;
+    profile.bindings.auto_reveal_keyboard_selection = true;
+    profile
+}
+```
+
+All three scene policies default to off. Enable them independently.
+
+- **Fan-out** helps when several peers share a centered side anchor or nearest-side floating anchor. `SideAnchorFanOutPolicy::balanced()` assigns a slot per peer. `parallel_edge_spacing` separates wires within a parallel group in canvas units. Ports and explicit off-center ratios keep their locations.
+- **Crossings** help distinguish overlapping wires from junctions. `EdgeCrossingPolicy::subtle()` requests 10 px gaps on lower strokes, capped at 256 crossings. Picking follows the continuous route. Leave gaps off when tracing is unnecessary or many visible bounds overlap.
+- **Indicators** help recover distant cards on large boards. `OffscreenIndicatorPolicy::standard()` clusters directions within 48 px and shows up to eight indicators. Use the `Active` variant with `selected_only` for selection recovery.
+
+Choose `ArrowKeyMode::BranchOrSpatial` for tree navigation with spatial fallback on cards outside the branch hierarchy, `SpatialOnly` for a geometric search, or `NudgeSelection` for editing with plain arrows. Spatial search favors short facing-edge gaps inside a 60° cone, then tries the forward half-plane. Shift+Arrow nudges quickly. Alt+Up and Alt+Down invoke `CanvasKeyAction::NavigateUpstream` and `NavigateDownstream`. Use `[` and `]` for `CycleLineagePeer` in reverse and forward order. `auto_reveal_keyboard_selection` brings the destination into view. Show the focus ring when `engine.keyboard_focus_visible()` is true.
+
+For WCAG AAA semantic colors, choose the adapter's `CanvasTheme::high_contrast_light()` or `CanvasTheme::high_contrast_dark()` and pass the palette to `CanvasAppearance::with_theme`. Verify custom card text against its actual background. In GPUI use `node_renderer_mut` and call `ctx.set_accessible_label(title)` on each mount. Use `format_node_item_a11y_label` for mounted items. Blank titles fall back to `Node {id}` and the label includes fold, selection, muted and locked state. Use `format_selection_announcement_for` to count structural and authored edges together. Announce selection changes once per event. Supply localized equivalents where needed.
+
+### Arrange a selection and group it
+
+Plan from a synchronized view. Each successful batch below creates its own undo step. Recompute after each commit so the next operation sees current sizes and stamps. A planner can return `None` when nothing is eligible or needs to change. Size matching respects minimum sizes and axis constraints.
+
+```rust
+use jellyflow::*;
+
+fn apply_plan(
+    store: &mut GraphStore,
+    view: &mut CanvasView,
+    plan: Option<ChangeBatch>,
+) -> Result<(), CommitError> {
+    if let Some(batch) = plan {
+        if let ApplyOutcome::Rejected(error) = store.apply_change_batch(&batch) {
+            return Err(error);
+        }
+        view.sync_graph(store);
+    }
+    Ok(())
+}
+
+fn arrange(
+    store: &mut GraphStore,
+    view: &mut CanvasView,
+    ids: [NodeId; 3],
+) -> Result<Option<NodeId>, Box<dyn std::error::Error>> {
+    let policy = store.policy();
+    view.sync_graph(store);
+    let widths = plan_match_size(
+        store,
+        view,
+        &policy,
+        ids,
+        MatchSizeAxis::Width,
+        MatchSizeTarget::Max,
+    );
+    apply_plan(store, view, widths)?;
+    let top = plan_align_nodes(store, view, &policy, ids, AlignAxis::Top);
+    apply_plan(store, view, top)?;
+    let gaps = plan_distribute_nodes(store, view, &policy, ids, DistributeAxis::Horizontal);
+    apply_plan(store, view, gaps)?;
+    Ok(store.group_into_container(view, ids, [12.0; 4], |plan| {
+        Node::container_frame("group", plan.bounds, ())
+    })?)
+}
+```
+
+`GraphStore::group_into_container` creates the frame and attaches its direct members in one additional undo step. Padding is left, top, right, bottom in canvas units. Use `GraphStore::ungroup_container` to promote direct members and remove the frame in one undo step. Controlled hosts can apply the stamped `plan_ungroup_container` batch instead. Nested descendants retain their immediate parents.
+
+Forward Shift on resize pointer samples. For both corner and edge handles the engine constrains a single proportional scale, including during group resize. Use the presented rectangles for previews and let the engine commit once on release. Independent width and height clamps in the host would distort the aspect ratio.
+
+### Apply an asynchronous SQLite or CRDT delta during a drag
+
+Resolve authorization, replica ordering and conflicts in the host. Send the accepted delta to the thread owning the store. Keep the same store and engine, already synchronized to the preceding revision. The following functions are ready to copy together. The move represents an accepted absolute position for the current document. For a delayed conditional edit, carry the original stamped batch from planning time. Use `with_source_id` and `with_expected_instance_id` to protect against document replacement, and `with_expected_geometry_rev` for a move based on observed geometry.
+
+```rust
+use jellyflow::*;
+
+enum RemoteDelta {
+    Move(NodeId, CanvasPoint),
+    Batch(ChangeBatch),
+}
+
+fn receive(
+    store: &mut GraphStore,
+    engine: &mut CanvasEngine,
+    delta: RemoteDelta,
+) -> Result<Option<CanvasEffects>, Box<dyn std::error::Error>> {
+    let outcome = match delta {
+        RemoteDelta::Move(id, pos) => store.try_remote_transaction_receipt::<StoreError>(|tx| {
+            tx.move_nodes([(id, pos)])?;
+            Ok(())
+        })?,
+        RemoteDelta::Batch(batch) => store.apply_remote_batch(&batch),
+    };
+    match outcome {
+        ApplyOutcome::Applied(receipt) => {
+            Ok(Some(engine.sync_remote_receipt_animated(store, &receipt)))
+        }
+        ApplyOutcome::Noop => Ok(None),
+        ApplyOutcome::Rejected(error) => Err(error.into()),
+        _ => Err("Unknown remote outcome".into()),
+    }
+}
+
+fn replay(store: &mut GraphStore, engine: &mut CanvasEngine, redo: bool) -> String {
+    let outcome = if redo {
+        store.redo_receipt()
+    } else {
+        store.undo_receipt()
+    };
+    match outcome {
+        UndoOutcome::Applied {
+            skipped_conflicted, ..
+        } => {
+            engine.sync(store);
+            format!("Replayed one edit, skipped {skipped_conflicted}")
+        }
+        UndoOutcome::Empty { skipped_conflicted } => {
+            format!("No edits left, skipped {skipped_conflicted}")
+        }
+        UndoOutcome::ReadOnly => "Read-only document".into(),
+        _ => "Unknown history outcome".into(),
+    }
+}
+```
+
+- Call `receive` once per delta, before ordinary observer refreshes or the next pointer event. Process returned `CanvasEffects`, including capture release, events and redraw. `None` means no write. On a genuine `CommitError::StaleRevision` reload or replan against current data. Preserve the original guards until then.
+- `try_remote_transaction_receipt` supports compound updates including `GraphTransaction::add_edge` with a supplied ID. `apply_remote_batch` checks supplied stamps. Both bypass interactive permissions and preserve local undo and redo stacks. Reserve them for trusted input.
+- `sync_remote_receipt_animated` advances valid gesture stamps and animates eligible peers. A disjoint move leaves the dragged node under the pointer. Removing or hiding its target can cancel capture. Use `sync_remote_receipt` for immediate presentation. With adapter-owned engines use `FlowCanvasState::sync_remote_receipt_animated` with source and receipt, or GPUI `FlowCanvas::sync_remote_receipt_animated` with receipt, window and context.
+- Invoke `replay` for a **local** history command after ending the gesture. Refresh the view and display its message. `UndoOutcome::Applied` can skip newer conflicting entries before replaying an older one. `Empty` can also report skips. A surviving field can be restored over a newer remote value. Applications requiring replica-wide undo should coordinate that policy upstream.
+
+### Inspect frame cost on demand
+
+Before reusing spatial indexes, check `CanvasView::is_spatially_synced_with` or `CanvasEngine::is_spatially_synced_with`. A different document, unknown revisions or changed topology or geometry require synchronization. Content-only changes preserve spatial freshness.
+
+Pull `engine.diagnostics()` only when the inspector is open. `CanvasDiagnostics::last_frame` describes the last completed frame, while `needs_tick` on the snapshot breaks down current physical and optical work. Inspect `last_sync_kind`, `cached_routes` and `dirty_edges` when a pan appears to trigger routing. Leave the overlay off and skip polling for zero idle work.
+
+```rust
+use jellyflow::*;
+
+#[test]
+fn diagnostics_are_pull_only() {
+    let engine = CanvasEngine::default();
+    let snapshot: CanvasDiagnostics = engine.diagnostics();
+    assert!(snapshot.last_frame.is_none());
+    assert!(!snapshot.needs_tick.needs_visual_frame());
+    assert!(DebugOverlayOptions::hud().is_active());
+    assert!(DebugOverlayOptions::all().is_active());
+    assert!(!DebugOverlayOptions::Off.is_active());
+    assert_eq!(snapshot, engine.diagnostics());
+}
+```
+
+Pass `DebugOverlayOptions::hud()` for counters, `DebugOverlayOptions::all()` for geometry and hit regions, or `DebugOverlayOptions::Off` to disable the pass. Use `canvas.set_debug_overlay(options)` on egui's `FlowCanvasState` and `canvas.set_debug_overlay(options, cx)` on GPUI's `FlowCanvas`. For a custom adapter, call `CanvasEngine::build_debug_overlay_scene` after registering host hits. Supply the measured label rectangles and paint the resulting `DebugOverlayScene` without layout or hit targets. The `egui-studio` playground reserves Alt+L or F12 for the bottom-bar **Lab** drawer and Shift+F12 for the HUD. These shortcuts belong to the example host.
 
 ---
 
@@ -424,7 +633,7 @@ let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
 | Call animated `sync_fold_compaction(..., true)` before `animate_layout_from_rect_snapshot(&before)` | Call `jellyflow_mindmap::sync_and_animate_from_snapshot(..., &before, preserve_measured_roots)` |
 | Forget to call `end_peek_reveal_compacted` when outline hover returns to `None` | Cancel peek whenever `hovered` leaves all outline rows (and guard peek during drags/text selection) |
 | Mutate graph/fold/camera state after `FlowCanvasState::show` without discarding/repainting (`egui`) | End the canvas block with `canvas.sync_host_mutations(ctx, &store, reason)` |
-| Hardcode `EdgeAnchor::side(...)` on mindmap cross-link handles | Keep default `NodeConnectAnchorMode::AutoByKind` (`Floating(NearestSide)` for `Reference`) and let users drag `BendHandle` to arch curves |
+| Hardcode `EdgeAnchor::side(...)` on mindmap cross-link handles | Keep default `NodeConnectAnchorMode::AutoByKind` (`Floating(NearestSide)` for `Reference`) and let users drag the bend handle to arch curves |
 | Stack `with_endpoint_backoff(2., 6.)` on `Bar` / `CircleOpen` markers | Leave backoff at `0.0`; core `MarkerMetrics` and analytic endpoint tangents align `Bar` at `0.00°` |
 | Switch mindmap layout to `Radial` or `IndentOutline` without updating `profile.drop.orientation` | Call `engine.set_branch_layout_mode(mode)` (or `policy.sync_profile(&mut profile)`) and `theme.resolve_node_style_in_layout(..., Some(active_layout))` |
 | Re-implement timeline tick width / divider interpolation from raw node positions | Call `TimelineGeometry::{coord_for_time, time_for_coord, divider_before_time}` |
@@ -440,7 +649,7 @@ let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
 | --- | --- |
 | Unit variant `EdgeRoute::Polyline` | Struct variant `EdgeRoute::Polyline { border_radius }`; use `EdgeRoute::polyline()` or `EdgeRoute::polyline_rounded(radius)` (zero-radius JSON `{"kind":"polyline"}` stays unchanged) |
 | `DropIntent::AttachToEdge { edge, label_slot, position }` | Now includes `progress: f32` (exact arc-length curve projection in `[0.0, 1.0]`); match with `..` or read `progress` directly |
-| `capture_layout_snapshot` returning `FxHashMap<NodeId, CanvasPoint>` & raw `LayoutRectSnapshot` literals | Returns document-bound `LayoutSnapshot` (construct via `LayoutSnapshot::new(positions, sizes).with_document_key(doc_key)` / read `.positions()`); cross-document snapshots are ignored cleanly |
+| `capture_layout_snapshot` returning `FxHashMap<NodeId, CanvasPoint>` & raw `LayoutRectSnapshot` literals | Returns document-bound `LayoutSnapshot` (construct via `LayoutSnapshot::new(positions, sizes).with_document_key(doc_key)` / read `.positions`); cross-document snapshots are ignored cleanly |
 | `CanvasProfile::mindmap()` showing 4 connect dots on every hovered branch | Defaults to `NodeConnectHandleRolePolicy::AvoidBranchAxes` + `NodeConnectHandleVisibility::NearestSideOnHover`; set `AllNodes` / `HoveredOrSelected` on `profile.connection` to restore legacy 4-dot behavior |
 | Persisting Shoal routes with `LayoutApplyOptions::with_edge_routes(true)` + manual corner resampling | Keep semantic `EdgeRoute::smooth_step()` in the document, apply `LayoutApplyOptions::geometry()`, and call `set_derived_edge_routes(&store, result.to_derived_edge_routes(14.0))` |
 | Rebuilding full `CanvasProfile` on safe-insets / bindings / snap changes | Call non-destructive setters (`set_safe_insets`, `set_input_bindings`, `set_grid_snap`, `set_alignment_snap`, `set_show_bend_handles`) |

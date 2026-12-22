@@ -14,7 +14,7 @@ use super::{
 
 const EDGE_LABEL_OVERSCAN_PX: f32 = 160.0;
 
-fn edge_label_view_rect(size: ViewSize) -> ViewRect {
+pub(super) fn edge_label_view_rect(size: ViewSize) -> ViewRect {
     let pad = EDGE_LABEL_OVERSCAN_PX;
     ViewRect::new(
         ViewPoint::new(-pad, -pad),
@@ -23,34 +23,6 @@ fn edge_label_view_rect(size: ViewSize) -> ViewRect {
 }
 
 impl CanvasView {
-    pub(super) fn offscreen_label_edges<S: GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-        presentation: &InteractionPresentation,
-        options: RenderLayoutOptions,
-        visible: &[crate::EdgeId],
-    ) -> Vec<crate::EdgeId> {
-        let Some(bounds) = options
-            .viewport_size
-            .is_positive_finite()
-            .then(|| edge_label_view_rect(options.viewport_size).to_canvas_rect(self.viewport))
-            .flatten()
-        else {
-            return Vec::new();
-        };
-        let reconnecting = super::reconnecting_edge(presentation);
-        let mut edges = self.indexed_edge_ids(bounds);
-        edges.retain(|&edge| {
-            Some(edge) != reconnecting
-                && visible.binary_search(&edge).is_err()
-                && (self.has_label_slot(edge, 0, options.include_unlabeled_edge_labels)
-                    || self.has_label_slot(edge, 1, false))
-        });
-        self.resolve_dirty_edge_ids(source, edges.iter().copied());
-        edges.sort_unstable();
-        edges
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fill_edge_chrome<S: GraphSource + ?Sized>(
         &self,
@@ -92,7 +64,7 @@ impl CanvasView {
             let route = match live {
                 Some(map) => map
                     .get(&edge)
-                    .map_or_else(|| self.edge_route(edge), Option::as_ref)
+                    .map_or_else(|| self.edge_route(edge), Option::as_deref)
                     .map(Cow::Borrowed),
                 None => self.scene_edge_route(source, &facts, presentation),
             };

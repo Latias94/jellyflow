@@ -39,23 +39,42 @@ jobs:
   warm:
     name: warm-cache (${{ matrix.slot }} / ${{ matrix.label }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 50
+    timeout-minutes: 35
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
         include:
           - label: linux
             os: ubuntu-latest
-            slot: native
-          - label: macos
-            os: macos-latest
-            slot: native
-          - label: windows
-            os: windows-latest
-            slot: native
+            slot: workspace
+          - label: linux
+            os: ubuntu-latest
+            slot: gpui-kit
+          - label: linux
+            os: ubuntu-latest
+            slot: examples
           - label: linux
             os: ubuntu-latest
             slot: wasm
+          - label: windows
+            os: windows-latest
+            slot: workspace
+          - label: windows
+            os: windows-latest
+            slot: gpui-kit
+          - label: windows
+            os: windows-latest
+            slot: examples
+          - label: macos
+            os: macos-latest
+            slot: workspace
+          - label: macos
+            os: macos-latest
+            slot: gpui-kit
+          - label: macos
+            os: macos-latest
+            slot: examples
 
     steps:
       - uses: actions/checkout@v6
@@ -97,33 +116,32 @@ jobs:
           restore-keys: ${{ steps.cache_keys.outputs.restore_keys }}
 
       - name: Install nextest
-        if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'native'
+        if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot != 'wasm'
         uses: taiki-e/install-action@nextest
 
       - name: Setup Linux system dependencies and lld
-        if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.label == 'linux' && matrix.slot == 'native'
+        if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.label == 'linux' && matrix.slot != 'wasm'
         uses: ./.github/actions/setup-linux-deps
 
-      # Warm REAL test + clippy dependency codegen (.rlib & .rmeta) into the shared CARGO_TARGET_DIR.
-      - name: Warm native workspace & GPUI Kit test dependencies
-        if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'native'
+      - name: Warm workspace dependencies
+        if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'workspace'
         run: |
           cargo nextest run --workspace --all-features --locked --no-run --cargo-quiet
-          cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked --no-run --cargo-quiet
-          cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked --no-run --cargo-quiet
           cargo nextest run -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --no-default-features --locked --no-run --cargo-quiet
-
-      - name: Warm workspace clippy and bench dependencies
-        if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'native'
-        run: |
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-          cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings
-          cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
           cargo clippy -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --all-targets --no-default-features --locked -- -D warnings
           cargo bench -p jellyflow --no-run --locked
 
-      - name: Warm showcase example dependencies (shared CARGO_TARGET_DIR)
-        if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'native'
+      - name: Warm gpui-kit dependencies
+        if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'gpui-kit'
+        run: |
+          cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked --no-run --cargo-quiet
+          cargo nextest run --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked --no-run --cargo-quiet
+          cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings
+          cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
+
+      - name: Warm showcase example dependencies
+        if: steps.cache_lookup.outputs.cache-hit != 'true' && matrix.slot == 'examples'
         run: |
           cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --locked -- -D warnings
           cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
@@ -132,7 +150,7 @@ jobs:
           cargo clippy --manifest-path examples/shader-graph/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
           cargo nextest run --config-file .config/nextest.toml --manifest-path examples/shader-graph/Cargo.toml --locked --no-run --cargo-quiet
           cargo clippy --manifest-path examples/egui-studio/Cargo.toml --all-targets --locked -- -D warnings
-          cargo nextest run --manifest-path examples/egui-studio/Cargo.toml --locked --no-run --cargo-quiet
+          cargo nextest run --config-file .config/nextest.toml --manifest-path examples/egui-studio/Cargo.toml --locked --no-run --cargo-quiet
           cargo clippy --manifest-path examples/gpui-minimal/Cargo.toml --all-targets --locked -- -D warnings
           cargo nextest run --config-file .config/nextest.toml --manifest-path examples/gpui-minimal/Cargo.toml --locked --no-run --cargo-quiet
 

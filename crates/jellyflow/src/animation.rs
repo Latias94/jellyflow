@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::geometry::{CanvasPoint, CanvasSize};
 use crate::ids::NodeId;
@@ -21,6 +21,7 @@ const MAX_SPRING_DURATION_SECS: f64 = 2.0;
 pub struct LayoutSnapshot {
     pub positions: FxHashMap<NodeId, CanvasPoint>,
     pub sizes: FxHashMap<NodeId, CanvasSize>,
+    pub collapsed_containers: FxHashSet<NodeId>,
     document_key: Option<crate::DocumentKey>,
 }
 
@@ -32,6 +33,7 @@ impl LayoutSnapshot {
         Self {
             positions,
             sizes,
+            collapsed_containers: Default::default(),
             document_key: None,
         }
     }
@@ -96,6 +98,12 @@ pub enum LayoutMotionCurve {
     EaseOutCubic,
 }
 
+impl LayoutMotionCurve {
+    pub(crate) fn is_instant(self) -> bool {
+        matches!(self, Self::Spring { response_secs, damping_ratio } if !(response_secs.is_finite() && response_secs > 0.0 && damping_ratio.is_finite() && damping_ratio > 0.0))
+    }
+}
+
 impl Default for LayoutMotionCurve {
     fn default() -> Self {
         Self::Spring {
@@ -111,10 +119,12 @@ pub enum AnimationSource {
     #[default]
     Layout,
     DragPreview,
+    DropSettle,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Motion {
+    top_left_anchored: bool,
     source: AnimationSource,
     curve: LayoutMotionCurve,
     start: [f64; 2],
@@ -167,9 +177,9 @@ impl Motion {
                 if self.elapsed >= MAX_SPRING_DURATION_SECS {
                     return false;
                 }
-                let omega = std::f64::consts::TAU / f64::from(response_secs.max(0.02));
-                let damping = f64::from(damping_ratio.max(if size { 1.0 } else { 0.25 }));
-                let response = SpringResponse::new(dt, omega, damping);
+                let omega = std::f64::consts::TAU / f64::from(response_secs.clamp(0.01, 5.0));
+                let damping = f64::from(damping_ratio.clamp(0.15, 4.0));
+                let response = crate::motion::DampedSpringResponse::spring(dt, omega, damping);
                 for i in 0..2 {
                     let previous = self.current[i];
                     let target = self.target[i];
@@ -193,48 +203,6 @@ impl Motion {
                 !self.settled(size)
             }
         }
-    }
-}
-
-/// State transition matrix for a damped oscillator, evaluated once per two-axis step.
-struct SpringResponse {
-    position: f64,
-    momentum: f64,
-    d_position: f64,
-    d_momentum: f64,
-}
-
-impl SpringResponse {
-    fn new(t: f64, omega: f64, damping: f64) -> Self {
-        // Exact solution of x'' + 2*a*x' + omega²*x = 0, including over-damping
-        // without multiplying a growing hyperbolic function by a vanishing exponential.
-        let a = omega * damping;
-        let b = omega * (1.0 - damping * damping).abs().sqrt();
-        let (c, s) = if damping > 1.0 {
-            let slow = (-omega * omega * t / (a + b)).exp();
-            let fast = (-(a + b) * t).exp();
-            ((slow + fast) * 0.5, (slow - fast) / (2.0 * b))
-        } else {
-            let decay = (-a * t).exp();
-            if damping == 1.0 {
-                (decay, t * decay)
-            } else {
-                (decay * (b * t).cos(), decay * (b * t).sin() / b)
-            }
-        };
-        Self {
-            position: c + a * s,
-            momentum: s,
-            d_position: -omega * omega * s,
-            d_momentum: c - a * s,
-        }
-    }
-
-    fn sample(&self, error: f64, velocity: f64) -> (f64, f64) {
-        (
-            self.position * error + self.momentum * velocity,
-            self.d_position * error + self.d_momentum * velocity,
-        )
     }
 }
 
@@ -364,8 +332,14 @@ impl LayoutAnimator {
     ) -> LayoutSnapshot {
         let mut positions = FxHashMap::default();
         let mut sizes = FxHashMap::default();
+        let mut collapsed_containers = FxHashSet::default();
         source.for_each_node(&mut |node| {
             positions.insert(node.id, self.visual_pos(node.id, node.pos));
+            if view.map_or(node.container_collapsed, |v| {
+                v.is_container_collapsed(node.id)
+            }) {
+                collapsed_containers.insert(node.id);
+            }
             if let Some(sz) = view
                 .and_then(|v| v.node_rect(source, node.id).map(|rect| rect.size))
                 .or_else(|| node.sizing.explicit_size())
@@ -376,6 +350,7 @@ impl LayoutAnimator {
         LayoutSnapshot {
             positions,
             sizes,
+            collapsed_containers,
             document_key: Some(source.document_key()),
         }
     }
@@ -469,7 +444,80 @@ impl LayoutAnimator {
             self.active.remove(&node);
             return false;
         }
-        self.retarget(node, [from.x, from.y], [to.x, to.y], source, false)
+        self.retarget(
+            node,
+            [from.x, from.y],
+            [to.x, to.y],
+            source,
+            false,
+            self.curve,
+        )
+    }
+
+    pub(crate) fn animate_drop(
+        &mut self,
+        node: NodeId,
+        from: CanvasPoint,
+        to: CanvasPoint,
+        curve: LayoutMotionCurve,
+    ) {
+        self.active.remove(&node);
+        if from.is_finite() && to.is_finite() {
+            self.retarget(
+                node,
+                [from.x, from.y],
+                [to.x, to.y],
+                AnimationSource::DropSettle,
+                false,
+                curve,
+            );
+        }
+    }
+
+    pub(crate) fn drop_position(&self, node: NodeId) -> Option<CanvasPoint> {
+        self.active
+            .get(&node)
+            .filter(|m| m.source == AnimationSource::DropSettle)
+            .map(Motion::position)
+    }
+
+    /// The position channel tracks the expanded anchor throughout a fold. Both directions
+    /// resolve size against the same top-left, including the first frame of a reversal.
+    pub(crate) fn animate_fold_size(
+        &mut self,
+        id: NodeId,
+        from: CanvasSize,
+        to: CanvasSize,
+        curve: LayoutMotionCurve,
+    ) -> bool {
+        let curve = match curve {
+            LayoutMotionCurve::Spring {
+                response_secs,
+                damping_ratio,
+            } if damping_ratio.is_finite() && damping_ratio > 0.0 => LayoutMotionCurve::Spring {
+                response_secs,
+                damping_ratio: damping_ratio.max(1.0),
+            },
+            _ => curve,
+        };
+        let active = self.retarget(
+            id,
+            [from.width, from.height],
+            [to.width, to.height],
+            AnimationSource::Layout,
+            true,
+            curve,
+        );
+        if let Some(motion) = self.active_sizes.get_mut(&id) {
+            motion.top_left_anchored = true;
+        }
+        active
+    }
+
+    pub(crate) fn folding(&self, node: NodeId) -> bool {
+        self.active_sizes
+            .get(&node)
+            .is_some_and(|motion| motion.top_left_anchored)
     }
 
     pub fn animate_size(&mut self, node: NodeId, from: CanvasSize, to: CanvasSize) -> bool {
@@ -493,6 +541,7 @@ impl LayoutAnimator {
             [to.width, to.height],
             source,
             true,
+            self.curve,
         )
     }
 
@@ -503,29 +552,35 @@ impl LayoutAnimator {
         to: [f32; 2],
         source: AnimationSource,
         size: bool,
+        curve: LayoutMotionCurve,
     ) -> bool {
         let motions = if size {
             &mut self.active_sizes
         } else {
             &mut self.active
         };
-        if self.reduce_motion || !self.duration_secs.is_finite() || self.duration_secs <= 0.0 {
+        if self.reduce_motion
+            || !self.duration_secs.is_finite()
+            || self.duration_secs <= 0.0
+            || curve.is_instant()
+        {
             motions.remove(&node);
             return false;
         }
         let target = to.map(f64::from);
         let previous = motions.get(&node);
         // Repeated layout passes can submit the same goal on every frame.
-        if matches!(self.curve, LayoutMotionCurve::Spring { .. })
+        if matches!(curve, LayoutMotionCurve::Spring { .. })
             && previous
-                .is_some_and(|m| m.source == source && m.curve == self.curve && m.target == target)
+                .is_some_and(|m| m.source == source && m.curve == curve && m.target == target)
         {
             return true;
         }
         let start = previous.map_or(from.map(f64::from), |m| m.current);
         let motion = Motion {
+            top_left_anchored: false,
             source,
-            curve: self.curve,
+            curve,
             start,
             target,
             current: start,
@@ -533,7 +588,7 @@ impl LayoutAnimator {
             elapsed: 0.0,
             duration: f64::from(self.duration_secs),
         };
-        let skip = match self.curve {
+        let skip = match curve {
             LayoutMotionCurve::Spring { .. } => motion.settled(size),
             LayoutMotionCurve::EaseOutCubic => {
                 let dx = (start[0] - target[0]).abs();

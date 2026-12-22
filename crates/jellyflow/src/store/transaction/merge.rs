@@ -16,7 +16,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         target: NodeId,
         options: MergeTopologyOptions,
     ) -> Result<MergeTopologyReport, StoreError> {
-        if self.store.policy.is_read_only() {
+        if !self.remote && self.store.policy.is_read_only() {
             return Err(StoreError::ReadOnly);
         }
         let node = self
@@ -26,7 +26,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         if !self.store.graph.nodes.contains_key(&target) {
             return Err(StoreError::MissingNode(target));
         }
-        if !self.store.policy.node_deletable(&node) {
+        if !self.remote && !self.store.policy.node_deletable(&node) {
             return Err(StoreError::NotDeletable(source));
         }
         if self.store.branch_has_ancestor(target, source) {
@@ -89,7 +89,8 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         // A contraction can close a longer path even when no self-loop survives.
         // Validate the final adjacency, excluding edges removed by this merge.
         let policy = &self.store.policy;
-        if !policy.allow_cycles
+        if !self.remote
+            && !policy.allow_cycles
             && report.retargeted_edges.iter().any(|&id| {
                 let edge = &self.store.graph.edges[&id];
                 crate::policy::edge_participates_in_cycle_check(edge.kind, policy)

@@ -73,7 +73,7 @@ pub(crate) fn run(input: &PreparedInput, work: &mut WorkBudget) -> Result<Placem
         _ => LayoutError::AlgorithmFailed(error.to_string()),
     })?;
 
-    let mut nodes = Centers::with_capacity(input.nodes.len());
+    let mut nodes = Centers::with_capacity_and_hasher(input.nodes.len(), Default::default());
     for (id, key) in &node_keys {
         let label = projected
             .node(key)

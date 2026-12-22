@@ -85,6 +85,8 @@ pub fn key_sample_from_event(event: &Event) -> Option<KeySample> {
         Key::ArrowLeft => LogicalKey::ArrowLeft,
         Key::ArrowRight => LogicalKey::ArrowRight,
         Key::Space => LogicalKey::Space,
+        Key::OpenBracket => LogicalKey::Char('['),
+        Key::CloseBracket => LogicalKey::Char(']'),
         Key::A => LogicalKey::Char('a'),
         Key::X => LogicalKey::Char('x'),
         Key::C => LogicalKey::Char('c'),
@@ -274,6 +276,18 @@ struct WheelGesture {
 }
 
 impl WheelGesture {
+    fn smoothed_sample(self, projection: Projection, pos: Pos2, delta: egui::Vec2) -> WheelSample {
+        WheelSample::new(
+            projection.local(pos),
+            ViewDelta::new(delta.x, delta.y),
+            self.modifiers,
+            projection.size(),
+        )
+        .with_source(self.source)
+        .with_phase(self.phase)
+        .with_pre_smoothed(true)
+    }
+
     fn from_event(event: &Event) -> Option<Self> {
         let Event::MouseWheel {
             unit,
@@ -354,7 +368,7 @@ pub(crate) struct FrameInputEffects {
     pub events: Vec<CanvasEvent>,
     pub changed: bool,
     pub drop_handled: bool,
-    pub viewport_debounced: bool,
+    pub viewport_settled: Option<jellyflow::ViewportSettled>,
     pub cursor: Option<CursorHint>,
     pub external_release: Option<(ExternalDragPayload, CanvasPoint)>,
     pub hover_pos: Option<Pos2>,
@@ -517,7 +531,7 @@ impl NativeInput {
             projection,
             effects: FrameInputEffects::default(),
         };
-        let was_ticking = frame.engine.needs_tick();
+        let was_visual = frame.engine.needs_visual_frame();
         let (now, events, focused, hover_pos, pointer, mods, scroll, zoom, touch, any_touches) =
             ctx.input(|i| {
                 (
@@ -737,16 +751,9 @@ impl NativeInput {
             };
             ctx.memory_mut(|mem| mem.set_focus_lock_filter(response.id, filter));
         }
-        if frame.engine.needs_tick() && dt > 0.0 {
-            // A transition has a destination. Inertial panning keeps moving after its
-            // gesture ends. Let newly started camera-only motion wait for the next repaint.
-            let camera_started = !was_ticking
-                && !frame.engine.is_layout_animating()
-                && (frame.engine.viewport_destination() != frame.engine.viewport()
-                    || (frame.engine.is_viewport_moving() && !frame.engine.has_active_gesture()));
-            if !camera_started {
-                frame.send(CanvasInput::Tick { dt_secs: dt }, InputContext::default());
-            }
+        // Elapsed idle time predates any motion started by this batch of events.
+        if was_visual && frame.engine.needs_visual_frame() && dt > 0.0 {
+            frame.send(CanvasInput::Tick { dt_secs: dt }, InputContext::default());
         }
         frame.effects.suppress_text |= self.suppress_text;
         if frame.engine.captured_button().is_none() {
@@ -1228,14 +1235,7 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
         wheel: WheelGesture,
         context: InputContext,
     ) -> bool {
-        let sample = WheelSample::new(
-            self.projection.local(pos),
-            ViewDelta::new(delta.x, delta.y),
-            wheel.modifiers,
-            self.projection.size(),
-        )
-        .with_source(wheel.source)
-        .with_phase(wheel.phase);
+        let sample = wheel.smoothed_sample(self.projection, pos, delta);
         self.send(CanvasInput::Wheel(sample), context)
     }
 
@@ -1339,11 +1339,10 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
             }
             self.effects.paste_requests.push(request);
         }
-        self.collect_with_debounce(effects, false);
+        self.collect_effects(effects);
     }
 
     fn send(&mut self, input: CanvasInput, context: InputContext) -> bool {
-        let debounce = matches!(input, CanvasInput::Wheel(_) | CanvasInput::Pinch(_));
         let effects = self.engine.dispatch_with_handlers(
             self.target,
             input,
@@ -1399,11 +1398,11 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
             },
         );
         let consumed = effects.consumed;
-        self.collect_with_debounce(effects, debounce);
+        self.collect_effects(effects);
         consumed
     }
 
-    fn collect_with_debounce(&mut self, effects: jellyflow::CanvasEffects, debounce: bool) {
+    fn collect_effects(&mut self, effects: jellyflow::CanvasEffects) {
         let ctx = &self.response.ctx;
         if effects.focus == FocusEffect::RequestCanvas {
             self.response.request_focus();
@@ -1422,13 +1421,8 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
             let key = selection_key(ctx);
             ctx.data_mut(|data| data.remove::<Id>(key));
         }
-        if debounce
-            && effects
-                .events
-                .iter()
-                .any(|event| matches!(event, CanvasEvent::ViewportChanged { .. }))
-        {
-            self.effects.viewport_debounced = true;
+        if let jellyflow::ViewportSettleAction::Settled(snapshot) = effects.viewport_settle {
+            self.effects.viewport_settled = Some(snapshot);
         }
         self.effects.suppress_text |= effects.suppress_text_selection;
         self.effects.cursor = Some(effects.cursor);
@@ -1474,7 +1468,16 @@ mod tests {
             (TouchPhase::End, GesturePhase::End),
             (TouchPhase::Cancel, GesturePhase::End),
         ] {
-            assert_eq!(sample(Point, Momentum, phase).phase, expected);
+            let gesture = sample(Point, Momentum, phase);
+            assert_eq!(gesture.phase, expected);
+            let projection = Projection {
+                rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(600., 400.)),
+                viewport: ViewportTransform::default(),
+            };
+            let wheel = gesture.smoothed_sample(projection, Pos2::ZERO, egui::vec2(1.5, 2.));
+            assert!(wheel.pre_smoothed);
+            assert_eq!(wheel.delta_px, ViewDelta::new(1.5, 2.));
+            assert_eq!(wheel.phase, expected);
         }
         assert_eq!(
             sample(Point, Trackpad, TouchPhase::Move).phase,

@@ -69,18 +69,14 @@ pub(super) fn expanded_containers<S: GraphSource + ?Sized>(
         }
         expanding.insert(id);
         let mut child = id;
-        while let Some(frame) = source.node(parent).filter(|n| {
-            n.is_container
-                && !view.is_container_collapsed(parent)
-                && policy.node_draggable(n)
-                && policy.node_resizable(n)
-        }) {
+        while crate::store::container_is_growable(source, view, &policy, parent) {
             if parents.contains_key(&child) || base_rect(parent).is_none() {
                 break;
             }
             parents.insert(child, parent);
             child = parent;
-            let Some(next) = owner(child, frame.container) else {
+            let Some(next) = owner(child, source.node(parent).and_then(|frame| frame.container))
+            else {
                 break;
             };
             parent = next;

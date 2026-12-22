@@ -1,0 +1,532 @@
+//! Paint-only transitions. Semantic state remains authoritative at both endpoints.
+use super::CanvasEngine;
+use crate::{
+    CanvasView, ExitGhostPolicy, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem, FramePlan,
+    GraphSource, NodeEmphasis, NodeId, NodeLayoutItem, OpticalMotionPolicy, ViewEdgeId,
+    exp_decay_factor,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Channel {
+    Hover(NodeId),
+    Handles(NodeId),
+    Lift(NodeId),
+    Dim(NodeId),
+    EdgeHover(ViewEdgeId),
+    EdgeDim(ViewEdgeId),
+    Drop,
+}
+
+impl Channel {
+    fn tau(self, policy: OpticalMotionPolicy) -> f32 {
+        match self {
+            Self::Hover(_) | Self::Handles(_) | Self::EdgeHover(_) => policy.hover_tau_secs,
+            Self::Dim(_) | Self::EdgeDim(_) => policy.emphasis_tau_secs,
+            Self::Lift(_) => policy.drag_lift_tau_secs,
+            Self::Drop => policy.drop_preview_tau_secs,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Fade {
+    value: f32,
+    target: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct OpticalTracker {
+    policy: OpticalMotionPolicy,
+    channels: FxHashMap<Channel, Fade>,
+    hover: Option<NodeId>,
+    edge: Option<ViewEdgeId>,
+    handles: Option<NodeId>,
+    dragged: FxHashSet<NodeId>,
+    dropping: bool,
+    emphasis_active: bool,
+    // set_emphasis_mode has no GraphSource. Resolve the graph-dependent reach
+    // at the next sync, including when a tick arrives before the next mount.
+    pub(super) emphasis_pending: bool,
+}
+
+impl OpticalTracker {
+    pub(super) fn active(&self) -> bool {
+        self.emphasis_pending || !self.channels.is_empty()
+    }
+
+    pub(super) fn configure(&mut self, policy: OpticalMotionPolicy) {
+        self.policy = policy;
+        if !self.can_dim() {
+            self.emphasis_pending = false;
+        }
+        let mut budget = policy.max_active_channels;
+        self.channels.retain(|key, _| {
+            let tau = key.tau(policy);
+            if budget == 0 || !tau.is_finite() || tau <= 0.0 {
+                return false;
+            }
+            budget -= 1;
+            true
+        });
+    }
+
+    fn can_dim(&self) -> bool {
+        self.policy.max_active_channels > 0
+            && self.policy.emphasis_tau_secs.is_finite()
+            && self.policy.emphasis_tau_secs > 0.0
+    }
+
+    fn change(&mut self, key: Channel, target: bool) {
+        let tau = key.tau(self.policy);
+        let value = self
+            .channels
+            .remove(&key)
+            .map_or(f32::from(!target), |f| f.value);
+        if tau.is_finite()
+            && tau > 0.0
+            && self.channels.len() < self.policy.max_active_channels
+            && value != f32::from(target)
+        {
+            self.channels.insert(key, Fade { value, target });
+        }
+    }
+
+    fn switch<T: Copy + Eq>(&mut self, old: Option<T>, new: Option<T>, key: fn(T) -> Channel) {
+        if old != new {
+            if let Some(id) = old {
+                self.change(key(id), false);
+            }
+            if let Some(id) = new {
+                self.change(key(id), true);
+            }
+        }
+    }
+
+    fn value(&self, key: Channel, target: bool) -> f32 {
+        self.channels
+            .get(&key)
+            .map_or(f32::from(target), |fade| fade.value)
+    }
+
+    pub(super) fn advance(&mut self, dt: f32) -> bool {
+        if !self.active() {
+            return false;
+        }
+        self.channels.retain(|key, fade| {
+            let target = f32::from(fade.target);
+            fade.value += (target - fade.value) * exp_decay_factor(dt, key.tau(self.policy));
+            (target - fade.value).abs() > 0.001
+        });
+        true
+    }
+
+    pub(super) fn prune<S: GraphSource + ?Sized>(&mut self, view: &CanvasView, source: &S) {
+        self.channels.retain(|key, _| match *key {
+            Channel::Hover(id) | Channel::Handles(id) | Channel::Lift(id) | Channel::Dim(id) => {
+                view.is_node_effectively_visible(id)
+            }
+            Channel::EdgeHover(id) | Channel::EdgeDim(id) => edge_visible(view, source, id),
+            Channel::Drop => true,
+        });
+        self.handles = self
+            .handles
+            .filter(|&id| view.is_node_effectively_visible(id));
+    }
+
+    pub(super) fn set_handles(&mut self, handles: Option<NodeId>) {
+        self.switch(self.handles, handles, Channel::Handles);
+        self.handles = handles;
+    }
+
+    pub(super) fn paint_node(&self, node: &mut NodeLayoutItem) {
+        let id = node.id;
+        node.hover_progress = self.value(Channel::Hover(id), node.hovered);
+        node.emphasis_dim = self.value(Channel::Dim(id), node.emphasis == NodeEmphasis::Dimmed);
+        node.drag_elevation = self.value(Channel::Lift(id), self.dragged.contains(&id));
+        node.hover_handle_progress = self.value(Channel::Handles(id), self.handles == Some(id));
+    }
+}
+
+fn edge_visible<S: GraphSource + ?Sized>(view: &CanvasView, source: &S, edge: ViewEdgeId) -> bool {
+    match edge {
+        ViewEdgeId::Authored(id) => source
+            .edge(id)
+            .is_some_and(|e| !e.hidden && view.resolve_effective_edge_endpoints(&e).is_some()),
+        ViewEdgeId::Structural(child) => view.structural_route(child).is_some(),
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Ghost {
+    Node(ExitingNodeItem),
+    Edge(ExitingEdgeItem),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PaintedNode {
+    id: NodeId,
+    is_container: bool,
+    dimmed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PaintedEdge {
+    id: ViewEdgeId,
+    source: NodeId,
+    target: NodeId,
+    dimmed: bool,
+}
+
+/// Keep only the identities of mounted cards and route references from the last paint.
+/// Cached paths are copied only at a projection boundary, before the view invalidates them.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ExitingScene {
+    policy: ExitGhostPolicy,
+    nodes: Vec<PaintedNode>,
+    edges: Vec<crate::EdgePaintItem>,
+    emphasis_edges: Vec<PaintedEdge>,
+    ghosts: VecDeque<Ghost>,
+}
+
+impl ExitingScene {
+    pub(super) fn clear_ghosts(&mut self) {
+        self.ghosts.clear();
+    }
+
+    pub(super) fn active(&self) -> bool {
+        !self.ghosts.is_empty()
+    }
+
+    pub(super) fn configure(&mut self, policy: ExitGhostPolicy) {
+        self.policy = policy;
+        if !self.enabled() {
+            self.ghosts.clear();
+            self.edges.clear();
+        }
+        while self.ghosts.len() > policy.max_ghosts {
+            self.ghosts.pop_front();
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.policy.enabled
+            && self.policy.duration_secs.is_finite()
+            && self.policy.duration_secs > 0.0
+            && self.policy.max_ghosts > 0
+    }
+
+    pub(super) fn advance(&mut self, dt: f32) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let step = dt / self.policy.duration_secs;
+        let scale = self.policy.scale_target;
+        self.ghosts.retain_mut(|ghost| match ghost {
+            Ghost::Node(node) => {
+                node.opacity = (node.opacity - step).max(0.0);
+                if scale.is_finite() {
+                    node.scale = 1.0 - (1.0 - scale.clamp(0.0, 1.0)) * (1.0 - node.opacity);
+                }
+                node.opacity > 0.0
+            }
+            Ghost::Edge(edge) => {
+                edge.opacity = (edge.opacity - step).max(0.0);
+                edge.opacity > 0.0
+            }
+        });
+        true
+    }
+
+    fn project(&self, frame: &mut FramePlan) {
+        for ghost in &self.ghosts {
+            match ghost {
+                Ghost::Node(node) => {
+                    if let Some(rect) = crate::scene::project_rect(frame.viewport, node.canvas_rect)
+                    {
+                        frame.exiting_nodes.push(ExitingNodeItem {
+                            screen_top_left: rect.origin,
+                            screen_size: rect.size,
+                            ..*node
+                        });
+                    }
+                }
+                Ghost::Edge(edge) => frame.exiting_edges.push(edge.clone()),
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Snapshot(Vec<Ghost>);
+
+impl CanvasEngine {
+    pub(super) fn refresh_optical(&mut self) {
+        let tracker = &mut self.optical;
+        let (node, edge) = self.controller.optical_hover();
+        tracker.switch(tracker.hover, node, Channel::Hover);
+        tracker.switch(tracker.edge, edge, Channel::EdgeHover);
+        if tracker.hover != node
+            && tracker.handles == tracker.hover
+            && node.is_none()
+            && self.view.selection.nodes.len() != 1
+        {
+            tracker.set_handles(None);
+        }
+        tracker.hover = node;
+        tracker.edge = edge;
+        let dropping = self.controller.active_drop().is_some();
+        if dropping != tracker.dropping {
+            tracker.change(Channel::Drop, dropping);
+            tracker.dropping = dropping;
+        }
+        let mut released = Vec::new();
+        tracker.dragged.retain(|&id| {
+            if self.controller.drag_delta_for(id).is_some()
+                && self.view.is_node_effectively_visible(id)
+            {
+                return true;
+            }
+            released.push(id);
+            false
+        });
+        for id in released {
+            tracker.change(Channel::Lift(id), false);
+        }
+        for id in self.controller.visual_node_ids() {
+            if self.controller.drag_delta_for(id).is_some()
+                && self.view.is_node_effectively_visible(id)
+                && tracker.dragged.insert(id)
+            {
+                tracker.change(Channel::Lift(id), true);
+            }
+        }
+    }
+
+    pub(super) fn paint_visuals(&mut self, frame: &mut FramePlan) {
+        let tracker = &mut self.optical;
+        let handles = frame
+            .connect_handles
+            .first()
+            .or(frame.active_connect_handle.as_ref())
+            .map(|h| h.node);
+        tracker.set_handles(handles);
+        frame.drop_preview_opacity =
+            tracker.value(Channel::Drop, frame.presentation.drop_preview.is_some());
+        let keep_paths = self.exiting.enabled();
+        let track_emphasis = tracker.can_dim();
+        self.exiting.nodes.clear();
+        for node in frame
+            .foreground_nodes
+            .iter_mut()
+            .chain(&mut frame.backdrop_nodes)
+        {
+            tracker.paint_node(node);
+            if keep_paths || track_emphasis {
+                self.exiting.nodes.push(PaintedNode {
+                    id: node.id,
+                    is_container: node.is_container,
+                    dimmed: node.emphasis == NodeEmphasis::Dimmed,
+                });
+            }
+        }
+        self.exiting.edges.clear();
+        self.exiting.emphasis_edges.clear();
+        for edge in frame
+            .edge_plan
+            .resting_edges
+            .iter_mut()
+            .chain(&mut frame.edge_plan.elevated_edges)
+        {
+            edge.hover_progress = tracker.value(Channel::EdgeHover(edge.view_edge), edge.hovered);
+            edge.emphasis_dim = tracker.value(
+                Channel::EdgeDim(edge.view_edge),
+                edge.emphasis == NodeEmphasis::Dimmed,
+            );
+            edge.protect_interaction(&frame.presentation);
+            if track_emphasis {
+                self.exiting.emphasis_edges.push(PaintedEdge {
+                    id: edge.view_edge,
+                    source: edge.source,
+                    target: edge.target,
+                    dimmed: edge.emphasis == NodeEmphasis::Dimmed,
+                });
+            }
+            if keep_paths {
+                self.exiting.edges.push(edge.clone());
+            }
+        }
+        self.exiting.project(frame);
+    }
+
+    pub(super) fn request_emphasis(&mut self) {
+        self.optical.emphasis_pending = self.optical.can_dim()
+            && (!self.exiting.nodes.is_empty() || !self.exiting.emphasis_edges.is_empty());
+    }
+
+    pub(super) fn refresh_emphasis<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        self.optical.emphasis_pending = false;
+        let reach = self.view.cached_emphasis(source);
+        if reach.is_none() && !self.optical.emphasis_active {
+            return;
+        }
+        self.optical.emphasis_active = reach.is_some();
+        for PaintedNode {
+            id, dimmed: old, ..
+        } in &mut self.exiting.nodes
+        {
+            let dim = reach
+                .as_ref()
+                .is_some_and(|r| r.node_emphasis(*id) == NodeEmphasis::Dimmed);
+            if dim != *old {
+                self.optical.change(Channel::Dim(*id), dim);
+                *old = dim;
+            }
+        }
+        for edge in &mut self.exiting.emphasis_edges {
+            let dim = reach.as_ref().is_some_and(|r| match edge.id {
+                ViewEdgeId::Authored(id) => r.edge_emphasis(id) == NodeEmphasis::Dimmed,
+                ViewEdgeId::Structural(_) => {
+                    r.structural_emphasis(self.view.emphasis_mode(), edge.source, edge.target)
+                        == NodeEmphasis::Dimmed
+                }
+            });
+            if dim != edge.dimmed {
+                self.optical.change(Channel::EdgeDim(edge.id), dim);
+                edge.dimmed = dim;
+            }
+        }
+    }
+
+    pub(super) fn snapshot_if_topology_changed(
+        &self,
+        stamp: crate::DocumentStamp,
+    ) -> Option<Snapshot> {
+        if let (Some(previous), Some(next)) = (self.synced_revisions, stamp.known_revisions())
+            && previous.topology == next.topology
+        {
+            return None;
+        }
+        Some(self.snapshot_visible(ExitGhostReason::Deleted))
+    }
+
+    pub(super) fn snapshot_visible(&self, reason: ExitGhostReason) -> Snapshot {
+        if !self.exiting.enabled() {
+            return Snapshot::default();
+        }
+        let mut out = Vec::new();
+        for edge in &self.exiting.edges {
+            if let Some(path) = edge.path.path(&self.view) {
+                out.push(Ghost::Edge(ExitingEdgeItem {
+                    view_edge: edge.view_edge,
+                    reason,
+                    kind: edge.kind,
+                    path: path.clone(),
+                    opacity: 1.0,
+                    branch_depth: edge.branch_depth,
+                    root_branch: edge.root_branch,
+                }));
+            }
+        }
+        for &PaintedNode {
+            id, is_container, ..
+        } in &self.exiting.nodes
+        {
+            if let Some(canvas_rect) = self.live_node_rect(id) {
+                let (branch_depth, root_branch) = self.view.branch_metadata(id);
+                out.push(Ghost::Node(ExitingNodeItem {
+                    id,
+                    reason,
+                    is_container,
+                    canvas_rect,
+                    screen_top_left: Default::default(),
+                    screen_size: Default::default(),
+                    opacity: 1.0,
+                    scale: 1.0,
+                    branch_depth,
+                    root_branch,
+                }));
+            }
+        }
+        Snapshot(out)
+    }
+
+    pub(super) fn finish_projection<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        before: Snapshot,
+    ) {
+        self.finish_projection_with_animation(source, before, true);
+    }
+
+    pub(super) fn finish_projection_with_animation<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        before: Snapshot,
+        animate: bool,
+    ) {
+        let view = &self.view;
+        let visible = |id| view.is_node_effectively_visible(id);
+        let live_edge = |id| edge_visible(view, source, id);
+        self.exiting.nodes.retain(|item| visible(item.id));
+        self.exiting
+            .emphasis_edges
+            .retain(|edge| live_edge(edge.id));
+        self.exiting.edges.retain(|edge| live_edge(edge.view_edge));
+        self.exiting.ghosts.retain(|ghost| match ghost {
+            Ghost::Edge(edge) => !live_edge(edge.view_edge),
+            Ghost::Node(node) => {
+                if !visible(node.id) {
+                    return true;
+                }
+                if animate
+                    && let Some(to) = view.view_resting_pos(node.id)
+                    && let Some((_, origin, rect)) = view.visible_node_geometry(node.id)
+                {
+                    let mut from = to + (node.canvas_rect.origin - rect.origin);
+                    if !view.is_container_collapsed(node.id) {
+                        from.x += (node.canvas_rect.size.width - rect.size.width) * origin.0;
+                        from.y += (node.canvas_rect.size.height - rect.size.height) * origin.1;
+                    }
+                    self.layout_animator.cancel_node(node.id);
+                    self.layout_animator.animate_node(node.id, from, to);
+                    self.layout_animator
+                        .animate_size(node.id, node.canvas_rect.size, rect.size);
+                }
+                false
+            }
+        });
+        for ghost in before.0 {
+            let lost = match &ghost {
+                Ghost::Node(n) => !visible(n.id),
+                Ghost::Edge(e) => !live_edge(e.view_edge),
+            };
+            if lost {
+                if self.exiting.ghosts.len() == self.exiting.policy.max_ghosts {
+                    self.exiting.ghosts.pop_front();
+                }
+                self.exiting.ghosts.push_back(ghost);
+            }
+        }
+    }
+}
+
+#[test]
+fn optical_only_paint_retains_no_wire_paths() {
+    use crate::{CanvasPoint, Edge, Graph, Node, ViewSize};
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(Node::new("card", CanvasPoint::new(10., 10.), ()));
+    let b = graph.add_node(Node::new("card", CanvasPoint::new(400., 150.), ()));
+    graph.add_edge(Edge::between_nodes(a, b));
+    let mut e = CanvasEngine::default();
+    for enabled in [true, false] {
+        let mut motion = e.effective_motion();
+        motion.exit_ghost.enabled = enabled;
+        e.set_motion_profile(motion);
+        let mount = e.begin_frame(&graph, ViewSize::new(800., 600.));
+        e.finish_frame(&graph, mount, []);
+        assert_eq!(e.exiting.edges.len(), usize::from(enabled));
+        assert_eq!(e.exiting.emphasis_edges.len(), 1);
+    }
+}

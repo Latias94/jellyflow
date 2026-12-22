@@ -115,7 +115,7 @@ impl ShaderGraphWorkspace {
                     })
             });
 
-        let mut profile = CanvasProfile::shader_graph().with_fluid_camera();
+        let mut profile = CanvasProfile::shader_graph();
         profile.bindings.context_menu = true;
         profile.scene.compact_zoom = Some(0.48);
         profile.scene.overview_zoom = Some(0.24);

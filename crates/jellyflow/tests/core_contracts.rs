@@ -1,6 +1,9 @@
 #[path = "core_contracts/adapter_contract.rs"]
 mod adapter_contract;
 
+#[path = "core_contracts/best_practices_v016.rs"]
+mod best_practices_v016;
+
 #[path = "core_contracts/edge_styling.rs"]
 mod edge_styling;
 
@@ -31,5 +34,20 @@ mod transaction_receipts;
 #[path = "core_contracts/v015/mod.rs"]
 mod v015;
 
+#[path = "core_contracts/v016_store.rs"]
+mod v016_store;
+
 #[path = "core_contracts/v1_architecture.rs"]
 mod v1_architecture;
+
+#[path = "core_contracts/v016_perf.rs"]
+mod v016_perf;
+
+#[path = "core_contracts/v016_motion.rs"]
+mod v016_motion;
+
+#[path = "core_contracts/v016_readability.rs"]
+mod v016_readability;
+
+#[path = "core_contracts/v016_nav_resize.rs"]
+mod v016_nav_resize;

@@ -287,7 +287,10 @@ impl CanvasView {
         })
     }
 
-    fn resting_route_endpoints(&self, fp: &EdgeRouteFingerprint) -> Option<RouteEndpoints> {
+    pub(super) fn resting_route_endpoints(
+        &self,
+        fp: &EdgeRouteFingerprint,
+    ) -> Option<RouteEndpoints> {
         let (src_node, dst_node) = fp.effective_source.zip(fp.effective_target)?;
         let src_rect = self.nodes.get(&src_node)?.rect;
         let dst_rect = self.nodes.get(&dst_node)?.rect;

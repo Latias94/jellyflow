@@ -1,10 +1,10 @@
 use crate::{
-    ApplyOutcome, CanvasEffects, CanvasEvent, ChangeBatch, ChangeReceipt, DropCommitOutcome,
-    DropIntent, DropRequest, GraphChange, GraphCommandTarget, GraphDelta, GraphSource, NodeId,
-    PasteOutcome, PastePlacement, ViewPoint,
+    ApplyOutcome, CanvasEffects, CanvasEvent, ChangeBatch, ChangeOrigin, ChangeReceipt,
+    DropCommitOutcome, DropIntent, DropRequest, GraphChange, GraphCommandTarget, GraphDelta,
+    GraphSource, NodeId, PasteOutcome, PastePlacement, ViewPoint,
 };
 
-use super::{CanvasEngine, DocumentStamp};
+use super::{CanvasEngine, DocumentStamp, HeldPointer};
 
 impl DocumentStamp {
     pub(super) fn stamp(self, batch: &mut ChangeBatch, geometry: bool) {
@@ -247,24 +247,236 @@ impl CanvasEngine {
             self.sync(target);
             return;
         }
+        let previous = self.snapshot_if_topology_changed(current);
+        self.sync_receipt_view(target, receipt, current, previous);
+        self.refresh_drop_preview(target);
+        self.invalidate_frame();
+        self.prune_transients(target);
+    }
+
+    fn sync_receipt_view<S: GraphSource + ?Sized>(
+        &mut self,
+        target: &S,
+        receipt: &ChangeReceipt,
+        current: DocumentStamp,
+        previous: Option<super::visual::Snapshot>,
+    ) {
         self.prune_layout_roots(target);
-        let continuous = !receipt.full_resync
-            && receipt.document == current.key.source_id()
-            && current.known_revisions() == Some(receipt.revisions)
-            && self.synced_revisions.is_some()
-            && receipt.base_revisions == self.synced_revisions;
-        if continuous {
+        if self.receipt_continues(receipt, current) {
             self.view.sync_delta(target, &receipt.delta);
         } else {
             self.view.resync_graph(target);
         }
         self.text_surface = None;
         self.invalidate_native_hits();
+        if let Some(previous) = previous {
+            self.finish_projection(target, previous);
+        }
         self.spatial_stamp = Some(current.spatial_key());
         self.synced_revisions = current.known_revisions();
-        self.refresh_drop_preview(target);
+    }
+
+    fn receipt_continues(&self, receipt: &ChangeReceipt, current: DocumentStamp) -> bool {
+        !receipt.full_resync
+            && receipt.document == current.key.source_id()
+            && current.known_revisions() == Some(receipt.revisions)
+            && self.synced_revisions.is_some()
+            && receipt.base_revisions == self.synced_revisions
+    }
+
+    /// Synchronizes a committed remote edit and reconciles gestures against the updated document.
+    pub fn sync_remote_receipt<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        receipt: &ChangeReceipt,
+    ) -> CanvasEffects {
+        self.sync_remote(source, receipt, false)
+    }
+
+    /// Synchronizes a remote edit and animates moved nodes outside the active gesture.
+    pub fn sync_remote_receipt_animated<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        receipt: &ChangeReceipt,
+    ) -> CanvasEffects {
+        self.sync_remote(source, receipt, true)
+    }
+
+    fn sync_remote<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        receipt: &ChangeReceipt,
+        animate: bool,
+    ) -> CanvasEffects {
+        let current = DocumentStamp::of(source);
+        if self.document != Some(current.key) {
+            self.sync(source);
+            return self.finish_effects(CanvasEffects {
+                redraw: true,
+                ..CanvasEffects::default()
+            });
+        }
+        let selection = self.view.selection().clone();
+        let focus = self.view.focus_root();
+        let gesture_nodes = self.controller.remote_sync_gesture_nodes();
+        let continuous = self.receipt_continues(receipt, current);
+        let folds = |view: &crate::CanvasView, node| {
+            (view.is_collapsed(node), view.is_container_collapsed(node))
+        };
+        let folded_since = |before: (bool, bool), after: (bool, bool)| {
+            (!before.0 && after.0) || (!before.1 && after.1)
+        };
+        let target_folds: Vec<_> = gesture_nodes
+            .iter()
+            .map(|&id| (id, folds(&self.view, id)))
+            .collect();
+        let editor = self.edit.map(|edit| (edit, folds(&self.view, edit.node)));
+        let from: Vec<_> = if animate && continuous {
+            receipt
+                .delta
+                .dirty_nodes
+                .iter()
+                .copied()
+                .filter_map(|id| {
+                    let resting = self.view.view_resting_pos(id)?;
+                    (self.view.is_node_effectively_visible(id)
+                        && !self.controller.has_visual_override(id))
+                    .then(|| (id, resting, self.layout_animator.visual_pos(id, resting)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let previous = self.snapshot_if_topology_changed(current);
+        self.sync_receipt_view(source, receipt, current, previous);
+        self.graph_policy = Some(source.policy());
+        if self
+            .view
+            .focus_root()
+            .is_some_and(|root| !self.view.is_node_effectively_visible(root))
+        {
+            self.view.set_focus_root(source, None);
+        }
+        self.view.prune_node_selection();
+        let mut selected_edges = std::mem::take(&mut self.view.selection.edges);
+        selected_edges.retain(|&id| {
+            source.edge(id).is_some_and(|edge| {
+                !edge.hidden && self.view.resolve_effective_edge_endpoints(&edge).is_some()
+            })
+        });
+        self.view.selection.edges = selected_edges;
+        self.edit = editor.and_then(|(edit, before)| {
+            let after = folds(&self.view, edit.node);
+            (self.view.is_node_effectively_visible(edit.node) && !folded_since(before, after))
+                .then_some(super::EditState {
+                    focus_root: self.view.focus_root(),
+                    collapsed: after.0,
+                    ..edit
+                })
+        });
+        let newly_folded = target_folds
+            .into_iter()
+            .filter_map(|(id, before)| folded_since(before, folds(&self.view, id)).then_some(id))
+            .collect();
+        let mut effects = self.reconcile_active_gesture_after_sync(
+            source,
+            &newly_folded,
+            continuous.then_some(&receipt.delta),
+            !from.is_empty() || self.layout_animator.is_active(),
+        );
+        effects.redraw = true;
+        for (id, resting, from) in from {
+            if let Some(to) = self.view.view_resting_pos(id)
+                && to != resting
+                && self.view.is_node_effectively_visible(id)
+                && !self.controller.has_visual_override(id)
+            {
+                self.layout_animator.animate_node(id, from, to);
+            }
+        }
         self.invalidate_frame();
-        self.prune_transients(target);
+        self.prune_transients(source);
+        if focus != self.view.focus_root() {
+            effects.events.push(CanvasEvent::FocusRootChanged {
+                root: self.view.focus_root(),
+                origin: ChangeOrigin::Remote,
+            });
+        }
+        if self.view.selection() != &selection {
+            effects.events.push(CanvasEvent::SelectionChanged {
+                selection: self.view.selection().clone(),
+                origin: ChangeOrigin::Remote,
+            });
+        }
+        self.finish_effects(effects)
+    }
+
+    fn reconcile_active_gesture_after_sync<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        newly_folded: &std::collections::BTreeSet<NodeId>,
+        delta: Option<&GraphDelta>,
+        routes_in_motion: bool,
+    ) -> CanvasEffects {
+        let visible = |node| self.view.is_node_effectively_visible(node);
+        let pointer_survives = match self.pointer {
+            Some(HeldPointer::Branch {
+                child,
+                can_reparent,
+                ..
+            }) => {
+                visible(child)
+                    && self.view.structural_route(child).is_some()
+                    && (!can_reparent
+                        || source
+                            .node(child)
+                            .is_some_and(|node| source.policy().node_draggable(&node)))
+            }
+            Some(HeldPointer::Adornment { node, .. }) => visible(node),
+            Some(HeldPointer::Click { part, .. }) => match part.precise_target() {
+                crate::HitTarget::Edge(edge) => source.edge(edge).is_some_and(|edge| {
+                    !edge.hidden && self.view.resolve_effective_edge_endpoints(&edge).is_some()
+                }),
+                // An unarmed click has no label snapshot. Reject an ambiguous slot on resync.
+                crate::HitTarget::EdgeLabel(edge, index) => {
+                    delta.is_some_and(|delta| {
+                        !delta.dirty_edges.contains(&edge) && !delta.added_edges.contains(&edge)
+                    }) && source.edge(edge).is_some_and(|edge| {
+                        !edge.hidden
+                            && edge.label_at(index).is_some()
+                            && self.view.resolve_effective_edge_endpoints(&edge).is_some()
+                    })
+                }
+                _ => true,
+            },
+            _ => true,
+        };
+        let current = DocumentStamp::of(source);
+        let spatial_changed = delta.is_none()
+            || self
+                .gesture_stamp
+                .is_none_or(|before| current.topology_or_geometry_changed(&before));
+        let displayed = self.controller.drag_positions_before_sync();
+        if !pointer_survives
+            || !self.controller.reconcile_remote_gesture(
+                source,
+                &mut self.view,
+                newly_folded,
+                self.last_sample.map(|(sample, _)| sample),
+                spatial_changed,
+                routes_in_motion,
+            )
+        {
+            return self.cancel_gesture();
+        }
+        self.refresh_drop_preview(source);
+        self.controller
+            .restore_drag_positions(&self.view, displayed);
+        if self.has_active_gesture() {
+            self.gesture_stamp = Some(current);
+        }
+        CanvasEffects::default()
     }
 
     pub(super) fn report_outcome(&self, effects: &mut CanvasEffects, outcome: ApplyOutcome) {
@@ -283,6 +495,17 @@ impl CanvasEngine {
         target: &mut T,
         undo: bool,
     ) -> CanvasEffects {
+        let snapshot = (!self.motion_disabled()).then(|| {
+            let mut before = self.capture_layout_rect_snapshot(target);
+            before
+                .positions
+                .retain(|&id, _| self.view.is_node_effectively_visible(id));
+            before
+                .sizes
+                .retain(|&id, _| self.view.is_node_effectively_visible(id));
+            before
+        });
+        let previous = self.snapshot_visible(crate::ExitGhostReason::Deleted);
         let mut effects = self.cancel_gesture();
         let before = DocumentStamp::of(target);
         let outcome = if if undo { target.undo() } else { target.redo() } {
@@ -292,12 +515,24 @@ impl CanvasEngine {
                 ChangeReceipt::new(target.source_id(), after.revisions, GraphDelta::default())
                     .with_full_resync(!unchanged);
             receipt.base_revisions = before.known_revisions();
-            if unchanged {
+            if unchanged || before.key != after.key {
                 self.sync(target);
             } else {
                 self.clear_view_layout_overrides(None, false);
                 self.layout_animator.clear();
-                self.sync_receipt(target, &receipt);
+                self.preview_animator.clear();
+                self.sync_receipt_view(target, &receipt, after, Some(previous));
+                self.prune_transients(target);
+                self.invalidate_frame();
+                if let Some(mut snapshot) = snapshot {
+                    snapshot
+                        .positions
+                        .retain(|&id, _| self.view.is_node_effectively_visible(id));
+                    snapshot
+                        .sizes
+                        .retain(|&id, _| self.view.is_node_effectively_visible(id));
+                    self.animate_layout_from_rect_snapshot(&snapshot, target);
+                }
             }
             ApplyOutcome::Applied(receipt)
         } else {

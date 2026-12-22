@@ -8,6 +8,48 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.16.0] - 2026-12-22
+
+This release reduces the cost of animated layouts and folded reveals, gives hosts a single motion policy, and keeps local editing usable while remote changes arrive. See [ADR-0007](docs/adr/0007-v016-motion-perf-readability-remote-sync.md) and the [compile-checked integration recipes](docs/best-practices.md#v016-host-recipes).
+
+### Added
+
+- `MotionProfile` coordinates camera transitions, wheel smoothing, pan inertia, layout, preview, container folds, drop settling, optical fades and exit snapshots. `MotionPreset` offers `Snappy`, `Fluid` and `Instant`. `CanvasEngine::set_motion_profile_with_effects` and `set_reduce_motion_with_effects` report events and redraws when motion snaps.
+- `SideAnchorFanOutPolicy::balanced()` spreads distinct peers on a shared side. `EdgeCrossingPolicy::subtle()` opens gaps in lower strokes at visible crossings. `OffscreenIndicatorPolicy::standard()` clusters directions along the safe viewport boundary. All three are opt-in.
+- `plan_align_nodes`, `plan_distribute_nodes`, `plan_match_size` and `plan_ungroup_container` produce stamped batches. `plan_group_into_container` supports controlled hosts. `GraphStore::group_into_container` commits frame creation and membership as one undoable edit. `GraphStore::ungroup_container` atomically promotes direct members and removes the frame.
+- `ArrowKeyMode` adds branch-aware, spatial and nudge modes. `NavigateUpstream`, `NavigateDownstream` and `CycleLineagePeer` support directed traversal. `auto_reveal_keyboard_selection` and `keyboard_focus_visible` connect keyboard navigation to the viewport and focus ring.
+- Both adapters provide WCAG AAA high-contrast semantic palettes. GPUI adds `node_renderer_mut` for accessible titles. `format_node_item_a11y_label` and `format_selection_announcement_for` unify fallback titles, node states and structural edge counts.
+- `GraphStore` accepts trusted non-history writes via `remote_transaction`, `try_remote_transaction_receipt`, `apply_remote_changes` and `apply_remote_batch`. `GraphTransaction::add_edge` accepts an explicit edge. `undo_receipt` and `redo_receipt` return `UndoOutcome` with conflict counts. `sync_remote_receipt` and `sync_remote_receipt_animated` reconcile engine state and surface changes with `ChangeOrigin::Remote`.
+- `CanvasDiagnostics` exposes revisions, last-frame statistics, spatial and route counts, and tick reasons on demand. `CanvasEngine::build_debug_overlay_scene` collects click-through geometry and counters in a shared `DebugOverlayScene` according to `DebugOverlayOptions`. The `egui-studio` Lab integration reserves Alt+L or F12 for the drawer and Shift+F12 for the HUD.
+- `CanvasView::is_spatially_synced_with` and `CanvasEngine::is_spatially_synced_with` verify document identity and known topology and geometry revisions before index reuse.
+
+### Changed
+
+- Mindmap profiles start with fluid motion. Spatial hypertext, workflow and shader profiles use snappy motion. Reduced motion snaps all channels together. The shared analytic spring response uses `f64` and engine simulation advances at most 50 ms per tick.
+- `needs_tick()` describes physical work. `needs_visual_frame()` includes optical fades and vector exit shells. Camera motion and positive-to-positive viewport resizes share one generation-checked `ViewportSettleWake`. The first valid layout establishes a silent baseline.
+- Shift-resize uses a single scale for corner and edge handles, including group resize. Spatial navigation prefers facing edges in a 60° cone, then falls back to the forward half-plane.
+- Development optimization is scoped to selected dependencies. CI splits lint/wasm, workspace, GPUI Kit and examples into four parallel groups.
+
+### Performance
+
+- Separate `ViewRevisions` and conservative live routing reduce a 5,000-node layout-animation frame from 41.4 ms to 6.85 ms (6.0–7.5× across runs). Reusing the minimap projection cuts a pan/zoom lens update from 511.8 µs uncached to 0.12 µs cached.
+- Borrowed speculative projections in core and mindmap avoid cloning the full view. Folded `plan_reveal` on 1,001 nodes falls from 2,927.1 µs to 1.7 µs (1,722×). See the [release benchmark table](docs/adr/0007-v016-motion-perf-readability-remote-sync.md#measured-benchmark-impact) for picking, hover, drag, zoom and folding.
+- Layout uses faster internal hash collections. `RibbonScratch` reuses stroke buffers, egui batches adjacent compatible meshes in paint order, and GPUI uses `ElementId::Uuid` for card identity.
+
+### Fixed
+
+- Offscreen live routes suppress stale resting wires. Folded containers use one displayed rectangle for header geometry, anchors and interaction. `AnimationSource::DropSettle` carries the final drag presentation into committed geometry.
+- Deleted cards leave non-interactive world-space vector shells, keeping deleted IDs out of host renderers. Stale settle callbacks cannot finish a newer zoom. `WheelSample::with_pre_smoothed` avoids smoothing an already filtered input stream twice.
+- GPUI trims eligible solid cubic `Arrow` shafts by arc length with de Casteljau subdivision. Collapsed marker chords use endpoint tangents. Dimmed backdrop containers paint their wash below edges and foreground cards. Crossing gaps preserve underlying hit geometry.
+- Remote writes preserve local redo. Valid drags advance their revision guards so unrelated moves no longer cause false `StaleRevision` failures. Guarded replay skips unsafe entries and reports conflicts even when no entry remains.
+
+### Breaking Changes
+
+- Migrate the v0.15 `CameraSettings` motion fields and builders to `CanvasProfile::motion`. Move `camera.pan_inertia` to `motion.pan_inertia`. Replace `with_pan_inertia` and `with_wheel_zoom_smoothing` on the old camera settings by configuring the corresponding fields on `MotionProfile`. Replace `camera.wheel_zoom_smoothing_secs` with `motion.wheel_zoom_smoothing` using `Some(ViewportTransition::spring(response_secs, damping_ratio))` or `None`. Replace `camera.with_fluid_motion()` with `profile.with_motion_preset(MotionPreset::Fluid)`. `with_fluid_camera()` now selects the entire fluid profile. Keep zoom range, constraints, fit padding and safe insets on `CameraSettings`.
+- Custom render loops should schedule `CanvasInput::Tick` from `needs_visual_frame()` and forward `pending_viewport_settle_wake()` generations to `on_viewport_settle_timer_elapsed_for`. Handle final redraws independently of future tick requests.
+
+---
+
 ## [0.15.0] - 2026-12-22
 
 View-owned derived layout routes with native rounded polylines, first-class container/frame folding, 2D Comparison Matrix & 2×2 Quadrant layout, zoom-stable measurement freeze & adaptive edge LOD, Tier-1 product-host ergonomics (safe-area popovers, `DocumentStamp`, generic `RevealReturnStack<T>`, `HostShortcutPolicy`, `paste_subgraph_at`, `FrameStats`), unified cross-adapter stroke/hit/API convergence (zero legacy aliases), world-space extra content bounds & custom minimap overlays, `ToolMode::Custom`, role-aware & proximity mindmap connect handles, paired/adjacent edge-label de-overlap & interactive label drag, unified external text-editing fences, multi-node group resize & equal-spacing guides, full headless SVG export (`export_svg_with`), and workspace packaging/CI/test hardening across all 6 crates (`jellyflow`, `jellyflow-layout`, `jellyflow-mindmap`, `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`).
@@ -284,7 +326,7 @@ First-principles drag/drop ergonomics and live modifier overhaul across `jellyfl
 
 ## [0.10.0] - 2026-12-14
 
-Upgrades `jellyflow-gpui-kit` and the GPUI Kit showcases to **`gpui-kit 1.0.0`** (which moves its default backend from `gpui-pre` snapshots to the official standalone Zed **`gpui 0.3.0`** crate and bumps `gpui-fast` to `0.1.23`), and adopts Bevy-style 4-tier CI caching with shared `CARGO_TARGET_DIR`.
+Upgrades `jellyflow-gpui-kit` and the GPUI Kit showcases to **`gpui-kit 1.0.0`** (which moves its default backend from `gpui-pre` snapshots to the official standalone **`gpui 0.3.0`** crate and bumps `gpui-fast` to `0.1.23`), and adopts 4-tier CI caching with shared `CARGO_TARGET_DIR`.
 
 ### Breaking Changes
 - **`gpui-kit 1.0.0` public dependency upgrade (`jellyflow-gpui-kit`)**: upgraded `gpui-kit` from `0.13.0` to `1.0.0` (`gpui-base 1.0`, `gpui-component 1.0`, `gpui-kit-assets 1.0`). The default `gpui-pre` feature now resolves directly to the official standalone **`gpui = "=0.3.0"`** runtime (sharing one runtime with `jellyflow-gpui` and plain GPUI apps), while `--no-default-features --features gpui-fast` targets `gpui-fast 0.1.23`. Downstream apps using `jellyflow-gpui-kit` should upgrade their `gpui-kit` dependency to `1.0` and drop any direct `gpui-pre` runtime dependency in favor of official `gpui = "0.3.0"` or `gpui_kit::*`.
@@ -294,17 +336,17 @@ Upgrades `jellyflow-gpui-kit` and the GPUI Kit showcases to **`gpui-kit 1.0.0`**
 - **GPUI Kit showcases (`examples/study-canvas`, `examples/shader-graph`)**: upgraded to `gpui-kit 1.0.0` (`component`, `assets`).
 - **CI, caching, and release tooling (`.github/workflows/`, `tools/`)**:
   - Updated `tools/check_boundaries.py` to enforce that `jellyflow-gpui-kit --features gpui-pre` resolves to `gpui-kit v1.x` + official `gpui v0.3.x` with zero `gpui-pre` runtime snapshots.
-  - Added Bevy-style 4-tier read/write separated caching (`tools/ci_cache.py`, `actions/cache@v5`), shared `CARGO_TARGET_DIR`, parallel `lint & wasm32` job, idempotent sparse-index publishing (`tools/publish_workspace.py` covering both root workspace and standalone `crates/jellyflow-gpui-kit`), and deduplicated `release-preflight` packaging.
+  - Added 4-tier read/write separated caching (`tools/ci_cache.py`, `actions/cache@v5`), shared `CARGO_TARGET_DIR`, parallel `lint & wasm32` job, idempotent sparse-index publishing (`tools/publish_workspace.py` covering both root workspace and standalone `crates/jellyflow-gpui-kit`), and deduplicated `release-preflight` packaging.
 
 ---
 
 ## [0.9.0] - 2026-12-13
 
-Major architectural refinement introducing standalone official Zed `gpui 0.3` support (`jellyflow-gpui`) alongside a dedicated `gpui-kit 0.13` adapter (`jellyflow-gpui-kit`), a consolidated single-entry `CanvasEngine` + `CanvasProfile` core, spatial-hypertext-first interaction presets, outside-card connect handles, unified `jellyflow-layout` request/routing APIs, and hardened CI/release automation.
+Major architectural refinement introducing standalone official `gpui 0.3` support (`jellyflow-gpui`) alongside a dedicated `gpui-kit 0.13` adapter (`jellyflow-gpui-kit`), a consolidated single-entry `CanvasEngine` + `CanvasProfile` core, spatial-hypertext-first interaction presets, outside-card connect handles, unified `jellyflow-layout` request/routing APIs, and hardened CI/release automation.
 
 ### Breaking Changes
-- **Official Zed `gpui 0.3` vs. `gpui-kit 0.13` crate split**:
-  - `jellyflow-gpui` now targets **official Zed `gpui = "0.3.0"`** directly with zero `gpui-kit` dependencies (re-exporting `gpui` and `jellyflow`), accompanied by the new `examples/gpui-minimal` desktop example.
+- **Official `gpui 0.3` vs. `gpui-kit 0.13` crate split**:
+  - `jellyflow-gpui` now targets **official `gpui = "0.3.0"`** directly with zero `gpui-kit` dependencies (re-exporting `gpui` and `jellyflow`), accompanied by the new `examples/gpui-minimal` desktop example.
   - Applications built on `gpui-kit` (`gpui-pre` / `gpui-fast`) should migrate from `jellyflow-gpui` to the new **`jellyflow-gpui-kit`** crate (`gpui-kit 0.13.0`, `gpui-pre` default, `gpui-fast` opt-in), which preserves `NodeRenderContext::selectable_text`, `CanvasTheme::for_appearance`, and `gpui_kit::base::Root` text-selection arbitration.
 - **Consolidated core facade (`jellyflow`)**:
   - Collapsed `CanvasController` + `CanvasInputSession` into **`CanvasEngine`**, configured by a single-source **`CanvasProfile`** (`spatial_hypertext`, `mindmap`, `workflow`, `shader_graph`), and removed `InteractionOutput` and `CanvasDataSource`.
@@ -318,7 +360,7 @@ Major architectural refinement introducing standalone official Zed `gpui 0.3` su
 ### Added
 - **5-crate workspace with standalone official GPUI (`jellyflow-gpui`, `jellyflow-gpui-kit`, `examples/gpui-minimal`)**:
   - Canonical shared GPUI canvas implementation maintained under `crates/jellyflow-gpui/src/shared/` and deterministically mirrored into `crates/jellyflow-gpui-kit/src/shared/` via `tools/sync_gpui_sources.py --check`.
-  - Added `examples/gpui-minimal` demonstrating official Zed `gpui 0.3` + `gpui_platform::application()`, and migrated `examples/study-canvas` and `examples/shader-graph` to `jellyflow-gpui-kit`.
+  - Added `examples/gpui-minimal` demonstrating official `gpui 0.3` + `gpui_platform::application()`, and migrated `examples/study-canvas` and `examples/shader-graph` to `jellyflow-gpui-kit`.
 - **Spatial-hypertext-first preset & explicit side drop badge (`jellyflow`, `jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`)**:
   - Added `CanvasProfile::spatial_hypertext()` (`with_spatial_preset()` on all adapters): `carry_branch_subtree: false`, `DropMergeMode::Disabled`, single-node reparent guard (multi-node drags never reparent or merge), and zoom-invariant screen-space `ExternalSideBadge` drop targets.
 - **Text-selection vs. card-drag arbitration (`jellyflow`, `jellyflow-gpui-kit`, `jellyflow-egui`)**:
@@ -377,7 +419,7 @@ Backward-compatible interaction polish and layout ergonomics across `jellyflow`,
 ### Changed
 - **Higher default drag thresholds** (`jellyflow`): raised `InteractionConfig::default()` thresholds to `4.0px` (`node_drag_threshold_px`, `connection_drag_threshold_px`) and `5.0px` (`canvas_drag_threshold_px`) to prevent jitter-induced accidental drags.
 - **Tighter `DropZoneConfig::mindmap()` merge target** (`jellyflow`): increased default `child_edge_ratio` from `0.28` to `0.36`, narrowing the center `MergeInto` zone from `44%x52%` to `28%x52%` so child-reparent drops rarely mis-trigger card merges; differentiated `AsChild` vs. `MergeInto` drop preview visuals in `jellyflow-egui`.
-- **Safer `InputPreset::Dify` right-drag default** (`jellyflow`): defaulted `right_ctrl_cut` to `false` in `InputPreset::Dify` (keeping `InputPreset::Blueprint` at `true`).
+- **Safer right-drag default** (`jellyflow`) — The preset combining wheel pan and middle-button pan now defaults `right_ctrl_cut` to `false`. `InputPreset::Blueprint` retains `true`.
 
 ### Fixed
 - **Release-confirmed double-click** (`jellyflow-gpui`, `jellyflow-egui`): deferred `NodeDoubleClicked` and `CanvasDoubleClicked` dispatch from `mouse_down` to `mouse_up` after verifying no drag, multi-touch, or gesture cancellation occurred, eliminating false double-clicks on rapid click-then-drag gestures.
@@ -479,7 +521,8 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
-[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/Latias94/jellyflow/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/Latias94/jellyflow/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/Latias94/jellyflow/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/Latias94/jellyflow/compare/v0.12.0...v0.13.0

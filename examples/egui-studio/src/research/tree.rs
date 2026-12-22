@@ -189,14 +189,11 @@ pub(super) fn reflow(d: &mut Diagram, animate: bool) {
     }
 }
 
-pub(super) fn report_height(p: &Painter, detail: &str, z: f32) -> f32 {
-    let text = p.layout(
-        detail.into(),
-        FontId::proportional(14. * z),
-        SLATE,
-        232. * z,
-    );
-    (text.size().y + 76. * z).max(REPORT_MIN_HEIGHT * z)
+// Measure in canvas units. Pixel rounding at the post-edit fit zoom must not
+// change the canonical height and start a second sibling reflow.
+pub(super) fn report_height(p: &Painter, detail: &str) -> f32 {
+    let text = p.layout(detail.into(), FontId::proportional(14.), SLATE, 232.);
+    (text.size().y + 76.).max(REPORT_MIN_HEIGHT)
 }
 
 pub(super) fn edit_button(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, r: Rect) -> bool {
@@ -621,7 +618,8 @@ impl Review {
         }
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, d: &mut Diagram) {
+    pub(super) fn show(&mut self, ui: &mut Ui, d: &mut Diagram, lab_open: bool) {
+        let visible = self.open && !lab_open && ui.available_width() >= 550.;
         let Some(excerpt) = &d.excerpt else {
             return;
         };
@@ -634,7 +632,7 @@ impl Review {
             self.restore.clear();
         }
         let blocked = jellyflow_egui::ime_state(ui.ctx()).blocked;
-        if !self.open || ui.available_width() < 550. || editing {
+        if !visible || editing {
             self.hovered = None;
             if self.preview.is_some() {
                 self.cancel(d);
@@ -668,7 +666,7 @@ impl Review {
                 Some(ViewportTransition::FAST),
             );
         }
-        if !self.open || ui.available_width() < 550. {
+        if !visible {
             return;
         }
         egui::Panel::right("chapter-review")

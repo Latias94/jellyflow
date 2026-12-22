@@ -3,7 +3,10 @@ use super::*;
 #[test]
 fn pan_zoom_and_settle_are_distinct_without_idle_ticks() {
     let mut store = GraphStore::new(Graph::new());
-    let mut engine = CanvasEngine::new(CanvasProfile::workflow());
+    let mut profile = CanvasProfile::workflow();
+    profile.motion.pan_inertia = None;
+    profile.motion.wheel_zoom_smoothing = None;
+    let mut engine = CanvasEngine::new(profile);
     let anchor = ViewPoint::new(120.0, 120.0);
     frame(&mut engine, &store);
 

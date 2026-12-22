@@ -15,8 +15,9 @@ use crate::shared::node::{
     InputRegions, MiniMapOverlayPainter, NodeRenderInputs, PortRecorder, local_rect,
 };
 use crate::shared::paint::{
-    EdgePaintContext, OverlayPaintContext, ResolvedEdgeStyles, paint_background_and_grid,
-    paint_edges, paint_minimap, paint_overlays, view_to_window,
+    DebugPaint, EdgePaintContext, OverlayPaintContext, ResolvedEdgeStyles, paint_backdrop_dim,
+    paint_background_and_grid, paint_debug, paint_edges, paint_exiting_nodes, paint_indicators,
+    paint_minimap, paint_overlays, view_to_window,
 };
 use crate::{
     CanvasAppearance, CanvasLayerPainter, CanvasPaintContext, CanvasPaintLayer,
@@ -69,7 +70,7 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
         self.sync_document(cx);
         self.publish_pending_events(cx);
         self.sync_reduce_motion(cx);
-        self.reconcile_viewport_settle(false, cx);
+        self.reconcile_viewport_settle(cx);
         self.ensure_tick_scheduled(window, cx);
 
         let viewport = FlowCanvasViewport {
@@ -78,6 +79,7 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             source: self.source.clone(),
             engine: self.engine.clone(),
             appearance: self.appearance,
+            debug_overlay: self.debug_overlay,
             renderer: self.renderer.clone(),
             node_adornment_renderer: self.node_adornment_renderer.clone(),
             layer_painter: self.layer_painter.clone(),
@@ -96,7 +98,7 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             edge_anim_phase: self.edge_anim_phase.clone(),
             last_edge_anim_at: self.last_edge_anim_at.clone(),
             press_over_child: self.press_over_child.clone(),
-            viewport_settle_pending: self.viewport_settle.is_pending(),
+            viewport_settle_pending: self.engine().pending_viewport_settle_wake().is_some(),
             has_native_external_drag: self.drag_host.native(),
         };
         div()
@@ -112,6 +114,9 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
                 .relative()
                 .size_full()
                 .overflow_hidden()
+                .when(window.is_a11y_active(), |el| {
+                    el.role(Role::Group).aria_label(self.accessible_summary())
+                })
                 .track_focus(&self.focus_handle)
                 .cursor(self.cursor_style())
                 .capture_any_mouse_down(cx.listener(Self::capture_mouse_down))
@@ -134,6 +139,7 @@ struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
     source: Entity<S>,
     engine: Rc<RefCell<CanvasEngine>>,
     appearance: CanvasAppearance,
+    debug_overlay: jellyflow::DebugOverlayOptions,
     renderer: NodeRenderer<S>,
     node_adornment_renderer: Option<crate::NodeAdornmentRenderer<S>>,
     layer_painter: Option<CanvasLayerPainter<S>>,
@@ -215,19 +221,28 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         cx: &mut App,
     ) -> ViewportPrepaintState {
         let previous_size = self.viewport_bounds.replace(bounds).size;
+        let previous_size =
+            ViewSize::new(previous_size.width.as_f32(), previous_size.height.as_f32());
         let size = ViewSize::new(bounds.size.width.as_f32(), bounds.size.height.as_f32());
         sync_minimap_override(&mut self.engine.borrow_mut(), size, &self.appearance);
         if !size.is_positive_finite() {
             self.frame_stats.set(jellyflow::FrameStats::default());
             let mut source = self.pick_source.borrow_mut();
             source.mounted.clear();
+            source.titles.clear();
             source.frame_rev = None;
             return ViewportPrepaintState::default();
         }
-        if previous_size != bounds.size {
+        if previous_size != size {
+            self.engine.borrow_mut().set_viewport_size(size);
             let _ = self.canvas.update(cx, |canvas, cx| {
-                canvas.reconcile_viewport_settle(false, cx);
-                self.viewport_settle_pending = canvas.viewport_settle.is_pending();
+                if !previous_size.is_positive_finite() {
+                    canvas.last_announced_viewport_size = size;
+                }
+                canvas.publish_pending_events(cx);
+                canvas.reconcile_viewport_settle(cx);
+                self.viewport_settle_pending =
+                    canvas.engine().pending_viewport_settle_wake().is_some();
             });
         }
         let camera_hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
@@ -269,9 +284,10 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         let zoom = viewport.zoom;
         let presentation = &mount.presentation;
         let mut measurements = Vec::new();
+        let mut titles = FxHashMap::default();
         let mut prepaint_node = |item: NodeLayoutItem| {
             let recorder = PortRecorder::new();
-            let context = NodeRenderContext::new(
+            let mut context = NodeRenderContext::new(
                 item,
                 NodeRenderInputs {
                     viewport,
@@ -289,11 +305,24 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                     editing_node,
                 },
             );
-            let content = (self.renderer)(&self.source, &context, window, cx);
-            let mut wrapper =
-                apply_node_sizing_for_layout(div().id(node_element_id(item.id)), item, zoom)
-                    .child(content)
-                    .into_any_element();
+            let content = (self.renderer)(&self.source, &mut context, window, cx);
+            let mut card = div().id(node_element_id(item.id));
+            if item.layer != NodeLayer::MeasureOnly {
+                let title = context.accessible_label.filter(|s| !s.trim().is_empty());
+                if window.is_a11y_active() {
+                    card =
+                        card.role(Role::Group)
+                            .aria_label(jellyflow::format_node_item_a11y_label(
+                                &item,
+                                title.as_deref(),
+                                None,
+                            ));
+                }
+                titles.insert(item.id, super::CardTitle { title, item });
+            }
+            let mut wrapper = apply_node_sizing_for_layout(card, item, zoom)
+                .child(content)
+                .into_any_element();
             let measured = wrapper.layout_as_root(node_available_space(item, zoom), window, cx);
             let measured = CanvasSize::new(
                 measured.width.as_f32() / zoom,
@@ -373,6 +402,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 .borrow_mut()
                 .finish_frame(self.source.read(cx), mount, measurements);
         self.frame_stats.set(frame.stats());
+        self.pick_source.borrow_mut().titles = titles;
         self.pick_source.borrow_mut().refresh(
             self.source.read(cx),
             frame
@@ -431,6 +461,8 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         }
         let edge_styles = self.resolve_edge_styles(frame, cx);
         let phase = self.edge_anim_phase.get();
+        let reduce_motion =
+            self.engine.borrow().effective_motion().preset == jellyflow::MotionPreset::Instant;
         let visible_canvas = self.layer_painter.as_ref().and_then(|_| {
             ViewRect::new(ViewPoint::default(), frame.viewport_size).to_canvas_rect(frame.viewport)
         });
@@ -460,6 +492,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             for el in &mut state.backdrop {
                 el.paint(window, cx);
             }
+            paint_backdrop_dim(bounds, frame, &self.appearance, window);
             paint_layer(CanvasPaintLayer::AboveBackdrop, window, cx);
             for el in &mut state.backdrop_adornments {
                 el.paint(window, cx);
@@ -469,15 +502,17 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                     bounds,
                     view: self.engine.borrow().view(),
                     plan: &frame.edge_plan,
+                    exiting: &frame.exiting_edges,
                     presentation: &frame.presentation,
                     appearance: &self.appearance,
                     resolved_styles: &edge_styles,
                     label_rects: &state.label_rects,
                     edge_anim_phase: phase,
-                    reduce_motion: cx.reduce_motion(),
+                    reduce_motion,
                 },
                 window,
             );
+            paint_exiting_nodes(bounds, frame, &self.appearance.theme, window);
             for el in state
                 .foreground
                 .iter_mut()
@@ -494,7 +529,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                     appearance: &self.appearance,
                     preview_style: edge_styles.preview,
                     edge_anim_phase: phase,
-                    reduce_motion: cx.reduce_motion(),
+                    reduce_motion,
                     show_drop_preview: state.show_default_drop_preview,
                     attach_label: state.attach_label_rect,
                 },
@@ -507,57 +542,96 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 el.paint(window, cx);
             }
             if let Some(projection) = frame.minimap_projection {
-                let (scene, frozen) = {
-                    let engine = self.engine.borrow();
-                    let mut options = jellyflow::MiniMapOptions::with_edges(
-                        self.appearance.minimap_style.show_edges,
-                    )
-                    .with_safe_insets(engine.profile().camera.safe_insets);
-                    options.max_edges = self.appearance.minimap_max_edges;
-                    let scene = jellyflow::build_minimap_scene(
-                        self.source.read(cx),
-                        engine.view(),
-                        &frame.presentation,
-                        frame.viewport_size,
-                        projection,
-                        options,
-                    );
-                    let frozen = engine.is_minimap_dragging();
-                    (scene, frozen)
-                };
+                let mut engine = self.engine.borrow_mut();
+                let frozen = engine.is_minimap_dragging();
+                let mut options =
+                    jellyflow::MiniMapOptions::with_edges(self.appearance.minimap_style.show_edges)
+                        .with_safe_insets(engine.profile().camera.safe_insets);
+                options.max_edges = self.appearance.minimap_max_edges;
+                let scene = engine.build_minimap_scene_cached(
+                    self.source.read(cx),
+                    &frame.presentation,
+                    frame.viewport_size,
+                    projection,
+                    options,
+                );
                 let context = MiniMapPaintContext::new(projection, bounds.origin, frozen);
-                paint_minimap(
-                    bounds,
-                    &scene,
-                    &context,
-                    &self.appearance,
-                    |node| {
-                        let Some(resolve) = &self.minimap_style_resolver else {
-                            return MiniMapNodeStyle::default();
-                        };
-                        resolve(
-                            &self.source,
-                            &MiniMapNodeTarget {
-                                node: node.node,
-                                selected: node.selected,
-                                is_container: node.is_container,
-                                emphasis: node.emphasis,
-                            },
-                            cx,
-                        )
-                    },
-                    |context, window| {
-                        if let Some(paint) = &self.minimap_overlay_painter {
-                            paint(self.source.read(cx), context, window);
-                        }
-                    },
+                let paint_scene = |scene: &jellyflow::MiniMapScene, window: &mut Window| {
+                    paint_minimap(
+                        bounds,
+                        scene,
+                        &context,
+                        &self.appearance,
+                        |node| {
+                            let Some(resolve) = &self.minimap_style_resolver else {
+                                return MiniMapNodeStyle::default();
+                            };
+                            resolve(
+                                &self.source,
+                                &MiniMapNodeTarget {
+                                    node: node.node,
+                                    selected: node.selected,
+                                    is_container: node.is_container,
+                                    emphasis: node.emphasis,
+                                },
+                                cx,
+                            )
+                        },
+                        |context, window| {
+                            if let Some(paint) = &self.minimap_overlay_painter {
+                                paint(self.source.read(cx), context, window);
+                            }
+                        },
+                        window,
+                    )
+                };
+                // Host callbacks may read the engine. Release the mutable cache borrow
+                // before invoking them. The built-in path borrows all projected arrays.
+                if self.minimap_style_resolver.is_some() || self.minimap_overlay_painter.is_some() {
+                    let snapshot = scene.clone();
+                    drop(engine);
+                    paint_scene(&snapshot, window);
+                } else {
+                    paint_scene(scene, window);
+                }
+            }
+            if !frame.offscreen_indicators.is_empty() {
+                let safe = self.engine.borrow().safe_viewport_rect(frame.viewport_size);
+                paint_indicators(
+                    bounds.origin,
+                    frame,
+                    safe,
+                    &self.appearance.theme,
                     window,
+                    cx,
                 );
             }
             edges_animated || preview_animated
         });
         if let Some(hits) = state.hits.take() {
             self.publish_hits(Rc::make_mut(frame), hits.take());
+        }
+        if let jellyflow::DebugOverlayOptions::Active(layers) = self.debug_overlay {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                paint_debug(
+                    DebugPaint {
+                        layers,
+                        origin: bounds.origin,
+                        engine: &self.engine.borrow(),
+                        frame,
+                        labels: &state.label_rects,
+                        source: &*self.pick_source.borrow(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        }
+        // Phase B can start a handle fade or enqueue an exit snapshot.
+        if self.engine.borrow().needs_visual_frame() {
+            let _ = self
+                .canvas
+                .update(cx, |canvas, cx| canvas.ensure_tick_scheduled(window, cx));
         }
         self.schedule_edge_animation(animated, window, cx);
         self.text_selection_host.paint(bounds, window);
@@ -986,6 +1060,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             return styles;
         };
         let presentation = &frame.presentation;
+        let plan = &frame.edge_plan;
+        styles.items.reserve_exact(
+            plan.resting_edges.len() + plan.elevated_edges.len() + plan.summary_brackets.len(),
+        );
         for item in frame
             .edge_plan
             .resting_edges
@@ -1014,7 +1092,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 Some(role),
                 cx,
             );
-            styles.edges.insert(item.view_edge, style);
+            styles.items.push(style);
         }
         for item in &frame.edge_plan.summary_brackets {
             let target = EdgeStyleTarget::SummaryBracket {
@@ -1026,9 +1104,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 hovered: item.hovered,
                 emphasis: item.emphasis,
             };
-            styles
-                .brackets
-                .insert(item.summary_node, resolve(&self.source, &target, None, cx));
+            styles.items.push(resolve(&self.source, &target, None, cx));
         }
         styles.preview = presentation.connection_preview.clone().map(|preview| {
             resolve(
@@ -1051,20 +1127,26 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         }
         let weak = self.canvas.clone();
         let scheduled = self.edge_anim_scheduled.clone();
-        let phase = self.edge_anim_phase.clone();
-        let last_at = self.last_edge_anim_at.clone();
         window.on_next_frame(move |_, cx| {
             scheduled.set(false);
-            if cx.reduce_motion() {
-                last_at.set(None);
-                return;
-            }
-            let now = cx.background_executor().now();
-            let dt = last_at.replace(Some(now)).map_or(1.0 / 60.0, |prev| {
-                now.saturating_duration_since(prev).as_secs_f32().min(0.05)
+            let _ = weak.update(cx, |canvas, cx| {
+                if cx.reduce_motion()
+                    || canvas.engine().effective_motion().preset == jellyflow::MotionPreset::Instant
+                {
+                    canvas.last_edge_anim_at.set(None);
+                    return;
+                }
+                let now = cx.background_executor().now();
+                let dt = canvas
+                    .last_edge_anim_at
+                    .replace(Some(now))
+                    .map_or(1. / 60., |prev| {
+                        now.saturating_duration_since(prev).as_secs_f32().min(0.05)
+                    });
+                let phase = &canvas.edge_anim_phase;
+                phase.set((phase.get() + dt).rem_euclid(10_000.));
+                cx.notify();
             });
-            phase.set((phase.get() + dt).rem_euclid(10_000.0));
-            let _ = weak.update(cx, |_, cx| cx.notify());
         });
     }
 
@@ -1246,7 +1328,7 @@ fn render_default_edge_label(
 }
 
 fn node_element_id(id: NodeId) -> ElementId {
-    ElementId::Name(SharedString::from(format!("jf-node-{id}")))
+    ElementId::Uuid(id.0)
 }
 
 fn fixed_node_screen_size(item: NodeLayoutItem, zoom: f32) -> Option<Size<Pixels>> {

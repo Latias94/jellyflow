@@ -290,7 +290,7 @@ impl CanvasEngine {
             source_id: source.source_id(),
             source_instance_id: source.instance_id(),
             revisions: source.revisions(),
-            scene_rev: self.view.scene_rev(),
+            scene_rev: self.view.reveal_revision(),
             occluder_rev: self.occluder_rev,
             engine_size: self.viewport_size,
             planned_size: viewport_size,
@@ -434,28 +434,15 @@ impl CanvasEngine {
                 || !restore.unfolded_ancestors.is_empty()
                 || !restore.unfolded_containers.is_empty()
                 || restore.previous_focus_root.is_some())
+            && !self.view.is_node_visible_under_overrides(
+                source,
+                id,
+                &restore.unfolded_ancestors,
+                &restore.unfolded_containers,
+                restore.previous_focus_root.is_some(),
+            )
         {
-            let mut projected = self.view.clone();
-            projected.set_fold_overrides_batch(
-                source,
-                restore
-                    .unfolded_ancestors
-                    .iter()
-                    .map(|&id| (id, Some(false))),
-            );
-            projected.set_container_fold_overrides_batch(
-                source,
-                restore
-                    .unfolded_containers
-                    .iter()
-                    .map(|&id| (id, Some(false))),
-            );
-            if restore.previous_focus_root.is_some() {
-                projected.set_focus_root(source, None);
-            }
-            if !projected.is_node_effectively_visible(id) {
-                return None;
-            }
+            return None;
         }
         let rect = if let Some(rect) = authored {
             // A new document can reuse an ID that is still mounted in the old view.
@@ -505,9 +492,7 @@ impl CanvasEngine {
             return self.spatial_stamp == Some(super::DocumentStamp::of(source).spatial_key());
         }
         // Unversioned sources require the same full spatial diff as sync, without mutating the view.
-        let mut probe = self.view.clone();
-        probe.sync_graph(source);
-        probe.scene_rev() == self.view.scene_rev()
+        self.view.spatial_state_matches(source)
     }
 
     /// The starting camera is the flight destination, so advancing a flight is safe.
@@ -519,7 +504,7 @@ impl CanvasEngine {
     ) -> bool {
         source.document_key() == plan.document_key()
             && source.revisions() == plan.revisions
-            && self.view.scene_rev() == plan.scene_rev
+            && self.view.reveal_revision() == plan.scene_rev
             && self.occluder_rev == plan.occluder_rev
             && self.layout_generation == plan.layout_generation
             && self.viewport_size == plan.engine_size
@@ -547,19 +532,12 @@ impl CanvasEngine {
             return (RevealOutcome::Stale, CanvasEffects::default());
         }
         self.sync(source);
-        let mut changed = self.set_reveal_folds(
+        let changed = self.set_reveal_folds(
             source,
             plan.unfolded_ancestors.iter().map(|&id| (id, Some(false))),
-        );
-        changed |= self.view.set_container_fold_overrides_batch(
-            source,
             plan.unfolded_containers.iter().map(|&id| (id, Some(false))),
         );
-        if changed {
-            self.prune_transients(source);
-            self.drop_probe_dirty = true;
-        }
-        let focus_changed = plan.exit_focus_root && self.set_focus_root(source, None);
+        let focus_changed = plan.exit_focus_root && self.project_focus_root(source, None);
         let mut effects = if plan.moved {
             self.move_viewport(plan.target_viewport, transition, ChangeOrigin::Programmatic)
         } else {
@@ -675,29 +653,25 @@ impl CanvasEngine {
             .as_ref()
             .map(|_| self.view.selection().clone());
         self.sync(source);
-        let mut changed = self.set_reveal_folds(source, folds);
         let prior: FxHashMap<_, _> = restore
             .previous_container_fold_overrides
             .iter()
             .rev()
             .copied()
             .collect();
-        changed |= self.view.set_container_fold_overrides_batch(
+        let mut changed = self.set_reveal_folds(
             source,
+            folds,
             restore
                 .unfolded_containers
                 .iter()
                 .map(|&id| (id, prior.get(&id).copied().flatten())),
         );
-        if changed {
-            self.prune_transients(source);
-            self.drop_probe_dirty = true;
-        }
         let focus_changed = if let Some(Some(previous)) = restore.previous_focus_root
             && self.view.focus_root().is_none()
             && source.node(previous).is_some()
         {
-            self.set_focus_root(source, Some(previous))
+            self.project_focus_root(source, Some(previous))
         } else {
             false
         };
@@ -716,7 +690,7 @@ impl CanvasEngine {
             });
         }
         if let Some(selection) = restore.pruned_previous_selection(source) {
-            self.view.selection = selection;
+            *self.view.selection_mut() = selection;
             self.view.prune_structural_selection();
         }
         if selection_before
@@ -737,9 +711,38 @@ impl CanvasEngine {
         &mut self,
         source: &S,
         ancestors: impl IntoIterator<Item = (NodeId, Option<bool>)>,
+        containers: impl IntoIterator<Item = (NodeId, Option<bool>)>,
     ) -> bool {
-        let changed = self.view.set_fold_overrides_batch(source, ancestors);
+        let containers: Vec<_> = containers
+            .into_iter()
+            .map(|(id, value)| {
+                (
+                    id,
+                    value,
+                    self.view.is_container_collapsed(id),
+                    self.live_node_rect(id),
+                )
+            })
+            .collect();
+        let mut changed = self.view.set_fold_overrides_batch(source, ancestors);
+        changed |= self.view.set_container_fold_overrides_batch(
+            source,
+            containers.iter().map(|&(id, value, ..)| (id, value)),
+        );
         if changed {
+            for (id, _, before, display) in containers {
+                if before != self.view.is_container_collapsed(id)
+                    && let (Some(from), Some(to)) = (display, self.view.node_rect(source, id))
+                {
+                    self.layout_animator.animate_fold_size(
+                        id,
+                        from.size,
+                        to.size,
+                        self.effective_motion().container_fold,
+                    );
+                }
+            }
+            self.finish_projection(source, Default::default());
             self.prune_transients(source);
             self.drop_probe_dirty = true;
         }
@@ -789,7 +792,7 @@ impl CanvasEngine {
         };
         let end = self.viewport();
         if !start.nearly_equals(end) {
-            if transition.is_some() && !self.reduce_motion() {
+            if transition.is_some() && !self.motion_disabled() {
                 let origin = ChangeOrigin::Programmatic;
                 let rewind = self.move_viewport(start, None, origin);
                 let mut effects = self.navigate(end, transition, origin);
@@ -849,7 +852,7 @@ impl CanvasEngine {
             return CanvasEffects::default();
         };
         let before = self.view.viewport;
-        let target = match transition.filter(|_| !self.reduce_motion()) {
+        let target = match transition.filter(|_| !self.motion_disabled()) {
             Some(transition) => {
                 self.motion_origin = origin;
                 let from = camera.constrain(before).unwrap_or(target);
@@ -887,6 +890,7 @@ impl CanvasEngine {
         }
         self.text_surface = None;
         self.view.viewport = target;
+        self.view.advance_camera();
         self.drop_probe_dirty = true;
         self.invalidate_frame();
         CanvasEffects {
@@ -1019,7 +1023,7 @@ impl CanvasEngine {
         {
             return CanvasEffects::default();
         }
-        let changed = self.set_focus_root(source, bookmark.focus_root);
+        let changed = self.project_focus_root(source, bookmark.focus_root);
         let mut effects = self.navigate_to(bookmark.viewport, transition);
         if changed {
             effects.redraw = true;
@@ -1092,9 +1096,9 @@ impl CanvasEngine {
         let anchor = bounds
             .center()
             .and_then(|p| target.screen_point_for_canvas(p));
-        let mut effects =
+        let effects =
             self.navigate_anchored(target, anchor, transition, ChangeOrigin::Programmatic);
-        self.reconcile_viewport_motion(&mut effects, false);
+        self.reconcile_without_effects(effects);
         true
     }
 
@@ -1125,9 +1129,9 @@ impl CanvasEngine {
         let Some((target, anchor)) = self.fit_target(bounds, viewport_size, insets) else {
             return false;
         };
-        let mut effects =
+        let effects =
             self.navigate_anchored(target, Some(anchor), transition, ChangeOrigin::Programmatic);
-        self.reconcile_viewport_motion(&mut effects, false);
+        self.reconcile_without_effects(effects);
         true
     }
 
@@ -1204,7 +1208,7 @@ impl CanvasEngine {
     ) -> Vec<NodeId> {
         ancestors.retain(|&id| self.view.is_collapsed(id));
         if !ancestors.is_empty() {
-            self.set_reveal_folds(source, ancestors.iter().map(|&id| (id, Some(false))));
+            self.set_reveal_folds(source, ancestors.iter().map(|&id| (id, Some(false))), []);
             self.invalidate_frame();
         }
         ancestors
@@ -1227,7 +1231,7 @@ impl CanvasEngine {
             .view
             .focus_root()
             .is_some_and(|root| root != node && !ancestors.contains(&root))
-            && self.set_focus_root(source, None);
+            && self.project_focus_root(source, None);
         let unfolded = self.expand_collapsed(source, ancestors);
         let mut effects = self
             .view
@@ -1287,11 +1291,11 @@ impl CanvasEngine {
         insets: ViewInsets,
         transition: Option<ViewportTransition>,
     ) -> bool {
-        let Some(mut effects) = self.center_effects(viewport_size, world, zoom, insets, transition)
+        let Some(effects) = self.center_effects(viewport_size, world, zoom, insets, transition)
         else {
             return false;
         };
-        self.reconcile_viewport_motion(&mut effects, false);
+        self.reconcile_without_effects(effects);
         true
     }
 
@@ -1336,9 +1340,9 @@ impl CanvasEngine {
         let Some(target) = self.anchored_zoom_from(base, center, zoom) else {
             return false;
         };
-        let mut effects =
+        let effects =
             self.move_anchored(target, Some(center), transition, ChangeOrigin::Programmatic);
-        self.reconcile_viewport_motion(&mut effects, false);
+        self.reconcile_without_effects(effects);
         true
     }
 
@@ -1411,19 +1415,18 @@ impl CanvasEngine {
             }
             let exponent =
                 f64::from(sample.delta_px.y) * f64::from(bindings.wheel_zoom_sensitivity);
-            let smoothing = self.profile().camera.wheel_zoom_smoothing_secs;
-            let discrete_source =
-                !matches!(sample.source, WheelSource::Precision | WheelSource::Touch);
-            let transition = (discrete_source
-                && sample.phase != GesturePhase::Momentum
-                && smoothing.is_finite()
-                && smoothing > 0.0
-                && !self.reduce_motion())
-            .then(|| ViewportTransition::seconds(smoothing));
+            let transition = if sample.pre_smoothed
+                || matches!(sample.source, WheelSource::Precision | WheelSource::Touch)
+                || sample.phase == GesturePhase::Momentum
+            {
+                None
+            } else {
+                self.effective_motion().wheel_zoom_smoothing
+            };
             return self.zoom_from_input(
                 sample.view_pos,
                 exponent.clamp(-4.0, 4.0).exp(),
-                self.animator.wheel_smoothing_target(),
+                transition.and_then(|_| self.animator.wheel_smoothing_target()),
                 ViewDelta::default(),
                 transition,
             );
@@ -1559,7 +1562,10 @@ impl CanvasEngine {
     pub(super) fn live_node_rect(&self, id: NodeId) -> Option<CanvasRect> {
         let (position, _, rect) = self.view.visible_node_geometry(id)?;
         let size = self.layout_animator.visual_size(id, rect.size);
-        let rect_at = |pos| self.view.visual_rect_at(id, pos, size);
+        let rect_at = |pos| {
+            self.view
+                .visual_rect_at(id, pos, size, self.layout_animator.folding(id))
+        };
         let rect = self
             .controller
             .visual_rect(id, rect_at(position)?)
@@ -1686,13 +1692,13 @@ impl CanvasEngine {
             target = fallback;
         }
         self.set_viewport_size(viewport_size);
-        let mut effects = self.navigate_anchored(
+        let effects = self.navigate_anchored(
             target,
             Some(screen_center),
             transition,
             ChangeOrigin::Programmatic,
         );
-        self.reconcile_viewport_motion(&mut effects, false);
+        self.reconcile_without_effects(effects);
         true
     }
 }

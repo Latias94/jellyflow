@@ -53,7 +53,7 @@ impl StressScene {
             .with_grid(GridStyle::Dots)
             .with_minimap(MiniMapPlacement::BottomRight)
             .with_minimap_style(MiniMapStyle::floating_dark().with_size(vec2(170.0, 104.0)));
-        let mut profile = crate::canvas_profile(CanvasProfile::workflow());
+        let mut profile = CanvasProfile::workflow();
         profile.camera.zoom_range = ZoomRange::new(0.04, profile.camera.zoom_range.max());
         profile.scene.compact_zoom = Some(0.55);
         profile.scene.overview_zoom = Some(0.26);
@@ -218,6 +218,16 @@ impl StressScene {
     }
 
     pub fn ui_canvas(&mut self, ui: &mut Ui) {
+        let theme = self.canvas.appearance.theme;
+        let contrast = theme == CanvasTheme::high_contrast_dark();
+        // Keep the right-hand cluster counts clear of the minimap.
+        self.canvas.appearance.minimap = if self.canvas.engine.profile().scene.offscreen_indicators
+            == jellyflow::OffscreenIndicatorPolicy::Off
+        {
+            MiniMapPlacement::BottomRight
+        } else {
+            MiniMapPlacement::BottomLeft
+        };
         let mut draw_node = |ui: &mut Ui,
                              store: &GraphStore<StressCard, (), ()>,
                              nc: &mut NodeRenderContext<'_>| {
@@ -299,14 +309,19 @@ impl StressScene {
                         Align2::LEFT_TOP,
                         &node.data.title,
                         FontId::proportional((11.5 * z).max(6.0)),
-                        Color32::from_rgb(236, 240, 248).gamma_multiply(alpha),
+                        (if contrast {
+                            theme.text
+                        } else {
+                            Color32::from_rgb(236, 240, 248)
+                        })
+                        .gamma_multiply(alpha),
                     );
                     ui.painter().text(
                         rect.left_top() + vec2(8.0 * z, 32.0 * z),
                         Align2::LEFT_TOP,
                         format!("Cluster #{}", node.data.cluster),
                         FontId::proportional((9.5 * z).max(5.5)),
-                        col.gamma_multiply(alpha),
+                        (if contrast { theme.flow } else { col }).gamma_multiply(alpha),
                     );
                 }
             }
@@ -378,17 +393,17 @@ fn build_stress_graph(count: usize) -> GraphStore<StressCard, (), ()> {
             },
         )
         .with_fixed_size(CanvasSize::new(148.0, 58.0));
-        let id = g.add_node(node);
+        let id = g.add_node(node.with_id(jellyflow::NodeId::from_u64(i as u64 + 1)));
         if local > 0 && !local.is_multiple_of(3) {
             let parent = ids[i - 1];
             let mut e = Edge::between_nodes(parent, id).with_route(EdgeRoute::Straight);
             e.kind = EdgeKind::Structural;
-            g.add_edge(e);
+            g.add_edge(e.with_id(jellyflow::EdgeId::from_u64(i as u64 + 1)));
         } else if i >= per_cluster && local == 0 {
             let bridge = ids[i - per_cluster];
             let mut e = Edge::between_nodes(bridge, id).with_route(EdgeRoute::reference_link());
             e.kind = EdgeKind::Reference;
-            g.add_edge(e);
+            g.add_edge(e.with_id(jellyflow::EdgeId::from_u64(i as u64 + 1)));
         }
         ids.push(id);
     }

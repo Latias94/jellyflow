@@ -666,7 +666,8 @@ fn resetting_theme_preserves_local_state_but_drops_resting_overrides() {
 #[test]
 fn failed_cross_focus_reveal_preserves_the_entire_resting_layout() {
     let s = forest();
-    let mut engine = CanvasEngine::default();
+    let mut engine =
+        CanvasEngine::new(CanvasProfile::default().with_motion(MotionProfile::instant()));
     engine.begin_frame(&s, ViewSize::new(350., 240.));
     engine.set_focus_root(&s, Some(id(1)));
     engine.set_view_collapsed(&s, id(2), Some(true));
@@ -674,6 +675,7 @@ fn failed_cross_focus_reveal_preserves_the_entire_resting_layout() {
     let mut scratch = LayoutScratch::default();
     let mut policy = MindmapPolicy::default();
     sync_fold_compaction(&s, &mut engine, &policy, &mut scratch, false).unwrap();
+    assert!(!engine.needs_tick());
     let state = engine.view().save_state();
     let camera = engine.viewport();
     let previous = engine.view().view_layout_overrides().clone();

@@ -2,12 +2,12 @@ use super::{Wire, opacity, positive};
 use crate::backend::{Bounds, Hsla, PathBuilder, Pixels, Window};
 use crate::{CanvasAppearance, EdgeHalo, EdgeStyle, StrokeCap};
 use jellyflow::{
-    CanvasView, EdgeId, EdgeKind, EdgeMarkerKind, EdgePaintItem, EdgePaintPlan, EdgePath,
-    EdgeVisualOptions, EdgeVisualRole, ForkTrunkPaintItem, ForkWingAccumulator,
-    InteractionPresentation, MAX_VISIBLE_DASHES, NodeId, SummaryBracketPaintItem, ViewEdgeId,
-    ViewRect, ViewportTransform, resolve_edge_visual_spec, resolve_edge_visual_state,
-    resolve_summary_bracket_visual_state, ribbon_outline_polygon, solve_ribbon_sections,
-    walk_visible_stroke_runs,
+    CanvasView, EdgeCrossingGap, EdgeId, EdgeKind, EdgeMarkerKind, EdgePaintItem, EdgePaintPlan,
+    EdgePath, EdgeVisualOptions, EdgeVisualRole, ForkTrunkPaintItem, ForkWingAccumulator,
+    InteractionPresentation, MAX_VISIBLE_DASHES, RibbonScratch, SummaryBracketPaintItem,
+    ViewEdgeId, ViewRect, ViewportTransform, resolve_edge_visual_spec, resolve_edge_visual_state,
+    resolve_summary_bracket_visual_state, ribbon_outline_polygon,
+    stroke::ribbon::solve_ribbon_sections_with_scratch, walk_visible_stroke_runs,
 };
 use rustc_hash::FxHashMap;
 
@@ -29,7 +29,7 @@ pub(super) fn paint_fork_trunks(
     plan: &EdgePaintPlan,
     appearance: &CanvasAppearance,
     zoom: f32,
-    style: impl Fn(&EdgePaintItem) -> EdgeStyle,
+    style: impl Fn(usize, &EdgePaintItem) -> EdgeStyle,
     mut paint: impl FnMut(&[ForkTrunkPaintItem], Hsla, f32),
 ) {
     if plan.fork_trunks.is_empty() {
@@ -37,11 +37,16 @@ pub(super) fn paint_fork_trunks(
     }
     // A wing can span both paint layers. Resolve its base stroke before hover and cut feedback.
     let mut wings = ForkWingAccumulator::new();
-    for item in plan.resting_edges.iter().chain(&plan.elevated_edges) {
+    for (index, item) in plan
+        .resting_edges
+        .iter()
+        .chain(&plan.elevated_edges)
+        .enumerate()
+    {
         if !item.has_fork_trunk {
             continue;
         }
-        let style = style(item);
+        let style = style(index, item);
         let mut color = style
             .color
             .unwrap_or_else(|| base_color(item.kind, item.proxied, appearance));
@@ -92,6 +97,7 @@ pub(super) fn fork_path(
     bounds: Bounds<Pixels>,
     viewport: ViewportTransform,
     width: f32,
+    scratch: &mut RibbonScratch,
 ) -> PathBuilder {
     let mut builder = ribbon_builder();
     let clip = stroke_clip(bounds, width);
@@ -112,7 +118,7 @@ pub(super) fn fork_path(
             0.,
             MAX_VISIBLE_DASHES,
             |run| {
-                solve_ribbon_sections(
+                solve_ribbon_sections_with_scratch(
                     run,
                     StrokeCap::Round,
                     |_| width * 0.5,
@@ -123,6 +129,7 @@ pub(super) fn fork_path(
                             &ribbon_outline_polygon(sections),
                         );
                     },
+                    scratch,
                 );
             },
         );
@@ -132,8 +139,8 @@ pub(super) fn fork_path(
 
 #[derive(Default)]
 pub(in crate::shared) struct ResolvedEdgeStyles {
-    pub edges: FxHashMap<ViewEdgeId, EdgeStyle>,
-    pub brackets: FxHashMap<NodeId, EdgeStyle>,
+    // Resting edges, elevated edges, then brackets. Empty without a resolver.
+    pub items: Vec<EdgeStyle>,
     pub preview: Option<EdgeStyle>,
 }
 
@@ -141,6 +148,7 @@ pub(in crate::shared) struct EdgePaintContext<'a> {
     pub bounds: Bounds<Pixels>,
     pub view: &'a CanvasView,
     pub plan: &'a EdgePaintPlan,
+    pub exiting: &'a [jellyflow::ExitingEdgeItem],
     pub presentation: &'a InteractionPresentation,
     pub appearance: &'a CanvasAppearance,
     pub resolved_styles: &'a ResolvedEdgeStyles,
@@ -155,6 +163,7 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
         bounds,
         view,
         plan,
+        exiting,
         presentation,
         appearance,
         resolved_styles,
@@ -168,37 +177,67 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
     }
     let mut any_animated = false;
 
-    let style = |item: &EdgePaintItem| {
+    let style_at = |index: usize| {
         resolved_styles
-            .edges
-            .get(&item.view_edge)
+            .items
+            .get(index)
             .copied()
             .unwrap_or_default()
     };
+    let mut scratch = RibbonScratch::default();
+    for edge in exiting {
+        let (wire, _) = styled_wire(
+            StrokeState {
+                kind: edge.kind,
+                ..Default::default()
+            },
+            EdgeStyle::default().with_opacity(edge.opacity),
+            appearance,
+            viewport.zoom,
+            true,
+            0.,
+        );
+        wire.paint(
+            bounds,
+            viewport,
+            &edge.path,
+            (&[], &[]),
+            &mut scratch,
+            window,
+        );
+    }
     paint_fork_trunks(
         plan,
         appearance,
         viewport.zoom,
-        style,
+        |index, _| style_at(index),
         |trunks, color, width| {
-            if let Ok(path) = fork_path(trunks, bounds, viewport, width).build() {
+            if let Ok(path) = fork_path(trunks, bounds, viewport, width, &mut scratch).build() {
                 window.paint_path(path, color);
             }
         },
     );
-    let mut paint = |path: &EdgePath, state, style, labels: &[ViewRect]| {
-        let (wire, animated) = styled_wire(
-            state,
-            style,
-            appearance,
-            viewport.zoom,
-            reduce_motion,
-            edge_anim_phase,
-        );
-        any_animated |= wire.paint(bounds, viewport, path, labels, window) && animated;
-    };
-    for (elevated, edges) in [(false, &plan.resting_edges), (true, &plan.elevated_edges)] {
-        for item in edges {
+    let mut paint =
+        |path: &EdgePath, state, style, labels: &[ViewRect], gaps: &[EdgeCrossingGap]| {
+            let (wire, animated) = styled_wire(
+                state,
+                style,
+                appearance,
+                viewport.zoom,
+                reduce_motion,
+                edge_anim_phase,
+            );
+            any_animated |=
+                wire.paint(bounds, viewport, path, (labels, gaps), &mut scratch, window)
+                    && animated;
+        };
+    let elevated_start = plan.resting_edges.len();
+    let bracket_start = elevated_start + plan.elevated_edges.len();
+    for (elevated, offset, edges) in [
+        (false, 0, &plan.resting_edges),
+        (true, elevated_start, &plan.elevated_edges),
+    ] {
+        for (index, item) in edges.iter().enumerate() {
             if let Some(path) = item.path.path(view) {
                 let labels = match item.view_edge {
                     ViewEdgeId::Authored(id) => {
@@ -209,19 +248,21 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
                 paint(
                     path,
                     StrokeState::edge(item, presentation),
-                    style(item),
+                    style_at(offset + index),
                     labels,
+                    &item.crossing_gaps,
                 );
             }
         }
-        for item in &plan.summary_brackets {
+        for (index, item) in plan.summary_brackets.iter().enumerate() {
             if item.is_elevated() == elevated {
-                let style = resolved_styles
-                    .brackets
-                    .get(&item.summary_node)
-                    .copied()
-                    .unwrap_or_default();
-                paint(&item.path, StrokeState::bracket(item), style, &[]);
+                paint(
+                    &item.path,
+                    StrokeState::bracket(item),
+                    style_at(bracket_start + index),
+                    &[],
+                    &[],
+                );
             }
         }
     }
@@ -239,6 +280,7 @@ pub(super) struct StrokeState {
     simplified_lod: bool,
     hide_markers: bool,
     lod_opacity: Option<f32>,
+    optical: Option<(f32, f32)>,
 }
 
 impl StrokeState {
@@ -253,6 +295,7 @@ impl StrokeState {
             simplified_lod: item.simplified_lod,
             hide_markers: item.hide_markers,
             lod_opacity: Some(item.lod_opacity),
+            optical: Some((item.hover_progress, item.emphasis_dim)),
         }
     }
 
@@ -281,14 +324,19 @@ pub(super) fn styled_wire(
     )
     .with_role(item.role)
     .with_proxied(item.proxied);
+    if let Some((hover, dim)) = item.optical {
+        options = options.with_hover_progress(hover).with_emphasis_dim(dim);
+    }
     options.end_width_px = custom_style.end_width;
     let spec = resolve_edge_visual_spec(options).unwrap_or_else(|| {
         resolve_edge_visual_spec(EdgeVisualOptions::default()).expect("valid default visual spec")
     });
     custom_style.opacity = opacity(custom_style.opacity) * opacity(item.lod_opacity.unwrap_or(1.0));
-    if item.role == EdgeVisualRole::Dimmed {
-        custom_style.opacity *= opacity(appearance.chrome.dimmed_edge_opacity);
-    }
+    let dim = item.optical.map_or(
+        f32::from(item.role == EdgeVisualRole::Dimmed),
+        |(_, dim)| opacity(dim),
+    );
+    custom_style.opacity *= (1. - dim) + dim * opacity(appearance.chrome.dimmed_edge_opacity);
     let feedback = match item.role {
         EdgeVisualRole::KnifeCut => Some(theme.cut_edge),
         EdgeVisualRole::SpliceTarget => Some(theme.drop_splice),

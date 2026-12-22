@@ -26,6 +26,64 @@ struct Entry {
     cells: Vec<(SpatialCell, usize)>,
 }
 
+/// Reusable query output and duplicate filter. Results are valid until the next query.
+#[derive(Debug, Clone)]
+pub struct SpatialQueryScratch<K> {
+    pub(crate) keys: Vec<K>,
+    seen: FxHashSet<K>,
+}
+impl<K: Copy + Eq + Hash> SpatialQueryScratch<K> {
+    pub(crate) fn push_unique(&mut self, key: K) {
+        if self.seen.insert(key) {
+            self.keys.push(key);
+        }
+    }
+}
+impl<K> Default for SpatialQueryScratch<K> {
+    fn default() -> Self {
+        Self {
+            keys: Vec::new(),
+            seen: FxHashSet::default(),
+        }
+    }
+}
+
+/// Reuse shared query storage without holding a lock across reentrant host calls.
+#[derive(Debug)]
+pub(crate) struct SharedQuery<K>(std::sync::Mutex<SpatialQueryScratch<K>>);
+impl<K> Default for SharedQuery<K> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+impl<K> Clone for SharedQuery<K> {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl<K> SharedQuery<K> {
+    pub(crate) fn with<R>(&self, query: impl FnOnce(&mut SpatialQueryScratch<K>) -> R) -> R {
+        let mut scratch = self
+            .0
+            .lock()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default();
+        let result = query(&mut scratch);
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = scratch;
+        }
+        result
+    }
+}
+
+/// Obstacle storage for repeated edge label layouts.
+#[derive(Debug, Default)]
+pub struct LabelLayoutScratch {
+    pub(crate) index: HierarchicalSpatialIndex<usize>,
+    pub(crate) occupied: Vec<crate::ViewRect>,
+    pub(crate) query: SpatialQueryScratch<usize>,
+}
+
 /// Multi-level hierarchical spatial hash grid for fast synchronous 2D bounding-box queries.
 ///
 /// Backed by fast non-cryptographic hashing (`FxHashMap`) and supports zero-allocation scratch
@@ -139,6 +197,47 @@ impl<K: Copy + Eq + Hash> HierarchicalSpatialIndex<K> {
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[must_use]
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+    #[must_use]
+    pub fn cell_count(&self) -> usize {
+        self.cells.len()
+    }
+    #[must_use]
+    pub fn level_count(&self) -> usize {
+        self.levels.len()
+    }
+
+    /// Visit nonempty cells as (level, canvas bounds, occupancy). Skip cells
+    /// whose full extent cannot be represented in finite canvas coordinates.
+    pub fn visit_active_cells(&self, mut visit: impl FnMut(u8, CanvasRect, usize)) {
+        for (cell, entries) in &self.cells {
+            let width = f64::from(SPATIAL_BASE_CELL_SIZE)
+                * SPATIAL_LEVEL_FACTOR.powi(i32::from(cell.level));
+            let bounds = CanvasRect::new(
+                crate::CanvasPoint::new(
+                    (cell.x as f64 * width) as f32,
+                    (cell.y as f64 * width) as f32,
+                ),
+                crate::CanvasSize::new(width as f32, width as f32),
+            );
+            if bounds.is_positive_finite() {
+                visit(cell.level, bounds, entries.len());
+            }
+        }
+    }
+
+    pub fn query_rect_into_with_scratch<'a>(
+        &self,
+        bounds: CanvasRect,
+        scratch: &'a mut SpatialQueryScratch<K>,
+    ) -> &'a [K] {
+        self.query_rect_into(bounds, &mut scratch.keys, &mut scratch.seen);
+        &scratch.keys
     }
 
     /// Populates `out` with deduplicated candidate keys whose indexed cells intersect `bounds`,

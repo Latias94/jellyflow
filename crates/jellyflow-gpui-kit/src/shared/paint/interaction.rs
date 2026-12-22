@@ -1,15 +1,46 @@
 use super::{Wire, canvas_to_window, opacity, positive, view_rect_to_window, view_to_window};
 use crate::backend::{
-    BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder, Pixels, Point, Window, fill,
-    point, px, size,
+    App, BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder, Pixels, Point, Window,
+    fill, point, px, size,
 };
 use crate::{CanvasAppearance, EdgeHalo, EdgeStyle};
 use jellyflow::{
     AlignmentAxis, AlignmentGuide, CanvasPoint, EdgeMarkerKind, FramePlan, HitTarget,
-    MAX_STROKE_WIDTH_PX, SpacingGuide, ViewPoint, ViewRect, ViewportTransform,
+    MAX_STROKE_WIDTH_PX, NodeLayer, SpacingGuide, ViewPoint, ViewRect, ViewportTransform,
 };
 
 use super::drop_preview::{CanvasBoxPaint, paint_canvas_box, paint_drop_preview};
+
+fn paint_dim(card: Bounds<Pixels>, background: Hsla, dim: f32, window: &mut Window) {
+    window.paint_quad(
+        fill(
+            card,
+            Hsla {
+                a: 0.16 * dim,
+                ..background
+            },
+        )
+        .corner_radii(px(6.)),
+    );
+}
+
+// A container's wash must stay below its wires and foreground members.
+pub(in crate::shared) fn paint_backdrop_dim(
+    bounds: Bounds<Pixels>,
+    frame: &FramePlan,
+    appearance: &CanvasAppearance,
+    window: &mut Window,
+) {
+    for node in &frame.backdrop_nodes {
+        let dim = opacity(node.emphasis_dim);
+        if dim > 0. {
+            let card = view_rect_to_window(bounds.origin, node.screen_rect());
+            if card.intersects(&bounds) {
+                paint_dim(card, appearance.theme.background, dim, window);
+            }
+        }
+    }
+}
 
 /// Paints interactive overlays on top of cards: handles, connection wire, guides, marquee, lasso,
 /// knife cut stroke and semantic drop preview.
@@ -49,6 +80,56 @@ pub(in crate::shared) fn paint_overlays(
     let theme = &appearance.theme;
     let chrome = &appearance.chrome;
     let mut preview_animated = false;
+    let handles_owner = frame
+        .connect_handles
+        .first()
+        .or(frame.active_connect_handle.as_ref())
+        .map(|h| h.node);
+    let mut handle_progress = 1.;
+    for node in frame.backdrop_nodes.iter().chain(&frame.foreground_nodes) {
+        if handles_owner == Some(node.id) {
+            handle_progress = opacity(node.hover_handle_progress);
+        }
+        let focus = frame.keyboard_focus_visible && node.selected;
+        if !focus
+            && node.hover_progress <= 0.
+            && node.drag_elevation <= 0.
+            && node.emphasis_dim <= 0.
+        {
+            continue;
+        }
+        let card = view_rect_to_window(origin, node.screen_rect());
+        if !card.intersects(&bounds) {
+            continue;
+        }
+        let dim = opacity(node.emphasis_dim);
+        if node.layer == NodeLayer::Foreground && dim > 0. {
+            paint_dim(card, theme.background, dim, window);
+        }
+        let ring = |pad: f32, width: f32, color| {
+            fill(card.dilate(px(pad)), Hsla::transparent_black())
+                .corner_radii(px(6. + pad))
+                .border_widths(px(width))
+                .border_color(color)
+        };
+        if focus {
+            window.paint_quad(ring(5., 5., theme.background));
+            window.paint_quad(ring(4., 2., theme.edge_selected));
+        } else {
+            let lift = opacity(node.drag_elevation);
+            let alpha = (0.34 * opacity(node.hover_progress) + 0.52 * lift) * (1. - dim);
+            if alpha > 0. {
+                window.paint_quad(ring(
+                    1. + 2. * lift,
+                    1. + lift,
+                    Hsla {
+                        a: theme.edge_hover.a * alpha,
+                        ..theme.edge_hover
+                    },
+                ));
+            }
+        }
+    }
 
     // 1. Alignment and equal-spacing guides.
     for guide in &presentation.alignment_guides {
@@ -60,7 +141,15 @@ pub(in crate::shared) fn paint_overlays(
 
     // 2. Semantic drop preview.
     if show_drop_preview && let Some(preview) = presentation.drop_preview {
-        paint_drop_preview(origin, viewport, preview, attach_label, appearance, window);
+        paint_drop_preview(
+            origin,
+            viewport,
+            preview,
+            attach_label,
+            appearance,
+            frame.drop_preview_opacity,
+            window,
+        );
     }
 
     // 3. Active connection wire preview (honoring custom colors, gradients, dashes, and animation).
@@ -113,7 +202,14 @@ pub(in crate::shared) fn paint_overlays(
             simplified: false,
         };
         let (wire, animated) = wire.resolve(valid != Some(false), reduce_motion, edge_anim_phase);
-        preview_animated = wire.paint(bounds, viewport, path, &[], window) && animated;
+        preview_animated = wire.paint(
+            bounds,
+            viewport,
+            path,
+            (&[], &[]),
+            &mut Default::default(),
+            window,
+        ) && animated;
     }
 
     // 3b. Active knife-cut polyline stroke (Blender Ctrl+RightDrag / ToolMode::Cut).
@@ -258,6 +354,22 @@ pub(in crate::shared) fn paint_overlays(
                 size(px(2.0 * radius), px(2.0 * radius)),
             )
         };
+        if let HitTarget::Connect(id, _) = target
+            && Some(id) == handles_owner
+            && handle_progress > 0.
+        {
+            let halo = r + 3. * handle_progress;
+            window.paint_quad(
+                fill(
+                    handle_bounds(halo),
+                    Hsla {
+                        a: 0.16 * handle_progress,
+                        ..theme.handle_stroke
+                    },
+                )
+                .corner_radii(px(halo)),
+            );
+        }
         let bend = matches!(target, HitTarget::Bend(_));
         if bend {
             let halo = r + 2.0;
@@ -452,5 +564,112 @@ fn paint_guide(
             }
         }
         _ => {}
+    }
+}
+
+pub(in crate::shared) fn shell_rect(item: &jellyflow::ExitingNodeItem) -> ViewRect {
+    let size = jellyflow::ViewSize::new(
+        item.screen_size.width * item.scale,
+        item.screen_size.height * item.scale,
+    );
+    ViewRect::new(
+        ViewPoint::new(
+            item.screen_top_left.x + (item.screen_size.width - size.width) * 0.5,
+            item.screen_top_left.y + (item.screen_size.height - size.height) * 0.5,
+        ),
+        size,
+    )
+}
+
+// Paint snapshots directly. Their graph rows and native element identities can be gone.
+pub(in crate::shared) fn paint_exiting_nodes(
+    bounds: Bounds<Pixels>,
+    frame: &FramePlan,
+    theme: &crate::CanvasTheme,
+    window: &mut Window,
+) {
+    for item in &frame.exiting_nodes {
+        let rect = shell_rect(item);
+        if !rect.is_positive_finite() || item.opacity <= 0. {
+            continue;
+        }
+        let a = opacity(item.opacity);
+        let tint = if item.is_container {
+            theme.edge_proxied
+        } else {
+            theme.edge_structural
+        };
+        let bg = Hsla {
+            a: a * if item.is_container { 0.06 } else { 0.17 },
+            ..tint
+        };
+        window.paint_quad(
+            fill(view_rect_to_window(bounds.origin, rect), bg)
+                .corner_radii(px(7. * item.scale))
+                .border_widths(px(1.5))
+                .border_color(Hsla {
+                    a: a * tint.a,
+                    ..tint
+                }),
+        );
+    }
+}
+
+pub(in crate::shared) fn paint_indicators(
+    origin: Point<Pixels>,
+    frame: &FramePlan,
+    safe: ViewRect,
+    theme: &crate::CanvasTheme,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for item in &frame.offscreen_indicators {
+        let (bg, fg) = if item.includes_selected {
+            (theme.edge_selected, theme.background)
+        } else {
+            (theme.edge_label_bg, theme.edge_label_text)
+        };
+        let count = super::debug::shape(item.count.to_string(), 12., fg, window);
+        let width = count.width.as_f32() + 30.;
+        let rect = safe.clamp_child(
+            ViewRect::new(
+                ViewPoint::new(item.screen_pos.x - width * 0.5, item.screen_pos.y - 11.),
+                jellyflow::ViewSize::new(width, 22.),
+            ),
+            2.,
+        );
+        let pill = view_rect_to_window(origin, rect);
+        window.paint_quad(
+            fill(pill, bg)
+                .corner_radii(px(11.))
+                .border_color(if item.includes_selected {
+                    theme.edge_selected
+                } else {
+                    theme.edge_label_border
+                })
+                .border_widths(px(1.)),
+        );
+        let d = item.direction;
+        let arrow_right = d.x > 0.;
+        let center = pill.origin + point(px(if arrow_right { width - 11. } else { 11. }), px(11.));
+        let at = |along: f32, side: f32| {
+            center + point(px(d.x * along - d.y * side), px(d.y * along + d.x * side))
+        };
+        let mut arrow = super::stroke::stroke_builder(2., crate::StrokeCap::Round);
+        arrow.move_to(at(-2.5, -4.));
+        arrow.line_to(at(2.5, 0.));
+        arrow.line_to(at(-2.5, 4.));
+        if let Ok(path) = arrow.build() {
+            window.paint_path(path, fg);
+        }
+        let pos = pill.origin + point(px(if arrow_right { 8. } else { 22. }), px(3.));
+        let _ = count.paint(
+            pos,
+            px(16.),
+            crate::backend::TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
     }
 }

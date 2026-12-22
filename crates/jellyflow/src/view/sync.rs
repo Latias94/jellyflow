@@ -22,12 +22,46 @@ impl CanvasView {
         let document = source.document_key();
         let spatial_key = source.revisions().map(|r| r.spatial_key());
         if spatial_key.is_some() && self.last_sync == Some((document, spatial_key)) {
+            self.last_sync_kind = super::SyncKind::Noop;
             if !self.derived_routes.is_empty() {
                 self.index_dirty_edges();
             }
             return;
         }
         self.sync_full(source, document, spatial_key);
+    }
+
+    // Seed only view-local inputs. The normal full sync builds indexes and
+    // applies the same fixed-to-auto measurement invalidation as the live view.
+    pub(crate) fn seed_projection<S: GraphSource + ?Sized>(&mut self, source: &S, previous: &Self) {
+        self.fold_overrides.clone_from(&previous.fold_overrides);
+        self.container_fold_overrides
+            .clone_from(&previous.container_fold_overrides);
+        self.collapsed_container_sizes
+            .clone_from(&previous.collapsed_container_sizes);
+        self.view_hidden_nodes
+            .clone_from(&previous.view_hidden_nodes);
+        self.focus_root = previous.focus_root;
+        self.default_node_size = previous.default_node_size;
+        for (&id, old) in &previous.nodes {
+            if old.canonical_size.is_some()
+                && let Some(node) = source.node(id)
+            {
+                self.insert_synced_node(&node);
+                let seed = self.nodes.get_mut(&id).unwrap();
+                seed.canonical_size = old.canonical_size;
+                seed.sizing = old.sizing;
+            }
+        }
+    }
+
+    /// True only for a known, synchronized document and spatial revision pair.
+    #[must_use]
+    pub fn is_spatially_synced_with<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
+        self.synced_indexes
+            && source.revisions().is_some_and(|rev| {
+                self.last_sync == Some((source.document_key(), Some(rev.spatial_key())))
+            })
     }
 
     pub(super) fn sync_if_cold_or_stale<S: GraphSource + ?Sized>(&mut self, source: &S) {
@@ -49,12 +83,138 @@ impl CanvasView {
         );
     }
 
+    /// Check both directions of the full spatial diff, including removals. Content
+    /// changes that leave the route fingerprint unchanged do not affect reveal.
+    pub(crate) fn spatial_state_matches<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
+        if self
+            .last_sync
+            .is_none_or(|(key, _)| key != source.document_key())
+            || self.projection_dirty
+        {
+            return false;
+        }
+        let mut current = true;
+        let mut nodes = 0;
+        source.for_each_node(&mut |node| {
+            nodes += 1;
+            current &= self.nodes.get(&node.id).is_some_and(|old| {
+                !old.hierarchy_differs(&node)
+                    && old.z_index == node.z_index
+                    && old.is_container == node.is_container
+                    && old.doc_pos == node.pos
+                    && old.sizing == node.sizing
+                    && old.origin == normalized_origin(node.origin)
+                    && old.pos == self.resting_override(node.id).unwrap_or(node.pos)
+                    && old.expanded_rect
+                        == super::geometry::rect_at(
+                            old.pos,
+                            old.origin,
+                            node.sizing
+                                .resolve(old.canonical_size, self.default_node_size),
+                        )
+            });
+        });
+        if !current
+            || nodes != self.nodes.len()
+            || !self.port_geometry.iter().all(|(&id, cached)| {
+                source.port(id).is_some_and(|port| {
+                    cached.geometry.node == port.node
+                        && cached.graph_side_at_measurement == (port.side, port.resolved_side())
+                })
+            })
+        {
+            return false;
+        }
+        let mut edges = 0;
+        source.for_each_edge(&mut |edge| {
+            edges += 1;
+            current &=
+                self.edge_fingerprints.get(&edge.id) == Some(&self.edge_fingerprint(source, &edge));
+        });
+        current && edges == self.edge_fingerprints.len()
+    }
+
+    /// Evaluate the branch walk for just one path. A hidden ancestor does not
+    /// propagate its fold. Container blocks propagate independently of branches.
+    #[must_use]
+    pub fn is_node_visible_under_overrides<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        id: NodeId,
+        unfolded_branches: &[NodeId],
+        unfolded_containers: &[NodeId],
+        clear_focus: bool,
+    ) -> bool {
+        if self
+            .last_sync
+            .is_none_or(|(key, _)| key != source.document_key())
+        {
+            return false;
+        }
+        let focus = self.focus_root.filter(|_| !clear_focus);
+        let eligible = |id| {
+            self.nodes.get(&id).is_some_and(|n| {
+                !n.doc_hidden && !self.is_view_hidden(id) && (clear_focus || n.in_focus_scope)
+            })
+        };
+        let unblocked = |id| {
+            let mut owner = self.nodes.get(&id).and_then(|n| n.container);
+            for _ in 0..self.nodes.len() {
+                let Some(container) = owner else { return true };
+                let Some(n) = self.nodes.get(&container) else {
+                    return true;
+                };
+                if (clear_focus || n.in_focus_scope)
+                    && !unfolded_containers.contains(&container)
+                    && self.is_container_collapsed(container)
+                {
+                    return false;
+                }
+                owner = n.container;
+            }
+            owner.is_none()
+        };
+        if !eligible(id) || !unblocked(id) {
+            return false;
+        }
+        let mut cursor = id;
+        for _ in 0..self.nodes.len() {
+            let Some(node) = self.nodes.get(&cursor) else {
+                return focus.is_none();
+            };
+            if cursor != id
+                && eligible(cursor)
+                && !unfolded_branches.contains(&cursor)
+                && self.is_collapsed(cursor)
+            {
+                return false;
+            }
+            if focus == Some(cursor) {
+                return true;
+            }
+            if let Some(summary) = &node.branch_summary
+                && Self::summary_range_hidden(summary, |target| {
+                    eligible(target) && unblocked(target)
+                })
+            {
+                return false;
+            }
+            let Some(parent) = node.hierarchy_parent() else {
+                return focus.is_none();
+            };
+            cursor = parent;
+        }
+        false
+    }
+
     fn sync_full<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         document: crate::DocumentKey,
         spatial_key: Option<(u64, u64)>,
     ) {
+        let selection_size = self.selection_size();
+        self.last_sync_kind = super::SyncKind::Full;
         self.projection_dirty = false;
         let switching_document = self.last_sync.is_some_and(|(prev, _)| prev != document);
         if switching_document {
@@ -215,6 +375,9 @@ impl CanvasView {
         self.refresh_hulls(moved_or_changed_nodes);
         self.refresh_all_structural();
         self.prune_edge_selection();
+        if self.selection_size() != selection_size {
+            self.advance_selection();
+        }
         if scene_dirty || hierarchy_dirty {
             self.invalidate_emphasis();
         }
@@ -305,6 +468,9 @@ impl CanvasView {
             );
         }
         let prev_rect = existing.rect;
+        let layout_changed = existing.sizing != node.sizing
+            || existing.origin != normalized_origin(node.origin)
+            || existing.is_container != node.is_container;
         existing.expanded_rect = rect;
         existing.pos = pos;
         existing.doc_pos = node.pos;
@@ -335,7 +501,7 @@ impl CanvasView {
         }
         self.nodes.get_mut(&node.id).unwrap().rect = rect;
 
-        if prev_rect == rect {
+        if prev_rect == rect && !layout_changed {
             return false;
         }
         if visible {
@@ -356,6 +522,7 @@ impl CanvasView {
     pub fn sync_delta<S: GraphSource + ?Sized>(&mut self, source: &S, delta: &GraphDelta) {
         let document = source.document_key();
         let spatial_key = source.revisions().map(|r| r.spatial_key());
+        self.last_sync_kind = super::SyncKind::Noop;
         if !self.synced_indexes || self.projection_dirty || delta.is_empty() {
             if !self.synced_indexes
                 || self.projection_dirty
@@ -412,6 +579,8 @@ impl CanvasView {
             self.sync_full(source, document, spatial_key);
             return;
         }
+        let selection_size = self.selection_size();
+        self.last_sync_kind = super::SyncKind::Delta;
         let previous_topology = self
             .last_sync
             .and_then(|(_, key)| key.map(|(topology, _)| topology));
@@ -652,6 +821,15 @@ impl CanvasView {
         }
         self.prune_stale_derived_routes();
         self.invalidate_parallel_routes(pair_changed);
+        if self.selection_size() != selection_size {
+            self.advance_selection();
+        }
+    }
+
+    pub(super) fn selection_size(&self) -> usize {
+        self.selection.nodes.len()
+            + self.selection.edges.len()
+            + self.selection.structural_branches.len()
     }
 
     fn rebuild_after_patch<S: GraphSource + ?Sized>(&mut self, source: &S) {
@@ -807,6 +985,8 @@ impl CanvasView {
         self.routes.clear();
         self.derived_routes.clear();
         self.edge_fingerprints.clear();
+        self.fan_out.reset();
+        self.lineage = None;
         self.edge_pairs.clear();
         self.parallel_ranks.clear();
         self.label_pairs.clear();
@@ -841,6 +1021,7 @@ impl InternalNode {
             || self.branch_layout != node.branch_layout
             || self.doc_collapsed != node.collapsed
             || self.doc_container_collapsed != node.container_collapsed
+            || self.is_container != node.is_container
             || self.container != node.container
             || self.doc_hidden != node.hidden
     }

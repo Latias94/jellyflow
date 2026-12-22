@@ -201,7 +201,7 @@ fn wheel_sources_keep_the_start_owner_until_end_or_blur(cx: &mut TestAppContext)
     let source: Entity<GraphStore> = cx.new(|_| GraphStore::new(Graph::new()));
     let (_, mut vcx, canvas) = open_canvas(cx, move |cx| {
         let mut profile = jellyflow::CanvasProfile::default();
-        profile.camera.wheel_zoom_smoothing_secs = 0.;
+        profile.motion.wheel_zoom_smoothing = None;
         FlowCanvas::new("wheel", source, node_renderer(|_, _, _, _| div()), cx)
             .with_profile(profile)
     });

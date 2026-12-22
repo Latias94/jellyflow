@@ -134,7 +134,10 @@ fn paint_layers_share_the_world_projection_and_bracket_native_shapes() {
     };
     render(0.);
     render(0.1);
-    let out = render(0.2);
+    for i in 2..12 {
+        render(i as f64 * 0.1);
+    }
+    let out = render(1.2);
     assert_eq!(layers, [BehindBackdrop, AboveBackdrop, AboveForeground]);
     assert!(
         out.viewport_output[&egui::ViewportId::ROOT]
@@ -270,7 +273,18 @@ fn marker_colors_resolve_per_endpoint_and_hollow_shapes_mask_the_shaft() {
         }
     }
     canvas.set_emphasis_mode(EmphasisMode::custom_nodes([left]));
-    let shapes = draw(&mut canvas, 0.4, style);
+    let initial = draw(&mut canvas, 0.4, style);
+    assert!(
+        matches!(initial.as_slice(), [.., Shape::Circle(ring), _] if ring.stroke.color == Color32::RED)
+    );
+    let transition = draw(&mut canvas, 0.45, style);
+    assert!(
+        matches!(transition.as_slice(), [.., Shape::Circle(ring), _] if (129..255).contains(&ring.stroke.color.a()))
+    );
+    for i in 5..15 {
+        draw(&mut canvas, i as f64 * 0.1, style);
+    }
+    let shapes = draw(&mut canvas, 1.5, style);
     let [.., Shape::Circle(ring), Shape::Path(diamond)] = shapes.as_slice() else {
         panic!("missing dimmed markers")
     };
@@ -822,6 +836,8 @@ fn first_frame_label_slots_clip_the_shaft_without_restarting_its_style() {
                 _ => None,
             })
             .collect();
+        assert_eq!(meshes.len(), 1);
+        let meshes = super::support::split_halo(meshes[0]);
         assert_eq!(meshes.len(), 2);
         if knockout {
             for mesh in &meshes {

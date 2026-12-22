@@ -128,7 +128,7 @@ pub(super) fn build_seed_shader_store() -> (ShaderStore, NodeId) {
     .with_fixed_size(CanvasSize::new(660.0, 340.0))
     .with_z_index(-1);
     cg1.is_container = true;
-    let g1 = g.add_node(cg1);
+    let g1 = g.add_node(cg1.with_id(NodeId::from_u64(1)));
 
     let mut cg2 = Node::new(
         "group",
@@ -144,7 +144,7 @@ pub(super) fn build_seed_shader_store() -> (ShaderStore, NodeId) {
     .with_fixed_size(CanvasSize::new(440.0, 260.0))
     .with_z_index(-1);
     cg2.is_container = true;
-    let g2 = g.add_node(cg2);
+    let g2 = g.add_node(cg2.with_id(NodeId::from_u64(2)));
 
     let mut add_node = |x: f32,
                         y: f32,
@@ -170,7 +170,7 @@ pub(super) fn build_seed_shader_store() -> (ShaderStore, NodeId) {
         )
         .with_sizing(NodeSizing::fixed_width(w));
         n.container = container;
-        g.add_node(n)
+        g.add_node(n.with_id(NodeId::from_u64(g.nodes.len() as u64 + 1)))
     };
 
     let uv = add_node(
@@ -296,16 +296,19 @@ pub(super) fn build_seed_shader_store() -> (ShaderStore, NodeId) {
 
     let mut add_port =
         |node: NodeId, dir: PortDirection, slot: u16, label: &str, ty: PortType| -> PortId {
-            g.add_port(Port::with_data(
-                node,
-                label,
-                dir,
-                ShaderPort {
-                    label: label.to_owned(),
-                    ty,
-                    slot,
-                },
-            ))
+            g.add_port(
+                Port::with_data(
+                    node,
+                    label,
+                    dir,
+                    ShaderPort {
+                        label: label.to_owned(),
+                        ty,
+                        slot,
+                    },
+                )
+                .with_id(PortId::from_u64(g.ports.len() as u64 + 1)),
+            )
         };
 
     let uv_out = add_port(uv, PortDirection::Out, 0, "UV", PortType::Vec2);
@@ -353,7 +356,11 @@ pub(super) fn build_seed_shader_store() -> (ShaderStore, NodeId) {
         (mix, mix_out, master, m_emiss),
         (fresnel, fr_out, master, m_metal),
     ] {
-        g.add_edge(Edge::between_ports(sn, sp, tn, tp).with_route(EdgeRoute::shader_noodle()));
+        g.add_edge(
+            Edge::between_ports(sn, sp, tn, tp)
+                .with_id(jellyflow::EdgeId::from_u64(g.edges.len() as u64 + 1))
+                .with_route(EdgeRoute::shader_noodle()),
+        );
     }
 
     let store = GraphStore::new(g)

@@ -21,7 +21,7 @@ impl GraphDelta {
     pub(super) fn from_undo_ops<N, E, P>(
         graph: &Graph<N, E, P>,
         ops: &[UndoOp<N, E, P>],
-        eq: Option<PayloadEq<N, E, P>>,
+        eq: Option<&PayloadEq<N, E, P>>,
     ) -> (Self, RevisionDelta) {
         let mut before = BeforeChanges {
             graph,
@@ -95,6 +95,17 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
             UndoOp::ResizeNode { node, before, .. } => {
                 if let Some(node) = self.node(*node) {
                     node.sizing = *before;
+                }
+            }
+            UndoOp::SetNodeHidden { node, before, .. } => {
+                if let Some(node) = self.node(*node) {
+                    node.hidden = *before;
+                }
+            }
+            UndoOp::SetNodePermissions { before, .. } => {
+                if let Some(node) = self.node(before.node) {
+                    node.draggable = before.draggable;
+                    node.resizable = before.resizable;
                 }
             }
             UndoOp::ReparentBranch {
@@ -210,6 +221,11 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                 self.restore_edges(removed);
             }
             UndoOp::RemoveEdge(edge) => self.restore_edges(std::slice::from_ref(edge)),
+            UndoOp::SetEdgeLabel { edge, before, .. } => {
+                if let Some(facts) = self.edge(*edge) {
+                    facts.label = before.as_deref().map(Cow::Borrowed);
+                }
+            }
             UndoOp::SetEdgeExtraLabels { edge, before, .. } => {
                 if let Some(facts) = self.edge(*edge) {
                     facts.extra_labels = Cow::Borrowed(before);
@@ -219,7 +235,11 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                 if let Some(facts) = self.edge(*edge) {
                     let labels = facts.extra_labels.to_mut();
                     for &(index, point, _) in points {
-                        labels[index].placement = crate::EdgeLabelPlacement::CanvasPoint(point);
+                        if let Some(label) = labels.get_mut(index)
+                            && matches!(label.placement, crate::EdgeLabelPlacement::CanvasPoint(_))
+                        {
+                            label.placement = crate::EdgeLabelPlacement::CanvasPoint(point);
+                        }
                     }
                 }
             }
@@ -317,7 +337,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
         }
     }
 
-    fn into_delta(self, eq: Option<PayloadEq<N, E, P>>) -> (GraphDelta, RevisionDelta) {
+    fn into_delta(self, eq: Option<&PayloadEq<N, E, P>>) -> (GraphDelta, RevisionDelta) {
         let mut delta = GraphDelta::default();
         let mut port_content = false;
         for (id, before) in self.ports {
@@ -325,7 +345,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                 (None, None) => {}
                 (Some((facts, data)), Some(port)) => {
                     port_content |= self.removed_ports.contains(&id)
-                        && eq.as_ref().is_none_or(|cmp| !(cmp.port)(data, &port.data));
+                        && eq.is_none_or(|cmp| !(cmp.port)(data, &port.data));
                     delta.ports_changed |= facts != port_to_facts(port);
                 }
                 _ => delta.ports_changed = true,
@@ -333,21 +353,22 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
         }
         let port_structure = delta.ports_changed;
         delta.ports_changed |= port_content;
-        let mut revisions =
-            RevisionDelta {
-                content: port_content
-                    || self.payloads.into_iter().any(|(id, before)| {
-                        self.graph.nodes.get(&id).is_some_and(|n| {
-                            eq.as_ref().is_none_or(|cmp| !(cmp.node)(before, &n.data))
-                        })
-                    })
-                    || self.edge_payloads.into_iter().any(|(id, before)| {
-                        self.graph.edges.get(&id).is_some_and(|e| {
-                            eq.as_ref().is_none_or(|cmp| !(cmp.edge)(before, &e.data))
-                        })
-                    }),
-                ..RevisionDelta::default()
-            };
+        let mut revisions = RevisionDelta {
+            content: port_content
+                || self.payloads.into_iter().any(|(id, before)| {
+                    self.graph
+                        .nodes
+                        .get(&id)
+                        .is_some_and(|n| eq.is_none_or(|cmp| !(cmp.node)(before, &n.data)))
+                })
+                || self.edge_payloads.into_iter().any(|(id, before)| {
+                    self.graph
+                        .edges
+                        .get(&id)
+                        .is_some_and(|e| eq.is_none_or(|cmp| !(cmp.edge)(before, &e.data)))
+                }),
+            ..RevisionDelta::default()
+        };
         for (id, before) in self.nodes {
             match (before, self.graph.node(id)) {
                 (None, Some(_)) => delta.added_nodes.push(id),
@@ -411,9 +432,10 @@ impl RevisionDelta {
             || before.waypoints != after.waypoints
             || before.label_placement != after.label_placement;
         let labels = Self::labels(&before.extra_labels, &after.extra_labels);
-        self.content |= labels.content;
+        self.content |= labels.content || before.label != after.label;
         self.geometry |= labels.geometry;
         before.extra_labels = after.extra_labels.clone();
+        before.label = after.label.clone();
         before.label_placement = after.label_placement;
         before.route = after.route;
         before.waypoints = after.waypoints.clone();

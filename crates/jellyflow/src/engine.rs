@@ -7,6 +7,7 @@ mod dispatch;
 mod frame;
 mod overrides;
 mod pointer;
+mod visual;
 
 use rustc_hash::FxHashMap;
 
@@ -118,6 +119,127 @@ impl Clone for PendingFrame {
     }
 }
 
+/// Optional presentation layers selected by a host renderer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DebugOverlayLayers {
+    pub stats_hud: bool,
+    pub spatial_bounds: bool,
+    pub hit_rects: bool,
+    pub label_obstacles: bool,
+    pub port_anchors: bool,
+    pub lod_badges: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DebugOverlayOptions {
+    #[default]
+    Off,
+    Active(DebugOverlayLayers),
+}
+impl DebugOverlayOptions {
+    #[must_use]
+    pub fn hud() -> Self {
+        Self::Active(DebugOverlayLayers {
+            stats_hud: true,
+            ..Default::default()
+        })
+    }
+    #[must_use]
+    pub const fn all() -> Self {
+        Self::Active(DebugOverlayLayers {
+            stats_hud: true,
+            spatial_bounds: true,
+            hit_rects: true,
+            label_obstacles: true,
+            port_anchors: true,
+            lod_badges: true,
+        })
+    }
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NeedsTickBreakdown {
+    pub viewport_animation: bool,
+    pub layout_animation: bool,
+    pub preview_animation: bool,
+    pub drag_auto_pan: bool,
+    pub optical_animation: bool,
+    pub exit_ghost_animation: bool,
+}
+impl NeedsTickBreakdown {
+    #[must_use]
+    pub const fn needs_visual_frame(self) -> bool {
+        self.needs_tick() || self.optical_animation || self.exit_ghost_animation
+    }
+
+    #[must_use]
+    pub const fn needs_tick(self) -> bool {
+        self.viewport_animation
+            || self.layout_animation
+            || self.preview_animation
+            || self.drag_auto_pan
+    }
+}
+
+/// On-demand snapshot. Frame counts refer to the last completed frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CanvasDiagnostics {
+    pub revisions: crate::ViewRevisions,
+    pub scene_rev: u64,
+    pub last_sync_kind: crate::SyncKind,
+    pub last_frame: Option<crate::FrameStats>,
+    pub needs_tick: NeedsTickBreakdown,
+    pub total_nodes: usize,
+    pub total_edges: usize,
+    pub selected_nodes: usize,
+    pub selected_edges: usize,
+    pub measured_nodes: usize,
+    pub measured_ports: usize,
+    pub cached_routes: usize,
+    pub dirty_edges: usize,
+    pub parallel_ranks: usize,
+    pub content_bounds_cached: bool,
+    pub node_index_entries: usize,
+    pub edge_index_entries: usize,
+    pub spatial_cells: usize,
+    pub spatial_levels: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MiniMapKey {
+    pub document: crate::DocumentKey,
+    pub geometry: u64,
+    pub selection: u64,
+    pub chrome: u64,
+    pub show_edges: bool,
+    pub max_edges: Option<usize>,
+    pub reconnecting: Option<crate::EdgeId>,
+    pub detached_branch: Option<NodeId>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MiniMapWorld {
+    pub cards: Vec<(NodeId, crate::CanvasRect, bool, bool, crate::NodeEmphasis)>,
+    pub edges: Vec<(CanvasPoint, CanvasPoint)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MiniMapCache {
+    pub key: MiniMapKey,
+    pub motion: crate::view::LiveNodeRects,
+    pub world: MiniMapWorld,
+    pub projection: MiniMapProjection,
+    pub scene: crate::MiniMapScene,
+}
+
 /// A renderer-neutral canvas. Adapters supply native samples and measurements, then carry out
 /// returned effects; only this engine decides gesture ownership and when to submit a command.
 #[derive(Debug, Clone)]
@@ -145,6 +267,11 @@ pub struct CanvasEngine {
     clicks: ClickTracker,
     animator: ViewportAnimator,
     viewport_settle: crate::ViewportSettleTracker,
+    settle_generation: u64,
+    pending_settled: Option<crate::ViewportSettled>,
+    reduce_motion: bool,
+    optical: visual::OpticalTracker,
+    exiting: visual::ExitingScene,
     motion_origin: crate::ChangeOrigin,
     viewport_history: ViewportHistory,
     camera_preview_start: Option<crate::ViewportTransform>,
@@ -155,6 +282,11 @@ pub struct CanvasEngine {
     preview_slot: Option<crate::DropPreview>,
     viewport_size: ViewSize,
     frame_rev: u64,
+    presentation_rev: u64,
+    last_stats: Option<crate::FrameStats>,
+    observed_selection: Selection,
+    observed_viewport: crate::ViewportTransform,
+    observed_revisions: crate::ViewRevisions,
     pending_frame: PendingFrame,
     hit_plan: Option<HitPlan>,
     overlays: Vec<OverlayRegistration>,
@@ -169,6 +301,9 @@ pub struct CanvasEngine {
     occluders: Vec<ViewRect>,
     minimap_override: Option<Option<ViewRect>>,
     minimap_padding_px: f32,
+    pub(crate) minimap_cache: Option<Box<MiniMapCache>>,
+    keyboard_focus_visible: bool,
+    keyboard_reveal: Option<(NodeId, crate::ViewportTransform)>,
 }
 
 impl Default for CanvasEngine {
@@ -191,12 +326,13 @@ impl CanvasEngine {
             .constrain(view.viewport)
             .unwrap_or(view.viewport);
         view.set_parallel_edge_spacing(profile.scene.parallel_edge_spacing);
+        view.set_side_anchor_fan_out(profile.scene.side_anchor_fan_out);
         view.set_min_node_hit_size(profile.scene.min_node_hit_size_px);
         view.set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
         view.set_collapsed_container_sizing(profile.scene.collapsed_container_sizing);
         let mut viewport_settle = crate::ViewportSettleTracker::default();
         viewport_settle.reset(view.viewport(), ViewSize::default());
-        Self {
+        let mut engine = Self {
             view,
             controller: CanvasController::new(profile),
             document: None,
@@ -219,6 +355,11 @@ impl CanvasEngine {
             clicks: ClickTracker::default(),
             animator: ViewportAnimator::default(),
             viewport_settle,
+            settle_generation: 0,
+            pending_settled: None,
+            reduce_motion: false,
+            optical: Default::default(),
+            exiting: Default::default(),
             motion_origin: crate::ChangeOrigin::Programmatic,
             viewport_history: ViewportHistory::default(),
             camera_preview_start: None,
@@ -229,6 +370,11 @@ impl CanvasEngine {
             preview_slot: None,
             viewport_size: ViewSize::default(),
             frame_rev: 0,
+            presentation_rev: 0,
+            last_stats: None,
+            observed_selection: Default::default(),
+            observed_viewport: Default::default(),
+            observed_revisions: Default::default(),
             pending_frame: PendingFrame::default(),
             hit_plan: None,
             overlays: Vec::new(),
@@ -242,7 +388,12 @@ impl CanvasEngine {
             occluders: Vec::new(),
             minimap_override: None,
             minimap_padding_px: 8.0,
-        }
+            minimap_cache: None,
+            keyboard_focus_visible: false,
+            keyboard_reveal: None,
+        };
+        engine.configure_motion();
+        engine
     }
 
     #[must_use]
@@ -259,6 +410,7 @@ impl CanvasEngine {
     pub fn set_scene_settings(&mut self, scene: SceneSettings) {
         if self.controller.profile.scene != scene {
             self.controller.profile.scene = scene;
+            self.view.advance_scene_rev();
             self.view.clear_drop_labels();
             self.hit_stamp = None;
             self.view.set_min_node_hit_size(scene.min_node_hit_size_px);
@@ -268,6 +420,7 @@ impl CanvasEngine {
             );
             self.view
                 .set_parallel_edge_spacing(scene.parallel_edge_spacing);
+            self.view.set_side_anchor_fan_out(scene.side_anchor_fan_out);
             self.view
                 .set_min_measured_port_hit_size(scene.min_measured_port_hit_size_px);
             self.view
@@ -349,6 +502,7 @@ impl CanvasEngine {
             return false;
         }
         self.controller.profile.scene.show_bend_handles = show;
+        self.view.advance_scene_rev();
         self.view.clear_drop_labels();
         self.hit_stamp = None;
         self.invalidate_frame();
@@ -361,6 +515,9 @@ impl CanvasEngine {
         self.cancel_gesture();
         let mut fresh = Self::new(profile);
         fresh.document = self.document;
+        fresh.settle_generation = self.settle_generation.saturating_add(1);
+        fresh.reduce_motion = self.reduce_motion;
+        fresh.configure_motion();
         fresh.viewport_size = self.viewport_size;
         fresh.frame_rev = self.frame_rev;
         fresh.occluder_rev = self.occluder_rev.wrapping_add(1);
@@ -387,6 +544,7 @@ impl CanvasEngine {
         self.space_held = false;
         self.hit_stamp = None;
         self.controller.profile = profile;
+        self.configure_motion();
         self.view.clear_drop_labels();
         self.view
             .set_min_node_hit_size(profile.scene.min_node_hit_size_px);
@@ -397,6 +555,8 @@ impl CanvasEngine {
         );
         self.view
             .set_parallel_edge_spacing(profile.scene.parallel_edge_spacing);
+        self.view
+            .set_side_anchor_fan_out(profile.scene.side_anchor_fan_out);
         self.view
             .set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
         self.view
@@ -488,19 +648,59 @@ impl CanvasEngine {
     }
 
     #[must_use]
-    pub fn needs_tick(&self) -> bool {
-        self.animator.is_active()
-            || self.layout_animator.is_active()
-            || self.preview_animator.is_active()
-            || self
+    pub fn diagnostics(&self) -> CanvasDiagnostics {
+        let mut snapshot = CanvasDiagnostics {
+            last_frame: self.last_stats,
+            needs_tick: self.tick_breakdown(),
+            ..Default::default()
+        };
+        self.view.collect_diagnostics(&mut snapshot);
+        snapshot
+    }
+
+    fn tick_breakdown(&self) -> NeedsTickBreakdown {
+        NeedsTickBreakdown {
+            viewport_animation: self.animator.is_active(),
+            optical_animation: self.optical.active(),
+            exit_ghost_animation: self.exiting.active(),
+            layout_animation: self.layout_animator.is_active(),
+            preview_animation: self.preview_animator.is_active(),
+            drag_auto_pan: self
                 .last_sample
-                .is_some_and(|(sample, panel)| self.auto_pan_active(sample, panel))
+                .is_some_and(|(sample, panel)| self.auto_pan_active(sample, panel)),
+        }
+    }
+
+    /// Hosts should send another tick while any physical or paint-only channel is active.
+    #[must_use]
+    pub fn needs_visual_frame(&self) -> bool {
+        self.tick_breakdown().needs_visual_frame()
+    }
+
+    #[must_use]
+    pub const fn viewport_size(&self) -> ViewSize {
+        self.viewport_size
+    }
+
+    #[must_use]
+    pub fn peek_restore(&self) -> Option<&crate::RevealRestore> {
+        self.peek_restore.as_ref()
+    }
+
+    /// Physical motion only. Optical fades and exiting snapshots have no input geometry.
+    #[must_use]
+    pub fn needs_tick(&self) -> bool {
+        self.tick_breakdown().needs_tick()
     }
 
     /// `true` while the camera is actively panning, minimap-dragging, edge auto-panning, or
-    /// running a [`ViewportAnimator`] transition.
+    /// running a [`ViewportAnimator`] transition, or awaiting the settle deadline.
     #[must_use]
     pub fn is_viewport_moving(&self) -> bool {
+        self.camera_active() || self.viewport_settle.is_pending()
+    }
+
+    fn camera_active(&self) -> bool {
         self.animator.is_active()
             || self.controller.is_panning()
             || self.is_minimap_dragging()
@@ -550,17 +750,57 @@ impl CanvasEngine {
 
     /// Configures the quiescence delay used by the core viewport-settle tracker.
     pub fn set_viewport_settle_delay_secs(&mut self, delay_secs: f32) {
+        let old = self.viewport_settle.delay_secs();
         self.viewport_settle.set_delay_secs(delay_secs);
+        if self.viewport_settle.is_pending() && old != self.viewport_settle.delay_secs() {
+            if self.viewport_settle.delay_secs() == 0.0 {
+                self.reconcile_without_effects(CanvasEffects::default());
+            } else {
+                self.settle_generation = self.settle_generation.saturating_add(1);
+            }
+        }
+    }
+
+    /// Replace the host timer when its generation changes. A zero-delay wake
+    /// delivers an already settled snapshot from a setter with no effects return.
+    /// It does not imply motion or require a frame tick.
+    #[must_use]
+    pub fn pending_viewport_settle_wake(&self) -> Option<crate::ViewportSettleWake> {
+        let delay_secs = if self.viewport_settle.is_pending() {
+            self.viewport_settle.delay_secs()
+        } else {
+            self.pending_settled?;
+            0.0
+        };
+        Some(crate::ViewportSettleWake {
+            document: self.document,
+            generation: self.settle_generation,
+            delay_secs,
+        })
+    }
+
+    /// Ignores callbacks from superseded requests, including those for a previous document.
+    pub fn on_viewport_settle_timer_elapsed_for(&mut self, generation: u64) -> CanvasEffects {
+        if generation != self.settle_generation || self.pending_viewport_settle_wake().is_none() {
+            return CanvasEffects {
+                needs_tick: self.needs_tick(),
+                needs_visual_frame: self.needs_visual_frame(),
+                ..Default::default()
+            };
+        }
+        self.on_viewport_settle_timer_elapsed()
     }
 
     /// Deliver the latest host timer requested by `CanvasEffects::viewport_settle`.
     pub fn on_viewport_settle_timer_elapsed(&mut self) -> CanvasEffects {
-        let settled = self.viewport_settle.on_timer_elapsed(
-            self.viewport(),
-            self.viewport_size,
-            self.lod(),
-            self.is_viewport_moving(),
-        );
+        if self.pending_viewport_settle_wake().is_some() {
+            self.settle_generation = self.settle_generation.saturating_add(1);
+        }
+        let active = self.camera_active();
+        let settled = self
+            .viewport_settle
+            .on_timer_elapsed(self.viewport(), self.viewport_size, self.lod(), active)
+            .or(self.pending_settled.take().filter(|_| !active));
         let mut effects = CanvasEffects::default();
         if let Some(settled) = settled {
             effects.viewport_settle = crate::ViewportSettleAction::Settled(settled);
@@ -656,6 +896,38 @@ impl CanvasEngine {
         }
     }
 
+    /// Build an independent planning view from current facts and view-local geometry.
+    /// Does not copy route caches, hit plans, gestures or history.
+    #[must_use]
+    pub fn spatial_projection<S: GraphSource + ?Sized>(&self, source: &S) -> Box<Self> {
+        let mut projection = Box::new(Self::new(*self.profile()));
+        let same = self.document == Some(source.document_key());
+        projection.set_viewport_size(self.viewport_size);
+        projection.set_viewport(if same {
+            self.viewport_destination()
+        } else {
+            self.viewport()
+        });
+        projection.set_occluders(self.occluders().to_vec());
+        projection.set_minimap_override(Some(self.minimap_panel_rect()), None);
+        if same {
+            projection.view.seed_projection(source, &self.view);
+        }
+        projection.sync(source);
+        if same && projection.view.focus_root() == self.view.focus_root() {
+            projection
+                .view
+                .replace_all_resting(self.view.view_layout_overrides().clone());
+        }
+        projection
+    }
+
+    /// Unversioned sources always require a fresh spatial projection.
+    #[must_use]
+    pub fn is_spatially_synced_with<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
+        self.document == Some(source.document_key()) && self.view.is_spatially_synced_with(source)
+    }
+
     /// Synchronizes the view; changing document invalidates all document-bound transient state.
     /// The next dispatch releases any previously requested native capture.
     pub fn sync<S: GraphSource + ?Sized>(&mut self, source: &S) {
@@ -669,6 +941,11 @@ impl CanvasEngine {
             self.cancel_gesture();
             self.controller.on_pointer_leave();
             self.animator.cancel();
+            self.settle_generation = self.settle_generation.saturating_add(1);
+            self.pending_settled = None;
+            self.optical = Default::default();
+            self.exiting = Default::default();
+            self.configure_motion();
             self.viewport_settle
                 .reset(self.viewport(), self.viewport_size);
             self.layout_animator.clear();
@@ -685,6 +962,7 @@ impl CanvasEngine {
             if self.document.is_some() {
                 self.view.clear_node_lod_overrides();
             }
+            self.minimap_cache = None;
             self.document = Some(stamp.key);
         }
         if self.synced_revisions != revisions
@@ -712,10 +990,14 @@ impl CanvasEngine {
         if policy.is_read_only() && self.controller.has_document_gesture() {
             self.cancel_gesture();
         }
+        let previous = self.snapshot_if_topology_changed(stamp);
         if self.spatial_stamp != spatial || revisions.is_none() {
             self.prune_layout_roots(source);
         }
         self.view.sync_graph(source);
+        if let Some(previous) = previous {
+            self.finish_projection(source, previous);
+        }
         if self.view.scene_rev() != before || self.spatial_stamp != spatial {
             self.text_surface = None;
         }
@@ -738,12 +1020,26 @@ impl CanvasEngine {
         self.spatial_stamp = spatial;
         self.synced_revisions = revisions;
         self.prune_transients(source);
+        if self.optical.emphasis_pending {
+            self.refresh_emphasis(source);
+        }
     }
 
     fn prune_transients<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        // Only cancel a flight we started for a keyboard target that disappeared.
+        if let Some((node, destination)) = self.keyboard_reveal {
+            if self.animator.target() != Some(destination) {
+                self.keyboard_reveal = None;
+            } else if !self.view.is_node_effectively_visible(node) {
+                self.animator.cancel();
+                self.keyboard_reveal = None;
+            }
+        }
         self.layout_animator.prune_missing(source);
         self.preview_animator.prune_missing(source);
         self.controller.prune_hover(source, &self.view);
+        self.refresh_optical();
+        self.optical.prune(&self.view, source);
         if let Some(HeldPointer::Adornment { node, .. }) = self.pointer
             && !self.view.is_node_effectively_visible(node)
         {
@@ -769,6 +1065,27 @@ impl CanvasEngine {
     }
 
     fn invalidate_frame(&mut self) {
+        self.presentation_rev = self.presentation_rev.wrapping_add(1);
+        // Controllers can update view fields directly during a gesture.
+        let revisions = self.view.revisions();
+        if (self.observed_revisions.selection != revisions.selection
+            || self.hit_stamp.is_none()
+            || self.observed_revisions.geometry != revisions.geometry
+            || !self.controller.is_idle())
+            && self.observed_selection != self.view.selection
+        {
+            if self.observed_revisions.selection == revisions.selection {
+                self.view.advance_selection();
+            }
+            self.observed_selection.clone_from(&self.view.selection);
+        }
+        if self.observed_viewport != self.viewport() {
+            if self.observed_revisions.camera == revisions.camera {
+                self.view.advance_camera();
+            }
+            self.observed_viewport = self.viewport();
+        }
+        self.observed_revisions = self.view.revisions();
         if self.text_surface.is_some_and(|surface| {
             surface.scene != self.view.scene_rev() || surface.viewport != self.viewport()
         }) {
@@ -788,11 +1105,12 @@ impl CanvasEngine {
         }
     }
 
+    /// The first valid size establishes a baseline. Later resizes share the camera
+    /// settle wake. With zero delay the wake delivers the settled state immediately.
     pub fn set_viewport_size(&mut self, size: ViewSize) {
         if size.is_positive_finite() && size != self.viewport_size {
             self.text_surface = None;
             self.viewport_size = size;
-            self.viewport_settle.set_viewport_size(size);
             if let Some((sample, _)) = &mut self.last_sample {
                 sample.viewport_size = size;
             }
@@ -802,7 +1120,7 @@ impl CanvasEngine {
             if let Some(next) = camera.constrain(before)
                 && next != before
             {
-                self.view.viewport = next;
+                self.view.set_viewport(next);
                 self.drop_probe_dirty = true;
                 self.pending_events
                     .push(crate::CanvasEvent::ViewportChanged {
@@ -811,6 +1129,7 @@ impl CanvasEngine {
                     });
             }
             self.view.clear_drop_labels();
+            self.reconcile_without_effects(CanvasEffects::default());
             self.invalidate_frame();
         }
     }
@@ -842,10 +1161,14 @@ impl CanvasEngine {
         presentation.is_layout_animating = self.is_layout_animating();
         if self.is_layout_animating() || !self.view.drag_preview_overrides.is_empty() {
             for (id, pos) in self.preview_animator.visual_overrides() {
-                presentation.node_visual_overrides.entry(id).or_insert(pos);
+                if !presentation.dragging_nodes.contains(&id) {
+                    presentation.node_visual_overrides.entry(id).or_insert(pos);
+                }
             }
             for (&id, &pos) in &self.view.drag_preview_overrides {
-                presentation.node_visual_overrides.entry(id).or_insert(pos);
+                if !presentation.dragging_nodes.contains(&id) {
+                    presentation.node_visual_overrides.entry(id).or_insert(pos);
+                }
             }
             self.add_layout_overrides(&mut presentation);
             self.controller
@@ -859,10 +1182,15 @@ impl CanvasEngine {
             .layout_animator
             .visual_overrides_excluding(crate::AnimationSource::DragPreview)
         {
-            presentation.node_visual_overrides.entry(id).or_insert(pos);
+            if !presentation.dragging_nodes.contains(&id) {
+                presentation.node_visual_overrides.entry(id).or_insert(pos);
+            }
         }
         for (id, size) in self.layout_animator.size_overrides() {
             presentation.node_size_overrides.entry(id).or_insert(size);
+            if self.layout_animator.folding(id) {
+                presentation.folding_containers.insert(id);
+            }
         }
     }
 
@@ -872,7 +1200,7 @@ impl CanvasEngine {
         }
         let mut presentation = InteractionPresentation::default();
         self.add_layout_overrides(&mut presentation);
-        Some(self.view.live_geometry(source, &presentation))
+        Some(self.view.gesture_geometry(source, presentation))
     }
 
     fn gesture_layout_geometry<S: GraphSource + ?Sized>(&self, source: &S) -> Option<LiveGeometry> {
@@ -905,12 +1233,59 @@ impl CanvasEngine {
 
     #[must_use]
     pub fn reduce_motion(&self) -> bool {
-        self.layout_animator.reduce_motion
+        self.reduce_motion
+    }
+
+    #[must_use]
+    pub fn effective_motion(&self) -> crate::MotionProfile {
+        self.profile().motion.effective(self.reduce_motion)
+    }
+
+    fn motion_disabled(&self) -> bool {
+        self.reduce_motion || self.profile().motion.is_instant()
+    }
+
+    /// Changes defaults for future transitions without restarting current flights.
+    pub fn set_motion_profile(&mut self, motion: crate::MotionProfile) {
+        self.controller.profile.motion = motion;
+        self.set_reduce_motion(self.reduce_motion);
+    }
+
+    /// Changes motion defaults and reports any snap caused by disabling motion.
+    pub fn set_motion_profile_with_effects(
+        &mut self,
+        motion: crate::MotionProfile,
+    ) -> CanvasEffects {
+        self.controller.profile.motion = motion;
+        self.set_reduce_motion_with_effects(self.reduce_motion)
+    }
+
+    fn configure_motion(&mut self) {
+        let motion = self.effective_motion();
+        self.layout_animator.curve = motion.layout;
+        self.preview_animator.curve = motion.preview;
+        self.layout_animator.reduce_motion = self.motion_disabled();
+        self.preview_animator.reduce_motion = self.motion_disabled();
+        self.optical.configure(motion.optical);
+        self.exiting.configure(motion.exit_ghost);
+        if self.motion_disabled() {
+            self.layout_animator.clear();
+            self.preview_animator.clear();
+        }
     }
 
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
-        let mut effects = self.apply_reduce_motion(reduce_motion);
+        let effects = self.apply_reduce_motion(reduce_motion);
+        self.reconcile_without_effects(effects);
+    }
+
+    // A subsequent camera move supersedes an immediate settlement before delivery.
+    fn reconcile_without_effects(&mut self, mut effects: CanvasEffects) {
         self.reconcile_viewport_motion(&mut effects, false);
+        self.pending_events.extend(effects.events);
+        if let crate::ViewportSettleAction::Settled(value) = effects.viewport_settle {
+            self.pending_settled = Some(value);
+        }
         if effects.redraw {
             self.invalidate_frame();
         }
@@ -923,20 +1298,23 @@ impl CanvasEngine {
     }
 
     fn apply_reduce_motion(&mut self, reduce_motion: bool) -> CanvasEffects {
-        self.layout_animator.reduce_motion = reduce_motion;
-        self.preview_animator.reduce_motion = reduce_motion;
+        self.reduce_motion = reduce_motion;
+        let was_active = self.needs_visual_frame();
+        self.configure_motion();
         let mut effects = CanvasEffects::default();
-        if reduce_motion {
+        if self.motion_disabled() {
             if let Some(destination) = self.animator.target() {
                 effects = self.update_viewport(destination, self.motion_origin);
             }
-            effects.redraw |= self.animator.cancel()
-                || self.layout_animator.is_active()
-                || self.preview_animator.is_active();
-            self.layout_animator.clear();
-            self.preview_animator.clear();
+            effects.redraw |= self.animator.cancel() || was_active;
         }
         effects
+    }
+
+    /// Whether the host should show a keyboard focus ring for the current selection.
+    #[must_use]
+    pub const fn keyboard_focus_visible(&self) -> bool {
+        self.keyboard_focus_visible
     }
 
     pub fn set_selection<S: GraphSource + ?Sized>(&mut self, source: &S, selection: Selection) {
@@ -945,9 +1323,17 @@ impl CanvasEngine {
             return;
         }
         self.hit_stamp = None;
-        self.view.clear_drop_labels();
-        self.view.selection = selection;
+        let scene = self.view.scene_rev();
+        *self.view.selection_mut() = selection;
         self.view.prune_structural_selection();
+        self.refresh_emphasis(source);
+        // A selection-only update changes text ownership under a stationary pointer.
+        // Preserve the host's hit only if it was current before the change.
+        if let Some(surface) = &mut self.text_surface
+            && surface.scene == scene
+        {
+            surface.scene = self.view.scene_rev();
+        }
         self.invalidate_frame();
     }
 
@@ -972,7 +1358,9 @@ impl CanvasEngine {
             .constrain(state.viewport)
             .unwrap_or(before);
         self.hit_stamp = None;
+        self.exiting.clear_ghosts();
         self.view.restore_state(state, source);
+        self.finish_projection(source, Default::default());
         self.prune_transients(source);
         if before != self.viewport() {
             effects.events.push(crate::CanvasEvent::ViewportChanged {
@@ -1011,21 +1399,51 @@ impl CanvasEngine {
     pub fn set_emphasis_mode(&mut self, mode: EmphasisMode) -> bool {
         let changed = self.view.set_emphasis_mode(mode);
         if changed {
+            self.request_emphasis();
             self.invalidate_frame();
         }
         changed
     }
 
+    /// Hoist a subtree and center its root using the profile camera transition.
     pub fn set_focus_root<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         root: Option<NodeId>,
     ) -> bool {
+        let changed = self.project_focus_root(source, root);
+        if changed && let Some(id) = root {
+            let mut effects = self.center_focus(id, crate::ChangeOrigin::Programmatic);
+            self.reconcile_viewport_motion(&mut effects, false);
+            self.pending_events.extend(effects.events);
+        }
+        changed
+    }
+
+    fn center_focus(&mut self, id: NodeId, origin: crate::ChangeOrigin) -> CanvasEffects {
+        let Some(target) = self
+            .live_node_rect(id)
+            .and_then(|rect| rect.center())
+            .and_then(|p| self.viewport_centered_on(self.viewport_size, p, self.viewport().zoom))
+        else {
+            return CanvasEffects::default();
+        };
+        self.move_viewport(target, Some(self.effective_motion().camera), origin)
+    }
+
+    // Reveals and bookmarks supply their own explicit camera transition.
+    fn project_focus_root<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        root: Option<NodeId>,
+    ) -> bool {
         self.sync(source);
+        let previous = self.snapshot_visible(crate::ExitGhostReason::FocusHoist);
         let changed = self.view.set_focus_root(source, root);
         if changed {
             self.edit = None;
             self.layout_animator.clear();
+            self.finish_projection(source, previous);
             self.cancel_gesture();
             self.prune_transients(source);
             self.invalidate_frame();
@@ -1063,6 +1481,11 @@ impl CanvasEngine {
         if expanding {
             descendants.retain(|&id| !self.view.is_node_effectively_visible(id));
         }
+        let previous = if animate {
+            self.snapshot_visible(crate::ExitGhostReason::BranchFold)
+        } else {
+            Default::default()
+        };
         if !self.view.set_view_collapsed(source, node, collapsed) {
             return false;
         }
@@ -1074,6 +1497,7 @@ impl CanvasEngine {
                 self.layout_animator.cancel_node(id);
             }
         }
+        self.finish_projection_with_animation(source, previous, animate);
         self.drop_probe_dirty = true;
         self.invalidate_frame();
         true
@@ -1233,6 +1657,9 @@ impl CanvasEngine {
                 .or_else(|| self.view.node_rect(source, node.id))
             {
                 snapshot.sizes.insert(node.id, rect.size);
+                if self.view.is_container_collapsed(node.id) {
+                    snapshot.collapsed_containers.insert(node.id);
+                }
             }
         });
         snapshot
@@ -1280,7 +1707,18 @@ impl CanvasEngine {
         let mut active = self.animate_layout_from(before, source);
         for (&id, &from) in &before.sizes {
             if let Some(to) = self.view.node_rect(source, id).map(|rect| rect.size) {
-                active |= self.layout_animator.animate_size(id, from, to);
+                active |= if before.collapsed_containers.contains(&id)
+                    != self.view.is_container_collapsed(id)
+                {
+                    self.layout_animator.animate_fold_size(
+                        id,
+                        from,
+                        to,
+                        self.effective_motion().container_fold,
+                    )
+                } else {
+                    self.layout_animator.animate_size(id, from, to)
+                };
             }
         }
         if active {

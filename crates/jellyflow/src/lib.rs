@@ -21,6 +21,7 @@ pub(crate) mod input;
 pub(crate) mod interaction;
 pub mod knockout;
 pub mod model;
+pub mod motion;
 pub mod policy;
 pub mod profile;
 pub mod routing;
@@ -35,7 +36,9 @@ pub use animation::{
     AnimationSource, LayoutAnimator, LayoutMotionCurve, LayoutPositionSource, LayoutSnapshot,
 };
 pub use edit_session::{EditPhase, EditReconcile, EditSession};
-pub use engine::CanvasEngine;
+pub use engine::{
+    CanvasDiagnostics, CanvasEngine, DebugOverlayLayers, DebugOverlayOptions, NeedsTickBreakdown,
+};
 pub use export::{
     SvgEdgeStyle, SvgExportCallbacks, SvgExportOptions, SvgExportScope, SvgNodeOverride,
     export_svg, export_svg_with, export_svg_with_callbacks,
@@ -77,6 +80,10 @@ pub use model::{
     GraphValidationError, HandlePosition, Node, NodeExtent, NodeSizing, Port, PortCapacity,
     PortDirection, StructuralConnectorMode, node_bounds_checked,
 };
+pub use motion::{
+    ExitGhostPolicy, MotionPreset, MotionProfile, OpticalMotionPolicy, ViewportSettleWake,
+    exp_decay_factor,
+};
 pub use policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionRejection,
     ConnectionValidator, GraphPolicy, evaluate_connection, evaluate_port_connection,
@@ -101,12 +108,12 @@ pub use routing::{
 };
 pub use scene::{
     AdornmentPlacement, BendHandleItem, CanvasHitTarget, CanvasPart, EdgeLabelItem, EdgePaintItem,
-    EdgePaintPlan, EdgePathRef, ForkTrunkPaintItem, FrameHits, FramePlan, FrameStats, HitDetail,
-    HitPlan, HitTarget, HostPartId, MiniMapNodeRect, MiniMapOptions, MiniMapProjection,
-    MiniMapScene, MountPlan, NodeConnectHandleItem, NodeLayer, NodeLayoutItem, NodeLod,
-    NodeMeasurement, OverlayId, PortMeasurement, ReconnectKnobItem, RenderLayoutOptions,
-    RenderLayoutPlan, ResizeHandleItem, SummaryBracketPaintItem, ZoomMeasurementPolicy,
-    build_minimap_scene,
+    EdgePaintPlan, EdgePathRef, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem,
+    ForkTrunkPaintItem, FrameHits, FramePlan, FrameStats, HitDetail, HitPlan, HitTarget,
+    HostPartId, MiniMapNodeRect, MiniMapOptions, MiniMapProjection, MiniMapScene, MountPlan,
+    NodeConnectHandleItem, NodeLayer, NodeLayoutItem, NodeLod, NodeMeasurement, OverlayId,
+    PortMeasurement, ReconnectKnobItem, RenderLayoutOptions, RenderLayoutPlan, ResizeHandleItem,
+    SummaryBracketPaintItem, ZoomMeasurementPolicy, build_minimap_scene,
 };
 pub use scene::{
     CanvasPaintLayer, EdgeLabelCandidate, MiniMapPlacement, clip_hit_rect, resolve_edge_label_rect,
@@ -114,14 +121,17 @@ pub use scene::{
 };
 pub use spatial::HierarchicalSpatialIndex;
 pub use store::{
-    ApplyOutcome, ChangeBatch, ChangeReceipt, ChangeSummary, CommitError, DocumentStamp, EdgeFacts,
-    GraphChange, GraphClipboard, GraphCommandTarget, GraphDelta, GraphFragment,
-    GraphIndexCapabilities, GraphRevisions, GraphSource, GraphStore, GraphTransaction,
-    MergeSelfLoopPolicy, MergeTopologyOptions, MergeTopologyReport, NodeFacts, PasteOutcome,
-    PasteReceipt, PortFacts, ReadOnly, RevisionDelta, StoreError, TransactionSource,
-    bring_nodes_to_front_changes, build_splice_changes, commit_splice_drop, resolve_splice_ports,
-    send_nodes_to_back_changes,
+    AlignAxis, ApplyOutcome, ChangeBatch, ChangeReceipt, ChangeSummary, CommitError,
+    DistributeAxis, DocumentStamp, EdgeFacts, GraphChange, GraphClipboard, GraphCommandTarget,
+    GraphDelta, GraphFragment, GraphIndexCapabilities, GraphRevisions, GraphSource, GraphStore,
+    GraphTransaction, GroupContainerPlan, MatchSizeAxis, MatchSizeTarget, MergeSelfLoopPolicy,
+    MergeTopologyOptions, MergeTopologyReport, NodeFacts, PasteOutcome, PasteReceipt, PortFacts,
+    ReadOnly, RevisionDelta, StoreError, TransactionSource, UndoOutcome,
+    bring_nodes_to_front_changes, build_splice_changes, commit_splice_drop, plan_align_nodes,
+    plan_distribute_nodes, plan_group_into_container, plan_match_size, plan_ungroup_container,
+    resolve_splice_ports, send_nodes_to_back_changes,
 };
+pub use stroke::ribbon::RibbonScratch;
 pub use stroke::{
     DEFAULT_ANIMATED_DASH_PATTERN, DEFAULT_AS_CHILD_STUB_PX, EdgeStrokeInterval, EdgeVisualOptions,
     EdgeVisualRole, EdgeVisualSpec, ForkWingAccumulator, ForkWingStyle, MAX_HALO_WIDTH_PX,
@@ -137,7 +147,7 @@ pub use stroke::{
 pub use view::{
     CachedEdgeRoute, CachedStructuralRoute, CanvasView, DerivedEdgeRoute, EmphasisMode,
     MeasuredPort, MeasurementKind, NodeEmphasis, OutlineOptions, OutlineRow, PortGeometry,
-    Selection, SelectionMode, SubgraphReach, ViewState,
+    Selection, SelectionMode, SubgraphReach, SyncKind, ViewRevisions, ViewState,
 };
 pub use viewport::{
     CameraCurve, PanInertia, RevealGeometrySource, RevealOptions, RevealOutcome, RevealPlan,
@@ -154,3 +164,13 @@ pub use viewport::{
 
 /// Canvas-space displacement for each successive graph clipboard paste.
 pub const DEFAULT_PASTE_OFFSET: CanvasPoint = CanvasPoint::new(24.0, 24.0);
+
+pub use input::ArrowKeyMode;
+pub use profile::{EdgeCrossingPolicy, OffscreenIndicatorPolicy, SideAnchorFanOutPolicy};
+pub use scene::{
+    DebugHitCircle, DebugLodBadge, DebugOverlayScene, format_canvas_a11y_label,
+    format_node_a11y_label, format_node_item_a11y_label, format_selection_announcement,
+    format_selection_announcement_for,
+};
+pub use scene::{EdgeCrossingGap, OffscreenIndicatorItem};
+pub use stroke::{resolve_crossing_arc_gaps, walk_visible_stroke_runs_with_gaps};

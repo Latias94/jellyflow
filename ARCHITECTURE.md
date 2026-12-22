@@ -1,6 +1,6 @@
 # Jellyflow Architecture
 
-Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas engine designed to power both **structured dataflow editors** (Shader Graph, workflow builders) and **split-pane reading, annotation & mindmap canvases** across native and WebAssembly UI frameworks (official Zed `gpui`, `gpui-kit`, `egui`, web).
+Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas engine designed to power both **structured dataflow editors** (Shader Graph, workflow builders) and **split-pane reading, annotation & mindmap canvases** across native and WebAssembly UI frameworks (official `gpui`, `gpui-kit`, `egui`, web).
 
 ## Subsystem Boundaries
 
@@ -13,10 +13,10 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 |  - Tri-Axis Topology: Ordered Branch Tree + Container Subflows + Edges        |
 |  - View & Queries (`src/view/`): CanvasView (InternalNode table, branch &     |
 |    container fold projection, proxy edges, view-hidden filter, derived layout |
-|    routes, extra content bounds, OutlineProjection, spatial hash grid,        |
+|    routes, extra content bounds, OutlineRow, spatial hash grid,               |
 |    EmphasisMode, zero-alloc off-screen visibility checks, headless SVG export)|
 |  - Routing: Port / NodeSide / Floating anchors (`NodeConnectAnchorMode`),     |
-|    parallel edge offset, Bezier / Arc (1:1 BendHandle shaping) / Straight /   |
+|    parallel edge offset, Bezier / Arc (1:1 bend handle drag  ) / Straight /   |
 |    rounded Polyline / Orthogonal / SmoothStep / MindmapBranch / ForkSpine /   |
 |    IndentOutline rail, cross-edge label de-overlap & interactive label drag   |
 |  - Scene Planning (`src/scene/`): Two-phase MountPlan -> measurement flush    |
@@ -24,9 +24,9 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 |    handles, safe-area-clamped side badges, GroupResize, SpacingGuide,         |
 |    MiniMapProjection with overlay context)                                    |
 |  - Single-Entry Engine (`src/engine/`, `src/interaction/`, `src/profile.rs`): |
-|    CanvasEngine, CanvasProfile (spatial_hypertext/mindmap/workflow/shader),   |
+|    CanvasEngine and CanvasProfile (four scenario presets),                    |
 |    TextDragPolicy, external editing fence, ToolMode (Select/Hand/Connect/     |
-|    Lasso/Cut/Custom), DropZoneArbitrator, ViewportMetrics, Springs            |
+|    Lasso/Cut/Custom), DropPolicy, ViewportMetrics, MotionProfile              |
 +---------------------------------------+---------------------------------------+
                                         |
             +---------------------------+---------------------------+
@@ -34,13 +34,13 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 +---------------------------------------+   +-----------------------------------+
 |  jellyflow-layout  (Pure Rust, WASM)  |   |  UI Adapters                      |
 |  - Unified LayoutRequest &            |   |  - `jellyflow-gpui`               |
-|    LayoutGeometry::from_view          |   |    (official Zed gpui 0.3,        |
-|  - Native FlexTree (Tree/Radial/      |   |     canonical `src/shared/`)      |
+|    LayoutGeometry::from_view          |   |    (official gpui 0.3,            |
+|  - Native flextree (Tree/Radial/      |   |     canonical `src/shared/`)      |
 |    IndentOutline/Freeform), Timeline  |   |  - `jellyflow-gpui-kit`           |
 |    swimlanes (`TimelineGeometry`),    |   |    (gpui-kit 1.0: official gpui   |
 |    Matrix & 2x2 Quadrant              |   |     0.3, SelectableText, Root)    |
 |    (`MatrixGeometry`), Shoal compound |   |  - `jellyflow-egui`               |
-|    DAG & CardGrid, opt-in Dagre/Force |   |    (egui 0.38 Native + WASM,      |
+|    DAG & Grid, optional Dagre/Force   |   |    (egui 0.38 Native + WASM,      |
 |  - fit_containers, route_edges,       |   |     multi-touch, IME, AccessKit)  |
 |    into_changes, to_derived_edge_     |   |                                   |
 |    routes, to_view_positions          |   |                                   |
@@ -56,14 +56,14 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 ## Module Layout
 
 - `crates/jellyflow/src/store/` — `Graph`, `GraphSource`, `GraphStore` (`undo_len`, `redo_len`, `history_epoch`), `DocumentStamp`, `GraphCommandTarget`, `GraphTransaction`, `ApplyOutcome` / `ChangeReceipt` / `CommitError`, undo/redo, clipboard (`paste_subgraph_at`, `PastePlacement`), `resolve_splice_ports` / `commit_splice_drop`, serialization, and revision-stamped `ChangeBatch`.
-- `crates/jellyflow/src/view/` — `CanvasView`, incremental `sync_graph` / `sync_delta`, fold/hoist visibility, proxy edges, `OutlineProjection`, `EmphasisMode` (`Primary`/`Highlighted`), `ViewState` (including container folds & view-hidden filters), live animation overrides, and spatial/traversal/off-screen queries.
+- `crates/jellyflow/src/view/` — `CanvasView`, incremental `sync_graph` / `sync_delta`, fold/hoist visibility, proxy edges, `OutlineRow`, `EmphasisMode` and `NodeEmphasis` (`Primary`/`Highlighted`), `ViewState` (including container folds & view-hidden filters), live animation overrides, and spatial/traversal/off-screen queries.
 - `crates/jellyflow/src/scene/` — `MountPlan`, `FramePlan` (`FrameStats`), `HitPlan` (`HitTarget::owner_node`, `clip_hit_rect`, unified paint & hit visibility, hover bridges, outside-card connect handles, external side drop badges), `ZoomMeasurementPolicy`, and `EdgeLodPolicy`.
-- `crates/jellyflow/src/engine/` & `crates/jellyflow/src/interaction/` — `CanvasEngine` (`dispatch`, `dispatch_with_drop_handler`, `dispatch_with_handlers`, `begin_frame`, `finish_frame`, `ViewportMotionKind` zoom/pan telemetry, camera navigation, bookmarks, `RevealReturnStack<T>`, view-local fold/focus, `EditState`, `HostShortcutPolicy`, `has_active_modal_state`), `CanvasProfile`, `TextDragPolicy`, `place_popover_in_safe_area`, and gesture state machines.
-- `crates/jellyflow-layout/src/` — `LayoutRequest`, `LayoutGeometry`, `LayoutResult::{into_changes, try_into_changes, to_derived_edge_routes, to_view_positions, try_to_view_positions}`, `Tree` (`FlexTree`), `Timeline` (`TimelineGeometry`, `TimelineLane::with_container`), `Matrix` (`MatrixGeometry` & 2×2 quadrants), `Shoal`, `Dagre`, `Force`, `Radial`, `Freeform`, `Grid`, `fit_containers`, `route_edges`, and selection alignment/distribution.
+- `crates/jellyflow/src/engine/` & `crates/jellyflow/src/interaction/` — `CanvasEngine` (`dispatch`, `dispatch_with_drop_handler`, `dispatch_with_handlers`, `begin_frame`, `finish_frame`, `ViewportMotionKind` zoom/pan telemetry, camera navigation, bookmarks, `RevealReturnStack<T>`, view-local fold/focus, `editing_node`, `HostShortcutPolicy`, `has_active_modal_state`), `CanvasProfile`, `TextDragPolicy`, `place_popover_in_safe_area`, and gesture state machines.
+- `crates/jellyflow-layout/src/` — `LayoutRequest`, `LayoutGeometry`, `LayoutResult::{into_changes, try_into_changes, to_derived_edge_routes, to_view_positions, try_to_view_positions}`, `LayoutAlgorithm::Tree` (flextree), `Timeline` (`TimelineGeometry`, `TimelineLane::with_container`), `Matrix` (`MatrixGeometry` & 2×2 quadrants), `Shoal`, `Dagre`, `Force`, `Radial`, `Freeform`, `Grid`, `fit_containers`, `route_edges`, and selection alignment/distribution.
 - `crates/jellyflow-mindmap/src/` — Headless ordered-forest editing with `MindmapCommand`, `MindmapPlan`, `MindmapRadialOptions`, ghost slots, atomic fold compaction (`toggle_fold_compacted`, `sync_and_animate_from_snapshot`, `CompactionOptions`), peek reveal compaction (`pop_reveal_return_compacted`), `MindmapTheme` (`resolve_node_style_in_layout`), keyboard navigation and collector targets.
-- `crates/jellyflow-gpui/src/` — Official Zed `gpui 0.3` adapter (`backend.rs` + canonical `shared/` canvas modules, zoom-aware `NodeRenderContext`, `with_edge_splice_resolver`, `with_minimap_overlay_painter`, `CanvasPaintContext::paint_path_commands`, safe-area popovers, `key_sample_from_keystroke`, `BendHandle` shaping with label clearance).
+- `crates/jellyflow-gpui/src/` — Official `gpui 0.3` adapter (`backend.rs` + canonical `shared/` canvas modules, zoom-aware `NodeRenderContext`, `with_edge_splice_resolver`, `with_minimap_overlay_painter`, `CanvasPaintContext::paint_path_commands`, safe-area popovers, `key_sample_from_keystroke`, `BendHandleItem` shaping with label clearance).
 - `crates/jellyflow-gpui-kit/src/` — `gpui-kit 1.0` adapter (`backend.rs`, `kit_ext.rs` for `SelectableText` & `ThemeAppearance`, standalone lockfile, plus mirrored `shared/` verified by `tools/sync_gpui_sources.py --check`).
-- `crates/jellyflow-egui/src/` — Immediate-mode `egui 0.38` adapter (`canvas/`, `node.rs`, `paint/`, `input.rs`, `input/clipboard.rs`, `theme.rs`) with `FlowCanvasState::{sync_host_mutations, apply_layout_animated, begin_edit, end_edit, has_focus, request_focus, place_popover_for_node, fit_nodes, fit_selection, fit_content_avoiding_minimap}`, `ime_state`, `key_sample_from_event`, `InteractionSnapshot`-aligned `nodrag_response`, scoped multi-canvas paste/multi-touch ownership, AccessKit/ARIA widget semantics, and unified `ExternalDragPayload` drop previews.
+- `crates/jellyflow-egui/src/` — Immediate-mode `egui 0.38` adapter (`canvas/`, `node.rs`, `paint/`, `input.rs`, `input/clipboard.rs`, `theme.rs`) with `FlowCanvasState::{sync_host_mutations, apply_layout_animated, begin_edit, end_edit, has_focus, request_focus, place_popover_for_node, fit_nodes, fit_selection, fit_content_avoiding_minimap}`, `ime_state`, `key_sample_from_event`, `nodrag_response`, scoped multi-canvas paste/multi-touch ownership, AccessKit/ARIA widget semantics, and unified `ExternalDragPayload` drop previews.
 
 ## Core Data & Ownership Contracts
 
@@ -71,26 +71,57 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
    - Uncontrolled apps use `GraphStore<N, E, P>` with atomic `GraphTransaction`, delta undo/redo, coalescing keys, and subgraph clipboard.
    - Controlled apps implement `GraphSource` + `GraphCommandTarget` directly on their typed domain model (SQLite, CRDT, application entity) and return `ApplyOutcome::Applied(ChangeReceipt)` or `ApplyOutcome::Rejected(CommitError)` so rejected or partial edits never silently drift.
 2. **Tri-Axis Orthogonal Topology (ADR-0001)**
-   - **Branch Hierarchy**: Optional `branch_parent`, explicit `sibling_order`, and `branch_side` (`Auto | Left | Right`) drive mindmap trees, subtree drags, folding, and `OutlineProjection`.
+   - **Branch Hierarchy**: Optional `branch_parent`, explicit `sibling_order`, and `branch_side` (`Auto | Left | Right`) drive mindmap trees, subtree drags, folding, and outline rows.
    - **Container Membership**: Optional `container` (nested frames/subflows), `extent`, and `expand_container` govern container dragging, z-ordering, and auto-fit bounds.
    - **Edges**: Node-anchored (`source: NodeId, target: NodeId`) with `EdgeAnchor::{Port, NodeSide, Floating}` and `EdgeKind::{Flow, Structural, Reference}`. Ports remain first-class when needed and zero-cost when absent.
 3. **Ephemeral View & Two-Phase Frame Pipeline (ADR-0002)**
    - `CanvasView` stores a consolidated `InternalNode` table, canonical vs. presentation sizing, spatial hash grid, cached routes + flattened hit-test polylines, view-local fold overrides, and `focus_root` hoist scope.
    - **Phase A (`CanvasEngine::begin_frame`)** produces a `MountPlan` selecting visible nodes, assigning `NodeLod::{Full, Compact, Overview}`, and tracking canonical eligibility.
-   - **Measurement Flush & Phase B (`CanvasEngine::finish_frame`)** ingests `NodeMeasurement` (`PortMeasurement::{Measured, Empty, Unreported}`), protects canonical bounds during resize previews, animations, and non-`Full` LOD passes, and returns both `FramePlan` and the synchronized `HitPlan` with zero 1-frame lag.
+   - **Measurement Flush & Phase B (`CanvasEngine::finish_frame`)** ingests `NodeMeasurement` (`PortMeasurement::{Measured, Empty, Unreported}`), protects canonical bounds during resize previews, animations, and non-`Full` LOD passes, and returns a `FramePlan` with a synchronized `HitPlan` with zero 1-frame lag.
 4. **Semantic Interaction, External Drop & Motion (ADR-0003)**
    - `CanvasEngine` arbitrates pointer, wheel, pinch, keyboard, tool modes (`Select | Hand | Connect | Lasso | Cut | Custom`), `TextDragPolicy`, external text-editing fences, role-aware & proximity connect handles, `GroupResize`, `SpacingGuide`, and external drag-in sessions.
-   - Each dispatch returns `CanvasEffects` carrying `ApplyOutcome`, structured `CanvasEvent`s tagged with `ChangeOrigin::{User, Programmatic}`, text-selection suppression signals, `CursorHint`, capture/focus effects, and `needs_tick` / `redraw`.
+   - Each dispatch returns `CanvasEffects` carrying `ApplyOutcome`, structured `CanvasEvent`s tagged with `ChangeOrigin::{User, Programmatic, Remote}`, text-selection suppression signals, `CursorHint`, capture/focus effects, and `needs_tick` / `needs_visual_frame` / `redraw`.
    - `ViewportAnimator` and `LayoutAnimator` advance strictly from caller-supplied `dt_secs`, feed live animation overrides into both paint and hit/cut/drop queries, and stop ticking immediately upon settlement.
 5. **Hybrid Layout, 2D Matrices, Obstacle Routing & Derived Corridors (ADR-0004, ADR-0006)**
-   - `jellyflow-layout` provides a single `layout(source, &LayoutRequest)` entry point over `FlexTree`, `Timeline`, `Matrix` (comparison matrices & 2×2 quadrants), `Shoal`, `Dagre`, `Radial`, `Freeform`, `Grid`, and `Force`, alongside `fit_containers` (`Tight` / `ExpandOnly`), `route_edges`, `to_derived_edge_routes`, and `to_view_positions`.
+   - `jellyflow-layout` provides a single `layout(source, &LayoutRequest)` entry point over `Tree` (flextree), `Timeline`, `Matrix` (comparison matrices & 2×2 quadrants), `Shoal`, `Dagre`, `Radial`, `Freeform`, `Grid`, and `Force`, alongside `fit_containers` (`Tight` / `ExpandOnly`), `route_edges`, `to_derived_edge_routes`, and `to_view_positions`.
    - Solver corridors live in view-owned `DerivedEdgeRoute`s stamped against live endpoint geometry so dragging a card drops stale wall-pinned corridors cleanly back to semantic routing; folded containers (`Node::container_collapsed`) anchor header bars at expanded top-left, proxy cross-container edges, and propagate move deltas atomically to hidden members.
 6. **Mindmap Editing and Fluid Geometry (ADR-0005)**
    - `jellyflow-mindmap` shares an edit plan between preview and commit. `dispatch_with_drop_handler` passes a validated `DropRequest` with a revision-stamped batch. `dispatch_with_handlers` also accepts a drag preview callback. Only `DropCommitOutcome::Unhandled` allows fallback.
    - In `StructuralConnectorMode::DerivedFromBranchHierarchy`, the view derives `ViewEdgeId::Structural(child)` from `branch_parent`. Only `ViewEdgeId::Authored(id)` has a stored edge. `ForkSpine` shares paint-only trunks per parent and side while each child leg remains interactive.
    - Geometry progresses from document coordinates (`doc_pos`) through fold and focus compaction (`view_resting_pos`) to animated hit probes (`drop_probe_pos`) and final drag and preview positions (`presented_pos`). Probes exclude ghost-slot shifts. The spring `LayoutAnimator` preserves velocity on retargeting and stops requesting frames at rest.
 
+## Frame cost, motion and collaboration in v0.16
+
+[ADR-0007](docs/adr/0007-v016-motion-perf-readability-remote-sync.md) records the trade-offs and release measurements. The [host recipes](docs/best-practices.md#v016-host-recipes) exercise the public calls.
+
+### From a document delta to paint
+
+1. `CanvasView::is_spatially_synced_with` and `CanvasEngine::is_spatially_synced_with` require a matching document and known topology and geometry revisions. `view/mod.rs` tracks `ViewRevisions` for geometry, camera, selection and chrome separately from `GraphRevisions`. In `scene/minimap.rs`, `CanvasEngine::build_minimap_scene_cached` keys the world scene by document, geometry, selection, chrome, edge options and interaction state. When both world and projection are stable, camera motion updates just the lens. Changes to layout or live overrides can rebuild the scene.
+2. `scene/edge_paint.rs` distinguishes `ReuseResting`, `CulledOffscreen` and `Solved` in the private `LiveRoute` enum. The first permits a cached lookup. A culled live route masks its previous indexed route. The last supplies current geometry. Conservative bounds keep visible wires whose endpoints are both offscreen.
+3. `view/routes.rs` updates peer-grouped side ratios for affected endpoints. `SideAnchorFanOutPolicy` works alongside `parallel_edge_spacing`. `EdgeCrossingPolicy::Gap` sweeps visible route bounds and respects paint order, then records actual intersections on lower edges. `stroke::resolve_crossing_arc_gaps` maps them to paint intervals. Hit testing retains the whole wire.
+4. `stroke/ribbon.rs` shares `RibbonScratch` between adapter implementations. egui extends adjacent compatible meshes in order. GPUI uses native cubic subdivision for eligible solid arrow shafts and `ElementId::Uuid` for stable card identity.
+
+### From host time to presentation
+
+`motion.rs` defines `MotionProfile` and the analytic spring response used by camera and layout. `CanvasEngine::set_motion_profile_with_effects` reports camera snaps and final redraws to the host. `engine/dispatch.rs` caps valid simulation steps at 50 ms. `engine/visual.rs` advances sparse optical channels via `exp_decay_factor` and reprojects bounded `ExitingScene` snapshots into `FramePlan`. Exits are vector-only, outside mounting and hit testing. A container's displayed top-left and size move together through folding. `AnimationSource::DropSettle` takes over from the pointer at commit.
+
+| Host decision | Source of truth |
+| --- | --- |
+| Is physical interaction geometry changing? | `needs_tick()` includes camera, layout, preview and drag auto-pan. |
+| Should the engine receive another `CanvasInput::Tick`? | `needs_visual_frame()` also covers optical and exit animation. Honor the final `redraw` separately. |
+| Is a settle callback outstanding? | After the first valid layout, camera motion and changes between positive viewport sizes share one `ViewportSettleWake` from `pending_viewport_settle_wake()`. Deliver its generation to `on_viewport_settle_timer_elapsed_for` even when frames are idle. |
+
+`engine/camera.rs` plans reveals on borrowed geometry. `jellyflow-mindmap/src/projection.rs` overlays candidate folds, focus and resting layouts, using `CanvasView::collapsed_container_rect` for headers. A different document gets an isolated cold projection. Failed plans leave the active view intact. Neither planning path clones the full view or engine.
+
+### From edits to history and accessibility
+
+`store/arrange.rs` produces stamped alignment, distribution, size and ungroup plans. `GraphStore::group_into_container` commits creation and membership together. `GraphStore::ungroup_container` promotes direct members and deletes the frame in one undo step. Shift-resize shares one feasible scale across axes. `ArrowKeyMode`, spatial search, lineage traversal and `OffscreenIndicatorPolicy` stay in core. `format_node_item_a11y_label` describes the displayed item and `format_selection_announcement_for` counts authored and structural edges together. Adapters combine host labels, `keyboard_focus_visible` and high-contrast themes.
+
+`store/transaction/` applies trusted remote deltas without pushing history or clearing redo. Pass the receipt straight to `sync_remote_receipt` or `sync_remote_receipt_animated` in `engine/commands.rs`. A surviving gesture advances its revision guards. Invalid targets release capture. `store/history.rs` compares the history entry's `remote_rev` with the store's. On mismatch, `store/history/guarded.rs` builds safe replay and inverse changes against current fields. `UndoOutcome` exposes discarded conflicts.
+
+`CanvasEngine::diagnostics()` collects `CanvasDiagnostics` on demand. After host hit registration, `CanvasEngine::build_debug_overlay_scene` gathers the layers requested by `DebugOverlayOptions`. Adapters paint this view-space `DebugOverlayScene` without creating hit targets. The four CI groups separate lint/wasm, workspace, GPUI Kit and examples so changes to each layer can be verified independently.
+
 ## Non-Goals
 
-- Rich-text editing, PDF rendering, spaced-repetition scheduling, and ink stroke persistence live in the host application or UI kit (`gpui-kit` supplies `DockArea`, `TextView`, `TextareaState`, `Positioner`, and `ScrollableMask`).
+- Rich-text editing, PDF rendering, spaced-repetition scheduling, and ink stroke persistence live in the host application or UI kit.
 - `jellyflow` never defines a generic cross-framework widget or renderer trait; adapters consume pure data plans and emit events in their native UI idioms.

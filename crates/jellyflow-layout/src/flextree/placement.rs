@@ -3,7 +3,7 @@ use crate::projection::{Centers, Point64, PreparedInput, PreparedNode};
 use crate::work::WorkBudget;
 use crate::{LayoutError, TreeForestPolicy, TreeMode, TreeOptions};
 use jellyflow::{BranchLayoutMode, BranchSide, GraphSource, NodeId};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 impl FlexTreeScratch {
     pub(super) fn partition<S: GraphSource + ?Sized>(
@@ -22,8 +22,8 @@ impl FlexTreeScratch {
             bounds: Bounds::card(node),
             position: Point64::default(),
         }));
-        let mut inherited = HashMap::new();
-        let mut ancestors = HashMap::new();
+        let mut inherited = FxHashMap::default();
+        let mut ancestors = FxHashMap::default();
         let mut count = 0;
         for &index in &self.forest.order {
             let node = &input.nodes[index as usize];
@@ -75,7 +75,7 @@ impl FlexTreeScratch {
     ) -> Result<Centers, LayoutError> {
         work.charge(input.nodes.len())?;
         let pack_x = matches!(options.mode, TreeMode::TopDown | TreeMode::BottomUp);
-        let mut centers = Centers::with_capacity(input.nodes.len());
+        let mut centers = Centers::with_capacity_and_hasher(input.nodes.len(), Default::default());
         let mut occupied = Vec::new();
         let mut free = Vec::new();
         let mut old_bounds = Bounds::EMPTY;
@@ -286,10 +286,10 @@ pub(super) fn outline(forest: &Forest, order: &[u32], slots: &mut [Slot], option
 fn validate_ancestors<'a, S: GraphSource + ?Sized>(
     source: &'a S,
     mut id: NodeId,
-    ancestors: &mut HashMap<NodeId, jellyflow::NodeFacts<'a>>,
+    ancestors: &mut FxHashMap<NodeId, jellyflow::NodeFacts<'a>>,
     work: &mut WorkBudget,
 ) -> Result<(), LayoutError> {
-    let mut path = HashSet::new();
+    let mut path = FxHashSet::default();
     loop {
         if path.contains(&id) {
             return Err(LayoutError::AlgorithmFailed(
@@ -313,11 +313,11 @@ fn validate_ancestors<'a, S: GraphSource + ?Sized>(
 /// Resolve the direction of a clipped section. Only cache the path below the
 /// boundary, since other children of a bilateral root can inherit the opposite wing.
 fn inherited_mode(
-    ancestors: &HashMap<NodeId, jellyflow::NodeFacts<'_>>,
+    ancestors: &FxHashMap<NodeId, jellyflow::NodeFacts<'_>>,
     root: &PreparedNode,
     default_mode: TreeMode,
     geometry: &crate::LayoutGeometry,
-    cache: &mut HashMap<NodeId, TreeMode>,
+    cache: &mut FxHashMap<NodeId, TreeMode>,
     work: &mut WorkBudget,
 ) -> Result<TreeMode, LayoutError> {
     let mut path = Vec::new();

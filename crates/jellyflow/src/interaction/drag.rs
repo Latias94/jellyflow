@@ -85,6 +85,7 @@ impl CanvasController {
 
         self.clear_hover();
         self.mode = InteractionMode::PendingClick {
+            display_offsets: Default::default(),
             node,
             start_view: sample.view_pos,
             start_canvas,

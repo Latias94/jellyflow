@@ -315,6 +315,16 @@ pub struct FrameHits {
 }
 
 impl FrameHits {
+    pub fn label_debug_rects(&self) -> impl Iterator<Item = ViewRect> + '_ {
+        self.entries.iter().map(|entry| entry.1)
+    }
+    pub fn adornment_debug_rects(&self) -> impl Iterator<Item = ViewRect> + '_ {
+        self.adornments.values().map(|entry| entry.0)
+    }
+    pub fn host_part_debug_rects(&self) -> impl Iterator<Item = ViewRect> + '_ {
+        self.host_parts.values().map(|entry| entry.0)
+    }
+
     /// Register a centered minimum hit area for a measured label. A missing label stays suppressed.
     pub fn push_label_with_min_hit(
         &mut self,
@@ -500,6 +510,10 @@ impl FrameHits {
         self.adornments.contains_key(&(node, slot))
     }
 
+    pub(crate) fn label_edges(&self) -> impl Iterator<Item = EdgeId> + '_ {
+        self.entries.iter().map(|entry| entry.0)
+    }
+
     fn pick_label(&self, point: ViewPoint) -> Option<(LabelKey, ViewRect)> {
         self.pick_label_where(point, |_, _| true)
     }
@@ -542,7 +556,7 @@ impl FrameHits {
 #[non_exhaustive]
 pub struct HitPlan {
     pub(crate) frame_rev: u64,
-    brackets: Arc<[(NodeId, crate::FlattenedEdgePath)]>,
+    brackets: Arc<[(NodeId, Arc<crate::FlattenedEdgePath>)]>,
     geometry: Arc<HitGeometry>,
     deferred: Option<Arc<DeferredChrome>>,
     overlays: Vec<OverlayHit>,
@@ -551,6 +565,19 @@ pub struct HitPlan {
 }
 
 impl HitPlan {
+    pub fn label_debug_rects(&self) -> impl Iterator<Item = ViewRect> + '_ {
+        self.hits.label_debug_rects()
+    }
+    pub fn adornment_debug_rects(&self) -> impl Iterator<Item = ViewRect> + '_ {
+        self.hits.adornment_debug_rects()
+    }
+    pub fn host_part_debug_rects(&self) -> impl Iterator<Item = ViewRect> + '_ {
+        self.hits.host_part_debug_rects()
+    }
+    pub fn overlay_debug_rects(&self) -> impl Iterator<Item = ViewRect> + '_ {
+        self.overlays.iter().map(|overlay| overlay.bounds)
+    }
+
     pub(crate) fn hulls(&self) -> &crate::view::FrameHulls {
         &self.geometry.hulls
     }
@@ -813,13 +840,15 @@ impl HitPlan {
         self.pick_with_minimap(view, source, point, true)
     }
 
-    pub(crate) fn set_brackets(&mut self, items: &[super::SummaryBracketPaintItem]) {
+    pub(crate) fn set_brackets(
+        &mut self,
+        view: &mut CanvasView,
+        items: &[super::SummaryBracketPaintItem],
+    ) {
         self.brackets = items
             .iter()
             .filter_map(|item| {
-                let path =
-                    crate::flatten_edge_path(&item.path, crate::EdgeFlattenOptions::default())
-                        .ok()?;
+                let path = view.flattened_bracket(item.summary_node, &item.path)?;
                 Some((item.summary_node, path))
             })
             .collect();
@@ -1149,11 +1178,17 @@ impl HitPlan {
             plan.visible_edges
                 .retain(|edge| !geometry.edge_overrides.contains_key(edge));
             plan.visible_edges
-                .extend(geometry.edge_overrides.iter().filter_map(|(&edge, live)| {
-                    live.as_ref()
-                        .filter(|live| live.bounds.intersects(bounds))
-                        .map(|_| edge)
-                }));
+                .extend(
+                    geometry
+                        .edge_overrides
+                        .ready
+                        .iter()
+                        .filter_map(|(&edge, live)| {
+                            live.as_ref()
+                                .filter(|live| live.bounds.intersects(bounds))
+                                .map(|_| edge)
+                        }),
+                );
             plan.visible_edges.sort_unstable();
             view.fill_edge_chrome(
                 source,
@@ -1415,7 +1450,7 @@ pub(crate) fn nearest_connect_handle_side<S: GraphSource + ?Sized>(
         .map(|(side, _)| side)
 }
 
-pub(super) fn connect_handles<S: GraphSource + ?Sized>(
+pub(crate) fn connect_handles<S: GraphSource + ?Sized>(
     view: &CanvasView,
     source: &S,
     policy: &GraphPolicy,

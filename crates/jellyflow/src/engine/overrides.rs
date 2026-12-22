@@ -26,6 +26,12 @@ impl CanvasEngine {
     ) -> bool {
         self.sync(source);
         let before = self.view.is_container_collapsed(container);
+        let display = self.live_node_rect(container);
+        let previous = if animate {
+            self.snapshot_visible(crate::ExitGhostReason::ContainerFold)
+        } else {
+            Default::default()
+        };
         let mut members = self.view.container_descendants(container);
         if before {
             members.retain(|&id| !self.view.is_node_effectively_visible(id));
@@ -43,14 +49,27 @@ impl CanvasEngine {
                 collapsed: after,
             });
             if animate {
+                if let (Some(from), Some(to)) = (display, self.view.node_rect(source, container)) {
+                    self.layout_animator.animate_fold_size(
+                        container,
+                        from.size,
+                        to.size,
+                        self.effective_motion().container_fold,
+                    );
+                }
                 self.animate_fold(source, container, before, members);
             } else {
+                self.layout_animator.cancel_node(container);
                 for id in members {
                     self.layout_animator.cancel_node(id);
                 }
             }
         }
-        self.view_projection_changed(source, true)
+        self.finish_projection_with_animation(source, previous, animate);
+        self.prune_transients(source);
+        self.drop_probe_dirty = true;
+        self.invalidate_frame();
+        true
     }
 
     pub fn set_view_hidden_nodes<S: GraphSource + ?Sized>(
@@ -90,6 +109,20 @@ impl CanvasEngine {
         let changed = self
             .view
             .set_collapsed_container_size(source, container, size);
+        if changed
+            && self.layout_animator.folding(container)
+            && let (Some(from), Some(to)) = (
+                self.live_node_rect(container),
+                self.view.node_rect(source, container),
+            )
+        {
+            self.layout_animator.animate_fold_size(
+                container,
+                from.size,
+                to.size,
+                self.effective_motion().container_fold,
+            );
+        }
         self.view_projection_changed(source, changed)
     }
 
@@ -100,6 +133,7 @@ impl CanvasEngine {
     ) -> bool {
         if changed {
             self.prune_transients(source);
+            self.finish_projection(source, Default::default());
             self.drop_probe_dirty = true;
             self.invalidate_frame();
         }

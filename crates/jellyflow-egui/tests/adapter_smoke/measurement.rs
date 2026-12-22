@@ -384,6 +384,9 @@ fn accesskit_widget_info_exposes_canvas_nodes_and_ports() {
             .map(|(_, n)| n)
             .unwrap()
     };
+    let region = find("Canvas,");
+    assert_eq!(region.role(), egui::Role::Region);
+    assert_eq!(region.description(), Some("1 node selected"));
     let group = find("PBR Material");
     assert_eq!(group.is_selected(), Some(true));
     assert_eq!(group.role(), egui::Role::Group);
@@ -398,13 +401,11 @@ fn accesskit_widget_info_exposes_canvas_nodes_and_ports() {
     assert!(
         labels
             .iter()
-            .any(|l| l.contains("Jellyflow canvas, 1 visible nodes, 1 selected")),
+            .any(|l| l == "Canvas, 1 node, 1 selected, 0 edges, 100% zoom"),
         "expected canvas region label in AccessKit tree, got {labels:?}"
     );
     assert!(
-        labels
-            .iter()
-            .any(|l| l == "PBR Material (selected, locked)"),
+        labels.iter().any(|l| l == "PBR Material, selected, locked"),
         "expected node group label with state suffix in AccessKit tree, got {labels:?}"
     );
     assert!(

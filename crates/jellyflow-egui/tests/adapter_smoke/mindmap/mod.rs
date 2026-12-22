@@ -120,7 +120,7 @@ fn external_release_has_only_one_commit_path() {
 }
 
 #[test]
-fn ghost_slot_moves_the_mounted_card_immediately_without_moving_the_probe() {
+fn ghost_slot_animates_the_mounted_card_without_moving_the_probe() {
     let ctx = egui::Context::default();
     let mut graph: Graph = Graph::new();
     let moving = graph.add_node(topic(100., 100.));
@@ -174,7 +174,12 @@ fn ghost_slot_moves_the_mounted_card_immediately_without_moving_the_probe() {
         assert_eq!(calls, 1);
         assert_eq!(canvas.engine.drop_probe_pos(target), Some(rest));
         let pos = canvas.engine.presented_pos(target).unwrap();
-        assert!(pos.y > rest.y);
+        if i == 0 {
+            assert_eq!(pos, rest);
+            assert!(canvas.engine.needs_tick());
+        } else {
+            assert!(pos.y > rest.y);
+        }
         assert_point(mounted.unwrap(), pos2(pos.x, pos.y));
         assert!(matches!(
             canvas
@@ -189,6 +194,15 @@ fn ghost_slot_moves_the_mounted_card_immediately_without_moving_the_probe() {
     assert_eq!(canvas.engine.presented_pos(target), Some(ghost));
     assert!(!canvas.engine.needs_tick());
     step_canvas(&ctx, &mut canvas, &mut store, 2.2, vec![Event::PointerGone]);
+    assert!(canvas.engine.needs_tick());
+    assert_eq!(canvas.engine.presented_pos(target), Some(ghost));
+    step_canvas(&ctx, &mut canvas, &mut store, 2.22, vec![]);
+    let y = canvas.engine.presented_pos(target).unwrap().y;
+    assert!(rest.y < y && y < ghost.y);
+    for i in 1..=30 {
+        step_canvas(&ctx, &mut canvas, &mut store, 2.2 + i as f64 * 0.05, vec![]);
+    }
+    assert!(!canvas.engine.needs_tick());
     assert_eq!(canvas.engine.presented_pos(target), Some(rest));
     assert!(canvas.engine.view().drag_preview_overrides().is_empty());
 }
@@ -263,6 +277,13 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
             _ => None,
         })
         .unwrap();
+    let [Shape::Mesh(batch)] = shapes.as_slice() else {
+        panic!()
+    };
+    let shapes: Vec<_> = crate::support::mesh_runs(batch)
+        .into_iter()
+        .map(Shape::mesh)
+        .collect();
     let has_core = |mesh: &egui::Mesh, color: Color32, p: Pos2| {
         mesh.vertices
             .iter()
@@ -313,13 +334,21 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
     let selection = canvas.engine.view().selection();
     assert!(selection.structural_branches.contains(&child) && selection.edges.is_empty());
     let label = format!("Branch from {parent} to {child}");
+    let nodes = out.platform_output.accesskit_update.unwrap().nodes;
     assert!(
-        out.platform_output
-            .accesskit_update
-            .unwrap()
-            .nodes
+        nodes
             .iter()
             .any(|(_, n)| n.label() == Some(&label) && n.is_selected() == Some(true))
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|(_, n)| n.description() == Some("1 edge selected"))
+    );
+    assert!(
+        !nodes
+            .iter()
+            .any(|(_, n)| n.description() == Some("Selection cleared"))
     );
     let right = |pressed| Event::PointerButton {
         pos: mid,
@@ -423,7 +452,9 @@ fn vertical_layout_and_detach_use_the_projected_preview_geometry() {
                     .intent,
             )
         };
-        let (out, intent) = move_to(0.10, pos2(201., 220.));
+        // The preview starts transparent, then paints on the next visual frame.
+        move_to(0.10, pos2(201., 220.));
+        let (out, intent) = move_to(0.12, pos2(201., 220.));
         let DropIntent::InsertSibling {
             indicator_start: a,
             indicator_end: b,
@@ -527,6 +558,14 @@ fn fork_strokes_cover_both_arms_and_stems_on_mixed_and_uniform_wings() {
             _ => None,
         })
         .unwrap();
+    let [Shape::Mesh(batch)] = shapes.as_slice() else {
+        panic!()
+    };
+    let parts: Vec<_> = crate::support::mesh_runs(batch)
+        .into_iter()
+        .map(Shape::mesh)
+        .collect();
+    let shapes = &parts;
     for (x, y, color, width) in [
         (100., 240., canvas.appearance.theme.structural, 3.),
         (300., 140., Color32::GREEN, 3.),

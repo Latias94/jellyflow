@@ -75,6 +75,10 @@ fn post_show_host_edits_discard_the_stale_pass() {
         });
         assert_eq!(passes, 2);
     }
+    assert!(canvas.request_repaint_if_needed(&ctx));
+    for i in 2..10 {
+        step_canvas(&ctx, &mut canvas, &mut store, i as f64 * 0.1, vec![]);
+    }
     assert!(!canvas.request_repaint_if_needed(&ctx));
 }
 
@@ -323,6 +327,7 @@ fn attachment_tracks_only_the_measured_slot_and_clears_on_leave_and_cancel() {
             let mut labels = [Rect::NOTHING; 2];
             let mut highlighted = vec![];
             let mut preview = None;
+            let mut opacity = 1.0;
             let out = run_frame(&ctx, raw_frame(time, events), |ui| {
                 let mut label = |ui: &mut egui::Ui, _: &GraphStore, c: EdgeLabelContext| {
                     labels[c.item.label_index] = c.rect;
@@ -339,7 +344,8 @@ fn attachment_tracks_only_the_measured_slot_and_clears_on_leave_and_cancel() {
                     );
                 };
                 let mut indicator =
-                    |_: &egui::Painter, _: &GraphStore, c: jellyflow_egui::DropPreviewContext| {
+                    |p: &egui::Painter, _: &GraphStore, c: jellyflow_egui::DropPreviewContext| {
+                        opacity = p.opacity();
                         preview = Some(c.label_rect);
                         custom
                     };
@@ -349,13 +355,16 @@ fn attachment_tracks_only_the_measured_slot_and_clears_on_leave_and_cancel() {
                 cb.drop_preview_painter = Some(&mut indicator);
                 canvas.show(ui, &mut store, &mut cb);
             });
+            let preview_color = accent.gamma_multiply(opacity);
             let mut badges = Vec::new();
             let mut rings = Vec::new();
             let mut wire = false;
             for entry in &out.shapes {
                 match &entry.shape {
-                    Shape::Circle(c) if c.fill == accent && c.radius == 9. => badges.push(c.center),
-                    Shape::Rect(r) if r.stroke.color == accent && r.stroke.width == 2. => {
+                    Shape::Circle(c) if c.fill == preview_color && c.radius == 9. => {
+                        badges.push(c.center)
+                    }
+                    Shape::Rect(r) if r.stroke.color == preview_color && r.stroke.width == 2. => {
                         rings.push(r.rect)
                     }
                     Shape::Vec(shapes) => wire |= shapes.iter().any(
@@ -371,12 +380,12 @@ fn attachment_tracks_only_the_measured_slot_and_clears_on_leave_and_cancel() {
             assert_eq!(highlighted, slot.into_iter().collect::<Vec<_>>());
             assert_eq!(
                 rings,
-                slot.filter(|_| !custom)
+                slot.filter(|_| !custom && opacity > 0.)
                     .map(|i| labels[i].expand(2.))
                     .into_iter()
                     .collect::<Vec<_>>()
             );
-            if custom || attach.is_none() {
+            if custom || attach.is_none() || opacity == 0. {
                 assert!(badges.is_empty());
             } else {
                 assert_eq!(
@@ -384,22 +393,23 @@ fn attachment_tracks_only_the_measured_slot_and_clears_on_leave_and_cancel() {
                     [slot.map_or(pos2(310., 150.), |i| labels[i].right_top())]
                 );
             }
-            (labels, attach)
+            (labels, attach, opacity)
         };
-    let (labels, _) = draw(&mut canvas, 0., vec![], false);
+    let (labels, _, _) = draw(&mut canvas, 0., vec![], false);
     canvas.begin_external_drag(ExternalDragPayload::new("item", "Item"));
     let pos = labels[1].center() + vec2(0., 18.);
     assert!(!labels[1].contains(pos));
-    assert_eq!(
-        draw(
-            &mut canvas,
-            0.1,
-            vec![button(pos, true), Event::PointerMoved(pos)],
-            false
-        )
-        .1,
-        Some((edge, Some(1)))
+    let (_, attach, opacity) = draw(
+        &mut canvas,
+        0.1,
+        vec![button(pos, true), Event::PointerMoved(pos)],
+        false,
     );
+    assert_eq!(attach, Some((edge, Some(1))));
+    assert_eq!(opacity, 0.);
+    let (_, attach, opacity) = draw(&mut canvas, 0.15, vec![], false);
+    assert_eq!(attach, Some((edge, Some(1))));
+    assert!(opacity > 0. && opacity < 1.);
     assert_eq!(
         draw(
             &mut canvas,
@@ -700,28 +710,38 @@ fn minimap_layers_edges_between_containers_and_nodes_and_clips_the_lens() {
     });
     assert!(selected);
     let panel = canvas.minimap_screen_rect().unwrap();
-    let layers: Vec<_> = out
-        .shapes
-        .iter()
-        .filter_map(|entry| match &entry.shape {
-            Shape::Rect(r) if r.fill == Color32::MAGENTA || r.fill == Color32::GREEN => {
-                Some("node")
+    let container = Color32::RED.gamma_multiply(canvas.appearance.chrome.dimmed_minimap_opacity);
+    let edge = canvas.appearance.theme.flow.gamma_multiply(0.45);
+    let mesh = super::support::mesh_with_color(&out, container);
+    super::support::wire_index(mesh, edge, 3.25);
+    let mut layers = vec![];
+    for entry in &out.shapes {
+        match &entry.shape {
+            Shape::Mesh(m) if std::ptr::eq(m.as_ref(), mesh) => {
+                let mut colors: Vec<_> = m
+                    .vertices
+                    .iter()
+                    .map(|v| v.color)
+                    .filter(|c| [container, edge, Color32::GREEN, Color32::MAGENTA].contains(c))
+                    .collect();
+                colors.dedup();
+                for c in colors {
+                    layers.push(if c == container {
+                        "container"
+                    } else if c == edge {
+                        "edge"
+                    } else {
+                        "node"
+                    });
+                }
             }
-            Shape::Rect(r)
-                if r.fill
-                    == Color32::RED
-                        .gamma_multiply(canvas.appearance.chrome.dimmed_minimap_opacity) =>
-            {
-                Some("container")
-            }
-            Shape::LineSegment { stroke, .. } if stroke.width == 3.25 => Some("edge"),
             Shape::Rect(r) if r.fill == canvas.appearance.theme.accent.gamma_multiply(0.10) => {
                 assert!(panel.shrink(2.).contains_rect(r.rect));
-                Some("lens")
+                layers.push("lens");
             }
-            _ => None,
-        })
-        .collect();
+            _ => {}
+        }
+    }
     assert_eq!(layers, ["container", "edge", "node", "node", "lens"]);
 }
 
@@ -764,6 +784,8 @@ fn reduced_motion_and_highlight_resolve_dash_and_halo_independently() {
                 _ => None,
             })
             .collect();
+        assert_eq!(meshes.len(), 1);
+        let meshes = super::support::mesh_runs(meshes[0]);
         assert_eq!(meshes.len(), if highlight { 2 } else { 1 });
         let shaft = meshes.last().unwrap();
         let solid: Vec<_> = shaft.vertices.iter().filter(|v| v.color.a() > 0).collect();

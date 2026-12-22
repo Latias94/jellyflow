@@ -14,7 +14,7 @@ fn moved_wheel_notches_repick_in_both_directions_and_touch_owns_a_separate_strea
     let source: Entity<GraphStore> = cx.new(|_| GraphStore::new(Graph::new()));
     let (_, mut vcx, canvas) = open_canvas(cx, move |cx| {
         let mut profile = CanvasProfile::default();
-        profile.camera.wheel_zoom_smoothing_secs = 0.;
+        profile.motion.wheel_zoom_smoothing = None;
         FlowCanvas::new("streams", source, node_renderer(|_, _, _, _| div()), cx)
             .with_profile(profile)
     });

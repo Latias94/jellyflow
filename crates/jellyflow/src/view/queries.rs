@@ -95,15 +95,18 @@ impl CanvasView {
         let query_rect = canvas_rect
             .expand((overscan_px.max(0.0)) / self.viewport.zoom)
             .unwrap_or(canvas_rect);
-        let candidates = self.node_index.query_rect(query_rect);
-        let mut out: Vec<NodeId> = candidates
-            .into_iter()
-            .filter(|&node_id| {
-                self.nodes
-                    .get(&node_id)
-                    .is_some_and(|n| n.effectively_visible && n.rect.intersects(query_rect))
-            })
-            .collect();
+        let mut out: Vec<NodeId> = self.node_query.with(|scratch| {
+            self.node_index
+                .query_rect_into_with_scratch(query_rect, scratch)
+                .iter()
+                .copied()
+                .filter(|&node_id| {
+                    self.nodes
+                        .get(&node_id)
+                        .is_some_and(|n| n.effectively_visible && n.rect.intersects(query_rect))
+                })
+                .collect()
+        });
         self.sort_nodes_for_paint(&mut out);
         out
     }
@@ -141,28 +144,32 @@ impl CanvasView {
             return out;
         }
         // Spatial members (higher z_index whose center lies inside container rect).
-        let candidates = self.node_index.query_rect(container_rect);
-        for id in candidates {
-            if id == container || !seen.insert(id) {
-                continue;
-            }
-            let Some(internal) = self.nodes.get(&id) else {
-                continue;
-            };
-            if !internal.effectively_visible
-                || internal.container.is_some_and(|owner| owner != container)
-                || internal.z_index <= container_facts.z_index
+        self.node_query.with(|scratch| {
+            for &id in self
+                .node_index
+                .query_rect_into_with_scratch(container_rect, scratch)
             {
-                continue;
+                if id == container || !seen.insert(id) {
+                    continue;
+                }
+                let Some(internal) = self.nodes.get(&id) else {
+                    continue;
+                };
+                if !internal.effectively_visible
+                    || internal.container.is_some_and(|owner| owner != container)
+                    || internal.z_index <= container_facts.z_index
+                {
+                    continue;
+                }
+                if internal
+                    .rect
+                    .center()
+                    .is_some_and(|center| container_rect.contains_point(center))
+                {
+                    out.push(id);
+                }
             }
-            if internal
-                .rect
-                .center()
-                .is_some_and(|center| container_rect.contains_point(center))
-            {
-                out.push(id);
-            }
-        }
+        });
         self.sort_nodes_for_paint(&mut out);
         out
     }
@@ -180,8 +187,9 @@ impl CanvasView {
         };
         let mut ids: Vec<EdgeId> = self
             .edge_index
-            .query_rect(query_rect)
-            .into_iter()
+            .query_rect_into_with_scratch(query_rect, &mut self.edge_scratch)
+            .iter()
+            .copied()
             .filter(|eid| {
                 self.routes
                     .get(eid)
@@ -220,7 +228,11 @@ impl CanvasView {
     }
 
     pub(crate) fn indexed_edge_ids(&self, bounds: CanvasRect) -> Vec<EdgeId> {
-        self.edge_index.query_rect(bounds)
+        self.edge_query.with(|scratch| {
+            self.edge_index
+                .query_rect_into_with_scratch(bounds, scratch)
+                .to_vec()
+        })
     }
 
     /// The complete resting edge projection, with separate namespaces for stored and derived paths.
@@ -306,24 +318,27 @@ impl CanvasView {
             CanvasPoint::new(canvas_pt.x - pad, canvas_pt.y - pad),
             CanvasSize::new(pad * 2.0, pad * 2.0),
         );
-        let candidates = self.node_index.query_rect(query);
-        candidates
-            .into_iter()
-            .chain(self.hull_candidates(query, None))
-            .filter(|&node_id| {
-                self.nodes.get(&node_id).is_some_and(|n| {
-                    n.effectively_visible
-                        && pred(n)
-                        && self.container_hull(node_id).map_or_else(
-                            || node_hit_contains(n.rect, canvas_pt, min_size),
-                            |h| h.contains_point(canvas_pt),
-                        )
+        self.node_query.with(|scratch| {
+            self.node_index
+                .query_rect_into_with_scratch(query, scratch)
+                .iter()
+                .copied()
+                .chain(self.hull_candidates(query, None))
+                .filter(|&node_id| {
+                    self.nodes.get(&node_id).is_some_and(|n| {
+                        n.effectively_visible
+                            && pred(n)
+                            && self.container_hull(node_id).map_or_else(
+                                || node_hit_contains(n.rect, canvas_pt, min_size),
+                                |h| h.contains_point(canvas_pt),
+                            )
+                    })
                 })
-            })
-            .max_by_key(|id| {
-                let n = &self.nodes[id];
-                (n.z_index, n.draw_rank, *id)
-            })
+                .max_by_key(|id| {
+                    let n = &self.nodes[id];
+                    (n.z_index, n.draw_rank, *id)
+                })
+        })
     }
 
     pub(crate) fn pick_live_node(
@@ -513,20 +528,23 @@ impl CanvasView {
                 }
             });
         };
-        let mut owners: FxHashSet<_> = self.node_index.query_rect(query).into_iter().collect();
-        owners.extend(
-            self.port_index
-                .query_rect(query)
-                .into_iter()
-                .filter_map(|pid| self.port_geometry(pid).map(|g| g.node)),
-        );
-        for id in owners {
-            if self.is_node_effectively_visible(id)
-                && overrides.is_none_or(|items| !items.contains_key(&id))
-            {
-                visit_node(id);
+        self.node_query.with(|scratch| {
+            self.node_index.query_rect_into_with_scratch(query, scratch);
+            self.port_query.with(|ports| {
+                for &pid in self.port_index.query_rect_into_with_scratch(query, ports) {
+                    if let Some(g) = self.port_geometry(pid) {
+                        scratch.push_unique(g.node);
+                    }
+                }
+            });
+            for &id in &scratch.keys {
+                if self.is_node_effectively_visible(id)
+                    && overrides.is_none_or(|items| !items.contains_key(&id))
+                {
+                    visit_node(id);
+                }
             }
-        }
+        });
         if let Some(overrides) = overrides {
             for (&id, rect) in overrides {
                 if rect.is_some() {
@@ -807,32 +825,60 @@ impl CanvasView {
         // Immutable hit plans can run before the next mutable query. Pending
         // measurements supersede their old cells, and live overrides win over both.
         let pending = &self.dirty_edges.pending;
-        let indexed = self.edge_index.query_rect(query).into_iter().filter(|id| {
-            !pending.contains(id)
-                && self
-                    .dirty_edges
-                    .bounds
-                    .get(id)
-                    .is_none_or(|b| b.intersects(query))
-        });
-        for edge in indexed.chain(pending.union(&self.unbounded_dirty_edges).copied()) {
-            if masked(edge) {
-                continue;
+        self.edge_query.with(|scratch| {
+            let indexed = self
+                .edge_index
+                .query_rect_into_with_scratch(query, scratch)
+                .iter()
+                .copied()
+                .filter(|id| {
+                    !pending.contains(id)
+                        && self
+                            .dirty_edges
+                            .bounds
+                            .get(id)
+                            .is_none_or(|b| b.intersects(query))
+                });
+            for edge in indexed.chain(pending.union(&self.unbounded_dirty_edges).copied()) {
+                if masked(edge) {
+                    continue;
+                }
+                let temporary;
+                let route = if let Some(route) = self.edge_route(edge) {
+                    Some(route)
+                } else {
+                    temporary = source.edge(edge).and_then(|facts| {
+                        self.resolve_edge_with_route(source, &facts, facts.route)
+                    });
+                    temporary.as_ref()
+                };
+                if let Some(route) = route.filter(|route| route.bounds.intersects(query)) {
+                    visit(edge, route);
+                }
             }
-            let temporary;
-            let route = if let Some(route) = self.edge_route(edge) {
-                Some(route)
-            } else {
-                temporary = source
-                    .edge(edge)
-                    .and_then(|facts| self.resolve_edge_with_route(source, &facts, facts.route));
-                temporary.as_ref()
-            };
-            if let Some(route) = route.filter(|route| route.bounds.intersects(query)) {
-                visit(edge, route);
+        });
+        let Some(overrides) = overrides else { return };
+        if let Some(deferred) = &overrides.deferred {
+            for (&edge, candidate) in &deferred.candidates {
+                if !candidate.bounds.intersects(query) {
+                    continue;
+                }
+                let route = candidate.route.get_or_init(|| {
+                    let facts = source.edge(edge)?;
+                    self.scene_edge_route_with_fan(
+                        source,
+                        &facts,
+                        &deferred.presentation,
+                        candidate.fan,
+                    )
+                    .map(|route| Box::new(route.into_owned()))
+                });
+                if let Some(route) = route.as_deref().filter(|r| r.bounds.intersects(query)) {
+                    visit(edge, route);
+                }
             }
         }
-        for (&edge, route) in overrides.into_iter().flatten() {
+        for (&edge, route) in &overrides.ready {
             if let Some(route) = route
                 .as_ref()
                 .filter(|route| route.bounds.intersects(query))
@@ -887,17 +933,20 @@ impl CanvasView {
         overrides: Option<&LiveNodeRects>,
         hulls: Option<&super::FrameHulls>,
     ) -> Vec<NodeId> {
-        let candidates = self.node_index.query_rect(rect);
-        let mut out: Vec<NodeId> = candidates
-            .into_iter()
-            .filter(|&id| {
-                overrides.is_none_or(|nodes| !nodes.contains_key(&id))
-                    && self
-                        .nodes
-                        .get(&id)
-                        .is_some_and(|n| n.effectively_visible && n.rect.intersects(rect))
-            })
-            .collect();
+        let mut out: Vec<NodeId> = self.node_query.with(|scratch| {
+            self.node_index
+                .query_rect_into_with_scratch(rect, scratch)
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    overrides.is_none_or(|nodes| !nodes.contains_key(&id))
+                        && self
+                            .nodes
+                            .get(&id)
+                            .is_some_and(|n| n.effectively_visible && n.rect.intersects(rect))
+                })
+                .collect()
+        });
         out.extend(overrides.into_iter().flatten().filter_map(|(&id, live)| {
             live.is_some_and(|live| live.intersects(rect)).then_some(id)
         }));
@@ -963,13 +1012,21 @@ impl CanvasView {
     /// Includes measured port rectangles in hit testing, expanding them to at least `size`
     /// screen pixels on each axis. Pass `None` for anchor-distance-only hit testing.
     pub fn set_min_measured_port_hit_size(&mut self, size: Option<f32>) {
-        self.min_measured_port_hit_size = size.filter(|size| size.is_finite() && *size >= 0.0);
+        let size = size.filter(|size| size.is_finite() && *size >= 0.0);
+        if self.min_measured_port_hit_size != size {
+            self.min_measured_port_hit_size = size;
+            self.touch_chrome();
+        }
     }
 
     /// Expands tiny node hit boxes (such as Shader Graph reroute knots) to at least `size`
     /// canvas units on each axis during node picking. Pass `None` to use exact node bounds.
     pub fn set_min_node_hit_size(&mut self, size: Option<f32>) {
-        self.min_node_hit_size = size.filter(|size| size.is_finite() && *size >= 0.0);
+        let size = size.filter(|size| size.is_finite() && *size >= 0.0);
+        if self.min_node_hit_size != size {
+            self.min_node_hit_size = size;
+            self.touch_chrome();
+        }
     }
 
     #[must_use]
@@ -1008,6 +1065,9 @@ impl CanvasView {
         reverse: bool,
     ) -> Option<NodeId> {
         let mut nodes = self.navigation_nodes(source, policy);
+        if nodes.iter().any(|(_, _, foreground)| *foreground) {
+            nodes.retain(|(_, _, foreground)| *foreground);
+        }
         if reverse {
             nodes.reverse();
         }
@@ -1019,7 +1079,7 @@ impl CanvasView {
         Some(next.0)
     }
 
-    /// Finds the closest selectable visible node center within 45 degrees of `(dx, dy)`.
+    /// Prefers nearby facing edges in a 60-degree cone, then the forward half-plane.
     #[must_use]
     pub fn focus_directional_node<S: GraphSource + ?Sized>(
         &self,
@@ -1032,24 +1092,16 @@ impl CanvasView {
             return None;
         }
         let nodes = self.navigation_nodes(source, policy);
-        let selected = nodes
+        let Some(&(_, current, _)) = nodes
             .iter()
             .find(|(id, _, _)| self.selection.nodes.contains(id))
-            .and_then(|(_, rect, _)| rect.center())
-            .or_else(|| {
-                self.selection.nodes.iter().find_map(|&id| {
-                    let node = source.node(id)?;
-                    if policy.node_selectable(&node) && self.is_node_effectively_visible(id) {
-                        self.node_rect(source, id)?.center()
-                    } else {
-                        None
-                    }
-                })
-            });
-        let Some(origin) = selected else {
+        else {
             return nodes.first().map(|item| item.0);
         };
+        let origin = current.center()?;
         let (dx, dy) = (f64::from(dx), f64::from(dy));
+        let len = dx.hypot(dy);
+        let (dx, dy) = (dx / len, dy / len);
         nodes
             .into_iter()
             .filter_map(|(node, rect, _)| {
@@ -1057,11 +1109,31 @@ impl CanvasView {
                 let x = f64::from(point.x) - f64::from(origin.x);
                 let y = f64::from(point.y) - f64::from(origin.y);
                 let forward = x * dx + y * dy;
-                let perpendicular = (x * dy - y * dx).abs();
-                (forward > 0.0 && perpendicular <= forward).then_some((node, x * x + y * y))
+                if forward <= 0.0 {
+                    return None;
+                }
+                let lateral = (x * dy - y * dx).abs();
+                let gap_x = (rect.left() - current.right())
+                    .max(current.left() - rect.right())
+                    .max(0.0);
+                let gap_y = (rect.top() - current.bottom())
+                    .max(current.top() - rect.bottom())
+                    .max(0.0);
+                let gap = f64::from(gap_x).hypot(f64::from(gap_y));
+                Some((
+                    lateral * 3.0_f64.sqrt() > forward,
+                    gap + 0.05 * lateral,
+                    forward,
+                    node,
+                ))
             })
-            .min_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.cmp(b)))
-            .map(|(id, _)| id)
+            .min_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then(a.1.total_cmp(&b.1))
+                    .then(a.2.total_cmp(&b.2))
+                    .then(a.3.cmp(&b.3))
+            })
+            .map(|item| item.3)
     }
 
     fn navigation_nodes<S: GraphSource + ?Sized>(
@@ -1080,9 +1152,6 @@ impl CanvasView {
             {
                 nodes.push((id, internal.rect, internal.z_index >= 0));
             }
-        }
-        if nodes.iter().any(|(_, _, foreground)| *foreground) {
-            nodes.retain(|(_, _, foreground)| *foreground);
         }
         nodes.sort_by(|(a, ar, _), (b, br, _)| {
             (ar.origin.y / 32.0)

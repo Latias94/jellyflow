@@ -119,13 +119,24 @@ fn grid_tiers_follow_world_pan_and_fade_with_vignette() {
         (pos2(70.0, 70.0), theme.grid_major, 1.5),
         (pos2(90.0, 70.0), theme.grid, 1.0),
     ] {
-        assert!(dots.shapes.iter().any(|entry|matches!(&entry.shape, Shape::Circle(dot) if dot.center==center && dot.fill==color.gamma_multiply(fine) && dot.radius==radius)));
+        let color = color.gamma_multiply(fine);
+        let mesh = super::support::mesh_with_color(&dots, color);
+        let mut reference = egui::Mesh::default();
+        egui::epaint::Tessellator::new(1., Default::default(), [1, 1], vec![]).tessellate_circle(
+            egui::epaint::CircleShape::filled(center, radius, color),
+            &mut reference,
+        );
+        assert!(
+            mesh.vertices
+                .windows(reference.vertices.len())
+                .any(|v| v == reference.vertices)
+        );
     }
     let vignette = dots
         .shapes
         .iter()
         .find_map(|entry| match &entry.shape {
-            Shape::Mesh(mesh) => Some(mesh),
+            Shape::Mesh(mesh) if mesh.indices.len() == 24 => Some(mesh),
             _ => None,
         })
         .unwrap();
@@ -146,15 +157,19 @@ fn grid_tiers_follow_world_pan_and_fade_with_vignette() {
     ] {
         let out = draw(0.1, pattern, 1.0);
         for color in [theme.grid, theme.grid_major] {
-            assert!(out.shapes.iter().any(
-                |entry| matches!(&entry.shape, Shape::LineSegment{stroke,..} if stroke.color==color.gamma_multiply(fine))
-            ));
+            let expected = color.gamma_multiply(fine);
+            if matches!(pattern, BackgroundPattern::Lines { .. }) {
+                assert!(out.shapes.iter().any(
+                    |e| matches!(&e.shape,Shape::LineSegment{stroke,..} if stroke.color == expected)
+                ));
+            } else {
+                let mesh = super::support::mesh_with_color(&out, expected);
+                assert!(mesh.indices.len() > 24);
+            }
         }
     }
     let faded = draw(0.2, BackgroundPattern::dots(20.0), 0.6);
-    assert!(faded.shapes.iter().any(
-        |entry| matches!(&entry.shape,Shape::Circle(dot) if (1..255).contains(&dot.fill.a()))
-    ));
+    assert!(faded.shapes.iter().any(|e| matches!(&e.shape, Shape::Mesh(m) if m.indices.len()>24 && m.vertices.iter().any(|v| (1..255).contains(&v.color.a())))));
 }
 
 #[test]
@@ -216,14 +231,14 @@ fn ribbon_taper_gradient_halo_markers_and_backoff_share_endpoints() {
             .with_marker_color(Color32::MAGENTA),
     );
     let [
-        Shape::Mesh(glow),
-        Shape::Mesh(stroke),
+        Shape::Mesh(batch),
         Shape::Circle(source),
         Shape::Path(target),
     ] = styled.as_slice()
     else {
         panic!("expected halo, ribbon and markers");
     };
+    let [glow, stroke] = super::support::split_halo(batch);
     assert!(glow.is_valid() && stroke.is_valid());
     assert!(
         glow.vertices

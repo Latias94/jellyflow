@@ -1,3 +1,4 @@
+pub(crate) mod debug;
 mod drop_preview;
 mod edges;
 mod grid;
@@ -9,7 +10,7 @@ mod ribbon;
 pub(crate) use drop_preview::paint as drop_preview;
 pub(crate) use edges::{EdgePainter, LabelBounds};
 pub(crate) use grid::background;
-pub(crate) use interaction::interaction;
+pub(crate) use interaction::{emphasis_wash, exiting, indicators, interaction};
 pub(crate) use minimap::minimap;
 
 use egui::{
@@ -230,6 +231,19 @@ pub(crate) fn project_rect(projection: Projection, world: jellyflow::CanvasRect)
         projection.canvas(world.origin)?,
         projection.canvas(world.checked_max()?)?,
     ))
+}
+
+// These batches contain only untextured primitives. Keep egui's rounding,
+// feathering and stroke placement without allocating a paint item per mark.
+fn tessellator(painter: &Painter) -> egui::epaint::Tessellator {
+    let mut tess = egui::epaint::Tessellator::new(
+        painter.pixels_per_point(),
+        painter.ctx().tessellation_options(|o| *o),
+        [1, 1],
+        Vec::new(),
+    );
+    tess.set_clip_rect(painter.clip_rect());
+    tess
 }
 
 #[cfg(test)]

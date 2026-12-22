@@ -122,6 +122,8 @@ pub struct EdgeVisualOptions {
     pub speed_px_per_sec: f32,
     pub elapsed_secs: f64,
     pub reduce_motion: bool,
+    pub hover_progress: Option<f32>,
+    pub emphasis_dim: Option<f32>,
 }
 
 impl Default for EdgeVisualOptions {
@@ -145,9 +147,21 @@ impl EdgeVisualOptions {
             speed_px_per_sec: 36.0,
             elapsed_secs: 0.0,
             reduce_motion: false,
+            hover_progress: None,
+            emphasis_dim: None,
         }
     }
 
+    #[must_use]
+    pub const fn with_hover_progress(mut self, progress: f32) -> Self {
+        self.hover_progress = Some(progress);
+        self
+    }
+    #[must_use]
+    pub const fn with_emphasis_dim(mut self, progress: f32) -> Self {
+        self.emphasis_dim = Some(progress);
+        self
+    }
     #[must_use]
     pub const fn with_role(mut self, role: EdgeVisualRole) -> Self {
         self.role = role;
@@ -239,10 +253,22 @@ pub fn resolve_edge_visual_spec(options: EdgeVisualOptions) -> Option<EdgeVisual
         EdgeVisualRole::KnifeCut | EdgeVisualRole::SpliceTarget => (1.55, 0.28),
         EdgeVisualRole::AttachTarget { .. } => (1.65, 0.32),
         EdgeVisualRole::Selected => (1.45, 0.22),
-        EdgeVisualRole::Hovered => (1.25, 0.22),
         EdgeVisualRole::Emphasized => (1.15, 0.14),
-        EdgeVisualRole::Dimmed => (0.9, 0.0),
-        EdgeVisualRole::Default => (resting_factor, 0.0),
+        EdgeVisualRole::Dimmed | EdgeVisualRole::Default | EdgeVisualRole::Hovered => {
+            let progress = |value: Option<f32>, active| {
+                value
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(f32::from(active))
+                    .clamp(0.0, 1.0)
+            };
+            let hover = progress(
+                options.hover_progress,
+                options.role == EdgeVisualRole::Hovered,
+            );
+            let dim = progress(options.emphasis_dim, options.role == EdgeVisualRole::Dimmed);
+            let base = resting_factor * (1.0 - dim) + 0.9 * dim;
+            (base * (1.0 - hover) + 1.25 * hover, 0.22 * hover)
+        }
     };
     let phase = options.elapsed_secs * f64::from(options.speed_px_per_sec);
     let moving = options.animated
@@ -560,6 +586,7 @@ fn visit_intervals(
     extent: Range<f64>,
     clip: ViewRect,
     knockouts: &[ViewRect],
+    gaps: &[Range<f64>],
     mut visit: impl FnMut(Segment, f64, Range<f64>) -> bool,
 ) -> bool {
     if extent.is_empty() || !clip.is_positive_finite() {
@@ -587,8 +614,25 @@ fn visit_intervals(
         if start >= end {
             continue;
         }
+        let mut visible_ink = |span: Range<f64>| {
+            let mut cursor = span.start;
+            for gap in &gaps[gaps.partition_point(|g| g.end <= base)..] {
+                let left = gap.start - base;
+                if left >= span.end {
+                    break;
+                }
+                if cursor < left && visit(segment, base, cursor..left) {
+                    return true;
+                }
+                cursor = cursor.max(gap.end - base);
+                if cursor >= span.end {
+                    return false;
+                }
+            }
+            cursor < span.end && visit(segment, base, cursor..span.end)
+        };
         if knockouts.is_empty() {
-            if visit(segment, base, start..end) {
+            if visible_ink(start..end) {
                 return true;
             }
             continue;
@@ -596,7 +640,7 @@ fn visit_intervals(
         visible_segment_intervals_outside_rects_f64(a, b, knockouts, &mut intervals);
         for &(from, to) in &intervals {
             let visible = start.max(from * length)..end.min(to * length);
-            if !visible.is_empty() && visit(segment, base, visible) {
+            if !visible.is_empty() && visible_ink(visible) {
                 return true;
             }
         }
@@ -612,7 +656,7 @@ pub fn segments_intersect_rect(
     clip: ViewRect,
     knockouts: &[ViewRect],
 ) -> bool {
-    visit_intervals(segments, extent_px, clip, knockouts, |_, _, _| true)
+    visit_intervals(segments, extent_px, clip, knockouts, &[], |_, _, _| true)
 }
 
 /// Walk already flattened `(from, to, length_px)` segments in order. Returns
@@ -629,6 +673,69 @@ pub fn walk_visible_stroke_runs(
     extent_px: Range<f64>,
     clip: ViewRect,
     knockouts: &[ViewRect],
+    dash: Option<(f32, f32)>,
+    phase_px: f64,
+    max_dashes: usize,
+    emit: impl FnMut(&[StrokeSample]),
+) -> bool {
+    walk_visible_stroke_runs_with_gaps(
+        segments,
+        extent_px,
+        clip,
+        knockouts,
+        &[],
+        dash,
+        phase_px,
+        max_dashes,
+        emit,
+    )
+}
+
+/// Convert normalized crossing centers to sorted, disjoint ranges in path pixels.
+#[must_use]
+pub fn resolve_crossing_arc_gaps(
+    total_len_px: f64,
+    gaps: &[crate::EdgeCrossingGap],
+) -> Vec<Range<f64>> {
+    if !total_len_px.is_finite() || total_len_px <= 0.0 {
+        return Vec::new();
+    }
+    let mut ranges: Vec<_> = gaps
+        .iter()
+        .filter_map(|g| {
+            if !(0.0..=1.0).contains(&g.arc_fraction)
+                || !g.width_px.is_finite()
+                || g.width_px <= 0.0
+                || !g.center_canvas.is_finite()
+            {
+                return None;
+            }
+            let center = f64::from(g.arc_fraction) * total_len_px;
+            let half = 0.5 * f64::from(g.width_px);
+            let range = (center - half).max(0.0)..(center + half).min(total_len_px);
+            (!range.is_empty()).then_some(range)
+        })
+        .collect();
+    ranges.sort_unstable_by(|a, b| a.start.total_cmp(&b.start));
+    ranges.dedup_by(|next, prev| {
+        if next.start > prev.end {
+            return false;
+        }
+        prev.end = prev.end.max(next.end);
+        true
+    });
+    ranges
+}
+
+/// Walk stroke runs with sorted, merged arc gaps from [`resolve_crossing_arc_gaps`].
+/// Distances and dash phase stay relative to the full, uncut path.
+#[allow(clippy::too_many_arguments)]
+pub fn walk_visible_stroke_runs_with_gaps(
+    segments: &[Segment],
+    extent_px: Range<f64>,
+    clip: ViewRect,
+    knockouts: &[ViewRect],
+    crossing_arc_gaps: &[Range<f64>],
     dash: Option<(f32, f32)>,
     phase_px: f64,
     max_dashes: usize,
@@ -660,6 +767,7 @@ pub fn walk_visible_stroke_runs(
         extent_px,
         clip,
         knockouts,
+        crossing_arc_gaps,
         |segment, base, span| {
             let mut append = |from, to| {
                 let start = sample(segment, base, from);
@@ -1083,6 +1191,9 @@ mod tests {
         let child = NodeId::from_u64(2);
         let side = HandlePosition::Top;
         let mut item = EdgePaintItem {
+            hover_progress: 0.0,
+            emphasis_dim: 0.0,
+            crossing_gaps: Vec::new(),
             has_fork_trunk: false,
             view_edge: crate::ViewEdgeId::Structural(child),
             source: NodeId::from_u64(3),

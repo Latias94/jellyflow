@@ -98,7 +98,7 @@ fn dynamic_world_extent_reclamps_viewport_flight_and_coasting_velocity() {
     assert_eq!(engine.viewport().pan, point(-250.0, -180.0));
     assert!(!engine.needs_tick());
 
-    profile.camera = profile.camera.with_pan_inertia(PanInertia::default());
+    profile.motion.pan_inertia = Some(PanInertia::default());
     let mut engine = CanvasEngine::new(profile);
     engine.sync(&store);
     engine.set_viewport_size(small);

@@ -23,6 +23,7 @@ dugong = { workspace = true, optional = true }
 jellyflow.workspace = true
 manatee = { workspace = true, optional = true }
 merman-layout-shoal = { workspace = true, optional = true }
+rustc-hash.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

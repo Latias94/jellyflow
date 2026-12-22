@@ -4,11 +4,29 @@ Headless Rust node-graph engine for typed editors and native UI adapters. The sy
 
 - `CanvasEngine` is the interaction, camera, and scene entry point. Choose `CanvasProfile::spatial_hypertext()`, `mindmap()`, `workflow()`, or `shader_graph()` and customize the settings for your editor.
 - Call `begin_frame` to plan the cards to mount and measure. Pass their `NodeMeasurement` values to `finish_frame` for same-frame edge paths, handles, minimap projection, and hit testing.
-- Translate native input to `CanvasInput` and call `dispatch`. `CanvasEffects` reports capture, focus, redraw, events, and the commit outcome. Send host-supplied `Tick` samples while `needs_tick()` is true.
+- Translate native input to `CanvasInput` and call `dispatch`. `CanvasEffects` reports capture, focus, redraw, events, and the commit outcome. Send `CanvasInput::Tick` while `needs_visual_frame()` is true. `needs_tick()` tracks physical work only. Deliver the generation from `pending_viewport_settle_wake()` to `on_viewport_settle_timer_elapsed_for` using a separate one-shot timer.
 - Use `dispatch_with_drop_handler` to extend `DropRequest::default_batch`, submit it once, and return a `DropCommitOutcome`. The gesture and domain changes share one undo step.
 - `CanvasView` can also be used on its own for headless geometry, routing, visibility, and navigation queries.
 
 The core denies unsafe code and has no UI dependencies. Enable the `json` feature for `GraphStore` JSON import and export. [Architecture](https://github.com/Latias94/jellyflow/blob/main/ARCHITECTURE.md) · [Best Practices](https://github.com/Latias94/jellyflow/blob/main/docs/best-practices.md)
+
+## v0.16.0 integration
+
+- Choose a `MotionProfile` for camera, layout, fold and drop springs. Use `set_reduce_motion_with_effects` to snap all channels together. Paint exiting nodes and edges from their vector snapshots.
+- Turn on `SideAnchorFanOutPolicy::balanced()`, `EdgeCrossingPolicy::subtle()` or `OffscreenIndicatorPolicy::standard()` as needed. Arrange and group selections, resize proportionally with Shift, or follow upstream and downstream links by keyboard.
+- Apply trusted remote edits with `try_remote_transaction_receipt` or `apply_remote_batch`. Forward receipts to `sync_remote_receipt_animated` before further input. Local history stays intact and `UndoOutcome` reports skipped conflicts.
+- Pull `CanvasDiagnostics` on demand. The adapters offer a click-through HUD, WCAG AAA high-contrast colors and accessible labels. The [host recipes](https://github.com/Latias94/jellyflow/blob/main/docs/best-practices.md#v016-host-recipes) cover GPUI titles and the `egui-studio` Lab controls.
+
+### Release benchmark highlights
+
+Headless `engine_bench` results for the integrated canvas. [Full measurements and workload definitions](https://github.com/Latias94/jellyflow/blob/main/docs/adr/0007-v016-motion-perf-readability-remote-sync.md#measured-benchmark-impact)
+
+| Workload | v0.15.0 | v0.16.0 | Speedup |
+| --- | ---: | ---: | ---: |
+| `plan_reveal` folded (1001n) | 2,927.1 µs | 1.7 µs | 1,722× |
+| `full_frame` layout-anim (5000n) | 41.4 ms (41,377 µs) | 6.85 ms (5.5–6.9 ms) | 6.0–7.5× |
+| `full_frame` pan (~42n/66e on 5000n) | 34.7 µs | 24.1 µs | 1.44× |
+| `pick_node` (5000n) | 0.40 µs | 0.20 µs | 2.0× |
 
 ## View Projections And Export
 

@@ -114,7 +114,8 @@ fn wheel_mode_source_modifier_truth_table() {
             for (mod_name, modifiers) in modifiers_list {
                 let mut profile = CanvasProfile::default();
                 profile.bindings.wheel_mode = mode;
-                profile.camera.wheel_zoom_smoothing_secs = 0.10;
+                profile.motion.wheel_zoom_smoothing =
+                    Some(jellyflow::ViewportTransition::seconds(0.10));
                 let mut engine = CanvasEngine::new(profile);
                 let mut store = GraphStore::new(Graph::<()>::new());
                 let sample = WheelSample::new(

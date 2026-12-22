@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "egui-studio"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "eframe",
  "egui",
@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "jellyflow"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "rustc-hash 2.1.5",
  "serde",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "jellyflow-egui"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "egui",
  "jellyflow",
@@ -977,17 +977,18 @@ dependencies = [
 
 [[package]]
 name = "jellyflow-layout"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "jellyflow",
  "merman-layout-shoal",
+ "rustc-hash 2.1.5",
  "serde",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "jellyflow-mindmap"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "jellyflow",
  "jellyflow-layout",

@@ -20,7 +20,7 @@ use jellyflow::{
     DocumentKey, DropCommitOutcome, DropIntent, DropPreview, DropRequest, EdgeId, EmphasisMode,
     GraphCommandTarget, HostPartId, InputBindings, InputPreset, InteractionPresentation,
     ModifiersState, NodeId, NodeLod, RenderLayoutOptions, ToolMode, ViewPoint, ViewRect, ViewSize,
-    ViewportSettleTracker, ViewportTransform, WireDrop,
+    ViewportSettleWake, ViewportTransform, WireDrop,
 };
 use rustc_hash::FxHashMap;
 
@@ -186,9 +186,12 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     edge_anim_phase: Rc<Cell<f32>>,
     last_edge_anim_at: Rc<Cell<Option<Instant>>>,
     input_started_at: Instant,
-    viewport_settle: ViewportSettleTracker,
-    viewport_settle_task: Option<Task<()>>,
-    viewport_settle_generation: u64,
+    viewport_settle_task: Option<(ViewportSettleWake, Task<()>)>,
+    viewport_settle_delay: Duration,
+    last_announced_viewport: ViewportTransform,
+    last_announced_viewport_size: ViewSize,
+    debug_overlay: jellyflow::DebugOverlayOptions,
+
     external_drag: jellyflow::ExternalDragSession<String>,
     scroll_streams: rustc_hash::FxHashSet<jellyflow::WheelSource>,
     drag_host: DragHost,
@@ -206,7 +209,53 @@ impl<S: GraphCommandTarget + 'static> Focusable for FlowCanvas<S> {
     }
 }
 
+struct CardTitle {
+    title: Option<String>,
+    item: jellyflow::NodeLayoutItem,
+}
+
 impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
+    /// Spoken canvas summary including selection and zoom.
+    #[must_use]
+    pub fn accessible_summary(&self) -> String {
+        let d = self.diagnostics();
+        jellyflow::format_canvas_a11y_label(
+            d.total_nodes,
+            d.selected_nodes,
+            d.total_edges,
+            self.viewport().zoom,
+        )
+    }
+
+    /// Spoken title and state for a card on the last mounted frame.
+    #[must_use]
+    pub fn accessible_node_label(&self, id: NodeId) -> Option<String> {
+        let source = self.pick_source.borrow();
+        let card = source.titles.get(&id)?;
+        // Selection changes can be announced before the next prepaint.
+        let mut item = card.item;
+        item.selected = self.engine().view().selection().nodes.contains(&id);
+        Some(jellyflow::format_node_item_a11y_label(
+            &item,
+            card.title.as_deref(),
+            None,
+        ))
+    }
+
+    /// Text for a host live region when selection changes.
+    #[must_use]
+    pub fn selection_announcement(&self) -> String {
+        let engine = self.engine();
+        let selection = engine.view().selection();
+        let cards = self.pick_source.borrow();
+        let focused_title = selection
+            .nodes
+            .first()
+            .and_then(|id| cards.titles.get(id))
+            .and_then(|card| card.title.as_deref());
+        jellyflow::format_selection_announcement_for(selection, focused_title)
+    }
+
     /// Creates a canvas for `source`. The target supplies the graph policy and applies commands.
     #[must_use]
     pub fn new(
@@ -255,9 +304,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             edge_anim_phase: Rc::new(Cell::new(0.0)),
             last_edge_anim_at: Rc::new(Cell::new(None)),
             input_started_at: cx.background_executor().now(),
-            viewport_settle: ViewportSettleTracker::default(),
             viewport_settle_task: None,
-            viewport_settle_generation: 0,
+            viewport_settle_delay: Self::settle_duration(
+                jellyflow::DEFAULT_VIEWPORT_SETTLE_DELAY_SECS,
+            ),
+            last_announced_viewport: ViewportTransform::default(),
+            last_announced_viewport_size: ViewSize::default(),
+            debug_overlay: jellyflow::DebugOverlayOptions::Off,
             external_drag: jellyflow::ExternalDragSession::new(),
             scroll_streams: Default::default(),
             drag_host: DragHost::Idle,
@@ -652,6 +705,72 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         result
     }
 
+    /// Changes motion defaults without resetting selection or the current gesture.
+    pub fn set_motion_profile(&mut self, motion: jellyflow::MotionProfile, cx: &mut Context<Self>) {
+        self.sync_document(cx);
+        self.sync_reduce_motion(cx);
+        let effects = self
+            .engine
+            .borrow_mut()
+            .set_motion_profile_with_effects(motion);
+        self.publish_effects(effects, cx);
+        // Render schedules the first visual tick with the current window.
+        cx.notify();
+    }
+
+    /// Reconcile an already committed remote edit before notifying source observers.
+    pub fn sync_remote_receipt(
+        &mut self,
+        receipt: &jellyflow::ChangeReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> jellyflow::CanvasEffects {
+        self.sync_document(cx);
+        let effects = self.with_engine_mut(cx, |engine, source| {
+            engine.sync_remote_receipt(source, receipt)
+        });
+        self.apply_effects(effects.clone(), window, cx);
+        effects
+    }
+
+    /// Reconcile a remote edit and animate eligible moves outside the local gesture.
+    pub fn sync_remote_receipt_animated(
+        &mut self,
+        receipt: &jellyflow::ChangeReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> jellyflow::CanvasEffects {
+        self.sync_document(cx);
+        let effects = self.with_engine_mut(cx, |engine, source| {
+            engine.sync_remote_receipt_animated(source, receipt)
+        });
+        self.apply_effects(effects.clone(), window, cx);
+        effects
+    }
+
+    /// Select paint-only diagnostics layers. Disabled by default.
+    pub fn set_debug_overlay(
+        &mut self,
+        overlay: jellyflow::DebugOverlayOptions,
+        cx: &mut Context<Self>,
+    ) {
+        if self.debug_overlay != overlay {
+            self.debug_overlay = overlay;
+            cx.notify();
+        }
+    }
+
+    #[must_use]
+    pub const fn debug_overlay(&self) -> jellyflow::DebugOverlayOptions {
+        self.debug_overlay
+    }
+
+    /// On-demand engine snapshot including the most recently completed frame.
+    #[must_use]
+    pub fn diagnostics(&self) -> jellyflow::CanvasDiagnostics {
+        self.engine().diagnostics()
+    }
+
     /// Clones the current view, including its indexes. Prefer `engine().view()` for short reads.
     #[must_use]
     pub fn view_snapshot(&self) -> CanvasView {
@@ -708,7 +827,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     ) {
         f(&mut self.appearance);
         self.sync_minimap();
-        self.reconcile_viewport_settle(false, cx);
+        self.reconcile_viewport_settle(cx);
         cx.notify();
     }
 
@@ -779,7 +898,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     pub fn set_viewport_settle_delay(&mut self, delay: Duration) {
         let secs = delay.as_secs_f32();
-        self.viewport_settle.set_delay_secs(secs);
+        self.viewport_settle_delay = Self::settle_duration(secs);
         self.engine
             .borrow_mut()
             .set_viewport_settle_delay_secs(secs);
@@ -787,7 +906,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     #[must_use]
     pub const fn viewport_settle_delay(&self) -> Duration {
-        Self::settle_duration(self.viewport_settle.delay_secs())
+        self.viewport_settle_delay
     }
 
     /// Whether the canvas owns a pointer or an active gesture.
@@ -800,7 +919,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     /// settle window.
     #[must_use]
     pub fn is_viewport_moving(&self) -> bool {
-        self.engine.borrow().is_viewport_moving() || self.viewport_settle.is_pending()
+        let engine = self.engine.borrow();
+        engine.is_viewport_moving() || engine.pending_viewport_settle_wake().is_some()
     }
 
     /// `true` while `LayoutAnimator` is interpolating node positions or container sizes.
@@ -841,7 +961,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             self.capture_focus = None;
             self.engine.borrow_mut().sync(self.source.read(cx));
             self.graph_clipboard_at = None;
-            self.reset_viewport_settle_state();
+            self.viewport_settle_task = None;
+            self.last_announced_viewport = self.viewport();
+            self.last_announced_viewport_size = self.viewport_size();
+            self.pick_source.borrow_mut().titles.clear();
         }
         document
     }

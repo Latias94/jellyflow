@@ -234,6 +234,7 @@ impl InputRegions {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NodeRenderContext {
+    pub(crate) accessible_label: Option<String>,
     pub item: NodeLayoutItem,
     pub zoom: f32,
     pub viewport: ViewportTransform,
@@ -279,6 +280,17 @@ pub(crate) struct NodeRenderInputs<'a> {
 }
 
 impl NodeRenderContext {
+    /// Declare the semantic title of this mounted card using [node_renderer_mut].
+    pub fn set_accessible_label(&mut self, label: impl Into<String>) {
+        self.accessible_label = Some(label.into());
+    }
+
+    /// The title supplied by the host, before adding selection and fold information.
+    #[must_use]
+    pub fn accessible_label(&self) -> Option<&str> {
+        self.accessible_label.as_deref()
+    }
+
     #[must_use]
     pub const fn hovered_connect_side(&self) -> Option<HandlePosition> {
         self.hovered_connect_side
@@ -315,6 +327,7 @@ impl NodeRenderContext {
         } = inputs;
         let active_connection = presentation.connection_preview.clone();
         Self {
+            accessible_label: None,
             item,
             zoom: viewport.zoom,
             viewport,
@@ -575,7 +588,7 @@ impl NodeRenderContext {
 /// Callback rendering one node (at `Full`, `Compact`, or `Overview` LOD) into an unstyled GPUI
 /// element.
 pub type NodeRenderer<S> =
-    Rc<dyn Fn(&Entity<S>, &NodeRenderContext, &mut Window, &mut App) -> AnyElement>;
+    Rc<dyn Fn(&Entity<S>, &mut NodeRenderContext, &mut Window, &mut App) -> AnyElement>;
 
 /// Wraps a closure as a [`NodeRenderer`].
 #[must_use]
@@ -583,6 +596,17 @@ pub fn node_renderer<S, F, E>(render: F) -> NodeRenderer<S>
 where
     S: 'static,
     F: Fn(&Entity<S>, &NodeRenderContext, &mut Window, &mut App) -> E + 'static,
+    E: IntoElement,
+{
+    Rc::new(move |source, ctx, window, cx| render(source, ctx, window, cx).into_any_element())
+}
+
+/// Render a card and supply per-frame metadata such as its accessible title.
+#[must_use]
+pub fn node_renderer_mut<S, F, E>(render: F) -> NodeRenderer<S>
+where
+    S: 'static,
+    F: Fn(&Entity<S>, &mut NodeRenderContext, &mut Window, &mut App) -> E + 'static,
     E: IntoElement,
 {
     Rc::new(move |source, ctx, window, cx| render(source, ctx, window, cx).into_any_element())

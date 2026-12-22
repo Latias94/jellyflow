@@ -113,6 +113,8 @@ pub struct WheelSample {
     pub phase: GesturePhase,
     pub modifiers: ModifiersState,
     pub viewport_size: ViewSize,
+    /// Set when the host has already smoothed the zoom sample.
+    pub pre_smoothed: bool,
 }
 
 impl WheelSample {
@@ -129,8 +131,15 @@ impl WheelSample {
             modifiers,
             viewport_size,
             source: WheelSource::Unknown,
+            pre_smoothed: false,
             phase: GesturePhase::None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_pre_smoothed(mut self, pre_smoothed: bool) -> Self {
+        self.pre_smoothed = pre_smoothed;
+        self
     }
 
     #[must_use]
@@ -496,6 +505,18 @@ impl PanButtons {
     }
 }
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ArrowKeyMode {
+    #[default]
+    BranchOrSpatial,
+    SpatialOnly,
+    NudgeSelection,
+}
+
 /// Maps physical inputs to canvas actions, independently from gesture behavior.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -508,6 +529,8 @@ pub struct InputBindings {
     pub branch_shortcuts: bool,
     pub context_menu: bool,
     pub wheel_zoom_sensitivity: f32,
+    pub arrow_key_mode: ArrowKeyMode,
+    pub auto_reveal_keyboard_selection: bool,
 }
 
 impl Default for InputBindings {
@@ -536,6 +559,12 @@ impl InputBindings {
             branch_shortcuts: !matches!(preset, InputPreset::Blueprint),
             context_menu: false,
             wheel_zoom_sensitivity: 0.005,
+            arrow_key_mode: if matches!(preset, InputPreset::Blueprint) {
+                ArrowKeyMode::SpatialOnly
+            } else {
+                ArrowKeyMode::BranchOrSpatial
+            },
+            auto_reveal_keyboard_selection: true,
         }
     }
 
@@ -604,6 +633,12 @@ impl InputBindings {
         }
         if modifiers.alt {
             return match key {
+                Key::ArrowUp if !modifiers.shift => {
+                    Some(KeyBinding::Action(Action::NavigateUpstream))
+                }
+                Key::ArrowDown if !modifiers.shift => {
+                    Some(KeyBinding::Action(Action::NavigateDownstream))
+                }
                 Key::ArrowLeft if !modifiers.shift => {
                     Some(KeyBinding::Action(Action::NavigateBack))
                 }
@@ -614,6 +649,9 @@ impl InputBindings {
             };
         }
         let action = match key {
+            Key::Char(c @ ('[' | ']')) if !modifiers.shift => {
+                Action::CycleLineagePeer { reverse: c == '[' }
+            }
             Key::Delete | Key::Backspace if !modifiers.shift => Action::DeleteSelection,
             Key::F2 if !modifiers.shift => Action::EditSelection,
             Key::Tab => Action::FocusNext {
@@ -629,14 +667,16 @@ impl InputBindings {
                     Key::ArrowUp => (0, -1, Action::NavigatePrevSibling),
                     _ => (0, 1, Action::NavigateNextSibling),
                 };
-                if self.branch_shortcuts && !modifiers.shift {
-                    branch
-                } else {
-                    Action::Nudge {
+                match self.arrow_key_mode {
+                    ArrowKeyMode::BranchOrSpatial if !modifiers.shift => branch,
+                    ArrowKeyMode::SpatialOnly if !modifiers.shift => {
+                        Action::NavigateSpatial { dx, dy }
+                    }
+                    _ => Action::Nudge {
                         dx,
                         dy,
                         fast: modifiers.shift,
-                    }
+                    },
                 }
             }
             Key::Plus | Key::Char('+' | '=') => {
@@ -752,12 +792,15 @@ pub struct CanvasEffects {
     pub events: Vec<CanvasEvent>,
     pub redraw: bool,
     pub needs_tick: bool,
+    /// Includes physical motion, optical transitions and paint-only exit snapshots.
+    pub needs_visual_frame: bool,
     pub consumed: bool,
     pub apply_outcome: Option<ApplyOutcome>,
     /// The canvas owns this primary press. Suppress native text selection for the press.
     pub suppress_text_selection: bool,
     pub clear_text_selection: bool,
     pub(crate) batch: ChangeBatch,
+    pub(crate) released_positions: rustc_hash::FxHashMap<crate::NodeId, crate::CanvasPoint>,
 }
 
 /// Host clipboard contents at the pointer or the center of the current viewport.

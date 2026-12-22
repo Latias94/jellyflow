@@ -1,3 +1,4 @@
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use jellyflow::{
@@ -109,7 +110,7 @@ impl LayoutGeometry {
     #[must_use]
     pub fn from_view<S: GraphSource + ?Sized>(source: &S, view: &CanvasView) -> Self {
         let mut geometry = Self::from_view_nodes(source, view);
-        let mut ports_by_node: HashMap<NodeId, Vec<PortId>> = HashMap::new();
+        let mut ports_by_node: FxHashMap<NodeId, Vec<PortId>> = FxHashMap::default();
         source.for_each_port(&mut |port| ports_by_node.entry(port.node).or_default().push(port.id));
         for (node, ports) in ports_by_node {
             if !view.is_node_effectively_visible(node) {

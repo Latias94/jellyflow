@@ -24,7 +24,7 @@ use jellyflow::{CanvasPoint, Edge, Graph, GraphStore, Node, NodeSizing};
     target_os = "linux",
     target_os = "freebsd"
 ))]
-use jellyflow_gpui::{CanvasAppearance, CanvasTheme, FlowCanvas, MiniMapStyle, node_renderer};
+use jellyflow_gpui::{CanvasAppearance, CanvasTheme, FlowCanvas, MiniMapStyle, node_renderer_mut};
 
 #[cfg(any(
     test,
@@ -74,11 +74,12 @@ fn main() {
                         MiniMapStyle::floating_light()
                     };
                     let store = cx.new(|_| example_graph());
-                    let renderer = node_renderer(
+                    let renderer = node_renderer_mut(
                         move |store: &Entity<GraphStore<&'static str, (), ()>>, context, _, cx| {
                             let Some(node) = store.read(cx).graph().nodes.get(&context.id()) else {
                                 return div();
                             };
+                            context.set_accessible_label(node.data);
                             let border = if context.item.selected {
                                 theme.handle_stroke
                             } else if context.item.hovered {

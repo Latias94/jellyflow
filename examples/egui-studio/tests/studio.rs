@@ -1,5 +1,12 @@
+#![forbid(unsafe_code)]
+
+use egui::{Event, Key, Modifiers, Shape};
 use egui_studio::{StudioApp, StudioTab};
-use jellyflow::CanvasPoint;
+use jellyflow::{
+    CanvasPoint, DebugOverlayOptions, EdgeCrossingPolicy, EdgeLodPolicy, MotionPreset,
+    MotionProfile, OffscreenIndicatorPolicy, SideAnchorFanOutPolicy, ZoomMeasurementPolicy,
+};
+use jellyflow_egui::CanvasTheme;
 
 #[test]
 fn hash_routing_maps_all_demo_scenes() {
@@ -86,5 +93,374 @@ fn study_initial_settle_preserves_undo_and_redo() {
             assert_eq!(scene.store.graph().nodes[&node].pos, initial);
             assert!(!scene.store.can_undo());
         }
+    }
+}
+
+struct Studio {
+    app: StudioApp,
+    ctx: egui::Context,
+    time: f64,
+}
+
+impl Studio {
+    fn new(tab: StudioTab) -> Self {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        app.active_tab = tab;
+        let mut studio = Self { app, ctx, time: 0. };
+        for _ in 0..4 {
+            studio.frame(vec![]);
+        }
+        studio
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+        self.time += 0.05;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280., 800.),
+            )),
+            time: Some(self.time),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        let mut output = self.ctx.run_ui(input, |ui| self.app.show(ui));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn shortcut(&mut self, key: Key, modifiers: Modifiers) {
+        self.frame(keys(key, modifiers));
+    }
+
+    fn click(&mut self, label: &str) -> egui::FullOutput {
+        self.click_after_x(label, 980.)
+    }
+
+    fn click_after_x(&mut self, label: &str, min_x: f32) -> egui::FullOutput {
+        let output = self.frame(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label && t.pos.x > min_x => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .unwrap_or_else(|| panic!("missing control {label}"));
+        let button = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![Event::PointerMoved(pos), button(true)]);
+        self.frame(vec![button(false)])
+    }
+}
+
+fn keys(key: Key, modifiers: Modifiers) -> Vec<Event> {
+    [true, false]
+        .map(|pressed| Event::Key {
+            key,
+            pressed,
+            modifiers,
+            physical_key: None,
+            repeat: false,
+        })
+        .into()
+}
+
+#[test]
+fn lab_shortcuts_respect_composition_and_text_focus() {
+    let mut s = Studio::new(StudioTab::Mindmap);
+    s.shortcut(Key::L, Modifiers::ALT);
+    assert!(s.app.lab_open);
+    s.shortcut(Key::F12, Modifiers::NONE);
+    assert!(!s.app.lab_open);
+    for overlay in [DebugOverlayOptions::hud(), DebugOverlayOptions::Off] {
+        s.shortcut(Key::F12, Modifiers::SHIFT);
+        assert!(!s.app.lab_open);
+        assert_eq!(s.app.active_canvas().debug_overlay(), overlay);
+    }
+    let mut events = vec![Event::Ime(egui::ImeEvent::Preedit {
+        text: "ni".into(),
+        active_range_chars: None,
+    })];
+    events.extend(keys(Key::F12, Modifiers::NONE));
+    s.frame(events);
+    assert!(!s.app.lab_open);
+    let mut s = Studio::new(StudioTab::Shader);
+    s.shortcut(Key::F, Modifiers::COMMAND);
+    assert!(s.ctx.text_edit_focused());
+    s.shortcut(Key::L, Modifiers::ALT);
+    s.shortcut(Key::F12, Modifiers::SHIFT);
+    assert!(!s.app.lab_open);
+    assert_eq!(
+        s.app.shader.canvas.debug_overlay(),
+        DebugOverlayOptions::Off
+    );
+}
+
+#[test]
+fn shader_inspector_and_lab_share_one_slot() {
+    let mut s = Studio::new(StudioTab::Shader);
+    let width = s.app.shader.canvas.engine.viewport_size().width;
+    assert!(width > 980. && width < 1060.);
+    for (label, lab) in [("Lab", true), ("Inspector", false)] {
+        s.click(label);
+        let output = s.frame(vec![]);
+        assert_eq!(s.app.lab_open, lab);
+        assert_eq!(s.app.shader.canvas.engine.viewport_size().width, width);
+        let visible = |label| {
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label))
+        };
+        assert_eq!(visible("Live PBR Preview"), !lab);
+        assert_eq!(visible("Motion preset"), lab);
+    }
+}
+
+#[test]
+fn lab_controls_apply_live_copy_and_reset_without_leaking_across_tabs() {
+    let mut s = Studio::new(StudioTab::Study);
+    let original = s.app.study.canvas.appearance.theme;
+    let before = *s.app.study.canvas.engine.profile();
+    s.click("Lab");
+    assert!(s.app.lab_open);
+    for label in [
+        "Instant",
+        "Always measure",
+        "Balanced",
+        "Subtle (10 px)",
+        "Adaptive",
+        "Standard",
+        "High contrast (AAA)",
+        "HUD",
+    ] {
+        s.click(label);
+    }
+    let canvas = &s.app.study.canvas;
+    let p = canvas.engine.profile();
+    assert_eq!(p.motion, MotionProfile::for_preset(MotionPreset::Instant));
+    assert_eq!(p.scene.zoom_measurement_policy, ZoomMeasurementPolicy::Live);
+    assert_eq!(
+        p.scene.side_anchor_fan_out,
+        SideAnchorFanOutPolicy::balanced()
+    );
+    assert_eq!(p.scene.edge_crossings, EdgeCrossingPolicy::subtle());
+    assert_eq!(p.scene.edge_lod_policy, EdgeLodPolicy::adaptive());
+    assert_eq!(
+        p.scene.offscreen_indicators,
+        OffscreenIndicatorPolicy::standard()
+    );
+    assert_eq!(canvas.appearance.theme, CanvasTheme::high_contrast_light());
+    assert_eq!(canvas.debug_overlay(), DebugOverlayOptions::hud());
+    let output = s.click("Copy Rust");
+    let snippet = s.app.lab_snippet();
+    assert!(
+        output
+            .platform_output
+            .commands
+            .contains(&egui::OutputCommand::CopyText(snippet.clone()))
+    );
+    assert_eq!(
+        snippet,
+        include_str!("fixtures/lab.rs").replace("\r\n", "\n").trim()
+    );
+    let compiled = include!("fixtures/lab.rs");
+    assert_eq!(compiled.debug_overlay(), s.app.study.canvas.debug_overlay());
+    assert_eq!(
+        compiled.appearance.theme,
+        s.app.study.canvas.appearance.theme
+    );
+    assert_eq!(
+        compiled.engine.profile().motion,
+        s.app.study.canvas.engine.profile().motion
+    );
+    s.click("All");
+    assert_eq!(
+        s.app.study.canvas.debug_overlay(),
+        DebugOverlayOptions::all()
+    );
+    for (label, field) in [
+        ("Stats HUD", "stats_hud"),
+        ("Hit rects", "hit_rects"),
+        ("Port anchors", "port_anchors"),
+        ("Spatial bounds", "spatial_bounds"),
+        ("Label obstacles", "label_obstacles"),
+        ("LOD badges", "lod_badges"),
+    ] {
+        s.click(label);
+        let DebugOverlayOptions::Active(l) = s.app.study.canvas.debug_overlay() else {
+            panic!("missing custom layers")
+        };
+        let flags = [
+            l.stats_hud,
+            l.hit_rects,
+            l.port_anchors,
+            l.spatial_bounds,
+            l.label_obstacles,
+            l.lod_badges,
+        ];
+        assert_eq!(flags.iter().filter(|&&v| v).count(), 5);
+        assert!(
+            !s.app
+                .lab_snippet()
+                .contains(&format!("layers.{field} = true"))
+        );
+        s.click(label);
+        assert_eq!(
+            s.app.study.canvas.debug_overlay(),
+            DebugOverlayOptions::all()
+        );
+    }
+    s.app.active_tab = StudioTab::Research;
+    s.frame(vec![]);
+    assert_eq!(
+        s.app.active_canvas().debug_overlay(),
+        DebugOverlayOptions::Off
+    );
+    s.app.active_tab = StudioTab::Study;
+    s.click("High contrast (AAA)");
+    assert_eq!(s.app.study.canvas.appearance.theme, original);
+    s.click("Reset Defaults");
+    assert_eq!(s.app.study.canvas.debug_overlay(), DebugOverlayOptions::Off);
+    assert_eq!(s.app.study.canvas.engine.profile().motion, before.motion);
+    assert_eq!(s.app.study.canvas.engine.profile().scene, before.scene);
+}
+
+#[test]
+fn lab_keeps_one_drawer_and_preserves_each_scene_when_switching() {
+    let mut s = Studio::new(StudioTab::Research);
+    let review_width = s.app.active_canvas().engine.viewport_size().width;
+    s.shortcut(Key::F12, Modifiers::NONE);
+    for (tab, preset) in [
+        (StudioTab::Research, MotionPreset::Snappy),
+        (StudioTab::Mindmap, MotionPreset::Fluid),
+        (StudioTab::Shader, MotionPreset::Snappy),
+        (StudioTab::Stress, MotionPreset::Snappy),
+        (StudioTab::Study, MotionPreset::Fluid),
+    ] {
+        s.app.active_tab = tab;
+        s.frame(vec![]);
+        let canvas = s.app.active_canvas();
+        assert_eq!(canvas.engine.profile().motion.preset, preset);
+        assert!(canvas.engine.viewport_size().width > 980., "{tab:?}");
+        assert_eq!(
+            canvas.engine.profile().scene.edge_crossings,
+            EdgeCrossingPolicy::Off
+        );
+        assert_eq!(
+            canvas.engine.profile().scene.side_anchor_fan_out,
+            SideAnchorFanOutPolicy::Off
+        );
+        s.click("Instant");
+        s.click("High contrast (AAA)");
+        let theme = if s.app.dark_mode {
+            CanvasTheme::high_contrast_dark()
+        } else {
+            CanvasTheme::high_contrast_light()
+        };
+        assert_eq!(s.app.active_canvas().appearance.theme, theme);
+        assert_eq!(
+            s.app.active_canvas().engine.profile().motion.preset,
+            MotionPreset::Instant
+        );
+    }
+    s.app.active_tab = StudioTab::Research;
+    s.app.research.follow_hash("#research/graph");
+    s.frame(vec![]);
+    assert_eq!(
+        s.app.active_canvas().engine.profile().motion.preset,
+        MotionPreset::Instant
+    );
+    assert_eq!(
+        s.app.active_canvas().appearance.theme,
+        CanvasTheme::high_contrast_light()
+    );
+    s.click("Reset Defaults");
+    assert_eq!(
+        s.app.active_canvas().appearance.theme.background,
+        egui::Color32::from_rgb(249, 250, 252)
+    );
+    s.app.research.follow_hash("#research/tree");
+    s.shortcut(Key::F12, Modifiers::NONE);
+    assert_eq!(
+        s.app.active_canvas().engine.viewport_size().width,
+        review_width
+    );
+}
+
+#[test]
+fn research_drawers_refit_an_untouched_view_and_preserve_manual_navigation() {
+    let mut s = Studio::new(StudioTab::Research);
+    let fitted = s.app.active_canvas().engine.viewport();
+    s.click_after_x("Outline & Review", 0.);
+    s.frame(vec![]);
+    let wide = s.app.active_canvas().engine.viewport_size().width;
+    assert_ne!(s.app.active_canvas().engine.viewport(), fitted);
+    let canvas = s.app.active_canvas();
+    assert!(canvas.set_zoom(1.3, None));
+    canvas.pan_by(jellyflow::ViewDelta::new(75., -30.), None);
+    let manual = canvas.engine.viewport();
+    for lab in [true, false] {
+        for open in [true, false] {
+            if lab {
+                s.shortcut(Key::F12, Modifiers::NONE);
+            } else {
+                s.click_after_x("Outline & Review", 0.);
+            }
+            s.frame(vec![]);
+            let engine = &s.app.active_canvas().engine;
+            assert_eq!(engine.viewport_size().width < wide, open);
+            assert_eq!(engine.viewport(), manual);
+        }
+    }
+}
+
+#[test]
+fn idle_lab_reports_the_settled_canvas_without_polling() {
+    let mut s = Studio::new(StudioTab::Research);
+    s.app.research.follow_hash("#research/graph");
+    s.shortcut(Key::F12, Modifiers::NONE);
+    for _ in 0..8 {
+        s.frame(vec![]);
+    }
+    let output = s.frame(vec![]);
+    assert!(!s.app.active_canvas().engine.needs_visual_frame());
+    assert!(
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+            .as_secs_f32()
+            > 1.
+    );
+    for text in [
+        "24 / 0 / 24",
+        "23 / 0 / 23",
+        "Spatial cells",
+        "Copy Rust",
+        "Reset Defaults",
+    ] {
+        let (rect, clip) = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == text => {
+                    Some((t.visual_bounding_rect(), s.clip_rect))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {text}"));
+        assert!(
+            clip.contains_rect(rect),
+            "clipped {text} at {rect:?} within {clip:?}"
+        );
     }
 }

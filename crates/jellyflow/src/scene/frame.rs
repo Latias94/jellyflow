@@ -63,6 +63,11 @@ pub struct MountPlan {
     pub(crate) document: crate::DocumentKey,
     pub(crate) revisions: Option<GraphRevisions>,
     scene_rev: u64,
+    pub(crate) presentation_rev: u64,
+    pub(crate) pointer_sample: Option<crate::PointerSample>,
+    dirty_before: u64,
+    offscreen_labels: Vec<EdgeId>,
+    live: crate::view::LiveGeometry,
     options: RenderLayoutOptions,
 }
 
@@ -91,6 +96,16 @@ impl MountPlan {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FrameStats {
+    pub total_nodes: usize,
+    pub visible_nodes: usize,
+    pub culled_nodes: usize,
+    pub measure_only_nodes: usize,
+    pub total_edges: usize,
+    pub culled_edges: usize,
+    pub edges_reused_from_mount: usize,
+    pub dirty_edges_resolved: usize,
+    pub zoom_frozen_nodes: usize,
+
     /// Backdrop and foreground cards attached to the scene.
     pub mounted_nodes: usize,
     /// Authored edge candidates and visible derived branches.
@@ -131,6 +146,11 @@ pub struct FramePlan {
     pub hovered_edge_midpoint: Option<(EdgeId, ViewPoint)>,
     pub minimap_projection: Option<MiniMapProjection>,
     pub hit_plan: HitPlan,
+    pub drop_preview_opacity: f32,
+    pub exiting_nodes: Vec<super::ExitingNodeItem>,
+    pub exiting_edges: Vec<super::ExitingEdgeItem>,
+    pub offscreen_indicators: Vec<super::OffscreenIndicatorItem>,
+    pub keyboard_focus_visible: bool,
 }
 
 impl FramePlan {
@@ -261,9 +281,14 @@ impl CanvasView {
         frame_rev: u64,
         presentation: InteractionPresentation,
     ) -> MountPlan {
+        let dirty_before = self.dirty_resolutions();
         let nodes = self.build_node_layout(source, &presentation, policy, options);
-        let visible_edges =
-            self.scene_edges(source, viewport_rect(options.viewport_size), &presentation);
+        let (visible_edges, offscreen_labels, live) = self.scene_edges(
+            source,
+            viewport_rect(options.viewport_size),
+            &presentation,
+            options.include_unlabeled_edge_labels,
+        );
         MountPlan {
             viewport: nodes.viewport,
             viewport_size: nodes.viewport_size,
@@ -272,6 +297,11 @@ impl CanvasView {
             foreground_nodes: nodes.foreground_nodes,
             measure_only_nodes: nodes.measure_only_nodes,
             visible_edges,
+            offscreen_labels,
+            live,
+            dirty_before,
+            presentation_rev: 0,
+            pointer_sample: None,
             presentation,
             token: std::sync::Arc::new(()),
             frame_rev,
@@ -287,17 +317,17 @@ impl CanvasView {
         source: &S,
         mount: &MountPlan,
         measurements: impl IntoIterator<Item = NodeMeasurement>,
-    ) -> bool {
+    ) -> (bool, bool) {
         if mount.document != source.document_key()
             || mount.revisions != source.revisions()
             || mount.viewport != self.viewport()
             || mount.scene_rev() != self.scene_rev()
         {
-            return false;
+            return (false, false);
         }
         let mut measurements = measurements.into_iter().peekable();
         if measurements.peek().is_none() {
-            return false;
+            return (false, false);
         }
         let canonical: FxHashSet<_> = mount
             .foreground_nodes
@@ -308,6 +338,7 @@ impl CanvasView {
             .map(|item| item.id)
             .collect();
         let mut changed = false;
+        let mut first_canonical_measurement_recorded = false;
         for measurement in measurements {
             if !canonical.contains(&measurement.node) {
                 continue;
@@ -317,6 +348,7 @@ impl CanvasView {
                 PortMeasurement::Empty => Some(&[][..]),
                 PortMeasurement::Measured(ports) => Some(ports.as_slice()),
             };
+            let first = self.node_size(measurement.node).is_none();
             changed |= self.update_node_geometry(
                 source,
                 measurement.node,
@@ -324,9 +356,13 @@ impl CanvasView {
                 ports,
                 MeasurementKind::Canonical,
             );
+            first_canonical_measurement_recorded |=
+                first && self.node_size(measurement.node).is_some();
         }
-        self.refresh_hulls([]);
-        changed
+        if changed {
+            self.refresh_hulls([]);
+        }
+        (changed, first_canonical_measurement_recorded)
     }
 
     pub(crate) fn complete_frame<S: GraphSource + ?Sized>(
@@ -335,31 +371,53 @@ impl CanvasView {
         policy: &GraphPolicy,
         profile: &CanvasProfile,
         mount: MountPlan,
-        presentation: InteractionPresentation,
+        reuse: bool,
         minimap_projection: Option<MiniMapProjection>,
     ) -> FramePlan {
         let options = mount.options;
-        let mut layout = self.build_node_layout(source, &presentation, policy, options);
-        let can_reuse_edges = self.scene_rev() == mount.scene_rev()
-            && layout.viewport == mount.viewport
-            && presentation.dragging_nodes == mount.presentation.dragging_nodes
-            && presentation.drag_delta == mount.presentation.drag_delta
-            && presentation.resizing_node == mount.presentation.resizing_node
-            && presentation.group_resize == mount.presentation.group_resize
-            && presentation.bending_edge == mount.presentation.bending_edge
-            && presentation.node_visual_overrides == mount.presentation.node_visual_overrides
-            && presentation.node_size_overrides == mount.presentation.node_size_overrides
-            && super::reconnecting_edge(&presentation)
-                == super::reconnecting_edge(&mount.presentation);
-        layout.visible_edges = if can_reuse_edges {
-            mount.visible_edges
+        let reuse =
+            reuse && self.scene_rev() == mount.scene_rev() && self.viewport() == mount.viewport;
+        let presentation = mount.presentation;
+        let (mut layout, offscreen_labels, live) = if reuse {
+            let mut layout = super::RenderLayoutPlan {
+                viewport: mount.viewport,
+                viewport_size: options.viewport_size,
+                lod: mount.lod,
+                overview_mode: mount.lod == NodeLod::Overview,
+                foreground_nodes: mount.foreground_nodes,
+                backdrop_nodes: mount.backdrop_nodes,
+                measure_only_nodes: mount.measure_only_nodes,
+                visible_edges: mount.visible_edges,
+                ..Default::default()
+            };
+            // A full sync already verified the spatial diff for unversioned
+            // sources. Re-read non-spatial card flags without querying the grid.
+            if mount.revisions.is_none() {
+                for item in layout
+                    .foreground_nodes
+                    .iter_mut()
+                    .chain(&mut layout.backdrop_nodes)
+                {
+                    if let Some(node) = source.node(item.id) {
+                        item.muted = node.muted;
+                        item.resizable = !item.container_collapsed && policy.node_resizable(&node);
+                        item.locked = !policy.node_draggable(&node);
+                    }
+                }
+            }
+            (layout, mount.offscreen_labels, mount.live)
         } else {
-            self.scene_edges(source, viewport_rect(options.viewport_size), &presentation)
+            let mut layout = self.build_node_layout(source, &presentation, policy, options);
+            let (edges, labels, live) = self.scene_edges(
+                source,
+                viewport_rect(options.viewport_size),
+                &presentation,
+                options.include_unlabeled_edge_labels,
+            );
+            layout.visible_edges = edges;
+            (layout, labels, live)
         };
-        self.resolve_dirty_edge_ids(source, layout.visible_edges.iter().copied());
-        let offscreen_labels =
-            self.offscreen_label_edges(source, &presentation, options, &layout.visible_edges);
-        let live = self.live_geometry(source, &presentation);
+        self.fill_node_chrome(source, &presentation, policy, options, &mut layout);
         self.fill_edge_chrome(
             source,
             &presentation,
@@ -377,6 +435,7 @@ impl CanvasView {
             &layout.visible_edges,
             viewport_rect(options.viewport_size).to_canvas_rect(self.viewport),
             options.edge_lod_policy,
+            options.edge_crossings,
         );
         let handles = connect_handles(self, source, policy, profile, &layout, &presentation);
         let active_connect_handle = active_connect_handle(profile, layout.viewport, &presentation);
@@ -386,9 +445,31 @@ impl CanvasView {
             .chain(&edge_plan.elevated_edges)
             .filter(|item| matches!(item.view_edge, crate::ViewEdgeId::Structural(_)))
             .count();
+        let (total_nodes, total_edges) = self.scene_counts();
+        let visible_nodes = layout.foreground_nodes.len() + layout.backdrop_nodes.len();
+        let visible_edges = layout.visible_edges.len() + routed_branches;
         let stats = FrameStats {
-            mounted_nodes: layout.foreground_nodes.len() + layout.backdrop_nodes.len(),
-            visible_edges: layout.visible_edges.len() + routed_branches,
+            total_nodes,
+            visible_nodes,
+            mounted_nodes: visible_nodes,
+            culled_nodes: total_nodes.saturating_sub(visible_nodes),
+            measure_only_nodes: layout.measure_only_nodes.len(),
+            total_edges,
+            visible_edges,
+            culled_edges: total_edges.saturating_sub(visible_edges),
+            edges_reused_from_mount: if reuse { layout.visible_edges.len() } else { 0 },
+            dirty_edges_resolved: self.dirty_resolutions().wrapping_sub(mount.dirty_before)
+                as usize,
+            zoom_frozen_nodes: if presentation.is_zooming() {
+                layout
+                    .foreground_nodes
+                    .iter()
+                    .chain(&layout.backdrop_nodes)
+                    .filter(|item| item.zoom_measurement_frozen)
+                    .count()
+            } else {
+                0
+            },
             routed_edges: edge_plan.resting_edges.len() + edge_plan.elevated_edges.len(),
             lod: layout.lod,
         };
@@ -412,7 +493,17 @@ impl CanvasView {
                 .filter(|rect| rect.intersects(viewport_rect(options.viewport_size)))
                 .map(|rect| (id, rect))
         });
+        let metrics = crate::ViewportMetrics::new(
+            self.viewport,
+            layout.viewport_size,
+            profile.camera.safe_insets,
+        );
+        let offscreen_indicators =
+            self.offscreen_indicators(&presentation, metrics, profile.scene.offscreen_indicators);
         FramePlan {
+            drop_preview_opacity: f32::from(presentation.drop_preview.is_some()),
+            exiting_nodes: Vec::new(),
+            exiting_edges: Vec::new(),
             stats,
             geometry_measured: false,
             viewport: layout.viewport,
@@ -437,6 +528,8 @@ impl CanvasView {
             hovered_edge_midpoint: layout.hovered_edge_midpoint,
             minimap_projection,
             hit_plan,
+            offscreen_indicators,
+            keyboard_focus_visible: false,
         }
     }
 
@@ -462,7 +555,11 @@ impl CanvasView {
         };
         let handles = connect_handles(self, source, policy, profile, &layout, presentation);
         HitPlan::build(
-            self.live_geometry(source, presentation),
+            self.live_geometry_in(
+                source,
+                presentation,
+                super::chrome::edge_label_view_rect(viewport_size).to_canvas_rect(viewport),
+            ),
             options,
             self,
             source,
@@ -549,4 +646,103 @@ pub fn resolve_minimap_panel_rect(
     }
     let rect = ViewRect::new(origin, size);
     rect.is_positive_finite().then_some(rect)
+}
+
+impl CanvasView {
+    fn offscreen_indicators(
+        &self,
+        presentation: &InteractionPresentation,
+        metrics: crate::ViewportMetrics,
+        policy: crate::OffscreenIndicatorPolicy,
+    ) -> Vec<super::OffscreenIndicatorItem> {
+        let crate::OffscreenIndicatorPolicy::Active {
+            max_indicators,
+            cluster_distance_px,
+            selected_only,
+        } = policy
+        else {
+            return Vec::new();
+        };
+        let Some(safe) = metrics
+            .effective_safe_view_rect()
+            .filter(|_| max_indicators > 0)
+        else {
+            return Vec::new();
+        };
+        let Some(center) = safe.center() else {
+            return Vec::new();
+        };
+        let half_width = (safe.size.width * 0.5 - 14.0).max(0.0);
+        let half_height = (safe.size.height * 0.5 - 14.0).max(0.0);
+        let mut candidates = Vec::new();
+        for &id in self.draw_order() {
+            let selected = self.selection.nodes.contains(&id);
+            if selected_only && !selected {
+                continue;
+            }
+            let Some(rect) = self
+                .effective_node_rect(id, presentation)
+                .and_then(|r| metrics.canvas_rect_to_view(r))
+            else {
+                continue;
+            };
+            if safe.intersects(rect) {
+                continue;
+            }
+            let Some(point) = rect.center() else {
+                continue;
+            };
+            let (dx, dy) = (point.x - center.x, point.y - center.y);
+            let distance = dx.hypot(dy);
+            if distance == 0.0 || !distance.is_finite() {
+                continue;
+            }
+            let direction = ViewPoint::new(dx / distance, dy / distance);
+            let reach = |half: f32, axis: f32| {
+                if axis == 0.0 {
+                    f32::INFINITY
+                } else {
+                    half / axis.abs()
+                }
+            };
+            let t = reach(half_width, direction.x).min(reach(half_height, direction.y));
+            let screen_pos = ViewPoint::new(center.x + t * direction.x, center.y + t * direction.y);
+            let item = super::OffscreenIndicatorItem {
+                screen_pos,
+                direction,
+                count: 1,
+                includes_selected: selected,
+                representative: id,
+            };
+            candidates.push((item, distance));
+        }
+        // Choose representatives in priority order. Their positions never move,
+        // so joining a cluster cannot violate the spacing of earlier clusters.
+        candidates.sort_unstable_by(|(a, da), (b, db)| {
+            b.includes_selected
+                .cmp(&a.includes_selected)
+                .then(da.total_cmp(db))
+                .then(a.representative.cmp(&b.representative))
+        });
+        let mut clusters: Vec<super::OffscreenIndicatorItem> = Vec::new();
+        for (item, _) in candidates {
+            if let Some(current) = clusters.iter_mut().find(|c| {
+                (c.screen_pos.x - item.screen_pos.x).hypot(c.screen_pos.y - item.screen_pos.y)
+                    <= cluster_distance_px.max(0.0)
+            }) {
+                current.count += 1;
+            } else {
+                clusters.push(item);
+            }
+        }
+        clusters.sort_unstable_by_key(|item| {
+            (
+                !item.includes_selected,
+                std::cmp::Reverse(item.count),
+                item.representative,
+            )
+        });
+        clusters.truncate(max_indicators);
+        clusters
+    }
 }

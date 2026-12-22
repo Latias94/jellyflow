@@ -1,5 +1,8 @@
 //! Framework-neutral two-phase scene planning, split at the adapter's geometry flush.
 
+mod a11y;
+mod debug;
+pub use debug::{DebugHitCircle, DebugLodBadge, DebugOverlayScene};
 mod chrome;
 mod edge_paint;
 mod frame;
@@ -23,11 +26,11 @@ pub use hit::{
     AdornmentPlacement, CanvasPart, FrameHits, HitDetail, HitPlan, HitTarget, HostPartId,
     NodeConnectHandleItem, OverlayId, clip_hit_rect,
 };
-pub(crate) use hit::{nearest_connect_handle_side, project_rect};
+pub(crate) use hit::{connect_handles, nearest_connect_handle_side, project_rect};
 pub use items::{
     BendHandleItem, CanvasHitTarget, CanvasPaintLayer, EdgeLabelItem, EdgePaintItem, EdgePaintPlan,
-    EdgePathRef, ForkTrunkPaintItem, NodeLayer, NodeLayoutItem, ReconnectKnobItem,
-    RenderLayoutPlan, ResizeHandleItem, SummaryBracketPaintItem,
+    EdgePathRef, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem, ForkTrunkPaintItem, NodeLayer,
+    NodeLayoutItem, ReconnectKnobItem, RenderLayoutPlan, ResizeHandleItem, SummaryBracketPaintItem,
 };
 pub use labels::{EdgeLabelCandidate, resolve_edge_label_rect, resolve_edge_label_rects};
 pub use lod::{NodeLod, RenderLayoutOptions, ZoomMeasurementPolicy};
@@ -48,3 +51,9 @@ impl std::ops::Deref for FramePlan {
 fn viewport_rect(size: ViewSize) -> ViewRect {
     ViewRect::new(ViewPoint::default(), size)
 }
+
+pub use a11y::{
+    format_canvas_a11y_label, format_node_a11y_label, format_node_item_a11y_label,
+    format_selection_announcement, format_selection_announcement_for,
+};
+pub use items::{EdgeCrossingGap, OffscreenIndicatorItem};

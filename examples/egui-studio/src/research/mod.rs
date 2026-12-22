@@ -12,7 +12,7 @@ use jellyflow::{
     AdornmentPlacement, CanvasEvent, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, Edge,
     EdgeAnchor, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph, GraphStore, HandlePosition, Node,
     NodeEmphasis, NodeId, NodeLayer, TextDragPolicy, ViewInsets, ViewPoint, ViewRect, ViewSize,
-    ViewportTransition,
+    ViewportTransform, ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasPaintContext, CanvasPaintLayer, CanvasTheme, EdgeLabelContext, EdgeStyle,
@@ -87,14 +87,17 @@ impl ResearchArchetype {
 pub struct ResearchScene {
     active: ResearchArchetype,
     diagrams: [Diagram; 5],
+    normal_themes: [CanvasTheme; 5],
     review: tree::Review,
 }
 
 impl ResearchScene {
     pub fn new(hash: &str) -> Self {
+        let diagrams = ResearchArchetype::ALL.map(ResearchArchetype::build);
         let mut scene = Self {
             active: ResearchArchetype::ExtractionTree,
-            diagrams: ResearchArchetype::ALL.map(ResearchArchetype::build),
+            normal_themes: diagrams.each_ref().map(|d| d.canvas.appearance.theme),
+            diagrams,
             review: tree::Review::default(),
         };
         scene.follow_hash(hash);
@@ -108,16 +111,30 @@ impl ResearchScene {
     pub fn follow_hash(&mut self, hash: &str) {
         let path = hash.trim().trim_start_matches('#');
         if path.eq_ignore_ascii_case("research") {
-            self.active = ResearchArchetype::ExtractionTree;
+            self.switch_to(ResearchArchetype::ExtractionTree);
         } else if let Some((base, slug)) = path.split_once('/')
             && base.eq_ignore_ascii_case("research")
             && let Some(view) = ResearchArchetype::from_slug(slug)
         {
-            if view != self.active {
-                self.cancel_review();
-            }
-            self.active = view;
+            self.switch_to(view);
         }
+    }
+
+    fn switch_to(&mut self, view: ResearchArchetype) {
+        if view != self.active {
+            self.cancel_review();
+            self.active = view;
+            self.diagrams[view as usize].last_fitted_viewport = None;
+        }
+    }
+
+    pub(crate) fn lab_canvas(&mut self) -> (&mut FlowCanvasState, CanvasTheme, ResearchArchetype) {
+        let i = self.active as usize;
+        (
+            &mut self.diagrams[i].canvas,
+            self.normal_themes[i],
+            self.active,
+        )
     }
 
     pub fn active_zoom(&self) -> f32 {
@@ -149,16 +166,20 @@ impl ResearchScene {
     }
 
     pub fn ui_toolbar(&mut self, ui: &mut Ui) -> Option<String> {
+        self.toolbar_with_lab(ui, &mut false)
+    }
+
+    pub(crate) fn toolbar_with_lab(&mut self, ui: &mut Ui, lab_open: &mut bool) -> Option<String> {
         let mut hash = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
             ui.spacing_mut().button_padding = vec2(9., 5.);
             for view in ResearchArchetype::ALL {
                 if ui
-                    .selectable_value(&mut self.active, view, RichText::new(view.label()).strong())
+                    .selectable_label(self.active == view, RichText::new(view.label()).strong())
                     .clicked()
                 {
-                    self.cancel_review();
+                    self.switch_to(view);
                     hash = Some(format!("#research/{}", view.slug()));
                 }
             }
@@ -180,7 +201,11 @@ impl ResearchScene {
             let d = &mut self.diagrams[self.active as usize];
             match self.active {
                 ResearchArchetype::ExtractionTree => {
-                    ui.checkbox(&mut self.review.open, "Outline & Review");
+                    let mut visible = self.review.open && !*lab_open;
+                    if ui.checkbox(&mut visible, "Outline & Review").changed() {
+                        self.review.open = visible;
+                        *lab_open = false;
+                    }
                 }
                 ResearchArchetype::ArgumentFlow => {
                     ui.checkbox(&mut d.guides, "Stage headers");
@@ -204,9 +229,13 @@ impl ResearchScene {
     }
 
     pub fn ui_canvas(&mut self, ui: &mut Ui) {
+        self.canvas_with_lab(ui, false);
+    }
+
+    pub(crate) fn canvas_with_lab(&mut self, ui: &mut Ui, lab_open: bool) {
         let d = &mut self.diagrams[self.active as usize];
         if self.active == ResearchArchetype::ExtractionTree {
-            self.review.show(ui, d);
+            self.review.show(ui, d, lab_open);
         }
         ui.push_id(self.active.slug(), |ui| {
             if let Some(node) = d.show(ui) {
@@ -343,6 +372,7 @@ struct Diagram {
     canvas: FlowCanvasState,
     // A pending fit carries a transition only when it should animate.
     fit: Option<Option<ViewportTransition>>,
+    last_fitted_viewport: Option<ViewportTransform>,
     guides: bool,
     filters: Vec<(&'static str, EmphasisMode)>,
     filter: usize,
@@ -368,13 +398,15 @@ impl Diagram {
             .set_edge_drop_mode(jellyflow::EdgeDropMode::Disabled);
         profile.scene.show_bend_handles = false;
         profile.scene.show_reconnect_knobs = false;
-        let mut canvas = FlowCanvasState::new(crate::canvas_profile(profile))
-            .with_appearance(crate::canvas_appearance());
+        let mut canvas =
+            FlowCanvasState::new(profile.with_motion_preset(jellyflow::MotionPreset::Snappy))
+                .with_appearance(crate::canvas_appearance());
         canvas.appearance.theme = CanvasTheme::light();
         Self {
             store: Store::new(graph),
             canvas,
             fit: Some(None),
+            last_fitted_viewport: None,
             guides: true,
             filters: vec![],
             filter: 0,
@@ -458,16 +490,29 @@ impl Diagram {
             .map(|bounds| bounds(&self.store))
             .or(self.decoration);
         self.canvas.set_extra_content_bounds(extra_bounds);
+        if self.fit.is_none()
+            && self.canvas.engine.viewport_size().width != size.width
+            && self
+                .last_fitted_viewport
+                .is_none_or(|v| self.canvas.engine.viewport() == v)
+        {
+            self.fit = Some(None);
+        }
         if let Some(transition) = self.fit {
+            let overlay = self.canvas.debug_overlay();
             let engine = &mut self.canvas.engine;
             engine.sync(&self.store);
             if let Some(rect) = engine.view().content_bounds(&self.store, false) {
                 let pad = (size.width * 0.022).min(26.);
                 let mut insets = ViewInsets::all(pad);
+                if matches!(overlay, jellyflow::DebugOverlayOptions::Active(l) if l.stats_hud) {
+                    insets.top = 90.;
+                }
                 if hud.is_some() {
                     insets.bottom = 68.;
                 }
                 engine.fit_bounds_with_insets(rect, size, insets, transition);
+                self.last_fitted_viewport = Some(engine.viewport_destination());
                 self.fit = None;
             }
         }
@@ -494,7 +539,7 @@ impl Diagram {
                 return;
             }
             if report && !nc.item.resizing && !nc.item.animating_size {
-                extent.y = tree::report_height(ui.painter(), &node.data.detail, z);
+                extent.y = tree::report_height(ui.painter(), &node.data.detail) * z;
             }
             let (rect, _) = ui.allocate_exact_size(extent, Sense::hover());
             if nc.emphasis() == NodeEmphasis::Dimmed && !nc.item.selected && !node.is_container {

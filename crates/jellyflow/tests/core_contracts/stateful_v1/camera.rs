@@ -188,6 +188,7 @@ fn viewport_motion_layout_animation_settled_and_lod_signals() {
     );
     let mut store = GraphStore::new(graph);
     let mut profile = CanvasProfile::default();
+    profile.motion.pan_inertia = None;
     profile.scene.compact_zoom = Some(0.55);
     profile.scene.overview_zoom = Some(0.28);
     let mut engine = CanvasEngine::new(profile);

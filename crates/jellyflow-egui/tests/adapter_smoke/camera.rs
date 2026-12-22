@@ -189,6 +189,11 @@ fn layer_2c_chrome_f2_edit_history_bookmarks_and_branch_unfold() {
     // Branch fold + unfold triggers spawn animation.
     assert!(canvas.toggle_view_collapsed(&store, root));
     assert!(!canvas.engine.view().is_node_effectively_visible(child));
+    assert!(canvas.diagnostics().needs_tick.exit_ghost_animation);
+    for i in 1..=8 {
+        super::support::step_canvas(&egui, &mut canvas, &mut store, 0.5 + i as f64 * 0.1, vec![]);
+    }
+    assert!(!canvas.diagnostics().needs_tick.exit_ghost_animation);
     assert!(canvas.toggle_view_collapsed(&store, root));
     assert!(canvas.engine.view().is_node_effectively_visible(child));
     assert!(canvas.engine.needs_tick());
@@ -445,7 +450,17 @@ fn viewport_settled_and_moving_signals_cover_pan_wheel_resize_and_zero_idle_repa
     assert!(!canvas.is_viewport_moving());
     assert!(!canvas.engine.needs_tick());
     let (settled_1, _, _) = run_sized(&mut canvas, &mut store, 3.05, size_b, vec![]);
-    let (settled_2, _, delay) = run_sized(&mut canvas, &mut store, 3.10, size_b, vec![]);
+    for i in 1..=12 {
+        let (settled, _, _) = run_sized(
+            &mut canvas,
+            &mut store,
+            3.05 + i as f64 * 0.05,
+            size_b,
+            vec![],
+        );
+        assert_eq!(settled, None);
+    }
+    let (settled_2, _, delay) = run_sized(&mut canvas, &mut store, 3.75, size_b, vec![]);
     assert_eq!(settled_1, None);
     assert_eq!(settled_2, None);
     assert!(
@@ -459,7 +474,7 @@ fn safe_camera_spring_and_inertia_settle_on_last_tick() {
     use jellyflow::{CanvasRect, PanInertia, ViewInsets};
     let ctx = egui::Context::default();
     let mut profile = jellyflow::CanvasProfile::default();
-    profile.camera.pan_inertia = Some(PanInertia::crisp());
+    profile.motion.pan_inertia = Some(PanInertia::crisp());
     let mut canvas = FlowCanvasState::new(profile);
     let mut store = store_with_graph_clipboard();
     let bounds = CanvasRect::new(
@@ -573,4 +588,86 @@ fn reduce_motion_snap_reaches_the_next_response_once() {
             viewport_changes(&step_canvas(&ctx, &mut canvas, &mut store, 0.2, vec![])).is_empty()
         );
     }
+}
+
+#[test]
+fn resize_ten_ms_before_wheel_settle_replaces_the_wake() {
+    let ctx = egui::Context::default();
+    let mut store = store_with_graph_clipboard();
+    let mut canvas = FlowCanvasState::default()
+        .with_viewport_settle_delay(std::time::Duration::from_millis(150));
+    let mut step = |canvas: &mut FlowCanvasState, time, width, events| {
+        let mut raw = raw_frame(time, events);
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 480.)));
+        let mut settled = None;
+        run_frame(&ctx, raw, |ui| {
+            settled = canvas
+                .show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card))
+                .viewport_settled();
+        });
+        settled
+    };
+    assert_eq!(step(&mut canvas, 0., 640., vec![]), None);
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0., -6.),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    };
+    assert_eq!(
+        step(
+            &mut canvas,
+            0.10,
+            640.,
+            vec![Event::PointerMoved(pos2(320., 240.)), wheel]
+        ),
+        None
+    );
+    let first = canvas.engine.pending_viewport_settle_wake().unwrap();
+    assert_eq!(step(&mut canvas, 0.24, 720., vec![]), None);
+    let next = canvas.engine.pending_viewport_settle_wake().unwrap();
+    assert_ne!(first.generation, next.generation);
+    for time in [0.25, 0.38] {
+        assert_eq!(step(&mut canvas, time, 720., vec![]), None);
+        assert!(canvas.is_viewport_moving());
+        assert_eq!(canvas.engine.pending_viewport_settle_wake(), Some(next));
+    }
+    let settled = step(&mut canvas, 0.39, 720., vec![]).unwrap();
+    assert_eq!(settled.viewport_size.width, 720.);
+    assert!(!canvas.is_viewport_moving());
+    assert_eq!(step(&mut canvas, 0.4, 720., vec![]), None);
+    canvas.set_viewport_settle_delay(std::time::Duration::ZERO);
+    assert_eq!(
+        step(&mut canvas, 0.41, 640., vec![])
+            .unwrap()
+            .viewport_size
+            .width,
+        640.
+    );
+    assert!(!canvas.is_viewport_moving());
+    assert_eq!(step(&mut canvas, 0.42, 640., vec![]), None);
+}
+
+#[test]
+fn instant_motion_mid_flight_reports_one_camera_change_and_settlement() {
+    let ctx = egui::Context::default();
+    let mut store = store_with_graph_clipboard();
+    let mut canvas = FlowCanvasState::default();
+    step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
+    assert!(canvas.set_zoom(1.8, Some(ViewportTransition::SPRING)));
+    let target = canvas.engine.viewport_destination();
+    step_canvas(&ctx, &mut canvas, &mut store, 0.5, vec![]);
+    step_canvas(&ctx, &mut canvas, &mut store, 0.52, vec![]);
+    assert_ne!(canvas.engine.viewport(), target);
+    assert!(canvas.is_viewport_moving());
+    canvas.set_motion_profile(jellyflow::MotionProfile::instant());
+    assert_eq!(canvas.engine.viewport(), target);
+    assert!(!canvas.is_viewport_moving());
+    let response = step_canvas(&ctx, &mut canvas, &mut store, 0.54, vec![]);
+    assert_eq!(viewport_changes(&response), [target]);
+    assert_eq!(response.viewport_settled().unwrap().viewport, target);
+    let next = step_canvas(&ctx, &mut canvas, &mut store, 0.56, vec![]);
+    assert!(viewport_changes(&next).is_empty());
+    assert_eq!(next.viewport_settled(), None);
 }

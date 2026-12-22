@@ -1,3 +1,5 @@
+#[path = "../../tests/adapter_smoke/mesh_runs.rs"]
+mod mesh_runs;
 use super::*;
 
 use crate::StrokeCap;
@@ -96,12 +98,14 @@ fn resolver_receives_cut_and_splice_flags_and_extreme_tapers_stay_bounded() {
     ));
     let plan = view.build_edge_paint_plan_for_edges(&graph, &presentation, &[edge]);
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 500.));
-    let painter = EdgePainter {
+    let mut painter = EdgePainter {
         projection: Projection {
             rect,
             viewport: ViewportTransform::default(),
         },
         clip: rect,
+        debug_knockouts: None,
+        pixels_per_point: 1.,
         appearance: CanvasAppearance::default(),
         time: 0.,
         reduce_motion: false,
@@ -135,7 +139,17 @@ fn resolver_receives_cut_and_splice_flags_and_extreme_tapers_stay_bounded() {
     };
     assert!(!mesh.vertices.is_empty());
     assert!(mesh.vertices.iter().all(|v| v.pos.is_finite()));
-    assert!(mesh.calc_bounds().height() <= MAX_STROKE_WIDTH_PX + 2.);
+    let shaft = mesh
+        .vertices
+        .iter()
+        .position(|v| v.color == painter.appearance.theme.cut)
+        .unwrap();
+    assert!(shaft > 0);
+    let mut bounds = Rect::NOTHING;
+    for vertex in &mesh.vertices[shaft..] {
+        bounds.extend_with(vertex.pos);
+    }
+    assert!(bounds.height() <= MAX_STROKE_WIDTH_PX + 2.);
     assert!(
         mesh.vertices
             .iter()
@@ -176,7 +190,11 @@ fn nearly_collinear_tapered_bends_have_finite_vertices() {
         Rect::EVERYTHING,
         &segments,
         &untrimmed(length),
+        &mut ribbon::Scratch::default(),
         ribbon::RibbonPaintStyle {
+            debug_knockouts: None,
+            gaps: &[],
+            pixels_per_point: 1.,
             ink: &ink,
             phase: 0.,
             labels: &[],
@@ -217,7 +235,11 @@ fn foldback_rounds_the_tip_at_the_same_gradient_and_taper_stop() {
         Rect::EVERYTHING,
         &[stroke_segment(a, b), stroke_segment(b, a)],
         &untrimmed(100.),
+        &mut ribbon::Scratch::default(),
         ribbon::RibbonPaintStyle {
+            debug_knockouts: None,
+            gaps: &[],
+            pixels_per_point: 1.,
             ink: &ink,
             phase: 0.,
             labels: &[],
@@ -266,6 +288,8 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
             viewport: ViewportTransform::default(),
         },
         clip: rect,
+        debug_knockouts: None,
+        pixels_per_point: 1.,
         appearance: CanvasAppearance::default(),
         time: 0.,
         reduce_motion: false,
@@ -279,6 +303,7 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
     ] {
         painter.appearance.chrome.dimmed_edge_opacity = opacity;
         for item in &mut plan.resting_edges {
+            item.emphasis_dim = f32::from(all_dim || item.target == upper);
             item.emphasis = if all_dim || item.target == upper {
                 NodeEmphasis::Dimmed
             } else {
@@ -315,9 +340,11 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
             blue
         }
         .gamma_multiply(if all_dim { opacity } else { 1. });
-        let Shape::Mesh(mesh) = &shapes[0] else {
+        let [Shape::Mesh(batch)] = shapes.as_slice() else {
             panic!()
         };
+        let parts = mesh_runs::mesh_runs(batch);
+        let mesh = &parts[0];
         assert!(
             mesh.vertices
                 .iter()
@@ -365,4 +392,95 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
         &LabelBounds::default(),
     );
     assert!(shapes.is_empty());
+}
+
+#[test]
+fn high_contrast_themes_meet_wcag_aaa_on_both_surfaces() {
+    fn luminance(c: Color32) -> f64 {
+        assert_eq!(c.a(), 255);
+        let linear = |v: u8| {
+            let x = f64::from(v) / 255.;
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+    }
+    for t in [
+        CanvasTheme::high_contrast_light(),
+        CanvasTheme::high_contrast_dark(),
+    ] {
+        for base in [t.background, t.surface] {
+            let contrast = |ink| {
+                let (a, b) = (luminance(base), luminance(ink));
+                (a.max(b) + 0.05) / (a.min(b) + 0.05)
+            };
+            assert!(contrast(t.text) >= 20.0);
+            for grid in [t.grid, t.grid_major] {
+                assert!(contrast(grid) >= 3.0, "{grid:?} on {base:?}");
+            }
+            for ink in [
+                t.structural,
+                t.flow,
+                t.reference,
+                t.proxied,
+                t.accent,
+                t.valid,
+                t.invalid,
+                t.cut,
+            ] {
+                assert!(
+                    contrast(ink) >= 7.0,
+                    "{ink:?} on {base:?}: {}",
+                    contrast(ink)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
+    use jellyflow::{CanvasEngine, CanvasProfile, Graph, Node, OffscreenIndicatorPolicy};
+    let mut graph: Graph = Graph::new();
+    graph.add_node(Node::new("far", CanvasPoint::new(1400., 120.), ()));
+    let mut profile = CanvasProfile::default();
+    profile.scene.offscreen_indicators = OffscreenIndicatorPolicy::standard();
+    let mut engine = CanvasEngine::new(profile);
+    let projection = Projection {
+        rect: Rect::from_min_size(Pos2::ZERO, vec2(640., 480.)),
+        viewport: ViewportTransform::default(),
+    };
+    let mount = engine.begin_frame(&graph, projection.size());
+    let frame = engine.finish_frame(&graph, mount, []);
+    assert_eq!(frame.offscreen_indicators.len(), 1);
+    let ctx = egui::Context::default();
+    let host = Rect::from_min_max(pos2(100., 10.), pos2(630., 440.));
+    for safe in [
+        projection.rect.shrink(20.),
+        Rect::from_min_size(Pos2::ZERO, vec2(80., 80.)),
+    ] {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            indicators(
+                &ui.painter_at(host),
+                projection,
+                CanvasTheme::light(),
+                &frame,
+                safe,
+            );
+        });
+        out.textures_delta.clear();
+        let clips: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| matches!(&s.shape, Shape::Path(_)).then_some(s.clip_rect))
+            .collect();
+        if host.intersects(safe) {
+            assert_eq!(clips, [host.intersect(safe)]);
+        } else {
+            assert!(clips.is_empty());
+        }
+    }
 }

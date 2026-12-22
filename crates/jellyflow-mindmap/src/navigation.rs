@@ -1,39 +1,16 @@
 use crate::{
     CompactionOptions, MindmapError, MindmapPolicy, RevealReturnStack,
     ordering::{BranchIndex, Measurements},
-    queries::{RestingLayouts, plan_fold_compaction},
+    projection::{Overrides, SpeculativeView, camera_at, fresh_projection},
+    queries::{commit_layouts, plan_fold_compaction},
     sync_fold_compaction_with_options,
 };
 use jellyflow::{
     BranchLayoutMode as Mode, BranchSide, CanvasEffects, CanvasEngine, CanvasView, GraphSource,
-    HandlePosition, NodeId, RevealOptions, RevealPlan, RevealTarget, ViewportTransition,
+    HandlePosition, NodeId, RevealGeometrySource, RevealOptions, RevealOutcome, RevealPlan,
+    RevealTarget, ViewportTransition,
 };
 use jellyflow_layout::LayoutScratch;
-
-fn reveal_target_is_visible<S: GraphSource + ?Sized>(
-    source: &S,
-    engine: &mut CanvasEngine,
-    target: RevealTarget,
-) -> bool {
-    if engine.document_key() != Some(source.document_key()) {
-        return false;
-    }
-    engine.sync(source);
-    match target {
-        RevealTarget::Node(node) | RevealTarget::NodeSubRect { node, .. } => {
-            engine.view().is_node_effectively_visible(node)
-        }
-        RevealTarget::CanvasRect(_) => true,
-        _ => false,
-    }
-}
-
-fn same_resting_layouts(
-    engine: &CanvasEngine,
-    planned: &Option<Result<RestingLayouts, MindmapError>>,
-) -> bool {
-    matches!(planned, Some(Ok(layouts)) if layouts == engine.view().view_layout_overrides())
-}
 
 /// Reveal a card, then reframe it after any change to the visible hierarchy.
 /// The returned plan describes both passes and restores the original camera,
@@ -71,57 +48,16 @@ pub fn reveal_node_compacted_with_options<S: GraphSource + ?Sized>(
     compaction: CompactionOptions,
     transition: Option<ViewportTransition>,
 ) -> Result<Option<(RevealPlan, CanvasEffects)>, MindmapError> {
-    let visible = reveal_target_is_visible(source, engine, RevealTarget::Node(node));
-    if visible && !compaction.preserve_measured_roots {
-        return Ok(engine.reveal_node(source, node, options, transition));
-    }
-    let planned =
-        visible.then(|| plan_fold_compaction(source, engine.view(), policy, scratch, compaction));
-    if same_resting_layouts(engine, &planned) {
-        return Ok(engine.reveal_node(source, node, options, transition));
-    }
-    // Focus changes can clear both resting positions and in-flight animations.
-    // Stage the entire operation so even an unavailable second reveal is atomic.
-    let mut staged = engine.clone();
-    let Some((first, mut effects)) = staged.reveal_node(source, node, options, transition) else {
-        return Ok(None);
-    };
-    let visibility_changed = !first.unfolded_ancestors.is_empty()
-        || !first.unfolded_containers.is_empty()
-        || first.exit_focus_root;
-    let layout_changed = if !visibility_changed && let Some(layouts) = planned {
-        staged.replace_all_resting_overrides(layouts?, compaction.animate);
-        true
-    } else {
-        (visibility_changed || compaction.preserve_measured_roots)
-            && sync_fold_compaction_with_options(source, &mut staged, policy, scratch, compaction)?
-    };
-    if !visibility_changed && !layout_changed {
-        // A pending mount token belongs to the live engine.
-        return Ok(engine.reveal_node(source, node, options, transition));
-    }
-    effects.redraw |= layout_changed;
-    // Plan with resting sizes and positions while preserving layout motion.
-    let second = if staged.is_layout_animating() {
-        let mut settled = staged.clone();
-        settled.set_reduce_motion(true);
-        settled
-            .reveal_node(source, node, options, transition)
-            .map(|(next, _)| {
-                let effects = staged.apply_reveal(source, &next, transition);
-                (next, effects)
-            })
-    } else {
-        staged.reveal_node(source, node, options, transition)
-    };
-    let Some((last, more)) = second else {
-        return Ok(None);
-    };
-    effects.redraw |= more.redraw;
-    effects.needs_tick = staged.needs_tick();
-    effects.events.extend(more.events);
-    *engine = staged;
-    Ok(Some((RevealPlan::compose_two_phase(first, last), effects)))
+    compact_reveal(
+        source,
+        engine,
+        policy,
+        scratch,
+        RevealAction::Node(node),
+        options,
+        compaction,
+        transition,
+    )
 }
 
 /// Begin or extend a temporary reveal, then frame the target at its compacted position.
@@ -141,51 +77,106 @@ pub fn begin_peek_reveal_compacted<S: GraphSource + ?Sized>(
         animate: false,
         ..compaction
     };
-    let planned = reveal_target_is_visible(source, engine, target)
-        .then(|| plan_fold_compaction(source, engine.view(), policy, scratch, compaction));
-    if same_resting_layouts(engine, &planned) {
-        return Ok(engine.begin_peek_reveal(source, target, options, transition));
-    }
-    let mut staged = engine.clone();
-    let Some((first, mut effects)) = staged.begin_peek_reveal(source, target, options, transition)
-    else {
+    compact_reveal(
+        source,
+        engine,
+        policy,
+        scratch,
+        RevealAction::Peek(target),
+        options,
+        compaction,
+        transition,
+    )
+}
+
+enum RevealAction {
+    Node(NodeId),
+    Peek(RevealTarget),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_reveal<S: GraphSource + ?Sized>(
+    source: &S,
+    engine: &mut CanvasEngine,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    action: RevealAction,
+    options: RevealOptions,
+    compaction: CompactionOptions,
+    transition: Option<ViewportTransition>,
+) -> Result<Option<(RevealPlan, CanvasEffects)>, MindmapError> {
+    let fresh = fresh_projection(source, engine);
+    let current = fresh.as_deref().unwrap_or(engine);
+    let target = match action {
+        RevealAction::Node(node) => RevealTarget::Node(node),
+        RevealAction::Peek(_)
+            if engine.document_key() == Some(source.document_key())
+                && engine.is_camera_preview_active() =>
+        {
+            return Ok(None);
+        }
+        RevealAction::Peek(target) => target,
+    };
+    let size = engine.viewport_size();
+    let Some(first) = current.plan_reveal(source, target, size, options) else {
         return Ok(None);
     };
-    let visibility_changed = !first.unfolded_ancestors.is_empty()
-        || !first.unfolded_containers.is_empty()
-        || first.exit_focus_root;
-    let layout_changed = if !visibility_changed && let Some(layouts) = planned {
-        staged.replace_all_resting_overrides(layouts?, false);
-        true
-    } else {
-        sync_fold_compaction_with_options(source, &mut staged, policy, scratch, compaction)?
-    };
-    if !visibility_changed && !layout_changed {
-        return Ok(engine.begin_peek_reveal(source, target, options, transition));
+    let changes = Overrides::reveal(&first);
+    let changed = !changes.is_empty();
+    let mut reframe = None;
+    if changed || matches!(action, RevealAction::Peek(_)) || compaction.preserve_measured_roots {
+        let view = SpeculativeView::project(source, current.view(), changes);
+        let layouts = plan_fold_compaction(source, &view, policy, scratch, compaction)?;
+        if changed || &layouts != current.view().view_layout_overrides() {
+            let Some(rect) = view.resting_target(source, &layouts, target) else {
+                return Ok(None);
+            };
+            // The second move starts at the first destination, even during a flight.
+            let camera = first
+                .moved
+                .then(|| camera_at(current, first.target_viewport));
+            let Some(last) = camera.as_deref().unwrap_or(current).plan_reveal(
+                source,
+                RevealTarget::CanvasRect(rect),
+                size,
+                options
+                    .with_geometry_source(RevealGeometrySource::Resting)
+                    .with_restore_selection(false),
+            ) else {
+                return Ok(None);
+            };
+            reframe = Some((layouts, last));
+        }
     }
-    effects.redraw |= layout_changed;
-    // The resting rectangle also avoids any spring outside the compacted roots.
-    let target = match target {
-        RevealTarget::Node(id) => staged
-            .view()
-            .node_rect(source, id)
-            .map(RevealTarget::CanvasRect),
-        RevealTarget::NodeSubRect { node, local_rect } => staged
-            .view()
-            .node_rect(source, node)
-            .and_then(|rect| local_rect.translated(rect.origin))
-            .map(RevealTarget::CanvasRect),
-        _ => Some(target),
+
+    // All geometry and both camera destinations are valid. The core owns the
+    // original peek return point, including its private resting-layout snapshot.
+    let applied = match action {
+        RevealAction::Peek(target) => engine.begin_peek_reveal(source, target, options, transition),
+        RevealAction::Node(node) if fresh.is_some() => {
+            engine.reveal_node(source, node, options, transition)
+        }
+        RevealAction::Node(_) => {
+            let (outcome, effects) = engine.apply_reveal_checked(source, &first, transition);
+            (outcome != RevealOutcome::Stale).then_some((first, effects))
+        }
     };
-    let Some((last, more)) =
-        target.and_then(|target| staged.begin_peek_reveal(source, target, options, transition))
-    else {
+    let Some((first, mut effects)) = applied else {
         return Ok(None);
     };
-    effects.redraw |= more.redraw;
-    effects.needs_tick = staged.needs_tick();
-    effects.events.extend(more.events);
-    *engine = staged;
+    let Some((layouts, last)) = reframe else {
+        return Ok(Some((first, effects)));
+    };
+    effects.redraw |= commit_layouts(engine, layouts, compaction);
+    if last.moved {
+        let more = match transition {
+            Some(motion) => engine.animate_viewport_to(last.target_viewport, motion),
+            None => engine.set_viewport(last.target_viewport),
+        };
+        effects.redraw |= more.redraw;
+        effects.events.extend(more.events);
+    }
+    effects.needs_tick = engine.needs_tick();
     Ok(Some((RevealPlan::compose_two_phase(first, last), effects)))
 }
 
@@ -198,17 +189,22 @@ pub fn end_peek_reveal_compacted<S: GraphSource + ?Sized>(
     compaction: CompactionOptions,
     transition: Option<ViewportTransition>,
 ) -> Result<Option<CanvasEffects>, MindmapError> {
-    if !engine.is_peek_reveal_active() {
-        return Ok(None);
-    }
-    let mut staged = engine.clone();
-    let Some(mut effects) = staged.end_peek_reveal(source, transition) else {
+    let Some(restore) = engine
+        .peek_restore()
+        .filter(|r| r.document_key() == source.document_key())
+    else {
         return Ok(None);
     };
-    effects.redraw |=
-        sync_fold_compaction_with_options(source, &mut staged, policy, scratch, compaction)?;
-    effects.needs_tick = staged.needs_tick();
-    *engine = staged;
+    let fresh = fresh_projection(source, engine);
+    let base = fresh.as_deref().unwrap_or(engine).view();
+    let changes = Overrides::restore(source, base, restore);
+    let view = SpeculativeView::project(source, base, changes);
+    let layouts = plan_fold_compaction(source, &view, policy, scratch, compaction)?;
+    let Some(mut effects) = engine.end_peek_reveal(source, transition) else {
+        return Ok(None);
+    };
+    effects.redraw |= commit_layouts(engine, layouts, compaction);
+    effects.needs_tick = engine.needs_tick();
     Ok(Some(effects))
 }
 

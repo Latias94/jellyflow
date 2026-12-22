@@ -1,5 +1,22 @@
 use super::*;
 
+pub(crate) fn emphasis_wash(
+    painter: &Painter,
+    projection: Projection,
+    theme: CanvasTheme,
+    nodes: &[jellyflow::NodeLayoutItem],
+) {
+    for node in nodes {
+        if node.emphasis_dim > 0.0 {
+            painter.rect_filled(
+                projection.screen_rect(node.screen_rect()),
+                5,
+                theme.background.gamma_multiply(0.12 * node.emphasis_dim),
+            );
+        }
+    }
+}
+
 pub(crate) fn interaction(
     painter: &Painter,
     projection: Projection,
@@ -24,6 +41,39 @@ pub(crate) fn interaction(
         }
     };
     let accent = Stroke::new(1.0, theme.accent);
+    let owner = frame.connect_handles.first().map(|h| h.node);
+    emphasis_wash(painter, projection, theme, &frame.foreground_nodes);
+    let mut progress = 0.0;
+    for node in frame.backdrop_nodes.iter().chain(&frame.foreground_nodes) {
+        if owner == Some(node.id) {
+            progress = node.hover_handle_progress;
+        }
+        let rect = projection.screen_rect(node.screen_rect());
+        let lift = node.drag_elevation;
+        let opacity = (0.32 * node.hover_progress + 0.55 * lift) * (1.0 - node.emphasis_dim);
+        if opacity > 0.0 {
+            painter.rect_stroke(
+                rect.expand(1.0 + 2.0 * lift),
+                6,
+                Stroke::new(1.0 + lift, theme.accent.gamma_multiply(opacity)),
+                StrokeKind::Outside,
+            );
+        }
+        if frame.keyboard_focus_visible && node.selected {
+            painter.rect_stroke(
+                rect,
+                5,
+                Stroke::new(2.0, theme.background),
+                StrokeKind::Outside,
+            );
+            painter.rect_stroke(
+                rect.expand(2.0),
+                7,
+                Stroke::new(2.0, theme.accent),
+                StrokeKind::Outside,
+            );
+        }
+    }
     for guide in &presentation.alignment_guides {
         let rect = painter.clip_rect();
         if let Some(point) = projection.canvas(CanvasPoint::new(guide.coordinate, guide.coordinate))
@@ -183,8 +233,10 @@ pub(crate) fn interaction(
         );
     }
     for handle in &frame.connect_handles {
+        let mut faded = painter.clone();
+        faded.multiply_opacity(0.65 + 0.35 * progress);
         connect_handle(
-            painter,
+            &faded,
             projection.screen(handle.screen_pos),
             handle.radius_px,
             appearance,
@@ -202,7 +254,7 @@ pub(crate) fn interaction(
     }
 }
 
-fn dashed_line(painter: &Painter, points: &[Pos2], stroke: Stroke, dash: (f32, f32)) {
+pub(super) fn dashed_line(painter: &Painter, points: &[Pos2], stroke: Stroke, dash: (f32, f32)) {
     let segments: Vec<_> = points
         .windows(2)
         .map(|pair| stroke_segment(pair[0], pair[1]))
@@ -301,5 +353,123 @@ fn connect_handle(
     for axis in [Vec2::X, Vec2::Y] {
         let cross = axis * radius * 0.55;
         painter.line_segment([center - cross, center + cross], Stroke::new(1.0, ink));
+    }
+}
+
+/// Paint only the core-owned snapshots. A deleted ID has no host widget.
+pub(crate) fn exiting(
+    projection: Projection,
+    appearance: CanvasAppearance,
+    frame: &FramePlan,
+) -> Shape {
+    let theme = appearance.theme;
+    let mut shapes = Vec::with_capacity(frame.exiting_edges.len() + frame.exiting_nodes.len());
+    for item in &frame.exiting_edges {
+        let Some(options) = EdgeFlattenOptions::new(0.25).for_zoom(frame.viewport.zoom) else {
+            continue;
+        };
+        let Ok(path) = flatten_edge_path(&item.path, options) else {
+            continue;
+        };
+        let color = match item.kind {
+            EdgeKind::Structural => theme.structural,
+            EdgeKind::Reference => theme.reference,
+            _ => theme.flow,
+        };
+        let Some(spec) = jellyflow::resolve_edge_visual_spec(jellyflow::EdgeVisualOptions::new(
+            item.kind,
+            frame.viewport.zoom,
+            appearance.edge_width,
+        )) else {
+            continue;
+        };
+        let points: Vec<_> = path
+            .segments
+            .first()
+            .map(|s| s.from)
+            .into_iter()
+            .chain(path.segments.iter().map(|s| s.to))
+            .filter_map(|p| projection.canvas(p))
+            .collect();
+        if points.len() >= 2 {
+            shapes.push(Shape::line(
+                points,
+                Stroke::new(spec.width_px, color.gamma_multiply(item.opacity)),
+            ));
+        }
+    }
+    for item in &frame.exiting_nodes {
+        let size = vec2(item.screen_size.width, item.screen_size.height);
+        let center = projection.screen(item.screen_top_left) + size * 0.5;
+        let rect = Rect::from_center_size(center, size * item.scale);
+        let tint = if item.is_container {
+            theme.structural
+        } else {
+            theme.accent
+        };
+        shapes.push(Shape::rect_filled(
+            rect,
+            6,
+            blend(theme.surface, tint, 0.12).gamma_multiply(item.opacity),
+        ));
+        shapes.push(Shape::rect_stroke(
+            rect,
+            6,
+            Stroke::new(1.5, tint.gamma_multiply(item.opacity)),
+            StrokeKind::Inside,
+        ));
+    }
+    Shape::Vec(shapes)
+}
+
+pub(crate) fn indicators(
+    painter: &Painter,
+    projection: Projection,
+    theme: CanvasTheme,
+    frame: &FramePlan,
+    safe: Rect,
+) {
+    let clip = painter.clip_rect().intersect(safe);
+    if !clip.is_positive() {
+        return;
+    }
+    let painter = painter.with_clip_rect(clip);
+    for item in &frame.offscreen_indicators {
+        let direction = vec2(item.direction.x, item.direction.y);
+        let ink = if item.includes_selected {
+            theme.accent
+        } else {
+            theme.text
+        };
+        let count = (item.count > 1)
+            .then(|| painter.layout_no_wrap(item.count.to_string(), FontId::monospace(11.), ink));
+        let extra = count.as_ref().map_or(0., |g| g.size().x + 5.);
+        let center = projection.screen(item.screen_pos);
+        let size = vec2(22. + extra, 22.);
+        let rect = projection.screen_rect(projection.local_rect(safe).clamp_child(
+            projection.local_rect(Rect::from_center_size(center, size)),
+            3.,
+        ));
+        painter.rect(
+            rect,
+            11,
+            theme.surface,
+            Stroke::new(if item.includes_selected { 2. } else { 1. }, ink),
+            StrokeKind::Inside,
+        );
+        let arrow = rect.center() - vec2(extra * 0.5, 0.);
+        let base = arrow - direction * 2.;
+        let wing = direction.rot90() * 4.;
+        painter.add(Shape::line(
+            vec![base + wing, arrow + direction * 3., base - wing],
+            Stroke::new(2., ink),
+        ));
+        if let Some(galley) = count {
+            painter.galley(
+                pos2(arrow.x + 10., arrow.y - galley.size().y * 0.5),
+                galley,
+                ink,
+            );
+        }
     }
 }

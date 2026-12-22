@@ -302,7 +302,14 @@ fn engine_camera_snaps_or_interrupts_without_scheduling_idle_ticks() {
     }
     engine.set_viewport(from);
     engine.animate_viewport_to(target, ViewportTransition::FAST);
-    let final_step = engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: 0.3 }, ctx);
+    for _ in 0..3 {
+        assert!(
+            engine
+                .dispatch(&mut store, CanvasInput::Tick { dt_secs: 0.05 }, ctx)
+                .needs_tick
+        );
+    }
+    let final_step = engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: 0.05 }, ctx);
     assert_eq!(engine.viewport(), target);
     assert!(!final_step.needs_tick);
 }
@@ -331,7 +338,14 @@ fn native_cancel_preserves_camera_motion_and_releases_only_owned_capture() {
     assert_eq!(canceled.capture, PointerCaptureEffect::Release);
     assert_eq!(engine.captured_button(), None);
     assert!(!engine.presentation(&store).has_active_gesture());
-    let finished = engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: 1.0 }, ctx);
+    for _ in 0..3 {
+        assert!(
+            engine
+                .dispatch(&mut store, CanvasInput::Tick { dt_secs: 0.05 }, ctx)
+                .needs_tick
+        );
+    }
+    let finished = engine.dispatch(&mut store, CanvasInput::Tick { dt_secs: 0.05 }, ctx);
     assert!(!finished.needs_tick);
     assert_eq!(engine.viewport(), target);
 
@@ -384,6 +398,7 @@ fn camera_ignores_empty_or_invalid_scroll_input_and_clamps_large_wheel_deltas() 
     }
     let mut profile = CanvasProfile::shader_graph();
     profile.bindings = InputBindings::for_preset(InputPreset::Mouse);
+    profile.motion.wheel_zoom_smoothing = None;
     let mut engine = CanvasEngine::new(profile);
     engine.sync(&store);
     engine.animate_viewport_to(target, ViewportTransition::FAST);

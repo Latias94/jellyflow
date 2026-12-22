@@ -95,12 +95,6 @@ impl ViewportSettleTracker {
         self.motion_kind = ViewportMotionKind::Idle;
     }
 
-    pub(crate) fn set_viewport_size(&mut self, size: ViewSize) {
-        if let Some((_, last_size)) = &mut self.last {
-            *last_size = size;
-        }
-    }
-
     #[must_use]
     pub const fn viewport_motion_kind(&self) -> ViewportMotionKind {
         self.motion_kind
@@ -151,7 +145,9 @@ impl ViewportSettleTracker {
             return ViewportSettleAction::None;
         }
         let ended = self.state == SettleState::Moving;
-        let resized = last.is_some_and(|(_, prev)| prev != size);
+        let resized = last.is_some_and(|(_, prev)| {
+            prev.is_positive_finite() && size.is_positive_finite() && prev != size
+        });
         let changed = resized || last.is_some_and(|(prev, _)| prev != viewport);
         if !ended && !changed && !(self.is_pending() && self.delay_secs == 0.0) {
             return ViewportSettleAction::None;
@@ -1065,6 +1061,11 @@ impl ViewportTransition {
     pub const SPRING: Self = Self::spring(0.24, 1.0);
 
     #[must_use]
+    pub const fn instant() -> Self {
+        Self::INSTANT
+    }
+
+    #[must_use]
     pub const fn millis(ms: u32) -> Self {
         Self::seconds(ms as f32 * 0.001)
     }
@@ -1193,69 +1194,7 @@ impl ViewportMotion {
     }
 }
 
-// Maps initial position error and velocity to their values at elapsed time t.
-// Evaluating from the original endpoints avoids accumulated f32 rounding at high zoom.
-struct Response {
-    position: f64,
-    momentum: f64,
-    d_position: f64,
-    d_momentum: f64,
-}
-
-impl Response {
-    fn cubic(t: f64, duration: f64, retarget: bool) -> Self {
-        let u = t / duration;
-        let r = 1.0 - u;
-        if retarget {
-            // Cubic Hermite with the incoming slope and zero terminal slope.
-            Self {
-                position: r * r * (1.0 + 2.0 * u),
-                momentum: t * r * r,
-                d_position: -6.0 * u * r / duration,
-                d_momentum: r * (1.0 - 3.0 * u),
-            }
-        } else {
-            Self {
-                position: r.powi(3),
-                momentum: 0.0,
-                d_position: -3.0 * r * r / duration,
-                d_momentum: 0.0,
-            }
-        }
-    }
-
-    fn spring(t: f64, omega: f64, damping: f64) -> Self {
-        // Exact solution of x'' + 2*a*x' + omega²*x = 0, including over-damping
-        // without multiplying a growing hyperbolic function by a vanishing exponential.
-        let a = omega * damping;
-        let b = omega * (1.0 - damping * damping).abs().sqrt();
-        let (c, s) = if damping > 1.0 {
-            let slow = (-omega * omega * t / (a + b)).exp();
-            let fast = (-(a + b) * t).exp();
-            ((slow + fast) * 0.5, (slow - fast) / (2.0 * b))
-        } else {
-            let decay = (-a * t).exp();
-            if damping == 1.0 {
-                (decay, t * decay)
-            } else {
-                (decay * (b * t).cos(), decay * (b * t).sin() / b)
-            }
-        };
-        Self {
-            position: c + a * s,
-            momentum: s,
-            d_position: -omega * omega * s,
-            d_momentum: c - a * s,
-        }
-    }
-
-    fn sample(&self, error: f64, velocity: f64) -> (f64, f64) {
-        (
-            self.position * error + self.momentum * velocity,
-            self.d_position * error + self.d_momentum * velocity,
-        )
-    }
-}
+use crate::motion::DampedSpringResponse as Response;
 
 impl Flight {
     fn sample(
@@ -1367,7 +1306,10 @@ impl ViewportAnimator {
     }
 
     pub(crate) fn mark_wheel_smoothing(&mut self) {
-        if let Some(ViewportMotion::EaseOut { flight, .. }) = &mut self.motion {
+        if let Some(
+            ViewportMotion::EaseOut { flight, .. } | ViewportMotion::Spring { flight, .. },
+        ) = &mut self.motion
+        {
             flight.is_wheel_smooth = true;
         }
     }

@@ -27,20 +27,20 @@ const H: usize = 640;
 const FPS: usize = 24;
 const DT: f64 = 1.0 / FPS as f64;
 
-struct FrameRasterizer {
+pub(crate) struct FrameRasterizer<const WIDTH: usize, const HEIGHT: usize> {
     textures: HashMap<TextureId, (ColorImage, bool)>,
     pixels: Vec<u8>,
 }
 
-impl FrameRasterizer {
-    fn new() -> Self {
+impl<const WIDTH: usize, const HEIGHT: usize> FrameRasterizer<WIDTH, HEIGHT> {
+    pub(crate) fn new() -> Self {
         Self {
             textures: HashMap::new(),
-            pixels: vec![0u8; W * H * 3],
+            pixels: vec![0u8; WIDTH * HEIGHT * 3],
         }
     }
 
-    fn apply_texture_sets(&mut self, output: &egui::FullOutput) {
+    pub(crate) fn apply_texture_sets(&mut self, output: &egui::FullOutput) {
         for (id, deltas) in &output.textures_delta.set {
             for delta in deltas {
                 let egui::ImageData::Color(image) = &delta.image;
@@ -62,13 +62,18 @@ impl FrameRasterizer {
         }
     }
 
-    fn apply_texture_frees(&mut self, output: &egui::FullOutput) {
+    pub(crate) fn apply_texture_frees(&mut self, output: &egui::FullOutput) {
         for id in &output.textures_delta.free {
             self.textures.remove(id);
         }
     }
 
-    fn rasterize(&mut self, ctx: &Context, output: &mut egui::FullOutput, bg: Color32) -> &[u8] {
+    pub(crate) fn rasterize(
+        &mut self,
+        ctx: &Context,
+        output: &mut egui::FullOutput,
+        bg: Color32,
+    ) -> &[u8] {
         self.apply_texture_sets(output);
         for chunk in self.pixels.as_chunks_mut::<3>().0 {
             chunk[0] = bg.r();
@@ -77,7 +82,7 @@ impl FrameRasterizer {
         }
         let scale = output.pixels_per_point;
         let shapes = std::mem::take(&mut output.shapes);
-        let clip_screen = Rect::from_min_size(Pos2::ZERO, vec2(W as f32, H as f32));
+        let clip_screen = Rect::from_min_size(Pos2::ZERO, vec2(WIDTH as f32, HEIGHT as f32));
         for item in ctx.tessellate(shapes, scale) {
             let Primitive::Mesh(mesh) = item.primitive else {
                 continue;
@@ -101,10 +106,10 @@ impl FrameRasterizer {
                     continue;
                 }
                 let inv_area = 1.0 / area;
-                let y0 = ((bounds.top() * scale).floor().max(0.0) as usize).min(H);
-                let y1 = ((bounds.bottom() * scale).ceil().max(0.0) as usize).min(H);
-                let x0 = ((bounds.left() * scale).floor().max(0.0) as usize).min(W);
-                let x1 = ((bounds.right() * scale).ceil().max(0.0) as usize).min(W);
+                let y0 = ((bounds.top() * scale).floor().max(0.0) as usize).min(HEIGHT);
+                let y1 = ((bounds.bottom() * scale).ceil().max(0.0) as usize).min(HEIGHT);
+                let x0 = ((bounds.left() * scale).floor().max(0.0) as usize).min(WIDTH);
+                let x1 = ((bounds.right() * scale).ceil().max(0.0) as usize).min(WIDTH);
                 let aw = atlas.width();
                 let ah = atlas.height();
                 let aw_f = aw as f32;
@@ -143,7 +148,7 @@ impl FrameRasterizer {
                             continue;
                         }
                         let keep = 1.0 - alpha / 255.0;
-                        let dst = (y * W + x) * 3;
+                        let dst = (y * WIDTH + x) * 3;
                         for i in 0..3 {
                             let ch = (u * f32::from(a.color[i])
                                 + v * f32::from(b.color[i])
@@ -224,7 +229,7 @@ fn paint_cursor(ctx: &Context, pos: Pos2, pressed: bool, right_pressed: bool) {
 
 struct Recorder {
     ctx: Context,
-    rasterizer: FrameRasterizer,
+    rasterizer: FrameRasterizer<W, H>,
     rgb_path: PathBuf,
     writer: BufWriter<File>,
     time: f64,

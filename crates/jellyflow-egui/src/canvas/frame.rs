@@ -57,8 +57,11 @@ impl FlowCanvasState {
 
     /// Request a repaint while the focused window's canvas has active motion.
     pub fn request_repaint_if_needed(&self, ctx: &egui::Context) -> bool {
-        let should_repaint =
-            self.engine.needs_tick() && ctx.input(|i| i.focused && input::window_focused(&i.raw));
+        let animated = self
+            .last_rendered
+            .is_some_and(|frame| frame.animated && frame.viewport_id == ctx.viewport_id());
+        let should_repaint = (self.engine.needs_visual_frame() || animated)
+            && ctx.input(|i| i.focused && input::window_focused(&i.raw));
         if should_repaint {
             ctx.request_repaint();
         }
@@ -92,10 +95,10 @@ impl FlowCanvasState {
             viewport: self.engine.viewport(),
         };
         if previous != Some(document) {
-            self.settle.reset(projection.viewport, projection.size());
             self.viewport_settle_deadline = None;
         }
         self.sync_scene_settings(projection.size());
+        let was_moving = self.engine.is_viewport_moving();
         let mut input =
             self.input
                 .handle(&response, projection, &mut self.engine, target, callbacks);
@@ -104,15 +107,16 @@ impl FlowCanvasState {
             .drain(..)
             .filter_map(|(key, event)| key.is_none_or(|key| key == document).then_some(event));
         input.events.splice(..0, pending);
-        let viewport_settled =
-            self.reconcile_viewport_settle(projection.size(), input.now, input.viewport_debounced);
+        let viewport_settled = self.reconcile_viewport_settle(
+            document,
+            input.now,
+            input
+                .viewport_settled
+                .filter(|snapshot| was_moving || snapshot.viewport != projection.viewport),
+        );
         let viewport_moving = self.is_viewport_moving();
-        let motion_kind = if self.engine.is_viewport_moving() {
-            self.engine.viewport_motion_kind()
-        } else {
-            self.settle.viewport_motion_kind()
-        };
-        let settled_zoom = self.settle.settled_zoom();
+        let motion_kind = self.engine.viewport_motion_kind();
+        let settled_zoom = self.engine.settled_zoom();
 
         let mut mount = self.engine.begin_frame(target, projection.size());
         let projection = Projection {
@@ -209,6 +213,7 @@ impl FlowCanvasState {
             ));
         }
         let backdrop_art_slot = painter.add(Shape::Noop);
+        let exit_slot = painter.add(Shape::Noop);
         let edge_slot = painter.add(Shape::Noop);
         for item in &mount.foreground_nodes {
             measurements.extend(card_painter.render(
@@ -240,12 +245,21 @@ impl FlowCanvasState {
             &frame,
         );
         insert_backdrop_art(&painter, behind_backdrop_slot, first_behind);
-        let edge_painter = EdgePainter {
+        let debug_layers = match self.debug_overlay {
+            jellyflow::DebugOverlayOptions::Active(layers) => Some(layers),
+            _ => None,
+        };
+        let mut edge_painter = EdgePainter {
+            debug_knockouts: debug_layers
+                .filter(|layers| layers.label_obstacles)
+                .map(|_| Vec::new()),
             projection,
             clip: painter.clip_rect(),
-            reduce_motion: self.reduce_motion,
+            reduce_motion: self.engine.effective_motion().preset
+                == jellyflow::MotionPreset::Instant,
             appearance: self.appearance,
             time: input.now,
+            pixels_per_point: painter.pixels_per_point(),
         };
         let first_art = painter
             .ctx()
@@ -266,6 +280,12 @@ impl FlowCanvasState {
             self.appearance.adornment_min_hit_size,
         );
         painter.extend(backdrop);
+        paint::emphasis_wash(
+            &painter,
+            projection,
+            self.appearance.theme,
+            &frame.backdrop_nodes,
+        );
         insert_backdrop_art(&painter, backdrop_art_slot, first_art);
         painter.extend(foreground);
         let mut overlays = OverlayPainter {
@@ -299,6 +319,12 @@ impl FlowCanvasState {
             callbacks,
             &label_bounds,
         );
+        if !frame.exiting_nodes.is_empty() || !frame.exiting_edges.is_empty() {
+            painter.set(
+                exit_slot,
+                paint::exiting(projection, self.appearance, &frame),
+            );
+        }
         painter.set(edge_slot, Shape::Vec(edge_shapes));
 
         overlays.retain_edge_action(&mut frame, input.hover_pos);
@@ -334,6 +360,16 @@ impl FlowCanvasState {
                 )
             },
         );
+        if !frame.offscreen_indicators.is_empty() {
+            let safe = overlays.engine.safe_viewport_rect(frame.viewport_size);
+            paint::indicators(
+                &painter,
+                projection,
+                self.appearance.theme,
+                &frame,
+                projection.screen_rect(safe),
+            );
+        }
         overlays.paint_chrome(target, &frame, callbacks);
         // Native chrome registers its overlays after interaction paint.
         if callbacks.selection_overlay.is_some()
@@ -361,6 +397,21 @@ impl FlowCanvasState {
             paint_drag_ghost(ui, &response, payload, pos, self.appearance);
         }
 
+        if let Some(layers) = debug_layers {
+            paint::debug::paint(
+                &painter,
+                projection,
+                &self.engine,
+                target,
+                &frame,
+                label_bounds
+                    .values()
+                    .flatten()
+                    .chain(edge_painter.debug_knockouts.iter().flatten())
+                    .copied(),
+                layers,
+            );
+        }
         a11y::describe_canvas(
             ui,
             &response,
@@ -378,10 +429,11 @@ impl FlowCanvasState {
         {
             ui.ctx().set_cursor_icon(input::cursor_icon(cursor));
         }
-        if input.focused && (self.engine.needs_tick() || animated) {
+        if input.focused && (self.engine.needs_visual_frame() || animated) {
             ui.ctx().request_repaint();
-        } else if input.focused
-            && let Some(deadline) = self.viewport_settle_deadline
+        }
+        if input.focused
+            && let Some((_, deadline)) = self.viewport_settle_deadline
         {
             let remaining = (deadline - input.now).max(0.001);
             ui.ctx().request_repaint_after(
@@ -389,6 +441,7 @@ impl FlowCanvasState {
             );
         }
         self.last_rendered = Some(RenderedFrame {
+            animated,
             frame_nr: ui.ctx().cumulative_frame_nr(),
             pass_nr: ui.ctx().cumulative_pass_nr(),
             viewport_id: ui.ctx().viewport_id(),

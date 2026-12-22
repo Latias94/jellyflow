@@ -119,7 +119,7 @@ impl ShaderScene {
             .with_grid(GridStyle::Dots)
             .with_minimap(MiniMapPlacement::BottomRight)
             .with_minimap_style(MiniMapStyle::floating_dark().with_size(vec2(160.0, 96.0)));
-        let mut profile = crate::canvas_profile(CanvasProfile::shader_graph());
+        let mut profile = CanvasProfile::shader_graph();
         profile.scene.compact_zoom = Some(0.48);
         profile.scene.overview_zoom = Some(0.24);
         profile.scene.include_unmeasured_offscreen = true;

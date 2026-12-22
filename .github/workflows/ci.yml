@@ -52,7 +52,6 @@ jobs:
         id: cache_keys
         run: python3 tools/ci_cache.py keys --slot wasm --github-output "$GITHUB_OUTPUT"
 
-      # Read-only tiered restore (written by update-caches.yml).
       - name: Restore tiered wasm cache
         uses: actions/cache/restore@v5
         with:
@@ -76,10 +75,10 @@ jobs:
           cargo check -p jellyflow-egui --target wasm32-unknown-unknown --locked
           cargo check --manifest-path examples/egui-studio/Cargo.toml --target wasm32-unknown-unknown --lib --locked
 
-  rust:
-    name: rust (${{ matrix.label }})
+  workspace-core:
+    name: workspace (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -102,15 +101,14 @@ jobs:
         if: matrix.label == 'linux'
         uses: ./.github/actions/setup-linux-deps
 
-      - name: Compute 4-tier native cache keys
+      - name: Compute 4-tier workspace cache keys
         id: cache_keys
         shell: bash
         run: |
           if python3 --version >/dev/null 2>&1; then PYTHON=python3; else PYTHON=python; fi
-          "$PYTHON" tools/ci_cache.py keys --slot native --github-output "$GITHUB_OUTPUT"
+          "$PYTHON" tools/ci_cache.py keys --slot workspace --github-output "$GITHUB_OUTPUT"
 
-      # Read-only tiered restore (L1 exact -> L2 lock -> L3 rustc -> L4 OS slot; written by update-caches.yml).
-      - name: Restore tiered native cache
+      - name: Restore tiered workspace cache
         uses: actions/cache/restore@v5
         with:
           path: |
@@ -124,11 +122,6 @@ jobs:
       - name: Workspace tests (all-features)
         run: cargo nextest run --profile ci --workspace --all-features --locked --cargo-quiet
 
-      - name: GPUI Kit backend tests (gpui-pre & gpui-fast)
-        run: |
-          cargo nextest run --profile ci --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked --cargo-quiet
-          cargo nextest run --profile ci --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked --cargo-quiet
-
       - name: Headless tests (no-default-features)
         run: cargo nextest run --profile ci -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --no-default-features --locked --cargo-quiet
 
@@ -136,17 +129,117 @@ jobs:
         if: matrix.label == 'linux'
         run: |
           cargo test --workspace --doc --all-features --locked
-          cargo test --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --doc --locked
           RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
-          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-deps --locked
           cargo bench -p jellyflow --no-run --locked
 
-      - name: Workspace & GPUI Kit clippy
+      - name: Workspace & headless clippy
         run: |
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo clippy -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --all-targets --no-default-features --locked -- -D warnings
+
+  gpui-kit:
+    name: gpui-kit (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux
+            os: ubuntu-latest
+          - label: macos
+            os: macos-latest
+          - label: windows
+            os: windows-latest
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@nextest
+
+      - name: Setup Linux system dependencies and lld
+        if: matrix.label == 'linux'
+        uses: ./.github/actions/setup-linux-deps
+
+      - name: Compute 4-tier gpui-kit cache keys
+        id: cache_keys
+        shell: bash
+        run: |
+          if python3 --version >/dev/null 2>&1; then PYTHON=python3; else PYTHON=python; fi
+          "$PYTHON" tools/ci_cache.py keys --slot gpui-kit --github-output "$GITHUB_OUTPUT"
+
+      - name: Restore tiered gpui-kit cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.cache_keys.outputs.key }}
+          restore-keys: ${{ steps.cache_keys.outputs.restore_keys }}
+
+      - name: GPUI Kit backend tests (gpui-pre & gpui-fast)
+        run: |
+          cargo nextest run --profile ci --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked --cargo-quiet
+          cargo nextest run --profile ci --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked --cargo-quiet
+
+      - name: GPUI Kit doctests & strict rustdoc
+        if: matrix.label == 'linux'
+        run: |
+          cargo test --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --doc --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-deps --locked
+
+      - name: GPUI Kit clippy (gpui-pre & gpui-fast)
+        run: |
           cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings
           cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
-          cargo clippy -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --all-targets --no-default-features --locked -- -D warnings
+
+  examples:
+    name: examples (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux
+            os: ubuntu-latest
+          - label: macos
+            os: macos-latest
+          - label: windows
+            os: windows-latest
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@nextest
+
+      - name: Setup Linux system dependencies and lld
+        if: matrix.label == 'linux'
+        uses: ./.github/actions/setup-linux-deps
+
+      - name: Compute 4-tier examples cache keys
+        id: cache_keys
+        shell: bash
+        run: |
+          if python3 --version >/dev/null 2>&1; then PYTHON=python3; else PYTHON=python; fi
+          "$PYTHON" tools/ci_cache.py keys --slot examples --github-output "$GITHUB_OUTPUT"
+
+      - name: Restore tiered examples cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.cache_keys.outputs.key }}
+          restore-keys: ${{ steps.cache_keys.outputs.restore_keys }}
 
       - name: Study Canvas showcase clippy (gpui-pre & gpui-fast) & tests
         run: |
@@ -163,7 +256,7 @@ jobs:
       - name: egui Studio showcase clippy & tests
         run: |
           cargo clippy --manifest-path examples/egui-studio/Cargo.toml --all-targets --locked -- -D warnings
-          cargo nextest run --profile ci --manifest-path examples/egui-studio/Cargo.toml --locked --cargo-quiet
+          cargo nextest run --config-file .config/nextest.toml --profile ci --manifest-path examples/egui-studio/Cargo.toml --locked --cargo-quiet
 
       - name: GPUI Minimal example clippy & tests
         run: |

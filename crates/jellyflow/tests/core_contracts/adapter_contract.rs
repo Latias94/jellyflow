@@ -317,7 +317,7 @@ fn exercise(source: &mut impl GraphCommandTarget) -> ImmediateCanvas {
     assert_eq!(target.zoom, 0.5);
     let transition = ViewportTransition::millis(125);
     let mut effects = ui.engine.animate_viewport_to(target, transition);
-    for more in [true, false] {
+    for more in [true, true, false] {
         assert!(effects.needs_tick);
         effects = ui.event(source, Tick);
         assert!(effects.redraw);

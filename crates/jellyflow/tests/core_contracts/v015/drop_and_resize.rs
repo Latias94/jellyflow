@@ -194,7 +194,8 @@ fn auto_pan_uses_independent_bands_and_cancels_camera_flight_before_advancing() 
         let target = ViewportTransform::new(point(-100.0, -120.0), 2.0).unwrap();
         engine.animate_viewport_to(target, ViewportTransition::SMOOTH);
         assert_eq!(engine.viewport_destination(), target);
-        let tick = send(&mut engine, &mut store, CanvasInput::Tick { dt_secs: 0.1 });
+        send(&mut engine, &mut store, CanvasInput::Tick { dt_secs: 0.05 });
+        let tick = send(&mut engine, &mut store, CanvasInput::Tick { dt_secs: 0.05 });
         assert_eq!(engine.viewport().pan, expected);
         assert_eq!(engine.viewport().zoom, 1.0);
         assert_eq!(engine.viewport_destination(), engine.viewport());

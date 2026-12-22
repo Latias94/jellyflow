@@ -272,7 +272,7 @@ fn reduce_motion_before_first_tick_reports_snap_then_settle_once(cx: &mut TestAp
     let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
         let mut profile = CanvasProfile::default();
         profile.bindings.wheel_mode = jellyflow::WheelMode::Zoom;
-        profile.camera.wheel_zoom_smoothing_secs = 0.3;
+        profile.motion.wheel_zoom_smoothing = Some(jellyflow::ViewportTransition::seconds(0.3));
         FlowCanvas::new(
             "motion",
             store,
@@ -351,7 +351,7 @@ fn safe_camera_keeps_anchor_and_settles_once_after_spring_and_coast(cx: &mut Tes
     let store = cx.new(|_| GraphStore::new(graph));
     let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
         let mut profile = CanvasProfile::default();
-        profile.camera.pan_inertia = Some(PanInertia::crisp());
+        profile.motion.pan_inertia = Some(PanInertia::crisp());
         FlowCanvas::new(
             "camera",
             store,
@@ -452,6 +452,60 @@ fn safe_camera_keeps_anchor_and_settles_once_after_spring_and_coast(cx: &mut Tes
     settle(&mut vcx, 1);
     assert!(vcx.read(|cx| canvas.read(cx).viewport().pan.x) > released.pan.x);
 }
+
+#[gpui::test]
+fn debug_scene_paints_extra_bounds_wire_endpoints_and_registered_chrome(cx: &mut TestAppContext) {
+    let (graph, a, _) = graph();
+    let store = cx.new(|_| GraphStore::new(graph));
+    let (_, mut ui, canvas) = mount_canvas(cx, move |cx| {
+        FlowCanvas::new(
+            "debug-scene",
+            store,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+        .with_selection_overlay_renderer(selection_overlay_renderer(|_, _, _, _| {
+            div().w(px(100.)).h(px(28.))
+        }))
+    });
+    let extra = CanvasRect::new(CanvasPoint::new(360., 360.), CanvasSize::new(170., 80.));
+    ui.update(|_, cx| {
+        canvas.update(cx, |c, cx| {
+            c.set_extra_content_bounds(Some(extra), cx);
+            c.select_node(Some(a), cx);
+            c.set_debug_overlay(jellyflow::DebugOverlayOptions::all(), cx);
+        })
+    });
+    ui.refresh().unwrap();
+    ui.update(|window, cx| {
+        let c = canvas.read(cx);
+        let quads = window.painted_quads();
+        let outlined = |bounds: Bounds<gpui::Pixels>, color| {
+            let color: gpui::Hsla = gpui::rgb(color).into();
+            quads
+                .iter()
+                .any(|q| q.bounds == bounds.scale(window.scale_factor()) && q.border_color == color)
+        };
+        assert!(outlined(c.canvas_rect_to_window(extra).unwrap(), 0x16c9cb));
+        let overlay = c
+            .engine()
+            .hit_plan()
+            .unwrap()
+            .overlay_debug_rects()
+            .next()
+            .unwrap();
+        assert!(outlined(c.view_rect_to_window(overlay), 0xff58ba));
+        // The graph has no explicit ports, so both dots come from the wire.
+        let lime = gpui::solid_background(gpui::rgb(0xaff343));
+        let mut dots = quads
+            .iter()
+            .filter(|q| q.background == lime)
+            .map(|q| q.bounds);
+        let first = dots.next().unwrap();
+        assert!(dots.any(|bounds| bounds != first));
+    });
+}
+
 #[gpui::test]
 fn hud_occlusion_pauses_external_drag_and_safe_area_clamps_chrome(cx: &mut TestAppContext) {
     let (graph, a, _) = graph();

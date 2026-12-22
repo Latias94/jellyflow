@@ -3,13 +3,15 @@ use crate::{
     ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CanvasKeyAction, ChangeOrigin,
     CommitError, CustomPointerEvent, CustomPointerPhase, ExternalDragInput, GraphCommandTarget,
     HostShortcut, InputContext, KeyBinding, KeySample, LogicalKey, ModifiersState,
-    PointerCaptureEffect, ToolMode, ViewportTransition,
+    PointerCaptureEffect, ToolMode,
 };
 use crate::{CanvasPoint, CanvasView, DropCommitOutcome, DropPreview, DropRequest, NodeId};
 use rustc_hash::FxHashMap;
 
 use super::{CameraGestureOwner, CanvasEngine, DocumentStamp, HeldPointer};
 use crate::GesturePhase;
+
+const MAX_SIMULATION_DT_SECS: f32 = 0.05;
 
 impl CanvasEngine {
     /// Routes a native input sample and applies any resulting graph command synchronously.
@@ -109,6 +111,13 @@ impl CanvasEngine {
             }
             _ => None,
         };
+        let focus_before = self.keyboard_focus_visible;
+        if matches!(
+            input,
+            CanvasInput::PointerDown(_) | CanvasInput::FocusLost | CanvasInput::WindowBlur
+        ) {
+            self.keyboard_focus_visible = false;
+        }
         let keyboard = matches!(input, CanvasInput::Key(_));
         let selection_before = matches!(
             input,
@@ -117,12 +126,21 @@ impl CanvasEngine {
                 | CanvasInput::ExternalDrag(ExternalDragInput::Drop(_))
         )
         .then(|| self.view.selection.clone());
+        let viewport_before = self.viewport();
+        let visual_tick = matches!(input, CanvasInput::Tick { .. });
         let hover = matches!(input, CanvasInput::PointerMove(_))
             && self.pointer.is_none()
             && self.controller.is_idle();
         // A release between frame completion and native label publication cannot
         // safely reinterpret an attachment as a wire splice or canvas drop.
         let missing_label = self.awaiting_drop_label(target);
+        if matches!(
+            input,
+            CanvasInput::PointerMove(_) | CanvasInput::PointerUp(_)
+        ) {
+            self.controller
+                .prepare_drop_takeover(&self.layout_animator, &self.view);
+        }
         let mut effects = match input {
             CanvasInput::PointerUp(_) | CanvasInput::ExternalDrag(ExternalDragInput::Drop(_))
                 if missing_label =>
@@ -179,22 +197,55 @@ impl CanvasEngine {
             CanvasInput::Tick { dt_secs } => self.tick(target, dt_secs),
             CanvasInput::Wheel(_) | CanvasInput::Pinch(_) => CanvasEffects::default(),
         };
+        effects.redraw |= focus_before != self.keyboard_focus_visible;
         if refresh && self.controller.has_drop_preview() {
             self.refresh_drop_preview(target);
         }
         effects.redraw |=
             previous_drop != self.controller.active_drop().map(|(preview, _)| preview);
-        if let Some((preview, roots)) = self.controller.active_drop() {
-            if entering || self.preview_slot.is_none_or(|old| !old.same_slot(preview)) {
-                let next = on_preview(target, &self.view, &preview, roots).unwrap_or_default();
-                self.preview_slot = Some(preview);
-                effects.redraw |= self.set_drag_preview_overrides(next, true);
+        if let Some((preview, roots)) = self.controller.active_drop()
+            && (entering || self.preview_slot.is_none_or(|old| !old.same_slot(preview)))
+        {
+            let next = on_preview(target, &self.view, &preview, roots).unwrap_or_default();
+            self.preview_slot = Some(preview);
+            effects.redraw |= self.set_drag_preview_overrides(next, true);
+        }
+        let leaving =
+            self.controller.active_drop().is_none() && (dropping || self.preview_slot.is_some());
+        let mut released = std::mem::take(&mut effects.released_positions);
+        let settle = self.effective_motion().drop_settle;
+        if leaving && drop_view_pos.is_some() && settle.is_some() {
+            for id in self
+                .view
+                .drag_preview_overrides
+                .keys()
+                .copied()
+                .chain(self.preview_animator.visual_node_ids())
+            {
+                if let Some(pos) = self.presented_pos(id) {
+                    released.entry(id).or_insert(pos);
+                }
             }
-        } else if dropping || self.preview_slot.is_some() {
-            self.preview_slot = None;
-            effects.redraw |= self.clear_drag_preview_overrides(false);
         }
         self.resolve_changes(target, &mut effects, stamp, drop_view_pos, &mut on_drop);
+        let committed = drop_view_pos.is_some()
+            && matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
+        if leaving {
+            self.preview_slot = None;
+            effects.redraw |= self.clear_drag_preview_overrides(!committed);
+        }
+        if committed
+            && let Some(curve) = settle
+            && self.document == Some(stamp.key)
+        {
+            for (id, from) in released {
+                if self.view.is_node_effectively_visible(id)
+                    && let Some(to) = self.view.view_resting_pos(id)
+                {
+                    self.layout_animator.animate_drop(id, from, to, curve);
+                }
+            }
+        }
         if let Some(before) = selection_before {
             let selection = &self.view.selection;
             let mut emit = before != *selection;
@@ -240,14 +291,26 @@ impl CanvasEngine {
         if self.controller.is_idle() && self.pointer.is_none() {
             self.gesture_stamp = None;
         }
+        if effects
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::SelectionChanged { .. }))
+        {
+            self.refresh_emphasis(target);
+        }
         self.controller.flush_hover(&mut effects);
         let connect_side_changed = self.controller.take_connect_side_changed();
         effects.redraw |= connect_side_changed;
         // Changing handles on the same owner only changes paint unless proximity handle hit
         // targets themselves changed. Keep the current hit geometry available to hosts
         // registering overlays between pointer samples.
-        let paint_only = hover && effects.events.is_empty() && !connect_side_changed;
+        // Layout steps invalidate geometry in tick, including their final frame.
+        let camera_changed = self.viewport() != viewport_before;
+        let paint_only = (hover || (visual_tick && !camera_changed && !self.is_viewport_moving()))
+            && effects.events.is_empty()
+            && !connect_side_changed;
         let debounce = camera_input
+            && camera_changed
             && effects.events.iter().any(|event| {
                 matches!(
                     event,
@@ -303,7 +366,7 @@ impl CanvasEngine {
         self.camera_owners.clear();
         let mut effects = self.controller.cancel();
         self.preview_slot = None;
-        effects.redraw |= self.clear_drag_preview_overrides(false);
+        effects.redraw |= self.clear_drag_preview_overrides(true);
         let captured = self.pointer.take();
         if let Some(HeldPointer::CustomPrimary {
             doc,
@@ -328,6 +391,7 @@ impl CanvasEngine {
         self.over_overlay = false;
         self.over_occluder = false;
         self.clicks.clear();
+        self.refresh_optical();
         effects.redraw |= had_capture;
         effects.consumed |= had_capture;
         effects
@@ -346,19 +410,29 @@ impl CanvasEngine {
     ) {
         self.viewport_settle
             .mark_motion(self.animator.viewport_motion_kind());
+        let pending = self.viewport_settle.is_pending();
+        let active = self.camera_active();
         let settle = self.viewport_settle.reconcile(
             self.viewport(),
             self.viewport_size,
             self.lod(),
-            self.is_viewport_moving(),
+            active,
             debounce,
         );
+        if !matches!(settle, crate::ViewportSettleAction::None)
+            || (pending && !self.viewport_settle.is_pending())
+        {
+            self.settle_generation = self.settle_generation.saturating_add(1);
+        }
         if !matches!(settle, crate::ViewportSettleAction::None) {
             if matches!(settle, crate::ViewportSettleAction::Settled(_)) {
                 effects.redraw = true;
                 self.invalidate_frame();
             }
             effects.viewport_settle = settle;
+            self.pending_settled = None;
+        } else if active {
+            self.pending_settled = None;
         }
     }
 
@@ -414,14 +488,18 @@ impl CanvasEngine {
                 crate::CursorHint::Crosshair
             };
         }
-        effects.needs_tick = self.needs_tick();
+        self.refresh_optical();
+        let motion = self.tick_breakdown();
+        effects.needs_tick = motion.needs_tick();
+        effects.needs_visual_frame = motion.needs_visual_frame();
         effects
     }
 
     fn tick<T: GraphCommandTarget + ?Sized>(&mut self, target: &T, dt_secs: f32) -> CanvasEffects {
-        if !self.needs_tick() || !dt_secs.is_finite() || dt_secs <= 0.0 {
+        if !self.needs_visual_frame() || !dt_secs.is_finite() || dt_secs <= 0.0 {
             return CanvasEffects::default();
         }
+        let dt_secs = dt_secs.min(MAX_SIMULATION_DT_SECS);
         let auto_pan_active = self
             .last_sample
             .is_some_and(|(sample, panel)| self.auto_pan_active(sample, panel));
@@ -452,6 +530,8 @@ impl CanvasEngine {
             effects.events.push(CanvasEvent::LayoutAnimationSettled);
         }
         effects.redraw |= layout_changed;
+        effects.redraw |= self.optical.advance(dt_secs);
+        effects.redraw |= self.exiting.advance(dt_secs);
         if let Some((sample, _)) = self.last_sample
             && auto_pan_active
         {
@@ -720,7 +800,7 @@ impl CanvasEngine {
             CanvasKeyAction::NavigateBack | CanvasKeyAction::NavigateForward => {
                 return self.navigate_history(
                     action == CanvasKeyAction::NavigateBack,
-                    Some(ViewportTransition::FAST),
+                    Some(self.effective_motion().camera),
                     ChangeOrigin::User,
                 );
             }
@@ -749,6 +829,21 @@ impl CanvasEngine {
             _ => {}
         }
 
+        let navigation = matches!(
+            action,
+            CanvasKeyAction::NavigateParent
+                | CanvasKeyAction::NavigateFirstChild
+                | CanvasKeyAction::NavigatePrevSibling
+                | CanvasKeyAction::NavigateNextSibling
+                | CanvasKeyAction::NavigateSpatial { .. }
+                | CanvasKeyAction::FocusNext { .. }
+                | CanvasKeyAction::NavigateUpstream
+                | CanvasKeyAction::NavigateDownstream
+                | CanvasKeyAction::CycleLineagePeer { .. }
+        );
+        if navigation || action == CanvasKeyAction::SelectAll {
+            self.keyboard_focus_visible = true;
+        }
         // Match the single ordered selection target used by on_key.
         let candidate = self
             .view
@@ -768,9 +863,40 @@ impl CanvasEngine {
                 (id, collapsed, descendants)
             });
         let focus = self.view.focus_root();
+        let previous = match action {
+            CanvasKeyAction::ToggleCollapse => {
+                Some(self.snapshot_visible(crate::ExitGhostReason::BranchFold))
+            }
+            CanvasKeyAction::FocusSubtree | CanvasKeyAction::ExitFocus => {
+                Some(self.snapshot_visible(crate::ExitGhostReason::FocusHoist))
+            }
+            _ => None,
+        };
         let mut effects = self
             .controller
             .on_key(target, &mut self.view, action, &policy);
+        if navigation
+            && self.profile().bindings.auto_reveal_keyboard_selection
+            && effects
+                .events
+                .iter()
+                .any(|e| matches!(e, CanvasEvent::SelectionChanged { .. }))
+            && let Some(&id) = self.view.selection.nodes.first()
+            && self.view.is_node_effectively_visible(id)
+            && let Some(plan) = self.plan_reveal(
+                target,
+                crate::RevealTarget::Node(id),
+                self.viewport_size,
+                crate::RevealOptions::default().with_allow_unfold(false),
+            )
+            && plan.moved
+        {
+            let reveal = self.apply_reveal(target, &plan, Some(self.effective_motion().camera));
+            self.keyboard_reveal = self.animator.target().map(|destination| (id, destination));
+            effects.events.extend(reveal.events);
+            effects.redraw |= reveal.redraw;
+            effects.needs_tick |= reveal.needs_tick;
+        }
         if let Some((id, was_collapsed, descendants)) = candidate
             && was_collapsed != self.view.is_collapsed(id)
         {
@@ -783,6 +909,14 @@ impl CanvasEngine {
             self.edit = None;
             let canceled = self.cancel_gesture();
             effects.redraw |= canceled.redraw;
+            if let Some(id) = self.view.focus_root() {
+                let camera = self.center_focus(id, ChangeOrigin::User);
+                effects.redraw |= camera.redraw;
+                effects.events.extend(camera.events);
+            }
+        }
+        if let Some(previous) = previous {
+            self.finish_projection(target, previous);
         }
         self.prune_transients(target);
         effects
@@ -849,7 +983,7 @@ impl CanvasEngine {
                         self.navigate_anchored(
                             viewport,
                             Some(anchor),
-                            Some(ViewportTransition::FAST),
+                            Some(self.effective_motion().camera),
                             ChangeOrigin::User,
                         )
                     })
@@ -870,7 +1004,7 @@ impl CanvasEngine {
                         self.move_anchored(
                             viewport,
                             Some(center),
-                            Some(ViewportTransition::FAST),
+                            Some(self.effective_motion().camera),
                             ChangeOrigin::User,
                         )
                     })

@@ -51,6 +51,14 @@ impl ChangeBatch {
     /// Checks the document stamp, requested revision preconditions, and the document's editing policy.
     /// A revision precondition requires the source to expose revision counters.
     pub fn validate<S: GraphSource + ?Sized>(&self, source: &S) -> Result<(), CommitError> {
+        self.validate_stamp(source)?;
+        if source.policy().is_read_only() {
+            return Err(CommitError::ReadOnly);
+        }
+        Ok(())
+    }
+
+    fn validate_stamp<S: GraphSource + ?Sized>(&self, source: &S) -> Result<(), CommitError> {
         if let Some(expected) = self.source_id {
             let actual = source.source_id();
             if expected != actual {
@@ -90,9 +98,6 @@ impl ChangeBatch {
                     actual: actual.content,
                 });
             }
-        }
-        if source.policy().is_read_only() {
-            return Err(CommitError::ReadOnly);
         }
         Ok(())
     }
@@ -148,6 +153,7 @@ impl From<StoreError> for CommitError {
                 Self::SpliceWouldReplaceEdge { existing_edge }
             }
             StoreError::ConnectionRejected(_)
+            | StoreError::NotContainer(_)
             | StoreError::InvalidGeometry
             | StoreError::InvalidSummary(_)
             | StoreError::BranchCycle { .. }
@@ -178,7 +184,7 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
     }
 
     fn stage_changes(&mut self, changes: &[GraphChange]) -> Result<(), StoreError> {
-        if self.store.policy.is_read_only() {
+        if !self.remote && self.store.policy.is_read_only() {
             return Err(StoreError::ReadOnly);
         }
         let checkpoint = self.ops.len();
@@ -272,7 +278,7 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
                     .store
                     .edge(*edge)
                     .ok_or(StoreError::MissingEdge(*edge))?;
-                if self.store.policy.edge_deletable(&facts) {
+                if self.remote || self.store.policy.edge_deletable(&facts) {
                     self.disconnect(*edge)?;
                 }
             }
@@ -314,6 +320,7 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
             } => {
                 self.set_edge_route(*edge, *route, waypoints.clone())?;
             }
+            GraphChange::UngroupContainer { container } => self.ungroup_container(*container)?,
             GraphChange::Delete { nodes, edges } => {
                 self.delete(nodes.iter().copied(), edges.iter().copied());
             }
@@ -323,6 +330,23 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
 }
 
 impl<N: Clone, E: Clone + Default, P: Clone> GraphStore<N, E, P> {
+    /// Applies trusted remote commands atomically without adding a local undo entry.
+    pub fn apply_remote_changes(
+        &mut self,
+        changes: &[GraphChange],
+    ) -> Result<ApplyOutcome, StoreError> {
+        self.try_remote_transaction_receipt(|tx| tx.stage_changes(changes))
+    }
+
+    /// Checks document/revision guards while bypassing interactive permission locks.
+    pub fn apply_remote_batch(&mut self, batch: &ChangeBatch) -> ApplyOutcome {
+        if let Err(error) = batch.validate_stamp(self) {
+            return ApplyOutcome::Rejected(error);
+        }
+        self.apply_remote_changes(&batch.changes)
+            .unwrap_or_else(|error| ApplyOutcome::Rejected(error.into()))
+    }
+
     /// Applies unstamped commands atomically. Queued user commands should use a stamped
     /// [`ChangeBatch`] and [`Self::apply_change_batch`].
     pub fn apply_changes(&mut self, changes: &[GraphChange]) -> Result<ChangeSummary, StoreError> {

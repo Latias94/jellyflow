@@ -20,6 +20,7 @@ fn rename_from_overview_zooms_to_full_and_reflows_a_wrapped_title_in_one_undo() 
     assert_eq!(studio.scene.lod(), NodeLod::Overview);
     studio.scene.start_rename(RIGHT);
     assert!(studio.scene.canvas.engine.needs_tick());
+    assert_eq!(studio.scene.canvas.editing_node(), None);
     for _ in 0..12 {
         studio.step(vec![]);
     }
@@ -199,7 +200,16 @@ fn empty_toolbar_history_suspends_without_saving_on_blur() {
         let mut studio = Studio::new();
         let before = studio.scene.store.graph().clone();
         studio.render(vec![], true);
+        assert!(
+            studio
+                .scene
+                .canvas
+                .engine
+                .pending_viewport_settle_wake()
+                .is_some()
+        );
         studio.scene.start_rename(ROOT);
+        assert_eq!(studio.scene.canvas.editing_node(), Some(ROOT));
         studio.render(vec![], true);
         studio.render(vec![Event::Text(" draft".into())], true);
         studio.click_label(label, true);

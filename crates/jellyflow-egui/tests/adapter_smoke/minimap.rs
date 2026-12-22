@@ -1,3 +1,4 @@
+use super::support::{color_bounds, mesh_with_color, wire_index};
 use egui::{Color32, Event, Modifiers, PointerButton, Pos2, Rect, Sense, Shape, Vec2, pos2, vec2};
 use jellyflow::{
     CanvasPoint, CanvasSize, Edge, EdgeRoute, EmphasisMode, Graph, GraphStore, HitTarget, Node,
@@ -42,14 +43,7 @@ fn minimap_paint_keeps_the_projection_frozen_through_the_drag() {
             cb.minimap_style = Some(&mut style);
             canvas.show(ui, &mut store, &mut cb);
         });
-        let reported = output
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                Shape::Rect(rect) if rect.fill == Color32::MAGENTA => Some(rect.rect),
-                _ => None,
-            })
-            .unwrap();
+        let reported = color_bounds(mesh_with_color(&output, Color32::MAGENTA), Color32::MAGENTA);
         (reported, canvas.engine.viewport().pan)
     };
     let (original, initial_pan) = step(0.0, Vec::new());
@@ -267,12 +261,15 @@ fn styled_minimap_matches_all_corners_and_frozen_custom_padding() {
         );
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == style.shadow.unwrap().color && r.blur_width > 0.0)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment {stroke, ..} if stroke.color == Color32::RED && stroke.width == 1.0)));
-        assert!(
-            out.shapes.iter().any(
-                |s| matches!(&s.shape, Shape::LineSegment {stroke, ..} if stroke.width == 2.5)
-            )
-        );
-        assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == Color32::MAGENTA && r.rect.height() <= 2.0 && r.rect.width() > r.rect.height())));
+        let mesh = mesh_with_color(&out, Color32::MAGENTA);
+        wire_index(mesh, canvas.appearance.theme.flow.gamma_multiply(0.45), 2.5);
+        assert!(super::support::mesh_runs(mesh).iter().any(|run| {
+            if !run.vertices.iter().any(|v| v.color == Color32::MAGENTA) {
+                return false;
+            }
+            let rect = color_bounds(run, Color32::MAGENTA).expand(0.5);
+            rect.height() <= 2.0 && rect.width() > rect.height()
+        }));
     }
     let world = MiniMapProjection::world_bounds(
         &store,
@@ -421,6 +418,9 @@ fn invalid_opacity_and_corner_radius_keep_dimmed_minimap_strips_inside_nodes() {
     canvas.appearance.minimap = MiniMapPlacement::BottomRight;
     step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
     canvas.set_emphasis_mode(EmphasisMode::custom_nodes([left]));
+    for i in 1..=12 {
+        step_canvas(&ctx, &mut canvas, &mut store, i as f64 * 0.1, vec![]);
+    }
     let defaults = CanvasChromeStyle::default();
     for (invalid, radius) in [
         (f32::NAN, -4.0),
@@ -435,7 +435,7 @@ fn invalid_opacity_and_corner_radius_keep_dimmed_minimap_strips_inside_nodes() {
             CanvasBackground::new(BackgroundPattern::None)
                 .with_vignette(BackgroundVignette::subtle_dark().with_strength(invalid)),
         );
-        let out = run_frame(&ctx, raw_frame(0.1, vec![]), |ui| {
+        let out = run_frame(&ctx, raw_frame(1.3, vec![]), |ui| {
             let mut render = card;
             let mut cb = FlowCanvasCallbacks::new(&mut render);
             let mut style = |_: &GraphStore, _| {
@@ -450,7 +450,11 @@ fn invalid_opacity_and_corner_radius_keep_dimmed_minimap_strips_inside_nodes() {
             canvas.show(ui, &mut store, &mut cb);
         });
         assert!(
-            !out.shapes.iter().any(|s| matches!(s.shape, Shape::Mesh(_))),
+            out.shapes
+                .iter()
+                .filter(|s| matches!(s.shape, Shape::Mesh(_)))
+                .count()
+                == 1,
             "invalid vignette must be disabled"
         );
         let expected = Color32::GREEN.gamma_multiply(defaults.dimmed_edge_opacity);
@@ -461,19 +465,12 @@ fn invalid_opacity_and_corner_radius_keep_dimmed_minimap_strips_inside_nodes() {
             ),
             _ => false,
         }));
-        let rect = |color| {
-            out.shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    Shape::Rect(r) if r.fill == color => Some(r.rect),
-                    _ => None,
-                })
-                .expect("missing minimap shape")
-        };
+        let mesh = mesh_with_color(&out, fill);
         for opacity in [1.0, defaults.dimmed_minimap_opacity] {
-            let node = rect(fill.gamma_multiply(opacity));
-            let strip = rect(bar.gamma_multiply(opacity));
-            assert!(node.contains_rect(strip));
+            // Reconstruct the outside of the 1pt inside stroke and the AA edge.
+            let node = color_bounds(mesh, fill.gamma_multiply(opacity)).expand(1.5);
+            let strip = color_bounds(mesh, bar.gamma_multiply(opacity)).expand(0.5);
+            assert!(node.contains_rect(strip), "{node:?} {strip:?}");
             assert_eq!(strip.width(), node.width());
             assert_eq!(strip.top(), node.top() + 1.0);
             assert_eq!(strip.height(), 2.0);

@@ -3,9 +3,9 @@
 use super::{Ink, blend, screen_clip, view_point};
 use egui::{Color32, Mesh, Pos2, Rect, Shape, Stroke, Vec2, pos2};
 use jellyflow::{
-    MAX_HALO_WIDTH_PX, MAX_VISIBLE_DASHES, StrokeCap, ViewPoint, ViewRect, expand_knockout_rects,
-    knockout_margin_px, ribbon_outer_arc_steps, segments_intersect_rect,
-    solve_ribbon_joins_with_fringe, walk_visible_stroke_runs,
+    MAX_HALO_WIDTH_PX, MAX_VISIBLE_DASHES, RibbonScratch, StrokeCap, ViewPoint, ViewRect,
+    expand_knockout_rects, knockout_margin_px, segments_intersect_rect,
+    solve_ribbon_joins_with_fringe, walk_visible_stroke_runs_with_gaps,
 };
 
 #[derive(Clone, Copy)]
@@ -13,9 +13,39 @@ struct Stop {
     pos: Pos2,
     radius: f32,
     color: Color32,
+    pixels_per_point: f32,
+}
+
+#[derive(Default)]
+pub(super) struct Scratch {
+    solver: RibbonScratch,
+    run: Vec<Stop>,
+    glow: Mesh,
+    stroke: Mesh,
+    points: Vec<ViewPoint>,
+    radii: Vec<f32>,
+}
+
+// Each shape list belongs to one clipped painter. Only its tail may be
+// extended, so a marker or simplified path automatically ends the batch.
+fn append_mesh(shapes: &mut Vec<Shape>, mesh: &mut Mesh) {
+    if mesh.is_empty() {
+        return;
+    }
+    if let Some(Shape::Mesh(tail)) = shapes.last_mut()
+        && tail.texture_id == mesh.texture_id
+        && let Some(batch) = std::sync::Arc::get_mut(tail)
+    {
+        batch.append_ref(mesh);
+    } else {
+        shapes.push(Shape::mesh(std::mem::take(mesh)));
+    }
 }
 
 pub(super) struct RibbonPaintStyle<'a> {
+    pub debug_knockouts: Option<&'a mut Vec<ViewRect>>,
+    pub gaps: &'a [std::ops::Range<f64>],
+    pub pixels_per_point: f32,
     pub ink: &'a Ink,
     pub phase: f64,
     pub labels: &'a [ViewRect],
@@ -28,14 +58,18 @@ pub(super) fn paint(
     clip: Rect,
     segments: &[(ViewPoint, ViewPoint, f64)],
     interval: &jellyflow::EdgeStrokeInterval,
+    scratch: &mut Scratch,
     style: RibbonPaintStyle<'_>,
 ) -> bool {
     let RibbonPaintStyle {
+        debug_knockouts,
         ink,
         phase,
         labels,
         origin,
         simplified,
+        gaps,
+        pixels_per_point,
     } = style;
     let cap = ink.style.cap.unwrap_or_default();
     let halo = ink
@@ -57,6 +91,9 @@ pub(super) fn paint(
             cap,
         );
         holes = expand_knockout_rects(labels, margin);
+        if let Some(debug) = debug_knockouts {
+            debug.extend_from_slice(&holes);
+        }
         for rect in &mut holes {
             rect.origin.x += origin.x;
             rect.origin.y += origin.y;
@@ -64,11 +101,12 @@ pub(super) fn paint(
     }
     let clip = screen_clip(clip);
     if simplified {
-        return walk_visible_stroke_runs(
+        return walk_visible_stroke_runs_with_gaps(
             segments,
             interval.shaft.clone(),
             clip,
             &holes,
+            gaps,
             None,
             0.0,
             MAX_VISIBLE_DASHES,
@@ -88,14 +126,23 @@ pub(super) fn paint(
             },
         );
     }
-    let mut stroke = Mesh::default();
-    let mut glow = Mesh::default();
-    let mut run = Vec::<Stop>::new();
-    let emitted = walk_visible_stroke_runs(
+    let Scratch {
+        solver,
+        run,
+        glow,
+        stroke,
+        points,
+        radii,
+    } = scratch;
+    stroke.clear();
+    glow.clear();
+    let radius_at = |d| 0.5 * egui::lerp(ink.width..=ink.end_width, interval.progress(d) as f32);
+    let emitted = walk_visible_stroke_runs_with_gaps(
         segments,
         interval.shaft.clone(),
         clip,
         &holes,
+        gaps,
         ink.dash,
         phase,
         MAX_VISIBLE_DASHES,
@@ -112,28 +159,68 @@ pub(super) fn paint(
                 let t = interval.progress(sample.distance_px) as f32;
                 run.push(Stop {
                     pos,
-                    radius: 0.5 * (ink.width + (ink.end_width - ink.width) * t),
+                    radius: radius_at(sample.distance_px),
+                    pixels_per_point,
                     color: blend(ink.start, ink.end, t),
                 });
             }
-            if run.len() >= 2 {
+            if run.len() < 2 {
+                return;
+            }
+            let mut draw = |sections: &[jellyflow::RibbonSection]| {
                 if let Some(halo) = halo {
-                    strip(&mut glow, &run, StrokeCap::Round, Some(halo));
+                    strip(
+                        glow,
+                        run,
+                        StrokeCap::Round,
+                        Some(halo),
+                        sections,
+                        points,
+                        radii,
+                    );
                 }
-                strip(&mut stroke, &run, cap, None);
+                strip(stroke, run, cap, None, sections, points, radii);
+            };
+            // Long legs cannot fold or share a miter (the core limits miter
+            // reach to sqrt(1.2/0.8) radii per end). Solve both layers once.
+            // Tight corners need core's fringe-aware clearance and supports.
+            let clearance = 2.6
+                * (ink.width.max(ink.end_width) * 0.5 + halo.map_or(AA, |h| h.width_px.max(AA)));
+            if run.len() > 2
+                && run.len() == samples.len()
+                && run
+                    .windows(2)
+                    .all(|w| w[0].pos.distance(w[1].pos) > clearance)
+            {
+                jellyflow::stroke::ribbon::solve_strip_with_scratch(
+                    samples, cap, &radius_at, &mut draw, solver,
+                );
+            } else {
+                draw(&[]);
             }
         },
     );
-    for mesh in [glow, stroke] {
-        if !mesh.is_empty() {
-            shapes.push(Shape::mesh(mesh));
-        }
-    }
+    append_mesh(shapes, glow);
+    append_mesh(shapes, stroke);
     // A short visible shaft may be entirely in a gap on this animation frame.
     emitted
         || (ink.style.animated
             && ink.dash.is_some()
-            && segments_intersect_rect(segments, interval.shaft.clone(), clip, &holes))
+            && if gaps.is_empty() {
+                segments_intersect_rect(segments, interval.shaft.clone(), clip, &holes)
+            } else {
+                walk_visible_stroke_runs_with_gaps(
+                    segments,
+                    interval.shaft.clone(),
+                    clip,
+                    &holes,
+                    gaps,
+                    None,
+                    0.,
+                    MAX_VISIBLE_DASHES,
+                    |_| {},
+                )
+            })
 }
 
 const AA: f32 = 0.65;
@@ -178,7 +265,20 @@ fn segment(mesh: &mut Mesh, [a, b]: [Edge; 2], [c, d]: [Edge; 2]) {
     feather(mesh, d, b);
 }
 
-// Include the exact boundary vertices so both the fill and AA share edges with the quads.
+fn arc_steps(angle: f32, outer_radius: f32, fringe: f32, pixels_per_point: f32) -> usize {
+    // Chord sagitta r * (1 - cos(theta / 2)) <= 0.09 physical pixels
+    // and at most a quarter of the fringe. Use asin for small angles.
+    let error = (0.09 / pixels_per_point).min(fringe * 0.25);
+    let step = 4.0 * (error / (2.0 * outer_radius)).clamp(0.0, 0.5).sqrt().asin();
+    let n = (angle.abs() / step).ceil().clamp(1.0, 256.0) as usize;
+    if angle.abs() == std::f32::consts::PI {
+        n.next_multiple_of(2)
+    } else {
+        n
+    }
+}
+
+// Share boundary vertices between the arc, quads and AA fringe.
 fn arc(
     mesh: &mut Mesh,
     stop: Stop,
@@ -189,7 +289,7 @@ fn arc(
 ) -> Option<()> {
     let [start, end] = ends;
     let direction = (mesh.vertices[start.core as usize].pos - stop.pos).normalized();
-    let steps = ribbon_outer_arc_steps(angle, stop.radius + fringe);
+    let steps = arc_steps(angle, stop.radius + fringe, fringe, stop.pixels_per_point);
     let mut prev = start;
     for i in 1..=steps {
         let next = if i == steps {
@@ -244,10 +344,18 @@ fn endpoint(
     Some(sides)
 }
 
-fn strip(mesh: &mut Mesh, run: &[Stop], cap: StrokeCap, halo: Option<crate::EdgeHalo>) {
+fn strip(
+    mesh: &mut Mesh,
+    run: &[Stop],
+    cap: StrokeCap,
+    halo: Option<crate::EdgeHalo>,
+    sections: &[jellyflow::RibbonSection],
+    points: &mut Vec<ViewPoint>,
+    radii: &mut Vec<f32>,
+) {
     let vertices = mesh.vertices.len();
     let indices = mesh.indices.len();
-    if try_strip(mesh, run, cap, halo).is_none() {
+    if try_strip(mesh, run, cap, halo, sections, points, radii).is_none() {
         mesh.vertices.truncate(vertices);
         mesh.indices.truncate(indices);
     }
@@ -263,6 +371,7 @@ fn support_section(
     t: f32,
 ) -> Option<[Edge; 2]> {
     let stop = Stop {
+        pixels_per_point: joint.pixels_per_point,
         pos: joint.pos.lerp(neighbor.pos, t),
         radius: egui::lerp(joint.radius..=neighbor.radius, t),
         color: blend(joint.color, neighbor.color, t),
@@ -278,6 +387,9 @@ fn try_strip(
     run: &[Stop],
     cap: StrokeCap,
     halo: Option<crate::EdgeHalo>,
+    sections: &[jellyflow::RibbonSection],
+    points: &mut Vec<ViewPoint>,
+    radii: &mut Vec<f32>,
 ) -> Option<()> {
     let fringe = halo.map_or(AA, |h| h.width_px);
     let layer = |mut stop: Stop| {
@@ -289,14 +401,55 @@ fn try_strip(
     let mut tangent = (run[1].pos - run[0].pos).normalized();
     let [b, a] = endpoint(mesh, layer(run[0]), -tangent, cap, fringe)?;
     let mut start = [a, b];
-    let groups = if run.len() > 2 {
-        let (points, radii): (Vec<_>, Vec<_>) =
-            run.iter().map(|s| (view_point(s.pos), s.radius)).unzip();
-        solve_ribbon_joins_with_fringe(&points, &radii, fringe)
+    let groups = if run.len() > 2 && sections.is_empty() {
+        points.clear();
+        radii.clear();
+        points.extend(run.iter().map(|s| view_point(s.pos)));
+        radii.extend(run.iter().map(|s| s.radius));
+        solve_ribbon_joins_with_fringe(points, radii, fringe)
     } else {
         Vec::new()
     };
     let mut joins = groups.into_iter();
+    // A fan has one inner anchor and multiple outer points at the same
+    // distance. Rebuild only its outer arc at the current display density.
+    let fans = sections
+        .chunk_by(|a, b| a.distance_px == b.distance_px)
+        .skip(1)
+        .take(run.len() - 2);
+    for (i, fan) in (1..).zip(fans) {
+        let stop = layer(run[i]);
+        let next = (run[i + 1].pos - stop.pos).normalized();
+        let turn = tangent.x * next.y - tangent.y * next.x;
+        let outer = usize::from(turn < 0.0);
+        let sign = if outer == 0 { 1.0 } else { -1.0 };
+        let inner = [fan[0].left, fan[0].right][outer];
+        let pos = pos2(inner.x, inner.y);
+        let anchor = Edge {
+            core: vertex(mesh, pos, stop.color)?,
+            fade: vertex(
+                mesh,
+                pos + (pos - stop.pos) * (fringe / stop.radius),
+                Color32::TRANSPARENT,
+            )?,
+        };
+        let mut end = [anchor; 2];
+        end[outer] = stop.edge(mesh, tangent.rot90() * sign, fringe)?;
+        segment(mesh, start, end);
+        start = end;
+        if fan.len() > 1 {
+            start[outer] = stop.edge(mesh, next.rot90() * sign, fringe)?;
+            arc(
+                mesh,
+                stop,
+                fringe,
+                anchor.core,
+                [end[outer], start[outer]],
+                (turn + 0.).atan2(tangent.dot(next)),
+            )?;
+        }
+        tangent = next;
+    }
     while let Some(join) = joins.next() {
         if join.bridge_to_next {
             let other = joins.next()?;
@@ -380,14 +533,23 @@ fn try_strip(
     Some(())
 }
 
-pub(super) fn trunk(a: Pos2, b: Pos2, stroke: Stroke) -> Shape {
+pub(super) fn trunk(a: Pos2, b: Pos2, stroke: Stroke, pixels_per_point: f32) -> Shape {
     let stops = [a, b].map(|pos| Stop {
         pos,
+        pixels_per_point,
         radius: stroke.width * 0.5,
         color: stroke.color,
     });
     let mut mesh = Mesh::default();
-    strip(&mut mesh, &stops, StrokeCap::Round, None);
+    strip(
+        &mut mesh,
+        &stops,
+        StrokeCap::Round,
+        None,
+        &[],
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
     Shape::mesh(mesh)
 }
 
@@ -408,9 +570,10 @@ impl Fork {
         }
     }
 
-    pub fn shape(self) -> Shape {
+    pub fn shape(self, pixels_per_point: f32) -> Shape {
         let stop = |pos| Stop {
             pos,
+            pixels_per_point,
             radius: self.stroke.width * 0.5,
             color: self.stroke.color,
         };
@@ -426,9 +589,14 @@ impl Fork {
                 &[stem, self.joint, arm].map(stop),
                 StrokeCap::Round,
                 None,
+                &[],
+                &mut Vec::new(),
+                &mut Vec::new(),
             ),
-            (None, &[a, b]) => return trunk(a, b, self.stroke),
-            (Some(end), []) | (None, &[end]) => return trunk(self.joint, end, self.stroke),
+            (None, &[a, b]) => return trunk(a, b, self.stroke, pixels_per_point),
+            (Some(end), []) | (None, &[end]) => {
+                return trunk(self.joint, end, self.stroke, pixels_per_point);
+            }
             _ => return Shape::Noop,
         }
         Shape::mesh(mesh)
@@ -476,6 +644,55 @@ mod tests {
     use egui::{pos2, vec2};
     use jellyflow::EdgeMarkerKind;
 
+    #[test]
+    fn different_textures_and_intervening_paths_end_batches() {
+        let mut shapes = Vec::new();
+        let mut square = Mesh::default();
+        square.add_colored_rect(
+            Rect::from_min_size(Pos2::ZERO, Vec2::splat(4.)),
+            Color32::BLUE,
+        );
+        for id in [1, 1, 2, 1] {
+            let mut mesh = square.clone();
+            mesh.texture_id = egui::TextureId::User(id);
+            append_mesh(&mut shapes, &mut mesh);
+        }
+        shapes.push(Shape::line_segment(
+            [Pos2::ZERO, pos2(2., 2.)],
+            Stroke::new(1., Color32::RED),
+        ));
+        square.texture_id = egui::TextureId::User(1);
+        append_mesh(&mut shapes, &mut square);
+        let [
+            Shape::Mesh(a),
+            Shape::Mesh(b),
+            Shape::Mesh(c),
+            Shape::LineSegment { .. },
+            Shape::Mesh(d),
+        ] = shapes.as_slice()
+        else {
+            panic!("invalid batch boundaries")
+        };
+        assert_eq!([a, b, c, d].map(|m| m.indices.len()), [12, 6, 6, 6]);
+        assert!([a, b, c, d].iter().all(|m| m.is_valid()));
+    }
+
+    #[test]
+    fn fan_density_tracks_physical_chord_error_and_fringe() {
+        let pi = std::f32::consts::PI;
+        assert!(arc_steps(pi, 1.5, AA, 1.) < 15);
+        assert!(arc_steps(pi, 120., AA, 3.) > arc_steps(pi, 120., AA, 1.));
+        for radius in [1., 6., 64., 192.] {
+            for ppp in [1., 1.25, 2., 4.] {
+                for fringe in [0.1, AA, 4.] {
+                    let steps = arc_steps(pi, radius, fringe, ppp) as f32;
+                    let error = radius * (1. - (pi / (2. * steps)).cos());
+                    assert!(error * ppp <= 0.0901 && error <= fringe * 0.25 + 0.0001);
+                }
+            }
+        }
+    }
+
     fn ink() -> Ink {
         Ink {
             style: EdgeStyle::default().with_cap(StrokeCap::Butt),
@@ -503,7 +720,11 @@ mod tests {
             clip,
             &segments,
             &super::super::tests::untrimmed(total),
+            &mut Scratch::default(),
             RibbonPaintStyle {
+                debug_knockouts: None,
+                gaps: &[],
+                pixels_per_point: 1.,
                 ink,
                 phase: 0.,
                 labels: &[],
@@ -536,7 +757,11 @@ mod tests {
                     EdgeMarkerKind::None
                 )
                 .unwrap(),
+                &mut Scratch::default(),
                 RibbonPaintStyle {
+                    debug_knockouts: None,
+                    gaps: &[],
+                    pixels_per_point: 1.,
                     ink: &ink,
                     phase: 3.,
                     labels: &[],
@@ -617,14 +842,22 @@ mod tests {
             ink.dash = Some((1., 1.));
             ink.halo = Some(crate::EdgeHalo::new(Color32::GOLD, width));
             let shapes = draw(&points, clip, &ink);
-            let [Shape::Mesh(glow), Shape::Mesh(stroke)] = shapes.as_slice() else {
+            let [Shape::Mesh(stroke)] = shapes.as_slice() else {
                 panic!()
             };
-            for mesh in [glow, stroke] {
-                assert!(mesh.is_valid() && mesh.vertices.len() < 30_000);
+            assert!(stroke.is_valid());
+            let split = stroke
+                .vertices
+                .iter()
+                .position(|v| v.color == Color32::BLUE)
+                .unwrap();
+            let (glow, shaft) = stroke.vertices.split_at(split);
+            assert!(glow.iter().any(|v| v.color == Color32::GOLD));
+            assert!(!shaft.iter().any(|v| v.color == Color32::GOLD));
+            for part in [glow, shaft] {
+                assert!(part.len() < 30_000);
                 assert!(
-                    mesh.vertices
-                        .iter()
+                    part.iter()
                         .all(|v| v.pos.is_finite() && clip.expand(150.).contains(v.pos))
                 );
             }

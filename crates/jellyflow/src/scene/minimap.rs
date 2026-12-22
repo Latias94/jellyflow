@@ -5,7 +5,7 @@ use crate::{
     ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportMetrics, ViewportTransform,
 };
 
-use super::edge_paint::reconnecting_edge;
+use super::reconnecting_edge;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -239,16 +239,79 @@ pub fn build_minimap_scene<S: GraphSource + ?Sized>(
     projection: MiniMapProjection,
     options: MiniMapOptions,
 ) -> MiniMapScene {
-    let metrics = ViewportMetrics::new(view.viewport, canvas_viewport_size, options.safe_insets);
     let mut scene = MiniMapScene {
-        viewport_rect: metrics
-            .effective_safe_view_rect()
-            .and_then(|rect| metrics.view_rect_to_canvas(rect))
-            .map_or_else(ViewRect::default, |rect| {
-                projection.canvas_rect_to_minimap(rect)
-            }),
-        ..MiniMapScene::default()
+        viewport_rect: lens(
+            view.viewport,
+            canvas_viewport_size,
+            projection,
+            options.safe_insets,
+        ),
+        ..Default::default()
     };
+    visit_world(
+        source,
+        view,
+        presentation,
+        options,
+        |id, rect, selected, container, emphasis| {
+            project_card(
+                &mut scene.containers,
+                &mut scene.nodes,
+                projection,
+                (id, rect, selected, container, emphasis),
+            );
+        },
+        |a, b| {
+            scene.edges.push((
+                projection.canvas_to_minimap(a),
+                projection.canvas_to_minimap(b),
+            ))
+        },
+    );
+    scene
+}
+
+fn lens(
+    viewport: ViewportTransform,
+    size: ViewSize,
+    projection: MiniMapProjection,
+    insets: ViewInsets,
+) -> ViewRect {
+    let metrics = ViewportMetrics::new(viewport, size, insets);
+    metrics
+        .effective_safe_view_rect()
+        .and_then(|r| metrics.view_rect_to_canvas(r))
+        .map_or_else(ViewRect::default, |r| projection.canvas_rect_to_minimap(r))
+}
+
+fn project_card(
+    containers: &mut Vec<MiniMapNodeRect>,
+    nodes: &mut Vec<MiniMapNodeRect>,
+    projection: MiniMapProjection,
+    (node, rect, selected, is_container, emphasis): (NodeId, CanvasRect, bool, bool, NodeEmphasis),
+) {
+    let item = MiniMapNodeRect {
+        node,
+        rect: projection.canvas_rect_to_minimap(rect),
+        selected,
+        is_container,
+        emphasis,
+    };
+    if is_container {
+        containers.push(item)
+    } else {
+        nodes.push(item)
+    }
+}
+
+fn visit_world<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    presentation: &InteractionPresentation,
+    options: MiniMapOptions,
+    mut card: impl FnMut(NodeId, CanvasRect, bool, bool, NodeEmphasis),
+    mut edge_line: impl FnMut(CanvasPoint, CanvasPoint),
+) {
     let emphasis_reach = view.cached_emphasis(source);
     for &id in &view.draw_order {
         if !view.is_node_effectively_visible(id) {
@@ -261,28 +324,23 @@ pub fn build_minimap_scene<S: GraphSource + ?Sized>(
             continue;
         };
         let is_container = node.z_index < 0 || node.is_container;
-        let item = MiniMapNodeRect {
-            node: id,
-            rect: projection.canvas_rect_to_minimap(rect),
-            selected: view.selection.nodes.contains(&id),
+        card(
+            id,
+            rect,
+            view.selection.nodes.contains(&id),
             is_container,
-            emphasis: emphasis_reach
+            emphasis_reach
                 .as_ref()
                 .map_or(NodeEmphasis::Normal, |r| r.node_emphasis(id)),
-        };
-        if is_container {
-            scene.containers.push(item);
-        } else {
-            scene.nodes.push(item);
-        }
+        );
     }
 
     if options.show_edges {
         let hidden = reconnecting_edge(presentation);
-        let max_edges = options.max_edges.unwrap_or(usize::MAX);
+        let mut remaining = options.max_edges.unwrap_or(usize::MAX);
         if view.derived_route().is_some() {
             for &id in view.draw_order() {
-                if scene.edges.len() >= max_edges {
+                if remaining == 0 {
                     break;
                 }
                 if presentation
@@ -299,16 +357,14 @@ pub fn build_minimap_scene<S: GraphSource + ?Sized>(
                         .effective_node_rect(id, presentation)
                         .and_then(CanvasRect::center)
                 {
-                    scene.edges.push((
-                        projection.canvas_to_minimap(a),
-                        projection.canvas_to_minimap(b),
-                    ));
+                    edge_line(a, b);
+                    remaining -= 1;
                 }
             }
         }
         source.for_each_edge(&mut |edge| {
             if view.suppresses(edge.kind)
-                || scene.edges.len() >= max_edges
+                || remaining == 0
                 || edge.hidden
                 || Some(edge.id) == hidden
             {
@@ -330,12 +386,94 @@ pub fn build_minimap_scene<S: GraphSource + ?Sized>(
                 return;
             };
             if let (Some(start), Some(end)) = (src_rect.center(), dst_rect.center()) {
-                scene.edges.push((
-                    projection.canvas_to_minimap(start),
-                    projection.canvas_to_minimap(end),
-                ));
+                edge_line(start, end);
+                remaining -= 1;
             }
         });
     }
-    scene
+}
+
+impl crate::CanvasEngine {
+    /// Project a synchronized scene using the supplied frame projection (including
+    /// frozen drag projections). A cache hit borrows the arrays and updates only the lens.
+    pub fn build_minimap_scene_cached<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        presentation: &InteractionPresentation,
+        canvas_viewport_size: ViewSize,
+        projection: MiniMapProjection,
+        options: MiniMapOptions,
+    ) -> &MiniMapScene {
+        use crate::engine::{MiniMapCache, MiniMapKey, MiniMapWorld};
+        let view = self.view();
+        let revisions = view.revisions();
+        let key = MiniMapKey {
+            document: source.document_key(),
+            geometry: revisions.geometry,
+            selection: revisions.selection,
+            chrome: revisions.chrome,
+            show_edges: options.show_edges,
+            max_edges: options.max_edges,
+            reconnecting: reconnecting_edge(presentation),
+            detached_branch: presentation.branch_reconnect.map(|p| p.0),
+        };
+        let viewport = view.viewport();
+        let motion = view.live_node_overrides(presentation);
+        if self
+            .minimap_cache
+            .as_ref()
+            .is_none_or(|c| c.key != key || c.motion != motion)
+        {
+            let mut world = MiniMapWorld::default();
+            visit_world(
+                source,
+                view,
+                presentation,
+                options,
+                |id, rect, selected, container, emphasis| {
+                    world.cards.push((id, rect, selected, container, emphasis))
+                },
+                |a, b| world.edges.push((a, b)),
+            );
+            let mut cache = Box::new(MiniMapCache {
+                key,
+                motion,
+                world,
+                projection,
+                scene: MiniMapScene::default(),
+            });
+            cache.project(projection);
+            self.minimap_cache = Some(cache);
+        }
+        let cache = self.minimap_cache.as_mut().expect("initialized above");
+        if cache.projection != projection {
+            cache.project(projection);
+        }
+        cache.scene.viewport_rect = lens(
+            viewport,
+            canvas_viewport_size,
+            projection,
+            options.safe_insets,
+        );
+        &cache.scene
+    }
+}
+
+impl crate::engine::MiniMapCache {
+    fn project(&mut self, projection: MiniMapProjection) {
+        self.projection = projection;
+        let scene = &mut self.scene;
+        scene.containers.clear();
+        scene.nodes.clear();
+        scene.edges.clear();
+        for &card in &self.world.cards {
+            project_card(&mut scene.containers, &mut scene.nodes, projection, card);
+        }
+        scene.edges.extend(self.world.edges.iter().map(|&(a, b)| {
+            (
+                projection.canvas_to_minimap(a),
+                projection.canvas_to_minimap(b),
+            )
+        }));
+    }
 }

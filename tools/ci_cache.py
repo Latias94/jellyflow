@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import sys
 
-CACHE_SCHEMA = "jf-v6"
+CACHE_SCHEMA = "jf-v7"
 
 # All workspace and standalone Cargo manifests (used for cache-key hashing and target discovery).
 ALL_MANIFESTS: tuple[str, ...] = (
@@ -40,12 +40,25 @@ STANDALONE_ROOT_MANIFESTS: tuple[str | None, ...] = (
     "examples/gpui-minimal/Cargo.toml",
 )
 
-# Lockfiles and manifests that govern dependency resolution per cache slot.
+# Lockfiles and manifests that govern dependency resolution per disjoint cache slot.
 SLOT_INPUTS: dict[str, tuple[str, ...]] = {
-    "native": (
-        *ALL_MANIFESTS,
+    "workspace": (
+        "Cargo.toml",
         "Cargo.lock",
+        "crates/jellyflow/Cargo.toml",
+        "crates/jellyflow-layout/Cargo.toml",
+        "crates/jellyflow-mindmap/Cargo.toml",
+        "crates/jellyflow-gpui/Cargo.toml",
+        "crates/jellyflow-egui/Cargo.toml",
+    ),
+    "gpui-kit": (
+        "Cargo.toml",
+        "crates/jellyflow/Cargo.toml",
+        "crates/jellyflow-gpui-kit/Cargo.toml",
         "crates/jellyflow-gpui-kit/Cargo.lock",
+    ),
+    "examples": (
+        *ALL_MANIFESTS,
         "examples/study-canvas/Cargo.lock",
         "examples/shader-graph/Cargo.lock",
         "examples/egui-studio/Cargo.lock",

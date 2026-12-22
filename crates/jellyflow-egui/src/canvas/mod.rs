@@ -19,9 +19,8 @@ use jellyflow::{
     LayoutPositionSource, LayoutSnapshot, NodeId, NodeLayoutItem, NodeLod, NodeMeasurement,
     OverlayId, PortMeasurement, RevealOptions, RevealOutcome, RevealPlan, RevealRestore,
     RevealTarget, ToolMode, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportBookmark,
-    ViewportMetrics, ViewportSettleAction, ViewportSettleTracker, ViewportSettled,
-    ViewportTransform, ViewportTransition, WireDrop, build_minimap_scene,
-    resolve_minimap_panel_rect,
+    ViewportMetrics, ViewportSettleAction, ViewportSettled, ViewportTransform, ViewportTransition,
+    WireDrop, resolve_minimap_panel_rect,
 };
 use rustc_hash::FxHashMap;
 
@@ -200,12 +199,14 @@ pub struct FlowCanvasState {
     edge_action: Option<(EdgeId, Rect)>,
     // Preserve the exact Duration supplied to the public const getter.
     settle_delay: Duration,
-    settle: ViewportSettleTracker,
-    viewport_settle_deadline: Option<f64>,
+    viewport_settle_deadline: Option<(u64, f64)>,
+    queued_settle: Option<(Option<DocumentKey>, ViewportSettled)>,
+    debug_overlay: jellyflow::DebugOverlayOptions,
 }
 
 #[derive(Clone, Copy)]
 struct RenderedFrame {
+    animated: bool,
     frame_nr: u64,
     pass_nr: u64,
     viewport_id: egui::ViewportId,
@@ -245,7 +246,8 @@ impl FlowCanvasState {
             settle_delay: Duration::from_millis(
                 (DEFAULT_VIEWPORT_SETTLE_DELAY_SECS * 1000.).round() as u64,
             ),
-            settle: ViewportSettleTracker::default(),
+            queued_settle: None,
+            debug_overlay: jellyflow::DebugOverlayOptions::Off,
             viewport_settle_deadline: None,
         }
     }
@@ -359,7 +361,7 @@ impl FlowCanvasState {
     }
 
     pub fn set_emphasis_mode(&mut self, mode: EmphasisMode) -> bool {
-        self.engine.set_emphasis_mode(mode)
+        self.programmatic_change(|state| state.engine.set_emphasis_mode(mode))
     }
 
     #[must_use]
@@ -439,10 +441,80 @@ impl FlowCanvasState {
         self.input.active_external_drag()
     }
 
+    /// Change motion defaults without resetting the document or selection.
+    pub fn set_motion_profile(&mut self, motion: jellyflow::MotionProfile) {
+        self.sync_reduce_motion();
+        if self.engine.profile().motion == motion {
+            return;
+        }
+        let was_visual = self.engine.needs_visual_frame();
+        let effects = self.engine.set_motion_profile_with_effects(motion);
+        self.queue_camera_effects(effects);
+        self.wake_for_motion(was_visual, true);
+    }
+
+    /// Reconcile a remote change and return its effects to the host.
+    pub fn sync_remote_receipt<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        receipt: &jellyflow::ChangeReceipt,
+    ) -> jellyflow::CanvasEffects {
+        self.sync_reduce_motion();
+        let was_visual = self.engine.needs_visual_frame();
+        let effects = self.engine.sync_remote_receipt(source, receipt);
+        self.remote_effects(was_visual, effects)
+    }
+
+    /// Reconcile a remote change, animating moves outside the active gesture.
+    pub fn sync_remote_receipt_animated<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        receipt: &jellyflow::ChangeReceipt,
+    ) -> jellyflow::CanvasEffects {
+        self.sync_reduce_motion();
+        let was_visual = self.engine.needs_visual_frame();
+        let effects = self.engine.sync_remote_receipt_animated(source, receipt);
+        self.remote_effects(was_visual, effects)
+    }
+
+    fn remote_effects(
+        &mut self,
+        was_visual: bool,
+        effects: jellyflow::CanvasEffects,
+    ) -> jellyflow::CanvasEffects {
+        if effects.capture == jellyflow::PointerCaptureEffect::Release {
+            self.input.reset_after_gesture_cancel();
+        }
+        self.wake_for_motion(was_visual, effects.redraw || effects.needs_visual_frame);
+        effects
+    }
+
+    /// Toggle non-interactive diagnostics on the canvas.
+    pub fn set_debug_overlay(&mut self, overlay: jellyflow::DebugOverlayOptions) {
+        if self.debug_overlay != overlay {
+            self.debug_overlay = overlay;
+            self.wake_focused_canvas();
+        }
+    }
+
+    #[must_use]
+    pub const fn debug_overlay(&self) -> jellyflow::DebugOverlayOptions {
+        self.debug_overlay
+    }
+
+    #[must_use]
+    pub fn diagnostics(&self) -> jellyflow::CanvasDiagnostics {
+        self.engine.diagnostics()
+    }
+
     /// Replace the interaction profile and rebuild transient geometry on the next frame.
     pub fn reset_profile_preserving_view(&mut self, profile: CanvasProfile) {
         self.input.reset_after_gesture_cancel();
         self.engine.reset_profile_preserving_view(profile);
+        self.engine
+            .set_viewport_settle_delay_secs(self.settle_delay.as_secs_f32());
+        self.viewport_settle_deadline = None;
+        self.queued_settle = None;
         self.drain_engine_events();
         self.sync_reduce_motion();
     }
@@ -541,6 +613,16 @@ impl FlowCanvasState {
     pub fn set_safe_insets(&mut self, insets: ViewInsets) {
         let was_ticking = self.engine.needs_tick();
         if self.engine.set_safe_insets(insets) && !was_ticking && self.engine.needs_tick() {
+            self.wake_focused_canvas();
+        }
+    }
+
+    fn wake_for_motion(&mut self, was_visual: bool, redraw: bool) {
+        let started = !was_visual && self.engine.needs_visual_frame();
+        if started {
+            self.input.clear_timebase();
+        }
+        if started || redraw {
             self.wake_focused_canvas();
         }
     }
@@ -719,9 +801,10 @@ impl FlowCanvasState {
 
     pub fn select_node<S: GraphSource + ?Sized>(&mut self, source: &S, node: Option<NodeId>) {
         self.engine.sync(source);
+        let was_visual = self.engine.needs_visual_frame();
         let before = self.engine.view().selection().clone();
         self.engine.select_node(source, node);
-        let _ = self.queue_selection_change(before);
+        let _ = self.queue_selection_change(before, was_visual);
     }
 
     pub fn select_nodes<S: GraphSource + ?Sized>(
@@ -730,6 +813,7 @@ impl FlowCanvasState {
         nodes: impl IntoIterator<Item = NodeId>,
     ) -> bool {
         self.engine.sync(source);
+        let was_visual = self.engine.needs_visual_frame();
         let before = self.engine.view().selection().clone();
         let mut selection = jellyflow::Selection::default();
         selection.nodes.extend(
@@ -738,14 +822,15 @@ impl FlowCanvasState {
                 .filter(|&node| self.engine.view().is_node_effectively_visible(node)),
         );
         self.engine.set_selection(source, selection);
-        self.queue_selection_change(before)
+        self.queue_selection_change(before, was_visual)
     }
 
     pub fn clear_selection<S: GraphSource + ?Sized>(&mut self, source: &S) -> bool {
         self.select_nodes(source, [])
     }
 
-    fn queue_selection_change(&mut self, before: jellyflow::Selection) -> bool {
+    fn queue_selection_change(&mut self, before: jellyflow::Selection, was_visual: bool) -> bool {
+        self.wake_for_motion(was_visual, false);
         let selection = self.engine.view().selection().clone();
         if before == selection {
             return false;
