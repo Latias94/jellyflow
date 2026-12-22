@@ -28,10 +28,10 @@ env:
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
-  preflight:
-    name: release-preflight
+  preflight-meta:
+    name: release-preflight (meta & wasm)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     outputs:
       version: ${{ steps.version.outputs.version }}
 
@@ -62,9 +62,8 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy,rustfmt
+          components: rustfmt
           targets: wasm32-unknown-unknown
-      - uses: taiki-e/install-action@nextest
 
       - name: Verify formatting across all manifests
         run: |
@@ -75,14 +74,14 @@ jobs:
           cargo fmt --manifest-path examples/egui-studio/Cargo.toml --check
           cargo fmt --manifest-path examples/gpui-minimal/Cargo.toml --check
 
-      - name: Setup Linux system dependencies and lld
-        uses: ./.github/actions/setup-linux-deps
+      - name: Verify dependency, SPDX, license, version & GPUI isolation boundaries
+        run: python3 tools/check_boundaries.py
 
-      - name: Compute 4-tier native cache keys
+      - name: Compute 4-tier wasm cache keys
         id: cache_keys
-        run: python3 tools/ci_cache.py keys --slot native --github-output "$GITHUB_OUTPUT"
+        run: python3 tools/ci_cache.py keys --slot wasm --github-output "$GITHUB_OUTPUT"
 
-      - name: Restore tiered native cache
+      - name: Restore tiered wasm cache
         uses: actions/cache/restore@v5
         with:
           path: |
@@ -93,29 +92,8 @@ jobs:
           key: ${{ steps.cache_keys.outputs.key }}
           restore-keys: ${{ steps.cache_keys.outputs.restore_keys }}
 
-      - name: Verify dependency, SPDX, license, version & GPUI isolation boundaries
-        run: python3 tools/check_boundaries.py
-
-      - name: Run release test suite
+      - name: Verify WebAssembly builds
         run: |
-          cargo nextest run --profile ci --workspace --all-features --locked --cargo-quiet
-          cargo nextest run --profile ci --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked --cargo-quiet
-          cargo nextest run --profile ci --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked --cargo-quiet
-          cargo nextest run --profile ci -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --no-default-features --locked --cargo-quiet
-
-      - name: Run doctests and strict rustdoc
-        run: |
-          cargo test --workspace --doc --all-features --locked
-          cargo test --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --doc --locked
-          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
-          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-deps --locked
-
-      - name: Run strict clippy and WebAssembly builds
-        run: |
-          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-          cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings
-          cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
-          cargo clippy -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --all-targets --no-default-features --locked -- -D warnings
           cargo check -p jellyflow --target wasm32-unknown-unknown --no-default-features --locked
           cargo check -p jellyflow --target wasm32-unknown-unknown --features json --locked
           cargo check -p jellyflow-layout --target wasm32-unknown-unknown --locked
@@ -126,6 +104,112 @@ jobs:
           cargo check -p jellyflow-egui --target wasm32-unknown-unknown --locked
           cargo check --manifest-path examples/egui-studio/Cargo.toml --target wasm32-unknown-unknown --lib --locked
 
+  preflight-workspace:
+    name: release-preflight (workspace & dry-run)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@nextest
+      - uses: ./.github/actions/setup-linux-deps
+
+      - name: Compute 4-tier workspace cache keys
+        id: cache_keys
+        run: python3 tools/ci_cache.py keys --slot workspace --github-output "$GITHUB_OUTPUT"
+
+      - name: Restore tiered workspace cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.cache_keys.outputs.key }}
+          restore-keys: ${{ steps.cache_keys.outputs.restore_keys }}
+
+      - name: Run workspace & headless tests, doctests, rustdoc, clippy, and bench check
+        run: |
+          cargo nextest run --profile ci --workspace --all-features --locked --cargo-quiet
+          cargo nextest run --profile ci -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --no-default-features --locked --cargo-quiet
+          cargo test --workspace --doc --all-features --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo clippy -p jellyflow -p jellyflow-layout -p jellyflow-mindmap --all-targets --no-default-features --locked -- -D warnings
+          cargo bench -p jellyflow --no-run --locked
+
+      - name: Verify crate packaging and publish dry-run
+        run: python3 tools/publish_workspace.py --dry-run
+
+  preflight-gpui-kit:
+    name: release-preflight (gpui-kit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@nextest
+      - uses: ./.github/actions/setup-linux-deps
+
+      - name: Compute 4-tier gpui-kit cache keys
+        id: cache_keys
+        run: python3 tools/ci_cache.py keys --slot gpui-kit --github-output "$GITHUB_OUTPUT"
+
+      - name: Restore tiered gpui-kit cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.cache_keys.outputs.key }}
+          restore-keys: ${{ steps.cache_keys.outputs.restore_keys }}
+
+      - name: Run GPUI Kit tests, doctests, rustdoc, and clippy
+        run: |
+          cargo nextest run --profile ci --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-pre --locked --cargo-quiet
+          cargo nextest run --profile ci --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-default-features --features gpui-fast --locked --cargo-quiet
+          cargo test --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --doc --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --no-deps --locked
+          cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-pre --locked -- -D warnings
+          cargo clippy --manifest-path crates/jellyflow-gpui-kit/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
+
+  preflight-examples:
+    name: release-preflight (examples)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@nextest
+      - uses: ./.github/actions/setup-linux-deps
+
+      - name: Compute 4-tier examples cache keys
+        id: cache_keys
+        run: python3 tools/ci_cache.py keys --slot examples --github-output "$GITHUB_OUTPUT"
+
+      - name: Restore tiered examples cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.cache_keys.outputs.key }}
+          restore-keys: ${{ steps.cache_keys.outputs.restore_keys }}
+
       - name: Verify showcase examples clippy & tests
         run: |
           cargo clippy --manifest-path examples/study-canvas/Cargo.toml --all-targets --locked -- -D warnings
@@ -135,16 +219,13 @@ jobs:
           cargo clippy --manifest-path examples/shader-graph/Cargo.toml --all-targets --no-default-features --features gpui-fast --locked -- -D warnings
           cargo nextest run --config-file .config/nextest.toml --profile ci --manifest-path examples/shader-graph/Cargo.toml --locked --cargo-quiet
           cargo clippy --manifest-path examples/egui-studio/Cargo.toml --all-targets --locked -- -D warnings
-          cargo nextest run --profile ci --manifest-path examples/egui-studio/Cargo.toml --locked --cargo-quiet
+          cargo nextest run --config-file .config/nextest.toml --profile ci --manifest-path examples/egui-studio/Cargo.toml --locked --cargo-quiet
           cargo clippy --manifest-path examples/gpui-minimal/Cargo.toml --all-targets --locked -- -D warnings
           cargo nextest run --config-file .config/nextest.toml --profile ci --manifest-path examples/gpui-minimal/Cargo.toml --locked --cargo-quiet
 
-      - name: Verify crate packaging and publish dry-run
-        run: python3 tools/publish_workspace.py --dry-run
-
   publish:
     name: publish-crates
-    needs: preflight
+    needs: [preflight-meta, preflight-workspace, preflight-gpui-kit, preflight-examples]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: crates.io
@@ -159,11 +240,11 @@ jobs:
       - name: Setup Linux system dependencies and lld
         uses: ./.github/actions/setup-linux-deps
 
-      - name: Compute 4-tier native cache keys
+      - name: Compute 4-tier workspace cache keys
         id: cache_keys
-        run: python3 tools/ci_cache.py keys --slot native --github-output "$GITHUB_OUTPUT"
+        run: python3 tools/ci_cache.py keys --slot workspace --github-output "$GITHUB_OUTPUT"
 
-      - name: Restore tiered native cache
+      - name: Restore tiered workspace cache
         uses: actions/cache/restore@v5
         with:
           path: |
@@ -209,7 +290,7 @@ jobs:
 
   github-release:
     name: create-github-release
-    needs: [preflight, publish]
+    needs: [preflight-meta, publish]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -221,7 +302,7 @@ jobs:
 
       - name: Extract release notes from CHANGELOG.md
         env:
-          VERSION: ${{ needs.preflight.outputs.version }}
+          VERSION: ${{ needs.preflight-meta.outputs.version }}
         run: |
           python3 tools/release_changelog.py \
             --extract \

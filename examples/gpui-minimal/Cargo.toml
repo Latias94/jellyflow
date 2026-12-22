@@ -19,13 +19,13 @@ jellyflow-gpui = { path = "../../crates/jellyflow-gpui" }
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 
 [profile.dev]
-opt-level = 1
+opt-level = 0
 debug = 1
 codegen-units = 16
 incremental = true
 
 [profile.dev.package."*"]
-opt-level = 2
+opt-level = 0
 debug = 0
 
 [profile.dev.build-override]
