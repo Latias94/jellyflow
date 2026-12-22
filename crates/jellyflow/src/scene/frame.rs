@@ -149,6 +149,8 @@ pub struct FramePlan {
     pub drop_preview_opacity: f32,
     pub exiting_nodes: Vec<super::ExitingNodeItem>,
     pub exiting_edges: Vec<super::ExitingEdgeItem>,
+    pub offscreen_indicators: Vec<super::OffscreenIndicatorItem>,
+    pub keyboard_focus_visible: bool,
 }
 
 impl FramePlan {
@@ -433,6 +435,7 @@ impl CanvasView {
             &layout.visible_edges,
             viewport_rect(options.viewport_size).to_canvas_rect(self.viewport),
             options.edge_lod_policy,
+            options.edge_crossings,
         );
         let handles = connect_handles(self, source, policy, profile, &layout, &presentation);
         let active_connect_handle = active_connect_handle(profile, layout.viewport, &presentation);
@@ -490,6 +493,13 @@ impl CanvasView {
                 .filter(|rect| rect.intersects(viewport_rect(options.viewport_size)))
                 .map(|rect| (id, rect))
         });
+        let metrics = crate::ViewportMetrics::new(
+            self.viewport,
+            layout.viewport_size,
+            profile.camera.safe_insets,
+        );
+        let offscreen_indicators =
+            self.offscreen_indicators(&presentation, metrics, profile.scene.offscreen_indicators);
         FramePlan {
             drop_preview_opacity: f32::from(presentation.drop_preview.is_some()),
             exiting_nodes: Vec::new(),
@@ -518,6 +528,8 @@ impl CanvasView {
             hovered_edge_midpoint: layout.hovered_edge_midpoint,
             minimap_projection,
             hit_plan,
+            offscreen_indicators,
+            keyboard_focus_visible: false,
         }
     }
 
@@ -634,4 +646,100 @@ pub fn resolve_minimap_panel_rect(
     }
     let rect = ViewRect::new(origin, size);
     rect.is_positive_finite().then_some(rect)
+}
+
+impl CanvasView {
+    fn offscreen_indicators(
+        &self,
+        presentation: &InteractionPresentation,
+        metrics: crate::ViewportMetrics,
+        policy: crate::OffscreenIndicatorPolicy,
+    ) -> Vec<super::OffscreenIndicatorItem> {
+        let crate::OffscreenIndicatorPolicy::Active {
+            max_indicators,
+            cluster_distance_px,
+            selected_only,
+        } = policy
+        else {
+            return Vec::new();
+        };
+        let Some(safe) = metrics
+            .effective_safe_view_rect()
+            .filter(|_| max_indicators > 0)
+        else {
+            return Vec::new();
+        };
+        let Some(center) = safe.center() else {
+            return Vec::new();
+        };
+        let half_width = (safe.size.width * 0.5 - 14.0).max(0.0);
+        let half_height = (safe.size.height * 0.5 - 14.0).max(0.0);
+        let mut clusters: Vec<(super::OffscreenIndicatorItem, f32)> = Vec::new();
+        for &id in self.draw_order() {
+            let selected = self.selection.nodes.contains(&id);
+            if selected_only && !selected {
+                continue;
+            }
+            let Some(rect) = self
+                .effective_node_rect(id, presentation)
+                .and_then(|r| metrics.canvas_rect_to_view(r))
+            else {
+                continue;
+            };
+            if safe.intersects(rect) {
+                continue;
+            }
+            let Some(point) = rect.center() else {
+                continue;
+            };
+            let (dx, dy) = (point.x - center.x, point.y - center.y);
+            let distance = dx.hypot(dy);
+            if distance == 0.0 || !distance.is_finite() {
+                continue;
+            }
+            let direction = ViewPoint::new(dx / distance, dy / distance);
+            let reach = |half: f32, axis: f32| {
+                if axis == 0.0 {
+                    f32::INFINITY
+                } else {
+                    half / axis.abs()
+                }
+            };
+            let t = reach(half_width, direction.x).min(reach(half_height, direction.y));
+            let screen_pos = ViewPoint::new(center.x + t * direction.x, center.y + t * direction.y);
+            let mut item = super::OffscreenIndicatorItem {
+                screen_pos,
+                direction,
+                count: 1,
+                includes_selected: selected,
+                representative: id,
+            };
+            if let Some((current, nearest)) = clusters.iter_mut().find(|(c, _)| {
+                (c.screen_pos.x - screen_pos.x).hypot(c.screen_pos.y - screen_pos.y)
+                    <= cluster_distance_px.max(0.0)
+            }) {
+                if (selected && !current.includes_selected)
+                    || (selected == current.includes_selected
+                        && (distance, id) < (*nearest, current.representative))
+                {
+                    item.count += current.count;
+                    *current = item;
+                    *nearest = distance;
+                } else {
+                    current.count += 1;
+                }
+            } else {
+                clusters.push((item, distance));
+            }
+        }
+        clusters.sort_unstable_by_key(|(item, _)| {
+            (
+                !item.includes_selected,
+                std::cmp::Reverse(item.count),
+                item.representative,
+            )
+        });
+        clusters.truncate(max_indicators);
+        clusters.into_iter().map(|(item, _)| item).collect()
+    }
 }

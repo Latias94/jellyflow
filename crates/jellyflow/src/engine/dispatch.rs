@@ -111,6 +111,13 @@ impl CanvasEngine {
             }
             _ => None,
         };
+        let focus_before = self.keyboard_focus_visible;
+        if matches!(
+            input,
+            CanvasInput::PointerDown(_) | CanvasInput::FocusLost | CanvasInput::WindowBlur
+        ) {
+            self.keyboard_focus_visible = false;
+        }
         let keyboard = matches!(input, CanvasInput::Key(_));
         let selection_before = matches!(
             input,
@@ -190,6 +197,7 @@ impl CanvasEngine {
             CanvasInput::Tick { dt_secs } => self.tick(target, dt_secs),
             CanvasInput::Wheel(_) | CanvasInput::Pinch(_) => CanvasEffects::default(),
         };
+        effects.redraw |= focus_before != self.keyboard_focus_visible;
         if refresh && self.controller.has_drop_preview() {
             self.refresh_drop_preview(target);
         }
@@ -817,6 +825,21 @@ impl CanvasEngine {
             _ => {}
         }
 
+        let navigation = matches!(
+            action,
+            CanvasKeyAction::NavigateParent
+                | CanvasKeyAction::NavigateFirstChild
+                | CanvasKeyAction::NavigatePrevSibling
+                | CanvasKeyAction::NavigateNextSibling
+                | CanvasKeyAction::NavigateSpatial { .. }
+                | CanvasKeyAction::FocusNext { .. }
+                | CanvasKeyAction::NavigateUpstream
+                | CanvasKeyAction::NavigateDownstream
+                | CanvasKeyAction::CycleLineagePeer { .. }
+        );
+        if navigation || action == CanvasKeyAction::SelectAll {
+            self.keyboard_focus_visible = true;
+        }
         // Match the single ordered selection target used by on_key.
         let candidate = self
             .view
@@ -848,6 +871,29 @@ impl CanvasEngine {
         let mut effects = self
             .controller
             .on_key(target, &mut self.view, action, &policy);
+        if navigation
+            && self.profile().bindings.auto_reveal_keyboard_selection
+            && effects
+                .events
+                .iter()
+                .any(|e| matches!(e, CanvasEvent::SelectionChanged { .. }))
+            && let Some(&id) = self.view.selection.nodes.first()
+            && self.view.is_node_effectively_visible(id)
+            && let Some(rect) = self.view.node_rect(target, id)
+            && !self.is_rect_in_safe_viewport(rect, self.viewport_size)
+            && let Some(plan) = self.plan_reveal(
+                target,
+                crate::RevealTarget::Node(id),
+                self.viewport_size,
+                crate::RevealOptions::default().with_allow_unfold(false),
+            )
+        {
+            let reveal = self.apply_reveal(target, &plan, Some(self.effective_motion().camera));
+            self.keyboard_reveal = self.animator.target().map(|destination| (id, destination));
+            effects.events.extend(reveal.events);
+            effects.redraw |= reveal.redraw;
+            effects.needs_tick |= reveal.needs_tick;
+        }
         if let Some((id, was_collapsed, descendants)) = candidate
             && was_collapsed != self.view.is_collapsed(id)
         {

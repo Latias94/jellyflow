@@ -1,5 +1,6 @@
 //! Framework-neutral two-phase scene planning, split at the adapter's geometry flush.
 
+mod a11y;
 mod chrome;
 mod edge_paint;
 mod frame;
@@ -48,3 +49,6 @@ impl std::ops::Deref for FramePlan {
 fn viewport_rect(size: ViewSize) -> ViewRect {
     ViewRect::new(ViewPoint::default(), size)
 }
+
+pub use a11y::{format_canvas_a11y_label, format_node_a11y_label, format_selection_announcement};
+pub use items::{EdgeCrossingGap, OffscreenIndicatorItem};

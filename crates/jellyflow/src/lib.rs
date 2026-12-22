@@ -164,3 +164,9 @@ pub use viewport::{
 
 /// Canvas-space displacement for each successive graph clipboard paste.
 pub const DEFAULT_PASTE_OFFSET: CanvasPoint = CanvasPoint::new(24.0, 24.0);
+
+pub use input::ArrowKeyMode;
+pub use profile::{EdgeCrossingPolicy, OffscreenIndicatorPolicy, SideAnchorFanOutPolicy};
+pub use scene::{EdgeCrossingGap, OffscreenIndicatorItem};
+pub use scene::{format_canvas_a11y_label, format_node_a11y_label, format_selection_announcement};
+pub use stroke::{resolve_crossing_arc_gaps, walk_visible_stroke_runs_with_gaps};

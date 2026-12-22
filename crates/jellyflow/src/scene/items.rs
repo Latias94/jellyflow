@@ -237,6 +237,7 @@ pub struct EdgePaintItem {
     pub path: EdgePathRef,
     pub hover_progress: f32,
     pub emphasis_dim: f32,
+    pub crossing_gaps: Vec<EdgeCrossingGap>,
 }
 
 impl EdgePaintItem {
@@ -340,6 +341,7 @@ pub struct ExitingNodeItem {
     pub branch_depth: u16,
     pub root_branch: Option<NodeId>,
 }
+
 /// An owned canvas-space path that never participates in hit testing.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -351,4 +353,33 @@ pub struct ExitingEdgeItem {
     pub opacity: f32,
     pub branch_depth: u16,
     pub root_branch: Option<NodeId>,
+}
+
+/// A screen-space interruption centered on the lower route's normalized arc length.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct EdgeCrossingGap {
+    pub center_canvas: CanvasPoint,
+    pub arc_fraction: f32,
+    pub width_px: f32,
+}
+impl EdgeCrossingGap {
+    #[must_use]
+    pub const fn new(center_canvas: CanvasPoint, arc_fraction: f32, width_px: f32) -> Self {
+        Self {
+            center_canvas,
+            arc_fraction,
+            width_px,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct OffscreenIndicatorItem {
+    pub screen_pos: ViewPoint,
+    pub direction: ViewPoint,
+    pub count: usize,
+    pub includes_selected: bool,
+    pub representative: NodeId,
 }

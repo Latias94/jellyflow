@@ -401,6 +401,8 @@ pub struct CanvasView {
     pub(crate) draw_order: Vec<NodeId>,
     default_node_size: CanvasSize,
     parallel_edge_spacing: f32,
+    fan_out: routes::FanOut,
+    lineage: Option<selection::LineageCursor>,
     nodes: FxHashMap<NodeId, InternalNode>,
     resting_roots: FxHashMap<NodeId, BTreeMap<NodeId, CanvasPoint>>,
     view_layout_overrides: BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
@@ -482,6 +484,8 @@ impl CanvasView {
             draw_order: Vec::new(),
             default_node_size: DEFAULT_FALLBACK_NODE_SIZE,
             parallel_edge_spacing: crate::routing::DEFAULT_PARALLEL_EDGE_SPACING,
+            fan_out: Default::default(),
+            lineage: None,
             nodes: FxHashMap::default(),
             resting_roots: FxHashMap::default(),
             view_layout_overrides: BTreeMap::new(),
@@ -595,6 +599,7 @@ impl CanvasView {
     }
 
     pub fn selection_mut(&mut self) -> &mut Selection {
+        self.lineage = None;
         self.clear_drop_labels();
         self.advance_selection();
         &mut self.selection
@@ -929,6 +934,7 @@ impl CanvasView {
     }
 
     pub(crate) fn advance_selection(&mut self) {
+        self.prune_lineage();
         self.revisions.selection = self.revisions.selection.wrapping_add(1);
         self.scene_rev = self.scene_rev.wrapping_add(1);
     }

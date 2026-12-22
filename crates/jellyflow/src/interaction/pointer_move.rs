@@ -22,7 +22,7 @@ use super::snap::{
 use super::{
     AlignmentAxis, AlignmentGuide, CanvasController, CanvasEvent, ChangeOrigin, ChildDropZoneMode,
     ConnectPhase, DragSubject, DropIntent, DropMergeMode, GestureHits, InteractionMode, NodeDrag,
-    ResizeHandle, ResizeState, edge_effectively_visible,
+    ResizeState, edge_effectively_visible,
 };
 
 impl CanvasController {
@@ -768,7 +768,7 @@ impl ResizeState {
         canvas_pos: CanvasPoint,
         mut settings: crate::profile::GestureSettings,
     ) {
-        let CanvasPoint { mut x, mut y } = canvas_pos - self.start_canvas;
+        let CanvasPoint { x, y } = canvas_pos - self.start_canvas;
         if (!self.handle.moves_horizontal() || x == 0.0)
             && (!self.handle.moves_vertical() || y == 0.0)
         {
@@ -779,50 +779,42 @@ impl ResizeState {
             self.fitted_containers.clear();
             return;
         }
-        if sample.modifiers.shift && self.handle.moves_horizontal() && self.handle.moves_vertical()
-        {
-            let size = self.initial_rect.size;
-            let aspect = size.width / size.height;
-            let sx = if matches!(
-                self.handle,
-                ResizeHandle::TopRight | ResizeHandle::BottomRight
-            ) {
-                1.0
-            } else {
-                -1.0
-            };
-            let sy = if matches!(
-                self.handle,
-                ResizeHandle::BottomLeft | ResizeHandle::BottomRight
-            ) {
-                1.0
-            } else {
-                -1.0
-            };
-            if (x / size.width).abs() >= (y / size.height).abs() {
-                y = x * sx * sy / aspect;
-            } else {
-                x = y * sx * sy * aspect;
-            }
-        }
-        if sample.modifiers.shift || sample.modifiers.alt {
-            settings.alignment_snap_px = None;
-        }
         if sample.modifiers.alt {
+            settings.alignment_snap_px = None;
             settings.grid_snap = None;
         }
-        let (rect, pos, guides) = snap_resize_rect_with_config(
-            settings,
-            source,
-            view,
-            sample.viewport_size,
-            self.node,
-            self.initial_rect,
-            self.initial_origin,
-            self.handle,
-            x,
-            y,
-        );
+        let (rect, pos, guides) = if sample.modifiers.shift {
+            let mut resize = super::snap::UniformResize::new(
+                self.initial_rect,
+                self.handle,
+                CanvasPoint::new(x, y),
+                settings,
+            );
+            let extent = source
+                .node(self.node)
+                .and_then(|node| super::snap::resize_extent(source, view, &node, None));
+            resize.constrain(self.initial_rect, self.initial_sizing, extent);
+            let (anchor, scale) = resize.scale();
+            let rect = super::snap::scaled_rect(self.initial_rect, anchor, scale);
+            (
+                rect,
+                super::container_fit::position_in_rect(rect, self.initial_origin),
+                Vec::new(),
+            )
+        } else {
+            snap_resize_rect_with_config(
+                settings,
+                source,
+                view,
+                sample.viewport_size,
+                self.node,
+                self.initial_rect,
+                self.initial_origin,
+                self.handle,
+                x,
+                y,
+            )
+        };
         if !rect.is_positive_finite() || !pos.is_finite() {
             return;
         }
@@ -832,8 +824,7 @@ impl ResizeState {
         } else {
             pos
         };
-        self.current_sizing =
-            compute_resized_sizing(self.initial_sizing, self.handle, self.initial_rect, rect);
+        self.current_sizing = compute_resized_sizing(self.initial_sizing, self.initial_rect, rect);
         self.guides = guides;
         self.fitted_containers = if rect == self.initial_rect {
             BTreeMap::new()

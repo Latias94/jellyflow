@@ -301,6 +301,8 @@ pub struct CanvasEngine {
     minimap_override: Option<Option<ViewRect>>,
     minimap_padding_px: f32,
     pub(crate) minimap_cache: Option<Box<MiniMapCache>>,
+    keyboard_focus_visible: bool,
+    keyboard_reveal: Option<(NodeId, crate::ViewportTransform)>,
 }
 
 impl Default for CanvasEngine {
@@ -323,6 +325,7 @@ impl CanvasEngine {
             .constrain(view.viewport)
             .unwrap_or(view.viewport);
         view.set_parallel_edge_spacing(profile.scene.parallel_edge_spacing);
+        view.set_side_anchor_fan_out(profile.scene.side_anchor_fan_out);
         view.set_min_node_hit_size(profile.scene.min_node_hit_size_px);
         view.set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
         view.set_collapsed_container_sizing(profile.scene.collapsed_container_sizing);
@@ -384,6 +387,8 @@ impl CanvasEngine {
             minimap_override: None,
             minimap_padding_px: 8.0,
             minimap_cache: None,
+            keyboard_focus_visible: false,
+            keyboard_reveal: None,
         };
         engine.configure_motion();
         engine
@@ -413,6 +418,7 @@ impl CanvasEngine {
             );
             self.view
                 .set_parallel_edge_spacing(scene.parallel_edge_spacing);
+            self.view.set_side_anchor_fan_out(scene.side_anchor_fan_out);
             self.view
                 .set_min_measured_port_hit_size(scene.min_measured_port_hit_size_px);
             self.view
@@ -547,6 +553,8 @@ impl CanvasEngine {
         );
         self.view
             .set_parallel_edge_spacing(profile.scene.parallel_edge_spacing);
+        self.view
+            .set_side_anchor_fan_out(profile.scene.side_anchor_fan_out);
         self.view
             .set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
         self.view
@@ -970,6 +978,15 @@ impl CanvasEngine {
     }
 
     fn prune_transients<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        // Only cancel a flight we started for a keyboard target that disappeared.
+        if let Some((node, destination)) = self.keyboard_reveal {
+            if self.animator.target() != Some(destination) {
+                self.keyboard_reveal = None;
+            } else if !self.view.is_node_effectively_visible(node) {
+                self.animator.cancel();
+                self.keyboard_reveal = None;
+            }
+        }
         self.layout_animator.prune_missing(source);
         self.preview_animator.prune_missing(source);
         self.controller.prune_hover(source, &self.view);
@@ -1226,15 +1243,29 @@ impl CanvasEngine {
         effects
     }
 
+    /// Whether the host should show a keyboard focus ring for the current selection.
+    #[must_use]
+    pub const fn keyboard_focus_visible(&self) -> bool {
+        self.keyboard_focus_visible
+    }
+
     pub fn set_selection<S: GraphSource + ?Sized>(&mut self, source: &S, selection: Selection) {
         self.sync(source);
         if self.view.selection == selection {
             return;
         }
         self.hit_stamp = None;
+        let scene = self.view.scene_rev();
         *self.view.selection_mut() = selection;
         self.view.prune_structural_selection();
         self.refresh_emphasis(source);
+        // A selection-only update changes text ownership under a stationary pointer.
+        // Preserve the host's hit only if it was current before the change.
+        if let Some(surface) = &mut self.text_surface
+            && surface.scene == scene
+        {
+            surface.scene = self.view.scene_rev();
+        }
         self.invalidate_frame();
     }
 

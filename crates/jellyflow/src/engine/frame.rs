@@ -168,6 +168,7 @@ impl CanvasEngine {
         let mut frame =
             self.view
                 .complete_frame(source, &source.policy(), &profile, mount, reuse, minimap);
+        frame.keyboard_focus_visible = self.keyboard_focus_visible;
         frame.hit_plan.frame_rev = frame.frame_rev;
         frame
             .hit_plan

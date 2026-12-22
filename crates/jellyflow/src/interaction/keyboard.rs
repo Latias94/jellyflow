@@ -18,6 +18,23 @@ use super::{
 };
 
 impl CanvasController {
+    fn focus_node(&self, view: &mut CanvasView, target: Option<crate::NodeId>) -> CanvasEffects {
+        let Some(next) = target else {
+            return self.idle_output();
+        };
+        view.selection.select_node(next, SelectionMode::Replace);
+        view.bring_to_front(next);
+        CanvasEffects {
+            events: vec![CanvasEvent::SelectionChanged {
+                selection: view.selection.clone(),
+                origin: ChangeOrigin::User,
+            }],
+            cursor: self.cursor_hint(),
+            redraw: true,
+            ..CanvasEffects::default()
+        }
+    }
+
     /// Handles semantic keyboard actions including topological mindmap navigation, fold, and focus.
     pub fn on_key<S: GraphSource + ?Sized>(
         &mut self,
@@ -256,40 +273,27 @@ impl CanvasController {
                             view.focus_directional_node(source, policy, dir.0, dir.1)
                         }
                     });
-                if let Some(next) = target
-                    && source
-                        .node(next)
-                        .is_some_and(|n| policy.node_selectable(&n))
-                {
-                    view.selection.select_node(next, SelectionMode::Replace);
-                    view.bring_to_front(next);
-                    return CanvasEffects {
-                        events: vec![CanvasEvent::SelectionChanged {
-                            selection: view.selection.clone(),
-                            origin: ChangeOrigin::User,
-                        }],
-                        cursor: self.cursor_hint(),
-                        redraw: true,
-                        ..CanvasEffects::default()
-                    };
-                }
-                self.idle_output()
+                self.focus_node(view, target)
             }
             CanvasKeyAction::FocusNext { reverse } => {
-                if let Some(next) = view.focus_next_node(source, policy, reverse) {
-                    view.selection.select_node(next, SelectionMode::Replace);
-                    view.bring_to_front(next);
-                    return CanvasEffects {
-                        events: vec![CanvasEvent::SelectionChanged {
-                            selection: view.selection.clone(),
-                            origin: ChangeOrigin::User,
-                        }],
-                        cursor: self.cursor_hint(),
-                        redraw: true,
-                        ..CanvasEffects::default()
-                    };
-                }
-                self.idle_output()
+                let target = view.focus_next_node(source, policy, reverse);
+                self.focus_node(view, target)
+            }
+            CanvasKeyAction::NavigateSpatial { dx, dy } => {
+                let target = view.focus_directional_node(source, policy, dx.into(), dy.into());
+                self.focus_node(view, target)
+            }
+            CanvasKeyAction::NavigateUpstream | CanvasKeyAction::NavigateDownstream => {
+                let target = view.navigate_lineage(
+                    source,
+                    policy,
+                    action == CanvasKeyAction::NavigateUpstream,
+                );
+                self.focus_node(view, target)
+            }
+            CanvasKeyAction::CycleLineagePeer { reverse } => {
+                let target = view.cycle_lineage(source, policy, reverse);
+                self.focus_node(view, target)
             }
             CanvasKeyAction::ToggleCollapse => {
                 let Some(&current) = view.selection.nodes.iter().next() else {
