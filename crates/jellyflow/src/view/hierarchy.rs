@@ -168,6 +168,16 @@ impl CanvasView {
         source: &S,
         updates: impl IntoIterator<Item = (NodeId, Option<bool>)>,
     ) -> bool {
+        self.set_combined_fold_overrides(source, updates, [])
+    }
+
+    /// Stage both axes before pruning selection or projecting routes through folded nodes.
+    pub(crate) fn set_combined_fold_overrides<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        updates: impl IntoIterator<Item = (NodeId, Option<bool>)>,
+        containers: impl IntoIterator<Item = (NodeId, Option<bool>)>,
+    ) -> bool {
         self.sync_if_cold_or_stale(source);
         let mut roots = FxHashSet::default();
         for (node, collapsed) in updates {
@@ -188,6 +198,10 @@ impl CanvasView {
                 roots.insert(node);
             }
         }
+        if self.stage_container_folds(containers) {
+            self.recompute_visibility_and_folds(source);
+            return true;
+        }
         if roots.is_empty() {
             return false;
         }
@@ -204,6 +218,35 @@ impl CanvasView {
             self.recompute_visibility_and_folds(source);
         }
         true
+    }
+
+    /// Walk below existing folds so increasing the depth also opens hidden ancestors.
+    pub(crate) fn folds_to_depth(&self, max_depth: usize) -> Vec<(NodeId, Option<bool>)> {
+        let roots = self
+            .focus_root
+            .as_ref()
+            .map_or_else(|| self.branch_children(None), std::slice::from_ref);
+        let mut stack: Vec<_> = roots
+            .iter()
+            .chain(&self.outline_cycle_roots)
+            .copied()
+            .filter(|&id| self.is_node_effectively_visible(id))
+            .rev()
+            .map(|id| (id, 0))
+            .collect();
+        let mut visited = FxHashSet::default();
+        let mut updates = Vec::new();
+        while let Some((id, depth)) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let mut children = self.hierarchy_children(id).peekable();
+            if children.peek().is_some() {
+                updates.push((id, Some(depth >= max_depth)));
+                stack.extend(children.rev().map(|&child| (child, depth + 1)));
+            }
+        }
+        updates
     }
 
     /// Toggles `node`'s view-local collapse state without touching document Undo history.

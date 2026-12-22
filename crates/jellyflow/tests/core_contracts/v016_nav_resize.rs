@@ -421,13 +421,14 @@ fn indicators_use_inset_border_cluster_and_prioritize_selected() {
     assert_eq!(items[1].count, 3);
     assert!(items[0].includes_selected);
     assert_eq!(items[0].representative, far);
-    assert_eq!(items[0].screen_pos, ViewPoint::new(766., 300.));
+    assert_eq!(items[0].screen_pos, ViewPoint::new(759., 300.));
     assert_eq!(items[0].direction, ViewPoint::new(1., 0.));
     for selected_only in [false, true] {
         scene.offscreen_indicators = OffscreenIndicatorPolicy::Active {
             max_indicators: 1,
             cluster_distance_px: 48.,
             selected_only,
+            include_containers: false,
         };
         engine.set_scene_settings(scene);
         let items = frame(&mut engine, &store).offscreen_indicators;

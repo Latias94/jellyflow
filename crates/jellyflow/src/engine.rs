@@ -1553,8 +1553,16 @@ impl CanvasEngine {
 
     pub fn set_selection<S: GraphSource + ?Sized>(&mut self, source: &S, selection: Selection) {
         self.sync(source);
+        self.replace_selection(source, selection);
+    }
+
+    fn replace_selection<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        selection: Selection,
+    ) -> bool {
         if self.view.selection == selection {
-            return;
+            return false;
         }
         self.hit_stamp = None;
         let scene = self.view.scene_rev();
@@ -1569,6 +1577,81 @@ impl CanvasEngine {
             surface.scene = self.view.scene_rev();
         }
         self.invalidate_frame();
+        true
+    }
+
+    /// Replace selection with all visible, selectable nodes, including those off screen.
+    pub fn select_all<S: GraphSource + ?Sized>(&mut self, source: &S) -> CanvasEffects {
+        self.sync(source);
+        let selection = self.selectable_nodes(source, self.view.draw_order().iter().copied());
+        self.apply_node_selection(source, selection)
+    }
+
+    /// Select a branch root and its visible, selectable descendants.
+    pub fn select_subtree<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        root: NodeId,
+    ) -> CanvasEffects {
+        self.sync(source);
+        let nodes = std::iter::once(root).chain(self.view.descendants(root));
+        let selection = self.selectable_nodes(source, nodes);
+        self.apply_node_selection(source, selection)
+    }
+
+    /// Select visible, selectable members recursively, excluding the container itself.
+    pub fn select_container_members<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        container: NodeId,
+    ) -> CanvasEffects {
+        self.sync(source);
+        let selection = if source.node(container).is_some_and(|node| node.is_container) {
+            self.selectable_nodes(source, self.view.container_descendants(container))
+        } else {
+            Selection::default()
+        };
+        self.apply_node_selection(source, selection)
+    }
+
+    fn selectable_nodes<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        nodes: impl IntoIterator<Item = NodeId>,
+    ) -> Selection {
+        let policy = source.policy();
+        Selection {
+            nodes: nodes
+                .into_iter()
+                .filter(|&id| {
+                    self.view.is_node_effectively_visible(id)
+                        && source
+                            .node(id)
+                            .is_some_and(|node| policy.node_selectable(&node))
+                })
+                .collect(),
+            ..Selection::default()
+        }
+    }
+
+    fn apply_node_selection<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        selection: Selection,
+    ) -> CanvasEffects {
+        let mut effects = CanvasEffects::default();
+        if self.replace_selection(source, selection) {
+            self.report_programmatic_selection(&mut effects);
+        }
+        self.finish_effects(effects)
+    }
+
+    fn report_programmatic_selection(&self, effects: &mut CanvasEffects) {
+        effects.redraw = true;
+        effects.events.push(crate::CanvasEvent::SelectionChanged {
+            selection: self.view.selection.clone(),
+            origin: crate::ChangeOrigin::Programmatic,
+        });
     }
 
     #[must_use]
@@ -1970,16 +2053,21 @@ impl CanvasEngine {
             return false;
         }
         self.sync(source);
-        let mut active = false;
-        for (&id, &from) in before.positions() {
-            if let Some(to) = self.view.view_resting_pos(id) {
-                active |= self.layout_animator.animate_node(id, from, to);
-            }
-        }
+        let active = self.animate_synced_positions(before.positions());
         if active {
             self.layout_generation = self.layout_generation.wrapping_add(1);
         }
         self.invalidate_frame();
+        active
+    }
+
+    fn animate_synced_positions(&mut self, positions: &FxHashMap<NodeId, CanvasPoint>) -> bool {
+        let mut active = false;
+        for (&id, &from) in positions {
+            if let Some(to) = self.view.view_resting_pos(id) {
+                active |= self.layout_animator.animate_node(id, from, to);
+            }
+        }
         active
     }
 
@@ -1994,7 +2082,18 @@ impl CanvasEngine {
         {
             return false;
         }
-        let mut active = self.animate_layout_from(before, source);
+        self.sync(source);
+        let active = self.animate_synced_rects(before, source);
+        self.invalidate_frame();
+        active
+    }
+
+    fn animate_synced_rects<S: GraphSource + ?Sized>(
+        &mut self,
+        before: &LayoutSnapshot,
+        source: &S,
+    ) -> bool {
+        let mut active = self.animate_synced_positions(&before.positions);
         for (&id, &from) in &before.sizes {
             if let Some(to) = self.view.node_rect(source, id).map(|rect| rect.size) {
                 active |= if before.collapsed_containers.contains(&id)
@@ -2014,7 +2113,6 @@ impl CanvasEngine {
         if active {
             self.layout_generation = self.layout_generation.wrapping_add(1);
         }
-        self.invalidate_frame();
         active
     }
 }

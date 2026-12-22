@@ -233,11 +233,133 @@ pub fn quantize_zoom_levels(zoom: f32, levels: &[f32]) -> f32 {
         .unwrap_or(zoom)
 }
 
+/// Relative position within the usable viewport, measured from its top left.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ViewportAnchor {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Default for ViewportAnchor {
+    fn default() -> Self {
+        Self::CENTER
+    }
+}
+
+impl ViewportAnchor {
+    pub const CENTER: Self = Self { x: 0.5, y: 0.5 };
+    pub const LEFT_THIRD: Self = Self { x: 0.25, y: 0.5 };
+    pub const TOP_THIRD: Self = Self { x: 0.5, y: 0.33 };
+
+    #[must_use]
+    pub fn new(x: f32, y: f32) -> Self {
+        let factor = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.5
+            }
+        };
+        Self {
+            x: factor(x),
+            y: factor(y),
+        }
+    }
+
+    #[must_use]
+    pub fn resolve_in(self, rect: ViewRect) -> Option<ViewPoint> {
+        if !rect.is_positive_finite() {
+            return None;
+        }
+        let Self { x, y } = Self::new(self.x, self.y);
+        Some(ViewPoint::new(
+            rect.origin.x + rect.size.width * x,
+            rect.origin.y + rect.size.height * y,
+        ))
+    }
+}
+
+/// Options for framing one node. Unspecified zoom and insets inherit camera settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct FocusOptions {
+    pub min_zoom: Option<f32>,
+    pub viewport_anchor: ViewportAnchor,
+    pub insets: Option<ViewInsets>,
+    pub allow_unfold: bool,
+    pub allow_exit_focus_root: bool,
+    pub select: bool,
+    pub transition: Option<ViewportTransition>,
+}
+
+impl Default for FocusOptions {
+    fn default() -> Self {
+        Self {
+            min_zoom: None,
+            viewport_anchor: ViewportAnchor::CENTER,
+            insets: None,
+            allow_unfold: true,
+            allow_exit_focus_root: true,
+            select: false,
+            transition: None,
+        }
+    }
+}
+
+impl FocusOptions {
+    #[must_use]
+    pub fn with_min_zoom(mut self, min_zoom: impl Into<Option<f32>>) -> Self {
+        self.min_zoom = min_zoom.into();
+        self
+    }
+
+    #[must_use]
+    pub const fn with_viewport_anchor(mut self, viewport_anchor: ViewportAnchor) -> Self {
+        self.viewport_anchor = viewport_anchor;
+        self
+    }
+
+    #[must_use]
+    pub fn with_insets(mut self, insets: impl Into<Option<ViewInsets>>) -> Self {
+        self.insets = insets.into();
+        self
+    }
+
+    #[must_use]
+    pub const fn with_allow_unfold(mut self, allow_unfold: bool) -> Self {
+        self.allow_unfold = allow_unfold;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_allow_exit_focus_root(mut self, allow_exit_focus_root: bool) -> Self {
+        self.allow_exit_focus_root = allow_exit_focus_root;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_select(mut self, select: bool) -> Self {
+        self.select = select;
+        self
+    }
+
+    #[must_use]
+    pub fn with_transition(mut self, transition: impl Into<Option<ViewportTransition>>) -> Self {
+        self.transition = transition.into();
+        self
+    }
+}
+
 /// Geometry to bring into the visible part of a canvas.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum RevealTarget {
     Node(NodeId),
+    /// The root and visible branch descendants. Depth zero includes only the root.
+    BranchSubtree {
+        root: NodeId,
+        max_depth: Option<usize>,
+    },
     CanvasRect(CanvasRect),
     NodeSubRect {
         node: NodeId,
@@ -267,6 +389,8 @@ pub enum RevealGeometrySource {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct RevealOptions {
+    /// Place the target center at this anchor within the chosen unoccluded area.
+    pub viewport_anchor: Option<ViewportAnchor>,
     pub geometry_source: RevealGeometrySource,
     pub margin_px: f32,
     pub insets: Option<ViewInsets>,
@@ -280,6 +404,7 @@ pub struct RevealOptions {
 impl Default for RevealOptions {
     fn default() -> Self {
         Self {
+            viewport_anchor: None,
             geometry_source: RevealGeometrySource::Resting,
             margin_px: 24.0,
             insets: None,
@@ -293,6 +418,12 @@ impl Default for RevealOptions {
 }
 
 impl RevealOptions {
+    #[must_use]
+    pub const fn with_viewport_anchor(mut self, anchor: ViewportAnchor) -> Self {
+        self.viewport_anchor = Some(anchor);
+        self
+    }
+
     #[must_use]
     pub const fn with_geometry_source(mut self, source: RevealGeometrySource) -> Self {
         self.geometry_source = source;
@@ -435,7 +566,7 @@ pub struct RevealPlan {
     pub(crate) zoom_range: crate::ZoomRange,
     pub(crate) safe_insets: Option<ViewInsets>,
     pub(crate) layout_generation: u64,
-    pub(crate) live_target: Option<(NodeId, CanvasRect)>,
+    pub(crate) live_targets: Vec<(NodeId, CanvasRect)>,
     pub(crate) start_viewport: ViewportTransform,
     pub moved: bool,
     pub oversized: bool,
@@ -1120,6 +1251,15 @@ impl ViewportTransition {
     pub const fn curve(self) -> CameraCurve {
         self.curve
     }
+
+    fn pan_carry_secs(self) -> f64 {
+        match self.curve {
+            CameraCurve::Spring { response_secs, .. } => {
+                f64::from(response_secs.clamp(0.01, 5.0)) / std::f64::consts::TAU
+            }
+            CameraCurve::EaseOutCubic => f64::from(self.duration_secs.clamp(0.01, 5.0)) / 3.0,
+        }
+    }
 }
 
 /// Exponential decay of the screen velocity after a pan release.
@@ -1127,6 +1267,9 @@ impl ViewportTransition {
 #[non_exhaustive]
 pub struct PanInertia {
     pub decay_rate: f32,
+    /// Minimum release speed after capping, bounded below by the stop speed.
+    pub launch_speed_px_per_sec: f32,
+    /// Termination speed for a flick already in progress.
     pub stop_speed_px_per_sec: f32,
     pub max_speed_px_per_sec: f32,
 }
@@ -1135,6 +1278,7 @@ impl Default for PanInertia {
     fn default() -> Self {
         Self {
             decay_rate: 8.5,
+            launch_speed_px_per_sec: 180.0,
             stop_speed_px_per_sec: 12.0,
             max_speed_px_per_sec: 3200.0,
         }
@@ -1143,9 +1287,34 @@ impl Default for PanInertia {
 
 impl PanInertia {
     #[must_use]
+    pub const fn with_launch_speed(mut self, px_per_sec: f32) -> Self {
+        self.launch_speed_px_per_sec = px_per_sec;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_stop_speed(mut self, px_per_sec: f32) -> Self {
+        self.stop_speed_px_per_sec = px_per_sec;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_max_speed(mut self, px_per_sec: f32) -> Self {
+        self.max_speed_px_per_sec = px_per_sec;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_decay_rate(mut self, decay_rate: f32) -> Self {
+        self.decay_rate = decay_rate;
+        self
+    }
+
+    #[must_use]
     pub fn crisp() -> Self {
         Self {
             decay_rate: 11.0,
+            launch_speed_px_per_sec: 200.0,
             ..Self::default()
         }
     }
@@ -1154,6 +1323,7 @@ impl PanInertia {
     pub fn smooth() -> Self {
         Self {
             decay_rate: 6.5,
+            launch_speed_px_per_sec: 140.0,
             ..Self::default()
         }
     }
@@ -1246,8 +1416,28 @@ impl Flight {
             let a = f64::from(screen);
             let start = a / z0 - f64::from(from);
             let end = a / z1 - f64::from(to);
-            let (offset, speed) =
-                response.sample(start - end, -pan_speed - a / z0 * incoming.log_zoom);
+            let distance = start - end;
+            let velocity = -pan_speed - a / z0 * incoming.log_zoom;
+            // Capping the destination alone would let the inherited slope overshoot it.
+            // Shorten the pan response on constrained axes while preserving the initial slope.
+            let (offset, speed) = if self.is_wheel_smooth
+                && incoming.log_zoom == 0.0
+                && pan_speed != 0.0
+                && distance / pan_speed < self.transition.pan_carry_secs()
+            {
+                let time = distance / pan_speed;
+                if time <= 0.0 {
+                    (0.0, 0.0)
+                } else if spring {
+                    let decay = (-self.elapsed / time).exp();
+                    (distance * decay, velocity * decay)
+                } else {
+                    let r = (1.0 - self.elapsed / (3.0 * time)).max(0.0);
+                    (distance * r.powi(3), velocity * r * r)
+                }
+            } else {
+                response.sample(distance, velocity)
+            };
             (
                 (a / zoom - (end + offset)) as f32,
                 offset,
@@ -1325,6 +1515,33 @@ impl ViewportAnimator {
         self.flight()
             .filter(|flight| flight.is_wheel_smooth)
             .map(|flight| flight.target)
+    }
+
+    /// Forward displacement that brakes the incoming pan at the new response rate.
+    pub(crate) fn active_pan_carry(
+        &self,
+        current: ViewportTransform,
+        transition: ViewportTransition,
+    ) -> Option<CanvasPoint> {
+        let motion = self.motion?;
+        let velocity = motion.velocity()?;
+        let dt = transition.pan_carry_secs();
+        let carry = match motion {
+            ViewportMotion::Coast { inertia, .. } => {
+                let dt = dt.min(f64::from(inertia.decay_rate).recip());
+                CanvasPoint::new((velocity.x * dt) as f32, (velocity.y * dt) as f32)
+            }
+            ViewportMotion::EaseOut { flight, .. } | ViewportMotion::Spring { flight, .. } => {
+                let axis = |speed: f64, remaining: f32| {
+                    ((speed * dt) as f32).clamp(remaining.min(0.0), remaining.max(0.0))
+                };
+                CanvasPoint::new(
+                    axis(velocity.x, flight.target.pan.x - current.pan.x),
+                    axis(velocity.y, flight.target.pan.y - current.pan.y),
+                )
+            }
+        };
+        carry.is_finite().then_some(carry)
     }
 
     pub(crate) fn mark_wheel_smoothing(&mut self) {
@@ -1459,6 +1676,9 @@ impl ViewportAnimator {
         let current = constrain_viewport(from, constraints)?;
         let velocity = velocity_px_per_sec;
         let speed = velocity.x.hypot(velocity.y);
+        let launch_floor = inertia
+            .launch_speed_px_per_sec
+            .max(inertia.stop_speed_px_per_sec);
         if [
             speed,
             inertia.decay_rate,
@@ -1467,7 +1687,9 @@ impl ViewportAnimator {
         ]
         .into_iter()
         .all(|v| v.is_finite() && v > 0.0)
-            && speed.min(inertia.max_speed_px_per_sec) >= inertia.stop_speed_px_per_sec
+            && inertia.launch_speed_px_per_sec.is_finite()
+            && inertia.launch_speed_px_per_sec >= 0.0
+            && speed.min(inertia.max_speed_px_per_sec) >= launch_floor
         {
             let scale = f64::from((inertia.max_speed_px_per_sec / speed).min(1.0))
                 / f64::from(current.zoom);

@@ -155,12 +155,12 @@ pub use view::{
     Selection, SelectionMode, SubgraphReach, SyncKind, ViewRevisions, ViewState,
 };
 pub use viewport::{
-    CameraCurve, PanInertia, RevealGeometrySource, RevealOptions, RevealOutcome, RevealPlan,
-    RevealRestore, RevealReturnStack, RevealTarget, RevealZoomPolicy, TranslateExtent,
-    ViewportAnimator, ViewportBookmark, ViewportConstraints, ViewportHistory, ViewportMetrics,
-    ViewportTransform, ViewportTransition, ZoomRange, constrain_viewport, fit_viewport,
-    fit_viewport_avoiding_panel, fit_viewport_with_insets, pan_viewport, quantize_zoom_levels,
-    quantize_zoom_step, reveal_delta, zoom_viewport,
+    CameraCurve, FocusOptions, PanInertia, RevealGeometrySource, RevealOptions, RevealOutcome,
+    RevealPlan, RevealRestore, RevealReturnStack, RevealTarget, RevealZoomPolicy, TranslateExtent,
+    ViewportAnchor, ViewportAnimator, ViewportBookmark, ViewportConstraints, ViewportHistory,
+    ViewportMetrics, ViewportTransform, ViewportTransition, ZoomRange, constrain_viewport,
+    fit_viewport, fit_viewport_avoiding_panel, fit_viewport_with_insets, pan_viewport,
+    quantize_zoom_levels, quantize_zoom_step, reveal_delta, zoom_viewport,
 };
 pub use viewport::{
     DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, ViewportMotionKind, ViewportSettleAction,

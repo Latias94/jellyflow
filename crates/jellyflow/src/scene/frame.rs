@@ -520,13 +520,7 @@ impl CanvasView {
                 .filter(|rect| rect.intersects(viewport_rect(options.viewport_size)))
                 .map(|rect| (id, rect))
         });
-        let metrics = crate::ViewportMetrics::new(
-            self.viewport,
-            layout.viewport_size,
-            profile.camera.safe_insets,
-        );
-        let offscreen_indicators =
-            self.offscreen_indicators(&presentation, metrics, profile.scene.offscreen_indicators);
+        let offscreen_indicators = hit_plan.offscreen_indicators().to_vec();
         FramePlan {
             drop_preview_opacity: f32::from(presentation.drop_preview.is_some()),
             exiting_nodes: Vec::new(),
@@ -677,8 +671,9 @@ pub fn resolve_minimap_panel_rect(
 }
 
 impl CanvasView {
-    fn offscreen_indicators(
+    pub(super) fn offscreen_indicators<S: GraphSource + ?Sized>(
         &self,
+        source: &S,
         presentation: &InteractionPresentation,
         metrics: crate::ViewportMetrics,
         policy: crate::OffscreenIndicatorPolicy,
@@ -687,6 +682,7 @@ impl CanvasView {
             max_indicators,
             cluster_distance_px,
             selected_only,
+            include_containers,
         } = policy
         else {
             return Vec::new();
@@ -703,18 +699,33 @@ impl CanvasView {
         let half_width = (safe.size.width * 0.5 - 14.0).max(0.0);
         let half_height = (safe.size.height * 0.5 - 14.0).max(0.0);
         let mut candidates = Vec::new();
+        let mut obstacles = Vec::new();
+        let edge_band = indicator_size(self.draw_order().len().max(1)).width + 2.0;
         for &id in self.draw_order() {
-            let selected = self.selection.nodes.contains(&id);
-            if selected_only && !selected {
-                continue;
-            }
             let Some(rect) = self
                 .effective_node_rect(id, presentation)
                 .and_then(|r| metrics.canvas_rect_to_view(r))
             else {
                 continue;
             };
+            let Some(node) = source.node(id) else {
+                continue;
+            };
+            let collapsed = self.is_container_collapsed(id);
+            let backdrop = node.is_container && !collapsed;
             if safe.intersects(rect) {
+                if (collapsed || (!backdrop && node.z_index >= 0))
+                    && (rect.left() <= safe.left() + edge_band
+                        || rect.right() >= safe.right() - edge_band
+                        || rect.top() <= safe.top() + edge_band
+                        || rect.bottom() >= safe.bottom() - edge_band)
+                {
+                    obstacles.push(rect);
+                }
+                continue;
+            }
+            let selected = self.selection.nodes.contains(&id);
+            if (selected_only && !selected) || (!include_containers && backdrop) {
                 continue;
             }
             let Some(point) = rect.center() else {
@@ -736,6 +747,7 @@ impl CanvasView {
             let t = reach(half_width, direction.x).min(reach(half_height, direction.y));
             let screen_pos = ViewPoint::new(center.x + t * direction.x, center.y + t * direction.y);
             let item = super::OffscreenIndicatorItem {
+                screen_rect: ViewRect::default(),
                 screen_pos,
                 direction,
                 count: 1,
@@ -744,8 +756,7 @@ impl CanvasView {
             };
             candidates.push((item, distance));
         }
-        // Choose representatives in priority order. Their positions never move,
-        // so joining a cluster cannot violate the spacing of earlier clusters.
+        // Keep the projected positions fixed during clustering. Lay out only the final pills.
         candidates.sort_unstable_by(|(a, da), (b, db)| {
             b.includes_selected
                 .cmp(&a.includes_selected)
@@ -771,6 +782,69 @@ impl CanvasView {
             )
         });
         clusters.truncate(max_indicators);
+        for item in &mut clusters {
+            let size = indicator_size(item.count);
+            let pos = item.screen_pos;
+            let origin = ViewPoint::new(pos.x - size.width * 0.5, pos.y - size.height * 0.5);
+            let pill = safe.clamp_child(ViewRect::new(origin, size), 2.0);
+            let vertical =
+                item.direction.x.abs() * half_height >= item.direction.y.abs() * half_width;
+            item.screen_rect = place_indicator(safe, pill, vertical, &obstacles);
+            item.screen_pos = item.screen_rect.center().unwrap_or(pos);
+            obstacles.push(item.screen_rect);
+        }
         clusters
     }
+}
+
+fn indicator_size(count: usize) -> ViewSize {
+    let digits = count.ilog10() + 1;
+    ViewSize::new((digits as f32 * 7.5 + 30.0).max(38.0), 22.0)
+}
+
+fn place_indicator(
+    safe: ViewRect,
+    pill: ViewRect,
+    vertical: bool,
+    obstacles: &[ViewRect],
+) -> ViewRect {
+    let overlap = |candidate: ViewRect| -> f32 {
+        obstacles
+            .iter()
+            .filter_map(|&rect| candidate.intersect(rect))
+            .map(|rect| rect.size.width * rect.size.height)
+            .sum()
+    };
+    let mut best = pill;
+    let mut cost = (overlap(pill), 0.0);
+    if cost.0 == 0.0 {
+        return best;
+    }
+    // Along one edge, overlap is piecewise linear. Its minima occur at a boundary
+    // of the allowed interval or where the pill clears an obstacle.
+    for &rect in obstacles.iter().chain([&safe]) {
+        let starts = if vertical {
+            [rect.top() - pill.size.height, rect.bottom()]
+        } else {
+            [rect.left() - pill.size.width, rect.right()]
+        };
+        for start in starts {
+            let mut candidate = pill;
+            if vertical {
+                candidate.origin.y = start;
+            } else {
+                candidate.origin.x = start;
+            }
+            let candidate = safe.clamp_child(candidate, 2.0);
+            let score = (
+                overlap(candidate),
+                candidate.origin.distance_to(pill.origin),
+            );
+            if score < cost {
+                cost = score;
+                best = candidate;
+            }
+        }
+    }
+    best
 }

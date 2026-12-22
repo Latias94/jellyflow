@@ -594,6 +594,7 @@ fn indicator_representatives_keep_minimum_spacing_after_priority_changes() {
         max_indicators: 20,
         cluster_distance_px: 36.,
         selected_only: false,
+        include_containers: false,
     };
     e.set_scene_settings(scene);
     let [_, _, selected] = [200., 340., 270.].map(|y| g.add_node(node(1500., y)));
