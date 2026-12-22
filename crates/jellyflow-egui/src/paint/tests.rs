@@ -463,13 +463,23 @@ fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
         Rect::from_min_size(Pos2::ZERO, vec2(80., 80.)),
     ] {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            indicators(
-                &ui.painter_at(host),
+            let painter = ui.painter_at(host);
+            for indicator in indicators(
+                &painter,
                 projection,
-                CanvasTheme::light(),
                 &frame,
                 safe,
-            );
+                egui::TextStyle::Small.resolve(ui.style()),
+                &mut jellyflow::FrameHits::default(),
+            ) {
+                indicator.paint(
+                    ui,
+                    &painter,
+                    ui.unique_id(),
+                    CanvasTheme::light(),
+                    HitTarget::Background,
+                );
+            }
         });
         out.textures_delta.clear();
         let clips: Vec<_> = out

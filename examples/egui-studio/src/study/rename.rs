@@ -103,9 +103,7 @@ impl StudyScene {
     }
 
     pub(super) fn promote_rename(&mut self) {
-        let engine = &self.canvas.engine;
-        // A resize debounce also reports Panning, but the camera is already stationary.
-        if engine.is_viewport_moving() && engine.pending_viewport_settle_wake().is_none() {
+        if self.canvas.is_camera_active() {
             return;
         }
         let full = self.lod() == NodeLod::Full;

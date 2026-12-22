@@ -110,11 +110,29 @@ impl Default for CanvasTheme {
     }
 }
 
+/// Localized captions for the built-in drop preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DropPreviewLabels {
+    pub child: &'static str,
+    pub detach: &'static str,
+}
+
+impl Default for DropPreviewLabels {
+    fn default() -> Self {
+        Self {
+            child: "+ Child",
+            detach: "Detach",
+        }
+    }
+}
+
 /// Canvas styling in logical egui points. Grid spacing follows world zoom and edge
 /// widths scale with its square root. See [crate::EdgeStyle].
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct CanvasAppearance {
+    pub lock_simplified_lod_size: bool,
+    pub drop_preview_labels: DropPreviewLabels,
     pub theme: CanvasTheme,
     /// Overrides the legacy grid and grid spacing when present.
     pub background: Option<CanvasBackground>,
@@ -139,6 +157,8 @@ pub struct CanvasAppearance {
 impl Default for CanvasAppearance {
     fn default() -> Self {
         Self {
+            lock_simplified_lod_size: true,
+            drop_preview_labels: DropPreviewLabels::default(),
             theme: CanvasTheme::default(),
             background: None,
             chrome: CanvasChromeStyle::default(),
@@ -157,6 +177,16 @@ impl Default for CanvasAppearance {
 }
 
 impl CanvasAppearance {
+    pub const fn with_lock_simplified_lod_size(mut self, lock: bool) -> Self {
+        self.lock_simplified_lod_size = lock;
+        self
+    }
+
+    pub const fn with_drop_preview_labels(mut self, labels: DropPreviewLabels) -> Self {
+        self.drop_preview_labels = labels;
+        self
+    }
+
     pub const fn with_background(mut self, value: CanvasBackground) -> Self {
         self.background = Some(value);
         self

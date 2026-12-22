@@ -45,3 +45,6 @@ mod support;
 
 #[path = "adapter_smoke/wave2b.rs"]
 mod wave2b;
+
+#[path = "adapter_smoke/wave3.rs"]
+mod wave3;

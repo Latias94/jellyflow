@@ -358,6 +358,7 @@ fn accesskit_widget_info_exposes_canvas_nodes_and_ports() {
     egui.enable_accesskit();
 
     let mut draw = |ui: &mut egui::Ui, _: &GraphStore, ctx: &mut NodeRenderContext<'_>| {
+        assert!(!ctx.can_drag() && !ctx.is_locked());
         ctx.set_accessible_label("PBR Material");
         let (rect, _) = ui.allocate_exact_size(vec2(160.0, 80.0) * ctx.zoom, Sense::hover());
         ctx.track_port_labeled(
@@ -386,7 +387,7 @@ fn accesskit_widget_info_exposes_canvas_nodes_and_ports() {
     };
     let region = find("Canvas,");
     assert_eq!(region.role(), egui::Role::Region);
-    assert_eq!(region.description(), Some("1 node selected"));
+    assert_eq!(region.description(), Some("PBR Material selected"));
     let group = find("PBR Material");
     assert_eq!(group.is_selected(), Some(true));
     assert_eq!(group.role(), egui::Role::Group);
@@ -405,7 +406,7 @@ fn accesskit_widget_info_exposes_canvas_nodes_and_ports() {
         "expected canvas region label in AccessKit tree, got {labels:?}"
     );
     assert!(
-        labels.iter().any(|l| l == "PBR Material, selected, locked"),
+        labels.iter().any(|l| l == "PBR Material, selected"),
         "expected node group label with state suffix in AccessKit tree, got {labels:?}"
     );
     assert!(

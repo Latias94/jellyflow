@@ -544,7 +544,7 @@ impl OverlayPainter<'_> {
         }
         let mut child = self
             .ui
-            .new_child(UiBuilder::new().id_salt(id).max_rect(rect));
+            .new_child(UiBuilder::new().scope_id(id).max_rect(rect));
         child.set_clip_rect(clip);
         Some(child)
     }
