@@ -616,7 +616,7 @@ fn inertia_begins_on_the_repaint_after_a_native_pan_release() {
     let mut store = GraphStore::default();
     let mut canvas = FlowCanvasState::new(CanvasProfile::default().with_fluid_camera());
     assert_eq!(
-        canvas.engine.profile().camera.pan_inertia,
+        canvas.engine.profile().motion.pan_inertia,
         Some(PanInertia::crisp())
     );
     let middle = |pos, pressed| Event::PointerButton {

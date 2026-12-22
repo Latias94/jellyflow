@@ -189,6 +189,13 @@ fn ghost_slot_moves_the_mounted_card_immediately_without_moving_the_probe() {
     assert_eq!(canvas.engine.presented_pos(target), Some(ghost));
     assert!(!canvas.engine.needs_tick());
     step_canvas(&ctx, &mut canvas, &mut store, 2.2, vec![Event::PointerGone]);
+    assert!(canvas.engine.needs_tick());
+    let y = canvas.engine.presented_pos(target).unwrap().y;
+    assert!(rest.y < y && y < ghost.y);
+    for i in 1..=30 {
+        step_canvas(&ctx, &mut canvas, &mut store, 2.2 + i as f64 * 0.05, vec![]);
+    }
+    assert!(!canvas.engine.needs_tick());
     assert_eq!(canvas.engine.presented_pos(target), Some(rest));
     assert!(canvas.engine.view().drag_preview_overrides().is_empty());
 }
@@ -263,6 +270,13 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
             _ => None,
         })
         .unwrap();
+    let [Shape::Mesh(batch)] = shapes.as_slice() else {
+        panic!()
+    };
+    let shapes: Vec<_> = crate::support::mesh_runs(batch)
+        .into_iter()
+        .map(Shape::mesh)
+        .collect();
     let has_core = |mesh: &egui::Mesh, color: Color32, p: Pos2| {
         mesh.vertices
             .iter()
@@ -527,6 +541,14 @@ fn fork_strokes_cover_both_arms_and_stems_on_mixed_and_uniform_wings() {
             _ => None,
         })
         .unwrap();
+    let [Shape::Mesh(batch)] = shapes.as_slice() else {
+        panic!()
+    };
+    let parts: Vec<_> = crate::support::mesh_runs(batch)
+        .into_iter()
+        .map(Shape::mesh)
+        .collect();
+    let shapes = &parts;
     for (x, y, color, width) in [
         (100., 240., canvas.appearance.theme.structural, 3.),
         (300., 140., Color32::GREEN, 3.),

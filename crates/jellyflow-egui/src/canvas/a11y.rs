@@ -8,16 +8,25 @@ pub(super) fn describe_canvas(
     projection: Projection,
     view: &jellyflow::CanvasView,
 ) {
-    let visible_nodes = frame.backdrop_nodes.len() + frame.foreground_nodes.len();
-    let selected_nodes = view.selection().nodes.len();
     response.widget_info(|| {
-        WidgetInfo::labeled(
-            Role::Region,
-            true,
-            format!("Jellyflow canvas, {visible_nodes} visible nodes, {selected_nodes} selected"),
-        )
+        let selection = view.selection();
+        let label = jellyflow::format_canvas_a11y_label(
+            frame.stats.total_nodes,
+            selection.nodes.len(),
+            frame.stats.total_edges,
+            frame.viewport.zoom,
+        );
+        WidgetInfo::labeled(Role::Region, true, label)
     });
     if ui.ctx().has_accesskit_node(response.id) {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            let selection = view.selection();
+            node.set_description(jellyflow::format_selection_announcement(
+                selection.nodes.len(),
+                selection.edges.len(),
+                None,
+            ));
+        });
         let plan = &frame.edge_plan;
         for item in plan.resting_edges.iter().chain(&plan.elevated_edges) {
             if item.is_derived_structural()
@@ -48,33 +57,30 @@ pub(super) fn describe_card(
     accessible_label: Option<String>,
 ) {
     if let Some(response) = ui.ctx().read_response(child_id) {
-        let base = accessible_label
-            .filter(|label| !label.is_empty())
-            .unwrap_or_else(|| format!("Node {}", item.id));
-        let label = format_node_accessible_label(&base, item);
-        response.widget_info(|| WidgetInfo::labeled(Role::Group, true, label.clone()));
+        response.widget_info(|| {
+            let base = accessible_label
+                .as_deref()
+                .filter(|label| !label.trim().is_empty())
+                .map_or_else(
+                    || std::borrow::Cow::Owned(format!("Node {}", item.id)),
+                    std::borrow::Cow::Borrowed,
+                );
+            let mut label = jellyflow::format_node_a11y_label(
+                &base,
+                None,
+                item.selected,
+                item.collapsed || item.container_collapsed,
+                item.collapsed_descendant_count + item.collapsed_member_count,
+            );
+            if item.muted {
+                label.push_str(", muted");
+            }
+            if item.locked {
+                label.push_str(", locked");
+            }
+            WidgetInfo::labeled(Role::Group, true, label)
+        });
         ui.ctx()
             .accesskit_node_builder(child_id, |node| node.set_selected(item.selected));
-    }
-}
-
-fn format_node_accessible_label(base: &str, item: &NodeLayoutItem) -> String {
-    let mut parts = Vec::new();
-    if item.selected {
-        parts.push("selected");
-    }
-    if item.collapsed || item.container_collapsed {
-        parts.push("collapsed");
-    }
-    if item.muted {
-        parts.push("muted");
-    }
-    if item.locked {
-        parts.push("locked");
-    }
-    if parts.is_empty() {
-        base.to_owned()
-    } else {
-        format!("{base} ({})", parts.join(", "))
     }
 }

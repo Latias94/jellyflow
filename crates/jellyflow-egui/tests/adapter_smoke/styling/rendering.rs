@@ -293,9 +293,16 @@ fn minimap_overlay_projects_extra_bounds_between_the_scene_and_safe_lens() {
             .position(|entry| matches!(&entry.shape, Shape::Rect(rect) if rect.fill == color))
             .unwrap()
     };
-    let wire = out.shapes.iter().position(|entry| {
-        matches!(&entry.shape, Shape::LineSegment { stroke, .. } if stroke.width == 2.5)
-    }).unwrap();
+    let mesh = crate::support::mesh_with_color(&out, Color32::DARK_GREEN);
+    let wire =
+        crate::support::wire_index(mesh, canvas.appearance.theme.flow.gamma_multiply(0.45), 2.5);
+    let index = |color| mesh.vertices.iter().position(|v| v.color == color).unwrap();
+    assert!(index(Color32::DARK_GREEN) < wire && wire < index(Color32::BLUE));
+    let scene = out
+        .shapes
+        .iter()
+        .position(|s| matches!(&s.shape,Shape::Mesh(m) if std::ptr::eq(mesh,m.as_ref())))
+        .unwrap();
     let metrics = canvas.engine.viewport_metrics(ViewSize::new(600., 420.));
     let lens_bounds = map
         .view_rect_to_screen(
@@ -312,13 +319,7 @@ fn minimap_overlay_projects_extra_bounds_between_the_scene_and_safe_lens() {
         map.panel_rect.intersect(clip)
     );
     assert!(out.shapes[overlay].clip_rect.right() < map.panel_rect.right());
-    let order = [
-        rect_index(Color32::DARK_GREEN),
-        wire,
-        rect_index(Color32::BLUE),
-        overlay,
-        lens,
-    ];
+    let order = [scene, overlay, lens];
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
 
     let pos = map.panel_rect.center();

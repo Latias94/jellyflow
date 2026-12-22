@@ -13,6 +13,9 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
     let theme = appearance.theme;
     let chrome = appearance.chrome;
     if let Some(drop) = presentation.drop_preview {
+        let mut faded = painter.clone();
+        faded.multiply_opacity(frame.drop_preview_opacity);
+        let painter = &faded;
         if let Some(custom) = callbacks.drop_preview_painter.as_mut()
             && custom(
                 painter,
