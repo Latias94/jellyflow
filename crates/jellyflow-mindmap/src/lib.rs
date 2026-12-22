@@ -11,6 +11,7 @@ mod navigation;
 mod ordering;
 mod planner;
 mod policy;
+mod projection;
 mod queries;
 mod theme;
 

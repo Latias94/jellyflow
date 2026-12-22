@@ -1,5 +1,5 @@
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 
 use jellyflow::{
     CanvasRect, CanvasSize, EdgeAnchor, EdgeId, FloatingStrategy, GraphSource, HandlePosition,
@@ -81,7 +81,7 @@ fn solve(
     let mut projected = CompoundGraph::prepare(input, swimlanes, include_branches, work)?;
     if projected.graph.nodes.is_empty() && projected.graph.groups.is_empty() {
         return Ok(Placements::new(
-            Centers::new(),
+            Centers::default(),
             CoordinateFrame::NormalizeToMargin,
         ));
     }
@@ -121,9 +121,10 @@ impl<'a> CompoundGraph<'a> {
         work.charge(swimlanes.len())?;
         let mut graph = kernel::Graph::default();
         let (mut nodes, mut groups) = (Vec::new(), Vec::new());
-        let mut endpoints = HashMap::with_capacity(input.nodes.len());
-        let mut lane_candidates = HashMap::new();
-        let listed_lanes: HashSet<_> = swimlanes.iter().copied().collect();
+        let mut endpoints =
+            FxHashMap::with_capacity_and_hasher(input.nodes.len(), Default::default());
+        let mut lane_candidates = FxHashMap::default();
+        let listed_lanes: FxHashSet<_> = swimlanes.iter().copied().collect();
         let limit = dense_len(input.nodes.len())?;
         for node in &input.nodes {
             let endpoint = if node.is_group {
@@ -237,7 +238,7 @@ impl<'a> CompoundGraph<'a> {
         // Keep authored edges as a prefix. Virtual links have no document ID or route.
         if include_branches {
             work.charge(input.nodes.len())?;
-            let authored: HashSet<_> = input
+            let authored: FxHashSet<_> = input
                 .edges
                 .iter()
                 .filter(|edge| edge.kind != jellyflow::EdgeKind::Reference)
@@ -286,7 +287,10 @@ impl<'a> CompoundGraph<'a> {
             ));
         }
         let mut placements = Placements::new(
-            Centers::with_capacity(self.nodes.len() + self.groups.len()),
+            Centers::with_capacity_and_hasher(
+                self.nodes.len() + self.groups.len(),
+                Default::default(),
+            ),
             CoordinateFrame::NormalizeToMargin,
         );
         for (&node, rect) in self.nodes.iter().zip(&solved.nodes) {
@@ -480,7 +484,7 @@ pub(crate) fn route_edges<S: GraphSource + ?Sized>(
         return Ok(EdgeRouteResult::default());
     }
     let mut work = WorkBudget::new(request.budget.max_work_steps);
-    let mut cards = HashMap::new();
+    let mut cards = FxHashMap::default();
     let mut obstacles = Vec::new();
     let mut visibility = ContainerVisibility::default();
     visibility.visit_nodes(
@@ -508,7 +512,7 @@ pub(crate) fn route_edges<S: GraphSource + ?Sized>(
     work.charge(obstacles.len())?;
     let separation = f64::from(request.separation);
     let mut jobs = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     for &id in &request.edges {
         work.charge(1)?;
         let Some(edge) = source
@@ -631,7 +635,7 @@ struct EndpointRect {
 
 fn endpoint_rect<S: GraphSource + ?Sized>(
     source: &S,
-    cards: &HashMap<NodeId, EndpointRect>,
+    cards: &FxHashMap<NodeId, EndpointRect>,
     node: NodeId,
     geometry: &LayoutGeometry,
     visibility: &mut ContainerVisibility,
@@ -681,7 +685,7 @@ fn is_container_ancestor<S: GraphSource + ?Sized>(
     node: NodeId,
     work: &mut WorkBudget,
 ) -> Result<bool, LayoutError> {
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut current = node;
     while seen.insert(current) {
         work.charge(1)?;

@@ -806,7 +806,7 @@ pub(crate) fn run(
     rows.assign_offsets(options.uniform_rows);
     cols.assign_offsets(options.uniform_cols);
 
-    let mut centers = Centers::new();
+    let mut centers = Centers::default();
     centers
         .try_reserve(cards.len())
         .map_err(|_| LayoutError::InvalidOptions("too many matrix cards"))?;

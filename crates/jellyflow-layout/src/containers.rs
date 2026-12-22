@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use jellyflow::{
     CanvasPoint, CanvasRect, CanvasSize, CanvasView, GraphChange, GraphSource, NodeExtent,
@@ -276,7 +277,7 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
         return BTreeMap::new();
     }
     let mut frames = Vec::new();
-    let mut frame_indices = HashMap::new();
+    let mut frame_indices = FxHashMap::default();
     let mut cards = Vec::new();
     source.for_each_node(&mut |node| {
         let visible = base.is_visible(&node);
@@ -507,7 +508,7 @@ pub(crate) fn carry_collapsed_members<S: GraphSource + ?Sized>(
         return Some(());
     }
     let indexed = source.index_capabilities().container_children;
-    let mut children = HashMap::<_, Vec<_>>::new();
+    let mut children = FxHashMap::<_, Vec<_>>::default();
     if !indexed {
         source.for_each_node(&mut |node| {
             if let Some(parent) = node.container {
@@ -517,11 +518,11 @@ pub(crate) fn carry_collapsed_members<S: GraphSource + ?Sized>(
     }
     let mut carried = BTreeMap::new();
     let mut pending = Vec::new();
-    let mut visited = HashSet::new();
+    let mut visited = FxHashSet::default();
     for (&id, &pos) in &owners {
         let owner = source.node(id)?;
         let mut ancestor = owner.container;
-        let mut seen = HashSet::from([id]);
+        let mut seen = FxHashSet::from_iter([id]);
         while let Some(parent) =
             ancestor.filter(|parent| seen.insert(*parent) && !owners.contains_key(parent))
         {

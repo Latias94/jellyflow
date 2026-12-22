@@ -81,7 +81,7 @@ pub(crate) fn run<S: GraphSource + ?Sized>(
 
     forest.prepare(source, input, tree_source, work)?;
     let comp_gap = f64::from(input.spacing.edgesep).max(gap);
-    let mut centers = Centers::with_capacity(input.nodes.len());
+    let mut centers = Centers::with_capacity_and_hasher(input.nodes.len(), Default::default());
     let mut occupied_x = Vec::new();
     let mut movable_clusters = Vec::new();
     for component in forest.components() {

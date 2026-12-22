@@ -3,13 +3,13 @@ use crate::projection::PreparedInput;
 use crate::work::WorkBudget;
 use crate::{LayoutError, TreeSource};
 use jellyflow::{EdgeKind, GraphSource, NodeId};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 #[derive(Default)]
 pub(crate) struct Forest {
     pub roots: Vec<u32>,
     pub links: Vec<Branch>,
-    pub(crate) indices: HashMap<NodeId, u32>,
+    pub(crate) indices: FxHashMap<NodeId, u32>,
     pub(super) parent: Vec<u32>,
     pub(super) order: Vec<u32>,
     ordered: Vec<u32>,
