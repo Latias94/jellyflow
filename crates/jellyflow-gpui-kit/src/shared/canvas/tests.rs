@@ -650,3 +650,162 @@ fn select_all_paints_dual_focus_rings_on_every_mounted_card() {
         }
     });
 }
+
+#[test]
+fn blank_and_missing_titles_use_node_ids_and_include_displayed_state() {
+    let mut graph = Graph::new();
+    let mut locked = card(220., 200.).with_muted(true);
+    locked.draggable = Some(false);
+    let id = graph.add_node(locked);
+    let plain = graph.add_node(card(380., 200.));
+    let (mut ui, canvas) = wave23::mount_custom(
+        graph,
+        crate::node_renderer_mut(move |_, ctx, _, _| {
+            if ctx.id() == id {
+                ctx.set_accessible_label("  \t  ");
+            }
+            div().size_full()
+        }),
+        |canvas| canvas,
+    );
+    ui.update(|_, cx| {
+        canvas.update(cx, |c, cx| {
+            assert_eq!(
+                c.accessible_node_label(plain).unwrap(),
+                format!("Node {plain}")
+            );
+            assert_eq!(
+                c.accessible_node_label(id).unwrap(),
+                format!("Node {id}, muted, locked")
+            );
+            assert!(c.select_node(Some(id), cx));
+            assert_eq!(
+                c.accessible_node_label(id).unwrap(),
+                format!("Node {id}, selected, muted, locked")
+            );
+            assert_eq!(c.selection_announcement(), "1 node selected");
+        })
+    });
+}
+
+#[test]
+fn instant_profile_publishes_one_camera_snap_and_settlement_after_idle() {
+    use jellyflow::{CanvasEvent, MotionProfile};
+    let (_, mut ui, canvas) = mount(Graph::new());
+    ui.executor().advance_clock(Duration::from_secs(5));
+    let target = ui.update(|window, cx| {
+        canvas.update(cx, |c, cx| {
+            c.set_zoom(2., Some(ViewportTransition::millis(40)), window, cx);
+            c.engine().viewport_destination()
+        })
+    });
+    next_tick(&mut ui);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    ui.update(|_, cx| {
+        let events = events.clone();
+        cx.subscribe(&canvas, move |_, event, _| match *event {
+            FlowCanvasEvent::Engine(CanvasEvent::ViewportChanged { viewport, .. }) => {
+                events.borrow_mut().push(("changed", viewport))
+            }
+            FlowCanvasEvent::ViewportSettled { viewport, .. } => {
+                events.borrow_mut().push(("settled", viewport))
+            }
+            _ => {}
+        })
+        .detach();
+        canvas.update(cx, |c, cx| {
+            assert!(c.is_viewport_moving());
+            assert!(c.viewport().zoom > 1. && c.viewport().zoom < target.zoom);
+            c.set_motion_profile(MotionProfile::instant(), cx);
+            assert_eq!(c.viewport(), target);
+            assert!(!c.is_viewport_moving());
+            assert!(!c.engine().needs_visual_frame());
+        });
+    });
+    ui.refresh().unwrap();
+    ui.run_until_parked();
+    assert_eq!(*events.borrow(), [("changed", target), ("settled", target)]);
+}
+
+#[test]
+fn dimmed_container_wash_paints_once_below_its_highlighted_member() {
+    use crate::backend::{Hsla, rgb, solid_background};
+    use jellyflow::{CanvasProfile, EmphasisMode, MotionProfile};
+    let mut graph = Graph::new();
+    let container = graph.add_node(
+        card(100., 100.)
+            .with_is_container(true)
+            .with_z_index(-1)
+            .with_sizing(NodeSizing::fixed(340., 210.)),
+    );
+    let member = graph.add_node(card(180., 160.).with_container(container));
+    let (mut ui, canvas) = wave23::mount_custom(
+        graph,
+        node_renderer(move |_, ctx, _, _| {
+            div().size_full().bg(rgb(if ctx.id() == member {
+                0x16bd88
+            } else {
+                0x475569
+            }))
+        }),
+        |canvas| {
+            canvas
+                .with_profile(CanvasProfile::default().with_motion(MotionProfile::instant()))
+                .with_emphasis_mode(EmphasisMode::selection_lineage(true, true))
+        },
+    );
+    ui.update(|_, cx| canvas.update(cx, |c, cx| assert!(c.select_node(Some(member), cx))));
+    ui.refresh().unwrap();
+    ui.update(|window, cx| {
+        let background = canvas.read(cx).appearance().theme.background;
+        let wash = solid_background(Hsla {
+            a: 0.16,
+            ..background
+        });
+        let quads = window.painted_quads();
+        // Rounded quads can split into masked strips. Sample one point in the overlap.
+        let sample = point(px(220.), px(190.)).scale(window.scale_factor());
+        let expected = [
+            solid_background(rgb(0x475569)),
+            wash,
+            solid_background(rgb(0x16bd88)),
+        ];
+        let fills: Vec<_> = quads
+            .iter()
+            .filter(|q| q.bounds.contains(&sample) && q.content_mask.bounds.contains(&sample))
+            .map(|q| q.background)
+            .filter(|bg| expected.contains(bg))
+            .collect();
+        assert_eq!(fills, expected);
+    });
+}
+
+#[test]
+fn resize_burst_keeps_only_the_latest_settle_wake() {
+    let (_, mut ui, canvas) = mount(Graph::new());
+    let events = Rc::new(RefCell::new(Vec::new()));
+    ui.update(|_, cx| {
+        let events = events.clone();
+        cx.subscribe(&canvas, move |_, event, _| {
+            if let FlowCanvasEvent::ViewportSettled { viewport_size, .. } = *event {
+                events.borrow_mut().push(viewport_size);
+            }
+        })
+        .detach();
+        canvas.update(cx, |c, _| {
+            c.set_viewport_settle_delay(Duration::from_millis(100))
+        });
+    });
+    for width in [940., 980.] {
+        ui.simulate_resize(size(px(width), px(640.)));
+        ui.refresh().unwrap();
+        ui.run_until_parked();
+        ui.executor().advance_clock(Duration::from_millis(60));
+        assert!(ui.read(|cx| canvas.read(cx).is_viewport_moving()));
+        assert!(events.borrow().is_empty());
+    }
+    ui.executor().advance_clock(Duration::from_millis(40));
+    ui.run_until_parked();
+    assert_eq!(*events.borrow(), [jellyflow::ViewSize::new(980., 640.)]);
+    assert!(!ui.read(|cx| canvas.read(cx).is_viewport_moving()));
+}

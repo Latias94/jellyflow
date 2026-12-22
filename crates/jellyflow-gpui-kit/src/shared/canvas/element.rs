@@ -15,7 +15,7 @@ use crate::shared::node::{
     InputRegions, MiniMapOverlayPainter, NodeRenderInputs, PortRecorder, local_rect,
 };
 use crate::shared::paint::{
-    DebugPaint, EdgePaintContext, OverlayPaintContext, ResolvedEdgeStyles,
+    DebugPaint, EdgePaintContext, OverlayPaintContext, ResolvedEdgeStyles, paint_backdrop_dim,
     paint_background_and_grid, paint_debug, paint_edges, paint_exiting_nodes, paint_indicators,
     paint_minimap, paint_overlays, view_to_window,
 };
@@ -221,6 +221,8 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         cx: &mut App,
     ) -> ViewportPrepaintState {
         let previous_size = self.viewport_bounds.replace(bounds).size;
+        let previous_size =
+            ViewSize::new(previous_size.width.as_f32(), previous_size.height.as_f32());
         let size = ViewSize::new(bounds.size.width.as_f32(), bounds.size.height.as_f32());
         sync_minimap_override(&mut self.engine.borrow_mut(), size, &self.appearance);
         if !size.is_positive_finite() {
@@ -231,8 +233,13 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             source.frame_rev = None;
             return ViewportPrepaintState::default();
         }
-        if previous_size != bounds.size {
+        if previous_size != size {
+            self.engine.borrow_mut().set_viewport_size(size);
             let _ = self.canvas.update(cx, |canvas, cx| {
+                if !previous_size.is_positive_finite() {
+                    canvas.last_announced_viewport_size = size;
+                }
+                canvas.publish_pending_events(cx);
                 canvas.reconcile_viewport_settle(cx);
                 self.viewport_settle_pending =
                     canvas.engine().pending_viewport_settle_wake().is_some();
@@ -300,22 +307,18 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             );
             let content = (self.renderer)(&self.source, &mut context, window, cx);
             let mut card = div().id(node_element_id(item.id));
-            if item.layer != NodeLayer::MeasureOnly
-                && let Some(title) = context.accessible_label
-            {
-                let metadata = super::CardTitle {
-                    title,
-                    collapsed: item.collapsed || item.container_collapsed,
-                    hidden: item
-                        .collapsed_descendant_count
-                        .saturating_add(item.collapsed_member_count),
-                };
+            if item.layer != NodeLayer::MeasureOnly {
+                let title = context.accessible_label.filter(|s| !s.trim().is_empty());
                 if window.is_a11y_active() {
-                    card = card
-                        .role(Role::Group)
-                        .aria_label(metadata.label(item.selected));
+                    card =
+                        card.role(Role::Group)
+                            .aria_label(jellyflow::format_node_item_a11y_label(
+                                &item,
+                                title.as_deref(),
+                                None,
+                            ));
                 }
-                titles.insert(item.id, metadata);
+                titles.insert(item.id, super::CardTitle { title, item });
             }
             let mut wrapper = apply_node_sizing_for_layout(card, item, zoom)
                 .child(content)
@@ -489,6 +492,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             for el in &mut state.backdrop {
                 el.paint(window, cx);
             }
+            paint_backdrop_dim(bounds, frame, &self.appearance, window);
             paint_layer(CanvasPaintLayer::AboveBackdrop, window, cx);
             for el in &mut state.backdrop_adornments {
                 el.paint(window, cx);

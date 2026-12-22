@@ -4,9 +4,7 @@ use crate::backend::{
     App, Bounds, FontWeight, Hsla, ShapedLine, TextAlign, TextRun, Window, fill, point, px, rgb,
     size,
 };
-use jellyflow::{
-    CanvasEngine, DebugOverlayLayers, EdgeId, FramePlan, GraphSource, NodeLod, ViewRect,
-};
+use jellyflow::{CanvasEngine, DebugOverlayLayers, EdgeId, FramePlan, GraphSource, ViewRect};
 use rustc_hash::FxHashMap;
 
 pub(super) fn shape(text: String, font_size: f32, color: Hsla, window: &Window) -> ShapedLine {
@@ -81,119 +79,52 @@ pub(in crate::shared) fn paint_debug(context: DebugPaint<'_>, window: &mut Windo
             );
         }
     };
-    let view = engine.view();
-    if layers.spatial_bounds || layers.port_anchors || layers.lod_badges || layers.label_obstacles {
-        for node in frame.backdrop_nodes.iter().chain(&frame.foreground_nodes) {
-            let world = view.node_rect(source, node.id);
-            if layers.spatial_bounds
-                && let Some(rect) = world.and_then(|r| r.to_view_rect(frame.viewport))
-            {
-                outline(rect, 0x16c9cb, window);
-            }
-            if layers.label_obstacles && (!node.is_container || node.container_collapsed) {
-                let b = view_rect_to_window(origin, node.screen_rect()).dilate(px(2.));
-                window.paint_quad(
-                    fill(b, Hsla::transparent_black())
-                        .border_widths(px(1.))
-                        .border_color(rgb(0xffb338)),
-                );
-            }
-            if layers.port_anchors
-                && let Some(rect) = world
-            {
-                source.for_each_node_port(node.id, &mut |port| {
-                    if let Some(anchor) = view.port_anchor(source, port.id) {
-                        let x = (anchor.point.x - rect.origin.x) * frame.viewport.zoom
-                            + node.screen_top_left.x;
-                        let y = (anchor.point.y - rect.origin.y) * frame.viewport.zoom
-                            + node.screen_top_left.y;
-                        let location = origin + point(px(x - 3.), px(y - 3.));
-                        window.paint_quad(
-                            fill(Bounds::new(location, size(px(6.), px(6.))), rgb(0xaff343))
-                                .corner_radii(px(3.))
-                                .border_widths(px(1.))
-                                .border_color(rgb(0x203500)),
-                        );
-                    }
-                });
-            }
-            if layers.lod_badges {
-                let name = match node.lod {
-                    NodeLod::Full => "Full",
-                    NodeLod::Compact => "Compact",
-                    NodeLod::Overview => "Overview",
-                };
-                tag(
-                    view_to_window(origin, node.screen_top_left) + point(px(3.), px(3.)),
-                    [name.into()],
-                    window,
-                    cx,
-                );
-            }
-        }
+    let scene =
+        engine.build_debug_overlay_scene(source, frame, layers, labels.values().flatten().copied());
+    for rect in scene.spatial_bounds {
+        outline(rect, 0x16c9cb, window);
     }
-    if layers.hit_rects {
-        let hits = &frame.hit_plan;
-        for rect in hits
-            .label_debug_rects()
-            .chain(hits.adornment_debug_rects())
-            .chain(hits.host_part_debug_rects())
-            .chain(hits.overlay_debug_rects())
-        {
-            outline(rect, 0xff58ba, window);
-        }
-        for node in frame.backdrop_nodes.iter().chain(&frame.foreground_nodes) {
-            outline(node.screen_rect(), 0xff58ba, window);
-        }
-        for h in &frame.connect_handles {
-            let r = px(h.hit_radius_px);
-            let b = Bounds::new(
-                view_to_window(origin, h.screen_pos) - point(r, r),
-                size(r * 2., r * 2.),
-            );
-            window.paint_quad(
-                fill(b, Hsla::transparent_black())
-                    .corner_radii(r)
-                    .border_widths(px(1.))
-                    .border_color(rgb(0xff58ba)),
-            );
-        }
+    for rect in scene.label_obstacles {
+        outline(rect, 0xffb338, window);
     }
-    if layers.label_obstacles {
-        for &rect in labels.values().flatten() {
-            outline(rect, 0xffb338, window);
-        }
+    for anchor in scene.port_anchors {
+        let location = view_to_window(origin, anchor) - point(px(3.), px(3.));
+        window.paint_quad(
+            fill(Bounds::new(location, size(px(6.), px(6.))), rgb(0xaff343))
+                .corner_radii(px(3.))
+                .border_widths(px(1.))
+                .border_color(rgb(0x203500)),
+        );
     }
-    if layers.stats_hud {
-        let d = engine.diagnostics();
-        let stats = frame.stats();
+    for badge in scene.lod_badges {
+        tag(
+            view_to_window(origin, badge.position),
+            [badge.label.into()],
+            window,
+            cx,
+        );
+    }
+    for rect in scene.hit_rects {
+        outline(rect, 0xff58ba, window);
+    }
+    for circle in scene.hit_circles {
+        let r = px(circle.radius_px);
+        let bounds = Bounds::new(
+            view_to_window(origin, circle.center) - point(r, r),
+            size(r * 2., r * 2.),
+        );
+        window.paint_quad(
+            fill(bounds, Hsla::transparent_black())
+                .corner_radii(r)
+                .border_widths(px(1.))
+                .border_color(rgb(0xff58ba)),
+        );
+    }
+    if !scene.stats_lines.is_empty() {
         let safe = engine.safe_viewport_rect(frame.viewport_size);
-        let lines = [
-            format!(
-                "Nodes  {} mounted   {} culled   {} total",
-                stats.mounted_nodes, stats.culled_nodes, d.total_nodes
-            ),
-            format!(
-                "Edges  {} painted   {} dirty   {} routes",
-                stats.routed_edges, d.dirty_edges, d.cached_routes
-            ),
-            format!(
-                "{:.0}%   {:?}   Sync {:?}",
-                frame.viewport.zoom * 100.,
-                frame.lod,
-                d.last_sync_kind
-            ),
-            format!(
-                "Tick {}   Visual {}   Cache {} nodes / {} ports",
-                d.needs_tick.needs_tick(),
-                d.needs_tick.needs_visual_frame(),
-                d.measured_nodes,
-                d.measured_ports
-            ),
-        ];
         tag(
             view_to_window(origin, safe.origin) + point(px(10.), px(10.)),
-            lines,
+            scene.stats_lines,
             window,
             cx,
         );

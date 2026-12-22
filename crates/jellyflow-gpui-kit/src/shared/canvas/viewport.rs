@@ -1199,8 +1199,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) {
         // Suppress unchanged pan releases even during unrelated visual animations.
-        if viewport_size.is_positive_finite() && self.last_announced_viewport != viewport {
+        if viewport_size.is_positive_finite()
+            && (
+                self.last_announced_viewport,
+                self.last_announced_viewport_size,
+            ) != (viewport, viewport_size)
+        {
             self.last_announced_viewport = viewport;
+            self.last_announced_viewport_size = viewport_size;
             cx.emit(FlowCanvasEvent::ViewportSettled {
                 viewport,
                 viewport_size,
@@ -1215,12 +1221,22 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             self.viewport_settle_task = None;
             // Raw engine edits and bool-returning camera helpers can discard CanvasEffects.
             if !self.engine().is_viewport_moving()
-                && self.last_announced_viewport != self.viewport()
+                && (
+                    self.last_announced_viewport,
+                    self.last_announced_viewport_size,
+                ) != (self.viewport(), self.viewport_size())
             {
                 self.publish_settled(self.viewport(), self.viewport_size(), self.lod(), cx);
             }
             return;
         };
+        if wake.delay_secs == 0. {
+            let effects = self
+                .engine_mut()
+                .on_viewport_settle_timer_elapsed_for(wake.generation);
+            self.publish_effects(effects, cx);
+            return;
+        }
         if self
             .viewport_settle_task
             .as_ref()

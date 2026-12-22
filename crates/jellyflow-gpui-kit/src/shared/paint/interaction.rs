@@ -6,10 +6,41 @@ use crate::backend::{
 use crate::{CanvasAppearance, EdgeHalo, EdgeStyle};
 use jellyflow::{
     AlignmentAxis, AlignmentGuide, CanvasPoint, EdgeMarkerKind, FramePlan, HitTarget,
-    MAX_STROKE_WIDTH_PX, SpacingGuide, ViewPoint, ViewRect, ViewportTransform,
+    MAX_STROKE_WIDTH_PX, NodeLayer, SpacingGuide, ViewPoint, ViewRect, ViewportTransform,
 };
 
 use super::drop_preview::{CanvasBoxPaint, paint_canvas_box, paint_drop_preview};
+
+fn paint_dim(card: Bounds<Pixels>, background: Hsla, dim: f32, window: &mut Window) {
+    window.paint_quad(
+        fill(
+            card,
+            Hsla {
+                a: 0.16 * dim,
+                ..background
+            },
+        )
+        .corner_radii(px(6.)),
+    );
+}
+
+// A container's wash must stay below its wires and foreground members.
+pub(in crate::shared) fn paint_backdrop_dim(
+    bounds: Bounds<Pixels>,
+    frame: &FramePlan,
+    appearance: &CanvasAppearance,
+    window: &mut Window,
+) {
+    for node in &frame.backdrop_nodes {
+        let dim = opacity(node.emphasis_dim);
+        if dim > 0. {
+            let card = view_rect_to_window(bounds.origin, node.screen_rect());
+            if card.intersects(&bounds) {
+                paint_dim(card, appearance.theme.background, dim, window);
+            }
+        }
+    }
+}
 
 /// Paints interactive overlays on top of cards: handles, connection wire, guides, marquee, lasso,
 /// knife cut stroke and semantic drop preview.
@@ -72,17 +103,8 @@ pub(in crate::shared) fn paint_overlays(
             continue;
         }
         let dim = opacity(node.emphasis_dim);
-        if dim > 0. {
-            window.paint_quad(
-                fill(
-                    card,
-                    Hsla {
-                        a: 0.16 * dim,
-                        ..theme.background
-                    },
-                )
-                .corner_radii(px(6.)),
-            );
+        if node.layer == NodeLayer::Foreground && dim > 0. {
+            paint_dim(card, theme.background, dim, window);
         }
         let ring = |pad: f32, width: f32, color| {
             fill(card.dilate(px(pad)), Hsla::transparent_black())

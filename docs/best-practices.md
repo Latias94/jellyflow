@@ -429,11 +429,11 @@ The [executable recipes](../crates/jellyflow/tests/core_contracts/best_practices
 | `spatial_hypertext()`, `workflow()` or `shader_graph()` | `Snappy` | Keep frequent edits responsive |
 | Any profile with `with_motion_preset(MotionPreset::Instant)` | `Instant` | Immediate presentation or deterministic capture |
 
-For v0.15 migrations, keep constraints, zoom range, fit padding and safe insets on `CameraSettings`. Move inertia to `profile.motion.pan_inertia` and replace the old smoothing duration with `profile.motion.wheel_zoom_smoothing`, an `Option<ViewportTransition>`. Start with `MotionProfile::snappy()` or `MotionProfile::fluid()`, customize the channels, then call `engine.set_motion_profile(motion)`. Forward OS preference changes through `set_reduce_motion_with_effects` and process the returned redraw. Enabling reduced motion snaps active motion and clears fades together. `effective_motion()` returns the instant projection until the preference clears.
+For v0.15 migrations, keep constraints, zoom range, fit padding and safe insets on `CameraSettings`. Move inertia to `profile.motion.pan_inertia` and replace the old smoothing duration with `profile.motion.wheel_zoom_smoothing`, an `Option<ViewportTransition>`. Start with `MotionProfile::snappy()` or `MotionProfile::fluid()`, customize the channels, then call `CanvasEngine::set_motion_profile_with_effects`. Forward its events and redraw so an instant profile can finish an in-flight camera move. Forward OS preference changes through `set_reduce_motion_with_effects` and process the returned redraw. Enabling reduced motion snaps active motion and clears fades together. `effective_motion()` returns the instant projection until the preference clears.
 
 1. After dispatch, honor `redraw` even on the last frame. Request another animation callback while `needs_visual_frame()` is true. `needs_tick()` covers camera, layout, preview and drag auto-pan only. Hover and exit fades can still need time after it goes false.
 2. On a callback, advance once using elapsed seconds, apply the effects, then mount, measure and finish the frame. Positive finite steps are capped at 50 ms. The sample uses the default input context for headless ticks.
-3. Check `pending_viewport_settle_wake()` after changes. Arm one timer for `wake.delay_secs`, replace it when the generation changes and cancel it on `None`. Preserve the original deadline across unrelated paints. Deliver the captured wake even if animation is idle. Handle `ViewportSettleAction::Settled` and repaint when requested so frozen measurements can resume.
+3. Call `set_viewport_size` before checking `pending_viewport_settle_wake()`. The first positive finite size establishes the baseline. Later positive-to-positive resizes share the camera debounce, even with unchanged pan and zoom. Deliver zero-delay wakes immediately. For a positive delay, arm one timer for `wake.delay_secs`, replace it when the generation changes and cancel it on `None`. Preserve the original deadline across unrelated paints. Deliver the captured wake even if animation is idle. Handle `ViewportSettleAction::Settled` and repaint when requested so frozen measurements can resume.
 
 ```rust
 use jellyflow::*;
@@ -484,7 +484,7 @@ All three scene policies default to off. Enable them independently.
 
 Choose `ArrowKeyMode::BranchOrSpatial` for tree navigation with spatial fallback on cards outside the branch hierarchy, `SpatialOnly` for a geometric search, or `NudgeSelection` for editing with plain arrows. Spatial search favors short facing-edge gaps inside a 60° cone, then tries the forward half-plane. Shift+Arrow nudges quickly. Alt+Up and Alt+Down invoke `CanvasKeyAction::NavigateUpstream` and `NavigateDownstream`. Use `[` and `]` for `CycleLineagePeer` in reverse and forward order. `auto_reveal_keyboard_selection` brings the destination into view. Show the focus ring when `engine.keyboard_focus_visible()` is true.
 
-For WCAG AAA semantic colors, choose the adapter's `CanvasTheme::high_contrast_light()` or `CanvasTheme::high_contrast_dark()` and pass the palette to `CanvasAppearance::with_theme`. Verify custom card text against its actual background. In GPUI use `node_renderer_mut` and call `ctx.set_accessible_label(title)` on each mount. Import `format_node_a11y_label`, `format_canvas_a11y_label` and `format_selection_announcement` from `jellyflow` or `jellyflow::scene`. Their implementation lives in `scene/a11y.rs`. Announce selection changes once per event. Supply localized equivalents where needed.
+For WCAG AAA semantic colors, choose the adapter's `CanvasTheme::high_contrast_light()` or `CanvasTheme::high_contrast_dark()` and pass the palette to `CanvasAppearance::with_theme`. Verify custom card text against its actual background. In GPUI use `node_renderer_mut` and call `ctx.set_accessible_label(title)` on each mount. Use `format_node_item_a11y_label` for mounted items. Blank titles fall back to `Node {id}` and the label includes fold, selection, muted and locked state. Use `format_selection_announcement_for` to count structural and authored edges together. Announce selection changes once per event. Supply localized equivalents where needed.
 
 ### Arrange a selection and group it
 
@@ -533,7 +533,7 @@ fn arrange(
 }
 ```
 
-`GraphStore::group_into_container` creates the frame and attaches its direct members in one additional undo step. Padding is left, top, right, bottom in canvas units. For the reverse command, sync the view, pass `plan_ungroup_container(&store, &view, &store.policy(), group)` to `apply_plan` and refresh the host. Nested descendants retain their immediate parents.
+`GraphStore::group_into_container` creates the frame and attaches its direct members in one additional undo step. Padding is left, top, right, bottom in canvas units. Use `GraphStore::ungroup_container` to promote direct members and remove the frame in one undo step. Controlled hosts can apply the stamped `plan_ungroup_container` batch instead. Nested descendants retain their immediate parents.
 
 Forward Shift on resize pointer samples. For both corner and edge handles the engine constrains a single proportional scale, including during group resize. Use the presented rectangles for previews and let the engine commit once on release. Independent width and height clamps in the host would distort the aspect ratio.
 
@@ -600,6 +600,8 @@ fn replay(store: &mut GraphStore, engine: &mut CanvasEngine, redo: bool) -> Stri
 
 ### Inspect frame cost on demand
 
+Before reusing spatial indexes, check `CanvasView::is_spatially_synced_with` or `CanvasEngine::is_spatially_synced_with`. A different document, unknown revisions or changed topology or geometry require synchronization. Content-only changes preserve spatial freshness.
+
 Pull `engine.diagnostics()` only when the inspector is open. `CanvasDiagnostics::last_frame` describes the last completed frame, while `needs_tick` on the snapshot breaks down current physical and optical work. Inspect `last_sync_kind`, `cached_routes` and `dirty_edges` when a pan appears to trigger routing. Leave the overlay off and skip polling for zero idle work.
 
 ```rust
@@ -618,7 +620,7 @@ fn diagnostics_are_pull_only() {
 }
 ```
 
-Pass `DebugOverlayOptions::hud()` for counters, `DebugOverlayOptions::all()` for geometry and hit regions, or `DebugOverlayOptions::Off` to disable the pass. Use `canvas.set_debug_overlay(options)` on egui's `FlowCanvasState` and `canvas.set_debug_overlay(options, cx)` on GPUI's `FlowCanvas`. These layers are click-through. The `egui-studio` playground reserves Alt+L or F12 for the bottom-bar **Lab** drawer and Shift+F12 for the HUD. These shortcuts belong to the example host.
+Pass `DebugOverlayOptions::hud()` for counters, `DebugOverlayOptions::all()` for geometry and hit regions, or `DebugOverlayOptions::Off` to disable the pass. Use `canvas.set_debug_overlay(options)` on egui's `FlowCanvasState` and `canvas.set_debug_overlay(options, cx)` on GPUI's `FlowCanvas`. For a custom adapter, call `CanvasEngine::build_debug_overlay_scene` after registering host hits. Supply the measured label rectangles and paint the resulting `DebugOverlayScene` without layout or hit targets. The `egui-studio` playground reserves Alt+L or F12 for the bottom-bar **Lab** drawer and Shift+F12 for the HUD. These shortcuts belong to the example host.
 
 ---
 

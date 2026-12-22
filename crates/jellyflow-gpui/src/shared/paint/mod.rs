@@ -84,6 +84,6 @@ pub(super) use debug::{DebugPaint, paint_debug};
 pub(super) use edges::{EdgePaintContext, ResolvedEdgeStyles, paint_edges};
 pub(super) use grid::paint_background_and_grid;
 pub(super) use interaction::{
-    OverlayPaintContext, paint_exiting_nodes, paint_indicators, paint_overlays,
+    OverlayPaintContext, paint_backdrop_dim, paint_exiting_nodes, paint_indicators, paint_overlays,
 };
 pub(super) use minimap::paint_minimap;

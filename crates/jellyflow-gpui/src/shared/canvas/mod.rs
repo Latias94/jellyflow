@@ -189,6 +189,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     viewport_settle_task: Option<(ViewportSettleWake, Task<()>)>,
     viewport_settle_delay: Duration,
     last_announced_viewport: ViewportTransform,
+    last_announced_viewport_size: ViewSize,
     debug_overlay: jellyflow::DebugOverlayOptions,
 
     external_drag: jellyflow::ExternalDragSession<String>,
@@ -209,15 +210,8 @@ impl<S: GraphCommandTarget + 'static> Focusable for FlowCanvas<S> {
 }
 
 struct CardTitle {
-    title: String,
-    collapsed: bool,
-    hidden: usize,
-}
-
-impl CardTitle {
-    fn label(&self, selected: bool) -> String {
-        jellyflow::format_node_a11y_label(&self.title, None, selected, self.collapsed, self.hidden)
-    }
+    title: Option<String>,
+    item: jellyflow::NodeLayoutItem,
 }
 
 impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
@@ -233,16 +227,19 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         )
     }
 
-    /// Spoken title and state for a labeled card on the last mounted frame.
+    /// Spoken title and state for a card on the last mounted frame.
     #[must_use]
     pub fn accessible_node_label(&self, id: NodeId) -> Option<String> {
         let source = self.pick_source.borrow();
-        Some(
-            source
-                .titles
-                .get(&id)?
-                .label(self.engine().view().selection().nodes.contains(&id)),
-        )
+        let card = source.titles.get(&id)?;
+        // Selection changes can be announced before the next prepaint.
+        let mut item = card.item;
+        item.selected = self.engine().view().selection().nodes.contains(&id);
+        Some(jellyflow::format_node_item_a11y_label(
+            &item,
+            card.title.as_deref(),
+            None,
+        ))
     }
 
     /// Text for a host live region when selection changes.
@@ -251,12 +248,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let engine = self.engine();
         let selection = engine.view().selection();
         let cards = self.pick_source.borrow();
-        let title = selection.nodes.first().and_then(|id| cards.titles.get(id));
-        jellyflow::format_selection_announcement(
-            selection.nodes.len(),
-            selection.edges.len() + selection.structural_branches.len(),
-            title.map(|card| card.title.as_str()),
-        )
+        let focused_title = selection
+            .nodes
+            .first()
+            .and_then(|id| cards.titles.get(id))
+            .and_then(|card| card.title.as_deref());
+        jellyflow::format_selection_announcement_for(selection, focused_title)
     }
 
     /// Creates a canvas for `source`. The target supplies the graph policy and applies commands.
@@ -312,6 +309,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 jellyflow::DEFAULT_VIEWPORT_SETTLE_DELAY_SECS,
             ),
             last_announced_viewport: ViewportTransform::default(),
+            last_announced_viewport_size: ViewSize::default(),
             debug_overlay: jellyflow::DebugOverlayOptions::Off,
             external_drag: jellyflow::ExternalDragSession::new(),
             scroll_streams: Default::default(),
@@ -709,10 +707,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     /// Changes motion defaults without resetting selection or the current gesture.
     pub fn set_motion_profile(&mut self, motion: jellyflow::MotionProfile, cx: &mut Context<Self>) {
+        self.sync_document(cx);
         self.sync_reduce_motion(cx);
-        let before = self.viewport();
-        self.engine_mut().set_motion_profile(motion);
-        self.publish_camera_change(before, cx);
+        let effects = self
+            .engine
+            .borrow_mut()
+            .set_motion_profile_with_effects(motion);
+        self.publish_effects(effects, cx);
+        // Render schedules the first visual tick with the current window.
         cx.notify();
     }
 
@@ -961,6 +963,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             self.graph_clipboard_at = None;
             self.viewport_settle_task = None;
             self.last_announced_viewport = self.viewport();
+            self.last_announced_viewport_size = self.viewport_size();
             self.pick_source.borrow_mut().titles.clear();
         }
         document
