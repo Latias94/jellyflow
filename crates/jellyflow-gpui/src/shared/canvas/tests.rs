@@ -394,3 +394,259 @@ fn external_editor_owns_shortcuts_without_breaking_inline_escape() {
     ui.dispatch_keystroke(handle, Keystroke::parse("escape").unwrap());
     assert!(!ui.read(|cx| canvas.read(cx).is_text_editing()));
 }
+
+#[test]
+fn debug_layers_are_opt_in_and_click_through_and_card_labels_follow_selection() {
+    use jellyflow::{DebugOverlayOptions, OffscreenIndicatorPolicy};
+    let mut graph = Graph::new();
+    let id = graph.add_node(card(220., 200.));
+    graph.add_node(card(1800., 200.));
+    graph.add_node(card(1800., 201.));
+    let (mut ui, canvas) = wave23::mount_custom(
+        graph,
+        crate::node_renderer_mut(move |_, ctx, _, _| {
+            assert!(ctx.accessible_label().is_none());
+            ctx.set_accessible_label("Outline");
+            assert_eq!(ctx.accessible_label(), Some("Outline"));
+            div().size_full()
+        }),
+        |canvas| {
+            let mut profile = jellyflow::CanvasProfile::default();
+            profile.scene.offscreen_indicators = OffscreenIndicatorPolicy::standard();
+            canvas.with_profile(profile)
+        },
+    );
+    let pos = point(px(235.), px(210.));
+    let (initial, part) = ui.update(|window, cx| {
+        let c = canvas.read(cx);
+        assert_eq!(c.debug_overlay(), DebugOverlayOptions::Off);
+        assert_eq!(c.diagnostics().total_nodes, 3);
+        assert_eq!(
+            c.accessible_summary(),
+            "Canvas, 3 nodes, 0 selected, 0 edges, 100% zoom"
+        );
+        assert_eq!(c.accessible_node_label(id).as_deref(), Some("Outline"));
+        assert_eq!(c.selection_announcement(), "Selection cleared");
+        (
+            window.painted_quads().len(),
+            c.pick_detail(pos).unwrap().part,
+        )
+    });
+    ui.update(|_, cx| {
+        canvas.update(cx, |c, cx| {
+            c.set_debug_overlay(DebugOverlayOptions::all(), cx)
+        })
+    });
+    ui.refresh().unwrap();
+    ui.update(|window, cx| {
+        canvas.update(cx, |c, cx| {
+            assert_eq!(c.debug_overlay(), DebugOverlayOptions::all());
+            assert!(window.painted_quads().len() > initial);
+            assert_eq!(c.pick_detail(pos).unwrap().part, part);
+            assert!(!c.tick_scheduled.get());
+            c.set_debug_overlay(DebugOverlayOptions::Off, cx);
+            assert!(c.select_node(Some(id), cx));
+            assert_eq!(
+                c.accessible_node_label(id).as_deref(),
+                Some("Outline, selected")
+            );
+            assert_eq!(c.selection_announcement(), "Outline selected");
+        })
+    });
+    ui.refresh().unwrap();
+    assert!(ui.read(|cx| canvas.read(cx).accessible_summary().contains("1 selected")));
+}
+
+#[test]
+fn remote_receipts_schedule_motion_and_deleted_cards_only_paint_vector_shells() {
+    use jellyflow::{ApplyOutcome, Edge, GraphChange, MotionProfile};
+    let mut graph = Graph::new();
+    let a = graph.add_node(card(100., 100.));
+    let b = graph.add_node(card(420., 160.));
+    graph.add_edge(Edge::between_nodes(a, b));
+    let shells = Rc::new(RefCell::new(None));
+    let capture = shells.clone();
+    let (mut ui, canvas) = wave23::mount_custom(
+        graph,
+        node_renderer(|store: &Entity<GraphStore>, ctx, _, cx| {
+            assert!(
+                store.read(cx).node(ctx.id()).is_some(),
+                "renderer called after deletion"
+            );
+            div().size_full()
+        }),
+        move |canvas| {
+            canvas.with_layer_painter(crate::canvas_layer_painter(move |_, p, _, _| {
+                *capture.borrow_mut() = p
+                    .frame
+                    .exiting_nodes
+                    .first()
+                    .map(|item| (*item, p.frame.exiting_edges.len()));
+            }))
+        },
+    );
+    let remote = |ui: &mut VisualTestContext, change, animated| {
+        ui.update(|window, cx| {
+            canvas.update(cx, |c, cx| {
+                let receipt = c.source().update(cx, |s, _| {
+                    match s.apply_remote_changes(&[change]).unwrap() {
+                        ApplyOutcome::Applied(receipt) => receipt,
+                        other => panic!("remote edit failed: {other:?}"),
+                    }
+                });
+                if animated {
+                    c.sync_remote_receipt_animated(&receipt, window, cx)
+                } else {
+                    c.sync_remote_receipt(&receipt, window, cx)
+                }
+            })
+        })
+    };
+    ui.update(|_, cx| canvas.update(cx, |c, cx| c.set_motion_profile(MotionProfile::fluid(), cx)));
+    let moved = remote(
+        &mut ui,
+        GraphChange::MoveNodes(vec![(a, CanvasPoint::new(170., 110.))]),
+        true,
+    );
+    assert!(moved.needs_visual_frame && moved.needs_tick);
+    assert!(ui.read(|cx| canvas.read(cx).tick_scheduled.get()));
+    settle(&mut ui, &canvas);
+    ui.refresh().unwrap();
+    let deleted = remote(
+        &mut ui,
+        GraphChange::Delete {
+            nodes: vec![b],
+            edges: vec![],
+        },
+        false,
+    );
+    assert!(deleted.redraw && deleted.needs_visual_frame && !deleted.needs_tick);
+    ui.refresh().unwrap();
+    next_tick(&mut ui);
+    ui.refresh().unwrap();
+    let (item, edge_count) = shells.borrow().unwrap();
+    assert_eq!((item.id, edge_count), (b, 1));
+    assert!(item.scale < 1. && item.opacity > 0. && item.opacity < 1.);
+    let rect = super::super::paint::shell_rect(&item);
+    assert_eq!(
+        rect.center(),
+        jellyflow::ViewRect::new(item.screen_top_left, item.screen_size).center()
+    );
+    assert!(rect.size.width < item.screen_size.width);
+    ui.update(|w, cx| {
+        let c = canvas.read(cx);
+        assert!(!c.visible_node_ids().contains(&b));
+        // GPUI snaps the corners independently when it submits a quad.
+        let bounds = super::super::paint::view_rect_to_window(c.viewport_bounds.get().origin, rect);
+        let expected = crate::backend::Bounds::from_corners(
+            w.pixel_snap_point(bounds.origin),
+            w.pixel_snap_point(bounds.bottom_right()),
+        )
+        .scale(w.scale_factor());
+        assert!(
+            w.painted_quads()
+                .iter()
+                .any(|q| q.bounds == expected && q.border_color.a > 0.)
+        );
+    });
+    for _ in 0..20 {
+        if !ui.read(|cx| canvas.read(cx).engine().needs_visual_frame()) {
+            break;
+        }
+        next_tick(&mut ui);
+    }
+    ui.refresh().unwrap();
+    assert!(shells.borrow().is_none());
+    ui.read(|cx| {
+        let c = canvas.read(cx);
+        assert!(!c.engine().needs_visual_frame() && !c.tick_scheduled.get());
+        assert_eq!(c.diagnostics().total_nodes, 1);
+    });
+}
+
+#[test]
+fn only_latest_core_wake_settles_and_refresh_does_not_replace_it() {
+    use crate::backend::{ScrollDelta, ScrollEvent, ScrollSource, TouchPhase};
+    let (_, mut ui, canvas) = mount(Graph::new());
+    ui.update(|_, cx| {
+        canvas.update(cx, |c, cx| {
+            let mut motion = c.profile().motion;
+            motion.wheel_zoom_smoothing = None;
+            c.set_motion_profile(motion, cx);
+            c.set_viewport_settle_delay(Duration::from_millis(100));
+        })
+    });
+    let wheel = ScrollEvent {
+        position: point(px(360.), px(220.)),
+        delta: ScrollDelta::Lines(point(0., -2.)),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::default(),
+    };
+    let wake = |ui: &VisualTestContext| {
+        ui.read(|cx| {
+            let c = canvas.read(cx);
+            let wake = c.engine().pending_viewport_settle_wake();
+            assert_eq!(wake, c.viewport_settle_task.as_ref().map(|(wake, _)| *wake));
+            wake
+        })
+    };
+    ui.simulate_event(wheel.clone());
+    let first = wake(&ui).unwrap();
+    ui.executor().advance_clock(Duration::from_millis(60));
+    ui.simulate_event(wheel);
+    let current = wake(&ui).unwrap();
+    assert!(current.generation > first.generation);
+    assert_eq!(first.document, current.document);
+    ui.update(|_, cx| {
+        canvas.update(cx, |c, cx| {
+            let stale = c
+                .engine_mut()
+                .on_viewport_settle_timer_elapsed_for(first.generation);
+            assert!(!stale.redraw);
+            c.publish_effects(stale, cx);
+        })
+    });
+    ui.executor().advance_clock(Duration::from_millis(60));
+    ui.refresh().unwrap();
+    assert_eq!(wake(&ui), Some(current));
+    ui.executor().advance_clock(Duration::from_millis(45));
+    ui.run_until_parked();
+    assert_eq!(wake(&ui), None);
+    assert!(!ui.read(|cx| canvas.read(cx).is_viewport_moving()));
+}
+
+#[test]
+fn select_all_paints_dual_focus_rings_on_every_mounted_card() {
+    let mut graph = Graph::new();
+    for x in [132., 410.] {
+        graph.add_node(card(x, 190.));
+    }
+    let (handle, mut ui, canvas) = mount(graph);
+    let key = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+    ui.dispatch_keystroke(handle, Keystroke::parse(key).unwrap());
+    ui.refresh().unwrap();
+    ui.update(|window, cx| {
+        let c = canvas.read(cx);
+        let theme = c.appearance().theme;
+        assert!(c.engine().keyboard_focus_visible());
+        assert_eq!(c.selection().nodes.len(), 2);
+        let quads = window.painted_quads();
+        let scale = window.scale_factor();
+        for x in [132., 410.] {
+            for (pad, width, color) in [(5., 5., theme.background), (4., 2., theme.edge_selected)] {
+                let expected =
+                    crate::backend::Bounds::new(point(px(x), px(190.)), size(px(96.), px(64.)))
+                        .dilate(px(pad))
+                        .scale(scale);
+                assert!(quads.iter().any(|q| q.bounds == expected
+                    && q.border_color == color
+                    && q.border_widths.top.as_f32() == width * scale));
+            }
+        }
+    });
+}

@@ -19,16 +19,36 @@ impl Wire {
     ) {
         let start = interval.source_tip_px;
         let end = interval.target_tip_px;
+        self.paint_marker_poses(
+            origin,
+            |source| {
+                let (distance, metrics, tangent) = if source {
+                    (start, interval.source_metrics, path.source_tangent())
+                } else {
+                    (end, interval.target_metrics, path.target_tangent())
+                };
+                sample_polyline_marker_pose_with_tangent(
+                    segments,
+                    start,
+                    end,
+                    distance,
+                    source,
+                    metrics,
+                    tangent.map(|t| ViewPoint::new(t.x, t.y)),
+                )
+            },
+            window,
+        );
+    }
+
+    pub(super) fn paint_marker_poses(
+        &self,
+        origin: ScreenPoint,
+        pose: impl Fn(bool) -> Option<jellyflow::MarkerPose>,
+        window: &mut Window,
+    ) {
         let cap = self.style.cap;
-        if let Some(pose) = sample_polyline_marker_pose_with_tangent(
-            segments,
-            start,
-            end,
-            start,
-            true,
-            interval.source_metrics,
-            path.source_tangent().map(|t| ViewPoint::new(t.x, t.y)),
-        ) {
+        if let Some(pose) = pose(true) {
             paint_marker(
                 origin,
                 pose,
@@ -46,15 +66,7 @@ impl Wire {
                 window,
             );
         }
-        if let Some(pose) = sample_polyline_marker_pose_with_tangent(
-            segments,
-            start,
-            end,
-            end,
-            false,
-            interval.target_metrics,
-            path.target_tangent().map(|t| ViewPoint::new(t.x, t.y)),
-        ) {
+        if let Some(pose) = pose(false) {
             paint_marker(
                 origin,
                 pose,

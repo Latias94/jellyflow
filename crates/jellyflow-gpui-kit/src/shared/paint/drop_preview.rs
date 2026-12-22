@@ -14,6 +14,7 @@ fn paint_side_badge(
     viewport: ViewportTransform,
     badge: CanvasRect,
     active: bool,
+    alpha: f32,
     appearance: &CanvasAppearance,
     window: &mut Window,
 ) {
@@ -21,12 +22,12 @@ fn paint_side_badge(
     let chrome = &appearance.chrome;
     let fill_color = if active {
         Hsla {
-            a: 0.16,
+            a: 0.16 * alpha,
             ..theme.drop_attach
         }
     } else {
         Hsla {
-            a: 0.86,
+            a: 0.86 * alpha,
             ..theme.handle_fill
         }
     };
@@ -84,8 +85,15 @@ pub(super) fn paint_drop_preview(
     preview: DropPreview,
     attach_label: Option<ViewRect>,
     appearance: &CanvasAppearance,
+    progress: f32,
     window: &mut Window,
 ) {
+    // Keep semantic outlines and endpoint caps visible on the first drag frame.
+    let alpha = super::opacity(progress);
+    let fade = |ink: Hsla| Hsla {
+        a: ink.a * alpha,
+        ..ink
+    };
     let theme = &appearance.theme;
     let chrome = &appearance.chrome;
     let mut painted_side_badge = false;
@@ -95,13 +103,14 @@ pub(super) fn paint_drop_preview(
             viewport,
             side_badge.rect,
             side_badge.active,
+            alpha,
             appearance,
             window,
         );
         painted_side_badge = true;
     }
     if !painted_side_badge && let Some(badge) = preview.badge_rect {
-        paint_side_badge(origin, viewport, badge, true, appearance, window);
+        paint_side_badge(origin, viewport, badge, true, alpha, appearance, window);
     }
     match preview.intent {
         DropIntent::InsertSibling {
@@ -118,7 +127,13 @@ pub(super) fn paint_drop_preview(
                 builder.move_to(a);
                 builder.line_to(b);
                 if let Ok(path) = builder.build() {
-                    window.paint_path(path, theme.drop_insert);
+                    window.paint_path(
+                        path,
+                        Hsla {
+                            a: theme.drop_insert.a * (0.6 + 0.4 * alpha),
+                            ..theme.drop_insert
+                        },
+                    );
                 }
                 for cap in [a, b] {
                     window.paint_quad(
@@ -142,7 +157,7 @@ pub(super) fn paint_drop_preview(
                     rect,
                     CanvasBoxPaint {
                         bg: Hsla {
-                            a: 0.08,
+                            a: 0.08 * alpha,
                             ..theme.drop_attach
                         },
                         border: theme.drop_attach,
@@ -196,7 +211,7 @@ pub(super) fn paint_drop_preview(
                     viewport,
                     rect,
                     CanvasBoxPaint {
-                        bg: theme.drop_merge_fill,
+                        bg: fade(theme.drop_merge_fill),
                         border: theme.drop_merge_stroke,
                         border_width: 2.5,
                         radius: chrome.drop_merge_corner_radius,
@@ -213,7 +228,7 @@ pub(super) fn paint_drop_preview(
                     viewport,
                     rect,
                     CanvasBoxPaint {
-                        bg: theme.drop_container_fill,
+                        bg: fade(theme.drop_container_fill),
                         border: theme.drop_container_stroke,
                         border_width: chrome.drop_ring_border_width,
                         radius: chrome.drop_container_corner_radius,
@@ -230,10 +245,16 @@ pub(super) fn paint_drop_preview(
                 let top_left = view_to_window(origin, rect.origin);
                 let bounds = Bounds::new(top_left, size(px(rect.size.width), px(rect.size.height)));
                 window.paint_quad(
-                    fill(bounds, Hsla { a: 0.12, ..color })
-                        .corner_radii(px(chrome.edge_label_corner_radius))
-                        .border_widths(px(2.))
-                        .border_color(color),
+                    fill(
+                        bounds,
+                        Hsla {
+                            a: 0.12 * alpha,
+                            ..color
+                        },
+                    )
+                    .corner_radii(px(chrome.edge_label_corner_radius))
+                    .border_widths(px(2.))
+                    .border_color(color),
                 );
                 top_left + point(bounds.size.width, px(0.))
             } else if let Some(pt) = canvas_to_window(origin, viewport, position) {
@@ -265,7 +286,7 @@ pub(super) fn paint_drop_preview(
                     ),
                     corner_radii: Corners::all(px(r)),
                     background: Hsla {
-                        a: 0.24,
+                        a: 0.24 * alpha,
                         ..theme.drop_splice
                     }
                     .into(),
@@ -300,7 +321,11 @@ pub(super) fn paint_drop_preview(
                         size(px(28.0), px(28.0)),
                     ),
                     corner_radii: Corners::all(px(14.0)),
-                    background: Hsla { a: 0.16, ..color }.into(),
+                    background: Hsla {
+                        a: 0.16 * alpha,
+                        ..color
+                    }
+                    .into(),
                     border_widths: Edges::all(px(2.0)),
                     border_color: color,
                     border_style: BorderStyle::Dashed,
@@ -327,7 +352,7 @@ pub(super) fn paint_drop_preview(
                     ),
                     corner_radii: Corners::all(px(r)),
                     background: Hsla {
-                        a: 0.16,
+                        a: 0.16 * alpha,
                         ..theme.drop_insert
                     }
                     .into(),

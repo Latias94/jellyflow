@@ -17,7 +17,7 @@ pub use node::{
     NodeRenderer, NodeViewCache, SelectionOverlayContext, SelectionOverlayRenderer, StrokeCap,
     canvas_layer_painter, drop_preview_renderer, edge_hover_action_renderer, edge_label_renderer,
     edge_style_resolver, minimap_style_resolver, node_adornment_renderer,
-    node_hover_chrome_renderer, node_renderer, selection_overlay_renderer,
+    node_hover_chrome_renderer, node_renderer, node_renderer_mut, selection_overlay_renderer,
 };
 pub use source::{
     BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasBackground, CanvasChromeStyle,

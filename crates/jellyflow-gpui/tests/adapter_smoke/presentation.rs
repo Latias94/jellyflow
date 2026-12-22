@@ -272,7 +272,7 @@ fn reduce_motion_before_first_tick_reports_snap_then_settle_once(cx: &mut TestAp
     let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
         let mut profile = CanvasProfile::default();
         profile.bindings.wheel_mode = jellyflow::WheelMode::Zoom;
-        profile.camera.wheel_zoom_smoothing_secs = 0.3;
+        profile.motion.wheel_zoom_smoothing = Some(jellyflow::ViewportTransition::seconds(0.3));
         FlowCanvas::new(
             "motion",
             store,
@@ -351,7 +351,7 @@ fn safe_camera_keeps_anchor_and_settles_once_after_spring_and_coast(cx: &mut Tes
     let store = cx.new(|_| GraphStore::new(graph));
     let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
         let mut profile = CanvasProfile::default();
-        profile.camera.pan_inertia = Some(PanInertia::crisp());
+        profile.motion.pan_inertia = Some(PanInertia::crisp());
         FlowCanvas::new(
             "camera",
             store,
