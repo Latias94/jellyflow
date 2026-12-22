@@ -4,7 +4,11 @@ Headless, synchronous editing for ordered forests in [Jellyflow](https://github.
 The default build enables no optional layout backends. The optional `shoal` feature forwards to
 `jellyflow-layout/shoal`. Both the editor and its view queries work without a window or a clock.
 
-## v0.16.0 fold and reveal
+## v0.17.0 controlled mindmaps
+
+Plan a drop with `try_plan_external_mindmap_drop` and pass the accepted plan to `apply_mindmap_plan_to`. Implement `MindmapCommitTarget` to create nodes with `PendingNodePlacement::into_node` and apply the stamped edits in one transaction. Only `Ok(None)` from the planner permits fallback.
+
+## Fold and reveal
 
 `CanvasProfile::mindmap()` selects fluid motion. Use `toggle_fold_compacted` and `begin_peek_reveal_compacted` to evaluate candidate visibility and geometry without cloning the indexed view or engine. The host keeps one view per window. The core handles vector exits and keyboard focus, and the adapters expose high-contrast palettes and accessible labels.
 
@@ -52,7 +56,7 @@ assert!(!store.graph().nodes.contains_key(&child));
 
 Plans describe the source and revisions used for preview. Commit the command against the live store.
 A spatial request retains its original revision checks. Use the same policy and canonical sizes for
-preview and commit. Once a card is measured, pass `LayoutGeometry::sizes_from_view` and issue
+preview and commit. Once a card is measured, pass `LayoutGeometry::from_view` and issue
 `ReflowOnSizeChange` for the changed cards. The policy supplies fallback dimensions. Layout preserves
 independent root positions and resolves automatic bilateral placements on the document. Manual
 offsets, subtree modes and explicit wing locks participate in the same undo entry as topology.

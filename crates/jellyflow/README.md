@@ -10,14 +10,16 @@ Headless Rust node-graph engine for typed editors and native UI adapters. The sy
 
 The core denies unsafe code and has no UI dependencies. Enable the `json` feature for `GraphStore` JSON import and export. [Architecture](https://github.com/Latias94/jellyflow/blob/main/ARCHITECTURE.md) · [Best Practices](https://github.com/Latias94/jellyflow/blob/main/docs/best-practices.md)
 
-## v0.16.0 integration
+## v0.17.0 host integration
+
+Share one `DocumentKey` across panes and keep a `CanvasEngine` per pane. Use `ChangeReceipt::from_transition` for exact commits, `undo_outcome` for guarded history and `PasteOutcome::Committed` for paste operations that also modify existing records. See the [controlled-store and camera recipes](https://github.com/Latias94/jellyflow/blob/main/docs/best-practices.md#v017-host-recipes).
 
 - Choose a `MotionProfile` for camera, layout, fold and drop springs. Use `set_reduce_motion_with_effects` to snap all channels together. Paint exiting nodes and edges from their vector snapshots.
 - Turn on `SideAnchorFanOutPolicy::balanced()`, `EdgeCrossingPolicy::subtle()` or `OffscreenIndicatorPolicy::standard()` as needed. Arrange and group selections, resize proportionally with Shift, or follow upstream and downstream links by keyboard.
 - Apply trusted remote edits with `try_remote_transaction_receipt` or `apply_remote_batch`. Forward receipts to `sync_remote_receipt_animated` before further input. Local history stays intact and `UndoOutcome` reports skipped conflicts.
-- Pull `CanvasDiagnostics` on demand. The adapters offer a click-through HUD, WCAG AAA high-contrast colors and accessible labels. The [host recipes](https://github.com/Latias94/jellyflow/blob/main/docs/best-practices.md#v016-host-recipes) cover GPUI titles and the `egui-studio` Lab controls.
+- Pull `CanvasDiagnostics` on demand. The adapters offer a click-through HUD, WCAG AAA high-contrast colors and accessible labels. The [host recipes](https://github.com/Latias94/jellyflow/blob/main/docs/best-practices.md#frame-scheduling-editing-and-remote-synchronization) cover GPUI titles and the `egui-studio` Lab controls.
 
-### Release benchmark highlights
+### v0.16.0 benchmark highlights
 
 Headless `engine_bench` results for the integrated canvas. [Full measurements and workload definitions](https://github.com/Latias94/jellyflow/blob/main/docs/adr/0007-v016-motion-perf-readability-remote-sync.md#measured-benchmark-impact)
 

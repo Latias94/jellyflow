@@ -69,7 +69,7 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 
 1. **Single Authoritative Document (`GraphSource` / `GraphCommandTarget` / `GraphStore`)**
    - Uncontrolled apps use `GraphStore<N, E, P>` with atomic `GraphTransaction`, delta undo/redo, coalescing keys, and subgraph clipboard.
-   - Controlled apps implement `GraphSource` + `GraphCommandTarget` directly on their typed domain model (SQLite, CRDT, application entity) and return `ApplyOutcome::Applied(ChangeReceipt)` or `ApplyOutcome::Rejected(CommitError)` so rejected or partial edits never silently drift.
+   - Controlled apps implement `GraphSource` + `GraphCommandTarget` directly on their typed domain model (SQLite, CRDT, application entity) and return `ApplyOutcome::Applied(ChangeReceipt)`, `ApplyOutcome::Noop` or `ApplyOutcome::Rejected(CommitError)`.
 2. **Tri-Axis Orthogonal Topology (ADR-0001)**
    - **Branch Hierarchy**: Optional `branch_parent`, explicit `sibling_order`, and `branch_side` (`Auto | Left | Right`) drive mindmap trees, subtree drags, folding, and outline rows.
    - **Container Membership**: Optional `container` (nested frames/subflows), `extent`, and `expand_container` govern container dragging, z-ordering, and auto-fit bounds.
@@ -90,9 +90,25 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
    - In `StructuralConnectorMode::DerivedFromBranchHierarchy`, the view derives `ViewEdgeId::Structural(child)` from `branch_parent`. Only `ViewEdgeId::Authored(id)` has a stored edge. `ForkSpine` shares paint-only trunks per parent and side while each child leg remains interactive.
    - Geometry progresses from document coordinates (`doc_pos`) through fold and focus compaction (`view_resting_pos`) to animated hit probes (`drop_probe_pos`) and final drag and preview positions (`presented_pos`). Probes exclude ghost-slot shifts. The spring `LayoutAnimator` preserves velocity on retargeting and stops requesting frames at rest.
 
-## Frame cost, motion and collaboration in v0.16
+## Production hosts in v0.17
 
-[ADR-0007](docs/adr/0007-v016-motion-perf-readability-remote-sync.md) records the trade-offs and release measurements. The [host recipes](docs/best-practices.md#v016-host-recipes) exercise the public calls.
+[ADR-0008](docs/adr/0008-v017-production-host-seams.md) defines the boundaries between document, pane and native window. The [integration recipes](docs/best-practices.md#v017-host-recipes) show how to connect them.
+
+| Scope | State and responsibilities |
+| --- | --- |
+| Loaded document | `DocumentKey` pairs persistent identity with an optional loading ID. The command target owns transactions, history and graph clipboard contents. `MindmapCommitTarget` extends that boundary to planned node creation. |
+| Pane | Each `CanvasEngine` owns selection, focus, camera and view geometry. `LayoutGeometry::from_view` captures local inputs. A `ViewLayoutPatch` installs resting positions, container hulls and derived routes without changing shared coordinates. |
+| Native window | The adapter owns widget IDs, input focus, text selection and frame callbacks. egui uses a stable pane salt. GPUI rebinds subscriptions by `WindowId` and resumes visible work through `NextFrameLatch`. Both coordinate graph paste by document. |
+
+A direct command and its keyboard equivalent share validation. `HostShortcutPolicy::EmitEvent` lets the shell route a shortcut to one pane. The target validates the stamped `ChangeBatch`, then returns `Applied`, `Noop` or `Rejected`. A successful transition carries base and final revisions, a `GraphDelta` and a `ContentDelta`. GPUI publishes `FlowCanvasEvent::DocumentCommitted` and egui exposes `FlowCanvasResponse::committed_receipts`. Sibling panes consume receipts in order. `MeasurementDelta` belongs to the measuring pane.
+
+Asynchronous solves cross both the document and pane boundaries. `StampedLayoutResult` and `StampedEdgeRouteResult` record the input document and optional view geometry generation. Check both before installation. A pane can resize or fold while a sibling continues to display its own layout. Camera movement, viewport settlement, layout transitions and drag previews have separate queries. The effective motion policy combines system and host preferences with the configured profile.
+
+The scene supplies one `OffscreenIndicatorItem::screen_rect` for paint and interaction. Simplified cards keep their routed bounds by default. `CanvasA11yFormatter` gives both adapters a common vocabulary for the canvas, cards, selection and minimap. Exporters can use the host font metrics through `SvgTextMeasurer`.
+
+## Frame cost, motion and collaboration
+
+[ADR-0007](docs/adr/0007-v016-motion-perf-readability-remote-sync.md) records the trade-offs and release measurements. The [host recipes](docs/best-practices.md#frame-scheduling-editing-and-remote-synchronization) exercise the public calls.
 
 ### From a document delta to paint
 

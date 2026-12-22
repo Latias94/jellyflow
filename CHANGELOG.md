@@ -8,6 +8,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.17.0] - 2026-12-23
+
+Several panes can now edit one document while keeping independent cameras, folds and layouts. Controlled stores can report exactly what each command changed. See [ADR-0008](docs/adr/0008-v017-production-host-seams.md) and the [host recipes](docs/best-practices.md#v017-host-recipes).
+
+### Added
+
+- Controlled stores can build precise receipts with `ChangeReceipt::from_transition` and `ContentDelta`, return `PasteOutcome::Committed`, and surface skipped history entries through `CanvasEvent::UndoConflict`. `GraphFragment` and `UngroupContainerPlan` support compound edits.
+- `StampedLayoutResult` and `StampedEdgeRouteResult` let hosts reject stale work. `ViewLayoutPatch` projects a solve into one pane. `MindmapCommitTarget` supports atomic external mindmap drops with host payloads.
+- Direct editing, selection, fold and SVG export commands support menus and toolbars. GPUI publishes `DocumentCommitted` and egui returns `committed_receipts`. Both report canonical geometry changes through `MeasurementDelta`.
+- `ViewportAnchor`, `FocusOptions`, `fit_subtree` and interactive offscreen indicators help users navigate narrow panes. `settle_animations` and `cancel_active_gesture` give hosts explicit lifecycle controls.
+- `CanvasA11yFormatter` localizes accessible labels, including the minimap group. egui adds `DropPreviewLabels`. SVG export accepts host text measurements, language and direction.
+
+### Changed
+
+- Camera activity, viewport settlement, layout transitions and drag previews have separate queries. System and host reduced-motion preferences combine independently. Pan inertia separates launch and stop speeds.
+- Graph clipboard ownership follows the loaded document across panes. Controlled targets can override `cut_selection` to publish a copy only on successful deletion. `TabNavigationPolicy` and `EndEditFocusPolicy` let hosts coordinate keyboard traversal and editor focus.
+- Simplified cards keep their routed bounds by default. Full-detail egui cards wrap CJK text within bounded widths before measuring height. Renderers can distinguish a stored lock from drag and resize permissions.
+
+### Fixed
+
+- Paste and duplicate respect `HostShortcutPolicy::EmitEvent`. Graph copies in egui leave the system clipboard untouched. An unhandled splice can reach the adapter resolver, and completion checks both replacement edges.
+- GPUI recovers missed frame callbacks, resumes animation when a window becomes visible and moves subscriptions with the canvas. GPUI Kit confines native text selection to the owning pane.
+- Resizing a stationary viewport keeps its motion kind idle. Smooth wheel zoom brakes an interrupted pan without reversing direction.
+
+### Breaking Changes
+
+- `LayoutResult::timeline_bands()` returns `Option<&[TimelineBand]>`. Use `timeline_bands().unwrap_or_default()` for the previous empty-slice behavior.
+- Pass position maps or iterators directly to `set_view_layout_overrides` and `replace_all_resting_overrides`. Remove ambiguous trailing `.collect()` calls or specify the collection type.
+- GPUI `FlowCanvas::delete_selection` now returns `bool`. Discard the result in callbacks that return `()`.
+- When constructing `OffscreenIndicatorPolicy::Active`, set `include_containers` to `false` to skip expanded backdrops or `true` to include them.
+- `LayoutConstraints::with_group_padding` now accepts `impl Into<GroupPadding>`. Move calls out of constant expressions.
+
+---
+
 ## [0.16.0] - 2026-12-22
 
 This release reduces the cost of animated layouts and folded reveals, gives hosts a single motion policy, and keeps local editing usable while remote changes arrive. See [ADR-0007](docs/adr/0007-v016-motion-perf-readability-remote-sync.md) and the [compile-checked integration recipes](docs/best-practices.md#v016-host-recipes).
@@ -371,7 +405,7 @@ Major architectural refinement introducing standalone official `gpui 0.3` suppor
 - **Zero-allocation off-screen viewport helpers (`jellyflow`, all adapters)**:
   - Added `CanvasEngine::has_visible_nodes`, `is_content_offscreen`, and `back_to_content` (mirrored on `FlowCanvas` and `FlowCanvasState`) so hosts can surface a "Back to content" control without duplicating bounds math.
 - **Hardened CI & Release automation (`.github/workflows/`, `tools/`)**:
-  - Added `tools/release_changelog.py` (`--verify` and `--extract`) so GitHub Releases automatically validate and publish the matching `CHANGELOG.md` section and compare link instead of empty release notes.
+  - Added `tools/release_changelog.py` (`--verify` and `--extract`) so release automation validates and publishes the matching `CHANGELOG.md` section and compare link instead of empty release notes.
   - Added `tools/check_boundaries.py` enforcing all 4 headless SPDX/dependency trees plus 3 GPUI backend isolation trees.
   - Added a `preflight` job to `.github/workflows/release.yml`, Linux `lld` + `DEBUG=0` + pooled `Swatinem/rust-cache@v2` across workspace and examples in `.github/workflows/ci.yml`, GPUI Kit `gpui-pre` & `gpui-fast` test coverage, and `.github/workflows/update-caches.yml`.
 
@@ -455,7 +489,7 @@ Major architectural generation introducing tri-axis topology, native `O(N)` `Fle
   - **Two-finger multi-touch pan & pinch-zoom** (`egui::MultiTouchInfo`) with automatic single-pointer drag cancellation and staggered finger-lift latching.
   - **AccessKit / ARIA semantic accessibility**: canvas `Role::Region`, node `Role::Group` state labels via `NodeRenderContext::set_accessible_label`, and `Role::Button` ports via `track_port` / `track_port_labeled`.
   - **`ExternalDragPayload` / `ExternalDrop`**: live drop-zone previews, wire splicing, and floating cursor ghost pill.
-- **Flagship Showcases & GitHub Pages**:
+- **Flagship Showcases & Hosted Demos**:
   - `examples/study-canvas`: 3-pane GPUI Study & Mindmap Studio.
   - `examples/shader-graph`: GPUI PBR Shader Graph Studio with live CPU PBR sphere, WGSL codegen, and non-destructive mute bypass.
   - `examples/egui-studio`: Dual-target Native + WebAssembly studio hosting `#study` (with click-or-drag `+ Card` drop-zone previews), `#shader` (with click-or-drag `+ Mul` / `+ Inv` wire splicing), and `#stress` (5,000-node spatial culling sandbox), deployed automatically to <https://frankorz.com/jellyflow/>.
@@ -521,7 +555,8 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
-[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/Latias94/jellyflow/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/Latias94/jellyflow/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/Latias94/jellyflow/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/Latias94/jellyflow/compare/v0.13.0...v0.14.0
