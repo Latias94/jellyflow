@@ -292,10 +292,7 @@ fn incremental_branch_projection_matches_full_rebuild_and_folds_only_read_incide
         Some(jellyflow::BranchLayoutMode::Bilateral);
     let mut store = GraphStore::new(graph);
     view.sync_graph(&store);
-    view.set_view_layout_overrides(
-        root,
-        [(leaf, CanvasPoint::new(150., 220.))].into_iter().collect(),
-    );
+    view.set_view_layout_overrides(root, [(leaf, CanvasPoint::new(150., 220.))]);
     for collapsed in [true, false] {
         let observed = ObservedSource::new(&store);
         assert!(view.set_view_collapsed(&observed, left, Some(collapsed)));

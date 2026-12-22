@@ -758,7 +758,7 @@ fn resting_layout_accepts_measurements_and_drag_grabs_presented_origin() {
     let mut store = GraphStore::new(graph);
     let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
     engine.sync(&store);
-    assert!(engine.set_view_layout_overrides(node, [(node, rest)].into_iter().collect(), false));
+    assert!(engine.set_view_layout_overrides(node, [(node, rest)], false));
     let mount = engine.begin_frame(&store, VIEWPORT);
     let card = &mount.foreground_nodes[0];
     assert_eq!(card.pos, rest);
@@ -871,11 +871,7 @@ fn deleted_layout_root_and_document_switch_clear_transient_motion() {
     let mut store = GraphStore::new(graph);
     let mut engine = CanvasEngine::new(CanvasProfile::mindmap_derived());
     engine.sync(&store);
-    let map = || {
-        [(child, CanvasPoint::new(600., 400.))]
-            .into_iter()
-            .collect()
-    };
+    let map = || [(child, CanvasPoint::new(600., 400.))];
     engine.set_view_layout_overrides(root, map(), true);
     assert!(engine.needs_tick());
     applied(engine.command(
@@ -953,13 +949,7 @@ fn changing_auto_wing_reorients_deep_descendants_and_preserves_independent_layou
             .position
     };
     assert_eq!(side(&engine), HandlePosition::Right);
-    engine.set_view_layout_overrides(
-        root,
-        [(anchor, CanvasPoint::new(200., 100.))]
-            .into_iter()
-            .collect(),
-        false,
-    );
+    engine.set_view_layout_overrides(root, [(anchor, CanvasPoint::new(200., 100.))], false);
     assert_eq!(side(&engine), HandlePosition::Left);
     engine.clear_view_layout_overrides(Some(root), false);
     assert_eq!(side(&engine), HandlePosition::Right);
@@ -1002,20 +992,13 @@ fn history_tears_down_ghost_and_layout_even_during_external_drag() {
         )])],
     ));
     for redo in [false, true] {
-        engine.set_view_layout_overrides(
-            id,
-            [(id, CanvasPoint::new(400., 200.))].into_iter().collect(),
-            true,
-        );
+        engine.set_view_layout_overrides(id, [(id, CanvasPoint::new(400., 200.))], true);
         engine.dispatch(
             &mut store,
             external(ViewPoint::new(340., 120.)),
             input_context(),
         );
-        engine.set_drag_preview_overrides(
-            [(id, CanvasPoint::new(600., 300.))].into_iter().collect(),
-            true,
-        );
+        engine.set_drag_preview_overrides([(id, CanvasPoint::new(600., 300.))], true);
         assert!(engine.needs_tick());
         let effects = key(
             &mut engine,
@@ -1057,9 +1040,7 @@ fn deleting_hoisted_root_with_resting_overrides_repairs_direct_view_before_routi
             (focus, CanvasPoint::new(350., 200.)),
             (parent, CanvasPoint::new(150., 200.)),
             (child, CanvasPoint::new(550., 200.)),
-        ]
-        .into_iter()
-        .collect(),
+        ],
     );
     let receipt = applied(
         store.apply_change_batch(&ChangeBatch::new(vec![GraphChange::Delete {
@@ -1096,11 +1077,7 @@ fn resize_commits_only_anchor_displacement_under_resting_overrides() {
         let mut store = GraphStore::new(graph.clone());
         let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
         engine.select_node(&store, Some(id));
-        engine.set_view_layout_overrides(
-            id,
-            [(id, CanvasPoint::new(500., 300.))].into_iter().collect(),
-            false,
-        );
+        engine.set_view_layout_overrides(id, [(id, CanvasPoint::new(500., 300.))], false);
         let start = frame(&mut engine, &store, VIEWPORT)
             .resize_handles
             .into_iter()
@@ -1156,9 +1133,7 @@ fn expanded_container_uses_resting_anchor_delta_at_nonzero_origin() {
         [
             (owner, CanvasPoint::new(600., 180.)),
             (member, CanvasPoint::new(530., 140.)),
-        ]
-        .into_iter()
-        .collect(),
+        ],
         false,
     );
     start_drag(&mut engine, &mut store, ViewPoint::new(570., 160.));
@@ -1492,9 +1467,7 @@ fn programmatic_probe_changes_invalidate_stationary_slots_before_mount() {
                         } else {
                             CanvasPoint::new(405., 300.)
                         },
-                    )]
-                    .into_iter()
-                    .collect(),
+                    )],
                     false,
                 );
             }

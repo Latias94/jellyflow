@@ -49,14 +49,7 @@ fn clicked(effects: CanvasEffects) -> bool {
 #[test]
 fn removing_pressed_adornment_during_preview_invalidates_publication() {
     let (mut engine, mut store, owner, other) = fixture();
-    assert!(
-        engine.set_drag_preview_overrides(
-            [(other, CanvasPoint::new(500., 200.))]
-                .into_iter()
-                .collect(),
-            false
-        )
-    );
+    assert!(engine.set_drag_preview_overrides([(other, CanvasPoint::new(500., 200.))], false));
     adornment(&mut engine, &store, owner);
     start_drag(&mut engine, &mut store, AT);
     let mut next = frame(&mut engine, &store, VIEWPORT);

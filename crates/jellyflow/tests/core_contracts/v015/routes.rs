@@ -19,9 +19,7 @@ fn invalid_derived_input_is_rejected_and_resting_override_divergence_prunes_the_
     let delta = point(20.0, 40.0);
     view.set_view_layout_overrides(
         source,
-        [(source, source_pos + delta), (target, target_pos + delta)]
-            .into_iter()
-            .collect(),
+        [(source, source_pos + delta), (target, target_pos + delta)],
     );
     assert!(view.has_active_derived_route(edge));
     assert_eq!(
@@ -32,18 +30,11 @@ fn invalid_derived_input_is_rejected_and_resting_override_divergence_prunes_the_
             .point,
         point(400.0, 300.0) + delta
     );
-    view.set_view_layout_overrides(
-        source,
-        [(source, source_pos), (target, target_pos + delta)]
-            .into_iter()
-            .collect(),
-    );
+    view.set_view_layout_overrides(source, [(source, source_pos), (target, target_pos + delta)]);
     assert!(!view.has_active_derived_route(edge));
     view.set_view_layout_overrides(
         source,
-        [(source, source_pos + delta), (target, target_pos + delta)]
-            .into_iter()
-            .collect(),
+        [(source, source_pos + delta), (target, target_pos + delta)],
     );
     assert!(!view.has_active_derived_route(edge));
 }
