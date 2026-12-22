@@ -5,7 +5,7 @@ use jellyflow::{
     DocumentKey, EdgeRoute, FloatingStrategy, GraphSource, NodeFacts, NodeId,
     StructuralConnectorMode,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use jellyflow::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -316,6 +316,7 @@ pub fn reset_theme<S: GraphSource + ?Sized>(
     source: &S,
     profile: CanvasProfile,
 ) {
+    engine.clear_view_layout_overrides(None, false);
     engine.reset_profile_preserving_view(profile);
     engine.sync(source);
 }

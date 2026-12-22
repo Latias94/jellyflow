@@ -6,7 +6,7 @@ use crate::{
 use jellyflow::{BranchSide as Side, GraphSource, NodeId, StoreError};
 use rustc_hash::FxHashSet;
 
-impl Editor<'_, '_> {
+impl<S: GraphSource + ?Sized> Editor<'_, '_, S> {
     fn promote(
         &mut self,
         parent: Option<NodeId>,
@@ -47,7 +47,7 @@ impl Editor<'_, '_> {
 
     pub(super) fn delete(
         &mut self,
-        source: &dyn GraphSource,
+        source: &S,
         nodes: &[NodeId],
         mode: BranchDeleteMode,
     ) -> Result<()> {

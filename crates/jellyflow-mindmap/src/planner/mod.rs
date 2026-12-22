@@ -21,8 +21,8 @@ pub(crate) use placement::finish_layout;
 type Result<T> = std::result::Result<T, Error>;
 
 /// Prepare a replayable edit without creating payloads or changing the graph.
-pub fn plan_mindmap_command(
-    source: &dyn GraphSource,
+pub fn plan_mindmap_command<S: GraphSource + ?Sized>(
+    source: &S,
     policy: &MindmapPolicy,
     geometry: &LayoutGeometry,
     scratch: &mut LayoutScratch,
@@ -31,8 +31,8 @@ pub fn plan_mindmap_command(
     plan_with_factory(source, policy, geometry, scratch, command, |_| ()).map(|(plan, _)| plan)
 }
 
-pub(crate) fn plan_with_factory<T>(
-    source: &dyn GraphSource,
+pub(crate) fn plan_with_factory<S: GraphSource + ?Sized, T>(
+    source: &S,
     policy: &MindmapPolicy,
     geometry: &LayoutGeometry,
     scratch: &mut LayoutScratch,
@@ -42,6 +42,47 @@ pub(crate) fn plan_with_factory<T>(
     let (mut draft, mut plan) = prepare(source, policy, geometry, scratch, command)?;
     let nodes = plan.create_nodes.iter().map(|p| make(&p.spec)).collect();
     placement::finish(&mut draft, policy, geometry, scratch, command, &mut plan)?;
+    finish_plan(source, command, &mut plan)?;
+    Ok((plan, nodes))
+}
+
+pub(crate) fn plan_pending_drop<S: GraphSource + ?Sized>(
+    source: &S,
+    policy: &MindmapPolicy,
+    geometry: &LayoutGeometry,
+    scratch: &mut LayoutScratch,
+    mut request: jellyflow::DropRequest,
+    mut spec: PendingNodeSpec,
+    pos: CanvasPoint,
+) -> Result<MindmapPlan> {
+    let stamp = jellyflow::DocumentStamp::of(source);
+    let mut staged = Draft::new(source);
+    staged.add(&spec, pos)?;
+    request.drag_roots = vec![spec.id];
+    request.drag_delta = CanvasPoint::default();
+    // The live request was validated before staging. Keep its edits on the unversioned draft.
+    let expected_content_rev = request.default_batch.expected_content_rev;
+    request.default_batch = ChangeBatch::new(request.default_batch.changes);
+    let command = Command::Drop(request);
+    let (mut draft, mut plan) = prepare(&staged, policy, geometry, scratch, &command)?;
+    plan.base_document_key = Some(stamp.key);
+    plan.base_stamp = Some(stamp);
+    plan.base_revisions = stamp.known_revisions();
+    plan.expected_content_rev = expected_content_rev;
+    let n = facts(&draft, spec.id)?;
+    spec.container = n.container;
+    plan.create_nodes
+        .push(crate::PendingNodePlacement::from_facts(spec, &n));
+    placement::finish(&mut draft, policy, geometry, scratch, &command, &mut plan)?;
+    finish_plan(source, &command, &mut plan)?;
+    Ok(plan)
+}
+
+fn finish_plan<S: GraphSource + ?Sized>(
+    source: &S,
+    command: &Command,
+    plan: &mut MindmapPlan,
+) -> Result<()> {
     // Compare final placements against the original document, before any draft edits.
     for (&id, &after) in &plan.preview_positions {
         if let Some(before) = source.node(id)
@@ -54,14 +95,14 @@ pub(crate) fn plan_with_factory<T>(
         }
     }
     if let Command::Drop(request) = command {
-        drop::preserve_routes(source, request, &mut plan)?;
+        drop::preserve_routes(source, request, plan)?;
     }
-    Ok((plan, nodes))
+    Ok(())
 }
 
-struct Editor<'a, 'b> {
-    draft: Draft<'a>,
-    branches: BranchIndex<'b>,
+struct Editor<'a, 'b, S: GraphSource + ?Sized> {
+    draft: Draft<'a, S>,
+    branches: BranchIndex<'b, S>,
     policy: &'b MindmapPolicy,
     geometry: &'b LayoutGeometry,
     plan: MindmapPlan,
@@ -75,19 +116,20 @@ enum Slot {
     AutoSibling(NodeId, SiblingPosition),
 }
 
-pub(crate) fn prepare<'a>(
-    source: &'a dyn GraphSource,
+pub(crate) fn prepare<'a, S: GraphSource + ?Sized>(
+    source: &'a S,
     policy: &MindmapPolicy,
     geometry: &LayoutGeometry,
     scratch: &mut LayoutScratch,
     command: &Command,
-) -> Result<(Draft<'a>, MindmapPlan)> {
+) -> Result<(Draft<'a, S>, MindmapPlan)> {
     if let Command::Drop(r) = command {
         r.default_batch.validate(source)?;
         finite(r.drag_delta)?;
     } else {
         ChangeBatch::default().validate(source)?;
     }
+    let stamp = jellyflow::DocumentStamp::of(source);
     let mut e = Editor {
         draft: match command {
             Command::SetBranchConnector { .. } => Draft::for_metadata(source),
@@ -97,8 +139,14 @@ pub(crate) fn prepare<'a>(
         policy,
         geometry,
         plan: MindmapPlan {
-            base_source_id: source.source_id(),
-            base_revisions: source.revisions(),
+            base_source_id: stamp.key.source_id(),
+            base_document_key: Some(stamp.key),
+            base_stamp: Some(stamp),
+            base_revisions: stamp.known_revisions(),
+            expected_content_rev: match command {
+                Command::Drop(request) => request.default_batch.expected_content_rev,
+                _ => None,
+            },
             create_nodes: vec![],
             changes: vec![],
             affected_roots: vec![],
@@ -299,7 +347,7 @@ fn finite(point: CanvasPoint) -> Result<CanvasPoint> {
     }
 }
 
-fn attached_summary(source: &dyn GraphSource, id: NodeId) -> Result<&BranchSummary> {
+fn attached_summary<S: GraphSource + ?Sized>(source: &S, id: NodeId) -> Result<&BranchSummary> {
     facts(source, id)?
         .branch_summary
         .ok_or(Error::Invalid("expected an attached summary"))

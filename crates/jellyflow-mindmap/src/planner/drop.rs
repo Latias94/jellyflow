@@ -6,8 +6,8 @@ use jellyflow::{
 use jellyflow_layout::{BilateralBalancePolicy, LayoutScratch};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-pub(super) fn preserve_routes(
-    source: &dyn GraphSource,
+pub(super) fn preserve_routes<S: GraphSource + ?Sized>(
+    source: &S,
     request: &DropRequest,
     plan: &mut MindmapPlan,
 ) -> Result<()> {
@@ -83,7 +83,7 @@ pub(super) fn preserve_routes(
     Ok(())
 }
 
-impl Editor<'_, '_> {
+impl<S: GraphSource + ?Sized> Editor<'_, '_, S> {
     fn translate(&mut self, node: NodeId, delta: CanvasPoint) -> Result<()> {
         let n = self.draft.edit(node)?;
         n.pos = finite(n.pos + delta)?;

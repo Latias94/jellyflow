@@ -2,8 +2,8 @@ use crate::{
     MindmapCommand, MindmapError, MindmapPlan, MindmapPolicy, PendingNodeSpec, plan_mindmap_command,
 };
 use jellyflow::{
-    ApplyOutcome, CanvasPoint, CommitError, DropCommitOutcome, DropIntent, DropRequest,
-    GraphSource, GraphStore, GraphTransaction, Node, node_bounds_checked,
+    ApplyOutcome, CanvasPoint, CanvasView, CommitError, DropCommitOutcome, DropIntent, DropRequest,
+    GraphCommandTarget, GraphSource, GraphStore, GraphTransaction, Node, node_bounds_checked,
 };
 use jellyflow_layout::{LayoutGeometry, LayoutScratch};
 
@@ -38,32 +38,58 @@ where
 {
     let (plan, nodes) =
         crate::planner::plan_with_factory(store, policy, geometry, scratch, command, make_node)?;
-    let outcome = store.try_transaction_receipt(|tx| -> Result<(), MindmapError> {
-        for (p, mut node) in plan.create_nodes.iter().zip(nodes) {
-            node.id = p.spec.id;
-            node.hidden = false;
-            node.collapsed = p.spec.collapsed;
-            node.extent = p.spec.extent;
-            node.expand_container = p.spec.expand_container;
-            node.is_container = false;
-            node.origin = p.spec.origin;
-            node.sizing = p.spec.sizing;
-            node.container = p.spec.container;
-            node.pos = p.pos;
-            node.branch_parent = p.branch_parent;
-            node.branch_connector = p.branch_connector;
-            node.branch_summary.clone_from(&p.branch_summary);
-            node.sibling_order = p.sibling_order;
-            node.branch_side = p.branch_side;
-            node.branch_side_locked = p.branch_side_locked;
-            node.branch_layout = None;
-            node.branch_offset = CanvasPoint::default();
-            tx.add_node_with_ports(node, [])?;
+    let outcome = commit_nodes(store, &plan, nodes)?;
+    Ok((plan, outcome))
+}
+
+/// Controlled stores validate the stamped batch before writing, create all records with
+/// PendingNodePlacement::into_node, then apply its edits and return one atomic receipt.
+pub trait MindmapCommitTarget: GraphCommandTarget {
+    fn commit_mindmap_plan(&mut self, plan: &MindmapPlan) -> ApplyOutcome;
+}
+
+/// Dispatch a prepared edit to a controlled store after checking its read preconditions.
+pub fn apply_mindmap_plan_to<T: MindmapCommitTarget + ?Sized>(
+    target: &mut T,
+    plan: &MindmapPlan,
+) -> ApplyOutcome {
+    if let Err(error) = plan.validate_for(target) {
+        return ApplyOutcome::Rejected(error);
+    }
+    target.commit_mindmap_plan(plan)
+}
+
+impl<N: Clone + Default, E: Clone + Default, P: Clone> MindmapCommitTarget for GraphStore<N, E, P> {
+    fn commit_mindmap_plan(&mut self, plan: &MindmapPlan) -> ApplyOutcome {
+        let nodes = plan
+            .create_nodes
+            .iter()
+            .map(|p| Node::new("mindmap", p.pos, N::default()));
+        commit_nodes(self, plan, nodes).unwrap_or_else(|e| ApplyOutcome::Rejected(commit_error(e)))
+    }
+}
+
+fn commit_nodes<N: Clone, E: Clone + Default, P: Clone>(
+    store: &mut GraphStore<N, E, P>,
+    plan: &MindmapPlan,
+    nodes: impl IntoIterator<Item = Node<N>>,
+) -> Result<ApplyOutcome, MindmapError> {
+    plan.validate_for(store)?;
+    store.try_transaction_receipt(|tx| -> Result<(), MindmapError> {
+        for (p, node) in plan.create_nodes.iter().zip(nodes) {
+            tx.add_node_with_ports(p.normalize(node), [])?;
         }
         tx.apply_changes(&plan.changes)?;
         Ok(())
-    })?;
-    Ok((plan, outcome))
+    })
+}
+
+fn commit_error(error: MindmapError) -> CommitError {
+    match error {
+        MindmapError::Commit(e) => e,
+        MindmapError::Store(e) => e.into(),
+        e => CommitError::Validation(e.to_string()),
+    }
 }
 
 /// Adapter callback. A merge handler owns its domain mutation inside the same transaction.
@@ -73,7 +99,7 @@ pub fn handle_mindmap_drop<N: Clone, E: Clone + Default, P: Clone, FMerge, FExte
     policy: &MindmapPolicy,
     geometry: &LayoutGeometry,
     scratch: &mut LayoutScratch,
-    mut request: DropRequest,
+    request: DropRequest,
     merge: FMerge,
     external: FExternal,
 ) -> DropCommitOutcome
@@ -81,11 +107,10 @@ where
     FMerge: FnOnce(&mut GraphTransaction<'_, N, E, P>, &DropRequest) -> Result<(), MindmapError>,
     FExternal: FnOnce(&DropRequest) -> Option<Node<N>>,
 {
-    if matches!(request.preview.intent, DropIntent::AttachToEdge { .. }) {
-        return DropCommitOutcome::Unhandled;
-    }
-    if let Err(error) = request.default_batch.validate(store) {
-        return DropCommitOutcome::Rejected(error);
+    match accepts_drop(store, &request) {
+        Ok(true) => {}
+        Ok(false) => return DropCommitOutcome::Unhandled,
+        Err(error) => return DropCommitOutcome::Rejected(error),
     }
     let outcome = if let DropIntent::MergeInto { target } = request.preview.intent {
         store.try_transaction_receipt(|tx| {
@@ -105,96 +130,188 @@ where
             tx.apply_changes(&plan.changes)?;
             Ok::<_, MindmapError>(())
         })
-    } else if matches!(request.preview.intent, DropIntent::SpliceEdge { .. }) {
-        return DropCommitOutcome::Unhandled;
-    } else if request.external_payload_id.is_some() {
-        let Some(mut node) = external(&request) else {
-            return DropCommitOutcome::Unhandled;
-        };
-        if let DropIntent::Canvas { pos } | DropIntent::DetachBranch { pos } =
-            request.preview.intent
-        {
-            node.pos = pos;
-        }
-        if let DropIntent::InsideContainer { container } = request.preview.intent
-            && let Some(frame) = store.node(container)
-        {
-            let size = frame.sizing.resolve(
-                geometry.node_sizes.get(&container).copied(),
-                policy.default_card_size,
-            );
-            let Some(rect) = (!geometry.is_container_collapsed(&frame))
-                .then_some(request.preview.target_rect)
-                .flatten()
-                .filter(|r| r.is_positive_finite())
-                .or_else(|| node_bounds_checked(frame.pos, size, frame.origin))
-            else {
-                return DropCommitOutcome::Rejected(jellyflow::StoreError::InvalidGeometry.into());
+    } else {
+        let node = if request.external_payload_id.is_some() {
+            let Some(node) = external(&request) else {
+                return DropCommitOutcome::Unhandled;
             };
-            let card = node.sizing.resolve(
+            Some(node)
+        } else {
+            None
+        };
+        let pending = node.as_ref().map(|node| {
+            let size = node.sizing.resolve(
                 geometry.node_sizes.get(&node.id).copied(),
                 policy.default_card_size,
             );
-            if !card.is_positive_finite() {
-                return DropCommitOutcome::Rejected(jellyflow::StoreError::InvalidGeometry.into());
-            }
-            let (origin_x, origin_y) = jellyflow::model::normalized_origin(node.origin);
-            let release = request
-                .drop_canvas_pos
-                .filter(|&pos| rect.contains_point(pos));
-            node.pos = CanvasPoint::new(
-                clamped_drop_axis(
-                    rect.left(),
-                    rect.size.width,
-                    card.width,
-                    origin_x,
-                    release.map(|p| p.x),
-                ),
-                clamped_drop_axis(
-                    rect.top(),
-                    rect.size.height,
-                    card.height,
-                    origin_y,
-                    release.map(|p| p.y),
-                ),
-            );
+            let mut spec = PendingNodeSpec::new(node.id, size);
+            spec.sizing = node.sizing;
+            spec.origin = node.origin;
+            spec.container = node.container;
+            spec.collapsed = node.collapsed;
+            spec.extent = node.extent;
+            spec.expand_container = node.expand_container;
+            spec.branch_connector = node.branch_connector;
+            spec.branch_summary.clone_from(&node.branch_summary);
+            (spec, node.pos)
+        });
+        match plan_drop(store, policy, geometry, scratch, &request, pending) {
+            Ok(Some(plan)) => commit_nodes(store, &plan, node),
+            Ok(None) => return DropCommitOutcome::Unhandled,
+            Err(error) => Err(error),
         }
-        request.drag_roots = vec![node.id];
-        request.drag_delta = CanvasPoint::default();
-        // The store already validated all revision stamps. The transaction has no
-        // revisions, but still needs the container edits from the drop.
-        request.default_batch.expected_topology_rev = None;
-        request.default_batch.expected_geometry_rev = None;
-        request.default_batch.expected_content_rev = None;
-        store.try_transaction_receipt(|tx| {
-            tx.add_node_with_ports(node, [])?;
-            let command = MindmapCommand::Drop(request);
-            let plan = plan_mindmap_command(&tx.as_source(), policy, geometry, scratch, &command)?;
-            tx.apply_changes(&plan.changes)?;
-            Ok::<_, MindmapError>(())
-        })
-    } else {
-        apply_mindmap_command(
-            store,
-            policy,
-            geometry,
-            scratch,
-            &MindmapCommand::Drop(request),
-            |_| unreachable!(),
-        )
     };
     match outcome {
         Ok(ApplyOutcome::Applied(receipt)) => DropCommitOutcome::Committed {
             receipt,
             semantic_completed: true,
         },
-        Ok(ApplyOutcome::Rejected(e)) | Err(MindmapError::Commit(e)) => {
-            DropCommitOutcome::Rejected(e)
-        }
-        Err(MindmapError::Store(e)) => DropCommitOutcome::Rejected(e.into()),
-        Err(e) => DropCommitOutcome::Rejected(CommitError::Validation(e.to_string())),
+        Ok(ApplyOutcome::Rejected(e)) => DropCommitOutcome::Rejected(e),
+        Err(e) => DropCommitOutcome::Rejected(commit_error(e)),
         _ => DropCommitOutcome::Noop,
     }
+}
+
+/// A drop uses the same atomic creation and edit protocol as a keyboard command.
+pub type MindmapDropPlan = MindmapPlan;
+
+/// Plan an internal move or an external insertion using the synchronized pane.
+/// Supply a card specification for an external payload. Invalid requests and host-owned intents
+/// return None. Use try_plan_external_mindmap_drop to distinguish rejection from fallback.
+pub fn plan_external_mindmap_drop<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    request: &DropRequest,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    external: Option<PendingNodeSpec>,
+) -> Option<MindmapDropPlan> {
+    try_plan_external_mindmap_drop(source, view, request, policy, scratch, external)
+        .ok()
+        .flatten()
+}
+
+/// Validate before reading pane geometry. Only Ok(None) permits host fallback.
+pub fn try_plan_external_mindmap_drop<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    request: &DropRequest,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    external: Option<PendingNodeSpec>,
+) -> Result<Option<MindmapDropPlan>, MindmapError> {
+    if !accepts_drop(source, request)?
+        || matches!(request.preview.intent, DropIntent::MergeInto { .. })
+    {
+        return Ok(None);
+    }
+    let geometry = LayoutGeometry::from_view(source, view);
+    let pending = external.map(|spec| (spec, request.drop_canvas_pos.unwrap_or_default()));
+    plan_drop(source, policy, &geometry, scratch, request, pending)
+}
+
+fn accepts_drop<S: GraphSource + ?Sized>(
+    source: &S,
+    request: &DropRequest,
+) -> Result<bool, CommitError> {
+    if matches!(
+        request.preview.intent,
+        DropIntent::AttachToEdge { .. } | DropIntent::SpliceEdge { .. }
+    ) {
+        return Ok(false);
+    }
+    request.default_batch.validate(source)?;
+    Ok(true)
+}
+
+fn plan_drop<S: GraphSource + ?Sized>(
+    source: &S,
+    policy: &MindmapPolicy,
+    geometry: &LayoutGeometry,
+    scratch: &mut LayoutScratch,
+    request: &DropRequest,
+    pending: Option<(PendingNodeSpec, CanvasPoint)>,
+) -> Result<Option<MindmapDropPlan>, MindmapError> {
+    if request.external_payload_id.is_none() {
+        return plan_mindmap_command(
+            source,
+            policy,
+            geometry,
+            scratch,
+            &MindmapCommand::Drop(request.clone()),
+        )
+        .map(Some);
+    }
+    let Some((spec, mut pos)) = pending else {
+        return Ok(None);
+    };
+    if let DropIntent::Canvas { pos: at } | DropIntent::DetachBranch { pos: at } =
+        request.preview.intent
+    {
+        pos = at;
+    }
+    if let DropIntent::InsideContainer { container } = request.preview.intent
+        && let Some(frame) = source.node(container)
+    {
+        let size = frame.sizing.resolve(
+            geometry.node_sizes.get(&container).copied(),
+            policy.default_card_size,
+        );
+        let Some(rect) = (!geometry.is_container_collapsed(&frame))
+            .then_some(request.preview.target_rect)
+            .flatten()
+            .filter(|r| r.is_positive_finite())
+            .or_else(|| {
+                node_bounds_checked(
+                    geometry.node_position(source, container)?,
+                    size,
+                    frame.origin,
+                )
+            })
+        else {
+            return Err(jellyflow::StoreError::InvalidGeometry.into());
+        };
+        let card = spec
+            .sizing
+            .resolve(Some(spec.size_hint), policy.default_card_size);
+        if !card.is_positive_finite() {
+            return Err(jellyflow::StoreError::InvalidGeometry.into());
+        }
+        let (origin_x, origin_y) = jellyflow::model::normalized_origin(spec.origin);
+        let release = request
+            .drop_canvas_pos
+            .filter(|&pos| rect.contains_point(pos));
+        pos = CanvasPoint::new(
+            clamped_drop_axis(
+                rect.left(),
+                rect.size.width,
+                card.width,
+                origin_x,
+                release.map(|p| p.x),
+            ),
+            clamped_drop_axis(
+                rect.top(),
+                rect.size.height,
+                card.height,
+                origin_y,
+                release.map(|p| p.y),
+            ),
+        );
+        // Convert the pane-local release back to the expanded document frame.
+        if let Some(&rest) = geometry.view_positions.get(&container) {
+            pos = frame.pos + (pos - rest);
+        }
+    }
+    crate::planner::plan_pending_drop(
+        source,
+        policy,
+        geometry,
+        scratch,
+        request.clone(),
+        spec,
+        pos,
+    )
+    .map(Some)
 }
 
 fn clamped_drop_axis(start: f32, span: f32, size: f32, origin: f32, release: Option<f32>) -> f32 {

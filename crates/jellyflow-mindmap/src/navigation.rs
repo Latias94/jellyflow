@@ -2,8 +2,7 @@ use crate::{
     CompactionOptions, MindmapError, MindmapPolicy, RevealReturnStack,
     ordering::{BranchIndex, Measurements},
     projection::{Overrides, SpeculativeView, camera_at, fresh_projection},
-    queries::{commit_layouts, plan_fold_compaction},
-    sync_fold_compaction_with_options,
+    queries::{commit_layouts, layout_effects, plan_fold_compaction},
 };
 use jellyflow::{
     BranchLayoutMode as Mode, BranchSide, CanvasEffects, CanvasEngine, CanvasView, GraphSource,
@@ -167,16 +166,15 @@ fn compact_reveal<S: GraphSource + ?Sized>(
     let Some((layouts, last)) = reframe else {
         return Ok(Some((first, effects)));
     };
-    effects.redraw |= commit_layouts(engine, layouts, compaction);
+    let changed = commit_layouts(engine, layouts, compaction);
+    effects.merge(layout_effects(engine, changed));
     if last.moved {
         let more = match transition {
             Some(motion) => engine.animate_viewport_to(last.target_viewport, motion),
             None => engine.set_viewport(last.target_viewport),
         };
-        effects.redraw |= more.redraw;
-        effects.events.extend(more.events);
+        effects.merge(more);
     }
-    effects.needs_tick = engine.needs_tick();
     Ok(Some((RevealPlan::compose_two_phase(first, last), effects)))
 }
 
@@ -203,14 +201,14 @@ pub fn end_peek_reveal_compacted<S: GraphSource + ?Sized>(
     let Some(mut effects) = engine.end_peek_reveal(source, transition) else {
         return Ok(None);
     };
-    effects.redraw |= commit_layouts(engine, layouts, compaction);
-    effects.needs_tick = engine.needs_tick();
+    let changed = commit_layouts(engine, layouts, compaction);
+    effects.merge(layout_effects(engine, changed));
     Ok(Some(effects))
 }
 
 /// Restore the latest return point and recompact its folds or focus scope.
 /// Returns the entry's payload. A document switch clears stale history. On
-/// layout failure the view has returned and the entry remains available for retry.
+/// layout failure the view and the entry remain unchanged.
 pub fn pop_reveal_return_compacted<S: GraphSource + ?Sized, T>(
     stack: &mut RevealReturnStack<T>,
     source: &S,
@@ -227,15 +225,25 @@ pub fn pop_reveal_return_compacted<S: GraphSource + ?Sized, T>(
         stack.clear();
         return Ok(None);
     }
-    let mut effects = engine.restore_reveal(source, restore, transition);
-    if !restore.unfolded_ancestors.is_empty()
+    let layouts = if !restore.unfolded_ancestors.is_empty()
         || !restore.unfolded_containers.is_empty()
         || restore.previous_focus_root.is_some()
         || compaction.preserve_measured_roots
     {
-        effects.redraw |=
-            sync_fold_compaction_with_options(source, engine, policy, scratch, compaction)?;
-        effects.needs_tick = engine.needs_tick();
+        let fresh = fresh_projection(source, engine);
+        let base = fresh.as_deref().unwrap_or(engine).view();
+        let view =
+            SpeculativeView::project(source, base, Overrides::restore(source, base, restore));
+        Some(plan_fold_compaction(
+            source, &view, policy, scratch, compaction,
+        )?)
+    } else {
+        None
+    };
+    let mut effects = engine.restore_reveal(source, restore, transition);
+    if let Some(layouts) = layouts {
+        let changed = commit_layouts(engine, layouts, compaction);
+        effects.merge(layout_effects(engine, changed));
     }
     Ok(stack.pop().map(|(_, payload)| (effects, payload)))
 }
@@ -250,8 +258,8 @@ pub enum ArrowDirection {
 }
 
 /// Follow the effective growth axis and skip folded, hidden and out-of-focus nodes.
-pub fn navigate_branch(
-    source: &dyn GraphSource,
+pub fn navigate_branch<S: GraphSource + ?Sized>(
+    source: &S,
     view: &CanvasView,
     policy: &MindmapPolicy,
     current: NodeId,

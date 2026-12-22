@@ -49,12 +49,25 @@ impl Default for GroupPadding {
     }
 }
 
+impl From<jellyflow::ContainerPadding> for GroupPadding {
+    fn from([left, top, right, bottom]: jellyflow::ContainerPadding) -> Self {
+        Self::new(top, right, bottom, left)
+    }
+}
+
+impl From<GroupPadding> for jellyflow::ContainerPadding {
+    fn from(padding: GroupPadding) -> Self {
+        jellyflow::container_padding_ltrb(padding.left, padding.top, padding.right, padding.bottom)
+    }
+}
+
 impl GroupPadding {
     #[must_use]
     pub const fn all(padding: f32) -> Self {
         Self::new(padding, padding, padding, padding)
     }
 
+    /// Takes top, right, bottom, left. Core padding arrays convert in LTRB order.
     #[must_use]
     pub const fn new(top: f32, right: f32, bottom: f32, left: f32) -> Self {
         Self {
@@ -141,7 +154,7 @@ fn view_boxes<S: GraphSource + ?Sized>(
     view: &CanvasView,
     nodes: impl IntoIterator<Item = NodeId>,
 ) -> Vec<ResolvedNodeBox> {
-    resolve_boxes(source, nodes, |node| {
+    let mut boxes = resolve_boxes(source, nodes, |node| {
         let id = node.id;
         if !view.is_node_effectively_visible(id) {
             return None;
@@ -151,7 +164,11 @@ fn view_boxes<S: GraphSource + ?Sized>(
             .filter(|rect| rect.is_positive_finite())?;
         let size = view.expanded_node_rect(id)?.size;
         Some((rect, size))
-    })
+    });
+    for b in &mut boxes {
+        b.pos = view.view_resting_pos(b.id).unwrap_or(b.pos);
+    }
+    boxes
 }
 
 /// Aligns two or more nodes along `alignment`, returning an origin-preserving
@@ -305,11 +322,11 @@ pub fn group_bounds_for_nodes<S: GraphSource + ?Sized>(
     nodes: impl IntoIterator<Item = NodeId>,
     node_sizes: &BTreeMap<NodeId, CanvasSize>,
     default_size: CanvasSize,
-    padding: GroupPadding,
+    padding: impl Into<GroupPadding>,
 ) -> Option<CanvasRect> {
     bounds_for_boxes(
         document_boxes(source, nodes, node_sizes, default_size),
-        padding,
+        padding.into(),
     )
 }
 
@@ -357,9 +374,9 @@ pub fn group_bounds_in_view<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
     nodes: impl IntoIterator<Item = NodeId>,
-    padding: GroupPadding,
+    padding: impl Into<GroupPadding>,
 ) -> Option<CanvasRect> {
-    bounds_for_boxes(view_boxes(source, view, nodes), padding)
+    bounds_for_boxes(view_boxes(source, view, nodes), padding.into())
 }
 
 fn with_view_carry<S: GraphSource + ?Sized>(
@@ -371,6 +388,7 @@ fn with_view_carry<S: GraphSource + ?Sized>(
         source,
         &mut moves,
         |id| view.is_container_collapsed(id),
+        |node| view.view_resting_pos(node.id).unwrap_or(node.pos),
         |node| !view.is_node_effectively_visible(node.id),
     )?;
     Some(GraphChange::MoveNodes(moves))

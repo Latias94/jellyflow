@@ -5,17 +5,17 @@ use crate::{
     planner::{finish_layout, prepare},
     projection::{Overrides, SpeculativeView, fresh_projection},
 };
+use jellyflow::FxHashMap;
 use jellyflow::{
-    CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, CanvasView, ChangeBatch, DropIntent,
-    DropPreview, DropRequest, GraphSource, LayoutSnapshot, NodeFacts, NodeId, StoreError,
-    node_bounds_checked,
+    CanvasEffects, CanvasEngine, CanvasEvent, CanvasPoint, CanvasRect, CanvasSize, CanvasView,
+    ChangeBatch, DropIntent, DropPreview, DropRequest, GraphSource, LayoutSnapshot, NodeFacts,
+    NodeId, StoreError, node_bounds_checked,
 };
 use jellyflow_layout::{
     BilateralBalancePolicy, LayoutAlgorithm, LayoutGeometry, LayoutNodePosition, LayoutRequest,
     LayoutResult, LayoutScope, LayoutScratch, RadialOptions, TreeForestPolicy, TreeMode,
     TreeOptions, layout_with_scratch,
 };
-use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn solve<S: GraphSource + ?Sized>(
@@ -72,8 +72,8 @@ fn layout_algorithm(policy: &MindmapPolicy, balance: BilateralBalancePolicy) -> 
 }
 
 /// Preview only the destination component. The pointer continues to probe resting geometry.
-pub fn plan_ghost_slot(
-    source: &dyn GraphSource,
+pub fn plan_ghost_slot<S: GraphSource + ?Sized>(
+    source: &S,
     view: &CanvasView,
     policy: &MindmapPolicy,
     preview: &DropPreview,
@@ -96,15 +96,19 @@ pub fn plan_ghost_slot(
     let mut roots = vec![hovered];
     roots.extend_from_slice(drag_roots);
     let mut geometry = visible_geometry(source, &SpeculativeView::live(view), &roots);
-    let mut staged;
+    for &id in geometry.visible_nodes.as_ref()? {
+        if let Some(pos) = view.view_resting_pos(id) {
+            geometry.view_positions.insert(id, pos);
+        }
+    }
     let mut moving = drag_roots.to_vec();
     let external = moving.is_empty();
-    let source: &dyn GraphSource = if external {
+    let staged = if external {
         let id = (0..=u128::MAX)
             .rev()
             .map(NodeId::from_u128)
             .find(|&id| source.node(id).is_none())?;
-        staged = Draft::new(source);
+        let mut staged = Draft::new(source);
         staged
             .add(
                 &PendingNodeSpec::new(id, policy.default_card_size),
@@ -113,24 +117,50 @@ pub fn plan_ghost_slot(
             .ok()?;
         moving.push(id);
         geometry.visible_nodes.as_mut()?.insert(id);
-        &staged
+        Some(staged)
     } else {
-        source
+        None
     };
     let command = MindmapCommand::Drop(DropRequest::new(
         *preview,
-        moving.clone(),
+        moving,
         vec![],
         CanvasPoint::default(),
         CanvasPoint::default(),
         external.then(|| "preview".into()),
         ChangeBatch::default(),
     ));
-    let (mut draft, mut plan) = prepare(source, policy, &geometry, scratch, &command).ok()?;
+    if let Some(staged) = staged.as_ref() {
+        return ghost_positions(
+            staged, view, policy, scratch, geometry, &command, hovered, target,
+        );
+    }
+    ghost_positions(
+        source, view, policy, scratch, geometry, &command, hovered, target,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ghost_positions<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    mut geometry: LayoutGeometry,
+    command: &MindmapCommand,
+    hovered: NodeId,
+    target: NodeId,
+) -> Option<FxHashMap<NodeId, CanvasPoint>> {
+    let MindmapCommand::Drop(request) = command else {
+        return None;
+    };
+    let moving = &request.drag_roots;
+    let external = request.external_payload_id.is_some();
+    let (mut draft, mut plan) = prepare(source, policy, &geometry, scratch, command).ok()?;
     // The destination is visible, so only its own fold can hide newly attached children.
     if view.is_collapsed(target) {
         let visible = geometry.visible_nodes.as_mut()?;
-        for id in descendants(&draft, &moving) {
+        for id in descendants(&draft, moving) {
             visible.remove(&id);
         }
     }
@@ -145,7 +175,7 @@ pub fn plan_ghost_slot(
         );
     }
     finish_layout(
-        &mut draft, &local, &geometry, scratch, &command, &mut plan, true,
+        &mut draft, &local, &geometry, scratch, command, &mut plan, true,
     )
     .ok()?;
     if external {
@@ -211,16 +241,89 @@ pub fn sync_fold_compaction_with_options<S: GraphSource + ?Sized>(
     options: CompactionOptions,
 ) -> Result<bool, MindmapError> {
     let old_count = engine.view().view_layout_overrides().len();
-    engine.sync(source);
+    let fresh = fresh_projection(source, engine);
     let layouts = plan_fold_compaction(
         source,
-        &SpeculativeView::live(engine.view()),
+        &SpeculativeView::live(fresh.as_deref().unwrap_or(engine).view()),
         policy,
         scratch,
         options,
     )?;
+    engine.sync(source);
     Ok(commit_layouts(engine, layouts, options)
         || old_count != engine.view().view_layout_overrides().len())
+}
+
+impl From<bool> for CompactionOptions {
+    fn from(animate: bool) -> Self {
+        Self::new(animate)
+    }
+}
+
+/// Synchronize resting anchors and forward pending engine events and frame requests.
+pub fn sync_fold_compaction_with_effects<S: GraphSource + ?Sized>(
+    source: &S,
+    engine: &mut CanvasEngine,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    options: impl Into<CompactionOptions>,
+) -> Result<CanvasEffects, MindmapError> {
+    let selection = engine.view().selection().clone();
+    let revision = engine.view().scene_rev();
+    let changed =
+        sync_fold_compaction_with_options(source, engine, policy, scratch, options.into())?;
+    Ok(fold_effects(
+        engine,
+        changed || engine.view().scene_rev() != revision,
+        &selection,
+    ))
+}
+
+/// Toggle a local fold and immediately report the final selection and animation demand.
+pub fn toggle_fold_compacted_with_effects<S: GraphSource + ?Sized>(
+    source: &S,
+    engine: &mut CanvasEngine,
+    policy: &MindmapPolicy,
+    scratch: &mut LayoutScratch,
+    node: NodeId,
+    options: CompactionOptions,
+) -> Result<CanvasEffects, MindmapError> {
+    let selection = engine.view().selection().clone();
+    let changed = toggle_fold_compacted(source, engine, policy, scratch, node, options)?;
+    let mut effects = fold_effects(engine, changed, &selection);
+    if changed {
+        effects.events.push(CanvasEvent::NodeFoldToggled {
+            node,
+            collapsed: engine.view().is_collapsed(node),
+            view_local: true,
+        });
+    }
+    Ok(effects)
+}
+
+fn fold_effects(
+    engine: &mut CanvasEngine,
+    changed: bool,
+    before: &jellyflow::Selection,
+) -> CanvasEffects {
+    let mut effects = layout_effects(engine, changed);
+    effects.events = engine.drain_pending_events();
+    if before != engine.view().selection() {
+        effects.events.push(CanvasEvent::SelectionChanged {
+            selection: engine.view().selection().clone(),
+            origin: jellyflow::ChangeOrigin::Programmatic,
+        });
+        effects.redraw = true;
+    }
+    effects
+}
+
+pub(crate) fn layout_effects(engine: &CanvasEngine, changed: bool) -> CanvasEffects {
+    let mut effects = CanvasEffects::default();
+    effects.redraw = changed;
+    effects.needs_tick = engine.needs_tick();
+    effects.needs_visual_frame = engine.needs_visual_frame();
+    effects
 }
 
 pub(crate) fn commit_layouts(

@@ -13,13 +13,16 @@ pub(crate) fn facts<S: GraphSource + ?Sized>(
     source.node(id).ok_or(StoreError::MissingNode(id).into())
 }
 
-pub(crate) fn children(source: &dyn GraphSource, parent: Option<NodeId>) -> Vec<NodeId> {
+pub(crate) fn children<S: GraphSource + ?Sized>(source: &S, parent: Option<NodeId>) -> Vec<NodeId> {
     let mut ids = Vec::new();
     source.for_each_branch_child(parent, &mut |id| ids.push(id));
     ids
 }
 
-pub(crate) fn ancestry(source: &dyn GraphSource, id: NodeId) -> Result<Vec<NodeId>, MindmapError> {
+pub(crate) fn ancestry<S: GraphSource + ?Sized>(
+    source: &S,
+    id: NodeId,
+) -> Result<Vec<NodeId>, MindmapError> {
     let mut path = vec![];
     let mut seen = FxHashSet::default();
     let mut next = Some(id);
@@ -32,7 +35,10 @@ pub(crate) fn ancestry(source: &dyn GraphSource, id: NodeId) -> Result<Vec<NodeI
     }
     Ok(path)
 }
-pub(crate) fn root(source: &dyn GraphSource, id: NodeId) -> Result<NodeId, MindmapError> {
+pub(crate) fn root<S: GraphSource + ?Sized>(
+    source: &S,
+    id: NodeId,
+) -> Result<NodeId, MindmapError> {
     Ok(*ancestry(source, id)?.last().unwrap())
 }
 
@@ -213,8 +219,8 @@ impl<'a, S: GraphSource + ?Sized> BranchIndex<'a, S> {
 /// Index in the complete child list, including hidden and opposite-wing records.
 /// The previous visible neighbor is before_vis and the next is after_vis.
 /// Prefer the next neighbor when both exist. A missing pair appends to the wing.
-pub fn document_slot(
-    source: &dyn GraphSource,
+pub fn document_slot<S: GraphSource + ?Sized>(
+    source: &S,
     parent: Option<NodeId>,
     visible_wing: Option<Side>,
     before_vis: Option<NodeId>,
@@ -228,8 +234,8 @@ pub fn document_slot(
         after_vis,
     )
 }
-pub(crate) fn slot(
-    index: &mut BranchIndex<'_>,
+pub(crate) fn slot<S: GraphSource + ?Sized>(
+    index: &mut BranchIndex<'_, S>,
     ids: &[NodeId],
     wing: Option<Side>,
     before: Option<NodeId>,
@@ -248,8 +254,8 @@ pub(crate) fn slot(
         .unwrap_or(ids.len())
 }
 
-pub(crate) fn selected_roots(
-    source: &dyn GraphSource,
+pub(crate) fn selected_roots<S: GraphSource + ?Sized>(
+    source: &S,
     nodes: &[NodeId],
 ) -> Result<Vec<NodeId>, MindmapError> {
     let mut ordered = top_level(source, nodes.iter().copied(), |n| {
@@ -351,7 +357,7 @@ pub(crate) fn descendants<S: GraphSource + ?Sized>(source: &S, roots: &[NodeId])
 }
 
 /// A summary owns a separate subtree that survives deletion of its range's parent.
-pub(crate) fn branch_subtree(source: &dyn GraphSource, roots: &[NodeId]) -> Vec<NodeId> {
+pub(crate) fn branch_subtree<S: GraphSource + ?Sized>(source: &S, roots: &[NodeId]) -> Vec<NodeId> {
     walk_descendants(source, roots, false)
 }
 

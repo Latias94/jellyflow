@@ -37,10 +37,10 @@ pub struct ContainerFitOptions {
 
 impl ContainerFitOptions {
     #[must_use]
-    pub fn new(mode: ContainerFitMode, padding: GroupPadding) -> Self {
+    pub fn new(mode: ContainerFitMode, padding: impl Into<GroupPadding>) -> Self {
         Self {
             mode,
-            padding,
+            padding: padding.into(),
             ..Self::default()
         }
     }
@@ -118,7 +118,7 @@ impl ContainerFitGeometry {
                     Some((
                         id,
                         ProposedNode {
-                            pos: node.pos,
+                            pos: self.base.position_of(&node),
                             size: None,
                             preserve_frame: false,
                         },
@@ -200,6 +200,24 @@ pub fn fit_containers<S: GraphSource + ?Sized>(
     geometry: &ContainerFitGeometry,
     options: &ContainerFitOptions,
 ) -> Vec<GraphChange> {
+    try_fit_containers(source, geometry, options).changes
+}
+
+/// Frames with invalid member bounds are listed in deterministic ID order.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct FitContainersReport {
+    pub changes: Vec<GraphChange>,
+    pub skipped_containers: Vec<NodeId>,
+}
+
+/// Report invalid occupied frames and their affected ancestors.
+#[must_use]
+pub fn try_fit_containers<S: GraphSource + ?Sized>(
+    source: &S,
+    geometry: &ContainerFitGeometry,
+    options: &ContainerFitOptions,
+) -> FitContainersReport {
     let fitted = fit_frames(
         source,
         &geometry.base,
@@ -216,20 +234,22 @@ pub fn fit_containers<S: GraphSource + ?Sized>(
         moves.extend(options.pinned_containers.iter().filter_map(|&id| {
             let placed = proposed.get(&id)?;
             let node = source.node(id)?;
-            (node.is_container && node.pos.is_finite() && placed.pos != node.pos)
-                .then_some((id, node.pos))
+            let pos = geometry.base.position_of(&node);
+            (node.is_container && pos.is_finite() && placed.pos != pos).then_some((id, pos))
         }));
     }
     let mut sizes = Vec::new();
+    let mut skipped_containers = Vec::new();
     for (id, fit) in fitted {
         let (Some(fit), Some(node)) = (fit, source.node(id)) else {
+            skipped_containers.push(id);
             continue;
         };
         let before = geometry
             .proposed
             .as_ref()
             .and_then(|proposed| proposed.get(&id))
-            .map_or(node.pos, |proposed| proposed.pos);
+            .map_or_else(|| geometry.base.position_of(&node), |proposed| proposed.pos);
         if fit.pos != before {
             moves.push((id, fit.pos));
         }
@@ -243,7 +263,10 @@ pub fn fit_containers<S: GraphSource + ?Sized>(
     if !moves.is_empty() {
         sizes.insert(0, GraphChange::MoveNodes(moves));
     }
-    sizes
+    FitContainersReport {
+        changes: sizes,
+        skipped_containers,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -256,6 +279,7 @@ pub(crate) struct ProposedNode {
 pub(crate) type ProposedNodes = BTreeMap<NodeId, ProposedNode>;
 
 pub(crate) struct FittedFrame {
+    pub rect: CanvasRect,
     pub pos: CanvasPoint,
     pub sizing: NodeSizing,
 }
@@ -279,7 +303,8 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
     let mut frames = Vec::new();
     let mut frame_indices = FxHashMap::default();
     let mut cards = Vec::new();
-    source.for_each_node(&mut |node| {
+    source.for_each_node(&mut |mut node| {
+        node.pos = base.position_of(&node);
         let visible = base.is_visible(&node);
         let collapsed = base.is_container_collapsed(&node);
         if !node.is_container && (!visible || node.container.is_none()) {
@@ -430,6 +455,7 @@ impl Frame {
             if current.contains_rect(padded) {
                 return Some((
                     FittedFrame {
+                        rect: current,
                         pos: self.pos,
                         sizing: self.sizing,
                     },
@@ -459,6 +485,7 @@ impl Frame {
         };
         Some((
             FittedFrame {
+                rect,
                 pos,
                 sizing: NodeSizing::fixed_size(rect.size),
             },
@@ -487,16 +514,13 @@ impl MemberBounds {
     }
 }
 
-fn padding_edges(padding: GroupPadding) -> [f32; 4] {
-    [padding.left, padding.top, padding.right, padding.bottom]
-}
-
 /// Extend document moves with the descendants carried by each collapsed frame. An outer frame
 /// owns a nested translation, so a hidden descendant receives the shift only once.
 pub(crate) fn carry_collapsed_members<S: GraphSource + ?Sized>(
     source: &S,
     moves: &mut Vec<(NodeId, CanvasPoint)>,
     collapsed: impl Fn(NodeId) -> bool,
+    position: impl Fn(&NodeFacts<'_>) -> CanvasPoint,
     hidden: impl Fn(&NodeFacts<'_>) -> bool,
 ) -> Option<()> {
     let owners: BTreeMap<_, _> = moves
@@ -532,8 +556,9 @@ pub(crate) fn carry_collapsed_members<S: GraphSource + ?Sized>(
             continue;
         }
 
-        let delta_x = f64::from(pos.x) - f64::from(owner.pos.x);
-        let delta_y = f64::from(pos.y) - f64::from(owner.pos.y);
+        let old = position(&owner);
+        let delta_x = f64::from(pos.x) - f64::from(old.x);
+        let delta_y = f64::from(pos.y) - f64::from(old.y);
         pending.push(id);
         while let Some(child) = pending.pop() {
             if !visited.insert(child) {
@@ -548,11 +573,9 @@ pub(crate) fn carry_collapsed_members<S: GraphSource + ?Sized>(
                 && let Some(node) = source.node(child)
                 && hidden(&node)
             {
-                let pos = checked_point(
-                    f64::from(node.pos.x) + delta_x,
-                    f64::from(node.pos.y) + delta_y,
-                )?;
-                carried.insert(child, (pos, node.pos));
+                let old = position(&node);
+                let pos = checked_point(f64::from(old.x) + delta_x, f64::from(old.y) + delta_y)?;
+                carried.insert(child, (pos, old));
             }
         }
     }
@@ -587,7 +610,7 @@ pub(crate) fn children_first(parents: &[Option<usize>]) -> Vec<usize> {
 }
 
 pub(crate) fn padded_bounds(inner: CanvasRect, padding: GroupPadding) -> Option<CanvasRect> {
-    fit_container_rect(None, inner, padding_edges(padding))
+    fit_container_rect(None, inner, padding.into())
 }
 
 pub(crate) fn anchored_bounds(

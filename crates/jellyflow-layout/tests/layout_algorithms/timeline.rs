@@ -59,7 +59,7 @@ fn lane_containers_apply_band_geometry_atomically_with_items() {
         let before = store.graph().clone();
         let request = LayoutRequest::timeline(options);
         let result = layout(&store, &request).unwrap();
-        assert_eq!(result.timeline_bands().len(), 3);
+        assert_eq!(result.timeline_bands().unwrap().len(), 3);
         assert_eq!(result.nodes.len(), 5);
         assert_eq!(result.solved_containers, [first, empty].into());
         assert!(result.nodes.iter().all(|placed| placed.node != unbound));
@@ -80,7 +80,7 @@ fn lane_containers_apply_band_geometry_atomically_with_items() {
         let mut fitted_store = GraphStore::new(before.clone());
         fitted_store.apply_changes(&fitted_changes).unwrap();
         for (id, lane) in [(first, 0), (empty, 2)] {
-            let band = result.timeline_bands()[lane].rect;
+            let band = result.timeline_bands().unwrap()[lane].rect;
             assert_eq!(
                 fitted_store.graph().nodes[&id].sizing,
                 NodeSizing::fixed_size(band.size)
@@ -114,7 +114,7 @@ fn lane_containers_apply_band_geometry_atomically_with_items() {
         );
         store.apply_changes(&changes).unwrap();
         for (id, lane) in [(first, 0), (empty, 2)] {
-            let band = result.timeline_bands()[lane].rect;
+            let band = result.timeline_bands().unwrap()[lane].rect;
             let placed = result
                 .nodes
                 .iter()
@@ -137,7 +137,7 @@ fn lane_containers_apply_band_geometry_atomically_with_items() {
         for (id, lane) in [(first, 0), (empty, 2)] {
             assert_eq!(
                 view.node_rect(&store, id),
-                Some(result.timeline_bands()[lane].rect)
+                Some(result.timeline_bands().unwrap()[lane].rect)
             );
         }
         let svg = jellyflow::export_svg(&store, &view, &jellyflow::SvgExportOptions::default());
@@ -244,7 +244,7 @@ fn fractional_lane_anchors_share_the_applied_band_snapshot() {
                 let mut view = jellyflow::CanvasView::new();
                 view.sync_graph(&store);
                 let applied = view.node_rect(&store, container).unwrap();
-                assert_eq!(result.timeline_bands()[0].rect, applied);
+                assert_eq!(result.timeline_bands().unwrap()[0].rect, applied);
                 assert_eq!(
                     result.bounds,
                     view.node_rect(&store, item).unwrap().union(applied)
@@ -283,7 +283,7 @@ fn assert_bands(graph: &Graph, options: &TimelineOptions, result: &LayoutResult)
     let geometry = result.timeline.as_ref().unwrap();
     assert_eq!(bands, geometry.lanes);
     assert!(std::ptr::eq(
-        result.timeline_bands(),
+        result.timeline_bands().unwrap(),
         geometry.lanes.as_slice()
     ));
     assert_eq!(geometry.axis, options.axis);
@@ -648,7 +648,7 @@ fn sparse_lane_requests_are_rejected_before_dense_allocation() {
             Err(LayoutError::InvalidOptions(_))
         ));
     }
-    assert!(LayoutResult::default().timeline_bands().is_empty());
+    assert!(LayoutResult::default().timeline_bands().is_none());
 }
 
 #[test]

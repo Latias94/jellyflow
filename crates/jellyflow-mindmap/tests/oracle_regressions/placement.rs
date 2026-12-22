@@ -680,7 +680,7 @@ fn wrap_checks_both_container_extents_after_fitting_frames() {
     assert!(!s.can_undo());
     policy.container_fit = Some(ContainerFitOptions::new(
         ContainerFitMode::ExpandOnly,
-        Default::default(),
+        jellyflow_layout::GroupPadding::default(),
     ));
     commit(&mut s, &policy, &cmd).unwrap();
     let rect = |i| {
