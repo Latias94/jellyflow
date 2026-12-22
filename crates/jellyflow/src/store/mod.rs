@@ -1,4 +1,5 @@
 mod arrange;
+pub(crate) use arrange::{container_is_growable, effective_min_len};
 mod clipboard;
 mod delta;
 mod history;
@@ -423,6 +424,10 @@ pub enum GraphChange {
         nodes: Vec<NodeId>,
         edges: Vec<EdgeId>,
     },
+    /// Delete one frame and promote its direct members, rejecting a denied deletion.
+    UngroupContainer {
+        container: NodeId,
+    },
 }
 
 /// Version-stamped batch of [`GraphChange`] items emitted by an interactive gesture.
@@ -649,6 +654,8 @@ pub trait GraphCommandTarget: GraphSource {
 pub enum StoreError {
     #[error("missing node {0}")]
     MissingNode(NodeId),
+    #[error("node {0} is not a container")]
+    NotContainer(NodeId),
     #[error("edit would break the branch summary on node {0}")]
     InvalidSummary(NodeId),
     #[error("missing port {0}")]

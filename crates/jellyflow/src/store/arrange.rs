@@ -166,7 +166,7 @@ pub fn plan_match_size<S: GraphSource + ?Sized>(
             && !view.is_container_collapsed(facts.id)
             && !view.is_collapsed(facts.id)
     });
-    if nodes.len() < 2 {
+    if nodes.is_empty() || (nodes.len() < 2 && !matches!(target, MatchSizeTarget::Reference(_))) {
         return None;
     }
     let sizes = nodes.values().map(|(_, rect)| rect.size);
@@ -190,16 +190,41 @@ pub fn plan_match_size<S: GraphSource + ?Sized>(
         if target == MatchSizeTarget::Reference(id) {
             continue;
         }
+        let extent = match facts.extent {
+            NodeExtent::Unbounded => None,
+            NodeExtent::Rect(bounds) => Some(bounds),
+            NodeExtent::Container => facts
+                .container
+                .filter(|&id| {
+                    !(facts.expand_container && container_is_growable(source, view, policy, id))
+                })
+                .and_then(|id| view.expanded_node_rect(id)),
+        };
+        if extent.is_some_and(|bounds| !bounds.contains_point(rect.origin)) {
+            continue;
+        }
         let mut next_size = rect.size;
         let mut sizing = facts.sizing;
         if axis != MatchSizeAxis::Height {
-            next_size.width = matched_extent(sizing.width, size.width, min.width);
+            next_size.width = matched_extent(
+                sizing.width,
+                rect.size.width,
+                size.width,
+                min.width,
+                extent.map(|r| r.right() - rect.left()),
+            );
             if rect.size.width != next_size.width {
                 sizing.width = AxisSize::fixed(next_size.width);
             }
         }
         if axis != MatchSizeAxis::Width {
-            next_size.height = matched_extent(sizing.height, size.height, min.height);
+            next_size.height = matched_extent(
+                sizing.height,
+                rect.size.height,
+                size.height,
+                min.height,
+                extent.map(|r| r.bottom() - rect.top()),
+            );
             if rect.size.height != next_size.height {
                 sizing.height = AxisSize::fixed(next_size.height);
             }
@@ -255,25 +280,25 @@ pub fn plan_ungroup_container<S: GraphSource + ?Sized>(
     {
         return None;
     }
-    let mut members = BTreeSet::new();
-    source.for_each_container_child(container, &mut |id| {
-        members.insert(id);
-    });
-    let mut changes: Vec<_> = members
-        .into_iter()
-        .map(|node| GraphChange::SetContainer {
-            node,
-            container: facts.container,
-        })
-        .collect();
-    changes.push(GraphChange::Delete {
-        nodes: vec![container],
-        edges: Vec::new(),
-    });
-    Some(stamped(changes, DocumentStamp::of(source)))
+    Some(stamped(
+        vec![GraphChange::UngroupContainer { container }],
+        DocumentStamp::of(source),
+    ))
 }
 
 impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
+    /// Promotes direct members and removes their container in one undoable transaction.
+    pub fn ungroup_container(
+        &mut self,
+        container: NodeId,
+    ) -> Result<crate::ChangeReceipt, crate::CommitError> {
+        match self.try_transaction_receipt(|tx| tx.ungroup_container(container))? {
+            crate::ApplyOutcome::Applied(receipt) => Ok(receipt),
+            crate::ApplyOutcome::Rejected(error) => Err(error),
+            crate::ApplyOutcome::Noop => Err(crate::CommitError::NotDeletable(container)),
+        }
+    }
+
     /// Creates the host's frame and assigns its geometry and members in one undoable edit.
     pub fn group_into_container(
         &mut self,
@@ -366,11 +391,29 @@ fn axis_delta(delta: f64, horizontal: bool) -> CanvasPoint {
     }
 }
 
-fn matched_extent(axis: AxisSize, target: f32, minimum: f32) -> f32 {
-    let target = target.max(minimum);
-    match axis {
+/// Policy minima prevent further shrinking without enlarging already smaller cards.
+pub(crate) fn effective_min_len(current_len: f32, policy_min: f32) -> f32 {
+    policy_min.min(current_len)
+}
+
+fn matched_extent(
+    axis: AxisSize,
+    current: f32,
+    target: f32,
+    minimum: f32,
+    available: Option<f32>,
+) -> f32 {
+    let target = target
+        .max(effective_min_len(current, minimum))
+        .min(available.unwrap_or(f32::INFINITY));
+    let length = match axis {
         AxisSize::Range { .. } => axis.resolve(Some(target), target),
         _ => target,
+    };
+    if length <= 0.0 || available.is_some_and(|max| length > max) {
+        current
+    } else {
+        length
     }
 }
 
@@ -381,7 +424,7 @@ fn anchor(rect: CanvasRect, origin: (f32, f32)) -> CanvasPoint {
     )
 }
 
-fn growable<S: GraphSource + ?Sized>(
+pub(crate) fn container_is_growable<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
     policy: &GraphPolicy,
@@ -435,7 +478,8 @@ fn plan_translations<S: GraphSource + ?Sized>(
                     .container
                     .filter(|parent| {
                         !(members.contains(parent)
-                            || node.expand_container && growable(source, view, policy, *parent))
+                            || node.expand_container
+                                && container_is_growable(source, view, policy, *parent))
                     })
                     .and_then(|parent| view.expanded_node_rect(parent)),
             };
@@ -507,7 +551,8 @@ fn layout_batch<S: GraphSource + ?Sized>(
         }
         let mut child = id;
         for parent in view.container_ancestors(id) {
-            if !growable(source, view, policy, parent) || parents.contains_key(&child) {
+            if !container_is_growable(source, view, policy, parent) || parents.contains_key(&child)
+            {
                 break;
             }
             parents.insert(child, parent);

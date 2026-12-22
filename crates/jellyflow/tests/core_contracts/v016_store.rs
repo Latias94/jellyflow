@@ -703,6 +703,7 @@ fn animated_remote_sync_animates_only_non_gesture_nodes() {
     let mut store = GraphStore::new(graph);
     let mut engine = CanvasEngine::default();
     start_drag(&mut engine, &mut store);
+    let displayed = engine.presented_pos(root).unwrap();
     let receipt = remote(
         &mut store,
         vec![GraphChange::MoveNodes(vec![
@@ -712,6 +713,7 @@ fn animated_remote_sync_animates_only_non_gesture_nodes() {
     );
     let effects = engine.sync_remote_receipt_animated(&store, &receipt);
     assert!(effects.needs_tick && engine.is_layout_animating());
+    assert_eq!(engine.presented_pos(root), Some(displayed));
     let presentation = engine.presentation(&store);
     assert!(presentation.dragging_nodes.contains(&root));
     assert!(!presentation.node_visual_overrides.contains_key(&root));
@@ -1057,4 +1059,548 @@ fn alignment_expands_nested_frames_and_moves_selected_descendants_once() {
     assert_eq!(view.node_rect(&store, inner).unwrap().left(), 25.);
     assert_eq!(view.node_rect(&store, a).unwrap().left(), 45.);
     assert_index(&store);
+}
+
+#[track_caller]
+fn assert_conflict(store: &mut GraphStore, undo: bool) {
+    let before = store.graph().clone();
+    let revisions = store.revisions();
+    let outcome = if undo {
+        store.undo_receipt()
+    } else {
+        store.redo_receipt()
+    };
+    assert_eq!(
+        outcome,
+        UndoOutcome::Empty {
+            skipped_conflicted: 1
+        }
+    );
+    assert_eq!(store.graph(), &before);
+    assert_eq!(store.revisions(), revisions);
+    assert_index(store);
+}
+
+#[test]
+fn guarded_connections_check_final_policy_without_evicting_remote_edges() {
+    for undo in [true, false] {
+        for case in [
+            "single",
+            "replace",
+            "duplicate ports",
+            "cycle",
+            "self",
+            "duplicate nodes",
+            "direction",
+            "validator",
+        ] {
+            let mut graph: Graph = Graph::new();
+            let [a, b, c] = [0., 150., 300.].map(|x| graph.add_node(card(x, 0., 40., 40.)));
+            let pa = graph.add_port(Port::new(a, "out", PortDirection::Out));
+            let pb = graph.add_port(Port::new(b, "in", PortDirection::In).with_capacity(
+                if case == "duplicate ports" {
+                    PortCapacity::Multi
+                } else {
+                    PortCapacity::Single
+                },
+            ));
+            let pc = graph.add_port(Port::new(c, "out", PortDirection::Out));
+            let (local, other) = match case {
+                "single" | "replace" => (
+                    Edge::between_ports(a, pa, b, pb),
+                    Edge::between_ports(c, pc, b, pb),
+                ),
+                "duplicate ports" => (
+                    Edge::between_ports(a, pa, b, pb),
+                    Edge::between_ports(a, pa, b, pb),
+                ),
+                "cycle" => (Edge::between_nodes(a, b), Edge::between_nodes(b, a)),
+                "self" => (Edge::between_nodes(a, a), Edge::between_nodes(b, c)),
+                "duplicate nodes" => (Edge::between_nodes(a, b), Edge::between_nodes(a, b)),
+                "direction" => (Edge::between_ports(a, pa, c, pc), Edge::between_nodes(b, c)),
+                "validator" => (Edge::between_nodes(a, b), Edge::between_nodes(b, c)),
+                _ => unreachable!(),
+            };
+            let id = local.id;
+            if undo {
+                graph.add_edge(local.clone());
+            }
+            let mut store = GraphStore::new(graph);
+            if undo {
+                changes(&mut store, vec![GraphChange::Disconnect(id)]);
+            } else {
+                store.transaction(|tx| tx.add_edge(local)).unwrap();
+                assert!(store.undo());
+            }
+            let other_id = other.id;
+            store.remote_transaction(|tx| tx.add_edge(other)).unwrap();
+            store.set_policy(
+                GraphPolicy::dag()
+                    .with_duplicate_node_edges(false)
+                    .with_replace_on_single_capacity(case == "replace"),
+            );
+            if case == "validator" {
+                store = store.with_connection_validator(move |graph, _, _, _| {
+                    assert!(graph.edges.contains_key(&id) && graph.edges.contains_key(&other_id));
+                    Err("denied".into())
+                });
+            }
+            assert_conflict(&mut store, undo);
+        }
+    }
+}
+
+#[test]
+fn guarded_reconnect_rejects_a_cycle_through_a_remote_endpoint() {
+    let mut graph: Graph = Graph::new();
+    let [a, b, c] = [0., 150., 300.].map(|x| graph.add_node(card(x, 0., 40., 40.)));
+    let edge = graph.add_edge(Edge::between_nodes(a, b));
+    let mut store = GraphStore::new(graph).with_policy(GraphPolicy::dag());
+    changes(
+        &mut store,
+        vec![GraphChange::Reconnect {
+            edge,
+            endpoint: EdgeEndpoint::Target,
+            node: c,
+            anchor: EdgeAnchor::side(HandlePosition::Left),
+        }],
+    );
+    store
+        .remote_transaction(|tx| tx.add_edge(Edge::between_nodes(b, a)))
+        .unwrap();
+    assert_conflict(&mut store, true);
+}
+
+#[test]
+fn guarded_branch_replay_preserves_remote_fields_and_scopes_order_to_parent() {
+    for (order_only, moved) in [(true, false), (true, true), (false, true)] {
+        let mut graph: Graph = Graph::new();
+        let a = graph.add_node(card(0., 0., 40., 40.));
+        let b = graph.add_node(card(300., 0., 40., 40.));
+        let node = graph.add_node(card(150., 0., 40., 40.).with_branch_parent(a, 1));
+        let mut store = GraphStore::new(graph);
+        let reparent = |parent, sibling_order, side| GraphChange::ReparentBranch {
+            node,
+            parent: Some(parent),
+            sibling_order,
+            side: Some(side),
+        };
+        let (order, side) = if order_only {
+            (2, BranchSide::Auto)
+        } else {
+            (1, BranchSide::Left)
+        };
+        changes(&mut store, vec![reparent(a, order, side)]);
+        let parent = if moved { b } else { a };
+        remote(&mut store, vec![reparent(parent, 9, BranchSide::Right)]);
+        if order_only && moved {
+            assert_conflict(&mut store, true);
+            continue;
+        }
+        replayed(store.undo_receipt(), 0);
+        let facts = store.node(node).unwrap();
+        assert_eq!(facts.branch_parent, Some(parent));
+        assert_eq!(
+            (facts.sibling_order, facts.branch_side),
+            if order_only {
+                (1, BranchSide::Right)
+            } else {
+                (9, BranchSide::Auto)
+            }
+        );
+    }
+}
+
+#[test]
+fn guarded_batch_validates_only_final_bounds_near_float_max() {
+    let mut graph: Graph = Graph::new();
+    let node = graph.add_node(card(0., 0., f32::MAX, 40.));
+    let mut store = GraphStore::new(graph);
+    // The local move fits, but a later remote translation makes the intermediate
+    // restored width overflow until the move is undone as well.
+    changes(
+        &mut store,
+        vec![
+            GraphChange::MoveNodes(vec![(node, point(-1.0e32, 0.))]),
+            GraphChange::ResizeNode {
+                node,
+                sizing: NodeSizing::fixed(1.0e32, 40.),
+            },
+        ],
+    );
+    remote(
+        &mut store,
+        vec![GraphChange::MoveNodes(vec![(node, point(1.0e32, 0.))])],
+    );
+    replayed(store.undo_receipt(), 0);
+    assert_eq!(store.node(node).unwrap().pos, point(0., 0.));
+    assert_eq!(
+        store.node(node).unwrap().sizing,
+        NodeSizing::fixed(f32::MAX, 40.)
+    );
+    store.graph().validate().unwrap();
+}
+
+#[test]
+fn ungroup_rechecks_delete_permission_atomically_and_promotes_direct_members() {
+    let mut graph: Graph = Graph::new();
+    let outer = graph.add_node(Node::container_frame("outer", rect(0., 0., 500., 500.), ()));
+    let frame = graph.add_node(
+        Node::container_frame("frame", rect(50., 50., 250., 250.), ()).with_container(outer),
+    );
+    let child = graph.add_node(card(100., 100., 40., 40.).with_container(frame));
+    let mut store = GraphStore::new(graph.clone());
+    let plan = plan_ungroup_container(&store, &synced(&store), &store.policy(), frame).unwrap();
+    let plan: ChangeBatch = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+    store.set_policy(store.policy().with_deletable(false));
+    let error = CommitError::NotDeletable(frame);
+    assert_eq!(store.ungroup_container(frame), Err(error.clone()));
+    assert_eq!(
+        store.apply_change_batch(&plan),
+        ApplyOutcome::Rejected(error)
+    );
+    assert_eq!(store.graph(), &graph);
+    assert_eq!(store.undo_len(), 0);
+    assert_eq!(store.revisions(), GraphRevisions::default());
+    store.set_policy(GraphPolicy::default());
+    assert!(store.ungroup_container(child).is_err());
+    assert!(store.ungroup_container(NodeId::new()).is_err());
+    assert_eq!(
+        store.ungroup_container(frame).unwrap().delta.removed_nodes,
+        [frame]
+    );
+    assert_eq!(store.node(child).unwrap().container, Some(outer));
+    assert!(store.undo());
+    assert_eq!(store.graph(), &graph);
+}
+
+fn send(engine: &mut CanvasEngine, store: &mut GraphStore, input: CanvasInput) -> CanvasEffects {
+    engine.dispatch(store, input, InputContext::default())
+}
+
+#[test]
+fn remote_cut_retests_the_whole_stroke_for_authored_and_structural_routes() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(100., 100., 80., 60.));
+    let b = graph.add_node(card(500., 100., 80., 60.).with_branch_parent(a, 0));
+    let edge = graph.add_edge(Edge::between_nodes(a, b).with_route(EdgeRoute::Straight));
+    let mut store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::new(CanvasProfile::mindmap_derived());
+    engine.set_tool_mode(ToolMode::Cut);
+    let mount = engine.begin_frame(&store, VIEW);
+    engine.finish_frame(&store, mount, []);
+    let end = sample(300., 220., 1.1);
+    send(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown(sample(300., 60., 1.)),
+    );
+    send(&mut engine, &mut store, CanvasInput::PointerMove(end));
+    let before = engine.presentation(&store);
+    assert!(before.cut_edges.contains(&edge));
+    assert!(before.cut_structural_branches.contains(&b));
+    let receipt = remote(
+        &mut store,
+        vec![GraphChange::MoveNodes(vec![
+            (a, point(100., 400.)),
+            (b, point(500., 400.)),
+        ])],
+    );
+    engine.sync_remote_receipt(&store, &receipt);
+    let after = engine.presentation(&store);
+    assert!(after.cut_edges.is_empty() && after.cut_structural_branches.is_empty());
+    send(&mut engine, &mut store, CanvasInput::PointerUp(end));
+    assert!(store.edge(edge).is_some());
+    assert_eq!(store.node(b).unwrap().branch_parent, Some(a));
+    assert_eq!(store.undo_len(), 0);
+}
+
+#[test]
+fn remote_label_replacement_cancels_click_and_active_drag() {
+    for drag in [false, true] {
+        let mut graph: Graph = Graph::new();
+        let a = graph.add_node(card(100., 100., 80., 60.));
+        let b = graph.add_node(card(500., 100., 80., 60.));
+        let edge = graph.add_edge(
+            Edge::between_nodes(a, b)
+                .with_route(EdgeRoute::Straight)
+                .with_extra_label(EdgeLabel::new("A")),
+        );
+        let mut store = GraphStore::new(graph);
+        let mut engine = CanvasEngine::default();
+        let mount = engine.begin_frame(&store, VIEW);
+        let mut plan = engine.finish_frame(&store, mount, []);
+        let at = plan
+            .edge_labels
+            .iter()
+            .find(|label| label.label_index == 1)
+            .unwrap()
+            .screen_pos;
+        let mut hits = FrameHits::default();
+        hits.push_label(
+            edge,
+            1,
+            Some(ViewRect::new(
+                ViewPoint::new(at.x - 20., at.y - 10.),
+                ViewSize::new(40., 20.),
+            )),
+        );
+        assert!(engine.publish_frame_hits(&mut plan, hits));
+        let down = sample(at.x, at.y, 1.);
+        send(&mut engine, &mut store, CanvasInput::PointerDown(down));
+        let end = if drag { sample(425., 190., 1.1) } else { down };
+        if drag {
+            send(&mut engine, &mut store, CanvasInput::PointerMove(end));
+            assert!(engine.presentation(&store).dragging_edge_label.is_some());
+        }
+        let receipt = remote(
+            &mut store,
+            vec![GraphChange::SetEdgeExtraLabels {
+                edge,
+                labels: vec![EdgeLabel::new("B")],
+            }],
+        );
+        let effects = engine.sync_remote_receipt(&store, &receipt);
+        assert_eq!(effects.capture, PointerCaptureEffect::Release);
+        assert!(!engine.has_active_gesture());
+        let up = send(&mut engine, &mut store, CanvasInput::PointerUp(end));
+        assert!(
+            !up.events
+                .iter()
+                .any(|e| matches!(e, CanvasEvent::EdgeLabelClicked { .. }))
+        );
+        assert_eq!(
+            store.edge(edge).unwrap().label_at(1),
+            Some(("B", EdgeLabelPlacement::Auto))
+        );
+        assert_eq!(store.undo_len(), 0);
+    }
+}
+
+#[test]
+fn remote_drag_expands_new_hidden_container_and_branch_members_atomically() {
+    for branch in [false, true] {
+        let mut graph: Graph = Graph::new();
+        let root = graph.add_node(if branch {
+            card(100., 100., 140., 90.).with_collapsed(true)
+        } else {
+            Node::container_frame("frame", rect(100., 100., 140., 90.), ())
+                .with_container_collapsed(true)
+        });
+        let existing = graph.add_node(card(420., 310., 40., 40.));
+        let mut store = GraphStore::new(graph);
+        let mut profile = CanvasProfile::default();
+        profile.gestures.carry_branch_subtree = true;
+        profile.gestures.alignment_snap_px = None;
+        let mut engine = CanvasEngine::new(profile);
+        let end = start_drag(&mut engine, &mut store);
+        let (added, receipt) = store
+            .remote_transaction(|tx| {
+                let new = card(160., 130., 40., 40.);
+                let new = if branch {
+                    tx.reparent_branch(existing, Some(root), 0, None)?;
+                    new.with_branch_parent(root, 1)
+                } else {
+                    tx.set_container(existing, Some(root))?;
+                    let mut child = new.with_container(root);
+                    child.draggable = Some(false);
+                    child
+                };
+                tx.add_node_with_ports(new, [])
+            })
+            .unwrap();
+        engine.sync_remote_receipt(&store, &receipt.unwrap());
+        let before = store.graph().clone();
+        let preview = engine.presentation(&store);
+        for id in [added, existing] {
+            assert!(!engine.view().is_node_effectively_visible(id));
+            assert!(preview.dragging_nodes.contains(&id));
+        }
+        applied(
+            send(&mut engine, &mut store, CanvasInput::PointerUp(end))
+                .apply_outcome
+                .unwrap(),
+        );
+        for id in [root, added, existing] {
+            assert_eq!(
+                store.node(id).unwrap().pos,
+                before.nodes[&id].pos + point(105., 34.)
+            );
+        }
+        assert!(store.undo());
+        assert_eq!(store.graph(), &before);
+    }
+}
+
+#[test]
+fn remote_group_resize_rebases_members_and_followers_or_releases_on_permission_loss() {
+    for active in [false, true] {
+        for revoke in [false, true] {
+            let mut graph: Graph = Graph::new();
+            let a = graph.add_node(card(100., 100., 120., 80.));
+            let b = graph.add_node(card(450., 150., 150., 80.).with_resizable(true));
+            let frame = graph.add_node(
+                Node::container_frame("frame", rect(260., 180., 135., 90.), ())
+                    .with_container_collapsed(true),
+            );
+            let mut store =
+                GraphStore::new(graph).with_policy(GraphPolicy::default().with_resizable(true));
+            let mut profile = CanvasProfile::workflow();
+            profile.gestures.alignment_snap_px = None;
+            profile.gestures.grid_snap = None;
+            let mut engine = CanvasEngine::new(profile);
+            let mut selection = Selection::default();
+            selection.nodes.extend([a, b, frame]);
+            engine.set_selection(&store, selection);
+            let mount = engine.begin_frame(&store, VIEW);
+            let bounds = engine
+                .finish_frame(&store, mount, [])
+                .group_resize_bounds
+                .unwrap();
+            let down = sample(bounds.right(), bounds.bottom(), 1.);
+            let end = sample(bounds.right() + 100., bounds.bottom() + 50., 1.1);
+            send(&mut engine, &mut store, CanvasInput::PointerDown(down));
+            if active {
+                send(&mut engine, &mut store, CanvasInput::PointerMove(end));
+            }
+            let (child, receipt) = store
+                .remote_transaction(|tx| {
+                    tx.move_nodes([(b, point(500., 150.))])?;
+                    tx.resize_node(b, NodeSizing::fixed(200., 80.))?;
+                    tx.add_node_with_ports(card(280., 200., 50., 40.).with_container(frame), [])
+                })
+                .unwrap();
+            if revoke {
+                store.set_policy(GraphPolicy::default());
+            }
+            let before = store.graph().clone();
+            let effects = engine.sync_remote_receipt(&store, &receipt.unwrap());
+            if revoke {
+                assert_eq!(effects.capture, PointerCaptureEffect::Release);
+                assert!(!engine.has_active_gesture());
+                send(&mut engine, &mut store, CanvasInput::PointerUp(end));
+                assert_eq!(store.graph(), &before);
+                continue;
+            }
+            if !active {
+                send(&mut engine, &mut store, CanvasInput::PointerMove(end));
+            }
+            let preview = engine.presentation(&store).group_resize.unwrap();
+            assert_eq!(preview.bounds.right(), 800.);
+            assert!(preview.nodes[&b].size.width > 200.);
+            assert_eq!(
+                preview.nodes[&child].origin - point(280., 200.),
+                preview.nodes[&frame].origin - point(260., 180.)
+            );
+            applied(
+                send(&mut engine, &mut store, CanvasInput::PointerUp(end))
+                    .apply_outcome
+                    .unwrap(),
+            );
+            assert_eq!(store.node(child).unwrap().pos, preview.nodes[&child].origin);
+            assert_eq!(
+                store.node(b).unwrap().sizing,
+                NodeSizing::fixed_size(preview.nodes[&b].size)
+            );
+            assert!(store.undo());
+            assert_eq!(store.graph(), &before);
+        }
+    }
+}
+
+#[test]
+fn match_size_clamps_extents_and_accepts_one_target_with_a_locked_reference() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        card(100., 100., 40., 40.)
+            .with_resizable(true)
+            .with_extent(NodeExtent::Rect(rect(90., 90., 85., 65.))),
+    );
+    let b = graph.add_node(card(250., 100., 160., 90.).with_resizable(true));
+    let reference = graph.add_node(card(500., 100., 200., 200.).with_resizable(false));
+    let mut store = GraphStore::new(graph);
+    let batch = plan_match_size(
+        &store,
+        &synced(&store),
+        &store.policy(),
+        [a, b],
+        MatchSizeAxis::Both,
+        MatchSizeTarget::Min,
+    )
+    .unwrap();
+    applied(store.apply_change_batch(&batch));
+    assert_eq!(store.node(a).unwrap().sizing, NodeSizing::fixed(40., 40.));
+    assert_eq!(store.node(b).unwrap().sizing, NodeSizing::fixed(120., 64.));
+    let batch = plan_match_size(
+        &store,
+        &synced(&store),
+        &store.policy(),
+        [a],
+        MatchSizeAxis::Both,
+        MatchSizeTarget::Reference(reference),
+    )
+    .unwrap();
+    applied(store.apply_change_batch(&batch));
+    assert_eq!(store.node(a).unwrap().sizing, NodeSizing::fixed(75., 55.));
+}
+
+#[test]
+fn remote_drag_stays_under_the_pointer_when_the_grid_resnaps() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(card(100., 100., 75., 62.));
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::default();
+    profile.gestures.alignment_snap_px = None;
+    profile.gestures.grid_snap = Some(CanvasSize::new(20., 20.));
+    let mut engine = CanvasEngine::new(profile);
+    let end = start_drag(&mut engine, &mut store);
+    let before = engine.presented_pos(root);
+    for pos in [point(112., 107.), point(134., 119.)] {
+        let receipt = remote(&mut store, vec![GraphChange::MoveNodes(vec![(root, pos)])]);
+        engine.sync_remote_receipt(&store, &receipt);
+        assert_eq!(engine.presented_pos(root), before);
+    }
+    applied(
+        send(&mut engine, &mut store, CanvasInput::PointerUp(end))
+            .apply_outcome
+            .unwrap(),
+    );
+    assert_eq!(store.node(root).unwrap().pos, point(240., 160.));
+}
+
+#[test]
+fn match_size_uses_the_current_floor_and_only_expands_permitted_frames() {
+    for growable in [false, true] {
+        let mut graph: Graph = Graph::new();
+        let frame = graph.add_node(
+            Node::container_frame("frame", rect(80., 80., 120., 120.), ()).with_resizable(growable),
+        );
+        let id = graph.add_node(
+            card(100., 100., 40., 40.)
+                .with_resizable(true)
+                .with_container(frame)
+                .with_extent(NodeExtent::Container)
+                .with_expand_container(true),
+        );
+        let reference = graph.add_node(card(400., 100., 32., 160.).with_resizable(false));
+        let mut store = GraphStore::new(graph);
+        let batch = plan_match_size(
+            &store,
+            &synced(&store),
+            &store.policy(),
+            [id],
+            MatchSizeAxis::Both,
+            MatchSizeTarget::Reference(reference),
+        )
+        .unwrap();
+        applied(store.apply_change_batch(&batch));
+        assert_eq!(
+            store.node(id).unwrap().sizing,
+            NodeSizing::fixed(40., if growable { 160. } else { 100. })
+        );
+        let view = synced(&store);
+        let bounds = view.node_rect(&store, frame).unwrap();
+        assert!(bounds.contains_rect(view.node_rect(&store, id).unwrap()));
+        assert_eq!(bounds.bottom() > 200., growable);
+    }
 }

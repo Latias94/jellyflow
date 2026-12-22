@@ -25,6 +25,36 @@ use super::{
     ResizeState, edge_effectively_visible,
 };
 
+pub(super) fn extend_cut_hits<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &mut CanvasView,
+    policy: &GraphPolicy,
+    [prev, canvas_pos]: [CanvasPoint; 2],
+    layout: Option<&crate::view::LiveGeometry>,
+    hit_edges: &mut std::collections::BTreeSet<crate::EdgeId>,
+    hit_branches: &mut std::collections::BTreeSet<crate::NodeId>,
+) {
+    hit_branches.extend(view.branches_crossing(
+        prev,
+        canvas_pos,
+        layout.map(|geometry| &geometry.structural),
+    ));
+    hit_edges.extend(
+        view.live_edges_crossing_segment(
+            source,
+            prev,
+            canvas_pos,
+            layout.map(|geometry| &geometry.edges),
+        )
+        .into_iter()
+        .filter(|&id| {
+            source.edge(id).is_some_and(|edge| {
+                edge_effectively_visible(view, &edge) && policy.edge_deletable(&edge)
+            })
+        }),
+    );
+}
+
 impl CanvasController {
     pub fn on_pointer_move<S: GraphSource + ?Sized>(
         &mut self,
@@ -302,25 +332,14 @@ impl CanvasController {
                     2.0 / view.viewport.zoom.max(0.05)
                 };
                 if prev != canvas_pos && prev.distance_to(canvas_pos) >= min_step {
-                    hit_branches.extend(view.branches_crossing(
-                        prev,
-                        canvas_pos,
-                        hits.layout.map(|geometry| &geometry.structural),
-                    ));
-                    hit_edges.extend(
-                        view.live_edges_crossing_segment(
-                            source,
-                            prev,
-                            canvas_pos,
-                            hits.layout.map(|geometry| &geometry.edges),
-                        )
-                        .into_iter()
-                        .filter(|&id| {
-                            source.edge(id).is_some_and(|edge| {
-                                edge_effectively_visible(view, &edge)
-                                    && policy.edge_deletable(&edge)
-                            })
-                        }),
+                    extend_cut_hits(
+                        source,
+                        view,
+                        policy,
+                        [prev, canvas_pos],
+                        hits.layout,
+                        hit_edges,
+                        hit_branches,
                     );
                     polyline.push(canvas_pos);
                 }
@@ -535,7 +554,38 @@ impl NodeDrag {
             let mut has_selected_ancestor = view.selected_ancestor(&selected_roots);
             primary_nodes.retain(|&id| !has_selected_ancestor(id));
         }
-        let carry_settings = if carry_members {
+        let mut drag = Self {
+            display_offsets: Default::default(),
+            primary_nodes,
+            has_locked_selection,
+            carry_members,
+            origins: Vec::new(),
+            branch_excluded: FxHashSet::default(),
+            moving_nodes: FxHashSet::default(),
+            carried_followers: FxHashSet::default(),
+            start_canvas,
+            delta: CanvasPoint::default(),
+            raw_delta: CanvasPoint::default(),
+            guides: Vec::new(),
+            spacing: Vec::new(),
+            locks: AlignmentSnapLocks::default(),
+            drop_preview: None,
+            container_overrides: BTreeMap::new(),
+            fitted_containers: BTreeMap::new(),
+        };
+        drag.rebuild_carry(source, view, policy, settings, moving)
+            .then_some(drag)
+    }
+
+    pub(super) fn rebuild_carry<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &CanvasView,
+        policy: &GraphPolicy,
+        settings: crate::GestureSettings,
+        mut moving: Vec<crate::NodeId>,
+    ) -> bool {
+        let carry_settings = if self.carry_members {
             settings
         } else {
             crate::profile::GestureSettings {
@@ -549,8 +599,8 @@ impl NodeDrag {
             .iter()
             .filter_map(|&id| view.view_resting_pos(id).map(|pos| (id, pos)))
             .collect();
-        if origins.is_empty() {
-            return None;
+        if origins.is_empty() || origins.len() != moving.len() {
+            return false;
         }
         let moving_nodes: FxHashSet<_> = origins.iter().map(|&(id, _)| id).collect();
         let carried_followers = moving_nodes
@@ -558,33 +608,22 @@ impl NodeDrag {
             .copied()
             .filter(|&id| !view.is_node_effectively_visible(id))
             .collect();
-        primary_nodes.retain(|id| moving_nodes.contains(id));
         let mut branch_excluded = FxHashSet::default();
         let mut stack = moving;
-        stack.extend(primary_nodes.iter().copied());
         while let Some(id) = stack.pop() {
             if branch_excluded.insert(id) {
                 stack.extend(view.hierarchy_children(id).copied());
             }
         }
-        Some(Self {
-            display_offsets: Default::default(),
-            primary_nodes,
-            has_locked_selection,
-            origins,
-            branch_excluded,
-            moving_nodes,
-            carried_followers,
-            start_canvas,
-            delta: CanvasPoint::default(),
-            raw_delta: CanvasPoint::default(),
-            guides: Vec::new(),
-            spacing: Vec::new(),
-            locks: AlignmentSnapLocks::default(),
-            drop_preview: None,
-            container_overrides: BTreeMap::new(),
-            fitted_containers: BTreeMap::new(),
-        })
+        self.display_offsets
+            .retain(|id, _| moving_nodes.contains(id));
+        self.origins = origins;
+        self.moving_nodes = moving_nodes;
+        self.carried_followers = carried_followers;
+        self.branch_excluded = branch_excluded;
+        self.clear_drop();
+        self.locks = AlignmentSnapLocks::default();
+        true
     }
 
     fn update<S: GraphSource + ?Sized>(
@@ -760,7 +799,7 @@ impl NodeDrag {
 }
 
 impl ResizeState {
-    fn update<S: GraphSource + ?Sized>(
+    pub(super) fn update<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         view: &CanvasView,
