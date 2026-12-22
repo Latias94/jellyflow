@@ -1,5 +1,22 @@
 use super::*;
 
+pub(crate) fn emphasis_wash(
+    painter: &Painter,
+    projection: Projection,
+    theme: CanvasTheme,
+    nodes: &[jellyflow::NodeLayoutItem],
+) {
+    for node in nodes {
+        if node.emphasis_dim > 0.0 {
+            painter.rect_filled(
+                projection.screen_rect(node.screen_rect()),
+                5,
+                theme.background.gamma_multiply(0.12 * node.emphasis_dim),
+            );
+        }
+    }
+}
+
 pub(crate) fn interaction(
     painter: &Painter,
     projection: Projection,
@@ -25,19 +42,13 @@ pub(crate) fn interaction(
     };
     let accent = Stroke::new(1.0, theme.accent);
     let owner = frame.connect_handles.first().map(|h| h.node);
+    emphasis_wash(painter, projection, theme, &frame.foreground_nodes);
     let mut progress = 0.0;
     for node in frame.backdrop_nodes.iter().chain(&frame.foreground_nodes) {
         if owner == Some(node.id) {
             progress = node.hover_handle_progress;
         }
         let rect = projection.screen_rect(node.screen_rect());
-        if node.emphasis_dim > 0.0 {
-            painter.rect_filled(
-                rect,
-                5,
-                theme.background.gamma_multiply(0.12 * node.emphasis_dim),
-            );
-        }
         let lift = node.drag_elevation;
         let opacity = (0.32 * node.hover_progress + 0.55 * lift) * (1.0 - node.emphasis_dim);
         if opacity > 0.0 {
@@ -418,7 +429,11 @@ pub(crate) fn indicators(
     frame: &FramePlan,
     safe: Rect,
 ) {
-    let painter = painter.with_clip_rect(safe);
+    let clip = painter.clip_rect().intersect(safe);
+    if !clip.is_positive() {
+        return;
+    }
+    let painter = painter.with_clip_rect(clip);
     for item in &frame.offscreen_indicators {
         let direction = vec2(item.direction.x, item.direction.y);
         let ink = if item.includes_selected {

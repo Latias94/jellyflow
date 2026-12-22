@@ -33,6 +33,8 @@ impl CanvasTheme {
     pub const fn high_contrast_light() -> Self {
         Self {
             background: Color32::WHITE,
+            grid: Color32::from_gray(118),
+            grid_major: Color32::from_gray(76),
             surface: Color32::WHITE,
             text: Color32::BLACK,
             structural: Color32::from_rgb(34, 45, 58),
@@ -43,7 +45,6 @@ impl CanvasTheme {
             valid: Color32::from_rgb(0, 82, 56),
             invalid: Color32::from_rgb(132, 42, 0),
             cut: Color32::from_rgb(155, 0, 48),
-            ..Self::light()
         }
     }
 
@@ -51,6 +52,8 @@ impl CanvasTheme {
     pub const fn high_contrast_dark() -> Self {
         Self {
             background: Color32::BLACK,
+            grid: Color32::from_gray(138),
+            grid_major: Color32::from_gray(184),
             surface: Color32::BLACK,
             text: Color32::WHITE,
             structural: Color32::from_rgb(220, 232, 246),
@@ -61,7 +64,6 @@ impl CanvasTheme {
             valid: Color32::from_rgb(89, 243, 165),
             invalid: Color32::from_rgb(255, 185, 87),
             cut: Color32::from_rgb(255, 123, 145),
-            ..Self::dark()
         }
     }
 

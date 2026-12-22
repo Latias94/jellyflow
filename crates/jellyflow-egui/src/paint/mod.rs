@@ -10,7 +10,7 @@ mod ribbon;
 pub(crate) use drop_preview::paint as drop_preview;
 pub(crate) use edges::{EdgePainter, LabelBounds};
 pub(crate) use grid::background;
-pub(crate) use interaction::{exiting, indicators, interaction};
+pub(crate) use interaction::{emphasis_wash, exiting, indicators, interaction};
 pub(crate) use minimap::minimap;
 
 use egui::{

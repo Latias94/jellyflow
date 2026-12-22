@@ -380,12 +380,12 @@ fn attachment_tracks_only_the_measured_slot_and_clears_on_leave_and_cancel() {
             assert_eq!(highlighted, slot.into_iter().collect::<Vec<_>>());
             assert_eq!(
                 rings,
-                slot.filter(|_| !custom)
+                slot.filter(|_| !custom && opacity > 0.)
                     .map(|i| labels[i].expand(2.))
                     .into_iter()
                     .collect::<Vec<_>>()
             );
-            if custom || attach.is_none() {
+            if custom || attach.is_none() || opacity == 0. {
                 assert!(badges.is_empty());
             } else {
                 assert_eq!(
@@ -393,22 +393,23 @@ fn attachment_tracks_only_the_measured_slot_and_clears_on_leave_and_cancel() {
                     [slot.map_or(pos2(310., 150.), |i| labels[i].right_top())]
                 );
             }
-            (labels, attach)
+            (labels, attach, opacity)
         };
-    let (labels, _) = draw(&mut canvas, 0., vec![], false);
+    let (labels, _, _) = draw(&mut canvas, 0., vec![], false);
     canvas.begin_external_drag(ExternalDragPayload::new("item", "Item"));
     let pos = labels[1].center() + vec2(0., 18.);
     assert!(!labels[1].contains(pos));
-    assert_eq!(
-        draw(
-            &mut canvas,
-            0.1,
-            vec![button(pos, true), Event::PointerMoved(pos)],
-            false
-        )
-        .1,
-        Some((edge, Some(1)))
+    let (_, attach, opacity) = draw(
+        &mut canvas,
+        0.1,
+        vec![button(pos, true), Event::PointerMoved(pos)],
+        false,
     );
+    assert_eq!(attach, Some((edge, Some(1))));
+    assert_eq!(opacity, 0.);
+    let (_, attach, opacity) = draw(&mut canvas, 0.15, vec![], false);
+    assert_eq!(attach, Some((edge, Some(1))));
+    assert!(opacity > 0. && opacity < 1.);
     assert_eq!(
         draw(
             &mut canvas,

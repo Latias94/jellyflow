@@ -12,7 +12,7 @@ use jellyflow::{
     AdornmentPlacement, CanvasEvent, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, Edge,
     EdgeAnchor, EdgeMarkerKind, EdgeRoute, EmphasisMode, Graph, GraphStore, HandlePosition, Node,
     NodeEmphasis, NodeId, NodeLayer, TextDragPolicy, ViewInsets, ViewPoint, ViewRect, ViewSize,
-    ViewportTransition,
+    ViewportTransform, ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasPaintContext, CanvasPaintLayer, CanvasTheme, EdgeLabelContext, EdgeStyle,
@@ -111,15 +111,20 @@ impl ResearchScene {
     pub fn follow_hash(&mut self, hash: &str) {
         let path = hash.trim().trim_start_matches('#');
         if path.eq_ignore_ascii_case("research") {
-            self.active = ResearchArchetype::ExtractionTree;
+            self.switch_to(ResearchArchetype::ExtractionTree);
         } else if let Some((base, slug)) = path.split_once('/')
             && base.eq_ignore_ascii_case("research")
             && let Some(view) = ResearchArchetype::from_slug(slug)
         {
-            if view != self.active {
-                self.cancel_review();
-            }
+            self.switch_to(view);
+        }
+    }
+
+    fn switch_to(&mut self, view: ResearchArchetype) {
+        if view != self.active {
+            self.cancel_review();
             self.active = view;
+            self.diagrams[view as usize].last_fitted_viewport = None;
         }
     }
 
@@ -171,10 +176,10 @@ impl ResearchScene {
             ui.spacing_mut().button_padding = vec2(9., 5.);
             for view in ResearchArchetype::ALL {
                 if ui
-                    .selectable_value(&mut self.active, view, RichText::new(view.label()).strong())
+                    .selectable_label(self.active == view, RichText::new(view.label()).strong())
                     .clicked()
                 {
-                    self.cancel_review();
+                    self.switch_to(view);
                     hash = Some(format!("#research/{}", view.slug()));
                 }
             }
@@ -367,6 +372,7 @@ struct Diagram {
     canvas: FlowCanvasState,
     // A pending fit carries a transition only when it should animate.
     fit: Option<Option<ViewportTransition>>,
+    last_fitted_viewport: Option<ViewportTransform>,
     guides: bool,
     filters: Vec<(&'static str, EmphasisMode)>,
     filter: usize,
@@ -400,6 +406,7 @@ impl Diagram {
             store: Store::new(graph),
             canvas,
             fit: Some(None),
+            last_fitted_viewport: None,
             guides: true,
             filters: vec![],
             filter: 0,
@@ -483,7 +490,12 @@ impl Diagram {
             .map(|bounds| bounds(&self.store))
             .or(self.decoration);
         self.canvas.set_extra_content_bounds(extra_bounds);
-        if self.fit.is_none() && self.canvas.engine.viewport_size().width != size.width {
+        if self.fit.is_none()
+            && self.canvas.engine.viewport_size().width != size.width
+            && self
+                .last_fitted_viewport
+                .is_none_or(|v| self.canvas.engine.viewport() == v)
+        {
             self.fit = Some(None);
         }
         if let Some(transition) = self.fit {
@@ -500,6 +512,7 @@ impl Diagram {
                     insets.bottom = 68.;
                 }
                 engine.fit_bounds_with_insets(rect, size, insets, transition);
+                self.last_fitted_viewport = Some(engine.viewport_destination());
                 self.fit = None;
             }
         }

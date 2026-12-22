@@ -29,8 +29,6 @@ impl FlowCanvasState {
     #[must_use]
     pub fn is_viewport_moving(&self) -> bool {
         self.engine.is_viewport_moving()
-            || self.engine.pending_viewport_settle_wake().is_some()
-            || self.resize_deadline.is_some()
     }
 
     #[must_use]
@@ -536,12 +534,11 @@ impl FlowCanvasState {
                 origin: jellyflow::ChangeOrigin::Programmatic,
             }]);
         }
-        if !was_ticking && self.engine.needs_tick() {
+        // A new physical transition also needs frame zero during an existing hover fade.
+        if was_visual && !was_ticking && self.engine.needs_tick() {
             self.input.clear_timebase();
         }
-        if !was_visual && self.engine.needs_visual_frame() {
-            self.wake_focused_canvas();
-        }
+        self.wake_for_motion(was_visual, false);
         result
     }
 
@@ -605,16 +602,18 @@ impl FlowCanvasState {
         &mut self,
         document: DocumentKey,
         now: f64,
-        resized: bool,
         immediate: Option<ViewportSettled>,
-        programmatic: bool,
     ) -> Option<ViewportSettled> {
+        // A newer wake or input supersedes any between-frame camera snap.
+        let queued = self
+            .queued_settle
+            .take()
+            .and_then(|(key, snapshot)| key.is_none_or(|key| key == document).then_some(snapshot));
         if let Some(wake) = self
             .engine
             .pending_viewport_settle_wake()
             .filter(|wake| wake.document == Some(document))
         {
-            self.resize_deadline = None;
             let deadline = self
                 .viewport_settle_deadline
                 .filter(|(generation, _)| *generation == wake.generation)
@@ -633,32 +632,11 @@ impl FlowCanvasState {
             };
         }
         self.viewport_settle_deadline = None;
-        if self.engine.is_viewport_moving() || immediate.is_some() {
-            self.resize_deadline = None;
-            return immediate.filter(|_| !self.engine.is_viewport_moving());
-        }
-        // set_viewport_size updates the baseline without emitting a core wake.
-        if resized {
-            self.resize_deadline = Some(now + self.settle_delay.as_secs_f64());
-        }
-        if !programmatic && !self.resize_deadline.is_some_and(|due| now >= due) {
-            return None;
-        }
-        self.resize_deadline = None;
-        // Bool-returning camera helpers consume their effects. Construct the
-        // non-exhaustive snapshot without keeping a second camera history.
-        let mut snapshot = jellyflow::ViewportSettleTracker::new(0.0);
-        snapshot.reset(self.engine.viewport(), ViewSize::default());
-        match snapshot.reconcile(
-            self.engine.viewport(),
-            self.engine.viewport_size(),
-            self.engine.lod(),
-            false,
-            false,
-        ) {
-            ViewportSettleAction::Settled(value) => Some(value),
-            _ => None,
-        }
+        immediate.or(queued).filter(|snapshot| {
+            !self.engine.is_viewport_moving()
+                && snapshot.viewport == self.engine.viewport()
+                && snapshot.viewport_size == self.engine.viewport_size()
+        })
     }
 
     pub(super) fn queue_camera_effects(&mut self, effects: jellyflow::CanvasEffects) {
@@ -668,6 +646,9 @@ impl FlowCanvasState {
             .any(|event| matches!(event, CanvasEvent::FocusRootChanged { .. }))
         {
             self.input.reset_after_gesture_cancel();
+        }
+        if let ViewportSettleAction::Settled(snapshot) = effects.viewport_settle {
+            self.queued_settle = Some((self.engine.document_key(), snapshot));
         }
         self.queue_events(effects.events);
     }

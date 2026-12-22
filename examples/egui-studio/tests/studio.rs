@@ -136,12 +136,16 @@ impl Studio {
     }
 
     fn click(&mut self, label: &str) -> egui::FullOutput {
+        self.click_after_x(label, 980.)
+    }
+
+    fn click_after_x(&mut self, label: &str, min_x: f32) -> egui::FullOutput {
         let output = self.frame(vec![]);
         let pos = output
             .shapes
             .iter()
             .filter_map(|s| match &s.shape {
-                Shape::Text(t) if t.galley.text() == label && t.pos.x > 980. => {
+                Shape::Text(t) if t.galley.text() == label && t.pos.x > min_x => {
                     Some(t.visual_bounding_rect().center())
                 }
                 _ => None,
@@ -266,7 +270,10 @@ fn lab_controls_apply_live_copy_and_reset_without_leaking_across_tabs() {
             .commands
             .contains(&egui::OutputCommand::CopyText(snippet.clone()))
     );
-    assert_eq!(snippet, include_str!("fixtures/lab.rs").trim());
+    assert_eq!(
+        snippet,
+        include_str!("fixtures/lab.rs").replace("\r\n", "\n").trim()
+    );
     let compiled = include!("fixtures/lab.rs");
     assert_eq!(compiled.debug_overlay(), s.app.study.canvas.debug_overlay());
     assert_eq!(
@@ -389,6 +396,33 @@ fn lab_keeps_one_drawer_and_preserves_each_scene_when_switching() {
         s.app.active_canvas().engine.viewport_size().width,
         review_width
     );
+}
+
+#[test]
+fn research_drawers_refit_an_untouched_view_and_preserve_manual_navigation() {
+    let mut s = Studio::new(StudioTab::Research);
+    let fitted = s.app.active_canvas().engine.viewport();
+    s.click_after_x("Outline & Review", 0.);
+    s.frame(vec![]);
+    let wide = s.app.active_canvas().engine.viewport_size().width;
+    assert_ne!(s.app.active_canvas().engine.viewport(), fitted);
+    let canvas = s.app.active_canvas();
+    assert!(canvas.set_zoom(1.3, None));
+    canvas.pan_by(jellyflow::ViewDelta::new(75., -30.), None);
+    let manual = canvas.engine.viewport();
+    for lab in [true, false] {
+        for open in [true, false] {
+            if lab {
+                s.shortcut(Key::F12, Modifiers::NONE);
+            } else {
+                s.click_after_x("Outline & Review", 0.);
+            }
+            s.frame(vec![]);
+            let engine = &s.app.active_canvas().engine;
+            assert_eq!(engine.viewport_size().width < wide, open);
+            assert_eq!(engine.viewport(), manual);
+        }
+    }
 }
 
 #[test]
