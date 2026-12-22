@@ -182,6 +182,14 @@ impl CanvasView {
         self.nodes.get(&node).map(|node| node.expanded_rect)
     }
 
+    /// Resolved folded header bounds in the current resting layout, whether or not the
+    /// container is currently collapsed.
+    #[must_use]
+    pub fn collapsed_container_rect(&self, node: NodeId) -> Option<CanvasRect> {
+        let expanded = self.nodes.get(&node)?.expanded_rect;
+        Some(self.folded_rect(node, expanded))
+    }
+
     /// Enclosing containers, starting with the nearest owner.
     #[must_use]
     pub fn container_ancestors(&self, node: NodeId) -> Vec<NodeId> {

@@ -132,7 +132,6 @@ pub(crate) struct SpeculativeView<'a> {
     pub base: &'a CanvasView,
     overrides: Overrides,
     visibility: FxHashMap<NodeId, Visibility>,
-    restored_headers: std::cell::OnceCell<FxHashMap<NodeId, CanvasSize>>,
 }
 
 impl<'a> SpeculativeView<'a> {
@@ -141,7 +140,6 @@ impl<'a> SpeculativeView<'a> {
             base,
             overrides: Overrides::default(),
             visibility: FxHashMap::default(),
-            restored_headers: Default::default(),
         }
     }
 
@@ -280,26 +278,7 @@ impl<'a> SpeculativeView<'a> {
         if self.base.is_container_collapsed(id) {
             return Some(self.base.node_rect(source, id)?.size);
         }
-        // Only a peek return can refold a currently expanded frame. Core keeps
-        // per-frame header overrides private while expanded. Query them together
-        // on a detached view only if a solved component actually needs one.
-        self.restored_headers
-            .get_or_init(|| {
-                let ids = self
-                    .overrides
-                    .containers
-                    .iter()
-                    .filter_map(|(&id, &folded)| folded.then_some(id));
-                let mut headers = self.base.clone();
-                headers.set_container_fold_overrides_batch(
-                    source,
-                    ids.clone().map(|id| (id, Some(true))),
-                );
-                ids.filter_map(|id| Some((id, headers.node_rect(source, id)?.size)))
-                    .collect()
-            })
-            .get(&id)
-            .copied()
+        self.base.collapsed_container_rect(id).map(|rect| rect.size)
     }
 
     pub fn resting_target<S: GraphSource + ?Sized>(
