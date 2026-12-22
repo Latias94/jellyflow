@@ -35,7 +35,9 @@ pub use animation::{
     AnimationSource, LayoutAnimator, LayoutMotionCurve, LayoutPositionSource, LayoutSnapshot,
 };
 pub use edit_session::{EditPhase, EditReconcile, EditSession};
-pub use engine::CanvasEngine;
+pub use engine::{
+    CanvasDiagnostics, CanvasEngine, DebugOverlayLayers, DebugOverlayOptions, NeedsTickBreakdown,
+};
 pub use export::{
     SvgEdgeStyle, SvgExportCallbacks, SvgExportOptions, SvgExportScope, SvgNodeOverride,
     export_svg, export_svg_with, export_svg_with_callbacks,
@@ -122,6 +124,7 @@ pub use store::{
     bring_nodes_to_front_changes, build_splice_changes, commit_splice_drop, resolve_splice_ports,
     send_nodes_to_back_changes,
 };
+pub use stroke::ribbon::RibbonScratch;
 pub use stroke::{
     DEFAULT_ANIMATED_DASH_PATTERN, DEFAULT_AS_CHILD_STUB_PX, EdgeStrokeInterval, EdgeVisualOptions,
     EdgeVisualRole, EdgeVisualSpec, ForkWingAccumulator, ForkWingStyle, MAX_HALO_WIDTH_PX,
@@ -137,7 +140,7 @@ pub use stroke::{
 pub use view::{
     CachedEdgeRoute, CachedStructuralRoute, CanvasView, DerivedEdgeRoute, EmphasisMode,
     MeasuredPort, MeasurementKind, NodeEmphasis, OutlineOptions, OutlineRow, PortGeometry,
-    Selection, SelectionMode, SubgraphReach, ViewState,
+    Selection, SelectionMode, SubgraphReach, SyncKind, ViewRevisions, ViewState,
 };
 pub use viewport::{
     CameraCurve, PanInertia, RevealGeometrySource, RevealOptions, RevealOutcome, RevealPlan,

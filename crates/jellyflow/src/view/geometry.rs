@@ -149,21 +149,13 @@ impl CanvasView {
             changed |= self.node_ports.contains_key(&node);
             self.invalidate_node_ports(node);
         } else if let Some(measured_ports) = ports {
-            let mut next_port_ids = Vec::with_capacity(measured_ports.len());
-            let mut next_set = FxHashSet::default();
-            for measured in measured_ports {
-                let Some(port) = source.port(measured.id).filter(|port| port.node == node) else {
-                    continue;
-                };
+            let resolve = |measured: &MeasuredPort| {
+                let port = source.port(measured.id).filter(|port| port.node == node)?;
                 let handle = HandleBounds {
                     rect: measured.rect_in_node,
                     position: measured.side,
                 };
-                let Some(anchor) =
-                    handle_anchor_position(canonical_rect, Some(handle), measured.side)
-                else {
-                    continue;
-                };
+                let anchor = handle_anchor_position(canonical_rect, Some(handle), measured.side)?;
                 let abs_bounds = CanvasRect::new(
                     CanvasPoint::new(
                         canonical_rect.origin.x + measured.rect_in_node.origin.x,
@@ -179,8 +171,10 @@ impl CanvasView {
                     anchor,
                 };
                 let graph_side_at_measurement = (port.side, port.resolved_side());
-                if let Some(prev) = self.port_geometry.get_mut(&measured.id)
-                    && prev.geometry.node == node
+                Some((next, graph_side_at_measurement))
+            };
+            let matches = |prev: &CachedPortGeometry, next: PortGeometry| {
+                prev.geometry.node == node
                     && prev.geometry.anchor.position == next.anchor.position
                     && rects_close(prev.geometry.bounds, next.bounds, MEASURE_GEOMETRY_EPSILON)
                     && rects_close(
@@ -188,10 +182,36 @@ impl CanvasView {
                         next.rect_in_node,
                         MEASURE_GEOMETRY_EPSILON,
                     )
+            };
+            // Compare the ordered stream of valid reports before allocating replacement storage.
+            if !changed {
+                let mut ids = self.node_ports.get(&node).into_iter().flatten();
+                if measured_ports
+                    .iter()
+                    .filter_map(resolve)
+                    .all(|(next, side)| {
+                        ids.next() == Some(&next.id)
+                            && self.port_geometry.get(&next.id).is_some_and(|prev| {
+                                prev.graph_side_at_measurement == side && matches(prev, next)
+                            })
+                    })
+                    && ids.next().is_none()
+                {
+                    return false;
+                }
+            }
+            let mut next_port_ids = Vec::with_capacity(measured_ports.len());
+            let mut next_set = FxHashSet::default();
+            for measured in measured_ports {
+                let Some((next, graph_side_at_measurement)) = resolve(measured) else {
+                    continue;
+                };
+                if let Some(prev) = self.port_geometry.get_mut(&measured.id)
+                    && matches(prev, next)
                 {
                     prev.graph_side_at_measurement = graph_side_at_measurement;
                 } else {
-                    self.port_index.upsert(measured.id, abs_bounds);
+                    self.port_index.upsert(measured.id, next.bounds);
                     let previous = self.port_geometry.insert(
                         measured.id,
                         CachedPortGeometry {

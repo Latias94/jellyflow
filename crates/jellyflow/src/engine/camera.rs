@@ -290,7 +290,7 @@ impl CanvasEngine {
             source_id: source.source_id(),
             source_instance_id: source.instance_id(),
             revisions: source.revisions(),
-            scene_rev: self.view.scene_rev(),
+            scene_rev: self.view.reveal_revision(),
             occluder_rev: self.occluder_rev,
             engine_size: self.viewport_size,
             planned_size: viewport_size,
@@ -434,28 +434,15 @@ impl CanvasEngine {
                 || !restore.unfolded_ancestors.is_empty()
                 || !restore.unfolded_containers.is_empty()
                 || restore.previous_focus_root.is_some())
+            && !self.view.is_node_visible_under_overrides(
+                source,
+                id,
+                &restore.unfolded_ancestors,
+                &restore.unfolded_containers,
+                restore.previous_focus_root.is_some(),
+            )
         {
-            let mut projected = self.view.clone();
-            projected.set_fold_overrides_batch(
-                source,
-                restore
-                    .unfolded_ancestors
-                    .iter()
-                    .map(|&id| (id, Some(false))),
-            );
-            projected.set_container_fold_overrides_batch(
-                source,
-                restore
-                    .unfolded_containers
-                    .iter()
-                    .map(|&id| (id, Some(false))),
-            );
-            if restore.previous_focus_root.is_some() {
-                projected.set_focus_root(source, None);
-            }
-            if !projected.is_node_effectively_visible(id) {
-                return None;
-            }
+            return None;
         }
         let rect = if let Some(rect) = authored {
             // A new document can reuse an ID that is still mounted in the old view.
@@ -505,9 +492,7 @@ impl CanvasEngine {
             return self.spatial_stamp == Some(super::DocumentStamp::of(source).spatial_key());
         }
         // Unversioned sources require the same full spatial diff as sync, without mutating the view.
-        let mut probe = self.view.clone();
-        probe.sync_graph(source);
-        probe.scene_rev() == self.view.scene_rev()
+        self.view.spatial_state_matches(source)
     }
 
     /// The starting camera is the flight destination, so advancing a flight is safe.
@@ -519,7 +504,7 @@ impl CanvasEngine {
     ) -> bool {
         source.document_key() == plan.document_key()
             && source.revisions() == plan.revisions
-            && self.view.scene_rev() == plan.scene_rev
+            && self.view.reveal_revision() == plan.scene_rev
             && self.occluder_rev == plan.occluder_rev
             && self.layout_generation == plan.layout_generation
             && self.viewport_size == plan.engine_size
@@ -716,7 +701,7 @@ impl CanvasEngine {
             });
         }
         if let Some(selection) = restore.pruned_previous_selection(source) {
-            self.view.selection = selection;
+            *self.view.selection_mut() = selection;
             self.view.prune_structural_selection();
         }
         if selection_before
@@ -887,6 +872,7 @@ impl CanvasEngine {
         }
         self.text_surface = None;
         self.view.viewport = target;
+        self.view.advance_camera();
         self.drop_probe_dirty = true;
         self.invalidate_frame();
         CanvasEffects {

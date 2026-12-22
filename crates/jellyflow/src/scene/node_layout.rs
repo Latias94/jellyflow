@@ -19,10 +19,14 @@ impl CanvasView {
         options: RenderLayoutOptions,
     ) -> RenderLayoutPlan {
         let mut plan = self.build_node_layout(source, presentation, policy, options);
-        plan.visible_edges =
-            self.scene_edges(source, viewport_rect(options.viewport_size), presentation);
-        let offscreen_labels =
-            self.offscreen_label_edges(source, presentation, options, &plan.visible_edges);
+        self.fill_node_chrome(source, presentation, policy, options, &mut plan);
+        let (edges, offscreen_labels, live) = self.scene_edges(
+            source,
+            viewport_rect(options.viewport_size),
+            presentation,
+            options.include_unlabeled_edge_labels,
+        );
+        plan.visible_edges = edges;
         self.fill_edge_chrome(
             source,
             presentation,
@@ -30,7 +34,7 @@ impl CanvasView {
             options,
             &mut plan,
             true,
-            None,
+            Some(&live.edges),
             &offscreen_labels,
         );
         plan
@@ -47,10 +51,6 @@ impl CanvasView {
         let view_rect = viewport_rect(options.viewport_size);
         let lod = options.resolve_lod(viewport.zoom);
         let overview_mode = lod == NodeLod::Overview;
-        let show_chrome = viewport.is_valid()
-            && view_rect.is_positive_finite()
-            && !presentation.has_active_gesture();
-
         let mut plan = RenderLayoutPlan {
             viewport,
             viewport_size: options.viewport_size,
@@ -58,16 +58,16 @@ impl CanvasView {
             overview_mode,
             ..RenderLayoutPlan::default()
         };
-        fill_group_resize_chrome(self, source, presentation, policy, options, &mut plan);
 
         let mut ids = if let Some(bounds) = view_rect.to_canvas_rect(viewport) {
             let margin = options.cull_margin_px.max(0.0);
             let mut ids = self.visible_nodes(source, view_rect, margin);
             let expanded = bounds.expand(margin / viewport.zoom).unwrap_or(bounds);
             ids.retain(|&id| !has_visual_override(presentation, id));
-            let mut seen: FxHashSet<NodeId> = ids.iter().copied().collect();
+            let mut seen: FxHashSet<NodeId> = FxHashSet::default();
             let visible_count = ids.len();
             if self.has_container_hulls() {
+                seen.extend(ids.iter().copied());
                 let hulls = self.frame_hulls(&self.live_node_overrides(presentation));
                 for id in self.hull_candidates(expanded, Some(&hulls)) {
                     if seen.insert(id) {
@@ -76,10 +76,10 @@ impl CanvasView {
                 }
             }
             for id in visual_node_ids(presentation) {
-                if seen.insert(id)
-                    && self
-                        .effective_node_rect(id, presentation)
-                        .is_some_and(|rect| rect.intersects(expanded))
+                if self
+                    .effective_node_rect(id, presentation)
+                    .is_some_and(|rect| rect.intersects(expanded))
+                    && seen.insert(id)
                 {
                     ids.push(id);
                 }
@@ -224,7 +224,32 @@ impl CanvasView {
                 NodeLayer::Foreground => plan.foreground_nodes.push(item),
                 NodeLayer::MeasureOnly => plan.measure_only_nodes.push(item),
             }
-            if show_chrome && !measure_only && item.selected {
+        }
+
+        if !presentation.dragging_nodes.is_empty() && plan.foreground_nodes.len() > 1 {
+            plan.foreground_nodes
+                .sort_by_key(|item| presentation.dragging_nodes.contains(&item.id));
+        }
+        plan
+    }
+
+    pub(super) fn fill_node_chrome<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        presentation: &InteractionPresentation,
+        policy: &GraphPolicy,
+        options: RenderLayoutOptions,
+        plan: &mut RenderLayoutPlan,
+    ) {
+        let viewport = self.viewport;
+        let view_rect = viewport_rect(options.viewport_size);
+        let show_chrome = viewport.is_valid()
+            && view_rect.is_positive_finite()
+            && !presentation.has_active_gesture();
+
+        fill_group_resize_chrome(self, source, presentation, policy, options, plan);
+        for item in plan.backdrop_nodes.iter().chain(&plan.foreground_nodes) {
+            if show_chrome && item.selected {
                 let rect = item.screen_rect();
                 if rect.intersects(view_rect) {
                     plan.selection_screen_bounds = Some(
@@ -234,20 +259,13 @@ impl CanvasView {
                 }
             }
             if plan.group_resize_handles.is_empty()
-                && !measure_only
-                && item_lod == NodeLod::Full
+                && item.lod == NodeLod::Full
                 && item.selected
                 && item.resizable
                 && shows_resize_handles(item.screen_rect(), options)
             {
-                push_resize_handles(&mut plan.resize_handles, id, item.screen_rect());
+                push_resize_handles(&mut plan.resize_handles, item.id, item.screen_rect());
             }
         }
-
-        if !presentation.dragging_nodes.is_empty() && plan.foreground_nodes.len() > 1 {
-            plan.foreground_nodes
-                .sort_by_key(|item| presentation.dragging_nodes.contains(&item.id));
-        }
-        plan
     }
 }
