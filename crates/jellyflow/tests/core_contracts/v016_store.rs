@@ -520,12 +520,19 @@ fn reconnect_rebases_both_edge_indexes_and_preserves_the_untouched_endpoint() {
 }
 
 #[test]
-fn payload_clone_panic_leaves_both_receipted_replay_directions_atomic() {
+fn payload_panics_leave_both_receipted_replay_directions_atomic() {
     use std::cell::Cell;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     thread_local! { static FAIL_AT: Cell<usize> = const { Cell::new(0) }; }
-    #[derive(Debug, PartialEq, Eq)]
+    thread_local! { static FAIL_EQ: Cell<bool> = const { Cell::new(false) }; }
+    #[derive(Debug)]
     struct Payload(u32);
+    impl PartialEq for Payload {
+        fn eq(&self, other: &Self) -> bool {
+            assert!(!FAIL_EQ.replace(false), "injected payload equality panic");
+            self.0 == other.0
+        }
+    }
     impl Clone for Payload {
         fn clone(&self) -> Self {
             FAIL_AT.with(|counter| {
@@ -541,8 +548,9 @@ fn payload_clone_panic_leaves_both_receipted_replay_directions_atomic() {
     graph.add_edge(Edge::between_nodes(a, b));
     let mut store = GraphStore::new(graph);
     store
-        .transaction(|tx| {
+        .try_transaction_receipt_eq::<StoreError>(|tx| {
             tx.move_nodes([(a, point(25., 0.))])?;
+            tx.reparent_branch(b, Some(a), 0, None)?;
             tx.update_node_data(a, |p| p.0 = 1)?;
             tx.update_node_data(b, |p| p.0 = 2)?;
             Ok(())
@@ -563,23 +571,33 @@ fn payload_clone_panic_leaves_both_receipted_replay_directions_atomic() {
                 store.redo_receipt()
             }
         };
-        FAIL_AT.with(|counter| counter.set(2));
-        assert!(catch_unwind(AssertUnwindSafe(|| replay(&mut store))).is_err());
-        assert_eq!(store.graph(), &live);
-        assert_eq!(
-            (
-                store.revisions(),
-                store.history_epoch(),
-                store.undo_len(),
-                store.redo_len()
-            ),
-            state
-        );
-        assert_index(&store);
+        let view = synced(&store);
+        for fail_eq in [false, true] {
+            FAIL_EQ.set(fail_eq);
+            FAIL_AT.set(if fail_eq { 0 } else { 2 });
+            assert!(catch_unwind(AssertUnwindSafe(|| replay(&mut store))).is_err());
+            assert_eq!(store.graph(), &live);
+            assert_eq!(
+                (
+                    store.revisions(),
+                    store.history_epoch(),
+                    store.undo_len(),
+                    store.redo_len()
+                ),
+                state
+            );
+            assert!(view.is_spatially_synced_with(&store));
+            let probe = rect(1., 1., 5., 5.);
+            assert_eq!(view.nodes_in_rect(&store, probe).contains(&a), !undo);
+            assert_index(&store);
+        }
         // Exactly one clone per target payload is required by either direction.
         FAIL_AT.with(|counter| counter.set(3));
         replayed(replay(&mut store), 0);
         FAIL_AT.with(|counter| counter.set(0));
+        assert_eq!(store.graph().nodes[&a].data.0, u32::from(!undo));
+        assert_eq!(store.graph().nodes[&b].branch_parent, (!undo).then_some(a));
+        assert_index(&store);
     }
 }
 
@@ -1758,6 +1776,77 @@ fn content_delta_tracks_net_payloads_labels_and_port_owners_through_history() {
 }
 
 #[test]
+fn reverted_payloads_with_metadata_edits_preserve_remote_data_through_history() {
+    let mut graph: Graph<u32, u32> = Graph::new();
+    let a = graph.add_node(Node::new("card", point(0., 0.), 0));
+    let b = graph.add_node(Node::new("card", point(100., 0.), 0));
+    let edge = graph.add_edge(Edge::between_nodes(a, b));
+    let mut store = GraphStore::new(graph);
+    let receipt = applied(
+        store
+            .try_transaction_receipt_eq::<StoreError>(|tx| {
+                for value in [4, 0] {
+                    tx.update_node_data(a, |n| *n = value)?;
+                    tx.update_edge_data(edge, |n| *n = value)?;
+                }
+                tx.set_node_connect_handle_sides(a, Some(SideMask::NONE))?;
+                tx.set_edge_label(edge, Some("local".into()))?;
+                Ok(())
+            })
+            .unwrap(),
+    );
+    assert_eq!(receipt.content_delta.nodes, [a]);
+    assert_eq!(receipt.content_delta.edges, [edge]);
+    store
+        .remote_transaction(|tx| {
+            tx.update_node_data(a, |n| *n = 3)?;
+            tx.update_edge_data(edge, |n| *n = 3)
+        })
+        .unwrap();
+    for undo in [true, false] {
+        let outcome = if undo {
+            store.undo_receipt()
+        } else {
+            store.redo_receipt()
+        };
+        assert_eq!(replayed(outcome, 0).content_delta, receipt.content_delta);
+        let node = &store.graph().nodes[&a];
+        let wire = &store.graph().edges[&edge];
+        assert_eq!((node.data, wire.data), (3, 3));
+        assert_eq!(node.connect_handle_sides, (!undo).then_some(SideMask::NONE));
+        assert_eq!(wire.label.as_deref(), (!undo).then_some("local"));
+    }
+}
+
+#[test]
+fn stamped_z_order_and_connector_plans_reject_interleaved_geometry_changes() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(0., 0., 50., 50.));
+    let b = graph.add_node(card(100., 0., 50., 50.));
+    let mut store = GraphStore::new(graph);
+    let stamp = DocumentStamp::of(&store);
+    let front = |id| ChangeBatch::new(bring_nodes_to_front_changes(&store, [id])).with_stamp(stamp);
+    let pane_a = front(a);
+    let pane_b = front(b);
+    let connector = ChangeBatch::new(vec![GraphChange::SetBranchConnector {
+        node: a,
+        connector: None,
+    }])
+    .with_stamp(stamp);
+    applied(store.apply_change_batch(&pane_b));
+    for stale in [pane_a, connector] {
+        assert!(matches!(
+            store.apply_change_batch(&stale),
+            ApplyOutcome::Rejected(CommitError::StaleRevision {
+                expected_geometry: Some(_),
+                ..
+            })
+        ));
+    }
+    assert!(store.node(b).unwrap().z_index > store.node(a).unwrap().z_index);
+}
+
+#[test]
 fn domain_errors_have_distinct_matchable_causes() {
     let node = NodeId::new();
     let parent = NodeId::new();
@@ -1933,8 +2022,17 @@ fn controlled_cut_preflights_every_node_and_legacy_history_requests_resync() {
     assert_eq!(host.node_count(), 2);
     applied(host.cut_selection(&delete(vec![a])));
     assert_eq!(host.1, [a]);
-    for replay in [host.undo_outcome(), host.redo_outcome()] {
+    for undo in [true, false] {
+        let base = host.revisions().unwrap();
+        let replay = if undo {
+            host.undo_outcome()
+        } else {
+            host.redo_outcome()
+        };
         let receipt = replayed(replay, 0);
+        assert_eq!(receipt.base_revisions, Some(base));
+        assert_ne!(receipt.revisions, base);
+        assert_eq!(Some(receipt.revisions), host.revisions());
         assert!(receipt.full_resync);
         assert_eq!(receipt.document_key(), host.document_key());
     }

@@ -677,6 +677,7 @@ impl CanvasView {
         presentation: &InteractionPresentation,
         metrics: crate::ViewportMetrics,
         policy: crate::OffscreenIndicatorPolicy,
+        minimap: Option<ViewRect>,
     ) -> Vec<super::OffscreenIndicatorItem> {
         let crate::OffscreenIndicatorPolicy::Active {
             max_indicators,
@@ -700,6 +701,7 @@ impl CanvasView {
         let half_height = (safe.size.height * 0.5 - 14.0).max(0.0);
         let mut candidates = Vec::new();
         let mut obstacles = Vec::new();
+        obstacles.extend(minimap);
         let edge_band = indicator_size(self.draw_order().len().max(1)).width + 2.0;
         for &id in self.draw_order() {
             let Some(rect) = self

@@ -494,6 +494,28 @@ fn indicators_avoid_clipped_cards_and_consume_clicks_when_the_edge_is_full() {
 }
 
 #[test]
+fn bottom_right_indicator_slides_clear_of_the_visible_minimap() {
+    let mut rows = Graph::new();
+    let rep = rows.add_node(card(1350., 960.));
+    let doc = ControlledHostDoc::new(rows);
+    let mut engine = CanvasEngine::default();
+    engine.set_offscreen_indicator_policy(OffscreenIndicatorPolicy::standard());
+    let panel = ViewRect::new(ViewPoint::new(600., 450.), ViewSize::new(190., 140.));
+    engine.set_minimap_override(Some(None), None);
+    let hidden = frame(&mut engine, &doc);
+    assert!(hidden.offscreen_indicators[0].screen_rect.intersects(panel));
+    engine.set_minimap_override(Some(Some(panel)), None);
+    let plan = frame(&mut engine, &doc);
+    assert_eq!(plan.minimap_projection.unwrap().panel_rect, panel);
+    let pill = &plan.offscreen_indicators[0];
+    assert!(!pill.screen_rect.intersects(panel));
+    assert_eq!(
+        plan.hit_plan.pick(engine.view(), &doc, pill.screen_pos),
+        HitTarget::OffscreenIndicator(rep)
+    );
+}
+
+#[test]
 fn wheel_zoom_brakes_a_coast_monotonically_below_the_launch_floor() {
     let inertia = PanInertia::default()
         .with_launch_speed(260.)
@@ -554,12 +576,21 @@ fn wheel_zoom_brakes_a_coast_monotonically_below_the_launch_floor() {
         SIZE,
     );
     assert!(send(&mut e, &mut doc, CanvasInput::Wheel(wheel)).needs_tick);
-    let goal = e.viewport_destination();
+    let mut goal = e.viewport_destination();
     assert!(goal.zoom > 1. && goal.pan.x > last);
-    for _ in 0..200 {
+    for step in 0..200 {
+        if (1..=4).contains(&step) {
+            assert!(send(&mut e, &mut doc, CanvasInput::Wheel(wheel)).needs_tick);
+            let next = e.viewport_destination();
+            assert!(next.zoom > goal.zoom && next.pan.x > last);
+            goal = next;
+        }
         send(&mut e, &mut doc, CanvasInput::Tick { dt_secs: 0.005 });
         let x = e.viewport().pan.x;
-        assert!((last..=goal.pan.x).contains(&x));
+        assert!(
+            x <= goal.pan.x && (x > last || x == goal.pan.x),
+            "{last} -> {x}"
+        );
         last = x;
         if !e.is_camera_active() {
             break;

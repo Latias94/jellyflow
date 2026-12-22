@@ -3,6 +3,7 @@ use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, GraphId, NodeId};
 use crate::model::EdgeKind;
 use crate::policy::ConnectionEndpoint;
+use crate::store::delta::TransactionDiff;
 use crate::store::{
     ApplyOutcome, ChangeBatch, ChangeReceipt, ChangeSummary, CommitError, ContentDelta,
     DocumentStamp, GraphChange, GraphCommandTarget, GraphDelta, GraphRevisions, GraphSource,
@@ -64,7 +65,9 @@ impl ChangeBatch {
                         self.expected_geometry_rev.get_or_insert(revisions.geometry);
                     }
                     GraphChange::MoveNodes(_)
+                    | GraphChange::SetNodesZIndex(_)
                     | GraphChange::ResizeNode { .. }
+                    | GraphChange::SetBranchConnector { .. }
                     | GraphChange::SetBranchOffset { .. }
                     | GraphChange::ReparentBranch { .. }
                     | GraphChange::SetEdgeRoute { .. }
@@ -271,7 +274,7 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
     pub fn apply_changes(&mut self, changes: &[GraphChange]) -> Result<GraphDelta, StoreError> {
         let checkpoint = self.ops.len();
         self.stage_changes(changes)?;
-        Ok(GraphDelta::from_undo_ops(self.graph(), &self.ops[checkpoint..], None).0)
+        Ok(TransactionDiff::from_undo_ops(self.graph(), &self.ops[checkpoint..], None).delta)
     }
 
     fn stage_changes(&mut self, changes: &[GraphChange]) -> Result<(), StoreError> {

@@ -5,8 +5,9 @@ use crate::model::{
     EdgeLabelPlacement, EdgeRoute, Graph, Node, NodeSizing, Port,
 };
 
+use super::delta::TransactionDiff;
 use super::source::GraphIndex;
-use super::{ChangeReceipt, GraphDelta, GraphSource, GraphStore, RevisionDelta};
+use super::{ChangeReceipt, GraphSource, GraphStore, RevisionDelta};
 
 mod guarded;
 mod replay;
@@ -415,29 +416,32 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             {
                 let prepared = replay::prepare(&entry.op, entry.undo_direction);
                 let full = matches!(entry.op, UndoOp::Snapshot { .. });
-                let before_delta = (entry.undo_direction && !full).then(|| {
-                    GraphDelta::from_undo_ops(
+                let reverse = entry.undo_direction;
+                let diff = if full {
+                    self.apply_prepared(prepared);
+                    TransactionDiff::default()
+                } else if reverse {
+                    let diff = TransactionDiff::from_undo_ops(
                         &self.graph,
                         std::slice::from_ref(&entry.op),
                         self.payload_eq.as_ref(),
-                    )
-                });
-                self.apply_prepared(prepared);
-                let entry = self
-                    .history_entry(undo, skipped_conflicted)
-                    .expect("replay preserves history");
-                let (mut delta, _, content) = before_delta.unwrap_or_else(|| {
-                    if full {
-                        Default::default()
-                    } else {
-                        GraphDelta::from_undo_ops(
-                            &self.graph,
-                            std::slice::from_ref(&entry.op),
-                            self.payload_eq.as_ref(),
-                        )
-                    }
-                });
-                if entry.undo_direction {
+                    );
+                    self.apply_prepared(prepared);
+                    diff
+                } else {
+                    // Host equality can panic. Only structural comparisons may follow the write.
+                    let payloads =
+                        prepared.redo_payload_delta(&self.graph, self.payload_eq.as_ref());
+                    self.apply_prepared(prepared);
+                    let entry = self
+                        .history_entry(undo, skipped_conflicted)
+                        .expect("replay preserves history");
+                    TransactionDiff::from_redo(&self.graph, &entry.op, payloads)
+                };
+                let TransactionDiff {
+                    mut delta, content, ..
+                } = diff;
+                if reverse {
                     std::mem::swap(&mut delta.added_nodes, &mut delta.removed_nodes);
                     std::mem::swap(&mut delta.added_edges, &mut delta.removed_edges);
                 }

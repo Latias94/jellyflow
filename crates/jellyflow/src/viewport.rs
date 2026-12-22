@@ -1421,11 +1421,10 @@ impl Flight {
             // Capping the destination alone would let the inherited slope overshoot it.
             // Shorten the pan response on constrained axes while preserving the initial slope.
             let (offset, speed) = if self.is_wheel_smooth
-                && incoming.log_zoom == 0.0
-                && pan_speed != 0.0
-                && distance / pan_speed < self.transition.pan_carry_secs()
+                && velocity != 0.0
+                && distance / -velocity <= self.transition.pan_carry_secs()
             {
-                let time = distance / pan_speed;
+                let time = distance / -velocity;
                 if time <= 0.0 {
                     (0.0, 0.0)
                 } else if spring {
@@ -1438,12 +1437,15 @@ impl Flight {
             } else {
                 response.sample(distance, velocity)
             };
-            (
-                (a / zoom - (end + offset)) as f32,
-                offset,
-                speed,
-                -speed - a / zoom * vz,
-            )
+            // Finish wheel braking when the residual is within the rendered pan's precision.
+            let pan = a / zoom - end;
+            let (offset, speed) =
+                if self.is_wheel_smooth && offset.abs() <= pan.abs() * f64::from(f32::EPSILON) {
+                    (0.0, 0.0)
+                } else {
+                    (offset, speed)
+                };
+            ((pan - offset) as f32, offset, speed, -speed - a / zoom * vz)
         };
         let (x, dx, vx, px) = axis(anchor.x, self.from.pan.x, self.target.pan.x, incoming.x);
         let (y, dy, vy, py) = axis(anchor.y, self.from.pan.y, self.target.pan.y, incoming.y);
@@ -1532,12 +1534,18 @@ impl ViewportAnimator {
                 CanvasPoint::new((velocity.x * dt) as f32, (velocity.y * dt) as f32)
             }
             ViewportMotion::EaseOut { flight, .. } | ViewportMotion::Spring { flight, .. } => {
-                let axis = |speed: f64, remaining: f32| {
+                // Retain only the remaining translation. The new wheel zoom will
+                // project its own anchor, which may differ from the previous one.
+                let anchor = flight.anchor_screen.unwrap_or_default();
+                let axis = |speed: f64, remaining: f32, screen: f32| {
+                    if flight.is_wheel_smooth {
+                        return remaining - (screen / flight.target.zoom - screen / current.zoom);
+                    }
                     ((speed * dt) as f32).clamp(remaining.min(0.0), remaining.max(0.0))
                 };
                 CanvasPoint::new(
-                    axis(velocity.x, flight.target.pan.x - current.pan.x),
-                    axis(velocity.y, flight.target.pan.y - current.pan.y),
+                    axis(velocity.x, flight.target.pan.x - current.pan.x, anchor.x),
+                    axis(velocity.y, flight.target.pan.y - current.pan.y, anchor.y),
                 )
             }
         };

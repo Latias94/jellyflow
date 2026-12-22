@@ -1212,7 +1212,7 @@ fn smooth_wheel_brakes_a_flick_or_flight_without_reversing() {
             let start = tick(&mut engine, &mut store, 0.0001);
             // The left edge isolates forward pan from the anchor's zoom translation.
             assert!(send(&mut engine, &mut store, wheel(ViewPoint::new(0., 250.))).needs_tick);
-            let goal = engine.viewport_destination();
+            let mut goal = engine.viewport_destination();
             assert!(goal.zoom > 1. && goal.pan.x > start);
             if !coast {
                 assert!(goal.pan.x <= 400.);
@@ -1222,9 +1222,20 @@ fn smooth_wheel_brakes_a_flick_or_flight_without_reversing() {
             }
             let mut last = tick(&mut engine, &mut store, 0.0001);
             assert!(last > start && ((last - start) / (start - before) - 1.).abs() < 0.02);
-            for _ in 0..160 {
+            for step in 0..160 {
+                if (1..=3).contains(&step) {
+                    assert!(
+                        send(&mut engine, &mut store, wheel(ViewPoint::new(0., 250.))).needs_tick
+                    );
+                    let next = engine.viewport_destination();
+                    assert!(next.zoom > goal.zoom && next.pan.x > last);
+                    goal = next;
+                }
                 let x = tick(&mut engine, &mut store, 0.005);
-                assert!(x >= last && x <= goal.pan.x, "{last} -> {x}, goal {goal:?}");
+                assert!(
+                    x <= goal.pan.x && (x > last || x == goal.pan.x),
+                    "{last} -> {x}, goal {goal:?}"
+                );
                 last = x;
                 if !engine.needs_tick() {
                     break;

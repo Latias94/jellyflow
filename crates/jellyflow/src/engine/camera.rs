@@ -1382,7 +1382,12 @@ impl CanvasEngine {
                 ChangeOrigin::Programmatic,
             ));
         }
-        if options.select && self.view.is_node_effectively_visible(node) {
+        if options.select
+            && self.view.is_node_effectively_visible(node)
+            && source
+                .node(node)
+                .is_some_and(|n| source.policy().node_selectable(&n))
+        {
             let mut selection = crate::Selection::default();
             selection.select_node(node, crate::SelectionMode::Replace);
             if self.replace_selection(source, selection) {
@@ -1663,8 +1668,7 @@ impl CanvasEngine {
         }
         let range = self.profile().camera.zoom_range;
         let mut base = self.viewport();
-        if wheel_target.is_none()
-            && let Some(transition) = transition
+        if let Some(transition) = transition
             && let Some(carry) = self.animator.active_pan_carry(base, transition)
         {
             base.pan.x += carry.x;
