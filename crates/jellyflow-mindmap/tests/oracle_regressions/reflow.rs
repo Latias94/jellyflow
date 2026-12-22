@@ -860,7 +860,7 @@ fn summary_container_and_upstream_collision_fall_back_atomically() {
                 if case == "container" {
                     p.container_fit = Some(ContainerFitOptions::new(
                         ContainerFitMode::Tight,
-                        Default::default(),
+                        jellyflow_layout::GroupPadding::default(),
                     ));
                 }
             }

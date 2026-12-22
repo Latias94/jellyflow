@@ -46,7 +46,13 @@ impl CanvasView {
         source: &S,
         updates: impl IntoIterator<Item = (NodeId, Option<bool>)>,
     ) -> bool {
-        self.sync_if_cold_or_stale(source);
+        self.set_combined_fold_overrides(source, [], updates)
+    }
+
+    pub(super) fn stage_container_folds(
+        &mut self,
+        updates: impl IntoIterator<Item = (NodeId, Option<bool>)>,
+    ) -> bool {
         let updates: FxHashMap<_, _> = updates.into_iter().collect();
         let mut changed = false;
         for (id, value) in updates {
@@ -59,9 +65,6 @@ impl CanvasView {
                 self.container_fold_overrides.remove(&id);
             }
             changed = true;
-        }
-        if changed {
-            self.recompute_visibility_and_folds(source);
         }
         changed
     }

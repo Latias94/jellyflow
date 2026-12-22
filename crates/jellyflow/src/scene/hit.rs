@@ -30,6 +30,9 @@ pub enum CanvasPart {
     Occluder,
     MiniMap,
     Overlay(OverlayId),
+    OffscreenIndicator {
+        representative: NodeId,
+    },
     Node(NodeId),
     Port {
         node: NodeId,
@@ -87,6 +90,9 @@ impl CanvasPart {
             Self::Occluder => HitTarget::Occluder,
             Self::MiniMap => HitTarget::MiniMap,
             Self::Overlay(id) => HitTarget::Overlay(id),
+            Self::OffscreenIndicator { representative } => {
+                HitTarget::OffscreenIndicator(representative)
+            }
             Self::Node(node) => HitTarget::Node(node),
             Self::Port { port, .. } => HitTarget::Port(port),
             Self::NodeResizeHandle { node, handle } => HitTarget::Resize(node, handle),
@@ -143,6 +149,7 @@ pub enum HitTarget {
     Occluder,
     MiniMap,
     Overlay(OverlayId),
+    OffscreenIndicator(NodeId),
     Resize(NodeId, ResizeHandle),
     GroupResize(ResizeHandle),
     Bend(EdgeId),
@@ -188,7 +195,8 @@ impl HitTarget {
             | Self::MiniMap
             | Self::Overlay(_)
             | Self::GroupResize(_) => true,
-            Self::Node(id)
+            Self::OffscreenIndicator(id)
+            | Self::Node(id)
             | Self::Resize(id, _)
             | Self::Connect(id, _)
             | Self::NodeAdornment(id, _)
@@ -225,6 +233,7 @@ struct HitGeometry {
     lod: NodeLod,
     options: RenderLayoutOptions,
     minimap: Option<ViewRect>,
+    indicators: Vec<super::OffscreenIndicatorItem>,
     drop_badge: Option<(NodeId, BranchSide, ViewRect)>,
     hulls: crate::view::FrameHulls,
     node_overrides: LiveNodeRects,
@@ -312,6 +321,7 @@ pub struct FrameHits {
     order: u64,
     host_parts: FxHashMap<HostPartId, (ViewRect, CanvasPaintLayer, u64)>,
     adornments: FxHashMap<(NodeId, u32), (ViewRect, u64)>,
+    indicators: FxHashMap<NodeId, ViewRect>,
 }
 
 impl FrameHits {
@@ -472,7 +482,22 @@ impl FrameHits {
         }
     }
 
+    /// Override the canonical pill with its exact scaled screen bounds for this frame.
+    pub fn push_offscreen_indicator(&mut self, representative: NodeId, rect: ViewRect) {
+        if rect.is_positive_finite() {
+            self.indicators.insert(representative, rect);
+        } else {
+            self.indicators.remove(&representative);
+        }
+    }
+
     pub(crate) fn validate_owners(&mut self, frame: &super::FramePlan) {
+        self.indicators.retain(|id, _| {
+            frame
+                .offscreen_indicators
+                .iter()
+                .any(|item| item.representative == *id)
+        });
         if !self.index.is_empty() || !self.suppressed.is_empty() {
             let valid: FxHashSet<_> = frame
                 .edge_labels
@@ -673,6 +698,17 @@ impl HitPlan {
                 lod: layout.lod,
                 options,
                 minimap,
+                indicators: view.offscreen_indicators(
+                    source,
+                    presentation,
+                    crate::ViewportMetrics::new(
+                        layout.viewport,
+                        layout.viewport_size,
+                        profile.camera.safe_insets,
+                    ),
+                    profile.scene.offscreen_indicators,
+                    minimap,
+                ),
                 drop_badge,
                 hulls: live.hulls,
                 node_overrides: live.nodes,
@@ -717,6 +753,10 @@ impl HitPlan {
     #[must_use]
     pub fn minimap_panel_rect(&self) -> Option<ViewRect> {
         self.geometry.minimap
+    }
+
+    pub(crate) fn offscreen_indicators(&self) -> &[super::OffscreenIndicatorItem] {
+        &self.geometry.indicators
     }
 
     pub(super) fn branch_handles(&self) -> &[(NodeId, ViewPoint)] {
@@ -978,6 +1018,21 @@ impl HitPlan {
         {
             return Some(self.detail(CanvasPart::MiniMap, geometry.minimap));
         }
+        for item in geometry.indicators.iter().rev() {
+            let representative = item.representative;
+            let bounds = self
+                .hits
+                .indicators
+                .get(&representative)
+                .copied()
+                .unwrap_or(item.screen_rect);
+            if bounds.contains_point(point) {
+                return Some(self.detail(
+                    CanvasPart::OffscreenIndicator { representative },
+                    Some(bounds),
+                ));
+            }
+        }
         let deferred = self
             .deferred
             .as_ref()
@@ -1234,7 +1289,7 @@ impl HitPlan {
                 })
         };
         match hit {
-            HitTarget::MiniMap | HitTarget::Occluder => None,
+            HitTarget::MiniMap | HitTarget::Occluder | HitTarget::OffscreenIndicator(_) => None,
             HitTarget::Overlay(id) => self
                 .overlays
                 .iter()

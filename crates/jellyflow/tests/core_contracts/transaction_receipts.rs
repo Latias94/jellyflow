@@ -251,8 +251,8 @@ fn splice_rolls_back_when_the_domain_validator_rejects_the_second_half() {
 
     assert_eq!(
         store.apply_change_batch(&batch),
-        ApplyOutcome::Rejected(CommitError::Validation(
-            "domain rejected the second half".into()
+        ApplyOutcome::Rejected(CommitError::ConnectionRejected(
+            ConnectionRejection::Custom("domain rejected the second half".into())
         ))
     );
     assert_eq!(store.graph(), &graph);
@@ -558,8 +558,8 @@ fn existing_reference_links_participate_in_cycle_checks_when_enabled() {
                 );
                 assert_eq!(
                     outcome,
-                    ApplyOutcome::Rejected(CommitError::Validation(
-                        ConnectionRejection::CycleDetected.to_string()
+                    ApplyOutcome::Rejected(CommitError::ConnectionRejected(
+                        ConnectionRejection::CycleDetected
                     ))
                 );
                 assert_eq!(store.graph(), &graph);
@@ -699,7 +699,7 @@ fn clipboard_distinguishes_empty_and_rejected_and_cascades_a_fixed_step() {
     assert!(store.copy_to_clipboard([a, b]));
     assert!(matches!(
         store.paste_from_clipboard(CanvasPoint::new(f32::NAN, 0.0)),
-        PasteOutcome::Rejected(CommitError::Validation(_))
+        PasteOutcome::Rejected(CommitError::InvalidGeometry)
     ));
     assert_eq!(store.revisions(), GraphRevisions::default());
     assert!(!store.can_undo());

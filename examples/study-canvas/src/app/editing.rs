@@ -345,7 +345,7 @@ impl StudyCanvasWorkspace {
         let policy = self.layout.borrow().mode.policy();
         let canvas = self.canvas.read(cx);
         let geometry = self.layout.borrow().geometry();
-        let before = canvas.engine().capture_layout_snapshot(self.store.read(cx));
+        let before = canvas.capture_layout_snapshot(cx);
         let result = self.store.update(cx, |store, cx| {
             let result = apply_mindmap_command(
                 store.document_mut(),

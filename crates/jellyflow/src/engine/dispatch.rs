@@ -60,6 +60,8 @@ impl CanvasEngine {
         ) -> Option<FxHashMap<NodeId, CanvasPoint>>,
         F: FnMut(&mut T, DropRequest) -> DropCommitOutcome,
     {
+        let queued_before = self.pending_events.len();
+        let previous_editor = self.editing_node();
         let entering = matches!(
             input,
             CanvasInput::ExternalDrag(ExternalDragInput::Enter { .. })
@@ -153,7 +155,12 @@ impl CanvasEngine {
             CanvasInput::PointerCancel | CanvasInput::FocusLost | CanvasInput::WindowBlur => {
                 self.text_surface = None;
                 self.space_held = false;
-                self.cancel_gesture()
+                let mut effects = self.cancel_gesture();
+                if !matches!(input, CanvasInput::PointerCancel) {
+                    effects.redraw |=
+                        self.change_editing_node(None, crate::EditEndReason::FocusLost);
+                }
+                effects
             }
             CanvasInput::PointerLeave => {
                 self.text_surface = None;
@@ -321,7 +328,19 @@ impl CanvasEngine {
                 )
             });
         self.reconcile_viewport_motion(&mut effects, debounce);
-        self.complete_effects(effects, paint_only)
+        // Ignored input (such as an IME key) must not appear to have generated
+        // an earlier host notification. Keep it available to drain_pending_events.
+        let ignored = !effects.consumed
+            && !effects.redraw
+            && effects.events.is_empty()
+            && effects.apply_outcome.is_none()
+            && self.pending_events.len() == queued_before
+            && previous_editor == self.editing_node()
+            && self
+                .pending_events
+                .iter()
+                .all(|event| matches!(event, CanvasEvent::EditingNodeChanged { .. }));
+        self.complete_effects(effects, paint_only, !ignored)
     }
 
     fn owns_camera_gesture(
@@ -359,6 +378,12 @@ impl CanvasEngine {
             }
         }
         owner == CameraGestureOwner::Canvas
+    }
+
+    /// Abandon the active gesture and release pointer capture without changing tools or focus.
+    pub fn cancel_active_gesture(&mut self) -> CanvasEffects {
+        let effects = self.cancel_gesture();
+        self.finish_effects(effects)
     }
 
     pub(super) fn cancel_gesture(&mut self) -> CanvasEffects {
@@ -400,7 +425,7 @@ impl CanvasEngine {
     pub(super) fn finish_effects(&mut self, mut effects: CanvasEffects) -> CanvasEffects {
         self.reconcile_viewport_motion(&mut effects, false);
         self.controller.flush_hover(&mut effects);
-        self.complete_effects(effects, false)
+        self.complete_effects(effects, false, true)
     }
 
     pub(super) fn reconcile_viewport_motion(
@@ -436,8 +461,13 @@ impl CanvasEngine {
         }
     }
 
-    fn complete_effects(&mut self, mut effects: CanvasEffects, paint_only: bool) -> CanvasEffects {
-        if !self.pending_events.is_empty() {
+    fn complete_effects(
+        &mut self,
+        mut effects: CanvasEffects,
+        paint_only: bool,
+        flush_pending: bool,
+    ) -> CanvasEffects {
+        if flush_pending && !self.pending_events.is_empty() {
             let mut events = self.drain_pending_events();
             events.append(&mut effects.events);
             effects.events = events;
@@ -475,6 +505,7 @@ impl CanvasEngine {
                     crate::HitTarget::Overlay(_)
                         | crate::HitTarget::Occluder
                         | crate::HitTarget::MiniMap
+                        | crate::HitTarget::OffscreenIndicator(_)
                 )
             })
             && self.last_sample.is_none_or(|(sample, minimap)| {
@@ -742,7 +773,7 @@ impl CanvasEngine {
         }
         if self.edit.is_some() {
             if sample.pressed && sample.key == LogicalKey::Escape {
-                self.edit = None;
+                self.change_editing_node(None, crate::EditEndReason::Cancelled);
                 let mut effects = self.cancel_gesture();
                 effects.redraw = true;
                 effects.consumed = true;
@@ -753,6 +784,15 @@ impl CanvasEngine {
         let Some(binding) = self.profile().bindings.resolve(sample) else {
             return CanvasEffects::default();
         };
+        if let KeyBinding::Action(CanvasKeyAction::FocusNext { reverse }) = binding
+            && self.profile().bindings.tab_navigation == crate::TabNavigationPolicy::ExitAtBoundary
+            && self
+                .view
+                .tab_target(target, &target.policy(), reverse, false)
+                .is_none()
+        {
+            return CanvasEffects::default();
+        }
         let mut effects = match binding {
             KeyBinding::SpacePan(pressed) => {
                 self.space_held = pressed;
@@ -906,7 +946,7 @@ impl CanvasEngine {
         }
         if self.view.focus_root() != focus {
             self.layout_animator.clear();
-            self.edit = None;
+            self.change_editing_node(None, crate::EditEndReason::FocusRootChanged);
             let canceled = self.cancel_gesture();
             effects.redraw |= canceled.redraw;
             if let Some(id) = self.view.focus_root() {
@@ -935,6 +975,7 @@ impl CanvasEngine {
                     | HostShortcut::Copy
                     | HostShortcut::Cut
                     | HostShortcut::Paste
+                    | HostShortcut::Duplicate
             )
         {
             return CanvasEffects {

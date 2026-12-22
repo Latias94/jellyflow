@@ -132,7 +132,7 @@ fn ghost_slot_animates_the_mounted_card_without_moving_the_probe() {
     canvas.engine.sync(&store);
     canvas
         .engine
-        .set_view_layout_overrides(target, [(target, rest)].into_iter().collect(), false);
+        .set_view_layout_overrides(target, [(target, rest)], false);
     step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
     let start = pos2(140., 120.);
     let point = pos2(440., 202.);
@@ -333,12 +333,12 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
     ));
     let selection = canvas.engine.view().selection();
     assert!(selection.structural_branches.contains(&child) && selection.edges.is_empty());
-    let label = format!("Branch from {parent} to {child}");
+    let label = "Branch from topic to topic";
     let nodes = out.platform_output.accesskit_update.unwrap().nodes;
     assert!(
         nodes
             .iter()
-            .any(|(_, n)| n.label() == Some(&label) && n.is_selected() == Some(true))
+            .any(|(_, n)| n.label() == Some(label) && n.is_selected() == Some(true))
     );
     assert!(
         nodes
@@ -692,6 +692,8 @@ fn exercise_splice(typed: bool, compatible: bool) {
                 commits += 1;
                 Some(anchors)
             };
+            let mut fallback = |_: &mut GraphStore, _| jellyflow::DropCommitOutcome::Unhandled;
+            callbacks.on_drop_handler = Some(&mut fallback);
             callbacks.edge_splice = Some(&mut splice);
             let response = canvas.show(ui, &mut store, callbacks.on_drag_preview(&mut preview));
             if time == 0.15 {
@@ -721,4 +723,59 @@ fn exercise_splice(typed: bool, compatible: bool) {
     }
     assert_eq!(store.graph(), &graph);
     assert!(!store.can_undo());
+}
+
+#[test]
+fn a_partial_node_splice_does_not_emit_drop_committed() {
+    use jellyflow::{ApplyOutcome, ChangeBatch, GraphChange};
+    struct Partial(GraphStore);
+    jellyflow::delegate_graph_source!(impl for Partial => |this| &this.0;);
+    jellyflow::delegate_graph_command_target!(impl for Partial => |this| &mut this.0;
+        overrides {
+            fn apply_change_batch(&mut self, batch: &ChangeBatch) -> ApplyOutcome {
+                let mut partial = batch.clone();
+                for change in &mut partial.changes {
+                    if let GraphChange::SpliceNodeOntoEdge { edge, .. } = change {
+                        *change = GraphChange::Delete { nodes: vec![], edges: vec![*edge] };
+                    }
+                }
+                self.0.apply_change_batch(&partial)
+            }
+        }
+    );
+    let ctx = egui::Context::default();
+    let mut graph: Graph = Graph::new();
+    let left = graph.add_node(topic(40., 200.));
+    let right = graph.add_node(topic(480., 200.));
+    graph.add_node(topic(260., 60.));
+    graph.add_edge(Edge::between_nodes(left, right));
+    let mut target = Partial(GraphStore::new(graph));
+    let mut canvas = FlowCanvasState::new(CanvasProfile::shader_graph());
+    let drop = pos2(300., 220.);
+    for (time, events) in [
+        (0., vec![]),
+        (0.05, vec![button(pos2(300., 80.), true)]),
+        (0.1, vec![Event::PointerMoved(drop)]),
+        (0.15, vec![button(drop, false)]),
+    ] {
+        run_frame(&ctx, raw_frame(time, events), |ui| {
+            let mut draw =
+                |ui: &mut egui::Ui,
+                 source: &Partial,
+                 n: &mut jellyflow_egui::NodeRenderContext<'_>| {
+                    card(ui, &source.0, n)
+                };
+            let mut splice =
+                |_: &Partial, _, _| Some((EdgeAnchor::default(), EdgeAnchor::default()));
+            let mut callbacks = FlowCanvasCallbacks::new(&mut draw);
+            callbacks.edge_splice = Some(&mut splice);
+            let response = canvas.show(ui, &mut target, &mut callbacks);
+            if time == 0.15 {
+                assert!(response.changed && response.drop_handled());
+                assert!(!response.drop_committed());
+                assert_eq!(response.committed_receipts.len(), 1);
+            }
+        });
+    }
+    assert!(target.0.graph().edges.is_empty());
 }

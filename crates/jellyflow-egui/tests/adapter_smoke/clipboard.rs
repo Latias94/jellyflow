@@ -8,6 +8,45 @@ use super::support::{
 };
 
 #[test]
+fn existing_image_yields_to_graph_copy_and_cut_until_pixels_change() {
+    let paste = |color| {
+        vec![
+            Event::ModifiersChanged(Modifiers::COMMAND),
+            Event::PasteImage(std::sync::Arc::new(egui::ColorImage::filled([2, 1], color))),
+            key(Key::V, Modifiers::COMMAND, false),
+            Event::ModifiersChanged(Modifiers::NONE),
+        ]
+    };
+    for observed in [false, true] {
+        for copy in [Event::Copy, Event::Cut] {
+            let ctx = egui::Context::default();
+            let mut canvas = FlowCanvasState::default();
+            let mut store = store_with_graph_clipboard();
+            canvas.select_all(&store);
+            step_canvas(&ctx, &mut canvas, &mut store, 0., vec![])
+                .response
+                .request_focus();
+            if observed {
+                let prior = step_canvas(&ctx, &mut canvas, &mut store, 0.1, paste(Color32::WHITE));
+                assert!(prior.paste_request.unwrap().has_image);
+            }
+            let copied = step_canvas(&ctx, &mut canvas, &mut store, 0.2, vec![copy]);
+            assert!(copied.events.contains(&CanvasEvent::ClipboardCopied));
+            let before = store.graph().nodes.len();
+            let graph = step_canvas(&ctx, &mut canvas, &mut store, 0.3, paste(Color32::WHITE));
+            assert!(
+                graph.changed && graph.paste_request.is_none() && graph.paste_images.is_empty()
+            );
+            assert_eq!(store.graph().nodes.len(), before + 1);
+            let external = step_canvas(&ctx, &mut canvas, &mut store, 0.4, paste(Color32::BLACK));
+            assert!(!external.changed && external.paste_request.unwrap().has_image);
+            assert_eq!(external.paste_images[0].pixels(), &[Color32::BLACK; 2]);
+            assert_eq!(store.graph().nodes.len(), before + 1);
+        }
+    }
+}
+
+#[test]
 fn clipboard_paste_uses_one_fixed_step_per_press_and_empty_keeps_selection() {
     let mut graph: Graph = Graph::new();
     let initial = CanvasPoint::new(80.0, 110.0);
@@ -40,6 +79,15 @@ fn clipboard_paste_uses_one_fixed_step_per_press_and_empty_keeps_selection() {
     assert!(empty.events.is_empty());
     assert_eq!(store.revisions(), before);
     assert!(canvas.engine.view().selection().nodes.contains(&original));
+    // The adapter can distinguish a changed native payload once it has observed the prior text.
+    let prior = step_canvas(
+        &egui,
+        &mut canvas,
+        &mut store,
+        0.25,
+        vec![Event::Paste("prior".into())],
+    );
+    assert!(prior.paste_request.is_some());
     step_canvas(&egui, &mut canvas, &mut store, 0.3, vec![Event::Copy]);
 
     let first = step_canvas(
@@ -460,7 +508,7 @@ fn child_viewport_range_does_not_own_root_clipboard_or_escape() {
 }
 
 #[test]
-fn graph_copy_and_cut_replace_prior_os_text_until_external_copy() {
+fn graph_copy_and_cut_leave_native_clipboard_untouched() {
     for cut in [false, true] {
         let ctx = egui::Context::default();
         let mut canvas = FlowCanvasState::default();
@@ -477,13 +525,10 @@ fn graph_copy_and_cut_replace_prior_os_text_until_external_copy() {
             (response.unwrap(), output)
         };
         step(0., vec![]);
-        let mut os = String::from("prior");
+        let os = String::from("prior");
         let (r, out) = step(0.1, vec![if cut { Event::Cut } else { Event::Copy }]);
         assert_eq!(r.changed, cut);
-        if let Some(text) = copied_text(&out) {
-            os = text.to_owned();
-        }
-        assert!(!os.is_empty() && os != "prior");
+        assert!(copied_text(&out).is_none());
         let paste = step(0.2, vec![Event::Paste(os.clone())]).0;
         assert!(paste.changed && paste.paste_request.is_none());
         for (time, text) in [(0.3, "hello"), (0.4, os.as_str())] {

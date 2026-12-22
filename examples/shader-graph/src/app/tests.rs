@@ -179,7 +179,7 @@ fn drop_on_edge_splice_prefers_free_slot_and_rejects_already_occupied_inputs() {
     let rejected = drag_onto_wire(&mut seed.store, mul_id, edge_id);
     assert!(matches!(
         rejected.apply_outcome,
-        Some(ApplyOutcome::Rejected(CommitError::Validation(_)))
+        Some(ApplyOutcome::Rejected(CommitError::NoSplicePorts))
     ));
     assert!(
         rejected
@@ -312,18 +312,20 @@ fn multi_node_mute_lock_and_dissolve_each_use_one_undo_step() {
     let wired = seed.store.graph().edges.clone();
     let ports = seed.store.graph().ports.clone();
 
+    let capabilities = nodes.map(|id| {
+        let node = &seed.store.graph().nodes[&id];
+        (node.draggable, node.resizable)
+    });
     assert!(seed.store.set_nodes_muted(nodes, true).unwrap());
     assert!(seed.store.set_nodes_locked(nodes, true).unwrap());
-    assert!(nodes.iter().all(|id| {
-        let n = &seed.store.graph().nodes[id];
-        n.muted && n.draggable == Some(false) && n.resizable == Some(false)
-    }));
+    for (id, original) in nodes.into_iter().zip(capabilities) {
+        let node = &seed.store.graph().nodes[&id];
+        assert!(node.muted && node.locked);
+        assert_eq!((node.draggable, node.resizable), original);
+    }
     assert!(seed.store.undo());
-    assert_eq!(
-        seed.store.graph().nodes[&seed.color_ramp_node].draggable,
-        Some(false)
-    );
-    assert_ne!(seed.store.graph().nodes[&knot].draggable, Some(false));
+    assert!(seed.store.graph().nodes[&seed.color_ramp_node].locked);
+    assert!(!seed.store.graph().nodes[&knot].locked);
     assert!(nodes.iter().all(|id| seed.store.graph().nodes[id].muted));
     assert!(seed.store.undo());
     assert!(!seed.store.graph().nodes[&seed.color_ramp_node].muted);

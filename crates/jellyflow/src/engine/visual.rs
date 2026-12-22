@@ -43,6 +43,9 @@ pub(super) struct OpticalTracker {
     hover: Option<NodeId>,
     edge: Option<ViewEdgeId>,
     handles: Option<NodeId>,
+    // The handle owner is resolved only once the next frame has been laid out.
+    settle_handles: bool,
+    settle_emphasis: bool,
     dragged: FxHashSet<NodeId>,
     dropping: bool,
     emphasis_active: bool,
@@ -136,7 +139,9 @@ impl OpticalTracker {
     }
 
     pub(super) fn set_handles(&mut self, handles: Option<NodeId>) {
-        self.switch(self.handles, handles, Channel::Handles);
+        if !self.settle_handles {
+            self.switch(self.handles, handles, Channel::Handles);
+        }
         self.handles = handles;
     }
 
@@ -262,9 +267,62 @@ impl ExitingScene {
 pub(super) struct Snapshot(Vec<Ghost>);
 
 impl CanvasEngine {
+    /// Finish camera, layout and paint motion without changing motion preferences.
+    /// A coast stops at its current position. Held gestures remain under host control.
+    pub fn settle_animations(&mut self) -> crate::CanvasEffects {
+        let moving = self.animator.is_active();
+        let mut effects = crate::CanvasEffects::default();
+        if moving {
+            let target = self.viewport_destination();
+            self.animator.cancel();
+            self.keyboard_reveal = None;
+            effects = self.update_viewport(target, self.motion_origin);
+        }
+        if moving || self.pending_viewport_settle_wake().is_some() {
+            self.settle_generation = self.settle_generation.saturating_add(1);
+            self.pending_settled = None;
+            self.viewport_settle
+                .reset(self.viewport(), self.viewport_size);
+            effects.viewport_settle = crate::ViewportSettleAction::Settled(
+                crate::ViewportSettled::new(self.viewport(), self.viewport_size, self.lod()),
+            );
+            effects.redraw = true;
+        }
+
+        let layout = self.is_layout_animating();
+        let preview = !self.view.drag_preview_overrides.is_empty();
+        if layout || preview {
+            self.layout_animator.clear();
+            self.preview_animator.clear();
+            self.view.set_drag_preview_overrides([]);
+            self.layout_generation = self.layout_generation.wrapping_add(1);
+            self.invalidate_native_hits();
+            self.text_surface = None;
+            self.drop_probe_dirty = true;
+            effects.redraw = true;
+            if layout {
+                effects
+                    .events
+                    .push(crate::CanvasEvent::LayoutAnimationSettled);
+            }
+        }
+
+        self.refresh_optical();
+        effects.redraw |= self.optical.active() || self.exiting.active();
+        self.optical.channels.clear();
+        self.optical.settle_emphasis |= self.optical.emphasis_pending;
+        self.optical.emphasis_pending = false;
+        self.optical.settle_handles |= effects.redraw;
+        self.exiting.clear_ghosts();
+        self.finish_effects(effects)
+    }
+
     pub(super) fn refresh_optical(&mut self) {
         let tracker = &mut self.optical;
         let (node, edge) = self.controller.optical_hover();
+        if tracker.hover != node {
+            tracker.settle_handles = false;
+        }
         tracker.switch(tracker.hover, node, Channel::Hover);
         tracker.switch(tracker.edge, edge, Channel::EdgeHover);
         if tracker.hover != node
@@ -312,6 +370,7 @@ impl CanvasEngine {
             .or(frame.active_connect_handle.as_ref())
             .map(|h| h.node);
         tracker.set_handles(handles);
+        tracker.settle_handles = false;
         frame.drop_preview_opacity =
             tracker.value(Channel::Drop, frame.presentation.drop_preview.is_some());
         let keep_paths = self.exiting.enabled();
@@ -361,12 +420,14 @@ impl CanvasEngine {
     }
 
     pub(super) fn request_emphasis(&mut self) {
+        self.optical.settle_emphasis = false;
         self.optical.emphasis_pending = self.optical.can_dim()
             && (!self.exiting.nodes.is_empty() || !self.exiting.emphasis_edges.is_empty());
     }
 
     pub(super) fn refresh_emphasis<S: GraphSource + ?Sized>(&mut self, source: &S) {
         self.optical.emphasis_pending = false;
+        let settle = std::mem::take(&mut self.optical.settle_emphasis);
         let reach = self.view.cached_emphasis(source);
         if reach.is_none() && !self.optical.emphasis_active {
             return;
@@ -380,7 +441,9 @@ impl CanvasEngine {
                 .as_ref()
                 .is_some_and(|r| r.node_emphasis(*id) == NodeEmphasis::Dimmed);
             if dim != *old {
-                self.optical.change(Channel::Dim(*id), dim);
+                if !settle {
+                    self.optical.change(Channel::Dim(*id), dim);
+                }
                 *old = dim;
             }
         }
@@ -393,7 +456,9 @@ impl CanvasEngine {
                 }
             });
             if dim != edge.dimmed {
-                self.optical.change(Channel::EdgeDim(edge.id), dim);
+                if !settle {
+                    self.optical.change(Channel::EdgeDim(edge.id), dim);
+                }
                 edge.dimmed = dim;
             }
         }

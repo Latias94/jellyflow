@@ -100,9 +100,8 @@ impl StudyScene {
                 .is_some_and(|s| s.edit.phase() == EditPhase::Active);
         let selected = !self.canvas.engine.view().selection().nodes.is_empty();
         let mut intents = Vec::new();
-        // The adapter pairs OS payloads with key echoes and owns the clipboard
-        // marker. Bare paste shortcuts interleaved with other edits can instead
-        // use the engine's graph clipboard at their exact position.
+        // The adapter pairs native payloads with key echoes. Interleaved bare
+        // shortcuts use the graph clipboard at their exact position.
         let mut clipboard = None;
         ctx.input_mut(|input| {
             let writes_clipboard = input.events.iter().any(|event| {

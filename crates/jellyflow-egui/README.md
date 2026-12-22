@@ -4,13 +4,17 @@ Unstyled immediate-mode [`egui`](https://github.com/emilk/egui) (`0.38`) adapter
 
 Live interactive playground: <https://frankorz.com/jellyflow/demo/>
 
+## v0.17.0 split panes
+
+Keep one `FlowCanvasState` per pane and give each a stable `with_id_salt`. Graph copies stay local to the loaded document. Process `FlowCanvasResponse::committed_receipts` in order and use `measurement_delta` for local reflow. Localize the minimap with `CanvasA11yFormatter` and the drop captions with `DropPreviewLabels`.
+
 ## Features
 
 - **Same-frame geometry**: `CanvasEngine::begin_frame` mounts cards and `finish_frame` flushes resting `NodeLod::Full` measurements before computing edge routes, chrome, and hit testing. Card renderers report their complete port set with `ctx.track_port` or `ctx.track_port_labeled`. Use `ctx.skip_port_measurement()` to retain the previous set during an incomplete render.
 - **3-tier semantic LOD & zoom adaptation**: `NodeLod::{Full, Compact, Overview}` with `ZoomMeasurementPolicy::FreezeMeasuredDuringZoom` default, `EdgeLodPolicy`, and zoom-aware `NodeRenderContext` helpers (`is_zooming`, `is_panning`, `settled_zoom`, `zoom_scale_ratio`, `scale_px`, `font_px`, `quantized_zoom`, `fits_screen_px`, `is_measuring_canonical`).
 - **Interactive node content, focus & popovers**: `ctx.nodrag_response` gives buttons and inline editors their egui hit area; `ctx.selectable_text` follows `TextDragPolicy`; `FlowCanvasState` provides `canvas_id`, `has_focus`, `request_focus`, `begin_edit`/`end_edit`, `key_sample_from_event`, `place_popover_for_node`/`place_popover_at_point`/`clamp_overlay_pos`, `apply_layout_animated`, `fit_nodes`/`fit_selection`/`fit_content_avoiding_minimap`, `with_minimap_overlay_painter`, and `FrameStats`.
 - **Multi-touch & AccessKit accessibility**: native two-finger pan & pinch-zoom (`egui::MultiTouchInfo`) with automatic single-pointer drag cancellation, plus semantic AccessKit/ARIA widget metadata (`ctx.set_accessible_label`, `ctx.track_port_labeled`, canvas `Role::Region`).
-- **Semantic drag-and-drop**: `FlowCanvasCallbacks::on_drop_handler` owns the atomic commit and returns a `DropCommitOutcome`. The built-in `edge_splice` resolver works with `on_drag_preview` when the host delegates commits to the adapter. Read the engine's `FlowCanvasResponse::events` or use `FlowCanvasResponse::external_drop()` for a palette payload.
+- **Semantic drag-and-drop**: `FlowCanvasCallbacks::on_drop_handler` owns the atomic commit and returns a `DropCommitOutcome`. Return `DropCommitOutcome::Unhandled` to let the configured `edge_splice` resolver handle a splice. Read the engine's `FlowCanvasResponse::events` or use `FlowCanvasResponse::external_drop()` for a palette payload.
 - **Full interaction parity**:
   - Shared presets (`with_spatial_preset`, `with_mindmap_preset`, `with_shader_graph_preset`, `with_workflow_preset`)
   - Typed per-edge colors, two-tone gradients, marching-dash flow animation (`EdgeStyleResolver`), live port compatibility (`ctx.port_compatibility`), Knife Cut, atomic drop-on-edge splicing (`EdgeSpliceResolver`), `DissolveNode`, `EmphasisMode`, semantic `MiniMapStyleResolver`

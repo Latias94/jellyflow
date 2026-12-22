@@ -90,6 +90,8 @@ impl GestureSettings {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct CameraSettings {
+    /// Optional zoom floor for focus operations that omit their own minimum.
+    pub default_focus_min_zoom: Option<f32>,
     pub zoom_range: ZoomRange,
     pub constraints: ViewportConstraints,
     pub fit_view_padding_px: f32,
@@ -101,6 +103,7 @@ impl Default for CameraSettings {
         Self {
             zoom_range: ZoomRange::default(),
             constraints: ViewportConstraints::unconstrained(),
+            default_focus_min_zoom: None,
             fit_view_padding_px: 48.0,
             safe_insets: ViewInsets::ZERO,
         }
@@ -108,6 +111,12 @@ impl Default for CameraSettings {
 }
 
 impl CameraSettings {
+    #[must_use]
+    pub const fn with_default_focus_min_zoom(mut self, min_zoom: Option<f32>) -> Self {
+        self.default_focus_min_zoom = min_zoom;
+        self
+    }
+
     #[must_use]
     pub fn with_safe_insets(mut self, insets: ViewInsets) -> Self {
         self.safe_insets = insets.sanitized();
@@ -706,6 +715,8 @@ pub enum OffscreenIndicatorPolicy {
         max_indicators: usize,
         cluster_distance_px: f32,
         selected_only: bool,
+        #[serde(default)]
+        include_containers: bool,
     },
 }
 impl OffscreenIndicatorPolicy {
@@ -715,6 +726,17 @@ impl OffscreenIndicatorPolicy {
             max_indicators: 8,
             cluster_distance_px: 48.0,
             selected_only: false,
+            include_containers: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn selected_only() -> Self {
+        Self::Active {
+            max_indicators: 8,
+            cluster_distance_px: 48.0,
+            selected_only: true,
+            include_containers: false,
         }
     }
 }

@@ -13,6 +13,8 @@ pub struct DebugOverlayScene {
     pub lod_badges: Vec<DebugLodBadge>,
     pub hit_rects: Vec<ViewRect>,
     pub hit_circles: Vec<DebugHitCircle>,
+    pub diagnostics: Option<crate::CanvasDiagnostics>,
+    pub frame_stats: Option<crate::FrameStats>,
     pub stats_lines: Vec<String>,
 }
 
@@ -66,7 +68,7 @@ impl CanvasEngine {
                     scene.label_obstacles.push(rect);
                 }
                 if layers.port_anchors {
-                    source.for_each_node_port(node.id, &mut |port| {
+                    source.visit_node_ports(node.id, &mut |port| {
                         if let Some(resolved) = self.view().port_anchor(source, port.id) {
                             anchor(resolved.point + (node.pos - node.canonical_pos));
                         }
@@ -144,6 +146,8 @@ impl CanvasEngine {
         if layers.stats_hud {
             let d = self.diagnostics();
             let stats = frame.stats;
+            scene.diagnostics = Some(d);
+            scene.frame_stats = Some(stats);
             scene.stats_lines = vec![
                 format!(
                     "Nodes {} mounted / {} culled / {} total",

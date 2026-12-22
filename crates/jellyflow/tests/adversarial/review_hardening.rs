@@ -719,7 +719,7 @@ fn peek_exits_focus_using_document_position_and_restores_compaction() {
     e.begin_frame(&store, SIZE);
     e.set_focus_root(&store, Some(focus));
     let compact = CanvasPoint::new(150., 100.);
-    e.set_view_layout_overrides(focus, [(outside, compact)].into_iter().collect(), false);
+    e.set_view_layout_overrides(focus, [(outside, compact)], false);
     let options = RevealOptions::default().with_allow_exit_focus_root(true);
     let (first, _) = e
         .begin_peek_reveal(&store, RevealTarget::Node(outside), options, None)
@@ -914,17 +914,7 @@ fn batch_layout_and_peek_preserve_overlapping_root_precedence() {
     e.begin_frame(&s, SIZE);
     let first = CanvasPoint::new(30., 30.);
     let second = CanvasPoint::new(300., 30.);
-    assert!(
-        e.replace_all_resting_overrides(
-            [
-                (a, [(x, first)].into_iter().collect()),
-                (b, [(x, second)].into_iter().collect())
-            ]
-            .into_iter()
-            .collect(),
-            false
-        )
-    );
+    assert!(e.replace_all_resting_overrides([(a, [(x, first)]), (b, [(x, second)])], false,));
     assert_eq!(e.view().view_resting_pos(x), Some(second));
     e.begin_peek_reveal(&s, RevealTarget::Node(x), Default::default(), None)
         .unwrap();
@@ -932,6 +922,9 @@ fn batch_layout_and_peek_preserve_overlapping_root_precedence() {
     assert_eq!(e.view().view_resting_pos(x), Some(first));
     e.end_peek_reveal(&s, None).unwrap();
     assert_eq!(e.view().view_resting_pos(x), Some(second));
-    assert!(e.replace_all_resting_overrides(Default::default(), false));
+    assert!(e.replace_all_resting_overrides(
+        std::iter::empty::<(NodeId, jellyflow::FxHashMap<NodeId, CanvasPoint>)>(),
+        false
+    ));
     assert_eq!(e.view().view_resting_pos(x), Some(CanvasPoint::default()));
 }

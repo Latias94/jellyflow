@@ -196,7 +196,10 @@ impl MotionProfile {
                 !positive(pan.decay_rate)
                     || !positive(pan.stop_speed_px_per_sec)
                     || !positive(pan.max_speed_px_per_sec)
-                    || pan.max_speed_px_per_sec < pan.stop_speed_px_per_sec
+                    || !pan.launch_speed_px_per_sec.is_finite()
+                    || pan.launch_speed_px_per_sec < 0.0
+                    || pan.max_speed_px_per_sec
+                        < pan.launch_speed_px_per_sec.max(pan.stop_speed_px_per_sec)
             })
             && self.layout.is_instant()
             && self.preview.is_instant()
@@ -229,6 +232,21 @@ pub struct ViewportSettleWake {
     pub document: Option<crate::DocumentKey>,
     pub generation: u64,
     pub delay_secs: f32,
+}
+
+impl ViewportSettleWake {
+    #[must_use]
+    pub const fn new(
+        document: Option<crate::DocumentKey>,
+        generation: u64,
+        delay_secs: f32,
+    ) -> Self {
+        Self {
+            document,
+            generation,
+            delay_secs,
+        }
+    }
 }
 
 // Maps initial position error and velocity to their values at elapsed time t.

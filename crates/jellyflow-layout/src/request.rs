@@ -663,8 +663,8 @@ impl LayoutConstraints {
     }
 
     #[must_use]
-    pub const fn with_group_padding(mut self, padding: GroupPadding) -> Self {
-        self.group_padding = padding;
+    pub fn with_group_padding(mut self, padding: impl Into<GroupPadding>) -> Self {
+        self.group_padding = padding.into();
         self
     }
 

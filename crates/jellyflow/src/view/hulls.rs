@@ -7,6 +7,29 @@ use crate::{
     CanvasRect, HierarchicalSpatialIndex, HullOptions, NodeId, RoundedHull, compute_rounded_hull,
 };
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HullSettings {
+    padding: f32,
+    corner_radius: f32,
+}
+
+impl serde::Serialize for HullOptions {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        HullSettings {
+            padding: self.padding,
+            corner_radius: self.corner_radius,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for HullOptions {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = HullSettings::deserialize(deserializer)?;
+        Ok(Self::new(value.padding, value.corner_radius))
+    }
+}
+
 type HullMap = FxHashMap<NodeId, Arc<RoundedHull>>;
 
 #[derive(Debug, Default, Clone)]

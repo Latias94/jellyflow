@@ -148,7 +148,7 @@ fn invalid_placements_fail_atomically_and_invalid_source_facts_fall_back_to_auto
         ]);
         assert!(matches!(
             store.apply_change_batch(&batch),
-            ApplyOutcome::Rejected(CommitError::Validation(_))
+            ApplyOutcome::Rejected(CommitError::InvalidGeometry)
         ));
         assert!(store.edge(edge).unwrap().label_placement.is_auto());
         assert_eq!(store.revisions(), initial);

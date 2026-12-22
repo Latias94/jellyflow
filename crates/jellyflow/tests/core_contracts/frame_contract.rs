@@ -1060,11 +1060,13 @@ fn outside_handle_click_cancels_and_drag_uses_a_node_side_and_the_validator() {
             if end == invalid_target {
                 assert!(matches!(
                     effects.apply_outcome,
-                    Some(ApplyOutcome::Rejected(CommitError::Validation(_)))
+                    Some(ApplyOutcome::Rejected(CommitError::ConnectionRejected(_)))
                 ));
                 assert!(matches!(
                     effects.events.as_slice(),
-                    [CanvasEvent::MutationRejected(CommitError::Validation(_))]
+                    [CanvasEvent::MutationRejected(
+                        CommitError::ConnectionRejected(_)
+                    )]
                 ));
             } else {
                 assert!(effects.apply_outcome.is_none());

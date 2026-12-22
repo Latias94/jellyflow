@@ -615,57 +615,199 @@ pub(in crate::shared) fn paint_exiting_nodes(
     }
 }
 
+// Find the closest gap along the edge. Sorting blocked spans keeps crowded
+// edges from requiring a full obstacle scan for each candidate position.
+fn indicator_gap(
+    safe: ViewRect,
+    pill: ViewRect,
+    vertical: bool,
+    obstacles: &[ViewRect],
+) -> Option<ViewRect> {
+    let span = |r: ViewRect| {
+        if vertical {
+            (r.top(), r.bottom())
+        } else {
+            (r.left(), r.right())
+        }
+    };
+    let (start, end) = span(safe);
+    let (desired, _) = span(pill);
+    let extent = if vertical {
+        pill.size.height
+    } else {
+        pill.size.width
+    };
+    let mut strip = pill;
+    if vertical {
+        strip.origin.y = start;
+        strip.size.height = safe.size.height;
+    } else {
+        strip.origin.x = start;
+        strip.size.width = safe.size.width;
+    }
+    let mut blocked: Vec<_> = obstacles
+        .iter()
+        .copied()
+        .filter(|r| strip.intersects(*r))
+        .map(span)
+        .map(|(lo, hi)| (lo - 2., hi + 2.))
+        .collect();
+    blocked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cursor = start;
+    let mut best = None;
+    let mut distance = f32::INFINITY;
+    for (lo, hi) in blocked.into_iter().chain([(end, end)]) {
+        if cursor <= lo - extent {
+            let pos = desired.clamp(cursor, lo - extent);
+            if (pos - desired).abs() < distance {
+                distance = (pos - desired).abs();
+                best = Some(pos);
+            }
+        }
+        cursor = cursor.max(hi);
+    }
+    let mut result = pill;
+    if vertical {
+        result.origin.y = best?;
+    } else {
+        result.origin.x = best?;
+    }
+    Some(result)
+}
+
 pub(in crate::shared) fn paint_indicators(
     origin: Point<Pixels>,
     frame: &FramePlan,
     safe: ViewRect,
-    theme: &crate::CanvasTheme,
+    appearance: &CanvasAppearance,
+    hits: &mut jellyflow::FrameHits,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let theme = &appearance.theme;
+    let scale = appearance.resolved_ui_scale(window);
+    let band = frame
+        .offscreen_indicators
+        .iter()
+        .map(|item| item.screen_rect.size.width * scale.max(1.))
+        .fold(0., f32::max);
+    let visible_edge_cards = frame
+        .foreground_nodes
+        .iter()
+        .map(|node| node.screen_rect())
+        .filter(|rect| {
+            safe.intersects(*rect)
+                && (rect.left() <= safe.left() + band
+                    || rect.right() >= safe.right() - band
+                    || rect.top() <= safe.top() + band
+                    || rect.bottom() >= safe.bottom() - band)
+        });
+    let mut obstacles: Vec<_> = visible_edge_cards.collect();
+    let cards = obstacles.len();
+    if let Some(projection) = frame.minimap_projection {
+        obstacles.push(projection.panel_rect);
+    }
     for item in &frame.offscreen_indicators {
-        let (bg, fg) = if item.includes_selected {
+        let hovered =
+            frame.presentation.hovered_target == HitTarget::OffscreenIndicator(item.representative);
+        let (bg, fg) = if item.includes_selected || hovered {
             (theme.edge_selected, theme.background)
         } else {
             (theme.edge_label_bg, theme.edge_label_text)
         };
-        let count = super::debug::shape(item.count.to_string(), 12., fg, window);
-        let width = count.width.as_f32() + 30.;
+        let Some(center) = item.screen_rect.center() else {
+            continue;
+        };
+        let scale = scale
+            .min(safe.size.width / item.screen_rect.size.width)
+            .min(safe.size.height / item.screen_rect.size.height);
+        if !scale.is_finite() || scale <= 0. {
+            continue;
+        }
+        let width = item.screen_rect.size.width * scale;
+        let height = item.screen_rect.size.height * scale;
         let rect = safe.clamp_child(
             ViewRect::new(
-                ViewPoint::new(item.screen_pos.x - width * 0.5, item.screen_pos.y - 11.),
-                jellyflow::ViewSize::new(width, 22.),
+                ViewPoint::new(center.x - width * 0.5, center.y - height * 0.5),
+                jellyflow::ViewSize::new(width, height),
             ),
-            2.,
+            0.,
         );
+        let rect = if obstacles.iter().any(|r| rect.intersects(*r)) {
+            let vertical = (rect.left() - safe.left()).min(safe.right() - rect.right())
+                < (rect.top() - safe.top()).min(safe.bottom() - rect.bottom());
+            // Try the projected edge first. If cards occupy the entire perimeter,
+            // keep the minimap and previously placed pills accessible first.
+            let place = |obstacles: &[ViewRect]| {
+                indicator_gap(safe, rect, vertical, obstacles).or_else(|| {
+                    [
+                        (ViewPoint::new(safe.left(), rect.top()), true),
+                        (ViewPoint::new(safe.right() - width, rect.top()), true),
+                        (ViewPoint::new(rect.left(), safe.top()), false),
+                        (ViewPoint::new(rect.left(), safe.bottom() - height), false),
+                    ]
+                    .into_iter()
+                    .filter_map(|(origin, axis)| {
+                        indicator_gap(safe, ViewRect::new(origin, rect.size), axis, obstacles)
+                    })
+                    .min_by(|a, b| {
+                        a.origin
+                            .distance_to(rect.origin)
+                            .total_cmp(&b.origin.distance_to(rect.origin))
+                    })
+                })
+            };
+            place(&obstacles)
+                .or_else(|| place(&obstacles[cards..]))
+                .unwrap_or(rect)
+        } else {
+            rect
+        };
+        obstacles.push(rect);
+        hits.push_offscreen_indicator(item.representative, rect);
+        let count = super::debug::shape(item.count.to_string(), 12. * scale, fg, window);
         let pill = view_rect_to_window(origin, rect);
         window.paint_quad(
             fill(pill, bg)
-                .corner_radii(px(11.))
-                .border_color(if item.includes_selected {
+                .corner_radii(px(height * 0.5))
+                .border_color(if item.includes_selected || hovered {
                     theme.edge_selected
                 } else {
                     theme.edge_label_border
                 })
-                .border_widths(px(1.)),
+                .border_widths(px(if hovered { 2. } else { 1. } * scale)),
         );
         let d = item.direction;
         let arrow_right = d.x > 0.;
-        let center = pill.origin + point(px(if arrow_right { width - 11. } else { 11. }), px(11.));
+        let center = pill.origin
+            + point(
+                px(if arrow_right {
+                    width - 11. * scale
+                } else {
+                    11. * scale
+                }),
+                px(height * 0.5),
+            );
         let at = |along: f32, side: f32| {
+            let (along, side) = (along * scale, side * scale);
             center + point(px(d.x * along - d.y * side), px(d.y * along + d.x * side))
         };
-        let mut arrow = super::stroke::stroke_builder(2., crate::StrokeCap::Round);
+        let mut arrow = super::stroke::stroke_builder(2. * scale, crate::StrokeCap::Round);
         arrow.move_to(at(-2.5, -4.));
         arrow.line_to(at(2.5, 0.));
         arrow.line_to(at(-2.5, 4.));
         if let Ok(path) = arrow.build() {
             window.paint_path(path, fg);
         }
-        let pos = pill.origin + point(px(if arrow_right { 8. } else { 22. }), px(3.));
+        let pos = pill.origin
+            + point(
+                px((width - count.width.as_f32()) * 0.5
+                    + if arrow_right { -7. } else { 7. } * scale),
+                px(height * 0.5 - 8. * scale),
+            );
         let _ = count.paint(
             pos,
-            px(16.),
+            px(16. * scale),
             crate::backend::TextAlign::Left,
             None,
             window,

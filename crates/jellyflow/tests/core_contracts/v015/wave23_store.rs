@@ -476,7 +476,7 @@ fn centered_paste_supports_trait_objects_delegation_and_legacy_fallback() {
     assert!(target.copy_selection(&[card]));
     assert!(matches!(
         target.paste_clipboard_at(point(0.0, f32::INFINITY)),
-        PasteOutcome::Rejected(CommitError::Validation(_)),
+        PasteOutcome::Rejected(CommitError::InvalidGeometry),
     ));
     let PasteOutcome::Inserted { nodes, edges } = target.paste_clipboard_at(center) else {
         panic!("expected centered graph clipboard paste");
@@ -863,7 +863,9 @@ fn splice_drop_rolls_back_the_drag_when_the_second_half_is_rejected() {
     let request = splice_request(&store, edge, middle);
     assert_eq!(
         commit_splice_drop(&mut store, request, |_, _, _| true),
-        DropCommitOutcome::Rejected(CommitError::Validation("second half rejected".into())),
+        DropCommitOutcome::Rejected(CommitError::ConnectionRejected(
+            jellyflow::ConnectionRejection::Custom("second half rejected".into())
+        )),
     );
     assert_eq!(store.graph(), &graph);
     assert_eq!(store.revisions(), GraphRevisions::default());
@@ -921,12 +923,18 @@ fn splice_drop_preserves_stale_guards_and_falls_through_only_for_other_drops() {
     multi.drag_roots.push(NodeId::from_u64(99));
     let missing = splice_request(&store, EdgeId::from_u64(99), middle);
     let no_ports = splice_request(&store, edge, middle);
-    for request in [multi, missing, no_ports] {
-        assert!(matches!(
-            commit_splice_drop(&mut store, request, |_, _, _| false),
-            DropCommitOutcome::Rejected(CommitError::Validation(_)),
-        ));
-    }
+    assert!(matches!(
+        commit_splice_drop(&mut store, multi, |_, _, _| false),
+        DropCommitOutcome::Rejected(CommitError::Validation(_)),
+    ));
+    assert_eq!(
+        commit_splice_drop(&mut store, missing, |_, _, _| false),
+        DropCommitOutcome::Rejected(CommitError::MissingEdge(EdgeId::from_u64(99))),
+    );
+    assert_eq!(
+        commit_splice_drop(&mut store, no_ports, |_, _, _| false),
+        DropCommitOutcome::Rejected(CommitError::NoSplicePorts),
+    );
     assert_eq!(store.graph(), &before);
     assert_eq!(store.undo_len(), 1);
     assert_eq!(store.history_epoch(), 1);

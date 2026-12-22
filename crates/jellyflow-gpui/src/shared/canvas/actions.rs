@@ -6,7 +6,13 @@ use jellyflow::{
     LogicalKey, ModifiersState, NodeId, PasteOutcome, Selection,
 };
 
+use jellyflow::{CanvasEffects, CanvasEngine, DocumentKey, HostShortcutPolicy};
 use rustc_hash::FxHashMap;
+
+/// Native clipboard contents at the last successful copy for each loaded document.
+#[derive(Default)]
+struct DocumentClipboards(FxHashMap<DocumentKey, u64>);
+impl Global for DocumentClipboards {}
 
 use super::input::convert_modifiers;
 use super::{FlowCanvas, FlowCanvasEvent};
@@ -33,16 +39,16 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         nodes: impl IntoIterator<Item = NodeId>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mut selection = Selection::default();
-        {
-            let mut engine = self.engine.borrow_mut();
-            engine.sync(self.source.read(cx));
+        let selection = self.with_engine_mut(cx, |engine, source| {
+            engine.sync(source);
+            let mut selection = Selection::default();
             selection.nodes.extend(
                 nodes
                     .into_iter()
                     .filter(|&id| engine.view().is_node_effectively_visible(id)),
             );
-        }
+            selection
+        });
         self.set_selection(selection, cx)
     }
 
@@ -60,28 +66,26 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     /// Replaces the full node, edge and structural selection and publishes the resolved selection.
     pub fn set_selection(&mut self, selection: Selection, cx: &mut Context<Self>) -> bool {
-        self.sync_document(cx);
-        let before = self.selection();
-        if before == selection {
+        let changed = self.with_engine_mut(cx, |engine, source| {
+            let before = engine.view().selection().clone();
+            engine.set_selection(source, selection);
+            before != *engine.view().selection()
+        });
+        if !changed {
             return false;
         }
-        self.engine
-            .borrow_mut()
-            .set_selection(self.source.read(cx), selection);
         let selection = self.selection();
-        if before == selection {
-            return false;
-        }
         if let Some((_, modifiers)) = self.last_pointer
             && !self.has_active_gesture()
         {
             // Re-evaluate the cached text surface after a programmatic selection change.
-            let effects = self.dispatch_input(
+            self.dispatch_input(
                 CanvasInput::ModifiersChanged(convert_modifiers(modifiers, cx)),
                 jellyflow::InputContext::default(),
+                None,
                 cx,
+                |_| (),
             );
-            self.publish_effects(effects, cx);
         }
         cx.emit(FlowCanvasEvent::Engine(CanvasEvent::SelectionChanged {
             selection,
@@ -91,79 +95,140 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         true
     }
 
+    pub(super) fn notify_commit(
+        &self,
+        outcome: Option<&ApplyOutcome>,
+        origin: ChangeOrigin,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ApplyOutcome::Applied(receipt)) = outcome {
+            cx.emit(FlowCanvasEvent::DocumentCommitted {
+                document: self.source.read(cx).document_key(),
+                receipt: receipt.clone(),
+                origin,
+            });
+            App::notify(cx, self.source.entity_id());
+        }
+    }
+
+    fn run_command(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+        origin: ChangeOrigin,
+        command: impl FnOnce(&mut CanvasEngine, &mut S) -> CanvasEffects,
+    ) -> (bool, bool) {
+        self.mutate_engine(window, cx, |canvas, engine, cx| {
+            if engine.is_text_editing() {
+                return ((false, false), None);
+            }
+            let mut effects = canvas
+                .source
+                .update(cx, |target, _| command(engine, target));
+            canvas.notify_commit(effects.apply_outcome.as_ref(), origin, cx);
+            let applied = matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
+            effects.clear_text_selection |= applied;
+            let copied = effects
+                .events
+                .iter()
+                .any(|e| matches!(e, CanvasEvent::ClipboardCopied));
+            ((applied || copied, effects.consumed), Some(effects))
+        })
+    }
+
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.dispatch_command_key(
-            KeySample::new(LogicalKey::Char('z'), command_modifiers()),
-            window,
+        self.run_command(
+            Some(window),
             cx,
+            ChangeOrigin::Programmatic,
+            CanvasEngine::undo,
         )
+        .0
     }
 
     pub fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let mut modifiers = command_modifiers();
-        modifiers.shift = true;
-        self.dispatch_command_key(KeySample::new(LogicalKey::Char('z'), modifiers), window, cx)
-    }
-
-    pub fn delete_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dispatch_command_key(
-            KeySample::new(LogicalKey::Delete, ModifiersState::default()),
-            window,
+        self.run_command(
+            Some(window),
             cx,
-        );
+            ChangeOrigin::Programmatic,
+            CanvasEngine::redo,
+        )
+        .0
     }
 
-    fn dispatch_command_key(
-        &mut self,
-        sample: KeySample,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.is_text_editing() || sample.composing {
+    pub fn delete_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.run_command(
+            Some(window),
+            cx,
+            ChangeOrigin::Programmatic,
+            CanvasEngine::delete_selection,
+        )
+        .0
+    }
+
+    pub fn cut_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.run_command(
+            Some(window),
+            cx,
+            ChangeOrigin::Programmatic,
+            CanvasEngine::cut_selection,
+        )
+        .0
+    }
+
+    pub fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        self.run_command(
+            None,
+            cx,
+            ChangeOrigin::Programmatic,
+            CanvasEngine::copy_selection,
+        )
+        .0
+    }
+
+    pub(super) fn record_graph_copy(&self, cx: &mut App) {
+        let fingerprint = clipboard_fingerprint(cx.read_from_clipboard().as_ref());
+        let document = self.source.read(cx).document_key();
+        cx.default_global::<DocumentClipboards>()
+            .0
+            .insert(document, fingerprint);
+    }
+
+    fn emit_shortcut(&self, shortcut: HostShortcut, cx: &mut Context<Self>) -> bool {
+        if self.profile().bindings.host_shortcut_policy != HostShortcutPolicy::EmitEvent {
             return false;
         }
-        let mut context = jellyflow::InputContext::default();
-        context.has_keyboard_focus = true;
-        context.has_text_selection = self.has_text_selection(window, cx);
-        let effects = self.dispatch_input(CanvasInput::Key(sample), context, cx);
-        let changed = matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
-        self.apply_effects(effects, window, cx);
-        changed
+        cx.emit(FlowCanvasEvent::Engine(CanvasEvent::ShortcutRequested(
+            shortcut,
+        )));
+        true
     }
 
-    /// Copies the visible node selection to the command target's clipboard.
-    pub fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        let nodes = self.selected_visible_nodes(cx);
-        let copied = !nodes.is_empty()
-            && self
-                .source
-                .update(cx, |source, _| source.copy_selection(&nodes));
-        if copied {
-            self.record_graph_copy(cx);
-            cx.emit(FlowCanvasEvent::ClipboardCopied);
-        }
-        copied
-    }
-
-    pub(super) fn record_graph_copy(&mut self, cx: &App) {
-        // GPUI has no portable clipboard generation counter. Keep only a fingerprint,
-        // so a graph copy takes precedence until the system contents change.
-        let clipboard = cx.read_from_clipboard();
-        self.graph_clipboard_at = Some((
-            self.source.read(cx).document_key(),
-            clipboard_fingerprint(clipboard.as_ref()),
-        ));
-    }
-
-    /// Explicit graph paste uses the caller's offset, independently of native clipboard changes.
+    /// A default offset honors the profile placement. A custom offset explicitly overrides it.
     pub fn paste_clipboard(
         &mut self,
         step: CanvasPoint,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.insert_from_clipboard(window, cx, None, |source, _| source.paste_clipboard(step))
-            .0
+        if self.emit_shortcut(HostShortcut::Paste, cx) {
+            return false;
+        }
+        self.run_command(
+            Some(window),
+            cx,
+            ChangeOrigin::Programmatic,
+            |engine, target| {
+                if step == jellyflow::DEFAULT_PASTE_OFFSET {
+                    engine.paste_graph_clipboard(target)
+                } else {
+                    engine.handle_paste(target, None, false, |target, _| {
+                        target.paste_clipboard(step)
+                    })
+                }
+            },
+        )
+        .0
     }
 
     pub fn duplicate_selection(
@@ -172,37 +237,74 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let nodes = self.selected_visible_nodes(cx);
-        if nodes.is_empty() {
+        if self.emit_shortcut(HostShortcut::Duplicate, cx) {
             return false;
         }
-        self.insert_from_clipboard(window, cx, None, |source, _| {
-            source.duplicate_selection_outcome(&nodes, offset)
-        })
+        self.run_command(
+            Some(window),
+            cx,
+            ChangeOrigin::Programmatic,
+            |engine, target| {
+                if offset == jellyflow::DEFAULT_PASTE_OFFSET {
+                    return engine.duplicate_selection(target);
+                }
+                engine.sync(target);
+                let nodes: Vec<_> = engine
+                    .view()
+                    .selection()
+                    .nodes
+                    .iter()
+                    .copied()
+                    .filter(|&node| engine.view().is_node_effectively_visible(node))
+                    .collect();
+                if nodes.is_empty() {
+                    return CanvasEffects::default();
+                }
+                engine.handle_paste(target, None, false, |target, _| {
+                    target.duplicate_selection_outcome(&nodes, offset)
+                })
+            },
+        )
         .0
     }
 
-    fn paste_native(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn paste_native(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.emit_shortcut(HostShortcut::Paste, cx) {
+            return true;
+        }
         let clipboard = cx.read_from_clipboard();
         let document = self.sync_document(cx);
-        // A successful copy is authoritative even for targets without clipboard introspection.
-        if self.graph_clipboard_at != Some((document, clipboard_fingerprint(clipboard.as_ref()))) {
-            self.graph_clipboard_at = None;
+        let fingerprint = clipboard_fingerprint(clipboard.as_ref());
+        let copies = &mut cx.default_global::<DocumentClipboards>().0;
+        copies.retain(|_, value| *value == fingerprint);
+        if copies.contains_key(&document) {
+            return self
+                .run_command(
+                    Some(window),
+                    cx,
+                    ChangeOrigin::User,
+                    CanvasEngine::paste_graph_clipboard,
+                )
+                .1;
         }
-        let prefer_graph = self.graph_clipboard_at.is_some();
+        let text = clipboard
+            .as_ref()
+            .and_then(ClipboardItem::text)
+            .filter(|text| !text.is_empty());
+        let has_image = clipboard.as_ref().is_some_and(|item| {
+            item.entries()
+                .iter()
+                .any(|e| matches!(e, ClipboardEntry::Image(_)))
+        });
         let mut external = None;
         let (_, consumed) =
-            self.insert_from_clipboard(window, cx, clipboard.as_ref(), |source, request| {
-                if prefer_graph {
-                    source.paste_clipboard(jellyflow::DEFAULT_PASTE_OFFSET)
-                } else {
+            self.run_command(Some(window), cx, ChangeOrigin::User, |engine, target| {
+                engine.handle_paste(target, text, has_image, |_, request| {
                     external = Some(request);
                     PasteOutcome::Unhandled
-                }
+                })
             });
         if !consumed && let Some(request) = external {
-            // Notify observers even on an empty fallback, while letting native
-            // handlers continue when nothing was inserted or rejected.
             let has_external = request.text.is_some() || request.has_image;
             cx.emit(FlowCanvasEvent::PasteRequested(request));
             return has_external;
@@ -210,51 +312,137 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         consumed
     }
 
-    fn selected_visible_nodes(&mut self, cx: &App) -> Vec<NodeId> {
-        self.sync_document(cx);
-        self.engine.borrow_mut().sync(self.source.read(cx));
-        let engine = self.engine.borrow();
-        engine
-            .view()
-            .selection()
-            .nodes
-            .iter()
-            .copied()
-            .filter(|&id| engine.view().is_node_effectively_visible(id))
-            .collect()
-    }
-
-    fn insert_from_clipboard(
+    fn graph_command(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        clipboard: Option<&ClipboardItem>,
-        insert: impl FnOnce(&mut S, jellyflow::PasteRequest) -> PasteOutcome,
-    ) -> (bool, bool) {
-        self.sync_document(cx);
-        self.sync_reduce_motion(cx);
-        self.sync_minimap();
-        let text = clipboard.and_then(ClipboardItem::text);
-        let has_image = clipboard.is_some_and(|item| {
-            item.entries()
-                .iter()
-                .any(|e| matches!(e, ClipboardEntry::Image(_)))
+        command: impl FnOnce(&mut CanvasEngine, &mut S) -> ApplyOutcome,
+    ) -> bool {
+        self.run_command(
+            Some(window),
+            cx,
+            ChangeOrigin::Programmatic,
+            |engine, target| {
+                let outcome = command(engine, target);
+                let mut effects = CanvasEffects::default();
+                if let ApplyOutcome::Rejected(error) = &outcome {
+                    effects
+                        .events
+                        .push(CanvasEvent::MutationRejected(error.clone()));
+                }
+                effects.redraw = matches!(outcome, ApplyOutcome::Applied(_));
+                effects.apply_outcome = Some(outcome);
+                effects
+            },
+        )
+        .0
+    }
+
+    pub fn set_nodes_locked(
+        &mut self,
+        nodes: impl IntoIterator<Item = NodeId>,
+        locked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.graph_command(window, cx, |engine, target| {
+            engine.set_nodes_locked(target, nodes.into_iter().collect(), locked)
+        })
+    }
+
+    pub fn set_nodes_muted(
+        &mut self,
+        nodes: impl IntoIterator<Item = NodeId>,
+        muted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.graph_command(window, cx, |engine, target| {
+            engine.set_nodes_muted(target, nodes.into_iter().collect(), muted)
+        })
+    }
+
+    pub fn dissolve_node(
+        &mut self,
+        node: NodeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.graph_command(window, cx, |engine, target| {
+            engine.dissolve_node(target, node)
+        })
+    }
+
+    pub fn select_all(&mut self, cx: &mut Context<Self>) -> bool {
+        let before = self.selection();
+        self.update_effects(None, cx, |engine, source| engine.select_all(source));
+        before != self.selection()
+    }
+
+    pub fn select_subtree(&mut self, root: NodeId, cx: &mut Context<Self>) -> bool {
+        let before = self.selection();
+        self.update_effects(None, cx, |engine, source| {
+            engine.select_subtree(source, root)
         });
-        let mut effects = self.source.update(cx, |source, cx| {
-            let effects = self
-                .engine
-                .borrow_mut()
-                .handle_paste(source, text, has_image, insert);
-            if matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_))) {
-                cx.notify();
-            }
-            effects
+        before != self.selection()
+    }
+
+    pub fn select_container_members(&mut self, container: NodeId, cx: &mut Context<Self>) -> bool {
+        let before = self.selection();
+        self.update_effects(None, cx, |engine, source| {
+            engine.select_container_members(source, container)
         });
-        let applied = matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
-        effects.clear_text_selection |= applied;
-        let consumed = effects.consumed;
-        self.apply_effects(effects, window, cx);
-        (applied, consumed)
+        before != self.selection()
+    }
+
+    #[must_use]
+    pub fn capture_layout_snapshot(&self, cx: &App) -> LayoutSnapshot {
+        self.engine().capture_layout_snapshot(self.source.read(cx))
+    }
+
+    #[must_use]
+    pub fn export_svg(&self, options: &jellyflow::SvgExportOptions, cx: &App) -> String {
+        self.export_svg_with(options, &jellyflow::SvgExportCallbacks::default(), cx)
+    }
+
+    #[must_use]
+    pub fn export_svg_with(
+        &self,
+        options: &jellyflow::SvgExportOptions,
+        callbacks: &jellyflow::SvgExportCallbacks<'_>,
+        cx: &App,
+    ) -> String {
+        jellyflow::export_svg_with(
+            self.source.read(cx),
+            self.engine().view(),
+            options,
+            callbacks,
+        )
+    }
+
+    #[must_use]
+    pub fn export_svg_in_window(
+        &self,
+        options: &jellyflow::SvgExportOptions,
+        callbacks: &jellyflow::SvgExportCallbacks<'_>,
+        window: &Window,
+        cx: &App,
+    ) -> String {
+        let measure = |text: &str, size: f32| {
+            let run = TextRun {
+                len: text.len(),
+                font: window.text_style().font(),
+                ..Default::default()
+            };
+            window
+                .text_system()
+                .shape_line(text.to_owned().into(), px(size), &[run], None)
+                .width
+                .as_f32()
+        };
+        let mut callbacks = *callbacks;
+        callbacks.measure_text.get_or_insert(&measure);
+        self.export_svg_with(options, &callbacks, cx)
     }
 
     #[must_use]
@@ -264,25 +452,27 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     /// Registers an inline editor after the host has opened it, or clears it when it closes.
     pub fn set_editing_node(&mut self, node: Option<NodeId>, cx: &mut Context<Self>) {
-        let changed = {
-            let mut engine = self.engine.borrow_mut();
-            let before = engine.editing_node();
-            engine.set_editing_node(node);
-            engine.editing_node() != before
-        };
-        self.publish_pending_events(cx);
-        if changed {
-            cx.notify();
-        }
+        self.with_engine_mut(cx, |engine, _| engine.set_editing_node(node));
     }
 
     pub fn begin_edit(&mut self, node: NodeId, cx: &mut Context<Self>) {
-        self.set_editing_node(Some(node), cx);
+        self.update_effects(None, cx, |engine, _| engine.begin_edit(node));
     }
 
     pub fn end_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_editing_node(None, cx);
-        window.focus(&self.focus_handle, cx);
+        self.end_edit_with_policy(jellyflow::EndEditFocusPolicy::RequestCanvas, window, cx);
+    }
+
+    pub fn end_edit_with_policy(
+        &mut self,
+        policy: jellyflow::EndEditFocusPolicy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owned = self.focus_handle.contains_focused(window, cx);
+        self.update_effects(Some(window), cx, |engine, _| {
+            engine.end_edit(jellyflow::EditEndReason::Host, policy, owned)
+        });
     }
 
     /// Captures layout geometry, including presented sizes and the source document identity.
@@ -375,13 +565,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut jellyflow::CanvasEngine) -> bool,
     ) -> bool {
-        self.sync_reduce_motion(cx);
-        let changed = update(&mut self.engine.borrow_mut());
-        if changed {
-            self.ensure_tick_scheduled(window, cx);
-            cx.notify();
-        }
-        changed
+        self.with_engine_mut_and_tick(window, cx, |engine, _| update(engine))
     }
 
     /// Applies the solver's changes as one command and animates the resulting geometry.
@@ -391,38 +575,32 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
         compute: impl FnOnce(&S, &CanvasView) -> Result<Vec<GraphChange>, E>,
     ) -> Result<ApplyOutcome, E> {
-        self.sync_reduce_motion(cx);
-        let source = self.source.read(cx);
-        self.engine.borrow_mut().sync(source);
-        let (before, changes) = {
-            let engine = self.engine.borrow();
-            (
-                engine.capture_layout_rect_snapshot(source),
-                compute(source, engine.view())?,
-            )
-        };
-        let outcome = self.source.update(cx, |source, cx| {
-            let outcome = self.engine.borrow_mut().command(source, changes);
-            if matches!(outcome, ApplyOutcome::Applied(_)) {
-                cx.notify();
+        self.mutate_engine(Some(window), cx, |canvas, engine, cx| {
+            let source = canvas.source.read(cx);
+            engine.sync(source);
+            let changes = match compute(source, engine.view()) {
+                Ok(changes) => changes,
+                Err(error) => return (Err(error), None),
+            };
+            let before = engine.capture_layout_rect_snapshot(source);
+            let outcome = canvas
+                .source
+                .update(cx, |source, _| engine.command(source, changes));
+            canvas.notify_commit(Some(&outcome), ChangeOrigin::Programmatic, cx);
+            let mut effects = CanvasEffects::default();
+            match &outcome {
+                ApplyOutcome::Applied(_) => {
+                    engine.animate_layout_from_rect_snapshot(&before, canvas.source.read(cx));
+                    effects.redraw = true;
+                }
+                ApplyOutcome::Rejected(error) => effects
+                    .events
+                    .push(CanvasEvent::MutationRejected(error.clone())),
+                _ => {}
             }
-            outcome
-        });
-        match &outcome {
-            ApplyOutcome::Applied(_) => {
-                self.engine
-                    .borrow_mut()
-                    .animate_layout_from_rect_snapshot(&before, self.source.read(cx));
-                self.ensure_tick_scheduled(window, cx);
-                cx.emit(FlowCanvasEvent::GraphMutated);
-                cx.notify();
-            }
-            ApplyOutcome::Rejected(error) => {
-                cx.emit(FlowCanvasEvent::MutationRejected(error.clone()))
-            }
-            _ => {}
-        }
-        Ok(outcome)
+            effects.apply_outcome = Some(outcome.clone());
+            (Ok(outcome), Some(effects))
+        })
     }
 
     pub fn apply_layout_animated<E>(
@@ -453,10 +631,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         if self.has_text_selection(window, cx) {
             self.copy_owned_text(window, cx);
         } else {
-            let mut context = jellyflow::InputContext::default();
-            context.has_keyboard_focus = true;
-            let sample = KeySample::new(LogicalKey::Char('c'), command_modifiers());
-            if !self.forward(CanvasInput::Key(sample), context, window, cx) {
+            if !self.emit_shortcut(HostShortcut::Copy, cx) && !self.copy_selection(cx) {
                 cx.propagate();
             }
         }
@@ -467,7 +642,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let text = self.text_selection_host.selected_text(window, cx);
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.graph_clipboard_at = None;
+            cx.default_global::<DocumentClipboards>().0.clear();
         }
         cx.stop_propagation();
     }
@@ -506,6 +681,25 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The raw key event preserves the composition preference even when there is no
+        // native text input handler installed for this frame.
+        if pressed
+            && !prefer_character_input
+            && key.key == "escape"
+            && self.editing_node().is_some()
+            && !self.is_external_text_editing()
+            && self.focus_handle.contains_focused(window, cx)
+        {
+            self.update_effects(Some(window), cx, |engine, _| {
+                engine.end_edit(
+                    jellyflow::EditEndReason::Cancelled,
+                    jellyflow::EndEditFocusPolicy::RestoreIfOwned,
+                    true,
+                )
+            });
+            cx.stop_propagation();
+            return;
+        }
         let Some(mut sample) = key_sample_from_keystroke(key) else {
             return;
         };
@@ -527,10 +721,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 return;
             }
             if self.is_text_editing() {
-                if logical == LogicalKey::Escape && !self.is_external_text_editing() {
-                    self.end_edit(window, cx);
-                    cx.stop_propagation();
-                }
                 return;
             }
             context.has_text_selection = self.has_text_selection(window, cx);
@@ -552,11 +742,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 _ => {}
             }
         }
-        let effects = self.dispatch_input(CanvasInput::Key(sample), context, cx);
-        if effects.consumed {
+        if self.forward(CanvasInput::Key(sample), context, window, cx) {
             cx.stop_propagation();
         }
-        self.apply_effects(effects, window, cx);
         if logical == LogicalKey::Space
             && let Some((position, _)) = self.last_pointer
         {
@@ -578,16 +766,6 @@ fn clipboard_fingerprint(item: Option<&ClipboardItem>) -> u64 {
         }
     }
     hash.finish()
-}
-
-fn command_modifiers() -> ModifiersState {
-    ModifiersState::new(
-        false,
-        false,
-        cfg!(not(target_os = "macos")),
-        cfg!(target_os = "macos"),
-        true,
-    )
 }
 
 /// Converts a native keystroke to a pressed sample with the build target's command modifier.

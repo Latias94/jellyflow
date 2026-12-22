@@ -49,6 +49,31 @@ pub enum MatchSizeTarget {
 /// Padding in left, top, right, bottom order, in canvas units.
 pub type ContainerPadding = [f32; 4];
 
+#[must_use]
+pub const fn container_padding_ltrb(
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+) -> ContainerPadding {
+    [left, top, right, bottom]
+}
+
+#[must_use]
+pub const fn container_padding_trbl(
+    top: f32,
+    right: f32,
+    bottom: f32,
+    left: f32,
+) -> ContainerPadding {
+    container_padding_ltrb(left, top, right, bottom)
+}
+
+#[must_use]
+pub const fn container_padding_all(value: f32) -> ContainerPadding {
+    [value; 4]
+}
+
 /// Geometry and direct members of a container to be created by the host.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -60,9 +85,24 @@ pub struct GroupContainerPlan {
 }
 
 impl GroupContainerPlan {
+    #[must_use]
+    pub fn new(
+        bounds: CanvasRect,
+        z_index: i32,
+        parent_container: Option<NodeId>,
+        members: Vec<NodeId>,
+    ) -> Self {
+        Self {
+            bounds,
+            z_index,
+            parent_container,
+            members,
+        }
+    }
+
     /// Attach the planned members after the host creates the container.
     pub fn into_attach_batch(&self, container_id: NodeId, stamp: DocumentStamp) -> ChangeBatch {
-        stamped(
+        ChangeBatch::new(
             self.members
                 .iter()
                 .map(|&node| GraphChange::SetContainer {
@@ -70,8 +110,8 @@ impl GroupContainerPlan {
                     container: Some(container_id),
                 })
                 .collect(),
-            stamp,
         )
+        .with_geometry_stamp(stamp)
     }
 }
 
@@ -265,6 +305,34 @@ pub fn plan_group_into_container<S: GraphSource + ?Sized>(
     })
 }
 
+/// The frame to remove and its direct members to promote in one atomic change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UngroupContainerPlan {
+    pub container: NodeId,
+    pub parent_container: Option<NodeId>,
+    pub members: Vec<NodeId>,
+}
+
+impl UngroupContainerPlan {
+    #[must_use]
+    pub fn new(container: NodeId, parent_container: Option<NodeId>, members: Vec<NodeId>) -> Self {
+        Self {
+            container,
+            parent_container,
+            members,
+        }
+    }
+
+    #[must_use]
+    pub fn into_change_batch(&self, stamp: DocumentStamp) -> ChangeBatch {
+        ChangeBatch::new(vec![GraphChange::UngroupContainer {
+            container: self.container,
+        }])
+        .with_geometry_stamp(stamp)
+    }
+}
+
 /// Elevates direct members to their grandparent container and deletes the selected frame.
 pub fn plan_ungroup_container<S: GraphSource + ?Sized>(
     source: &S,
@@ -272,6 +340,17 @@ pub fn plan_ungroup_container<S: GraphSource + ?Sized>(
     policy: &GraphPolicy,
     container: NodeId,
 ) -> Option<ChangeBatch> {
+    plan_ungroup_container_details(source, view, policy, container)
+        .map(|plan| plan.into_change_batch(DocumentStamp::of(source)))
+}
+
+/// Resolves the destination and sorted direct members for controlled stores.
+pub fn plan_ungroup_container_details<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    policy: &GraphPolicy,
+    container: NodeId,
+) -> Option<UngroupContainerPlan> {
     let facts = source.node(container)?;
     if !facts.is_container
         || !view.is_node_effectively_visible(container)
@@ -280,9 +359,13 @@ pub fn plan_ungroup_container<S: GraphSource + ?Sized>(
     {
         return None;
     }
-    Some(stamped(
-        vec![GraphChange::UngroupContainer { container }],
-        DocumentStamp::of(source),
+    let mut members = Vec::new();
+    source.for_each_container_child(container, &mut |id| members.push(id));
+    members.sort_unstable();
+    Some(UngroupContainerPlan::new(
+        container,
+        facts.container,
+        members,
     ))
 }
 
@@ -625,7 +708,8 @@ fn layout_batch<S: GraphSource + ?Sized>(
     }
     changes.extend(resizes);
     shift_edges(source, &actual_deltas, &mut changes);
-    (!changes.is_empty()).then(|| stamped(changes, DocumentStamp::of(source)))
+    (!changes.is_empty())
+        .then(|| ChangeBatch::new(changes).with_geometry_stamp(DocumentStamp::of(source)))
 }
 
 fn shift_edges<S: GraphSource + ?Sized>(
@@ -703,14 +787,4 @@ fn shift_edges<S: GraphSource + ?Sized>(
             shift(edge);
         }
     }
-}
-
-fn stamped(changes: Vec<GraphChange>, stamp: DocumentStamp) -> ChangeBatch {
-    let mut batch = ChangeBatch::new(changes).with_source_id(stamp.key.source_id());
-    batch.expected_instance_id = stamp.key.instance_id();
-    if let Some(revisions) = stamp.known_revisions() {
-        batch.expected_topology_rev = Some(revisions.topology);
-        batch.expected_geometry_rev = Some(revisions.geometry);
-    }
-    batch
 }

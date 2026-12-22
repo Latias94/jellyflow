@@ -62,7 +62,7 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                 painter.text(
                     rect.center(),
                     Align2::CENTER_CENTER,
-                    "+ Child",
+                    appearance.drop_preview_labels.child,
                     FontId::proportional(12.0),
                     border_color,
                 );
@@ -126,7 +126,7 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                     painter.text(
                         badge.center(),
                         Align2::CENTER_CENTER,
-                        "Detach",
+                        appearance.drop_preview_labels.detach,
                         FontId::proportional(12.0),
                         theme.text,
                     );
@@ -204,7 +204,7 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                     painter.text(
                         rect.center(),
                         Align2::CENTER_CENTER,
-                        "+ Child",
+                        appearance.drop_preview_labels.child,
                         FontId::proportional(12.0),
                         theme.valid,
                     );

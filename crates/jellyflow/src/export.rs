@@ -222,6 +222,8 @@ impl<'a> ResolvedSvgEdgeStyle<'a> {
 #[non_exhaustive]
 #[allow(clippy::type_complexity)]
 pub struct SvgExportCallbacks<'a> {
+    /// Measures one line in canvas units. Invalid widths use the built-in estimate.
+    pub measure_text: Option<&'a SvgTextMeasurer<'a>>,
     pub node_label: Option<&'a dyn Fn(NodeId, &NodeFacts<'_>) -> String>,
     pub custom_node_svg: Option<&'a dyn Fn(NodeId, CanvasRect, &NodeFacts<'_>) -> Option<String>>,
     pub node_override:
@@ -233,7 +235,16 @@ pub struct SvgExportCallbacks<'a> {
     pub foreground_svg: Option<&'a dyn Fn(CanvasRect) -> String>,
 }
 
+/// Measures a line of text at the specified font size.
+pub type SvgTextMeasurer<'a> = dyn Fn(&str, f32) -> f32 + 'a;
+
 impl<'a> SvgExportCallbacks<'a> {
+    #[must_use]
+    pub fn with_measure_text(mut self, callback: &'a SvgTextMeasurer<'a>) -> Self {
+        self.measure_text = Some(callback);
+        self
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -285,6 +296,15 @@ impl<'a> SvgExportCallbacks<'a> {
     }
 }
 
+/// Base text direction for the exported document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SvgTextDirection {
+    Ltr,
+    Rtl,
+    Auto,
+}
+
 /// Styles and layer switches for a world-space SVG snapshot. Invalid numeric options use defaults.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -303,6 +323,8 @@ pub struct SvgExportOptions {
     pub container_fill: String,
     pub container_stroke: String,
     pub text_color: String,
+    pub lang: Option<String>,
+    pub direction: Option<SvgTextDirection>,
     pub font_family: String,
     pub font_size: f32,
 }
@@ -323,6 +345,8 @@ impl Default for SvgExportOptions {
             container_fill: "#f1f5f9".into(),
             container_stroke: "#94a3b8".into(),
             text_color: "#0f172a".into(),
+            lang: None,
+            direction: None,
             font_family: "sans-serif".into(),
             font_size: 14.0,
         }
@@ -424,6 +448,18 @@ impl SvgExportOptions {
     #[must_use]
     pub fn with_text_color(mut self, color: impl Into<String>) -> Self {
         self.text_color = color.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_lang(mut self, lang: impl Into<String>) -> Self {
+        self.lang = Some(lang.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_direction(mut self, direction: SvgTextDirection) -> Self {
+        self.direction = Some(direction);
         self
     }
 
@@ -575,18 +611,16 @@ fn paint_nodes<S: GraphSource + ?Sized>(
             let label = callbacks
                 .node_label
                 .map_or_else(|| node.kind.to_string(), |callback| callback(id, &node));
+            let width = text_width(&label, font_size, callbacks.measure_text);
             let center = if let Some(hull) = hull.filter(|_| custom.is_none()) {
                 let anchor = hull.top_right_anchor();
-                CanvasPoint::new(
-                    anchor.x - text_width(&label, font_size) * 0.5 - 4.0,
-                    anchor.y + font_size * 0.6,
-                )
+                CanvasPoint::new(anchor.x - width * 0.5 - 4.0, anchor.y + font_size * 0.6)
             } else if node.is_container && !view.is_container_collapsed(id) {
                 CanvasPoint::new(rect.left() + rect.size.width * 0.5, rect.top() + 20.0)
             } else {
                 rect.center().unwrap()
             };
-            text_bounds(center, &label, font_size).map(|label_bounds| {
+            text_bounds(center, &label, font_size, width).map(|label_bounds| {
                 visual_bounds = visual_bounds.union(label_bounds).unwrap_or(visual_bounds);
                 (label, center)
             })
@@ -676,6 +710,7 @@ fn paint_edges<S: GraphSource + ?Sized>(
         obstacles,
         options,
         font_size,
+        callbacks.measure_text,
         &mut scene.labels,
         &mut scene.bounds,
     );
@@ -801,8 +836,20 @@ impl SvgScene {
             .filter(|rect| rect.is_positive_finite())
             .unwrap_or_else(empty_bounds);
         let bounds = bounds.expand(padding).unwrap_or(bounds);
+        let mut attributes = String::new();
+        if let Some(lang) = &options.lang {
+            write!(attributes, " lang=\"{}\"", xml(lang)).unwrap();
+        }
+        if let Some(direction) = options.direction {
+            let direction = match direction {
+                SvgTextDirection::Ltr => "ltr",
+                SvgTextDirection::Rtl => "rtl",
+                SvgTextDirection::Auto => "auto",
+            };
+            write!(attributes, " direction=\"{direction}\"").unwrap();
+        }
         let mut svg = format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{} {} {} {}\">\n",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{} {} {} {}\"{attributes}>\n",
             bounds.left(),
             bounds.top(),
             bounds.size.width,
@@ -1020,6 +1067,7 @@ fn edge_labels<S: GraphSource + ?Sized>(
     obstacles: &[ViewRect],
     options: &SvgExportOptions,
     font_size: f32,
+    measure: Option<&SvgTextMeasurer<'_>>,
     output: &mut String,
     bounds: &mut Option<CanvasRect>,
 ) -> LabelKnockouts {
@@ -1041,10 +1089,14 @@ fn edge_labels<S: GraphSource + ?Sized>(
             let Some((text, placement)) = facts.label_at(slot) else {
                 continue;
             };
-            let Some(rect) = text_bounds(anchor.point, text, font_size)
-                .and_then(|rect| rect.expand(3.0))
-                .and_then(|rect| rect.to_view_rect(ViewportTransform::default()))
-            else {
+            let Some(rect) = text_bounds(
+                anchor.point,
+                text,
+                font_size,
+                text_width(text, font_size, measure),
+            )
+            .and_then(|rect| rect.expand(3.0))
+            .and_then(|rect| rect.to_view_rect(ViewportTransform::default())) else {
                 continue;
             };
             labels.push(ExportLabel {
@@ -1162,21 +1214,52 @@ fn rect_element(
     output.push_str("/>\n");
 }
 
-fn text_width(text: &str, font_size: f32) -> f32 {
+fn text_width(text: &str, font_size: f32, measure: Option<&SvgTextMeasurer<'_>>) -> f32 {
     text.lines()
-        .map(|line| line.chars().count())
-        .max()
-        .unwrap_or(0) as f32
-        * font_size
-        * 0.65
+        .map(|line| {
+            if let Some(width) = measure.map(|measure| measure(line, font_size))
+                && width.is_finite()
+                && width > 0.0
+            {
+                return width;
+            }
+            let units: f32 = line
+                .chars()
+                .map(|ch| match ch as u32 {
+                    // Combining marks, bidi controls, joiners and variation selectors.
+                    0x0300..=0x036f
+                    | 0x064b..=0x065f
+                    | 0x200b..=0x200f
+                    | 0x202a..=0x202e
+                    | 0x2066..=0x2069
+                    | 0xfe00..=0xfe0f
+                    | 0x1f3fb..=0x1f3ff => 0.0,
+                    // Hangul, CJK, kana, fullwidth forms, emoji and supplementary ideographs.
+                    0x1100..=0x115f
+                    | 0x2329..=0x232a
+                    | 0x2600..=0x27bf
+                    | 0x2e80..=0xa4cf
+                    | 0xac00..=0xd7a3
+                    | 0xf900..=0xfaff
+                    | 0xfe10..=0xfe19
+                    | 0xfe30..=0xfe6f
+                    | 0xff01..=0xff60
+                    | 0xffe0..=0xffe6
+                    | 0x1f000..=0x1faff
+                    | 0x20000..=0x3fffd => 1.0,
+                    _ => 0.6,
+                })
+                .sum();
+            units * font_size
+        })
+        .fold(0.0, f32::max)
 }
 
-fn text_bounds(center: CanvasPoint, text: &str, font_size: f32) -> Option<CanvasRect> {
+fn text_bounds(center: CanvasPoint, text: &str, font_size: f32, width: f32) -> Option<CanvasRect> {
     if text.is_empty() || !center.is_finite() {
         return None;
     }
     let height = font_size * 1.2 * text.lines().count() as f32;
-    let width = text_width(text, font_size);
     let rect = CanvasRect::new(
         CanvasPoint::new(center.x - width * 0.5, center.y - height * 0.5),
         CanvasSize::new(width, height),

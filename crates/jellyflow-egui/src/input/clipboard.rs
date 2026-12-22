@@ -253,3 +253,80 @@ pub(super) fn paste_actions(
     ctx.data_mut(|data| data.insert_temp(id, scope));
     actions
 }
+
+// Only a fingerprint of native content is retained. A local copy (including
+// an editor copy) or a changed native payload supersedes older graph copies.
+#[derive(Clone, Copy, Default)]
+struct NativeClipboard {
+    generation: u64,
+    content: Option<u64>,
+}
+
+impl NativeClipboard {
+    fn changed(&mut self, content: u64) {
+        self.generation = self.generation.wrapping_add(1);
+        self.content = Some(content);
+    }
+}
+
+#[derive(Default)]
+struct ClipboardObserver;
+
+impl egui::Plugin for ClipboardObserver {
+    fn debug_name(&self) -> &'static str {
+        "Jellyflow clipboard"
+    }
+
+    fn output_hook(&mut self, ctx: &Context, output: &mut egui::FullOutput) {
+        for command in &output.platform_output.commands {
+            let content = match command {
+                egui::OutputCommand::CopyText(text) => egui::util::hash(("text", text)),
+                egui::OutputCommand::CopyImage(image) => image_fingerprint(image),
+                _ => continue,
+            };
+            ctx.data_mut(|data| {
+                data.get_temp_mut_or_default::<NativeClipboard>(Id::NULL)
+                    .changed(content)
+            });
+        }
+    }
+}
+
+fn graph_key(document: jellyflow::DocumentKey) -> Id {
+    Id::unique(("jellyflow-graph-copy", document))
+}
+
+pub(crate) fn mark_graph_copy(ctx: &Context, document: jellyflow::DocumentKey) {
+    ctx.plugin_or_default::<ClipboardObserver>();
+    ctx.data_mut(|data| {
+        let generation = data
+            .get_temp_mut_or_default::<NativeClipboard>(Id::NULL)
+            .generation;
+        data.insert_temp(graph_key(document), generation);
+    });
+}
+
+fn image_fingerprint(image: &egui::ColorImage) -> u64 {
+    egui::util::hash(("image", image.resolution(), image.pixels()))
+}
+
+pub(super) fn owns_paste(ctx: &Context, document: jellyflow::DocumentKey, event: &Event) -> bool {
+    let content = match event {
+        Event::Paste(text) if !text.is_empty() => Some(egui::util::hash(("text", text))),
+        Event::PasteImage(image) => Some(image_fingerprint(image)),
+        _ => None,
+    };
+    ctx.data_mut(|data| {
+        let owner = data.get_temp::<u64>(graph_key(document));
+        let native = data.get_temp_mut_or_default::<NativeClipboard>(Id::NULL);
+        if let Some(content) = content {
+            if native.content.is_some_and(|old| old != content) {
+                native.changed(content);
+            } else {
+                // The first observed payload can predate the graph copy.
+                native.content = Some(content);
+            }
+        }
+        owner == Some(native.generation)
+    })
+}

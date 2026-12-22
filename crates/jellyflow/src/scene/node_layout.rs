@@ -185,6 +185,8 @@ impl CanvasView {
             let emphasis = emphasis_reach
                 .as_ref()
                 .map_or(NodeEmphasis::Normal, |r| r.node_emphasis(id));
+            let can_drag = policy.node_draggable(&node);
+            let can_resize = policy.node_resizable(&node);
             let item = NodeLayoutItem {
                 hover_progress: f32::from(presentation.hovered_node == Some(id)),
                 drag_elevation: f32::from(presentation.dragging_nodes.contains(&id)),
@@ -206,7 +208,7 @@ impl CanvasView {
                 z_index: node.z_index,
                 selected,
                 hovered: presentation.hovered_node == Some(id),
-                resizable: !container_collapsed && policy.node_resizable(&node),
+                resizable: !container_collapsed && can_resize,
                 resizing: resize.is_some() || group_rect.is_some(),
                 animating_size: animated_size.is_some(),
                 zoom_measurement_frozen: options.zoom_measurement_policy
@@ -222,7 +224,9 @@ impl CanvasView {
                 collapsed_member_count: self.collapsed_member_count(id),
                 has_branch_children: self.has_branch_children(id),
                 has_structural_underline: self.has_structural_underline(id),
-                locked: !policy.node_draggable(&node),
+                can_drag,
+                can_resize,
+                locked: node.locked,
                 muted: node.muted,
                 is_focus_root: self.focus_root() == Some(id),
                 emphasis,

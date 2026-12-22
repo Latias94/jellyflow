@@ -10,6 +10,24 @@ use super::{
     NodeExtent, NodeSizing, node_bounds, normalized_origin,
 };
 
+// Persist named sides independently of the runtime bit layout.
+impl Serialize for crate::SideMask {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use crate::HandlePosition::{Bottom, Left, Right, Top};
+        serializer.collect_seq(
+            [Top, Right, Bottom, Left]
+                .into_iter()
+                .filter(|&side| self.contains(side)),
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for crate::SideMask {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<crate::HandlePosition>::deserialize(deserializer).map(Self::from_sides)
+    }
+}
+
 /// A graph node with generic application payload `N` and orthogonal tri-axis topology metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node<N = ()> {
@@ -67,6 +85,11 @@ pub struct Node<N = ()> {
     /// Application-level bypass flag. The node and its connections remain in the graph.
     #[serde(default)]
     pub muted: bool,
+    /// Suppress dragging and resizing without replacing inherited or authored permissions.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_handle_sides: Option<crate::SideMask>,
     #[serde(default)]
     pub draggable: Option<bool>,
     #[serde(default)]
@@ -131,6 +154,8 @@ impl<N> Node<N> {
             is_container: false,
             hidden: false,
             muted: false,
+            locked: false,
+            connect_handle_sides: None,
             draggable: None,
             selectable: None,
             deletable: None,
@@ -244,6 +269,18 @@ impl<N> Node<N> {
     #[must_use]
     pub const fn with_is_container(mut self, is_container: bool) -> Self {
         self.is_container = is_container;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_locked(mut self, locked: bool) -> Self {
+        self.locked = locked;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_connect_handle_sides(mut self, sides: Option<crate::SideMask>) -> Self {
+        self.connect_handle_sides = sides;
         self
     }
 

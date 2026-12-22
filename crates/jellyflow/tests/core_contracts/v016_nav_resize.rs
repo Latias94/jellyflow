@@ -421,13 +421,14 @@ fn indicators_use_inset_border_cluster_and_prioritize_selected() {
     assert_eq!(items[1].count, 3);
     assert!(items[0].includes_selected);
     assert_eq!(items[0].representative, far);
-    assert_eq!(items[0].screen_pos, ViewPoint::new(766., 300.));
+    assert_eq!(items[0].screen_pos, ViewPoint::new(759., 300.));
     assert_eq!(items[0].direction, ViewPoint::new(1., 0.));
     for selected_only in [false, true] {
         scene.offscreen_indicators = OffscreenIndicatorPolicy::Active {
             max_indicators: 1,
             cluster_distance_px: 48.,
             selected_only,
+            include_containers: false,
         };
         engine.set_scene_settings(scene);
         let items = frame(&mut engine, &store).offscreen_indicators;
@@ -860,4 +861,278 @@ fn vertical_resize_keeps_auto_width_across_remote_geometry_rebase() {
     send(&mut engine, &mut store, CanvasInput::PointerUp(end));
     assert_eq!(store.node(id).unwrap().sizing.width, AxisSize::Auto);
     assert_eq!(store.node(id).unwrap().pos, p(120., 240.));
+}
+
+#[test]
+fn tab_policy_respects_both_boundaries_and_host_shortcuts() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(30., 80.));
+    let b = g.add_node(card(230., 80.));
+    let mut s = GraphStore::new(g);
+    let mut e = CanvasEngine::default();
+    frame(&mut e, &s);
+    let tab = |e: &mut CanvasEngine, s: &mut GraphStore, reverse| {
+        send(
+            e,
+            s,
+            CanvasInput::Key(KeySample::new(
+                LogicalKey::Tab,
+                ModifiersState::new(reverse, false, false, false, false),
+            )),
+        )
+    };
+    for (reverse, first, last) in [(false, a, b), (true, b, a)] {
+        e.select_node(&s, None);
+        e.set_tab_navigation_policy(TabNavigationPolicy::ExitAtBoundary);
+        for id in [first, last] {
+            assert!(tab(&mut e, &mut s, reverse).consumed);
+            assert!(e.view().selection().nodes.contains(&id));
+        }
+        let exit = tab(&mut e, &mut s, reverse);
+        assert!(!exit.consumed && exit.events.is_empty());
+        assert!(e.view().selection().nodes.contains(&last));
+        e.set_tab_navigation_policy(TabNavigationPolicy::CycleNodes);
+        assert!(tab(&mut e, &mut s, reverse).consumed);
+        assert!(e.view().selection().nodes.contains(&first));
+        e.set_input_bindings(
+            e.profile()
+                .bindings
+                .with_tab_navigation(TabNavigationPolicy::Host),
+        );
+        assert!(!tab(&mut e, &mut s, reverse).consumed);
+        assert!(e.view().selection().nodes.contains(&first));
+    }
+    let mut bindings = e.profile().bindings;
+    bindings.host_shortcut_policy = HostShortcutPolicy::EmitEvent;
+    e.set_input_bindings(bindings);
+    let fx = send(
+        &mut e,
+        &mut s,
+        CanvasInput::Key(KeySample::new(
+            LogicalKey::Char('d'),
+            ModifiersState::new(false, false, true, false, true),
+        )),
+    );
+    assert!(fx.consumed);
+    assert!(
+        fx.events
+            .contains(&CanvasEvent::ShortcutRequested(HostShortcut::Duplicate))
+    );
+    assert_eq!(s.graph().nodes.len(), 2);
+    let mut json = serde_json::to_value(bindings).unwrap();
+    assert_eq!(json["tab_navigation"], "host");
+    json.as_object_mut().unwrap().remove("tab_navigation");
+    assert_eq!(
+        serde_json::from_value::<InputBindings>(json)
+            .unwrap()
+            .tab_navigation,
+        TabNavigationPolicy::CycleNodes
+    );
+}
+
+#[test]
+fn editor_lifecycle_focus_policy_and_document_ownership() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(30., 80.));
+    let mut s = GraphStore::new(g);
+    let mut e = CanvasEngine::default();
+    frame(&mut e, &s);
+    let closed = |reason| CanvasEvent::EditingNodeChanged {
+        previous: Some(a),
+        current: None,
+        reason,
+    };
+    for (policy, owned, focus) in [
+        (EndEditFocusPolicy::Preserve, true, FocusEffect::NoChange),
+        (
+            EndEditFocusPolicy::default(),
+            true,
+            FocusEffect::RequestCanvas,
+        ),
+        (
+            EndEditFocusPolicy::RestoreIfOwned,
+            false,
+            FocusEffect::NoChange,
+        ),
+        (
+            EndEditFocusPolicy::RequestCanvas,
+            false,
+            FocusEffect::RequestCanvas,
+        ),
+    ] {
+        assert!(
+            e.begin_edit(a)
+                .events
+                .contains(&CanvasEvent::EditingNodeChanged {
+                    previous: None,
+                    current: Some(a),
+                    reason: EditEndReason::Host
+                })
+        );
+        assert!(e.begin_edit(a).events.is_empty());
+        let end = e.end_edit(EditEndReason::Committed, policy, owned);
+        assert_eq!(end.focus, focus);
+        assert_eq!(end.events, [closed(EditEndReason::Committed)]);
+        assert!(
+            e.end_edit(EditEndReason::Host, policy, owned)
+                .events
+                .is_empty()
+        );
+    }
+    for (input, reason) in [
+        (
+            CanvasInput::Key(KeySample::new(
+                LogicalKey::Escape,
+                ModifiersState::default(),
+            )),
+            EditEndReason::Cancelled,
+        ),
+        (CanvasInput::FocusLost, EditEndReason::FocusLost),
+        (
+            CanvasInput::PointerDown(pointer(ViewPoint::new(700., 550.), 2.)),
+            EditEndReason::ClickedOutside,
+        ),
+    ] {
+        e.begin_edit(a);
+        assert!(send(&mut e, &mut s, input).events.contains(&closed(reason)));
+        send(&mut e, &mut s, CanvasInput::PointerCancel);
+    }
+    e.begin_edit(a);
+    e.set_view_node_hidden(&s, a, true);
+    assert!(
+        e.drain_pending_events()
+            .contains(&closed(EditEndReason::TargetHidden))
+    );
+    e.set_view_node_hidden(&s, a, false);
+    e.begin_edit(a);
+    e.set_focus_root(&s, Some(a));
+    assert!(
+        e.drain_pending_events()
+            .contains(&closed(EditEndReason::FocusRootChanged))
+    );
+    e.begin_edit(a);
+    e.set_external_text_editing(true);
+    let other: Graph = Graph::new();
+    e.sync(&other);
+    assert!(!e.is_text_editing());
+    assert!(
+        e.drain_pending_events()
+            .contains(&closed(EditEndReason::DocumentChanged))
+    );
+}
+
+#[test]
+fn custom_tool_hover_and_effect_merging_preserve_latest_directives() {
+    let mut s = GraphStore::new(Graph::<()>::new());
+    let mut e = CanvasEngine::default();
+    frame(&mut e, &s);
+    let fx = e.set_tool_mode(ToolMode::Custom);
+    assert_eq!(
+        fx.events,
+        [CanvasEvent::ToolModeChanged {
+            previous: ToolMode::Select,
+            current: ToolMode::Custom
+        }]
+    );
+    assert!(e.set_tool_mode(ToolMode::Custom).events.is_empty());
+    let vp = ViewportTransform::new(p(10., 20.), 2.).unwrap();
+    e.set_viewport(vp);
+    send(
+        &mut e,
+        &mut s,
+        CanvasInput::PointerMove(pointer(ViewPoint::new(100., 120.), 0.)),
+    );
+    assert_eq!(e.hovered_canvas_point(), Some(p(40., 40.)));
+    send(&mut e, &mut s, CanvasInput::PointerLeave);
+    assert_eq!(e.hovered_canvas_point(), None);
+    let mut merged = fx;
+    merged.focus = FocusEffect::RequestCanvas;
+    merged.capture = PointerCaptureEffect::Capture(PointerButton::Left);
+    merged.viewport_settle = ViewportSettleAction::ScheduleAfterSecs(0.2);
+    merged.needs_tick = true;
+    merged.apply_outcome = Some(ApplyOutcome::Noop);
+    merged.merge(CanvasEffects::default());
+    assert_eq!(
+        merged.capture,
+        PointerCaptureEffect::Capture(PointerButton::Left)
+    );
+    assert_eq!(
+        merged.viewport_settle,
+        ViewportSettleAction::ScheduleAfterSecs(0.2)
+    );
+    let mut later = CanvasEffects::default();
+    later.capture = PointerCaptureEffect::Release;
+    later.needs_visual_frame = true;
+    later.consumed = true;
+    later.events.push(CanvasEvent::UndoConflict {
+        undo: true,
+        skipped_conflicted: 2,
+    });
+    later.apply_outcome = Some(ApplyOutcome::Rejected(CommitError::ReadOnly));
+    let done = ViewportSettled::new(vp, SIZE, NodeLod::Full);
+    later.viewport_settle = ViewportSettleAction::Settled(done);
+    merged.merge(later);
+    assert!(merged.redraw && merged.consumed && merged.needs_tick && merged.needs_visual_frame);
+    assert_eq!(
+        merged.events.last(),
+        Some(&CanvasEvent::UndoConflict {
+            undo: true,
+            skipped_conflicted: 2,
+        })
+    );
+    assert_eq!(merged.focus, FocusEffect::RequestCanvas);
+    assert_eq!(merged.capture, PointerCaptureEffect::Release);
+    assert_eq!(
+        merged.apply_outcome,
+        Some(ApplyOutcome::Rejected(CommitError::ReadOnly))
+    );
+    assert_eq!(merged.viewport_settle, ViewportSettleAction::Settled(done));
+}
+
+#[test]
+fn remote_hide_retires_the_editor_once() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(30., 80.));
+    let mut s = GraphStore::new(g);
+    let mut e = CanvasEngine::default();
+    e.sync(&s);
+    e.begin_edit(a);
+    let receipt = s
+        .remote_transaction(|tx| tx.set_node_hidden(a, true))
+        .unwrap()
+        .1
+        .unwrap();
+    let fx = e.sync_remote_receipt(&s, &receipt);
+    let event = CanvasEvent::EditingNodeChanged {
+        previous: Some(a),
+        current: None,
+        reason: EditEndReason::TargetHidden,
+    };
+    assert_eq!(fx.events.iter().filter(|ev| **ev == event).count(), 1);
+    e.sync(&s);
+    assert!(e.drain_pending_events().is_empty());
+}
+
+#[test]
+fn ignored_input_keeps_host_editor_notifications_available_for_draining() {
+    let mut g: Graph = Graph::new();
+    let id = g.add_node(card(30., 20.));
+    let mut store = GraphStore::new(g);
+    let mut e = CanvasEngine::default();
+    frame(&mut e, &store);
+    e.set_editing_node(Some(id));
+    assert!(
+        key(&mut e, &mut store, LogicalKey::Tab, false)
+            .events
+            .is_empty()
+    );
+    assert_eq!(
+        e.drain_pending_events(),
+        [CanvasEvent::EditingNodeChanged {
+            previous: None,
+            current: Some(id),
+            reason: EditEndReason::Host
+        }]
+    );
+    assert!(e.drain_pending_events().is_empty());
 }

@@ -412,6 +412,9 @@ impl CanvasController {
                 DropIntent::Canvas { .. } => CursorHint::Crosshair,
                 _ => CursorHint::Pointer,
             },
+            _ if matches!(self.hovered_target, HitTarget::OffscreenIndicator(_)) => {
+                CursorHint::Pointer
+            }
             _ => match self.tool_mode {
                 ToolMode::Hand => CursorHint::Grab,
                 ToolMode::Connect | ToolMode::Lasso | ToolMode::Cut => CursorHint::Crosshair,
@@ -480,6 +483,7 @@ impl CanvasController {
             HitTarget::Reconnect(edge, _) => (None, Some(edge), None, Some(CursorHint::Crosshair)),
             HitTarget::Connect(node, _) => (Some(node), None, None, Some(CursorHint::Crosshair)),
             HitTarget::Overlay(_) | HitTarget::Background => (hover_bridge, None, None, None),
+            HitTarget::OffscreenIndicator(_) => (None, None, None, Some(CursorHint::Pointer)),
             HitTarget::MiniMap | HitTarget::Occluder => (None, None, None, None),
         };
         let interior = chrome_cursor.is_none()

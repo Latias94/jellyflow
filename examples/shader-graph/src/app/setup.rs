@@ -122,6 +122,7 @@ impl ShaderGraphWorkspace {
         profile.scene.minimap_size = ViewSize::new(196.0, 132.0);
         profile.scene.minimap_margin_px = 16.0;
         let appearance = CanvasAppearance::default()
+            .with_lock_simplified_lod_size(true)
             .with_theme(
                 CanvasTheme::dark()
                     .with_background(hsla(0.62, 0.24, 0.085, 1.0))

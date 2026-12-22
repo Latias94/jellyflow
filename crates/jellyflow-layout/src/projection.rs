@@ -345,17 +345,18 @@ impl PreparedRun {
                     origin,
                     expanded_size,
                 } = resolve_node_rect(&node, sizes.get(&node.id).copied(), geometry)?;
+                let pos = geometry.position_of(&node);
                 let current_center = if expanded_size.is_some() {
                     Point64::from(rect.origin).offset(origin_offset(rect.size, (1.0, 1.0)))
                 } else {
-                    Point64::from(node.pos).difference(origin_offset(rect.size, origin))
+                    Point64::from(pos).difference(origin_offset(rect.size, origin))
                 };
                 prepared.push(PreparedNode {
                     id: node.id,
                     size: rect.size,
                     expanded_size,
                     origin,
-                    pos: node.pos,
+                    pos,
                     current_center,
                     pinned,
                     #[cfg(feature = "force")]
@@ -1311,7 +1312,7 @@ pub(crate) fn resolved_rect(
     node_sizes: &BTreeMap<NodeId, CanvasSize>,
     fallback: CanvasSize,
 ) -> Result<(CanvasRect, (f32, f32)), LayoutError> {
-    expanded_rect(node, node_sizes.get(&node.id).copied(), fallback)
+    expanded_rect(node, node.pos, node_sizes.get(&node.id).copied(), fallback)
 }
 
 pub(crate) struct ResolvedNodeRect {
@@ -1326,7 +1327,12 @@ pub(crate) fn resolve_node_rect(
     geometry: &LayoutGeometry,
 ) -> Result<ResolvedNodeRect, LayoutError> {
     let collapsed = geometry.is_container_collapsed(node);
-    let (expanded, origin) = expanded_rect(node, measured, geometry.default_node_size)?;
+    let (expanded, origin) = expanded_rect(
+        node,
+        geometry.position_of(node),
+        measured,
+        geometry.default_node_size,
+    )?;
     if !collapsed {
         return Ok(ResolvedNodeRect {
             rect: expanded,
@@ -1350,13 +1356,14 @@ pub(crate) fn resolve_node_rect(
 
 fn expanded_rect(
     node: &NodeFacts<'_>,
+    pos: CanvasPoint,
     measured: Option<CanvasSize>,
     fallback: CanvasSize,
 ) -> Result<(CanvasRect, (f32, f32)), LayoutError> {
     let measured = measured.filter(|size| size.is_positive_finite());
     let size = node.sizing.resolve(measured, fallback);
     let origin = normalized_origin(node.origin);
-    let rect = rect_at(node.pos, size, origin).ok_or(LayoutError::InvalidNodeGeometry(node.id))?;
+    let rect = rect_at(pos, size, origin).ok_or(LayoutError::InvalidNodeGeometry(node.id))?;
     Ok((rect, origin))
 }
 

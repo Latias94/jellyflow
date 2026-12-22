@@ -4,12 +4,12 @@ use jellyflow::PointerButton::{Left, Right};
 use jellyflow::PointerCaptureEffect::{Capture, NoChange, Release};
 use jellyflow::{
     ApplyOutcome, CanvasEffects, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint,
-    CanvasProfile, CanvasRect, CanvasSize, ChangeBatch, ChangeReceipt, ConnectionDecision,
-    ConnectionRejection, Edge, EdgeAnchor, EdgeFacts, EdgeId, EdgePathRef, EdgeRoute, FramePlan,
-    Graph, GraphChange, GraphCommandTarget, GraphDelta, GraphId, GraphRevisions, GraphSource,
-    GraphStore, HitTarget, InputContext, MeasuredPort, MiniMapOptions, MiniMapScene, Node,
-    NodeFacts, NodeId, NodeMeasurement, NodeSizing, PathCommand, PointerButton, PointerSample,
-    Port, PortDirection, PortFacts, PortId, PortMeasurement, ViewPoint, ViewSize,
+    CanvasProfile, CanvasRect, CanvasSize, ChangeBatch, ChangeReceipt, CommitError,
+    ConnectionDecision, ConnectionRejection, Edge, EdgeAnchor, EdgeFacts, EdgeId, EdgePathRef,
+    EdgeRoute, FramePlan, Graph, GraphChange, GraphCommandTarget, GraphDelta, GraphId,
+    GraphRevisions, GraphSource, GraphStore, HitTarget, InputContext, MeasuredPort, MiniMapOptions,
+    MiniMapScene, Node, NodeFacts, NodeId, NodeMeasurement, NodeSizing, PathCommand, PointerButton,
+    PointerSample, Port, PortDirection, PortFacts, PortId, PortMeasurement, ViewPoint, ViewSize,
     ViewportTransition, build_minimap_scene, fit_viewport,
 };
 
@@ -589,7 +589,7 @@ fn legacy_clipboard_paste_is_incremental_without_per_node_port_probes() {
 }
 
 #[test]
-fn legacy_cut_copies_only_deletable_nodes_before_applying_the_batch() {
+fn cut_rejects_atomically_when_any_node_is_not_deletable_without_touching_clipboard() {
     let mut doc = Document::new();
     let first = doc.add_node(Node::new("first", START, START));
     let mut locked = Node::new("locked", START, START);
@@ -602,19 +602,26 @@ fn legacy_cut_copies_only_deletable_nodes_before_applying_the_batch() {
             edges: vec![],
         }])
     };
-    assert!(matches!(
+    assert_eq!(
         target.cut_selection(&delete(vec![second])),
-        ApplyOutcome::Noop
-    ));
-    assert!(matches!(
+        ApplyOutcome::Rejected(CommitError::NotDeletable(second))
+    );
+    assert!(target.clipboard.is_empty());
+    assert_eq!(
         target.cut_selection(&delete(vec![first, second])),
+        ApplyOutcome::Rejected(CommitError::NotDeletable(second))
+    );
+    assert!(target.clipboard.is_empty());
+    assert!(target.node(first).is_some() && target.node(second).is_some());
+    assert!(matches!(
+        target.cut_selection(&delete(vec![first])),
         ApplyOutcome::Applied(_)
     ));
     assert_eq!(target.clipboard, [first]);
     let stale = delete(vec![second]).with_source_id(GraphId::new());
     assert!(matches!(
         target.cut_selection(&stale),
-        ApplyOutcome::Rejected(_)
+        ApplyOutcome::Rejected(CommitError::StaleDocument { .. })
     ));
     assert_eq!(target.clipboard, [first]);
     assert!(target.node(first).is_none() && target.node(second).is_some());

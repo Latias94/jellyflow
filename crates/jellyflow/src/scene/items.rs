@@ -69,6 +69,8 @@ pub struct NodeLayoutItem {
     pub collapsed_member_count: usize,
     pub has_branch_children: bool,
     pub has_structural_underline: bool,
+    pub can_drag: bool,
+    pub can_resize: bool,
     pub locked: bool,
     pub muted: bool,
     pub is_focus_root: bool,
@@ -377,6 +379,8 @@ impl EdgeCrossingGap {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct OffscreenIndicatorItem {
+    /// Canonical paint and hit bounds in logical pixels.
+    pub screen_rect: ViewRect,
     pub screen_pos: ViewPoint,
     pub direction: ViewPoint,
     pub count: usize,

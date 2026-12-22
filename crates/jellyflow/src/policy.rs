@@ -182,7 +182,10 @@ impl GraphPolicy {
 
     #[must_use]
     pub fn node_draggable(&self, node: &NodeFacts<'_>) -> bool {
-        !self.is_read_only() && !node.hidden && node.draggable.unwrap_or(self.default_draggable)
+        !self.is_read_only()
+            && !node.locked
+            && !node.hidden
+            && node.draggable.unwrap_or(self.default_draggable)
     }
 
     #[must_use]
@@ -197,7 +200,10 @@ impl GraphPolicy {
 
     #[must_use]
     pub fn node_resizable(&self, node: &NodeFacts<'_>) -> bool {
-        !self.is_read_only() && !node.hidden && node.resizable.unwrap_or(self.default_resizable)
+        !self.is_read_only()
+            && !node.locked
+            && !node.hidden
+            && node.resizable.unwrap_or(self.default_resizable)
     }
 
     #[must_use]

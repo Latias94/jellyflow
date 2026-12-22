@@ -154,8 +154,15 @@ fn edge_animation_uses_executor_time_and_reduced_motion_stops_it() {
     ui.update(|window, cx| window.simulate_next_frame(cx));
     let after = ui.read(|cx| canvas.read(cx).edge_anim_phase.get());
     assert!((after - before - 0.037).abs() < 1e-6, "{before} -> {after}");
-    ui.update(|_, cx| cx.set_reduce_motion(true));
+    ui.update(|_, cx| canvas.update(cx, |c, cx| c.set_host_reduce_motion(true, cx)));
     ui.refresh().unwrap();
+    assert!(!ui.read(|cx| canvas.read(cx).edge_anim_scheduled.is_scheduled()));
+    ui.update(|_, cx| {
+        cx.set_reduce_motion(true);
+        canvas.update(cx, |c, cx| c.set_host_reduce_motion(false, cx));
+    });
+    ui.refresh().unwrap();
+    assert!(ui.read(|cx| canvas.read(cx).is_motion_disabled()));
     ui.executor().advance_clock(Duration::from_secs(2));
     ui.update(|window, cx| window.simulate_next_frame(cx));
     assert_eq!(ui.read(|cx| canvas.read(cx).edge_anim_phase.get()), after);
@@ -167,7 +174,7 @@ fn edge_animation_uses_executor_time_and_reduced_motion_stops_it() {
         });
     });
     ui.refresh().unwrap();
-    assert!(!ui.read(|cx| canvas.read(cx).edge_anim_scheduled.get()));
+    assert!(!ui.read(|cx| canvas.read(cx).edge_anim_scheduled.is_scheduled()));
 }
 
 #[test]
@@ -480,12 +487,13 @@ fn zoom_frozen_auto_card_clips_without_updating_canonical_size() {
     });
 }
 
-fn capture_clip_artifact(window: &Window, ink: Hsla, name: &str) {
+pub(super) fn capture_clip_artifact(window: &Window, ink: Hsla, name: &str) {
     let Some(directory) = std::env::var_os("JELLYFLOW_GPUI_ARTIFACT_DIR") else {
         return;
     };
     use std::fmt::Write as _;
     let directory = std::path::PathBuf::from(directory);
+    let rgb = ink.to_rgb();
     std::fs::create_dir_all(&directory).unwrap();
     let mut svg = String::from(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"900\" height=\"640\" viewBox=\"0 0 900 640\"><rect width=\"900\" height=\"640\" fill=\"#fafafa\"/>",
@@ -499,10 +507,11 @@ fn capture_clip_artifact(window: &Window, ink: Hsla, name: &str) {
     {
         let mask = quad.content_mask.bounds;
         let bounds = quad.bounds;
-        write!(svg, "<defs><clipPath id=\"c{index}\"><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/></clipPath></defs><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"hsl({} {}% {}%)\" clip-path=\"url(#c{index})\"/>",
+        write!(svg, "<defs><clipPath id=\"c{index}\"><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/></clipPath></defs><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" fill=\"rgb({},{},{})\" clip-path=\"url(#c{index})\"/>",
             mask.origin.x.as_f32() / scale, mask.origin.y.as_f32() / scale, mask.size.width.as_f32() / scale, mask.size.height.as_f32() / scale,
             bounds.origin.x.as_f32() / scale, bounds.origin.y.as_f32() / scale, bounds.size.width.as_f32() / scale, bounds.size.height.as_f32() / scale,
-            ink.h * 360., ink.s * 100., ink.l * 100.).unwrap();
+            quad.corner_radii.top_left.as_f32()/scale,
+            (rgb.r * 255.).round(), (rgb.g * 255.).round(), (rgb.b * 255.).round()).unwrap();
     }
     svg.push_str("</svg>");
     std::fs::write(directory.join(name), svg).unwrap();

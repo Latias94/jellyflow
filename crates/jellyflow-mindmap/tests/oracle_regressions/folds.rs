@@ -1040,3 +1040,93 @@ fn reveal_return_recomputes_auto_height_layout_after_an_edit() {
     assert_eq!(roots(&engine), [id(1)]);
     assert!(returns.is_empty());
 }
+
+#[test]
+fn failed_compacted_return_keeps_the_stack_camera_selection_and_folds() {
+    let store = forest();
+    let policy = MindmapPolicy::default();
+    let mut engine = CanvasEngine::default();
+    let mut scratch = LayoutScratch::default();
+    engine.begin_frame(&store, ViewSize::new(320., 220.));
+    engine.select_node(&store, Some(id(1)));
+    let (plan, _) = reveal_node_compacted(
+        &store,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        id(4),
+        RevealOptions::default().with_restore_selection(true),
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let mut stack = RevealReturnStack::default();
+    stack.push(plan.restore, 42);
+    engine.select_node(&store, Some(id(4)));
+    let before = engine.view().save_state();
+    let positions = engine.view().view_layout_overrides().clone();
+    let camera = engine.viewport_destination();
+    let limited = policy
+        .clone()
+        .with_budget(jellyflow_layout::LayoutBudget::steps(0));
+    assert!(
+        pop_reveal_return_compacted(
+            &mut stack,
+            &store,
+            &mut engine,
+            &limited,
+            &mut scratch,
+            CompactionOptions::new(true),
+            Some(ViewportTransition::FAST)
+        )
+        .is_err()
+    );
+    assert_eq!(stack.len(), 1);
+    assert_eq!(engine.view().save_state(), before);
+    assert_eq!(engine.view().view_layout_overrides(), &positions);
+    assert_eq!(engine.viewport_destination(), camera);
+    let (effects, payload) = pop_reveal_return_compacted(
+        &mut stack,
+        &store,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        CompactionOptions::new(true),
+        Some(ViewportTransition::FAST),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(payload, 42);
+    assert!(effects.redraw && effects.needs_visual_frame);
+    assert!(
+        effects
+            .events
+            .iter()
+            .any(|e| matches!(e, CanvasEvent::SelectionChanged { .. }))
+    );
+}
+
+#[test]
+fn compact_fold_effects_report_motion_and_the_completed_fold() {
+    let store = forest();
+    let mut engine = CanvasEngine::default();
+    let mut scratch = LayoutScratch::default();
+    let policy = MindmapPolicy::default();
+    engine.begin_frame(&store, ViewSize::new(500., 300.));
+    let effects =
+        sync_fold_compaction_with_effects(&store, &mut engine, &policy, &mut scratch, false)
+            .unwrap();
+    assert!(effects.redraw);
+    let effects = toggle_fold_compacted_with_effects(
+        &store,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        id(2),
+        CompactionOptions::new(true),
+    )
+    .unwrap();
+    assert!(effects.redraw && effects.needs_visual_frame);
+    assert_eq!(effects.needs_tick, engine.needs_tick());
+    assert!(effects.events.iter().any(|e| matches!(e, CanvasEvent::NodeFoldToggled { node, collapsed: false, view_local: true } if *node == id(2))));
+}

@@ -201,17 +201,16 @@ fn layer_2c_chrome_f2_edit_history_bookmarks_and_branch_unfold() {
     // Emphasis + atomic Mute/Lock + DissolveNode helpers.
     canvas.set_emphasis_mode(EmphasisMode::custom_nodes([root]));
     assert!(matches!(
-        canvas.engine.set_nodes_muted(&mut store, vec![child], true),
+        canvas.set_nodes_muted(&mut store, [child], true),
         ApplyOutcome::Applied(_)
     ));
     assert!(store.graph().nodes[&child].muted);
     assert!(matches!(
-        canvas
-            .engine
-            .set_nodes_locked(&mut store, vec![child], true),
+        canvas.set_nodes_locked(&mut store, [child], true),
         ApplyOutcome::Applied(_)
     ));
-    assert_eq!(store.graph().nodes[&child].draggable, Some(false));
+    assert!(store.graph().nodes[&child].locked);
+    assert_eq!(store.graph().nodes[&child].draggable, None);
     assert!(store.undo());
     assert!(store.undo());
     assert!(!store.graph().nodes[&child].muted);
@@ -233,7 +232,7 @@ fn layer_2c_chrome_f2_edit_history_bookmarks_and_branch_unfold() {
         .unwrap();
     assert_eq!(store.graph().edges.len(), 2);
     assert!(matches!(
-        canvas.engine.dissolve_node(&mut store, mid),
+        canvas.dissolve_node(&mut store, mid),
         ApplyOutcome::Applied(_)
     ));
     assert!(!store.graph().nodes.contains_key(&mid));

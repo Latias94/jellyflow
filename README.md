@@ -14,17 +14,16 @@ Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial graph ca
 
 ![Jellyflow Multi-Paradigm Spatial Canvas Engine — Extraction Tree, Bidirectional Knowledge Graph, Academic Genealogy Timeline, and PBR Shader Graph](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/jellyflow-hero.png)
 
-## What's new in v0.16.0
+## What's new in v0.17.0
 
-- **Motion and scale.** One `MotionProfile` coordinates camera and layout springs, fold and drop transitions, hover and vector exit fades. Reduced motion snaps all channels together. A cached minimap updates its lens during pan and zoom.
-- **Dense diagrams.** Opt into side-anchor fan-out, crossing gaps and clustered offscreen indicators. Align, distribute, match sizes and group cards. Hold Shift for proportional resize or navigate upstream and downstream from the keyboard.
-- **Accessibility.** Both adapters offer WCAG AAA high-contrast semantic palettes. GPUI exposes host-provided card titles and selection announcements.
-- **Collaboration.** Apply trusted remote changes without recording local history. Reconcile active drags and surface skipped undo or redo conflicts.
-- **Inspection.** Pull `CanvasDiagnostics` on demand or enable a click-through HUD. In the `egui-studio` playground, the **Lab** controls reserve Alt+L or F12 for the bottom-bar drawer and Shift+F12 for the HUD.
+- **Split editors** can share a document and graph clipboard while keeping selection, focus, folds and layout local to each pane. Delayed solves carry the document and view revisions they used.
+- **Controlled stores** can commit mindmap drops, cuts and pastes atomically, publish exact receipts and report skipped undo conflicts. Menus and toolbars can call editing commands directly.
+- **Narrow panes** can frame a branch, anchor a search result inside the safe area or follow a clickable offscreen indicator. Camera motion and resize settlement have separate signals.
+- **Multilingual canvases** can localize AccessKit labels, wrap CJK cards at a bounded width and export SVG with native font metrics. GPUI resumes animation when a hidden window returns.
 
-[Host recipes](docs/best-practices.md#v016-host-recipes) · [Migration notes](CHANGELOG.md#0160---2026-12-22) · [Architecture decisions and full measurements](docs/adr/0007-v016-motion-perf-readability-remote-sync.md)
+[Host recipes](docs/best-practices.md#v017-host-recipes) · [Migration notes](CHANGELOG.md#0170---2026-12-23) · [Architecture decisions](docs/adr/0008-v017-production-host-seams.md)
 
-### Release benchmarks
+### [v0.16.0 release benchmarks](docs/adr/0007-v016-motion-perf-readability-remote-sync.md#measured-benchmark-impact)
 
 Release measurements from `cargo bench -p jellyflow --bench engine_bench --locked`. The large graph has 5,000 nodes and 9,850 edges. Counts in parentheses identify the workload or visible subset. These are headless engine timings, excluding native widget layout and GPU paint.
 
@@ -243,7 +242,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_scope(LayoutScope::Nodes(vec![a, b, c]))
         .with_geometry(LayoutGeometry::from_view(&store, &view));
     let result = layout(&store, &request)?;
-    let _lane_bands = result.timeline_bands(); // Swimlane backdrop rects for host rendering
+    let _lane_bands = result.timeline_bands().unwrap_or_default();
     let changes = result.into_changes(&store, &LayoutApplyOptions::moves_only());
     store.apply_changes(&changes)?;
     Ok(())

@@ -2,6 +2,8 @@ mod arrange;
 pub(crate) use arrange::{container_is_growable, effective_min_len};
 mod clipboard;
 mod delta;
+pub use delta::ContentDelta;
+pub use ops::resolve_edge_route_update;
 mod history;
 mod ops;
 mod source;
@@ -11,13 +13,17 @@ mod transaction;
 mod z_order;
 
 pub use arrange::{
-    AlignAxis, DistributeAxis, GroupContainerPlan, MatchSizeAxis, MatchSizeTarget,
-    plan_align_nodes, plan_distribute_nodes, plan_group_into_container, plan_match_size,
-    plan_ungroup_container,
+    AlignAxis, ContainerPadding, DistributeAxis, GroupContainerPlan, MatchSizeAxis,
+    MatchSizeTarget, UngroupContainerPlan, container_padding_all, container_padding_ltrb,
+    container_padding_trbl, plan_align_nodes, plan_distribute_nodes, plan_group_into_container,
+    plan_match_size, plan_ungroup_container, plan_ungroup_container_details,
 };
 pub use clipboard::{GraphFragment, PasteReceipt};
 pub use history::UndoOutcome;
-pub use splice::{build_splice_changes, commit_splice_drop, resolve_splice_ports};
+pub use splice::{
+    SpliceExpectation, build_splice_changes, commit_splice_drop, resolve_splice_ports,
+    verify_splice_commit,
+};
 pub use stamp::{DocumentStamp, RevisionDelta};
 pub use z_order::{bring_nodes_to_front_changes, send_nodes_to_back_changes};
 
@@ -101,6 +107,7 @@ pub struct NodeFacts<'a> {
     pub is_container: bool,
     pub hidden: bool,
     pub muted: bool,
+    pub locked: bool,
     pub draggable: Option<bool>,
     pub selectable: Option<bool>,
     pub deletable: Option<bool>,
@@ -243,6 +250,19 @@ pub trait GraphSource {
     /// Visits all ports owned by `node` (default: none).
     fn for_each_node_port(&self, _node: NodeId, _f: &mut dyn FnMut(PortFacts<'_>)) {}
 
+    /// Visits the owner's ports, falling back to a flat table when no index is available.
+    fn visit_node_ports(&self, node: NodeId, f: &mut dyn FnMut(PortFacts<'_>)) {
+        if self.index_capabilities().node_ports {
+            self.for_each_node_port(node, f);
+        } else {
+            self.for_each_port(&mut |port| {
+                if port.node == node {
+                    f(port);
+                }
+            });
+        }
+    }
+
     /// Visits all edge IDs anchored to `port`. Indexed stores override this in `O(degree)`.
     fn for_each_port_edge(&self, port: PortId, f: &mut dyn FnMut(EdgeId)) {
         let target = EdgeAnchor::Port(port);
@@ -369,6 +389,10 @@ pub enum GraphChange {
         nodes: Vec<NodeId>,
         muted: bool,
     },
+    SetNodeConnectHandleSides {
+        node: NodeId,
+        sides: Option<crate::SideMask>,
+    },
     SetNodesLocked {
         nodes: Vec<NodeId>,
         locked: bool,
@@ -486,6 +510,30 @@ pub enum CommitError {
     NotDeletable(NodeId),
     #[error("splice would replace existing edge {existing_edge}")]
     SpliceWouldReplaceEdge { existing_edge: EdgeId },
+    #[error(transparent)]
+    ConnectionRejected(#[from] ConnectionRejection),
+    #[error("branch reparenting would create a cycle")]
+    BranchCycle,
+    #[error("container assignment would create a cycle")]
+    ContainerCycle,
+    #[error("node {0} is not a container")]
+    NotContainer(NodeId),
+    #[error("invalid non-finite or non-positive geometry")]
+    InvalidGeometry,
+    #[error("edit would break a branch summary")]
+    InvalidSummary,
+    #[error("edge reconnection is not allowed")]
+    ReconnectNotAllowed,
+    #[error("missing node {0}")]
+    MissingNode(NodeId),
+    #[error("missing port {0}")]
+    MissingPort(PortId),
+    #[error("missing edge {0}")]
+    MissingEdge(EdgeId),
+    #[error("no compatible splice ports are available")]
+    NoSplicePorts,
+    #[error("skipped {skipped_conflicted} conflicting history entries")]
+    UndoConflict { skipped_conflicted: usize },
     #[error("{0}")]
     Validation(String),
     #[error("{0}")]
@@ -497,6 +545,8 @@ pub enum CommitError {
 #[non_exhaustive]
 pub struct ChangeReceipt {
     pub document: GraphId,
+    pub instance_id: Option<u64>,
+    pub content_delta: ContentDelta,
     pub base_revisions: Option<GraphRevisions>,
     pub revisions: GraphRevisions,
     pub delta: GraphDelta,
@@ -521,7 +571,17 @@ pub enum ApplyOutcome {
 /// Result of pasting from a target's clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "return an exact receipt without a separate allocation"
+)]
 pub enum PasteOutcome {
+    /// Host supplied the exact transition, including any edits to existing records.
+    Committed {
+        receipt: ChangeReceipt,
+        nodes: Vec<NodeId>,
+        edges: Vec<EdgeId>,
+    },
     Inserted {
         nodes: Vec<NodeId>,
         edges: Vec<EdgeId>,
@@ -530,6 +590,30 @@ pub enum PasteOutcome {
     /// The host declined this payload. Leave native paste available.
     Unhandled,
     Rejected(CommitError),
+}
+
+fn legacy_history_outcome(
+    source: &(impl GraphSource + ?Sized),
+    base_revisions: Option<GraphRevisions>,
+    applied: bool,
+) -> UndoOutcome {
+    if !applied {
+        return UndoOutcome::Empty {
+            skipped_conflicted: 0,
+        };
+    }
+    let mut receipt = ChangeReceipt::new(
+        source.source_id(),
+        source.revisions().unwrap_or_default(),
+        GraphDelta::default(),
+    )
+    .with_instance_id(source.instance_id())
+    .with_full_resync(true);
+    receipt.base_revisions = base_revisions;
+    UndoOutcome::Applied {
+        receipt,
+        skipped_conflicted: 0,
+    }
 }
 
 /// Renderer-neutral write/command contract shared by all UI adapters (`gpui-kit`, `egui`, `iced`,
@@ -554,6 +638,18 @@ pub trait GraphCommandTarget: GraphSource {
 
     fn redo(&mut self) -> bool {
         false
+    }
+
+    fn undo_outcome(&mut self) -> UndoOutcome {
+        let base_revisions = self.revisions();
+        let applied = self.undo();
+        legacy_history_outcome(self, base_revisions, applied)
+    }
+
+    fn redo_outcome(&mut self) -> UndoOutcome {
+        let base_revisions = self.revisions();
+        let applied = self.redo();
+        legacy_history_outcome(self, base_revisions, applied)
     }
 
     /// Reports port additions for paste and duplicate receipts. Unindexed targets
@@ -588,12 +684,15 @@ pub trait GraphCommandTarget: GraphSource {
             ));
         }
         let policy = self.policy();
-        let deletable: Vec<_> = nodes
-            .iter()
-            .copied()
-            .filter(|&id| self.node(id).is_some_and(|n| policy.node_deletable(&n)))
-            .collect();
-        if deletable.is_empty() || !self.copy_selection(&deletable) {
+        for &id in nodes {
+            if !self
+                .node(id)
+                .is_some_and(|node| policy.node_deletable(&node))
+            {
+                return ApplyOutcome::Rejected(CommitError::NotDeletable(id));
+            }
+        }
+        if nodes.is_empty() || !self.copy_selection(nodes) {
             return ApplyOutcome::Noop;
         }
         self.apply_change_batch(batch)
@@ -1116,6 +1215,8 @@ macro_rules! __delegate_graph {
             apply_change_batch(&mut, batch: &$crate::ChangeBatch) -> $crate::ApplyOutcome;
             undo(&mut) -> bool;
             redo(&mut) -> bool;
+            undo_outcome(&mut) -> $crate::UndoOutcome;
+            redo_outcome(&mut) -> $crate::UndoOutcome;
             has_graph_clipboard(&) -> bool;
             pasted_nodes_have_ports(&, nodes: &[$crate::NodeId]) -> bool;
             paste_is_insert_only(&) -> bool;

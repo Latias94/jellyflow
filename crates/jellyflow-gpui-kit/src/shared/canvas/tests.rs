@@ -12,7 +12,9 @@ use jellyflow::{
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
+mod blackbox_v017;
 mod wave23;
+mod wave3;
 
 type Canvas = FlowCanvas<GraphStore>;
 
@@ -74,7 +76,7 @@ fn zoom_accumulates_at_safe_center_and_reset_retargets_a_running_spring() {
                     canvas.zoom_by(1.2, spring, window, cx);
                 }
                 assert!((canvas.engine().viewport_destination().zoom - 1.728).abs() < 1e-5);
-                assert!(canvas.tick_scheduled.get());
+                assert!(canvas.tick_scheduled.is_scheduled());
                 assert_eq!(canvas.viewport().zoom, 1.0);
                 assert!(!canvas.can_navigate_back());
                 (anchor, world)
@@ -142,7 +144,7 @@ fn in_place_settings_preserve_the_camera_destination_and_native_drag() {
         });
     });
     ui.refresh().unwrap();
-    assert!(ui.read(|cx| canvas.read(cx).tick_scheduled.get()));
+    assert!(ui.read(|cx| canvas.read(cx).tick_scheduled.is_scheduled()));
     let before = ui.read(|cx| canvas.read(cx).viewport());
     next_tick(&mut ui);
     assert!(ui.read(|cx| canvas.read(cx).viewport().pan.x < before.pan.x));
@@ -173,14 +175,14 @@ fn async_layout_operations_schedule_the_first_tick_in_the_call() {
         canvas.update(cx, |canvas, cx| {
             assert!(canvas.animate_layout_from_rect_snapshot(&before, window, cx));
             assert!(canvas.is_layout_animating());
-            assert!(canvas.tick_scheduled.get());
+            assert!(canvas.tick_scheduled.is_scheduled());
         });
     });
     settle(&mut ui, &canvas);
     ui.update(|window, cx| {
         canvas.update(cx, |canvas, cx| {
             canvas.spawn_layout_from(parent, [child], window, cx);
-            assert!(canvas.tick_scheduled.get());
+            assert!(canvas.tick_scheduled.is_scheduled());
             assert_eq!(
                 canvas.engine().presented_pos(child),
                 Some(CanvasPoint::new(100., 100.))
@@ -197,7 +199,7 @@ fn async_layout_operations_schedule_the_first_tick_in_the_call() {
                 window,
                 cx
             ));
-            assert!(!canvas.tick_scheduled.get());
+            assert!(!canvas.tick_scheduled.is_scheduled());
             assert!(canvas.set_view_collapsed_with_animation(
                 parent,
                 Some(false),
@@ -206,7 +208,7 @@ fn async_layout_operations_schedule_the_first_tick_in_the_call() {
                 cx
             ));
             assert!(canvas.is_layout_animating());
-            assert!(canvas.tick_scheduled.get());
+            assert!(canvas.tick_scheduled.is_scheduled());
         });
     });
     settle(&mut ui, &canvas);
@@ -330,7 +332,7 @@ fn window_peek_releases_pointer_capture_and_schedules_camera_motion() {
             assert!(plan.moved);
             assert_eq!(canvas.engine().view().focus_root(), None);
             assert!(canvas.capture_focus.is_none());
-            assert!(canvas.tick_scheduled.get());
+            assert!(canvas.tick_scheduled.is_scheduled());
         });
     });
     assert_eq!(
@@ -342,7 +344,7 @@ fn window_peek_releases_pointer_capture_and_schedules_camera_motion() {
         canvas.update(cx, |canvas, cx| {
             assert!(canvas.end_peek_reveal_in_window(Some(ViewportTransition::SPRING), window, cx));
             assert_eq!(canvas.engine().view().focus_root(), Some(focus));
-            assert!(canvas.tick_scheduled.get());
+            assert!(canvas.tick_scheduled.is_scheduled());
         });
     });
     settle(&mut ui, &canvas);
@@ -443,7 +445,7 @@ fn debug_layers_are_opt_in_and_click_through_and_card_labels_follow_selection() 
             assert_eq!(c.debug_overlay(), DebugOverlayOptions::all());
             assert!(window.painted_quads().len() > initial);
             assert_eq!(c.pick_detail(pos).unwrap().part, part);
-            assert!(!c.tick_scheduled.get());
+            assert!(!c.tick_scheduled.is_scheduled());
             c.set_debug_overlay(DebugOverlayOptions::Off, cx);
             assert!(c.select_node(Some(id), cx));
             assert_eq!(
@@ -509,7 +511,7 @@ fn remote_receipts_schedule_motion_and_deleted_cards_only_paint_vector_shells() 
         true,
     );
     assert!(moved.needs_visual_frame && moved.needs_tick);
-    assert!(ui.read(|cx| canvas.read(cx).tick_scheduled.get()));
+    assert!(ui.read(|cx| canvas.read(cx).tick_scheduled.is_scheduled()));
     settle(&mut ui, &canvas);
     ui.refresh().unwrap();
     let deleted = remote(
@@ -559,7 +561,7 @@ fn remote_receipts_schedule_motion_and_deleted_cards_only_paint_vector_shells() 
     assert!(shells.borrow().is_none());
     ui.read(|cx| {
         let c = canvas.read(cx);
-        assert!(!c.engine().needs_visual_frame() && !c.tick_scheduled.get());
+        assert!(!c.engine().needs_visual_frame() && !c.tick_scheduled.is_scheduled());
         assert_eq!(c.diagnostics().total_nodes, 1);
     });
 }
@@ -655,7 +657,7 @@ fn select_all_paints_dual_focus_rings_on_every_mounted_card() {
 fn blank_and_missing_titles_use_node_ids_and_include_displayed_state() {
     let mut graph = Graph::new();
     let mut locked = card(220., 200.).with_muted(true);
-    locked.draggable = Some(false);
+    locked.locked = true;
     let id = graph.add_node(locked);
     let plain = graph.add_node(card(380., 200.));
     let (mut ui, canvas) = wave23::mount_custom(

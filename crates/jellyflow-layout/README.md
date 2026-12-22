@@ -11,7 +11,9 @@ geometry that callers can turn into a batch of graph edits.
 | `Dagre` | `dagre` |
 | `Force` | `force` |
 
-## v0.16.0 layout integration
+## v0.17.0 pane layouts
+
+Capture `LayoutGeometry::from_view` for the pane being solved. Pass its engine to `layout_stamped` or `route_edges_stamped` and check `is_fresh_for` against that pane before using a delayed result. Use `ViewLayoutPatch::apply_to` to keep shared document positions intact.
 
 Reuse `LayoutScratch` for repeated solves. Internal hash collections speed up lookup during placement. Keep solver corridors in `LayoutResult::to_derived_edge_routes` and install them with `CanvasEngine::set_derived_edge_routes`. The engine handles motion, live edge culling, side-anchor fan-out and crossing gaps. For selection commands, use the core arrangement planners and `GraphStore::group_into_container`.
 
@@ -59,8 +61,8 @@ Use `LayoutRequest::timeline` with `TimelineOptions::default().with_items(...)` 
 align each card's leading edge to a shared axis. Linear placement scales time
 differences, while compressed placement sizes each column to its widest card.
 Overlapping intervals share a lane on separate tracks. Undated cards follow
-the dated range in relative order. Prefer `LayoutResult::timeline_bands()` to
-borrow lane rectangles. Read `LayoutResult::timeline` for dated ticks and the
+the dated range in relative order. Use `result.timeline_bands().unwrap_or_default()` to
+borrow lane rectangles with an empty fallback for other layouts. Read `LayoutResult::timeline` for dated ticks and the
 optional start of the undated region. The dense output includes empty lanes
 and supports up to 65,536 lanes (indices 0 through 65,535). Larger requests
 return `LayoutError::InvalidOptions`. If canvas rounding collapses card

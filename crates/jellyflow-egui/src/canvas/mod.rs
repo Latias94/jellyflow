@@ -1,8 +1,10 @@
 mod a11y;
 mod camera;
 mod cards;
+mod commands;
 mod frame;
 mod overlays;
+mod settings;
 
 use std::{cell::RefCell, time::Duration};
 
@@ -44,6 +46,21 @@ pub struct ExternalDrop {
     pub canvas_pos: CanvasPoint,
 }
 
+impl ExternalDrop {
+    pub fn new(
+        payload: ExternalDragPayload,
+        preview: DropPreview,
+        release_pos: CanvasPoint,
+    ) -> Self {
+        Self {
+            payload,
+            preview,
+            intent: preview.intent,
+            canvas_pos: preview.intent.canvas_position(release_pos),
+        }
+    }
+}
+
 /// Result emitted by [`FlowCanvasState::show`] for one immediate-mode frame.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -52,6 +69,10 @@ pub struct FlowCanvasResponse {
     pub response: Response,
     pub events: Vec<CanvasEvent>,
     pub changed: bool,
+    /// Applied local commands in commit order, including commands issued between frames.
+    pub committed_receipts: Vec<jellyflow::ChangeReceipt>,
+    /// Canonical changes from both sizing and visible passes.
+    pub measurement_delta: jellyflow::MeasurementDelta,
     /// External clipboard content for the host to insert at the requested position.
     pub paste_request: Option<jellyflow::PasteRequest>,
     /// Native image data, in the order of requests with has_image set.
@@ -171,12 +192,9 @@ impl FlowCanvasResponse {
                 preview,
                 external_payload_id: Some(id),
                 ..
-            } if id == &payload.id => Some(ExternalDrop {
-                payload: payload.clone(),
-                preview: *preview,
-                intent: preview.intent,
-                canvas_pos: preview.intent.canvas_position(*release_pos),
-            }),
+            } if id == &payload.id => {
+                Some(ExternalDrop::new(payload.clone(), *preview, *release_pos))
+            }
             _ => None,
         })
     }
@@ -186,8 +204,12 @@ impl FlowCanvasResponse {
 pub struct FlowCanvasState {
     pub engine: CanvasEngine,
     pub appearance: CanvasAppearance,
+    /// System preference, combined with the independent host motion setting.
     pub reduce_motion: bool,
     input: NativeInput,
+    id_salt: Option<Id>,
+    formatter: std::rc::Rc<dyn jellyflow::CanvasA11yFormatter>,
+    pending_receipts: Vec<(DocumentKey, jellyflow::ChangeReceipt)>,
     pending_motion_events: Vec<(Option<DocumentKey>, CanvasEvent)>,
     last_rendered: Option<RenderedFrame>,
     last_viewport_rect: Option<Rect>,
@@ -234,6 +256,9 @@ impl FlowCanvasState {
             appearance: CanvasAppearance::default(),
             reduce_motion: false,
             input: NativeInput::default(),
+            id_salt: None,
+            formatter: std::rc::Rc::new(jellyflow::DefaultCanvasA11yFormatter),
+            pending_receipts: Vec::new(),
             pending_motion_events: Vec::new(),
             last_rendered: None,
             last_viewport_rect: None,
@@ -258,13 +283,44 @@ impl FlowCanvasState {
         self
     }
 
-    fn with_profile(mut self, profile: CanvasProfile) -> Self {
-        if *self.engine.profile() != profile {
-            let effects = self.engine.set_profile(profile);
-            self.queue_events(effects.events);
-            self.input.reset_after_gesture_cancel();
-        }
+    #[must_use]
+    pub fn with_profile(mut self, profile: CanvasProfile) -> Self {
+        self.set_profile(profile);
         self
+    }
+
+    pub fn set_profile(&mut self, profile: CanvasProfile) {
+        if *self.engine.profile() != profile {
+            self.mutate_engine(|state| {
+                let effects = state.engine.set_profile(profile);
+                state.queue_effects(effects);
+                state.input.reset_after_gesture_cancel();
+            });
+        }
+    }
+
+    /// Use a unique salt per pane to keep canvas and child widget IDs stable.
+    #[must_use]
+    pub fn with_id_salt(mut self, salt: impl std::hash::Hash) -> Self {
+        self.id_salt = Some(Id::unique(("jellyflow-canvas", egui::util::hash(salt))));
+        self
+    }
+
+    #[must_use]
+    pub fn with_a11y_formatter(
+        mut self,
+        formatter: std::rc::Rc<dyn jellyflow::CanvasA11yFormatter>,
+    ) -> Self {
+        self.set_a11y_formatter(formatter);
+        self
+    }
+
+    pub fn set_a11y_formatter(
+        &mut self,
+        formatter: std::rc::Rc<dyn jellyflow::CanvasA11yFormatter>,
+    ) {
+        self.formatter = formatter;
+        self.wake_focused_canvas();
     }
 
     #[must_use]
@@ -324,11 +380,11 @@ impl FlowCanvasState {
 
     /// Override one node's presentation tier, or pass `None` to follow the viewport again.
     pub fn set_node_lod_override(&mut self, node: NodeId, lod: Option<NodeLod>) -> bool {
-        self.engine.set_node_lod_override(node, lod)
+        self.mutate_engine(|state| state.engine.set_node_lod_override(node, lod))
     }
 
     pub fn clear_node_lod_overrides(&mut self) {
-        self.engine.clear_node_lod_overrides();
+        self.mutate_engine(|state| state.engine.clear_node_lod_overrides());
     }
 
     /// After syncing the document, set a view-local hull or remove it with `None`.
@@ -337,7 +393,7 @@ impl FlowCanvasState {
         node: NodeId,
         options: Option<jellyflow::HullOptions>,
     ) -> bool {
-        self.engine.set_container_hull(node, options)
+        self.mutate_engine(|state| state.engine.set_container_hull(node, options))
     }
 
     /// Whether this canvas owns the current egui label selection.
@@ -347,12 +403,13 @@ impl FlowCanvasState {
     }
 
     pub fn set_tool_mode(&mut self, mode: ToolMode) {
-        if self.tool_mode() != mode {
-            let effects = self.engine.set_tool_mode(mode);
-            self.queue_events(effects.events);
-            self.input.reset_after_gesture_cancel();
-        }
-        self.drain_engine_events();
+        self.mutate_engine(|state| {
+            if state.tool_mode() != mode {
+                let effects = state.engine.set_tool_mode(mode);
+                state.queue_effects(effects);
+                state.input.reset_after_gesture_cancel();
+            }
+        });
     }
 
     #[must_use]
@@ -361,7 +418,7 @@ impl FlowCanvasState {
     }
 
     pub fn set_emphasis_mode(&mut self, mode: EmphasisMode) -> bool {
-        self.programmatic_change(|state| state.engine.set_emphasis_mode(mode))
+        self.mutate_engine(|state| state.engine.set_emphasis_mode(mode))
     }
 
     #[must_use]
@@ -390,18 +447,47 @@ impl FlowCanvasState {
     }
 
     pub fn end_edit(&mut self, ctx: &egui::Context) {
-        self.set_editing_node(None);
-        self.input.end_edit(ctx);
-        self.request_focus(ctx);
+        self.end_edit_with_policy(ctx, jellyflow::EndEditFocusPolicy::RestoreIfOwned);
+    }
+
+    /// End the current edit. Only the owning editor may reset viewport IME state.
+    /// Use RestoreIfOwned for asynchronous completion and Preserve for inspector handoff.
+    pub fn end_edit_with_policy(
+        &mut self,
+        ctx: &egui::Context,
+        policy: jellyflow::EndEditFocusPolicy,
+    ) {
+        if self.editing_node().is_none() {
+            return;
+        }
+        let owned = self.input.owns_editor_focus(ctx);
+        self.mutate_engine(|state| {
+            let effects = state
+                .engine
+                .end_edit(jellyflow::EditEndReason::Host, policy, owned);
+            state.input.end_edit(ctx, owned);
+            if effects.focus == jellyflow::FocusEffect::RequestCanvas {
+                state.request_focus(ctx);
+            }
+            state.queue_effects(effects);
+        });
     }
 
     /// Sets the node whose editor the host is mounting, or clears edit mode when it closes.
     pub fn set_editing_node(&mut self, node: Option<NodeId>) {
+        if node != self.editing_node() {
+            self.input.edit_owner = None;
+            if node.is_some()
+                && let Some(target) = &self.repaint_target
+                && self.has_focus(&target.ctx)
+            {
+                self.input.edit_owner = self.canvas_id.map(|id| (target.viewport, id));
+            }
+        }
         if node.is_some() {
             self.input.cancel_pending_paste();
         }
-        self.engine.set_editing_node(node);
-        self.drain_engine_events();
+        self.mutate_engine(|state| state.engine.set_editing_node(node));
     }
 
     /// Gives a host text editor ownership of keyboard and clipboard input.
@@ -409,9 +495,10 @@ impl FlowCanvasState {
         if active {
             self.input.cancel_pending_paste();
         }
-        let effects = self.engine.set_external_text_editing(active);
-        self.queue_events(effects.events);
-        self.drain_engine_events();
+        self.mutate_engine(|state| {
+            let effects = state.engine.set_external_text_editing(active);
+            state.queue_effects(effects);
+        });
     }
 
     #[must_use]
@@ -443,14 +530,12 @@ impl FlowCanvasState {
 
     /// Change motion defaults without resetting the document or selection.
     pub fn set_motion_profile(&mut self, motion: jellyflow::MotionProfile) {
-        self.sync_reduce_motion();
-        if self.engine.profile().motion == motion {
-            return;
-        }
-        let was_visual = self.engine.needs_visual_frame();
-        let effects = self.engine.set_motion_profile_with_effects(motion);
-        self.queue_camera_effects(effects);
-        self.wake_for_motion(was_visual, true);
+        self.mutate_engine(|state| {
+            if state.engine.profile().motion != motion {
+                let effects = state.engine.set_motion_profile_with_effects(motion);
+                state.queue_effects(effects);
+            }
+        });
     }
 
     /// Reconcile a remote change and return its effects to the host.
@@ -509,14 +594,15 @@ impl FlowCanvasState {
 
     /// Replace the interaction profile and rebuild transient geometry on the next frame.
     pub fn reset_profile_preserving_view(&mut self, profile: CanvasProfile) {
-        self.input.reset_after_gesture_cancel();
-        self.engine.reset_profile_preserving_view(profile);
-        self.engine
-            .set_viewport_settle_delay_secs(self.settle_delay.as_secs_f32());
-        self.viewport_settle_deadline = None;
-        self.queued_settle = None;
-        self.drain_engine_events();
-        self.sync_reduce_motion();
+        self.mutate_engine(|state| {
+            state.input.reset_after_gesture_cancel();
+            state.engine.reset_profile_preserving_view(profile);
+            state
+                .engine
+                .set_viewport_settle_delay_secs(state.settle_delay.as_secs_f32());
+            state.viewport_settle_deadline = None;
+            state.queued_settle = None;
+        });
     }
 
     fn queue_events(&mut self, events: Vec<CanvasEvent>) {
@@ -611,15 +697,12 @@ impl FlowCanvasState {
 
     /// Updates the safe area in place and wakes the focused canvas if auto-pan starts.
     pub fn set_safe_insets(&mut self, insets: ViewInsets) {
-        let was_ticking = self.engine.needs_tick();
-        if self.engine.set_safe_insets(insets) && !was_ticking && self.engine.needs_tick() {
-            self.wake_focused_canvas();
-        }
+        self.mutate_engine(|state| state.engine.set_safe_insets(insets));
     }
 
     fn wake_for_motion(&mut self, was_visual: bool, redraw: bool) {
         let started = !was_visual && self.engine.needs_visual_frame();
-        if started {
+        if started && self.engine.captured_button().is_none() {
             self.input.clear_timebase();
         }
         if started || redraw {
@@ -642,7 +725,7 @@ impl FlowCanvasState {
     }
 
     pub fn set_input_bindings(&mut self, bindings: InputBindings) -> bool {
-        self.engine.set_input_bindings(bindings)
+        self.mutate_engine(|state| state.engine.set_input_bindings(bindings))
     }
 
     pub fn set_input_preset(&mut self, preset: InputPreset) -> bool {
@@ -650,24 +733,24 @@ impl FlowCanvasState {
     }
 
     pub fn set_context_menu_enabled(&mut self, enabled: bool) -> bool {
-        self.engine.set_context_menu_enabled(enabled)
+        self.mutate_engine(|state| state.engine.set_context_menu_enabled(enabled))
     }
 
     pub fn set_grid_snap(&mut self, snap: Option<CanvasSize>) -> bool {
-        self.engine.set_grid_snap(snap)
+        self.mutate_engine(|state| state.engine.set_grid_snap(snap))
     }
 
     pub fn set_alignment_snap(&mut self, tolerance_px: Option<f32>) -> bool {
-        self.engine.set_alignment_snap(tolerance_px)
+        self.mutate_engine(|state| state.engine.set_alignment_snap(tolerance_px))
     }
 
     pub fn set_show_bend_handles(&mut self, show: bool) -> bool {
-        self.engine.set_show_bend_handles(show)
+        self.mutate_engine(|state| state.engine.set_show_bend_handles(show))
     }
 
     /// Sets bounds for host-painted world content in the currently synced document.
     pub fn set_extra_content_bounds(&mut self, bounds: Option<CanvasRect>) -> bool {
-        self.engine.set_extra_content_bounds(bounds)
+        self.mutate_engine(|state| state.engine.set_extra_content_bounds(bounds))
     }
 
     #[must_use]
@@ -677,7 +760,7 @@ impl FlowCanvasState {
 
     /// Reserves canvas-local HUD rectangles for host input.
     pub fn set_occluders(&mut self, rects: Vec<ViewRect>) {
-        self.engine.set_occluders(rects);
+        self.mutate_engine(|state| state.engine.set_occluders(rects));
     }
 
     pub fn occluders(&self) -> &[ViewRect] {
@@ -700,7 +783,7 @@ impl FlowCanvasState {
         collapsed: Option<bool>,
         animate: bool,
     ) -> bool {
-        self.programmatic_change(|state| {
+        self.mutate_document(source, |state| {
             state
                 .engine
                 .set_view_collapsed_with_animation(source, node, collapsed, animate)
@@ -712,7 +795,9 @@ impl FlowCanvasState {
         source: &S,
         node: NodeId,
     ) -> bool {
-        self.programmatic_change(|state| state.engine.toggle_view_collapsed(source, node))
+        self.mutate_document(source, |state| {
+            state.engine.toggle_view_collapsed(source, node)
+        })
     }
 
     pub fn set_view_container_collapsed_with_animation<S: GraphSource + ?Sized>(
@@ -722,7 +807,7 @@ impl FlowCanvasState {
         collapsed: Option<bool>,
         animate: bool,
     ) -> bool {
-        self.programmatic_change(|state| {
+        self.mutate_document(source, |state| {
             state
                 .engine
                 .set_view_container_collapsed_with_animation(source, container, collapsed, animate)
@@ -735,8 +820,7 @@ impl FlowCanvasState {
         container: NodeId,
         animate: bool,
     ) -> bool {
-        self.programmatic_change(|state| {
-            state.engine.sync(source);
+        self.mutate_document(source, |state| {
             let collapsed = state.engine.view().is_container_collapsed(container);
             let can_toggle = collapsed
                 || source.node(container).is_some_and(|node| node.is_container)
@@ -756,11 +840,13 @@ impl FlowCanvasState {
         source: &S,
         hidden: impl IntoIterator<Item = NodeId>,
     ) -> bool {
-        self.engine.set_view_hidden_nodes(source, hidden)
+        self.mutate_document(source, |state| {
+            state.engine.set_view_hidden_nodes(source, hidden)
+        })
     }
 
     pub fn clear_view_hidden_nodes<S: GraphSource + ?Sized>(&mut self, source: &S) -> bool {
-        self.engine.clear_view_hidden_nodes(source)
+        self.mutate_document(source, |state| state.engine.clear_view_hidden_nodes(source))
     }
 
     /// Overrides the folded header size for one container in this view.
@@ -771,8 +857,11 @@ impl FlowCanvasState {
         container: NodeId,
         size: Option<jellyflow::CanvasSize>,
     ) -> bool {
-        self.engine
-            .set_collapsed_container_size(source, container, size)
+        self.mutate_document(source, |state| {
+            state
+                .engine
+                .set_collapsed_container_size(source, container, size)
+        })
     }
 
     pub fn set_derived_edge_routes<S: GraphSource + ?Sized>(
@@ -780,11 +869,15 @@ impl FlowCanvasState {
         source: &S,
         routes: impl IntoIterator<Item = DerivedEdgeRoute>,
     ) -> bool {
-        self.engine.set_derived_edge_routes(source, routes)
+        self.mutate_document(source, |state| {
+            state.engine.set_derived_edge_routes(source, routes)
+        })
     }
 
     pub fn clear_derived_edge_routes<S: GraphSource + ?Sized>(&mut self, source: &S) -> bool {
-        self.engine.clear_derived_edge_routes(source)
+        self.mutate_document(source, |state| {
+            state.engine.clear_derived_edge_routes(source)
+        })
     }
 
     pub fn set_focus_root<S: GraphSource + ?Sized>(
@@ -792,90 +885,12 @@ impl FlowCanvasState {
         source: &S,
         root: Option<NodeId>,
     ) -> bool {
-        let changed = self.engine.set_focus_root(source, root);
+        let changed =
+            self.mutate_document(source, |state| state.engine.set_focus_root(source, root));
         if changed {
             self.input.reset_after_gesture_cancel();
         }
         changed
-    }
-
-    pub fn select_node<S: GraphSource + ?Sized>(&mut self, source: &S, node: Option<NodeId>) {
-        self.engine.sync(source);
-        let was_visual = self.engine.needs_visual_frame();
-        let before = self.engine.view().selection().clone();
-        self.engine.select_node(source, node);
-        let _ = self.queue_selection_change(before, was_visual);
-    }
-
-    pub fn select_nodes<S: GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-        nodes: impl IntoIterator<Item = NodeId>,
-    ) -> bool {
-        self.engine.sync(source);
-        let was_visual = self.engine.needs_visual_frame();
-        let before = self.engine.view().selection().clone();
-        let mut selection = jellyflow::Selection::default();
-        selection.nodes.extend(
-            nodes
-                .into_iter()
-                .filter(|&node| self.engine.view().is_node_effectively_visible(node)),
-        );
-        self.engine.set_selection(source, selection);
-        self.queue_selection_change(before, was_visual)
-    }
-
-    pub fn clear_selection<S: GraphSource + ?Sized>(&mut self, source: &S) -> bool {
-        self.select_nodes(source, [])
-    }
-
-    fn queue_selection_change(&mut self, before: jellyflow::Selection, was_visual: bool) -> bool {
-        self.wake_for_motion(was_visual, false);
-        let selection = self.engine.view().selection().clone();
-        if before == selection {
-            return false;
-        }
-        self.queue_events(vec![CanvasEvent::SelectionChanged {
-            selection,
-            origin: jellyflow::ChangeOrigin::Programmatic,
-        }]);
-        true
-    }
-
-    pub fn undo<T: GraphCommandTarget + ?Sized>(&mut self, target: &mut T) -> bool {
-        self.dispatch_history(target, false)
-    }
-
-    pub fn redo<T: GraphCommandTarget + ?Sized>(&mut self, target: &mut T) -> bool {
-        self.dispatch_history(target, true)
-    }
-
-    fn dispatch_history<T: GraphCommandTarget + ?Sized>(
-        &mut self,
-        target: &mut T,
-        redo: bool,
-    ) -> bool {
-        if self.is_text_editing() {
-            return false;
-        }
-        self.programmatic_change(|state| {
-            let mut context = jellyflow::InputContext::default();
-            context.has_keyboard_focus = true;
-            let sample = jellyflow::KeySample::new(
-                jellyflow::LogicalKey::Char('z'),
-                jellyflow::ModifiersState::new(redo, false, false, false, true),
-            );
-            let effects =
-                state
-                    .engine
-                    .dispatch(target, jellyflow::CanvasInput::Key(sample), context);
-            let changed = matches!(
-                effects.apply_outcome,
-                Some(jellyflow::ApplyOutcome::Applied(_))
-            );
-            state.queue_camera_effects(effects);
-            changed
-        })
     }
 
     /// IDs mounted on the last frame, including overscan.
@@ -884,7 +899,7 @@ impl FlowCanvasState {
     }
 
     pub fn set_branch_layout_mode(&mut self, mode: jellyflow::BranchLayoutMode) {
-        self.programmatic_change(|state| state.engine.set_branch_layout_mode(mode));
+        self.mutate_engine(|state| state.engine.set_branch_layout_mode(mode));
     }
 
     /// Synchronizes the document and reduced motion before a custom engine update.
@@ -893,10 +908,7 @@ impl FlowCanvasState {
         source: &S,
         update: impl FnOnce(&mut CanvasEngine, &S) -> R,
     ) -> R {
-        self.programmatic_change(|state| {
-            state.engine.sync(source);
-            update(&mut state.engine, source)
-        })
+        self.mutate_document(source, |state| update(&mut state.engine, source))
     }
 
     /// Runs a host layout edit and animates from the live pre-edit rectangles.
@@ -905,7 +917,7 @@ impl FlowCanvasState {
         target: &mut T,
         update: impl FnOnce(&mut T) -> R,
     ) -> R {
-        self.programmatic_change(|state| {
+        self.mutate_engine(|state| {
             state.engine.sync(target);
             let before = state.engine.capture_layout_rect_snapshot(target);
             let result = update(target);
@@ -934,7 +946,9 @@ impl FlowCanvasState {
         before: &B,
         source: &S,
     ) -> bool {
-        self.programmatic_change(|state| state.engine.animate_layout_from(before, source))
+        self.mutate_document(source, |state| {
+            state.engine.animate_layout_from(before, source)
+        })
     }
 
     pub fn animate_layout_from_rect_snapshot<S: GraphSource + ?Sized>(
@@ -942,7 +956,7 @@ impl FlowCanvasState {
         before: &LayoutSnapshot,
         source: &S,
     ) -> bool {
-        self.programmatic_change(|state| {
+        self.mutate_document(source, |state| {
             state
                 .engine
                 .animate_layout_from_rect_snapshot(before, source)
@@ -955,11 +969,23 @@ impl FlowCanvasState {
         anchor_node: NodeId,
         revealed: impl IntoIterator<Item = NodeId>,
     ) {
-        self.programmatic_change(|state| {
+        self.mutate_document(source, |state| {
             state
                 .engine
                 .spawn_layout_from(source, anchor_node, revealed)
         });
+    }
+
+    /// Render with a stable identity independent of sibling widget allocation order.
+    pub fn show_with_id<'a, T: GraphCommandTarget + ?Sized + 'a>(
+        &mut self,
+        ui: &mut Ui,
+        salt: impl std::hash::Hash,
+        target: &mut T,
+        callbacks: &mut impl CanvasCallbacks<'a, T>,
+    ) -> FlowCanvasResponse {
+        let id = Id::unique(("jellyflow-canvas", egui::util::hash(salt)));
+        self.show_inner(ui, Some(id), target, callbacks)
     }
 
     /// Advances input and renders the canvas. Card renderers may be called in a sizing pass for
@@ -970,9 +996,19 @@ impl FlowCanvasState {
         target: &mut T,
         callbacks: &mut impl CanvasCallbacks<'a, T>,
     ) -> FlowCanvasResponse {
+        self.show_inner(ui, self.id_salt, target, callbacks)
+    }
+
+    fn show_inner<'a, T: GraphCommandTarget + ?Sized + 'a>(
+        &mut self,
+        ui: &mut Ui,
+        id: Option<Id>,
+        target: &mut T,
+        callbacks: &mut impl CanvasCallbacks<'a, T>,
+    ) -> FlowCanvasResponse {
         self.drain_engine_events();
         let (callbacks, minimap_overlay) = callbacks.parts();
-        let mut response = self.show_frame(ui, target, callbacks, minimap_overlay);
+        let mut response = self.show_frame(ui, id, target, callbacks, minimap_overlay);
         response.events.extend(self.engine.drain_pending_events());
         self.repaint_target = Some(RepaintTarget {
             ctx: ui.ctx().clone(),

@@ -1586,6 +1586,23 @@ fn obstacle_edits_draw_orthogonal_leads_from_measured_ports_and_ignore_folded_ca
     let request = request.with_geometry(LayoutGeometry::from_view(&store, &view));
     let routed = route_edges(&store, &request).unwrap();
     assert_eq!(routed.routes.len(), 2);
+    let mut pane = view.clone();
+    let delta = CanvasPoint::new(540., 260.);
+    pane.set_view_layout_overrides(
+        a,
+        [a, b, blocker].map(|id| (id, view.view_resting_pos(id).unwrap() + delta)),
+    );
+    let local = request
+        .clone()
+        .with_geometry(LayoutGeometry::from_view(&store, &pane));
+    let translated = route_edges(&store, &local).unwrap();
+    for (before, after) in routed.routes.iter().zip(&translated.routes) {
+        assert_eq!(after.points.first(), Some(&(before.points[0] + delta)));
+        assert_eq!(
+            after.points.last(),
+            Some(&(*before.points.last().unwrap() + delta))
+        );
+    }
     let proxy = routed
         .routes
         .iter()

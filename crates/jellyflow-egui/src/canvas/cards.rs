@@ -2,6 +2,9 @@ use super::*;
 
 pub(super) struct CardRenderer<'a> {
     pub(super) engine: &'a CanvasEngine,
+    pub(super) lock_simplified: bool,
+    pub(super) accessibility: &'a a11y::Accessibility<'a>,
+    pub(super) editor: &'a std::cell::Cell<Option<Id>>,
     pub(super) presentation: &'a InteractionPresentation,
     pub(super) projection: Projection,
     pub(super) is_viewport_moving: bool,
@@ -23,10 +26,7 @@ impl CardRenderer<'_> {
         let sizing_pass = widgets.is_none();
         let projection = self.projection;
         let origin = projection.screen(item.screen_top_left);
-        let init_size = vec2(
-            item.screen_size.width.max(1.0),
-            item.screen_size.height.max(1.0),
-        );
+        let init_size = vec2(item.screen_size.width, item.screen_size.height);
         let node_rect = Rect::from_min_size(origin, init_size);
         let zoom = projection.viewport.zoom.max(0.001);
         let compatibility = |port| self.engine.port_compatibility(source, port);
@@ -53,6 +53,9 @@ impl CardRenderer<'_> {
             is_dragged: self.presentation.dragging_nodes.contains(&item.id),
             is_drag_root: self.presentation.drag_roots.contains(&item.id),
             is_viewport_moving: self.is_viewport_moving,
+            is_camera_active: self.engine.is_camera_active(),
+            is_viewport_settling: self.engine.is_viewport_settling(),
+            formatter: self.accessibility.formatter,
             is_zooming: self.motion_kind == jellyflow::ViewportMotionKind::Zooming,
             is_panning: self.motion_kind == jellyflow::ViewportMotionKind::Panning,
             settled_zoom: self.settled_zoom,
@@ -79,47 +82,62 @@ impl CardRenderer<'_> {
             compatibility: &compatibility,
         };
         let canonical = item.accepts_canonical_measurement();
+        let locked = self.lock_simplified && item.lod != NodeLod::Full;
         let extent = |axis, known: f32, available: f32| {
-            if matches!(axis, AxisSize::Fixed { .. }) || !canonical {
-                known
-            } else {
-                available.max(known)
+            if locked {
+                return (known, known);
+            }
+            if !canonical {
+                return (0., known);
+            }
+            match axis {
+                AxisSize::Fixed { .. } => (known, known),
+                AxisSize::Range { min, max } => {
+                    let min = min.unwrap_or_default().max(0.) * zoom;
+                    let max = max.map_or(available.max(known), |limit| limit * zoom);
+                    (min, max.max(min))
+                }
+                _ => (0., available.max(known)),
             }
         };
-        let child_rect = Rect::from_min_size(
-            origin,
-            vec2(
-                extent(item.sizing.width, init_size.x, projection.rect.width()),
-                extent(item.sizing.height, init_size.y, projection.rect.height()),
-            ),
-        );
+        let (min_w, max_w) = extent(item.sizing.width, init_size.x, projection.rect.width());
+        let (min_h, max_h) = extent(item.sizing.height, init_size.y, projection.rect.height());
         let mut builder = UiBuilder::new()
-            .id_salt(self.canvas_id.with(("node", item.id, sizing_pass)))
-            .max_rect(child_rect);
+            .scope_id(self.canvas_id.with(("node", item.id, sizing_pass)))
+            .max_rect(Rect::from_min_size(origin, vec2(max_w, max_h)));
         if sizing_pass {
             builder = builder.sizing_pass().invisible();
         }
         let mut clip_rect = projection.rect.intersect(ui.clip_rect());
-        if item.container_collapsed || item.zoom_measurement_frozen {
-            // Egui's layout bounds are a hint. Keep overflowing native content inside collapsed headers
-            // and frozen zoom-pass cards (matching GPUI's overflow_hidden wrapper).
+        if locked || item.container_collapsed || item.zoom_measurement_frozen {
+            // Layout bounds are a hint. Clip native overflow to the displayed card.
             clip_rect = clip_rect.intersect(node_rect);
         }
         let mut child_ui = ui.new_child(builder);
+        child_ui.set_min_size(vec2(min_w, min_h));
         let spacing = child_ui.spacing_mut();
         spacing.item_spacing *= zoom;
         spacing.button_padding *= zoom;
         spacing.interact_size *= zoom;
         spacing.indent *= zoom;
         child_ui.set_clip_rect(clip_rect);
+        let track_edit = ctx.editing && !sizing_pass;
+        let before = track_edit.then(|| ui.memory(|m| m.focused())).flatten();
         (callbacks.node)(&mut child_ui, source, &mut ctx);
+        if track_edit
+            && let Some(id) = ui.memory(|m| m.focused())
+            && (Some(id) != before || ctx.widgets.owns(id))
+        {
+            self.editor.set(Some(id));
+        }
         let used = child_ui.min_rect();
         let child_id = child_ui.unique_id();
         drop(child_ui);
 
         if let Some(widgets) = widgets {
             widgets.extend_clipped(ctx.widgets, clip_rect);
-            a11y::describe_card(ui, child_id, item, ctx.accessible_label);
+            self.accessibility
+                .describe_card(ui, child_id, item, ctx.accessible_label, source);
         }
         if !canonical {
             return None;

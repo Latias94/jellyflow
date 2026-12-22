@@ -200,14 +200,7 @@ fn empty_toolbar_history_suspends_without_saving_on_blur() {
         let mut studio = Studio::new();
         let before = studio.scene.store.graph().clone();
         studio.render(vec![], true);
-        assert!(
-            studio
-                .scene
-                .canvas
-                .engine
-                .pending_viewport_settle_wake()
-                .is_some()
-        );
+        assert!(studio.scene.canvas.is_viewport_settling());
         studio.scene.start_rename(ROOT);
         assert_eq!(studio.scene.canvas.editing_node(), Some(ROOT));
         studio.render(vec![], true);

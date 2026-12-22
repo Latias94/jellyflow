@@ -2,11 +2,7 @@
 
 Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial knowledge workspaces, mindmaps, swimlane timelines, compound DAGs, and typed-port node-graph editors**. One headless document and interaction engine powers native official `gpui 0.3`, `gpui-kit 1.0`, `egui 0.38` (desktop & WebAssembly), or custom renderers.
 
-This guide is the authoritative integration reference: it explains **what belongs in the library vs. your host application**, shows exact copy-paste integration patterns for `jellyflow-egui` and `jellyflow-gpui` / `jellyflow-gpui-kit`, and documents the invariants that keep canvases fluid, zero-lag, and free of subtle visual or frame-timing bugs.
-
----
-
-For v0.16, start with the [motion, editing, remote sync and diagnostics recipes](#v016-host-recipes).
+Start with the [v0.17 host recipes](#v017-host-recipes) for controlled storage, split panes, camera controls and localization. See [ADR-0008](adr/0008-v017-production-host-seams.md) for the ownership decisions and the [frame loop](#motion-and-the-last-frame) for scheduling.
 
 ## 1. Crate Map & Library vs. Host Ownership
 
@@ -249,11 +245,11 @@ Keep `profile.drop.orientation` synchronized with your active layout mode (call 
 - **Custom pointer tools (`ToolMode::Custom`):**
   Switch to `ToolMode::Custom` for freehand ink, laser pointers, or custom lasso tools: wheel zoom, trackpad pan, pinch, Space-pan, middle-drag, minimap, and overlays continue working natively while primary-button presses emit `CanvasEvent::CustomPointer(CustomPointerEvent)` (`Down`, `Move`, `Up`, `Cancel`) in canvas coordinates with guaranteed single terminal cancellation.
 - **External text-editing fence, shortcut delegation & modal queries:**
-  Call `canvas.set_external_text_editing(true)` in egui or `canvas.set_external_text_editing(true, cx)` in GPUI whenever an inline card editor, edge-label input, or sidebar search box holds text focus so Delete/Backspace/Escape/arrow keys/Cmd+Z never leak into canvas mutations while camera scroll/zoom stays responsive. When the host owns global Undo/Redo/Copy/Cut/Paste routing, set `profile.bindings.host_shortcut_policy = HostShortcutPolicy::EmitEvent` so the engine emits `CanvasEvent::ShortcutRequested(HostShortcut)` instead of mutating directly. Poll `engine.has_active_modal_state()` before letting global `Esc` close sidebars or dialogs, and translate native key events via public `key_sample_from_event` (`egui`) / `key_sample_from_keystroke` (GPUI).
+  Call `canvas.set_external_text_editing(true)` in egui or `canvas.set_external_text_editing(true, cx)` in GPUI whenever an inline card editor, edge-label input, or sidebar search box holds text focus so Delete/Backspace/Escape/arrow keys/Cmd+Z never leak into canvas mutations while camera scroll/zoom stays responsive. When the host owns global Undo/Redo/Copy/Cut/Paste/Duplicate routing, set `profile.bindings.host_shortcut_policy = HostShortcutPolicy::EmitEvent` so the engine emits `CanvasEvent::ShortcutRequested(HostShortcut)` instead of mutating directly. Poll `engine.has_active_modal_state()` before letting global `Esc` close sidebars or dialogs, and translate native key events via public `key_sample_from_event` (`egui`) / `key_sample_from_keystroke` (GPUI).
 - **Safe-area Popovers, owner resolution, dual-tier search emphasis & telemetry:**
   Position floating inspectors and context menus inside `safe_insets` without clipping using `place_popover_in_safe_area` (core) or `place_popover_for_node` / `place_popover_at_point` / `clamp_overlay_pos` on both adapters (auto-flips across the primary axis when overflowing and clamps the cross axis). Map any `HitTarget` or `ContextMenuRequest` back to its owning card via `.owner_node(&store)`. Highlight search results with both a current primary match and secondary matches via `EmphasisMode::custom_with_primary(highlighted, [], Some(primary))` (`NodeEmphasis::Primary`). Read per-frame `FrameStats` (`mounted_nodes`, `visible_edges`, `routed_edges`, `lod`) from `FramePlan::stats`, `FlowCanvasResponse::stats`, or `FlowCanvas::frame_stats()`.
 - **2D Comparison Matrix / 2×2 Quadrant & One-Source Multi-View switching:**
-  Use `LayoutRequest::matrix(MatrixOptions::comparison(rows, cols))` or `LayoutRequest::quadrant(items)` and read `LayoutResult::matrix` (`MatrixGeometry::{bounds, row_dividers, col_dividers, cell_at_point, nearest_cell}`) to render headers, grid hairlines, and drag-drop cell reassignment. To project any `LayoutResult` (Tree, Timeline, Matrix, Force) onto a single document *without* overwriting manual whiteboard coordinates, sync the engine first (`engine.sync(&store)`), pick an existing synced node ID as `anchor`, call `engine.set_view_layout_overrides(anchor, result.try_to_view_positions(&store)?.into_iter().collect(), true)`, and restore manual positions anytime with `engine.clear_view_layout_overrides(None, true)`. Prefer `try_to_view_positions` / `try_into_changes` on untrusted or extreme coordinates so collapsed-member translation overflow returns `Err(LayoutError::InvalidGeometry)`.
+  Use `LayoutRequest::matrix(MatrixOptions::comparison(rows, cols))` or `LayoutRequest::quadrant(items)` and read `LayoutResult::matrix` (`MatrixGeometry::{bounds, row_dividers, col_dividers, cell_at_point, nearest_cell}`) to render headers, grid hairlines, and drag-drop cell reassignment. To project any `LayoutResult` (Tree, Timeline, Matrix, Force) onto a single document *without* overwriting manual whiteboard coordinates, sync the engine first (`engine.sync(&store)`), pick an existing synced node ID as `anchor`, call `engine.set_view_layout_overrides(anchor, result.try_to_view_positions(&store)?, true)`, and restore manual positions anytime with `engine.clear_view_layout_overrides(None, true)`. Prefer `try_to_view_positions` / `try_into_changes` on untrusted or extreme coordinates so collapsed-member translation overflow returns `Err(LayoutError::InvalidGeometry)`.
 - **Headless SVG export (`export_svg` / `export_svg_with`):**
   Call `jellyflow::export_svg(&store, engine.view(), &SvgExportOptions::default())` (or `SvgExportOptions::dark()`, `with_scope(SvgExportScope::{AllVisible, Selection, CanvasRect, Viewport})`, and `export_svg_with` with `SvgExportCallbacks` for `SvgNodeOverride`, `SvgEdgeStyle`, `backdrop_svg`, and `foreground_svg`) on native or `wasm32`. Custom node SVG bodies replace the default `<text>` label unless you opt back in via `SvgNodeOverride::with_default_label(...)` or `with_custom_node_labels(true)`, and edge labels reuse core `resolve_edge_label_rects` de-overlap and knockout.
 - **Non-destructive setters & async-host animation wrappers:**
@@ -357,7 +353,10 @@ canvas.sync_host_mutations(ui.ctx(), &store, "Sync host canvas mutations");
 - **`gpui-kit 1.0`:** Depend on `jellyflow-gpui-kit` (`gpui-pre` default for official `gpui 0.3`, or `--no-default-features --features gpui-fast` for `gpui-fast 0.1.23`). Adds `NodeRenderContext::selectable_text`, `CanvasTheme::for_appearance(ThemeAppearance)`, and automatic text-selection arbitration with `Root`.
 
 ```rust,ignore
-use jellyflow::{DropCommitOutcome, DropIntent, EdgeAnchor, GraphChange};
+use jellyflow::{
+    ApplyOutcome, DropCommitOutcome, DropIntent, EdgeAnchor, GraphChange,
+    SpliceExpectation, verify_splice_commit,
+};
 use jellyflow_gpui_kit::FlowCanvas; // or `jellyflow_gpui::FlowCanvas`
 
 // Workflow / Shader Graph presets enable `EdgeDropMode::Splice` out of the box.
@@ -376,7 +375,12 @@ let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
                 out_anchor: EdgeAnchor::default(),
                 allow_replace_existing: false,
             });
-            return DropCommitOutcome::from_apply(target.apply_change_batch(&batch), true);
+            let expected = SpliceExpectation::from_batch(target, &batch, edge);
+            let outcome = target.apply_change_batch(&batch);
+            let completed = matches!((&outcome, expected),
+                (ApplyOutcome::Applied(receipt), Some(expected))
+                    if verify_splice_commit(target, receipt, &expected));
+            return DropCommitOutcome::from_apply(outcome, completed);
         }
         DropCommitOutcome::Unhandled
     });
@@ -417,7 +421,223 @@ let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
 
 ---
 
-## v0.16 host recipes
+## v0.17 host recipes
+
+The [executable v0.17 recipes](../crates/jellyflow/tests/core_contracts/best_practices_v017.rs) and black-box external-host contract suites ([core](../crates/jellyflow/tests/core_contracts/v017_blackbox_host.rs), [layout](../crates/jellyflow-layout/tests/blackbox_v017.rs), [mindmap](../crates/jellyflow-mindmap/tests/blackbox_v017.rs), [GPUI](../crates/jellyflow-gpui/src/shared/canvas/tests/blackbox_v017.rs), [egui](../crates/jellyflow-egui/tests/adapter_smoke/blackbox_v017.rs)) compile and run against the public crate boundary without `GraphStore` or a direct `rustc-hash` dependency.
+
+### Implement a controlled store
+
+Keep your SQLite or CRDT model authoritative. Expose a synchronous `GraphSource` over a consistent snapshot. Return a stable `source_id()` and supply a fresh value from `instance_id()` for each loading. All panes editing that loading share the same `DocumentKey`. Publish `GraphRevisions` for topology, geometry and content. For a flat port table, implement `for_each_port` including disconnected ports. Advertise `index_capabilities().node_ports` only with an efficient `for_each_node_port`. Consumers call `visit_node_ports` in either case.
+
+Capture `ChangeBatch::new(changes).with_stamp(DocumentStamp::of(source))` when planning. Use `with_geometry_stamp` or `with_content_stamp` for additional inputs the planner read. At commit, `validate` checks the editing policy and revision guards. For authorized remote updates, `validate_preconditions` checks identity and revisions independently of local edit permissions.
+
+The following wrapper adapts a versioned backend. Implement `Records` on your source. Its `write` method must recheck the guards in the transaction, insert any pending nodes, apply the batch and publish the new snapshot atomically. Return `Ok(None)` for a no-op and roll back on error. This example uses string payloads for new mindmap nodes.
+
+```rust
+use jellyflow::{
+    ApplyOutcome, ChangeBatch, ChangeReceipt, CommitError, ContentDelta, DocumentKey,
+    GraphCommandTarget, GraphDelta, GraphRevisions, GraphSource, Node, UndoOutcome,
+    delegate_graph_source,
+};
+use jellyflow_mindmap::{MindmapCommitTarget, MindmapPlan};
+
+type Changes = (GraphRevisions, GraphDelta, ContentDelta);
+trait Records: GraphSource {
+    fn write(&mut self, batch: &ChangeBatch, new_nodes: Vec<Node<String>>)
+        -> Result<Option<Changes>, CommitError>;
+    fn replay(&mut self, undo: bool) -> UndoOutcome;
+}
+
+struct Document<R>(R);
+delegate_graph_source!(impl<R: Records> for Document<R> => |doc| &doc.0;);
+
+impl<R: Records> Document<R> {
+    fn commit(&mut self, batch: &ChangeBatch, nodes: Vec<Node<String>>) -> ApplyOutcome {
+        if let Err(error) = batch.validate(self) {
+            return ApplyOutcome::Rejected(error);
+        }
+        let key: DocumentKey = self.document_key();
+        let Some(base) = self.revisions() else {
+            return ApplyOutcome::Rejected(CommitError::Validation("Missing revisions".into()));
+        };
+        match self.0.write(batch, nodes) {
+            Ok(Some((after, delta, content))) => ApplyOutcome::Applied(
+                ChangeReceipt::from_transition(key, base, after, delta)
+                    .with_content_delta(content),
+            ),
+            Ok(None) => ApplyOutcome::Noop,
+            Err(error) => ApplyOutcome::Rejected(error),
+        }
+    }
+}
+
+impl<R: Records> GraphCommandTarget for Document<R> {
+    fn apply_change_batch(&mut self, batch: &ChangeBatch) -> ApplyOutcome {
+        self.commit(batch, Vec::new())
+    }
+    fn undo_outcome(&mut self) -> UndoOutcome { self.0.replay(true) }
+    fn redo_outcome(&mut self) -> UndoOutcome { self.0.replay(false) }
+}
+
+impl<R: Records> MindmapCommitTarget for Document<R> {
+    fn commit_mindmap_plan(&mut self, plan: &MindmapPlan) -> ApplyOutcome {
+        let nodes = plan.create_nodes.iter().map(|p| p.into_node(String::new())).collect();
+        self.commit(&plan.into_stamped_batch(), nodes)
+    }
+}
+```
+
+- **Payloads and history.** Populate `ContentDelta::nodes`, `edges` and `port_nodes` with the affected IDs. The last list holds node IDs. Use `with_full_resync(true)` if precise changes are unavailable. Return `UndoOutcome::Applied` with the replay receipt or `UndoOutcome::Empty` when exhausted. Include `skipped_conflicted` in either case and handle `CanvasEvent::UndoConflict` even after a successful replay.
+- **Clipboard.** Add clipboard methods to the `GraphCommandTarget` implementation when enabling these commands. Override `cut_selection` to stage a `GraphFragment`, validate and delete all selected nodes, then publish the fragment only on success. The default implementation copies first. Return `PasteOutcome::Committed { receipt, nodes, edges }` from paste or duplication when existing records also change. List the inserted nodes and edges for `ClipboardPasted`. The engine selects the inserted nodes. Include all changes in the receipt. Return `PasteOutcome::Unhandled` to allow native fallback.
+- **Drops.** Call `try_plan_external_mindmap_drop(source, view, request, policy, scratch, external)`. Pass a returned plan to `apply_mindmap_plan_to(target, &plan)`. Propagate errors and delegate only on `Ok(None)`. The simpler `plan_external_mindmap_drop` maps errors to `None` too.
+- **Notifications.** In GPUI, observe `FlowCanvasEvent::DocumentCommitted { document, receipt, origin }` before source refresh. In egui, drain `FlowCanvasResponse::committed_receipts` in order, including commands issued between frames. Deliver each matching transition to sibling engines with `sync_remote_receipt` or its animated variant while the source reflects that revision. If the source has advanced past the chain, synchronize current state. Process `MeasurementDelta` separately for pane-local reflow.
+
+### Share a document across panes
+
+Keep the following egui states for the lifetime of the split. Pass the same target to each pane in turn. Use a stable salt even when sibling controls appear or disappear.
+
+```rust
+use jellyflow::TabNavigationPolicy;
+use jellyflow_egui::FlowCanvasState;
+
+fn split() -> [FlowCanvasState; 2] {
+    ["board", "outline"].map(|pane| {
+        let mut state = FlowCanvasState::default().with_id_salt(pane);
+        state.set_tab_navigation_policy(TabNavigationPolicy::ExitAtBoundary);
+        state
+    })
+}
+```
+
+`CycleNodes` keeps Tab inside the canvas. `ExitAtBoundary` lets it leave at the ends. `Host` delegates traversal. If a delayed edit completes while another input owns composition, call `state.end_edit_with_policy(ctx, EndEditFocusPolicy::Preserve)` in egui or `canvas.end_edit_with_policy(EndEditFocusPolicy::Preserve, window, cx)` in GPUI. Use `RestoreIfOwned` for conditional focus restoration. Call `cache.sync_document(source.document_key())` before reusing a GPUI `NodeViewCache` after a reload.
+
+Use `CanvasEngine::undo`, `cut_selection`, `paste_graph_clipboard` and `duplicate_selection` for explicit commands. With `HostShortcutPolicy::EmitEvent`, route each `ShortcutRequested` once. GPUI's `paste_clipboard` and `duplicate_selection` also honor this policy, so dispatch the delegated action directly to the engine or store. Share graph clipboard data by document. egui tracks native copy generations internally and GPUI compares native fingerprints across panes.
+
+For a local solve, synchronize the pane before capturing geometry. Keep a separate job ID per pane when requests can overtake one another. A document stamp alone cannot distinguish two panes or two solver configurations.
+
+```rust
+use jellyflow::{CanvasEngine, GraphSource};
+use jellyflow_layout::{
+    LayoutError, LayoutGeometry, LayoutRequest, StampedLayoutResult, ViewLayoutPatch,
+    layout_stamped,
+};
+
+fn solve<S: GraphSource + ?Sized>(
+    source: &S, pane: &mut CanvasEngine, request: LayoutRequest,
+) -> Result<StampedLayoutResult, LayoutError> {
+    pane.sync(source);
+    let geometry = LayoutGeometry::from_view(source, pane.view());
+    layout_stamped(source, &request.with_geometry(geometry), Some(pane))
+}
+
+fn install<S: GraphSource + ?Sized>(
+    source: &S, pane: &mut CanvasEngine, solved: &StampedLayoutResult,
+) -> Result<bool, LayoutError> {
+    if !solved.is_fresh_for(source, Some(pane)) {
+        return Ok(false);
+    }
+    let patch: ViewLayoutPatch = solved.result.to_view_layout_patch(source)?;
+    patch.apply_to(pane, source, true);
+    Ok(true)
+}
+```
+
+For worker execution, capture `DocumentStamp::of(source)` and `pane.view().revisions().geometry` alongside an immutable source snapshot and the request. Wrap the returned solve with `StampedLayoutResult::new(result, stamp, Some(generation))` using those original values. Recompute on `Ok(false)`. Track any extra content dependencies yourself. Use `try_into_batch(source)` for a persistent change after the pane check. For routing alone, `StampedEdgeRouteResult::try_install_routes` validates and installs the routes together.
+
+### Tune motion and frame a narrow mindmap
+
+Apply the host preference through `set_host_reduce_motion_with_effects`. Keep `set_reduce_motion_with_effects` for the system setting. Clearing `host_reduce_motion` leaves `system_reduce_motion` intact. Use `is_motion_disabled()` for custom animated paint. To ignore small releases while keeping a long glide, raise the launch speed and keep the stop speed low. Both are in logical pixels per second.
+
+```rust
+use jellyflow::{
+    CanvasEffects, CanvasEngine, FocusOptions, GraphSource, NodeId, PanInertia,
+    ViewportAnchor, ViewportTransition,
+};
+
+fn configure(engine: &mut CanvasEngine, reduce: bool) -> CanvasEffects {
+    let mut motion = engine.profile().motion;
+    motion.pan_inertia = Some(PanInertia::default().with_launch_speed(240.0).with_stop_speed(12.0));
+    let mut effects = engine.set_motion_profile_with_effects(motion);
+    effects.merge(engine.set_host_reduce_motion_with_effects(reduce));
+    effects
+}
+
+fn frame_branch<S: GraphSource + ?Sized>(
+    engine: &mut CanvasEngine, source: &S, root: NodeId, show_children: bool,
+) -> CanvasEffects {
+    let transition = Some(ViewportTransition::SPRING);
+    if show_children {
+        return engine.fit_subtree(source, root, Some(1), None, transition);
+    }
+    let options = FocusOptions::default()
+        .with_viewport_anchor(ViewportAnchor::new(0.25, 0.5))
+        .with_select(true)
+        .with_transition(transition);
+    engine.focus_node_with(source, root, options)
+}
+```
+
+Set the current viewport size and safe insets before framing. The example fits the root and visible children or puts the selected root one quarter across the safe area. Set `CameraSettings::default_focus_min_zoom` for a profile-wide floor or `FocusOptions::with_min_zoom` for one request. With both unset, focus keeps the current zoom within camera limits. For a preview, plan `RevealTarget::BranchSubtree { root, max_depth: Some(1) }`.
+
+- Check `is_camera_active()` for movement and `is_viewport_settling()` for a pending wake after movement stops. A divider resize alone leaves `viewport_motion_kind()` idle. Use `is_layout_transition_active()` and `is_drag_preview_animating()` to distinguish reflow from a provisional drop.
+- Honor `needs_visual_frame()` and the [settle timer](#motion-and-the-last-frame) independently. GPUI suspends hidden-window callbacks and resumes on visibility changes. Use `settle_animations()` before a stable capture and `cancel_active_gesture()` when abandoning a drag. Process capture changes, events and the final redraw from the returned effects.
+- Use `set_view_collapsed_to_depth` to limit branch detail, `expand_all_view_folds` to open branches and containers, and `clear_view_fold_overrides` to restore authored folds. Use `select_subtree` for descendants or `select_container_members` for nested members. Both respect visibility and selection permissions. Use `select_all` for every selectable node in the view.
+
+### Localize AccessKit, CJK cards and SVG
+
+Both adapters accept an `Rc<dyn CanvasA11yFormatter>` through `with_a11y_formatter`. Override the messages your host localizes. This egui example supplies a minimap announcement and two static drop captions. Replace the English strings with catalog entries for the active locale.
+
+```rust
+use jellyflow::{AxisSize, CanvasA11yFormatter, MiniMapA11ySummary, NodeSizing};
+use jellyflow_egui::{CanvasAppearance, DropPreviewLabels, FlowCanvasState};
+use std::rc::Rc;
+
+struct Labels;
+impl CanvasA11yFormatter for Labels {
+    fn minimap_label(&self, s: MiniMapA11ySummary) -> String {
+        format!("Overview, {} nodes, {:.0}% zoom", s.total_nodes, s.zoom * 100.0)
+    }
+}
+
+fn reading_pane() -> (FlowCanvasState, NodeSizing) {
+    let appearance = CanvasAppearance::default()
+        .with_lock_simplified_lod_size(true)
+        .with_drop_preview_labels(DropPreviewLabels { child: "Add child", detach: "Detach" });
+    let state = FlowCanvasState::default()
+        .with_appearance(appearance)
+        .with_a11y_formatter(Rc::new(Labels));
+    let mut sizing = NodeSizing::auto();
+    sizing.width = AxisSize::range(Some(180.0), Some(320.0));
+    (state, sizing)
+}
+```
+
+Apply `node.with_sizing(sizing)` to full-detail cards and install fonts covering the document languages. egui wraps CJK text within `AxisSize::Range` before measuring automatic height. Keep `CanvasAppearance::lock_simplified_lod_size` enabled for compact and overview cards. Call `skip_port_measurement()` when a placeholder omits ports so the last complete measurement survives.
+
+The visible minimap exposes a named `Role::Group`. GPUI exposes `minimap_focus_handle()` for keyboard focus. For accessible lock labels use the stored `node.locked` value. Read `can_drag` and `can_resize` separately for available actions.
+
+Use `export_svg_with_fonts` in egui or `export_svg_in_window` in GPUI for native metrics. For headless export, supply an `SvgTextMeasurer` that returns the width of one line in canvas units. Use the same font and fallback families as the card renderer.
+
+```rust
+use jellyflow::{
+    CanvasView, GraphSource, SvgExportCallbacks, SvgExportOptions, SvgTextDirection,
+    SvgTextMeasurer, export_svg_with,
+};
+
+fn snapshot<S: GraphSource + ?Sized>(
+    source: &S, view: &CanvasView, measure: &SvgTextMeasurer<'_>,
+) -> String {
+    let options = SvgExportOptions::default()
+        .with_lang("ja")
+        .with_direction(SvgTextDirection::Auto);
+    let callbacks = SvgExportCallbacks::new().with_measure_text(measure);
+    export_svg_with(source, view, &options, &callbacks)
+}
+```
+
+<a id="v016-host-recipes"></a>
+
+## Frame scheduling, editing and remote synchronization
 
 The [executable recipes](../crates/jellyflow/tests/core_contracts/best_practices_v016.rs) use the crate-root imports shown below and the default unit payloads. Run `cargo nextest run -p jellyflow --all-features --locked --test core_contracts best_practices_v016`. The adapters already drive their engines. Their [egui contracts](../crates/jellyflow-egui/tests/adapter_smoke/wave2b.rs) and [GPUI contracts](../crates/jellyflow-gpui/src/shared/canvas/tests.rs) exercise accessibility, remote sync and click-through overlays. Use the scheduling code below when you own the event loop.
 
@@ -429,7 +649,7 @@ The [executable recipes](../crates/jellyflow/tests/core_contracts/best_practices
 | `spatial_hypertext()`, `workflow()` or `shader_graph()` | `Snappy` | Keep frequent edits responsive |
 | Any profile with `with_motion_preset(MotionPreset::Instant)` | `Instant` | Immediate presentation or deterministic capture |
 
-For v0.15 migrations, keep constraints, zoom range, fit padding and safe insets on `CameraSettings`. Move inertia to `profile.motion.pan_inertia` and replace the old smoothing duration with `profile.motion.wheel_zoom_smoothing`, an `Option<ViewportTransition>`. Start with `MotionProfile::snappy()` or `MotionProfile::fluid()`, customize the channels, then call `CanvasEngine::set_motion_profile_with_effects`. Forward its events and redraw so an instant profile can finish an in-flight camera move. Forward OS preference changes through `set_reduce_motion_with_effects` and process the returned redraw. Enabling reduced motion snaps active motion and clears fades together. `effective_motion()` returns the instant projection until the preference clears.
+Keep constraints, zoom range, fit padding and safe insets on `CameraSettings`. Configure inertia with `profile.motion.pan_inertia` and wheel smoothing with `profile.motion.wheel_zoom_smoothing`, an `Option<ViewportTransition>`. Start with `MotionProfile::snappy()` or `MotionProfile::fluid()`, customize the channels, then call `CanvasEngine::set_motion_profile_with_effects`. Forward its events and redraw so an instant profile can finish an in-flight camera move. Forward OS preference changes through `set_reduce_motion_with_effects` and process the returned redraw. Enabling reduced motion snaps active motion and clears fades together. `effective_motion()` returns the instant projection until the preference clears.
 
 1. After dispatch, honor `redraw` even on the last frame. Request another animation callback while `needs_visual_frame()` is true. `needs_tick()` covers camera, layout, preview and drag auto-pan only. Hover and exit fades can still need time after it goes false.
 2. On a callback, advance once using elapsed seconds, apply the effects, then mount, measure and finish the frame. Positive finite steps are capped at 50 ms. The sample uses the default input context for headless ticks.
@@ -484,7 +704,7 @@ All three scene policies default to off. Enable them independently.
 
 Choose `ArrowKeyMode::BranchOrSpatial` for tree navigation with spatial fallback on cards outside the branch hierarchy, `SpatialOnly` for a geometric search, or `NudgeSelection` for editing with plain arrows. Spatial search favors short facing-edge gaps inside a 60° cone, then tries the forward half-plane. Shift+Arrow nudges quickly. Alt+Up and Alt+Down invoke `CanvasKeyAction::NavigateUpstream` and `NavigateDownstream`. Use `[` and `]` for `CycleLineagePeer` in reverse and forward order. `auto_reveal_keyboard_selection` brings the destination into view. Show the focus ring when `engine.keyboard_focus_visible()` is true.
 
-For WCAG AAA semantic colors, choose the adapter's `CanvasTheme::high_contrast_light()` or `CanvasTheme::high_contrast_dark()` and pass the palette to `CanvasAppearance::with_theme`. Verify custom card text against its actual background. In GPUI use `node_renderer_mut` and call `ctx.set_accessible_label(title)` on each mount. Use `format_node_item_a11y_label` for mounted items. Blank titles fall back to `Node {id}` and the label includes fold, selection, muted and locked state. Use `format_selection_announcement_for` to count structural and authored edges together. Announce selection changes once per event. Supply localized equivalents where needed.
+For WCAG AAA semantic colors, choose the adapter's `CanvasTheme::high_contrast_light()` or `CanvasTheme::high_contrast_dark()` and pass the palette to `CanvasAppearance::with_theme`. Verify custom card text against its actual background. In GPUI use `node_renderer_mut` and call `ctx.set_accessible_label(title)` on each mount. Use `format_node_item_a11y_label` for mounted items. Blank titles fall back to `Node {id}` and the label includes fold, selection, muted and locked state. Use `format_selection_announcement_for` to count structural and authored edges together. Announce selection changes once per event. Customize announcements with [`CanvasA11yFormatter`](#localize-accesskit-cjk-cards-and-svg).
 
 ### Arrange a selection and group it
 

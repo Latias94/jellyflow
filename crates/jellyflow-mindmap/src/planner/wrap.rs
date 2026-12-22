@@ -13,7 +13,7 @@ use jellyflow_layout::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-impl Editor<'_, '_> {
+impl<S: GraphSource + ?Sized> Editor<'_, '_, S> {
     pub(super) fn wrap(
         &mut self,
         targets: &[NodeId],
@@ -87,8 +87,8 @@ impl Editor<'_, '_> {
 // Never move an independent card to make room. If recentering an old tree
 // would hit one, keep the entire old tree at its authored positions and solve
 // only the wrapper. This also keeps its existing routes and offsets intact.
-pub(super) fn solve_at_selection(
-    source: &mut Draft<'_>,
+pub(super) fn solve_at_selection<S: GraphSource + ?Sized>(
+    source: &mut Draft<'_, S>,
     policy: &MindmapPolicy,
     geometry: &LayoutGeometry,
     roots: &[NodeId],
@@ -115,7 +115,7 @@ pub(super) fn solve_at_selection(
     }
     let mut sizes = document_sizes(geometry);
     sizes.node_sizes.insert(parent.id, parent.size_hint);
-    let mut place = |source: &Draft<'_>, roots: &[NodeId]| {
+    let mut place = |source: &Draft<'_, S>, roots: &[NodeId]| {
         solve(
             source,
             policy,
@@ -207,8 +207,8 @@ pub(super) fn overlaps(a: CanvasRect, b: CanvasRect) -> bool {
     a.left() < b.right() && b.left() < a.right() && a.top() < b.bottom() && b.top() < a.bottom()
 }
 
-fn tree_bounds(
-    source: &Draft<'_>,
+fn tree_bounds<S: GraphSource + ?Sized>(
+    source: &Draft<'_, S>,
     tree: &FxHashSet<NodeId>,
     result: &LayoutResult,
     geometry: &LayoutGeometry,
@@ -225,8 +225,8 @@ fn tree_bounds(
     bounds.ok_or(StoreError::InvalidGeometry.into())
 }
 
-fn placed_rect(
-    source: &Draft<'_>,
+fn placed_rect<S: GraphSource + ?Sized>(
+    source: &Draft<'_, S>,
     placement: &LayoutNodePosition,
     result: &LayoutResult,
     geometry: &LayoutGeometry,

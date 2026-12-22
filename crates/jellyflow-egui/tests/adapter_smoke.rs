@@ -1,3 +1,6 @@
+#[path = "adapter_smoke/blackbox_v017.rs"]
+mod blackbox_v017;
+
 #[path = "adapter_smoke/camera.rs"]
 mod camera;
 
@@ -45,3 +48,6 @@ mod support;
 
 #[path = "adapter_smoke/wave2b.rs"]
 mod wave2b;
+
+#[path = "adapter_smoke/wave3.rs"]
+mod wave3;

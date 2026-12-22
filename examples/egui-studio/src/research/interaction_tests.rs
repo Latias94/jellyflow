@@ -606,7 +606,7 @@ fn shortcut(key: Key, modifiers: Modifiers) -> Event {
 }
 
 #[test]
-fn graph_clipboard_replaces_external_text_in_research() {
+fn graph_clipboard_preserves_external_text_in_research() {
     for cut in [false, true] {
         let mut f = Fixture::new(ExtractionTree);
         let d = &mut f.scene.diagrams[ExtractionTree as usize];

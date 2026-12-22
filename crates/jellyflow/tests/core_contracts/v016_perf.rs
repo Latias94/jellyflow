@@ -137,6 +137,8 @@ fn phase_a_reuse_refreshes_zoom_frozen_when_first_canonical_measurement_matches_
         mount,
         [NodeMeasurement::new(id, size, PortMeasurement::Unreported)],
     );
+    assert_eq!(frame.measurement_delta.nodes, [id]);
+    assert!(frame.measurement_delta.ports.is_empty());
     assert!(!frame.geometry_measured);
     let item = frame.foreground_nodes.iter().find(|n| n.id == id).unwrap();
     assert!(item.zoom_measurement_frozen && !item.accepts_canonical_measurement());
@@ -532,6 +534,8 @@ fn debug_layers_use_published_hits_and_collect_all_handle_types() {
         unreachable!()
     };
     let scene = engine.build_debug_overlay_scene(&graph, &f, layers, [panel()]);
+    assert_eq!(scene.diagnostics, Some(engine.diagnostics()));
+    assert_eq!(scene.frame_stats, Some(f.stats));
     assert_eq!(scene.spatial_bounds.len(), 3);
     assert!(
         scene
@@ -648,10 +652,7 @@ fn shared_bends_follow_displayed_positions_relative_to_resting_overrides() {
     );
     let mut view = CanvasView::new();
     view.sync_graph(&g);
-    view.set_view_layout_overrides(
-        a,
-        [(a, p(60., 40.)), (b, p(460., 40.))].into_iter().collect(),
-    );
+    view.set_view_layout_overrides(a, [(a, p(60., 40.)), (b, p(460., 40.))]);
     for dragging in [false, true] {
         let mut live = InteractionPresentation::default();
         if dragging {
@@ -685,11 +686,7 @@ fn measurement_reindexes_stationary_fan_peers_before_computing_live_slots() {
     e.set_scene_settings(scene);
     let mount = e.begin_frame(&g, SIZE);
     e.finish_frame(&g, mount, []);
-    e.set_view_layout_overrides(
-        hub,
-        [(b, CanvasPoint::new(500., 250.))].into_iter().collect(),
-        true,
-    );
+    e.set_view_layout_overrides(hub, [(b, CanvasPoint::new(500., 250.))], true);
     let mount = e.begin_frame(&g, SIZE);
     let first = e.finish_frame(
         &g,
@@ -717,4 +714,259 @@ fn measurement_reindexes_stationary_fan_peers_before_computing_live_slots() {
     assert_ne!(initial[0].1, initial[1].1);
     let mount = e.begin_frame(&g, SIZE);
     assert_eq!(initial, slots(&e.finish_frame(&g, mount, []), &e));
+}
+
+#[test]
+fn canonical_deltas_distinguish_sizes_and_ports_and_reject_stale_reports() {
+    let mut g: Graph = Graph::new();
+    let id = g.add_node(Node::new("card", CanvasPoint::default(), ()));
+    let pid = g.add_port(Port::new(id, "out", PortDirection::Out));
+    let mut e = CanvasEngine::default();
+    let size = CanvasSize::new(160., 84.);
+    let report = |y| {
+        PortMeasurement::Measured(vec![MeasuredPort {
+            id: pid,
+            side: HandlePosition::Right,
+            rect_in_node: CanvasRect::new(CanvasPoint::new(150., y), CanvasSize::new(10., 8.)),
+        }])
+    };
+    let measure = |e: &mut CanvasEngine, ports| {
+        let m = e.begin_frame(&g, SIZE);
+        e.finish_frame(&g, m, [NodeMeasurement::new(id, size, ports)])
+            .measurement_delta
+    };
+    let delta = measure(&mut e, report(10.));
+    assert_eq!(delta.nodes, [id]);
+    assert_eq!(delta.ports, [id]);
+    assert!(measure(&mut e, report(10.1)).is_empty());
+    assert!(measure(&mut e, PortMeasurement::Unreported).is_empty());
+    let ports = measure(&mut e, report(13.));
+    assert_eq!(ports.ports, [id]);
+    assert!(ports.nodes.is_empty());
+    assert_eq!(measure(&mut e, PortMeasurement::Empty), ports);
+    assert!(measure(&mut e, PortMeasurement::Empty).is_empty());
+    measure(&mut e, report(12.));
+    let mount = e.begin_frame(&g, SIZE);
+    e.invalidate_measurements([id, id]);
+    assert!(e.view().node_size(id).is_none() && e.view().port_geometry(pid).is_none());
+    assert!(
+        e.finish_frame(&g, mount, [NodeMeasurement::new(id, size, report(10.))])
+            .measurement_delta
+            .is_empty()
+    );
+    assert_eq!(measure(&mut e, report(12.)), delta);
+    e.invalidate_all_measurements();
+    assert!(e.view().measured_node_sizes().is_empty());
+    assert_eq!(e.diagnostics().measured_ports, 0);
+}
+
+#[test]
+fn releasing_one_fixed_axis_remounts_offscreen_without_exporting_fallbacks() {
+    for width in [true, false] {
+        let mut g: Graph = Graph::new();
+        let mut n = Node::new("auto", CanvasPoint::new(3000., 200.), ());
+        n.sizing = if width {
+            NodeSizing::fixed_width(100.)
+        } else {
+            NodeSizing::fixed_height(80.)
+        };
+        let id = g.add_node(n);
+        let mut profile = CanvasProfile::default();
+        profile.scene.include_unmeasured_offscreen = true;
+        let mut e = CanvasEngine::new(profile);
+        let mount = e.begin_frame(&g, SIZE);
+        let size = CanvasSize::new(100., 80.);
+        e.finish_frame(
+            &g,
+            mount,
+            [NodeMeasurement::new(id, size, PortMeasurement::Unreported)],
+        );
+        assert_eq!(e.view().node_size(id), Some(size));
+        assert!(e.begin_frame(&g, SIZE).measure_only_nodes.is_empty());
+        g.nodes.get_mut(&id).unwrap().sizing = NodeSizing::default();
+        let mount = e.begin_frame(&g, SIZE);
+        assert_eq!(mount.measure_only_nodes[0].id, id);
+        assert!(
+            e.view().node_size(id).is_none() && !e.view().measured_node_sizes().contains_key(&id)
+        );
+        let rect = e.view().node_rect(&g, id).unwrap();
+        if width {
+            assert_eq!(rect.size.height, 80.);
+        } else {
+            assert_eq!(rect.size.width, 100.);
+        }
+        let f = e.finish_frame(
+            &g,
+            mount,
+            [NodeMeasurement::new(id, size, PortMeasurement::Unreported)],
+        );
+        assert_eq!(f.measurement_delta.nodes, [id]);
+        assert_eq!(e.view().node_size(id), Some(size));
+    }
+}
+
+#[test]
+fn frozen_view_state_compatibility_and_projection_settings_round_trip() {
+    let old: ViewState = serde_json::from_str(
+        r#"{
+        "viewport":{"pan":{"x":5.0,"y":-7.0},"zoom":1.25},
+        "selection":{"nodes":[],"edges":[]},"draw_order":[],
+        "container_fold_overrides":{},"view_hidden_nodes":[],"bookmarks":[]
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(old.emphasis_mode, EmphasisMode::None);
+    assert!(
+        old.node_lod_overrides.is_empty()
+            && old.collapsed_container_sizes.is_empty()
+            && old.container_hulls.is_empty()
+    );
+    let mut g: Graph = Graph::new();
+    let root = g.add_node(card(0., 0.).with_is_container(true));
+    let member = g.add_node(card(60., 50.).with_container(root));
+    let mut e = CanvasEngine::default();
+    e.try_restore_view_state(&g, &old).unwrap();
+    assert_eq!(e.viewport(), old.viewport);
+    let pos = CanvasPoint::new(150., 120.);
+    e.set_view_layout_overrides(root, [(member, pos)], false);
+    assert!(e.set_container_hull(root, Some(HullOptions::new(12., 5.))));
+    e.set_emphasis_mode(EmphasisMode::selection_neighborhood(2));
+    e.set_node_lod_override(member, Some(NodeLod::Compact));
+    e.set_collapsed_container_size(&g, root, Some(CanvasSize::new(77., 33.)));
+    let state = e.save_view_state();
+    let json = serde_json::to_string(&state).unwrap();
+    let saved: ViewState = serde_json::from_str(&json).unwrap();
+    assert_eq!(saved, state);
+    assert_eq!(saved.node_lod_overrides[&member], NodeLod::Compact);
+    assert_eq!(saved.container_hulls[&root], HullOptions::new(12., 5.));
+    e.reset_profile_preserving_view(*e.profile());
+    e.sync(&g);
+    assert_eq!(e.view().view_resting_pos(member), Some(pos));
+    assert!(e.view().container_hull(root).is_some());
+    assert_eq!(e.save_view_state(), saved);
+    let mut fresh = CanvasEngine::default();
+    fresh.restore_view_state(&g, saved.clone());
+    assert_eq!(fresh.save_view_state(), saved);
+    assert!(fresh.view().container_hull(root).is_some());
+    assert!(fresh.view().view_layout_overrides().is_empty());
+    let mut folded = saved.clone();
+    folded.container_fold_overrides.insert(root, true);
+    e.try_restore_view_state(&g, &folded).unwrap();
+    assert!(e.view().view_layout_overrides().is_empty());
+    assert_eq!(
+        e.view().node_rect(&g, root).unwrap().size,
+        CanvasSize::new(77., 33.)
+    );
+}
+
+#[test]
+fn failed_restore_leaves_editor_camera_gesture_and_queued_events_intact() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(10., 10.));
+    let b = g.add_node(card(300., 10.).with_branch_parent(a, 0));
+    let mut s = GraphStore::new(g);
+    let mut e = CanvasEngine::default();
+    e.sync(&s);
+    e.set_tool_mode(ToolMode::Hand);
+    let down = PointerSample::new(
+        ViewPoint::new(600., 410.),
+        PointerButton::Left,
+        ModifiersState::default(),
+        SIZE,
+        1.,
+        1,
+    );
+    e.dispatch(
+        &mut s,
+        CanvasInput::PointerDown(down),
+        InputContext::default(),
+    );
+    e.animate_viewport_to(camera(-250.), ViewportTransition::SPRING);
+    e.set_editing_node(Some(a));
+    let before = e.save_view_state();
+    let mut bad = before.clone();
+    let foreign = GraphId::new();
+    bad.source_id = Some(foreign);
+    let err = e.try_restore_view_state(&s, &bad).unwrap_err();
+    assert_eq!((err.expected, err.actual), (s.source_id(), foreign));
+    assert!(err.to_string().contains(&foreign.to_string()));
+    assert_eq!(e.restore_view_state(&s, bad), CanvasEffects::default());
+    assert_eq!(e.save_view_state(), before);
+    assert_eq!(e.captured_button(), Some(PointerButton::Left));
+    assert_eq!(e.viewport_destination(), camera(-250.));
+    assert_eq!(e.editing_node(), Some(a));
+    assert_eq!(e.drain_pending_events().len(), 1);
+    e.set_view_layout_overrides(a, [(b, CanvasPoint::new(380., 20.))], true);
+    let mut valid = before;
+    valid.focus_root = Some(a);
+    valid.selection.nodes.insert(b);
+    let fx = e.try_restore_view_state(&s, &valid).unwrap();
+    assert!(fx.redraw && !e.has_active_gesture() && !e.is_layout_animating());
+    assert_eq!(fx.capture, PointerCaptureEffect::Release);
+    assert!(fx.events.contains(&CanvasEvent::EditingNodeChanged {
+        previous: Some(a),
+        current: None,
+        reason: EditEndReason::ViewRestored
+    }));
+    assert!(fx.events.contains(&CanvasEvent::SelectionChanged {
+        selection: valid.selection.clone(),
+        origin: ChangeOrigin::Programmatic
+    }));
+    assert!(fx.events.contains(&CanvasEvent::FocusRootChanged {
+        root: Some(a),
+        origin: ChangeOrigin::Programmatic
+    }));
+    assert!(e.view().view_layout_overrides().is_empty());
+    e.set_view_layout_overrides(a, [(b, CanvasPoint::new(380., 20.))], false);
+    valid.fold_overrides.insert(a, true);
+    e.try_restore_view_state(&s, &valid).unwrap();
+    assert!(e.view().view_layout_overrides().is_empty());
+}
+
+#[test]
+fn cold_profile_sync_prunes_removed_roots_and_hulls() {
+    let mut g: Graph = Graph::new();
+    let root = g.add_node(card(10., 10.).with_is_container(true));
+    let a = g.add_node(card(240., 100.));
+    let mut e = CanvasEngine::default();
+    e.sync(&g);
+    e.set_container_hull(root, Some(HullOptions::new(20., 4.)));
+    e.set_view_layout_overrides(root, [(a, CanvasPoint::new(100., 20.))], false);
+    e.reset_profile_preserving_view(*e.profile());
+    g.nodes.remove(&root);
+    e.sync(&g);
+    assert!(e.save_view_state().container_hulls.is_empty());
+    assert!(e.view().view_layout_overrides().is_empty());
+    assert_eq!(e.view().view_resting_pos(a), Some(g.nodes[&a].pos));
+}
+
+#[test]
+fn selective_view_invalidation_preserves_unrelated_geometry() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(Node::new("a", CanvasPoint::default(), ()));
+    let b = g.add_node(Node::new("b", CanvasPoint::new(300., 50.), ()));
+    let mut view = CanvasView::new();
+    view.sync_graph(&g);
+    let size = CanvasSize::new(150., 43.);
+    for id in [a, b] {
+        assert!(view.set_node_geometry(
+            &g,
+            id,
+            CanvasRect::new(CanvasPoint::default(), size),
+            None,
+            MeasurementKind::Canonical
+        ));
+    }
+    view.invalidate_measurements([a, NodeId::new()]);
+    assert_eq!(
+        view.node_rect(&g, a).unwrap().size,
+        view.default_node_size()
+    );
+    assert_eq!(view.node_size(b), Some(size));
+    assert_eq!(view.measured_node_sizes().len(), 1);
+    let revisions = view.revisions();
+    view.invalidate_measurements([a]);
+    assert_eq!(view.revisions(), revisions);
+    view.invalidate_all_measurements();
+    assert!(view.measured_node_sizes().is_empty());
 }
