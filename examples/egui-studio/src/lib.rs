@@ -557,19 +557,20 @@ fn clipboard_round_trip(cut: bool, mut step: impl FnMut(Vec<egui::Event>) -> egu
         physical_key: None,
         repeat: false,
     };
-    let mut os = String::from("external");
+    let os = String::from("external");
     let (shortcut, echo) = if cut {
         (Key::X, Event::Cut)
     } else {
         (Key::C, Event::Copy)
     };
     let output = step(vec![key(shortcut, true), echo, key(shortcut, false)]);
-    for command in output.platform_output.commands {
-        if let OutputCommand::CopyText(text) = command {
-            os = text;
-        }
-    }
-    assert!(!os.is_empty() && os != "external");
+    assert!(
+        !output
+            .platform_output
+            .commands
+            .iter()
+            .any(|command| matches!(command, OutputCommand::CopyText(_)))
+    );
     step(vec![
         key(Key::V, true),
         Event::Paste(os),

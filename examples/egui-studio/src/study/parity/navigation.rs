@@ -201,7 +201,7 @@ fn fitting_avoids_the_minimap_from_the_toolbar_and_keyboard() {
 }
 
 #[test]
-fn graph_clipboard_replaces_external_text_in_clusters() {
+fn graph_clipboard_preserves_external_text_in_clusters() {
     for cut in [false, true] {
         let mut studio = Studio::new();
         studio

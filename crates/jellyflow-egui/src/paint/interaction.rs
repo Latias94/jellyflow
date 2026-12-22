@@ -422,49 +422,105 @@ pub(crate) fn exiting(
     Shape::Vec(shapes)
 }
 
+pub(crate) struct Indicator {
+    representative: jellyflow::NodeId,
+    rect: Rect,
+    clip: Rect,
+    direction: Vec2,
+    selected: bool,
+    count: Option<std::sync::Arc<egui::Galley>>,
+}
+
 pub(crate) fn indicators(
     painter: &Painter,
     projection: Projection,
-    theme: CanvasTheme,
     frame: &FramePlan,
     safe: Rect,
-) {
+    font: FontId,
+    hits: &mut jellyflow::FrameHits,
+) -> Vec<Indicator> {
     let clip = painter.clip_rect().intersect(safe);
     if !clip.is_positive() {
-        return;
+        return Vec::new();
     }
-    let painter = painter.with_clip_rect(clip);
+    let mut pills = Vec::with_capacity(frame.offscreen_indicators.len());
     for item in &frame.offscreen_indicators {
-        let direction = vec2(item.direction.x, item.direction.y);
-        let ink = if item.includes_selected {
+        let count = (item.count > 1).then(|| {
+            painter.layout_no_wrap(item.count.to_string(), font.clone(), Color32::PLACEHOLDER)
+        });
+        let mut bounds = item.screen_rect;
+        if let Some(label) = &count {
+            let original = projection.screen_rect(bounds);
+            let size = original.size().max(label.size() + vec2(30., 6.));
+            if size != original.size() {
+                bounds = projection.local_rect(safe).clamp_child(
+                    projection.local_rect(Rect::from_center_size(original.center(), size)),
+                    2.,
+                );
+            }
+        }
+        let rect = projection.screen_rect(bounds);
+        let visible = rect.intersect(clip);
+        if !visible.is_positive() {
+            continue;
+        }
+        hits.push_offscreen_indicator(item.representative, projection.local_rect(visible));
+        pills.push(Indicator {
+            representative: item.representative,
+            rect,
+            clip,
+            direction: vec2(item.direction.x, item.direction.y),
+            selected: item.includes_selected,
+            count,
+        });
+    }
+    pills
+}
+
+impl Indicator {
+    pub(crate) fn paint(
+        self,
+        ui: &mut egui::Ui,
+        painter: &Painter,
+        canvas: egui::Id,
+        theme: CanvasTheme,
+        hovered: HitTarget,
+    ) {
+        let rect = self.rect;
+        // Reserve native clicks over interactive children underneath the pill.
+        ui.interact(
+            rect.intersect(self.clip),
+            canvas.with(("indicator", self.representative)),
+            egui::Sense::click(),
+        );
+        let painter = painter.with_clip_rect(self.clip);
+        let hot = hovered == HitTarget::OffscreenIndicator(self.representative);
+        let ink = if hot || self.selected {
             theme.accent
         } else {
             theme.text
         };
-        let count = (item.count > 1)
-            .then(|| painter.layout_no_wrap(item.count.to_string(), FontId::monospace(11.), ink));
-        let extra = count.as_ref().map_or(0., |g| g.size().x + 5.);
-        let center = projection.screen(item.screen_pos);
-        let size = vec2(22. + extra, 22.);
-        let rect = projection.screen_rect(projection.local_rect(safe).clamp_child(
-            projection.local_rect(Rect::from_center_size(center, size)),
-            3.,
-        ));
+        let fill = if hot {
+            blend(theme.surface, theme.accent, 0.18)
+        } else {
+            theme.surface
+        };
         painter.rect(
             rect,
-            11,
-            theme.surface,
-            Stroke::new(if item.includes_selected { 2. } else { 1. }, ink),
+            rect.height() * 0.5,
+            fill,
+            Stroke::new(if hot || self.selected { 2. } else { 1. }, ink),
             StrokeKind::Inside,
         );
+        let extra = self.count.as_ref().map_or(0., |g| g.size().x + 5.);
         let arrow = rect.center() - vec2(extra * 0.5, 0.);
-        let base = arrow - direction * 2.;
-        let wing = direction.rot90() * 4.;
+        let base = arrow - self.direction * 2.;
+        let wing = self.direction.rot90() * 4.;
         painter.add(Shape::line(
-            vec![base + wing, arrow + direction * 3., base - wing],
+            vec![base + wing, arrow + self.direction * 3., base - wing],
             Stroke::new(2., ink),
         ));
-        if let Some(galley) = count {
+        if let Some(galley) = self.count {
             painter.galley(
                 pos2(arrow.x + 10., arrow.y - galley.size().y * 0.5),
                 galley,

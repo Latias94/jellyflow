@@ -253,3 +253,79 @@ pub(super) fn paste_actions(
     ctx.data_mut(|data| data.insert_temp(id, scope));
     actions
 }
+
+// Only a fingerprint of native text is retained. A local text copy (including
+// an editor copy) or a changed native payload supersedes older graph copies.
+#[derive(Clone, Copy, Default)]
+struct NativeClipboard {
+    generation: u64,
+    text: Option<u64>,
+}
+
+impl NativeClipboard {
+    fn changed(&mut self, text: Option<u64>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.text = text;
+    }
+}
+
+#[derive(Default)]
+struct ClipboardObserver;
+
+impl egui::Plugin for ClipboardObserver {
+    fn debug_name(&self) -> &'static str {
+        "Jellyflow clipboard"
+    }
+
+    fn output_hook(&mut self, ctx: &Context, output: &mut egui::FullOutput) {
+        for command in &output.platform_output.commands {
+            let text = match command {
+                egui::OutputCommand::CopyText(text) => Some(egui::util::hash(text)),
+                egui::OutputCommand::CopyImage(_) => None,
+                _ => continue,
+            };
+            ctx.data_mut(|data| {
+                data.get_temp_mut_or_default::<NativeClipboard>(Id::NULL)
+                    .changed(text)
+            });
+        }
+    }
+}
+
+fn graph_key(document: jellyflow::DocumentKey) -> Id {
+    Id::unique(("jellyflow-graph-copy", document))
+}
+
+pub(crate) fn mark_graph_copy(ctx: &Context, document: jellyflow::DocumentKey) {
+    ctx.plugin_or_default::<ClipboardObserver>();
+    ctx.data_mut(|data| {
+        let generation = data
+            .get_temp_mut_or_default::<NativeClipboard>(Id::NULL)
+            .generation;
+        data.insert_temp(graph_key(document), generation);
+    });
+}
+
+pub(super) fn owns_paste(
+    ctx: &Context,
+    document: jellyflow::DocumentKey,
+    text: Option<&str>,
+    image: bool,
+) -> bool {
+    ctx.data_mut(|data| {
+        let owner = data.get_temp::<u64>(graph_key(document));
+        let native = data.get_temp_mut_or_default::<NativeClipboard>(Id::NULL);
+        if image {
+            native.changed(None);
+        } else if let Some(text) = text {
+            let fingerprint = egui::util::hash(text);
+            if native.text.is_some_and(|old| old != fingerprint) {
+                native.changed(Some(fingerprint));
+            } else {
+                // On the first paste the system's prior contents are unknown.
+                native.text = Some(fingerprint);
+            }
+        }
+        !image && owner == Some(native.generation)
+    })
+}

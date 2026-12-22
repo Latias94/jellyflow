@@ -129,6 +129,9 @@ pub struct NodeRenderContext<'a> {
     pub(crate) is_dragged: bool,
     pub(crate) is_drag_root: bool,
     pub(crate) is_viewport_moving: bool,
+    pub(crate) is_camera_active: bool,
+    pub(crate) is_viewport_settling: bool,
+    pub(crate) formatter: &'a dyn jellyflow::CanvasA11yFormatter,
     pub(crate) is_zooming: bool,
     pub(crate) is_panning: bool,
     pub(crate) settled_zoom: f32,
@@ -274,6 +277,19 @@ impl NodeRenderContext<'_> {
     /// returns `false` or [`crate::FlowCanvasResponse::viewport_settled`] fires.
     pub const fn is_viewport_moving(&self) -> bool {
         self.is_viewport_moving
+    }
+
+    pub const fn is_camera_active(&self) -> bool {
+        self.is_camera_active
+    }
+    pub const fn is_viewport_settling(&self) -> bool {
+        self.is_viewport_settling
+    }
+    pub const fn can_drag(&self) -> bool {
+        self.item.can_drag
+    }
+    pub const fn can_resize(&self) -> bool {
+        self.item.can_resize
     }
 
     pub const fn is_muted(&self) -> bool {
@@ -426,7 +442,16 @@ impl NodeRenderContext<'_> {
             None => format!("{side_name} port"),
         };
         resp.widget_info(|| {
-            WidgetInfo::labeled(Role::Group, (self.port_enabled)(port), a11y_label.clone())
+            let enabled = (self.port_enabled)(port);
+            WidgetInfo::labeled(
+                Role::Group,
+                enabled,
+                self.formatter.port_label(jellyflow::PortA11yContext::new(
+                    port,
+                    Some(&a11y_label),
+                    enabled,
+                )),
+            )
         });
         resp
     }

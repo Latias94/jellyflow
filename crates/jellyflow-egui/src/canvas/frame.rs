@@ -71,12 +71,19 @@ impl FlowCanvasState {
     pub(super) fn show_frame<T: GraphCommandTarget + ?Sized>(
         &mut self,
         ui: &mut Ui,
+        id: Option<Id>,
         target: &mut T,
         callbacks: &mut FlowCanvasCallbacks<'_, T>,
         minimap_overlay: Option<&mut MiniMapOverlayPainter<'_, T>>,
     ) -> FlowCanvasResponse {
         let available = ui.available_size().max(Vec2::splat(1.0));
-        let (rect, response) = ui.allocate_exact_size(available, Sense::focusable_noninteractive());
+        let sense = Sense::focusable_noninteractive();
+        let (rect, response) = if let Some(id) = id {
+            let (_, rect) = ui.allocate_space(available);
+            (rect, ui.interact(rect, id, sense))
+        } else {
+            ui.allocate_exact_size(available, sense)
+        };
         self.canvas_id = Some(response.id);
         if rect.is_finite() && rect.is_positive() {
             self.last_viewport_rect = Some(rect);
@@ -84,8 +91,16 @@ impl FlowCanvasState {
         let document = target.document_key();
         let canvas_id = response.id.with((ui.ctx().viewport_id(), document));
         self.engine.sync(target);
+        if self.repaint_target.is_none()
+            && self.pending_motion_events.iter().any(|(key, event)| {
+                *key == Some(document) && matches!(event, CanvasEvent::ClipboardCopied)
+            })
+        {
+            input::mark_graph_copy(ui.ctx(), document);
+        }
         let previous = self.last_rendered.map(|frame| frame.document);
         if previous.is_some_and(|last| last != document) {
+            self.input.edit_owner = None;
             self.edge_action = None;
             self.input.reset_document(&response);
         }
@@ -118,12 +133,21 @@ impl FlowCanvasState {
         let motion_kind = self.engine.viewport_motion_kind();
         let settled_zoom = self.engine.settled_zoom();
 
+        let formatter = self.formatter.clone();
+        let accessibility = a11y::Accessibility {
+            formatter: formatter.as_ref(),
+            titles: RefCell::default(),
+        };
+        let editor = std::cell::Cell::new(None);
         let mut mount = self.engine.begin_frame(target, projection.size());
         let projection = Projection {
             rect,
             viewport: mount.viewport,
         };
         let card_painter = CardRenderer {
+            lock_simplified: self.appearance.lock_simplified_lod_size,
+            accessibility: &accessibility,
+            editor: &editor,
             engine: &self.engine,
             presentation: &mount.presentation,
             projection,
@@ -157,11 +181,18 @@ impl FlowCanvasState {
                 .iter()
                 .filter_map(|item| card_painter.render(ui, target, item, callbacks, None)),
         );
+        let mut measurement_delta = jellyflow::MeasurementDelta::default();
         if !preliminary.is_empty() {
-            self.engine.finish_frame(target, mount, preliminary);
+            measurement_delta = self
+                .engine
+                .finish_frame(target, mount, preliminary)
+                .measurement_delta;
             mount = self.engine.begin_frame(target, projection.size());
         }
         let card_painter = CardRenderer {
+            lock_simplified: self.appearance.lock_simplified_lod_size,
+            accessibility: &accessibility,
+            editor: &editor,
             engine: &self.engine,
             presentation: &mount.presentation,
             projection,
@@ -224,7 +255,22 @@ impl FlowCanvasState {
                 Some(&mut widgets),
             ));
         }
+        if self.engine.editing_node().is_none() {
+            self.input.edit_owner = None;
+        } else if let Some(id) = editor.get() {
+            self.input.edit_owner = Some((ui.ctx().viewport_id(), id));
+        }
         let mut frame = self.engine.finish_frame(target, mount, measurements);
+        merge_ids(
+            &mut measurement_delta.nodes,
+            std::mem::take(&mut frame.measurement_delta.nodes),
+        );
+        merge_ids(
+            &mut measurement_delta.ports,
+            std::mem::take(&mut frame.measurement_delta.ports),
+        );
+        frame.measurement_delta = measurement_delta;
+        frame.geometry_measured |= !frame.measurement_delta.is_empty();
         let projection = Projection {
             rect,
             viewport: frame.viewport,
@@ -255,8 +301,7 @@ impl FlowCanvasState {
                 .map(|_| Vec::new()),
             projection,
             clip: painter.clip_rect(),
-            reduce_motion: self.engine.effective_motion().preset
-                == jellyflow::MotionPreset::Instant,
+            reduce_motion: self.engine.is_motion_disabled(),
             appearance: self.appearance,
             time: input.now,
             pixels_per_point: painter.pixels_per_point(),
@@ -306,6 +351,14 @@ impl FlowCanvasState {
             CanvasPaintLayer::AboveForeground,
             projection,
             &frame,
+        );
+        let indicators = paint::indicators(
+            &painter,
+            projection,
+            &frame,
+            projection.screen_rect(overlays.engine.safe_viewport_rect(frame.viewport_size)),
+            egui::TextStyle::Small.resolve(overlays.ui.style()),
+            &mut hits.borrow_mut(),
         );
         let published = overlays
             .engine
@@ -360,14 +413,13 @@ impl FlowCanvasState {
                 )
             },
         );
-        if !frame.offscreen_indicators.is_empty() {
-            let safe = overlays.engine.safe_viewport_rect(frame.viewport_size);
-            paint::indicators(
+        for indicator in indicators {
+            indicator.paint(
+                overlays.ui,
                 &painter,
-                projection,
+                canvas_id,
                 self.appearance.theme,
-                &frame,
-                projection.screen_rect(safe),
+                hovered,
             );
         }
         overlays.paint_chrome(target, &frame, callbacks);
@@ -412,7 +464,7 @@ impl FlowCanvasState {
                 layers,
             );
         }
-        a11y::describe_canvas(
+        accessibility.describe_canvas(
             ui,
             &response,
             canvas_id,
@@ -450,11 +502,19 @@ impl FlowCanvasState {
             scene_rev: self.engine.view().scene_rev(),
         });
         let mut paste_requests = input.paste_requests.into_iter();
+        input.committed_receipts.splice(
+            ..0,
+            self.pending_receipts
+                .drain(..)
+                .filter_map(|(key, receipt)| (key == document).then_some(receipt)),
+        );
         FlowCanvasResponse {
             stats: frame.stats,
             response,
             events: input.events,
-            changed: input.changed,
+            changed: !input.committed_receipts.is_empty(),
+            committed_receipts: input.committed_receipts,
+            measurement_delta: frame.measurement_delta,
             paste_request: paste_requests.next(),
             paste_images: input.paste_images,
             additional_paste_requests: paste_requests.collect(),
@@ -464,6 +524,15 @@ impl FlowCanvasState {
             viewport_settled,
             external_release: input.external_release,
         }
+    }
+}
+
+fn merge_ids(ids: &mut Vec<NodeId>, more: Vec<NodeId>) {
+    if ids.is_empty() {
+        *ids = more;
+    } else if !more.is_empty() {
+        let mut seen: rustc_hash::FxHashSet<_> = ids.iter().copied().collect();
+        ids.extend(more.into_iter().filter(|id| seen.insert(*id)));
     }
 }
 

@@ -1,4 +1,5 @@
 mod clipboard;
+pub(crate) use clipboard::mark_graph_copy;
 
 use egui::{
     Context, CursorIcon, Event, EventFilter, Id, Key, Modifiers, MouseWheelSource, MouseWheelUnit,
@@ -88,13 +89,40 @@ pub fn key_sample_from_event(event: &Event) -> Option<KeySample> {
         Key::OpenBracket => LogicalKey::Char('['),
         Key::CloseBracket => LogicalKey::Char(']'),
         Key::A => LogicalKey::Char('a'),
-        Key::X => LogicalKey::Char('x'),
+        Key::B => LogicalKey::Char('b'),
         Key::C => LogicalKey::Char('c'),
         Key::D => LogicalKey::Char('d'),
+        Key::E => LogicalKey::Char('e'),
         Key::F => LogicalKey::Char('f'),
+        Key::G => LogicalKey::Char('g'),
+        Key::H => LogicalKey::Char('h'),
+        Key::I => LogicalKey::Char('i'),
+        Key::J => LogicalKey::Char('j'),
+        Key::K => LogicalKey::Char('k'),
+        Key::L => LogicalKey::Char('l'),
+        Key::M => LogicalKey::Char('m'),
+        Key::N => LogicalKey::Char('n'),
+        Key::O => LogicalKey::Char('o'),
+        Key::P => LogicalKey::Char('p'),
+        Key::Q => LogicalKey::Char('q'),
+        Key::R => LogicalKey::Char('r'),
+        Key::S => LogicalKey::Char('s'),
+        Key::T => LogicalKey::Char('t'),
+        Key::U => LogicalKey::Char('u'),
         Key::V => LogicalKey::Char('v'),
+        Key::W => LogicalKey::Char('w'),
+        Key::X => LogicalKey::Char('x'),
         Key::Y => LogicalKey::Char('y'),
         Key::Z => LogicalKey::Char('z'),
+        Key::Num1 => LogicalKey::Char('1'),
+        Key::Num2 => LogicalKey::Char('2'),
+        Key::Num3 => LogicalKey::Char('3'),
+        Key::Num4 => LogicalKey::Char('4'),
+        Key::Num5 => LogicalKey::Char('5'),
+        Key::Num6 => LogicalKey::Char('6'),
+        Key::Num7 => LogicalKey::Char('7'),
+        Key::Num8 => LogicalKey::Char('8'),
+        Key::Num9 => LogicalKey::Char('9'),
         Key::Plus | Key::Equals => LogicalKey::Plus,
         Key::Minus => LogicalKey::Minus,
         Key::Num0 => LogicalKey::Zero,
@@ -237,7 +265,7 @@ impl WidgetRegions {
         })
     }
 
-    fn owns(&self, id: Id) -> bool {
+    pub(crate) fn owns(&self, id: Id) -> bool {
         self.0.iter().any(|region| region.id == Some(id))
     }
 }
@@ -335,10 +363,10 @@ pub(crate) struct NativeInput {
     last_modifiers: Option<ModifiersState>,
     time: Option<f64>,
     had_focus: bool,
+    pub(crate) edit_owner: Option<(egui::ViewportId, Id)>,
     copy_key: bool,
     cut_key: bool,
     paste_fence_dirty: bool,
-    graph_clipboard_marker: Option<(DocumentKey, String)>,
     suppress_text: bool,
 }
 
@@ -351,11 +379,20 @@ impl NativeInput {
         self.paste_fence_dirty = true;
     }
 
-    pub(crate) fn end_edit(&mut self, ctx: &Context) {
+    pub(crate) fn owns_editor_focus(&self, ctx: &Context) -> bool {
+        self.edit_owner.is_some_and(|(viewport, widget)| {
+            viewport == ctx.viewport_id() && ctx.memory(|m| m.has_focus(widget))
+        })
+    }
+
+    pub(crate) fn end_edit(&mut self, ctx: &Context, owned: bool) {
+        self.edit_owner = None;
         self.cancel_pending_paste();
         self.copy_key = false;
         self.cut_key = false;
-        crate::ime::reset_ime(ctx);
+        if owned {
+            crate::ime::reset_ime(ctx);
+        }
     }
 }
 
@@ -366,7 +403,7 @@ pub(crate) struct FrameInputEffects {
     pub now: f64,
     pub focused: bool,
     pub events: Vec<CanvasEvent>,
-    pub changed: bool,
+    pub committed_receipts: Vec<jellyflow::ChangeReceipt>,
     pub drop_handled: bool,
     pub viewport_settled: Option<jellyflow::ViewportSettled>,
     pub cursor: Option<CursorHint>,
@@ -478,7 +515,6 @@ impl NativeInput {
             }
         });
         self.widgets = WidgetRegions::default();
-        self.graph_clipboard_marker = None;
         self.reset_window(response);
     }
 
@@ -615,7 +651,24 @@ impl NativeInput {
         {
             response.request_focus();
         }
-        if self.had_focus && !response.has_focus() {
+        // A native child can cover a canvas-owned click and cause egui to
+        // surrender focus on release. Never displace a newly focused editor.
+        if self.had_focus
+            && !keyboard_blocked
+            && frame.engine.editing_node().is_none()
+            && frame.engine.captured_button() == Some(PointerButton::Left)
+            && ctx.memory(|memory| memory.focused().is_none())
+            && events.iter().any(|event| {
+                matches!(event, Event::PointerButton {
+                button: EguiButton::Primary, pressed: false, pos, ..
+            } if frame.contains(*pos))
+            })
+        {
+            response.request_focus();
+        }
+        // Transferring focus to the mounted inline editor stays within this canvas.
+        let editing = frame.engine.editing_node().is_some() && self.owns_editor_focus(ctx);
+        if self.had_focus && !response.has_focus() && !editing {
             self.lose_focus(&mut frame);
         }
         let touch_canceled = events.iter().any(|event| {
@@ -733,15 +786,16 @@ impl NativeInput {
             self.handle_events(&mut frame, &events, &paste, pointer, mods_state);
             self.handle_wheel(&mut frame, &events, hover_pos, scroll, zoom);
         }
-        self.had_focus = response.has_focus();
-        if self.had_focus {
+        self.had_focus = response.has_focus() || editing;
+        if response.has_focus() {
             // Retain focus during local IME composition. The dispatch fence leaves the
             // keys available to the composer, including Escape.
             let filter = if !frame.engine.is_external_text_editing()
                 && frame.engine.tool_mode() != ToolMode::Passthrough
             {
                 EventFilter {
-                    tab: true,
+                    tab: frame.engine.profile().bindings.tab_navigation
+                        == jellyflow::TabNavigationPolicy::CycleNodes,
                     horizontal_arrows: true,
                     vertical_arrows: true,
                     escape: true,
@@ -878,7 +932,7 @@ impl NativeInput {
                     match action {
                         PasteAction::Press => {
                             let selection = self.has_text_selection(ctx);
-                            frame.paste(event, &mut self.graph_clipboard_marker, selection);
+                            frame.paste(event, selection);
                         }
                         PasteAction::Echo
                             if frame.engine.editing_node().is_none()
@@ -967,7 +1021,12 @@ impl NativeInput {
                 }
                 // Cancelled and unowned payloads must never fall through to
                 // the core's key-only graph paste shortcut.
-                Event::Paste(_) | Event::PasteImage(_) | Event::Key { key: Key::V, .. } => {}
+                Event::Paste(_) | Event::PasteImage(_) => {}
+                Event::Key {
+                    key: Key::V,
+                    modifiers,
+                    ..
+                } if modifiers.command => {}
                 _ if frame.response.has_focus() => {
                     let duplicate = match event {
                         Event::Copy => has_copy_key || self.copy_key,
@@ -1042,11 +1101,7 @@ impl NativeInput {
                 self.cut_key |= binding == cut;
             }
             if frame.effects.events[start..].contains(&CanvasEvent::ClipboardCopied) {
-                // Empty strings may never round-trip through a native clipboard.
-                // Only the canvas that issued this marker can redeem it.
-                let token = format!("jellyflow:clipboard:{}", jellyflow::GraphId::new());
-                ctx.copy_text(token.clone());
-                self.graph_clipboard_marker = Some((frame.target.document_key(), token));
+                mark_graph_copy(ctx, frame.target.document_key());
             }
             consume(ctx, event);
         }
@@ -1197,14 +1252,22 @@ impl NativeInput {
         let mut context = self.context_at_focus(frame);
         context.over_occluder = frame.occluded(frame.projection.local(pos));
         let text = self.widgets.hit(&frame.response.ctx, pos, &mut context);
-        // A higher card can be entirely painter-drawn, with no egui widget to
-        // intercept presses on the label behind it. Respect the core's z-order.
-        context.over_selectable_text = text.is_some_and(|node| {
-            frame.engine.hit_plan().is_none_or(|plan| {
-                !matches!(plan.pick(frame.engine.view(), frame.target, frame.projection.local(pos)),
-                    jellyflow::HitTarget::Node(top) if top != node)
-            })
-        });
+        // Only resolve z-order when a native widget also claims the point.
+        if text.is_some() || context.over_interactive_child {
+            let target = frame.engine.hit_plan().map(|plan| {
+                plan.pick(
+                    frame.engine.view(),
+                    frame.target,
+                    frame.projection.local(pos),
+                )
+            });
+            if matches!(target, Some(jellyflow::HitTarget::OffscreenIndicator(_))) {
+                return self.context_at_focus(frame);
+            }
+            context.over_selectable_text = text.is_some_and(
+                |node| !matches!(target, Some(jellyflow::HitTarget::Node(top)) if top != node),
+            );
+        }
         context
     }
 }
@@ -1294,31 +1357,25 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
 
     // The gesture has already been resolved against the keyboard bindings and
     // focused document. The user may have released Command before releasing V.
-    fn paste(
-        &mut self,
-        event: &Event,
-        marker: &mut Option<(DocumentKey, String)>,
-        has_selection: bool,
-    ) {
+    fn paste(&mut self, event: &Event, has_selection: bool) {
+        if self.engine.is_text_editing() || self.engine.tool_mode() == ToolMode::Passthrough {
+            return;
+        }
+        let image = matches!(event, Event::PasteImage(_));
         let text = match event {
-            Event::Paste(text)
-                if marker.as_ref().is_some_and(|(doc, token)| {
-                    *doc == self.target.document_key() && text == token
-                }) =>
-            {
-                None
-            }
-            Event::Paste(text) => {
-                *marker = None;
-                (!text.is_empty()).then(|| text.clone())
-            }
-            Event::PasteImage(_) => {
-                *marker = None;
-                None
-            }
+            Event::Paste(text) if !text.is_empty() => Some(text),
             _ => None,
         };
-        let image = matches!(event, Event::PasteImage(_));
+        let owned = self.engine.profile().bindings.host_shortcut_policy
+            != jellyflow::HostShortcutPolicy::EmitEvent
+            && clipboard::owns_paste(
+                &self.response.ctx,
+                self.target.document_key(),
+                text.map(String::as_str),
+                image,
+            )
+            && self.target.has_graph_clipboard();
+        let text = text.filter(|_| !owned).cloned();
         let mut external = None;
         let mut effects = self
             .engine
@@ -1353,7 +1410,11 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
             },
             |target, request| {
                 if let Some(handler) = self.callbacks.on_drop_handler.as_mut() {
-                    return handler(target, request);
+                    if self.callbacks.edge_splice.is_none() || !matches!(request.preview.intent, DropIntent::SpliceEdge { .. }) {
+                        return handler(target, request);
+                    }
+                    let outcome = handler(target, request.clone());
+                    if !matches!(outcome, DropCommitOutcome::Unhandled) { return outcome; }
                 }
                 let (Some(resolve), DropIntent::SpliceEdge { edge, .. }, [node], None) = (
                     self.callbacks.edge_splice.as_mut(),
@@ -1393,8 +1454,11 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
                     out_anchor,
                     allow_replace_existing: false,
                 });
+                let expected = jellyflow::SpliceExpectation::from_batch(target, &batch, edge);
                 let outcome = target.apply_change_batch(&batch);
-                DropCommitOutcome::from_apply(outcome, target.edge(edge).is_none())
+                let completed = matches!((&outcome, expected), (ApplyOutcome::Applied(receipt), Some(expected))
+                    if jellyflow::verify_splice_commit(target, receipt, &expected));
+                DropCommitOutcome::from_apply(outcome, completed)
             },
         );
         let consumed = effects.consumed;
@@ -1426,7 +1490,9 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
         }
         self.effects.suppress_text |= effects.suppress_text_selection;
         self.effects.cursor = Some(effects.cursor);
-        self.effects.changed |= matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
+        if let Some(ApplyOutcome::Applied(receipt)) = effects.apply_outcome {
+            self.effects.committed_receipts.push(receipt);
+        }
         self.effects.drop_handled |= effects.drop_handled;
         self.effects.events.extend(effects.events);
     }

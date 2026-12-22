@@ -30,5 +30,5 @@ pub use node::{
 };
 pub use theme::{
     BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasBackground, CanvasChromeStyle,
-    CanvasTheme, MiniMapShadow, MiniMapStyle,
+    CanvasTheme, DropPreviewLabels, MiniMapShadow, MiniMapStyle,
 };
