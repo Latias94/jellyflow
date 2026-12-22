@@ -1,3 +1,4 @@
+mod arrange;
 mod clipboard;
 mod delta;
 mod history;
@@ -8,7 +9,13 @@ mod stamp;
 mod transaction;
 mod z_order;
 
+pub use arrange::{
+    AlignAxis, DistributeAxis, GroupContainerPlan, MatchSizeAxis, MatchSizeTarget,
+    plan_align_nodes, plan_distribute_nodes, plan_group_into_container, plan_match_size,
+    plan_ungroup_container,
+};
 pub use clipboard::{GraphFragment, PasteReceipt};
+pub use history::UndoOutcome;
 pub use splice::{build_splice_changes, commit_splice_drop, resolve_splice_ports};
 pub use stamp::{DocumentStamp, RevisionDelta};
 pub use z_order::{bring_nodes_to_front_changes, send_nodes_to_back_changes};
@@ -652,6 +659,8 @@ pub enum StoreError {
     DuplicateNode(NodeId),
     #[error("port {0} already exists")]
     DuplicatePort(PortId),
+    #[error("edge {0} already exists")]
+    DuplicateEdge(EdgeId),
     #[error("invalid non-finite or non-positive geometry")]
     InvalidGeometry,
     #[error("branch reparenting node {node} under {parent} would create a cycle")]
@@ -707,6 +716,9 @@ pub struct GraphStore<N = (), E = (), P = ()> {
     default_edge_source_marker: Option<EdgeMarkerKind>,
     default_edge_target_marker: Option<EdgeMarkerKind>,
     revisions: GraphRevisions,
+    remote_rev: u64,
+    // Learned from an equality-aware transaction for subsequent guarded replay.
+    payload_eq: Option<delta::PayloadEq<N, E, P>>,
     history_epoch: u64,
     undo_stack: VecDeque<UndoEntry<N, E, P>>,
     redo_stack: Vec<UndoEntry<N, E, P>>,
@@ -750,6 +762,7 @@ pub struct MergeTopologyReport {
 /// Scoped atomic transaction handle created by [`GraphStore::transaction`].
 pub struct GraphTransaction<'a, N, E, P> {
     store: &'a mut GraphStore<N, E, P>,
+    remote: bool,
     touched_summary_parents: rustc_hash::FxHashSet<NodeId>,
     // Per-owner indices into ops for detachments and superseding explicit edits.
     summary_edits: std::collections::BTreeMap<NodeId, Vec<usize>>,
@@ -777,6 +790,8 @@ impl<N, E, P> GraphStore<N, E, P> {
             default_edge_source_marker: None,
             default_edge_target_marker: None,
             revisions: GraphRevisions::default(),
+            remote_rev: 0,
+            payload_eq: None,
             history_epoch: 0,
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),

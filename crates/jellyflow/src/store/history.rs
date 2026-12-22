@@ -6,7 +6,30 @@ use crate::model::{
 };
 
 use super::source::GraphIndex;
-use super::{GraphStore, RevisionDelta};
+use super::{ChangeReceipt, GraphDelta, GraphSource, GraphStore, RevisionDelta};
+
+mod guarded;
+mod replay;
+
+/// Result of replaying the next non-conflicting local history entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "receipts are returned without allocation"
+)]
+pub enum UndoOutcome {
+    /// Replayed one entry after discarding any conflicts above it.
+    Applied {
+        receipt: ChangeReceipt,
+        skipped_conflicted: usize,
+    },
+    /// No entry remained after checking for conflicts.
+    Empty {
+        skipped_conflicted: usize,
+    },
+    ReadOnly,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RevisionBump {
@@ -43,7 +66,7 @@ impl RevisionBump {
     pub(super) const ALL: [Self; 3] = [Self::Topology, Self::Geometry, Self::Content];
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct NodeLockState {
     pub(super) node: NodeId,
     pub(super) draggable: Option<bool>,
@@ -68,6 +91,20 @@ pub(super) enum UndoOp<N, E, P> {
         edge: EdgeId,
         before: E,
         after: E,
+    },
+    SetNodeHidden {
+        node: NodeId,
+        before: bool,
+        after: bool,
+    },
+    SetEdgeLabel {
+        edge: EdgeId,
+        before: Option<String>,
+        after: Option<String>,
+    },
+    SetNodePermissions {
+        before: NodeLockState,
+        after: NodeLockState,
     },
     ReparentBranch {
         node: NodeId,
@@ -207,9 +244,9 @@ pub(super) enum UndoOp<N, E, P> {
 impl<N, E, P> UndoOp<N, E, P> {
     fn affects_revision(&self, bump: RevisionBump) -> bool {
         match self {
-            Self::UpdateNodeData { .. } | Self::UpdateEdgeData { .. } => {
-                bump == RevisionBump::Content
-            }
+            Self::UpdateNodeData { .. }
+            | Self::UpdateEdgeData { .. }
+            | Self::SetEdgeLabel { .. } => bump == RevisionBump::Content,
             Self::SetEdgeExtraLabels { before, after, .. } => {
                 RevisionDelta::labels(before, after).includes(bump)
             }
@@ -232,6 +269,8 @@ impl<N, E, P> UndoOp<N, E, P> {
 pub(super) struct UndoEntry<N, E, P> {
     op: UndoOp<N, E, P>,
     coalesce_key: Option<String>,
+    remote_rev: u64,
+    undo_direction: bool,
 }
 
 impl<N, E, P> GraphStore<N, E, P> {
@@ -324,48 +363,141 @@ impl<N, E, P> GraphStore<N, E, P> {
 impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
     /// Undoes a document edit when user editing is enabled.
     pub fn undo(&mut self) -> bool {
-        if self.policy.is_read_only() {
-            return false;
-        }
-        // Stage the entire operation while both stacks and the document are untouched.
-        let Some(op) = self.undo_stack.back().map(|entry| entry.op.clone()) else {
-            return false;
-        };
-        self.replay_undo(op);
-        let entry = self
-            .undo_stack
-            .pop_back()
-            .expect("replay preserves history");
-        self.bump_revisions_for(&entry.op);
-        self.redo_stack.push(UndoEntry {
-            op: entry.op,
-            coalesce_key: None,
-        });
-        self.bump_history_epoch();
-        true
+        matches!(self.undo_receipt(), UndoOutcome::Applied { .. })
     }
 
     /// Redoes a document edit when user editing is enabled.
     pub fn redo(&mut self) -> bool {
+        matches!(self.redo_receipt(), UndoOutcome::Applied { .. })
+    }
+
+    /// Undoes the next local entry that still applies and reports its document changes.
+    pub fn undo_receipt(&mut self) -> UndoOutcome {
+        self.replay_history(true)
+    }
+
+    /// Reapplies the next local entry that still applies and reports its document changes.
+    pub fn redo_receipt(&mut self) -> UndoOutcome {
+        self.replay_history(false)
+    }
+
+    fn history_entry(&self, undo: bool, skipped: usize) -> Option<&UndoEntry<N, E, P>> {
+        if undo {
+            self.undo_stack
+                .get(self.undo_stack.len().checked_sub(skipped + 1)?)
+        } else {
+            self.redo_stack
+                .get(self.redo_stack.len().checked_sub(skipped + 1)?)
+        }
+    }
+
+    fn pop_history(&mut self, undo: bool) -> Option<UndoEntry<N, E, P>> {
+        if undo {
+            self.undo_stack.pop_back()
+        } else {
+            self.redo_stack.pop()
+        }
+    }
+
+    fn discard_conflicted(&mut self, undo: bool, skipped: usize) {
+        for _ in 0..skipped {
+            self.pop_history(undo);
+            self.bump_history_epoch();
+        }
+    }
+
+    fn replay_history(&mut self, undo: bool) -> UndoOutcome {
         if self.policy.is_read_only() {
-            return false;
+            return UndoOutcome::ReadOnly;
         }
-        // Stage the entire operation while both stacks and the document are untouched.
-        let Some(op) = self.redo_stack.last().map(|entry| entry.op.clone()) else {
-            return false;
-        };
-        self.replay_redo(op);
-        let entry = self.redo_stack.pop().expect("replay preserves history");
-        self.bump_revisions_for(&entry.op);
-        if self.undo_stack.len() >= self.max_history {
-            self.undo_stack.pop_front();
+        let mut skipped_conflicted = 0;
+        loop {
+            let Some(entry) = self.history_entry(undo, skipped_conflicted) else {
+                self.discard_conflicted(undo, skipped_conflicted);
+                return UndoOutcome::Empty { skipped_conflicted };
+            };
+            let base = self.revisions;
+            let (delta, full_resync, replacement) = if entry.remote_rev == self.remote_rev {
+                let prepared = replay::prepare(&entry.op, entry.undo_direction);
+                let full = matches!(entry.op, UndoOp::Snapshot { .. });
+                let before_delta = if entry.undo_direction && !full {
+                    Some(
+                        GraphDelta::from_undo_ops(
+                            &self.graph,
+                            std::slice::from_ref(&entry.op),
+                            None,
+                        )
+                        .0,
+                    )
+                } else {
+                    None
+                };
+                self.apply_prepared(prepared);
+                let entry = self
+                    .history_entry(undo, skipped_conflicted)
+                    .expect("replay preserves history");
+                let mut delta = before_delta.unwrap_or_else(|| {
+                    if full {
+                        GraphDelta::default()
+                    } else {
+                        GraphDelta::from_undo_ops(
+                            &self.graph,
+                            std::slice::from_ref(&entry.op),
+                            None,
+                        )
+                        .0
+                    }
+                });
+                if entry.undo_direction {
+                    std::mem::swap(&mut delta.added_nodes, &mut delta.removed_nodes);
+                    std::mem::swap(&mut delta.added_edges, &mut delta.removed_edges);
+                }
+                (delta, full, None)
+            } else {
+                let staged = if matches!(entry.op, UndoOp::Snapshot { .. }) {
+                    None
+                } else {
+                    self.prepare_guarded(&entry.op, entry.undo_direction)
+                };
+                let Some(guarded::GuardedReplay { index, op, delta }) = staged else {
+                    skipped_conflicted += 1;
+                    continue;
+                };
+                let prepared = replay::prepare(&op, false);
+                self.apply_prepared(prepared);
+                self.index = index;
+                (delta, false, Some(op))
+            };
+            // The entire call, including pending discards, stays atomic if preparation panics.
+            self.discard_conflicted(undo, skipped_conflicted);
+            let mut entry = self.pop_history(undo).expect("replay preserves history");
+            if let Some(op) = replacement {
+                // The replacement records the replay just applied, oriented from live to new.
+                entry.op = op;
+                entry.undo_direction = true;
+            } else {
+                entry.undo_direction = !entry.undo_direction;
+            }
+            self.bump_revisions_for(&entry.op);
+            entry.remote_rev = self.remote_rev;
+            entry.coalesce_key = None;
+            if undo {
+                self.redo_stack.push(entry);
+            } else if self.max_history != 0 {
+                if self.undo_stack.len() >= self.max_history {
+                    self.undo_stack.pop_front();
+                }
+                self.undo_stack.push_back(entry);
+            }
+            self.bump_history_epoch();
+            let receipt = ChangeReceipt::new(self.source_id(), self.revisions, delta)
+                .with_base_revisions(base)
+                .with_full_resync(full_resync);
+            return UndoOutcome::Applied {
+                receipt,
+                skipped_conflicted,
+            };
         }
-        self.undo_stack.push_back(UndoEntry {
-            op: entry.op,
-            coalesce_key: None,
-        });
-        self.bump_history_epoch();
-        true
     }
 
     fn insert_node_raw(&mut self, node: Node<N>) {
@@ -401,6 +533,54 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 edge.source_anchor,
                 edge.target_anchor,
             );
+        }
+    }
+
+    fn reconnect_raw(
+        &mut self,
+        id: EdgeId,
+        source: NodeId,
+        source_anchor: EdgeAnchor,
+        target: NodeId,
+        target_anchor: EdgeAnchor,
+    ) {
+        if let Some(edge) = self.graph.edges.get_mut(&id) {
+            self.index.remove_edge(
+                id,
+                edge.source,
+                edge.target,
+                edge.source_anchor,
+                edge.target_anchor,
+            );
+            edge.source = source;
+            edge.source_anchor = source_anchor;
+            edge.target = target;
+            edge.target_anchor = target_anchor;
+            self.index
+                .insert_edge(id, source, target, source_anchor, target_anchor);
+        }
+    }
+
+    fn set_node_permissions_raw(&mut self, state: NodeLockState) {
+        if let Some(node) = self.graph.nodes.get_mut(&state.node) {
+            node.draggable = state.draggable;
+            node.resizable = state.resizable;
+        }
+    }
+
+    fn translate_edge_extra_labels_raw(
+        &mut self,
+        edge: EdgeId,
+        points: impl IntoIterator<Item = (usize, CanvasPoint)>,
+    ) {
+        if let Some(edge) = self.graph.edges.get_mut(&edge) {
+            for (index, point) in points {
+                if let Some(label) = edge.extra_labels.get_mut(index)
+                    && matches!(label.placement, EdgeLabelPlacement::CanvasPoint(_))
+                {
+                    label.placement = EdgeLabelPlacement::CanvasPoint(point);
+                }
+            }
         }
     }
 
@@ -450,7 +630,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
     }
 
     pub(super) fn apply_redo_op(&mut self, op: &UndoOp<N, E, P>) {
-        self.replay_redo(op.clone());
+        self.apply_prepared(replay::prepare(op, false));
     }
 
     fn replay_redo(&mut self, op: UndoOp<N, E, P>) {
@@ -484,6 +664,17 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     e.data = after;
                 }
             }
+            UndoOp::SetNodeHidden { node, after, .. } => {
+                if let Some(node) = self.graph.nodes.get_mut(&node) {
+                    node.hidden = after;
+                }
+            }
+            UndoOp::SetEdgeLabel { edge, after, .. } => {
+                if let Some(edge) = self.graph.edges.get_mut(&edge) {
+                    edge.label = after;
+                }
+            }
+            UndoOp::SetNodePermissions { after, .. } => self.set_node_permissions_raw(after),
             UndoOp::ReparentBranch {
                 node,
                 new_parent,
@@ -594,37 +785,21 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             }
             UndoOp::Reconnect {
                 edge,
-                old_source,
-                old_source_anchor,
-                old_target,
-                old_target_anchor,
                 new_source,
                 new_source_anchor,
                 new_target,
                 new_target_anchor,
                 removed,
+                ..
             } => {
                 for e in removed {
                     self.remove_edge_raw(e.id);
                 }
-                self.index.remove_edge(
-                    edge,
-                    old_source,
-                    old_target,
-                    old_source_anchor,
-                    old_target_anchor,
-                );
-                if let Some(e) = self.graph.edges.get_mut(&edge) {
-                    e.source = new_source;
-                    e.source_anchor = new_source_anchor;
-                    e.target = new_target;
-                    e.target_anchor = new_target_anchor;
-                }
-                self.index.insert_edge(
+                self.reconnect_raw(
                     edge,
                     new_source,
-                    new_target,
                     new_source_anchor,
+                    new_target,
                     new_target_anchor,
                 );
             }
@@ -635,11 +810,10 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 }
             }
             UndoOp::TranslateEdgeExtraLabels { edge, points } => {
-                if let Some(e) = self.graph.edges.get_mut(&edge) {
-                    for (index, _, point) in points {
-                        e.extra_labels[index].placement = EdgeLabelPlacement::CanvasPoint(point);
-                    }
-                }
+                self.translate_edge_extra_labels_raw(
+                    edge,
+                    points.into_iter().map(|(i, _, p)| (i, p)),
+                );
             }
             UndoOp::SetEdgeLabelPlacement { edge, after, .. } => {
                 if let Some(e) = self.graph.edges.get_mut(&edge) {
@@ -730,6 +904,17 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     e.data = before;
                 }
             }
+            UndoOp::SetNodeHidden { node, before, .. } => {
+                if let Some(node) = self.graph.nodes.get_mut(&node) {
+                    node.hidden = before;
+                }
+            }
+            UndoOp::SetEdgeLabel { edge, before, .. } => {
+                if let Some(edge) = self.graph.edges.get_mut(&edge) {
+                    edge.label = before;
+                }
+            }
+            UndoOp::SetNodePermissions { before, .. } => self.set_node_permissions_raw(before),
             UndoOp::ReparentBranch {
                 node,
                 old_parent,
@@ -844,30 +1029,14 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 old_source_anchor,
                 old_target,
                 old_target_anchor,
-                new_source,
-                new_source_anchor,
-                new_target,
-                new_target_anchor,
                 removed,
+                ..
             } => {
-                self.index.remove_edge(
-                    edge,
-                    new_source,
-                    new_target,
-                    new_source_anchor,
-                    new_target_anchor,
-                );
-                if let Some(e) = self.graph.edges.get_mut(&edge) {
-                    e.source = old_source;
-                    e.source_anchor = old_source_anchor;
-                    e.target = old_target;
-                    e.target_anchor = old_target_anchor;
-                }
-                self.index.insert_edge(
+                self.reconnect_raw(
                     edge,
                     old_source,
-                    old_target,
                     old_source_anchor,
+                    old_target,
                     old_target_anchor,
                 );
                 for e in removed {
@@ -881,11 +1050,10 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 }
             }
             UndoOp::TranslateEdgeExtraLabels { edge, points } => {
-                if let Some(e) = self.graph.edges.get_mut(&edge) {
-                    for (index, point, _) in points {
-                        e.extra_labels[index].placement = EdgeLabelPlacement::CanvasPoint(point);
-                    }
-                }
+                self.translate_edge_extra_labels_raw(
+                    edge,
+                    points.into_iter().map(|(i, p, _)| (i, p)),
+                );
             }
             UndoOp::SetEdgeLabelPlacement { edge, before, .. } => {
                 if let Some(e) = self.graph.edges.get_mut(&edge) {
@@ -954,6 +1122,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
 
         if let Some(key) = &coalesce_key
             && let Some(last) = self.undo_stack.back_mut()
+            && last.remote_rev == self.remote_rev
             && last.coalesce_key.as_deref() == Some(key.as_str())
         {
             match (&mut last.op, &mut op) {
@@ -994,7 +1163,12 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         while self.undo_stack.len() >= self.max_history {
             self.undo_stack.pop_front();
         }
-        self.undo_stack.push_back(UndoEntry { op, coalesce_key });
+        self.undo_stack.push_back(UndoEntry {
+            op,
+            coalesce_key,
+            remote_rev: self.remote_rev,
+            undo_direction: true,
+        });
     }
 }
 

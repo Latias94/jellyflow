@@ -55,7 +55,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         out_anchor: EdgeAnchor,
         allow_replace_existing: bool,
     ) -> Result<(EdgeId, EdgeId), StoreError> {
-        if self.store.policy.is_read_only() {
+        if !self.remote && self.store.policy.is_read_only() {
             return Err(StoreError::ReadOnly);
         }
         let original = self
@@ -150,7 +150,8 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
         let from = ConnectionEndpoint::new(edge.source, edge.source_anchor);
         let to = ConnectionEndpoint::new(edge.target, edge.target_anchor);
         let (actual_from, actual_to, replaced) =
-            self.store.resolve_connection(from, to, edge.kind, None)?;
+            self.store
+                .resolve_connection_mode(from, to, edge.kind, None, self.remote)?;
         if from != actual_from || to != actual_to {
             return Err(ConnectionRejection::IncompatibleDirection.into());
         }

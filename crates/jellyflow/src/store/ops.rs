@@ -5,11 +5,11 @@ use rustc_hash::FxHashSet;
 use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::{
-    BranchConnectorStyle, BranchLayoutMode, BranchSide, BranchSummary, Edge, EdgeEndpoint,
-    EdgeKind, EdgeLabelPlacement, EdgeRoute, GraphValidationError, Node, NodeSizing, Port,
-    valid_origin,
+    BranchConnectorStyle, BranchLayoutMode, BranchSide, BranchSummary, Edge, EdgeAnchor,
+    EdgeEndpoint, EdgeKind, EdgeLabelPlacement, EdgeRoute, GraphValidationError, Node, NodeSizing,
+    Port, valid_origin,
 };
-use crate::policy::{ConnectionDecision, ConnectionEndpoint};
+use crate::policy::{ConnectionDecision, ConnectionEndpoint, ConnectionRejection};
 
 use super::history::{NodeLockState, RevisionBump, UndoOp};
 use super::{ChangeSummary, GraphSource, GraphStore, StoreError};
@@ -240,7 +240,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         kind: EdgeKind,
         data: E,
     ) -> Result<(EdgeId, Vec<EdgeId>), StoreError> {
-        let ((id, replaced), op) = self.exec_connect_with_data(a, b, kind, data)?;
+        let ((id, replaced), op) = self.exec_connect_with_data(a, b, kind, data, false)?;
         self.push_undo_op(op, None);
         self.bump_revision(RevisionBump::Topology);
         Ok((id, replaced))
@@ -252,7 +252,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         endpoint: EdgeEndpoint,
         target: ConnectionEndpoint,
     ) -> Result<Vec<EdgeId>, StoreError> {
-        let (replaced, op) = self.exec_reconnect(edge_id, endpoint, target)?;
+        let (replaced, op) = self.exec_reconnect(edge_id, endpoint, target, false)?;
         if let Some(op) = op {
             self.push_undo_op(op, None);
             self.bump_revision(RevisionBump::Topology);
@@ -893,8 +893,9 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         b: ConnectionEndpoint,
         kind: EdgeKind,
         data: E,
+        remote: bool,
     ) -> ExecResult<(EdgeId, Vec<EdgeId>), N, E, P> {
-        let (src, dst, replaced_ids) = self.resolve_connection(a, b, kind, None)?;
+        let (src, dst, replaced_ids) = self.resolve_connection_mode(a, b, kind, None, remote)?;
         let added = self.new_connection_edge(src, dst, kind, data);
         let id = added.id;
         let op = self.exec_insert_connection(added, &replaced_ids)?;
@@ -922,13 +923,43 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         added
     }
 
-    pub(super) fn resolve_connection(
+    pub(super) fn validate_endpoint(&self, endpoint: ConnectionEndpoint) -> Result<(), StoreError> {
+        if !self.graph.nodes.contains_key(&endpoint.node) {
+            return Err(StoreError::MissingNode(endpoint.node));
+        }
+        if !endpoint.anchor.is_valid() {
+            return Err(StoreError::InvalidGeometry);
+        }
+        if let EdgeAnchor::Port(port) = endpoint.anchor {
+            let record = self
+                .graph
+                .ports
+                .get(&port)
+                .ok_or(StoreError::MissingPort(port))?;
+            if record.node != endpoint.node {
+                return Err(ConnectionRejection::PortOwnerMismatch {
+                    node: endpoint.node,
+                    port,
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn resolve_connection_mode(
         &self,
         a: ConnectionEndpoint,
         b: ConnectionEndpoint,
         kind: EdgeKind,
         ignoring_edge: Option<EdgeId>,
+        remote: bool,
     ) -> Result<(ConnectionEndpoint, ConnectionEndpoint, Vec<EdgeId>), StoreError> {
+        if remote {
+            self.validate_endpoint(a)?;
+            self.validate_endpoint(b)?;
+            return Ok((a, b, Vec::new()));
+        }
         match self.evaluate_connection(a, b, kind, ignoring_edge) {
             ConnectionDecision::Allowed {
                 source,
@@ -945,10 +976,18 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         added: Edge<E>,
         replaced: &[EdgeId],
     ) -> Result<UndoOp<N, E, P>, StoreError> {
+        if self.graph.edges.contains_key(&added.id) {
+            return Err(StoreError::DuplicateEdge(added.id));
+        }
+        self.validate_endpoint(ConnectionEndpoint::new(added.source, added.source_anchor))?;
+        self.validate_endpoint(ConnectionEndpoint::new(added.target, added.target_anchor))?;
         if !added.route.is_valid()
             || !added.waypoints.iter().all(|p| p.is_finite())
             || !added.label_placement.is_valid()
             || !added.extra_labels.iter().all(crate::EdgeLabel::is_valid)
+            || added
+                .interaction_width
+                .is_some_and(|width| !width.is_finite() || width <= 0.0)
         {
             return Err(StoreError::InvalidGeometry);
         }
@@ -966,12 +1005,13 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         edge_id: EdgeId,
         endpoint: EdgeEndpoint,
         target: ConnectionEndpoint,
+        remote: bool,
     ) -> OptExecResult<Vec<EdgeId>, N, E, P> {
-        if self.policy.is_read_only() {
+        if !remote && self.policy.is_read_only() {
             return Err(StoreError::ReadOnly);
         }
         let edge_facts = self.edge(edge_id).ok_or(StoreError::MissingEdge(edge_id))?;
-        if !self.policy.edge_reconnectable(&edge_facts, endpoint) {
+        if !remote && !self.policy.edge_reconnectable(&edge_facts, endpoint) {
             return Err(StoreError::ReconnectNotAllowed {
                 edge: edge_id,
                 endpoint,
@@ -992,7 +1032,8 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 target,
             ),
         };
-        let (src, dst, replaced_ids) = self.resolve_connection(a, b, kind, Some(edge_id))?;
+        let (src, dst, replaced_ids) =
+            self.resolve_connection_mode(a, b, kind, Some(edge_id), remote)?;
         if src.node == old_source
             && src.anchor == old_source_anchor
             && dst.node == old_target
@@ -1163,19 +1204,20 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         &mut self,
         nodes: impl IntoIterator<Item = NodeId>,
         edges: impl IntoIterator<Item = EdgeId>,
+        remote: bool,
     ) -> (ChangeSummary, Option<UndoOp<N, E, P>>) {
         let removable_nodes: BTreeSet<NodeId> = nodes
             .into_iter()
             .filter(|&id| {
                 self.node(id)
-                    .is_some_and(|n| self.policy.node_deletable(&n))
+                    .is_some_and(|n| remote || self.policy.node_deletable(&n))
             })
             .collect();
         let mut removable_edges: BTreeSet<EdgeId> = edges
             .into_iter()
             .filter(|&id| {
                 self.edge(id)
-                    .is_some_and(|e| self.policy.edge_deletable(&e))
+                    .is_some_and(|e| remote || self.policy.edge_deletable(&e))
             })
             .collect();
         for &nid in &removable_nodes {
