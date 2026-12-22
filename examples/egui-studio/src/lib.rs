@@ -5,6 +5,7 @@
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod gif_recorder;
+mod lab;
 mod mindmap;
 pub mod research;
 mod shader;
@@ -39,10 +40,6 @@ const DEFAULT_STRESS_COUNT: usize = if cfg!(target_arch = "wasm32") {
 
 fn canvas_appearance() -> jellyflow_egui::CanvasAppearance {
     jellyflow_egui::CanvasAppearance::default().with_comfortable_hit_targets()
-}
-
-fn canvas_profile(profile: jellyflow::CanvasProfile) -> jellyflow::CanvasProfile {
-    profile.with_fluid_camera()
 }
 
 fn fold_tooltip(ui: &Ui, view: &jellyflow::CanvasView, id: jellyflow::NodeId, rect: egui::Rect) {
@@ -185,6 +182,8 @@ pub struct StudioApp {
     pub research: ResearchScene,
     pub shader: ShaderScene,
     pub stress: StressScene,
+    pub lab_open: bool,
+    lab: lab::Lab,
     last_hash: String,
     embed_mode: bool,
 }
@@ -205,6 +204,8 @@ impl StudioApp {
             research: ResearchScene::new(&initial_hash),
             shader: ShaderScene::new(),
             stress: StressScene::new(DEFAULT_STRESS_COUNT),
+            lab_open: false,
+            lab: lab::Lab::default(),
             last_hash: initial_hash,
             embed_mode,
         }
@@ -244,8 +245,13 @@ impl StudioApp {
 
 impl eframe::App for StudioApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+        self.show(ui);
+    }
+}
 
+impl StudioApp {
+    pub fn show(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
         let ime = jellyflow_egui::ime_state(&ctx);
         // Sync with outer GitHub Pages `/demo/` scene switcher via `window.location.hash`.
         #[cfg(target_arch = "wasm32")]
@@ -262,6 +268,12 @@ impl eframe::App for StudioApp {
         }
 
         self.sync_visuals(&ctx);
+
+        if !ime.blocked && !ctx.text_edit_focused() && self.active_canvas().editing_node().is_none()
+        {
+            self.lab
+                .shortcuts(&ctx, self.active_tab, &mut self.lab_open);
+        }
 
         if self.active_tab == StudioTab::Shader
             && !ime.blocked
@@ -331,7 +343,7 @@ impl eframe::App for StudioApp {
                     StudioTab::Mindmap => self.mindmap.ui_toolbar(ui),
                     StudioTab::Study => self.study.ui_toolbar(ui),
                     StudioTab::Research => {
-                        if let Some(hash) = self.research.ui_toolbar(ui) {
+                        if let Some(hash) = self.research.toolbar_with_lab(ui, &mut self.lab_open) {
                             write_location_hash(&hash);
                             self.last_hash = hash;
                         }
@@ -347,14 +359,26 @@ impl eframe::App for StudioApp {
         Panel::bottom("jellyflow-studio-status")
             .frame(bottom_frame)
             .show(ui, |ui| {
-                let zoom = match self.active_tab {
-                    StudioTab::Mindmap => self.mindmap.editor.canvas.engine.viewport().zoom,
-                    StudioTab::Study => self.study.canvas.engine.viewport().zoom,
-                    StudioTab::Research => self.research.active_zoom(),
-                    StudioTab::Shader => self.shader.canvas.engine.viewport().zoom,
-                    StudioTab::Stress => self.stress.canvas.engine.viewport().zoom,
-                };
-                ui.horizontal(|ui| {
+                let zoom = self.active_canvas().engine.viewport().zoom;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{:.0}%", zoom * 100.0))
+                            .small()
+                            .monospace()
+                            .weak(),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new("Lab")
+                                .selected(self.lab_open)
+                                .corner_radius(12)
+                                .min_size(egui::vec2(44., 22.)),
+                        )
+                        .on_hover_text("Toggle Lab (Alt+L or F12) · Toggle HUD (Shift+F12)")
+                        .clicked()
+                    {
+                        self.lab_open = !self.lab_open;
+                    }
                     let status = match self.active_tab {
                         StudioTab::Mindmap => &self.mindmap.editor.status,
                         StudioTab::Study => &self.study.status,
@@ -362,37 +386,36 @@ impl eframe::App for StudioApp {
                         StudioTab::Shader => &self.shader.status,
                         StudioTab::Stress => &self.stress.status,
                     };
-                    ui.label(RichText::new(status).small().weak());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("{:.0}%", zoom * 100.0))
-                                .small()
-                                .monospace()
-                                .weak(),
-                        );
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(status).size(11.).weak()).truncate());
                     });
                 });
             });
 
-        if self.active_tab == StudioTab::Shader {
-            Panel::right("shader-inspector")
-                .resizable(true)
-                .default_size(252.0)
-                .min_size(200.0)
-                .show(ui, |ui| {
-                    self.shader.ui_inspector(&ctx, ui);
-                });
-        }
-
+        let displayed = self.show_lab(ui);
         CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| match self.active_tab {
                 StudioTab::Mindmap => self.mindmap.ui_canvas(&ctx, ui),
                 StudioTab::Study => self.study.ui_canvas(&ctx, ui),
-                StudioTab::Research => self.research.ui_canvas(ui),
+                StudioTab::Research => self.research.canvas_with_lab(ui, self.lab_open),
                 StudioTab::Shader => self.shader.ui_canvas(&ctx, ui),
                 StudioTab::Stress => self.stress.ui_canvas(ui),
             });
+        // The side panel runs before the canvas. Publish the final settled frame
+        // even when the animation has just stopped scheduling ticks.
+        if let Some(previous) = displayed {
+            let current = self.active_canvas().diagnostics();
+            if previous.last_frame != current.last_frame
+                || previous.needs_tick != current.needs_tick
+                || previous.last_sync_kind != current.last_sync_kind
+                || previous.spatial_cells != current.spatial_cells
+                || previous.dirty_edges != current.dirty_edges
+                || previous.cached_routes != current.cached_routes
+            {
+                ctx.request_repaint();
+            }
+        }
     }
 }
 

@@ -21,7 +21,8 @@ pub(crate) fn topic(
     node.branch_parent = parent;
     node.branch_side = side;
     node.sibling_order = graph.nodes.len() as i64 * 10;
-    graph.add_node(node)
+    // Stable seed IDs keep tie-breaking and paint order repeatable.
+    graph.add_node(node.with_id(NodeId::from_u64(graph.nodes.len() as u64 + 1)))
 }
 
 fn ocean() -> StudyStore {
@@ -45,7 +46,11 @@ fn ocean() -> StudyStore {
         node.branch_summary = Some(BranchSummary::new(tides, forces));
     }
     topic(&mut graph, "Spring tides", Some(gravity), Right);
-    graph.add_edge(Edge::reference(coasts, climate).with_route(EdgeRoute::reference_link()));
+    graph.add_edge(
+        Edge::reference(coasts, climate)
+            .with_id(jellyflow::EdgeId::from_u64(1))
+            .with_route(EdgeRoute::reference_link()),
+    );
     StudyStore::new(graph).with_max_history(HISTORY_LIMIT)
 }
 

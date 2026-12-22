@@ -14,7 +14,7 @@ use gpui_kit::{
 use jellyflow::{EdgeAnchor, HandlePosition, NodeLod, PortDirection, PortId};
 use jellyflow_gpui_kit::{
     EdgeStyle, EdgeStyleResolver, EdgeStyleTarget, NodeRenderContext, NodeRenderer,
-    edge_style_resolver, node_renderer,
+    edge_style_resolver, node_renderer_mut,
 };
 
 use crate::model::{
@@ -98,12 +98,13 @@ pub fn build_shader_edge_style_resolver(
 /// Builds the custom GPUI node renderer for Shader Graph cards, Reroute knots, and Comment Groups.
 #[must_use]
 pub fn build_shader_node_renderer(rename_input: Entity<InputState>) -> NodeRenderer<ShaderStore> {
-    node_renderer(move |store: &Entity<ShaderStore>, ctx, _window, cx| {
+    node_renderer_mut(move |store: &Entity<ShaderStore>, ctx, _window, cx| {
         let graph = store.read(cx).graph();
         let Some(node) = graph.nodes.get(&ctx.id()) else {
             return div().into_any_element();
         };
 
+        ctx.set_accessible_label(node.data.title.clone());
         let editor = ctx.is_editing().then_some(&rename_input);
         if node.data.is_comment_group() {
             return render_comment_group(

@@ -70,7 +70,7 @@ pub(super) fn build() -> Diagram {
             [r.left(), r.top(), r.size.width, r.size.height],
         );
         group.data.detail = CLUSTERS[i].code.into();
-        g.add_node(group)
+        g.add_node(group.with_id(NodeId::from_u64(5 + i as u64)))
     });
     let mut topics = Vec::new();
     let hubs = std::array::from_fn(|i| {
@@ -96,8 +96,11 @@ pub(super) fn build() -> Diagram {
                 pos[0] = x + dx;
                 pos[1] = y + dy;
             }
-            let satellite =
-                g.add_node(card("concept", topic, "", c, pos).with_container(groups[i]));
+            let satellite = g.add_node(
+                card("concept", topic, "", c, pos)
+                    .with_id(NodeId::from_u64(9 + topics.len() as u64))
+                    .with_container(groups[i]),
+            );
             topics.push(satellite);
             let mut link = wire(hub, satellite, tint(c, 0.75));
             let (a, b) = if j < 2 {
@@ -105,9 +108,15 @@ pub(super) fn build() -> Diagram {
             } else {
                 (HandlePosition::Bottom, HandlePosition::Top)
             };
-            link.source_anchor = EdgeAnchor::side_at(a, if left { 0.17 } else { 0.83 });
+            // The outer spokes share a side so balanced fan-out can spread them.
+            // Reserve the inner center for the vertical comparison links.
+            link.source_anchor = if (i < 2) == (j < 2) {
+                EdgeAnchor::side(a)
+            } else {
+                EdgeAnchor::side_at(a, if left { 0.17 } else { 0.83 })
+            };
             link.target_anchor = EdgeAnchor::side(b);
-            g.add_edge(link);
+            g.add_edge(link.with_id(jellyflow::EdgeId::from_u64(g.edges.len() as u64 + 1)));
         }
         hub
     });
@@ -131,7 +140,7 @@ pub(super) fn build() -> Diagram {
             .with_label(text);
         link.source_anchor = EdgeAnchor::side(HandlePosition::Bottom);
         link.target_anchor = EdgeAnchor::side(HandlePosition::Top);
-        g.add_edge(link);
+        g.add_edge(link.with_id(jellyflow::EdgeId::from_u64(g.edges.len() as u64 + 1)));
     }
     // Use the inward-facing satellites for the diagonal comparisons. Both
     // arcs stay in the gutter instead of running through the four corner cards.
@@ -142,8 +151,8 @@ pub(super) fn build() -> Diagram {
         let mut link = wire(from, to, color)
             .with_label(text)
             .with_label_progress(0.28);
-        link.data = link.data.with_dash(6., 4.);
-        g.add_edge(link);
+        link.data = link.data.with_width(2.6);
+        g.add_edge(link.with_id(jellyflow::EdgeId::from_u64(g.edges.len() as u64 + 1)));
     }
     for link in g.edges.values_mut() {
         if let Some(label) = link.label.as_deref() {

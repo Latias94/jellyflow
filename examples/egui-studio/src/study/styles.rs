@@ -55,6 +55,17 @@ pub(super) fn apply_palette(appearance: &mut CanvasAppearance, palette: &ColorPa
         ThemeGridKind::Lines => GridStyle::Lines,
         _ => GridStyle::None,
     };
+    appearance.theme = canvas_theme(palette);
+    appearance.minimap_style = if surface.dark {
+        MiniMapStyle::floating_dark()
+    } else {
+        MiniMapStyle::floating_light()
+    }
+    .with_size(vec2(160.0, 102.0));
+}
+
+pub(crate) fn canvas_theme(palette: &ColorPalette) -> CanvasTheme {
+    let surface = palette.surface;
     let mut theme = if surface.dark {
         CanvasTheme::dark()
     } else {
@@ -68,13 +79,7 @@ pub(super) fn apply_palette(appearance: &mut CanvasAppearance, palette: &ColorPa
     theme.structural = color(palette.neutral_trunk);
     theme.reference = color(palette.reference_edge);
     theme.accent = color(palette.accent);
-    appearance.theme = theme;
-    appearance.minimap_style = if surface.dark {
-        MiniMapStyle::floating_dark()
-    } else {
-        MiniMapStyle::floating_light()
-    }
-    .with_size(vec2(160.0, 102.0));
+    theme
 }
 
 /// Measure title-only topics in canvas units, independent of camera zoom.
