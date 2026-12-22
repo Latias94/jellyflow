@@ -520,7 +520,7 @@ impl CanvasView {
             return;
         };
         let mut visit_node = |id| {
-            source.for_each_node_port(id, &mut |port| {
+            source.visit_node_ports(id, &mut |port| {
                 if let Some(dist) =
                     self.port_hit_distance(&port, canvas_point, point, radius_px, overrides)
                 {

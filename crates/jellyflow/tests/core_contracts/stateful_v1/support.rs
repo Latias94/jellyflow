@@ -236,6 +236,10 @@ impl RecordingTarget {
 }
 
 impl GraphSource for RecordingTarget {
+    fn instance_id(&self) -> Option<u64> {
+        self.store.instance_id()
+    }
+
     fn source_id(&self) -> GraphId {
         self.store.source_id()
     }

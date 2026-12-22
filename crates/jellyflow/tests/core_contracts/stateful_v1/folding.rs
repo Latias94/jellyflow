@@ -306,7 +306,8 @@ fn keyboard_toggle_collapse_triggers_spawn_animation_and_engine_commands_work() 
             .dirty_nodes,
         [child]
     );
-    assert_eq!(store.graph().nodes[&child].draggable, Some(false));
+    assert!(store.graph().nodes[&child].locked);
+    assert_eq!(store.graph().nodes[&child].draggable, None);
     let receipt = applied(engine.dissolve_node(&mut store, child));
     assert_eq!(receipt.delta.removed_nodes, [child]);
     assert_eq!(receipt.delta.removed_edges, [edge]);

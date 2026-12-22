@@ -2063,9 +2063,12 @@ fn host_paste_returns_exact_transition_and_unhandled_uses_graph_placement() {
     assert_eq!(applied(pasted.apply_outcome.unwrap()), exact.unwrap());
     assert!(engine.view().selection().nodes.contains(&a));
     assert_eq!(engine.presented_pos(a), Some(point(15., 3.)));
-    let fallback = engine.handle_paste(&mut store, Some("unrecognized".into()), false, |_, _| {
+    let native = engine.handle_paste(&mut store, Some("unrecognized".into()), false, |_, _| {
         PasteOutcome::Unhandled
     });
+    assert!(!native.consumed);
+    assert_eq!(native.apply_outcome, Some(ApplyOutcome::Noop));
+    let fallback = engine.handle_paste(&mut store, None, false, |_, _| PasteOutcome::Unhandled);
     let receipt = applied(fallback.apply_outcome.unwrap());
     assert!(!receipt.full_resync);
     assert_eq!(

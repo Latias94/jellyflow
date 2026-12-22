@@ -1063,13 +1063,22 @@ fn custom_tool_hover_and_effect_merging_preserve_latest_directives() {
     later.capture = PointerCaptureEffect::Release;
     later.needs_visual_frame = true;
     later.consumed = true;
-    later.events.push(CanvasEvent::UndoConflict);
+    later.events.push(CanvasEvent::UndoConflict {
+        undo: true,
+        skipped_conflicted: 2,
+    });
     later.apply_outcome = Some(ApplyOutcome::Rejected(CommitError::ReadOnly));
     let done = ViewportSettled::new(vp, SIZE, NodeLod::Full);
     later.viewport_settle = ViewportSettleAction::Settled(done);
     merged.merge(later);
     assert!(merged.redraw && merged.consumed && merged.needs_tick && merged.needs_visual_frame);
-    assert_eq!(merged.events.last(), Some(&CanvasEvent::UndoConflict));
+    assert_eq!(
+        merged.events.last(),
+        Some(&CanvasEvent::UndoConflict {
+            undo: true,
+            skipped_conflicted: 2,
+        })
+    );
     assert_eq!(merged.focus, FocusEffect::RequestCanvas);
     assert_eq!(merged.capture, PointerCaptureEffect::Release);
     assert_eq!(

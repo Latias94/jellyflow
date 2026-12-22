@@ -42,7 +42,7 @@ pub use engine::{
 };
 pub use export::{
     SvgEdgeStyle, SvgExportCallbacks, SvgExportOptions, SvgExportScope, SvgNodeOverride,
-    export_svg, export_svg_with, export_svg_with_callbacks,
+    SvgTextDirection, SvgTextMeasurer, export_svg, export_svg_with, export_svg_with_callbacks,
 };
 pub use geometry::{
     CanvasPoint, CanvasRect, CanvasSize, PopoverPlacement, ViewDelta, ViewInsets, ViewPoint,
@@ -124,14 +124,17 @@ pub use scene::{
 pub use spatial::{HierarchicalSpatialIndex, LabelLayoutScratch, SpatialQueryScratch};
 pub use store::{
     AlignAxis, ApplyOutcome, ChangeBatch, ChangeReceipt, ChangeSummary, CommitError,
-    DistributeAxis, DocumentStamp, EdgeFacts, GraphChange, GraphClipboard, GraphCommandTarget,
-    GraphDelta, GraphFragment, GraphIndexCapabilities, GraphRevisions, GraphSource, GraphStore,
-    GraphTransaction, GroupContainerPlan, MatchSizeAxis, MatchSizeTarget, MergeSelfLoopPolicy,
-    MergeTopologyOptions, MergeTopologyReport, NodeFacts, PasteOutcome, PasteReceipt, PortFacts,
-    ReadOnly, RevisionDelta, StoreError, TransactionSource, UndoOutcome,
-    bring_nodes_to_front_changes, build_splice_changes, commit_splice_drop, plan_align_nodes,
-    plan_distribute_nodes, plan_group_into_container, plan_match_size, plan_ungroup_container,
-    resolve_splice_ports, send_nodes_to_back_changes,
+    ContainerPadding, ContentDelta, DistributeAxis, DocumentStamp, EdgeFacts, GraphChange,
+    GraphClipboard, GraphCommandTarget, GraphDelta, GraphFragment, GraphIndexCapabilities,
+    GraphRevisions, GraphSource, GraphStore, GraphTransaction, GroupContainerPlan, MatchSizeAxis,
+    MatchSizeTarget, MergeSelfLoopPolicy, MergeTopologyOptions, MergeTopologyReport, NodeFacts,
+    PasteOutcome, PasteReceipt, PortFacts, ReadOnly, RevisionDelta, SpliceExpectation, StoreError,
+    TransactionSource, UndoOutcome, UngroupContainerPlan, bring_nodes_to_front_changes,
+    build_splice_changes, commit_splice_drop, container_padding_all, container_padding_ltrb,
+    container_padding_trbl, plan_align_nodes, plan_distribute_nodes, plan_group_into_container,
+    plan_match_size, plan_ungroup_container, plan_ungroup_container_details,
+    resolve_edge_route_update, resolve_splice_ports, send_nodes_to_back_changes,
+    verify_splice_commit,
 };
 pub use stroke::ribbon::RibbonScratch;
 pub use stroke::{

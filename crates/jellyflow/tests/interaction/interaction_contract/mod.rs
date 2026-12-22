@@ -313,10 +313,12 @@ fn reference_cycle_preview_and_commit_share_the_same_policy() {
         &mut store,
         CanvasInput::PointerUp(sample(CARD_POINT, 0.2)),
     );
-    assert!(matches!(
+    assert_eq!(
         released.apply_outcome,
-        Some(ApplyOutcome::Rejected(CommitError::Validation(_)))
-    ));
+        Some(ApplyOutcome::Rejected(CommitError::ConnectionRejected(
+            ConnectionRejection::CycleDetected
+        )))
+    );
     let direct = ChangeBatch::new(vec![GraphChange::Connect {
         source: b,
         source_anchor: EdgeAnchor::default(),
@@ -324,10 +326,12 @@ fn reference_cycle_preview_and_commit_share_the_same_policy() {
         target_anchor: target.anchor,
         kind: EdgeKind::Reference,
     }]);
-    assert!(matches!(
+    assert_eq!(
         store.apply_change_batch(&direct),
-        ApplyOutcome::Rejected(CommitError::Validation(_))
-    ));
+        ApplyOutcome::Rejected(CommitError::ConnectionRejected(
+            ConnectionRejection::CycleDetected
+        ))
+    );
     assert_eq!(store.graph().edges.len(), 1);
     assert!(!store.can_undo());
 }

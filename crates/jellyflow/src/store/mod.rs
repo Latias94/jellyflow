@@ -532,6 +532,8 @@ pub enum CommitError {
     MissingEdge(EdgeId),
     #[error("no compatible splice ports are available")]
     NoSplicePorts,
+    #[error("skipped {skipped_conflicted} conflicting history entries")]
+    UndoConflict { skipped_conflicted: usize },
     #[error("{0}")]
     Validation(String),
     #[error("{0}")]

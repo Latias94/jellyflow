@@ -497,11 +497,22 @@ impl CanvasEngine {
                 skipped_conflicted: 0,
             } => ApplyOutcome::Noop,
             crate::UndoOutcome::Empty { skipped_conflicted } => {
-                ApplyOutcome::Rejected(crate::CommitError::Validation(format!(
-                    "Skipped {skipped_conflicted} conflicting history entries"
-                )))
+                effects.events.push(CanvasEvent::UndoConflict {
+                    undo,
+                    skipped_conflicted,
+                });
+                ApplyOutcome::Rejected(crate::CommitError::UndoConflict { skipped_conflicted })
             }
-            crate::UndoOutcome::Applied { receipt, .. } => {
+            crate::UndoOutcome::Applied {
+                receipt,
+                skipped_conflicted,
+            } => {
+                if skipped_conflicted > 0 {
+                    effects.events.push(CanvasEvent::UndoConflict {
+                        undo,
+                        skipped_conflicted,
+                    });
+                }
                 let after = DocumentStamp::of(target);
                 if before.key != after.key {
                     self.sync(target);
@@ -721,8 +732,8 @@ impl CanvasEngine {
     }
 
     /// Call on a native paste with the current system clipboard contents. External
-    /// data goes to the handler first. Unhandled falls back to the graph clipboard
-    /// when available, leaving native paste available when neither handles it.
+    /// data goes to the handler first; when no external text or image is present,
+    /// Unhandled falls back to the graph clipboard.
     pub fn handle_paste<T: GraphCommandTarget + ?Sized>(
         &mut self,
         target: &mut T,
@@ -764,8 +775,7 @@ impl CanvasEngine {
             PasteOutcome::Rejected(crate::CommitError::ReadOnly)
         } else {
             effects = self.cancel_for_paste();
-            let fallback =
-                request.has_graph_clipboard || (request.text.is_none() && !request.has_image);
+            let fallback = request.text.is_none() && !request.has_image;
             match handler(target, request) {
                 PasteOutcome::Unhandled if fallback => {
                     insert_only = target.paste_is_insert_only();

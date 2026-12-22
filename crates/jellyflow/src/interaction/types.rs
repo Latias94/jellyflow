@@ -508,7 +508,10 @@ pub enum CanvasEvent {
         previous: ToolMode,
         current: ToolMode,
     },
-    UndoConflict,
+    UndoConflict {
+        undo: bool,
+        skipped_conflicted: usize,
+    },
     ShortcutRequested(crate::HostShortcut),
     CustomPointer(CustomPointerEvent),
     EdgeLabelClicked {

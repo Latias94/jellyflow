@@ -83,12 +83,14 @@ fn mute_and_lock_are_atomic_undo_steps_and_reach_the_scene() {
     let receipt = applied(store.apply_change_batch(&ChangeBatch::new(Vec::from(edits))));
     assert_eq!(receipt.delta.dirty_nodes, [a, b]);
     assert!(!store.node(a).unwrap().muted);
-    assert_eq!(store.node(a).unwrap().draggable, Some(true));
-    assert_eq!(store.node(a).unwrap().resizable, Some(true));
+    assert!(!store.node(a).unwrap().locked);
+    assert_eq!(store.node(a).unwrap().draggable, None);
+    assert_eq!(store.node(a).unwrap().resizable, None);
     assert!(store.undo());
     assert!(store.node(a).unwrap().muted && store.node(b).unwrap().muted);
-    assert_eq!(store.node(a).unwrap().draggable, Some(false));
-    assert_eq!(store.node(b).unwrap().resizable, Some(false));
+    assert!(store.node(a).unwrap().locked && store.node(b).unwrap().locked);
+    assert_eq!(store.node(a).unwrap().draggable, None);
+    assert_eq!(store.node(b).unwrap().resizable, Some(true));
     assert!(matches!(
         store.apply_change_batch(&ChangeBatch::new(vec![
             GraphChange::SetNodesMuted {

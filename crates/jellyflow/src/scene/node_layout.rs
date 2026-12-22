@@ -226,7 +226,7 @@ impl CanvasView {
                 has_structural_underline: self.has_structural_underline(id),
                 can_drag,
                 can_resize,
-                locked: !can_drag,
+                locked: node.locked,
                 muted: node.muted,
                 is_focus_root: self.focus_root() == Some(id),
                 emphasis,

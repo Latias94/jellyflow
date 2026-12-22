@@ -568,7 +568,7 @@ pub(super) fn finish_connection<S: GraphSource + ?Sized>(
             let error = if matches!(reason, crate::policy::ConnectionRejection::ReadOnly) {
                 CommitError::ReadOnly
             } else {
-                CommitError::Validation(reason.to_string())
+                CommitError::ConnectionRejected(reason)
             };
             CanvasEffects {
                 cursor,

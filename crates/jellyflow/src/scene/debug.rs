@@ -68,7 +68,7 @@ impl CanvasEngine {
                     scene.label_obstacles.push(rect);
                 }
                 if layers.port_anchors {
-                    source.for_each_node_port(node.id, &mut |port| {
+                    source.visit_node_ports(node.id, &mut |port| {
                         if let Some(resolved) = self.view().port_anchor(source, port.id) {
                             anchor(resolved.point + (node.pos - node.canonical_pos));
                         }
