@@ -307,7 +307,7 @@ impl StudyScene {
         let mut appearance = crate::canvas_appearance().with_minimap(MiniMapPlacement::BottomRight);
         styles::apply_palette(&mut appearance, &theme.palette);
 
-        let mut profile = crate::canvas_profile(CanvasProfile::mindmap());
+        let mut profile = CanvasProfile::mindmap();
         profile.text = TextDragPolicy::SelectWhenSelected;
         profile.scene.structural_connectors = theme.structural_connector_mode();
         profile.drop.orientation = theme.layout().branch_layout_mode();

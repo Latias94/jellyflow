@@ -54,7 +54,6 @@ impl CanvasMode {
         profile.drop.external_allow_edge_attach = true;
         profile.text = jellyflow::TextDragPolicy::SelectWhenSelected;
         profile.bindings.context_menu = true;
-        profile = profile.with_fluid_camera();
         profile.connection.default_port_edge_kind = EdgeKind::Reference;
         profile.scene.structural_connectors = theme.structural_connector_mode();
         profile.scene.lod_hysteresis = 0.04;

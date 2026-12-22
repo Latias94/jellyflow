@@ -981,6 +981,7 @@ version = "0.15.0"
 dependencies = [
  "jellyflow",
  "merman-layout-shoal",
+ "rustc-hash 2.1.5",
  "serde",
  "thiserror 2.0.21",
 ]

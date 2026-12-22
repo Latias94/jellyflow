@@ -452,7 +452,18 @@ fn edit_duplicate_report_preserves_the_original_and_measures_the_copy() {
     let edited = &d.store.graph().nodes[&id].data.detail;
     assert!(edited.contains(&extra));
     assert_eq!(edited.replace(&extra, ""), initial);
-    assert!(d.canvas.engine.view().node_size(id).unwrap().height > rect.size.height);
+    let height = d.canvas.engine.view().node_size(id).unwrap().height;
+    assert!(height > rect.size.height);
+    for zoom in [0.77, 1.0, 1.23] {
+        let d = &mut f.scene.diagrams[ExtractionTree as usize];
+        d.canvas.center_on(pos, zoom, None);
+        f.step(vec![]);
+        let measured = f.diagram().canvas.engine.view().node_size(id).unwrap();
+        assert!(
+            (measured.height - height).abs() < 1.,
+            "{zoom}: {measured:?}"
+        );
+    }
 }
 
 #[test]

@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use jellyflow::ExternalDragPayload;
 use jellyflow::{CanvasSize, DropIntent, Node, NodeId, NodeLod};
-use jellyflow_gpui_kit::{NodeRenderContext, NodeRenderer, node_renderer};
+use jellyflow_gpui_kit::{NodeRenderContext, NodeRenderer, node_renderer_mut};
 
 use crate::model::{AccentColor, StudyCard, StudyLayout, StudyStore, color};
 use jellyflow_mindmap::{NodeShape, ResolvedNodeTheme};
@@ -63,8 +63,8 @@ pub fn build_study_card_renderer(
     title_input: Entity<InputState>,
     note_input: Entity<InputState>,
 ) -> NodeRenderer<StudyStore> {
-    node_renderer(
-        move |store: &Entity<StudyStore>, ctx: &NodeRenderContext, _window, cx| {
+    node_renderer_mut(
+        move |store: &Entity<StudyStore>, ctx: &mut NodeRenderContext, _window, cx| {
             let layout = layout.borrow();
             let theme = &layout.preset.theme;
             let dark = theme.palette.surface.dark;
@@ -77,6 +77,7 @@ pub fn build_study_card_renderer(
                 return div().into_any_element();
             };
             let card = &node.data;
+            ctx.set_accessible_label(card.title.clone());
             let editor = ctx.is_editing().then_some(&title_input);
 
             if item.is_container || card.is_frame {

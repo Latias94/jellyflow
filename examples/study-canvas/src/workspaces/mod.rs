@@ -26,7 +26,7 @@ use jellyflow_gpui_kit::{
     CanvasAppearance, CanvasPaintContext, CanvasPaintLayer, EdgeStyle, EdgeStyleTarget, FlowCanvas,
     FlowCanvasEvent, MiniMapPlacement, NodeAdornment, NodeAdornmentContext, NodeRenderContext,
     canvas_layer_painter, edge_label_renderer, edge_style_resolver, node_adornment_renderer,
-    node_hover_chrome_renderer, node_renderer,
+    node_hover_chrome_renderer, node_renderer_mut,
 };
 use jellyflow_layout::{LayoutApplyOptions, LayoutRequest, LayoutScratch, layout};
 use jellyflow_mindmap::{
@@ -114,7 +114,7 @@ impl WorkspaceKind {
         p.scene.overview_zoom = Some(0.16);
         p.scene.lod_hysteresis = 0.04;
         p.scene.keep_selected_full_lod = true;
-        p = p.with_fluid_camera();
+        p = p.with_motion_preset(jellyflow::MotionPreset::Snappy);
         let (top, bottom) = match self {
             ArgumentFlow => (56., 78.),
             GenealogyTimeline => (54., 68.),
@@ -526,13 +526,16 @@ impl Research {
             appearance.theme.grid = tint(MUTED, 50);
             appearance.theme.grid_major = tint(MUTED, 68);
             appearance.grid_spacing = 22.;
-            let renderer = node_renderer(move |store: &Entity<Store>, ctx, _, cx| {
+            let renderer = node_renderer_mut(move |store: &Entity<Store>, ctx, _, cx| {
                 store
                     .read(cx)
                     .graph()
                     .nodes
                     .get(&ctx.item.id)
-                    .map_or_else(div, |n| render_card(kind, &n.data, ctx))
+                    .map_or_else(div, |n| {
+                        ctx.set_accessible_label(n.data.title);
+                        render_card(kind, &n.data, ctx)
+                    })
             });
             let mut canvas = FlowCanvas::new(kind.slug(), store.clone(), renderer, cx)
                 .with_profile(kind.profile())
