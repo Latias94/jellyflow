@@ -127,7 +127,7 @@ Wire typed sockets with live compatibility feedback, follow two-tone type-cast g
 Pan, zoom, and drag across eight clusters of cards. On a 5,000-node grid with 9,850 edges:
 
 - **Two-stage lazy edge routing** reduces cold first-frame exact route computation from **9,850 → 119 routes (`-98.8%`, `~1.12 ms`)** while keeping visible paths, picking, marquee, and knife cuts byte-identical to eager routing.
-- Steady-state native release benchmarks measure **`0.30 µs`** for content typing sync, **`6.50 µs`** for viewport culling, **`0.60 µs`** for node picking, **`1.40 µs`** for edge picking, and **`10.2 µs`** per drag frame, with **`0` idle ticks**.
+- Steady-state native release benchmarks measure **`0.10 µs`** for content typing sync, **`3.30 µs`** for viewport culling, **`0.20 µs`** for node picking, **`0.80 µs`** for edge picking, and **`7.80 µs`** per drag frame, with **`0` idle ticks**.
 
 [Launch `#stress`](https://frankorz.com/jellyflow/demo/#stress) · [`examples/egui-studio`](examples/egui-studio) · [Benchmark harness](crates/jellyflow/benches/engine_bench.rs)
 

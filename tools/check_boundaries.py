@@ -269,10 +269,11 @@ def main(argv: list[str] | None = None) -> int:
     for cfg in HEADLESS_CONFIGS:
         rows = run_tree(cfg)
         for pkg, lic in rows:
-            if FORBIDDEN_HEADLESS_CRATES.search(pkg):
+            crate_name = pkg.split()[0]
+            if FORBIDDEN_HEADLESS_CRATES.search(crate_name):
                 print(f"FAIL [{cfg}]: forbidden dependency: {pkg}", file=sys.stderr)
                 return 1
-            if cfg[1] == "jellyflow-mindmap" and "shoal" not in cfg and pkg.split()[0] in {
+            if cfg[1] == "jellyflow-mindmap" and "shoal" not in cfg and crate_name in {
                 "merman-layout-shoal", "dugong", "manatee"
             }:
                 print(f"FAIL [{cfg}]: optional backend: {pkg}", file=sys.stderr)

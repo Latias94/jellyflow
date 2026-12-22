@@ -52,6 +52,7 @@ SLOT_INPUTS: dict[str, tuple[str, ...]] = {
         "crates/jellyflow-egui/Cargo.toml",
     ),
     "gpui-kit": (
+        "Cargo.toml",
         "crates/jellyflow/Cargo.toml",
         "crates/jellyflow-gpui-kit/Cargo.toml",
         "crates/jellyflow-gpui-kit/Cargo.lock",

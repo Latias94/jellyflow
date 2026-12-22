@@ -291,7 +291,7 @@ jobs:
   github-release:
     name: create-github-release
     needs: [preflight-meta, publish]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
