@@ -178,13 +178,47 @@ impl MotionProfile {
         }
     }
 
+    /// Whether all configured channels are disabled, regardless of preset.
+    #[must_use]
+    pub fn is_instant(&self) -> bool {
+        let positive = |x: f32| x.is_finite() && x > 0.0;
+        let instant = |v: ViewportTransition| match v.curve {
+            crate::CameraCurve::EaseOutCubic => !positive(v.duration_secs),
+            crate::CameraCurve::Spring {
+                response_secs,
+                damping_ratio,
+            } => !positive(response_secs) || !positive(damping_ratio),
+        };
+        let o = self.optical;
+        instant(self.camera)
+            && self.wheel_zoom_smoothing.is_none_or(instant)
+            && self.pan_inertia.is_none_or(|pan| {
+                !positive(pan.decay_rate)
+                    || !positive(pan.stop_speed_px_per_sec)
+                    || !positive(pan.max_speed_px_per_sec)
+                    || pan.max_speed_px_per_sec < pan.stop_speed_px_per_sec
+            })
+            && self.layout.is_instant()
+            && self.preview.is_instant()
+            && self.container_fold.is_instant()
+            && self.drop_settle.is_none_or(LayoutMotionCurve::is_instant)
+            && (o.max_active_channels == 0
+                || ![
+                    o.hover_tau_secs,
+                    o.emphasis_tau_secs,
+                    o.drag_lift_tau_secs,
+                    o.drop_preview_tau_secs,
+                ]
+                .into_iter()
+                .any(positive))
+            && (!self.exit_ghost.enabled
+                || self.exit_ghost.max_ghosts == 0
+                || !positive(self.exit_ghost.duration_secs))
+    }
+
     #[must_use]
     pub fn effective(self, reduce_motion: bool) -> Self {
-        if reduce_motion || self.preset == MotionPreset::Instant {
-            Self::instant()
-        } else {
-            self
-        }
+        if reduce_motion { Self::instant() } else { self }
     }
 }
 

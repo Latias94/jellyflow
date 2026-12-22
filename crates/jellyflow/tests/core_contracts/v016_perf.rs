@@ -493,3 +493,228 @@ fn scratch_reuse_preserves_spatial_label_and_ribbon_results() {
         assert!(!actual.is_empty());
     }
 }
+
+#[test]
+fn debug_layers_use_published_hits_and_collect_all_handle_types() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(100., 100.).with_resizable(true));
+    let b = graph.add_node(card(510., 220.).with_resizable(true));
+    graph.add_port(Port::new(a, "out", PortDirection::Out));
+    let edge = graph.add_edge(Edge::between_nodes(a, b).with_route(EdgeRoute::workflow_bezier()));
+    let mut profile = CanvasProfile::workflow();
+    profile.connection.show_node_connect_handles = true;
+    profile.scene.show_resize_handles = true;
+    profile.scene.show_reconnect_knobs = true;
+    profile.scene.show_bend_handles = true;
+    let mut engine = CanvasEngine::new(profile);
+    let extra = CanvasRect::new(CanvasPoint::new(10., 12.), CanvasSize::new(300., 300.));
+    engine.set_extra_content_bounds(Some(extra));
+    engine.select_node(&graph, Some(a));
+    let mount = engine.begin_frame(&graph, SIZE);
+    let nodes = engine.finish_frame(&graph, mount, []);
+    assert!(!nodes.resize_handles.is_empty() && !nodes.connect_handles.is_empty());
+    let mut selection = Selection::default();
+    selection.edges.insert(edge);
+    engine.set_selection(&graph, selection);
+    let mount = engine.begin_frame(&graph, SIZE);
+    let mut f = engine.finish_frame(&graph, mount, []);
+    assert!(!f.bend_handles.is_empty() && !f.reconnect_knobs.is_empty());
+    f.resize_handles = nodes.resize_handles;
+    f.group_resize_handles.push(f.resize_handles[0]);
+    f.connect_handles = nodes.connect_handles;
+    f.active_connect_handle = Some(f.connect_handles[0]);
+    f.branch_reconnect_knobs
+        .push((b, ViewPoint::new(470., 150.)));
+    f.foreground_nodes[0].zoom_measurement_frozen = true;
+    engine.register_overlay(OverlayId::new(9), panel(), None);
+    assert_eq!(f.hit_plan.overlay_debug_rects().count(), 0);
+    let DebugOverlayOptions::Active(layers) = DebugOverlayOptions::all() else {
+        unreachable!()
+    };
+    let scene = engine.build_debug_overlay_scene(&graph, &f, layers, [panel()]);
+    assert_eq!(scene.spatial_bounds.len(), 3);
+    assert!(
+        scene
+            .spatial_bounds
+            .contains(&extra.to_view_rect(f.viewport).unwrap())
+    );
+    assert_eq!(scene.label_obstacles.len(), 3);
+    assert!(scene.label_obstacles.contains(&panel()));
+    assert!(scene.hit_rects.contains(&panel()));
+    assert_eq!(scene.port_anchors.len(), 3);
+    assert_eq!(scene.lod_badges[0].label, "FROZEN");
+    assert_eq!(scene.stats_lines.len(), 4);
+    assert_eq!(
+        scene.hit_circles.len(),
+        f.connect_handles.len()
+            + 1
+            + f.resize_handles.len()
+            + 1
+            + f.bend_handles.len()
+            + f.reconnect_knobs.len()
+            + 1
+    );
+    assert_eq!(
+        scene.hit_circles[0].radius_px,
+        f.connect_handles[0].hit_radius_px
+    );
+    assert_eq!(
+        scene.hit_circles.last().unwrap().center,
+        ViewPoint::new(470., 150.)
+    );
+    assert_eq!(
+        engine.build_debug_overlay_scene(
+            &graph,
+            &f,
+            DebugOverlayLayers::default(),
+            std::iter::from_fn(|| panic!("disabled layer visited"))
+        ),
+        DebugOverlayScene::default()
+    );
+}
+
+#[test]
+fn spatial_freshness_requires_a_known_matching_document_and_revision() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(10., 20.));
+    let mut e = CanvasEngine::default();
+    e.sync(&graph);
+    assert!(!e.is_spatially_synced_with(&graph) && !e.view().is_spatially_synced_with(&graph));
+    let mut store = GraphStore::new(graph);
+    e.sync(&store);
+    assert!(e.is_spatially_synced_with(&store) && e.view().is_spatially_synced_with(&store));
+    assert!(!e.is_spatially_synced_with(&GraphStore::new(Graph::<()>::new())));
+    store
+        .apply_changes(&[GraphChange::MoveNodes(vec![(
+            a,
+            CanvasPoint::new(90., 80.),
+        )])])
+        .unwrap();
+    assert!(!e.is_spatially_synced_with(&store) && !e.view().is_spatially_synced_with(&store));
+}
+
+#[test]
+fn unversioned_sizing_and_origin_changes_invalidate_equal_pixel_mounts() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(Node::new("card", CanvasPoint::new(50., 50.), ()));
+    let mut e = CanvasEngine::default();
+    let mount = e.begin_frame(&g, SIZE);
+    let size = e.view().default_node_size();
+    let node = g.nodes.get_mut(&a).unwrap();
+    node.sizing = NodeSizing::fixed_size(size);
+    let f = e.finish_frame(&g, mount, []);
+    assert_eq!(f.foreground_nodes[0].sizing, NodeSizing::fixed_size(size));
+    assert_eq!(f.foreground_nodes[0].explicit_size, Some(size));
+    let mount = e.begin_frame(&g, SIZE);
+    let node = g.nodes.get_mut(&a).unwrap();
+    node.origin = (0.5, 0.5);
+    node.pos = CanvasPoint::new(50. + size.width / 2., 50. + size.height / 2.);
+    let f = e.finish_frame(&g, mount, []);
+    assert_eq!(f.foreground_nodes[0].pos, g.nodes[&a].pos);
+    let mount = e.begin_frame(&g, SIZE);
+    g.nodes.get_mut(&a).unwrap().is_container = true;
+    assert!(e.finish_frame(&g, mount, []).foreground_nodes[0].is_container);
+}
+
+#[test]
+fn selection_revision_tracks_visibility_and_structural_pruning() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(10., 20.));
+    let b = g.add_node(card(250., 20.).with_branch_parent(a, 0));
+    let mut view = CanvasView::new();
+    view.set_structural_connectors(StructuralConnectorMode::derived(EdgeRoute::Straight));
+    view.sync_graph(&g);
+    view.selection_mut().nodes.insert(b);
+    let before = view.revisions().selection;
+    view.set_view_collapsed(&g, a, Some(true));
+    assert!(view.selection().nodes.is_empty() && view.revisions().selection > before);
+    view.set_view_collapsed(&g, a, Some(false));
+    view.selection_mut().structural_branches.insert(b);
+    let before = view.revisions().selection;
+    view.set_structural_connectors(StructuralConnectorMode::ExplicitEdges);
+    assert!(view.selection().structural_branches.is_empty() && view.revisions().selection > before);
+}
+
+#[test]
+fn shared_bends_follow_displayed_positions_relative_to_resting_overrides() {
+    let mut g: Graph = Graph::new();
+    let p = CanvasPoint::new;
+    let a = g.add_node(card(10., 10.));
+    let b = g.add_node(card(410., 10.));
+    g.add_edge(
+        Edge::between_nodes(a, b)
+            .with_route(EdgeRoute::Straight)
+            .with_waypoints(vec![p(240., 220.)]),
+    );
+    let mut view = CanvasView::new();
+    view.sync_graph(&g);
+    view.set_view_layout_overrides(
+        a,
+        [(a, p(60., 40.)), (b, p(460., 40.))].into_iter().collect(),
+    );
+    for dragging in [false, true] {
+        let mut live = InteractionPresentation::default();
+        if dragging {
+            live.dragging_nodes.extend([a, b]);
+            live.drag_delta = p(300., 300.);
+        }
+        live.node_visual_overrides
+            .extend([(a, p(80., 50.)), (b, p(480., 50.))]);
+        let plan = view.build_edge_paint_plan(&g, SIZE, &live);
+        let path = plan.resting_edges[0].path.path(&view).unwrap();
+        assert!(
+            path.commands.contains(&PathCommand::LineTo(p(260., 230.))),
+            "{:?}",
+            path.commands
+        );
+    }
+}
+
+#[test]
+fn measurement_reindexes_stationary_fan_peers_before_computing_live_slots() {
+    let mut g: Graph = Graph::new();
+    let hub = g.add_node(card(0., 200.));
+    let a = g.add_node(Node::new("auto", CanvasPoint::new(500., 100.), ()));
+    let b = g.add_node(card(500., 380.));
+    for peer in [a, b] {
+        g.add_edge(Edge::between_nodes(hub, peer).with_route(EdgeRoute::Straight));
+    }
+    let mut e = CanvasEngine::default();
+    let mut scene = e.profile().scene;
+    scene.side_anchor_fan_out = SideAnchorFanOutPolicy::balanced();
+    e.set_scene_settings(scene);
+    let mount = e.begin_frame(&g, SIZE);
+    e.finish_frame(&g, mount, []);
+    e.set_view_layout_overrides(
+        hub,
+        [(b, CanvasPoint::new(500., 250.))].into_iter().collect(),
+        true,
+    );
+    let mount = e.begin_frame(&g, SIZE);
+    let first = e.finish_frame(
+        &g,
+        mount,
+        [NodeMeasurement::new(
+            a,
+            CanvasSize::new(100., 500.),
+            PortMeasurement::Unreported,
+        )],
+    );
+    assert!(first.geometry_measured);
+    let slots = |f: &FramePlan, e: &CanvasEngine| {
+        let mut result = Vec::new();
+        for item in &f.edge_plan.resting_edges {
+            let PathCommand::MoveTo(start) = item.path.path(e.view()).unwrap().commands[0] else {
+                unreachable!()
+            };
+            result.push((item.target, start.y));
+        }
+        result.sort_by_key(|pair| pair.0);
+        result
+    };
+    let initial = slots(&first, &e);
+    assert_eq!(initial.len(), 2);
+    assert_ne!(initial[0].1, initial[1].1);
+    let mount = e.begin_frame(&g, SIZE);
+    assert_eq!(initial, slots(&e.finish_frame(&g, mount, []), &e));
+}

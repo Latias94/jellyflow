@@ -1,7 +1,7 @@
 use crate::{
     CompactionOptions, MindmapError, MindmapPolicy, RevealReturnStack,
     ordering::{BranchIndex, Measurements},
-    projection::{Overrides, SpeculativeView, camera_at, cold_projection},
+    projection::{Overrides, SpeculativeView, camera_at, fresh_projection},
     queries::{commit_layouts, plan_fold_compaction},
     sync_fold_compaction_with_options,
 };
@@ -105,11 +105,16 @@ fn compact_reveal<S: GraphSource + ?Sized>(
     compaction: CompactionOptions,
     transition: Option<ViewportTransition>,
 ) -> Result<Option<(RevealPlan, CanvasEffects)>, MindmapError> {
-    let cold = cold_projection(source, engine);
-    let current = cold.as_deref().unwrap_or(engine);
+    let fresh = fresh_projection(source, engine);
+    let current = fresh.as_deref().unwrap_or(engine);
     let target = match action {
         RevealAction::Node(node) => RevealTarget::Node(node),
-        RevealAction::Peek(_) if current.is_camera_preview_active() => return Ok(None),
+        RevealAction::Peek(_)
+            if engine.document_key() == Some(source.document_key())
+                && engine.is_camera_preview_active() =>
+        {
+            return Ok(None);
+        }
         RevealAction::Peek(target) => target,
     };
     let size = engine.viewport_size();
@@ -148,7 +153,7 @@ fn compact_reveal<S: GraphSource + ?Sized>(
     // original peek return point, including its private resting-layout snapshot.
     let applied = match action {
         RevealAction::Peek(target) => engine.begin_peek_reveal(source, target, options, transition),
-        RevealAction::Node(node) if cold.is_some() => {
+        RevealAction::Node(node) if fresh.is_some() => {
             engine.reveal_node(source, node, options, transition)
         }
         RevealAction::Node(_) => {
@@ -190,8 +195,10 @@ pub fn end_peek_reveal_compacted<S: GraphSource + ?Sized>(
     else {
         return Ok(None);
     };
-    let changes = Overrides::restore(source, engine.view(), restore);
-    let view = SpeculativeView::project(source, engine.view(), changes);
+    let fresh = fresh_projection(source, engine);
+    let base = fresh.as_deref().unwrap_or(engine).view();
+    let changes = Overrides::restore(source, base, restore);
+    let view = SpeculativeView::project(source, base, changes);
     let layouts = plan_fold_compaction(source, &view, policy, scratch, compaction)?;
     let Some(mut effects) = engine.end_peek_reveal(source, transition) else {
         return Ok(None);

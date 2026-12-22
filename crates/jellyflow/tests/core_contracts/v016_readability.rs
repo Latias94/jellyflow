@@ -379,3 +379,233 @@ fn diagonal_gaps_merge_with_label_holes_without_losing_an_ulp() {
         assert!(ends[0].1 <= cut);
     }
 }
+
+#[test]
+fn accessible_items_include_both_folds_status_and_structural_selection() {
+    let mut g: Graph = Graph::new();
+    let id = g.add_node(node(30., 30.));
+    let mut item = frame(&mut CanvasEngine::default(), &g)
+        .foreground_nodes
+        .remove(0);
+    item.muted = true;
+    item.locked = true;
+    item.selected = true;
+    item.container_collapsed = true;
+    item.collapsed_descendant_count = 2;
+    item.collapsed_member_count = 1;
+    for title in [None, Some("  ")] {
+        assert_eq!(
+            format_node_item_a11y_label(&item, title, Some(" card ")),
+            format!("Node {id}, card, selected, collapsed, 3 nodes hidden, muted, locked")
+        );
+    }
+    assert!(format_node_item_a11y_label(&item, Some(" Name "), None).starts_with("Name, selected"));
+    let mut selected = Selection::default();
+    selected.structural_branches.insert(id);
+    assert_eq!(
+        format_selection_announcement_for(&selected, None),
+        "1 edge selected"
+    );
+}
+
+fn crossing_engine() -> CanvasEngine {
+    let mut profile = CanvasProfile::default();
+    profile.scene.edge_crossings = EdgeCrossingPolicy::Gap {
+        width_px: 10.,
+        max_crossings: 1,
+    };
+    CanvasEngine::new(profile)
+}
+
+#[test]
+fn symmetric_beziers_and_waypoints_cross_once_but_grazing_does_not() {
+    for style in 0..3 {
+        let mut g: Graph = Graph::new();
+        let [a, b, c, d] = [(0., 100.), (700., 400.), (0., 400.), (700., 100.)]
+            .map(|(x, y)| g.add_node(node(x, y)));
+        if style == 2 {
+            g.nodes.get_mut(&d).unwrap().pos.y = 500.;
+        }
+        for (from, to) in [(a, b), (c, d)] {
+            let edge = if style == 0 {
+                Edge::between_nodes(from, to).with_route(EdgeRoute::workflow_bezier())
+            } else {
+                wire(from, to).with_waypoints(vec![p(400., 300.)])
+            };
+            g.add_edge(edge);
+        }
+        let mut e = crossing_engine();
+        let mut settings = e.profile().scene;
+        settings.edge_crossings = EdgeCrossingPolicy::subtle();
+        e.set_scene_settings(settings);
+        let plan = frame(&mut e, &g).edge_plan;
+        let gaps = &plan.resting_edges[0].crossing_gaps;
+        if style == 2 {
+            assert!(gaps.is_empty());
+        } else {
+            assert_eq!(gaps.len(), 1, "style {style}");
+            assert!((gaps[0].arc_fraction - 0.5).abs() < 0.0001);
+        }
+    }
+}
+
+#[test]
+fn offscreen_intersections_do_not_consume_the_visible_budget() {
+    let mut g: Graph = Graph::new();
+    let [a, b, c, d, e, f] = [
+        (-500., 250.),
+        (700., 250.),
+        (-62., 0.),
+        (-62., 500.),
+        (350., 0.),
+        (350., 500.),
+    ]
+    .map(|(x, y)| g.add_node(node(x, y)));
+    for (index, (from, to)) in [(a, b), (c, d), (e, f)].into_iter().enumerate() {
+        g.add_edge(wire(from, to).with_id(EdgeId::from_u64(index as u64 + 1)));
+    }
+    let plan = frame(&mut crossing_engine(), &g).edge_plan;
+    assert_eq!(plan.resting_edges.len(), 3);
+    let gaps = &plan.resting_edges[0].crossing_gaps;
+    assert_eq!(gaps.len(), 1);
+    assert!((gaps[0].arc_fraction - 800. / 1100.).abs() < 0.0001);
+}
+
+#[test]
+fn bottom_underline_crossing_uses_the_full_painted_length() {
+    let mut g: Graph = Graph::new();
+    let parent = g.add_node(node(0., 200.));
+    let child = g.add_node(node(500., 200.).with_branch_parent(parent, 0));
+    let a = g.add_node(node(500., 0.));
+    let b = g.add_node(node(500., 500.));
+    let top = g.add_edge(wire(a, b));
+    let mut e = crossing_engine();
+    let mut scene = e.profile().scene;
+    scene.structural_connectors = StructuralConnectorMode::derived_with_attachment(
+        EdgeRoute::Straight,
+        BranchAttachment::BottomUnderline {
+            min_depth: 0,
+            inset_px: 0.,
+        },
+    );
+    e.set_scene_settings(scene);
+    let mut selection = Selection::default();
+    selection.edges.insert(top);
+    e.set_selection(&g, selection);
+    let plan = frame(&mut e, &g).edge_plan;
+    let item = &plan.resting_edges[0];
+    assert_eq!(item.view_edge, ViewEdgeId::Structural(child));
+    let route = e.view().structural_route(child).unwrap();
+    let length = route
+        .endpoints
+        .source
+        .point
+        .distance_to(route.endpoints.target.point);
+    assert_eq!(item.crossing_gaps.len(), 1);
+    assert!((item.crossing_gaps[0].arc_fraction - (length + 50.) / (length + 100.)).abs() < 0.0001);
+}
+
+#[test]
+fn custom_dimming_never_erases_interaction_feedback() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(node(0., 120.));
+    let b = g.add_node(node(600., 120.));
+    let edge = g.add_edge(wire(a, b));
+    let mut view = CanvasView::new();
+    view.sync_graph(&g);
+    view.set_emphasis_mode(EmphasisMode::custom_nodes([a]));
+    for mode in 0..4 {
+        let mut live = InteractionPresentation::default();
+        match mode {
+            1 => live.hovered_edge = Some(edge),
+            2 => {
+                live.cut_edges.insert(edge);
+            }
+            3 => {
+                view.selection_mut().edges.insert(edge);
+            }
+            _ => (),
+        }
+        let plan = view.build_edge_paint_plan(&g, ViewSize::new(900., 700.), &live);
+        let item = plan
+            .resting_edges
+            .iter()
+            .chain(&plan.elevated_edges)
+            .next()
+            .unwrap();
+        assert_eq!(item.emphasis_dim, f32::from(mode == 0));
+    }
+}
+
+#[test]
+fn keyboard_reveal_redirects_in_flight_and_avoids_panels() {
+    for panel in [false, true] {
+        let mut g: Graph = Graph::new();
+        let a = g.add_node(node(100., 200.));
+        let b = g.add_node(node(if panel { 550. } else { 1600. }, 200.));
+        let mut store = GraphStore::new(g);
+        let mut e = CanvasEngine::new(CanvasProfile::workflow());
+        let size = ViewSize::new(800., 600.);
+        e.set_viewport_size(size);
+        let obstacle = ViewRect::new(ViewPoint::new(510., 150.), ViewSize::new(240., 230.));
+        e.set_minimap_override(Some(panel.then_some(obstacle)), None);
+        e.select_node(&store, Some(a));
+        let mut ctx = InputContext::default();
+        ctx.has_keyboard_focus = true;
+        let arrow = |key| CanvasInput::Key(KeySample::new(key, ModifiersState::default()));
+        e.dispatch(&mut store, arrow(LogicalKey::ArrowRight), ctx);
+        assert_eq!(e.view().selection().nodes.first(), Some(&b));
+        let far = e.viewport_destination();
+        assert_ne!(far, e.viewport());
+        if panel {
+            assert!(
+                !obstacle.intersects(
+                    e.view()
+                        .node_rect(&store, b)
+                        .unwrap()
+                        .to_view_rect(far)
+                        .unwrap()
+                )
+            );
+        } else {
+            e.dispatch(&mut store, arrow(LogicalKey::ArrowLeft), ctx);
+            assert_eq!(e.view().selection().nodes.first(), Some(&a));
+            assert_ne!(e.viewport_destination(), far);
+            assert!(
+                !e.plan_reveal(
+                    &store,
+                    RevealTarget::Node(a),
+                    size,
+                    RevealOptions::default()
+                )
+                .unwrap()
+                .moved
+            );
+        }
+    }
+}
+
+#[test]
+fn indicator_representatives_keep_minimum_spacing_after_priority_changes() {
+    let mut g: Graph = Graph::new();
+    let mut e = CanvasEngine::default();
+    let mut scene = e.profile().scene;
+    scene.offscreen_indicators = OffscreenIndicatorPolicy::Active {
+        max_indicators: 20,
+        cluster_distance_px: 36.,
+        selected_only: false,
+    };
+    e.set_scene_settings(scene);
+    let [_, _, selected] = [200., 340., 270.].map(|y| g.add_node(node(1500., y)));
+    e.select_node(&g, Some(selected));
+    let items = frame(&mut e, &g).offscreen_indicators;
+    assert_eq!(items.iter().map(|item| item.count).sum::<usize>(), 3);
+    assert_eq!(items[0].representative, selected);
+    for (i, item) in items.iter().enumerate() {
+        assert!(
+            items[..i]
+                .iter()
+                .all(|peer| peer.screen_pos.distance_to(item.screen_pos) >= 36.)
+        );
+    }
+}

@@ -207,7 +207,7 @@ impl CanvasView {
                     .port_id()
                     .map_or(0.0, |pid| self.target_border_backoff_px(pid, presentation))
             };
-            let item = EdgePaintItem {
+            let mut item = EdgePaintItem {
                 hover_progress: f32::from(hovered),
                 emphasis_dim: f32::from(emphasis == NodeEmphasis::Dimmed),
                 crossing_gaps: Vec::new(),
@@ -233,6 +233,7 @@ impl CanvasView {
                 target_marker_backoff_px: target_backoff,
                 path,
             };
+            item.protect_interaction(presentation);
             if elevated {
                 plan.elevated_edges.push(item);
             } else {
@@ -280,7 +281,7 @@ impl CanvasView {
                 let emphasis = emphasis_reach.as_ref().map_or(NodeEmphasis::Normal, |r| {
                     r.structural_emphasis(self.emphasis_mode(), parent, child)
                 });
-                let item = EdgePaintItem {
+                let mut item = EdgePaintItem {
                     hover_progress: f32::from(hovered),
                     emphasis_dim: f32::from(emphasis == NodeEmphasis::Dimmed),
                     crossing_gaps: Vec::new(),
@@ -310,6 +311,7 @@ impl CanvasView {
                         EdgePathRef::Structural(child)
                     },
                 };
+                item.protect_interaction(presentation);
                 if selected || hovered || emphasis == NodeEmphasis::Highlighted {
                     plan.elevated_edges.push(item);
                 } else {
@@ -325,7 +327,7 @@ impl CanvasView {
             && width_px > 0.0
             && max_crossings > 0
         {
-            self.add_crossings(live, &mut plan, width_px, max_crossings);
+            self.add_crossings(live, &mut plan, bounds, width_px, max_crossings);
         }
         plan
     }
@@ -334,10 +336,12 @@ impl CanvasView {
         &self,
         live: &LiveGeometry,
         plan: &mut EdgePaintPlan,
+        viewport: Option<CanvasRect>,
         width_px: f32,
         mut remaining: usize,
     ) {
         use crate::ViewEdgeId;
+        let visible = viewport.map(|r| r.expand(width_px * 0.5 / self.viewport.zoom).unwrap_or(r));
         let mut items: Vec<_> = plan
             .resting_edges
             .iter_mut()
@@ -350,14 +354,29 @@ impl CanvasView {
                             .edges
                             .get(&id)
                             .map_or_else(|| self.edge_route(id), Option::as_deref)?;
-                        (&route.flattened, route.bounds)
+                        (
+                            CrossingPath {
+                                segments: &route.flattened.segments,
+                                underline: None,
+                            },
+                            route.bounds,
+                        )
                     }
                     ViewEdgeId::Structural(child) => {
                         let route = live
                             .structural
                             .get(&child)
                             .map_or_else(|| self.structural_route(child), Option::as_ref)?;
-                        (&route.flattened, route.bounds)
+                        (
+                            CrossingPath {
+                                segments: &route.flattened.segments,
+                                underline: route.underline_end.map(|to| Segment {
+                                    from: route.endpoints.target.point,
+                                    to,
+                                }),
+                            },
+                            route.bounds,
+                        )
                     }
                 };
                 Some((item, flat, bounds))
@@ -416,20 +435,29 @@ impl CanvasView {
                 (f64::from(s.to.x) - f64::from(s.from.x))
                     .hypot(f64::from(s.to.y) - f64::from(s.from.y))
             };
-            let total: f64 = lower_path.segments.iter().map(length).sum();
+            let total: f64 = lower_path.iter().map(length).sum();
+            if total == 0.0 {
+                continue;
+            }
             for &upper in &candidates {
                 let upper_path = items[upper].1;
                 let item = &mut items[lower].0;
                 let mut base = 0.0;
-                for a in &lower_path.segments {
+                for (i, a) in lower_path.iter().enumerate() {
                     let len = length(a);
-                    for b in &upper_path.segments {
-                        if let Some((point, t)) = strict_crossing(a, b) {
-                            item.crossing_gaps.push(super::EdgeCrossingGap::new(
-                                point,
-                                ((base + t * len) / total) as f32,
-                                width_px,
-                            ));
+                    for (j, b) in upper_path.iter().enumerate() {
+                        if let Some((point, t)) =
+                            transverse_crossing(a, b, || lower_path.next(i), || upper_path.next(j))
+                            && visible.is_none_or(|r| r.contains_point(point))
+                        {
+                            let fraction = ((base + t * len) / total) as f32;
+                            if item.crossing_gaps.iter().any(|gap| {
+                                (gap.arc_fraction - fraction).abs() <= 4.0 * f32::EPSILON
+                            }) {
+                                continue;
+                            }
+                            item.crossing_gaps
+                                .push(super::EdgeCrossingGap::new(point, fraction, width_px));
                             remaining -= 1;
                             if remaining == 0 {
                                 return;
@@ -452,6 +480,7 @@ impl CanvasView {
         let bounds = viewport.to_canvas_rect(self.viewport);
         let labels =
             super::chrome::edge_label_view_rect(viewport.size).to_canvas_rect(self.viewport);
+        self.index_dirty_edges();
         let live = self.live_geometry_in(source, presentation, labels);
         let Some(bounds) = bounds.filter(|_| viewport.is_positive_finite()) else {
             return (Vec::new(), Vec::new(), live);
@@ -485,10 +514,10 @@ impl CanvasView {
             || presentation.node_size_overrides.contains_key(&nid)
         {
             None
+        } else if let Some(&anim_pos) = presentation.node_visual_overrides.get(&nid) {
+            self.view_resting_pos(nid).map(|rest| anim_pos - rest)
         } else if presentation.dragging_nodes.contains(&nid) {
             Some(presentation.drag_delta)
-        } else if let Some(&anim_pos) = presentation.node_visual_overrides.get(&nid) {
-            source.node(nid).map(|n| anim_pos - n.pos)
         } else {
             None
         }
@@ -522,6 +551,7 @@ impl CanvasView {
                 candidates.insert(
                     id,
                     DeferredEdge {
+                        fan: fan.get(&id).copied(),
                         bounds,
                         route: Default::default(),
                     },
@@ -598,6 +628,16 @@ impl CanvasView {
         presentation: &InteractionPresentation,
     ) -> Option<Cow<'_, CachedEdgeRoute>> {
         let fan = self.edge_fan_delta(edge.id, |id| self.effective_node_rect(id, presentation));
+        self.scene_edge_route_with_fan(source, edge, presentation, fan)
+    }
+
+    pub(crate) fn scene_edge_route_with_fan<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        edge: &EdgeFacts<'_>,
+        presentation: &InteractionPresentation,
+        fan: Option<[f32; 2]>,
+    ) -> Option<Cow<'_, CachedEdgeRoute>> {
         match self.live_route(source, edge, presentation, fan) {
             LiveRoute::ReuseResting => self.edge_route(edge.id).map(Cow::Borrowed),
             LiveRoute::Solved(route) => Some(Cow::Owned(*route)),
@@ -728,9 +768,37 @@ impl crate::SubgraphReach {
     }
 }
 
-fn strict_crossing(
-    a: &crate::routing::EdgePathSegment,
-    b: &crate::routing::EdgePathSegment,
+use crate::routing::EdgePathSegment as Segment;
+
+// Hit testing omits the decorative underline. Crossing arcs include every
+// painted segment without allocating another flattened path.
+#[derive(Clone, Copy)]
+struct CrossingPath<'a> {
+    segments: &'a [Segment],
+    underline: Option<Segment>,
+}
+
+impl CrossingPath<'_> {
+    fn iter(&self) -> impl Iterator<Item = &Segment> {
+        self.segments.iter().chain(&self.underline)
+    }
+
+    fn next(&self, i: usize) -> Option<CanvasPoint> {
+        let end = self.segments.get(i)?.to;
+        self.segments[i + 1..]
+            .iter()
+            .chain(&self.underline)
+            .find(|s| s.from != s.to)
+            .filter(|s| s.from == end)
+            .map(|s| s.to)
+    }
+}
+
+fn transverse_crossing(
+    a: &Segment,
+    b: &Segment,
+    next_a: impl FnOnce() -> Option<CanvasPoint>,
+    next_b: impl FnOnce() -> Option<CanvasPoint>,
 ) -> Option<(CanvasPoint, f64)> {
     let diff = |p: CanvasPoint, q: CanvasPoint| {
         (
@@ -748,14 +816,51 @@ fn strict_crossing(
     }
     let t = cross(d, s) / determinant;
     let u = cross(d, r) / determinant;
-    let interior = |v: f64| v > 1e-7 && v < 1.0 - 1e-7;
-    (interior(t) && interior(u)).then(|| {
-        (
-            CanvasPoint::new(
-                (f64::from(a.from.x) + t * r.0) as f32,
-                (f64::from(a.from.y) + t * r.1) as f32,
-            ),
-            t,
-        )
-    })
+    // Each segment owns its end vertex. A true path endpoint has no
+    // continuation. At a bend the four incident rays must alternate around
+    // the intersection, otherwise this is a shared tangent or a graze.
+    let owns = |v: f64| v > 0.0 && v <= 1.0;
+    if !owns(t) || !owns(u) {
+        return None;
+    }
+    if t == 1.0 || u == 1.0 {
+        let incoming = (-r.0, -r.1);
+        let outgoing = if t == 1.0 { diff(next_a()?, a.to) } else { r };
+        let before = (-s.0, -s.1);
+        let after = if u == 1.0 { diff(next_b()?, b.to) } else { s };
+        let turn = cross(incoming, outgoing);
+        if turn == 0.0 && incoming.0 * outgoing.0 + incoming.1 * outgoing.1 >= 0.0 {
+            return None;
+        }
+        let in_sector = |ray| {
+            let left = cross(incoming, ray);
+            let right = cross(ray, outgoing);
+            if left == 0.0 || right == 0.0 {
+                return None;
+            }
+            Some(if turn >= 0.0 {
+                left > 0.0 && right > 0.0
+            } else {
+                left > 0.0 || right > 0.0
+            })
+        };
+        if in_sector(before)? == in_sector(after)? {
+            return None;
+        }
+    }
+    Some((
+        CanvasPoint::new(
+            (f64::from(a.from.x) + t * r.0) as f32,
+            (f64::from(a.from.y) + t * r.1) as f32,
+        ),
+        t,
+    ))
+}
+
+impl crate::EdgePaintItem {
+    pub(crate) fn protect_interaction(&mut self, presentation: &InteractionPresentation) {
+        if self.selected || self.hovered || presentation.is_edge_marked_for_cut(self.view_edge) {
+            self.emphasis_dim = 0.0;
+        }
+    }
 }

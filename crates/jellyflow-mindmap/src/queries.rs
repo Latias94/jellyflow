@@ -3,7 +3,7 @@ use crate::{
     draft::Draft,
     ordering::{BranchIndex, Measurements, descendants, facts, root},
     planner::{finish_layout, prepare},
-    projection::{Overrides, SpeculativeView, cold_projection},
+    projection::{Overrides, SpeculativeView, fresh_projection},
 };
 use jellyflow::{
     CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, CanvasView, ChangeBatch, DropIntent,
@@ -350,8 +350,8 @@ pub fn toggle_fold_compacted<S: GraphSource + ?Sized>(
     if source.node(node).is_none() {
         return Ok(false);
     }
-    let cold = cold_projection(source, engine);
-    let base = cold.as_deref().unwrap_or(engine).view();
+    let fresh = fresh_projection(source, engine);
+    let base = fresh.as_deref().unwrap_or(engine).view();
     let expanding = base.is_collapsed(node);
     if !expanding && !base.has_branch_children(node) {
         return Ok(false);

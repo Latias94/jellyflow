@@ -191,6 +191,7 @@ impl CanvasView {
         if roots.is_empty() {
             return false;
         }
+        let selection_size = self.selection_size();
         let mut changed = FxHashSet::default();
         if self.outline_cycle_roots.is_empty()
             && self.collapsed_containers.is_empty()
@@ -198,7 +199,7 @@ impl CanvasView {
             && self.update_subtrees(&roots, &mut FxHashSet::default(), &mut changed)
         {
             self.touch_scene();
-            self.refresh_visibility_edges(source, changed);
+            self.refresh_visibility_edges(source, changed, selection_size);
         } else {
             self.recompute_visibility_and_folds(source);
         }
@@ -612,6 +613,7 @@ impl CanvasView {
     pub(super) fn recompute_visibility_and_folds<S: GraphSource + ?Sized>(&mut self, source: &S) {
         self.focus_root = self.focus_root.filter(|id| self.nodes.contains_key(id));
         self.touch_scene();
+        let selection_size = self.selection_size();
         let cross_axis = !self.collapsed_containers.is_empty();
         let mut changed = FxHashSet::default();
         self.rebuild_hierarchy_and_visibility(&mut changed);
@@ -620,13 +622,14 @@ impl CanvasView {
                 (node.visibility_block.is_some() || node.container_block.is_some()).then_some(id)
             }));
         }
-        self.refresh_visibility_edges(source, changed);
+        self.refresh_visibility_edges(source, changed, selection_size);
     }
 
     fn refresh_visibility_edges<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         changed: FxHashSet<NodeId>,
+        selection_size: usize,
     ) {
         self.invalidate_emphasis();
         self.cached_content_bounds = None;
@@ -659,6 +662,9 @@ impl CanvasView {
         }
         self.invalidate_parallel_routes(pair_changed);
         self.prune_edge_selection();
+        if self.selection_size() != selection_size {
+            self.advance_selection();
+        }
     }
 
     pub(crate) fn prune_node_selection(&mut self) {
@@ -957,5 +963,34 @@ impl CanvasView {
         }
         roots.sort_unstable();
         roots
+    }
+}
+
+#[test]
+fn fast_and_full_fold_pruning_retire_the_lineage_cursor() {
+    use crate::{CanvasPoint, Edge, Graph, Node, SelectionMode};
+    let mut g: Graph = Graph::new();
+    let parent = g.add_node(Node::new("card", CanvasPoint::default(), ()));
+    let hidden = g.add_node(Node::new("card", CanvasPoint::default(), ()));
+    for y in [100., 200.] {
+        let child = g.add_node(
+            Node::new("card", CanvasPoint::new(300., y), ()).with_branch_parent(parent, 0),
+        );
+        g.add_edge(Edge::between_nodes(parent, child));
+    }
+    for full in [false, true] {
+        let mut view = CanvasView::new();
+        view.sync_graph(&g);
+        if full {
+            view.set_view_node_hidden(&g, hidden, true);
+        }
+        view.selection.select_node(parent, SelectionMode::Replace);
+        let child = view.navigate_lineage(&g, &g.policy(), false).unwrap();
+        view.selection.select_node(child, SelectionMode::Replace);
+        assert!(view.lineage.is_some());
+        let before = view.revisions().selection;
+        view.set_view_collapsed(&g, parent, Some(true));
+        assert!(view.lineage.is_none() && view.selection().nodes.is_empty());
+        assert_eq!(view.revisions().selection, before + 1);
     }
 }

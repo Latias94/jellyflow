@@ -65,7 +65,7 @@ impl CanvasEngine {
                 }
             }
         }
-        self.finish_projection(source, previous);
+        self.finish_projection_with_animation(source, previous, animate);
         self.prune_transients(source);
         self.drop_probe_dirty = true;
         self.invalidate_frame();

@@ -865,8 +865,13 @@ impl CanvasView {
                 }
                 let route = candidate.route.get_or_init(|| {
                     let facts = source.edge(edge)?;
-                    self.scene_edge_route(source, &facts, &deferred.presentation)
-                        .map(|route| Box::new(route.into_owned()))
+                    self.scene_edge_route_with_fan(
+                        source,
+                        &facts,
+                        &deferred.presentation,
+                        candidate.fan,
+                    )
+                    .map(|route| Box::new(route.into_owned()))
                 });
                 if let Some(route) = route.as_deref().filter(|r| r.bounds.intersects(query)) {
                     visit(edge, route);

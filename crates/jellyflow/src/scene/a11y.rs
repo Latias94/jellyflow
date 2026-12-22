@@ -70,3 +70,51 @@ pub fn format_selection_announcement(
         (n, e) => format!("{} and {} selected", count(n, "node"), count(e, "edge")),
     }
 }
+
+/// Describe the displayed item, including both independent fold axes.
+#[must_use]
+pub fn format_node_item_a11y_label(
+    item: &crate::NodeLayoutItem,
+    custom_label: Option<&str>,
+    kind_label: Option<&str>,
+) -> String {
+    let fallback;
+    let title = custom_label.map(str::trim).filter(|s| !s.is_empty());
+    let title = if let Some(title) = title {
+        title
+    } else {
+        fallback = format!("Node {}", item.id);
+        &fallback
+    };
+    let mut label = format_node_a11y_label(
+        title,
+        kind_label,
+        item.selected,
+        item.collapsed || item.container_collapsed,
+        item.collapsed_descendant_count
+            .saturating_add(item.collapsed_member_count),
+    );
+    if item.muted {
+        label.push_str(", muted");
+    }
+    if item.locked {
+        label.push_str(", locked");
+    }
+    label
+}
+
+/// Announce structural and authored wires as one edge count.
+#[must_use]
+pub fn format_selection_announcement_for(
+    selection: &crate::Selection,
+    focused_title: Option<&str>,
+) -> String {
+    format_selection_announcement(
+        selection.nodes.len(),
+        selection
+            .edges
+            .len()
+            .saturating_add(selection.structural_branches.len()),
+        focused_title,
+    )
+}

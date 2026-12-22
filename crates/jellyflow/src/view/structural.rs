@@ -109,6 +109,7 @@ impl CanvasView {
         }
         self.invalidate_emphasis();
         self.projection_dirty = true;
+        let selection_size = self.selection_size();
         self.structural_connectors = mode;
         self.orientation = orientation;
         self.structural_routes.clear();
@@ -121,6 +122,9 @@ impl CanvasView {
         self.touch_scene();
         self.refresh_all_structural();
         self.prune_structural_selection();
+        if self.selection_size() != selection_size {
+            self.advance_selection();
+        }
     }
 
     pub(super) fn update_branch_context(&mut self, id: NodeId) {

@@ -268,6 +268,7 @@ pub struct CanvasEngine {
     animator: ViewportAnimator,
     viewport_settle: crate::ViewportSettleTracker,
     settle_generation: u64,
+    pending_settled: Option<crate::ViewportSettled>,
     reduce_motion: bool,
     optical: visual::OpticalTracker,
     exiting: visual::ExitingScene,
@@ -355,6 +356,7 @@ impl CanvasEngine {
             animator: ViewportAnimator::default(),
             viewport_settle,
             settle_generation: 0,
+            pending_settled: None,
             reduce_motion: false,
             optical: Default::default(),
             exiting: Default::default(),
@@ -692,9 +694,13 @@ impl CanvasEngine {
     }
 
     /// `true` while the camera is actively panning, minimap-dragging, edge auto-panning, or
-    /// running a [`ViewportAnimator`] transition.
+    /// running a [`ViewportAnimator`] transition, or awaiting the settle deadline.
     #[must_use]
     pub fn is_viewport_moving(&self) -> bool {
+        self.camera_active() || self.viewport_settle.is_pending()
+    }
+
+    fn camera_active(&self) -> bool {
         self.animator.is_active()
             || self.controller.is_panning()
             || self.is_minimap_dragging()
@@ -747,25 +753,35 @@ impl CanvasEngine {
         let old = self.viewport_settle.delay_secs();
         self.viewport_settle.set_delay_secs(delay_secs);
         if self.viewport_settle.is_pending() && old != self.viewport_settle.delay_secs() {
-            self.settle_generation = self.settle_generation.saturating_add(1);
+            if self.viewport_settle.delay_secs() == 0.0 {
+                self.reconcile_without_effects(CanvasEffects::default());
+            } else {
+                self.settle_generation = self.settle_generation.saturating_add(1);
+            }
         }
     }
 
-    /// The single outstanding debounce request. Replace the host timer when its generation changes.
+    /// Replace the host timer when its generation changes. A zero-delay wake
+    /// delivers an already settled snapshot from a setter with no effects return.
+    /// It does not imply motion or require a frame tick.
     #[must_use]
     pub fn pending_viewport_settle_wake(&self) -> Option<crate::ViewportSettleWake> {
-        self.viewport_settle
-            .is_pending()
-            .then_some(crate::ViewportSettleWake {
-                document: self.document,
-                generation: self.settle_generation,
-                delay_secs: self.viewport_settle.delay_secs(),
-            })
+        let delay_secs = if self.viewport_settle.is_pending() {
+            self.viewport_settle.delay_secs()
+        } else {
+            self.pending_settled?;
+            0.0
+        };
+        Some(crate::ViewportSettleWake {
+            document: self.document,
+            generation: self.settle_generation,
+            delay_secs,
+        })
     }
 
     /// Ignores callbacks from superseded requests, including those for a previous document.
     pub fn on_viewport_settle_timer_elapsed_for(&mut self, generation: u64) -> CanvasEffects {
-        if generation != self.settle_generation || !self.viewport_settle.is_pending() {
+        if generation != self.settle_generation || self.pending_viewport_settle_wake().is_none() {
             return CanvasEffects {
                 needs_tick: self.needs_tick(),
                 needs_visual_frame: self.needs_visual_frame(),
@@ -777,15 +793,14 @@ impl CanvasEngine {
 
     /// Deliver the latest host timer requested by `CanvasEffects::viewport_settle`.
     pub fn on_viewport_settle_timer_elapsed(&mut self) -> CanvasEffects {
-        if self.viewport_settle.is_pending() {
+        if self.pending_viewport_settle_wake().is_some() {
             self.settle_generation = self.settle_generation.saturating_add(1);
         }
-        let settled = self.viewport_settle.on_timer_elapsed(
-            self.viewport(),
-            self.viewport_size,
-            self.lod(),
-            self.is_viewport_moving(),
-        );
+        let active = self.camera_active();
+        let settled = self
+            .viewport_settle
+            .on_timer_elapsed(self.viewport(), self.viewport_size, self.lod(), active)
+            .or(self.pending_settled.take().filter(|_| !active));
         let mut effects = CanvasEffects::default();
         if let Some(settled) = settled {
             effects.viewport_settle = crate::ViewportSettleAction::Settled(settled);
@@ -881,6 +896,38 @@ impl CanvasEngine {
         }
     }
 
+    /// Build an independent planning view from current facts and view-local geometry.
+    /// Does not copy route caches, hit plans, gestures or history.
+    #[must_use]
+    pub fn spatial_projection<S: GraphSource + ?Sized>(&self, source: &S) -> Box<Self> {
+        let mut projection = Box::new(Self::new(*self.profile()));
+        let same = self.document == Some(source.document_key());
+        projection.set_viewport_size(self.viewport_size);
+        projection.set_viewport(if same {
+            self.viewport_destination()
+        } else {
+            self.viewport()
+        });
+        projection.set_occluders(self.occluders().to_vec());
+        projection.set_minimap_override(Some(self.minimap_panel_rect()), None);
+        if same {
+            projection.view.seed_projection(source, &self.view);
+        }
+        projection.sync(source);
+        if same && projection.view.focus_root() == self.view.focus_root() {
+            projection
+                .view
+                .replace_all_resting(self.view.view_layout_overrides().clone());
+        }
+        projection
+    }
+
+    /// Unversioned sources always require a fresh spatial projection.
+    #[must_use]
+    pub fn is_spatially_synced_with<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
+        self.document == Some(source.document_key()) && self.view.is_spatially_synced_with(source)
+    }
+
     /// Synchronizes the view; changing document invalidates all document-bound transient state.
     /// The next dispatch releases any previously requested native capture.
     pub fn sync<S: GraphSource + ?Sized>(&mut self, source: &S) {
@@ -895,6 +942,7 @@ impl CanvasEngine {
             self.controller.on_pointer_leave();
             self.animator.cancel();
             self.settle_generation = self.settle_generation.saturating_add(1);
+            self.pending_settled = None;
             self.optical = Default::default();
             self.exiting = Default::default();
             self.configure_motion();
@@ -1057,11 +1105,12 @@ impl CanvasEngine {
         }
     }
 
+    /// The first valid size establishes a baseline. Later resizes share the camera
+    /// settle wake. With zero delay the wake delivers the settled state immediately.
     pub fn set_viewport_size(&mut self, size: ViewSize) {
         if size.is_positive_finite() && size != self.viewport_size {
             self.text_surface = None;
             self.viewport_size = size;
-            self.viewport_settle.set_viewport_size(size);
             if let Some((sample, _)) = &mut self.last_sample {
                 sample.viewport_size = size;
             }
@@ -1080,6 +1129,7 @@ impl CanvasEngine {
                     });
             }
             self.view.clear_drop_labels();
+            self.reconcile_without_effects(CanvasEffects::default());
             self.invalidate_frame();
         }
     }
@@ -1192,13 +1242,22 @@ impl CanvasEngine {
     }
 
     fn motion_disabled(&self) -> bool {
-        self.reduce_motion || self.profile().motion.preset == crate::MotionPreset::Instant
+        self.reduce_motion || self.profile().motion.is_instant()
     }
 
     /// Changes defaults for future transitions without restarting current flights.
     pub fn set_motion_profile(&mut self, motion: crate::MotionProfile) {
         self.controller.profile.motion = motion;
         self.set_reduce_motion(self.reduce_motion);
+    }
+
+    /// Changes motion defaults and reports any snap caused by disabling motion.
+    pub fn set_motion_profile_with_effects(
+        &mut self,
+        motion: crate::MotionProfile,
+    ) -> CanvasEffects {
+        self.controller.profile.motion = motion;
+        self.set_reduce_motion_with_effects(self.reduce_motion)
     }
 
     fn configure_motion(&mut self) {
@@ -1216,8 +1275,17 @@ impl CanvasEngine {
     }
 
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
-        let mut effects = self.apply_reduce_motion(reduce_motion);
+        let effects = self.apply_reduce_motion(reduce_motion);
+        self.reconcile_without_effects(effects);
+    }
+
+    // A subsequent camera move supersedes an immediate settlement before delivery.
+    fn reconcile_without_effects(&mut self, mut effects: CanvasEffects) {
         self.reconcile_viewport_motion(&mut effects, false);
+        self.pending_events.extend(effects.events);
+        if let crate::ViewportSettleAction::Settled(value) = effects.viewport_settle {
+            self.pending_settled = Some(value);
+        }
         if effects.redraw {
             self.invalidate_frame();
         }
@@ -1290,6 +1358,7 @@ impl CanvasEngine {
             .constrain(state.viewport)
             .unwrap_or(before);
         self.hit_stamp = None;
+        self.exiting.clear_ghosts();
         self.view.restore_state(state, source);
         self.finish_projection(source, Default::default());
         self.prune_transients(source);
@@ -1428,7 +1497,7 @@ impl CanvasEngine {
                 self.layout_animator.cancel_node(id);
             }
         }
-        self.finish_projection(source, previous);
+        self.finish_projection_with_animation(source, previous, animate);
         self.drop_probe_dirty = true;
         self.invalidate_frame();
         true
@@ -1588,6 +1657,9 @@ impl CanvasEngine {
                 .or_else(|| self.view.node_rect(source, node.id))
             {
                 snapshot.sizes.insert(node.id, rect.size);
+                if self.view.is_container_collapsed(node.id) {
+                    snapshot.collapsed_containers.insert(node.id);
+                }
             }
         });
         snapshot
@@ -1635,7 +1707,18 @@ impl CanvasEngine {
         let mut active = self.animate_layout_from(before, source);
         for (&id, &from) in &before.sizes {
             if let Some(to) = self.view.node_rect(source, id).map(|rect| rect.size) {
-                active |= self.layout_animator.animate_size(id, from, to);
+                active |= if before.collapsed_containers.contains(&id)
+                    != self.view.is_container_collapsed(id)
+                {
+                    self.layout_animator.animate_fold_size(
+                        id,
+                        from,
+                        to,
+                        self.effective_motion().container_fold,
+                    )
+                } else {
+                    self.layout_animator.animate_size(id, from, to)
+                };
             }
         }
         if active {

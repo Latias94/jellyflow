@@ -411,11 +411,12 @@ impl CanvasEngine {
         self.viewport_settle
             .mark_motion(self.animator.viewport_motion_kind());
         let pending = self.viewport_settle.is_pending();
+        let active = self.camera_active();
         let settle = self.viewport_settle.reconcile(
             self.viewport(),
             self.viewport_size,
             self.lod(),
-            self.is_viewport_moving(),
+            active,
             debounce,
         );
         if !matches!(settle, crate::ViewportSettleAction::None)
@@ -429,6 +430,9 @@ impl CanvasEngine {
                 self.invalidate_frame();
             }
             effects.viewport_settle = settle;
+            self.pending_settled = None;
+        } else if active {
+            self.pending_settled = None;
         }
     }
 
@@ -879,14 +883,13 @@ impl CanvasEngine {
                 .any(|e| matches!(e, CanvasEvent::SelectionChanged { .. }))
             && let Some(&id) = self.view.selection.nodes.first()
             && self.view.is_node_effectively_visible(id)
-            && let Some(rect) = self.view.node_rect(target, id)
-            && !self.is_rect_in_safe_viewport(rect, self.viewport_size)
             && let Some(plan) = self.plan_reveal(
                 target,
                 crate::RevealTarget::Node(id),
                 self.viewport_size,
                 crate::RevealOptions::default().with_allow_unfold(false),
             )
+            && plan.moved
         {
             let reveal = self.apply_reveal(target, &plan, Some(self.effective_motion().camera));
             self.keyboard_reveal = self.animator.target().map(|destination| (id, destination));
