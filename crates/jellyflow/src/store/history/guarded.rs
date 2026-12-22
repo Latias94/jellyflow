@@ -6,8 +6,9 @@ use crate::policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionValidator, evaluate_connection,
 };
 
-use super::{GraphDelta, GraphIndex, GraphStore, UndoOp};
-use crate::store::delta::PayloadEq;
+use super::{GraphIndex, GraphStore, UndoOp};
+use crate::GraphDelta;
+use crate::store::delta::{PayloadEq, TransactionDiff};
 
 pub(super) struct GuardedReplay<N, E, P> {
     pub index: GraphIndex,
@@ -31,8 +32,12 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             eq: self.payload_eq.as_ref(),
         };
         staged.replay(op, undo)?;
-        let (delta, revisions, content) =
-            GraphDelta::from_undo_ops(&staged.graph, &staged.ops, staged.eq);
+        let TransactionDiff {
+            delta,
+            revisions,
+            content,
+            ..
+        } = TransactionDiff::from_undo_ops(&staged.graph, &staged.ops, staged.eq);
         if revisions.is_empty() || staged.graph.validate().is_err() {
             return None;
         }

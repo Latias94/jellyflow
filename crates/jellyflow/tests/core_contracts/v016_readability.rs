@@ -618,14 +618,17 @@ fn formatter_covers_all_surfaces_and_exposes_independent_node_capabilities() {
     n.draggable = Some(false);
     let a = g.add_node(n);
     let b = g.add_node(node(300., 30.).with_resizable(false));
+    let c = g.add_node(node(550., 30.).with_resizable(true).with_locked(true));
     let port = g.add_port(Port::new(a, "out", PortDirection::Out));
     let mut engine = CanvasEngine::default();
     engine.select_node(&g, Some(a));
     let f = frame(&mut engine, &g);
     let item = f.foreground_nodes.iter().find(|i| i.id == a).unwrap();
     let other = f.foreground_nodes.iter().find(|i| i.id == b).unwrap();
-    assert!(!item.can_drag && item.can_resize && item.locked);
+    let locked = f.foreground_nodes.iter().find(|i| i.id == c).unwrap();
+    assert!(!item.can_drag && item.can_resize && !item.locked);
     assert!(other.can_drag && !other.can_resize && !other.locked);
+    assert!(!locked.can_drag && !locked.can_resize && locked.locked);
     let fmt: &dyn CanvasA11yFormatter = &DefaultCanvasA11yFormatter;
     assert_eq!(
         fmt.canvas_summary(CanvasA11ySummary::new(2, 1, 0, 1.25)),

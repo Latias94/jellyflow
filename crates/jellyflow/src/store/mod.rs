@@ -592,6 +592,30 @@ pub enum PasteOutcome {
     Rejected(CommitError),
 }
 
+fn legacy_history_outcome(
+    source: &(impl GraphSource + ?Sized),
+    base_revisions: Option<GraphRevisions>,
+    applied: bool,
+) -> UndoOutcome {
+    if !applied {
+        return UndoOutcome::Empty {
+            skipped_conflicted: 0,
+        };
+    }
+    let mut receipt = ChangeReceipt::new(
+        source.source_id(),
+        source.revisions().unwrap_or_default(),
+        GraphDelta::default(),
+    )
+    .with_instance_id(source.instance_id())
+    .with_full_resync(true);
+    receipt.base_revisions = base_revisions;
+    UndoOutcome::Applied {
+        receipt,
+        skipped_conflicted: 0,
+    }
+}
+
 /// Renderer-neutral write/command contract shared by all UI adapters (`gpui-kit`, `egui`, `iced`,
 /// web). Implemented directly for [`GraphStore`] (uncontrolled mode) or any controlled host domain.
 /// Targets should validate each batch with [`ChangeBatch::validate`] before applying it atomically.
@@ -617,41 +641,15 @@ pub trait GraphCommandTarget: GraphSource {
     }
 
     fn undo_outcome(&mut self) -> UndoOutcome {
-        if self.undo() {
-            UndoOutcome::Applied {
-                receipt: ChangeReceipt::new(
-                    self.source_id(),
-                    self.revisions().unwrap_or_default(),
-                    GraphDelta::default(),
-                )
-                .with_instance_id(self.instance_id())
-                .with_full_resync(true),
-                skipped_conflicted: 0,
-            }
-        } else {
-            UndoOutcome::Empty {
-                skipped_conflicted: 0,
-            }
-        }
+        let base_revisions = self.revisions();
+        let applied = self.undo();
+        legacy_history_outcome(self, base_revisions, applied)
     }
 
     fn redo_outcome(&mut self) -> UndoOutcome {
-        if self.redo() {
-            UndoOutcome::Applied {
-                receipt: ChangeReceipt::new(
-                    self.source_id(),
-                    self.revisions().unwrap_or_default(),
-                    GraphDelta::default(),
-                )
-                .with_instance_id(self.instance_id())
-                .with_full_resync(true),
-                skipped_conflicted: 0,
-            }
-        } else {
-            UndoOutcome::Empty {
-                skipped_conflicted: 0,
-            }
-        }
+        let base_revisions = self.revisions();
+        let applied = self.redo();
+        legacy_history_outcome(self, base_revisions, applied)
     }
 
     /// Reports port additions for paste and duplicate receipts. Unindexed targets

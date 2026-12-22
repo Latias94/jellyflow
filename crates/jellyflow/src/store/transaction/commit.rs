@@ -1,10 +1,10 @@
 use crate::model::Graph;
-use crate::store::delta::PayloadEq;
+use crate::store::delta::{PayloadEq, TransactionDiff};
 use crate::store::history::UndoOp;
 use crate::store::source::GraphIndex;
 use crate::store::{
-    ApplyOutcome, ChangeReceipt, GraphDelta, GraphSource, GraphStore, GraphTransaction,
-    RevisionDelta, StoreError,
+    ApplyOutcome, ChangeReceipt, GraphSource, GraphStore, GraphTransaction, RevisionDelta,
+    StoreError,
 };
 
 impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
@@ -170,8 +170,12 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         if remote && let Err(errors) = tx.graph().validate() {
             return Err(StoreError::Validation(errors.len(), errors).into());
         }
-        let (delta, revisions, content) =
-            GraphDelta::from_undo_ops(tx.graph(), &tx.ops, eq.as_ref());
+        let TransactionDiff {
+            delta,
+            revisions,
+            content,
+            payloads,
+        } = TransactionDiff::from_undo_ops(tx.graph(), &tx.ops, eq.as_ref());
         // Taking the log disarms the guard, including for a net no-op.
         let mut ops = std::mem::take(&mut tx.ops);
         let compare_payloads = eq.is_some();
@@ -202,12 +206,12 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 UndoOp::UpdateNodeData { node, .. } => {
                     inserted_nodes.contains(node)
                         || !tx.graph().nodes.contains_key(node)
-                        || content.nodes.binary_search(node).is_ok()
+                        || payloads.nodes.contains(node)
                 }
                 UndoOp::UpdateEdgeData { edge, .. } => {
                     inserted_edges.contains(edge)
                         || !tx.graph().edges.contains_key(edge)
-                        || content.edges.binary_search(edge).is_ok()
+                        || payloads.edges.contains(edge)
                 }
                 _ => true,
             });

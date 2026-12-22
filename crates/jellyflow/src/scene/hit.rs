@@ -707,6 +707,7 @@ impl HitPlan {
                         profile.camera.safe_insets,
                     ),
                     profile.scene.offscreen_indicators,
+                    minimap,
                 ),
                 drop_badge,
                 hulls: live.hulls,

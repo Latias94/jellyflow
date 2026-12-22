@@ -32,14 +32,46 @@ pub(super) struct PayloadEq<N, E, P> {
     pub port: fn(&P, &P) -> bool,
 }
 
-impl GraphDelta {
+/// Only net data replacements belong here. ContentDelta also includes metadata.
+#[derive(Default)]
+pub(super) struct PayloadDelta {
+    pub nodes: rustc_hash::FxHashSet<NodeId>,
+    pub edges: rustc_hash::FxHashSet<EdgeId>,
+    pub ports: rustc_hash::FxHashSet<PortId>,
+}
+
+#[derive(Default)]
+pub(super) struct TransactionDiff {
+    pub delta: GraphDelta,
+    pub revisions: RevisionDelta,
+    pub content: ContentDelta,
+    pub payloads: PayloadDelta,
+}
+
+impl TransactionDiff {
     /// Reconstructs the original facts of touched records by walking the transaction backwards.
     /// No payload comparisons or traversal of untouched records are needed for command batches.
     pub(super) fn from_undo_ops<N, E, P>(
         graph: &Graph<N, E, P>,
         ops: &[UndoOp<N, E, P>],
         eq: Option<&PayloadEq<N, E, P>>,
-    ) -> (Self, RevisionDelta, ContentDelta) {
+    ) -> Self {
+        let before = BeforeChanges::new(graph, ops);
+        let payloads = before.payload_delta(eq);
+        before.into_delta(payloads)
+    }
+
+    pub(super) fn from_redo<N, E, P>(
+        graph: &Graph<N, E, P>,
+        op: &UndoOp<N, E, P>,
+        payloads: PayloadDelta,
+    ) -> Self {
+        BeforeChanges::new(graph, std::slice::from_ref(op)).into_delta(payloads)
+    }
+}
+
+impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
+    fn new(graph: &'a Graph<N, E, P>, ops: &'a [UndoOp<N, E, P>]) -> Self {
         let mut before = BeforeChanges {
             graph,
             nodes: BTreeMap::new(),
@@ -52,7 +84,7 @@ impl GraphDelta {
         for op in ops.iter().rev() {
             before.rewind(op);
         }
-        before.into_delta(eq)
+        before
     }
 }
 
@@ -352,24 +384,48 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
         }
     }
 
-    fn into_delta(
-        self,
-        eq: Option<&PayloadEq<N, E, P>>,
-    ) -> (GraphDelta, RevisionDelta, ContentDelta) {
+    fn payload_delta(&self, eq: Option<&PayloadEq<N, E, P>>) -> PayloadDelta {
+        let mut changed = PayloadDelta::default();
+        for (&id, &before) in &self.payloads {
+            if !matches!(self.nodes.get(&id), Some(None))
+                && let Some(node) = self.graph.nodes.get(&id)
+                && eq.is_none_or(|cmp| !(cmp.node)(before, &node.data))
+            {
+                changed.nodes.insert(id);
+            }
+        }
+        for (&id, &before) in &self.edge_payloads {
+            if !matches!(self.edges.get(&id), Some(None))
+                && let Some(edge) = self.graph.edges.get(&id)
+                && eq.is_none_or(|cmp| !(cmp.edge)(before, &edge.data))
+            {
+                changed.edges.insert(id);
+            }
+        }
+        for id in &self.removed_ports {
+            if let Some(Some((_, data))) = self.ports.get(id)
+                && let Some(port) = self.graph.ports.get(id)
+                && eq.is_none_or(|cmp| !(cmp.port)(data, &port.data))
+            {
+                changed.ports.insert(*id);
+            }
+        }
+        changed
+    }
+
+    fn into_delta(self, payloads: PayloadDelta) -> TransactionDiff {
         let mut delta = GraphDelta::default();
         let mut content = ContentDelta::default();
-        let mut port_content = false;
+        let port_content = !payloads.ports.is_empty();
         for (id, before) in self.ports {
             match (before, self.graph.ports.get(&id)) {
                 (None, None) => {}
-                (Some((facts, data)), Some(port)) => {
-                    let replaced = self.removed_ports.contains(&id)
-                        && eq.is_none_or(|cmp| !(cmp.port)(data, &port.data));
+                (Some((facts, _)), Some(port)) => {
+                    let replaced = payloads.ports.contains(&id);
                     let changed = facts != port_to_facts(port);
                     if replaced || changed {
                         content.port_nodes.extend([facts.node, port.node]);
                     }
-                    port_content |= replaced;
                     delta.ports_changed |= changed;
                 }
                 _ => delta.ports_changed = true,
@@ -377,22 +433,8 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
         }
         let port_structure = delta.ports_changed;
         delta.ports_changed |= port_content;
-        for (id, before) in self.payloads {
-            if !matches!(self.nodes.get(&id), Some(None))
-                && let Some(node) = self.graph.nodes.get(&id)
-                && eq.is_none_or(|cmp| !(cmp.node)(before, &node.data))
-            {
-                content.nodes.push(id);
-            }
-        }
-        for (id, before) in self.edge_payloads {
-            if !matches!(self.edges.get(&id), Some(None))
-                && let Some(edge) = self.graph.edges.get(&id)
-                && eq.is_none_or(|cmp| !(cmp.edge)(before, &edge.data))
-            {
-                content.edges.push(id);
-            }
-        }
+        content.nodes.extend(&payloads.nodes);
+        content.edges.extend(&payloads.edges);
         let mut revisions = RevisionDelta {
             content: port_content || !content.nodes.is_empty() || !content.edges.is_empty(),
             ..RevisionDelta::default()
@@ -455,7 +497,12 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
         content.edges.dedup();
         content.port_nodes.sort_unstable();
         content.port_nodes.dedup();
-        (delta, revisions, content)
+        TransactionDiff {
+            delta,
+            revisions,
+            content,
+            payloads,
+        }
     }
 }
 

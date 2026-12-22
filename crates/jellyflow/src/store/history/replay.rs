@@ -1,6 +1,8 @@
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::{Edge, Graph};
 use crate::policy::ConnectionEndpoint;
+use crate::store::delta::{PayloadDelta, PayloadEq};
+use rustc_hash::FxHashMap;
 
 use super::{GraphIndex, GraphStore, UndoOp};
 
@@ -26,6 +28,120 @@ pub(super) enum Prepared<N, E, P> {
         add: Vec<Edge<E>>,
     },
     Op(UndoOp<N, E, P>, bool),
+}
+
+impl<N, E, P> Prepared<N, E, P> {
+    /// Compare only the final value of each surviving record before publishing any writes.
+    pub(super) fn redo_payload_delta(
+        &self,
+        graph: &Graph<N, E, P>,
+        eq: Option<&PayloadEq<N, E, P>>,
+    ) -> PayloadDelta {
+        let mut nodes = FxHashMap::default();
+        let mut edges = FxHashMap::default();
+        let mut ports = FxHashMap::default();
+        self.collect_writes(&mut nodes, &mut edges, &mut ports);
+        let mut changed = PayloadDelta::default();
+        for (id, data) in nodes {
+            if let Some(old) = graph.nodes.get(&id)
+                && eq.is_none_or(|cmp| !(cmp.node)(&old.data, data))
+            {
+                changed.nodes.insert(id);
+            }
+        }
+        for (id, data) in edges {
+            if let Some(old) = graph.edges.get(&id)
+                && eq.is_none_or(|cmp| !(cmp.edge)(&old.data, data))
+            {
+                changed.edges.insert(id);
+            }
+        }
+        for (id, data) in ports {
+            if let Some(old) = graph.ports.get(&id)
+                && eq.is_none_or(|cmp| !(cmp.port)(&old.data, data))
+            {
+                changed.ports.insert(id);
+            }
+        }
+        changed
+    }
+
+    fn collect_writes<'a>(
+        &'a self,
+        nodes: &mut FxHashMap<NodeId, &'a N>,
+        edges: &mut FxHashMap<EdgeId, &'a E>,
+        ports: &mut FxHashMap<PortId, &'a P>,
+    ) {
+        match self {
+            Self::Batch(steps) => {
+                for step in steps {
+                    step.collect_writes(nodes, edges, ports);
+                }
+            }
+            Self::NodeData(id, data) => {
+                nodes.insert(*id, data);
+            }
+            Self::EdgeData(id, data) => {
+                edges.insert(*id, data);
+            }
+            Self::Op(UndoOp::AddPort(port), _) => {
+                ports.insert(port.id, &port.data);
+            }
+            Self::Op(
+                UndoOp::AddSubgraph {
+                    nodes: ns,
+                    edges: es,
+                    ports: ps,
+                },
+                _,
+            ) => {
+                nodes.extend(ns.iter().map(|n| (n.id, &n.data)));
+                edges.extend(es.iter().map(|e| (e.id, &e.data)));
+                ports.extend(ps.iter().map(|p| (p.id, &p.data)));
+            }
+            Self::Op(
+                UndoOp::Delete {
+                    nodes: ns,
+                    edges: es,
+                    ports: ps,
+                    ..
+                },
+                _,
+            ) => {
+                for n in ns {
+                    nodes.remove(&n.id);
+                }
+                for e in es {
+                    edges.remove(&e.id);
+                }
+                for p in ps {
+                    ports.remove(&p.id);
+                }
+            }
+            Self::Remove {
+                nodes: ns,
+                edges: es,
+                ports: ps,
+            } => {
+                for id in ns {
+                    nodes.remove(id);
+                }
+                for id in es {
+                    edges.remove(id);
+                }
+                for id in ps {
+                    ports.remove(id);
+                }
+            }
+            Self::Connect { remove, add } | Self::Reconnect { remove, add, .. } => {
+                for id in remove {
+                    edges.remove(id);
+                }
+                edges.extend(add.iter().map(|e| (e.id, &e.data)));
+            }
+            Self::Op(_, _) | Self::Snapshot(..) => {}
+        }
+    }
 }
 
 /// Prepare the entire sequence before writing, including clones provided by the host.

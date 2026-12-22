@@ -165,6 +165,42 @@ fn focus_obeys_visibility_permissions_unfolds_both_axes_and_selects_once() {
 }
 
 #[test]
+fn focus_unfolds_and_frames_unselectable_nodes_without_replacing_selection() {
+    for global in [false, true] {
+        let mut graph: Graph = Graph::new();
+        let mut parent = card(0., 0.).with_collapsed(true);
+        parent.selectable = Some(true);
+        let parent = graph.add_node(parent);
+        let mut child = card(1400., 100.).with_branch_parent(parent, 0);
+        child.selectable = (!global).then_some(false);
+        let child = graph.add_node(child);
+        let mut store = GraphStore::new(graph);
+        store.set_policy(GraphPolicy::default().with_selectable(!global));
+        let mut engine = CanvasEngine::default();
+        frame(&mut engine, &store);
+        engine.select_node(&store, Some(parent));
+        let selection = engine.view().selection().clone();
+        assert!(selection.nodes.contains(&parent));
+        assert!(!engine.view().is_node_effectively_visible(child));
+        let effects =
+            engine.focus_node_with(&store, child, FocusOptions::default().with_select(true));
+        assert!(engine.view().is_node_effectively_visible(child));
+        assert_at(
+            engine.viewport(),
+            CanvasPoint::new(1450., 140.),
+            ViewPoint::new(400., 300.),
+        );
+        assert_eq!(engine.view().selection(), &selection);
+        assert!(
+            !effects
+                .events
+                .iter()
+                .any(|event| matches!(event, CanvasEvent::SelectionChanged { .. }))
+        );
+    }
+}
+
+#[test]
 fn subtree_reveal_projects_visibility_depth_and_occluders_without_mutation() {
     let (store, [parent, container, root, child, _]) = folded_tree();
     let mut e = CanvasEngine::default();
