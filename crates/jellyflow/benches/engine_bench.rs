@@ -312,7 +312,7 @@ fn bench_scale(label: &str, cols: usize, rows: usize) {
     let mut hover_step = 0_usize;
     let (hover_med, hover_p95) = measure_us(80, || {
         hover_step += 1;
-        let p = if hover_step % 2 == 0 {
+        let p = if hover_step.is_multiple_of(2) {
             ViewPoint::new(100.0, 48.0)
         } else {
             ViewPoint::new(380.0, 48.0)
