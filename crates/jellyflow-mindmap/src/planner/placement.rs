@@ -33,6 +33,14 @@ fn frame_geometry(geometry: &LayoutGeometry, policy: &MindmapPolicy) -> LayoutGe
         .with_default_node_size(policy.default_card_size)
 }
 
+fn apply_size_hints(geometry: &mut LayoutGeometry, plan: &MindmapPlan) {
+    for pending in &plan.create_nodes {
+        geometry
+            .node_sizes
+            .insert(pending.spec.id, pending.spec.size_hint);
+    }
+}
+
 /// Convert the speculative edit into a complete, replayable transaction.
 pub(super) fn finish<S: GraphSource + ?Sized>(
     source: &mut Draft<'_, S>,
@@ -82,15 +90,16 @@ pub(super) fn finish<S: GraphSource + ?Sized>(
         if let Some(fit) = policy.container_fit.as_ref().or(default_fit.as_ref())
             && (destination.is_some() || !source.affected_containers.is_empty())
         {
-            let geometry = ContainerFitGeometry::from_geometry(&frame_geometry(sizes, policy))
-                .with_affected_nodes(
-                    source,
-                    source
-                        .affected_containers
-                        .iter()
-                        .copied()
-                        .chain(destination),
-                );
+            let mut frames = frame_geometry(sizes, policy);
+            apply_size_hints(&mut frames, plan);
+            let geometry = ContainerFitGeometry::from_geometry(&frames).with_affected_nodes(
+                source,
+                source
+                    .affected_containers
+                    .iter()
+                    .copied()
+                    .chain(destination),
+            );
             plan.changes.extend(fit_containers(source, &geometry, fit));
         }
         finalize_placements(plan);
@@ -112,9 +121,7 @@ pub(crate) fn finish_layout<S: GraphSource + ?Sized>(
     } else {
         document_sizes(geometry)
     };
-    for p in &plan.create_nodes {
-        sizes.node_sizes.insert(p.spec.id, p.spec.size_hint);
-    }
+    apply_size_hints(&mut sizes, plan);
     let mut work = WorkBudget::new(policy.budget);
     let local = if let [root] = plan.affected_roots.as_slice()
         && let Some(anchor) = plan.anchor_node

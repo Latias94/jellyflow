@@ -99,6 +99,7 @@ fn independent_patches_supply_pane_geometry_without_persisting_positions() {
     let obstacle = doc.add_node(card(800.));
     let edge = doc.add_edge(Edge::between_nodes(a, b));
     let before = doc.clone();
+    let doc = GraphStore::new(doc);
     let mut panes = [CanvasEngine::default(), CanvasEngine::default()];
     for (pane, y) in panes.iter_mut().zip([150., 410.]) {
         pane.sync(&doc);
@@ -138,8 +139,8 @@ fn independent_patches_supply_pane_geometry_without_persisting_positions() {
             assert!(pane.has_active_derived_route(edge));
         }
     }
-    assert!(doc.edges.contains_key(&edge));
-    assert_eq!(doc, before);
+    assert!(doc.graph().edges.contains_key(&edge));
+    assert_eq!(doc.graph(), &before);
 }
 
 #[test]
