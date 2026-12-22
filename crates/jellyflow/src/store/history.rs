@@ -66,13 +66,6 @@ impl RevisionBump {
     pub(super) const ALL: [Self; 3] = [Self::Topology, Self::Geometry, Self::Content];
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct NodeLockState {
-    pub(super) node: NodeId,
-    pub(super) draggable: Option<bool>,
-    pub(super) resizable: Option<bool>,
-}
-
 #[derive(Clone)]
 pub(super) enum UndoOp<N, E, P> {
     MoveNodes(Vec<(NodeId, CanvasPoint, CanvasPoint)>),
@@ -102,9 +95,10 @@ pub(super) enum UndoOp<N, E, P> {
         before: Option<String>,
         after: Option<String>,
     },
-    SetNodePermissions {
-        before: NodeLockState,
-        after: NodeLockState,
+    SetNodeConnectHandleSides {
+        node: NodeId,
+        before: Option<crate::SideMask>,
+        after: Option<crate::SideMask>,
     },
     ReparentBranch {
         node: NodeId,
@@ -165,7 +159,7 @@ pub(super) enum UndoOp<N, E, P> {
         muted: bool,
     },
     SetNodesLocked {
-        before: Vec<NodeLockState>,
+        nodes: Vec<NodeId>,
         locked: bool,
     },
     AddSubgraph {
@@ -417,56 +411,57 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 return UndoOutcome::Empty { skipped_conflicted };
             };
             let base = self.revisions;
-            let (delta, full_resync, replacement) = if entry.remote_rev == self.remote_rev {
+            let (delta, content, full_resync, replacement) = if entry.remote_rev == self.remote_rev
+            {
                 let prepared = replay::prepare(&entry.op, entry.undo_direction);
                 let full = matches!(entry.op, UndoOp::Snapshot { .. });
-                let before_delta = if entry.undo_direction && !full {
-                    Some(
-                        GraphDelta::from_undo_ops(
-                            &self.graph,
-                            std::slice::from_ref(&entry.op),
-                            None,
-                        )
-                        .0,
+                let before_delta = (entry.undo_direction && !full).then(|| {
+                    GraphDelta::from_undo_ops(
+                        &self.graph,
+                        std::slice::from_ref(&entry.op),
+                        self.payload_eq.as_ref(),
                     )
-                } else {
-                    None
-                };
+                });
                 self.apply_prepared(prepared);
                 let entry = self
                     .history_entry(undo, skipped_conflicted)
                     .expect("replay preserves history");
-                let mut delta = before_delta.unwrap_or_else(|| {
+                let (mut delta, _, content) = before_delta.unwrap_or_else(|| {
                     if full {
-                        GraphDelta::default()
+                        Default::default()
                     } else {
                         GraphDelta::from_undo_ops(
                             &self.graph,
                             std::slice::from_ref(&entry.op),
-                            None,
+                            self.payload_eq.as_ref(),
                         )
-                        .0
                     }
                 });
                 if entry.undo_direction {
                     std::mem::swap(&mut delta.added_nodes, &mut delta.removed_nodes);
                     std::mem::swap(&mut delta.added_edges, &mut delta.removed_edges);
                 }
-                (delta, full, None)
+                (delta, content, full, None)
             } else {
                 let staged = if matches!(entry.op, UndoOp::Snapshot { .. }) {
                     None
                 } else {
                     self.prepare_guarded(&entry.op, entry.undo_direction)
                 };
-                let Some(guarded::GuardedReplay { index, op, delta }) = staged else {
+                let Some(guarded::GuardedReplay {
+                    index,
+                    op,
+                    delta,
+                    content,
+                }) = staged
+                else {
                     skipped_conflicted += 1;
                     continue;
                 };
                 let prepared = replay::prepare(&op, false);
                 self.apply_prepared(prepared);
                 self.index = index;
-                (delta, false, Some(op))
+                (delta, content, false, Some(op))
             };
             // The entire call, including pending discards, stays atomic if preparation panics.
             self.discard_conflicted(undo, skipped_conflicted);
@@ -490,9 +485,10 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 self.undo_stack.push_back(entry);
             }
             self.bump_history_epoch();
-            let receipt = ChangeReceipt::new(self.source_id(), self.revisions, delta)
-                .with_base_revisions(base)
-                .with_full_resync(full_resync);
+            let receipt =
+                ChangeReceipt::from_transition(self.document_key(), base, self.revisions, delta)
+                    .with_content_delta(content)
+                    .with_full_resync(full_resync);
             return UndoOutcome::Applied {
                 receipt,
                 skipped_conflicted,
@@ -558,13 +554,6 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             edge.target_anchor = target_anchor;
             self.index
                 .insert_edge(id, source, target, source_anchor, target_anchor);
-        }
-    }
-
-    fn set_node_permissions_raw(&mut self, state: NodeLockState) {
-        if let Some(node) = self.graph.nodes.get_mut(&state.node) {
-            node.draggable = state.draggable;
-            node.resizable = state.resizable;
         }
     }
 
@@ -674,7 +663,11 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     edge.label = after;
                 }
             }
-            UndoOp::SetNodePermissions { after, .. } => self.set_node_permissions_raw(after),
+            UndoOp::SetNodeConnectHandleSides { node, after, .. } => {
+                if let Some(node) = self.graph.nodes.get_mut(&node) {
+                    node.connect_handle_sides = after;
+                }
+            }
             UndoOp::ReparentBranch {
                 node,
                 new_parent,
@@ -741,11 +734,10 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     }
                 }
             }
-            UndoOp::SetNodesLocked { before, locked } => {
-                for state in before {
-                    if let Some(node) = self.graph.nodes.get_mut(&state.node) {
-                        node.draggable = Some(!locked);
-                        node.resizable = Some(!locked);
+            UndoOp::SetNodesLocked { nodes, locked } => {
+                for id in nodes {
+                    if let Some(node) = self.graph.nodes.get_mut(&id) {
+                        node.locked = locked;
                     }
                 }
             }
@@ -914,7 +906,11 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     edge.label = before;
                 }
             }
-            UndoOp::SetNodePermissions { before, .. } => self.set_node_permissions_raw(before),
+            UndoOp::SetNodeConnectHandleSides { node, before, .. } => {
+                if let Some(node) = self.graph.nodes.get_mut(&node) {
+                    node.connect_handle_sides = before;
+                }
+            }
             UndoOp::ReparentBranch {
                 node,
                 old_parent,
@@ -981,11 +977,10 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     }
                 }
             }
-            UndoOp::SetNodesLocked { before, .. } => {
-                for state in before {
-                    if let Some(node) = self.graph.nodes.get_mut(&state.node) {
-                        node.draggable = state.draggable;
-                        node.resizable = state.resizable;
+            UndoOp::SetNodesLocked { nodes, locked } => {
+                for id in nodes {
+                    if let Some(node) = self.graph.nodes.get_mut(&id) {
+                        node.locked = !locked;
                     }
                 }
             }

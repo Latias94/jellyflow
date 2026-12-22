@@ -1,3 +1,4 @@
+use crate::store::{SpliceExpectation, verify_splice_commit};
 use crate::{
     ApplyOutcome, CanvasEffects, CanvasEvent, ChangeBatch, ChangeOrigin, ChangeReceipt,
     DropCommitOutcome, DropIntent, DropRequest, GraphChange, GraphCommandTarget, GraphDelta,
@@ -5,49 +6,6 @@ use crate::{
 };
 
 use super::{CanvasEngine, DocumentStamp, HeldPointer};
-
-impl DocumentStamp {
-    pub(super) fn stamp(self, batch: &mut ChangeBatch, geometry: bool) {
-        batch.source_id = Some(self.key.source_id());
-        batch.expected_instance_id = self.key.instance_id();
-        let revisions = self.known_revisions();
-        batch.expected_topology_rev = revisions.map(|rev| rev.topology);
-        if geometry && let Some(revisions) = revisions {
-            batch
-                .expected_geometry_rev
-                .get_or_insert(revisions.geometry);
-        }
-    }
-}
-
-fn changes_geometry(batch: &ChangeBatch) -> bool {
-    batch.changes.iter().any(|change| {
-        matches!(
-            change,
-            GraphChange::MoveNodes(_)
-                | GraphChange::ResizeNode { .. }
-                | GraphChange::SetBranchOffset { .. }
-                | GraphChange::ReparentBranch { .. }
-                | GraphChange::SetEdgeRoute { .. }
-                | GraphChange::SetEdgeLabelPlacement { .. }
-                | GraphChange::TranslateEdgeExtraLabels { .. }
-        )
-    })
-}
-
-fn semantic_drop<S: GraphSource + ?Sized>(
-    target: &S,
-    intent: DropIntent,
-    receipt: &ChangeReceipt,
-) -> bool {
-    match intent {
-        DropIntent::SpliceEdge { edge, .. } => {
-            target.edge(edge).is_none()
-                && (receipt.full_resync || receipt.delta.removed_edges.contains(&edge))
-        }
-        _ => !intent.is_host_only(),
-    }
-}
 
 impl CanvasEngine {
     /// Applies programmatic graph commands as one batch stamped against the current document.
@@ -57,9 +15,7 @@ impl CanvasEngine {
         changes: Vec<GraphChange>,
     ) -> ApplyOutcome {
         self.sync(target);
-        let mut batch = ChangeBatch::new(changes);
-        let geometry = changes_geometry(&batch);
-        DocumentStamp::of(target).stamp(&mut batch, geometry);
+        let batch = ChangeBatch::new(changes).with_stamp(DocumentStamp::of(target));
         self.submit_batch(target, &batch)
     }
 
@@ -110,14 +66,17 @@ impl CanvasEngine {
             return;
         }
         let spatial = request.is_some()
-            || changes_geometry(&batch)
             || effects.events.iter().any(|event| {
                 matches!(
                     event,
                     CanvasEvent::EdgesCut { .. } | CanvasEvent::BranchesDetached { .. }
                 )
             });
-        stamp.stamp(&mut batch, spatial);
+        batch = if spatial {
+            batch.with_geometry_stamp(stamp)
+        } else {
+            batch.with_stamp(stamp)
+        };
         let mut committed = None;
         let outcome = if let Some(CanvasEvent::DropRequested {
             preview,
@@ -130,10 +89,8 @@ impl CanvasEngine {
         {
             effects.drop_handled = true;
             // A relation attachment depends on the label slot content observed at drop time.
-            if matches!(preview.intent, DropIntent::AttachToEdge { .. })
-                && let Some(revisions) = stamp.known_revisions()
-            {
-                batch.expected_content_rev.get_or_insert(revisions.content);
+            if matches!(preview.intent, DropIntent::AttachToEdge { .. }) {
+                batch = batch.with_content_stamp(stamp);
             }
             let result = match batch.validate(target) {
                 Err(err) => {
@@ -170,11 +127,21 @@ impl CanvasEngine {
                     (ApplyOutcome::Noop, false)
                 }
                 DropCommitOutcome::Unhandled => {
+                    let expected = match preview.intent {
+                        DropIntent::SpliceEdge { edge, .. } => {
+                            SpliceExpectation::from_batch(target, &batch, edge)
+                        }
+                        _ => None,
+                    };
                     let outcome = self.submit_batch(target, &batch);
-                    let done = matches!(
-                        &outcome, ApplyOutcome::Applied(receipt)
-                            if semantic_drop(target, preview.intent, receipt)
-                    );
+                    let done = match (&outcome, preview.intent) {
+                        (ApplyOutcome::Applied(receipt), DropIntent::SpliceEdge { .. }) => expected
+                            .is_some_and(|expected| {
+                                verify_splice_commit(target, receipt, &expected)
+                            }),
+                        (ApplyOutcome::Applied(_), intent) => !intent.is_host_only(),
+                        _ => false,
+                    };
                     (outcome, done)
                 }
                 DropCommitOutcome::Committed {
@@ -278,7 +245,7 @@ impl CanvasEngine {
 
     fn receipt_continues(&self, receipt: &ChangeReceipt, current: DocumentStamp) -> bool {
         !receipt.full_resync
-            && receipt.document == current.key.source_id()
+            && receipt.document_key() == current.key
             && current.known_revisions() == Some(receipt.revisions)
             && self.synced_revisions.is_some()
             && receipt.base_revisions == self.synced_revisions
@@ -309,6 +276,17 @@ impl CanvasEngine {
         animate: bool,
     ) -> CanvasEffects {
         let current = DocumentStamp::of(source);
+        if let (Some(received), Some(loaded)) = (receipt.instance_id, current.key.instance_id())
+            && received != loaded
+            && receipt.document == current.key.source_id()
+        {
+            let mut effects = CanvasEffects::default();
+            self.report_outcome(
+                &mut effects,
+                ApplyOutcome::Rejected(crate::CommitError::StaleInstance),
+            );
+            return self.finish_effects(effects);
+        }
         if self.document != Some(current.key) {
             self.sync(source);
             return self.finish_effects(CanvasEffects {
@@ -508,42 +486,159 @@ impl CanvasEngine {
         let previous = self.snapshot_visible(crate::ExitGhostReason::Deleted);
         let mut effects = self.cancel_gesture();
         let before = DocumentStamp::of(target);
-        let outcome = if if undo { target.undo() } else { target.redo() } {
-            let after = DocumentStamp::of(target);
-            let unchanged = !after.topology_or_geometry_changed(&before);
-            let mut receipt =
-                ChangeReceipt::new(target.source_id(), after.revisions, GraphDelta::default())
-                    .with_full_resync(!unchanged);
-            receipt.base_revisions = before.known_revisions();
-            if unchanged || before.key != after.key {
-                self.sync(target);
-            } else {
-                self.clear_view_layout_overrides(None, false);
-                self.layout_animator.clear();
-                self.preview_animator.clear();
-                self.sync_receipt_view(target, &receipt, after, Some(previous));
-                self.prune_transients(target);
-                self.invalidate_frame();
-                if let Some(mut snapshot) = snapshot {
-                    snapshot
-                        .positions
-                        .retain(|&id, _| self.view.is_node_effectively_visible(id));
-                    snapshot
-                        .sizes
-                        .retain(|&id, _| self.view.is_node_effectively_visible(id));
-                    self.animate_layout_from_rect_snapshot(&snapshot, target);
-                }
-            }
-            ApplyOutcome::Applied(receipt)
+        let replay = if undo {
+            target.undo_outcome()
         } else {
-            ApplyOutcome::Noop
+            target.redo_outcome()
+        };
+        let outcome = match replay {
+            crate::UndoOutcome::ReadOnly => ApplyOutcome::Rejected(crate::CommitError::ReadOnly),
+            crate::UndoOutcome::Empty {
+                skipped_conflicted: 0,
+            } => ApplyOutcome::Noop,
+            crate::UndoOutcome::Empty { skipped_conflicted } => {
+                ApplyOutcome::Rejected(crate::CommitError::Validation(format!(
+                    "Skipped {skipped_conflicted} conflicting history entries"
+                )))
+            }
+            crate::UndoOutcome::Applied { receipt, .. } => {
+                let after = DocumentStamp::of(target);
+                if before.key != after.key {
+                    self.sync(target);
+                } else if !after.topology_or_geometry_changed(&before) {
+                    self.sync_receipt(target, &receipt);
+                } else {
+                    self.clear_view_layout_overrides(None, false);
+                    self.layout_animator.clear();
+                    self.preview_animator.clear();
+                    self.sync_receipt_view(target, &receipt, after, Some(previous));
+                    self.prune_transients(target);
+                    self.invalidate_frame();
+                    if let Some(mut snapshot) = snapshot {
+                        snapshot
+                            .positions
+                            .retain(|&id, _| self.view.is_node_effectively_visible(id));
+                        snapshot
+                            .sizes
+                            .retain(|&id, _| self.view.is_node_effectively_visible(id));
+                        self.animate_layout_from_rect_snapshot(&snapshot, target);
+                    }
+                }
+                ApplyOutcome::Applied(receipt)
+            }
         };
         self.view.prune_node_selection();
         self.report_outcome(&mut effects, outcome);
         effects
     }
 
-    pub(super) fn cut_selection<T: GraphCommandTarget + ?Sized>(
+    /// Runs a toolbar or palette action independently of keyboard focus and shortcut routing.
+    fn direct_command<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        write: bool,
+        action: impl FnOnce(&mut Self, &mut T) -> CanvasEffects,
+    ) -> CanvasEffects {
+        self.sync(target);
+        let before = self.view.selection.clone();
+        if write && target.policy().is_read_only() {
+            let mut effects = self.cancel_gesture();
+            self.report_outcome(
+                &mut effects,
+                ApplyOutcome::Rejected(crate::CommitError::ReadOnly),
+            );
+            return self.finish_effects(effects);
+        }
+        let mut effects = action(self, target);
+        effects.consumed |= matches!(
+            effects.apply_outcome,
+            Some(ApplyOutcome::Applied(_) | ApplyOutcome::Rejected(_))
+        );
+        if before != self.view.selection {
+            self.refresh_emphasis(target);
+            effects.redraw = true;
+            effects.events.push(CanvasEvent::SelectionChanged {
+                selection: self.view.selection.clone(),
+                origin: ChangeOrigin::User,
+            });
+        }
+        self.finish_effects(effects)
+    }
+
+    pub fn undo<T: GraphCommandTarget + ?Sized>(&mut self, target: &mut T) -> CanvasEffects {
+        self.direct_command(target, true, |engine, target| {
+            engine.history_command(target, true)
+        })
+    }
+
+    pub fn redo<T: GraphCommandTarget + ?Sized>(&mut self, target: &mut T) -> CanvasEffects {
+        self.direct_command(target, true, |engine, target| {
+            engine.history_command(target, false)
+        })
+    }
+
+    pub fn delete_selection<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+    ) -> CanvasEffects {
+        self.direct_command(target, true, |engine, target| {
+            let canceled = engine.cancel_gesture();
+            engine.view.prune_node_selection();
+            let mut effects = engine.controller.on_key(
+                target,
+                &mut engine.view,
+                crate::CanvasKeyAction::DeleteSelection,
+                &target.policy(),
+            );
+            effects.redraw |= canceled.redraw;
+            let stamp = DocumentStamp::of(target);
+            engine.resolve_changes(target, &mut effects, stamp, None, &mut |_, _| {
+                DropCommitOutcome::Unhandled
+            });
+            effects
+        })
+    }
+
+    pub fn copy_selection<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+    ) -> CanvasEffects {
+        self.direct_command(target, false, |engine, target| {
+            let mut effects = CanvasEffects::default();
+            if target.copy_selection(&engine.selected_visible_nodes()) {
+                effects.events.push(CanvasEvent::ClipboardCopied);
+                effects.consumed = true;
+            }
+            effects
+        })
+    }
+
+    pub fn duplicate_selection<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+    ) -> CanvasEffects {
+        self.direct_command(target, true, |engine, target| {
+            engine.clipboard_command(target, true)
+        })
+    }
+
+    pub fn paste_graph_clipboard<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+    ) -> CanvasEffects {
+        self.direct_command(target, true, |engine, target| {
+            engine.clipboard_command(target, false)
+        })
+    }
+
+    pub fn cut_selection<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+    ) -> CanvasEffects {
+        self.direct_command(target, true, Self::cut_selected_nodes)
+    }
+
+    fn cut_selected_nodes<T: GraphCommandTarget + ?Sized>(
         &mut self,
         target: &mut T,
     ) -> CanvasEffects {
@@ -552,11 +647,11 @@ impl CanvasEngine {
             return CanvasEffects::default();
         }
         let mut effects = self.cancel_gesture();
-        let mut batch = ChangeBatch::new(vec![GraphChange::Delete {
+        let batch = ChangeBatch::new(vec![GraphChange::Delete {
             nodes,
             edges: Vec::new(),
-        }]);
-        DocumentStamp::of(target).stamp(&mut batch, false);
+        }])
+        .with_geometry_stamp(DocumentStamp::of(target));
         let outcome = target.cut_selection(&batch);
         if let ApplyOutcome::Applied(receipt) = &outcome {
             self.sync_receipt(target, receipt);
@@ -613,10 +708,7 @@ impl CanvasEngine {
             .unwrap_or_else(|| viewport.center().unwrap_or_default())
     }
 
-    fn paste_graph_clipboard<T: GraphCommandTarget + ?Sized>(
-        &self,
-        target: &mut T,
-    ) -> PasteOutcome {
+    fn paste_at_placement<T: GraphCommandTarget + ?Sized>(&self, target: &mut T) -> PasteOutcome {
         match self.profile().interaction.paste_placement {
             PastePlacement::StepOffset(step) => target.paste_clipboard(step),
             PastePlacement::AtPointerOrViewportCenter => self
@@ -629,8 +721,8 @@ impl CanvasEngine {
     }
 
     /// Call on a native paste with the current system clipboard contents. External
-    /// data takes precedence. Return Unhandled to let native paste continue, or
-    /// explicitly call the target's paste_clipboard to choose the graph instead.
+    /// data goes to the handler first. Unhandled falls back to the graph clipboard
+    /// when available, leaving native paste available when neither handles it.
     pub fn handle_paste<T: GraphCommandTarget + ?Sized>(
         &mut self,
         target: &mut T,
@@ -638,6 +730,13 @@ impl CanvasEngine {
         has_image: bool,
         handler: impl FnOnce(&mut T, crate::PasteRequest) -> PasteOutcome,
     ) -> CanvasEffects {
+        if self.profile().bindings.host_shortcut_policy == crate::HostShortcutPolicy::EmitEvent {
+            return self.finish_effects(CanvasEffects {
+                consumed: true,
+                events: vec![CanvasEvent::ShortcutRequested(crate::HostShortcut::Paste)],
+                ..Default::default()
+            });
+        }
         if self.external_text_editing {
             return self.finish_effects(CanvasEffects::default());
         }
@@ -665,11 +764,12 @@ impl CanvasEngine {
             PasteOutcome::Rejected(crate::CommitError::ReadOnly)
         } else {
             effects = self.cancel_for_paste();
-            let external = request.text.is_some() || request.has_image;
+            let fallback =
+                request.has_graph_clipboard || (request.text.is_none() && !request.has_image);
             match handler(target, request) {
-                PasteOutcome::Unhandled if !external => {
+                PasteOutcome::Unhandled if fallback => {
                     insert_only = target.paste_is_insert_only();
-                    self.paste_graph_clipboard(target)
+                    self.paste_at_placement(target)
                 }
                 other => other,
             }
@@ -698,7 +798,7 @@ impl CanvasEngine {
                 crate::DEFAULT_PASTE_OFFSET,
             )
         } else {
-            self.paste_graph_clipboard(target)
+            self.paste_at_placement(target)
         };
         self.finish_paste(target, base_revisions, pasted, insert_only, effects)
     }
@@ -715,6 +815,20 @@ impl CanvasEngine {
         let outcome = match pasted {
             PasteOutcome::Empty | PasteOutcome::Unhandled => ApplyOutcome::Noop,
             PasteOutcome::Rejected(error) => ApplyOutcome::Rejected(error),
+            PasteOutcome::Committed {
+                receipt,
+                nodes,
+                edges,
+            } => {
+                self.sync_receipt(target, &receipt);
+                self.view.selection.clear();
+                self.view.selection.nodes.extend(nodes.iter().copied());
+                self.view.prune_node_selection();
+                effects
+                    .events
+                    .push(CanvasEvent::ClipboardPasted { nodes, edges });
+                ApplyOutcome::Applied(receipt)
+            }
             PasteOutcome::Inserted { nodes, edges } => {
                 effects.events.push(CanvasEvent::ClipboardPasted {
                     nodes: nodes.clone(),
@@ -731,7 +845,8 @@ impl CanvasEngine {
                     target.source_id(),
                     target.revisions().unwrap_or_default(),
                     delta,
-                );
+                )
+                .with_instance_id(target.instance_id());
                 receipt.base_revisions = base_revisions;
                 receipt.full_resync =
                     !insert_only || base_revisions.is_none() || target.revisions().is_none();

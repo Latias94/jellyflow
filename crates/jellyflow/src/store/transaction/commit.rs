@@ -62,15 +62,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         &mut self,
         f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<R, StoreError>,
     ) -> Result<(R, Option<ChangeReceipt>), StoreError> {
-        let base = self.revisions;
-        let (value, delta) = self.commit_transaction_mode(f, None, true)?;
-        Ok((
-            value,
-            delta.map(|delta| {
-                ChangeReceipt::new(self.source_id(), self.revisions, delta)
-                    .with_base_revisions(base)
-            }),
-        ))
+        self.commit_transaction_mode(f, None, true)
     }
 
     /// Applies a remote transaction and reports its incremental receipt.
@@ -146,22 +138,15 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         eq: Option<PayloadEq<N, E, P>>,
         remote: bool,
     ) -> Result<ApplyOutcome, Err> {
-        let base = self.revisions;
-        let ((), delta) = self.commit_transaction_mode(f, eq, remote)?;
-        Ok(match delta {
-            None => ApplyOutcome::Noop,
-            Some(delta) => ApplyOutcome::Applied(
-                ChangeReceipt::new(self.source_id(), self.revisions, delta)
-                    .with_base_revisions(base),
-            ),
-        })
+        let ((), receipt) = self.commit_transaction_mode(f, eq, remote)?;
+        Ok(receipt.map_or(ApplyOutcome::Noop, ApplyOutcome::Applied))
     }
 
     pub(super) fn commit_transaction<R, Err: From<StoreError>>(
         &mut self,
         f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<R, Err>,
         eq: Option<PayloadEq<N, E, P>>,
-    ) -> Result<(R, Option<GraphDelta>), Err> {
+    ) -> Result<(R, Option<ChangeReceipt>), Err> {
         self.commit_transaction_mode(f, eq, false)
     }
 
@@ -170,7 +155,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         f: impl FnOnce(&mut GraphTransaction<'_, N, E, P>) -> Result<R, Err>,
         eq: Option<PayloadEq<N, E, P>>,
         remote: bool,
-    ) -> Result<(R, Option<GraphDelta>), Err> {
+    ) -> Result<(R, Option<ChangeReceipt>), Err> {
         let mut guard = RollbackGuard(GraphTransaction {
             store: self,
             remote,
@@ -185,15 +170,49 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         if remote && let Err(errors) = tx.graph().validate() {
             return Err(StoreError::Validation(errors.len(), errors).into());
         }
-        let (delta, revisions) = GraphDelta::from_undo_ops(tx.graph(), &tx.ops, eq.as_ref());
+        let (delta, revisions, content) =
+            GraphDelta::from_undo_ops(tx.graph(), &tx.ops, eq.as_ref());
         // Taking the log disarms the guard, including for a net no-op.
-        let ops = std::mem::take(&mut tx.ops);
-        if eq.is_some() {
+        let mut ops = std::mem::take(&mut tx.ops);
+        let compare_payloads = eq.is_some();
+        if compare_payloads {
             tx.store.payload_eq = eq;
         }
         if delta.is_empty() && !revisions.content {
             return Ok((value, None));
         }
+        // A reverted payload must not overwrite a later remote edit during guarded replay.
+        // Keep intermediate payloads needed to recreate inserted or deleted records.
+        if !remote && compare_payloads {
+            let mut inserted_nodes = rustc_hash::FxHashSet::default();
+            let mut inserted_edges = rustc_hash::FxHashSet::default();
+            for op in &ops {
+                match op {
+                    UndoOp::AddSubgraph { nodes, edges, .. } => {
+                        inserted_nodes.extend(nodes.iter().map(|node| node.id));
+                        inserted_edges.extend(edges.iter().map(|edge| edge.id));
+                    }
+                    UndoOp::Connect { added, .. } => {
+                        inserted_edges.insert(added.id);
+                    }
+                    _ => {}
+                }
+            }
+            ops.retain(|op| match op {
+                UndoOp::UpdateNodeData { node, .. } => {
+                    inserted_nodes.contains(node)
+                        || !tx.graph().nodes.contains_key(node)
+                        || content.nodes.binary_search(node).is_ok()
+                }
+                UndoOp::UpdateEdgeData { edge, .. } => {
+                    inserted_edges.contains(edge)
+                        || !tx.graph().edges.contains_key(edge)
+                        || content.edges.binary_search(edge).is_ok()
+                }
+                _ => true,
+            });
+        }
+        let base = tx.store.revisions;
         let op = UndoOp::Batch { ops, revisions };
         tx.store.bump_revisions_for(&op);
         if remote {
@@ -202,7 +221,14 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         } else {
             tx.store.push_undo_op(op, None);
         }
-        Ok((value, Some(delta)))
+        let receipt = ChangeReceipt::from_transition(
+            tx.store.document_key(),
+            base,
+            tx.store.revisions,
+            delta,
+        )
+        .with_content_delta(content);
+        Ok((value, Some(receipt)))
     }
 }
 

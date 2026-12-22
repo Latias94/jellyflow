@@ -6,13 +6,14 @@ use crate::policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionValidator, evaluate_connection,
 };
 
-use super::{GraphDelta, GraphIndex, GraphStore, NodeLockState, UndoOp};
+use super::{GraphDelta, GraphIndex, GraphStore, UndoOp};
 use crate::store::delta::PayloadEq;
 
 pub(super) struct GuardedReplay<N, E, P> {
     pub index: GraphIndex,
     pub op: UndoOp<N, E, P>,
     pub delta: GraphDelta,
+    pub content: crate::store::ContentDelta,
 }
 
 impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
@@ -30,7 +31,8 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             eq: self.payload_eq.as_ref(),
         };
         staged.replay(op, undo)?;
-        let (delta, revisions) = GraphDelta::from_undo_ops(&staged.graph, &staged.ops, staged.eq);
+        let (delta, revisions, content) =
+            GraphDelta::from_undo_ops(&staged.graph, &staged.ops, staged.eq);
         if revisions.is_empty() || staged.graph.validate().is_err() {
             return None;
         }
@@ -43,6 +45,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                 revisions,
             },
             delta,
+            content,
         })
     }
 }
@@ -403,21 +406,37 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
                     });
                 }
             }
-            UndoOp::SetNodesLocked { before, locked } => {
-                for state in before {
-                    if undo {
-                        self.set_permissions(state.clone());
-                    } else {
-                        self.set_permissions(NodeLockState {
-                            node: state.node,
-                            draggable: Some(!locked),
-                            resizable: Some(!locked),
-                        });
-                    }
+            UndoOp::SetNodesLocked { nodes, locked } => {
+                let target = *locked != undo;
+                let changed: Vec<_> = nodes
+                    .iter()
+                    .copied()
+                    .filter(|node| {
+                        self.graph.nodes.get_mut(node).is_some_and(|record| {
+                            std::mem::replace(&mut record.locked, target) != target
+                        })
+                    })
+                    .collect();
+                if !changed.is_empty() {
+                    self.ops.push(UndoOp::SetNodesLocked {
+                        nodes: changed,
+                        locked: target,
+                    });
                 }
             }
-            UndoOp::SetNodePermissions { before, after } => {
-                self.set_permissions(desired(undo, before, after).clone())
+            UndoOp::SetNodeConnectHandleSides {
+                node,
+                before,
+                after,
+            } => {
+                property!(
+                    node,
+                    nodes,
+                    connect_handle_sides,
+                    SetNodeConnectHandleSides,
+                    before,
+                    after
+                );
             }
             UndoOp::SetEdgeRoute {
                 edge,
@@ -639,21 +658,6 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
                 new_order: order,
                 new_side: side,
             });
-        }
-    }
-
-    fn set_permissions(&mut self, after: NodeLockState) {
-        if let Some(record) = self.graph.nodes.get_mut(&after.node) {
-            let before = NodeLockState {
-                node: after.node,
-                draggable: record.draggable,
-                resizable: record.resizable,
-            };
-            if before != after {
-                record.draggable = after.draggable;
-                record.resizable = after.resizable;
-                self.ops.push(UndoOp::SetNodePermissions { before, after });
-            }
         }
     }
 

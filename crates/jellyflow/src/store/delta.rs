@@ -8,6 +8,23 @@ use super::history::UndoOp;
 use super::source::{edge_to_facts, node_to_facts, port_to_facts};
 use super::{EdgeFacts, GraphDelta, GraphSource, NodeFacts, PortFacts, RevisionDelta};
 
+/// Surviving records with changed payloads or presentation metadata.
+/// IDs are sorted and unique. Port changes are grouped by owning node.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ContentDelta {
+    pub nodes: Vec<NodeId>,
+    pub edges: Vec<EdgeId>,
+    pub port_nodes: Vec<NodeId>,
+}
+
+impl ContentDelta {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.edges.is_empty() && self.port_nodes.is_empty()
+    }
+}
+
 /// Equality witnesses supplied only by callers that can compare opaque data.
 pub(super) struct PayloadEq<N, E, P> {
     pub node: fn(&N, &N) -> bool,
@@ -22,7 +39,7 @@ impl GraphDelta {
         graph: &Graph<N, E, P>,
         ops: &[UndoOp<N, E, P>],
         eq: Option<&PayloadEq<N, E, P>>,
-    ) -> (Self, RevisionDelta) {
+    ) -> (Self, RevisionDelta, ContentDelta) {
         let mut before = BeforeChanges {
             graph,
             nodes: BTreeMap::new(),
@@ -102,10 +119,9 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                     node.hidden = *before;
                 }
             }
-            UndoOp::SetNodePermissions { before, .. } => {
-                if let Some(node) = self.node(before.node) {
-                    node.draggable = before.draggable;
-                    node.resizable = before.resizable;
+            UndoOp::SetNodeConnectHandleSides { node, before, .. } => {
+                if let Some(node) = self.node(*node) {
+                    node.connect_handle_sides = *before;
                 }
             }
             UndoOp::ReparentBranch {
@@ -175,11 +191,10 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                     }
                 }
             }
-            UndoOp::SetNodesLocked { before, .. } => {
-                for state in before {
-                    if let Some(node) = self.node(state.node) {
-                        node.draggable = state.draggable;
-                        node.resizable = state.resizable;
+            UndoOp::SetNodesLocked { nodes, locked } => {
+                for &node in nodes {
+                    if let Some(before) = self.node(node) {
+                        before.locked = !locked;
                     }
                 }
             }
@@ -337,36 +352,49 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
         }
     }
 
-    fn into_delta(self, eq: Option<&PayloadEq<N, E, P>>) -> (GraphDelta, RevisionDelta) {
+    fn into_delta(
+        self,
+        eq: Option<&PayloadEq<N, E, P>>,
+    ) -> (GraphDelta, RevisionDelta, ContentDelta) {
         let mut delta = GraphDelta::default();
+        let mut content = ContentDelta::default();
         let mut port_content = false;
         for (id, before) in self.ports {
             match (before, self.graph.ports.get(&id)) {
                 (None, None) => {}
                 (Some((facts, data)), Some(port)) => {
-                    port_content |= self.removed_ports.contains(&id)
+                    let replaced = self.removed_ports.contains(&id)
                         && eq.is_none_or(|cmp| !(cmp.port)(data, &port.data));
-                    delta.ports_changed |= facts != port_to_facts(port);
+                    let changed = facts != port_to_facts(port);
+                    if replaced || changed {
+                        content.port_nodes.extend([facts.node, port.node]);
+                    }
+                    port_content |= replaced;
+                    delta.ports_changed |= changed;
                 }
                 _ => delta.ports_changed = true,
             }
         }
         let port_structure = delta.ports_changed;
         delta.ports_changed |= port_content;
+        for (id, before) in self.payloads {
+            if !matches!(self.nodes.get(&id), Some(None))
+                && let Some(node) = self.graph.nodes.get(&id)
+                && eq.is_none_or(|cmp| !(cmp.node)(before, &node.data))
+            {
+                content.nodes.push(id);
+            }
+        }
+        for (id, before) in self.edge_payloads {
+            if !matches!(self.edges.get(&id), Some(None))
+                && let Some(edge) = self.graph.edges.get(&id)
+                && eq.is_none_or(|cmp| !(cmp.edge)(before, &edge.data))
+            {
+                content.edges.push(id);
+            }
+        }
         let mut revisions = RevisionDelta {
-            content: port_content
-                || self.payloads.into_iter().any(|(id, before)| {
-                    self.graph
-                        .nodes
-                        .get(&id)
-                        .is_some_and(|n| eq.is_none_or(|cmp| !(cmp.node)(before, &n.data)))
-                })
-                || self.edge_payloads.into_iter().any(|(id, before)| {
-                    self.graph
-                        .edges
-                        .get(&id)
-                        .is_some_and(|e| eq.is_none_or(|cmp| !(cmp.edge)(before, &e.data)))
-                }),
+            content: port_content || !content.nodes.is_empty() || !content.edges.is_empty(),
             ..RevisionDelta::default()
         };
         for (id, before) in self.nodes {
@@ -385,6 +413,18 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                         || before.collapsed != after.collapsed
                         || before.container_collapsed != after.container_collapsed
                         || before.hidden != after.hidden;
+                    if before.kind != after.kind
+                        || before.muted != after.muted
+                        || before.locked != after.locked
+                        || before.connect_handle_sides != after.connect_handle_sides
+                        || before.hidden != after.hidden
+                        || before.draggable != after.draggable
+                        || before.resizable != after.resizable
+                        || before.selectable != after.selectable
+                        || before.deletable != after.deletable
+                    {
+                        content.nodes.push(id);
+                    }
                     revisions.compare_node(before, after);
                 }
                 _ => {}
@@ -397,7 +437,9 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
                 (Some(_), None) => delta.removed_edges.push(id),
                 (Some(before), Some(after)) if before != after => {
                     delta.dirty_edges.push(id);
-                    revisions.compare_edge(before, after);
+                    if revisions.compare_edge(before, after) {
+                        content.edges.push(id);
+                    }
                 }
                 _ => {}
             }
@@ -407,7 +449,13 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
             || !delta.added_edges.is_empty()
             || !delta.removed_edges.is_empty();
         delta.geometry_changed = revisions.geometry;
-        (delta, revisions)
+        content.nodes.sort_unstable();
+        content.nodes.dedup();
+        content.edges.sort_unstable();
+        content.edges.dedup();
+        content.port_nodes.sort_unstable();
+        content.port_nodes.dedup();
+        (delta, revisions, content)
     }
 }
 
@@ -427,12 +475,13 @@ impl RevisionDelta {
         self.topology |= before != after;
     }
 
-    fn compare_edge<'a>(&mut self, mut before: EdgeFacts<'a>, after: EdgeFacts<'a>) {
+    fn compare_edge<'a>(&mut self, mut before: EdgeFacts<'a>, after: EdgeFacts<'a>) -> bool {
         self.geometry |= before.route != after.route
             || before.waypoints != after.waypoints
             || before.label_placement != after.label_placement;
         let labels = Self::labels(&before.extra_labels, &after.extra_labels);
-        self.content |= labels.content || before.label != after.label;
+        let text_changed = labels.content || before.label != after.label;
+        self.content |= text_changed;
         self.geometry |= labels.geometry;
         before.extra_labels = after.extra_labels.clone();
         before.label = after.label.clone();
@@ -440,6 +489,16 @@ impl RevisionDelta {
         before.route = after.route;
         before.waypoints = after.waypoints.clone();
         self.topology |= before != after;
+        text_changed
+            || before.kind != after.kind
+            || before.hidden != after.hidden
+            || before.source_marker != after.source_marker
+            || before.target_marker != after.target_marker
+            || before.selectable != after.selectable
+            || before.deletable != after.deletable
+            || before.reconnectable != after.reconnectable
+            || before.bendable != after.bendable
+            || before.interaction_width != after.interaction_width
     }
 
     pub(super) fn between<N: PartialEq, E: PartialEq, P: PartialEq>(

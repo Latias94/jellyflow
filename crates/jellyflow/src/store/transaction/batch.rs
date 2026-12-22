@@ -1,11 +1,12 @@
+use crate::DocumentKey;
 use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, GraphId, NodeId};
 use crate::model::EdgeKind;
-use crate::policy::{ConnectionEndpoint, ConnectionRejection};
+use crate::policy::ConnectionEndpoint;
 use crate::store::{
-    ApplyOutcome, ChangeBatch, ChangeReceipt, ChangeSummary, CommitError, GraphChange,
-    GraphCommandTarget, GraphDelta, GraphRevisions, GraphSource, GraphStore, GraphTransaction,
-    PasteOutcome, StoreError,
+    ApplyOutcome, ChangeBatch, ChangeReceipt, ChangeSummary, CommitError, ContentDelta,
+    DocumentStamp, GraphChange, GraphCommandTarget, GraphDelta, GraphRevisions, GraphSource,
+    GraphStore, GraphTransaction, PasteOutcome, StoreError,
 };
 
 impl ChangeBatch {
@@ -48,17 +49,68 @@ impl ChangeBatch {
         self
     }
 
+    /// Pins the document loading and topology. Spatial edits also depend on geometry,
+    /// and replacing a label array depends on both its content and geometry.
+    #[must_use]
+    pub fn with_stamp(mut self, stamp: DocumentStamp) -> Self {
+        self.source_id = Some(stamp.key.source_id());
+        self.expected_instance_id = stamp.key.instance_id();
+        self.expected_topology_rev = stamp.known_revisions().map(|rev| rev.topology);
+        if let Some(revisions) = stamp.known_revisions() {
+            for change in &self.changes {
+                match change {
+                    GraphChange::SetEdgeExtraLabels { .. } => {
+                        self.expected_content_rev.get_or_insert(revisions.content);
+                        self.expected_geometry_rev.get_or_insert(revisions.geometry);
+                    }
+                    GraphChange::MoveNodes(_)
+                    | GraphChange::ResizeNode { .. }
+                    | GraphChange::SetBranchOffset { .. }
+                    | GraphChange::ReparentBranch { .. }
+                    | GraphChange::SetEdgeRoute { .. }
+                    | GraphChange::SetEdgeLabelPlacement { .. }
+                    | GraphChange::TranslateEdgeExtraLabels { .. } => {
+                        self.expected_geometry_rev.get_or_insert(revisions.geometry);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self
+    }
+
+    /// Also guard geometry read by the planner, even for a topology-only result.
+    #[must_use]
+    pub fn with_geometry_stamp(mut self, stamp: DocumentStamp) -> Self {
+        if let Some(revisions) = stamp.known_revisions() {
+            self.expected_geometry_rev.get_or_insert(revisions.geometry);
+        }
+        self.with_stamp(stamp)
+    }
+
+    /// Also guard content read by the planner.
+    #[must_use]
+    pub fn with_content_stamp(mut self, stamp: DocumentStamp) -> Self {
+        if let Some(revisions) = stamp.known_revisions() {
+            self.expected_content_rev.get_or_insert(revisions.content);
+        }
+        self.with_stamp(stamp)
+    }
+
     /// Checks the document stamp, requested revision preconditions, and the document's editing policy.
     /// A revision precondition requires the source to expose revision counters.
     pub fn validate<S: GraphSource + ?Sized>(&self, source: &S) -> Result<(), CommitError> {
-        self.validate_stamp(source)?;
         if source.policy().is_read_only() {
             return Err(CommitError::ReadOnly);
         }
-        Ok(())
+        self.validate_preconditions(source)
     }
 
-    fn validate_stamp<S: GraphSource + ?Sized>(&self, source: &S) -> Result<(), CommitError> {
+    /// Checks only identity and revisions, including for read-only remote observers.
+    pub fn validate_preconditions<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> Result<(), CommitError> {
         if let Some(expected) = self.source_id {
             let actual = source.source_id();
             if expected != actual {
@@ -109,23 +161,57 @@ impl ChangeBatch {
 }
 
 impl ChangeReceipt {
-    /// Creates a receipt for an applied batch, deriving the summary from its net changes.
+    /// Derives the summary from net changes. For incremental sync and remote animation,
+    /// use [Self::from_transition] or supply [Self::with_base_revisions] and the
+    /// source's runtime identity via [Self::with_instance_id].
     #[must_use]
     pub fn new(document: GraphId, revisions: GraphRevisions, delta: GraphDelta) -> Self {
         let summary = ChangeSummary {
-            changed: true,
+            changed: !delta.is_empty(),
             added_edges: delta.added_edges.clone(),
             removed_edges: delta.removed_edges.clone(),
             removed_nodes: delta.removed_nodes.clone(),
         };
         Self {
             document,
+            instance_id: None,
+            content_delta: ContentDelta::default(),
             base_revisions: None,
             revisions,
             delta,
             summary,
             full_resync: false,
         }
+    }
+
+    #[must_use]
+    pub fn from_transition(
+        document: DocumentKey,
+        base_revisions: GraphRevisions,
+        revisions: GraphRevisions,
+        delta: GraphDelta,
+    ) -> Self {
+        Self::new(document.source_id(), revisions, delta)
+            .with_instance_id(document.instance_id())
+            .with_base_revisions(base_revisions)
+    }
+
+    #[must_use]
+    pub const fn document_key(&self) -> DocumentKey {
+        DocumentKey::new(self.document, self.instance_id)
+    }
+
+    #[must_use]
+    pub const fn with_instance_id(mut self, id: Option<u64>) -> Self {
+        self.instance_id = id;
+        self
+    }
+
+    #[must_use]
+    pub fn with_content_delta(mut self, delta: ContentDelta) -> Self {
+        self.summary.changed = self.full_resync || !self.delta.is_empty() || !delta.is_empty();
+        self.content_delta = delta;
+        self
     }
 
     #[must_use]
@@ -138,6 +224,9 @@ impl ChangeReceipt {
     /// storage backend cannot determine the IDs affected by the commit.
     #[must_use]
     pub const fn with_full_resync(mut self, full_resync: bool) -> Self {
+        // An opaque applied edit can be known to have changed without any precise IDs.
+        self.summary.changed =
+            full_resync || !self.delta.is_empty() || !self.content_delta.is_empty();
         self.full_resync = full_resync;
         self
     }
@@ -146,20 +235,22 @@ impl ChangeReceipt {
 impl From<StoreError> for CommitError {
     fn from(error: StoreError) -> Self {
         match error {
-            StoreError::ReadOnly
-            | StoreError::ConnectionRejected(ConnectionRejection::ReadOnly) => Self::ReadOnly,
+            StoreError::ReadOnly => Self::ReadOnly,
             StoreError::NotDeletable(node) => Self::NotDeletable(node),
             StoreError::SpliceWouldReplaceEdge { existing_edge } => {
                 Self::SpliceWouldReplaceEdge { existing_edge }
             }
-            StoreError::ConnectionRejected(_)
-            | StoreError::NotContainer(_)
-            | StoreError::InvalidGeometry
-            | StoreError::InvalidSummary(_)
-            | StoreError::BranchCycle { .. }
-            | StoreError::ContainerCycle { .. }
-            | StoreError::ReconnectNotAllowed { .. }
-            | StoreError::Validation(..) => Self::Validation(error.to_string()),
+            StoreError::ConnectionRejected(reason) => Self::ConnectionRejected(reason),
+            StoreError::NotContainer(id) => Self::NotContainer(id),
+            StoreError::MissingNode(id) => Self::MissingNode(id),
+            StoreError::MissingEdge(id) => Self::MissingEdge(id),
+            StoreError::MissingPort(id) => Self::MissingPort(id),
+            StoreError::InvalidGeometry => Self::InvalidGeometry,
+            StoreError::InvalidSummary(_) => Self::InvalidSummary,
+            StoreError::BranchCycle { .. } => Self::BranchCycle,
+            StoreError::ContainerCycle { .. } => Self::ContainerCycle,
+            StoreError::ReconnectNotAllowed { .. } => Self::ReconnectNotAllowed,
+            StoreError::Validation(..) => Self::Validation(error.to_string()),
             _ => Self::Store(error.to_string()),
         }
     }
@@ -248,6 +339,9 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphTransaction<'_, N, E, P> {
             }
             GraphChange::SetNodesMuted { nodes, muted } => {
                 self.set_nodes_muted(nodes.iter().copied(), *muted)?;
+            }
+            GraphChange::SetNodeConnectHandleSides { node, sides } => {
+                self.set_node_connect_handle_sides(*node, *sides)?;
             }
             GraphChange::SetNodesLocked { nodes, locked } => {
                 self.set_nodes_locked(nodes.iter().copied(), *locked)?;
@@ -340,7 +434,7 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphStore<N, E, P> {
 
     /// Checks document/revision guards while bypassing interactive permission locks.
     pub fn apply_remote_batch(&mut self, batch: &ChangeBatch) -> ApplyOutcome {
-        if let Err(error) = batch.validate_stamp(self) {
+        if let Err(error) = batch.validate_preconditions(self) {
             return ApplyOutcome::Rejected(error);
         }
         self.apply_remote_changes(&batch.changes)
@@ -350,10 +444,8 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphStore<N, E, P> {
     /// Applies unstamped commands atomically. Queued user commands should use a stamped
     /// [`ChangeBatch`] and [`Self::apply_change_batch`].
     pub fn apply_changes(&mut self, changes: &[GraphChange]) -> Result<ChangeSummary, StoreError> {
-        let (_, delta) = self.commit_transaction(|tx| tx.stage_changes(changes), None)?;
-        Ok(delta.map_or_else(ChangeSummary::default, |delta| {
-            ChangeReceipt::new(self.source_id(), self.revisions, delta).summary
-        }))
+        let (_, receipt) = self.commit_transaction(|tx| tx.stage_changes(changes), None)?;
+        Ok(receipt.map_or_else(ChangeSummary::default, |receipt| receipt.summary))
     }
 
     /// Validates and atomically applies a command batch as a single undo entry.
@@ -386,6 +478,14 @@ impl<N: Clone, E: Clone + Default, P: Clone> GraphCommandTarget for GraphStore<N
 
     fn redo(&mut self) -> bool {
         GraphStore::redo(self)
+    }
+
+    fn undo_outcome(&mut self) -> crate::UndoOutcome {
+        self.undo_receipt()
+    }
+
+    fn redo_outcome(&mut self) -> crate::UndoOutcome {
+        self.redo_receipt()
     }
 
     fn paste_is_insert_only(&self) -> bool {
