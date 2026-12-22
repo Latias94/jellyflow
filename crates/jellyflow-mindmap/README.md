@@ -4,6 +4,17 @@ Headless, synchronous editing for ordered forests in [Jellyflow](https://github.
 The default build enables no optional layout backends. The optional `shoal` feature forwards to
 `jellyflow-layout/shoal`. Both the editor and its view queries work without a window or a clock.
 
+## v0.16.0 fold and reveal
+
+`CanvasProfile::mindmap()` selects fluid motion. Use `toggle_fold_compacted` and `begin_peek_reveal_compacted` to evaluate candidate visibility and geometry without cloning the indexed view or engine. The host keeps one view per window. The core handles vector exits and keyboard focus, and the adapters expose high-contrast palettes and accessible labels.
+
+Headless `engine_bench` results for the integrated canvas. [Full measurements and workload definitions](https://github.com/Latias94/jellyflow/blob/main/docs/adr/0007-v016-motion-perf-readability-remote-sync.md#measured-benchmark-impact)
+
+| Workload | v0.15.0 | v0.16.0 | Speedup |
+| --- | ---: | ---: | ---: |
+| `plan_reveal` folded (1001n) | 2,927.1 µs | 1.7 µs | 1,722× |
+| fold+unfold toggle (1001n) | 2,683.6 µs | 1,569.2 µs | 1.71× |
+
 ## Preview and commit
 
 Allocate the ID once, before planning. The host supplies the card kind and payload at commit time.

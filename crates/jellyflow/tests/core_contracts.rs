@@ -1,6 +1,9 @@
 #[path = "core_contracts/adapter_contract.rs"]
 mod adapter_contract;
 
+#[path = "core_contracts/best_practices_v016.rs"]
+mod best_practices_v016;
+
 #[path = "core_contracts/edge_styling.rs"]
 mod edge_styling;
 

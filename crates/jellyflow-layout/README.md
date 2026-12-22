@@ -6,10 +6,25 @@ geometry that callers can turn into a batch of graph edits.
 
 | Layout request | Cargo feature |
 | --- | --- |
-| `Tree`, `Radial`, `Freeform`, `Timeline`, `Matrix`, `Quadrant` | Available in every build |
+| `Tree`, `Radial`, `Freeform`, `Timeline`, `Matrix` (including `LayoutRequest::quadrant`) | Available in every build |
 | `Shoal`, `Grid`, obstacle routing | `shoal` (default) |
 | `Dagre` | `dagre` |
 | `Force` | `force` |
+
+## v0.16.0 layout integration
+
+Reuse `LayoutScratch` for repeated solves. Internal hash collections speed up lookup during placement. Keep solver corridors in `LayoutResult::to_derived_edge_routes` and install them with `CanvasEngine::set_derived_edge_routes`. The engine handles motion, live edge culling, side-anchor fan-out and crossing gaps. For selection commands, use the core arrangement planners and `GraphStore::group_into_container`.
+
+Headless `engine_bench` results for the integrated canvas. Layout animation measures frame presentation after placement. [Full measurements and workload definitions](https://github.com/Latias94/jellyflow/blob/main/docs/adr/0007-v016-motion-perf-readability-remote-sync.md#measured-benchmark-impact)
+
+| Workload | v0.15.0 | v0.16.0 | Speedup |
+| --- | ---: | ---: | ---: |
+| `full_frame` layout-anim (5000n) | 41.4 ms (41,377 µs) | 6.85 ms (5.5–6.9 ms) | 6.0–7.5× |
+| `full_frame` layout-anim (1000n) | 6,791.4 µs | 1,040.4 µs | 6.5× |
+| `full_frame` zoomed-out (1000n / 1935e) | 1,276.4 µs | 548.6 µs | 2.3× |
+| `full_frame` zoomed-out (2850n / 5246e) | 4,666.6 µs | 2,387–3,618 µs | 1.3–2.0× |
+
+## Choosing a solver
 
 Each request selects its backend explicitly. Disabled backends return
 `LayoutError::BackendUnavailable` with the required feature name.
