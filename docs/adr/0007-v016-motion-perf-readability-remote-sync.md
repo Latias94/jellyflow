@@ -16,7 +16,7 @@ Keep document mutation synchronous. Put speculative state and presentation in th
 
 ### 1. Invalidate only affected frame data
 
-Split `ViewRevisions` into geometry, camera, selection and chrome. Cache minimap world data separately from its projected arrays and viewport lens. During motion the internal `LiveRoute` result distinguishes three cases.
+Verify spatial index reuse with `CanvasView::is_spatially_synced_with` or `CanvasEngine::is_spatially_synced_with`. Unknown revisions cannot confirm freshness. Split `ViewRevisions` into geometry, camera, selection and chrome. Cache minimap world data separately from its projected arrays and viewport lens. During motion the internal `LiveRoute` result distinguishes three cases.
 
 | Result | Meaning for the current frame |
 | --- | --- |
@@ -30,10 +30,10 @@ Reuse `RibbonScratch` across strokes. The egui adapter batches adjacent compatib
 
 ### 2. Give the host one motion policy and two distinct scheduling signals
 
-`CanvasProfile::motion` owns a `MotionProfile`. Choose `MotionPreset::Snappy` for spatial, workflow and shader editors, `Fluid` for mindmaps, or `Instant` for immediate updates. Reduced motion projects all channels to instant together and preserves the configured defaults. A shared analytic spring kernel computes in `f64`. `exp_decay_factor` handles first-order fades. Simulation steps stay in `0..=0.05` seconds, discarding non-finite and nonpositive samples. A long stall can stretch animation time, which bounds jumps on resume.
+`CanvasProfile::motion` owns a `MotionProfile`. Choose `MotionPreset::Snappy` for spatial, workflow and shader editors, `Fluid` for mindmaps, or `Instant` for immediate updates. `CanvasEngine::set_motion_profile_with_effects` exposes the events and redraw from snapping a running transition to its destination. Reduced motion projects all channels to instant together and preserves the configured defaults. A shared analytic spring kernel computes in `f64`. `exp_decay_factor` handles first-order fades. Simulation steps stay in `0..=0.05` seconds, discarding non-finite and nonpositive samples. A long stall can stretch animation time, which bounds jumps on resume.
 
 - `needs_tick()` covers camera, layout, preview and drag auto-pan. `needs_visual_frame()` includes these plus the sparse `OpticalTracker` and exit fades. Send `CanvasInput::Tick` while the latter is true. Both go idle at rest.
-- `ViewportSettleWake` represents the single pending debounce. Replace the host timer on generation change, and deliver its generation even when no frames are running. Stale callbacks are harmless.
+- The first positive finite layout establishes the baseline. Camera motion and later positive-to-positive resizes share a single `ViewportSettleWake`. Deduplicate settlements by transform and size. Replace the host timer on generation change, and deliver its generation even when no frames are running. Stale callbacks are harmless.
 - `ExitingScene` retains bounded world-space vector shells for removed or hidden geometry. They reproject with the camera, have no hit targets and never invoke a `NodeRenderer` on a deleted ID. Custom card interiors disappear immediately.
 - A folding container uses one displayed `(top_left, size)` rectangle for its header, routing and interaction. `AnimationSource::DropSettle` hands the last drag presentation to the committed position without writing intermediate coordinates to history.
 
@@ -45,11 +45,11 @@ Reuse `RibbonScratch` across strokes. The egui adapter batches adjacent compatib
 
 ### 4. Keep editing, navigation and semantics headless
 
-`store/arrange.rs` plans alignment, distribution, size matching and ungrouping as stamped batches. `GraphStore::group_into_container` creates the frame and attaches its direct members atomically. Shift-resize constrains one scale factor across both axes for edge and corner handles, including group constraints.
+`store/arrange.rs` plans alignment, distribution, size matching and ungrouping as stamped batches. `GraphStore::group_into_container` creates the frame and attaches its direct members atomically. `GraphStore::ungroup_container` promotes those members and removes the frame atomically. Shift-resize constrains one scale factor across both axes for edge and corner handles, including group constraints.
 
 `ArrowKeyMode` selects branch-aware navigation, spatial navigation or nudging. Spatial search favors facing-edge gaps in a 60° cone before falling back to the forward half-plane. `NavigateUpstream`, `NavigateDownstream` and `CycleLineagePeer` follow graph relationships independently of screen direction. Optional `OffscreenIndicatorPolicy` clusters directions near the safe boundary.
 
-The adapters offer WCAG AAA high-contrast semantic palettes. `scene/a11y.rs` provides English labels and announcements, and `keyboard_focus_visible` distinguishes keyboard focus from ordinary selection. Hosts supply meaningful titles, localization and contrast checks for custom content.
+The adapters offer WCAG AAA high-contrast semantic palettes. `format_node_item_a11y_label` and `format_selection_announcement_for` provide consistent English descriptions across adapters. `keyboard_focus_visible` distinguishes keyboard focus from ordinary selection. Hosts supply meaningful titles, localization and contrast checks for custom content.
 
 ### 5. Preserve local history across trusted remote writes
 
@@ -61,7 +61,7 @@ Before another input or observer refresh, pass the updated source and receipt to
 
 ### 6. Keep inspection optional and CI parallel
 
-Pull `CanvasDiagnostics` through `engine.diagnostics()` when a host wants counters or tick reasons. `DebugOverlayOptions` defaults to `Off`. The HUD and geometry layers are click-through and schedule no idle polling. The `egui-studio` integration reserves a bottom-bar **Lab** drawer for these controls.
+Pull `CanvasDiagnostics` through `engine.diagnostics()` when a host wants counters or tick reasons. `DebugOverlayOptions` defaults to `Off`. `CanvasEngine::build_debug_overlay_scene` gathers the requested geometry and counters in a `DebugOverlayScene` after host hit registration. The HUD and geometry layers are click-through and schedule no idle polling. The `egui-studio` integration reserves a bottom-bar **Lab** drawer for these controls.
 
 Scope development optimization to `proptest`, `dugong`, `manatee` and `merman-layout-shoal`. Split CI into four independently scheduled groups for lint/wasm, workspace, GPUI Kit and examples. This reduces timeout exposure at the cost of some duplicate build work across jobs.
 

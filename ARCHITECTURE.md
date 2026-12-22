@@ -96,30 +96,30 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 
 ### From a document delta to paint
 
-1. `view/mod.rs` tracks `ViewRevisions` for geometry, camera, selection and chrome separately from `GraphRevisions`. In `scene/minimap.rs`, `CanvasEngine::build_minimap_scene_cached` keys the world scene by document, geometry, selection, chrome, edge options and interaction state. When both world and projection are stable, camera motion updates just the lens. Changes to layout or live overrides can rebuild the scene.
+1. `CanvasView::is_spatially_synced_with` and `CanvasEngine::is_spatially_synced_with` require a matching document and known topology and geometry revisions. `view/mod.rs` tracks `ViewRevisions` for geometry, camera, selection and chrome separately from `GraphRevisions`. In `scene/minimap.rs`, `CanvasEngine::build_minimap_scene_cached` keys the world scene by document, geometry, selection, chrome, edge options and interaction state. When both world and projection are stable, camera motion updates just the lens. Changes to layout or live overrides can rebuild the scene.
 2. `scene/edge_paint.rs` distinguishes `ReuseResting`, `CulledOffscreen` and `Solved` in the private `LiveRoute` enum. The first permits a cached lookup. A culled live route masks its previous indexed route. The last supplies current geometry. Conservative bounds keep visible wires whose endpoints are both offscreen.
 3. `view/routes.rs` updates peer-grouped side ratios for affected endpoints. `SideAnchorFanOutPolicy` works alongside `parallel_edge_spacing`. `EdgeCrossingPolicy::Gap` sweeps visible route bounds and respects paint order, then records actual intersections on lower edges. `stroke::resolve_crossing_arc_gaps` maps them to paint intervals. Hit testing retains the whole wire.
 4. `stroke/ribbon.rs` shares `RibbonScratch` between adapter implementations. egui extends adjacent compatible meshes in order. GPUI uses native cubic subdivision for eligible solid arrow shafts and `ElementId::Uuid` for stable card identity.
 
 ### From host time to presentation
 
-`motion.rs` defines `MotionProfile` and the analytic spring response used by camera and layout. `engine/dispatch.rs` caps valid simulation steps at 50 ms. `engine/visual.rs` advances sparse optical channels via `exp_decay_factor` and reprojects bounded `ExitingScene` snapshots into `FramePlan`. Exits are vector-only, outside mounting and hit testing. A container's displayed top-left and size move together through folding. `AnimationSource::DropSettle` takes over from the pointer at commit.
+`motion.rs` defines `MotionProfile` and the analytic spring response used by camera and layout. `CanvasEngine::set_motion_profile_with_effects` reports camera snaps and final redraws to the host. `engine/dispatch.rs` caps valid simulation steps at 50 ms. `engine/visual.rs` advances sparse optical channels via `exp_decay_factor` and reprojects bounded `ExitingScene` snapshots into `FramePlan`. Exits are vector-only, outside mounting and hit testing. A container's displayed top-left and size move together through folding. `AnimationSource::DropSettle` takes over from the pointer at commit.
 
 | Host decision | Source of truth |
 | --- | --- |
 | Is physical interaction geometry changing? | `needs_tick()` includes camera, layout, preview and drag auto-pan. |
 | Should the engine receive another `CanvasInput::Tick`? | `needs_visual_frame()` also covers optical and exit animation. Honor the final `redraw` separately. |
-| Is a settle callback outstanding? | `pending_viewport_settle_wake()` supplies one `ViewportSettleWake`. Deliver its generation to `on_viewport_settle_timer_elapsed_for` even when frames are idle. |
+| Is a settle callback outstanding? | After the first valid layout, camera motion and changes between positive viewport sizes share one `ViewportSettleWake` from `pending_viewport_settle_wake()`. Deliver its generation to `on_viewport_settle_timer_elapsed_for` even when frames are idle. |
 
 `engine/camera.rs` plans reveals on borrowed geometry. `jellyflow-mindmap/src/projection.rs` overlays candidate folds, focus and resting layouts, using `CanvasView::collapsed_container_rect` for headers. A different document gets an isolated cold projection. Failed plans leave the active view intact. Neither planning path clones the full view or engine.
 
 ### From edits to history and accessibility
 
-`store/arrange.rs` produces stamped alignment, distribution, size and ungroup plans. `GraphStore::group_into_container` commits creation and membership together. Shift-resize shares one feasible scale across axes. `ArrowKeyMode`, spatial search, lineage traversal and `OffscreenIndicatorPolicy` stay in core. `scene/a11y.rs` formats fallback names and announcements. Adapters combine host labels, `keyboard_focus_visible` and high-contrast themes.
+`store/arrange.rs` produces stamped alignment, distribution, size and ungroup plans. `GraphStore::group_into_container` commits creation and membership together. `GraphStore::ungroup_container` promotes direct members and deletes the frame in one undo step. Shift-resize shares one feasible scale across axes. `ArrowKeyMode`, spatial search, lineage traversal and `OffscreenIndicatorPolicy` stay in core. `format_node_item_a11y_label` describes the displayed item and `format_selection_announcement_for` counts authored and structural edges together. Adapters combine host labels, `keyboard_focus_visible` and high-contrast themes.
 
 `store/transaction/` applies trusted remote deltas without pushing history or clearing redo. Pass the receipt straight to `sync_remote_receipt` or `sync_remote_receipt_animated` in `engine/commands.rs`. A surviving gesture advances its revision guards. Invalid targets release capture. `store/history.rs` compares the history entry's `remote_rev` with the store's. On mismatch, `store/history/guarded.rs` builds safe replay and inverse changes against current fields. `UndoOutcome` exposes discarded conflicts.
 
-`CanvasEngine::diagnostics()` collects `CanvasDiagnostics` on demand. `DebugOverlayOptions` belongs to the adapter paint pass and never participates in hit testing. The four CI groups separate lint/wasm, workspace, GPUI Kit and examples so changes to each layer can be verified independently.
+`CanvasEngine::diagnostics()` collects `CanvasDiagnostics` on demand. After host hit registration, `CanvasEngine::build_debug_overlay_scene` gathers the layers requested by `DebugOverlayOptions`. Adapters paint this view-space `DebugOverlayScene` without creating hit targets. The four CI groups separate lint/wasm, workspace, GPUI Kit and examples so changes to each layer can be verified independently.
 
 ## Non-Goals
 

@@ -13,6 +13,68 @@ use std::time::Duration;
 use super::support::{mount_canvas, mount_with_side_pane};
 
 #[gpui::test]
+fn first_layout_is_silent_and_size_only_changes_settle_once(cx: &mut TestAppContext) {
+    use gpui::{VisualTestContext, size};
+    use jellyflow::ViewSize;
+
+    let store = cx.new(|_| GraphStore::new(Graph::new()));
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let observed = events.clone();
+    let window = cx.open_window(size(px(800.), px(600.)), move |_, cx| {
+        let canvas = FlowCanvas::new(
+            "resize",
+            store,
+            node_renderer(|_: &Entity<GraphStore>, _, _, _| div()),
+            cx,
+        )
+        .with_viewport_settle_delay(Duration::from_millis(100));
+        assert_eq!(canvas.viewport_size(), ViewSize::default());
+        cx.subscribe_self(move |_, event, _| {
+            if let FlowCanvasEvent::ViewportSettled {
+                viewport,
+                viewport_size,
+                ..
+            } = *event
+            {
+                observed.borrow_mut().push((viewport, viewport_size));
+            }
+        })
+        .detach();
+        canvas
+    });
+    let canvas = window.root(cx).unwrap();
+    let viewport = cx.read(|cx| canvas.read(cx).viewport());
+    let mut ui = VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+    let moving = |ui: &VisualTestContext| ui.read(|cx| canvas.read(cx).is_viewport_moving());
+    assert_eq!(
+        ui.read(|cx| canvas.read(cx).viewport_size()),
+        ViewSize::new(800., 600.)
+    );
+    assert!(!moving(&ui));
+    assert!(events.borrow().is_empty());
+
+    ui.simulate_resize(size(px(1000.), px(600.)));
+    ui.refresh().unwrap();
+    assert!(moving(&ui));
+    ui.run_until_parked();
+    ui.executor().advance_clock(Duration::from_millis(99));
+    assert!(moving(&ui));
+    assert!(events.borrow().is_empty());
+    ui.executor().advance_clock(Duration::from_millis(1));
+    ui.run_until_parked();
+    assert!(!moving(&ui));
+    assert_eq!(*events.borrow(), [(viewport, ViewSize::new(1000., 600.))]);
+
+    ui.update(|_, cx| canvas.update(cx, |c, _| c.set_viewport_settle_delay(Duration::ZERO)));
+    ui.simulate_resize(size(px(1000.), px(700.)));
+    ui.refresh().unwrap();
+    assert!(!moving(&ui));
+    assert_eq!(events.borrow().len(), 2);
+    assert_eq!(events.borrow()[1], (viewport, ViewSize::new(1000., 700.)));
+}
+
+#[gpui::test]
 fn inverted_zoom_bounds_do_not_panic_on_programmatic_zoom_by(cx: &mut TestAppContext) {
     let mut graph = Graph::<String, (), ()>::new();
     graph.add_node(

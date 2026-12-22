@@ -14,18 +14,19 @@ This release reduces the cost of animated layouts and folded reveals, gives host
 
 ### Added
 
-- `MotionProfile` coordinates camera transitions, wheel smoothing, pan inertia, layout, preview, container folds, drop settling, optical fades and exit snapshots. `MotionPreset` offers `Snappy`, `Fluid` and `Instant`. Hosts can change the OS preference with `set_reduce_motion_with_effects`.
+- `MotionProfile` coordinates camera transitions, wheel smoothing, pan inertia, layout, preview, container folds, drop settling, optical fades and exit snapshots. `MotionPreset` offers `Snappy`, `Fluid` and `Instant`. `CanvasEngine::set_motion_profile_with_effects` and `set_reduce_motion_with_effects` report events and redraws when motion snaps.
 - `SideAnchorFanOutPolicy::balanced()` spreads distinct peers on a shared side. `EdgeCrossingPolicy::subtle()` opens gaps in lower strokes at visible crossings. `OffscreenIndicatorPolicy::standard()` clusters directions along the safe viewport boundary. All three are opt-in.
-- `plan_align_nodes`, `plan_distribute_nodes`, `plan_match_size` and `plan_ungroup_container` produce stamped batches. `plan_group_into_container` supports controlled hosts. `GraphStore::group_into_container` commits frame creation and membership as one undoable edit.
+- `plan_align_nodes`, `plan_distribute_nodes`, `plan_match_size` and `plan_ungroup_container` produce stamped batches. `plan_group_into_container` supports controlled hosts. `GraphStore::group_into_container` commits frame creation and membership as one undoable edit. `GraphStore::ungroup_container` atomically promotes direct members and removes the frame.
 - `ArrowKeyMode` adds branch-aware, spatial and nudge modes. `NavigateUpstream`, `NavigateDownstream` and `CycleLineagePeer` support directed traversal. `auto_reveal_keyboard_selection` and `keyboard_focus_visible` connect keyboard navigation to the viewport and focus ring.
-- Both adapters provide WCAG AAA high-contrast semantic palettes. GPUI adds `node_renderer_mut` for accessible titles. Core exports `format_canvas_a11y_label`, `format_node_a11y_label` and `format_selection_announcement`.
+- Both adapters provide WCAG AAA high-contrast semantic palettes. GPUI adds `node_renderer_mut` for accessible titles. `format_node_item_a11y_label` and `format_selection_announcement_for` unify fallback titles, node states and structural edge counts.
 - `GraphStore` accepts trusted non-history writes via `remote_transaction`, `try_remote_transaction_receipt`, `apply_remote_changes` and `apply_remote_batch`. `GraphTransaction::add_edge` accepts an explicit edge. `undo_receipt` and `redo_receipt` return `UndoOutcome` with conflict counts. `sync_remote_receipt` and `sync_remote_receipt_animated` reconcile engine state and surface changes with `ChangeOrigin::Remote`.
-- `CanvasDiagnostics` exposes revisions, last-frame statistics, spatial and route counts, and tick reasons on demand. `DebugOverlayOptions` controls click-through counters and geometry layers. The `egui-studio` Lab integration reserves Alt+L or F12 for the drawer and Shift+F12 for the HUD.
+- `CanvasDiagnostics` exposes revisions, last-frame statistics, spatial and route counts, and tick reasons on demand. `CanvasEngine::build_debug_overlay_scene` collects click-through geometry and counters in a shared `DebugOverlayScene` according to `DebugOverlayOptions`. The `egui-studio` Lab integration reserves Alt+L or F12 for the drawer and Shift+F12 for the HUD.
+- `CanvasView::is_spatially_synced_with` and `CanvasEngine::is_spatially_synced_with` verify document identity and known topology and geometry revisions before index reuse.
 
 ### Changed
 
 - Mindmap profiles start with fluid motion. Spatial hypertext, workflow and shader profiles use snappy motion. Reduced motion snaps all channels together. The shared analytic spring response uses `f64` and engine simulation advances at most 50 ms per tick.
-- `needs_tick()` describes physical work. `needs_visual_frame()` includes optical fades and vector exit shells. The generation on `ViewportSettleWake` identifies the one outstanding debounce timer.
+- `needs_tick()` describes physical work. `needs_visual_frame()` includes optical fades and vector exit shells. Camera motion and positive-to-positive viewport resizes share one generation-checked `ViewportSettleWake`. The first valid layout establishes a silent baseline.
 - Shift-resize uses a single scale for corner and edge handles, including group resize. Spatial navigation prefers facing edges in a 60° cone, then falls back to the forward half-plane.
 - Development optimization is scoped to selected dependencies. CI splits lint/wasm, workspace, GPUI Kit and examples into four parallel groups.
 
@@ -39,7 +40,7 @@ This release reduces the cost of animated layouts and folded reveals, gives host
 
 - Offscreen live routes suppress stale resting wires. Folded containers use one displayed rectangle for header geometry, anchors and interaction. `AnimationSource::DropSettle` carries the final drag presentation into committed geometry.
 - Deleted cards leave non-interactive world-space vector shells, keeping deleted IDs out of host renderers. Stale settle callbacks cannot finish a newer zoom. `WheelSample::with_pre_smoothed` avoids smoothing an already filtered input stream twice.
-- GPUI trims eligible solid cubic `Arrow` shafts by arc length with de Casteljau subdivision. Crossing gaps preserve underlying hit geometry.
+- GPUI trims eligible solid cubic `Arrow` shafts by arc length with de Casteljau subdivision. Collapsed marker chords use endpoint tangents. Dimmed backdrop containers paint their wash below edges and foreground cards. Crossing gaps preserve underlying hit geometry.
 - Remote writes preserve local redo. Valid drags advance their revision guards so unrelated moves no longer cause false `StaleRevision` failures. Guarded replay skips unsafe entries and reports conflicts even when no entry remains.
 
 ### Breaking Changes

@@ -380,13 +380,25 @@ impl Cubic {
                 .clamp(interval.source_tip_px, interval.target_tip_px),
         );
         let length = tip.distance_to(back);
-        (length > 0.).then(|| {
-            jellyflow::MarkerPose::new(
-                tip,
-                ViewPoint::new((tip.x - back.x) / length, (tip.y - back.y) / length),
-                metrics,
-            )
-        })
+        let direction = if length > 1e-6 {
+            ViewPoint::new((tip.x - back.x) / length, (tip.y - back.y) / length)
+        } else {
+            // The chord can span an entire closed loop. Skip coincident controls
+            // to recover the first nonzero outward derivative at this endpoint.
+            let [a, b, c, d] = self.0;
+            let (end, controls) = if source {
+                (a, [b, c, d])
+            } else {
+                (d, [c, b, a])
+            };
+            controls.into_iter().find_map(|control| {
+                let x = end.x - control.x;
+                let y = end.y - control.y;
+                let norm = x.hypot(y);
+                (norm > 0.).then(|| ViewPoint::new(x / norm, y / norm))
+            })?
+        };
+        Some(jellyflow::MarkerPose::new(tip, direction, metrics))
     }
 }
 
@@ -864,5 +876,29 @@ fn band_gradient(a: &RibbonSection, b: &RibbonSection, outline: &[ViewPoint]) ->
         (angle, from, to)
     } else {
         (angle, 0.0, 1.0)
+    }
+}
+
+#[test]
+fn short_closed_cubic_uses_endpoint_directions_when_marker_chords_collapse() {
+    let origin = ViewPoint::default();
+    let x = ViewPoint::new(1., 0.);
+    let y = ViewPoint::new(0., 1.);
+    for (controls, expected) in [
+        ([x, y], [ViewPoint::new(-1., 0.), ViewPoint::new(0., -1.)]),
+        ([origin, y], [ViewPoint::new(0., -1.); 2]),
+        ([x, origin], [ViewPoint::new(-1., 0.); 2]),
+    ] {
+        let curve = Cubic([origin, controls[0], controls[1], origin]);
+        let total = curve.length();
+        let arrow = EdgeMarkerKind::Arrow;
+        let interval =
+            jellyflow::resolve_edge_stroke_interval(total, 0., 0., 1., 1., arrow, arrow).unwrap();
+        assert!(total < f64::from(interval.source_metrics.chord_length_px));
+        for (source, direction) in [(true, expected[0]), (false, expected[1])] {
+            let pose = curve.arrow_pose(total, &interval, source).unwrap();
+            assert_eq!(pose.tip, origin);
+            assert_eq!(pose.direction, direction);
+        }
     }
 }
