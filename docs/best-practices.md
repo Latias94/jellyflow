@@ -612,7 +612,7 @@ fn reading_pane() -> (FlowCanvasState, NodeSizing) {
 
 Apply `node.with_sizing(sizing)` to full-detail cards and install fonts covering the document languages. egui wraps CJK text within `AxisSize::Range` before measuring automatic height. Keep `CanvasAppearance::lock_simplified_lod_size` enabled for compact and overview cards. Call `skip_port_measurement()` when a placeholder omits ports so the last complete measurement survives.
 
-The visible minimap exposes a named `Role::Group`. GPUI exposes `minimap_focus_handle()` for keyboard focus. For accessible lock labels use the stored `node.locked` value. Read `can_drag` and `can_resize` separately for available actions. On the unversioned frame reuse path, read the source lock directly because the final layout item can reflect drag permission.
+The visible minimap exposes a named `Role::Group`. GPUI exposes `minimap_focus_handle()` for keyboard focus. For accessible lock labels use the stored `node.locked` value. Read `can_drag` and `can_resize` separately for available actions.
 
 Use `export_svg_with_fonts` in egui or `export_svg_in_window` in GPUI for native metrics. For headless export, supply an `SvgTextMeasurer` that returns the width of one line in canvas units. Use the same font and fallback families as the card renderer.
 

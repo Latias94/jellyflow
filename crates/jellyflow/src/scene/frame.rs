@@ -428,7 +428,7 @@ impl CanvasView {
                         item.can_resize = policy.node_resizable(&node);
                         item.can_drag = policy.node_draggable(&node);
                         item.resizable = !item.container_collapsed && item.can_resize;
-                        item.locked = !item.can_drag;
+                        item.locked = node.locked;
                     }
                 }
             }
