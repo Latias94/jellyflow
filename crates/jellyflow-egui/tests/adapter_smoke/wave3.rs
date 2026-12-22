@@ -191,7 +191,7 @@ fn async_edit_end_preserves_another_editors_focus_and_composition() {
 }
 
 #[test]
-fn only_cycle_nodes_locks_tab() {
+fn tab_at_the_last_node_only_wraps_in_cycle_mode() {
     for policy in [
         TabNavigationPolicy::Host,
         TabNavigationPolicy::ExitAtBoundary,
@@ -244,6 +244,100 @@ fn only_cycle_nodes_locks_tab() {
             jellyflow::LogicalKey::Char(c)
         );
     }
+}
+
+#[test]
+fn tab_exits_only_after_the_last_or_first_node() {
+    for reverse in [false, true] {
+        let ctx = egui::Context::default();
+        let mut graph = Graph::new();
+        let mut nodes = [30., 130., 230.].map(|y| {
+            graph.add_node(
+                Node::new("card", CanvasPoint::new(10., y), ())
+                    .with_fixed_size(CanvasSize::new(100., 60.)),
+            )
+        });
+        if reverse {
+            nodes.reverse();
+        }
+        let mut store = GraphStore::new(graph);
+        let mut canvas = FlowCanvasState::default();
+        canvas.set_tab_navigation_policy(TabNavigationPolicy::ExitAtBoundary);
+        canvas.select_node(&store, Some(nodes[0]));
+        let mods = if reverse {
+            Modifiers::SHIFT
+        } else {
+            Modifiers::NONE
+        };
+        for frame in 0..=4 {
+            let events = if (1..=3).contains(&frame) {
+                vec![key(Key::Tab, mods, true), key(Key::Tab, mods, false)]
+            } else {
+                vec![]
+            };
+            run_frame(&ctx, raw_frame(frame as f64, events), |ui| {
+                ui.columns(3, |panes| {
+                    let previous = panes[0].button("Previous");
+                    let response = canvas
+                        .show(
+                            &mut panes[1],
+                            &mut store,
+                            &mut FlowCanvasCallbacks::new(&mut card),
+                        )
+                        .response;
+                    let next = panes[2].button("Next");
+                    if frame == 0 {
+                        response.request_focus();
+                    }
+                    if frame < 3 {
+                        assert!(response.has_focus());
+                    }
+                    if frame == 4 {
+                        assert_eq!(previous.has_focus(), reverse);
+                        assert_eq!(next.has_focus(), !reverse);
+                    }
+                });
+            });
+            assert!(
+                canvas
+                    .engine
+                    .view()
+                    .selection()
+                    .nodes
+                    .contains(&nodes[frame.min(2)])
+            );
+        }
+    }
+}
+
+#[test]
+fn settling_keyboard_zoom_reports_the_user_transform_once() {
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default();
+    let mut store = GraphStore::default();
+    step_canvas(&ctx, &mut canvas, &mut store, 0., vec![])
+        .response
+        .request_focus();
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.1,
+        vec![key(Key::Plus, Modifiers::COMMAND, true)],
+    );
+    assert!(canvas.is_camera_active());
+    let destination = canvas.engine.viewport_destination();
+    canvas.settle_animations();
+    let result = step_canvas(&ctx, &mut canvas, &mut store, 0.2, vec![]);
+    let changes: Vec<_> = result
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            CanvasEvent::ViewportChanged { viewport, origin } => Some((*viewport, *origin)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changes, [(destination, jellyflow::ChangeOrigin::User)]);
 }
 
 #[test]

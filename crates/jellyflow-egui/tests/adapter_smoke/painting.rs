@@ -29,7 +29,7 @@ fn zero_idle_repaint_contract_and_animated_edge_toggle() {
         ui.allocate_exact_size(vec2(100.0, 50.0) * ctx.zoom, Sense::hover());
     };
 
-    let mut run_once = |time: f64, anim: bool| {
+    let mut run_once = |canvas: &mut FlowCanvasState, time: f64, anim: bool| {
         let mut edge_style = |_: &GraphStore, _| {
             if anim {
                 EdgeStyle::default().with_dash(8.0, 5.0).with_animated(42.0)
@@ -47,26 +47,35 @@ fn zero_idle_repaint_contract_and_animated_edge_toggle() {
         (resp_anim, repaint_delay)
     };
 
-    let _ = run_once(0.0, false);
-    let _ = run_once(0.05, false);
-    let (is_anim, delay_idle) = run_once(0.10, false);
+    let _ = run_once(&mut canvas, 0.0, false);
+    let _ = run_once(&mut canvas, 0.05, false);
+    let (is_anim, delay_idle) = run_once(&mut canvas, 0.10, false);
     assert!(!is_anim);
     assert!(
         delay_idle.as_secs_f32() > 1.0,
         "resting canvas must not schedule immediate repaints, got {delay_idle:?}"
     );
 
-    let (is_anim, delay_anim) = run_once(0.15, true);
+    let (is_anim, delay_anim) = run_once(&mut canvas, 0.15, true);
     assert!(is_anim);
     assert!(
         delay_anim.is_zero(),
         "animated wires must request immediate repaint, got {delay_anim:?}"
     );
 
-    let _ = run_once(0.20, false);
-    let (is_anim, delay_restored) = run_once(0.25, false);
+    let _ = run_once(&mut canvas, 0.20, false);
+    let (is_anim, delay_restored) = run_once(&mut canvas, 0.25, false);
     assert!(!is_anim);
     assert!(delay_restored.as_secs_f32() > 1.0);
+
+    canvas.set_host_reduce_motion(true);
+    for time in [0.30, 0.35, 0.40] {
+        assert!(!run_once(&mut canvas, time, true).0);
+    }
+    assert!(!egui.has_requested_repaint());
+    canvas.set_host_reduce_motion(false);
+    assert!(egui.has_requested_repaint());
+    assert!(run_once(&mut canvas, 0.45, true).0);
 }
 
 #[test]

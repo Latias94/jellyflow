@@ -281,10 +281,15 @@ fn touch_owner(
     canvas: CanvasOwner,
     any_touches: bool,
     can_claim: bool,
+    release: bool,
 ) -> (Option<CanvasOwner>, bool) {
     let id = Id::unique(("jellyflow-touch-owner", ctx.viewport_id()));
     ctx.data_mut(|data| {
-        let owner = data.get_temp::<CanvasOwner>(id);
+        let mut owner = data.get_temp::<CanvasOwner>(id);
+        if release && owner == Some(canvas) {
+            data.remove::<CanvasOwner>(id);
+            owner = None;
+        }
         if !any_touches {
             data.remove::<CanvasOwner>(id);
             return (None, false);
@@ -352,6 +357,7 @@ impl WheelGesture {
 pub(crate) struct NativeInput {
     widgets: WidgetRegions,
     pinch_center: Option<Pos2>,
+    release_touch: bool,
     wheel: Option<WheelGesture>,
     wheel_start: Option<Pos2>,
     pub captured_minimap: bool,
@@ -492,6 +498,8 @@ impl NativeInput {
 
     /// Core already cancelled the gesture. A delayed cancel must not reach a new drag.
     pub fn reset_after_gesture_cancel(&mut self) {
+        self.release_touch |= self.pinch_center.is_some();
+        self.reset_camera_input();
         self.external = None;
         self.drag_session = ExternalDragSession::new();
         self.pending_drag_cancel = None;
@@ -621,8 +629,9 @@ impl NativeInput {
             keyboard_blocked,
             cancel_pending_paste,
         );
+        let release_touch = std::mem::take(&mut self.release_touch);
         if !frame.effects.focused {
-            touch_owner(ctx, canvas, any_touches, false);
+            touch_owner(ctx, canvas, any_touches, false, release_touch);
             frame.send(CanvasInput::WindowBlur, InputContext::default());
             frame.send(CanvasInput::PointerLeave, InputContext::default());
             self.reset_window(response);
@@ -713,12 +722,23 @@ impl NativeInput {
         frame.send_drag_cleanup(self.pending_drag_cancel.take());
         frame.send_drag_cleanup(self.drag_session.sync_document(canvas.document));
 
-        let can_claim_touch = !touch_canceled
+        let fresh_touch = events.iter().any(|event| {
+            matches!(
+                event,
+                Event::Touch {
+                    phase: TouchPhase::Start,
+                    ..
+                }
+            )
+        });
+        let can_claim_touch = fresh_touch
+            && !touch_canceled
             && frame.engine.tool_mode() != ToolMode::Passthrough
             && touch.is_some_and(|touch| {
                 frame.engine.captured_button().is_some() || frame.inside_layer(touch.start_pos)
             });
-        let (touch_owner, touch_claimed) = touch_owner(ctx, canvas, any_touches, can_claim_touch);
+        let (touch_owner, touch_claimed) =
+            touch_owner(ctx, canvas, any_touches, can_claim_touch, release_touch);
         let mods_state = modifiers(mods);
         if self.last_modifiers != Some(mods_state) {
             self.last_modifiers = Some(mods_state);
@@ -727,12 +747,13 @@ impl NativeInput {
                 InputContext::default(),
             );
         }
-        let owned_touch = touch.filter(|touch| {
+        let owned_touch = touch.filter(|_| {
             !touch_canceled
                 && touch_owner == Some(canvas)
                 && frame.engine.tool_mode() != ToolMode::Passthrough
-                // A focus loss cancels the pinch even if fingers remain down.
-                && (self.pinch_center.is_some() || touch.start_time == now)
+                // A replacement finger can land in the same batch as a lift,
+                // leaving the original gesture timestamp unchanged.
+                && (self.pinch_center.is_some() || fresh_touch)
         });
         if owned_touch.is_none()
             && let Some(pos) = self.pinch_center.take()
@@ -795,7 +816,7 @@ impl NativeInput {
             {
                 EventFilter {
                     tab: frame.engine.profile().bindings.tab_navigation
-                        == jellyflow::TabNavigationPolicy::CycleNodes,
+                        != jellyflow::TabNavigationPolicy::Host,
                     horizontal_arrows: true,
                     vertical_arrows: true,
                     escape: true,
@@ -1104,6 +1125,20 @@ impl NativeInput {
                 mark_graph_copy(ctx, frame.target.document_key());
             }
             consume(ctx, event);
+        } else if bindings.tab_navigation == jellyflow::TabNavigationPolicy::ExitAtBoundary
+            && let Some(KeyBinding::Action(jellyflow::CanvasKeyAction::FocusNext { reverse })) =
+                binding
+            && !frame.engine.is_text_editing()
+            && frame.engine.tool_mode() != ToolMode::Passthrough
+        {
+            ctx.memory_mut(|memory| {
+                memory.move_focus(if reverse {
+                    egui::FocusDirection::Previous
+                } else {
+                    egui::FocusDirection::Next
+                })
+            });
+            consume(ctx, event);
         }
     }
 
@@ -1368,23 +1403,18 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
         };
         let owned = self.engine.profile().bindings.host_shortcut_policy
             != jellyflow::HostShortcutPolicy::EmitEvent
-            && clipboard::owns_paste(
-                &self.response.ctx,
-                self.target.document_key(),
-                text.map(String::as_str),
-                image,
-            )
+            && clipboard::owns_paste(&self.response.ctx, self.target.document_key(), event)
             && self.target.has_graph_clipboard();
         let text = text.filter(|_| !owned).cloned();
         let mut external = None;
-        let mut effects = self
-            .engine
-            .handle_paste(self.target, text, image, |_, request| {
-                if request.text.is_some() || request.has_image {
-                    external = Some(request);
-                }
-                jellyflow::PasteOutcome::Unhandled
-            });
+        let mut effects =
+            self.engine
+                .handle_paste(self.target, text, image && !owned, |_, request| {
+                    if request.text.is_some() || request.has_image {
+                        external = Some(request);
+                    }
+                    jellyflow::PasteOutcome::Unhandled
+                });
         effects.clear_text_selection |=
             has_selection && matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
         if effects.consumed || external.is_some() {

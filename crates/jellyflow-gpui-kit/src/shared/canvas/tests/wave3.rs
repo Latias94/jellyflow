@@ -229,6 +229,101 @@ fn compact_auto_size_is_clipped_to_routed_bounds() {
 }
 
 #[test]
+fn custom_tool_drags_the_minimap_without_focusing_its_landmark() {
+    let mut graph = Graph::new();
+    graph.add_node(card(100., 120.));
+    graph.add_node(card(1800., 900.));
+    let (_, mut ui, canvas) = mount(graph);
+    let start = ui.update(|_, cx| {
+        canvas.update(cx, |c, cx| {
+            c.set_tool_mode(ToolMode::Custom, cx);
+            c.view_to_window(c.minimap_bounds().unwrap().center().unwrap())
+        })
+    });
+    ui.refresh().unwrap();
+    let mods = Modifiers::default();
+    ui.simulate_mouse_down(start, MouseButton::Left, mods);
+    let before = ui.update(|window, cx| {
+        let c = canvas.read(cx);
+        assert!(c.is_minimap_dragging());
+        assert!(!c.minimap_focus_handle().is_focused(window));
+        c.viewport()
+    });
+    let end = start + point(px(24.), px(8.));
+    ui.simulate_mouse_move(end, Some(MouseButton::Left), mods);
+    assert_ne!(ui.read(|cx| canvas.read(cx).viewport()), before);
+    ui.simulate_mouse_up(end, MouseButton::Left, mods);
+    assert!(!ui.read(|cx| canvas.read(cx).is_minimap_dragging()));
+}
+
+#[test]
+fn double_scale_pills_clear_each_other_edge_cards_and_the_minimap() {
+    let mut graph = Graph::new();
+    // The bottom edge projects these centers to x = 425, 475 and 800.
+    let mut expected = [352., 452., 1102.]
+        .map(|x| graph.add_node(card(x, 900.)))
+        .to_vec();
+    let edge_card = graph.add_node(card(300., 570.));
+    let (mut ui, canvas) =
+        wave23::mount_custom(graph, node_renderer(|_, _, _, _| div().size_full()), |c| {
+            c.with_spatial_preset()
+                .with_appearance(
+                    CanvasAppearance::default()
+                        .with_ui_scale(2.)
+                        .with_minimap(MiniMapPlacement::BottomRight),
+                )
+                .with_offscreen_indicator_policy(OffscreenIndicatorPolicy::standard())
+        });
+    ui.update(|window, cx| {
+        let c = canvas.read(cx);
+        let scale = window.scale_factor();
+        let card = c.node_screen_bounds(edge_card, cx).unwrap();
+        let mut occupied = vec![
+            c.minimap_bounds().unwrap(),
+            jellyflow::ViewRect::new(
+                c.window_to_view(card.origin),
+                jellyflow::ViewSize::new(card.size.width.as_f32(), card.size.height.as_f32()),
+            ),
+        ];
+        for quad in window.painted_quads().iter().filter(|q| {
+            (q.bounds.size.width.as_f32() / scale - 76.).abs() < 0.1
+                && (q.bounds.size.height.as_f32() / scale - 44.).abs() < 0.1
+        }) {
+            let origin = point(
+                px(quad.bounds.origin.x.as_f32() / scale),
+                px(quad.bounds.origin.y.as_f32() / scale),
+            );
+            let rect = jellyflow::ViewRect::new(
+                c.window_to_view(origin),
+                jellyflow::ViewSize::new(76., 44.),
+            );
+            // A rounded pill may be split into multiple quads with the same bounds.
+            if occupied[2..].contains(&rect) {
+                continue;
+            }
+            assert!(
+                occupied.iter().all(|r| !rect.intersects(*r)),
+                "{rect:?} overlaps {occupied:?}"
+            );
+            occupied.push(rect);
+            let hit = c.pick_detail(origin + point(px(38.), px(22.))).unwrap();
+            let CanvasPart::OffscreenIndicator { representative } = hit.part else {
+                panic!("{hit:?}")
+            };
+            assert!(expected.contains(&representative));
+            expected.retain(|id| *id != representative);
+            assert_eq!(hit.bounds, Some(rect));
+        }
+        assert!(expected.is_empty(), "missing pills for {expected:?}");
+        wave23::capture_clip_artifact(
+            window,
+            c.appearance().theme.edge_label_bg,
+            "scaled-pills.svg",
+        );
+    });
+}
+
+#[test]
 fn scaled_indicator_hits_the_painted_pill_and_frames_its_representative() {
     let mut graph = Graph::new();
     let distant = graph.add_node(card(1700., 290.));
@@ -287,6 +382,37 @@ fn scaled_indicator_hits_the_painted_pill_and_frames_its_representative() {
         assert!(c.node_screen_bounds(distant, cx).unwrap().origin.x < px(900.));
         assert!(c.selection().nodes.is_empty());
     });
+}
+
+#[test]
+fn empty_native_clipboard_falls_back_to_a_host_graph_copy() {
+    let mut graph = Graph::new();
+    let id = graph.add_node(card(130., 100.));
+    let (handle, mut ui, canvas) = mount(graph);
+    let requests = Rc::new(Cell::new(0));
+    ui.update(|_, cx| {
+        assert!(cx.read_from_clipboard().is_none());
+        let store = canvas.read(cx).source().clone();
+        assert!(store.update(cx, |store, _| store.copy_to_clipboard([id])));
+        let count = requests.clone();
+        cx.subscribe(&canvas, move |_, event, _| {
+            if matches!(event, FlowCanvasEvent::PasteRequested(_)) {
+                count.set(count.get() + 1);
+            }
+        })
+        .detach();
+    });
+    let key = if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    };
+    ui.dispatch_keystroke(handle, Keystroke::parse(key).unwrap());
+    assert_eq!(
+        ui.read(|cx| canvas.read(cx).source().read(cx).graph().nodes.len()),
+        2
+    );
+    assert_eq!(requests.get(), 0);
 }
 
 #[test]

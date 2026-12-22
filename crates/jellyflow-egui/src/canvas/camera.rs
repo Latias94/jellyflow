@@ -538,6 +538,7 @@ impl FlowCanvasState {
         let previous_wake = self.engine.pending_viewport_settle_wake();
         let before = self.engine.viewport();
         let was_ticking = self.engine.needs_tick();
+        let motion_disabled = self.engine.is_motion_disabled();
         let was_visual = self.engine.needs_visual_frame();
         let event_start = self.pending_motion_events.len();
         self.sync_reduce_motion();
@@ -546,7 +547,7 @@ impl FlowCanvasState {
         let after = self.engine.viewport();
         let reported = |(_, event): &(_, CanvasEvent)| {
             matches!(event,
-            CanvasEvent::ViewportChanged { viewport, origin: jellyflow::ChangeOrigin::Programmatic } if *viewport == after)
+            CanvasEvent::ViewportChanged { viewport, .. } if *viewport == after)
         };
         if after != before
             && !self.pending_motion_events[event_start..]
@@ -574,6 +575,7 @@ impl FlowCanvasState {
         self.wake_for_motion(
             was_visual,
             switched
+                || motion_disabled != self.engine.is_motion_disabled()
                 || previous_wake != wake
                 || started_tick
                 || scene != self.engine.view().scene_rev()

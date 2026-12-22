@@ -309,7 +309,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         );
         self.last_pointer = Some((event.position, event.modifiers));
         let mut context = self.text_context(event.position, window, cx);
-        context.over_interactive_child = self.press_over_child.get() || window.default_prevented();
+        // The minimap landmark prevents native focus without claiming the press.
+        context.over_interactive_child = self.press_over_child.get()
+            || (window.default_prevented()
+                && !self
+                    .pick_detail(event.position)
+                    .is_some_and(|hit| hit.part == CanvasPart::MiniMap));
         if button == PointerButton::Left {
             context.over_interactive_child |= !context.has_keyboard_focus
                 && (window.focused(cx) != focus_before_press
