@@ -1,6 +1,6 @@
 # jellyflow-gpui
 
-Unstyled [`jellyflow`](https://github.com/Latias94/jellyflow) canvas for official Zed `gpui` 0.3.
+Unstyled [`jellyflow`](https://github.com/Latias94/jellyflow) canvas for official `gpui` 0.3.
 Bind `FlowCanvas` to an `Entity<S>` where `S: GraphCommandTarget` and supply a `NodeRenderer`.
 The crate re-exports the `gpui` and `jellyflow` crates used by its API.
 
