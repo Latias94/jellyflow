@@ -389,7 +389,9 @@ fn bench_scale(label: &str, cols: usize, rows: usize) {
         black_box((plan.stats.mounted_nodes, plan.stats.visible_edges));
     });
     assert!(store.undo());
-    let _ = engine.dispatch(store, CanvasInput::Tick { dt_secs: 5.0 }, context);
+    while engine.needs_visual_frame() {
+        let _ = engine.dispatch(store, CanvasInput::Tick { dt_secs: 0.05 }, context);
+    }
     println!(
         "  full_frame layout-anim ({node_count:4}n):   median {anim_med:8.1} us | p95 {anim_p95:8.1} us"
     );
