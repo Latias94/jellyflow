@@ -16,6 +16,12 @@ use super::{
 
 pub(super) const MEASURE_GEOMETRY_EPSILON: f32 = 0.25;
 
+#[derive(Default)]
+pub(crate) struct GeometryUpdate {
+    pub geometry: bool,
+    pub ports: bool,
+}
+
 impl CanvasView {
     /// Records measured node bounds and optional node-local port rects from a UI framework layout
     /// pass.
@@ -34,7 +40,9 @@ impl CanvasView {
         ports: Option<&[MeasuredPort]>,
         kind: MeasurementKind,
     ) -> bool {
-        let changed = self.update_node_geometry(source, node, bounds, ports, kind);
+        let changed = self
+            .update_node_geometry(source, node, bounds, ports, kind)
+            .geometry;
         self.index_dirty_edges();
         self.refresh_hulls([]);
         changed
@@ -47,18 +55,18 @@ impl CanvasView {
         bounds: CanvasRect,
         ports: Option<&[MeasuredPort]>,
         kind: MeasurementKind,
-    ) -> bool {
+    ) -> GeometryUpdate {
         if kind == MeasurementKind::PresentationOnly || !bounds.is_positive_finite() {
-            return false;
+            return GeometryUpdate::default();
         }
         let Some(facts) = source.node(node) else {
-            return false;
+            return GeometryUpdate::default();
         };
         if self
             .container_fold_override(node)
             .unwrap_or(facts.container_collapsed)
         {
-            return false;
+            return GeometryUpdate::default();
         }
 
         let resolved_size = facts
@@ -70,7 +78,7 @@ impl CanvasView {
             || (pos != facts.pos
                 && !node_rect_from_facts(&facts, resolved_size).is_positive_finite())
         {
-            return false;
+            return GeometryUpdate::default();
         }
 
         let mut changed = false;
@@ -78,9 +86,10 @@ impl CanvasView {
             if let Some(internal) = self.nodes.get_mut(&node) {
                 let prev = internal.rect;
                 if internal
-                    .canonical_size
+                    .measured_size()
                     .is_none_or(|size| !sizes_close(size, bounds.size, MEASURE_GEOMETRY_EPSILON))
                 {
+                    internal.measured_axes = [true; 2];
                     internal.canonical_size = Some(bounds.size);
                 }
                 internal.sizing = facts.sizing;
@@ -108,6 +117,7 @@ impl CanvasView {
                         pos,
                         rect: canonical_rect,
                         expanded_rect: canonical_rect,
+                        measured_axes: [true; 2],
                         canonical_size: Some(bounds.size),
                         sizing: facts.sizing,
                         origin: normalized_origin(facts.origin),
@@ -145,8 +155,12 @@ impl CanvasView {
             self.node_index.upsert(node, canonical_rect);
         }
 
+        let mut ports_changed = false;
         if let Some([]) = ports {
-            changed |= self.node_ports.contains_key(&node);
+            ports_changed = self
+                .node_ports
+                .get(&node)
+                .is_some_and(|ids| !ids.is_empty());
             self.invalidate_node_ports(node);
         } else if let Some(measured_ports) = ports {
             let resolve = |measured: &MeasuredPort| {
@@ -197,7 +211,7 @@ impl CanvasView {
                     })
                     && ids.next().is_none()
                 {
-                    return false;
+                    return GeometryUpdate::default();
                 }
             }
             let mut next_port_ids = Vec::with_capacity(measured_ports.len());
@@ -225,7 +239,7 @@ impl CanvasView {
                     {
                         ports.retain(|&id| id != measured.id);
                     }
-                    changed = true;
+                    ports_changed = true;
                 }
                 next_port_ids.push(measured.id);
                 next_set.insert(measured.id);
@@ -235,7 +249,7 @@ impl CanvasView {
                     if !next_set.contains(&old_pid) {
                         self.port_index.remove(old_pid);
                         self.port_geometry.remove(&old_pid);
-                        changed = true;
+                        ports_changed = true;
                     }
                 }
             }
@@ -243,12 +257,17 @@ impl CanvasView {
             if prev_rect.is_some_and(|prev| {
                 !sizes_close(prev.size, canonical_rect.size, MEASURE_GEOMETRY_EPSILON)
             }) {
+                ports_changed = self
+                    .node_ports
+                    .get(&node)
+                    .is_some_and(|ids| !ids.is_empty());
                 self.invalidate_node_ports(node);
             } else {
                 self.reproject_node_ports(node, canonical_rect);
             }
         }
 
+        changed |= ports_changed;
         if changed {
             self.touch_scene();
             self.refresh_structural_nodes([node]);
@@ -266,13 +285,16 @@ impl CanvasView {
                 );
             }
         }
-        changed
+        GeometryUpdate {
+            geometry: changed,
+            ports: ports_changed,
+        }
     }
 
     /// O(1) lookup for a single node's canonical measured canvas size.
     #[must_use]
     pub fn node_size(&self, node: NodeId) -> Option<CanvasSize> {
-        self.nodes.get(&node).and_then(|n| n.canonical_size)
+        self.nodes.get(&node).and_then(InternalNode::measured_size)
     }
 
     /// Updates fallback dimensions and refreshes the cached geometry of affected nodes.
@@ -284,7 +306,7 @@ impl CanvasView {
             !rect_at(
                 node.pos,
                 node.origin,
-                node.sizing.resolve(node.canonical_size, size),
+                node.sizing.resolve(node.resolved_measurement(size), size),
             )
             .is_positive_finite()
         }) {
@@ -293,34 +315,72 @@ impl CanvasView {
         self.default_node_size = size;
         self.cached_content_bounds = None;
         self.touch_scene();
+        let ids: Vec<_> = self.nodes.keys().copied().collect();
+        self.refresh_measurement_geometry(ids, false);
+        true
+    }
+
+    /// Forget canonical sizes and measured ports after a font, locale or DPI change.
+    pub fn invalidate_measurements(&mut self, nodes: impl IntoIterator<Item = NodeId>) {
+        self.refresh_measurement_geometry(nodes, true);
+    }
+
+    pub fn invalidate_all_measurements(&mut self) {
+        let ids: Vec<_> = self.nodes.keys().copied().collect();
+        self.invalidate_measurements(ids);
+    }
+
+    fn refresh_measurement_geometry(
+        &mut self,
+        ids: impl IntoIterator<Item = NodeId>,
+        invalidate: bool,
+    ) {
         let mut changed = Vec::new();
-        let rects: Vec<_> = self
-            .nodes
-            .iter()
-            .filter_map(|(&id, node)| {
-                let size = node.sizing.resolve(node.canonical_size, size);
-                if node.expanded_rect.size == size {
-                    return None;
-                }
-                let expanded = rect_at(node.pos, node.origin, size);
-                let rect = if self.is_container_collapsed(id) {
-                    self.folded_rect(id, expanded)
-                } else {
-                    expanded
-                };
-                Some((id, expanded, rect))
-            })
-            .collect();
-        for (id, expanded, rect) in rects {
-            let node = self.nodes.get_mut(&id).unwrap();
-            node.expanded_rect = expanded;
-            if node.rect != rect {
-                node.rect = rect;
-                if node.effectively_visible {
-                    self.node_index.upsert(id, rect);
-                }
-                changed.push(id);
+        let fallback = self.default_node_size;
+        for id in ids {
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            if invalidate && node.canonical_size.is_none() && !self.node_ports.contains_key(&id) {
+                continue;
             }
+            let measured = if invalidate {
+                None
+            } else {
+                node.resolved_measurement(fallback)
+            };
+            let size = node.sizing.resolve(measured, fallback);
+            if !invalidate && node.expanded_rect.size == size {
+                continue;
+            }
+            let expanded = rect_at(node.pos, node.origin, size);
+            let rect = if self.is_container_collapsed(id) {
+                self.folded_rect(id, expanded)
+            } else {
+                expanded
+            };
+            let node = self.nodes.get_mut(&id).unwrap();
+            if invalidate {
+                node.canonical_size = None;
+                node.measured_axes = [false; 2];
+            }
+            if expanded.is_positive_finite() && rect.is_positive_finite() {
+                node.expanded_rect = expanded;
+                if node.rect != rect {
+                    node.rect = rect;
+                    if node.effectively_visible {
+                        self.node_index.upsert(id, rect);
+                    }
+                }
+            }
+            changed.push(id);
+        }
+        if changed.is_empty() {
+            return;
+        }
+        if invalidate {
+            self.cached_content_bounds = None;
+            self.touch_scene();
         }
         self.refresh_hulls(changed.iter().copied());
         self.refresh_structural_nodes(changed.iter().copied());
@@ -334,7 +394,7 @@ impl CanvasView {
                     .copied(),
             );
         }
-        true
+        self.index_dirty_edges();
     }
 
     /// Returns a deterministic map of canonical measured canvas sizes suitable for passing to
@@ -343,7 +403,7 @@ impl CanvasView {
     pub fn measured_node_sizes(&self) -> BTreeMap<NodeId, CanvasSize> {
         let mut out = BTreeMap::new();
         for (&id, node) in &self.nodes {
-            if let Some(size) = node.canonical_size {
+            if let Some(size) = node.measured_size() {
                 out.insert(id, size);
             }
         }

@@ -231,6 +231,21 @@ pub struct ViewportSettleWake {
     pub delay_secs: f32,
 }
 
+impl ViewportSettleWake {
+    #[must_use]
+    pub const fn new(
+        document: Option<crate::DocumentKey>,
+        generation: u64,
+        delay_secs: f32,
+    ) -> Self {
+        Self {
+            document,
+            generation,
+            delay_secs,
+        }
+    }
+}
+
 // Maps initial position error and velocity to their values at elapsed time t.
 // Evaluating from the original endpoints avoids accumulated f32 rounding at high zoom.
 pub(crate) struct DampedSpringResponse {

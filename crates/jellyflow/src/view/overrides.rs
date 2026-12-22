@@ -26,8 +26,44 @@ impl CanvasView {
     }
 
     /// Replaces one root's resting layout without scheduling motion.
-    pub fn set_view_layout_overrides(&mut self, root: NodeId, map: FxHashMap<NodeId, CanvasPoint>) {
-        self.replace_resting(Some(root), map);
+    pub fn set_view_layout_overrides(
+        &mut self,
+        root: NodeId,
+        map: impl IntoIterator<Item = (NodeId, CanvasPoint)>,
+    ) {
+        self.replace_resting(Some(root), map.into_iter().collect());
+    }
+
+    pub(crate) fn collect_layouts<M: IntoIterator<Item = (NodeId, CanvasPoint)>>(
+        layouts: impl IntoIterator<Item = (NodeId, M)>,
+    ) -> std::collections::BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>> {
+        layouts
+            .into_iter()
+            .map(|(root, positions)| (root, positions.into_iter().collect()))
+            .collect()
+    }
+
+    pub fn replace_all_resting_overrides<M: IntoIterator<Item = (NodeId, CanvasPoint)>>(
+        &mut self,
+        layouts: impl IntoIterator<Item = (NodeId, M)>,
+    ) {
+        self.replace_all_resting(Self::collect_layouts(layouts));
+    }
+
+    pub fn set_drag_preview_overrides(
+        &mut self,
+        map: impl IntoIterator<Item = (NodeId, CanvasPoint)>,
+    ) -> bool {
+        let map = map
+            .into_iter()
+            .filter(|(id, p)| p.is_finite() && self.is_node_effectively_visible(*id))
+            .collect();
+        if self.drag_preview_overrides == map {
+            return false;
+        }
+        self.drag_preview_overrides = map;
+        self.advance_scene_rev();
+        true
     }
 
     pub(super) fn resting_override(&self, id: NodeId) -> Option<CanvasPoint> {

@@ -38,6 +38,7 @@ pub use animation::{
 pub use edit_session::{EditPhase, EditReconcile, EditSession};
 pub use engine::{
     CanvasDiagnostics, CanvasEngine, DebugOverlayLayers, DebugOverlayOptions, NeedsTickBreakdown,
+    ViewStateMismatch,
 };
 pub use export::{
     SvgEdgeStyle, SvgExportCallbacks, SvgExportOptions, SvgExportScope, SvgNodeOverride,
@@ -96,30 +97,31 @@ pub use profile::{
 };
 pub use routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,
-    EdgeFlattenOptions, EdgeHitTestOptions, EdgePath, EdgePathAnchor, EdgePathLabel,
-    EdgePathProjection, EdgePathSample, EdgePathSegment, EdgePosition, FlattenedEdgePath,
-    ForkSpineSegments, HandleBounds, MarkerMetrics, MarkerPose, PathCommand, bezier_edge_path,
-    edge_path_contains_point, edge_path_distance, flatten_edge_path, flattened_edge_distance,
-    fork_spine_edge_path, fork_spine_segments, handle_anchor_position, marker_metrics,
-    mindmap_branch_edge_path, orthogonal_edge_path, polyline_edge_path, resolve_anchor_position,
-    resolve_edge_path, resolve_edge_path_ex, resolve_floating_anchor, rounded_polyline_edge_path,
-    sample_polyline_marker_pose, sample_polyline_marker_pose_with_tangent, smoothstep_edge_path,
-    straight_edge_path,
+    EdgeFlattenOptions, EdgeHitTestOptions, EdgePath, EdgePathAnchor, EdgePathFlattenError,
+    EdgePathLabel, EdgePathProjection, EdgePathSample, EdgePathSampleError, EdgePathSegment,
+    EdgePosition, FlattenedEdgePath, ForkSpineSegments, HandleBounds, MarkerMetrics, MarkerPose,
+    PathCommand, bezier_edge_path, edge_path_contains_point, edge_path_distance, flatten_edge_path,
+    flattened_edge_distance, fork_spine_edge_path, fork_spine_segments, handle_anchor_position,
+    marker_metrics, mindmap_branch_edge_path, orthogonal_edge_path, polyline_edge_path,
+    resolve_anchor_position, resolve_edge_path, resolve_edge_path_ex, resolve_floating_anchor,
+    rounded_polyline_edge_path, sample_polyline_marker_pose,
+    sample_polyline_marker_pose_with_tangent, smoothstep_edge_path, straight_edge_path,
 };
+pub use rustc_hash::{FxHashMap, FxHashSet};
 pub use scene::{
     AdornmentPlacement, BendHandleItem, CanvasHitTarget, CanvasPart, EdgeLabelItem, EdgePaintItem,
     EdgePaintPlan, EdgePathRef, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem,
     ForkTrunkPaintItem, FrameHits, FramePlan, FrameStats, HitDetail, HitPlan, HitTarget,
-    HostPartId, MiniMapNodeRect, MiniMapOptions, MiniMapProjection, MiniMapScene, MountPlan,
-    NodeConnectHandleItem, NodeLayer, NodeLayoutItem, NodeLod, NodeMeasurement, OverlayId,
-    PortMeasurement, ReconnectKnobItem, RenderLayoutOptions, RenderLayoutPlan, ResizeHandleItem,
-    SummaryBracketPaintItem, ZoomMeasurementPolicy, build_minimap_scene,
+    HostPartId, MeasurementDelta, MiniMapNodeRect, MiniMapOptions, MiniMapProjection, MiniMapScene,
+    MountPlan, NodeConnectHandleItem, NodeLayer, NodeLayoutItem, NodeLod, NodeMeasurement,
+    OverlayId, PortMeasurement, ReconnectKnobItem, RenderLayoutOptions, RenderLayoutPlan,
+    ResizeHandleItem, SummaryBracketPaintItem, ZoomMeasurementPolicy, build_minimap_scene,
 };
 pub use scene::{
     CanvasPaintLayer, EdgeLabelCandidate, MiniMapPlacement, clip_hit_rect, resolve_edge_label_rect,
     resolve_edge_label_rects, resolve_minimap_panel_rect,
 };
-pub use spatial::HierarchicalSpatialIndex;
+pub use spatial::{HierarchicalSpatialIndex, LabelLayoutScratch, SpatialQueryScratch};
 pub use store::{
     AlignAxis, ApplyOutcome, ChangeBatch, ChangeReceipt, ChangeSummary, CommitError,
     DistributeAxis, DocumentStamp, EdgeFacts, GraphChange, GraphClipboard, GraphCommandTarget,
@@ -165,12 +167,13 @@ pub use viewport::{
 /// Canvas-space displacement for each successive graph clipboard paste.
 pub const DEFAULT_PASTE_OFFSET: CanvasPoint = CanvasPoint::new(24.0, 24.0);
 
-pub use input::ArrowKeyMode;
+pub use input::{ArrowKeyMode, EditEndReason, EndEditFocusPolicy, TabNavigationPolicy};
 pub use profile::{EdgeCrossingPolicy, OffscreenIndicatorPolicy, SideAnchorFanOutPolicy};
 pub use scene::{
-    DebugHitCircle, DebugLodBadge, DebugOverlayScene, format_canvas_a11y_label,
-    format_node_a11y_label, format_node_item_a11y_label, format_selection_announcement,
-    format_selection_announcement_for,
+    BranchA11yContext, CanvasA11yFormatter, CanvasA11ySummary, DebugHitCircle, DebugLodBadge,
+    DebugOverlayScene, DefaultCanvasA11yFormatter, MiniMapA11ySummary, NodeA11yContext,
+    PortA11yContext, SelectionA11yContext, format_canvas_a11y_label, format_node_a11y_label,
+    format_node_item_a11y_label, format_selection_announcement, format_selection_announcement_for,
 };
 pub use scene::{EdgeCrossingGap, OffscreenIndicatorItem};
 pub use stroke::{resolve_crossing_arc_gaps, walk_visible_stroke_runs_with_gaps};

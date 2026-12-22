@@ -499,6 +499,16 @@ impl DropCommitOutcome {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum CanvasEvent {
+    EditingNodeChanged {
+        previous: Option<NodeId>,
+        current: Option<NodeId>,
+        reason: crate::EditEndReason,
+    },
+    ToolModeChanged {
+        previous: ToolMode,
+        current: ToolMode,
+    },
+    UndoConflict,
     ShortcutRequested(crate::HostShortcut),
     CustomPointer(CustomPointerEvent),
     EdgeLabelClicked {
@@ -923,6 +933,8 @@ pub struct InteractionPresentation {
     pub(crate) folding_containers: BTreeSet<NodeId>,
     /// `true` while the camera is actively panning, minimap-dragging, edge auto-panning, or
     /// running a [`crate::ViewportAnimator`] transition.
+    pub is_camera_active: bool,
+    pub is_viewport_settling: bool,
     pub is_viewport_moving: bool,
     pub viewport_motion_kind: crate::ViewportMotionKind,
     pub(crate) settled_zoom: f32,

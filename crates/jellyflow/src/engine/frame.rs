@@ -101,10 +101,10 @@ impl CanvasEngine {
         self.sync(source);
         let current = self.pending_frame.0.is_some();
         let mut geometry_measured = false;
-        let mut canonical_status_changed = false;
+        let mut measurement_delta = crate::MeasurementDelta::default();
         let mount = if current {
             self.pending_frame.0 = None;
-            (geometry_measured, canonical_status_changed) =
+            (geometry_measured, measurement_delta) =
                 self.view.flush_measurements(source, &mount, measurements);
             if geometry_measured {
                 self.text_surface = None;
@@ -114,10 +114,11 @@ impl CanvasEngine {
         } else {
             self.mount(source, self.viewport_size)
         };
-        if geometry_measured || canonical_status_changed {
+        if geometry_measured || !measurement_delta.is_empty() {
             self.presentation_rev = self.presentation_rev.wrapping_add(1);
         }
         let mut frame = self.assemble_frame(source, mount);
+        frame.measurement_delta = measurement_delta;
         frame.geometry_measured = geometry_measured;
         if !current {
             return frame;

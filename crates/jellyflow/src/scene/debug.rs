@@ -13,6 +13,8 @@ pub struct DebugOverlayScene {
     pub lod_badges: Vec<DebugLodBadge>,
     pub hit_rects: Vec<ViewRect>,
     pub hit_circles: Vec<DebugHitCircle>,
+    pub diagnostics: Option<crate::CanvasDiagnostics>,
+    pub frame_stats: Option<crate::FrameStats>,
     pub stats_lines: Vec<String>,
 }
 
@@ -144,6 +146,8 @@ impl CanvasEngine {
         if layers.stats_hud {
             let d = self.diagnostics();
             let stats = frame.stats;
+            scene.diagnostics = Some(d);
+            scene.frame_stats = Some(stats);
             scene.stats_lines = vec![
                 format!(
                     "Nodes {} mounted / {} culled / {} total",

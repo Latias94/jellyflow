@@ -184,7 +184,7 @@ impl CanvasEngine {
         self.animator.cancel();
         let edit_ended = self.editing_node().is_some() && !editing_here;
         if edit_ended {
-            self.set_editing_node(None);
+            self.change_editing_node(None, crate::EditEndReason::ClickedOutside);
         }
         let mut effects = if primary && hit == HitTarget::MiniMap {
             self.clicks.clear();
@@ -951,15 +951,13 @@ impl CanvasEngine {
         };
         CanvasEffects {
             consumed: true,
-            events: vec![CanvasEvent::ContextMenuRequested(ContextMenuRequest {
-                document: Some(source.document_key()),
-                revisions: source.revisions(),
-                target: part.target(),
-                label_identity: ContextMenuRequest::label_identity(source, part),
+            events: vec![CanvasEvent::ContextMenuRequested(ContextMenuRequest::new(
+                source,
+                part.target(),
                 part,
                 canvas_pos,
                 view_pos,
-            })],
+            ))],
             ..CanvasEffects::default()
         }
     }

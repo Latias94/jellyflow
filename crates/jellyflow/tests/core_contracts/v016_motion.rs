@@ -411,7 +411,7 @@ fn final_sample_handoff_and_second_drag_preserve_the_document_baseline() {
         &mut s,
         CanvasInput::PointerMove(pointer(210.0, 240.0)),
     );
-    e.set_drag_preview_overrides([(b, point(500.0, 200.0))].into_iter().collect(), true);
+    e.set_drag_preview_overrides([(b, point(500.0, 200.0))], true);
     tick(&mut e, &mut s, 0.02);
     let sibling = e.presented_pos(b).unwrap();
     assert_ne!(sibling, point(420.0, 100.0));
@@ -491,7 +491,7 @@ fn escape_returns_preview_without_moving_drop_probes() {
         CanvasInput::PointerMove(pointer(245.0, 270.0)),
     );
     let ghost = point(490.0, 180.0);
-    e.set_drag_preview_overrides([(b, ghost)].into_iter().collect(), false);
+    e.set_drag_preview_overrides([(b, ghost)], false);
     send(
         &mut e,
         &mut s,
@@ -916,4 +916,137 @@ fn immediate_fit_can_be_delivered_without_an_input_and_only_once() {
         tick(&mut e, &mut s, 0.01).viewport_settle,
         ViewportSettleAction::None
     );
+}
+
+#[test]
+fn resize_debounce_is_idle_and_motion_channels_are_independent() {
+    let (mut e, s, a, b) = scene();
+    e.set_viewport_size(ViewSize::new(910., 610.));
+    let wake = e.pending_viewport_settle_wake().unwrap();
+    assert_eq!(
+        wake,
+        ViewportSettleWake::new(e.document_key(), wake.generation, wake.delay_secs)
+    );
+    let presentation = e.presentation(&s);
+    assert!(presentation.is_viewport_moving && presentation.is_viewport_settling);
+    assert!(!presentation.is_camera_active && !e.needs_tick());
+    assert!(!e.is_camera_active() && e.is_viewport_settling() && !e.is_panning());
+    assert_eq!(presentation.viewport_motion_kind, ViewportMotionKind::Idle);
+    let settled = e.on_viewport_settle_timer_elapsed_for(wake.generation);
+    assert_eq!(
+        settled.viewport_settle,
+        ViewportSettleAction::Settled(ViewportSettled::new(
+            e.viewport(),
+            ViewSize::new(910., 610.),
+            e.lod()
+        ))
+    );
+    assert!(!e.is_viewport_moving());
+    e.set_drag_preview_overrides([(b, point(440., 100.))], true);
+    assert!(
+        e.is_drag_preview_animating()
+            && !e.is_layout_transition_active()
+            && e.is_layout_animating()
+    );
+    e.set_view_layout_overrides(a, [(a, point(140., 100.))], true);
+    assert!(e.is_drag_preview_animating() && e.is_layout_transition_active());
+    e.clear_drag_preview_overrides(false);
+    assert!(!e.is_drag_preview_animating() && e.is_layout_transition_active());
+    e.set_zoom(SIZE, 2., Some(ViewportTransition::SPRING));
+    let active = e.presentation(&s);
+    assert!(active.is_camera_active && active.is_viewport_moving && !active.is_viewport_settling);
+}
+
+#[test]
+fn system_host_and_instant_motion_preferences_are_independent() {
+    let (mut e, s, a, _) = scene();
+    e.set_view_layout_overrides(a, [(a, point(150., 100.))], true);
+    e.set_zoom(SIZE, 2., Some(ViewportTransition::SPRING));
+    let fx = e.set_host_reduce_motion_with_effects(true);
+    assert!(
+        fx.redraw
+            && fx
+                .events
+                .iter()
+                .any(|ev| matches!(ev, CanvasEvent::ViewportChanged { .. }))
+    );
+    assert!(e.host_reduce_motion() && !e.system_reduce_motion() && e.reduce_motion());
+    assert!(!e.is_layout_animating() && !e.is_camera_active() && e.is_motion_disabled());
+    e.set_reduce_motion(false);
+    assert!(e.is_motion_disabled() && e.effective_motion().is_instant());
+    e.set_reduce_motion_with_effects(true);
+    e.reset_profile_preserving_view(*e.profile());
+    e.sync(&s);
+    assert!(e.system_reduce_motion() && e.host_reduce_motion());
+    assert_eq!(e.view().view_resting_pos(a), Some(point(150., 100.)));
+    e.set_host_reduce_motion(false);
+    assert!(e.is_motion_disabled());
+    e.set_reduce_motion(false);
+    assert!(!e.is_motion_disabled());
+    e.set_motion_profile(MotionProfile::instant());
+    assert!(e.is_motion_disabled() && !e.reduce_motion());
+}
+
+#[test]
+fn camera_limits_retarget_live_flights_and_preserve_pointer_capture() {
+    let (mut e, mut s, _, _) = scene();
+    e.animate_viewport_to(
+        ViewportTransform::new(point(-3000., -2000.), 3.).unwrap(),
+        ViewportTransition::SPRING,
+    );
+    let range = ZoomRange::new(1.25, 1.75);
+    assert!(e.set_zoom_range(range));
+    assert!(!e.set_zoom_range(range));
+    assert_eq!(e.viewport().zoom, 1.25);
+    assert_eq!(e.viewport_destination().zoom, 1.75);
+    let bounds = ViewportConstraints::with_world_extent(CanvasRect::new(
+        point(0., 0.),
+        CanvasSize::new(1000., 800.),
+    ));
+    assert!(e.set_camera_constraints(bounds));
+    assert!(!e.set_camera_constraints(bounds));
+    let target = e.viewport_destination();
+    assert!(target.pan.x > -1000. && e.is_camera_active());
+    for _ in 0..180 {
+        if !e.is_camera_active() {
+            break;
+        }
+        tick(&mut e, &mut s, 0.016);
+        assert!((1.25..=1.75).contains(&e.viewport().zoom));
+    }
+    assert_eq!(e.viewport(), target);
+    e.set_tool_mode(ToolMode::Hand);
+    send(
+        &mut e,
+        &mut s,
+        CanvasInput::PointerDown(pointer(240., 200.)),
+    );
+    assert_eq!(e.captured_button(), Some(PointerButton::Left));
+    for changed in [true, false] {
+        assert_eq!(e.set_zoom_range(ZoomRange::new(0.5, 3.)), changed);
+        assert_eq!(
+            e.set_camera_constraints(ViewportConstraints::unconstrained()),
+            changed
+        );
+        assert_eq!(e.set_arrow_key_mode(ArrowKeyMode::NudgeSelection), changed);
+        assert_eq!(
+            e.set_tab_navigation_policy(TabNavigationPolicy::Host),
+            changed
+        );
+        assert_eq!(
+            e.set_edge_crossing_policy(EdgeCrossingPolicy::subtle()),
+            changed
+        );
+        assert_eq!(
+            e.set_side_anchor_fan_out(SideAnchorFanOutPolicy::balanced()),
+            changed
+        );
+        assert_eq!(
+            e.set_offscreen_indicator_policy(OffscreenIndicatorPolicy::standard()),
+            changed
+        );
+        assert_eq!(e.set_edge_lod_policy(EdgeLodPolicy::adaptive()), changed);
+        assert_eq!(e.captured_button(), Some(PointerButton::Left));
+        assert!(e.is_camera_active());
+    }
 }

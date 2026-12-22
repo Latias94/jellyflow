@@ -609,3 +609,93 @@ fn indicator_representatives_keep_minimum_spacing_after_priority_changes() {
         );
     }
 }
+
+#[test]
+fn formatter_covers_all_surfaces_and_exposes_independent_node_capabilities() {
+    let mut g: Graph = Graph::new();
+    let mut n = node(40., 30.).with_resizable(true);
+    n.draggable = Some(false);
+    let a = g.add_node(n);
+    let b = g.add_node(node(300., 30.).with_resizable(false));
+    let port = g.add_port(Port::new(a, "out", PortDirection::Out));
+    let mut engine = CanvasEngine::default();
+    engine.select_node(&g, Some(a));
+    let f = frame(&mut engine, &g);
+    let item = f.foreground_nodes.iter().find(|i| i.id == a).unwrap();
+    let other = f.foreground_nodes.iter().find(|i| i.id == b).unwrap();
+    assert!(!item.can_drag && item.can_resize && item.locked);
+    assert!(other.can_drag && !other.can_resize && !other.locked);
+    let fmt: &dyn CanvasA11yFormatter = &DefaultCanvasA11yFormatter;
+    assert_eq!(
+        fmt.canvas_summary(CanvasA11ySummary::new(2, 1, 0, 1.25)),
+        format_canvas_a11y_label(2, 1, 0, 1.25)
+    );
+    let ctx = NodeA11yContext::new(item, Some("A"), Some("task"));
+    assert_eq!(
+        fmt.node_label(ctx),
+        format_node_item_a11y_label(item, ctx.title, ctx.kind_label)
+    );
+    let selection = SelectionA11yContext::new(engine.view().selection(), Some("A"));
+    assert_eq!(fmt.selection_announcement(selection), "A selected");
+    assert_eq!(
+        fmt.minimap_label(MiniMapA11ySummary::new(1, 2, 1.25)),
+        "Canvas minimap, 2 nodes, 125% zoom"
+    );
+    assert_eq!(
+        fmt.branch_label(BranchA11yContext::new(a, b, Some(" A "), None, false)),
+        format!("Branch from A to Node {b}")
+    );
+    assert_eq!(
+        fmt.port_label(PortA11yContext::new(port, None, true)),
+        format!("Port {port}")
+    );
+    struct Host;
+    impl CanvasA11yFormatter for Host {
+        fn port_label(&self, ctx: PortA11yContext<'_>) -> String {
+            format!("{} {}", ctx.label.unwrap(), ctx.enabled)
+        }
+    }
+    assert_eq!(
+        Host.port_label(PortA11yContext::new(port, Some("Send"), false)),
+        "Send false"
+    );
+    assert_eq!(Host.node_label(ctx), fmt.node_label(ctx));
+}
+
+#[test]
+fn public_builders_scratch_types_and_map_inputs_are_available_at_root() {
+    use std::collections::BTreeMap;
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(node(30., 30.));
+    let pos = p(160., 100.);
+    let screen = ViewPoint::new(160., 100.);
+    let menu = ContextMenuRequest::new(&g, HitTarget::Node(a), CanvasPart::Node(a), pos, screen);
+    assert_eq!(menu.owner_node(&g), Some(a));
+    let paste = PasteRequest::new(g.id, pos, screen, Some("text".into()), false, true);
+    assert_eq!(paste.canvas_pos, pos);
+    assert_eq!(paste.text.as_deref(), Some("text"));
+    let restore = RevealRestore::new(g.id, ViewportTransform::default());
+    assert_eq!(restore.source_id, g.id);
+    assert!(restore.previous_fold_overrides.is_empty());
+    let _: Option<(EdgePathSampleError, EdgePathFlattenError)> = None;
+    let _: SpatialQueryScratch<NodeId> = Default::default();
+    let _: LabelLayoutScratch = Default::default();
+    let _: FxHashSet<_> = [a].into_iter().collect();
+    let tree = BTreeMap::from([(a, pos)]);
+    let hash: FxHashMap<_, _> = [(a, p(180., 110.))].into_iter().collect();
+    let mut view = CanvasView::new();
+    view.sync_graph(&g);
+    view.set_view_layout_overrides(a, tree.clone());
+    assert_eq!(view.view_resting_pos(a), Some(pos));
+    view.replace_all_resting_overrides([(a, hash.clone())]);
+    assert_eq!(view.view_resting_pos(a), Some(hash[&a]));
+    assert!(view.set_drag_preview_overrides(tree.clone()));
+    assert_eq!(view.drag_preview_overrides()[&a], pos);
+    let mut e = CanvasEngine::default();
+    e.sync(&g);
+    assert!(e.set_view_layout_overrides(a, hash.clone(), false));
+    assert!(e.replace_all_resting_overrides(BTreeMap::from([(a, tree.clone())]), false));
+    assert!(e.set_drag_preview_overrides(hash, false));
+    assert!(e.set_drag_preview_overrides(tree, false));
+    assert_eq!(e.presented_pos(a), Some(pos));
+}

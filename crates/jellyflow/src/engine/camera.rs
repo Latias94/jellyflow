@@ -186,16 +186,7 @@ impl CanvasEngine {
             .inset_rect(viewport_size)?;
         let current = self.viewport_destination();
         let mut restore = RevealRestore {
-            source_id: source.source_id(),
             source_instance_id: source.instance_id(),
-            layout_focus: None,
-            previous_layout: None,
-            previous_fold_overrides: Vec::new(),
-            previous_container_fold_overrides: Vec::new(),
-            viewport: current,
-            unfolded_ancestors: Vec::new(),
-            unfolded_containers: Vec::new(),
-            previous_focus_root: None,
             previous_selection: options.restore_selection.then(|| {
                 if self.document == Some(source.document_key()) {
                     self.view.selection().clone()
@@ -203,6 +194,7 @@ impl CanvasEngine {
                     crate::Selection::default()
                 }
             }),
+            ..RevealRestore::new(source.source_id(), current)
         };
         let rect = self.reveal_rect(source, target, options, &mut restore)?;
         if !rect.is_positive_finite() {
@@ -792,7 +784,7 @@ impl CanvasEngine {
         };
         let end = self.viewport();
         if !start.nearly_equals(end) {
-            if transition.is_some() && !self.motion_disabled() {
+            if transition.is_some() && !self.is_motion_disabled() {
                 let origin = ChangeOrigin::Programmatic;
                 let rewind = self.move_viewport(start, None, origin);
                 let mut effects = self.navigate(end, transition, origin);
@@ -852,7 +844,7 @@ impl CanvasEngine {
             return CanvasEffects::default();
         };
         let before = self.view.viewport;
-        let target = match transition.filter(|_| !self.motion_disabled()) {
+        let target = match transition.filter(|_| !self.is_motion_disabled()) {
             Some(transition) => {
                 self.motion_origin = origin;
                 let from = camera.constrain(before).unwrap_or(target);

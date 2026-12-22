@@ -18,6 +18,17 @@ pub struct ViewportSettled {
     pub lod: NodeLod,
 }
 
+impl ViewportSettled {
+    #[must_use]
+    pub const fn new(viewport: ViewportTransform, viewport_size: ViewSize, lod: NodeLod) -> Self {
+        Self {
+            viewport,
+            viewport_size,
+            lod,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
 pub enum ViewportSettleAction {
@@ -159,11 +170,7 @@ impl ViewportSettleTracker {
         self.state = SettleState::Idle;
         self.settled_zoom = zoom_or_one(viewport.zoom);
         self.motion_kind = ViewportMotionKind::Idle;
-        ViewportSettleAction::Settled(ViewportSettled {
-            viewport,
-            viewport_size: size,
-            lod,
-        })
+        ViewportSettleAction::Settled(ViewportSettled::new(viewport, size, lod))
     }
 
     /// Deliver only the latest scheduled timer. A resumed motion supersedes it.
@@ -183,11 +190,7 @@ impl ViewportSettleTracker {
             return None;
         }
         self.reset(viewport, size);
-        Some(ViewportSettled {
-            viewport,
-            viewport_size: size,
-            lod,
-        })
+        Some(ViewportSettled::new(viewport, size, lod))
     }
 }
 
@@ -363,6 +366,25 @@ pub struct RevealRestore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) previous_layout:
         Option<std::collections::BTreeMap<NodeId, rustc_hash::FxHashMap<NodeId, CanvasPoint>>>,
+}
+
+impl RevealRestore {
+    #[must_use]
+    pub const fn new(source_id: GraphId, viewport: ViewportTransform) -> Self {
+        Self {
+            source_id,
+            viewport,
+            source_instance_id: None,
+            previous_fold_overrides: Vec::new(),
+            previous_container_fold_overrides: Vec::new(),
+            unfolded_ancestors: Vec::new(),
+            unfolded_containers: Vec::new(),
+            previous_focus_root: None,
+            previous_selection: None,
+            layout_focus: None,
+            previous_layout: None,
+        }
+    }
 }
 
 /// Visibility at the planned destination, or the result of a freshness check.
@@ -1548,8 +1570,9 @@ impl ViewportAnimator {
     pub(crate) fn reconstrain(
         &mut self,
         current: ViewportTransform,
-        constraints: ViewportConstraints,
+        camera: crate::CameraSettings,
     ) {
+        let constraints = camera.constraints;
         let Some(mut motion) = self.motion.take() else {
             return;
         };
@@ -1564,10 +1587,11 @@ impl ViewportAnimator {
                 max_elapsed_secs: remaining,
                 ..
             } => {
-                let Some(from) = constrain_viewport(current, constraints) else {
+                let Some(from) = camera.constrain(current) else {
                     return;
                 };
-                let Some(target) = constrain_viewport(flight.target, constraints) else {
+                flight.zoom_range = camera.zoom_range;
+                let Some(target) = camera.constrain(flight.target) else {
                     return;
                 };
                 let Some([x, y]) = pan_bounds(from.zoom, constraints) else {
@@ -1576,7 +1600,14 @@ impl ViewportAnimator {
                 let velocity = Velocity {
                     x: bounded_velocity(f64::from(from.pan.x), incoming.x, x),
                     y: bounded_velocity(f64::from(from.pan.y), incoming.y, y),
-                    log_zoom: incoming.log_zoom,
+                    log_zoom: bounded_velocity(
+                        f64::from(from.zoom),
+                        incoming.log_zoom,
+                        (
+                            camera.zoom_range.min().into(),
+                            camera.zoom_range.max().into(),
+                        ),
+                    ),
                 };
                 if from == target && velocity == Velocity::default() {
                     return;
@@ -1599,6 +1630,7 @@ impl ViewportAnimator {
                 velocity,
                 ..
             } => {
+                *zoom = camera.zoom_range.clamp(*zoom);
                 let Some(bounds) = pan_bounds(*zoom, constraints) else {
                     return;
                 };
