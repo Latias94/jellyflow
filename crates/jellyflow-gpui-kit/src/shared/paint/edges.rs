@@ -40,11 +40,13 @@ pub(super) fn paint_fork_trunks(
             .unwrap_or_else(|| palette.base_color(item.kind, item.proxied));
         color.a =
             opacity(color.a) * opacity(style.opacity.unwrap_or(1.0)) * opacity(item.lod_opacity);
-        let Some(spec) = resolve_edge_visual_spec(EdgeVisualOptions::new(
-            item.kind,
-            zoom,
-            style.width.unwrap_or(appearance.edge_stroke_width),
-        )) else {
+        let base_width = style
+            .width
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .unwrap_or(appearance.edge_stroke_width);
+        let Some(spec) =
+            resolve_edge_visual_spec(EdgeVisualOptions::new(item.kind, zoom, base_width))
+        else {
             continue;
         };
         let width = spec.resting_width_px;

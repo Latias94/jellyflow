@@ -4401,6 +4401,7 @@ fn r4_pointer_fallback_disarmed_by_invalidate_native_hits_camera_move_and_resize
     // Case 2: Editor DID close on PointerDown, THEN camera pans/zooms or viewport resizes
     // before PointerUp -> armed fallback_rect must be disarmed!
     engine.begin_edit(a);
+    assert_eq!(engine.editing_node(), Some(a));
     let (label_pos, _) = publish(&mut engine, &store);
     engine.dispatch(
         &mut store,
@@ -4774,4 +4775,291 @@ fn r4_edge_label_pass_gates_attach_target_on_frame_edge_labels_presence() {
     assert_eq!(target, Some((e_vis, 0)));
     assert_eq!(pass.attach_target(), Some((e_vis, 0)));
     assert!(pass.is_attach_target(0));
+}
+
+// R5-A1-P1-1: Structural PointerFallback { rect, stamp: FrameHitStamp } disarms stale fallback
+// clicks when layout overrides, spawn animations, derived routes, or safe insets mutate between
+// PointerDown (closing inline editor) and PointerUp, while preserving valid editor-dismiss clicks.
+#[test]
+fn r5_pointer_fallback_bound_to_frame_hit_stamp_across_layout_routes_and_safe_insets() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(80.0, 80.0, 100.0, 60.0));
+    let b = g.add_node(card(460.0, 80.0, 100.0, 60.0));
+    let e = g.add_edge(Edge::between_nodes(a, b).with_label("rel"));
+    let mut store = GraphStore::new(g);
+    let mut engine = CanvasEngine::default();
+
+    let publish = |engine: &mut CanvasEngine, store: &GraphStore| {
+        let mut f = frame(engine, store);
+        let label_pos = f
+            .edge_labels()
+            .iter()
+            .find(|l| l.edge == e)
+            .unwrap()
+            .screen_pos;
+        let label_rect = ViewRect::new(
+            ViewPoint::new(label_pos.x - 30.0, label_pos.y - 14.0),
+            ViewSize::new(60.0, 28.0),
+        );
+        let b_rect = f
+            .foreground_nodes
+            .iter()
+            .find(|n| n.id == b)
+            .unwrap()
+            .screen_rect();
+        let badge = ViewRect::new(b_rect.origin, ViewSize::new(24.0, 24.0));
+        let mut hits = engine.take_frame_hits_scratch();
+        hits.push_label(e, 0, Some(label_rect));
+        hits.push_adornment(b, 5, badge);
+        assert_eq!(
+            engine.publish_frame_hits_reusing(&mut f, &mut hits),
+            PublishHitsOutcome::Published
+        );
+        (label_pos, badge.center().unwrap())
+    };
+
+    // Happy path: closing editor by clicking Adornment or EdgeLabel without intervening mutations
+    // still fires the respective click event via the matched FrameHitStamp fallback.
+    engine.sync(&store);
+    engine.begin_edit(a);
+    assert_eq!(engine.editing_node(), Some(a));
+    let (_, badge_pt) = publish(&mut engine, &store);
+    let down = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(badge_pt.x, badge_pt.y)),
+        focused_ctx(),
+    );
+    assert!(down.events.iter().any(|ev| matches!(
+        ev,
+        CanvasEvent::EditingNodeChanged {
+            current: None,
+            reason: EditEndReason::ClickedOutside,
+            ..
+        }
+    )));
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(badge_pt.x, badge_pt.y)),
+        focused_ctx(),
+    );
+    assert!(
+        up.events.iter().any(
+            |ev| matches!(ev, CanvasEvent::NodeAdornmentClicked { node, slot: 5 } if *node == b)
+        ),
+        "expected legitimate NodeAdornmentClicked after editor dismiss, got {:?}",
+        up.events
+    );
+
+    engine.begin_edit(a);
+    assert_eq!(engine.editing_node(), Some(a));
+    let (label_pos, _) = publish(&mut engine, &store);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(label_pos.x, label_pos.y)),
+        focused_ctx(),
+    );
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(label_pos.x, label_pos.y)),
+        focused_ctx(),
+    );
+    assert!(
+        up.events
+            .iter()
+            .any(|ev| matches!(ev, CanvasEvent::EdgeLabelClicked { edge, label_index: 0, .. } if *edge == e)),
+        "expected legitimate EdgeLabelClicked after editor dismiss, got {:?}",
+        up.events
+    );
+
+    // Intervening mutators that invalidate FrameHitStamp must block stale fallback clicks on BOTH
+    // Adornment(b, 5) and EdgeLabel(e, 0).
+    enum Mutator {
+        LayoutOverride,
+        SpawnLayout,
+        DerivedRoute,
+        SafeInsets,
+    }
+    for (idx, mutator) in [
+        Mutator::LayoutOverride,
+        Mutator::SpawnLayout,
+        Mutator::DerivedRoute,
+        Mutator::SafeInsets,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for click_adornment in [true, false] {
+            let mut eng = CanvasEngine::default();
+            eng.sync(&store);
+            eng.begin_edit(a);
+            assert_eq!(eng.editing_node(), Some(a));
+            let (label_pos, badge_pt) = publish(&mut eng, &store);
+            let pt = if click_adornment { badge_pt } else { label_pos };
+            let down = eng.dispatch(
+                &mut store,
+                CanvasInput::PointerDown(pointer(pt.x, pt.y)),
+                focused_ctx(),
+            );
+            assert!(down.events.iter().any(|ev| matches!(
+                ev,
+                CanvasEvent::EditingNodeChanged {
+                    current: None,
+                    reason: EditEndReason::ClickedOutside,
+                    ..
+                }
+            )));
+            match mutator {
+                Mutator::LayoutOverride => {
+                    assert!(eng.set_view_layout_overrides(
+                        a,
+                        [(b, CanvasPoint::new(460.0, 260.0))],
+                        false,
+                    ));
+                }
+                Mutator::SpawnLayout => {
+                    eng.spawn_layout_from(&store, a, [b]);
+                }
+                Mutator::DerivedRoute => {
+                    assert!(eng.set_derived_edge_routes(
+                        &store,
+                        [DerivedEdgeRoute::new(
+                            e,
+                            vec![
+                                CanvasPoint::new(180.0, 110.0),
+                                CanvasPoint::new(320.0, 260.0),
+                                CanvasPoint::new(460.0, 110.0),
+                            ],
+                        )],
+                    ));
+                }
+                Mutator::SafeInsets => {
+                    assert!(eng.set_safe_insets(ViewInsets::new(24.0, 24.0, 24.0, 24.0)));
+                }
+            }
+            let up = eng.dispatch(
+                &mut store,
+                CanvasInput::PointerUp(pointer(pt.x, pt.y)),
+                focused_ctx(),
+            );
+            assert!(
+                !up.events.iter().any(|ev| matches!(
+                    ev,
+                    CanvasEvent::NodeAdornmentClicked { .. } | CanvasEvent::EdgeLabelClicked { .. }
+                )),
+                "mutator #{idx} (adornment={click_adornment}) fired stale fallback click: {:?}",
+                up.events
+            );
+        }
+    }
+}
+
+// R5-A1-P1-2: Cancelling an active layout animation without changing resting positions (via
+// replace_all_resting_overrides or set_view_layout_overrides with animate=false) must bump
+// layout_generation so stale mid-flight native hits cannot survive or be reused by ensure_hit_plan.
+#[test]
+fn r5_cancelling_layout_animation_without_resting_change_invalidates_native_hits() {
+    for use_replace_all in [true, false] {
+        let mut g: Graph = Graph::new();
+        let r = g.add_node(card(80.0, 80.0, 100.0, 60.0));
+        let b = g.add_node(card(220.0, 80.0, 100.0, 60.0));
+        let e = g.add_edge(Edge::between_nodes(r, b).with_label("rel"));
+        let mut store = GraphStore::new(g);
+        let mut engine = CanvasEngine::default();
+        frame(&mut engine, &store);
+
+        // Start a layout animation moving B from (220, 80) to resting_pos = (520, 280), then tick
+        // partially so B is strictly mid-flight.
+        let resting_pos = CanvasPoint::new(520.0, 280.0);
+        assert!(engine.set_view_layout_overrides(r, [(b, resting_pos)], true));
+        engine.tick(&store, 0.03);
+        assert!(engine.is_layout_animating());
+
+        // Publish native EdgeLabel and Adornment hits at mid-flight positions.
+        let mut mid_frame = frame(&mut engine, &store);
+        let mid_b_rect = mid_frame
+            .foreground_nodes
+            .iter()
+            .find(|n| n.id == b)
+            .unwrap()
+            .screen_rect();
+        assert!(
+            (mid_b_rect.origin.x - resting_pos.x).abs() > 20.0,
+            "expected B to be mid-flight, got {:?}",
+            mid_b_rect
+        );
+        let label_pos = mid_frame
+            .edge_labels()
+            .iter()
+            .find(|l| l.edge == e)
+            .unwrap()
+            .screen_pos;
+        let label_rect = ViewRect::new(
+            ViewPoint::new(label_pos.x - 30.0, label_pos.y - 14.0),
+            ViewSize::new(60.0, 28.0),
+        );
+        let badge = ViewRect::new(mid_b_rect.origin, ViewSize::new(24.0, 24.0));
+        let mut hits = engine.take_frame_hits_scratch();
+        hits.push_label(e, 0, Some(label_rect));
+        hits.push_adornment(b, 5, badge);
+        assert_eq!(
+            engine.publish_frame_hits_reusing(&mut mid_frame, &mut hits),
+            PublishHitsOutcome::Published
+        );
+        assert_eq!(engine.edge_label_bounds(e), Some(label_rect));
+
+        // Snap B instantly to its ALREADY-INSTALLED resting_pos with animate=false.
+        let snapped = if use_replace_all {
+            engine.replace_all_resting_overrides([(r, [(b, resting_pos)])], false)
+        } else {
+            engine.set_view_layout_overrides(r, [(b, resting_pos)], false)
+        };
+        assert!(snapped);
+        assert!(!engine.is_layout_animating());
+        assert_eq!(
+            engine.edge_label_bounds(e),
+            None,
+            "edge_label_bounds must be None after snapping mid-flight layout animation (replace_all={use_replace_all})"
+        );
+
+        // Trigger ensure_hit_plan() via pointer interaction at the old mid-flight badge & label
+        // coordinates -> stale mid-flight saved_hits must NOT be reused!
+        let badge_pt = badge.center().unwrap();
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerDown(pointer(badge_pt.x, badge_pt.y)),
+            focused_ctx(),
+        );
+        let up_badge = engine.dispatch(
+            &mut store,
+            CanvasInput::PointerUp(pointer(badge_pt.x, badge_pt.y)),
+            focused_ctx(),
+        );
+        assert!(
+            !up_badge
+                .events
+                .iter()
+                .any(|ev| matches!(ev, CanvasEvent::NodeAdornmentClicked { .. })),
+            "ensure_hit_plan reused stale mid-flight adornment hit (replace_all={use_replace_all}): {:?}",
+            up_badge.events
+        );
+
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerDown(pointer(label_pos.x, label_pos.y)),
+            focused_ctx(),
+        );
+        let up_label = engine.dispatch(
+            &mut store,
+            CanvasInput::PointerUp(pointer(label_pos.x, label_pos.y)),
+            focused_ctx(),
+        );
+        assert!(
+            !up_label
+                .events
+                .iter()
+                .any(|ev| matches!(ev, CanvasEvent::EdgeLabelClicked { .. })),
+            "ensure_hit_plan reused stale mid-flight label hit (replace_all={use_replace_all}): {:?}",
+            up_label.events
+        );
+    }
 }

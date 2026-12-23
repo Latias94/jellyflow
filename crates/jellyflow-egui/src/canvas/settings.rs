@@ -55,9 +55,11 @@ impl FlowCanvasState {
 
     pub fn set_scene_settings(&mut self, value: jellyflow::SceneSettings) {
         self.mutate_engine(|state| {
+            let was_minimap_dragging = state.engine.is_minimap_dragging();
             state.engine.set_scene_settings(value);
-            if !state.engine.is_minimap_dragging() {
-                state.sync_scene_settings_if_known();
+            state.sync_scene_settings_if_known();
+            if was_minimap_dragging && !state.engine.is_minimap_dragging() {
+                state.input.reset_after_gesture_cancel();
             }
         });
     }

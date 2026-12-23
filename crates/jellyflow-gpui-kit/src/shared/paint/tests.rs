@@ -529,6 +529,26 @@ fn mixed_siblings_cannot_recolor_or_narrow_the_fork() {
         assert!(painted > 0);
         assert_eq!(painted, plan.fork_trunks.len());
     }
+
+    // Invalid (zero, negative, NaN) style.width falls back to appearance.edge_stroke_width,
+    // matching Wire::resolve instead of skipping the wing or resolving zero width.
+    let appearance = CanvasAppearance::default();
+    let expected_width = appearance.edge_stroke_width * 1.12;
+    for bad_width in [0.0, -3.0, f32::NAN, f32::INFINITY] {
+        let mut painted = 0;
+        paint_fork_trunks(
+            &plan,
+            &appearance,
+            1.0,
+            |_, _| EdgeStyle::default().with_color(green).with_width(bad_width),
+            |trunks, color, width| {
+                assert_eq!(color, green);
+                assert!((width - expected_width).abs() < 1e-5, "got {width}");
+                painted += trunks.len();
+            },
+        );
+        assert_eq!(painted, plan.fork_trunks.len());
+    }
 }
 
 #[test]

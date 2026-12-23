@@ -548,7 +548,7 @@ impl CanvasEngine {
         }
     }
 
-    fn frame_hit_stamp(&self) -> super::FrameHitStamp {
+    pub(super) fn frame_hit_stamp(&self) -> super::FrameHitStamp {
         super::FrameHitStamp {
             pane: self.pane_id(),
             document: self.document,
@@ -557,6 +557,7 @@ impl CanvasEngine {
             layout_generation: self.layout_generation,
             viewport: self.view.viewport(),
             size: self.viewport_size,
+            safe_insets: self.controller.profile.camera.safe_insets.sanitized(),
             editing_node: self.editing_node(),
             presentation_active: !self.controller.is_idle()
                 && !self.controller.is_pending_edge_label(),

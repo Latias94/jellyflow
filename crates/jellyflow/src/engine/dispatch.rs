@@ -396,12 +396,18 @@ impl CanvasEngine {
             && let Some(curve) = settle
             && self.document == Some(stamp.key)
         {
+            let mut changed = false;
             for (id, from) in released {
                 if self.view.is_node_effectively_visible(id)
                     && let Some(to) = self.view.view_resting_pos(id)
                 {
+                    let had = self.layout_animator.has_node_override(id);
                     self.layout_animator.animate_drop(id, from, to, curve);
+                    changed |= had || self.layout_animator.has_node_override(id);
                 }
+            }
+            if changed {
+                self.layout_generation = self.layout_generation.wrapping_add(1);
             }
         }
         if let Some(before) = selection_before {
@@ -970,7 +976,6 @@ impl CanvasEngine {
         let layout_changed = resting_changed | self.preview_animator.advance(dt_secs);
         if layout_changed {
             self.layout_generation = self.layout_generation.wrapping_add(1);
-            self.disarm_pointer_fallback();
             if resting_changed {
                 self.view.clear_drop_labels();
             }
@@ -1409,7 +1414,10 @@ impl CanvasEngine {
             effects.redraw = true;
         }
         if self.view.focus_root() != focus {
-            self.layout_animator.clear();
+            if self.layout_animator.is_active() {
+                self.layout_animator.clear();
+                self.layout_generation = self.layout_generation.wrapping_add(1);
+            }
             self.change_editing_node(None, crate::EditEndReason::FocusRootChanged);
             let canceled = self.cancel_gesture();
             effects.redraw |= canceled.redraw;

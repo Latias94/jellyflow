@@ -1485,3 +1485,72 @@ fn immediate_sync_scene_settings_applies_on_settings_profile_reset_and_remote_sy
         store = next_store;
     }
 }
+
+#[test]
+fn r5_minimap_collapse_via_scene_settings_during_active_drag_cancels_immediately() {
+    let mut graph: Graph = Graph::new();
+    graph.add_node(
+        Node::new("a", CanvasPoint::new(120.0, 120.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default().with_host_reduce_motion(true);
+    canvas.appearance.minimap = MiniMapPlacement::BottomRight;
+
+    // Prime viewport and start an active minimap drag.
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+    let start_rect = canvas.engine.minimap_panel_rect().unwrap();
+    let drag_start = canvas.minimap_screen_rect().unwrap().center();
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.05,
+        vec![Event::PointerMoved(drag_start), button(drag_start, true)],
+    );
+    assert!(canvas.engine.is_minimap_dragging());
+
+    // 1. Visible-to-visible minimap resize during drag remains deferred by core.
+    let mut resized_scene = canvas.engine.profile().scene;
+    resized_scene.minimap_size = ViewSize::new(240.0, 150.0);
+    canvas.set_scene_settings(resized_scene);
+    assert!(canvas.engine.is_minimap_dragging());
+    assert_eq!(canvas.engine.minimap_panel_rect(), Some(start_rect));
+
+    // 2. Collapsing minimap_size to ZERO during drag cancels drag and collapses immediately.
+    let mut zero_scene = canvas.engine.profile().scene;
+    zero_scene.minimap_size = ViewSize::default();
+    canvas.set_scene_settings(zero_scene);
+    assert!(!canvas.engine.is_minimap_dragging());
+    assert_eq!(canvas.engine.minimap_panel_rect(), None);
+
+    // Release pointer, restore minimap size, and start a second minimap drag.
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.10,
+        vec![button(drag_start, false)],
+    );
+    let mut restored_scene = canvas.engine.profile().scene;
+    restored_scene.minimap_size = ViewSize::new(200.0, 120.0);
+    canvas.set_scene_settings(restored_scene);
+    step_canvas(&ctx, &mut canvas, &mut store, 0.15, vec![]);
+    let drag_start2 = canvas.minimap_screen_rect().unwrap().center();
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.20,
+        vec![Event::PointerMoved(drag_start2), button(drag_start2, true)],
+    );
+    assert!(canvas.engine.is_minimap_dragging());
+
+    // 3. Raising minimap_min_viewport above current viewport collapses and cancels immediately.
+    let mut threshold_scene = canvas.engine.profile().scene;
+    threshold_scene.minimap_min_viewport = ViewSize::new(5000.0, 5000.0);
+    canvas.set_scene_settings(threshold_scene);
+    assert!(!canvas.engine.is_minimap_dragging());
+    assert_eq!(canvas.engine.minimap_panel_rect(), None);
+}

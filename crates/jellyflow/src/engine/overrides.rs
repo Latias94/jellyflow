@@ -404,6 +404,21 @@ impl CanvasEngine {
                 .unwrap_or_default()
         };
         pos_map.extend(positions);
+        let mut cancelled = false;
+        if !animate {
+            if let Some(old) = self.view.view_layout_overrides().get(&scope_root) {
+                for &id in old.keys() {
+                    cancelled |= self.layout_animator.cancel_node(id);
+                }
+            }
+            if self.view.view_resting_pos(scope_root).is_some() {
+                for (&id, pos) in &pos_map {
+                    if pos.is_finite() {
+                        cancelled |= self.layout_animator.cancel_node(id);
+                    }
+                }
+            }
+        }
         let (pos_changes, pos_extra) = self
             .view
             .replace_resting_with_flag(Some(scope_root), pos_map);
@@ -419,11 +434,14 @@ impl CanvasEngine {
         merge_resting_changes(&mut changes, extra_changes);
         extras_changed |= extras;
         let applied = self.apply_resting_changes(changes, animate);
-        if !applied && extras_changed {
+        if !applied && (extras_changed || cancelled) {
+            if cancelled {
+                self.layout_generation = self.layout_generation.wrapping_add(1);
+            }
             self.drop_probe_dirty = true;
             self.invalidate_frame();
         }
-        let changed = applied || extras_changed;
+        let changed = applied || extras_changed || cancelled;
         self.finish_effects(CanvasEffects {
             redraw: changed,
             ..Default::default()
@@ -463,7 +481,10 @@ impl CanvasEngine {
         {
             self.cancel_gesture();
             self.clear_view_layout_overrides(None, false);
-            self.layout_animator.clear();
+            if self.layout_animator.is_active() {
+                self.layout_animator.clear();
+                self.layout_generation = self.layout_generation.wrapping_add(1);
+            }
         } else if self.layout_animator.is_active() {
             let missing: Vec<_> = self
                 .view
@@ -498,9 +519,38 @@ impl CanvasEngine {
         map: FxHashMap<NodeId, CanvasPoint>,
         animate: bool,
     ) -> bool {
+        let mut cancelled = false;
+        if !animate {
+            match root {
+                Some(r) => {
+                    if let Some(old) = self.view.view_layout_overrides().get(&r) {
+                        for &id in old.keys() {
+                            cancelled |= self.layout_animator.cancel_node(id);
+                        }
+                    }
+                    if self.view.view_resting_pos(r).is_some() {
+                        for (&id, pos) in &map {
+                            if pos.is_finite() {
+                                cancelled |= self.layout_animator.cancel_node(id);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for old in self.view.view_layout_overrides().values() {
+                        for &id in old.keys() {
+                            cancelled |= self.layout_animator.cancel_node(id);
+                        }
+                    }
+                }
+            }
+        }
         let (changes, extra_changed) = self.view.replace_resting_with_flag(root, map);
         let applied = self.apply_resting_changes(changes, animate);
-        if !applied && extra_changed {
+        if !applied && (extra_changed || cancelled) {
+            if cancelled {
+                self.layout_generation = self.layout_generation.wrapping_add(1);
+            }
             self.drop_probe_dirty = true;
             self.invalidate_frame();
             return true;
@@ -532,6 +582,7 @@ impl CanvasEngine {
         let changes = self.view.replace_all_resting(layouts);
         let applied = self.apply_resting_changes(changes, animate);
         if !applied && cancelled {
+            self.layout_generation = self.layout_generation.wrapping_add(1);
             self.drop_probe_dirty = true;
             self.invalidate_frame();
             return true;

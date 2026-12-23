@@ -218,8 +218,9 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
 }
 
 fn rounded_rect_outline(rect: Rect, radius: f32) -> Vec<Pos2> {
-    let r = if radius.is_finite() {
-        radius.clamp(0.0, rect.width().min(rect.height()) * 0.5)
+    let max_r = (rect.width().min(rect.height()) * 0.5).max(0.0);
+    let r = if radius.is_finite() && max_r.is_finite() {
+        radius.clamp(0.0, max_r)
     } else {
         0.0
     };
@@ -265,8 +266,40 @@ fn rounded_rect_outline(rect: Rect, radius: f32) -> Vec<Pos2> {
             }
         }
     }
-    if let Some(&first) = points.first() {
+    if let Some(&first) = points.first()
+        && points
+            .last()
+            .is_none_or(|prev| prev.distance_sq(first) > 1e-4)
+    {
         points.push(first);
     }
     points
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounded_rect_outline_guards_inverted_rects_nonfinite_radii_and_duplicate_closure() {
+        // Inverted rect (negative width/height) must not panic in clamp().
+        let inverted = Rect::from_min_max(pos2(40.0, 40.0), pos2(10.0, 20.0));
+        let pts = rounded_rect_outline(inverted, 8.0);
+        assert_eq!(pts.len(), 5);
+
+        // Non-finite radius or infinite rect falls back to sharp corners cleanly.
+        let normal = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(28.0, 28.0));
+        assert_eq!(rounded_rect_outline(normal, f32::NAN).len(), 5);
+        assert_eq!(rounded_rect_outline(Rect::EVERYTHING, 10.0).len(), 5);
+
+        // Circular rect (radius == half side) closes cleanly without duplicating the closing vertex.
+        let circle = rounded_rect_outline(normal, 14.0);
+        assert!(circle.len() > 8);
+        let n = circle.len();
+        assert!(
+            circle[n - 1].distance_sq(circle[n - 2]) > 1e-4,
+            "duplicate closing vertex at end of circular outline: {:?}",
+            &circle[n - 2..]
+        );
+    }
 }

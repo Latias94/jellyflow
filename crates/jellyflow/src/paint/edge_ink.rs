@@ -300,8 +300,8 @@ impl<C> EdgeInkInput<C> {
     }
 
     /// Builds an input from an active connection preview, applying valid/invalid target color
-    /// overrides, clearing `target_color` on target feedback, disabling animation when invalid,
-    /// and supplying the canonical `(6.0, 4.0)` preview default dash.
+    /// overrides, clearing `target_color` and custom marker colors on target feedback, disabling
+    /// animation when invalid, and supplying the canonical `(6.0, 4.0)` preview default dash.
     #[must_use]
     pub fn from_connection_preview(
         preview: &ConnectionPreview,
@@ -321,6 +321,9 @@ impl<C> EdgeInkInput<C> {
                 palette.invalid
             });
             style.target_color = None;
+            style.marker_color = None;
+            style.source_marker_color = None;
+            style.target_marker_color = None;
             if !valid {
                 style.animated = Some(false);
             }
@@ -541,14 +544,9 @@ pub fn resolve_edge_ink<C: Copy>(
     let lod_alpha = finite_01(input.lod_opacity, 1.0);
     let dim = input
         .emphasis_dim
-        .map(|d| finite_01(d, 0.0))
-        .unwrap_or_else(|| {
-            if input.role == EdgeVisualRole::Dimmed {
-                1.0
-            } else {
-                0.0
-            }
-        });
+        .filter(|d| d.is_finite())
+        .map(|d| d.clamp(0.0, 1.0))
+        .unwrap_or_else(|| f32::from(input.role == EdgeVisualRole::Dimmed));
     let dimmed_opacity = finite_01(input.dimmed_edge_opacity, 0.2);
     let dim_mul = (1.0 - dim) + dim * dimmed_opacity;
     let effective_alpha = style_alpha * lod_alpha * dim_mul;
@@ -853,11 +851,16 @@ mod tests {
             path: None,
             reconnecting_edge: None,
         };
+        let custom_src_marker = Rgba(0.9, 0.8, 0.1, 1.0);
+        let custom_dst_marker = Rgba(0.1, 0.8, 0.9, 1.0);
         let style = EdgeStyle::new()
             .with_gradient(Rgba(0.2, 0.2, 0.2, 1.0), Rgba(0.8, 0.8, 0.8, 1.0))
+            .with_marker_color(Rgba(0.6, 0.3, 0.9, 1.0))
+            .with_source_marker_color(custom_src_marker)
+            .with_target_marker_color(custom_dst_marker)
             .with_animated(true);
 
-        // Unattached keeps custom gradient and defaults to (6, 4) dash.
+        // Unattached keeps custom gradient, custom marker colors, and defaults to (6, 4) dash.
         let free = resolve_edge_ink(
             EdgeInkInput::from_connection_preview(&base_preview(None), style, &pal, 1.0, 2.0)
                 .with_motion(false, 1.0),
@@ -867,10 +870,12 @@ mod tests {
         )
         .unwrap();
         assert!(free.has_gradient);
+        assert_eq!(free.source_marker_color, custom_src_marker);
+        assert_eq!(free.target_marker_color, custom_dst_marker);
         assert_eq!(free.dash, Some((6.0, 4.0)));
         assert!(free.moving);
 
-        // Valid target overrides color to palette.valid and clears target_color.
+        // Valid target overrides color to palette.valid and clears target_color + marker colors.
         let valid = resolve_edge_ink(
             EdgeInkInput::from_connection_preview(
                 &base_preview(Some((
@@ -894,10 +899,12 @@ mod tests {
         .unwrap();
         assert_eq!(valid.start_color, pal.valid);
         assert_eq!(valid.end_color, pal.valid);
+        assert_eq!(valid.source_marker_color, pal.valid);
+        assert_eq!(valid.target_marker_color, pal.valid);
         assert!(!valid.has_gradient);
         assert!(valid.moving);
 
-        // Invalid target overrides color to palette.invalid, clears gradient, and stops animation.
+        // Invalid target overrides color to palette.invalid, clears gradient + marker colors, and stops animation.
         let invalid = resolve_edge_ink(
             EdgeInkInput::from_connection_preview(
                 &base_preview(Some((
@@ -916,6 +923,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(invalid.start_color, pal.invalid);
+        assert_eq!(invalid.source_marker_color, pal.invalid);
+        assert_eq!(invalid.target_marker_color, pal.invalid);
         assert!(!invalid.has_gradient);
         assert!(!invalid.moving);
         assert_eq!(invalid.phase_px, 0.0);
@@ -962,6 +971,20 @@ mod tests {
         assert_eq!(sanitized.width_px, 2.0);
         assert_eq!(sanitized.start_color.3, 1.0);
         assert_eq!(sanitized.label_knockout, None);
+
+        // Non-finite Some(emphasis_dim) falls back to role == Dimmed, matching resolve_edge_visual_spec.
+        let dimmed_nan = resolve_edge_ink(
+            EdgeInkInput::new(EdgeKind::Flow, EdgeStyle::new(), 1.0, 2.0)
+                .with_role(EdgeVisualRole::Dimmed)
+                .with_dimmed_edge_opacity(0.25)
+                .with_optical(Some(f32::NAN), Some(f32::NAN)),
+            &pal,
+            scale,
+            visible,
+        )
+        .unwrap();
+        assert!((dimmed_nan.start_color.3 - 0.25).abs() < 1e-6);
+        assert!((dimmed_nan.width_px - 2.0 * 0.9).abs() < 1e-5);
 
         // Invalid zoom returns None.
         assert!(
