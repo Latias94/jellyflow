@@ -477,3 +477,161 @@ fn invalid_opacity_and_corner_radius_keep_dimmed_minimap_strips_inside_nodes() {
         }
     }
 }
+
+#[test]
+fn minimap_paints_clamped_two_pixel_viewport_lens_on_large_zoomed_in_graph() {
+    use jellyflow::{CanvasRect, ViewSize};
+    use jellyflow_egui::{GridStyle, MiniMapStyle};
+
+    let mut graph: Graph = Graph::new();
+    graph.add_node(
+        Node::new("origin", CanvasPoint::new(0.0, 0.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    graph.add_node(
+        Node::new("far", CanvasPoint::new(100_000.0, 100_000.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default().with_appearance(
+        CanvasAppearance::default()
+            .with_grid(GridStyle::None)
+            .with_minimap(MiniMapPlacement::BottomRight)
+            .with_minimap_style(
+                MiniMapStyle::egui_defaults()
+                    .with_size(ViewSize::new(160.0, 100.0))
+                    .with_viewport_corner_radius(4.0)
+                    .with_viewport_border_width(2.0),
+            ),
+    );
+
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+    assert!(canvas.center_on(CanvasPoint::new(50_000.0, 50_000.0), 4.0, None));
+
+    let mut projected_lens = None;
+    let out = run_frame(&ctx, raw_frame(0.1, vec![]), |ui| {
+        let mut render = card;
+        let viewport = canvas.engine.viewport();
+        let visible = CanvasRect::new(
+            viewport
+                .canvas_point_at_screen(ViewPoint::new(0.0, 0.0))
+                .unwrap(),
+            CanvasSize::new(640.0 / viewport.zoom, 480.0 / viewport.zoom),
+        );
+        let mut callbacks = FlowCanvasCallbacks::new(&mut render).on_paint_minimap_overlay(
+            |_: &egui::Painter, _: &GraphStore, map: &jellyflow_egui::MiniMapPaintContext| {
+                projected_lens = Some(map.projection.canvas_rect_to_minimap(visible));
+            },
+        );
+        canvas.show(ui, &mut store, &mut callbacks);
+    });
+
+    let projected = projected_lens.expect("minimap overlay should inspect projection");
+    assert!((projected.size.width - 2.0).abs() < 1e-4, "{projected:?}");
+    assert!((projected.size.height - 2.0).abs() < 1e-4, "{projected:?}");
+
+    let panel_rect = canvas.minimap_screen_rect().expect("visible minimap");
+    let lens_fill = canvas.appearance.theme.accent.gamma_multiply(0.10);
+    let lens_stroke = canvas.appearance.theme.accent;
+    let lens = out
+        .shapes
+        .iter()
+        .find_map(|entry| match &entry.shape {
+            Shape::Rect(rect)
+                if rect.fill == lens_fill
+                    && rect.stroke.color == lens_stroke
+                    && panel_rect.contains_rect(rect.rect) =>
+            {
+                Some(rect)
+            }
+            _ => None,
+        })
+        .expect("2.0 px clamped minimap viewport lens must still be painted");
+    assert!((lens.rect.width() - 2.0).abs() < 1e-4, "{:?}", lens.rect);
+    assert!((lens.rect.height() - 2.0).abs() < 1e-4, "{:?}", lens.rect);
+    assert!(lens.stroke.width > 0.0 && lens.stroke.width <= 1.0);
+}
+
+#[test]
+fn deferred_minimap_panel_change_applies_on_drag_release_frame() {
+    use jellyflow::{ViewInsets, ViewRect, ViewSize};
+    use jellyflow_egui::MiniMapStyle;
+
+    let mut graph: Graph = Graph::new();
+    graph.add_node(
+        Node::new("near", CanvasPoint::new(40.0, 80.0), ())
+            .with_fixed_size(CanvasSize::new(120.0, 80.0)),
+    );
+    graph.add_node(
+        Node::new("far", CanvasPoint::new(1_200.0, 600.0), ())
+            .with_fixed_size(CanvasSize::new(120.0, 80.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let initial_style = MiniMapStyle::egui_defaults()
+        .with_size(ViewSize::new(160.0, 100.0))
+        .with_insets(ViewInsets::all(16.0))
+        .with_inner_padding_px(12.0);
+    let mut canvas = FlowCanvasState::default().with_appearance(
+        CanvasAppearance::default()
+            .with_minimap(MiniMapPlacement::TopLeft)
+            .with_minimap_style(initial_style),
+    );
+
+    let initial_panel = ViewRect::new(ViewPoint::new(16.0, 16.0), ViewSize::new(160.0, 100.0));
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+    assert_eq!(canvas.minimap_bounds(), Some(initial_panel));
+
+    let press_pos = pos2(60.0, 55.0);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.1,
+        vec![Event::PointerMoved(press_pos), button(press_pos, true)],
+    );
+    assert!(canvas.engine.is_minimap_dragging());
+
+    // Mutate placement and panel size mid-drag; core defers the change until release.
+    let updated_style = initial_style
+        .with_size(ViewSize::new(180.0, 120.0))
+        .with_insets(ViewInsets::all(20.0))
+        .with_inner_padding_px(4.0);
+    let updated_panel = ViewRect::new(
+        ViewPoint::new(640.0 - 20.0 - 180.0, 480.0 - 20.0 - 120.0),
+        ViewSize::new(180.0, 120.0),
+    );
+    canvas.appearance.minimap = MiniMapPlacement::BottomRight;
+    canvas.appearance.minimap_style = updated_style;
+
+    let drag_pos = pos2(120.0, 55.0);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.2,
+        vec![Event::PointerMoved(drag_pos)],
+    );
+    assert!(canvas.engine.is_minimap_dragging());
+    assert_eq!(canvas.minimap_bounds(), Some(initial_panel));
+
+    // Releasing the minimap drag must flush the deferred panel change on this same frame.
+    let release_out = run_frame(&ctx, raw_frame(0.3, vec![button(drag_pos, false)]), |ui| {
+        canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+    });
+    assert!(!canvas.engine.is_minimap_dragging());
+    assert_eq!(canvas.minimap_bounds(), Some(updated_panel));
+    assert_eq!(canvas.engine.minimap_panel_rect(), Some(updated_panel));
+    let expected_screen = Rect::from_min_size(
+        pos2(updated_panel.origin.x, updated_panel.origin.y),
+        vec2(updated_panel.size.width, updated_panel.size.height),
+    );
+    assert!(release_out.shapes.iter().any(|entry| {
+        matches!(
+            &entry.shape,
+            Shape::Rect(rect)
+                if rect.rect == expected_screen && rect.fill == canvas.appearance.theme.surface
+        )
+    }));
+}

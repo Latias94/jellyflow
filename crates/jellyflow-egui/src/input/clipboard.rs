@@ -34,9 +34,10 @@ struct PasteScope {
 pub(super) fn is_key_paste(event: &Event, engine: &CanvasEngine) -> bool {
     matches!(event, Event::Key { .. })
         && key_sample_from_event(event).and_then(|sample| {
-            engine
-                .keymap_overrides()
-                .resolve(engine.profile().bindings, sample.with_pressed(true))
+            engine.keymap_overrides().resolve(
+                engine.profile().bindings,
+                sample.with_pressed(true).with_repeat(false),
+            )
         }) == Some(KeyBinding::Shortcut(HostShortcut::Paste))
 }
 

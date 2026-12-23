@@ -130,9 +130,13 @@ impl FlowCanvasState {
             self.viewport_settle_deadline = None;
         }
         self.sync_scene_settings(projection.size());
+        let was_minimap_dragging = self.engine.is_minimap_dragging();
         let mut input =
             self.input
                 .handle(&response, projection, &mut self.engine, target, callbacks);
+        if was_minimap_dragging && !self.engine.is_minimap_dragging() {
+            self.sync_scene_settings(projection.size());
+        }
         let response = if defer_focus {
             ui.interact(rect, widget, sense)
         } else {

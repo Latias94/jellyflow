@@ -795,3 +795,73 @@ fn reduced_motion_and_highlight_resolve_dash_and_halo_independently() {
         assert!((width - if highlight { 4.6 } else { 4. }).abs() < 0.01);
     }
 }
+
+#[test]
+fn edge_label_measure_receives_live_attach_target() {
+    let ctx = egui::Context::default();
+    let (mut store, _, edge) = labeled_graph();
+    let mut canvas = attach_canvas();
+    let default_size = vec2(60.0, 20.0);
+    let attach_size = vec2(140.0, 36.0);
+
+    let mut draw = |canvas: &mut FlowCanvasState, time, events| {
+        let mut measured = [None; 2];
+        let mut rendered = [(Rect::NOTHING, false); 2];
+        run_frame(&ctx, raw_frame(time, events), |ui| {
+            let mut size = |_: &egui::Painter, _: &GraphStore, c: &EdgeLabelContext| {
+                assert_eq!(c.item.edge, edge);
+                measured[c.item.label_index] = Some(c.attach_target);
+                if c.attach_target {
+                    attach_size
+                } else {
+                    default_size
+                }
+            };
+            let mut label = |ui: &mut egui::Ui, _: &GraphStore, c: EdgeLabelContext| {
+                rendered[c.item.label_index] = (c.rect, c.attach_target);
+                ui.painter().rect_filled(c.rect, 6.0, Color32::DARK_GRAY);
+            };
+            let mut render = card;
+            let mut cb = FlowCanvasCallbacks::new(&mut render);
+            cb.edge_label = Some(ScreenOverlay::with_size_resolver(&mut size, &mut label));
+            canvas.show(ui, &mut store, &mut cb);
+        });
+        (measured, rendered)
+    };
+
+    let (measured, rendered) = draw(&mut canvas, 0.0, vec![]);
+    assert_eq!(measured, [Some(false), Some(false)]);
+    assert_eq!(rendered[0].0.size(), default_size);
+    assert_eq!(rendered[1].0.size(), default_size);
+    assert!(!rendered[0].1 && !rendered[1].1);
+
+    let slot0_center = rendered[0].0.center();
+    let slot1_center = rendered[1].0.center();
+
+    canvas.begin_external_drag(ExternalDragPayload::new("item", "Item"));
+    let (measured, rendered) = draw(
+        &mut canvas,
+        0.1,
+        vec![
+            button(slot1_center, true),
+            Event::PointerMoved(slot1_center),
+        ],
+    );
+    assert_eq!(measured, [Some(false), Some(true)]);
+    assert_eq!(rendered[0].0.size(), default_size);
+    assert_eq!(rendered[1].0.size(), attach_size);
+    assert!(!rendered[0].1 && rendered[1].1);
+
+    let (measured, rendered) = draw(&mut canvas, 0.2, vec![Event::PointerMoved(slot0_center)]);
+    assert_eq!(measured, [Some(true), Some(false)]);
+    assert_eq!(rendered[0].0.size(), attach_size);
+    assert_eq!(rendered[1].0.size(), default_size);
+    assert!(rendered[0].1 && !rendered[1].1);
+
+    canvas.cancel_external_drag();
+    let (measured, rendered) = draw(&mut canvas, 0.3, vec![]);
+    assert_eq!(measured, [Some(false), Some(false)]);
+    assert_eq!(rendered[0].0.size(), default_size);
+    assert_eq!(rendered[1].0.size(), default_size);
+    assert!(!rendered[0].1 && !rendered[1].1);
+}

@@ -115,7 +115,8 @@ impl OverlayPainter<'_> {
         pass: &mut jellyflow::paint::EdgeLabelPass,
         scratch: &mut jellyflow::paint::EdgeLabelPassScratch,
     ) -> Option<Rect> {
-        let candidates = pass.prepare_candidates(frame, source, &self.chrome, scratch);
+        let (attach_target, candidates) =
+            pass.prepare_candidates_with_attach(frame, source, &self.chrome, scratch);
         let Some(overlay) = callbacks.edge_label.as_mut() else {
             pass.finalize(scratch, hits);
             return None;
@@ -135,7 +136,7 @@ impl OverlayPainter<'_> {
             let center = projection.screen(item.screen_pos);
             let context = EdgeLabelContext {
                 item,
-                attach_target: false,
+                attach_target: attach_target == Some((item.edge, item.label_index)),
                 zoom,
                 rect: Rect::from_center_size(center, Vec2::ZERO),
                 text: text.to_owned(),

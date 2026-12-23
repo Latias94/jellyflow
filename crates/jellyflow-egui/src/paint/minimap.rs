@@ -150,9 +150,6 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
     }
     if let Some(lens) = scene.clamped_lens_rect_inset(context.projection.panel_rect, 2.0) {
         let lens = context.view_rect_to_screen(lens);
-        if lens.width() <= 2. || lens.height() <= 2. {
-            return;
-        }
         painter.rect(
             lens,
             clamp_decoration(panel.viewport_corner_radius, lens),
