@@ -1526,3 +1526,220 @@ fn indicator_buffers_avoid_hud_occluders_and_ignore_expanded_containers() {
         "indicator {shifted_rect:?} must avoid HUD occluder {hud_occluder:?}"
     );
 }
+
+#[test]
+fn minimap_clamp_decoration_rejects_nonfinite_and_caps_at_half_min_extent() {
+    use super::minimap::clamp_decoration;
+
+    let rect = ViewRect::new(ViewPoint::new(10., 20.), ViewSize::new(120., 80.));
+    assert_eq!(clamp_decoration(4.0, rect), 4.0);
+    assert_eq!(clamp_decoration(0.0, rect), 0.0);
+    assert_eq!(clamp_decoration(-3.0, rect), 0.0);
+    assert_eq!(clamp_decoration(100.0, rect), 40.0);
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(clamp_decoration(invalid, rect), 0.0);
+    }
+    let bad_rect = ViewRect::new(
+        ViewPoint::default(),
+        ViewSize::new(f32::INFINITY, f32::INFINITY),
+    );
+    assert_eq!(clamp_decoration(5.0, bad_rect), 0.0);
+}
+
+#[test]
+fn native_wire_paint_rejects_nonfinite_backoffs_and_pads_culling_for_markers() {
+    use super::Wire;
+    use super::stroke::StrokeBuffers;
+    use crate::backend::{
+        Context, IntoElement, Render, Styled as _, TestAppContext, VisualTestContext, Window,
+        canvas,
+    };
+    use jellyflow::EdgePathView;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct WireProbe {
+        results: Rc<RefCell<Vec<(&'static str, bool)>>>,
+    }
+
+    impl Render for WireProbe {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let base_wire = |style: EdgeStyle, source_marker, target_marker| Wire {
+                style,
+                bg_fill: hsla(0., 0., 0.1, 1.),
+                color: hsla(0.55, 0.8, 0.5, 1.),
+                target: None,
+                width: 2.0,
+                end_width: None,
+                halo: None,
+                dash: None,
+                phase: 0.0,
+                source_marker,
+                target_marker,
+                target_marker_backoff: 0.0,
+                hide_markers: false,
+                simplified: false,
+            };
+            let results = self.results.clone();
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let viewport = ViewportTransform::default();
+                    let mut scratch = StrokeBuffers::default();
+                    let inside = [
+                        PathCommand::MoveTo(CanvasPoint::new(10., 50.)),
+                        PathCommand::LineTo(CanvasPoint::new(190., 50.)),
+                    ];
+                    let above_line = [
+                        PathCommand::MoveTo(CanvasPoint::new(20., -8.)),
+                        PathCommand::LineTo(CanvasPoint::new(180., -8.)),
+                    ];
+                    let above_cubic = [
+                        PathCommand::MoveTo(CanvasPoint::new(20., -8.)),
+                        PathCommand::CubicTo {
+                            control1: CanvasPoint::new(70., -10.),
+                            control2: CanvasPoint::new(130., -10.),
+                            to: CanvasPoint::new(180., -8.),
+                        },
+                    ];
+
+                    let mut out = results.borrow_mut();
+                    out.clear();
+                    let mut run = |name, wire: Wire, cmds: &[PathCommand]| {
+                        let painted = wire.paint(
+                            bounds,
+                            viewport,
+                            EdgePathView {
+                                commands: cmds,
+                                label: jellyflow::EdgePathLabel {
+                                    point: CanvasPoint::default(),
+                                    offset_x: 0.0,
+                                    offset_y: 0.0,
+                                },
+                            },
+                            (&[], &[]),
+                            &mut scratch,
+                            window,
+                        );
+                        out.push((name, painted));
+                    };
+
+                    run(
+                        "finite_inside",
+                        base_wire(
+                            EdgeStyle::default(),
+                            EdgeMarkerKind::None,
+                            EdgeMarkerKind::None,
+                        ),
+                        &inside,
+                    );
+                    for (name, style) in [
+                        (
+                            "source_neg_inf",
+                            EdgeStyle::default().with_endpoint_backoff(f32::NEG_INFINITY, 0.0),
+                        ),
+                        (
+                            "target_neg_inf",
+                            EdgeStyle::default().with_endpoint_backoff(0.0, f32::NEG_INFINITY),
+                        ),
+                        (
+                            "source_pos_inf",
+                            EdgeStyle::default().with_endpoint_backoff(f32::INFINITY, 0.0),
+                        ),
+                        (
+                            "target_nan",
+                            EdgeStyle::default().with_endpoint_backoff(0.0, f32::NAN),
+                        ),
+                    ] {
+                        run(
+                            name,
+                            base_wire(style, EdgeMarkerKind::None, EdgeMarkerKind::None),
+                            &inside,
+                        );
+                    }
+
+                    // At y = -8 with stroke width 2.0, an unmarked wire is culled, while a
+                    // visible Arrow with marker_scale = 2.0 (wing 9px, length 19px) extends into
+                    // the viewport and must not be culled for either straight lines or cubics.
+                    let big_marker = EdgeStyle::default().with_marker_scale(2.0);
+                    let target_arrow =
+                        base_wire(big_marker, EdgeMarkerKind::None, EdgeMarkerKind::Arrow);
+                    let source_arrow =
+                        base_wire(big_marker, EdgeMarkerKind::Arrow, EdgeMarkerKind::None);
+                    let unmarked = base_wire(
+                        EdgeStyle::default(),
+                        EdgeMarkerKind::None,
+                        EdgeMarkerKind::None,
+                    );
+                    let line_view = EdgePathView {
+                        commands: &above_line,
+                        label: jellyflow::EdgePathLabel {
+                            point: CanvasPoint::default(),
+                            offset_x: 0.0,
+                            offset_y: 0.0,
+                        },
+                    };
+                    assert_eq!(unmarked.marker_culling_extent(viewport.zoom), 0.0);
+                    assert!(target_arrow.marker_culling_extent(viewport.zoom) >= 19.0);
+                    assert!(source_arrow.marker_culling_extent(viewport.zoom) >= 19.0);
+                    assert!(!super::stroke::edge_intersects_bounds(
+                        bounds,
+                        viewport,
+                        line_view,
+                        unmarked.width + unmarked.marker_culling_extent(viewport.zoom),
+                    ));
+                    assert!(super::stroke::edge_intersects_bounds(
+                        bounds,
+                        viewport,
+                        line_view,
+                        target_arrow.width + target_arrow.marker_culling_extent(viewport.zoom),
+                    ));
+                    assert!(super::stroke::edge_intersects_bounds(
+                        bounds,
+                        viewport,
+                        line_view,
+                        source_arrow.width + source_arrow.marker_culling_extent(viewport.zoom),
+                    ));
+                    run("above_line_no_marker", unmarked, &above_line);
+                    run(
+                        "above_cubic_no_marker",
+                        base_wire(
+                            EdgeStyle::default(),
+                            EdgeMarkerKind::None,
+                            EdgeMarkerKind::None,
+                        ),
+                        &above_cubic,
+                    );
+                    run("above_cubic_target_arrow", target_arrow, &above_cubic);
+                    run("above_cubic_source_arrow", source_arrow, &above_cubic);
+                },
+            )
+            .size_full()
+        }
+    }
+
+    let results = Rc::new(RefCell::new(Vec::<(&'static str, bool)>::new()));
+    let mut app = TestAppContext::single();
+    let window = app.open_window(size(px(200.), px(100.)), {
+        let results = results.clone();
+        move |_, _| WireProbe { results }
+    });
+    let mut ui = VisualTestContext::from_window(window.into(), &app);
+    ui.refresh().unwrap();
+
+    let observed = results.borrow();
+    assert_eq!(
+        observed.as_slice(),
+        &[
+            ("finite_inside", true),
+            ("source_neg_inf", false),
+            ("target_neg_inf", false),
+            ("source_pos_inf", false),
+            ("target_nan", false),
+            ("above_line_no_marker", false),
+            ("above_cubic_no_marker", false),
+            ("above_cubic_target_arrow", true),
+            ("above_cubic_source_arrow", true),
+        ]
+    );
+}

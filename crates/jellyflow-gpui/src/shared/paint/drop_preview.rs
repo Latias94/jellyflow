@@ -2,12 +2,12 @@ use super::{ScreenPoint, view_rect_to_window, view_to_window};
 use crate::{
     CanvasAppearance, CanvasTheme,
     backend::{
-        App, BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder, Pixels, TextAlign,
-        Window, fill, point, px, size,
+        App, BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder, Pixels, ShapedLine,
+        TextAlign, Window, fill, point, px, size,
     },
 };
 use jellyflow::{
-    DropIntent, ViewPoint, ViewSize,
+    DropIntent, ViewPoint, ViewRect, ViewSize,
     paint::{DropPreviewPrimitive as P, DropPreviewScene},
 };
 
@@ -101,6 +101,22 @@ pub(in crate::shared) fn measure_detach_pill(
     pill.is_positive_finite().then_some(pill)
 }
 
+pub(in crate::shared) fn shape_badge_caption(
+    rect: ViewRect,
+    caption: &str,
+    scale: f32,
+    color: Hsla,
+    window: &Window,
+) -> Option<(ShapedLine, f32)> {
+    if caption.is_empty() || !scale.is_finite() || scale <= 0.0 || !rect.is_positive_finite() {
+        return None;
+    }
+    let line_height = 16.0 * scale;
+    let shaped = super::debug::shape(caption.to_owned(), 11.5 * scale, color, window);
+    let padding_x = 8.0 * scale;
+    (shaped.width.as_f32() + padding_x <= rect.size.width).then_some((shaped, line_height))
+}
+
 pub(super) fn paint_drop_preview(
     origin: ScreenPoint,
     scene: &DropPreviewScene,
@@ -184,8 +200,9 @@ pub(super) fn paint_drop_preview(
                 ..
             } => {
                 let color = if active { ink } else { faded(ink, 0.55) };
+                let badge = view_rect_to_window(origin, rect);
                 window.paint_quad(PaintQuad {
-                    bounds: view_rect_to_window(origin, rect),
+                    bounds: badge,
                     corner_radii: Corners::all(px(radius)),
                     background: if active {
                         bg
@@ -201,7 +218,21 @@ pub(super) fn paint_drop_preview(
                         BorderStyle::Dashed
                     },
                 });
-                if let Some(center) = rect.center() {
+                let scale = appearance.resolved_ui_scale(window);
+                if let Some((shaped, line_height)) = shape_badge_caption(
+                    rect,
+                    appearance.drop_preview_labels.child,
+                    scale,
+                    color,
+                    window,
+                ) {
+                    let pos = badge.origin
+                        + point(
+                            px(((rect.size.width - shaped.width.as_f32()) * 0.5).max(0.0)),
+                            px(((rect.size.height - line_height) * 0.5).max(0.0)),
+                        );
+                    let _ = shaped.paint(pos, px(line_height), TextAlign::Left, None, window, cx);
+                } else if let Some(center) = rect.center() {
                     plus(view_to_window(origin, center), 5., 2., color, window);
                 }
             }

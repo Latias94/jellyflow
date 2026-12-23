@@ -16,7 +16,7 @@ use jellyflow::{
     walk_visible_stroke_runs, walk_visible_stroke_runs_with_scratch,
 };
 
-fn edge_intersects_bounds(
+pub(super) fn edge_intersects_bounds(
     bounds: Bounds<Pixels>,
     viewport: ViewportTransform,
     path: EdgePathView<'_>,
@@ -367,6 +367,22 @@ impl Wire {
             && self.target.is_none()
     }
 
+    pub(super) fn marker_culling_extent(&self, zoom: f32) -> f32 {
+        let marker_scale = self.style.marker_scale.unwrap_or(1.0);
+        let extent = |kind| {
+            let metrics = jellyflow::marker_metrics(kind, zoom, marker_scale);
+            if metrics.is_visible() {
+                metrics
+                    .wing_px
+                    .max(metrics.length_px)
+                    .max(metrics.radius_px)
+            } else {
+                0.0
+            }
+        };
+        extent(self.source_marker).max(extent(self.target_marker))
+    }
+
     pub(super) fn paint(
         &self,
         bounds: Bounds<Pixels>,
@@ -376,6 +392,9 @@ impl Wire {
         scratch: &mut StrokeBuffers,
         window: &mut Window,
     ) -> bool {
+        if !self.style.source_backoff_px.is_finite() || !self.style.target_backoff_px.is_finite() {
+            return false;
+        }
         let cap = self.cap();
         let cap_policy = StrokeCapPolicy {
             endpoint_cap: cap,
@@ -421,7 +440,9 @@ impl Wire {
                 bounds,
                 viewport,
                 path,
-                max_width + halo_total_extra_width_px(halo_width),
+                max_width
+                    + halo_total_extra_width_px(halo_width)
+                    + self.marker_culling_extent(viewport.zoom),
             ) {
                 return false;
             }

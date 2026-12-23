@@ -413,3 +413,371 @@ fn in_place_setters_preserve_camera_motion_and_parity_apis_work() {
         });
     });
 }
+
+#[test]
+fn edge_hover_action_overlay_preserves_hover_across_modifier_changes_and_prunes_on_delete() {
+    use crate::backend::{Capslock, ModifiersChangedEvent};
+    use crate::edge_hover_action_renderer;
+    use jellyflow::{CanvasPart, EdgeId, OverlayId};
+    use std::cell::Cell;
+
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("card", CanvasPoint::new(24.0, 12.0), ())
+            .with_sizing(NodeSizing::fixed(120., 64.)),
+    );
+    let b = graph.add_node(
+        Node::new("card", CanvasPoint::new(324.0, 12.0), ())
+            .with_sizing(NodeSizing::fixed(120., 64.)),
+    );
+    let edge = graph.add_edge(Edge::between_nodes(a, b).with_route(EdgeRoute::Straight));
+
+    let rendered = Rc::new(Cell::new(None::<EdgeId>));
+    let mut app = TestAppContext::single();
+    app.update(|cx| cx.set_reduce_motion(false));
+    let source = app.new(|_| GraphStore::new(graph));
+    let store_handle = source.clone();
+    let window = app.open_window(size(px(900.), px(640.)), {
+        let rendered = rendered.clone();
+        move |_, cx| {
+            FlowCanvas::new(
+                "edge-hover-overlay",
+                source,
+                node_renderer(|_, _, _, _| div().size_full()),
+                cx,
+            )
+            .with_spatial_preset()
+            .with_edge_hover_action_renderer(edge_hover_action_renderer(move |_, ctx, _, _| {
+                rendered.set(Some(ctx.edge));
+                div().size(px(32.))
+            }))
+        }
+    });
+    let canvas = window.root(&mut app).unwrap();
+    let mut ui = VisualTestContext::from_window(window.into(), &app);
+    ui.update(|window, cx| window.focus(&canvas.read(cx).focus_handle(cx), cx));
+    ui.refresh().unwrap();
+
+    // Hover the edge midpoint so the edge hover action overlay mounts.
+    let midpoint = point(px(234.0), px(44.0));
+    ui.simulate_mouse_move(midpoint, None, Modifiers::default());
+    ui.refresh().unwrap();
+    assert_eq!(
+        ui.read(|cx| canvas
+            .read(cx)
+            .buffers
+            .borrow()
+            .frame
+            .presentation
+            .hovered_edge),
+        Some(edge)
+    );
+    assert_eq!(rendered.get(), Some(edge));
+
+    // Move onto the overlay corner (off the straight edge centerline at y=44).
+    // Without stop_propagation, last_pointer updates to the button while OverlayOwner::Edge(edge)
+    // keeps hovered_edge active natively.
+    let button_corner = point(px(222.0), px(56.0));
+    ui.simulate_mouse_move(button_corner, None, Modifiers::default());
+    ui.refresh().unwrap();
+    ui.read(|cx| {
+        let c = canvas.read(cx);
+        assert_eq!(
+            c.buffers.borrow().frame.presentation.hovered_edge,
+            Some(edge)
+        );
+        assert_eq!(c.last_pointer.map(|(p, _)| p), Some(button_corner));
+        assert_eq!(
+            c.pick_detail(button_corner).map(|d| d.part),
+            Some(CanvasPart::Overlay(OverlayId::new(1)))
+        );
+    });
+
+    // Pressing and releasing a modifier while hovering the edge action button must preserve
+    // hovered_edge and keep the button mounted.
+    for modifiers in [Modifiers::alt(), Modifiers::default()] {
+        rendered.set(None);
+        ui.simulate_event(ModifiersChangedEvent {
+            modifiers,
+            capslock: Capslock::default(),
+        });
+        ui.refresh().unwrap();
+        assert_eq!(
+            ui.read(|cx| canvas
+                .read(cx)
+                .buffers
+                .borrow()
+                .frame
+                .presentation
+                .hovered_edge),
+            Some(edge)
+        );
+        assert_eq!(rendered.get(), Some(edge));
+    }
+
+    // Deleting the hovered edge prunes the edge overlay natively on the next frame.
+    rendered.set(None);
+    ui.update(|_, cx| {
+        store_handle.update(cx, |store, cx| {
+            assert!(store.disconnect(edge).is_ok());
+            cx.notify();
+        });
+    });
+    ui.refresh().unwrap();
+    assert_eq!(
+        ui.read(|cx| canvas
+            .read(cx)
+            .buffers
+            .borrow()
+            .frame
+            .presentation
+            .hovered_edge),
+        None
+    );
+    assert_eq!(rendered.get(), None);
+}
+
+#[test]
+fn badge_slot_paints_localized_child_label_when_wide_and_falls_back_to_plus_when_narrow_or_empty() {
+    use crate::DropPreviewLabels;
+    use crate::shared::paint::shape_badge_caption;
+    use jellyflow::{ChildDropZoneMode, paint::DropPreviewPrimitive};
+
+    let mut graph = Graph::new();
+    let _target = graph.add_node(card(220., 220.));
+    let (_, mut ui, canvas) = mount(graph);
+
+    let configure =
+        |ui: &mut VisualTestContext, width_px: f32, height_px: f32, child: &'static str| {
+            ui.update(|window, cx| {
+                canvas.update(cx, |c, cx| {
+                    let mut profile = jellyflow::CanvasProfile::mindmap();
+                    profile.drop.child_zone = ChildDropZoneMode::ExternalSideBadge {
+                        width_px,
+                        height_px,
+                        gap_px: 10.0,
+                    };
+                    profile.drop.external_child_zone = Some(profile.drop.child_zone);
+                    c.set_profile(profile, cx);
+                    c.set_host_reduce_motion(true, cx);
+                    c.set_appearance(
+                        crate::CanvasAppearance::default()
+                            .with_drop_preview_labels(DropPreviewLabels::new(child, "Detach")),
+                        cx,
+                    );
+                    c.update_external_drag(
+                        "topic",
+                        point(px(268.), px(252.)),
+                        Modifiers::default(),
+                        window,
+                        cx,
+                    );
+                });
+            });
+            ui.refresh().unwrap();
+        };
+
+    let inspect_badge = |ui: &mut VisualTestContext| {
+        ui.update(|window, cx| {
+            let c = canvas.read(cx);
+            let scale = c.appearance().resolved_ui_scale(window);
+            let pixel_scale = window.scale_factor();
+            let rect = c
+                .buffers
+                .borrow()
+                .drop_scene
+                .primitives
+                .iter()
+                .find_map(|p| match *p {
+                    DropPreviewPrimitive::BadgeSlot { rect, .. } => Some(rect),
+                    _ => None,
+                })
+                .expect("expected BadgeSlot primitive");
+            let shaped = shape_badge_caption(
+                rect,
+                c.appearance().drop_preview_labels.child,
+                scale,
+                c.appearance().theme.drop_attach,
+                window,
+            );
+            let origin = c.view_to_window(jellyflow::ViewPoint::default());
+            let badge_bounds =
+                crate::shared::paint::view_rect_to_window(origin, rect).scale(pixel_scale);
+            let plus_bars = window
+                .painted_quads()
+                .iter()
+                .filter(|q| {
+                    let w = q.bounds.size.width.as_f32() / pixel_scale;
+                    let h = q.bounds.size.height.as_f32() / pixel_scale;
+                    let is_plus_bar = ((w - 10.0).abs() < 0.25 && (h - 2.0).abs() < 0.25)
+                        || ((w - 2.0).abs() < 0.25 && (h - 10.0).abs() < 0.25);
+                    is_plus_bar && badge_bounds.contains(&q.bounds.center())
+                })
+                .count();
+            (shaped.is_some(), plus_bars)
+        })
+    };
+
+    // Wide badge with non-empty localized child caption paints shaped text instead of `+`.
+    configure(&mut ui, 96.0, 32.0, "+ Subtopic");
+    assert_eq!(inspect_badge(&mut ui), (true, 0));
+
+    // Empty child caption falls back to painting the two centered `+` bars.
+    configure(&mut ui, 96.0, 32.0, "");
+    assert_eq!(inspect_badge(&mut ui), (false, 2));
+
+    // Narrow badge that cannot fit the shaped caption + padding falls back to `+`.
+    configure(&mut ui, 22.0, 22.0, "+ Subtopic");
+    assert_eq!(inspect_badge(&mut ui), (false, 2));
+
+    ui.update(|window, cx| {
+        canvas.update(cx, |c, cx| {
+            c.cancel_external_drag(window, cx);
+        });
+    });
+}
+
+#[test]
+fn minimap_paint_clamps_nonfinite_and_oversized_decorations() {
+    use crate::{MiniMapPlacement, MiniMapStyle};
+
+    let mut graph = Graph::new();
+    let a = graph.add_node(card(80., 120.));
+    let b = graph.add_node(card(420., 240.));
+    graph.add_edge(Edge::between_nodes(a, b).with_route(EdgeRoute::Straight));
+    let (_, mut ui, canvas) = mount(graph);
+
+    let bad_styles = [
+        MiniMapStyle::default()
+            .with_corner_radius(f32::NAN)
+            .with_border_width(f32::INFINITY)
+            .with_node_corner_radius(f32::INFINITY)
+            .with_edge_width(f32::INFINITY)
+            .with_viewport_corner_radius(f32::INFINITY)
+            .with_viewport_border_width(f32::NAN),
+        MiniMapStyle::default()
+            .with_corner_radius(500.0)
+            .with_border_width(500.0)
+            .with_node_corner_radius(500.0)
+            .with_edge_width(500.0)
+            .with_viewport_corner_radius(500.0)
+            .with_viewport_border_width(500.0),
+    ];
+
+    for (case_idx, style) in bad_styles.into_iter().enumerate() {
+        ui.update(|_, cx| {
+            canvas.update(cx, |c, cx| {
+                c.set_minimap_placement(MiniMapPlacement::BottomRight, cx);
+                c.set_appearance(
+                    crate::CanvasAppearance::default().with_minimap_style(style),
+                    cx,
+                );
+            });
+        });
+        ui.refresh().unwrap();
+
+        ui.update(|window, cx| {
+            let c = canvas.read(cx);
+            let theme = c.appearance().theme;
+            let quads = window.painted_quads();
+            let panel_quad = quads
+                .iter()
+                .find(|q| q.background == crate::backend::solid_background(theme.minimap_bg))
+                .expect("minimap panel quad must be painted");
+            let lens_quad = quads
+                .iter()
+                .find(|q| {
+                    q.background == crate::backend::solid_background(theme.minimap_viewport_fill)
+                })
+                .expect("minimap viewport lens quad must be painted");
+
+            for quad in [panel_quad, lens_quad] {
+                let half_min = quad
+                    .bounds
+                    .size
+                    .width
+                    .as_f32()
+                    .min(quad.bounds.size.height.as_f32())
+                    * 0.5;
+                let radius = quad.corner_radii.top_left.as_f32();
+                let border = quad.border_widths.top.as_f32();
+                assert!(radius.is_finite() && radius >= 0.0 && radius <= half_min + 0.5);
+                assert!(border.is_finite() && border >= 0.0 && border <= half_min + 0.5);
+                if case_idx == 0 {
+                    assert_eq!(radius, 0.0, "non-finite radius must clamp to 0");
+                    assert_eq!(border, 0.0, "non-finite border width must clamp to 0");
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn single_pass_edge_label_measurement_highlights_attach_target() {
+    use crate::edge_label_renderer;
+    use jellyflow::{EdgeDropMode, EdgeLabel, EdgeLabelPlacement};
+    use std::cell::Cell;
+
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(80., 180.));
+    let b = graph.add_node(card(560., 180.));
+    let anchor = |x| EdgeLabelPlacement::canvas_point(CanvasPoint::new(x, 212.));
+    let edge = graph.add_edge(
+        Edge::between_nodes(a, b)
+            .with_route(EdgeRoute::Straight)
+            .with_label("first")
+            .with_label_placement(anchor(260.))
+            .with_extra_label(EdgeLabel::new("second").with_placement(anchor(440.))),
+    );
+
+    let seen_attach = Rc::new([Cell::new(false), Cell::new(false)]);
+    let mut app = TestAppContext::single();
+    app.update(|cx| cx.set_reduce_motion(false));
+    let source = app.new(|_| GraphStore::new(graph));
+    let window = app.open_window(size(px(900.), px(640.)), {
+        let seen_attach = seen_attach.clone();
+        move |_, cx| {
+            let mut profile = jellyflow::CanvasProfile::default();
+            profile.drop.set_edge_drop_mode(EdgeDropMode::Attach);
+            FlowCanvas::new(
+                "single-pass-labels",
+                source,
+                node_renderer(|_, _, _, _| div().size_full()),
+                cx,
+            )
+            .with_profile(profile)
+            .with_host_reduce_motion(true)
+            .with_edge_label_renderer(edge_label_renderer(move |_, ctx, _, _| {
+                seen_attach[ctx.item.label_index].set(ctx.attach_target);
+                div().w(px(52.)).h(px(20.))
+            }))
+        }
+    });
+    let canvas = window.root(&mut app).unwrap();
+    let mut ui = VisualTestContext::from_window(window.into(), &app);
+    ui.refresh().unwrap();
+
+    ui.update(|window, cx| {
+        canvas.update(cx, |c, cx| {
+            c.update_external_drag(
+                "payload",
+                point(px(440.), px(212.)),
+                Modifiers::default(),
+                window,
+                cx,
+            );
+        });
+    });
+    ui.refresh().unwrap();
+
+    assert!(!seen_attach[0].get());
+    assert!(seen_attach[1].get());
+    ui.read(|cx| {
+        let c = canvas.read(cx);
+        let engine = c.engine();
+        let hit_plan = engine.hit_plan().unwrap();
+        assert!(hit_plan.edge_label_bounds_at(edge, 0).is_some());
+        let slot1 = hit_plan.edge_label_bounds_at(edge, 1).unwrap();
+        assert_eq!(c.buffers.borrow().labels.attach_label_rect, Some(slot1));
+    });
+}
