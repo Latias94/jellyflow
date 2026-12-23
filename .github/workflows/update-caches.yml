@@ -2,8 +2,8 @@ name: Update CI Caches
 
 on:
   schedule:
-    # Daily refresh (Bevy-style) so rustc updates and cache TTLs stay warm.
-    - cron: '0 1 * * *'
+    # Daily off-minute refresh (Bevy-style) so rustc updates and cache TTLs stay warm.
+    - cron: '23 4 * * *'
   push:
     branches: [main]
     paths:
@@ -40,6 +40,8 @@ jobs:
     name: warm-cache (${{ matrix.slot }} / ${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
+    # Scheduled macOS arm64 warmups are best-effort against hosted pool scarcity.
+    continue-on-error: ${{ github.event_name == 'schedule' && matrix.label == 'macos' }}
     strategy:
       fail-fast: false
       max-parallel: 4

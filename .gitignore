@@ -8,5 +8,6 @@ Cargo.lock
 !/examples/egui-studio/Cargo.lock
 !/examples/gpui-minimal/Cargo.lock
 site/demo/pkg/
+site/assets/*.png
 __pycache__/
 *.pyc

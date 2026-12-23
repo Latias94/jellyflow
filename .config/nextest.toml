@@ -1,6 +1,6 @@
 # Nextest profile configuration for Jellyflow workspace.
-# Nested standalone workspaces (crates/jellyflow-gpui-kit, examples/egui-studio)
-# carry matching configs so `--manifest-path` runs inherit identical guardrails.
+# Standalone crate `crates/jellyflow-gpui-kit` carries a matching config so
+# `--manifest-path` runs without `--config-file` inherit identical guardrails.
 
 [profile.default]
 slow-timeout = { period = "30s", terminate-after = 4 }
