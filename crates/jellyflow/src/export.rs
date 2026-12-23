@@ -528,6 +528,8 @@ pub fn export_svg_with<S: GraphSource + ?Sized>(
         SvgExportOptions::default().padding
     };
     let scope = ExportScope::new(options.scope, &view);
+    // Only the crop uses the live camera. Evaluate port insets and paint at world scale.
+    view.set_viewport(ViewportTransform::default());
     let mut scene = SvgScene {
         bounds: if matches!(options.scope, SvgExportScope::AllVisible) {
             view.extra_content_bounds()
@@ -819,6 +821,7 @@ fn paint_edges<S: GraphSource + ?Sized>(
             options,
             SvgPathTag {
                 markers: [edge.source_marker, edge.target_marker],
+                target_backoff: edge.target_marker_backoff_px,
                 ..SvgPathTag::new(attribute, &id, &key)
             },
         );
@@ -858,9 +861,6 @@ impl SvgScene {
             bounds.size.width,
             bounds.size.height
         );
-        if options.include_edges {
-            marker_definitions(&mut svg, &options.stroke_color);
-        }
         if !self.definitions.is_empty() {
             svg.push_str("<defs>\n");
             svg.push_str(&self.definitions);
@@ -1304,6 +1304,7 @@ struct SvgPathTag<'a> {
     id: &'a str,
     key: &'a str,
     markers: [EdgeMarkerKind; 2],
+    target_backoff: f32,
 }
 
 impl<'a> SvgPathTag<'a> {
@@ -1313,6 +1314,7 @@ impl<'a> SvgPathTag<'a> {
             id,
             key,
             markers: [EdgeMarkerKind::None; 2],
+            target_backoff: 0.,
         }
     }
 }
@@ -1333,6 +1335,7 @@ fn paint_path(
         id,
         key,
         markers: [source, target],
+        target_backoff,
     } = tag;
     let shaft_radius = style.stroke_width * 0.5;
     let Some(shaft_bounds) = path
@@ -1343,18 +1346,12 @@ fn paint_path(
     };
     let start = path.commands.first().map(command_endpoint);
     let end = path.commands.last().map(command_endpoint);
-    let marker_bounds =
-        [(source, start, true), (target, end, false)].map(|(kind, tip, is_start)| {
-            if kind == EdgeMarkerKind::None {
-                return None;
-            }
-            let tangent = if is_start {
-                path.source_tangent().map(|tangent| tangent.scale(-1.0))
-            } else {
-                path.target_tangent()
-            };
-            marker_paint_bounds(tip?, tangent, style.stroke_width)
-        });
+    let ink = world_ink(path, [source, target], style.stroke_width, target_backoff);
+    let marker_bounds = ink.markers.map(|shape| {
+        shape?
+            .cull_bounds
+            .to_canvas_rect(ViewportTransform::default())
+    });
     if !scope.intersects(shaft_bounds)
         && !marker_bounds
             .iter()
@@ -1400,19 +1397,14 @@ fn paint_path(
     } else {
         xml(&style.stroke_color)
     };
-    write!(output, "<path {attribute}=\"{id}\" d=\"{}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{}\" opacity=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"",
-        path_data(&path.commands), style.stroke_width, style.opacity).unwrap();
-    if let Some(array) = &style.dash_array {
-        write!(
-            output,
-            " stroke-dasharray=\"{}\" stroke-dashoffset=\"{}\"",
-            xml(array),
-            style.dash_offset
-        )
-        .unwrap();
-    }
+    // Compose once so overlapping marker and shaft ink share opacity and label cuts.
+    write!(
+        output,
+        "<g id=\"jf-{key}-ink\" opacity=\"{}\"",
+        style.opacity
+    )
+    .unwrap();
     if needs_mask {
-        // Mask the original path so its cubic geometry, dash phase, and endpoint markers survive.
         writeln!(definitions, "<mask id=\"jf-{key}-labels\" maskUnits=\"userSpaceOnUse\" maskContentUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" style=\"mask-type:luminance\">",
             paint_bounds.left(), paint_bounds.top(), paint_bounds.size.width,
             paint_bounds.size.height).unwrap();
@@ -1423,40 +1415,73 @@ fn paint_path(
         definitions.push_str("</mask>\n");
         write!(output, " mask=\"url(#jf-{key}-labels)\"").unwrap();
     }
-    for (endpoint, marker) in [("start", source), ("end", target)] {
-        if let Some(name) = marker_name(marker) {
-            let color = if endpoint == "end" {
-                style
-                    .gradient_end_color
-                    .as_deref()
-                    .unwrap_or(&style.stroke_color)
-            } else {
-                &style.stroke_color
-            };
-            if color == options.stroke_color {
-                write!(output, " marker-{endpoint}=\"url(#jf-{name})\"").unwrap();
-            } else {
-                let prefix = format!("jf-{key}-{endpoint}");
-                marker_definition(definitions, &prefix, marker, color);
-                write!(output, " marker-{endpoint}=\"url(#{prefix}-{name})\"").unwrap();
-            }
+    output.push_str(">\n");
+    let transparent_open = options.background.is_none()
+        && ink
+            .markers
+            .iter()
+            .flatten()
+            .any(|s| s.fill_mode == crate::MarkerFillMode::BackgroundMask);
+    if transparent_open {
+        writeln!(definitions, "<mask id=\"jf-{key}-open\" maskUnits=\"userSpaceOnUse\" maskContentUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" style=\"mask-type:luminance\">",paint_bounds.left(),paint_bounds.top(),paint_bounds.size.width,paint_bounds.size.height).unwrap();
+        rect_element(definitions, paint_bounds, "white", None, 0);
+        for shape in ink
+            .markers
+            .iter()
+            .flatten()
+            .filter(|m| m.fill_mode == crate::MarkerFillMode::BackgroundMask)
+        {
+            definitions.push_str("<g fill=\"black\">");
+            marker_geometry(definitions, shape);
+            definitions.push_str("</g>\n");
         }
+        definitions.push_str("</mask>\n");
+    }
+    write!(output, "<path {attribute}=\"{id}\" d=\"{}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"",
+        ink.shaft, style.stroke_width).unwrap();
+    if let Some(array) = &style.dash_array {
+        write!(
+            output,
+            " stroke-dasharray=\"{}\" stroke-dashoffset=\"{}\"",
+            xml(array),
+            style.dash_offset + ink.trim as f32
+        )
+        .unwrap();
+    }
+    if transparent_open {
+        write!(output, " mask=\"url(#jf-{key}-open)\"").unwrap();
     }
     output.push_str("/>\n");
-}
-
-fn marker_paint_bounds(
-    tip: CanvasPoint,
-    tangent: Option<CanvasPoint>,
-    width: f32,
-) -> Option<CanvasRect> {
-    let Some(tangent) = tangent else {
-        return CanvasRect::from_points(tip, tip)?.expand(width * 10.5);
-    };
-    // The square marker viewBox is centered at (-4, 0) and uses stroke-width units.
-    let center = tip - tangent.scale(4.0 * width);
-    let radius = 5.0 * width * (tangent.x.abs() + tangent.y.abs());
-    CanvasRect::from_points(center, center)?.expand(radius)
+    for ((end, kind, color), shape) in [
+        ("start", source, style.stroke_color.as_ref()),
+        (
+            "end",
+            target,
+            style
+                .gradient_end_color
+                .as_deref()
+                .unwrap_or(&style.stroke_color),
+        ),
+    ]
+    .into_iter()
+    .zip(ink.markers)
+    {
+        if let (Some(name), Some(shape)) = (marker_name(kind), shape) {
+            let color = xml(color);
+            let (stroke, fill) = match shape.fill_mode {
+                crate::MarkerFillMode::Fill => ("none", color.clone()),
+                crate::MarkerFillMode::Stroke => (color.as_str(), "none".into()),
+                crate::MarkerFillMode::BackgroundMask => (
+                    color.as_str(),
+                    xml(options.background.as_deref().unwrap_or("none")),
+                ),
+            };
+            write!(output,"<g data-marker-{end}=\"{name}\" stroke=\"{stroke}\" fill=\"{fill}\" stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">",shape.stroke_width_px).unwrap();
+            marker_geometry(output, &shape);
+            output.push_str("</g>\n");
+        }
+    }
+    output.push_str("</g>\n");
 }
 
 fn cuts_labels(path: &FlattenedEdgePath, shaft_radius: f32, knockouts: &[CanvasRect]) -> bool {
@@ -1500,39 +1525,178 @@ fn marker_name(marker: EdgeMarkerKind) -> Option<&'static str> {
     }
 }
 
-fn marker_definitions(output: &mut String, color: &str) {
-    output.push_str("<defs>\n");
-    for marker in [
-        EdgeMarkerKind::Arrow,
-        EdgeMarkerKind::ArrowClosed,
-        EdgeMarkerKind::Circle,
-        EdgeMarkerKind::CircleOpen,
-        EdgeMarkerKind::Diamond,
-        EdgeMarkerKind::DiamondOpen,
-        EdgeMarkerKind::Bar,
-        EdgeMarkerKind::CrowFoot,
-    ] {
-        marker_definition(output, "jf", marker, color);
+// Emit in the same user coordinate system as the shaft. SVG marker orientation
+// would follow the *trimmed* endpoint rather than the original marker chord.
+fn marker_geometry(output: &mut String, shape: &crate::MarkerShape) {
+    use crate::MarkerGeometry::*;
+    let mut line = |points: &[ViewPoint], closed: bool| {
+        output.push_str("<path d=\"");
+        for (i, p) in points.iter().enumerate() {
+            write!(output, "{}{} {}", if i == 0 { 'M' } else { 'L' }, p.x, p.y).unwrap();
+        }
+        if closed {
+            output.push('Z');
+        }
+        output.push_str("\"/>");
+    };
+    match &shape.geometry {
+        Bar(p) => line(p, false),
+        Arrow(p) => line(p, false),
+        Triangle(p) => line(p, true),
+        Diamond(p) => line(p, true),
+        CrowFoot(tines) => {
+            for tine in tines {
+                line(tine, false)
+            }
+        }
+        Circle {
+            center,
+            outer_radius_px,
+            stroke_radius_px,
+        } => {
+            let r = if shape.fill_mode == crate::MarkerFillMode::Fill {
+                outer_radius_px
+            } else {
+                stroke_radius_px
+            };
+            write!(
+                output,
+                "<circle cx=\"{}\" cy=\"{}\" r=\"{r}\"/>",
+                center.x, center.y
+            )
+            .unwrap();
+        }
     }
-    output.push_str("</defs>\n");
+}
+struct WorldInk {
+    shaft: String,
+    trim: f64,
+    markers: [Option<crate::MarkerShape>; 2],
 }
 
-fn marker_definition(output: &mut String, prefix: &str, marker: EdgeMarkerKind, color: &str) {
-    let Some(name) = marker_name(marker) else {
-        return;
+fn world_ink(
+    path: &EdgePath,
+    kinds: [EdgeMarkerKind; 2],
+    width: f32,
+    target_backoff: f32,
+) -> WorldInk {
+    let plain = || WorldInk {
+        shaft: path_data(&path.commands),
+        trim: 0.,
+        markers: [None; 2],
     };
-    let (shape, filled) = match marker {
-        EdgeMarkerKind::None => return,
-        EdgeMarkerKind::Arrow => ("<path d=\"M-7 -4L0 0L-7 4\"/>", false),
-        EdgeMarkerKind::ArrowClosed => ("<path d=\"M-7 -4L0 0L-7 4Z\"/>", true),
-        EdgeMarkerKind::Circle => ("<circle cx=\"-3\" r=\"3\"/>", true),
-        EdgeMarkerKind::CircleOpen => ("<circle cx=\"-3\" r=\"3\"/>", false),
-        EdgeMarkerKind::Diamond => ("<path d=\"M0 0L-4 -3L-8 0L-4 3Z\"/>", true),
-        EdgeMarkerKind::DiamondOpen => ("<path d=\"M0 0L-4 -3L-8 0L-4 3Z\"/>", false),
-        EdgeMarkerKind::Bar => ("<path d=\"M0 -4L0 4\"/>", false),
-        EdgeMarkerKind::CrowFoot => ("<path d=\"M0 -4L-8 0L0 4M-8 0H0\"/>", false),
+    if kinds == [EdgeMarkerKind::None; 2] {
+        return plain();
+    }
+    let identity = ViewportTransform::default();
+    let mut scratch = crate::StrokeWalkScratch::default();
+    let Some(poly_len) =
+        crate::flatten_edge_path_to_screen_into(&path.commands, identity, 0.1, &mut scratch)
+    else {
+        return plain();
     };
-    let color = xml(color);
-    writeln!(output, "<marker id=\"{prefix}-{name}\" viewBox=\"-9 -5 10 10\" refX=\"0\" refY=\"0\" markerWidth=\"10\" markerHeight=\"10\" orient=\"auto-start-reverse\" markerUnits=\"strokeWidth\"><g stroke=\"{color}\" fill=\"{}\">{shape}</g></marker>",
-        if filled { &color } else { "none" }).unwrap();
+    let pieces: Vec<_> = path
+        .commands
+        .windows(2)
+        .filter_map(|pair| {
+            let a = command_endpoint(&pair[0]);
+            let b = command_endpoint(&pair[1]);
+            if matches!(pair[1], PathCommand::MoveTo(_)) {
+                return None;
+            }
+            let cubic = crate::ScreenCubic::project(identity, &[PathCommand::MoveTo(a), pair[1]])
+                .and_then(crate::ScreenCubic::measure);
+            let length = cubic.map_or_else(
+                || (f64::from(b.x) - f64::from(a.x)).hypot(f64::from(b.y) - f64::from(a.y)),
+                |c| c.length(),
+            );
+            (length > 0.).then_some((a, b, cubic, length))
+        })
+        .collect();
+    let total = pieces.iter().map(|p| p.3).sum();
+    let Some(interval) = crate::resolve_edge_stroke_interval_with_cap(
+        total,
+        0.,
+        0.,
+        1.,
+        1.,
+        kinds[0],
+        kinds[1],
+        width,
+        width,
+        crate::StrokeCap::Round,
+        target_backoff,
+    ) else {
+        return plain();
+    };
+    let markers = [(kinds[0], true), (kinds[1], false)].map(|(kind, source)| {
+        let pose = if let [(_, _, Some(curve), _)] = pieces.as_slice() {
+            curve.marker_pose(&interval, source)?
+        } else {
+            let (tip, metrics, tangent) = if source {
+                (0., interval.source_metrics, path.source_tangent())
+            } else {
+                (
+                    (poly_len - (total - interval.target_tip_px)).max(0.),
+                    interval.target_metrics,
+                    (target_backoff == 0.)
+                        .then(|| path.target_tangent())
+                        .flatten(),
+                )
+            };
+            crate::sample_polyline_marker_pose_with_tangent(
+                &scratch.screen_segments,
+                0.,
+                poly_len,
+                tip,
+                source,
+                metrics,
+                tangent.map(|p| ViewPoint::new(p.x, p.y)),
+            )?
+        };
+        crate::resolve_marker_shape(kind, pose, width, Default::default())
+    });
+    let mut shaft = String::new();
+    let mut base = 0.;
+    let mut previous = None;
+    for (a, b, cubic, length) in pieces {
+        let start = (interval.shaft.start - base).max(0.);
+        let end = (interval.shaft.end - base).min(length);
+        base += length;
+        if start >= end {
+            continue;
+        }
+        let at = |d: f64| {
+            let t = d / length;
+            let lerp = |x: f32, y: f32| (f64::from(x) * (1. - t) + f64::from(y) * t) as f32;
+            ViewPoint::new(lerp(a.x, b.x), lerp(a.y, b.y))
+        };
+        let (from, to, controls) = if let Some(curve) = cubic {
+            let Some(crate::ScreenCubic([from, c1, c2, to])) = curve.trim(start..end) else {
+                continue;
+            };
+            (from, to, Some((c1, c2)))
+        } else {
+            (at(start), at(end), None)
+        };
+        if previous != Some(from) {
+            write!(shaft, "M{} {}", from.x, from.y).unwrap();
+        }
+        if let Some((c1, c2)) = controls {
+            write!(
+                shaft,
+                "C{} {} {} {} {} {}",
+                c1.x, c1.y, c2.x, c2.y, to.x, to.y
+            )
+            .unwrap();
+        } else {
+            write!(shaft, "L{} {}", to.x, to.y).unwrap();
+        }
+        previous = Some(to);
+    }
+    WorldInk {
+        shaft,
+        trim: interval.shaft.start,
+        markers,
+    }
 }

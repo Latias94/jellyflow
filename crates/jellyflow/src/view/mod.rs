@@ -1402,4 +1402,6 @@ struct LiveGeometryScratch {
     wings: Vec<NodeId>,
     visited: rustc_hash::FxHashSet<NodeId>,
     hull_rects: Vec<CanvasRect>,
+    hull: crate::HullScratch,
+    recycled_hulls: Vec<crate::RoundedHull>,
 }

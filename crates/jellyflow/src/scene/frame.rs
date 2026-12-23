@@ -266,6 +266,9 @@ pub struct FramePlan {
 }
 
 impl FramePlan {
+    pub(crate) fn handle_radius(&self) -> f32 {
+        self.hit_plan.geometry.handle_radius
+    }
     pub fn label_obstacles(&self) -> impl Iterator<Item = ViewRect> + '_ {
         self.foreground_nodes
             .iter()

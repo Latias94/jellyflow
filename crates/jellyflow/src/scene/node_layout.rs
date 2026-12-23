@@ -13,6 +13,8 @@ use super::{
 pub(super) struct NodeScratch {
     ids: Vec<NodeId>,
     seen: FxHashSet<NodeId>,
+    overrides: crate::view::LiveNodeRects,
+    hulls: crate::view::FrameHulls,
 }
 impl CanvasView {
     /// Plans node mounting and element-level chrome from the latest known geometry.
@@ -83,7 +85,12 @@ impl CanvasView {
         plan.viewport_size = options.viewport_size;
         plan.lod = lod;
         plan.overview_mode = overview_mode;
-        let NodeScratch { ids, seen } = scratch;
+        let NodeScratch {
+            ids,
+            seen,
+            overrides,
+            hulls,
+        } = scratch;
         ids.clear();
         seen.clear();
         if let Some(bounds) = view_rect.to_canvas_rect(viewport) {
@@ -95,8 +102,13 @@ impl CanvasView {
             let visible_count = ids.len();
             if self.has_container_hulls() {
                 seen.extend(ids.iter().copied());
-                let hulls = self.frame_hulls(&self.live_node_overrides(presentation));
-                self.visit_hull_candidates(expanded, Some(&hulls), |id| {
+                overrides.clear();
+                overrides.extend(
+                    visual_node_ids(presentation)
+                        .map(|id| (id, self.effective_node_rect(id, presentation))),
+                );
+                self.frame_hulls_into(overrides, hulls);
+                self.visit_hull_candidates(expanded, Some(hulls), |id| {
                     if seen.insert(id) {
                         ids.push(id)
                     }

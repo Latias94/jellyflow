@@ -35,14 +35,24 @@ pub fn flatten_edge_path_to_screen_into(
     }
     let options = EdgeFlattenOptions::new(tol_px).for_zoom(viewport.zoom)?;
     flatten_commands_into(commands, options, flatten_segments).ok()?;
+    project_segments(flatten_segments, viewport, screen_segments).or_else(|| {
+        flatten_segments.clear();
+        None
+    })
+}
+
+fn project_segments(
+    segments: &[EdgePathSegment],
+    viewport: ViewportTransform,
+    screen_segments: &mut Vec<Segment>,
+) -> Option<f64> {
     let mut total = 0.;
-    for s in flatten_segments.iter() {
+    for s in segments {
         let (Some(a), Some(b)) = (
             viewport.screen_point_for_canvas(s.from),
             viewport.screen_point_for_canvas(s.to),
         ) else {
             screen_segments.clear();
-            flatten_segments.clear();
             return None;
         };
         let len = (f64::from(a.x) - f64::from(b.x)).hypot(f64::from(a.y) - f64::from(b.y));
@@ -52,6 +62,28 @@ pub fn flatten_edge_path_to_screen_into(
         }
     }
     Some(total)
+}
+
+impl crate::FramePlan {
+    /// Project the already refined paint polyline and resolve crossing cuts in original
+    /// arc coordinates. A stale item clears both outputs. No second subdivision is needed.
+    pub fn project_edge_stroke_into(
+        &self,
+        item: &crate::EdgePaintItem,
+        scratch: &mut StrokeWalkScratch,
+    ) -> Option<f64> {
+        scratch.screen_segments.clear();
+        scratch.flatten_segments.clear();
+        scratch.gaps.clear();
+        let segments = self.edge_plan.paint_span(item)?;
+        let total = project_segments(segments, self.viewport, &mut scratch.screen_segments)?;
+        crate::resolve_crossing_arc_gaps_into(
+            total,
+            self.edge_plan.crossing_gaps(item),
+            &mut scratch.gaps,
+        );
+        Some(total)
+    }
 }
 
 /// Test undashed visible ink, including trims, knockouts and sorted disjoint gaps.

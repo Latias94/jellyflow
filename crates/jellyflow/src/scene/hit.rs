@@ -243,7 +243,7 @@ pub(crate) struct HitGeometry {
     dragging_nodes: FxHashSet<NodeId>,
     edge_overrides: LiveEdgeRoutes,
     structural: crate::view::LiveStructuralRoutes,
-    handle_radius: f32,
+    pub(super) handle_radius: f32,
     port_radius: f32,
     edge_radius: f32,
     min_node_hit_size_px: Option<f32>,

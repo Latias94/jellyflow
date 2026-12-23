@@ -78,7 +78,7 @@ pub(super) fn clamp_drag_delta_to_extents<S: GraphSource + ?Sized>(
     view: &CanvasView,
     origins: &[(NodeId, CanvasPoint)],
     moving: &FxHashSet<NodeId>,
-    containers: &BTreeMap<NodeId, Option<NodeId>>,
+    containers: &crate::FxHashMap<NodeId, Option<NodeId>>,
     delta: CanvasPoint,
 ) -> Option<CanvasPoint> {
     let mut x = AxisLimits::unbounded();

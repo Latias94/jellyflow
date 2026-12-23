@@ -458,9 +458,12 @@ fn finish_drag<S: GraphSource + ?Sized>(
             changes.extend(shifted_bent_edge_changes(source, &translated, delta));
         }
     }
+    // Retain the deterministic commit order independently of the gesture scratch map.
+    let mut assignments: Vec<_> = container_overrides.iter().collect();
+    assignments.sort_unstable_by_key(|&(&node, _)| node);
     changes.extend(
-        container_overrides
-            .iter()
+        assignments
+            .into_iter()
             .map(|(&node, &container)| GraphChange::SetContainer { node, container }),
     );
     changes.extend(expanded_container_changes(source, view, &fitted_containers));

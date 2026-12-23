@@ -123,7 +123,7 @@ fn chord_error(p: CanvasPoint, a: CanvasPoint, b: CanvasPoint) -> f32 {
 }
 
 // Return false on budget exhaustion so queries can request the router's sparse
-// refinement table. Paint retains the bounded polyline at the recursion limit.
+// refinement table.
 fn cubic(
     [a, b, c, d]: [CanvasPoint; 4],
     error: f32,
@@ -156,7 +156,7 @@ fn cubic(
     ) && ok
 }
 
-pub(crate) fn append_polyline(
+fn append_polyline(
     commands: &[PathCommand],
     options: crate::EdgeFlattenOptions,
     out: &mut Vec<EdgePathSegment>,

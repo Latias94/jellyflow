@@ -4,7 +4,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{CanvasView, LiveNodeRects};
 use crate::{
-    CanvasRect, HierarchicalSpatialIndex, HullOptions, NodeId, RoundedHull, compute_rounded_hull,
+    CanvasRect, HierarchicalSpatialIndex, HullOptions, NodeId, RoundedHull,
+    compute_rounded_hull_with_scratch,
 };
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -119,7 +120,16 @@ impl CanvasView {
                     .copied()
                     .unwrap_or(Some(node.rect))
             }));
-            compute_rounded_hull(rects, options.padding, options.corner_radius)
+            if scratch.hull.hull.is_none() {
+                scratch.hull.hull = scratch.recycled_hulls.pop();
+            }
+            compute_rounded_hull_with_scratch(
+                rects,
+                options.padding,
+                options.corner_radius,
+                &mut scratch.hull,
+            )?;
+            scratch.hull.hull.take()
         })
     }
 
@@ -151,7 +161,13 @@ impl CanvasView {
     }
     pub(crate) fn frame_hulls_into(&self, nodes: &LiveNodeRects, hulls: &mut FrameHulls) {
         hulls.resting = Some(self.hulls.resting.clone());
-        hulls.moving.clear();
+        if !hulls.moving.is_empty() {
+            self.live_scratch.with(|scratch| {
+                scratch
+                    .recycled_hulls
+                    .extend(hulls.moving.drain().filter_map(|(_, hull)| hull));
+            });
+        }
         if !self.hulls.options.is_empty() {
             for member in nodes.keys() {
                 if let Some(owner) = self.nodes.get(member).and_then(|node| node.container)

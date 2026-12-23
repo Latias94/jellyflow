@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use rustc_hash::FxHashSet;
 
 use crate::geometry::CanvasPoint;
@@ -205,7 +203,7 @@ impl CanvasController {
                     return self.idle_output();
                 }
                 let moving: FxHashSet<_> = moving_ids.into_iter().collect();
-                let containers = BTreeMap::new();
+                let containers = crate::FxHashMap::default();
                 let Some(delta) = clamp_drag_delta_to_extents(
                     source,
                     view,

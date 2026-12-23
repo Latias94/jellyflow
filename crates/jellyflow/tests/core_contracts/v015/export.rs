@@ -50,8 +50,8 @@ fn svg_export_is_deterministic_escaped_and_uses_exact_rounded_paths_and_labels()
     assert!(svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox="));
     assert!(svg.contains("&lt;") && svg.contains("&amp;") && svg.contains("&quot;"));
     assert!(svg.contains("font-family=\"Test &amp; Font\""));
-    assert!(svg.contains("marker-start=\"url(#jf-circle-open)\""));
-    assert!(svg.contains("marker-end=\"url(#jf-arrow-closed)\""));
+    assert!(svg.contains("data-marker-start=\"circle-open\""));
+    assert!(svg.contains("data-marker-end=\"arrow-closed\""));
     assert!(svg.contains("<tspan x=\"360\" y=\"230\">"));
     assert!(svg.contains("second &gt; label"));
     let path = &view.resolve_edge_route(&store, edge).unwrap().path;
@@ -74,7 +74,10 @@ fn svg_export_is_deterministic_escaped_and_uses_exact_rounded_paths_and_labels()
         .unwrap();
     }
     assert!(data.contains('C'));
-    assert!(svg.contains(&format!("d=\"{data}\"")));
+    // Endpoint trimming must leave the interior rounded bends exact.
+    let bends = &data[data.find('C').unwrap()..data.rfind('L').unwrap()];
+    assert!(svg.contains(bends));
+    assert!(svg.contains("data-marker-start=\"circle-open\" stroke=\"#334155\" fill=\"#ffffff\""));
     assert_eq!(
         svg,
         export_svg_with_callbacks(

@@ -1,0 +1,403 @@
+//! Pane-local chrome. Paint the backdrop wash beneath wires, then draw the remaining
+//! layers above cards. Hosts can request layers independently to insert the drop preview
+//! after guides (GPUI) or before group bounds (egui).
+use super::{CanvasChromeStyle, expanded};
+use crate::{AlignmentAxis, CanvasPoint, FramePlan, HitTarget, NodeId, ViewPoint, ViewRect};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum OverlayLayer {
+    BackdropWash,
+    ForegroundWash,
+    NodeRings,
+    Guides,
+    Marquee,
+    Lasso,
+    Knife,
+    GroupResize,
+    Handles,
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum OverlayPrimitive {
+    Wash {
+        node: NodeId,
+        rect: ViewRect,
+        opacity: f32,
+    },
+    Ring {
+        node: NodeId,
+        rect: ViewRect,
+        width: f32,
+        opacity: f32,
+        focus: bool,
+        background: bool,
+    },
+    Line {
+        start: ViewPoint,
+        end: ViewPoint,
+        width: f32,
+    },
+    Marquee {
+        rect: ViewRect,
+        radius: f32,
+        width: f32,
+    },
+    /// Slice into the scene's flat point buffer.
+    Polyline {
+        start: usize,
+        len: usize,
+        closed: bool,
+    },
+    KnifeTip {
+        center: ViewPoint,
+        radius: f32,
+    },
+    DashedRect {
+        rect: ViewRect,
+        opacity: f32,
+        dash: (f32, f32),
+    },
+    Handle {
+        target: HitTarget,
+        center: ViewPoint,
+        radius: f32,
+        corner_radius: f32,
+        width: f32,
+        hot: bool,
+        filled: bool,
+        opacity: f32,
+    },
+    Halo {
+        center: ViewPoint,
+        radius: f32,
+        opacity: f32,
+        target: HitTarget,
+    },
+    Plus {
+        center: ViewPoint,
+        arm: f32,
+        opacity: f32,
+        hot: bool,
+    },
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InteractionOverlayScene {
+    pub primitives: Vec<(OverlayLayer, OverlayPrimitive)>,
+    pub points: Vec<ViewPoint>,
+}
+impl InteractionOverlayScene {
+    pub fn layer(&self, layer: OverlayLayer) -> impl Iterator<Item = &OverlayPrimitive> {
+        let start = self.primitives.partition_point(|(l, _)| *l < layer);
+        self.primitives[start..]
+            .iter()
+            .take_while(move |(l, _)| *l == layer)
+            .map(|(_, p)| p)
+    }
+}
+
+pub fn build_interaction_overlay_primitives(
+    frame: &FramePlan,
+    chrome: &CanvasChromeStyle,
+    out: &mut InteractionOverlayScene,
+) {
+    use OverlayLayer as L;
+    use OverlayPrimitive::*;
+    let p = &frame.presentation;
+    let v = &mut out.primitives;
+    v.clear();
+    out.points.clear();
+    let owner = frame
+        .connect_handles()
+        .first()
+        .or(frame.active_connect_handle.as_ref())
+        .map(|h| h.node);
+    let mut progress = 0.;
+    for (nodes, layer) in [
+        (&frame.backdrop_nodes, L::BackdropWash),
+        (&frame.foreground_nodes, L::ForegroundWash),
+    ] {
+        for n in nodes {
+            if owner == Some(n.id) {
+                progress = n.hover_handle_progress;
+            }
+            if n.emphasis_dim > 0. {
+                v.push((
+                    layer,
+                    Wash {
+                        node: n.id,
+                        rect: n.screen_rect(),
+                        opacity: chrome.emphasis_wash_opacity * n.emphasis_dim,
+                    },
+                ));
+            }
+        }
+    }
+    for n in frame.backdrop_nodes.iter().chain(&frame.foreground_nodes) {
+        let node = n.id;
+        let rect = n.screen_rect();
+        let lift = n.drag_elevation;
+        let opacity = (chrome.hover_ring_opacity * n.hover_progress
+            + chrome.lift_ring_opacity * lift)
+            * (1. - n.emphasis_dim);
+        if opacity > 0.
+            && !(chrome.focus_replaces_hover && frame.keyboard_focus_visible && n.selected)
+        {
+            v.push((
+                L::NodeRings,
+                Ring {
+                    node,
+                    rect: expanded(rect, 1. + 2. * lift),
+                    width: 1. + lift,
+                    opacity,
+                    focus: false,
+                    background: false,
+                },
+            ));
+        }
+        if frame.keyboard_focus_visible && n.selected {
+            for ((pad, width), background) in chrome.focus_rings.into_iter().zip([true, false]) {
+                v.push((
+                    L::NodeRings,
+                    Ring {
+                        node,
+                        rect: expanded(rect, pad),
+                        width,
+                        opacity: 1.,
+                        focus: true,
+                        background,
+                    },
+                ));
+            }
+        }
+    }
+    let project = |point| frame.viewport.screen_point_for_canvas(point);
+    let mut line = |start, end| {
+        v.push((
+            L::Guides,
+            Line {
+                start,
+                end,
+                width: 1.,
+            },
+        ))
+    };
+    for g in &p.alignment_guides {
+        if let Some(q) = project(CanvasPoint::new(g.coordinate, g.coordinate)) {
+            match g.axis {
+                AlignmentAxis::Horizontal => line(
+                    ViewPoint::new(0., q.y),
+                    ViewPoint::new(frame.viewport_size.width, q.y),
+                ),
+                AlignmentAxis::Vertical => line(
+                    ViewPoint::new(q.x, 0.),
+                    ViewPoint::new(q.x, frame.viewport_size.height),
+                ),
+            }
+        }
+    }
+    for g in &p.spacing_guides {
+        let (dx, dy) = match g.axis {
+            AlignmentAxis::Horizontal => (0., 3.),
+            AlignmentAxis::Vertical => (3., 0.),
+        };
+        for (a, b) in [g.span_a, g.span_b] {
+            if let (Some(a), Some(b)) = (project(a), project(b)) {
+                line(a, b);
+                for q in [a, b] {
+                    line(
+                        ViewPoint::new(q.x - dx, q.y - dy),
+                        ViewPoint::new(q.x + dx, q.y + dy),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(rect) = p.marquee_rect.and_then(|r| r.to_view_rect(frame.viewport)) {
+        v.push((
+            L::Marquee,
+            Marquee {
+                rect,
+                radius: chrome.marquee_corner_radius,
+                width: chrome.marquee_border_width,
+            },
+        ));
+    }
+    for (layer, points) in [(L::Lasso, &p.lasso_polygon), (L::Knife, &p.cut_polyline)] {
+        let start = out.points.len();
+        out.points
+            .extend(points.iter().copied().filter_map(project));
+        let len = out.points.len() - start;
+        if len >= 2 {
+            v.push((
+                layer,
+                Polyline {
+                    start,
+                    len,
+                    closed: layer == L::Lasso && len >= 3,
+                },
+            ));
+            if layer == L::Knife {
+                v.push((
+                    layer,
+                    KnifeTip {
+                        center: out.points[start + len - 1],
+                        radius: 4.,
+                    },
+                ));
+            }
+        }
+    }
+    if let Some(rect) = frame.group_resize_bounds {
+        v.push((
+            L::GroupResize,
+            DashedRect {
+                rect,
+                opacity: if p.group_resize.is_some() {
+                    0.9
+                } else {
+                    chrome.group_rest_opacity
+                },
+                dash: (5., 4.),
+            },
+        ));
+    }
+    let active = p
+        .group_resize
+        .as_ref()
+        .map(|r| HitTarget::GroupResize(r.handle));
+    let mut handle = |target, center: ViewPoint, base: f32, filled: bool, forced: bool| {
+        let hot = forced || active == Some(target) || p.hovered_target == target;
+        let radius = base
+            * if hot {
+                chrome.handle_hover_scale.max(0.)
+            } else {
+                1.
+            };
+        if !center.is_finite() || !radius.is_finite() || radius <= 0. {
+            return;
+        }
+        let connect = matches!(target, HitTarget::Connect(..));
+        let opacity = if connect && !forced && !chrome.connect_halo {
+            0.65 + 0.35 * progress
+        } else {
+            1.
+        };
+        let (corner_radius, width) = match target {
+            HitTarget::Resize(..) | HitTarget::GroupResize(_) => (
+                chrome.resize_handle_corner_radius,
+                chrome.resize_handle_border_width,
+            ),
+            HitTarget::Bend(_) => {
+                v.push((
+                    L::Handles,
+                    Halo {
+                        center,
+                        radius: radius + 2.,
+                        opacity: 1.,
+                        target,
+                    },
+                ));
+                (radius, 1.5)
+            }
+            HitTarget::Connect(..) => {
+                if chrome.connect_halo && progress > 0. {
+                    v.push((
+                        L::Handles,
+                        Halo {
+                            center,
+                            radius: radius + 3. * progress,
+                            opacity: 0.16 * progress,
+                            target,
+                        },
+                    ));
+                }
+                (radius, chrome.connect_handle_border_width)
+            }
+            _ => (radius, chrome.reconnect_border_width),
+        };
+        v.push((
+            L::Handles,
+            Handle {
+                target,
+                center,
+                radius,
+                corner_radius: corner_radius.clamp(0., radius),
+                width: width.max(0.).min(radius),
+                hot,
+                filled: filled || (connect && hot) || active == Some(target),
+                opacity,
+            },
+        ));
+        if connect && chrome.connect_handle_show_plus {
+            v.push((
+                L::Handles,
+                Plus {
+                    center,
+                    arm: radius * 0.55,
+                    opacity,
+                    hot,
+                },
+            ));
+        }
+    };
+    for h in frame.resize_handles() {
+        handle(
+            HitTarget::Resize(h.node, h.handle),
+            h.screen_pos,
+            chrome.resize_handle_radius,
+            false,
+            false,
+        );
+    }
+    for h in frame.group_resize_handles() {
+        handle(
+            HitTarget::GroupResize(h.handle),
+            h.screen_pos,
+            chrome.resize_handle_radius,
+            false,
+            false,
+        );
+    }
+    for h in frame.bend_handles() {
+        handle(
+            HitTarget::Bend(h.edge),
+            h.screen_pos,
+            chrome.bend_handle_radius,
+            h.has_custom_center,
+            false,
+        );
+    }
+    for &(child, pos) in frame.branch_reconnect_knobs() {
+        handle(
+            HitTarget::StructuralBranch(child),
+            pos,
+            chrome.reconnect_knob_radius,
+            false,
+            false,
+        );
+    }
+    for h in frame.reconnect_knobs() {
+        handle(
+            HitTarget::Reconnect(h.edge, h.endpoint),
+            h.screen_pos,
+            chrome.reconnect_knob_radius,
+            false,
+            false,
+        );
+    }
+    for (handles, forced) in [
+        (frame.connect_handles(), false),
+        (frame.active_connect_handle.as_slice(), true),
+    ] {
+        for h in handles {
+            handle(
+                HitTarget::Connect(h.node, h.side),
+                h.screen_pos,
+                h.radius_px,
+                false,
+                forced,
+            );
+        }
+    }
+}

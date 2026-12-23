@@ -80,6 +80,9 @@ fn warmed_frames_native_hits_and_input() {
                 &mut effects,
             )
         });
+        if i >= 6 {
+            assert!(effects.events.iter().any(|event|matches!(event,CanvasEvent::HoverChanged{node,..} if *node==(i%2==0).then_some(a))));
+        }
         let tick = allocations(|| engine.tick_into(&store, 0.016, &mut effects));
         let begin = allocations(|| engine.begin_frame_into(&store, size, &mut mount));
         let finish = allocations(|| {
@@ -251,3 +254,9 @@ fn custom_tool_reuses_move_events_and_preserves_pressure_until_cancel() {
         }
     }
 }
+#[path = "zero_alloc_frame/crossings.rs"]
+mod crossings;
+#[path = "zero_alloc_frame/paint.rs"]
+mod paint_workload;
+#[path = "zero_alloc_frame/scenes.rs"]
+mod scenes;

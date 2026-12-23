@@ -223,7 +223,8 @@ impl CanvasEngine {
                     context.accepts_wheel(),
                 ) =>
             {
-                self.on_wheel(sample)
+                self.on_wheel(sample, &mut effects);
+                std::mem::take(&mut effects)
             }
             CanvasInput::Pinch(sample)
                 if self.owns_camera_gesture(
@@ -235,7 +236,8 @@ impl CanvasEngine {
                     context.accepts_pinch(),
                 ) =>
             {
-                self.on_pinch(sample)
+                self.on_pinch(sample, &mut effects);
+                std::mem::take(&mut effects)
             }
             CanvasInput::ExternalDrag(input) => self.external_drag(target, input, current, context),
             CanvasInput::Tick { .. } => unreachable!(),

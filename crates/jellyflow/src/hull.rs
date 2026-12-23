@@ -135,7 +135,7 @@ impl RoundedHull {
 pub struct HullScratch {
     points: Vec<Point>,
     polygon: Vec<Point>,
-    hull: Option<RoundedHull>,
+    pub(crate) hull: Option<RoundedHull>,
 }
 
 fn chain(points: impl Iterator<Item = Point>, chain: &mut Vec<Point>) {

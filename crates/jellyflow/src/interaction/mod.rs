@@ -76,7 +76,7 @@ struct NodeDrag {
     spacing: Vec<SpacingGuide>,
     locks: AlignmentSnapLocks,
     drop_preview: Option<DropPreview>,
-    container_overrides: BTreeMap<NodeId, Option<NodeId>>,
+    container_overrides: crate::FxHashMap<NodeId, Option<NodeId>>,
     fitted_containers: BTreeMap<NodeId, CanvasRect>,
 }
 

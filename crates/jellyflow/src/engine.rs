@@ -1044,14 +1044,30 @@ impl CanvasEngine {
 
     /// Ignores callbacks from superseded requests, including those for a previous document.
     pub fn on_viewport_settle_timer_elapsed_for(&mut self, generation: u64) -> CanvasEffects {
-        if generation != self.settle_generation || self.pending_viewport_settle_wake().is_none() {
-            return CanvasEffects::default();
-        }
-        self.on_viewport_settle_timer_elapsed()
+        let mut out = CanvasEffects::default();
+        self.on_viewport_settle_timer_elapsed_for_into(generation, &mut out);
+        out
     }
 
     /// Deliver the latest host timer requested by `CanvasEffects::viewport_timer`.
     pub fn on_viewport_settle_timer_elapsed(&mut self) -> CanvasEffects {
+        let mut out = CanvasEffects::default();
+        self.deliver_settle_into(&mut out);
+        out
+    }
+
+    /// Deliver a generation-checked timer with reusable event storage.
+    pub fn on_viewport_settle_timer_elapsed_for_into(
+        &mut self,
+        generation: u64,
+        out: &mut CanvasEffects,
+    ) {
+        out.clear();
+        if generation == self.settle_generation && self.pending_viewport_settle_wake().is_some() {
+            self.deliver_settle_into(out);
+        }
+    }
+    fn deliver_settle_into(&mut self, effects: &mut CanvasEffects) {
         if self.pending_viewport_settle_wake().is_some() {
             self.settle_generation = self.settle_generation.saturating_add(1);
         }
@@ -1060,7 +1076,6 @@ impl CanvasEngine {
             .viewport_settle
             .on_timer_elapsed(self.viewport(), self.viewport_size, self.lod(), active)
             .or(self.pending_settled.take().filter(|_| !active));
-        let mut effects = CanvasEffects::default();
         if let Some(settled) = settled {
             effects
                 .events
@@ -1068,7 +1083,7 @@ impl CanvasEngine {
             effects.redraw = true;
             self.invalidate_frame();
         }
-        self.finish_effects(effects)
+        *effects = self.finish_effects(std::mem::take(effects));
     }
 
     #[must_use]

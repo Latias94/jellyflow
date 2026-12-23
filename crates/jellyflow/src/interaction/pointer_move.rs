@@ -582,7 +582,7 @@ impl NodeDrag {
             spacing: Vec::new(),
             locks: AlignmentSnapLocks::default(),
             drop_preview: None,
-            container_overrides: BTreeMap::new(),
+            container_overrides: Default::default(),
             fitted_containers: BTreeMap::new(),
         };
         drag.rebuild_carry(source, view, policy, settings, moving)
@@ -746,11 +746,16 @@ impl NodeDrag {
         );
         let host_only = preview.intent.is_host_only();
         let container = if host_only { None } else { container };
-        self.container_overrides =
-            assigned_containers(source, &self.primary_nodes, &self.moving_nodes, container);
+        assigned_containers(
+            source,
+            &self.primary_nodes,
+            &self.moving_nodes,
+            container,
+            &mut self.container_overrides,
+        );
         let origins = &self.origins;
         let moving_nodes = &self.moving_nodes;
-        let clamp = |containers: &BTreeMap<_, _>| {
+        let clamp = |containers: &crate::FxHashMap<_, _>| {
             clamp_drag_delta_to_extents(source, view, origins, moving_nodes, containers, snapped)
         };
         let delta = if let Some(delta) = clamp(&self.container_overrides) {
@@ -773,8 +778,14 @@ impl NodeDrag {
             spacing.retain(|guide| guide.axis != AlignmentAxis::Vertical);
         }
         if rules.enable_container_drop && matches!(preview.intent, DropIntent::Canvas { .. }) {
-            self.container_overrides =
-                detached_containers(source, view, &self.primary_nodes, &self.moving_nodes, delta);
+            detached_containers(
+                source,
+                view,
+                &self.primary_nodes,
+                &self.moving_nodes,
+                delta,
+                &mut self.container_overrides,
+            );
         }
         self.delta = delta;
         self.guides = guides;
@@ -897,7 +908,7 @@ impl ResizeState {
                 source,
                 view,
                 BTreeMap::from([(self.node, rect)]),
-                &BTreeMap::new(),
+                &crate::FxHashMap::default(),
             )
         };
     }

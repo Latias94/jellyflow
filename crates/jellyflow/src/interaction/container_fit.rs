@@ -42,7 +42,7 @@ pub(super) fn expanded_containers<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
     proposed: BTreeMap<NodeId, CanvasRect>,
-    containers: &BTreeMap<NodeId, Option<NodeId>>,
+    containers: &crate::FxHashMap<NodeId, Option<NodeId>>,
 ) -> BTreeMap<NodeId, CanvasRect> {
     let policy = source.policy();
     let rest_rect = |id| view.node_rect(source, id);

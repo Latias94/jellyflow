@@ -211,14 +211,6 @@ pub(crate) struct ArenaSpan {
     len: u32,
 }
 impl ArenaSpan {
-    pub(super) fn written(start: usize, end: usize) -> Self {
-        let start = u32::try_from(start).expect("arena offset exceeds u32");
-        let end = u32::try_from(end).expect("arena exceeds u32");
-        Self {
-            start,
-            len: end.checked_sub(start).expect("invalid arena range"),
-        }
-    }
     pub(super) fn append<T: Copy>(out: &mut Vec<T>, data: &[T]) -> Self {
         let start = u32::try_from(out.len()).expect("arena offset exceeds u32");
         let len = u32::try_from(data.len()).expect("arena length exceeds u32");
@@ -557,6 +549,9 @@ impl EdgePaintPlan {
         item: &EdgePaintItem,
         _view: &CanvasView,
     ) -> Option<&'a [crate::EdgePathSegment]> {
+        self.paint_span(item)
+    }
+    pub(crate) fn paint_span(&self, item: &EdgePaintItem) -> Option<&[crate::EdgePathSegment]> {
         if item.generation != self.generation {
             return None;
         }

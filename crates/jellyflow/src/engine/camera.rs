@@ -922,8 +922,16 @@ impl CanvasEngine {
     }
 
     pub fn set_viewport(&mut self, target: ViewportTransform) -> CanvasEffects {
-        let effects = self.move_viewport(target, None, ChangeOrigin::Programmatic);
-        self.finish_effects(effects)
+        let mut out = CanvasEffects::default();
+        self.set_viewport_into(target, &mut out);
+        out
+    }
+
+    /// Set the camera immediately, retaining the host's event storage.
+    pub fn set_viewport_into(&mut self, target: ViewportTransform, out: &mut CanvasEffects) {
+        out.clear();
+        self.move_anchored_into(target, None, None, ChangeOrigin::Programmatic, out);
+        *out = self.finish_effects(std::mem::take(out));
     }
 
     pub fn animate_viewport_to(
@@ -951,9 +959,21 @@ impl CanvasEngine {
         transition: Option<ViewportTransition>,
         origin: ChangeOrigin,
     ) -> CanvasEffects {
+        let mut out = CanvasEffects::default();
+        self.move_anchored_into(target, anchor, transition, origin, &mut out);
+        out
+    }
+    fn move_anchored_into(
+        &mut self,
+        target: ViewportTransform,
+        anchor: Option<ViewPoint>,
+        transition: Option<ViewportTransition>,
+        origin: ChangeOrigin,
+        effects: &mut CanvasEffects,
+    ) {
         let camera = self.camera_settings(self.viewport_size);
         let Some(target) = camera.constrain(target) else {
-            return CanvasEffects::default();
+            return;
         };
         let before = self.view.viewport;
         let target = match transition.filter(|_| !self.is_motion_disabled()) {
@@ -976,9 +996,8 @@ impl CanvasEngine {
                 target
             }
         };
-        let mut effects = self.update_viewport(target, origin);
+        self.update_viewport_into(target, origin, effects);
         effects.redraw |= self.animator.is_active();
-        effects
     }
 
     pub(super) fn update_viewport(
@@ -1642,10 +1661,10 @@ impl CanvasEngine {
         )?)
     }
 
-    pub(super) fn on_wheel(&mut self, sample: WheelSample) -> CanvasEffects {
+    pub(super) fn on_wheel(&mut self, sample: WheelSample, effects: &mut CanvasEffects) {
         if !sample.delta_px.is_finite() || sample.delta_px.is_zero() || !sample.view_pos.is_finite()
         {
-            return CanvasEffects::default();
+            return;
         }
         self.set_viewport_size(sample.viewport_size);
         let bindings = self.profile().bindings;
@@ -1656,7 +1675,7 @@ impl CanvasEngine {
         };
         if zoom {
             if !bindings.wheel_zoom_sensitivity.is_finite() || sample.delta_px.y == 0.0 {
-                return CanvasEffects::default();
+                return;
             }
             let exponent =
                 f64::from(sample.delta_px.y) * f64::from(bindings.wheel_zoom_sensitivity);
@@ -1674,6 +1693,7 @@ impl CanvasEngine {
                 transition.and_then(|_| self.animator.wheel_smoothing_target()),
                 ViewDelta::default(),
                 transition,
+                effects,
             );
         }
         let delta = if sample.modifiers.shift && sample.delta_px.x.abs() < 0.01 {
@@ -1686,19 +1706,18 @@ impl CanvasEngine {
             delta,
             self.camera_settings(self.viewport_size).constraints,
         ) else {
-            return CanvasEffects::default();
+            return;
         };
-        let mut effects = self.move_viewport(target, None, ChangeOrigin::User);
+        self.move_anchored_into(target, None, None, ChangeOrigin::User, effects);
         effects.consumed = true;
-        effects
     }
 
-    pub(super) fn on_pinch(&mut self, sample: PinchSample) -> CanvasEffects {
+    pub(super) fn on_pinch(&mut self, sample: PinchSample, effects: &mut CanvasEffects) {
         if !sample.scale_factor.is_finite()
             || sample.scale_factor <= 0.0
             || !sample.pan_delta.is_finite()
         {
-            return CanvasEffects::default();
+            return;
         }
         self.set_viewport_size(sample.viewport_size);
         self.zoom_from_input(
@@ -1707,6 +1726,7 @@ impl CanvasEngine {
             None,
             sample.pan_delta,
             None,
+            effects,
         )
     }
 
@@ -1717,9 +1737,10 @@ impl CanvasEngine {
         wheel_target: Option<ViewportTransform>,
         pan_delta: ViewDelta,
         transition: Option<ViewportTransition>,
-    ) -> CanvasEffects {
+        effects: &mut CanvasEffects,
+    ) {
         if factor == 1.0 && pan_delta.is_zero() {
-            return CanvasEffects::default();
+            return;
         }
         let range = self.profile().camera.zoom_range;
         let mut base = self.viewport();
@@ -1742,14 +1763,19 @@ impl CanvasEngine {
             ViewportConstraints::unconstrained(),
         )
         .and_then(|zoomed| pan_viewport(zoomed, pan_delta, ViewportConstraints::unconstrained())) else {
-            return CanvasEffects::default();
+            return;
         };
-        let mut effects = self.move_anchored(target, Some(anchor), transition, ChangeOrigin::User);
+        self.move_anchored_into(
+            target,
+            Some(anchor),
+            transition,
+            ChangeOrigin::User,
+            effects,
+        );
         if transition.is_some() {
             self.animator.mark_wheel_smoothing();
         }
         effects.consumed = true;
-        effects
     }
 
     /// Sets the world-space bounds of host-painted content in this view.

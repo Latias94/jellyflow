@@ -18,10 +18,12 @@ pub mod grid;
 pub mod hull;
 pub mod ids;
 pub(crate) mod input;
+pub mod input_helpers;
 pub(crate) mod interaction;
 pub mod knockout;
 pub mod model;
 pub mod motion;
+pub mod paint;
 pub mod policy;
 pub mod profile;
 pub mod routing;
@@ -29,6 +31,7 @@ pub mod scene;
 pub mod spatial;
 pub mod store;
 pub mod stroke;
+pub mod swr_cache;
 pub mod view;
 pub mod viewport;
 
@@ -47,20 +50,27 @@ pub use export::{
 };
 pub use geometry::{
     CanvasPoint, CanvasRect, CanvasSize, PopoverPlacement, ViewDelta, ViewInsets, ViewPoint,
-    ViewRect, ViewSize, place_popover_in_safe_area,
+    ViewRect, ViewSize, place_overlay_avoiding_panel, place_popover_in_safe_area,
 };
 pub use grid::{
-    GridAxisTicks, GridOctave, GridStyle, GridTick, MAX_GRID_TICKS, compute_grid_octaves,
-    grid_axis_ticks,
+    BackgroundPattern, BackgroundVignette, GridAxisTicks, GridOctave, GridStyle, GridTick,
+    MAX_GRID_TICKS, compute_grid_octaves, grid_axis_ticks,
 };
-pub use hull::{HullOptions, RoundedHull, compute_rounded_hull};
+pub use hull::{
+    HullOptions, HullScratch, RoundedHull, compute_rounded_hull, compute_rounded_hull_with_scratch,
+};
 pub use ids::{DocumentKey, EdgeId, GraphId, NodeId, PortId, ViewEdgeId};
 pub use input::{
-    AxisInputPolicy, CanvasEffects, CanvasInput, ContextMenuRequest, ExternalDragInput,
-    FocusEffect, GesturePhase, HostShortcut, HostShortcutPolicy, InputBindings, InputContext,
-    InputPreset, KeyBinding, KeySample, LogicalKey, ModifiersState, PanButtons, PasteRequest,
-    PinchSample, PointerButton, PointerCaptureEffect, PointerSample, WheelAction, WheelMode,
-    WheelSample, WheelSource,
+    ArrowKeyMode, AxisInputPolicy, CanvasEffects, CanvasInput, ContextMenuRequest, EditEndReason,
+    EndEditFocusPolicy, ExternalDragInput, FocusEffect, GesturePhase, HostShortcut,
+    HostShortcutPolicy, InputBindings, InputContext, InputPreset, KeyBinding, KeySample,
+    LogicalKey, ModifiersState, PanButtons, PasteRequest, PinchSample, PointerButton,
+    PointerCaptureEffect, PointerSample, TabNavigationPolicy, WheelAction, WheelMode, WheelSample,
+    WheelSource,
+};
+pub use input_helpers::{
+    ClipboardOwnershipTracker, ClipboardPasteDecision, GraphClipboardOwnership, ImeState,
+    NativeClipboardObservation, NativeClipboardState, PasteGestureScope,
 };
 pub use interaction::ExternalDragSession;
 pub use interaction::{
@@ -74,6 +84,7 @@ pub use interaction::{
 };
 pub use knockout::{
     knockout_polyline_spans, knockout_polyline_spans_f64, visible_segment_intervals_outside_rects,
+    walk_knockout_polyline_spans_with_scratch,
 };
 pub use model::{
     AxisSize, BranchAttachment, BranchAxes, BranchAxis, BranchConnectorStyle, BranchLayoutMode,
@@ -86,44 +97,55 @@ pub use motion::{
     ExitGhostPolicy, MotionPreset, MotionProfile, OpticalMotionPolicy, ViewportSettleWake,
     exp_decay_factor,
 };
+pub use paint::{
+    CanvasChromeStyle, DropPreviewOptions, DropPreviewPrimitive, DropPreviewScene,
+    EdgeLabelFeedback, EdgeLabelPass, EdgeLabelPassScratch, GradientBand, GradientBandBuilder,
+    InteractionOverlayScene, OverlayLayer, OverlayPrimitive, RibbonMeshBuilder, RibbonMeshOptions,
+    RibbonVertex, VignetteTrapezoid, build_drop_preview_primitives,
+    build_interaction_overlay_primitives, build_vignette_trapezoids, walk_even_odd_scanlines,
+};
 pub use policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionRejection,
     ConnectionValidator, GraphPolicy, evaluate_connection, evaluate_port_connection,
 };
 pub use profile::{
     CameraSettings, CanvasProfile, CollapsedContainerSizing, ConnectTriggerMode, ConnectionPolicy,
-    EdgeLodPolicy, EmptyWireDropPolicy, GestureSettings, InteractionSettings,
+    EdgeCrossingPolicy, EdgeLodPolicy, EmptyWireDropPolicy, GestureSettings, InteractionSettings,
     LayoutCoordinatePolicy, NodeConnectAnchorMode, NodeConnectHandleRolePolicy,
-    NodeConnectHandleVisibility, OffscreenIndicatorClickPolicy, PastePlacement, SceneSettings,
-    SideMask, TextDragPolicy,
+    NodeConnectHandleVisibility, OffscreenIndicatorClickPolicy, OffscreenIndicatorPolicy,
+    PastePlacement, SceneSettings, SideAnchorFanOutPolicy, SideMask, TextDragPolicy,
 };
 pub use routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,
     EdgeFlattenOptions, EdgeHitTestOptions, EdgePath, EdgePathAnchor, EdgePathFlattenError,
     EdgePathLabel, EdgePathProjection, EdgePathSample, EdgePathSampleError, EdgePathSegment,
-    EdgePosition, FlattenedEdgePath, ForkSpineSegments, HandleBounds, MarkerMetrics, MarkerPose,
-    PathCommand, bezier_edge_path, edge_path_contains_point, edge_path_distance, flatten_edge_path,
-    flattened_edge_distance, fork_spine_edge_path, fork_spine_segments, handle_anchor_position,
-    marker_metrics, mindmap_branch_edge_path, orthogonal_edge_path, polyline_edge_path,
-    resolve_anchor_position, resolve_edge_path, resolve_edge_path_ex, resolve_floating_anchor,
+    EdgePosition, FlattenedEdgePath, ForkSpineSegments, HandleBounds, MarkerFillMode,
+    MarkerGeometry, MarkerMetrics, MarkerPose, MarkerShape, MarkerShapeOptions, PathCommand,
+    bezier_edge_path, edge_path_contains_point, edge_path_distance, flatten_commands,
+    flatten_commands_into, flatten_edge_path, flattened_edge_distance, fork_spine_edge_path,
+    fork_spine_segments, handle_anchor_position, marker_metrics, mindmap_branch_edge_path,
+    orthogonal_edge_path, polyline_edge_path, resolve_anchor_position, resolve_edge_path,
+    resolve_edge_path_ex, resolve_floating_anchor, resolve_marker_shape,
     rounded_polyline_edge_path, sample_polyline_marker_pose,
     sample_polyline_marker_pose_with_tangent, smoothstep_edge_path, straight_edge_path,
 };
 pub use rustc_hash::{FxHashMap, FxHashSet};
 pub use scene::{
-    AdornmentPlacement, BendHandleItem, CanvasHitTarget, CanvasPart, EdgeLabelItem, EdgePaintItem,
-    EdgePaintPlan, EdgePathRef, EdgePathView, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem,
-    ForkTrunkPaintItem, FrameHits, FramePlan, FrameStats, HitDetail, HitPlan, HitTarget,
-    HostPartId, MeasurementDelta, MiniMapNodeRect, MiniMapOptions, MiniMapProjection, MiniMapScene,
-    MountPlan, NodeConnectHandleItem, NodeLayer, NodeLayoutItem, NodeLod, NodeMeasurement,
-    NodeMeasurementRef, OverlayId, PortMeasurement, PortMeasurementRef, ReconnectKnobItem,
-    RenderLayoutOptions, RenderLayoutPlan, ResizeHandleItem, SummaryBracketPaintItem,
-    ZoomMeasurementPolicy, build_minimap_scene, build_minimap_scene_into,
-    place_offscreen_indicators,
-};
-pub use scene::{
-    CanvasPaintLayer, EdgeLabelCandidate, MiniMapPlacement, clip_hit_rect, resolve_edge_label_rect,
-    resolve_edge_label_rects, resolve_minimap_panel_rect,
+    AdornmentPlacement, BendHandleItem, BranchA11yContext, CanvasA11yFormatter, CanvasA11ySummary,
+    CanvasHitTarget, CanvasPaintLayer, CanvasPart, DebugHitCircle, DebugLodBadge,
+    DebugOverlayScene, DefaultCanvasA11yFormatter, EdgeCrossingGap, EdgeLabelCandidate,
+    EdgeLabelItem, EdgePaintItem, EdgePaintPlan, EdgePathRef, EdgePathView, ExitGhostReason,
+    ExitingEdgeItem, ExitingNodeItem, ForkTrunkPaintItem, FrameHits, FramePlan, FrameStats,
+    HitDetail, HitPlan, HitTarget, HostPartId, MeasurementDelta, MiniMapA11ySummary,
+    MiniMapNodeRect, MiniMapOptions, MiniMapPlacement, MiniMapProjection, MiniMapScene, MountPlan,
+    NodeA11yContext, NodeConnectHandleItem, NodeLayer, NodeLayoutItem, NodeLod, NodeMeasurement,
+    NodeMeasurementRef, OffscreenIndicatorItem, OverlayId, PortA11yContext, PortMeasurement,
+    PortMeasurementRef, ReconnectKnobItem, RenderLayoutOptions, RenderLayoutPlan, ResizeHandleItem,
+    SelectionA11yContext, SummaryBracketPaintItem, ZoomMeasurementPolicy, build_minimap_scene,
+    build_minimap_scene_into, clip_hit_rect, format_canvas_a11y_label, format_node_a11y_label,
+    format_node_item_a11y_label, format_selection_announcement, format_selection_announcement_for,
+    place_offscreen_indicators, resolve_edge_label_rect, resolve_edge_label_rects,
+    resolve_minimap_panel_rect,
 };
 pub use spatial::{HierarchicalSpatialIndex, LabelLayoutScratch, SpatialQueryScratch};
 pub use store::{
@@ -145,74 +167,38 @@ pub use stroke::ribbon::RibbonScratch;
 pub use stroke::{
     DEFAULT_ANIMATED_DASH_PATTERN, DEFAULT_AS_CHILD_STUB_PX, EdgeStrokeInterval, EdgeVisualOptions,
     EdgeVisualRole, EdgeVisualSpec, ForkWingAccumulator, ForkWingStyle, MAX_HALO_WIDTH_PX,
-    MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, RibbonJoin, RibbonJoinGroup, RibbonSection, StrokeCap,
-    StrokeSample, clip_segment_to_rect_f64, expand_knockout_rects, knockout_margin_px,
-    marker_stroke_width_cap, resolve_edge_stroke_interval, resolve_edge_stroke_interval_with_cap,
-    resolve_edge_visual_spec, resolve_edge_visual_state, resolve_marker_stroke_width,
-    resolve_summary_bracket_visual_state, ribbon_outer_arc_steps, ribbon_outline_polygon,
+    MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, MeasuredScreenCubic, RibbonJoin, RibbonJoinGroup,
+    RibbonSection, ScreenCubic, StrokeCap, StrokeCapPolicy, StrokeSample, StrokeWalkScratch,
+    clip_segment_to_rect_f64, expand_knockout_rects, expand_knockout_rects_into,
+    flatten_edge_path_to_screen_into, for_each_shaft_segment, knockout_margin_px,
+    marker_stroke_width_cap, resolve_crossing_arc_gaps, resolve_crossing_arc_gaps_into,
+    resolve_edge_stroke_interval, resolve_edge_stroke_interval_with_cap, resolve_edge_visual_spec,
+    resolve_edge_visual_state, resolve_marker_stroke_width, resolve_summary_bracket_visual_state,
+    ribbon_outer_arc_steps, ribbon_outline_polygon, ribbon_outline_polygon_into,
     sanitize_dash_pattern, sanitize_dash_pattern_min, segments_intersect_rect,
-    solve_ribbon_inner_joins, solve_ribbon_joins_with_fringe, solve_ribbon_sections,
+    segments_intersect_rect_with_gaps_scratch, solve_ribbon_inner_joins,
+    solve_ribbon_inner_joins_with_scratch, solve_ribbon_joins_with_fringe,
+    solve_ribbon_joins_with_scratch, solve_ribbon_sections, solve_ribbon_sections_with_caps,
+    solve_ribbon_sections_with_scratch, solve_strip_with_caps, solve_strip_with_scratch,
     visible_segment_intervals_outside_rects_f64, walk_visible_stroke_runs,
+    walk_visible_stroke_runs_with_gaps, walk_visible_stroke_runs_with_scratch,
 };
+pub use swr_cache::{SwrLookup, SwrRasterCache};
 pub use view::{
     CachedEdgeRoute, CachedStructuralRoute, CanvasView, DerivedEdgeRoute, EmphasisMode,
     MeasuredPort, MeasurementKind, NodeEmphasis, OutlineOptions, OutlineRow, PortGeometry,
     Selection, SelectionMode, SubgraphReach, SyncKind, ViewRevisions, ViewState,
 };
 pub use viewport::{
-    CameraCurve, FocusOptions, PanInertia, RevealGeometrySource, RevealOptions, RevealOutcome,
-    RevealPlan, RevealRestore, RevealReturnStack, RevealTarget, RevealZoomPolicy, TranslateExtent,
-    ViewportAnchor, ViewportAnimator, ViewportBookmark, ViewportConstraints, ViewportHistory,
-    ViewportMetrics, ViewportTransform, ViewportTransition, ZoomRange, constrain_viewport,
-    fit_viewport, fit_viewport_avoiding_panel, fit_viewport_with_insets, pan_viewport,
-    quantize_zoom_levels, quantize_zoom_step, reveal_delta, zoom_viewport,
-};
-pub use viewport::{
-    DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, ViewportMotionKind, ViewportSettleAction,
-    ViewportSettleTracker, ViewportSettled,
+    CameraCurve, DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, FocusOptions, PanInertia,
+    RevealGeometrySource, RevealOptions, RevealOutcome, RevealPlan, RevealRestore,
+    RevealReturnStack, RevealTarget, RevealZoomPolicy, TranslateExtent, ViewportAnchor,
+    ViewportAnimator, ViewportBookmark, ViewportConstraints, ViewportHistory, ViewportMetrics,
+    ViewportMotionKind, ViewportSettleAction, ViewportSettleTracker, ViewportSettled,
+    ViewportTransform, ViewportTransition, ZoomRange, constrain_viewport, fit_viewport,
+    fit_viewport_avoiding_panel, fit_viewport_with_insets, pan_viewport, quantize_zoom_levels,
+    quantize_zoom_step, reveal_delta, zoom_viewport,
 };
 
 /// Canvas-space displacement for each successive graph clipboard paste.
 pub const DEFAULT_PASTE_OFFSET: CanvasPoint = CanvasPoint::new(24.0, 24.0);
-
-pub use input::{ArrowKeyMode, EditEndReason, EndEditFocusPolicy, TabNavigationPolicy};
-pub use profile::{EdgeCrossingPolicy, OffscreenIndicatorPolicy, SideAnchorFanOutPolicy};
-pub use scene::{
-    BranchA11yContext, CanvasA11yFormatter, CanvasA11ySummary, DebugHitCircle, DebugLodBadge,
-    DebugOverlayScene, DefaultCanvasA11yFormatter, MiniMapA11ySummary, NodeA11yContext,
-    PortA11yContext, SelectionA11yContext, format_canvas_a11y_label, format_node_a11y_label,
-    format_node_item_a11y_label, format_selection_announcement, format_selection_announcement_for,
-};
-pub use scene::{EdgeCrossingGap, OffscreenIndicatorItem};
-pub use stroke::{resolve_crossing_arc_gaps, walk_visible_stroke_runs_with_gaps};
-
-// Shared geometry and backend-neutral paint primitives.
-pub mod input_helpers;
-pub mod paint;
-pub mod swr_cache;
-pub use geometry::place_overlay_avoiding_panel;
-pub use grid::{BackgroundPattern, BackgroundVignette};
-pub use hull::{HullScratch, compute_rounded_hull_with_scratch};
-pub use input_helpers::{
-    ClipboardOwnershipTracker, ClipboardPasteDecision, GraphClipboardOwnership, ImeState,
-    NativeClipboardObservation, NativeClipboardState, PasteGestureScope,
-};
-pub use knockout::walk_knockout_polyline_spans_with_scratch;
-pub use paint::{
-    CanvasChromeStyle, GradientBand, GradientBandBuilder, RibbonMeshBuilder, RibbonMeshOptions,
-    RibbonVertex, VignetteTrapezoid, build_vignette_trapezoids, walk_even_odd_scanlines,
-};
-pub use routing::{
-    MarkerFillMode, MarkerGeometry, MarkerShape, MarkerShapeOptions, flatten_commands,
-    flatten_commands_into, resolve_marker_shape,
-};
-pub use stroke::{
-    MeasuredScreenCubic, ScreenCubic, StrokeCapPolicy, StrokeWalkScratch,
-    expand_knockout_rects_into, flatten_edge_path_to_screen_into, for_each_shaft_segment,
-    resolve_crossing_arc_gaps_into, ribbon_outline_polygon_into,
-    segments_intersect_rect_with_gaps_scratch, solve_ribbon_inner_joins_with_scratch,
-    solve_ribbon_joins_with_scratch, solve_ribbon_sections_with_caps,
-    solve_ribbon_sections_with_scratch, solve_strip_with_caps, solve_strip_with_scratch,
-    walk_visible_stroke_runs_with_scratch,
-};
-pub use swr_cache::{SwrLookup, SwrRasterCache};

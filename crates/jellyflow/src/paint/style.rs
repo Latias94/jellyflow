@@ -2,6 +2,15 @@
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct CanvasChromeStyle {
+    /// Background and accent ring (outset, width) pairs.
+    pub focus_rings: [(f32, f32); 2],
+    pub focus_replaces_hover: bool,
+    pub group_rest_opacity: f32,
+    pub reconnect_border_width: f32,
+    pub connect_halo: bool,
+    pub hover_ring_opacity: f32,
+    pub lift_ring_opacity: f32,
+    pub emphasis_wash_opacity: f32,
     pub resize_handle_radius: f32,
     pub resize_handle_corner_radius: f32,
     pub resize_handle_border_width: f32,
@@ -27,6 +36,14 @@ pub struct CanvasChromeStyle {
 impl CanvasChromeStyle {
     pub const fn gpui_defaults() -> Self {
         Self {
+            focus_rings: [(5., 5.), (4., 2.)],
+            focus_replaces_hover: true,
+            group_rest_opacity: 0.55,
+            reconnect_border_width: 1.75,
+            connect_halo: true,
+            hover_ring_opacity: 0.34,
+            lift_ring_opacity: 0.52,
+            emphasis_wash_opacity: 0.16,
             resize_handle_radius: 4.0,
             resize_handle_corner_radius: 2.0,
             resize_handle_border_width: 1.5,
@@ -53,6 +70,14 @@ impl CanvasChromeStyle {
     /// Label fields absent from the egui chrome schema inherit the GPUI preset.
     pub const fn egui_defaults() -> Self {
         Self {
+            focus_rings: [(0., 2.), (2., 2.)],
+            focus_replaces_hover: false,
+            group_rest_opacity: 0.6,
+            reconnect_border_width: 1.,
+            connect_halo: false,
+            emphasis_wash_opacity: 0.12,
+            hover_ring_opacity: 0.32,
+            lift_ring_opacity: 0.55,
             resize_handle_radius: 3.5,
             resize_handle_corner_radius: 2.0,
             resize_handle_border_width: 1.0,

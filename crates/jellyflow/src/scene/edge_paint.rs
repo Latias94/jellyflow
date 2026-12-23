@@ -30,7 +30,8 @@ pub(super) struct EdgePaintScratch {
 }
 #[derive(Debug, Default, Clone)]
 struct CrossingScratch {
-    items: Vec<(usize, super::items::ArenaSpan, CanvasRect)>,
+    fine: Vec<Segment>,
+    items: Vec<(usize, CanvasRect)>,
     sweep: Vec<usize>,
     max_right: Vec<f32>,
     candidates: Vec<usize>,
@@ -249,11 +250,7 @@ impl CanvasView {
                 emphasis_dim: f32::from(emphasis == NodeEmphasis::Dimmed),
                 generation: plan.generation,
                 crossing_gaps: Default::default(),
-                paint: paint_polyline(
-                    &route.path,
-                    self.viewport.zoom,
-                    &mut plan.dynamic_paint_segments,
-                ),
+                paint: Default::default(),
                 has_fork_trunk,
                 view_edge: crate::ViewEdgeId::Authored(edge),
                 source: facts.source,
@@ -330,11 +327,7 @@ impl CanvasView {
                     emphasis_dim: f32::from(emphasis == NodeEmphasis::Dimmed),
                     generation: plan.generation,
                     crossing_gaps: Default::default(),
-                    paint: paint_polyline(
-                        &route.path,
-                        self.viewport.zoom,
-                        &mut plan.dynamic_paint_segments,
-                    ),
+                    paint: Default::default(),
                     has_fork_trunk: route.trunk_segment.is_some(),
                     view_edge: crate::ViewEdgeId::Structural(child),
                     source_side: route.endpoints.source.position,
@@ -369,7 +362,6 @@ impl CanvasView {
                 }
             }
         }
-        plan.scratch = scratch;
         plan.fork_trunks = trunks;
         if let crate::EdgeCrossingPolicy::Gap {
             width_px,
@@ -379,8 +371,20 @@ impl CanvasView {
             && width_px > 0.0
             && max_crossings > 0
         {
-            self.add_crossings(live, plan, bounds, width_px, max_crossings);
+            self.add_crossings(
+                live,
+                plan,
+                bounds,
+                width_px,
+                max_crossings,
+                &mut scratch.crossings,
+            );
         }
+        // Complete the paint arena even when crossings are disabled or the budget ran out.
+        for index in 0..plan.resting_edges.len() + plan.elevated_edges.len() {
+            plan.ensure_paint(self, index, &mut scratch.crossings.fine);
+        }
+        plan.scratch = scratch;
     }
     fn add_crossings(
         &self,
@@ -389,6 +393,7 @@ impl CanvasView {
         viewport: Option<CanvasRect>,
         width_px: f32,
         mut remaining: usize,
+        scratch: &mut CrossingScratch,
     ) {
         use crate::ViewEdgeId;
         let visible = viewport.map(|r| r.expand(width_px * 0.5 / self.viewport.zoom).unwrap_or(r));
@@ -408,17 +413,13 @@ impl CanvasView {
                 }
             })
         };
-        let path_for = |span: super::items::ArenaSpan| CrossingPath {
-            segments: span
-                .get(&plan.dynamic_paint_segments)
-                .expect("current paint span"),
-        };
         let CrossingScratch {
             items,
             sweep,
             max_right,
             candidates,
-        } = &mut plan.scratch.crossings;
+            fine,
+        } = scratch;
         items.clear();
         sweep.clear();
         max_right.clear();
@@ -432,15 +433,15 @@ impl CanvasView {
                 && !item.hide_markers
                 && let Some(bounds) = bounds_for(item.view_edge)
             {
-                items.push((i, item.paint, bounds))
+                items.push((i, bounds))
             }
         }
         sweep.extend(0..items.len());
         sweep.sort_unstable_by(|&a, &b| {
             items[a]
-                .2
+                .1
                 .left()
-                .total_cmp(&items[b].2.left())
+                .total_cmp(&items[b].1.left())
                 .then(a.cmp(&b))
         });
         // Index the maximum right edge reached by each sweep prefix. Each lower
@@ -448,11 +449,11 @@ impl CanvasView {
         // Buffer just one row of painter-order candidates, even on dense graphs.
         let mut right = f32::NEG_INFINITY;
         max_right.extend(sweep.iter().map(|&i| {
-            right = right.max(items[i].2.right());
+            right = right.max(items[i].1.right());
             right
         }));
         for lower in 0..items.len() {
-            let (index, span, bounds) = items[lower];
+            let (index, bounds) = items[lower];
             let at = |i: usize| {
                 if i < plan.resting_edges.len() {
                     plan.resting_edges[i]
@@ -464,7 +465,7 @@ impl CanvasView {
             let start = max_right.partition_point(|&x| x < bounds.left());
             candidates.clear();
             for &upper in &sweep[start..] {
-                let (idx, _, other) = items[upper];
+                let (idx, other) = items[upper];
                 let second = at(idx);
                 if other.left() > bounds.right() {
                     break;
@@ -489,7 +490,9 @@ impl CanvasView {
                 continue;
             }
             candidates.sort_unstable();
-            let lower_path = path_for(span);
+            // Refine both curves after the sweep. A coarse chord can miss both crossings.
+            let span = plan.ensure_paint(self, index, fine);
+            let lower_path = CrossingPath::from_span(span, &plan.dynamic_paint_segments);
             let length = |s: &crate::routing::EdgePathSegment| {
                 (f64::from(s.to.x) - f64::from(s.from.x))
                     .hypot(f64::from(s.to.y) - f64::from(s.from.y))
@@ -499,7 +502,9 @@ impl CanvasView {
                 continue;
             }
             for &upper in candidates.iter() {
-                let upper_path = path_for(items[upper].1);
+                let upper_span = plan.ensure_paint(self, items[upper].0, fine);
+                let lower_path = CrossingPath::from_span(span, &plan.dynamic_paint_segments);
+                let upper_path = CrossingPath::from_span(upper_span, &plan.dynamic_paint_segments);
                 let n = plan.resting_edges.len();
                 let item = if index < n {
                     &mut plan.resting_edges[index]
@@ -889,12 +894,41 @@ impl crate::SubgraphReach {
 
 use crate::routing::EdgePathSegment as Segment;
 
-// Bound paint error in screen space, independent of the coarser query tolerance.
-fn paint_polyline(path: &EdgePath, zoom: f32, pool: &mut Vec<Segment>) -> super::items::ArenaSpan {
-    let start = pool.len();
-    let options = crate::EdgeFlattenOptions::new(0.25 / zoom).with_limits(12, 4096);
-    crate::view::live_path::append_polyline(&path.commands, options, pool);
-    super::items::ArenaSpan::written(start, pool.len())
+impl EdgePaintPlan {
+    /// Memoize one canonical fine polyline per painted edge, including underlines.
+    fn ensure_paint(
+        &mut self,
+        view: &CanvasView,
+        index: usize,
+        fine: &mut Vec<Segment>,
+    ) -> super::items::ArenaSpan {
+        let n = self.resting_edges.len();
+        let item = if index < n {
+            &self.resting_edges[index]
+        } else {
+            &self.elevated_edges[index - n]
+        };
+        if item.paint != Default::default() {
+            return item.paint;
+        }
+        let Some(commands) = self.paint_commands(item, view) else {
+            return Default::default();
+        };
+        let Some(options) = crate::EdgeFlattenOptions::new(0.1).for_zoom(view.viewport.zoom) else {
+            return Default::default();
+        };
+        if crate::flatten_commands_into(commands, options, fine).is_err() {
+            return Default::default();
+        }
+        let span = super::items::ArenaSpan::append(&mut self.dynamic_paint_segments, fine);
+        let item = if index < n {
+            &mut self.resting_edges[index]
+        } else {
+            &mut self.elevated_edges[index - n]
+        };
+        item.paint = span;
+        span
+    }
 }
 
 // Both sides of the crossing use the same segments as the paint pass.
@@ -903,7 +937,13 @@ struct CrossingPath<'a> {
     segments: &'a [Segment],
 }
 
-impl CrossingPath<'_> {
+impl<'a> CrossingPath<'a> {
+    fn from_span(span: super::items::ArenaSpan, pool: &'a [Segment]) -> Self {
+        Self {
+            segments: span.get(pool).expect("current paint span"),
+        }
+    }
+
     fn iter(&self) -> impl Iterator<Item = &Segment> {
         self.segments.iter()
     }
