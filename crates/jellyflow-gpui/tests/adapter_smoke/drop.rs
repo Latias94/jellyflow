@@ -244,7 +244,7 @@ fn drop_handler_commits_drag_and_splice_in_single_atomic_undo(cx: &mut TestAppCo
     let (window, mut vcx, canvas) = mount_canvas(cx, move |cx| {
         FlowCanvas::new("atomic-splice-canvas", store, renderer, cx)
             .with_shader_graph_preset()
-            .with_drop_handler(|target, request| {
+            .with_drop_handler(|target, _view, request| {
                 let (jellyflow::DropIntent::SpliceEdge { edge, .. }, [node]) =
                     (request.preview.intent, request.drag_roots.as_slice())
                 else {
@@ -568,7 +568,7 @@ fn external_drop_has_one_commit_or_one_host_fallback(cx: &mut TestAppContext) {
             cx,
         )
         .with_mindmap_preset()
-        .with_drop_handler(move |store, request| {
+        .with_drop_handler(move |store, _view, request| {
             let id = request.external_payload_id.unwrap();
             observed.borrow_mut().push(id.clone());
             match id.as_str() {

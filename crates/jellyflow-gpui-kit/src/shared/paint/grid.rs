@@ -59,23 +59,19 @@ pub(super) fn vignette_panels(
     }
     let from = linear_color_stop(color, 0.0);
     let to = linear_color_stop(Hsla { a: 0.0, ..color }, 1.0);
-    let corners = |inset: f32| {
-        let dx = bounds.size.width * inset;
-        let dy = bounds.size.height * inset;
-        let l = bounds.left() + dx;
-        let r = bounds.right() - dx;
-        let t = bounds.top() + dy;
-        let b = bounds.bottom() - dy;
-        [point(l, t), point(r, t), point(r, b), point(l, b)]
-    };
-    let outer = corners(0.0);
-    let inner = corners(ratio);
-    for (i, angle) in [180.0, 270.0, 0.0, 90.0].into_iter().enumerate() {
-        let j = (i + 1) % 4;
-        emit(
-            [outer[i], outer[j], inner[j], inner[i]],
-            linear_gradient(angle, from, to),
-        );
+    let rect = jellyflow::ViewRect::new(
+        jellyflow::ViewPoint::default(),
+        jellyflow::ViewSize::new(bounds.size.width.as_f32(), bounds.size.height.as_f32()),
+    );
+    if let Some(panels) = jellyflow::paint::build_vignette_trapezoids(rect, ratio) {
+        for (panel, angle) in panels.into_iter().zip([180., 270., 0., 90.]) {
+            emit(
+                panel
+                    .vertices
+                    .map(|p| super::view_to_window(bounds.origin, p)),
+                linear_gradient(angle, from, to),
+            );
+        }
     }
 }
 

@@ -4,8 +4,7 @@ use crate::backend::{
     App, Bounds, FontWeight, Hsla, ShapedLine, TextAlign, TextRun, Window, fill, point, px, rgb,
     size,
 };
-use jellyflow::{CanvasEngine, DebugOverlayLayers, EdgeId, FramePlan, GraphSource, ViewRect};
-use rustc_hash::FxHashMap;
+use jellyflow::{CanvasEngine, DebugOverlayLayers, FramePlan, GraphSource, ViewRect};
 
 pub(super) fn shape(text: String, font_size: f32, color: Hsla, window: &Window) -> ShapedLine {
     let mut font = window.text_style().font();
@@ -30,7 +29,7 @@ pub(in crate::shared) struct DebugPaint<'a> {
     pub origin: ScreenPoint,
     pub engine: &'a CanvasEngine,
     pub frame: &'a FramePlan,
-    pub labels: &'a FxHashMap<EdgeId, Vec<ViewRect>>,
+    pub labels: &'a jellyflow::paint::EdgeLabelPassScratch,
     pub source: &'a dyn GraphSource,
 }
 
@@ -91,8 +90,18 @@ pub(in crate::shared) fn paint_debug(context: DebugPaint<'_>, window: &mut Windo
             );
         }
     };
-    let scene =
-        engine.build_debug_overlay_scene(source, frame, layers, labels.values().flatten().copied());
+    let scene = engine.build_debug_overlay_scene(
+        source,
+        frame,
+        layers,
+        frame
+            .edge_plan
+            .resting_edges
+            .iter()
+            .chain(&frame.edge_plan.elevated_edges)
+            .filter_map(|item| item.authored_edge())
+            .flat_map(|edge| labels.knockouts_for_edge(edge).iter().copied()),
+    );
     for rect in scene.spatial_bounds {
         outline(rect, 0x16c9cb, window);
     }

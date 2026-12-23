@@ -1,8 +1,7 @@
 use super::edges::{StrokeState, fork_path, paint_fork_trunks, styled_wire};
 use super::grid::vignette_panels;
 use super::stroke::{
-    add_outline, gradient_bands, joint_backing, ribbon_builder, screen_length, screen_segments,
-    stroke_clip,
+    add_outline, gradient_bands, ribbon_builder, screen_length, screen_segments, stroke_clip,
 };
 use super::{ScreenPoint, opacity, positive, view_to_window};
 use crate::BackgroundVignette;
@@ -146,6 +145,8 @@ fn foldbacks_and_short_bends_keep_round_outer_edges_at_the_joint_color() {
             }
             assert!(signed_area(&ribbon_outline_polygon(sections)) < 0.);
             gradient_bands(
+                &mut Default::default(),
+                2.,
                 sections,
                 &untrimmed(total),
                 gray(0.),
@@ -229,6 +230,8 @@ fn u_turn_gradient_uses_arc_distance_and_identical_join_vertices() {
             |sections| {
                 let mut bands = vec![];
                 gradient_bands(
+                    &mut Default::default(),
+                    2.,
                     sections,
                     &untrimmed(300.),
                     gray(0.),
@@ -236,7 +239,7 @@ fn u_turn_gradient_uses_arc_distance_and_identical_join_vertices() {
                     |points, angle, from, to, join| {
                         assert_eq!(join.is_some(), bands.len() < 4);
                         if let Some(join) = join {
-                            let backing = joint_backing(join, 0.5);
+                            let backing = join;
                             assert!(points.contains(&backing[1]));
                             assert!(points.contains(&backing[4]));
                             assert!(signed_area(&backing) < 0.);
@@ -400,6 +403,7 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
                 view.viewport(),
                 width,
                 &mut Default::default(),
+                &mut Vec::new(),
             )
             .build()
             .unwrap();
@@ -544,6 +548,7 @@ fn summary_stroke_uses_structural_feedback_and_dims_custom_halos() {
     assert_eq!(resting.color, appearance.theme.edge_structural);
     assert!(resting.halo.is_none());
     item.emphasis = NodeEmphasis::Dimmed;
+    item.emphasis_dim = 1.;
     let ink = hsla(0.4, 0.7, 0.5, 0.8);
     let style = EdgeStyle::default()
         .with_color(ink)
@@ -559,6 +564,8 @@ fn summary_stroke_uses_structural_feedback_and_dims_custom_halos() {
     assert_eq!(dim.style.halo.unwrap().color.a, alpha);
     assert_eq!(dim.style.cap, StrokeCap::Square);
     item.hovered = true;
+    item.hover_progress = 1.;
+    item.emphasis_dim = 0.;
     let hover = stroke(item, EdgeStyle::default());
     assert_eq!(hover.color, appearance.theme.edge_hover);
     assert!(hover.width > resting.width && hover.halo.is_some());
@@ -603,7 +610,11 @@ fn tapered_underline_floating_and_summary_geometry_at_three_zooms() {
         );
         assert!((wire.width - (6. * zoom.sqrt()).max(1.) * 1.12).abs() < 1e-4);
         assert!((wire.end_width.unwrap() - (1.8 * zoom.sqrt()).max(1.) * 1.12).abs() < 1e-4);
-        for path in [&underline.path, &floating.path, &bracket.path] {
+        for path in [
+            &underline.path,
+            &floating.path,
+            &plan.bracket_path(bracket).unwrap().to_owned(),
+        ] {
             assert!(path.is_finite());
             let segments = screen_segments(viewport, path).unwrap();
             let total: f64 = segments.iter().map(|s| s.2).sum();
@@ -863,6 +874,8 @@ fn knockout_keeps_absolute_dash_phase_gradient_and_taper_across_holes() {
         |sections| {
             assert!((screen_length(sections[0].left, sections[0].right) - 6.4).abs() < 0.001);
             gradient_bands(
+                &mut Default::default(),
+                2.,
                 sections,
                 &interval,
                 gray(0.),
@@ -995,19 +1008,22 @@ fn marker_scale_and_port_backoff_apply_to_the_complete_shaft() {
 }
 
 #[test]
-fn minimap_lens_stays_inset_and_skips_empty_intersections() {
+fn minimap_lens_clamps_to_panel_and_skips_empty_intersections() {
     let rect = |x, y, w, h| ViewRect::new(ViewPoint::new(x, y), ViewSize::new(w, h));
     let panel = rect(40., 30., 100., 80.);
-    let lens = |viewport| super::minimap::lens_rect(panel, viewport);
-    assert_eq!(
-        lens(rect(0., 0., 200., 200.)),
-        Some(rect(42., 32., 96., 76.))
-    );
+    let lens = |viewport| {
+        let scene = jellyflow::MiniMapScene {
+            viewport_rect: viewport,
+            ..Default::default()
+        };
+        scene.clamped_lens_rect(panel)
+    };
+    assert_eq!(lens(rect(0., 0., 200., 200.)), Some(panel));
     assert_eq!(
         lens(rect(90., 10., 80., 60.)),
-        Some(rect(90., 32., 48., 38.))
+        Some(rect(90., 30., 50., 40.))
     );
-    assert_eq!(lens(rect(139., 40., 20., 40.)), None);
+    assert_eq!(lens(rect(141., 40., 20., 40.)), None);
 }
 
 #[test]
@@ -1091,7 +1107,7 @@ fn high_contrast_palettes_have_aaa_text_and_semantic_ink() {
 
 #[test]
 fn native_arrow_trim_inverts_screen_arc_at_both_ends() {
-    use super::stroke::Cubic;
+    use jellyflow::ScreenCubic as Cubic;
     let (wire, _) = styled_wire(
         StrokeState::default(),
         EdgeStyle::default()
@@ -1108,7 +1124,11 @@ fn native_arrow_trim_inverts_screen_arc_at_both_ends() {
     let curve = Cubic([p(0., 0.), p(0., 100.), p(100., 100.), p(100., 0.)]);
     assert!((curve.length() - 200.).abs() < 0.0001);
     let interval = wire.stroke_interval(200., 1.).unwrap();
-    let shaft = curve.trim(200., interval.shaft.clone()).unwrap();
+    let shaft = curve
+        .measure()
+        .unwrap()
+        .trim(interval.shaft.clone())
+        .unwrap();
     // For this arch |B'(t)| = 300(1 - 2t + 2t²). Invert its exact primitive independently.
     let expected = |distance: f64| {
         let (mut a, mut b) = (0., 1.);
@@ -1127,13 +1147,13 @@ fn native_arrow_trim_inverts_screen_arc_at_both_ends() {
     assert!(shaft.0[3].distance_to(expected(interval.shaft.end)) < 0.002);
     assert!((shaft.length() - (interval.shaft.end - interval.shaft.start)).abs() < 0.002);
     let stationary = Cubic([p(0., 0.), p(0., 0.), p(0., 0.), p(100., 0.)]);
-    let shaft = stationary.trim(100., 0.03..88.).unwrap();
+    let shaft = stationary.measure().unwrap().trim(0.03..88.).unwrap();
     assert!((shaft.0[0].x - 0.03).abs() < 0.001 && (shaft.0[3].x - 88.).abs() < 0.001);
-    assert!(stationary.trim(100., 50.0..50.0).is_none());
+    assert!(stationary.measure().unwrap().trim(50.0..50.0).is_none());
 }
 
 #[test]
-fn crossing_gaps_split_the_shaft_and_disable_native_curves() {
+fn crossing_gaps_split_the_shaft_and_keep_native_curves() {
     let (mut wire, _) = styled_wire(
         StrokeState::default(),
         EdgeStyle::default().with_target_marker(EdgeMarkerKind::Arrow),
@@ -1147,7 +1167,7 @@ fn crossing_gaps_split_the_shaft_and_disable_native_curves() {
         0.5,
         12.,
     )];
-    assert!(!wire.native_eligible(&[], &gaps));
+    assert!(wire.native_eligible(&[], &gaps));
     let clip = ViewRect::new(ViewPoint::new(-1., -1.), ViewSize::new(102., 2.));
     assert!(!wire.native_eligible(&[clip], &[]));
     let interval = wire.stroke_interval(100., 1.).unwrap();
@@ -1208,6 +1228,8 @@ fn merged_gradient_bounds_the_entire_span_including_alpha() {
                 let mut bands = 0;
                 let mut last = a;
                 gradient_bands(
+                    &mut Default::default(),
+                    2.,
                     &sections,
                     &untrimmed(100.),
                     a,
@@ -1246,6 +1268,8 @@ fn low_contrast_curve_merges_complete_joint_fans_without_losing_outline() {
         |sections| {
             assert!(sections.len() > 3);
             gradient_bands(
+                &mut Default::default(),
+                2.,
                 sections,
                 &untrimmed(100.),
                 hsla(0., 0., 0., 1.),

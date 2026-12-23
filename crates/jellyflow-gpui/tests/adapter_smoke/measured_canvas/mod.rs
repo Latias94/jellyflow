@@ -211,7 +211,7 @@ fn wheel_sources_keep_the_start_owner_until_end_or_blur(cx: &mut TestAppContext)
         window.focus(&canvas.read(cx).focus_handle(cx), cx);
         canvas.update(cx, |c, cx| {
             c.set_occluders(
-                vec![ViewRect::new(
+                &[ViewRect::new(
                     ViewPoint::default(),
                     ViewSize::new(160., 400.),
                 )],

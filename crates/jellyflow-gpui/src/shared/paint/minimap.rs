@@ -4,7 +4,7 @@ use crate::backend::{
     Pixels, Window, fill, point, px, size,
 };
 use crate::{CanvasAppearance, MiniMapNodeStyle, MiniMapPaintContext};
-use jellyflow::{MiniMapScene, NodeEmphasis, ViewPoint, ViewRect};
+use jellyflow::{MiniMapScene, NodeEmphasis};
 
 pub(in crate::shared) fn paint_minimap(
     bounds: Bounds<Pixels>,
@@ -142,7 +142,7 @@ pub(in crate::shared) fn paint_minimap(
             paint_node(node, window);
         }
         overlay(context, window);
-        if let Some(lens) = lens_rect(panel_rect, scene.viewport_rect) {
+        if let Some(lens) = scene.clamped_lens_rect(panel_rect) {
             window.paint_quad(PaintQuad {
                 bounds: context.view_rect_to_window(lens),
                 corner_radii: Corners::all(px(panel.viewport_corner_radius.max(0.0))),
@@ -153,21 +153,4 @@ pub(in crate::shared) fn paint_minimap(
             });
         }
     });
-}
-
-/// Keep the lens border visible even when the viewport exceeds the frozen projection.
-pub(super) fn lens_rect(panel: ViewRect, viewport: ViewRect) -> Option<ViewRect> {
-    const INSET: f32 = 2.;
-    let left = viewport.origin.x.max(panel.origin.x + INSET);
-    let top = viewport.origin.y.max(panel.origin.y + INSET);
-    let right =
-        (viewport.origin.x + viewport.size.width).min(panel.origin.x + panel.size.width - INSET);
-    let bottom =
-        (viewport.origin.y + viewport.size.height).min(panel.origin.y + panel.size.height - INSET);
-    (right - left > 2. && bottom - top > 2.).then(|| {
-        ViewRect::new(
-            ViewPoint::new(left, top),
-            jellyflow::ViewSize::new(right - left, bottom - top),
-        )
-    })
 }

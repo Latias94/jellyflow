@@ -21,7 +21,7 @@ fn moved_wheel_notches_repick_in_both_directions_and_touch_owns_a_separate_strea
     vcx.update(|_, cx| {
         canvas.update(cx, |c, cx| {
             c.set_occluders(
-                vec![ViewRect::new(
+                &[ViewRect::new(
                     ViewPoint::default(),
                     ViewSize::new(150., 400.),
                 )],
