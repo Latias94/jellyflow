@@ -492,6 +492,36 @@ fn label_drag_keeps_grab_offset_and_center_snap_hysteresis() {
 }
 
 #[test]
+fn obstacle_displaced_label_drag_preserves_visual_center_without_jump() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(100., 100.));
+    let b = g.add_node(card(500., 100.));
+    let id = g.add_edge(
+        Edge::between_nodes(a, b)
+            .with_label("displaced")
+            .with_route(EdgeRoute::Straight),
+    );
+    let mut s = GraphStore::new(g);
+    let mut e = CanvasEngine::new(profile());
+    let anchor = frame(&mut e, &s).edge_labels()[0].screen_pos;
+    // Simulate an obstacle-avoided visual pill placed 40 px above the straight route.
+    let displaced = point(anchor.x, anchor.y - 40.);
+    e.register_edge_label_bounds(
+        id,
+        ViewRect::new(
+            point(displaced.x - 45., displaced.y - 10.),
+            ViewSize::new(90., 20.),
+        ),
+    );
+    let grab = point(displaced.x + 12., displaced.y - 3.);
+    send(&mut e, &mut s, CanvasInput::PointerDown(sample(grab, 1.)));
+    hover(&mut e, &mut s, point(grab.x + 30., grab.y));
+    let at = e.presentation(&s).dragging_edge_label.unwrap().canvas_pos;
+    assert!((at.x - (displaced.x + 30.)).abs() < 0.01, "at={at:?}");
+    assert!((at.y - displaced.y).abs() < 0.01, "at={at:?}");
+}
+
+#[test]
 fn nearer_port_overrides_hysteresis_and_right_click_disarms() {
     let mut g: Graph = Graph::new();
     let a = g.add_node(card(100., 100.));

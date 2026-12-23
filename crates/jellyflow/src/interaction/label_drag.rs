@@ -23,6 +23,7 @@ impl CanvasController {
         edge: EdgeId,
         label_index: usize,
         sample: PointerSample,
+        visual_center: Option<CanvasPoint>,
     ) {
         if !self.profile.scene.draggable_edge_labels || !self.is_idle() {
             return;
@@ -40,11 +41,11 @@ impl CanvasController {
         let Some(start) = sample.view_pos.to_canvas_point(view.viewport()) else {
             return;
         };
-        let Some(center) = view
-            .edge_route(edge)
-            .and_then(|r| r.label_anchors.iter().nth(label_index))
-            .map(|a| a.point)
-        else {
+        let Some(center) = visual_center.filter(|p| p.is_finite()).or_else(|| {
+            view.edge_route(edge)
+                .and_then(|r| r.label_anchors.iter().nth(label_index))
+                .map(|a| a.point)
+        }) else {
             return;
         };
         let state = LabelDragState {

@@ -640,6 +640,11 @@ impl FrameHits {
         let &(slot, _) = self.index.get(&(edge, index))?;
         Some(self.entries[slot].1)
     }
+
+    pub(crate) fn visual_rect(&self, edge: EdgeId, index: usize) -> Option<ViewRect> {
+        let &(slot, _) = self.index.get(&(edge, index))?;
+        Some(self.visual_rects[slot])
+    }
 }
 
 /// Hit geometry from a completed canvas frame. Stationary cards and wires reuse the view's
