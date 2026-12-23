@@ -627,7 +627,7 @@ impl CanvasController {
         side_cleared || hover_cleared
     }
 
-    fn clear_connect_hover(&mut self) -> bool {
+    pub(crate) fn clear_connect_hover(&mut self) -> bool {
         self.hovered_pointer_pos = None;
         let side_cleared = self.hovered_connect_side.take().is_some();
         self.connect_side_changed |= side_cleared;

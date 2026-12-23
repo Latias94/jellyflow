@@ -760,6 +760,202 @@ impl CanvasEngine {
         true
     }
 
+    /// Toggles perimeter node connect handles in place without cancelling active animations
+    /// or gestures.
+    pub fn set_show_node_connect_handles(&mut self, show: bool) -> bool {
+        if self.controller.profile.connection.show_node_connect_handles == show {
+            return false;
+        }
+        self.controller.profile.connection.show_node_connect_handles = show;
+        self.controller.clear_connect_hover();
+        self.view.advance_scene_rev();
+        self.hit_stamp = None;
+        self.invalidate_frame();
+        true
+    }
+
+    /// Updates when perimeter node connect handles become visible in place without cancelling
+    /// active animations or gestures.
+    pub fn set_node_connect_handle_visibility(
+        &mut self,
+        visibility: crate::NodeConnectHandleVisibility,
+    ) -> bool {
+        if self
+            .controller
+            .profile
+            .connection
+            .node_connect_handle_visibility
+            == visibility
+        {
+            return false;
+        }
+        self.controller
+            .profile
+            .connection
+            .node_connect_handle_visibility = visibility;
+        self.controller.clear_connect_hover();
+        self.view.advance_scene_rev();
+        self.hit_stamp = None;
+        self.invalidate_frame();
+        true
+    }
+
+    /// Updates the optional modifier-drag-to-connect policy on node bodies in place without
+    /// cancelling active animations or gestures.
+    pub fn set_node_body_connect_modifier(
+        &mut self,
+        modifier: crate::NodeBodyConnectModifier,
+    ) -> bool {
+        if self
+            .controller
+            .profile
+            .connection
+            .node_body_connect_modifier
+            == modifier
+        {
+            return false;
+        }
+        self.controller
+            .profile
+            .connection
+            .node_body_connect_modifier = modifier;
+        self.text_surface = None;
+        true
+    }
+
+    /// Returns `true` when an interactive wire connection or reconnect gesture is active
+    /// (including click-armed wires started via [`Self::begin_connect_from_node`] or
+    /// [`Self::begin_connect_from_port`]).
+    #[must_use]
+    pub fn is_connecting(&self) -> bool {
+        self.controller.is_connecting()
+    }
+
+    fn programmatic_connect_initial_canvas(&self, fallback: CanvasPoint) -> CanvasPoint {
+        let viewport_rect = ViewRect::new(crate::ViewPoint::default(), self.viewport_size);
+        self.last_sample
+            .map(|(sample, _)| sample.view_pos)
+            .filter(|&pos| {
+                pos.is_finite()
+                    && (!viewport_rect.is_positive_finite() || viewport_rect.contains_point(pos))
+            })
+            .and_then(|pos| pos.to_canvas_point(self.viewport()))
+            .unwrap_or(fallback)
+    }
+
+    /// Starts an interactive click-connect wire from `node`, optionally anchored to `side`.
+    ///
+    /// The wire follows the pointer with live target snapping and validation until the user
+    /// clicks a valid target, clicks empty space, presses `Escape`, or right-clicks to cancel.
+    /// Works even when `show_node_connect_handles` is `false`, enabling zero-handle connection
+    /// flows from floating card toolbars, context menus, or keyboard shortcuts.
+    pub fn begin_connect_from_node<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        node: NodeId,
+        side: Option<crate::HandlePosition>,
+    ) -> CanvasEffects {
+        self.sync(source);
+        let policy = source.policy();
+        if policy.is_read_only() {
+            let mut effects = self.cancel_gesture();
+            self.report_outcome(
+                &mut effects,
+                crate::ApplyOutcome::Rejected(crate::CommitError::ReadOnly),
+            );
+            effects.consumed = true;
+            return self.finish_effects(effects);
+        }
+        let Some(rect) = source
+            .node(node)
+            .filter(|_| self.view.is_node_effectively_visible(node))
+            .and_then(|_| self.view.node_rect(source, node))
+        else {
+            return self.finish_effects(CanvasEffects::default());
+        };
+        let fallback_canvas = side
+            .and_then(|s| rect.side_anchor(s, 0.5))
+            .or_else(|| rect.center())
+            .unwrap_or(rect.origin);
+        let initial_canvas = self.programmatic_connect_initial_canvas(fallback_canvas);
+        let preserved_sample = self.last_sample;
+        let mut effects = self.cancel_gesture();
+        if self.editing_node().is_some() {
+            effects.redraw |= self.change_editing_node(None, crate::EditEndReason::Host);
+        }
+        let armed = self.controller.begin_programmatic_node_connect(
+            source,
+            &self.view,
+            node,
+            side,
+            initial_canvas,
+            &policy,
+        );
+        effects.merge(armed);
+        if self.controller.is_connecting() {
+            self.gesture_stamp = Some(DocumentStamp::of(source));
+            self.last_sample = preserved_sample;
+        }
+        self.finish_effects(effects)
+    }
+
+    /// Starts an interactive click-connect wire from `port`.
+    ///
+    /// Follows the same live snapping, validation, and cancellation lifecycle as
+    /// [`Self::begin_connect_from_node`].
+    pub fn begin_connect_from_port<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        port: PortId,
+    ) -> CanvasEffects {
+        self.sync(source);
+        let policy = source.policy();
+        if policy.is_read_only() {
+            let mut effects = self.cancel_gesture();
+            self.report_outcome(
+                &mut effects,
+                crate::ApplyOutcome::Rejected(crate::CommitError::ReadOnly),
+            );
+            effects.consumed = true;
+            return self.finish_effects(effects);
+        }
+        let Some(port_facts) = source
+            .port(port)
+            .filter(|p| self.view.is_node_effectively_visible(p.node))
+        else {
+            return self.finish_effects(CanvasEffects::default());
+        };
+        let fallback_canvas = self
+            .view
+            .port_anchor(source, port)
+            .map(|a| a.point)
+            .or_else(|| {
+                self.view
+                    .node_rect(source, port_facts.node)
+                    .and_then(|rect| rect.center())
+            })
+            .unwrap_or_default();
+        let initial_canvas = self.programmatic_connect_initial_canvas(fallback_canvas);
+        let preserved_sample = self.last_sample;
+        let mut effects = self.cancel_gesture();
+        if self.editing_node().is_some() {
+            effects.redraw |= self.change_editing_node(None, crate::EditEndReason::Host);
+        }
+        let armed = self.controller.begin_programmatic_port_connect(
+            source,
+            &self.view,
+            port,
+            initial_canvas,
+            &policy,
+        );
+        effects.merge(armed);
+        if self.controller.is_connecting() {
+            self.gesture_stamp = Some(DocumentStamp::of(source));
+            self.last_sample = preserved_sample;
+        }
+        self.finish_effects(effects)
+    }
+
     /// Switches between persistent document coordinates and pane-local projected views in place
     /// without cancelling active animations or gestures, refreshing projected container frames
     /// and hulls when toggling `ProjectedView`.
@@ -1649,7 +1845,7 @@ impl CanvasEngine {
             }
             _ => false,
         };
-        if pointer_lost {
+        if pointer_lost || self.controller.prune_connecting(source, &self.view) {
             self.cancel_gesture();
         }
         if let Some(edit) = self.edit {

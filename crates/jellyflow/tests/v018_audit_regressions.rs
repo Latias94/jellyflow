@@ -579,6 +579,8 @@ fn overlay_primitive_plus_filled_and_directional_arrow_opacity_parity() {
     let a = g.add_node(card(200.0, 200.0, 120.0, 80.0));
     let mut store = GraphStore::new(g);
     let mut profile = CanvasProfile::default();
+    profile.connection.node_connect_handle_visibility =
+        NodeConnectHandleVisibility::HoveredOrSelected;
     profile.connection.small_card_retreat_extent_px = 0.0;
     let mut chrome = CanvasChromeStyle::gpui_defaults();
     chrome.connect_handle_visual_style = ConnectHandleVisualStyle::AlwaysPlus;
@@ -1393,6 +1395,8 @@ fn plan_wire_drop_creation_avoids_collapsed_container_header() {
     let c = g.add_node(container(300.0, 100.0, 200.0, 160.0));
     let mut store = GraphStore::new(g);
     let mut profile = CanvasProfile::default();
+    profile.connection.node_connect_handle_visibility =
+        NodeConnectHandleVisibility::HoveredOrSelected;
     profile.connection.small_card_retreat_extent_px = 0.0;
     profile.connection.empty_wire_drop = EmptyWireDropPolicy::EmitWireDrop;
     let mut engine = CanvasEngine::new(profile);
@@ -5388,4 +5392,271 @@ fn v018_final_ergonomics_minimap_raster_frozen_label_accessor_and_dynamic_path()
             _ => None,
         });
     assert_dynamic_path_type(dynamic_ref, dynamic_ref);
+}
+
+#[test]
+fn v018_calm_connection_ux_spatial_default_programmatic_connect_and_body_modifier() {
+    use jellyflow::{
+        NodeBodyConnectModifier, NodeConnectAnchorMode, Port, PortDirection, TextDragPolicy,
+    };
+
+    // 1. spatial_hypertext() defaults to NearestSideOnHover: selecting a card without pointer
+    //    proximity emits 0 external dots, and approaching one side illuminates only that side.
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(140.0, 180.0, 140.0, 80.0));
+    let b = g.add_node(card(460.0, 180.0, 140.0, 80.0));
+    let mut store = GraphStore::new(g);
+
+    let default_profile = CanvasProfile::spatial_hypertext();
+    assert_eq!(
+        default_profile.connection.node_connect_handle_visibility,
+        NodeConnectHandleVisibility::NearestSideOnHover
+    );
+    let mut engine = CanvasEngine::new(default_profile);
+    engine.select_node(&store, Some(a));
+    let f_selected = frame(&mut engine, &store);
+    assert!(
+        f_selected.connect_handles().is_empty(),
+        "spatial_hypertext should not pop out 4 handles merely on selection"
+    );
+    // Hover near right edge of `a` (x=140..280, y=180..260).
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(274.0, 220.0)),
+        InputContext::default(),
+    );
+    let f_near = frame(&mut engine, &store);
+    assert_eq!(f_near.connect_handles().len(), 1);
+    assert_eq!(f_near.connect_handles()[0].side, HandlePosition::Right);
+
+    // 2. Zero-handle programmatic connection (`show_node_connect_handles = false`):
+    //    begin_connect_from_node -> hover target -> click connects; Esc / self-click / empty-click /
+    //    read-only / remote delete all behave cleanly.
+    assert!(engine.set_show_node_connect_handles(false));
+    assert!(!engine.set_show_node_connect_handles(false));
+    assert!(frame(&mut engine, &store).connect_handles().is_empty());
+
+    // Starting connect ends active inline edit and sets Crosshair cursor.
+    engine.begin_edit(a);
+    assert_eq!(engine.editing_node(), Some(a));
+    let start_fx = engine.begin_connect_from_node(&store, a, None);
+    assert!(engine.is_connecting());
+    assert_eq!(engine.editing_node(), None);
+    assert_eq!(start_fx.cursor, Some(CursorHint::Crosshair));
+    assert!(
+        frame(&mut engine, &store).active_connect_handle.is_none(),
+        "zero-handle mode must not paint external active handle dot"
+    );
+
+    // Clicking source card `a` cancels cleanly without emitting SelfLoop rejection.
+    let self_click = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(210.0, 220.0)),
+        focused_ctx(),
+    );
+    assert!(!engine.is_connecting());
+    assert!(
+        self_click.last_apply_outcome().is_none(),
+        "self-click should cancel cleanly without rejection: {:?}",
+        self_click.apply_outcomes
+    );
+
+    // Clicking empty space cancels under Cancel policy, and emits WireDropped under EmitWireDrop.
+    engine.begin_connect_from_node(&store, a, None);
+    assert!(engine.is_connecting());
+    let empty_cancel = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(360.0, 460.0)),
+        focused_ctx(),
+    );
+    assert!(!engine.is_connecting());
+    assert!(
+        !empty_cancel
+            .events
+            .iter()
+            .any(|e| matches!(e, CanvasEvent::WireDropped(_)))
+    );
+
+    // Connect a -> b via programmatic start + hover + click on b.
+    engine.begin_connect_from_node(&store, a, None);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(520.0, 220.0)),
+        focused_ctx(),
+    );
+    assert!(
+        engine
+            .presentation(&store)
+            .connection_preview
+            .as_ref()
+            .and_then(|p| p.target.as_ref())
+            .is_some_and(|(ep, d)| ep.node == b && d.is_allowed())
+    );
+    let committed = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(520.0, 220.0)),
+        focused_ctx(),
+    );
+    assert!(!engine.is_connecting());
+    assert!(matches!(
+        committed.last_apply_outcome(),
+        Some(ApplyOutcome::Applied(_))
+    ));
+    assert_eq!(store.graph().edges.len(), 1);
+    let edge = store.graph().edges.values().next().unwrap();
+    assert_eq!((edge.source, edge.target), (a, b));
+    assert_eq!(
+        edge.source_anchor,
+        EdgeAnchor::Floating(jellyflow::FloatingStrategy::NearestSide)
+    );
+
+    // Magnetic snap completion & EmitWireDrop on empty canvas click.
+    let mut pin_profile = CanvasProfile::spatial_hypertext();
+    pin_profile.connection.show_node_connect_handles = false;
+    pin_profile.connection.node_connect_anchor_mode = NodeConnectAnchorMode::PinHandleSide;
+    pin_profile.connection.empty_wire_drop = EmptyWireDropPolicy::EmitWireDrop;
+    let mut pin_engine = CanvasEngine::new(pin_profile);
+    let _ = frame(&mut pin_engine, &store);
+    pin_engine.begin_connect_from_node(&store, a, Some(HandlePosition::Right));
+    // Empty space far from b emits WireDropped.
+    let drop_fx = pin_engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(360.0, 480.0)),
+        focused_ctx(),
+    );
+    assert!(!pin_engine.is_connecting());
+    assert!(drop_fx.events.iter().any(|e| matches!(
+        e,
+        CanvasEvent::WireDropped(w)
+            if w.from.node == a && w.from.anchor == EdgeAnchor::side(HandlePosition::Right)
+    )));
+
+    // Escape cancels programmatic connect cleanly without clearing selection.
+    pin_engine.select_node(&store, Some(a));
+    pin_engine.begin_connect_from_node(&store, a, None);
+    assert!(pin_engine.is_connecting());
+    let esc_fx = pin_engine.dispatch(
+        &mut store,
+        CanvasInput::Key(KeySample::new(LogicalKey::Escape, ModifiersState::NONE)),
+        focused_ctx(),
+    );
+    assert!(esc_fx.consumed);
+    assert!(!pin_engine.is_connecting());
+    assert!(pin_engine.view().selection().nodes.contains(&a));
+
+    // Deleting source node prunes armed connection cleanly on sync.
+    pin_engine.begin_connect_from_node(&store, b, None);
+    assert!(pin_engine.is_connecting());
+    store
+        .apply_changes(&[GraphChange::Delete {
+            nodes: vec![b],
+            edges: Vec::new(),
+        }])
+        .unwrap();
+    let _ = frame(&mut pin_engine, &store);
+    assert!(!pin_engine.is_connecting());
+
+    // Read-only rejects begin_connect_from_node with CommitError::ReadOnly.
+    store.set_policy(GraphPolicy::default().with_read_only(true));
+    let ro_fx = pin_engine.begin_connect_from_node(&store, a, None);
+    assert!(!pin_engine.is_connecting());
+    assert!(matches!(
+        ro_fx.last_apply_outcome(),
+        Some(ApplyOutcome::Rejected(CommitError::ReadOnly))
+    ));
+
+    // 3. Programmatic port connect (`begin_connect_from_port`) works end-to-end.
+    let mut pg: Graph = Graph::new();
+    let pn1 = pg.add_node(card(100.0, 160.0, 140.0, 80.0));
+    let pn2 = pg.add_node(card(420.0, 160.0, 140.0, 80.0));
+    let p_out = pg.add_port(Port::new(pn1, "out", PortDirection::Out));
+    let p_in = pg.add_port(Port::new(pn2, "in", PortDirection::In));
+    let mut pstore = GraphStore::new(pg);
+    let mut pengine = CanvasEngine::new(CanvasProfile::workflow());
+    let _ = frame(&mut pengine, &pstore);
+    let p_fx = pengine.begin_connect_from_port(&pstore, p_out);
+    assert!(pengine.is_connecting());
+    assert_eq!(p_fx.cursor, Some(CursorHint::Crosshair));
+    let in_pos = pengine
+        .viewport()
+        .screen_point_for_canvas(pengine.view().port_anchor(&pstore, p_in).unwrap().point)
+        .unwrap();
+    pengine.dispatch(
+        &mut pstore,
+        CanvasInput::PointerMove(pointer(in_pos.x, in_pos.y)),
+        focused_ctx(),
+    );
+    let p_done = pengine.dispatch(
+        &mut pstore,
+        CanvasInput::PointerDown(pointer(in_pos.x, in_pos.y)),
+        focused_ctx(),
+    );
+    assert!(!pengine.is_connecting());
+    assert!(matches!(
+        p_done.last_apply_outcome(),
+        Some(ApplyOutcome::Applied(_))
+    ));
+    let pedge = pstore.graph().edges.values().next().unwrap();
+    assert_eq!(
+        (pedge.source_anchor, pedge.target_anchor),
+        (EdgeAnchor::Port(p_out), EdgeAnchor::Port(p_in))
+    );
+
+    // 4. Opt-in NodeBodyConnectModifier::AltShift connects directly from card body with zero
+    //    handles and even over selectable text, without interfering with Alt/Shift or inline edit.
+    let mut bg: Graph = Graph::new();
+    let ba = bg.add_node(card(120.0, 160.0, 140.0, 80.0));
+    let bb = bg.add_node(card(420.0, 160.0, 140.0, 80.0));
+    let mut bstore = GraphStore::new(bg);
+    let mut bprofile = CanvasProfile::spatial_hypertext();
+    bprofile.connection.show_node_connect_handles = false;
+    bprofile.connection.node_body_connect_modifier = NodeBodyConnectModifier::AltShift;
+    bprofile.text = TextDragPolicy::SelectText;
+    let mut bengine = CanvasEngine::new(bprofile);
+    let _ = frame(&mut bengine, &bstore);
+
+    let mut alt_shift = ModifiersState::ALT;
+    alt_shift.shift = true;
+    let mut text_ctx = focused_ctx();
+    text_ctx.over_selectable_text = true;
+
+    // Alt alone does NOT trigger AltShift wire connect; it stays normal text press.
+    let alt_only = ModifiersState::ALT;
+    let mut p_down = pointer(190.0, 200.0);
+    p_down.modifiers = alt_only;
+    bengine.dispatch(&mut bstore, CanvasInput::PointerDown(p_down), text_ctx);
+    assert!(!bengine.is_connecting());
+
+    // Inline editing on `ba` is NEVER hijacked by Alt+Shift.
+    bengine.begin_edit(ba);
+    p_down.modifiers = alt_shift;
+    bengine.dispatch(&mut bstore, CanvasInput::PointerDown(p_down), text_ctx);
+    assert!(!bengine.is_connecting());
+    bengine.end_edit(
+        jellyflow::EditEndReason::Host,
+        jellyflow::EndEditFocusPolicy::Preserve,
+        false,
+    );
+
+    // Alt+Shift short click without drag releases cleanly (DragOnly, no stuck wire).
+    bengine.dispatch(&mut bstore, CanvasInput::PointerDown(p_down), text_ctx);
+    assert!(bengine.is_connecting());
+    bengine.dispatch(&mut bstore, CanvasInput::PointerUp(p_down), text_ctx);
+    assert!(!bengine.is_connecting());
+    assert!(bstore.graph().edges.is_empty());
+
+    // Alt+Shift drag from ba body onto bb body commits edge cleanly with zero handles!
+    bengine.dispatch(&mut bstore, CanvasInput::PointerDown(p_down), text_ctx);
+    let mut p_end = pointer(490.0, 200.0);
+    p_end.modifiers = alt_shift;
+    bengine.dispatch(&mut bstore, CanvasInput::PointerMove(p_end), text_ctx);
+    let dragged = bengine.dispatch(&mut bstore, CanvasInput::PointerUp(p_end), text_ctx);
+    assert!(!bengine.is_connecting());
+    assert!(matches!(
+        dragged.last_apply_outcome(),
+        Some(ApplyOutcome::Applied(_))
+    ));
+    assert_eq!(bstore.graph().edges.len(), 1);
+    let bedge = bstore.graph().edges.values().next().unwrap();
+    assert_eq!((bedge.source, bedge.target), (ba, bb));
 }

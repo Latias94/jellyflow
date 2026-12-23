@@ -127,7 +127,11 @@ fn progressive_connect_handles_click_emit_or_drag_and_glyphs() {
     );
     let mut store = GraphStore::new(graph);
     let ctx = egui::Context::default();
-    let mut canvas = FlowCanvasState::default().with_spatial_preset();
+    let mut canvas = FlowCanvasState::default()
+        .with_spatial_preset()
+        .with_node_connect_handle_visibility(
+            jellyflow::NodeConnectHandleVisibility::HoveredOrSelected,
+        );
     canvas.set_connect_trigger_mode(ConnectTriggerMode::ClickEmitOrDrag);
     canvas.select_node(&store, Some(id));
 
@@ -1984,4 +1988,71 @@ fn with_engine_mut_and_with_engine_effects_reconcile_state_and_publish_receipts(
         CanvasEvent::SelectionChanged { selection, .. } if selection.nodes.contains(&b)
     )));
     assert_eq!(store.graph().nodes[&a].pos, CanvasPoint::new(240.0, 190.0));
+}
+
+#[test]
+fn zero_handle_programmatic_connect_and_body_modifier_work_in_egui() {
+    use jellyflow_egui::{NodeBodyConnectModifier, NodeConnectHandleVisibility};
+
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("a", CanvasPoint::new(100.0, 140.0), ())
+            .with_fixed_size(CanvasSize::new(140.0, 80.0)),
+    );
+    let b = graph.add_node(
+        Node::new("b", CanvasPoint::new(380.0, 140.0), ())
+            .with_fixed_size(CanvasSize::new(140.0, 80.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default()
+        .with_spatial_preset()
+        .with_show_node_connect_handles(false)
+        .with_node_body_connect_modifier(NodeBodyConnectModifier::AltShift);
+    assert_eq!(
+        canvas
+            .engine
+            .profile()
+            .connection
+            .node_connect_handle_visibility,
+        NodeConnectHandleVisibility::NearestSideOnHover
+    );
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+
+    // 1. Programmatic connect arms wire without handles and Escape cancels cleanly.
+    assert!(canvas.begin_connect_from_node(&store, a, None));
+    assert!(canvas.is_connecting());
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.05,
+        vec![
+            key(Key::Escape, Modifiers::NONE, true),
+            key(Key::Escape, Modifiers::NONE, false),
+        ],
+    );
+    assert!(!canvas.is_connecting());
+
+    // 2. Programmatic connect -> hover target -> click target commits edge.
+    assert!(canvas.begin_connect_from_node(&store, a, None));
+    let target = pos2(450.0, 180.0);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.10,
+        vec![Event::PointerMoved(target)],
+    );
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.15,
+        vec![button(target, true), button(target, false)],
+    );
+    assert!(!canvas.is_connecting());
+    assert_eq!(store.graph().edges.len(), 1);
+    let edge = store.graph().edges.values().next().unwrap();
+    assert_eq!((edge.source, edge.target), (a, b));
 }

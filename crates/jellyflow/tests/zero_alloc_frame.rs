@@ -387,6 +387,8 @@ fn handle_wire_creation_preserves_pinned_and_floating_policy_without_allocations
         let id = g.add_node(node_at(180., 100.).with_fixed_size(CanvasSize::new(100., 60.)));
         let mut s = GraphStore::new(g);
         let mut profile = CanvasProfile::default();
+        profile.connection.node_connect_handle_visibility =
+            jellyflow::NodeConnectHandleVisibility::HoveredOrSelected;
         profile.connection.small_card_retreat_extent_px = 0.;
         profile.connection.node_connect_anchor_mode = mode;
         profile.connection.empty_wire_drop = EmptyWireDropPolicy::EmitWireDrop;
@@ -894,6 +896,8 @@ fn node_anchored_connect_drag_pointer_move_is_allocation_free() {
     let _b = g.add_node(node_at(460., 180.).with_fixed_size(CanvasSize::new(100., 60.)));
     let mut store = GraphStore::new(g);
     let mut profile = CanvasProfile::default();
+    profile.connection.node_connect_handle_visibility =
+        jellyflow::NodeConnectHandleVisibility::HoveredOrSelected;
     profile.connection.small_card_retreat_extent_px = 0.0;
     let mut engine = CanvasEngine::new(profile);
     engine.select_node(&store, Some(a));
@@ -1295,4 +1299,61 @@ fn finish_frame_measurements_into_and_frame_prepare_edge_stroke_are_allocation_f
             );
         }
     }
+}
+
+#[test]
+fn programmatic_zero_handle_connect_pointer_move_is_allocation_free() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(node_at(160., 160.).with_fixed_size(CanvasSize::new(120., 80.)));
+    let b = g.add_node(node_at(460., 160.).with_fixed_size(CanvasSize::new(120., 80.)));
+    let _c = g.add_node(node_at(460., 340.).with_fixed_size(CanvasSize::new(120., 80.)));
+    let mut store = GraphStore::new(g);
+    let mut profile = CanvasProfile::spatial_hypertext();
+    profile.connection.show_node_connect_handles = false;
+    let mut engine = CanvasEngine::new(profile);
+    let size = ViewSize::new(900., 600.);
+    let mut mount = MountPlan::default();
+    let mut frame = FramePlan::default();
+    let mut fx = CanvasEffects::default();
+    engine.begin_frame_into(&store, size, &mut mount);
+    assert_eq!(
+        engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+        FinishFrameStatus::Accepted
+    );
+    let _ = engine.begin_connect_from_node(&store, a, None);
+    assert!(engine.is_connecting());
+    let sample = |p| PointerSample::new(p, PointerButton::Left, Default::default(), size, 1., 1);
+    for i in 0..16 {
+        let p = ViewPoint::new(452. + (i % 4) as f32 * 4., 200. + (i % 3) as f32 * 3.);
+        let input = allocations(|| {
+            engine.dispatch_into(
+                &mut store,
+                CanvasInput::PointerMove(sample(p)),
+                Default::default(),
+                &mut fx,
+            );
+        });
+        let render = allocations(|| {
+            engine.begin_frame_into(&store, size, &mut mount);
+            assert_eq!(
+                engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+                FinishFrameStatus::Accepted
+            );
+        });
+        if i >= 6 {
+            assert_eq!(
+                (input, render),
+                (0, 0),
+                "programmatic zero-handle connect allocated on move {i}"
+            );
+        }
+    }
+    assert!(
+        frame
+            .presentation
+            .connection_preview
+            .as_ref()
+            .and_then(|p| p.target.as_ref())
+            .is_some_and(|(ep, d)| ep.node == b && d.is_allowed())
+    );
 }

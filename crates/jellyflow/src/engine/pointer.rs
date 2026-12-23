@@ -2,10 +2,9 @@ use crate::input::ContextMenuRequest;
 use crate::interaction::{CanvasPressAction, GestureHits};
 use crate::{
     CanvasEffects, CanvasEvent, CanvasPart, ChangeBatch, ChangeOrigin, ConnectTriggerMode,
-    CustomPointerEvent, CustomPointerPhase, EdgeAnchor, FocusEffect, GraphChange,
-    GraphCommandTarget, GraphSource, HitTarget, InputContext, MiniMapProjection, NodeId,
-    PointerButton, PointerSample, SelectionMode, TextDragPolicy, ToolMode, ViewPoint, ViewRect,
-    ViewportTransform,
+    CustomPointerEvent, CustomPointerPhase, FocusEffect, GraphChange, GraphCommandTarget,
+    GraphSource, HitTarget, InputContext, MiniMapProjection, NodeId, PointerButton, PointerSample,
+    SelectionMode, TextDragPolicy, ToolMode, ViewPoint, ViewRect, ViewportTransform,
 };
 
 use super::{CanvasEngine, DocumentStamp, HeldPointer, PointerFallback};
@@ -56,6 +55,15 @@ impl CanvasEngine {
         }
         if matches!(hit, HitTarget::Node(node) if self.editing_node() == Some(node)) {
             return PressOwner::Editor;
+        }
+        if matches!(hit, HitTarget::Node(_))
+            && self
+                .profile()
+                .connection
+                .node_body_connect_modifier
+                .matches(modifiers)
+        {
+            return PressOwner::Canvas;
         }
         let selectable = ctx.over_selectable_text
             && match self.profile().text {
@@ -183,13 +191,11 @@ impl CanvasEngine {
             profile.bindings.pan_button.contains(sample.button)
         };
         if sample.button == PointerButton::Right && !is_pan && self.controller.is_connecting() {
-            self.cancel_gesture();
+            let mut effects = self.cancel_gesture();
             if !profile.bindings.context_menu {
-                return CanvasEffects {
-                    consumed: true,
-                    redraw: true,
-                    ..Default::default()
-                };
+                effects.consumed = true;
+                effects.redraw = true;
+                return effects;
             }
         }
         let right_cut = sample.button == PointerButton::Right
@@ -329,6 +335,7 @@ impl CanvasEngine {
             self.primary_press(
                 target,
                 sample,
+                ctx,
                 part,
                 edit_ended,
                 part_rect,
@@ -364,6 +371,7 @@ impl CanvasEngine {
         &mut self,
         target: &T,
         sample: PointerSample,
+        ctx: InputContext,
         part: CanvasPart,
         edit_ended: bool,
         part_rect: Option<ViewRect>,
@@ -403,13 +411,48 @@ impl CanvasEngine {
                 Some(&validator),
             ),
             HitTarget::Node(node) if connect_tool || connection_active => {
+                let anchor = self.controller.resolve_click_connect_node_anchor(
+                    target,
+                    &self.view,
+                    node,
+                    sample.view_pos,
+                );
                 self.controller.on_node_connect_down(
                     target,
                     &self.view,
                     node,
-                    EdgeAnchor::default(),
+                    anchor,
                     profile.connection.default_node_edge_kind,
                     ConnectTriggerMode::ClickOrDrag,
+                    None,
+                    sample,
+                    &policy,
+                    Some(&validator),
+                )
+            }
+            HitTarget::Node(node)
+                if !connect_tool
+                    && !connection_active
+                    && !editing_here
+                    && !self.container_interior(target, node, sample)
+                    && profile
+                        .connection
+                        .node_body_connect_modifier
+                        .matches(sample.modifiers) =>
+            {
+                let anchor = self.controller.resolve_node_body_connect_anchor(
+                    target,
+                    &self.view,
+                    node,
+                    sample.view_pos,
+                );
+                self.controller.on_node_connect_down(
+                    target,
+                    &self.view,
+                    node,
+                    anchor,
+                    profile.connection.default_node_edge_kind,
+                    ConnectTriggerMode::DragOnly,
                     None,
                     sample,
                     &policy,
@@ -496,6 +539,25 @@ impl CanvasEngine {
                     fallback: self.arm_pointer_fallback(edit_ended, part_rect),
                 });
                 CanvasEffects::default()
+            }
+            _ if connection_active => {
+                let pointer_occluded =
+                    self.pointer_occluded(sample.view_pos, sample.viewport_size, ctx.minimap_rect);
+                if !pointer_occluded {
+                    self.ensure_hit_plan(target);
+                }
+                self.controller.finish_click_connect_background(
+                    target,
+                    &self.view,
+                    sample,
+                    &policy,
+                    Some(&validator),
+                    GestureHits {
+                        pointer_occluded,
+                        plan: self.hit_plan.as_ref(),
+                        layout: None,
+                    },
+                )
             }
             _ => self.controller.on_canvas_pointer_down(
                 target,

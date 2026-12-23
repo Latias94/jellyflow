@@ -457,6 +457,98 @@ impl<S: jellyflow::GraphCommandTarget + 'static> super::FlowCanvas<S> {
     }
 
     #[must_use]
+    pub fn with_show_node_connect_handles(self, show: bool) -> Self {
+        self.engine_mut().set_show_node_connect_handles(show);
+        self
+    }
+
+    pub fn set_show_node_connect_handles(&mut self, show: bool, cx: &mut Context<Self>) -> bool {
+        self.with_engine_mut(cx, |engine, _| engine.set_show_node_connect_handles(show))
+    }
+
+    #[must_use]
+    pub fn with_node_connect_handle_visibility(
+        self,
+        visibility: jellyflow::NodeConnectHandleVisibility,
+    ) -> Self {
+        self.engine_mut()
+            .set_node_connect_handle_visibility(visibility);
+        self
+    }
+
+    pub fn set_node_connect_handle_visibility(
+        &mut self,
+        visibility: jellyflow::NodeConnectHandleVisibility,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.with_engine_mut(cx, |engine, _| {
+            engine.set_node_connect_handle_visibility(visibility)
+        })
+    }
+
+    #[must_use]
+    pub fn with_node_body_connect_modifier(
+        self,
+        modifier: jellyflow::NodeBodyConnectModifier,
+    ) -> Self {
+        self.engine_mut().set_node_body_connect_modifier(modifier);
+        self
+    }
+
+    pub fn set_node_body_connect_modifier(
+        &mut self,
+        modifier: jellyflow::NodeBodyConnectModifier,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.with_engine_mut(cx, |engine, _| {
+            engine.set_node_body_connect_modifier(modifier)
+        })
+    }
+
+    #[must_use]
+    pub fn is_connecting(&self) -> bool {
+        self.engine().is_connecting()
+    }
+
+    /// Starts an interactive click-connect wire from `node`, optionally anchored to `side`.
+    ///
+    /// Focuses the canvas when armed so `Escape` cancels immediately, and works even when
+    /// `show_node_connect_handles` is `false`.
+    pub fn begin_connect_from_node(
+        &mut self,
+        node: NodeId,
+        side: Option<jellyflow::HandlePosition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.mutate_engine(Some(window), cx, |canvas, engine, cx| {
+            let mut effects = engine.begin_connect_from_node(canvas.source.read(cx), node, side);
+            let armed = engine.is_connecting();
+            if armed {
+                effects.focus = jellyflow::FocusEffect::RequestCanvas;
+            }
+            (armed, Some(effects))
+        })
+    }
+
+    /// Starts an interactive click-connect wire from `port`.
+    pub fn begin_connect_from_port(
+        &mut self,
+        port: jellyflow::PortId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.mutate_engine(Some(window), cx, |canvas, engine, cx| {
+            let mut effects = engine.begin_connect_from_port(canvas.source.read(cx), port);
+            let armed = engine.is_connecting();
+            if armed {
+                effects.focus = jellyflow::FocusEffect::RequestCanvas;
+            }
+            (armed, Some(effects))
+        })
+    }
+
+    #[must_use]
     pub fn with_layout_coordinate_policy(self, policy: jellyflow::LayoutCoordinatePolicy) -> Self {
         self.engine_mut().set_layout_coordinate_policy(policy);
         self

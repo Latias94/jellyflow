@@ -216,7 +216,10 @@ fn drop_presets_and_overlay_layers_keep_pane_local_geometry() {
     ));
     let node = graph.add_node(node_at(80., 60.).with_fixed_size(rect.size));
     let store = GraphStore::new(graph);
-    let mut engine = CanvasEngine::default();
+    let mut profile = CanvasProfile::default();
+    profile.connection.node_connect_handle_visibility =
+        jellyflow::NodeConnectHandleVisibility::HoveredOrSelected;
+    let mut engine = CanvasEngine::new(profile);
     let mut selection = Selection::default();
     selection.nodes.insert(node);
     engine.set_selection(&store, selection);
@@ -365,7 +368,10 @@ fn idle_native_publication_suppresses_every_empty_slot() {
     let b = graph.add_node(node_at(500., 10.));
     let edge = graph.add_edge(Edge::between_nodes(a, b).with_label("empty callback"));
     let store = GraphStore::new(graph);
-    let mut engine = CanvasEngine::default();
+    let mut profile = CanvasProfile::default();
+    profile.connection.node_connect_handle_visibility =
+        jellyflow::NodeConnectHandleVisibility::HoveredOrSelected;
+    let mut engine = CanvasEngine::new(profile);
     let mut mount = MountPlan::default();
     let mut frame = FramePlan::default();
     let mut hits = engine.take_frame_hits_scratch();

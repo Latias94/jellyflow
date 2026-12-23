@@ -301,7 +301,9 @@ pub fn build_interaction_overlay_primitives(
             return;
         }
         let connect = matches!(target, HitTarget::Connect(..));
-        let opacity = if connect && !forced && !chrome.connect_halo {
+        let opacity = if progressive && !forced {
+            (0.48 + 0.52 * hover.clamp(0., 1.)) * (0.65 + 0.35 * progress.clamp(0., 1.))
+        } else if connect && !forced && !chrome.connect_halo {
             0.65 + 0.35 * progress
         } else {
             1.
@@ -324,13 +326,14 @@ pub fn build_interaction_overlay_primitives(
                 (radius, 1.5)
             }
             HitTarget::Connect(..) => {
-                if chrome.connect_halo && progress > 0. {
+                let halo_progress = if progressive { hover } else { progress };
+                if chrome.connect_halo && halo_progress > 0. {
                     v.push((
                         L::Handles,
                         Halo {
                             center,
-                            radius: radius + 3. * progress,
-                            opacity: 0.16 * progress,
+                            radius: radius + 3. * halo_progress,
+                            opacity: 0.16 * halo_progress,
                             target,
                         },
                     ));
@@ -339,7 +342,8 @@ pub fn build_interaction_overlay_primitives(
             }
             _ => (radius, chrome.reconnect_border_width),
         };
-        let handle_filled = filled || progressive || (connect && hot) || active == Some(target);
+        let handle_filled =
+            filled || (progressive && hover > 0.) || (connect && hot) || active == Some(target);
         v.push((
             L::Handles,
             Handle {
@@ -490,6 +494,8 @@ mod tests {
         );
         let mut store = GraphStore::new(graph);
         let mut profile = CanvasProfile::default().with_motion(MotionProfile::snappy());
+        profile.connection.node_connect_handle_visibility =
+            crate::NodeConnectHandleVisibility::HoveredOrSelected;
         profile.connection.small_card_retreat_extent_px = 0.0;
         let mut engine = CanvasEngine::new(profile);
         engine.select_node(&store, Some(node));
@@ -498,6 +504,47 @@ mod tests {
         let m0 = engine.begin_frame(&store, viewport);
         let f0 = engine.finish_frame(&store, m0, []);
         let handle = f0.connect_handles()[0];
+
+        // Resting Progressive handles stay calm: hollow, translucent, no halo, no glyph.
+        let mut rest_scene = InteractionOverlayScene::default();
+        let rest_chrome = CanvasChromeStyle::gpui_defaults()
+            .with_connect_handle_visual_style(ConnectHandleVisualStyle::Progressive);
+        build_interaction_overlay_primitives(&f0, &rest_chrome, &mut rest_scene);
+        let rest_handle = rest_scene
+            .layer(OverlayLayer::Handles)
+            .find_map(|p| match *p {
+                OverlayPrimitive::Handle {
+                    target,
+                    filled,
+                    opacity,
+                    hot,
+                    ..
+                } if target == HitTarget::Connect(handle.node, handle.side) => {
+                    Some((filled, opacity, hot))
+                }
+                _ => None,
+            })
+            .expect("resting progressive connect handle primitive");
+        assert!(!rest_handle.0, "resting progressive handle must be hollow");
+        assert!(!rest_handle.2, "resting progressive handle must not be hot");
+        assert!(
+            rest_handle.1 < 0.6,
+            "resting progressive handle should use calm opacity, got {}",
+            rest_handle.1
+        );
+        assert_eq!(
+            rest_scene
+                .layer(OverlayLayer::Handles)
+                .filter(|p| matches!(
+                    p,
+                    OverlayPrimitive::Halo {
+                        target: HitTarget::Connect(..),
+                        ..
+                    } | OverlayPrimitive::Plus { .. }
+                ))
+                .count(),
+            0
+        );
 
         engine.dispatch(
             &mut store,

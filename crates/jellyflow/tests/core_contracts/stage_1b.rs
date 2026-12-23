@@ -46,7 +46,7 @@ fn reveal_moves_only_the_clipped_axis_and_plans_from_the_destination() {
 #[test]
 fn reveal_avoids_edge_panels_and_keeps_a_safe_area_under_total_occlusion() {
     let store = GraphStore::new(Graph::<()>::new());
-    let mut profile = CanvasProfile::default();
+    let mut profile = jellyflow::CanvasProfile::default();
     profile.camera.safe_insets = ViewInsets::all(10.);
     let mut engine = CanvasEngine::new(profile);
     let mount = engine.begin_frame(&store, SIZE);
@@ -90,7 +90,7 @@ fn subrect_is_relative_to_the_card_and_zoom_policy_respects_limits() {
     let mut graph: Graph = Graph::new();
     let node = graph.add_node(Node::new("topic", CanvasPoint::new(100., 120.), ()));
     let store = GraphStore::new(graph);
-    let mut profile = CanvasProfile::default();
+    let mut profile = jellyflow::CanvasProfile::default();
     profile.camera.zoom_range = ZoomRange::new(0.25, 2.);
     let mut engine = CanvasEngine::new(profile);
     engine.sync(&store);
@@ -252,7 +252,7 @@ fn measured_label_replaces_radius_picking_until_the_next_completed_frame() {
     let b = graph.add_node(card(500.));
     let edge = graph.add_edge(Edge::between_nodes(a, b).with_label("reference"));
     let mut store = GraphStore::new(graph);
-    let mut profile = CanvasProfile::default();
+    let mut profile = jellyflow::CanvasProfile::default();
     profile.scene.handle_hit_radius_px = 18.;
     let mut engine = CanvasEngine::new(profile);
     let mount = engine.begin_frame(&store, SIZE);
@@ -354,7 +354,7 @@ fn reveal_ignores_focus_and_geometry_from_another_document() {
 fn zoom_deadbands_track_the_last_mount_in_both_directions() {
     use NodeLod::*;
     let store = GraphStore::new(Graph::<()>::new());
-    let mut profile = CanvasProfile::default();
+    let mut profile = jellyflow::CanvasProfile::default();
     profile.scene.compact_zoom = Some(0.36);
     profile.scene.overview_zoom = Some(0.16);
     profile.scene.lod_hysteresis = 0.04;
@@ -406,7 +406,7 @@ fn per_card_lod_precedence_protects_canonical_measurements() {
     let plain = graph.add_node(card(700.));
     let offscreen = graph.add_node(card(10000.));
     let store = GraphStore::new(graph);
-    let mut profile = CanvasProfile::default();
+    let mut profile = jellyflow::CanvasProfile::default();
     profile.scene.compact_zoom = Some(0.7);
     profile.scene.overview_zoom = Some(0.3);
     profile.scene.keep_selected_full_lod = true;
@@ -472,7 +472,7 @@ fn lod_single_boundaries_are_stable_across_mounts() {
         (Some(0.5), Some(f32::INFINITY), Compact),
         (Some(-0.2), Some(0.5), Overview),
     ] {
-        let mut profile = CanvasProfile::default();
+        let mut profile = jellyflow::CanvasProfile::default();
         profile.scene.compact_zoom = compact;
         profile.scene.overview_zoom = overview;
         profile.scene.lod_hysteresis = 0.0625;
@@ -662,7 +662,10 @@ fn measured_labels_yield_to_handles_and_keep_their_wings() {
             ))),
     );
     let mut store = GraphStore::new(graph).with_policy(GraphPolicy::default().with_resizable(true));
-    let mut engine = CanvasEngine::default();
+    let mut profile = jellyflow::CanvasProfile::default();
+    profile.connection.node_connect_handle_visibility =
+        jellyflow::NodeConnectHandleVisibility::HoveredOrSelected;
+    let mut engine = CanvasEngine::new(profile);
     let mut selection = Selection::default();
     selection.nodes.insert(a);
     selection.edges.insert(edge);
@@ -762,7 +765,7 @@ fn deferred_hits_keep_mount_lod_but_discard_stale_label_bounds() {
     });
     let edge = graph.add_edge(Edge::between_nodes(a, b).with_label("edge"));
     let mut store = GraphStore::new(graph).with_policy(GraphPolicy::default().with_resizable(true));
-    let mut profile = CanvasProfile::default();
+    let mut profile = jellyflow::CanvasProfile::default();
     profile.scene.compact_zoom = Some(0.8);
     profile.scene.keep_selected_full_lod = false;
     profile.scene.lod_hysteresis = 0.1;

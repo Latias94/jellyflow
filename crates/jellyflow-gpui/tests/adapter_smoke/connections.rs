@@ -33,6 +33,9 @@ fn hover_and_selection_chrome_clear_the_top_connect_hit_area(cx: &mut TestAppCon
             cx,
         )
         .with_spatial_preset()
+        .with_node_connect_handle_visibility(
+            jellyflow::NodeConnectHandleVisibility::HoveredOrSelected,
+        )
         .with_node_hover_chrome_renderer(node_hover_chrome_renderer(move |_, _, _, _| {
             div().w(px(120.)).h(px(28.)).bg(hover)
         }))
@@ -98,6 +101,8 @@ fn four_outside_handles_start_wires_from_their_own_sides(cx: &mut TestAppContext
     let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
         let mut canvas = FlowCanvas::new("four-handles", store, renderer, cx).with_spatial_preset();
         let mut profile = canvas.profile();
+        profile.connection.node_connect_handle_visibility =
+            jellyflow::NodeConnectHandleVisibility::HoveredOrSelected;
         profile.connection.empty_wire_drop = EmptyWireDropPolicy::EmitWireDrop;
         profile.connection.node_connect_anchor_mode = NodeConnectAnchorMode::PinHandleSide;
         canvas = canvas.with_profile(profile);
@@ -243,4 +248,86 @@ fn port_compatibility_context_highlights_valid_and_dims_invalid_ports_during_con
         Some(false),
         "incompatible tex2d input port must report Some(false)"
     );
+}
+
+#[gpui::test]
+fn zero_handle_programmatic_connect_and_body_modifier_work_in_gpui(cx: &mut TestAppContext) {
+    use jellyflow_gpui::{NodeBodyConnectModifier, NodeConnectHandleVisibility};
+
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("a", CanvasPoint::new(100.0, 140.0), ())
+            .with_sizing(NodeSizing::fixed(140.0, 80.0)),
+    );
+    let b = graph.add_node(
+        Node::new("b", CanvasPoint::new(380.0, 140.0), ())
+            .with_sizing(NodeSizing::fixed(140.0, 80.0)),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+    let (_, mut vcx, canvas) = mount_canvas(cx, {
+        let store = store.clone();
+        move |cx| {
+            FlowCanvas::new(
+                "zero-handle-connect",
+                store,
+                node_renderer(|_, _, _, _| div().size_full()),
+                cx,
+            )
+            .with_spatial_preset()
+            .with_show_node_connect_handles(false)
+            .with_node_body_connect_modifier(NodeBodyConnectModifier::AltShift)
+        }
+    });
+    assert_eq!(
+        vcx.read(|cx| canvas
+            .read(cx)
+            .profile()
+            .connection
+            .node_connect_handle_visibility),
+        NodeConnectHandleVisibility::NearestSideOnHover
+    );
+
+    // 1. Programmatic zero-handle connect arms, focuses canvas, and Escape cancels cleanly.
+    let armed = vcx.update(|window, cx| {
+        canvas.update(cx, |c, cx| c.begin_connect_from_node(a, None, window, cx))
+    });
+    assert!(armed);
+    assert!(vcx.read(|cx| canvas.read(cx).is_connecting()));
+    vcx.simulate_keystrokes("escape");
+    assert!(!vcx.read(|cx| canvas.read(cx).is_connecting()));
+
+    // 2. Programmatic connect -> move to target card -> click connects a -> b.
+    let armed = vcx.update(|window, cx| {
+        canvas.update(cx, |c, cx| c.begin_connect_from_node(a, None, window, cx))
+    });
+    assert!(armed);
+    let target = point(px(450.0), px(180.0));
+    vcx.simulate_mouse_move(target, None, Modifiers::default());
+    vcx.simulate_mouse_down(target, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_up(target, MouseButton::Left, Modifiers::default());
+    vcx.refresh().unwrap();
+    assert!(!vcx.read(|cx| canvas.read(cx).is_connecting()));
+    vcx.read(|cx| {
+        let edges = &store.read(cx).graph().edges;
+        assert_eq!(edges.len(), 1);
+        let edge = edges.values().next().unwrap();
+        assert_eq!((edge.source, edge.target), (a, b));
+    });
+
+    // 3. Alt+Shift drag from b body back to a body connects directly with zero handles.
+    let alt_shift = Modifiers {
+        alt: true,
+        shift: true,
+        ..Modifiers::default()
+    };
+    let start_b = point(px(450.0), px(180.0));
+    let end_a = point(px(170.0), px(180.0));
+    vcx.simulate_mouse_move(start_b, None, alt_shift);
+    vcx.simulate_mouse_down(start_b, MouseButton::Left, alt_shift);
+    vcx.simulate_mouse_move(end_a, Some(MouseButton::Left), alt_shift);
+    vcx.simulate_mouse_up(end_a, MouseButton::Left, alt_shift);
+    vcx.refresh().unwrap();
+    vcx.read(|cx| {
+        assert_eq!(store.read(cx).graph().edges.len(), 2);
+    });
 }
