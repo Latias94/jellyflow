@@ -1066,6 +1066,7 @@ impl CanvasEngine {
         if target == self.view.viewport {
             return false;
         }
+        self.disarm_pointer_fallback();
         self.text_surface = None;
         self.view.viewport = target;
         self.view.advance_camera();

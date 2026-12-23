@@ -1090,3 +1090,75 @@ fn marquee_and_lasso_selection_pointer_move_are_allocation_free() {
         }
     }
 }
+
+#[test]
+fn resolve_edge_ink_and_prepare_edge_stroke_into_are_allocation_free() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Rgba(f32, f32, f32, f32);
+    let palette = EdgeInkPalette::new(Rgba(0.05, 0.05, 0.05, 1.0), Rgba(0.5, 0.5, 0.5, 1.0))
+        .with_structural(Rgba(0.2, 0.4, 0.6, 1.0))
+        .with_flow(Rgba(0.3, 0.5, 0.7, 1.0))
+        .with_selected(Rgba(0.1, 0.7, 0.9, 1.0));
+    let commands = [
+        PathCommand::MoveTo(CanvasPoint::new(20.0, 80.0)),
+        PathCommand::CubicTo {
+            control1: CanvasPoint::new(140.0, 10.0),
+            control2: CanvasPoint::new(260.0, 210.0),
+            to: CanvasPoint::new(420.0, 120.0),
+        },
+    ];
+    let viewport = ViewportTransform::default();
+    let crossing_gaps = [EdgeCrossingGap::new(
+        CanvasPoint::new(220.0, 105.0),
+        0.5,
+        12.0,
+    )];
+    let label_rects = [ViewRect::new(
+        ViewPoint::new(190.0, 90.0),
+        ViewSize::new(64.0, 24.0),
+    )];
+    let style = EdgeStyle::new()
+        .with_gradient(Rgba(0.2, 0.6, 0.9, 1.0), Rgba(0.9, 0.4, 0.2, 1.0))
+        .with_taper(4.0, 2.0)
+        .with_markers(EdgeMarkerKind::Bar, EdgeMarkerKind::Arrow)
+        .with_endpoint_backoff(2.0, 3.0)
+        .with_label_knockout(4.0)
+        .with_animated(true);
+    let mut scratch = StrokeWalkScratch::default();
+    for i in 0..16 {
+        let count = allocations(|| {
+            let input = EdgeInkInput::new(EdgeKind::Flow, style, viewport.zoom, 2.0)
+                .with_role(EdgeVisualRole::Selected)
+                .with_markers(EdgeMarkerKind::None, EdgeMarkerKind::Arrow, 2.5)
+                .with_motion(false, f64::from(i) * 0.016);
+            let ink = resolve_edge_ink(
+                input,
+                &palette,
+                |c, a| Rgba(c.0, c.1, c.2, c.3 * a),
+                |c| c.3 > 0.0,
+            )
+            .expect("resolved edge ink");
+            let prepared = prepare_edge_stroke_into(
+                &commands,
+                viewport,
+                &crossing_gaps,
+                &label_rects,
+                ink.stroke_prepare_options(),
+                &mut scratch,
+            )
+            .expect("prepared edge stroke");
+            assert!(ink.moving);
+            assert!(prepared.total_length_px > 400.0);
+            assert!(prepared.marker_poses[0].is_some());
+            assert!(prepared.marker_poses[1].is_some());
+            assert_eq!(scratch.gaps.len(), 1);
+            assert_eq!(scratch.knockouts.len(), 1);
+        });
+        if i >= 2 {
+            assert_eq!(
+                count, 0,
+                "resolve_edge_ink + prepare_edge_stroke_into allocated on iteration {i}"
+            );
+        }
+    }
+}

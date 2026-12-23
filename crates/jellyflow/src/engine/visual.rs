@@ -714,6 +714,7 @@ impl CanvasEngine {
                     self.layout_animator.animate_node(node.id, from, to);
                     self.layout_animator
                         .animate_size(node.id, node.canvas_rect.size, rect.size);
+                    self.layout_generation = self.layout_generation.wrapping_add(1);
                 }
                 false
             }

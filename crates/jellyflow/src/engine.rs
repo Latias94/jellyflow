@@ -52,18 +52,18 @@ enum HeldPointer {
     Adornment {
         node: NodeId,
         slot: u32,
-        rect: ViewRect,
+        fallback_rect: Option<ViewRect>,
     },
     RightClickOrPan {
         start: PointerSample,
         part: crate::CanvasPart,
-        rect: Option<ViewRect>,
+        fallback_rect: Option<ViewRect>,
     },
     Click {
         part: crate::CanvasPart,
         start: crate::ViewPoint,
         mode: SelectionMode,
-        rect: Option<ViewRect>,
+        fallback_rect: Option<ViewRect>,
     },
     Branch {
         child: NodeId,
@@ -84,6 +84,17 @@ impl HeldPointer {
             | Self::Branch { .. }
             | Self::Click { .. }
             | Self::MiniMap(_) => PointerButton::Left,
+        }
+    }
+
+    fn clear_fallback_rect(&mut self) {
+        match self {
+            Self::Adornment { fallback_rect, .. }
+            | Self::RightClickOrPan { fallback_rect, .. }
+            | Self::Click { fallback_rect, .. } => {
+                *fallback_rect = None;
+            }
+            _ => {}
         }
     }
 }
@@ -110,6 +121,7 @@ struct FrameHitStamp {
     document: Option<crate::DocumentKey>,
     revisions: Option<GraphRevisions>,
     scene: u64,
+    layout_generation: u64,
     viewport: crate::ViewportTransform,
     size: ViewSize,
     editing_node: Option<NodeId>,
@@ -590,6 +602,7 @@ impl CanvasEngine {
             self.view.advance_scene_rev();
             self.view.clear_drop_labels();
             self.hit_stamp = None;
+            self.disarm_pointer_fallback();
             self.view.set_min_node_hit_size(scene.min_node_hit_size_px);
             self.view.configure_connectors(
                 scene.structural_connectors,
@@ -615,6 +628,7 @@ impl CanvasEngine {
             self.view.clear_drop_labels();
             self.drop_probe_dirty = true;
             self.hit_stamp = None;
+            self.disarm_pointer_fallback();
             self.view.configure_connectors(
                 self.controller.profile.scene.structural_connectors,
                 orientation,
@@ -756,6 +770,7 @@ impl CanvasEngine {
         self.view.clear_drop_labels();
         self.drop_probe_dirty = true;
         self.hit_stamp = None;
+        self.disarm_pointer_fallback();
         self.invalidate_frame();
         true
     }
@@ -872,6 +887,7 @@ impl CanvasEngine {
         self.view.advance_scene_rev();
         self.view.clear_drop_labels();
         self.hit_stamp = None;
+        self.disarm_pointer_fallback();
         self.invalidate_frame();
         true
     }
@@ -1513,10 +1529,15 @@ impl CanvasEngine {
         if self.synced_revisions != revisions
             && matches!(
                 self.pointer,
-                Some(HeldPointer::Click {
-                    part: crate::CanvasPart::EdgeLabel { .. },
-                    ..
-                })
+                Some(
+                    HeldPointer::Click {
+                        part: crate::CanvasPart::EdgeLabel { .. },
+                        ..
+                    } | HeldPointer::RightClickOrPan {
+                        part: crate::CanvasPart::EdgeLabel { .. },
+                        ..
+                    }
+                )
             )
         {
             // A label slot can be reused by a different label after an edit.
@@ -1543,7 +1564,25 @@ impl CanvasEngine {
         if let Some(previous) = previous {
             self.finish_projection(source, previous);
         }
+        if self.view.scene_rev() != before {
+            self.disarm_pointer_fallback();
+            if matches!(
+                self.pointer,
+                Some(
+                    HeldPointer::Click {
+                        part: crate::CanvasPart::EdgeLabel { .. },
+                        ..
+                    } | HeldPointer::RightClickOrPan {
+                        part: crate::CanvasPart::EdgeLabel { .. },
+                        ..
+                    }
+                )
+            ) {
+                self.cancel_gesture();
+            }
+        }
         if self.view.scene_rev() != before || self.spatial_stamp != spatial {
+            self.disarm_pointer_fallback();
             self.text_surface = None;
         }
         if self.probed_labels != self.view.label_generation {
@@ -1592,9 +1631,16 @@ impl CanvasEngine {
         self.controller.prune_hover(source, &self.view);
         self.refresh_optical();
         self.optical.prune(&self.view, source);
-        if let Some(HeldPointer::Adornment { node, .. }) = self.pointer
-            && !self.view.is_node_effectively_visible(node)
-        {
+        let pointer_lost = match self.pointer {
+            Some(HeldPointer::Adornment { node, .. }) => {
+                !self.view.is_node_effectively_visible(node)
+            }
+            Some(HeldPointer::Click { part, .. } | HeldPointer::RightClickOrPan { part, .. }) => {
+                !self.pointer_part_still_valid(source, part)
+            }
+            _ => false,
+        };
+        if pointer_lost {
             self.cancel_gesture();
         }
         if let Some(edit) = self.edit {
@@ -1634,9 +1680,54 @@ impl CanvasEngine {
         }
     }
 
+    pub(super) fn disarm_pointer_fallback(&mut self) {
+        if let Some(pointer) = &mut self.pointer {
+            pointer.clear_fallback_rect();
+        }
+    }
+
+    pub(super) fn pointer_part_still_valid<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        part: crate::CanvasPart,
+    ) -> bool {
+        let visible = |node| self.view.is_node_effectively_visible(node);
+        let edge_visible = |edge| {
+            source.edge(edge).is_some_and(|facts| {
+                !facts.hidden && self.view.resolve_effective_edge_endpoints(&facts).is_some()
+            })
+        };
+        match part.precise_target() {
+            crate::HitTarget::Edge(edge)
+            | crate::HitTarget::Bend(edge)
+            | crate::HitTarget::Reconnect(edge, _) => edge_visible(edge),
+            crate::HitTarget::EdgeLabel(edge, index) => {
+                edge_visible(edge)
+                    && self.view.has_label_slot(
+                        edge,
+                        index,
+                        self.profile().scene.include_unlabeled_edge_labels,
+                    )
+            }
+            crate::HitTarget::NodeAdornment(node, _)
+            | crate::HitTarget::OffscreenIndicator(node)
+            | crate::HitTarget::Node(node)
+            | crate::HitTarget::SummaryBracket(node)
+            | crate::HitTarget::Connect(node, _)
+            | crate::HitTarget::Resize(node, _)
+            | crate::HitTarget::DropBadge(node, _) => visible(node),
+            crate::HitTarget::Port(port) => source.port(port).is_some_and(|p| visible(p.node)),
+            crate::HitTarget::StructuralBranch(child) => {
+                visible(child) && self.view.structural_route(child).is_some()
+            }
+            _ => true,
+        }
+    }
+
     /// Expire host regions and label drop targets together. For unversioned
     /// sources, call this after native content changes that leave geometry intact.
     pub fn invalidate_native_hits(&mut self) {
+        self.disarm_pointer_fallback();
         self.view.clear_drop_labels();
         self.hit_stamp = None;
         self.hit_plan = None;
@@ -1661,6 +1752,7 @@ impl CanvasEngine {
             self.observed_selection.clone_from(&self.view.selection);
         }
         if self.observed_viewport != self.viewport() {
+            self.disarm_pointer_fallback();
             if self.observed_revisions.camera == revisions.camera {
                 self.view.advance_camera();
             }
@@ -1690,6 +1782,7 @@ impl CanvasEngine {
     /// settle wake. With zero delay the wake delivers the settled state immediately.
     pub fn set_viewport_size(&mut self, size: ViewSize) {
         if size.is_positive_finite() && size != self.viewport_size {
+            self.disarm_pointer_fallback();
             self.text_surface = None;
             self.viewport_size = size;
             if let Some((sample, _)) = &mut self.last_sample {
@@ -1882,6 +1975,8 @@ impl CanvasEngine {
         self.exiting.configure(motion.exit_ghost);
         if self.is_motion_disabled() {
             if was_layout_animating {
+                self.hit_stamp = None;
+                self.disarm_pointer_fallback();
                 self.pending_events
                     .push(crate::CanvasEvent::LayoutAnimationSettled);
                 self.mark_redraw();
@@ -1952,6 +2047,7 @@ impl CanvasEngine {
             return false;
         }
         self.hit_stamp = None;
+        self.disarm_pointer_fallback();
         let scene = self.view.scene_rev();
         *self.view.selection_mut() = selection;
         self.view.prune_structural_selection();
@@ -2319,6 +2415,7 @@ impl CanvasEngine {
             .filter(|&id| self.view.is_node_effectively_visible(id))
             .filter_map(|id| self.view.view_resting_pos(id).map(|pos| (id, pos)));
         self.layout_animator.animate_spawn_from(anchor, targets);
+        self.layout_generation = self.layout_generation.wrapping_add(1);
         self.drop_probe_dirty = true;
         self.invalidate_frame();
     }

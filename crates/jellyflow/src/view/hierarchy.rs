@@ -678,6 +678,9 @@ impl CanvasView {
         self.cached_content_bounds = None;
         self.prune_node_selection();
 
+        if !self.projected_scopes.is_empty() {
+            self.recompute_projected_hulls_from_scopes();
+        }
         self.refresh_hulls(changed.iter().copied());
         self.refresh_structural_nodes(changed.iter().copied());
         let mut pair_changed = FxHashSet::default();

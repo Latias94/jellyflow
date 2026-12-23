@@ -554,6 +554,7 @@ impl CanvasEngine {
                 self.layout_animator.cancel_node(id);
             }
         }
+        self.layout_generation = self.layout_generation.wrapping_add(1);
         self.drop_probe_dirty = true;
         self.invalidate_frame();
         true

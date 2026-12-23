@@ -178,13 +178,14 @@ fn cubic(
     let left = mid(ab, bc);
     let right = mid(bc, cd);
     let split = mid(left, right);
+    let left_budget = (budget / 2).max(1);
     let before = out.len();
-    let ok = cubic([a, ab, left, split], error, depth - 1, budget / 2, out);
+    let ok = cubic([a, ab, left, split], error, depth - 1, left_budget, out);
     cubic(
         [split, right, cd, d],
         error,
         depth - 1,
-        budget - (out.len() - before),
+        budget.saturating_sub(out.len() - before).max(1),
         out,
     ) && ok
 }
@@ -194,12 +195,20 @@ fn append_polyline(
     options: crate::EdgeFlattenOptions,
     out: &mut Vec<EdgePathSegment>,
 ) -> bool {
+    let base = out.len();
     let mut from = CanvasPoint::default();
     let mut precise = true;
+    let mut remaining_curves = commands
+        .iter()
+        .filter(|c| matches!(c, PathCommand::CubicTo { .. }))
+        .count();
+    // Share the segment budget across every cubic command, matching `routing/flatten.rs`.
+    let mut max_segments = options.max_segments.max(remaining_curves);
     for &cmd in commands {
         match cmd {
             PathCommand::MoveTo(to) => from = to,
             PathCommand::LineTo(to) => {
+                max_segments = max_segments.saturating_add(1);
                 out.push(EdgePathSegment { from, to });
                 from = to
             }
@@ -208,11 +217,17 @@ fn append_polyline(
                 control2,
                 to,
             } => {
+                remaining_curves -= 1;
+                let emitted = out.len() - base;
+                let budget = max_segments
+                    .saturating_sub(emitted)
+                    .saturating_sub(remaining_curves)
+                    .max(1);
                 precise &= cubic(
                     [from, control1, control2, to],
                     options.max_error,
                     options.max_depth,
-                    options.max_segments,
+                    budget,
                     out,
                 );
                 from = to
@@ -270,4 +285,54 @@ fn recycled_paths_match_canonical_commands_and_queries() {
             }
         }
     }
+}
+
+#[test]
+fn append_polyline_shares_max_segments_budget_across_multiple_cubics() {
+    let commands = [
+        PathCommand::MoveTo(CanvasPoint::new(0.0, 0.0)),
+        PathCommand::CubicTo {
+            control1: CanvasPoint::new(0.0, 400.0),
+            control2: CanvasPoint::new(200.0, -400.0),
+            to: CanvasPoint::new(200.0, 0.0),
+        },
+        PathCommand::CubicTo {
+            control1: CanvasPoint::new(200.0, 400.0),
+            control2: CanvasPoint::new(400.0, -400.0),
+            to: CanvasPoint::new(400.0, 0.0),
+        },
+        PathCommand::LineTo(CanvasPoint::new(450.0, 0.0)),
+    ];
+    let options = crate::EdgeFlattenOptions {
+        max_error: 0.1,
+        max_depth: 10,
+        max_segments: 6,
+    };
+    let mut out = Vec::new();
+    let precise = append_polyline(&commands, options, &mut out);
+    // Budget is exhausted across the two cubics, so append_polyline signals fallback (false)
+    // and never exceeds options.max_segments + explicit LineTo count (6 + 1 = 7).
+    assert!(!precise);
+    assert!(
+        out.len() <= options.max_segments + 1,
+        "multi-cubic polyline exceeded shared budget: len={}, limit={}",
+        out.len(),
+        options.max_segments + 1
+    );
+    let canonical = crate::flatten_commands(&commands, options).unwrap();
+    assert_eq!(out, canonical.segments);
+
+    // Tight budget smaller than curve count still gives each cubic 1 segment and requests fallback.
+    let tiny = crate::EdgeFlattenOptions {
+        max_error: 0.1,
+        max_depth: 10,
+        max_segments: 1,
+    };
+    out.clear();
+    assert!(!append_polyline(&commands, tiny, &mut out));
+    assert_eq!(out.len(), 3); // 2 cubics (1 seg each) + 1 LineTo
+    assert_eq!(
+        out,
+        crate::flatten_commands(&commands, tiny).unwrap().segments
+    );
 }

@@ -970,6 +970,7 @@ impl CanvasEngine {
         let layout_changed = resting_changed | self.preview_animator.advance(dt_secs);
         if layout_changed {
             self.layout_generation = self.layout_generation.wrapping_add(1);
+            self.disarm_pointer_fallback();
             if resting_changed {
                 self.view.clear_drop_labels();
             }

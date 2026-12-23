@@ -1,5 +1,6 @@
 //! Geometry in pane-local logical pixels. Adapters supply color, clipping and window offsets.
 pub mod drop_preview;
+pub mod edge_ink;
 pub mod edge_label_pass;
 pub mod gradient_bands;
 pub mod interaction_overlay;
@@ -17,6 +18,7 @@ pub use drop_preview::{
     DropPreviewLabels, DropPreviewOptions, DropPreviewPrimitive, DropPreviewScene,
     build_drop_preview_primitives,
 };
+pub use edge_ink::{EdgeInkInput, EdgeInkPalette, ResolvedEdgeInk, resolve_edge_ink};
 pub use edge_label_pass::{EdgeLabelFeedback, EdgeLabelPass, EdgeLabelPassScratch};
 pub use gradient_bands::{GradientBand, GradientBandBuilder};
 pub use interaction_overlay::{

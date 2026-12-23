@@ -494,26 +494,44 @@ impl CanvasEngine {
                             .is_some_and(|node| source.policy().node_draggable(&node)))
             }
             Some(HeldPointer::Adornment { node, .. }) => visible(node),
-            Some(HeldPointer::Click { part, .. }) => match part.precise_target() {
-                crate::HitTarget::Edge(edge) => source.edge(edge).is_some_and(|edge| {
-                    !edge.hidden && self.view.resolve_effective_edge_endpoints(&edge).is_some()
-                }),
-                // An unarmed click has no label snapshot. Reject an ambiguous slot on resync.
-                crate::HitTarget::EdgeLabel(edge, index) => {
-                    delta.is_some_and(|delta| {
-                        !delta.dirty_edges.contains(&edge) && !delta.added_edges.contains(&edge)
-                    }) && source.edge(edge).is_some_and(|facts| {
-                        !facts.hidden
-                            && self.view.has_label_slot(
-                                edge,
-                                index,
-                                self.profile().scene.include_unlabeled_edge_labels,
-                            )
-                            && self.view.resolve_effective_edge_endpoints(&facts).is_some()
-                    })
+            Some(HeldPointer::Click { part, .. } | HeldPointer::RightClickOrPan { part, .. }) => {
+                match part.precise_target() {
+                    // An unarmed click or right-click has no label snapshot. Reject any slot
+                    // whose edge or endpoints were dirtied/moved or whose sync wasn't continuous.
+                    crate::HitTarget::EdgeLabel(edge, index) => {
+                        !self.view.is_edge_dirty(edge)
+                            && delta.is_some_and(|delta| {
+                                !delta.dirty_edges.contains(&edge)
+                                    && !delta.added_edges.contains(&edge)
+                                    && !delta.removed_edges.contains(&edge)
+                                    && source.edge(edge).is_some_and(|facts| {
+                                        let Some((eff_src, eff_dst)) =
+                                            self.view.resolve_effective_edge_endpoints(&facts)
+                                        else {
+                                            return false;
+                                        };
+                                        let endpoints =
+                                            [facts.source, facts.target, eff_src, eff_dst];
+                                        let endpoint_changed = endpoints.iter().any(|n| {
+                                            delta.dirty_nodes.contains(n)
+                                                || delta.removed_nodes.contains(n)
+                                        });
+                                        !endpoint_changed
+                                            && !facts.hidden
+                                            && self.view.has_label_slot(
+                                                edge,
+                                                index,
+                                                self.profile().scene.include_unlabeled_edge_labels,
+                                            )
+                                    })
+                            })
+                    }
+                    crate::HitTarget::OffscreenIndicator(rep) => {
+                        visible(rep) && delta.is_some_and(|delta| !delta.dirty_nodes.contains(&rep))
+                    }
+                    _ => self.pointer_part_still_valid(source, part),
                 }
-                _ => true,
-            },
+            }
             _ => true,
         };
         let current = DocumentStamp::of(source);

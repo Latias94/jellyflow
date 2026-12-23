@@ -68,7 +68,7 @@ impl EdgeLabelPass {
         scratch: &mut EdgeLabelPassScratch,
     ) -> (Option<(EdgeId, usize)>, &mut [EdgeLabelCandidate]) {
         self.attach_label_rect = None;
-        self.target = frame
+        let candidate_target = frame
             .presentation
             .edge_attach_target()
             .and_then(|(edge, slot)| {
@@ -78,6 +78,7 @@ impl EdgeLabelPass {
                     && !frame.presentation.is_edge_splice_target(view_edge))
                 .then_some((edge, slot))
             });
+        self.target = None;
         self.slots.clear();
         self.candidates.clear();
         self.resolved.clear();
@@ -93,7 +94,11 @@ impl EdgeLabelPass {
                 .map(|h| (h.edge, (h.screen_pos, clearance))),
         );
         for item in frame.edge_labels() {
-            self.slots.push((item.edge, item.label_index));
+            let slot = (item.edge, item.label_index);
+            if candidate_target == Some(slot) {
+                self.target = Some(slot);
+            }
+            self.slots.push(slot);
             let pinned = frame
                 .presentation
                 .dragging_edge_label

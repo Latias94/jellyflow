@@ -127,7 +127,7 @@ impl CanvasEngine {
                 .hit_plan
                 .as_ref()
                 .and_then(|plan| plan.hits.adornment_rect(node, slot))
-                .map(|rect| HeldPointer::Adornment { node, slot, rect }),
+                .map(|rect| (node, slot, rect)),
             _ => None,
         };
         let part_rect = self
@@ -209,6 +209,7 @@ impl CanvasEngine {
         if edit_ended {
             self.change_editing_node(None, crate::EditEndReason::ClickedOutside);
         }
+        let fallback_rect = if edit_ended { part_rect } else { None };
         let mut effects = if primary && hit == HitTarget::MiniMap {
             self.clicks.clear();
             self.start_minimap(target, sample, ctx.minimap_rect)
@@ -219,7 +220,7 @@ impl CanvasEngine {
                 part,
                 start: sample.view_pos,
                 mode: selection,
-                rect: part_rect,
+                fallback_rect,
             });
             CanvasEffects::default()
         } else if right_cut || (primary && tool == ToolMode::Cut && !is_pan) {
@@ -239,7 +240,7 @@ impl CanvasEngine {
                 self.pointer = Some(HeldPointer::RightClickOrPan {
                     start: sample,
                     part,
-                    rect: part_rect,
+                    fallback_rect,
                 });
                 CanvasEffects {
                     redraw: true,
@@ -292,17 +293,21 @@ impl CanvasEngine {
         } else if primary
             && tool == ToolMode::Select
             && !self.controller.is_connecting()
-            && let Some(press) = adornment
+            && let Some((node, slot, rect)) = adornment
         {
             self.clicks.clear();
-            self.pointer = Some(press);
+            self.pointer = Some(HeldPointer::Adornment {
+                node,
+                slot,
+                fallback_rect: edit_ended.then_some(rect),
+            });
             CanvasEffects::default()
         } else if primary {
             self.primary_press(
                 target,
                 sample,
                 part,
-                part_rect,
+                fallback_rect,
                 editing_here,
                 label_visual_center,
             )
@@ -335,7 +340,7 @@ impl CanvasEngine {
         target: &T,
         sample: PointerSample,
         part: CanvasPart,
-        part_rect: Option<ViewRect>,
+        fallback_rect: Option<ViewRect>,
         editing_here: bool,
         label_visual_center: Option<crate::CanvasPoint>,
     ) -> CanvasEffects {
@@ -438,7 +443,7 @@ impl CanvasEngine {
                     part,
                     start: sample.view_pos,
                     mode: selection,
-                    rect: None,
+                    fallback_rect: None,
                 });
                 CanvasEffects::default()
             }
@@ -462,7 +467,7 @@ impl CanvasEngine {
                     part,
                     start: sample.view_pos,
                     mode: selection,
-                    rect: part_rect,
+                    fallback_rect,
                 });
                 CanvasEffects::default()
             }
@@ -742,7 +747,11 @@ impl CanvasEngine {
         let mut release_hit = hit;
         self.record_text_surface(hit, sample, ctx);
         let (mut effects, confirmed) = match pointer {
-            HeldPointer::Adornment { node, slot, rect } => {
+            HeldPointer::Adornment {
+                node,
+                slot,
+                fallback_rect,
+            } => {
                 let mut effects = CanvasEffects::default();
                 let fallback = self.hit_stamp.is_none()
                     && !matches!(
@@ -753,7 +762,7 @@ impl CanvasEngine {
                             | HitTarget::OffscreenIndicator(_)
                             | HitTarget::NodeAdornment(..)
                     )
-                    && rect.contains_point(sample.view_pos);
+                    && fallback_rect.is_some_and(|rect| rect.contains_point(sample.view_pos));
                 if (hit == HitTarget::NodeAdornment(node, slot) || fallback)
                     && self
                         .hit_plan
@@ -770,7 +779,7 @@ impl CanvasEngine {
             HeldPointer::RightClickOrPan {
                 start,
                 part: pressed_part,
-                rect,
+                fallback_rect,
             } => {
                 if self.promote_right_pan(target, start, sample) {
                     self.release_machine(target, sample, ctx)
@@ -793,7 +802,7 @@ impl CanvasEngine {
                             rehit.target(),
                             HitTarget::OffscreenIndicator(_) if rehit.target() != pressed_part.target()
                         )
-                        && rect.is_some_and(|r| r.contains_point(start.view_pos));
+                        && fallback_rect.is_some_and(|r| r.contains_point(start.view_pos));
                     let part = if rehit != pressed_part && fallback {
                         pressed_part
                     } else {
@@ -851,7 +860,7 @@ impl CanvasEngine {
             }
             HeldPointer::Click {
                 part: pressed,
-                rect,
+                fallback_rect,
                 ..
             } => {
                 let fallback = self.hit_stamp.is_none()
@@ -863,7 +872,7 @@ impl CanvasEngine {
                         hit,
                         HitTarget::OffscreenIndicator(_) if hit != pressed.target()
                     )
-                    && rect.is_some_and(|r| r.contains_point(sample.view_pos));
+                    && fallback_rect.is_some_and(|r| r.contains_point(sample.view_pos));
                 if pressed != part && fallback {
                     release_part = pressed;
                     release_hit = pressed.target();

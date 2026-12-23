@@ -220,6 +220,7 @@ fn select_region<S: GraphSource + ?Sized>(
             continue;
         };
         if policy.node_selectable(&n)
+            && bounds.intersects(rect)
             && !((n.is_container || n.z_index < 0) && bounds.contains_rect(rect))
             && polygon.is_none_or(|p| bounds.center().is_some_and(|c| point_in_polygon(c, p)))
         {

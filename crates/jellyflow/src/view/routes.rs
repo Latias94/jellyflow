@@ -1094,6 +1094,10 @@ impl CanvasView {
         self.dirty_edges.bounds.contains_key(&id) || self.unbounded_dirty_edges.contains(&id)
     }
 
+    pub(crate) fn is_edge_dirty(&self, id: EdgeId) -> bool {
+        self.dirty_edges.pending.contains(&id) || self.route_is_dirty(id)
+    }
+
     pub(crate) fn straight_preview(
         &self,
         source: &(impl GraphSource + ?Sized),

@@ -4108,3 +4108,670 @@ fn r3_keymap_overrides_resolve_with_is_public_and_honors_rules() {
         Some(KeyBinding::SpacePan(false))
     );
 }
+
+// ---------------------------------------------------------------------------
+// Round-4 core audit regression suite (items 1-6)
+// ---------------------------------------------------------------------------
+
+// R4 #1a: RightClickOrPan on an EdgeLabel or OffscreenIndicator must NOT emit a stale
+// ContextMenuRequested after a remote peer deletes the edge or offscreen node.
+#[test]
+fn r4_right_click_or_pan_does_not_emit_stale_context_menu_after_remote_delete() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(80.0, 120.0, 100.0, 60.0));
+    let b = g.add_node(card(460.0, 120.0, 100.0, 60.0));
+    let off = g.add_node(card(2400.0, 200.0, 100.0, 60.0));
+    let e = g.add_edge(Edge::between_nodes(a, b).with_label("rel"));
+    let mut store = GraphStore::new(g);
+    let mut profile = CanvasProfile::default();
+    profile.bindings.pan_button = PanButtons::Right;
+    profile.bindings.context_menu = true;
+    profile.scene.offscreen_indicators = OffscreenIndicatorPolicy::Active {
+        max_indicators: 8,
+        cluster_distance_px: 24.0,
+        selected_only: false,
+        include_containers: true,
+    };
+    let mut engine = CanvasEngine::new(profile);
+
+    let mut f = frame(&mut engine, &store);
+    let label_pos = f
+        .edge_labels()
+        .iter()
+        .find(|l| l.edge == e)
+        .expect("edge label")
+        .screen_pos;
+    let label_rect = ViewRect::new(
+        ViewPoint::new(label_pos.x - 30.0, label_pos.y - 14.0),
+        ViewSize::new(60.0, 28.0),
+    );
+    let ind_rect = f
+        .offscreen_indicators()
+        .iter()
+        .find(|item| item.representative == off)
+        .expect("offscreen indicator")
+        .screen_rect;
+    let mut hits = engine.take_frame_hits_scratch();
+    hits.push_label(e, 0, Some(label_rect));
+    hits.push_offscreen_indicator(off, ind_rect);
+    assert_eq!(
+        engine.publish_frame_hits_reusing(&mut f, &mut hits),
+        PublishHitsOutcome::Published
+    );
+
+    // 1. RightClickOrPan on EdgeLabel, then remote peer deletes `e`.
+    let r_label = PointerSample::new(
+        label_pos,
+        PointerButton::Right,
+        ModifiersState::default(),
+        VIEWPORT,
+        1.0,
+        1,
+    );
+    engine.dispatch(&mut store, CanvasInput::PointerDown(r_label), focused_ctx());
+    let receipt = applied(
+        store
+            .apply_remote_changes(&[GraphChange::Disconnect(e)])
+            .expect("remote delete edge"),
+    );
+    engine.sync_remote_receipt(&store, &receipt);
+    let up = engine.dispatch(&mut store, CanvasInput::PointerUp(r_label), focused_ctx());
+    assert!(
+        !up.events
+            .iter()
+            .any(|ev| matches!(ev, CanvasEvent::ContextMenuRequested(_))),
+        "RightClickOrPan emitted stale ContextMenuRequested after remote edge delete: {:?}",
+        up.events
+    );
+
+    // 2. RightClickOrPan on OffscreenIndicator, then remote peer deletes `off`.
+    let mut f2 = frame(&mut engine, &store);
+    let ind_rect2 = f2
+        .offscreen_indicators()
+        .iter()
+        .find(|item| item.representative == off)
+        .expect("offscreen indicator")
+        .screen_rect;
+    let mut hits2 = engine.take_frame_hits_scratch();
+    hits2.push_offscreen_indicator(off, ind_rect2);
+    assert_eq!(
+        engine.publish_frame_hits_reusing(&mut f2, &mut hits2),
+        PublishHitsOutcome::Published
+    );
+    let ind_pt = ind_rect2.center().unwrap();
+    let r_ind = PointerSample::new(
+        ind_pt,
+        PointerButton::Right,
+        ModifiersState::default(),
+        VIEWPORT,
+        2.0,
+        1,
+    );
+    engine.dispatch(&mut store, CanvasInput::PointerDown(r_ind), focused_ctx());
+    let receipt2 = applied(
+        store
+            .apply_remote_changes(&[GraphChange::Delete {
+                nodes: vec![off],
+                edges: Vec::new(),
+            }])
+            .expect("remote delete offscreen node"),
+    );
+    engine.sync_remote_receipt(&store, &receipt2);
+    let up2 = engine.dispatch(&mut store, CanvasInput::PointerUp(r_ind), focused_ctx());
+    assert!(
+        !up2.events
+            .iter()
+            .any(|ev| matches!(ev, CanvasEvent::ContextMenuRequested(_))),
+        "RightClickOrPan emitted stale ContextMenuRequested after remote offscreen node delete: {:?}",
+        up2.events
+    );
+}
+
+// R4 #1b: Click (and RightClickOrPan) on an EdgeLabel must NOT fire after remote sync moves
+// an endpoint node away (even though delta.dirty_edges is empty).
+#[test]
+fn r4_edge_label_click_cancelled_when_remote_sync_moves_endpoint_node() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(80.0, 120.0, 100.0, 60.0));
+    let b = g.add_node(card(460.0, 120.0, 100.0, 60.0));
+    let e = g.add_edge(Edge::between_nodes(a, b).with_label("flow"));
+    let mut store = GraphStore::new(g);
+    let mut engine = CanvasEngine::default();
+
+    let mut f = frame(&mut engine, &store);
+    let label_pos = f
+        .edge_labels()
+        .iter()
+        .find(|l| l.edge == e)
+        .expect("edge label")
+        .screen_pos;
+    let label_rect = ViewRect::new(
+        ViewPoint::new(label_pos.x - 30.0, label_pos.y - 14.0),
+        ViewSize::new(60.0, 28.0),
+    );
+    let mut hits = engine.take_frame_hits_scratch();
+    hits.push_label(e, 0, Some(label_rect));
+    assert_eq!(
+        engine.publish_frame_hits_reusing(&mut f, &mut hits),
+        PublishHitsOutcome::Published
+    );
+
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(label_pos.x, label_pos.y)),
+        focused_ctx(),
+    );
+    // Remote peer moves endpoint `a` far away: delta.dirty_edges is empty, while endpoint moved!
+    let receipt = applied(
+        store
+            .apply_remote_changes(&[GraphChange::MoveNodes(vec![(
+                a,
+                CanvasPoint::new(80.0, 480.0),
+            )])])
+            .expect("remote move endpoint"),
+    );
+    assert!(receipt.delta.dirty_edges.is_empty());
+    engine.sync_remote_receipt(&store, &receipt);
+
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(label_pos.x, label_pos.y)),
+        focused_ctx(),
+    );
+    assert!(
+        !up.events.iter().any(|ev| matches!(
+            ev,
+            CanvasEvent::EdgeLabelClicked { .. } | CanvasEvent::PartClicked { .. }
+        )),
+        "EdgeLabel click fired after remote endpoint move: {:?}",
+        up.events
+    );
+    assert!(!engine.view().selection().edges.contains(&e));
+}
+
+// R4 #1c: Click / Adornment / RightClickOrPan must NOT use stale screen-space fallback after
+// camera zoom/pan, viewport resize, or explicit `invalidate_native_hits()` — whether or not
+// an inline editor closed on PointerDown.
+#[test]
+fn r4_pointer_fallback_disarmed_by_invalidate_native_hits_camera_move_and_resize() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(80.0, 80.0, 100.0, 60.0));
+    let b = g.add_node(card(460.0, 80.0, 100.0, 60.0));
+    let e = g.add_edge(Edge::between_nodes(a, b).with_label("rel"));
+    let mut store = GraphStore::new(g);
+    let mut profile = CanvasProfile::default();
+    profile.bindings.pan_button = PanButtons::Right;
+    profile.bindings.context_menu = true;
+    let mut engine = CanvasEngine::new(profile);
+
+    let publish = |engine: &mut CanvasEngine, store: &GraphStore| {
+        let mut f = frame(engine, store);
+        let label_pos = f
+            .edge_labels()
+            .iter()
+            .find(|l| l.edge == e)
+            .unwrap()
+            .screen_pos;
+        let label_rect = ViewRect::new(
+            ViewPoint::new(label_pos.x - 30.0, label_pos.y - 14.0),
+            ViewSize::new(60.0, 28.0),
+        );
+        let b_rect = f
+            .foreground_nodes
+            .iter()
+            .find(|n| n.id == b)
+            .unwrap()
+            .screen_rect();
+        let badge = ViewRect::new(b_rect.origin, ViewSize::new(24.0, 24.0));
+        let mut hits = engine.take_frame_hits_scratch();
+        hits.push_label(e, 0, Some(label_rect));
+        hits.push_adornment(b, 5, badge);
+        assert_eq!(
+            engine.publish_frame_hits_reusing(&mut f, &mut hits),
+            PublishHitsOutcome::Published
+        );
+        (label_pos, badge.center().unwrap())
+    };
+
+    // Case 1: No editor open -> invalidate_native_hits() between PointerDown & PointerUp
+    // must NOT fire fallback on Click(EdgeLabel), Adornment, or RightClickOrPan(EdgeLabel).
+    let (label_pos, _) = publish(&mut engine, &store);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(label_pos.x, label_pos.y)),
+        focused_ctx(),
+    );
+    engine.invalidate_native_hits();
+    let up_label = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(label_pos.x, label_pos.y)),
+        focused_ctx(),
+    );
+    assert!(
+        !up_label
+            .events
+            .iter()
+            .any(|ev| matches!(ev, CanvasEvent::EdgeLabelClicked { .. })),
+        "Click(EdgeLabel) fired stale fallback after invalidate_native_hits: {:?}",
+        up_label.events
+    );
+
+    let (_, badge_pt) = publish(&mut engine, &store);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(badge_pt.x, badge_pt.y)),
+        focused_ctx(),
+    );
+    engine.invalidate_native_hits();
+    let up_adorn = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(badge_pt.x, badge_pt.y)),
+        focused_ctx(),
+    );
+    assert!(
+        !up_adorn
+            .events
+            .iter()
+            .any(|ev| matches!(ev, CanvasEvent::NodeAdornmentClicked { .. })),
+        "Adornment fired stale fallback after invalidate_native_hits: {:?}",
+        up_adorn.events
+    );
+
+    let (label_pos, _) = publish(&mut engine, &store);
+    let rsample = PointerSample::new(
+        label_pos,
+        PointerButton::Right,
+        ModifiersState::default(),
+        VIEWPORT,
+        2.0,
+        1,
+    );
+    engine.dispatch(&mut store, CanvasInput::PointerDown(rsample), focused_ctx());
+    engine.invalidate_native_hits();
+    let up_rc = engine.dispatch(&mut store, CanvasInput::PointerUp(rsample), focused_ctx());
+    assert!(
+        !up_rc.events.iter().any(|ev| matches!(
+            ev,
+            CanvasEvent::ContextMenuRequested(req) if matches!(req.part, CanvasPart::EdgeLabel { .. })
+        )),
+        "RightClickOrPan fired stale EdgeLabel fallback after invalidate_native_hits: {:?}",
+        up_rc.events
+    );
+
+    // Case 2: Editor DID close on PointerDown, THEN camera pans/zooms or viewport resizes
+    // before PointerUp -> armed fallback_rect must be disarmed!
+    engine.begin_edit(a);
+    let (label_pos, _) = publish(&mut engine, &store);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(label_pos.x, label_pos.y)),
+        focused_ctx(),
+    );
+    engine.set_viewport(ViewportTransform::new(CanvasPoint::new(120.0, 40.0), 1.5).unwrap());
+    let up_cam = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(label_pos.x, label_pos.y)),
+        focused_ctx(),
+    );
+    assert!(
+        !up_cam
+            .events
+            .iter()
+            .any(|ev| matches!(ev, CanvasEvent::EdgeLabelClicked { .. })),
+        "Click(EdgeLabel) fired stale fallback after camera pan/zoom: {:?}",
+        up_cam.events
+    );
+
+    // Reset camera, dismiss editor by clicking adornment, then resize viewport before PointerUp.
+    engine.set_viewport(ViewportTransform::default());
+    engine.begin_edit(a);
+    let (_, _) = publish(&mut engine, &store);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(badge_pt.x, badge_pt.y)),
+        focused_ctx(),
+    );
+    engine.set_viewport_size(ViewSize::new(1100.0, 720.0));
+    let up_resize = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(PointerSample::new(
+            badge_pt,
+            PointerButton::Left,
+            ModifiersState::default(),
+            ViewSize::new(1100.0, 720.0),
+            3.0,
+            1,
+        )),
+        focused_ctx(),
+    );
+    assert!(
+        !up_resize
+            .events
+            .iter()
+            .any(|ev| matches!(ev, CanvasEvent::NodeAdornmentClicked { .. })),
+        "Adornment fired stale fallback after viewport resize: {:?}",
+        up_resize.events
+    );
+}
+
+// R4 #2: Marquee intersecting a projected_only container's outer hull AABB without crossing
+// its hull polygon or its container bounds must NOT falsely select the container.
+#[test]
+fn r4_marquee_in_projected_hull_aabb_outside_hull_and_bounds_does_not_select_container() {
+    let mut g: Graph = Graph::new();
+    let root = g.add_node(card(10.0, 10.0, 40.0, 40.0));
+    let cont = g.add_node(container(100.0, 100.0, 120.0, 100.0));
+    let c1 = g.add_node(card(120.0, 120.0, 40.0, 40.0).with_container(cont));
+    let c2 = g.add_node(card(320.0, 320.0, 40.0, 40.0).with_container(cont));
+    let mut store = GraphStore::new(g);
+    let mut profile = CanvasProfile::default();
+    profile.interaction.layout_coordinate_policy = LayoutCoordinatePolicy::ProjectedView;
+    let mut engine = CanvasEngine::new(profile);
+    // Container projected bounds cover 100..220 x 100..200 while member c2 sits at 320..360 x 320..360,
+    // creating a diagonal capsule hull whose AABB (120..360 x 120..360) covers (280..340, 120..170)
+    // even though neither the diagonal hull nor `cont` bounds intersect that region.
+    let projected_cont = CanvasRect::new(
+        CanvasPoint::new(100.0, 100.0),
+        CanvasSize::new(120.0, 100.0),
+    );
+    engine.apply_projected_scope_patch(
+        &store,
+        root,
+        [
+            (c1, CanvasPoint::new(120.0, 120.0)),
+            (c2, CanvasPoint::new(320.0, 320.0)),
+        ],
+        [(cont, projected_cont)],
+        [],
+        true,
+        false,
+    );
+    frame(&mut engine, &store);
+    let hull = engine.view().container_hull(cont).expect("projected hull");
+    let marquee_rect = CanvasRect::new(CanvasPoint::new(280.0, 120.0), CanvasSize::new(60.0, 50.0));
+    assert!(hull.bounds().intersects(marquee_rect));
+    assert!(!projected_cont.intersects(marquee_rect));
+
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(280.0, 120.0)),
+        focused_ctx(),
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(340.0, 170.0)),
+        focused_ctx(),
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(340.0, 170.0)),
+        focused_ctx(),
+    );
+    assert!(
+        !engine.view().selection().nodes.contains(&cont),
+        "marquee outside both hull polygon and container bounds falsely selected projected_only container"
+    );
+}
+
+// R4 #4: Unfolding a container after applying projected scope extras or toggling ProjectedView
+// while collapsed must recompute its true projected hull padding in refresh_visibility_edges.
+#[test]
+fn r4_unfolding_container_recomputes_projected_hull_padding() {
+    let mut g: Graph = Graph::new();
+    let root = g.add_node(card(10.0, 10.0, 40.0, 40.0));
+    let cont = g.add_node(container(100.0, 100.0, 260.0, 200.0));
+    let child = g.add_node(card(140.0, 140.0, 120.0, 80.0).with_container(cont));
+    let store = GraphStore::new(g);
+    let mut profile = CanvasProfile::default();
+    profile.interaction.layout_coordinate_policy = LayoutCoordinatePolicy::ProjectedView;
+    let mut engine = CanvasEngine::new(profile);
+    frame(&mut engine, &store);
+
+    // 1. Collapse container, then apply projected scope patch with 30 px padding around child.
+    assert!(engine.set_view_container_collapsed_with_animation(&store, cont, Some(true), false));
+    let projected_cont = CanvasRect::new(
+        CanvasPoint::new(110.0, 110.0),
+        CanvasSize::new(180.0, 140.0),
+    );
+    engine.apply_projected_scope_patch(
+        &store,
+        root,
+        [(child, CanvasPoint::new(140.0, 140.0))],
+        [(cont, projected_cont)],
+        [],
+        true,
+        false,
+    );
+    assert!(engine.view().container_hull(cont).is_none());
+
+    // 2. Unfold container -> hull must restore true 30 px padding (left <= 111), not stale 0 px.
+    assert!(engine.set_view_container_collapsed_with_animation(&store, cont, Some(false), false));
+    let hull1 = engine
+        .view()
+        .container_hull(cont)
+        .expect("projected hull after unfold");
+    assert!(
+        hull1.bounds().left() <= 111.0 && hull1.bounds().top() <= 111.0,
+        "unfolded hull kept stale zero padding after patch-while-collapsed: {:?}",
+        hull1.bounds()
+    );
+
+    // 3. Re-collapse, toggle ProjectedView true -> false -> true while collapsed, then unfold.
+    assert!(engine.set_view_container_collapsed_with_animation(&store, cont, Some(true), false));
+    assert!(engine.set_layout_coordinate_policy(LayoutCoordinatePolicy::PersistentDocument));
+    assert!(engine.set_layout_coordinate_policy(LayoutCoordinatePolicy::ProjectedView));
+    assert!(engine.set_view_container_collapsed_with_animation(&store, cont, Some(false), false));
+    let hull2 = engine
+        .view()
+        .container_hull(cont)
+        .expect("projected hull after toggle-while-collapsed and unfold");
+    assert!(
+        hull2.bounds().left() <= 111.0 && hull2.bounds().top() <= 111.0,
+        "unfolded hull kept stale zero padding after ProjectedView toggle while collapsed: {:?}",
+        hull2.bounds()
+    );
+}
+
+// R4 #5: Guarded redo of UndoOp::Connect and UndoOp::Reconnect must NOT delete a previously
+// evicted edge if a remote peer reconnected that edge elsewhere.
+#[test]
+fn r4_guarded_redo_connect_and_reconnect_preserve_remotely_reconnected_removed_edge() {
+    // (a) UndoOp::Connect
+    {
+        let mut g: Graph = Graph::new();
+        let a = g.add_node(card(0.0, 0.0, 80.0, 50.0));
+        let b = g.add_node(card(200.0, 0.0, 80.0, 50.0));
+        let c = g.add_node(card(400.0, 0.0, 80.0, 50.0));
+        let d = g.add_node(card(400.0, 150.0, 80.0, 50.0));
+        let p_a = g.add_port(Port::new(a, "out", PortDirection::Out));
+        let p_b = g.add_port(Port::new(b, "out", PortDirection::Out));
+        let p_c =
+            g.add_port(Port::new(c, "in", PortDirection::In).with_capacity(PortCapacity::Single));
+        let p_d =
+            g.add_port(Port::new(d, "in", PortDirection::In).with_capacity(PortCapacity::Single));
+        let e1 = g.add_edge(Edge::between_ports(a, p_a, c, p_c));
+        let mut store = GraphStore::new(g)
+            .with_policy(GraphPolicy::default().with_replace_on_single_capacity(true));
+
+        // Local Connect evicts e1 and creates e2.
+        let r_conn =
+            applied(
+                store.apply_change_batch(&ChangeBatch::new(vec![GraphChange::Connect {
+                    source: b,
+                    source_anchor: EdgeAnchor::port(p_b),
+                    target: c,
+                    target_anchor: EdgeAnchor::port(p_c),
+                    kind: EdgeKind::Flow,
+                }])),
+            );
+        let e2 = r_conn.delta.added_edges[0];
+        assert!(store.edge(e1).is_none());
+
+        // Local undo restores e1 and pushes UndoOp::Connect onto redo_stack.
+        assert!(matches!(store.undo_outcome(), UndoOutcome::Applied { .. }));
+        assert!(store.edge(e1).is_some());
+        assert!(store.edge(e2).is_none());
+
+        // Remote peer reconnects e1 to d:p_d (marks history diverged -> next redo uses guarded path).
+        let _ = applied(
+            store
+                .apply_remote_changes(&[GraphChange::Reconnect {
+                    edge: e1,
+                    endpoint: EdgeEndpoint::Target,
+                    node: d,
+                    anchor: EdgeAnchor::port(p_d),
+                }])
+                .expect("remote reconnect e1"),
+        );
+
+        // Guarded redo must conflict instead of deleting remotely-reconnected e1!
+        assert_eq!(
+            store.redo_outcome(),
+            UndoOutcome::Empty {
+                skipped_conflicted: 1
+            }
+        );
+        let live_e1 = store
+            .edge(e1)
+            .expect("remotely-reconnected e1 must survive");
+        assert_eq!(live_e1.target, d);
+        assert_eq!(live_e1.target_anchor, EdgeAnchor::port(p_d));
+    }
+
+    // (b) UndoOp::Reconnect
+    {
+        let mut g: Graph = Graph::new();
+        let a = g.add_node(card(0.0, 0.0, 80.0, 50.0));
+        let b = g.add_node(card(200.0, 0.0, 80.0, 50.0));
+        let c = g.add_node(card(400.0, 0.0, 80.0, 50.0));
+        let d = g.add_node(card(400.0, 150.0, 80.0, 50.0));
+        let e_node = g.add_node(card(400.0, 300.0, 80.0, 50.0));
+        let p_a = g.add_port(Port::new(a, "out", PortDirection::Out));
+        let p_b = g.add_port(Port::new(b, "out", PortDirection::Out));
+        let p_c =
+            g.add_port(Port::new(c, "in", PortDirection::In).with_capacity(PortCapacity::Single));
+        let p_d =
+            g.add_port(Port::new(d, "in", PortDirection::In).with_capacity(PortCapacity::Single));
+        let p_e = g.add_port(
+            Port::new(e_node, "in", PortDirection::In).with_capacity(PortCapacity::Single),
+        );
+        let e1 = g.add_edge(Edge::between_ports(a, p_a, c, p_c));
+        let e2 = g.add_edge(Edge::between_ports(b, p_b, d, p_d));
+        let mut store = GraphStore::new(g)
+            .with_policy(GraphPolicy::default().with_replace_on_single_capacity(true));
+
+        // Local Reconnect moves e2 onto c:p_c, evicting e1.
+        let _ =
+            applied(
+                store.apply_change_batch(&ChangeBatch::new(vec![GraphChange::Reconnect {
+                    edge: e2,
+                    endpoint: EdgeEndpoint::Target,
+                    node: c,
+                    anchor: EdgeAnchor::port(p_c),
+                }])),
+            );
+        assert!(store.edge(e1).is_none());
+
+        // Local undo restores e1 and moves e2 back to d:p_d.
+        assert!(matches!(store.undo_outcome(), UndoOutcome::Applied { .. }));
+        assert!(store.edge(e1).is_some());
+
+        // Remote peer reconnects e1 to e_node:p_e.
+        let _ = applied(
+            store
+                .apply_remote_changes(&[GraphChange::Reconnect {
+                    edge: e1,
+                    endpoint: EdgeEndpoint::Target,
+                    node: e_node,
+                    anchor: EdgeAnchor::port(p_e),
+                }])
+                .expect("remote reconnect e1"),
+        );
+
+        // Guarded redo must conflict instead of deleting remotely-reconnected e1!
+        assert_eq!(
+            store.redo_outcome(),
+            UndoOutcome::Empty {
+                skipped_conflicted: 1
+            }
+        );
+        let live_e1 = store
+            .edge(e1)
+            .expect("remotely-reconnected e1 must survive");
+        assert_eq!(live_e1.target, e_node);
+        assert_eq!(live_e1.target_anchor, EdgeAnchor::port(p_e));
+    }
+}
+
+// R4 #6: EdgeLabelPass::prepare_candidates_with_attach sets attach_target ONLY when
+// the target `(edge, slot)` actually appears in `frame.edge_labels()`.
+#[test]
+fn r4_edge_label_pass_gates_attach_target_on_frame_edge_labels_presence() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(100.0, 160.0, 100.0, 60.0));
+    let b = g.add_node(card(460.0, 160.0, 100.0, 60.0));
+    let off_a = g.add_node(card(3200.0, 160.0, 100.0, 60.0));
+    let off_b = g.add_node(card(3600.0, 160.0, 100.0, 60.0));
+    let e_vis = g.add_edge(Edge::between_nodes(a, b).with_label("visible"));
+    let e_off = g.add_edge(Edge::between_nodes(off_a, off_b).with_label("far-offscreen"));
+    let store = GraphStore::new(g);
+    let mut engine = CanvasEngine::default();
+    let mut f = frame(&mut engine, &store);
+    assert!(
+        f.edge_labels()
+            .iter()
+            .any(|l| l.edge == e_vis && l.label_index == 0)
+    );
+    assert!(f.edge_labels().iter().all(|l| l.edge != e_off));
+
+    let mut pass = EdgeLabelPass::default();
+    let mut scratch = EdgeLabelPassScratch::default();
+    let chrome = CanvasChromeStyle::gpui_defaults();
+
+    // 1. Target edge is absent from frame.edge_labels() -> returns None.
+    f.presentation.drop_preview = Some(DropPreview::new(
+        DropIntent::AttachToEdge {
+            edge: e_off,
+            label_slot: Some(0),
+            position: CanvasPoint::new(3400.0, 190.0),
+            progress: 0.5,
+        },
+        None,
+        None,
+    ));
+    let (target, _) = pass.prepare_candidates_with_attach(&f, &store, &chrome, &mut scratch);
+    assert_eq!(target, None);
+    assert_eq!(pass.attach_target(), None);
+    assert!(!pass.is_attach_target(0));
+
+    // 2. Target edge exists, but requested label slot (1) is absent from frame.edge_labels() -> None.
+    f.presentation.drop_preview = Some(DropPreview::new(
+        DropIntent::AttachToEdge {
+            edge: e_vis,
+            label_slot: Some(1),
+            position: CanvasPoint::new(300.0, 190.0),
+            progress: 0.5,
+        },
+        None,
+        None,
+    ));
+    let (target, _) = pass.prepare_candidates_with_attach(&f, &store, &chrome, &mut scratch);
+    assert_eq!(target, None);
+    assert_eq!(pass.attach_target(), None);
+
+    // 3. Target (e_vis, 0) IS present in frame.edge_labels() -> Some((e_vis, 0)).
+    f.presentation.drop_preview = Some(DropPreview::new(
+        DropIntent::AttachToEdge {
+            edge: e_vis,
+            label_slot: Some(0),
+            position: CanvasPoint::new(300.0, 190.0),
+            progress: 0.5,
+        },
+        None,
+        None,
+    ));
+    let (target, _) = pass.prepare_candidates_with_attach(&f, &store, &chrome, &mut scratch);
+    assert_eq!(target, Some((e_vis, 0)));
+    assert_eq!(pass.attach_target(), Some((e_vis, 0)));
+    assert!(pass.is_attach_target(0));
+}

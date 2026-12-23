@@ -231,6 +231,7 @@ impl CanvasEngine {
         self.overlays.clear();
         self.last_frame_rev = Some(frame.frame_rev);
         self.hit_stamp = Some(self.frame_hit_stamp());
+        self.disarm_pointer_fallback();
 
         self.view.clear_drop_labels();
         self.awaiting_drop_label_publish = self.has_label_attach_drop();
@@ -553,12 +554,12 @@ impl CanvasEngine {
             document: self.document,
             revisions: self.synced_revisions,
             scene: self.view.scene_rev(),
+            layout_generation: self.layout_generation,
             viewport: self.view.viewport(),
             size: self.viewport_size,
             editing_node: self.editing_node(),
-            presentation_active: (!self.controller.is_idle()
-                && !self.controller.is_pending_edge_label())
-                || self.is_layout_animating(),
+            presentation_active: !self.controller.is_idle()
+                && !self.controller.is_pending_edge_label(),
         }
     }
 
@@ -615,6 +616,9 @@ impl CanvasEngine {
             Some(HeldPointer::Adornment { node, slot, .. }) => !hits.has_adornment(node, slot),
             Some(HeldPointer::Click { part, start, .. }) => {
                 !self.controller.is_dragging_edge_label() && !hits.retains_part(part, start)
+            }
+            Some(HeldPointer::RightClickOrPan { part, start, .. }) => {
+                !hits.retains_part(part, start.view_pos)
             }
             _ => false,
         };

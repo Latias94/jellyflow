@@ -102,12 +102,13 @@ pub use motion::{
 };
 pub use paint::{
     CanvasChromeStyle, ConnectHandleGlyph, ConnectHandleVisualStyle, DropPreviewLabels,
-    DropPreviewOptions, DropPreviewPrimitive, DropPreviewScene, EdgeHalo, EdgeLabelFeedback,
-    EdgeLabelPass, EdgeLabelPassScratch, EdgeStyle, EdgeStyleTarget, GradientBand,
-    GradientBandBuilder, InteractionOverlayScene, MiniMapNodeStyle, MiniMapShadow, MiniMapStyle,
-    OverlayLayer, OverlayPrimitive, OverlayRenderHints, RibbonMeshBuilder, RibbonMeshOptions,
-    RibbonVertex, VignetteTrapezoid, build_drop_preview_primitives,
-    build_interaction_overlay_primitives, build_vignette_trapezoids, walk_even_odd_scanlines,
+    DropPreviewOptions, DropPreviewPrimitive, DropPreviewScene, EdgeHalo, EdgeInkInput,
+    EdgeInkPalette, EdgeLabelFeedback, EdgeLabelPass, EdgeLabelPassScratch, EdgeStyle,
+    EdgeStyleTarget, GradientBand, GradientBandBuilder, InteractionOverlayScene, MiniMapNodeStyle,
+    MiniMapShadow, MiniMapStyle, OverlayLayer, OverlayPrimitive, OverlayRenderHints,
+    ResolvedEdgeInk, RibbonMeshBuilder, RibbonMeshOptions, RibbonVertex, VignetteTrapezoid,
+    build_drop_preview_primitives, build_interaction_overlay_primitives, build_vignette_trapezoids,
+    resolve_edge_ink, walk_even_odd_scanlines,
 };
 pub use policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionRejection,
@@ -172,24 +173,25 @@ pub use store::{
 };
 pub use stroke::ribbon::RibbonScratch;
 pub use stroke::{
-    DEFAULT_ANIMATED_DASH_PATTERN, DEFAULT_AS_CHILD_STUB_PX, EdgeStrokeInterval, EdgeVisualOptions,
-    EdgeVisualRole, EdgeVisualSpec, ForkWingAccumulator, ForkWingStyle, MAX_HALO_WIDTH_PX,
-    MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, MeasuredScreenCubic, RibbonJoin, RibbonJoinGroup,
-    RibbonSection, ScreenCubic, StrokeCap, StrokeCapPolicy, StrokeSample, StrokeWalkScratch,
+    DEFAULT_ANIMATED_DASH_PATTERN, DEFAULT_AS_CHILD_STUB_PX, EdgeStrokeInterval,
+    EdgeStrokePrepareOptions, EdgeVisualOptions, EdgeVisualRole, EdgeVisualSpec,
+    ForkWingAccumulator, ForkWingStyle, MAX_HALO_WIDTH_PX, MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES,
+    MeasuredScreenCubic, PreparedEdgeStroke, RibbonJoin, RibbonJoinGroup, RibbonSection,
+    ScreenCubic, StrokeCap, StrokeCapPolicy, StrokeSample, StrokeWalkScratch,
     clip_segment_to_rect_f64, expand_knockout_rects, expand_knockout_rects_into,
     flatten_edge_path_to_screen_into, for_each_shaft_segment, halo_per_side_spread_px,
     halo_total_extra_width_px, knockout_margin_px, marker_stroke_width_cap,
-    resolve_crossing_arc_gaps, resolve_crossing_arc_gaps_into, resolve_edge_stroke_interval,
-    resolve_edge_stroke_interval_with_cap, resolve_edge_visual_spec, resolve_edge_visual_state,
-    resolve_marker_stroke_width, resolve_summary_bracket_visual_state, ribbon_outer_arc_steps,
-    ribbon_outline_polygon, ribbon_outline_polygon_into, sanitize_dash_pattern,
-    sanitize_dash_pattern_min, segments_intersect_rect, segments_intersect_rect_with_gaps_scratch,
-    solve_ribbon_inner_joins, solve_ribbon_inner_joins_with_scratch,
-    solve_ribbon_joins_with_fringe, solve_ribbon_joins_with_scratch, solve_ribbon_sections,
-    solve_ribbon_sections_with_caps, solve_ribbon_sections_with_scratch, solve_strip_with_caps,
-    solve_strip_with_scratch, visible_segment_intervals_outside_rects_f64,
-    walk_visible_stroke_runs, walk_visible_stroke_runs_with_gaps,
-    walk_visible_stroke_runs_with_scratch,
+    prepare_edge_stroke_into, resolve_crossing_arc_gaps, resolve_crossing_arc_gaps_into,
+    resolve_edge_stroke_interval, resolve_edge_stroke_interval_with_cap, resolve_edge_visual_spec,
+    resolve_edge_visual_state, resolve_marker_stroke_width, resolve_summary_bracket_visual_state,
+    ribbon_outer_arc_steps, ribbon_outline_polygon, ribbon_outline_polygon_into,
+    sanitize_dash_pattern, sanitize_dash_pattern_min, segments_intersect_rect,
+    segments_intersect_rect_with_gaps_scratch, solve_ribbon_inner_joins,
+    solve_ribbon_inner_joins_with_scratch, solve_ribbon_joins_with_fringe,
+    solve_ribbon_joins_with_scratch, solve_ribbon_sections, solve_ribbon_sections_with_caps,
+    solve_ribbon_sections_with_scratch, solve_strip_with_caps, solve_strip_with_scratch,
+    visible_segment_intervals_outside_rects_f64, walk_visible_stroke_runs,
+    walk_visible_stroke_runs_with_gaps, walk_visible_stroke_runs_with_scratch,
 };
 pub use swr_cache::{RasterRequest, RasterSlot, SwrLookup, SwrRasterCache, SwrRequest};
 pub use view::{

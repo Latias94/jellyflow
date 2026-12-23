@@ -304,6 +304,91 @@ impl BackgroundPattern {
         }
     }
 
+    /// Returns a sanitized copy with invalid dimensions clamped to `0.0`, collapsing degenerate
+    /// patterns whose spacing or every visible stroke tier is non-positive or non-finite to
+    /// [`BackgroundPattern::None`].
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let pos = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        match self {
+            Self::None => Self::None,
+            Self::Lines {
+                spacing,
+                width,
+                major_every,
+                major_width,
+            } => {
+                let spacing = pos(spacing);
+                if spacing == 0.0 {
+                    return Self::None;
+                }
+                let width = pos(width);
+                let major_width = if major_every > 0 {
+                    pos(major_width)
+                } else {
+                    0.0
+                };
+                if width == 0.0 && major_width == 0.0 {
+                    Self::None
+                } else {
+                    Self::Lines {
+                        spacing,
+                        width,
+                        major_every,
+                        major_width,
+                    }
+                }
+            }
+            Self::Dots {
+                spacing,
+                radius,
+                major_every,
+                major_radius,
+            } => {
+                let spacing = pos(spacing);
+                if spacing == 0.0 {
+                    return Self::None;
+                }
+                let radius = pos(radius);
+                let major_radius = if major_every > 0 {
+                    pos(major_radius)
+                } else {
+                    0.0
+                };
+                if radius == 0.0 && major_radius == 0.0 {
+                    Self::None
+                } else {
+                    Self::Dots {
+                        spacing,
+                        radius,
+                        major_every,
+                        major_radius,
+                    }
+                }
+            }
+            Self::Cross {
+                spacing,
+                arm_length,
+                width,
+                major_every,
+            } => {
+                let spacing = pos(spacing);
+                let arm_length = pos(arm_length);
+                let width = pos(width);
+                if spacing == 0.0 || arm_length == 0.0 || width == 0.0 {
+                    Self::None
+                } else {
+                    Self::Cross {
+                        spacing,
+                        arm_length,
+                        width,
+                        major_every,
+                    }
+                }
+            }
+        }
+    }
+
     /// Translates legacy [`GridStyle`] + spacing settings into a [`BackgroundPattern`], scaling
     /// dot radius with `zoom` while disabling the major tier.
     #[must_use]
@@ -547,5 +632,182 @@ mod tests {
             assert_eq!(grid_axis_ticks(0., 1., 0., 10., value, None).next(), None);
             assert_eq!(grid_axis_ticks(0., 1., 0., value, 10., None).next(), None);
         }
+    }
+
+    #[test]
+    fn background_pattern_sanitized_collapses_invalid_and_preserves_valid_tiers() {
+        assert_eq!(BackgroundPattern::None.sanitized(), BackgroundPattern::None);
+        let invalid_values = [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        for bad in invalid_values {
+            // Invalid spacing collapses every variant to None.
+            assert_eq!(
+                BackgroundPattern::Lines {
+                    spacing: bad,
+                    width: 1.0,
+                    major_every: 5,
+                    major_width: 2.0,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+            assert_eq!(
+                BackgroundPattern::Dots {
+                    spacing: bad,
+                    radius: 1.0,
+                    major_every: 5,
+                    major_radius: 2.0,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+            assert_eq!(
+                BackgroundPattern::Cross {
+                    spacing: bad,
+                    arm_length: 2.0,
+                    width: 1.0,
+                    major_every: 5,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+
+            // Both minor and major invalid -> None.
+            assert_eq!(
+                BackgroundPattern::Lines {
+                    spacing: 20.0,
+                    width: bad,
+                    major_every: 5,
+                    major_width: bad,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+            assert_eq!(
+                BackgroundPattern::Dots {
+                    spacing: 20.0,
+                    radius: bad,
+                    major_every: 5,
+                    major_radius: bad,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+            // Invalid minor with major_every == 0 collapses even when major_width/radius is positive.
+            assert_eq!(
+                BackgroundPattern::Lines {
+                    spacing: 20.0,
+                    width: bad,
+                    major_every: 0,
+                    major_width: 2.0,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+            assert_eq!(
+                BackgroundPattern::Dots {
+                    spacing: 20.0,
+                    radius: bad,
+                    major_every: 0,
+                    major_radius: 2.0,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+
+            // Partial valid minor tier with invalid major tier zeroes only major tier.
+            assert_eq!(
+                BackgroundPattern::Lines {
+                    spacing: 20.0,
+                    width: 1.5,
+                    major_every: 5,
+                    major_width: bad,
+                }
+                .sanitized(),
+                BackgroundPattern::Lines {
+                    spacing: 20.0,
+                    width: 1.5,
+                    major_every: 5,
+                    major_width: 0.0,
+                }
+            );
+            assert_eq!(
+                BackgroundPattern::Dots {
+                    spacing: 20.0,
+                    radius: 1.25,
+                    major_every: 4,
+                    major_radius: bad,
+                }
+                .sanitized(),
+                BackgroundPattern::Dots {
+                    spacing: 20.0,
+                    radius: 1.25,
+                    major_every: 4,
+                    major_radius: 0.0,
+                }
+            );
+
+            // Partial valid major tier with invalid minor tier zeroes only minor tier.
+            assert_eq!(
+                BackgroundPattern::Lines {
+                    spacing: 20.0,
+                    width: bad,
+                    major_every: 5,
+                    major_width: 2.0,
+                }
+                .sanitized(),
+                BackgroundPattern::Lines {
+                    spacing: 20.0,
+                    width: 0.0,
+                    major_every: 5,
+                    major_width: 2.0,
+                }
+            );
+            assert_eq!(
+                BackgroundPattern::Dots {
+                    spacing: 20.0,
+                    radius: bad,
+                    major_every: 5,
+                    major_radius: 2.5,
+                }
+                .sanitized(),
+                BackgroundPattern::Dots {
+                    spacing: 20.0,
+                    radius: 0.0,
+                    major_every: 5,
+                    major_radius: 2.5,
+                }
+            );
+
+            // Cross requires both arm_length and width positive finite.
+            assert_eq!(
+                BackgroundPattern::Cross {
+                    spacing: 20.0,
+                    arm_length: bad,
+                    width: 1.0,
+                    major_every: 5,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+            assert_eq!(
+                BackgroundPattern::Cross {
+                    spacing: 20.0,
+                    arm_length: 2.0,
+                    width: bad,
+                    major_every: 5,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+        }
+
+        // Valid Cross survives intact.
+        let cross = BackgroundPattern::Cross {
+            spacing: 24.0,
+            arm_length: 3.0,
+            width: 1.0,
+            major_every: 4,
+        };
+        assert_eq!(cross.sanitized(), cross);
     }
 }
