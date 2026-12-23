@@ -122,6 +122,19 @@ impl StudyScene {
                                 Some(StudyOverlayAction::Lock(nodes.clone(), !any_locked));
                         }
                         if let [node] = nodes.as_slice() {
+                            let is_card = store
+                                .graph()
+                                .nodes
+                                .get(node)
+                                .is_some_and(|n| !n.is_container && !n.data.is_frame);
+                            if is_card
+                                && ui
+                                    .small_button("Connect")
+                                    .on_hover_text("Start an elastic link from this card (L)")
+                                    .clicked()
+                            {
+                                overlay_action = Some(StudyOverlayAction::Connect(*node));
+                            }
                             if ui.small_button("Rename").clicked() {
                                 overlay_action = Some(StudyOverlayAction::Rename(*node));
                             }
@@ -223,7 +236,7 @@ impl StudyScene {
         callbacks.minimap_style = Some(&mut minimap_style);
         if !self.topics {
             callbacks.selection_overlay =
-                Some(ScreenOverlay::new(vec2(264.0, 34.0), &mut sel_overlay));
+                Some(ScreenOverlay::new(vec2(332.0, 34.0), &mut sel_overlay));
         }
 
         let release = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
@@ -356,6 +369,13 @@ impl StudyScene {
                         .engine
                         .set_nodes_locked(&mut self.store, nodes, locked);
                 }
+                StudyOverlayAction::Connect(node) => {
+                    if self.canvas.begin_connect_from_node(&self.store, node, None) {
+                        self.status =
+                            "Connecting: click a target card to link, or press Esc to cancel."
+                                .into();
+                    }
+                }
                 StudyOverlayAction::Rename(node) => self.start_rename(node),
                 StudyOverlayAction::Fold(node) => {
                     self.toggle_fold(node);
@@ -437,6 +457,7 @@ impl StudyScene {
 }
 
 enum StudyOverlayAction {
+    Connect(NodeId),
     Mute(Vec<NodeId>, bool),
     Lock(Vec<NodeId>, bool),
     Rename(NodeId),

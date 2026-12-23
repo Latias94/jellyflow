@@ -65,6 +65,12 @@ impl StudyScene {
                                     return;
                                 };
                                 let editable = !card.is_container && !card.data.is_frame;
+                                if editable && ui.button("Connect (L)").clicked() {
+                                    if self.canvas.begin_connect_from_node(&self.store, nid, None) {
+                                        self.status = "Connecting: click a target card to link, or press Esc to cancel.".into();
+                                    }
+                                    close = true;
+                                }
                                 if editable && ui.button("Rename (F2)").clicked() {
                                     self.start_rename(nid);
                                     close = true;

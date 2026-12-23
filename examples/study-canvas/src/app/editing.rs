@@ -110,6 +110,28 @@ impl StudyCanvasWorkspace {
             let canvas = self.canvas.read(cx);
             let canvas_focused = canvas.focus_handle(cx).is_focused(window);
             let outline_focused = self.outline_focus.is_focused(window);
+            if key.key == "l"
+                && mods == Default::default()
+                && canvas_focused
+                && !canvas.has_active_gesture()
+            {
+                let selection = canvas.selection();
+                if selection.nodes.len() == 1
+                    && let Some(&node) = selection.nodes.first()
+                    && self
+                        .store
+                        .read(cx)
+                        .graph()
+                        .nodes
+                        .get(&node)
+                        .is_some_and(|card| !card.is_container)
+                {
+                    self.selected_action(chrome::StudyAction::Connect, window, cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+            }
             // Intercept bare `F` before the canvas default binding so keyboard fold uses the
             // same single-step atomic compaction helper as badge, toolbar, and outline controls.
             if key.key == "f"

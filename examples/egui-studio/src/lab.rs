@@ -5,7 +5,8 @@ use jellyflow::{
     CanvasChromeStyle, CanvasDiagnostics, CanvasWake, ConnectHandleGlyph, ConnectHandleVisualStyle,
     ConnectTriggerMode, CrossingBudgetPolicy, DebugOverlayLayers, DebugOverlayOptions,
     EdgeCrossingPolicy, EdgeLodPolicy, FrameBudgetPolicy, MotionPreset, MotionProfile,
-    OffscreenIndicatorPolicy, ResizeHandleStyle, SideAnchorFanOutPolicy, ZoomMeasurementPolicy,
+    NodeBodyConnectModifier, NodeConnectHandleVisibility, OffscreenIndicatorPolicy,
+    ResizeHandleStyle, SideAnchorFanOutPolicy, ZoomMeasurementPolicy,
 };
 use jellyflow_egui::{CanvasTheme, FlowCanvasState};
 
@@ -14,6 +15,33 @@ enum LabSection {
     #[default]
     Scene,
     HandlesAndBudget,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ConnectHandlesPreset {
+    #[default]
+    Nearest,
+    AllFour,
+    Selected,
+    Hidden,
+}
+
+impl ConnectHandlesPreset {
+    const fn defaults(tab: StudioTab) -> Self {
+        match tab {
+            StudioTab::Study | StudioTab::Mindmap => Self::Nearest,
+            StudioTab::Research | StudioTab::Shader | StudioTab::Stress => Self::Hidden,
+        }
+    }
+
+    const fn show_and_visibility(self) -> (bool, NodeConnectHandleVisibility) {
+        match self {
+            Self::Nearest => (true, NodeConnectHandleVisibility::NearestSideOnHover),
+            Self::AllFour => (true, NodeConnectHandleVisibility::HoveredOrSelected),
+            Self::Selected => (true, NodeConnectHandleVisibility::SelectedOnly),
+            Self::Hidden => (false, NodeConnectHandleVisibility::NearestSideOnHover),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -43,6 +71,8 @@ struct Settings {
     lod: EdgeLodPolicy,
     indicators: OffscreenIndicatorPolicy,
     resize_handles: ResizeHandleStyle,
+    connect_handles: ConnectHandlesPreset,
+    body_connect: NodeBodyConnectModifier,
     connect_trigger: ConnectTriggerMode,
     connect_style: ConnectHandleVisualStyle,
     connect_glyph: ConnectHandleGlyph,
@@ -57,6 +87,10 @@ impl Settings {
             StudioTab::Mindmap | StudioTab::Study => MotionPreset::Fluid,
             _ => MotionPreset::Snappy,
         };
+        let body_connect = match tab {
+            StudioTab::Mindmap | StudioTab::Study => NodeBodyConnectModifier::AltShift,
+            _ => NodeBodyConnectModifier::Disabled,
+        };
         Self {
             motion,
             measurement: ZoomMeasurementPolicy::default(),
@@ -65,6 +99,8 @@ impl Settings {
             lod: EdgeLodPolicy::default(),
             indicators: OffscreenIndicatorPolicy::default(),
             resize_handles: ResizeHandleStyle::default(),
+            connect_handles: ConnectHandlesPreset::defaults(tab),
+            body_connect,
             connect_trigger: ConnectTriggerMode::DragOnly,
             connect_style: ConnectHandleVisualStyle::default(),
             connect_glyph: ConnectHandleGlyph::default(),
@@ -83,6 +119,12 @@ impl Settings {
         scene.offscreen_indicators = self.indicators;
         canvas.engine.set_scene_settings(scene);
         canvas.set_resize_handle_style(self.resize_handles);
+        let (show_handles, visibility) = self.connect_handles.show_and_visibility();
+        canvas.set_show_node_connect_handles(show_handles);
+        if show_handles {
+            canvas.set_node_connect_handle_visibility(visibility);
+        }
+        canvas.set_node_body_connect_modifier(self.body_connect);
         canvas.set_connect_trigger_mode(self.connect_trigger);
         canvas.set_frame_budget_policy(self.frame_budget.policy());
         if canvas.engine.profile().motion.preset != self.motion {
@@ -434,6 +476,30 @@ impl Settings {
                 ("8-handle", ResizeHandleStyle::EightHandles),
             ],
         );
+        ui.strong("Connect handles").on_hover_text(
+            "ConnectionPolicy::show_node_connect_handles & node_connect_handle_visibility",
+        );
+        segments(
+            ui,
+            &mut self.connect_handles,
+            [
+                ("Nearest", ConnectHandlesPreset::Nearest),
+                ("All 4", ConnectHandlesPreset::AllFour),
+                ("Selected", ConnectHandlesPreset::Selected),
+                ("Hidden", ConnectHandlesPreset::Hidden),
+            ],
+        );
+        ui.strong("Body drag-connect")
+            .on_hover_text("ConnectionPolicy::node_body_connect_modifier — drag from any card body with zero handles");
+        segments(
+            ui,
+            &mut self.body_connect,
+            [
+                ("Off", NodeBodyConnectModifier::Disabled),
+                ("Alt+Shift", NodeBodyConnectModifier::AltShift),
+                ("Alt", NodeBodyConnectModifier::Alt),
+            ],
+        );
         ui.strong("Connect trigger")
             .on_hover_text("ConnectionPolicy::node_handle_trigger via set_connect_trigger_mode");
         segments(
@@ -620,14 +686,45 @@ fn snippet(canvas: &FlowCanvasState, base: &str, dark: bool) -> String {
             s.resize_handle_style
         )
     };
-    let trigger_line = if profile.connection.node_handle_trigger == ConnectTriggerMode::DragOnly {
-        String::new()
-    } else {
-        format!(
+    let mut connect_lines = String::new();
+    let base_profile = match base {
+        "mindmap" => jellyflow::CanvasProfile::mindmap(),
+        "mindmap_derived" => jellyflow::CanvasProfile::mindmap_derived(),
+        "shader_graph" => jellyflow::CanvasProfile::shader_graph(),
+        "workflow" => jellyflow::CanvasProfile::workflow(),
+        _ => jellyflow::CanvasProfile::spatial_hypertext(),
+    };
+    if profile.connection.show_node_connect_handles
+        != base_profile.connection.show_node_connect_handles
+    {
+        connect_lines.push_str(&format!(
+            "    profile.connection.show_node_connect_handles = {};\n",
+            profile.connection.show_node_connect_handles
+        ));
+    }
+    if profile.connection.show_node_connect_handles
+        && profile.connection.node_connect_handle_visibility
+            != base_profile.connection.node_connect_handle_visibility
+    {
+        connect_lines.push_str(&format!(
+            "    profile.connection.node_connect_handle_visibility = NodeConnectHandleVisibility::{:?};\n",
+            profile.connection.node_connect_handle_visibility
+        ));
+    }
+    if profile.connection.node_body_connect_modifier
+        != base_profile.connection.node_body_connect_modifier
+    {
+        connect_lines.push_str(&format!(
+            "    profile.connection.node_body_connect_modifier = NodeBodyConnectModifier::{:?};\n",
+            profile.connection.node_body_connect_modifier
+        ));
+    }
+    if profile.connection.node_handle_trigger != base_profile.connection.node_handle_trigger {
+        connect_lines.push_str(&format!(
             "    profile.connection.node_handle_trigger = ConnectTriggerMode::{:?};\n",
             profile.connection.node_handle_trigger
-        )
-    };
+        ));
+    }
     let budget_block = if profile.frame_budget == FrameBudgetPolicy::unbounded() {
         String::new()
     } else if profile.frame_budget == FrameBudgetPolicy::balanced() {
@@ -717,7 +814,7 @@ fn snippet(canvas: &FlowCanvasState, base: &str, dark: bool) -> String {
     scene.edge_lod_policy = EdgeLodPolicy::{lod};
     scene.offscreen_indicators = OffscreenIndicatorPolicy::{indicators};
 {resize_line}    profile.scene = scene;
-{trigger_line}{budget_block}
+{connect_lines}{budget_block}
     let {mutable}theme = CanvasTheme::{constructor}();
 {overrides}{chrome_block}{appearance_chain}    let mut canvas = FlowCanvasState::new(profile).with_appearance(appearance);
     canvas.set_debug_overlay({overlay});

@@ -31,6 +31,7 @@ const TOPIC_WIDTH: f32 = 192.0;
 pub(super) enum StudyAction {
     CopyText,
     AddChild,
+    Connect,
     AddSummary,
     WrapSelection,
     ChangeConnector,
@@ -91,6 +92,18 @@ impl StudyCanvasWorkspace {
             StudyAction::AddChild => {
                 if let Some(parent) = node {
                     self.add_branch(parent, None, window, cx);
+                }
+            }
+            StudyAction::Connect => {
+                if let Some(node) = node {
+                    let armed = self.canvas.update(cx, |canvas, cx| {
+                        canvas.begin_connect_from_node(node, None, window, cx)
+                    });
+                    if armed {
+                        self.status_banner =
+                            "Connecting: click any target card to link, or press Esc to cancel."
+                                .into();
+                    }
                 }
             }
             StudyAction::AddSummary | StudyAction::WrapSelection => {
@@ -462,6 +475,7 @@ impl StudyCanvasWorkspace {
                     vec![
                         ("Copy Text", StudyAction::CopyText, true),
                         ("Add Child", StudyAction::AddChild, !card.is_container),
+                        ("Connect   L", StudyAction::Connect, !card.is_container),
                         ("Rename   F2", StudyAction::Rename, true),
                         (
                             if engine.view().is_collapsed(node) {
@@ -709,6 +723,11 @@ pub(super) fn selection_bar(
             .shadow_md()
             .children(
                 [
+                    (
+                        "Connect",
+                        StudyAction::Connect,
+                        nodes.len() == 1 && !selected[0].is_container,
+                    ),
                     ("Rename", StudyAction::Rename, nodes.len() == 1),
                     ("Fold", StudyAction::Fold, has_branch),
                     (

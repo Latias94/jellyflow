@@ -6,6 +6,7 @@ use jellyflow_mindmap::{FocusScope, MindmapKeyIntent, resolve_mindmap_key};
 
 enum Action {
     History(bool),
+    Connect(NodeId),
     Summary,
     Connector,
     Mindmap(MindmapKeyIntent),
@@ -166,6 +167,21 @@ impl StudyScene {
                     clipboard.get_or_insert(intents.len());
                     return true;
                 }
+                if selected && !repeat && !m.shift && !m.alt && !command && *key == Key::L {
+                    let sel = &self.canvas.engine.view().selection().nodes;
+                    if sel.len() == 1
+                        && let Some(&node) = sel.first()
+                        && self
+                            .store
+                            .graph()
+                            .nodes
+                            .get(&node)
+                            .is_some_and(|n| !n.is_container && !n.data.is_frame)
+                    {
+                        intents.push(Action::Connect(node));
+                        return false;
+                    }
+                }
                 if selected && !repeat && m.shift && !m.alt {
                     let shortcut = match (*key, command) {
                         (Key::S, _) => Some(Action::Summary),
@@ -248,6 +264,13 @@ impl StudyScene {
                             self.changed_topic_folds.insert(node);
                         }
                         batch.events.push(event);
+                    }
+                }
+                Action::Connect(node) => {
+                    if self.canvas.begin_connect_from_node(&self.store, node, None) {
+                        self.status =
+                            "Connecting: click a target card to link, or press Esc to cancel."
+                                .into();
                     }
                 }
                 Action::Summary => self.add_summary(),

@@ -12,6 +12,7 @@
     scene.offscreen_indicators = OffscreenIndicatorPolicy::standard();
     scene.resize_handle_style = ResizeHandleStyle::EdgeHitOnly;
     profile.scene = scene;
+    profile.connection.node_body_connect_modifier = NodeBodyConnectModifier::AltShift;
     profile.connection.node_handle_trigger = ConnectTriggerMode::ClickEmitOrDrag;
     profile.frame_budget = FrameBudgetPolicy::strict();
 
