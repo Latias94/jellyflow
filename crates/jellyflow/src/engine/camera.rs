@@ -1032,6 +1032,19 @@ impl CanvasEngine {
         effects.redraw |= self.animator.is_active();
     }
 
+    pub(super) fn move_viewport_events(
+        &mut self,
+        target: ViewportTransform,
+        origin: ChangeOrigin,
+        events: &mut Vec<CanvasEvent>,
+    ) -> bool {
+        let Some(target) = self.camera_settings(self.viewport_size).constrain(target) else {
+            return false;
+        };
+        self.animator.cancel();
+        self.update_viewport_events(target, origin, events)
+    }
+
     pub(super) fn update_viewport(
         &mut self,
         target: ViewportTransform,
@@ -1041,28 +1054,36 @@ impl CanvasEngine {
         self.update_viewport_into(target, origin, &mut out);
         out
     }
-    pub(super) fn update_viewport_into(
+    pub(super) fn update_viewport_events(
         &mut self,
         target: ViewportTransform,
         origin: ChangeOrigin,
-        out: &mut CanvasEffects,
-    ) {
+        events: &mut Vec<CanvasEvent>,
+    ) -> bool {
         let Some(target) = self.camera_settings(self.viewport_size).constrain(target) else {
-            return;
+            return false;
         };
         if target == self.view.viewport {
-            return;
+            return false;
         }
         self.text_surface = None;
         self.view.viewport = target;
         self.view.advance_camera();
         self.drop_probe_dirty = true;
         self.invalidate_frame();
-        out.events.push(CanvasEvent::ViewportChanged {
+        events.push(CanvasEvent::ViewportChanged {
             viewport: target,
             origin,
         });
-        out.redraw = true;
+        true
+    }
+    pub(super) fn update_viewport_into(
+        &mut self,
+        target: ViewportTransform,
+        origin: ChangeOrigin,
+        out: &mut CanvasEffects,
+    ) {
+        out.redraw |= self.update_viewport_events(target, origin, &mut out.events);
     }
 
     #[must_use]

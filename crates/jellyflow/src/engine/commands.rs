@@ -415,7 +415,6 @@ impl CanvasEngine {
             let after = folds(&self.view, edit.node);
             (self.view.is_node_effectively_visible(edit.node) && !folded_since(before, after))
                 .then_some(super::EditState {
-                    focus_root: self.view.focus_root(),
                     collapsed: after.0,
                     ..edit
                 })
@@ -503,10 +502,14 @@ impl CanvasEngine {
                 crate::HitTarget::EdgeLabel(edge, index) => {
                     delta.is_some_and(|delta| {
                         !delta.dirty_edges.contains(&edge) && !delta.added_edges.contains(&edge)
-                    }) && source.edge(edge).is_some_and(|edge| {
-                        !edge.hidden
-                            && edge.label_at(index).is_some()
-                            && self.view.resolve_effective_edge_endpoints(&edge).is_some()
+                    }) && source.edge(edge).is_some_and(|facts| {
+                        !facts.hidden
+                            && self.view.has_label_slot(
+                                edge,
+                                index,
+                                self.profile().scene.include_unlabeled_edge_labels,
+                            )
+                            && self.view.resolve_effective_edge_endpoints(&facts).is_some()
                     })
                 }
                 _ => true,
@@ -876,23 +879,28 @@ impl CanvasEngine {
             has_graph_clipboard: target.has_graph_clipboard(),
         };
         let base_revisions = target.revisions();
-        let mut effects = CanvasEffects::default();
         let mut insert_only = false;
-        let pasted = if target.policy().is_read_only() {
-            PasteOutcome::Rejected(crate::CommitError::ReadOnly)
+        let (effects, pasted) = if target.policy().is_read_only() {
+            (
+                self.cancel_gesture(),
+                PasteOutcome::Rejected(crate::CommitError::ReadOnly),
+            )
         } else {
-            effects = self.cancel_for_paste();
+            let effects = self.cancel_for_paste();
             let fallback = request.text.is_none() && !request.has_image;
-            match handler(target, request) {
+            let pasted = match handler(target, request) {
                 PasteOutcome::Unhandled if fallback => {
                     insert_only = target.paste_is_insert_only();
                     self.paste_at_placement(target)
                 }
                 other => other,
-            }
+            };
+            (effects, pasted)
         };
         let mut effects = self.finish_paste(target, base_revisions, pasted, insert_only, effects);
         if before != self.view.selection {
+            self.refresh_emphasis(target);
+            effects.redraw = true;
             effects.events.push(CanvasEvent::SelectionChanged {
                 selection: self.view.selection.clone(),
                 origin: crate::ChangeOrigin::User,

@@ -166,9 +166,14 @@ impl CanvasController {
                 state.handle_pos = source
                     .edge(state.edge)
                     .and_then(|facts| {
-                        view.resolve_bend_preview(source, &facts, state.current_route)
+                        view.resolve_bend_preview_into(
+                            source,
+                            &facts,
+                            state.current_route,
+                            &mut self.bend_route_scratch,
+                        )
                     })
-                    .map_or(snapped, |route| route.geometry_midpoint);
+                    .unwrap_or(snapped);
                 before != (state.current_route, state.handle_pos)
             }
             _ => false,
@@ -220,11 +225,7 @@ impl CanvasController {
             return self.cancel();
         }
         let settings = self.profile.gestures;
-        let selection_before = matches!(
-            self.mode,
-            InteractionMode::Marquee { .. } | InteractionMode::Lassoing { .. }
-        )
-        .then(|| view.selection.clone());
+        let mut selection_modified = false;
         match &mut self.mode {
             InteractionMode::Idle
             | InteractionMode::PendingClick { .. }
@@ -269,9 +270,14 @@ impl CanvasController {
                 state.handle_pos = source
                     .edge(state.edge)
                     .and_then(|facts| {
-                        view.resolve_bend_preview(source, &facts, state.current_route)
+                        view.resolve_bend_preview_into(
+                            source,
+                            &facts,
+                            state.current_route,
+                            &mut self.bend_route_scratch,
+                        )
                     })
-                    .map_or(snapped, |route| route.geometry_midpoint);
+                    .unwrap_or(snapped);
             }
             InteractionMode::Panning { last_view, samples } => {
                 if !releasing {
@@ -296,7 +302,7 @@ impl CanvasController {
                 baseline,
             } => {
                 *current_canvas = canvas_pos;
-                apply_marquee_selection(
+                selection_modified = apply_marquee_selection(
                     source,
                     view,
                     policy,
@@ -305,6 +311,7 @@ impl CanvasController {
                     *selection_mode,
                     baseline,
                     hits.layout,
+                    &mut self.selection_scratch,
                 );
             }
             InteractionMode::Lassoing {
@@ -322,7 +329,7 @@ impl CanvasController {
                 }) {
                     points.push(canvas_pos);
                 }
-                apply_lasso_selection(
+                selection_modified = apply_lasso_selection(
                     source,
                     view,
                     policy,
@@ -330,6 +337,7 @@ impl CanvasController {
                     *selection_mode,
                     baseline,
                     hits.layout,
+                    &mut self.selection_scratch,
                 );
             }
             InteractionMode::CuttingEdges {
@@ -400,10 +408,11 @@ impl CanvasController {
                     self.profile,
                     hits.plan,
                     hits.pointer_occluded,
+                    &mut self.connect_candidates,
                 );
             }
         }
-        if selection_before.is_some_and(|before| before != view.selection) {
+        if selection_modified {
             events.push(selection_changed(&view.selection));
         }
         self.track_pointer(sample, view);
@@ -493,11 +502,15 @@ impl CanvasController {
                 selection_mode,
                 baseline,
                 ..
-            } => InteractionMode::Lassoing {
-                points: vec![start_canvas],
-                selection_mode,
-                baseline,
-            },
+            } => {
+                let mut points = Vec::with_capacity(64);
+                points.push(start_canvas);
+                InteractionMode::Lassoing {
+                    points,
+                    selection_mode,
+                    baseline,
+                }
+            }
             mode => mode,
         };
     }
@@ -723,7 +736,9 @@ impl NodeDrag {
                 snapped,
             )
             .unwrap_or_default();
+            self.guides = guides;
             self.guides.clear();
+            self.spacing = spacing;
             self.spacing.clear();
             self.locks = AlignmentSnapLocks::default();
             return;
@@ -814,10 +829,17 @@ impl NodeDrag {
         self.drop_preview = Some(preview);
         if host_only
             || view.is_projected_view()
-            || !self
-                .origins
-                .iter()
-                .any(|(id, _)| source.node(*id).is_some_and(|n| n.expand_container))
+            || !self.origins.iter().any(|(id, _)| {
+                source.node(*id).is_some_and(|n| {
+                    n.expand_container
+                        && self
+                            .container_overrides
+                            .get(id)
+                            .copied()
+                            .unwrap_or(n.container)
+                            .is_some()
+                })
+            })
         {
             self.fitted_containers.clear();
             return;
@@ -888,7 +910,7 @@ impl ResizeState {
             (
                 rect,
                 super::container_fit::position_in_rect(rect, self.initial_origin),
-                Vec::new(),
+                [None, None],
             )
         } else {
             snap_resize_rect_with_config(
@@ -904,6 +926,7 @@ impl ResizeState {
                 y,
                 sample.modifiers.alt,
                 &self.guides,
+                &mut self.snap_candidates,
             )
         };
         if !rect.is_positive_finite() || !pos.is_finite() {
@@ -916,17 +939,23 @@ impl ResizeState {
             pos
         };
         self.current_sizing = compute_resized_sizing(self.initial_sizing, self.initial_rect, rect);
-        self.guides = guides;
-        self.fitted_containers = if rect == self.initial_rect || view.is_projected_view() {
-            BTreeMap::new()
+        self.guides.clear();
+        self.guides.extend(guides.into_iter().flatten());
+        if rect == self.initial_rect
+            || view.is_projected_view()
+            || !source
+                .node(self.node)
+                .is_some_and(|n| n.expand_container && n.container.is_some())
+        {
+            self.fitted_containers.clear();
         } else {
-            expanded_containers(
+            self.fitted_containers = expanded_containers(
                 source,
                 view,
                 BTreeMap::from([(self.node, rect)]),
                 &crate::FxHashMap::default(),
                 settings.container_drag_header_height,
-            )
-        };
+            );
+        }
     }
 }

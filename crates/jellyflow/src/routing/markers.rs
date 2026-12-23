@@ -382,14 +382,12 @@ fn walk_corner_safe_chord_back(
                 f64::from(b.x) - f64::from(a.x),
                 f64::from(b.y) - f64::from(a.y),
             )?;
-            if moved > 1e-3 {
-                let adj_dot = f64::from(prev_back.x) * f64::from(seg_dir.x)
-                    + f64::from(prev_back.y) * f64::from(seg_dir.y);
-                let cum_dot = f64::from(init_back.x) * f64::from(seg_dir.x)
-                    + f64::from(init_back.y) * f64::from(seg_dir.y);
-                if adj_dot < 0.75 || cum_dot < 0.707 {
-                    break;
-                }
+            let adj_dot = f64::from(prev_back.x) * f64::from(seg_dir.x)
+                + f64::from(prev_back.y) * f64::from(seg_dir.y);
+            let cum_dot = f64::from(init_back.x) * f64::from(seg_dir.x)
+                + f64::from(init_back.y) * f64::from(seg_dir.y);
+            if adj_dot < 0.75 || cum_dot < 0.707 {
+                break;
             }
             let avail = (f64::from(b.x) - f64::from(current.x))
                 .hypot(f64::from(b.y) - f64::from(current.y));
@@ -421,14 +419,12 @@ fn walk_corner_safe_chord_back(
                 f64::from(a.x) - f64::from(b.x),
                 f64::from(a.y) - f64::from(b.y),
             )?;
-            if moved > 1e-3 {
-                let adj_dot = f64::from(prev_back.x) * f64::from(seg_dir.x)
-                    + f64::from(prev_back.y) * f64::from(seg_dir.y);
-                let cum_dot = f64::from(init_back.x) * f64::from(seg_dir.x)
-                    + f64::from(init_back.y) * f64::from(seg_dir.y);
-                if adj_dot < 0.75 || cum_dot < 0.707 {
-                    break;
-                }
+            let adj_dot = f64::from(prev_back.x) * f64::from(seg_dir.x)
+                + f64::from(prev_back.y) * f64::from(seg_dir.y);
+            let cum_dot = f64::from(init_back.x) * f64::from(seg_dir.x)
+                + f64::from(init_back.y) * f64::from(seg_dir.y);
+            if adj_dot < 0.75 || cum_dot < 0.707 {
+                break;
             }
             let avail = (f64::from(a.x) - f64::from(current.x))
                 .hypot(f64::from(a.y) - f64::from(current.y));

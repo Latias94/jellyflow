@@ -2861,3 +2861,1250 @@ fn edge_label_pass_prepare_candidates_with_attach_and_candidates_mut_work_in_one
         ViewSize::new(96.0, 32.0)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Round-3 core audit regression suite (items 1-6, 8-20)
+// ---------------------------------------------------------------------------
+
+// R3 #1: Dismissing an inline editor by clicking measured EdgeLabel / Host / scaled
+// OffscreenIndicator or via RightClickOrPan still fires the target click / context menu.
+#[test]
+fn r3_dismissing_editor_by_clicking_measured_parts_and_right_click_succeeds() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(80.0, 80.0, 100.0, 60.0));
+    let b = g.add_node(card(460.0, 80.0, 100.0, 60.0));
+    let off = g.add_node(card(2400.0, 200.0, 100.0, 60.0));
+    let e = g.add_edge(Edge::between_nodes(a, b).with_label("rel"));
+    let mut store = GraphStore::new(g);
+    let mut profile = CanvasProfile::default();
+    profile.bindings.pan_button = PanButtons::Right;
+    profile.bindings.context_menu = true;
+    profile.scene.offscreen_indicators = OffscreenIndicatorPolicy::Active {
+        max_indicators: 8,
+        cluster_distance_px: 24.0,
+        selected_only: false,
+        include_containers: true,
+    };
+    profile.interaction.offscreen_indicator_click_policy = OffscreenIndicatorClickPolicy::EmitEvent;
+    let mut engine = CanvasEngine::new(profile);
+
+    let host_id = HostPartId(77);
+    let host_rect = ViewRect::new(ViewPoint::new(260.0, 360.0), ViewSize::new(80.0, 40.0));
+
+    let publish_all = |engine: &mut CanvasEngine, store: &GraphStore| {
+        let mut f = frame(engine, store);
+        let label_pos = f
+            .edge_labels()
+            .iter()
+            .find(|l| l.edge == e)
+            .unwrap()
+            .screen_pos;
+        let label_rect = ViewRect::new(
+            ViewPoint::new(label_pos.x - 30.0, label_pos.y - 14.0),
+            ViewSize::new(60.0, 28.0),
+        );
+        let ind = f
+            .offscreen_indicators()
+            .iter()
+            .find(|item| item.representative == off)
+            .expect("offscreen indicator")
+            .screen_rect;
+        // Publish a scaled native indicator rect extending 30 px left of the canonical rect.
+        let scaled_ind = ViewRect::new(
+            ViewPoint::new(ind.origin.x - 30.0, ind.origin.y),
+            ViewSize::new(ind.size.width + 30.0, ind.size.height),
+        );
+        let mut hits = engine.take_frame_hits_scratch();
+        hits.push_label(e, 0, Some(label_rect));
+        hits.push_host_part(host_id, host_rect, CanvasPaintLayer::AboveForeground);
+        hits.push_offscreen_indicator(off, scaled_ind);
+        assert_eq!(
+            engine.publish_frame_hits_reusing(&mut f, &mut hits),
+            PublishHitsOutcome::Published
+        );
+        (label_pos, ind, scaled_ind)
+    };
+
+    // 1a. Click measured EdgeLabel while editing `a`.
+    frame(&mut engine, &store);
+    engine.begin_edit(a);
+    let (label_pos, _, _) = publish_all(&mut engine, &store);
+    let down = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(label_pos.x, label_pos.y)),
+        focused_ctx(),
+    );
+    assert!(down.events.iter().any(|ev| matches!(
+        ev,
+        CanvasEvent::EditingNodeChanged {
+            previous: Some(id),
+            current: None,
+            reason: EditEndReason::ClickedOutside
+        } if *id == a
+    )));
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(label_pos.x, label_pos.y)),
+        focused_ctx(),
+    );
+    assert!(up.events.iter().any(|ev| matches!(
+        ev,
+        CanvasEvent::EdgeLabelClicked {
+            edge,
+            label_index: 0,
+            ..
+        } if *edge == e
+    )));
+    assert!(up.events.iter().any(|ev| matches!(
+        ev,
+        CanvasEvent::PartClicked {
+            part: CanvasPart::EdgeLabel { edge, slot: 0 },
+            ..
+        } if *edge == e
+    )));
+    assert!(engine.view().selection().edges.contains(&e));
+
+    // 1b. Click measured HostPart while editing `a`.
+    engine.begin_edit(a);
+    publish_all(&mut engine, &store);
+    let hp = host_rect.center().unwrap();
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(hp.x, hp.y)),
+        focused_ctx(),
+    );
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(hp.x, hp.y)),
+        focused_ctx(),
+    );
+    assert!(up.events.iter().any(|ev| matches!(
+        ev,
+        CanvasEvent::PartClicked {
+            part: CanvasPart::Host(id),
+            ..
+        } if *id == host_id
+    )));
+
+    // 1c. Click scaled OffscreenIndicator outside canonical rect while editing `a`.
+    engine.begin_edit(a);
+    let (_, ind, scaled_ind) = publish_all(&mut engine, &store);
+    let click_pt = ViewPoint::new(scaled_ind.origin.x + 6.0, scaled_ind.origin.y + 8.0);
+    assert!(!ind.contains_point(click_pt));
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(click_pt.x, click_pt.y)),
+        focused_ctx(),
+    );
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(click_pt.x, click_pt.y)),
+        focused_ctx(),
+    );
+    assert!(up.events.iter().any(|ev| matches!(
+        ev,
+        CanvasEvent::OffscreenIndicatorClicked { representative, .. } if *representative == off
+    )));
+
+    // 1d. RightClickOrPan on measured EdgeLabel while editing `a` preserves EdgeLabel in menu.
+    engine.set_selection(&store, Selection::default());
+    engine.begin_edit(a);
+    let (label_pos, _, _) = publish_all(&mut engine, &store);
+    let rsample = PointerSample::new(
+        label_pos,
+        PointerButton::Right,
+        ModifiersState::default(),
+        VIEWPORT,
+        2.0,
+        1,
+    );
+    engine.dispatch(&mut store, CanvasInput::PointerDown(rsample), focused_ctx());
+    let up = engine.dispatch(&mut store, CanvasInput::PointerUp(rsample), focused_ctx());
+    assert!(up.events.iter().any(|ev| matches!(
+        ev,
+        CanvasEvent::ContextMenuRequested(req)
+            if req.part == CanvasPart::EdgeLabel { edge: e, slot: 0 }
+    )));
+
+    // 1e. Occlusion on PointerUp blocks the fallback.
+    engine.begin_edit(a);
+    publish_all(&mut engine, &store);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(hp.x, hp.y)),
+        focused_ctx(),
+    );
+    let mut occluded_ctx = focused_ctx();
+    occluded_ctx.over_occluder = true;
+    let up = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(hp.x, hp.y)),
+        occluded_ctx,
+    );
+    assert!(
+        !up.events
+            .iter()
+            .any(|ev| matches!(ev, CanvasEvent::PartClicked { .. }))
+    );
+}
+
+// R3 #2: Interior marquee and lasso inside an asymmetric projected container must not
+// select the container via its inner projected-only hull.
+#[test]
+fn r3_interior_marquee_and_lasso_inside_asymmetric_projected_container_skip_container() {
+    let mut g: Graph = Graph::new();
+    let root = g.add_node(card(20.0, 20.0, 40.0, 40.0));
+    let cont = g.add_node(container(100.0, 100.0, 500.0, 300.0));
+    let child = g.add_node(card(140.0, 140.0, 80.0, 60.0).with_container(cont));
+    let mut store = GraphStore::new(g);
+    let mut profile = CanvasProfile::default();
+    profile.interaction.layout_coordinate_policy = LayoutCoordinatePolicy::ProjectedView;
+    let mut engine = CanvasEngine::new(profile);
+    // Asymmetric projected frame: child sits near left edge (140..220), leaving right space
+    // inside `cont` (260..580) where the inner projected-only hull boundary lies inside `cont`.
+    let projected_cont = CanvasRect::new(
+        CanvasPoint::new(100.0, 100.0),
+        CanvasSize::new(500.0, 300.0),
+    );
+    engine.apply_projected_scope_patch(
+        &store,
+        root,
+        [(child, CanvasPoint::new(140.0, 140.0))],
+        [(cont, projected_cont)],
+        [],
+        true,
+        false,
+    );
+    frame(&mut engine, &store);
+    assert!(engine.view().container_hull(cont).is_some());
+
+    // Interior marquee (starting below the 36 px header) crossing the inner hull's right
+    // boundary while remaining strictly inside `projected_cont` (100..600 x 100..400).
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(230.0, 170.0)),
+        focused_ctx(),
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(340.0, 290.0)),
+        focused_ctx(),
+    );
+    assert!(engine.presentation(&store).marquee_rect.is_some());
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(340.0, 290.0)),
+        focused_ctx(),
+    );
+    assert!(
+        !engine.view().selection().nodes.contains(&cont),
+        "interior marquee must not select asymmetric projected container"
+    );
+
+    // Interior lasso completely inside `projected_cont` crossing the inner hull boundary.
+    engine.set_tool_mode(ToolMode::Lasso);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(230.0, 170.0)),
+        focused_ctx(),
+    );
+    for (x, y) in [(340.0, 170.0), (340.0, 290.0), (230.0, 290.0)] {
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerMove(pointer(x, y)),
+            focused_ctx(),
+        );
+    }
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerUp(pointer(230.0, 290.0)),
+        focused_ctx(),
+    );
+    assert!(
+        !engine.view().selection().nodes.contains(&cont),
+        "interior lasso must not select asymmetric projected container"
+    );
+}
+
+// R3 #3: reset_profile_preserving_view retains pane-local host configuration.
+#[test]
+fn r3_reset_profile_preserving_view_retains_pane_local_host_config() {
+    let mut g: Graph = Graph::new();
+    let _a = g.add_node(card(100.0, 100.0, 100.0, 60.0));
+    let store = GraphStore::new(g);
+    let mut engine = CanvasEngine::default();
+    frame(&mut engine, &store);
+
+    let mut keymap = KeymapOverrides::default();
+    keymap.bind(
+        KeyChord::new(LogicalKey::Char('k'), ModifiersState::default()),
+        KeyBinding::Action(CanvasKeyAction::SelectAll),
+    );
+    engine.set_keymap_overrides(keymap.clone());
+    let occluder = ViewRect::new(ViewPoint::new(0.0, 0.0), ViewSize::new(120.0, 48.0));
+    engine.set_occluders(&[occluder]);
+    let panel = ViewRect::new(ViewPoint::new(620.0, 460.0), ViewSize::new(180.0, 120.0));
+    engine.set_minimap_override(Some(Some(panel)), Some(14.0));
+    engine.set_animated_edges_visible(true);
+    engine.set_viewport_settle_delay_secs(0.42);
+
+    let mut next_profile = CanvasProfile::default();
+    next_profile.scene.show_bend_handles = false;
+    engine.reset_profile_preserving_view(next_profile);
+
+    assert_eq!(engine.keymap_overrides(), &keymap);
+    assert_eq!(engine.occluders(), &[occluder]);
+    assert_eq!(engine.minimap_panel_rect(), Some(panel));
+    assert!(engine.tick_breakdown().animated_edges);
+    assert!(!engine.profile().scene.show_bend_handles);
+
+    // Verify minimap padding & settle delay survived reset.
+    engine.set_viewport_size(ViewSize::new(940.0, 640.0));
+    let wake = engine
+        .wake_demand()
+        .settle
+        .expect("pending settle wake after resize");
+    assert!((wake.delay_secs - 0.42).abs() < 1e-5);
+    let f_after = frame(&mut engine, &store);
+    let proj_after = f_after.minimap_projection.expect("minimap projection");
+    assert_eq!(proj_after.panel_rect, panel);
+    // Compare against a fresh engine with default 8 px padding to confirm 14 px padding survived.
+    let mut default_pad = CanvasEngine::new(next_profile);
+    default_pad.set_minimap_override(Some(Some(panel)), None);
+    default_pad.set_viewport(engine.viewport());
+    let f_default = frame(&mut default_pad, &store);
+    let proj_default = f_default.minimap_projection.expect("default projection");
+    assert!(
+        proj_after.scale < proj_default.scale,
+        "14 px padding should yield tighter scale than 8 px default: {} vs {}",
+        proj_after.scale,
+        proj_default.scale
+    );
+}
+
+// R3 #4: begin_edit / set_editing_node(Some(_)) and Escape during editing clear space_pan.
+#[test]
+fn r3_edit_entry_and_escape_clear_space_pan() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(100.0, 100.0, 100.0, 60.0));
+    let mut store = GraphStore::new(g);
+    let mut engine = CanvasEngine::default();
+    frame(&mut engine, &store);
+
+    let space_down = KeySample::new(LogicalKey::Space, ModifiersState::default());
+    let fx = engine.dispatch(&mut store, CanvasInput::Key(space_down), focused_ctx());
+    assert_eq!(fx.cursor, Some(CursorHint::Grab));
+
+    let fx = engine.begin_edit(a);
+    assert_eq!(engine.editing_node(), Some(a));
+    assert_ne!(fx.cursor, Some(CursorHint::Grab));
+
+    // Close edit and verify space pan did not remain latched.
+    let fx = engine.end_edit(EditEndReason::Host, EndEditFocusPolicy::Preserve, false);
+    assert_ne!(fx.cursor, Some(CursorHint::Grab));
+
+    // Repeat with set_editing_node(Some(a)).
+    let fx = engine.dispatch(&mut store, CanvasInput::Key(space_down), focused_ctx());
+    assert_eq!(fx.cursor, Some(CursorHint::Grab));
+    engine.set_editing_node(Some(a));
+    let esc = KeySample::new(LogicalKey::Escape, ModifiersState::default());
+    let fx = engine.dispatch(&mut store, CanvasInput::Key(esc), focused_ctx());
+    assert_eq!(engine.editing_node(), None);
+    assert_ne!(fx.cursor, Some(CursorHint::Grab));
+}
+
+// R3 #5: PointerLeave clears over_overlay / over_occluder latches, and resolved_cursor
+// respects FrameHits-published overlays.
+#[test]
+fn r3_pointer_leave_clears_occlusion_latches_and_cursor_respects_published_overlays() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(100.0, 100.0, 140.0, 80.0));
+    let mut store = GraphStore::new(g);
+    let mut engine = CanvasEngine::default();
+    let mut f = frame(&mut engine, &store);
+
+    // 5a. Published FrameHits overlay overrides underlying card Pointer cursor to Default.
+    let overlay_rect = ViewRect::new(ViewPoint::new(110.0, 110.0), ViewSize::new(60.0, 40.0));
+    let mut hits = engine.take_frame_hits_scratch();
+    hits.push_overlay(OverlayId::new(10), overlay_rect, None);
+    assert_eq!(
+        engine.publish_frame_hits_reusing(&mut f, &mut hits),
+        PublishHitsOutcome::Published
+    );
+    let hover = engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(130.0, 125.0)),
+        InputContext::default(),
+    );
+    assert_eq!(hover.cursor, Some(CursorHint::Default));
+
+    // 5b. PointerLeave clears over_overlay & over_occluder latches (idle and external drag).
+    let mut ctx = InputContext::default();
+    ctx.over_overlay = Some(OverlayId::new(10));
+    ctx.over_occluder = true;
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(500.0, 500.0)),
+        ctx,
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerLeave,
+        InputContext::default(),
+    );
+    let fx = engine.dispatch(
+        &mut store,
+        CanvasInput::Key(KeySample::new(LogicalKey::Space, ModifiersState::default())),
+        focused_ctx(),
+    );
+    assert_eq!(
+        fx.cursor,
+        Some(CursorHint::Grab),
+        "over_overlay/over_occluder latch must clear on PointerLeave"
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::Key(
+            KeySample::new(LogicalKey::Space, ModifiersState::default()).with_pressed(false),
+        ),
+        focused_ctx(),
+    );
+
+    // External drag pause on PointerLeave also clears occlusion latches.
+    let mut drag_ctx = InputContext::default();
+    drag_ctx.over_occluder = true;
+    engine.dispatch(
+        &mut store,
+        CanvasInput::ExternalDrag(ExternalDragInput::Enter {
+            payload_id: "item".into(),
+            sample: pointer(150.0, 140.0),
+        }),
+        drag_ctx,
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerLeave,
+        InputContext::default(),
+    );
+    // Moving back onto an unoccluded point (outside the published overlay) should resume drop.
+    let resumed = engine.dispatch(
+        &mut store,
+        CanvasInput::ExternalDrag(ExternalDragInput::Move(pointer(210.0, 140.0))),
+        InputContext::default(),
+    );
+    assert!(resumed.redraw);
+    let _ = a;
+}
+
+// R3 #6: sync_remote_receipt deleting/hiding focus_root closes active editor with FocusRootChanged.
+#[test]
+fn r3_remote_receipt_deleting_focus_root_closes_editor_with_focus_root_changed() {
+    let mut g: Graph = Graph::new();
+    let root = g.add_node(card(100.0, 100.0, 100.0, 60.0));
+    let child = g.add_node(card(260.0, 100.0, 100.0, 60.0).with_branch_parent(root, 0));
+    let mut store = GraphStore::new(g);
+    let mut engine = CanvasEngine::default();
+    frame(&mut engine, &store);
+    engine.set_focus_root(&store, Some(root));
+    engine.begin_edit(child);
+    assert_eq!(engine.editing_node(), Some(child));
+
+    // Remotely hide `root` while keeping `child` visible once focus drops to None.
+    let receipt = applied(
+        store
+            .try_remote_transaction_receipt(|tx| {
+                tx.set_node_hidden(root, true)?;
+                Ok::<(), StoreError>(())
+            })
+            .expect("remote hide root"),
+    );
+    let fx = engine.sync_remote_receipt(&store, &receipt);
+    assert_eq!(engine.view().focus_root(), None);
+    assert_eq!(engine.editing_node(), None);
+    assert!(
+        fx.events.iter().any(|ev| matches!(
+            ev,
+            CanvasEvent::EditingNodeChanged {
+                previous: Some(id),
+                current: None,
+                reason: EditEndReason::FocusRootChanged
+            } if *id == child
+        )),
+        "expected FocusRootChanged close event, got {:?}",
+        fx.events
+    );
+}
+
+// R3 #8: handle_paste cancels active gesture on read-only target and refreshes emphasis on paste.
+#[test]
+fn r3_handle_paste_read_only_cancels_gesture_and_refreshes_emphasis() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(100.0, 100.0, 100.0, 60.0));
+    let b = g.add_node(card(360.0, 100.0, 100.0, 60.0));
+    let mut store = GraphStore::new(g);
+    let mut engine = CanvasEngine::default();
+    engine.set_emphasis_mode(EmphasisMode::SelectionNeighborhood { hops: 1 });
+    frame(&mut engine, &store);
+
+    // 8a. Copy `a`, paste via handle_paste -> selection moves to pasted node and emphasis updates
+    // immediately (starting optical dim transition on previously primary `a` without waiting for begin_frame).
+    engine.select_node(&store, Some(a));
+    frame(&mut engine, &store);
+    engine.copy_selection(&mut store);
+    let fx = engine.handle_paste(&mut store, None, false, |_, _| PasteOutcome::Unhandled);
+    assert!(matches!(
+        fx.last_apply_outcome(),
+        Some(ApplyOutcome::Applied(_))
+    ));
+    let pasted = *engine.view().selection().nodes.iter().next().unwrap();
+    assert_ne!(pasted, a);
+    assert!(
+        engine.tick_breakdown().optical_animation,
+        "handle_paste must call refresh_emphasis so optical transition starts immediately"
+    );
+    let reach = engine
+        .view()
+        .resolve_emphasis(&store)
+        .expect("active emphasis");
+    assert_eq!(reach.node_emphasis(pasted), NodeEmphasis::Highlighted);
+    assert_eq!(reach.node_emphasis(a), NodeEmphasis::Dimmed);
+    assert_eq!(reach.node_emphasis(b), NodeEmphasis::Dimmed);
+
+    // 8b. Start active drag, switch to read-only, call handle_paste -> gesture cancelled + ReadOnly.
+    frame(&mut engine, &store);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(130.0, 130.0)),
+        focused_ctx(),
+    );
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(160.0, 150.0)),
+        focused_ctx(),
+    );
+    assert!(engine.has_active_gesture());
+    store.set_policy(GraphPolicy::read_only());
+    let fx = engine.handle_paste(&mut store, None, false, |_, _| PasteOutcome::Unhandled);
+    assert!(!engine.has_active_gesture());
+    assert_eq!(fx.capture, PointerCaptureEffect::Release);
+    assert!(matches!(
+        fx.last_apply_outcome(),
+        Some(ApplyOutcome::Rejected(CommitError::ReadOnly))
+    ));
+}
+
+// R3 #9: reconcile_active_gesture_after_sync preserves unarmed clicks on empty EdgeLabel slots.
+#[test]
+fn r3_remote_sync_preserves_unarmed_click_on_empty_edge_label_slot() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(100.0, 100.0, 100.0, 60.0));
+    let b = g.add_node(card(440.0, 100.0, 100.0, 60.0));
+    let other = g.add_node(card(100.0, 320.0, 100.0, 60.0));
+    let e = g.add_edge(Edge::between_nodes(a, b)); // unlabeled
+    let mut store = GraphStore::new(g);
+    let mut profile = CanvasProfile::default();
+    profile.scene.include_unlabeled_edge_labels = true;
+    let mut engine = CanvasEngine::new(profile);
+    let mut f = frame(&mut engine, &store);
+    let label_pos = f
+        .edge_labels()
+        .iter()
+        .find(|l| l.edge == e && l.label_index == 0)
+        .expect("empty label slot")
+        .screen_pos;
+    let rect = ViewRect::new(
+        ViewPoint::new(label_pos.x - 24.0, label_pos.y - 12.0),
+        ViewSize::new(48.0, 24.0),
+    );
+    let mut hits = engine.take_frame_hits_scratch();
+    hits.push_label(e, 0, Some(rect));
+    assert_eq!(
+        engine.publish_frame_hits_reusing(&mut f, &mut hits),
+        PublishHitsOutcome::Published
+    );
+
+    // Press on empty label slot 0 (unarmed click).
+    engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(label_pos.x, label_pos.y)),
+        focused_ctx(),
+    );
+    assert!(engine.has_active_gesture());
+
+    // Unrelated remote edit moves `other`.
+    let receipt = applied(
+        store
+            .apply_remote_changes(&[GraphChange::MoveNodes(vec![(
+                other,
+                CanvasPoint::new(120.0, 340.0),
+            )])])
+            .expect("remote move"),
+    );
+    engine.sync_remote_receipt(&store, &receipt);
+    assert!(
+        engine.has_active_gesture(),
+        "unarmed click on empty EdgeLabel slot should survive unrelated remote sync"
+    );
+}
+
+// R3 #10: walk_corner_safe_chord_back checks sharp corners immediately even at moved == 0.
+#[test]
+fn r3_marker_chord_back_stops_at_sharp_corner_even_at_zero_moved() {
+    // L-shaped polyline: horizontal stub (0,0)->(20,0), then 90-degree vertical leg (20,0)->(20,100).
+    let segments = [
+        (ViewPoint::new(0.0, 0.0), ViewPoint::new(20.0, 0.0), 20.0),
+        (
+            ViewPoint::new(20.0, 0.0),
+            ViewPoint::new(20.0, 100.0),
+            100.0,
+        ),
+    ];
+    let metrics = marker_metrics(EdgeMarkerKind::ArrowClosed, 1.0, 1.0);
+
+    // End marker with tip exactly at the corner (dist = 20.0): walking backward along stub stays axial,
+    // while start marker with tip at dist = 20.0 (on segment 0 end, turning 90 deg onto segment 1)
+    // must NOT tilt along the vertical segment!
+    let pose_start = sample_polyline_marker_pose(&segments, 0.0, 120.0, 20.0, true, metrics)
+        .expect("start pose at corner");
+    assert!(
+        (pose_start.direction.x - 0.0).abs() < 1e-4
+            && (pose_start.direction.y - (-1.0)).abs() < 1e-4
+            || (pose_start.direction.x - (-1.0)).abs() < 1e-4
+                && pose_start.direction.y.abs() < 1e-4,
+        "start marker at exact 90-degree corner tilted diagonally: {:?}",
+        pose_start.direction
+    );
+
+    // Reversed case: vertical leg (0,0)->(0,100), then 90-degree stub (0,100)->(20,100),
+    // with `exact_at_tip` / analytic tangent orthogonal to the adjacent segment at the vertex.
+    let rev_segments = [
+        (ViewPoint::new(0.0, 0.0), ViewPoint::new(0.0, 100.0), 100.0),
+        (
+            ViewPoint::new(0.0, 100.0),
+            ViewPoint::new(20.0, 100.0),
+            20.0,
+        ),
+    ];
+    let pose_end = sample_polyline_marker_pose_with_tangent(
+        &rev_segments,
+        0.0,
+        120.0,
+        100.0,
+        false,
+        metrics,
+        Some(ViewPoint::new(1.0, 0.0)),
+    )
+    .expect("end pose at corner");
+    assert!(
+        pose_end.direction.x.abs() < 1e-4 || pose_end.direction.y.abs() < 1e-4,
+        "end marker at exact 90-degree corner tilted diagonally: {:?}",
+        pose_end.direction
+    );
+}
+
+// R3 #11: apply_projected_scope_extras while ProjectedView is inactive preserves derived routes
+// and refreshes nested container hulls once ProjectedView is activated.
+#[test]
+fn r3_projected_scope_extras_before_projected_view_preserve_routes_and_nested_hulls() {
+    let mut g: Graph = Graph::new();
+    let root = g.add_node(card(10.0, 10.0, 40.0, 40.0));
+    let outer = g.add_node(container(100.0, 100.0, 400.0, 300.0));
+    let inner = g.add_node(container(120.0, 120.0, 160.0, 120.0).with_container(outer));
+    let leaf = g.add_node(card(140.0, 140.0, 80.0, 50.0).with_container(inner));
+    let ext = g.add_node(card(680.0, 140.0, 100.0, 60.0));
+    let edge = g.add_edge(Edge::between_nodes(outer, ext));
+    let store = GraphStore::new(g);
+
+    // Start in Document mode (projected_view_active == false).
+    let mut engine = CanvasEngine::default();
+    frame(&mut engine, &store);
+
+    let proj_outer = CanvasRect::new(CanvasPoint::new(80.0, 80.0), CanvasSize::new(460.0, 340.0));
+    let proj_inner = CanvasRect::new(
+        CanvasPoint::new(110.0, 110.0),
+        CanvasSize::new(220.0, 180.0),
+    );
+    let route = DerivedEdgeRoute::new(edge, vec![CanvasPoint::new(600.0, 220.0)]);
+    engine.apply_projected_scope_patch(
+        &store,
+        root,
+        [(leaf, CanvasPoint::new(130.0, 130.0))],
+        [(outer, proj_outer), (inner, proj_inner)],
+        [route],
+        true,
+        false,
+    );
+    assert!(!engine.has_active_derived_route(edge));
+
+    // Now activate ProjectedView: the derived route stamped against projected container bounds
+    // must become active (not pruned), and outer's projected hull must reflect inner's projected rect.
+    assert!(engine.set_layout_coordinate_policy(LayoutCoordinatePolicy::ProjectedView));
+    assert!(
+        engine.has_active_derived_route(edge),
+        "scope-owned derived route incident to projected container must survive activating ProjectedView"
+    );
+    assert_eq!(engine.view().node_rect(&store, outer), Some(proj_outer));
+    assert_eq!(engine.view().node_rect(&store, inner), Some(proj_inner));
+    let outer_hull = engine
+        .view()
+        .container_hull(outer)
+        .expect("outer projected hull should refresh on ProjectedView activation");
+    // Padding between proj_outer (80,80..540,420) and proj_inner (110,110..330,290) is 30 px.
+    assert!(
+        outer_hull.bounds().left() <= proj_inner.left() - 29.0
+            && outer_hull.bounds().top() <= proj_inner.top() - 29.0,
+        "outer hull did not reflect nested projected container bounds: {:?}",
+        outer_hull.bounds()
+    );
+}
+
+// R3 #12: Bezier { center: Some(_) } C1 two-segment fallback stays inside coarse_edge_bounds
+// across curvature 0.0..5.0 and tiny/zero/large spans.
+#[test]
+fn r3_bezier_c1_fallback_stays_inside_coarse_edge_bounds() {
+    for curvature in [0.0_f32, 0.25, 0.5, 2.0, 5.0] {
+        for (dst_pos, mid) in [
+            // Zero/tiny span where min 8 px handle exceeds span.
+            (
+                CanvasPoint::new(100.0, 100.0),
+                CanvasPoint::new(100.0, 100.0),
+            ),
+            (
+                CanvasPoint::new(101.0, 100.0),
+                CanvasPoint::new(98.0, 100.0),
+            ),
+            // Inverted center behind Right->Left ports forcing C1 two-segment fallback.
+            (
+                CanvasPoint::new(260.0, 100.0),
+                CanvasPoint::new(40.0, 140.0),
+            ),
+            (
+                CanvasPoint::new(800.0, 400.0),
+                CanvasPoint::new(-120.0, 620.0),
+            ),
+        ] {
+            let mut g: Graph = Graph::new();
+            let a = g.add_node(card(100.0, 100.0, 1.0, 1.0));
+            let b = g.add_node(card(dst_pos.x, dst_pos.y, 1.0, 1.0));
+            let route = EdgeRoute::Bezier {
+                curvature,
+                center: Some(mid),
+            };
+            let e = g.add_edge(
+                Edge::with_anchors(
+                    a,
+                    EdgeAnchor::side(HandlePosition::Right),
+                    b,
+                    EdgeAnchor::side(HandlePosition::Left),
+                    (),
+                )
+                .with_route(route),
+            );
+            let store = GraphStore::new(g);
+            let mut view = CanvasView::new();
+            view.sync_graph(&store);
+            // Resolve via exact solver to inspect actual curve & control bounds.
+            let facts = store.edge(e).unwrap();
+            let exact = view.resolve_edge_with_route(&store, &facts, route).unwrap();
+            // Query via dirty spatial index at every extreme point of the exact control hull
+            // (a small query box around each corner of `exact.bounds` must find the dirty edge!).
+            let corners = [
+                exact.bounds.origin,
+                CanvasPoint::new(exact.bounds.right(), exact.bounds.top()),
+                CanvasPoint::new(exact.bounds.right(), exact.bounds.bottom()),
+                CanvasPoint::new(exact.bounds.left(), exact.bounds.bottom()),
+            ];
+            for corner in corners {
+                let probe = CanvasRect::new(
+                    CanvasPoint::new(corner.x - 1.0, corner.y - 1.0),
+                    CanvasSize::new(2.0, 2.0),
+                );
+                let mut probe_view = CanvasView::new();
+                probe_view.sync_graph(&store);
+                let found = probe_view.edges_in_rect(&store, probe);
+                assert!(
+                    found.contains(&e)
+                        || probe_view
+                            .cached_edge_route(e)
+                            .is_some_and(|r| r.bounds.intersects(probe)),
+                    "Bezier C1 fallback escaped coarse_edge_bounds for curvature={curvature}, dst={dst_pos:?}, mid={mid:?}, corner={corner:?}, exact.bounds={:?}",
+                    exact.bounds
+                );
+            }
+        }
+    }
+}
+
+// R3 #13: EdgeLabelPass::prepare_candidates_with_attach highlights attach targets for
+// edges whose shafts are offscreen while their labels are rendered via offscreen_labels.
+#[test]
+fn r3_edge_label_pass_highlights_attach_target_for_offscreen_shaft_label() {
+    let mut g: Graph = Graph::new();
+    // Place a straight horizontal edge at y = -70 (outside the 32 px shaft line query, but
+    // inside EDGE_LABEL_OVERSCAN_PX) so its shaft is excluded from `frame.edge_plan` while its
+    // label pill is included via `offscreen_labels` and clamped/published inside the viewport.
+    let a = g.add_node(card(100.0, -100.0, 100.0, 60.0));
+    let b = g.add_node(card(700.0, -100.0, 100.0, 60.0));
+    let e = g.add_edge(
+        Edge::between_nodes(a, b)
+            .with_route(EdgeRoute::Straight)
+            .with_label("offscreen-shaft"),
+    );
+    let mut store = GraphStore::new(g);
+    let mut profile = CanvasProfile::default();
+    profile.drop.edge_drop_mode = EdgeDropMode::AttachOnLabelSpliceOnWire;
+    let mut engine = CanvasEngine::new(profile);
+    let mut f0 = frame(&mut engine, &store);
+    // Shaft is offscreen (not in edge_plan), while label is present in edge_labels!
+    assert!(
+        f0.edge_plan
+            .resting_edges
+            .iter()
+            .chain(&f0.edge_plan.elevated_edges)
+            .all(|item| item.authored_edge() != Some(e)),
+        "expected offscreen shaft for this test"
+    );
+    let label_item = f0
+        .edge_labels()
+        .iter()
+        .find(|l| l.edge == e && l.label_index == 0)
+        .expect("label visible via offscreen_labels");
+    // Host clamps the measured pill into the top of the viewport.
+    let clamped_rect = ViewRect::new(
+        ViewPoint::new(label_item.screen_pos.x - 30.0, 4.0),
+        ViewSize::new(60.0, 28.0),
+    );
+    let mut hits = engine.take_frame_hits_scratch();
+    hits.push_label(e, 0, Some(clamped_rect));
+    assert_eq!(
+        engine.publish_frame_hits_reusing(&mut f0, &mut hits),
+        PublishHitsOutcome::Published
+    );
+    let drop_pt = clamped_rect.center().unwrap();
+    engine.dispatch(
+        &mut store,
+        CanvasInput::ExternalDrag(ExternalDragInput::Enter {
+            payload_id: "chip".into(),
+            sample: pointer(drop_pt.x, drop_pt.y),
+        }),
+        InputContext::default(),
+    );
+    let f = frame(&mut engine, &store);
+    let mut pass = EdgeLabelPass::default();
+    let mut scratch = EdgeLabelPassScratch::default();
+    let (attach_target, _) = pass.prepare_candidates_with_attach(
+        &f,
+        &store,
+        &CanvasChromeStyle::gpui_defaults(),
+        &mut scratch,
+    );
+    assert_eq!(attach_target, Some((e, 0)));
+    assert!(pass.is_attach_target(0));
+}
+
+// R3 #14: Stale container IDs are pruned from projected_scopes on cold sync and when
+// `is_container` flips from `true` to `false`.
+#[test]
+fn r3_projected_scopes_prune_stale_container_rects_on_cold_sync_and_demotion() {
+    let mut g: Graph = Graph::new();
+    let root = g.add_node(card(20.0, 20.0, 40.0, 40.0));
+    let cont = g.add_node(container(100.0, 100.0, 240.0, 180.0));
+    let mut store = GraphStore::new(g);
+    let mut profile = CanvasProfile::default();
+    profile.interaction.layout_coordinate_policy = LayoutCoordinatePolicy::ProjectedView;
+    let mut engine = CanvasEngine::new(profile);
+    let projected = CanvasRect::new(
+        CanvasPoint::new(140.0, 140.0),
+        CanvasSize::new(300.0, 220.0),
+    );
+    engine.apply_projected_scope_patch(&store, root, [], [(cont, projected)], [], true, false);
+    assert_eq!(
+        engine.view().view_container_rect_overrides().get(&cont),
+        Some(&projected)
+    );
+
+    // 14a. Cold profile reset + deletion before cold sync prunes stale container_rects.
+    engine.reset_profile_preserving_view(profile);
+    store.apply_change_batch(&ChangeBatch::new(vec![GraphChange::Delete {
+        nodes: vec![cont],
+        edges: Vec::new(),
+    }]));
+    engine.sync(&store);
+    assert!(engine.view().view_container_rect_overrides().is_empty());
+
+    // 14b. Demoting is_container: true -> false removes cont from projected_scopes[*].container_rects.
+    let mut g2: Graph = Graph::new();
+    let r2 = g2.add_node(card(20.0, 20.0, 40.0, 40.0));
+    let c2 = g2.add_node(container(100.0, 100.0, 240.0, 180.0));
+    let mut engine2 = CanvasEngine::new(profile);
+    engine2.apply_projected_scope_patch(&g2, r2, [], [(c2, projected)], [], true, false);
+    assert!(
+        engine2
+            .view()
+            .view_container_rect_overrides()
+            .contains_key(&c2)
+    );
+    // Demote container -> normal card and sync.
+    g2.nodes.get_mut(&c2).unwrap().is_container = false;
+    engine2.sync(&g2);
+    assert!(
+        !engine2
+            .view()
+            .view_container_rect_overrides()
+            .contains_key(&c2)
+    );
+    // Toggling ProjectedView off and back on must not resurrect the stale rect.
+    engine2.set_layout_coordinate_policy(LayoutCoordinatePolicy::PersistentDocument);
+    engine2.set_layout_coordinate_policy(LayoutCoordinatePolicy::ProjectedView);
+    assert!(
+        !engine2
+            .view()
+            .view_container_rect_overrides()
+            .contains_key(&c2)
+    );
+}
+
+// R3 #15: forget_overrides removes empty root maps from view_layout_overrides.
+#[test]
+fn r3_forget_overrides_prunes_empty_root_maps() {
+    let mut g: Graph = Graph::new();
+    let root = g.add_node(card(100.0, 100.0, 100.0, 60.0));
+    let child = g.add_node(card(260.0, 100.0, 100.0, 60.0));
+    let mut store = GraphStore::new(g);
+    let mut view = CanvasView::new();
+    view.sync_graph(&store);
+    view.set_view_layout_overrides(root, [(child, CanvasPoint::new(320.0, 140.0))]);
+    assert!(view.view_layout_overrides().contains_key(&root));
+
+    let receipt = applied(
+        store.apply_change_batch(&ChangeBatch::new(vec![GraphChange::Delete {
+            nodes: vec![child],
+            edges: Vec::new(),
+        }])),
+    );
+    view.sync_delta(&store, &receipt.delta);
+    assert!(
+        !view.view_layout_overrides().contains_key(&root),
+        "empty root map should be pruned from view_layout_overrides"
+    );
+}
+
+// R3 #16: HitPlan::build sanitizes negative and NaN handle_hit_radius_px for branch handles.
+#[test]
+fn r3_hit_plan_sanitizes_invalid_handle_hit_radius_for_branch_handle() {
+    for bad_radius in [-12.0_f32, f32::NAN, 0.0] {
+        let mut g: Graph = Graph::new();
+        let parent = g.add_node(card(100.0, 200.0, 100.0, 60.0));
+        let child = g.add_node(card(360.0, 200.0, 100.0, 60.0).with_branch_parent(parent, 0));
+        let store = GraphStore::new(g);
+        let mut profile = CanvasProfile::default();
+        profile.scene.structural_connectors = StructuralConnectorMode::DerivedFromBranchHierarchy {
+            route: EdgeRoute::mindmap_branch(),
+            attachment: BranchAttachment::default(),
+        };
+        profile.scene.handle_hit_radius_px = bad_radius;
+        profile.scene.show_reconnect_knobs = true;
+        let mut engine = CanvasEngine::new(profile);
+        engine.set_selection(
+            &store,
+            Selection {
+                structural_branches: [child].into_iter().collect(),
+                ..Selection::default()
+            },
+        );
+        let f = frame(&mut engine, &store);
+        let route = engine.view().structural_route(child).expect("branch route");
+        let start = route.flattened.segments.first().unwrap().from;
+        let screen = f.viewport.screen_point_for_canvas(start).unwrap();
+        let detail = f.hit_plan.pick_detail(engine.view(), &store, screen);
+        assert_eq!(
+            detail.part,
+            CanvasPart::BranchReconnectKnob(child),
+            "invalid handle_hit_radius_px={bad_radius} broke branch handle hit testing"
+        );
+    }
+}
+
+// R3 #17: Guarded UndoOp::Connect undo does not resurrect evicted edges after remote delete.
+#[test]
+fn r3_guarded_undo_connect_does_not_resurrect_evicted_edge_after_remote_delete() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(0.0, 0.0, 100.0, 60.0));
+    let b = g.add_node(card(200.0, 0.0, 100.0, 60.0));
+    let c = g.add_node(card(400.0, 0.0, 100.0, 60.0));
+    let p_a = g.add_port(Port::new(a, "out", PortDirection::Out));
+    let p_b = g.add_port(Port::new(b, "out", PortDirection::Out));
+    let p_c = g.add_port(Port::new(c, "in", PortDirection::In).with_capacity(PortCapacity::Single));
+    let e1 = g.add_edge(Edge::between_ports(a, p_a, c, p_c));
+    let mut store = GraphStore::new(g)
+        .with_policy(GraphPolicy::default().with_replace_on_single_capacity(true));
+
+    // Local connect evicts e1 and adds e2.
+    let r_connect =
+        applied(
+            store.apply_change_batch(&ChangeBatch::new(vec![GraphChange::Connect {
+                source: b,
+                source_anchor: EdgeAnchor::port(p_b),
+                target: c,
+                target_anchor: EdgeAnchor::port(p_c),
+                kind: EdgeKind::Flow,
+            }])),
+        );
+    let e2 = r_connect.delta.added_edges[0];
+    assert!(store.edge(e1).is_none());
+    assert!(store.edge(e2).is_some());
+
+    // Remote peer deletes e2.
+    let _ = applied(
+        store
+            .apply_remote_changes(&[GraphChange::Disconnect(e2)])
+            .expect("remote disconnect"),
+    );
+    assert!(store.edge(e2).is_none());
+
+    // Local undo must conflict instead of resurrecting e1!
+    assert_eq!(
+        store.undo_outcome(),
+        UndoOutcome::Empty {
+            skipped_conflicted: 1
+        }
+    );
+    assert!(
+        store.edge(e1).is_none(),
+        "evicted edge e1 must not be resurrected after e2 was remotely deleted"
+    );
+}
+
+// R3 #18: replace_on_single_capacity refuses to evict non-deletable and hidden edges.
+#[test]
+fn r3_replace_on_single_capacity_rejects_non_deletable_and_hidden_edges() {
+    for (hidden, deletable) in [(false, Some(false)), (true, None)] {
+        let mut g: Graph = Graph::new();
+        let a = g.add_node(card(0.0, 0.0, 100.0, 60.0));
+        let b = g.add_node(card(200.0, 0.0, 100.0, 60.0));
+        let c = g.add_node(card(400.0, 0.0, 100.0, 60.0));
+        let p_a = g.add_port(Port::new(a, "out", PortDirection::Out));
+        let p_b = g.add_port(Port::new(b, "out", PortDirection::Out));
+        let p_c =
+            g.add_port(Port::new(c, "in", PortDirection::In).with_capacity(PortCapacity::Single));
+        let mut existing = Edge::between_ports(a, p_a, c, p_c);
+        existing.hidden = hidden;
+        existing.deletable = deletable;
+        let e1 = g.add_edge(existing);
+        let mut store = GraphStore::new(g)
+            .with_policy(GraphPolicy::default().with_replace_on_single_capacity(true));
+
+        let decision = evaluate_connection(
+            &store,
+            &store.policy(),
+            ConnectionEndpoint::port(b, p_b),
+            ConnectionEndpoint::port(c, p_c),
+            EdgeKind::Flow,
+            None,
+            None,
+        );
+        assert_eq!(
+            decision,
+            ConnectionDecision::Rejected(ConnectionRejection::CapacityExceeded(p_c))
+        );
+        let outcome = store.apply_change_batch(&ChangeBatch::new(vec![GraphChange::Connect {
+            source: b,
+            source_anchor: EdgeAnchor::port(p_b),
+            target: c,
+            target_anchor: EdgeAnchor::port(p_c),
+            kind: EdgeKind::Flow,
+        }]));
+        assert!(matches!(
+            outcome,
+            ApplyOutcome::Rejected(CommitError::ConnectionRejected(
+                ConnectionRejection::CapacityExceeded(port)
+            )) if port == p_c
+        ));
+        assert!(store.edge(e1).is_some());
+    }
+}
+
+// R3 #19: Loose-mode splice backtracks when validate_custom_connection rejects the remaining
+// out_anchor, and falls back to structural selection to surface Custom rejection if none work.
+#[test]
+fn r3_loose_splice_backtracks_for_custom_validator_and_preserves_custom_error() {
+    let make_store = |allow_p1_out: bool| {
+        let mut g: Graph = Graph::new();
+        let src = g.add_node(card(0.0, 0.0, 100.0, 60.0));
+        let dst = g.add_node(card(500.0, 0.0, 100.0, 60.0));
+        let mid = g.add_node(card(250.0, 0.0, 100.0, 60.0));
+        let p_src = g.add_port(Port::new(src, "out", PortDirection::Out));
+        let p_dst = g.add_port(Port::new(dst, "in", PortDirection::In));
+        // Two Single-capacity ports on `mid`: p1 has lower ID than p2.
+        let p1 =
+            g.add_port(Port::new(mid, "p1", PortDirection::In).with_capacity(PortCapacity::Single));
+        let p2 =
+            g.add_port(Port::new(mid, "p2", PortDirection::In).with_capacity(PortCapacity::Single));
+        let edge = g.add_edge(Edge::between_ports(src, p_src, dst, p_dst));
+        let policy = GraphPolicy::default().with_connection_mode(ConnectionMode::Loose);
+        let store = GraphStore::new(g)
+            .with_policy(policy)
+            .with_connection_validator(move |_graph, from, to, _kind| {
+                // Reject `p2 -> dst` always; allow `p1 -> dst` iff `allow_p1_out`.
+                if from.anchor == EdgeAnchor::port(p2) && to.anchor == EdgeAnchor::port(p_dst) {
+                    return Err("p2 cannot feed dst".into());
+                }
+                if !allow_p1_out
+                    && from.anchor == EdgeAnchor::port(p1)
+                    && to.anchor == EdgeAnchor::port(p_dst)
+                {
+                    return Err("p1 cannot feed dst".into());
+                }
+                Ok(())
+            });
+        (store, mid, edge, p1, p2, p_src, p_dst)
+    };
+
+    // 19a. Backtracking succeeds: picks (in: p2, out: p1) instead of failing on (in: p1, out: p2).
+    let (mut store, mid, edge, p1, p2, p_src, p_dst) = make_store(true);
+    let preview = DropPreview::new(
+        DropIntent::SpliceEdge {
+            edge,
+            canvas_pos: CanvasPoint::new(250.0, 30.0),
+        },
+        None,
+        Some(CanvasRect::new(
+            CanvasPoint::new(200.0, 0.0),
+            CanvasSize::new(100.0, 60.0),
+        )),
+    );
+    let request = DropRequest::new(
+        preview,
+        vec![mid],
+        vec![mid],
+        CanvasPoint::default(),
+        CanvasPoint::default(),
+        None,
+        ChangeBatch::new(vec![]).with_geometry_stamp(DocumentStamp::of(&store)),
+    );
+    let outcome = commit_resolved_splice_drop(
+        &mut store,
+        request,
+        SpliceAnchorPolicy::AutoCompatible,
+        |_, _, _| true,
+    );
+    let DropCommitOutcome::Committed {
+        receipt,
+        semantic_completed: true,
+    } = outcome
+    else {
+        panic!("expected committed splice after backtracking, got {outcome:?}");
+    };
+    assert_eq!(receipt.delta.added_edges.len(), 2);
+    let mut incoming_anchor = None;
+    let mut outgoing_anchor = None;
+    for id in receipt.delta.added_edges {
+        let e = store.edge(id).unwrap();
+        if e.source_anchor == EdgeAnchor::port(p_src) {
+            incoming_anchor = Some(e.target_anchor);
+        }
+        if e.target_anchor == EdgeAnchor::port(p_dst) {
+            outgoing_anchor = Some(e.source_anchor);
+        }
+    }
+    assert_eq!(incoming_anchor, Some(EdgeAnchor::port(p2)));
+    assert_eq!(outgoing_anchor, Some(EdgeAnchor::port(p1)));
+
+    // 19b. When neither port is validator-accepted for out, falls back to structural search and
+    // surfaces ConnectionRejection::Custom instead of NoSplicePorts.
+    let (mut store, mid, edge, _, _, _, _) = make_store(false);
+    let preview = DropPreview::new(
+        DropIntent::SpliceEdge {
+            edge,
+            canvas_pos: CanvasPoint::new(250.0, 30.0),
+        },
+        None,
+        Some(CanvasRect::new(
+            CanvasPoint::new(200.0, 0.0),
+            CanvasSize::new(100.0, 60.0),
+        )),
+    );
+    let request = DropRequest::new(
+        preview,
+        vec![mid],
+        vec![mid],
+        CanvasPoint::default(),
+        CanvasPoint::default(),
+        None,
+        ChangeBatch::new(vec![]).with_geometry_stamp(DocumentStamp::of(&store)),
+    );
+    let outcome = commit_resolved_splice_drop(
+        &mut store,
+        request,
+        SpliceAnchorPolicy::AutoCompatible,
+        |_, _, _| true,
+    );
+    assert!(
+        matches!(
+            outcome,
+            DropCommitOutcome::Rejected(CommitError::ConnectionRejected(
+                ConnectionRejection::Custom(_)
+            ))
+        ),
+        "expected Custom rejection when no port passes validator, got {outcome:?}"
+    );
+}
+
+// R3 #20: KeymapOverrides::resolve_with is public and enforces override, composition,
+// SpacePan release, and repeat filtering rules.
+#[test]
+fn r3_keymap_overrides_resolve_with_is_public_and_honors_rules() {
+    let base = InputBindings::default();
+    let mut overrides = KeymapOverrides::default();
+    let key_a = KeySample::new(LogicalKey::Char('a'), ModifiersState::default());
+    overrides.bind(
+        KeyChord::new(LogicalKey::Char('a'), ModifiersState::default()),
+        KeyBinding::Action(CanvasKeyAction::SelectAll),
+    );
+
+    // Inherit consults pane overrides.
+    assert_eq!(
+        overrides.resolve_with(base, key_a, KeyBindingOverride::Inherit),
+        Some(KeyBinding::Action(CanvasKeyAction::SelectAll))
+    );
+    // Host Unbound suppresses pane override and base.
+    assert_eq!(
+        overrides.resolve_with(base, key_a, KeyBindingOverride::Unbound),
+        None
+    );
+    // Composing suppresses even explicit host Bind.
+    assert_eq!(
+        overrides.resolve_with(
+            base,
+            key_a.with_composing(true),
+            KeyBindingOverride::Bind(KeyBinding::Shortcut(HostShortcut::Undo)),
+        ),
+        None
+    );
+    // Non-repeatable binding (Paste) ignores repeat; repeatable binding (Undo) accepts repeat.
+    assert_eq!(
+        overrides.resolve_with(
+            base,
+            key_a.with_repeat(true),
+            KeyBindingOverride::Bind(KeyBinding::Shortcut(HostShortcut::Paste)),
+        ),
+        None
+    );
+    assert_eq!(
+        overrides.resolve_with(
+            base,
+            key_a.with_repeat(true),
+            KeyBindingOverride::Bind(KeyBinding::Shortcut(HostShortcut::Undo)),
+        ),
+        Some(KeyBinding::Shortcut(HostShortcut::Undo))
+    );
+    // SpacePan release resolves on key-up.
+    assert_eq!(
+        overrides.resolve_with(
+            base,
+            key_a.with_pressed(false),
+            KeyBindingOverride::Bind(KeyBinding::SpacePan(true)),
+        ),
+        Some(KeyBinding::SpacePan(false))
+    );
+}

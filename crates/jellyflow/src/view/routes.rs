@@ -168,8 +168,8 @@ impl EdgeRouteFingerprint {
                 let base = forward.max(backward) + 1.35 * lane;
                 if center.is_some() {
                     // Bounds both the shifted single-cubic controls (within 4/3 * base + span)
-                    // and the C1 two-segment fallback controls through `mid`.
-                    2.4 * base + span
+                    // and the C1 two-segment fallback controls through `mid` (including min 8 px handle).
+                    2.4 * base + span.max(8.0)
                 } else {
                     base
                 }
@@ -555,13 +555,14 @@ impl CanvasView {
         )
     }
 
-    pub(crate) fn resolve_bend_preview<S: GraphSource + ?Sized>(
+    pub(crate) fn resolve_bend_preview_into<S: GraphSource + ?Sized>(
         &self,
         source: &S,
         edge: &EdgeFacts<'_>,
         route: EdgeRoute,
-    ) -> Option<CachedEdgeRoute> {
-        self.resolve_edge_live(
+        scratch: &mut Option<CachedEdgeRoute>,
+    ) -> Option<CanvasPoint> {
+        let resolved = self.resolve_edge_live(
             source,
             edge,
             Some(route),
@@ -569,8 +570,13 @@ impl CanvasView {
             |id| self.node_rect(source, id),
             |_| None,
             self.fan_ratios(edge.id),
-            None,
-        )
+            scratch.take(),
+        );
+        let midpoint = resolved.as_ref().map(|r| r.geometry_midpoint);
+        if resolved.is_some() {
+            *scratch = resolved;
+        }
+        midpoint
     }
 
     /// Resolves a route for `edge` with arbitrary per-node live rectangle overrides (supporting

@@ -572,7 +572,15 @@ impl KeymapOverrides {
         self.resolve_with(base, sample, KeyBindingOverride::Inherit)
     }
 
-    pub(crate) fn resolve_with(
+    /// Resolves a key sample by combining a host [`KeyBindingOverride`] decision with this
+    /// pane's [`KeymapOverrides`] and base [`InputBindings`].
+    ///
+    /// Composition events (`sample.composing`) always resolve to `None`. When `decision` is
+    /// [`KeyBindingOverride::Inherit`], pane-local overrides are consulted before falling back to
+    /// `base` under [`KeymapMode::Default`]. Explicit bindings emit key-up releases for
+    /// [`KeyBinding::SpacePan`] and ignore auto-repeated presses for non-repeatable bindings.
+    #[must_use]
+    pub fn resolve_with(
         &self,
         base: InputBindings,
         sample: KeySample,

@@ -54,11 +54,16 @@ enum HeldPointer {
         slot: u32,
         rect: ViewRect,
     },
-    RightClickOrPan(PointerSample),
+    RightClickOrPan {
+        start: PointerSample,
+        part: crate::CanvasPart,
+        rect: Option<ViewRect>,
+    },
     Click {
         part: crate::CanvasPart,
         start: crate::ViewPoint,
         mode: SelectionMode,
+        rect: Option<ViewRect>,
     },
     Branch {
         child: NodeId,
@@ -73,7 +78,7 @@ impl HeldPointer {
     fn button(self) -> PointerButton {
         match self {
             Self::Gesture(button) => button,
-            Self::RightClickOrPan(_) => PointerButton::Right,
+            Self::RightClickOrPan { .. } => PointerButton::Right,
             Self::Adornment { .. }
             | Self::CustomPrimary { .. }
             | Self::Branch { .. }
@@ -892,6 +897,14 @@ impl CanvasEngine {
         fresh.external_text_editing = self.external_text_editing;
         fresh.release_pending = self.release_pending;
         fresh.pending_events = std::mem::take(&mut self.pending_events);
+        fresh.keymap = std::mem::take(&mut self.keymap);
+        fresh.occluders = std::mem::take(&mut self.occluders);
+        fresh.minimap_override = self.minimap_override;
+        fresh.minimap_padding_px = self.minimap_padding_px;
+        fresh.animated_edges_visible = self.animated_edges_visible;
+        fresh
+            .viewport_settle
+            .set_delay_secs(self.viewport_settle.delay_secs());
         fresh.view.inherit_state(&mut self.view);
         let _ = fresh.view.set_projected_view_active(
             fresh.profile().interaction.layout_coordinate_policy
@@ -1395,6 +1408,9 @@ impl CanvasEngine {
                 focus_root: self.view.focus_root(),
                 collapsed: self.view.is_collapsed(node),
             });
+        if next.is_some() {
+            self.clear_space_pan();
+        }
         if self.edit != next {
             if next.is_some() && matches!(self.pointer, Some(HeldPointer::CustomPrimary { .. })) {
                 self.cancel_gesture();

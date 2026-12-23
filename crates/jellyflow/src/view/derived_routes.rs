@@ -224,7 +224,11 @@ impl CanvasView {
         owner: Option<NodeId>,
     ) -> Option<(EdgeId, StampedDerivedRoute)> {
         let edge = self.edge_fingerprints.get(&route.edge)?;
-        let endpoints = self.resting_route_endpoints(edge)?;
+        let endpoints = if owner.is_some() {
+            self.resting_route_endpoints_with(edge, |id| self.projected_scope_node_rect(id))?
+        } else {
+            self.resting_route_endpoints(edge)?
+        };
         if !EdgeRoute::polyline_rounded(route.border_radius).is_valid()
             || route.points.iter().any(|pt| !pt.is_finite())
             || route.label_center.is_some_and(|pt| !pt.is_finite())
@@ -426,12 +430,24 @@ impl CanvasView {
         &self,
         fp: &EdgeRouteFingerprint,
     ) -> Option<RouteEndpoints> {
+        self.resting_route_endpoints_with(fp, |id| self.nodes.get(&id).map(|node| node.rect))
+    }
+
+    pub(super) fn resting_route_endpoints_with(
+        &self,
+        fp: &EdgeRouteFingerprint,
+        rect_for: impl Fn(NodeId) -> Option<CanvasRect>,
+    ) -> Option<RouteEndpoints> {
         let (src_node, dst_node) = fp.effective_source.zip(fp.effective_target)?;
-        let src_rect = self.nodes.get(&src_node)?.rect;
-        let dst_rect = self.nodes.get(&dst_node)?.rect;
+        let src_rect = rect_for(src_node)?;
+        let dst_rect = rect_for(dst_node)?;
         let src_anchor = effective_route_anchor(src_node, fp.source, fp.source_anchor);
         let dst_anchor = effective_route_anchor(dst_node, fp.target, fp.target_anchor);
-        let measured = |anchor: EdgeAnchor, node| {
+        let measured = |anchor: EdgeAnchor, node: NodeId, rect: CanvasRect| {
+            let live_rect = self.nodes.get(&node)?.rect;
+            if !sizes_close(live_rect.size, rect.size, MEASURE_GEOMETRY_EPSILON) {
+                return None;
+            }
             self.port_geometry(anchor.port_id()?)
                 .filter(|port| port.node == node)
         };
@@ -445,13 +461,13 @@ impl CanvasView {
             src_port_offset: relative_port_offset(
                 src_anchor,
                 src_rect,
-                measured(src_anchor, src_node),
+                measured(src_anchor, src_node, src_rect),
                 fp.src_port_side.unwrap_or(HandlePosition::Right),
             ),
             dst_port_offset: relative_port_offset(
                 dst_anchor,
                 dst_rect,
-                measured(dst_anchor, dst_node),
+                measured(dst_anchor, dst_node, dst_rect),
                 fp.dst_port_side.unwrap_or(HandlePosition::Left),
             ),
             route: fp.route,

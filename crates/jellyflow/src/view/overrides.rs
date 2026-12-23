@@ -28,9 +28,31 @@ impl CanvasView {
         let changes = self.recompute_effective_container_rects();
         if active {
             extras_changed |= self.recompute_effective_derived_routes();
+            extras_changed |= self.recompute_projected_hulls_from_scopes();
         }
         extras_changed |= self.refresh_projected_hull_visibility();
         (changes, extras_changed)
+    }
+    pub(super) fn projected_scope_node_rect(&self, id: NodeId) -> Option<crate::CanvasRect> {
+        let node = self.nodes.get(&id)?;
+        if node.is_container {
+            let mut expanded = self.manual_container_rect_overrides.get(&id).copied();
+            for scope in self.projected_scopes.values() {
+                if let Some(&rect) = scope.container_rects.get(&id)
+                    && rect.is_positive_finite()
+                {
+                    expanded = Some(rect);
+                }
+            }
+            if let Some(expanded) = expanded {
+                return Some(if self.collapsed_containers.contains(&id) {
+                    self.folded_rect(id, expanded)
+                } else {
+                    expanded
+                });
+            }
+        }
+        Some(node.rect)
     }
     pub fn set_view_container_rect_overrides(
         &mut self,
@@ -92,17 +114,31 @@ impl CanvasView {
             frames.extend(scope.container_rects.iter().map(|(&id, &rect)| (id, rect)));
         }
         let mut next = FxHashMap::default();
-        for (id, rect) in frames {
+        for (&id, &rect) in &frames {
             if !self.nodes.get(&id).is_some_and(|n| n.is_container) {
                 continue;
             }
+            let member_rect = |child: NodeId, node: &super::InternalNode| {
+                if let Some(&projected) = frames.get(&child)
+                    && node.is_container
+                    && projected.is_positive_finite()
+                {
+                    if self.collapsed_containers.contains(&child) {
+                        self.folded_rect(child, projected)
+                    } else {
+                        projected
+                    }
+                } else {
+                    node.rect
+                }
+            };
             let children = self.container_children(id);
             let padding = if !children.is_empty() {
                 children
                     .iter()
                     .filter_map(|&child| {
                         let node = self.nodes.get(&child)?;
-                        node.effectively_visible.then_some(node.rect)
+                        node.effectively_visible.then(|| member_rect(child, node))
                     })
                     .map(|member| {
                         (member.left() - rect.left())
@@ -113,10 +149,10 @@ impl CanvasView {
                     .reduce(f32::min)
             } else {
                 self.nodes
-                    .values()
-                    .filter(|n| n.container == Some(id) && n.effectively_visible)
-                    .map(|n| {
-                        let member = n.rect;
+                    .iter()
+                    .filter(|(_, n)| n.container == Some(id) && n.effectively_visible)
+                    .map(|(&child, n)| {
+                        let member = member_rect(child, n);
                         (member.left() - rect.left())
                             .min(member.top() - rect.top())
                             .min(rect.right() - member.right())
@@ -568,6 +604,9 @@ impl CanvasView {
                 for root in roots.into_keys() {
                     if let Some(map) = self.view_layout_overrides.get_mut(&root) {
                         map.remove(&id);
+                        if map.is_empty() {
+                            self.view_layout_overrides.remove(&root);
+                        }
                     }
                 }
             }

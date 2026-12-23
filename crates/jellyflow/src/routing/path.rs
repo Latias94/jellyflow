@@ -369,27 +369,27 @@ pub(super) fn polyline_path(points: &[CanvasPoint]) -> Option<EdgePath> {
     Some(EdgePath { commands, label })
 }
 
-pub(super) fn rounded_path(
+pub(super) fn rounded_path_into(
     points: &[CanvasPoint],
-    label: EdgePathLabel,
     radius: f32,
-) -> Option<EdgePath> {
+    commands: &mut Vec<PathCommand>,
+) -> Option<()> {
     let radius = if radius.is_finite() && radius >= 0.0 {
         radius
     } else {
         EdgeRoute::DEFAULT_SMOOTH_STEP_RADIUS
     };
     let first = *points.first()?;
-    let mut commands = Vec::with_capacity(points.len() * 2);
+    commands.clear();
     commands.push(PathCommand::MoveTo(first));
     let mut current = first;
     for win in points.windows(3) {
         let [before, corner, after] = [win[0], win[1], win[2]];
         let Some((bend_start, bend_end)) = rounded_corner(before, corner, after, radius) else {
-            push_line(&mut commands, &mut current, corner);
+            push_line(commands, &mut current, corner);
             continue;
         };
-        push_line(&mut commands, &mut current, bend_start);
+        push_line(commands, &mut current, bend_start);
         commands.push(PathCommand::CubicTo {
             control1: interpolate_f32(bend_start, corner, 2.0 / 3.0),
             control2: interpolate_f32(bend_end, corner, 2.0 / 3.0),
@@ -397,7 +397,17 @@ pub(super) fn rounded_path(
         });
         current = bend_end;
     }
-    push_line(&mut commands, &mut current, *points.last()?);
+    push_line(commands, &mut current, *points.last()?);
+    Some(())
+}
+
+pub(super) fn rounded_path(
+    points: &[CanvasPoint],
+    label: EdgePathLabel,
+    radius: f32,
+) -> Option<EdgePath> {
+    let mut commands = Vec::with_capacity(points.len() * 2);
+    rounded_path_into(points, radius, &mut commands)?;
     Some(EdgePath { commands, label })
 }
 

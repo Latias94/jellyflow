@@ -130,6 +130,10 @@ impl CanvasEngine {
                 .map(|rect| HeldPointer::Adornment { node, slot, rect }),
             _ => None,
         };
+        let part_rect = self
+            .hit_plan
+            .as_ref()
+            .and_then(|plan| plan.part_hit_rect(part));
         let label_visual_center = match part.precise_target() {
             HitTarget::EdgeLabel(edge, label_index) => self
                 .hit_plan
@@ -215,6 +219,7 @@ impl CanvasEngine {
                 part,
                 start: sample.view_pos,
                 mode: selection,
+                rect: part_rect,
             });
             CanvasEffects::default()
         } else if right_cut || (primary && tool == ToolMode::Cut && !is_pan) {
@@ -231,7 +236,11 @@ impl CanvasEngine {
         } else if sample.button == PointerButton::Right && profile.bindings.context_menu {
             self.cancel_gesture();
             if is_pan {
-                self.pointer = Some(HeldPointer::RightClickOrPan(sample));
+                self.pointer = Some(HeldPointer::RightClickOrPan {
+                    start: sample,
+                    part,
+                    rect: part_rect,
+                });
                 CanvasEffects {
                     redraw: true,
                     consumed: true,
@@ -289,7 +298,14 @@ impl CanvasEngine {
             self.pointer = Some(press);
             CanvasEffects::default()
         } else if primary {
-            self.primary_press(target, sample, part, editing_here, label_visual_center)
+            self.primary_press(
+                target,
+                sample,
+                part,
+                part_rect,
+                editing_here,
+                label_visual_center,
+            )
         } else {
             self.clicks.clear();
             CanvasEffects::default()
@@ -319,6 +335,7 @@ impl CanvasEngine {
         target: &T,
         sample: PointerSample,
         part: CanvasPart,
+        part_rect: Option<ViewRect>,
         editing_here: bool,
         label_visual_center: Option<crate::CanvasPoint>,
     ) -> CanvasEffects {
@@ -421,6 +438,7 @@ impl CanvasEngine {
                     part,
                     start: sample.view_pos,
                     mode: selection,
+                    rect: None,
                 });
                 CanvasEffects::default()
             }
@@ -444,6 +462,7 @@ impl CanvasEngine {
                     part,
                     start: sample.view_pos,
                     mode: selection,
+                    rect: part_rect,
                 });
                 CanvasEffects::default()
             }
@@ -600,8 +619,10 @@ impl CanvasEngine {
             }
         }
         match self.pointer {
-            Some(HeldPointer::MiniMap(projection)) => return self.pan_minimap(projection, sample),
-            Some(HeldPointer::RightClickOrPan(start)) => {
+            Some(HeldPointer::MiniMap(projection)) => {
+                return self.pan_minimap_into(projection, sample, events);
+            }
+            Some(HeldPointer::RightClickOrPan { start, .. }) => {
                 if !self.promote_right_pan(target, start, sample) {
                     return CanvasEffects {
                         consumed: true,
@@ -717,6 +738,8 @@ impl CanvasEngine {
             (CanvasPart::Canvas, None, None)
         };
         let hit = part.target();
+        let mut release_part = part;
+        let mut release_hit = hit;
         self.record_text_surface(hit, sample, ctx);
         let (mut effects, confirmed) = match pointer {
             HeldPointer::Adornment { node, slot, rect } => {
@@ -744,11 +767,38 @@ impl CanvasEngine {
                 (effects, false)
             }
             HeldPointer::MiniMap(projection) => (self.pan_minimap(projection, sample), false),
-            HeldPointer::RightClickOrPan(start) => {
+            HeldPointer::RightClickOrPan {
+                start,
+                part: pressed_part,
+                rect,
+            } => {
                 if self.promote_right_pan(target, start, sample) {
                     self.release_machine(target, sample, ctx)
                 } else {
-                    let part = self.input_hit(target, start.view_pos, ctx).0;
+                    let rehit = self.input_hit(target, start.view_pos, ctx).0;
+                    let adornment_valid = match pressed_part {
+                        CanvasPart::NodeAdornment { node, .. } => self
+                            .hit_plan
+                            .as_ref()
+                            .is_some_and(|plan| plan.adornment_owner(&self.view, node)),
+                        _ => true,
+                    };
+                    let fallback = self.hit_stamp.is_none()
+                        && adornment_valid
+                        && !matches!(
+                            rehit.target(),
+                            HitTarget::Overlay(_) | HitTarget::Occluder | HitTarget::MiniMap
+                        )
+                        && !matches!(
+                            rehit.target(),
+                            HitTarget::OffscreenIndicator(_) if rehit.target() != pressed_part.target()
+                        )
+                        && rect.is_some_and(|r| r.contains_point(start.view_pos));
+                    let part = if rehit != pressed_part && fallback {
+                        pressed_part
+                    } else {
+                        rehit
+                    };
                     (self.context_menu(target, part, start.view_pos), false)
                 }
             }
@@ -799,25 +849,44 @@ impl CanvasEngine {
                 }
                 (effects, false)
             }
-            HeldPointer::Click { part: pressed, .. } => {
+            HeldPointer::Click {
+                part: pressed,
+                rect,
+                ..
+            } => {
+                let fallback = self.hit_stamp.is_none()
+                    && !matches!(
+                        hit,
+                        HitTarget::Overlay(_) | HitTarget::Occluder | HitTarget::MiniMap
+                    )
+                    && !matches!(
+                        hit,
+                        HitTarget::OffscreenIndicator(_) if hit != pressed.target()
+                    )
+                    && rect.is_some_and(|r| r.contains_point(sample.view_pos));
+                if pressed != part && fallback {
+                    release_part = pressed;
+                    release_hit = pressed.target();
+                }
+                let matched = pressed == release_part;
                 if self.controller.is_pointer_captured() {
                     let (effects, click) = self.release_machine(target, sample, ctx);
-                    (effects, click && pressed == part)
+                    (effects, click && matched)
                 } else {
-                    (CanvasEffects::default(), pressed == part)
+                    (CanvasEffects::default(), matched)
                 }
             }
             HeldPointer::Gesture(_) => self.release_machine(target, sample, ctx),
             HeldPointer::CustomPrimary { .. } => unreachable!("custom stroke was released above"),
         };
         let click = if confirmed {
-            self.clicks.release(hit, part, sample)
+            self.clicks.release(release_hit, release_part, sample)
         } else {
             self.clicks.clear();
             None
         };
         if let (Some((_, _, double)), HeldPointer::Click { mode, .. }) = (click, pointer) {
-            if let HitTarget::SummaryBracket(id) = hit
+            if let HitTarget::SummaryBracket(id) = release_hit
                 && self.view.is_node_effectively_visible(id)
                 && target
                     .node(id)
@@ -826,7 +895,7 @@ impl CanvasEngine {
                 self.view.selection.select_node(id, mode);
                 effects.consumed = true;
             }
-            if let HitTarget::OffscreenIndicator(representative) = hit
+            if let HitTarget::OffscreenIndicator(representative) = release_hit
                 && let Some(item) = self.hit_plan.as_ref().and_then(|plan| {
                     plan.offscreen_indicators()
                         .iter()
@@ -847,19 +916,21 @@ impl CanvasEngine {
                     effects.merge(self.focus_node_with_inner(target, representative, options));
                 }
             }
-            if let HitTarget::Edge(edge) = hit {
+            if let HitTarget::Edge(edge) = release_hit {
                 effects = self.select_edge(target, edge, sample, mode);
             }
-            if matches!(part, CanvasPart::Host(_) | CanvasPart::EdgeLabel { .. })
-                && let Some(canvas_pos) = sample.view_pos.to_canvas_point(self.viewport())
+            if matches!(
+                release_part,
+                CanvasPart::Host(_) | CanvasPart::EdgeLabel { .. }
+            ) && let Some(canvas_pos) = sample.view_pos.to_canvas_point(self.viewport())
             {
                 let modifiers = sample.modifiers;
                 effects.events.push(CanvasEvent::PartClicked {
-                    part,
+                    part: release_part,
                     canvas_pos,
                     modifiers,
                 });
-                if let CanvasPart::EdgeLabel { edge, slot } = part {
+                if let CanvasPart::EdgeLabel { edge, slot } = release_part {
                     effects.events.push(CanvasEvent::EdgeLabelClicked {
                         edge,
                         label_index: slot,
@@ -875,7 +946,7 @@ impl CanvasEngine {
                 }
                 if double {
                     effects.events.push(CanvasEvent::PartDoubleClicked {
-                        part,
+                        part: release_part,
                         canvas_pos,
                         modifiers,
                     });
@@ -1108,6 +1179,19 @@ impl CanvasEngine {
         projection: MiniMapProjection,
         sample: PointerSample,
     ) -> CanvasEffects {
+        let mut effects = CanvasEffects::default();
+        let inner = self.pan_minimap_into(projection, sample, &mut effects.events);
+        effects.redraw = inner.redraw;
+        effects.consumed = true;
+        effects
+    }
+
+    fn pan_minimap_into(
+        &mut self,
+        projection: MiniMapProjection,
+        sample: PointerSample,
+        events: &mut Vec<CanvasEvent>,
+    ) -> CanvasEffects {
         let viewport = self.viewport();
         let center = projection.minimap_to_canvas(sample.view_pos);
         let pan = projection.viewport_pan_for_center_in_rect(
@@ -1115,13 +1199,16 @@ impl CanvasEngine {
             viewport,
             self.safe_viewport_rect(sample.viewport_size),
         );
-        let mut effects = self.move_viewport(
+        let redraw = self.move_viewport_events(
             ViewportTransform { pan, ..viewport },
-            None,
             ChangeOrigin::User,
+            events,
         );
-        effects.consumed = true;
-        effects
+        CanvasEffects {
+            redraw,
+            consumed: true,
+            ..CanvasEffects::default()
+        }
     }
 }
 

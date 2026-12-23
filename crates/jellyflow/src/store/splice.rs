@@ -52,7 +52,7 @@ fn resolve_splice_anchors_with_validator<S: GraphSource + ?Sized>(
         return None;
     }
     let strict = policy.connection_mode == ConnectionMode::Strict;
-    let resolve = |input: bool, blocked_ports: &[PortId]| {
+    let resolve_with = |input: bool, blocked_ports: &[PortId], require_validator: bool| {
         let (outer, direction) = if input {
             (
                 ConnectionEndpoint::new(original.source, original.source_anchor),
@@ -99,7 +99,26 @@ fn resolve_splice_anchors_with_validator<S: GraphSource + ?Sized>(
                 valid(anchor, None).then_some(anchor)
             }
             SpliceAnchorPolicy::AutoCompatible if outer.anchor.port_id().is_none() => {
-                valid(EdgeAnchor::default(), None).then(EdgeAnchor::default)
+                let custom = require_validator.then_some(validator).flatten();
+                valid(EdgeAnchor::default(), custom).then(EdgeAnchor::default)
+            }
+            SpliceAnchorPolicy::AutoCompatible if require_validator => {
+                let mut validated_dir = None;
+                let mut validated_any = None;
+                source.visit_node_ports(node, &mut |p| {
+                    if (p.direction == direction || !strict)
+                        && valid(EdgeAnchor::port(p.id), validator)
+                    {
+                        if p.direction == direction {
+                            if validated_dir.is_none_or(|id| p.id < id) {
+                                validated_dir = Some(p.id);
+                            }
+                        } else if validated_any.is_none_or(|id| p.id < id) {
+                            validated_any = Some(p.id);
+                        }
+                    }
+                });
+                validated_dir.or(validated_any).map(EdgeAnchor::port)
             }
             SpliceAnchorPolicy::AutoCompatible => {
                 let mut best_dir = None;
@@ -147,6 +166,27 @@ fn resolve_splice_anchors_with_validator<S: GraphSource + ?Sized>(
             }
         }
     };
+    if matches!(mode, SpliceAnchorPolicy::AutoCompatible) && !strict && validator.is_some() {
+        let mut excluded_in = Vec::new();
+        while let Some(in_anchor) = resolve_with(true, &excluded_in, true) {
+            let blocked_single = in_anchor.port_id().filter(|&p| {
+                source
+                    .port(p)
+                    .is_some_and(|facts| facts.capacity == PortCapacity::Single)
+            });
+            if let Some(out_anchor) = resolve_with(false, blocked_single.as_slice(), true) {
+                return Some(ResolvedSpliceAnchors {
+                    in_anchor,
+                    out_anchor,
+                });
+            }
+            let Some(p) = blocked_single else {
+                break;
+            };
+            excluded_in.push(p);
+        }
+    }
+    let resolve = |input: bool, blocked_ports: &[PortId]| resolve_with(input, blocked_ports, false);
     let in_anchor = resolve(true, &[])?;
     let blocked_single = in_anchor.port_id().filter(|&p| {
         source

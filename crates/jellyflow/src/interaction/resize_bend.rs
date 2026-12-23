@@ -130,6 +130,7 @@ impl CanvasController {
                 current_sizing: facts.sizing,
                 guides: Vec::new(),
                 fitted_containers: Default::default(),
+                snap_candidates: Vec::new(),
             },
         };
         self.track_pointer(sample, view);

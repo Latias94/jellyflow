@@ -94,6 +94,18 @@ impl CanvasController {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct SelectionScratch {
+    node_candidates: Vec<NodeId>,
+    edge_candidates: Vec<EdgeId>,
+    hit_nodes: Vec<NodeId>,
+    hit_edges: Vec<EdgeId>,
+    hit_branches: Vec<NodeId>,
+    next_nodes: Vec<NodeId>,
+    next_edges: Vec<EdgeId>,
+    next_branches: Vec<NodeId>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_marquee_selection<S: GraphSource + ?Sized>(
     source: &S,
@@ -104,12 +116,18 @@ pub(super) fn apply_marquee_selection<S: GraphSource + ?Sized>(
     mode: SelectionMode,
     baseline: &Selection,
     live: Option<&crate::view::LiveGeometry>,
-) {
+    scratch: &mut SelectionScratch,
+) -> bool {
     if let Some(rect) = CanvasRect::from_points(start, current) {
-        select_region(source, view, policy, rect, None, mode, baseline, live);
+        select_region(
+            source, view, policy, rect, None, mode, baseline, live, scratch,
+        )
+    } else {
+        false
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_lasso_selection<S: GraphSource + ?Sized>(
     source: &S,
     view: &mut CanvasView,
@@ -118,7 +136,8 @@ pub(super) fn apply_lasso_selection<S: GraphSource + ?Sized>(
     mode: SelectionMode,
     baseline: &Selection,
     live: Option<&crate::view::LiveGeometry>,
-) {
+    scratch: &mut SelectionScratch,
+) -> bool {
     if polygon.len() >= 3
         && let Some(rect) = polygon_bounds(polygon)
     {
@@ -131,7 +150,10 @@ pub(super) fn apply_lasso_selection<S: GraphSource + ?Sized>(
             mode,
             baseline,
             live,
-        );
+            scratch,
+        )
+    } else {
+        false
     }
 }
 
@@ -145,106 +167,230 @@ fn select_region<S: GraphSource + ?Sized>(
     mode: SelectionMode,
     baseline: &Selection,
     live: Option<&crate::view::LiveGeometry>,
-) {
+    scratch: &mut SelectionScratch,
+) -> bool {
     let nodes = live.map(|g| &g.nodes);
     let hulls = live.map(|g| &g.hulls);
-    let hit_nodes = view
-        .live_nodes_in_rect(rect, nodes, hulls)
-        .into_iter()
-        .filter(|&id| {
-            let Some(n) = source.node(id) else {
-                return false;
-            };
-            if let Some(hull) = hulls.map_or_else(|| view.container_hull(id), |h| h.get(id)) {
-                let corners = [
-                    rect.origin,
-                    CanvasPoint::new(rect.right(), rect.origin.y),
-                    CanvasPoint::new(rect.right(), rect.bottom()),
-                    CanvasPoint::new(rect.origin.x, rect.bottom()),
-                ];
-                let region = polygon.unwrap_or(&corners);
-                // A gesture entirely inside a backdrop selects its contents only.
-                let hull_hits = policy.node_selectable(&n)
-                    && (point_in_polygon(hull.top_right_anchor(), region)
-                        || view.hull_crosses_region(hull, region));
-                if hull_hits || !view.is_projected_only_hull(id) {
-                    return hull_hits;
-                }
+    view.live_nodes_in_rect_into(rect, nodes, hulls, &mut scratch.node_candidates);
+    scratch.hit_nodes.clear();
+    for &id in &scratch.node_candidates {
+        let Some(n) = source.node(id) else {
+            continue;
+        };
+        let projected_only = view.is_projected_only_hull(id);
+        let mut resolved_bounds = None;
+        if projected_only {
+            let bounds = nodes
+                .and_then(|m| m.get(&id))
+                .copied()
+                .unwrap_or_else(|| view.node_rect(source, id));
+            if let Some(bounds) = bounds
+                && (n.is_container || n.z_index < 0)
+                && bounds.contains_rect(rect)
+            {
+                continue;
             }
-            let Some(bounds) = nodes
+            resolved_bounds = Some(bounds);
+        }
+        if let Some(hull) = hulls.map_or_else(|| view.container_hull(id), |h| h.get(id)) {
+            let corners = [
+                rect.origin,
+                CanvasPoint::new(rect.right(), rect.origin.y),
+                CanvasPoint::new(rect.right(), rect.bottom()),
+                CanvasPoint::new(rect.origin.x, rect.bottom()),
+            ];
+            let region = polygon.unwrap_or(&corners);
+            // A gesture entirely inside a backdrop selects its contents only.
+            let hull_hits = policy.node_selectable(&n)
+                && (point_in_polygon(hull.top_right_anchor(), region)
+                    || view.hull_crosses_region(hull, region));
+            if hull_hits || !projected_only {
+                if hull_hits {
+                    scratch.hit_nodes.push(id);
+                }
+                continue;
+            }
+        }
+        let Some(bounds) = resolved_bounds.unwrap_or_else(|| {
+            nodes
                 .and_then(|m| m.get(&id))
                 .copied()
                 .unwrap_or_else(|| view.node_rect(source, id))
-            else {
-                return false;
-            };
-            policy.node_selectable(&n)
-                && !((n.is_container || n.z_index < 0) && bounds.contains_rect(rect))
-                && polygon.is_none_or(|p| bounds.center().is_some_and(|c| point_in_polygon(c, p)))
-        })
-        .collect();
-    view.resolve_dirty_edges_in_rect(source, rect);
+        }) else {
+            continue;
+        };
+        if policy.node_selectable(&n)
+            && !((n.is_container || n.z_index < 0) && bounds.contains_rect(rect))
+            && polygon.is_none_or(|p| bounds.center().is_some_and(|c| point_in_polygon(c, p)))
+        {
+            scratch.hit_nodes.push(id);
+        }
+    }
     let inside = |point| polygon.is_none_or(|p| point_in_polygon(point, p));
-    let hit_edges = view
-        .live_edges_in_rect(source, rect, live.map(|g| &g.edges), Some(&inside))
-        .into_iter()
-        .filter(|&id| source.edge(id).is_some_and(|e| policy.edge_selectable(&e)))
-        .collect();
+    view.live_edges_in_rect_into(
+        source,
+        rect,
+        live.map(|g| &g.edges),
+        Some(&inside),
+        &mut scratch.edge_candidates,
+    );
+    scratch.hit_edges.clear();
+    for &id in &scratch.edge_candidates {
+        if source.edge(id).is_some_and(|e| policy.edge_selectable(&e)) {
+            scratch.hit_edges.push(id);
+        }
+    }
     let routes = live.map(|g| &g.structural);
-    let branches = view
-        .structural_candidates(rect, routes)
-        .into_iter()
-        .filter(|&id| {
-            routes
-                .and_then(|m| m.get(&id))
-                .map_or_else(|| view.structural_route(id), Option::as_ref)
-                .is_some_and(|r| {
-                    if polygon.is_some() {
-                        inside(r.path.label.point)
-                    } else {
-                        crate::view::branch_touches_rect(&r.flattened, &r.curves, rect)
-                    }
-                })
-        })
-        .collect();
-    apply_hit_selection(view, hit_nodes, hit_edges, branches, mode, baseline);
+    scratch.hit_branches.clear();
+    view.visit_structural_candidates(rect, routes, |id| {
+        if routes
+            .and_then(|m| m.get(&id))
+            .map_or_else(|| view.structural_route(id), Option::as_ref)
+            .is_some_and(|r| {
+                if polygon.is_some() {
+                    inside(r.path.label.point)
+                } else {
+                    crate::view::branch_touches_rect(&r.flattened, &r.curves, rect)
+                }
+            })
+        {
+            scratch.hit_branches.push(id);
+        }
+    });
+    apply_hit_selection(view, scratch, mode, baseline)
 }
 
 fn apply_hit_selection(
     view: &mut CanvasView,
-    hit_nodes: BTreeSet<NodeId>,
-    hit_edges: BTreeSet<EdgeId>,
-    branches: BTreeSet<NodeId>,
+    scratch: &mut SelectionScratch,
     mode: SelectionMode,
     baseline: &Selection,
-) {
-    match mode {
-        SelectionMode::Replace => {
-            view.selection.nodes = hit_nodes;
-            view.selection.edges = hit_edges;
-            view.selection.structural_branches = branches;
-        }
-        SelectionMode::Add => {
-            view.selection = baseline.clone();
-            view.selection.nodes.extend(hit_nodes);
-            view.selection.edges.extend(hit_edges);
-            view.selection.structural_branches.extend(branches);
-        }
-        SelectionMode::Toggle => {
-            view.selection = baseline.clone();
-            for child in branches {
-                view.selection.select_structural_branch(child, mode);
+) -> bool {
+    let (target_nodes, target_edges, target_branches): (&[NodeId], &[EdgeId], &[NodeId]) =
+        match mode {
+            SelectionMode::Replace => (
+                &scratch.hit_nodes,
+                &scratch.hit_edges,
+                &scratch.hit_branches,
+            ),
+            SelectionMode::Add => {
+                merge_union(&baseline.nodes, &scratch.hit_nodes, &mut scratch.next_nodes);
+                merge_union(&baseline.edges, &scratch.hit_edges, &mut scratch.next_edges);
+                merge_union(
+                    &baseline.structural_branches,
+                    &scratch.hit_branches,
+                    &mut scratch.next_branches,
+                );
+                (
+                    &scratch.next_nodes,
+                    &scratch.next_edges,
+                    &scratch.next_branches,
+                )
             }
-            for id in hit_nodes {
-                if !view.selection.nodes.remove(&id) {
-                    view.selection.nodes.insert(id);
+            SelectionMode::Toggle => {
+                merge_xor(&baseline.nodes, &scratch.hit_nodes, &mut scratch.next_nodes);
+                merge_xor(&baseline.edges, &scratch.hit_edges, &mut scratch.next_edges);
+                merge_xor(
+                    &baseline.structural_branches,
+                    &scratch.hit_branches,
+                    &mut scratch.next_branches,
+                );
+                (
+                    &scratch.next_nodes,
+                    &scratch.next_edges,
+                    &scratch.next_branches,
+                )
+            }
+        };
+    if eq_set_slice(&view.selection.nodes, target_nodes)
+        && eq_set_slice(&view.selection.edges, target_edges)
+        && eq_set_slice(&view.selection.structural_branches, target_branches)
+    {
+        return false;
+    }
+    replace_set_from_slice(&mut view.selection.nodes, target_nodes);
+    replace_set_from_slice(&mut view.selection.edges, target_edges);
+    replace_set_from_slice(&mut view.selection.structural_branches, target_branches);
+    true
+}
+
+fn eq_set_slice<T: Eq>(set: &BTreeSet<T>, sorted: &[T]) -> bool {
+    set.len() == sorted.len() && set.iter().eq(sorted.iter())
+}
+
+fn replace_set_from_slice<T: Copy + Ord>(set: &mut BTreeSet<T>, sorted: &[T]) {
+    if eq_set_slice(set, sorted) {
+        return;
+    }
+    set.retain(|item| sorted.binary_search(item).is_ok());
+    for &item in sorted {
+        set.insert(item);
+    }
+}
+
+fn merge_union<T: Copy + Ord>(baseline: &BTreeSet<T>, hits: &[T], out: &mut Vec<T>) {
+    out.clear();
+    let mut base = baseline.iter().copied().peekable();
+    let mut hit = hits.iter().copied().peekable();
+    loop {
+        match (base.peek().copied(), hit.peek().copied()) {
+            (Some(b), Some(h)) => match b.cmp(&h) {
+                std::cmp::Ordering::Less => {
+                    out.push(b);
+                    base.next();
                 }
-            }
-            for id in hit_edges {
-                if !view.selection.edges.remove(&id) {
-                    view.selection.edges.insert(id);
+                std::cmp::Ordering::Greater => {
+                    out.push(h);
+                    hit.next();
                 }
+                std::cmp::Ordering::Equal => {
+                    out.push(b);
+                    base.next();
+                    hit.next();
+                }
+            },
+            (Some(b), None) => {
+                out.push(b);
+                base.next();
             }
+            (None, Some(h)) => {
+                out.push(h);
+                hit.next();
+            }
+            (None, None) => break,
+        }
+    }
+}
+
+fn merge_xor<T: Copy + Ord>(baseline: &BTreeSet<T>, hits: &[T], out: &mut Vec<T>) {
+    out.clear();
+    let mut base = baseline.iter().copied().peekable();
+    let mut hit = hits.iter().copied().peekable();
+    loop {
+        match (base.peek().copied(), hit.peek().copied()) {
+            (Some(b), Some(h)) => match b.cmp(&h) {
+                std::cmp::Ordering::Less => {
+                    out.push(b);
+                    base.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    out.push(h);
+                    hit.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    base.next();
+                    hit.next();
+                }
+            },
+            (Some(b), None) => {
+                out.push(b);
+                base.next();
+            }
+            (None, Some(h)) => {
+                out.push(h);
+                hit.next();
+            }
+            (None, None) => break,
         }
     }
 }

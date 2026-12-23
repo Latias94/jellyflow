@@ -14,7 +14,7 @@ pub use anchors::{
     EdgeEndpointPosition, EdgePosition, HandleBounds, handle_anchor_position,
     resolve_anchor_position, resolve_floating_anchor,
 };
-pub(crate) use dispatch::arc_path;
+pub(crate) use dispatch::{arc_path, refill_arc_path, refill_bezier_path};
 pub use dispatch::{
     bezier_edge_path, mindmap_branch_edge_path, resolve_edge_path, resolve_edge_path_ex,
     straight_edge_path,
@@ -32,6 +32,7 @@ pub use markers::{
     marker_metrics, resolve_edge_marker_poses, resolve_marker_shape, sample_polyline_marker_pose,
     sample_polyline_marker_pose_with_tangent,
 };
+pub(crate) use orthogonal::refill_orthogonal_path;
 pub use orthogonal::{orthogonal_edge_path, smoothstep_edge_path};
 pub use path::{
     EdgePath, EdgePathAnchor, EdgePathLabel, EdgePathSample, EdgePathSampleError, PathCommand,

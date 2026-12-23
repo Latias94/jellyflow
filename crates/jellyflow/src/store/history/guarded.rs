@@ -604,6 +604,9 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
                 }
             }
             UndoOp::Connect { added, removed } => {
+                if undo && !self.graph.edges.contains_key(&added.id) {
+                    return removed.is_empty().then_some(());
+                }
                 let added = std::slice::from_ref(added);
                 self.remove(&[], &[], desired(undo, added, removed))?;
                 self.insert(&[], &[], desired(undo, removed, added))?;

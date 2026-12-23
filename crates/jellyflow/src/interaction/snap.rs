@@ -461,7 +461,8 @@ pub(super) fn snap_resize_rect_with_config<S: GraphSource + ?Sized>(
     dy: f32,
     centered: bool,
     previous: &[AlignmentGuide],
-) -> (CanvasRect, CanvasPoint, Vec<AlignmentGuide>) {
+    candidate_ids: &mut Vec<NodeId>,
+) -> (CanvasRect, CanvasPoint, [Option<AlignmentGuide>; 2]) {
     let mut resize =
         UniformResize::new(initial, handle, CanvasPoint::new(dx, dy), config, centered);
     if let Some(facts) = source.node(node) {
@@ -482,12 +483,9 @@ pub(super) fn snap_resize_rect_with_config<S: GraphSource + ?Sized>(
         CanvasPoint::new(dx, dy),
         resize,
         previous,
+        candidate_ids,
     );
-    (
-        rect,
-        position_in_rect(rect, origin),
-        guides.into_iter().flatten().collect(),
-    )
+    (rect, position_in_rect(rect, origin), guides)
 }
 
 pub(super) fn min_resize_size(config: GestureSettings) -> CanvasSize {
@@ -517,6 +515,7 @@ pub(super) fn snap_resize_bounds<S: GraphSource + ?Sized>(
     delta: CanvasPoint,
     resize: UniformResize,
     previous: &[AlignmentGuide],
+    candidate_ids: &mut Vec<NodeId>,
 ) -> (CanvasRect, [Option<AlignmentGuide>; 2]) {
     let [x_limits, y_limits] = resize.limits;
     let [min_w, min_h] = resize.minimum_lengths;
@@ -567,11 +566,11 @@ pub(super) fn snap_resize_bounds<S: GraphSource + ?Sized>(
         .filter(|&t| t.is_finite() && t > 0.0)
     {
         let tol = tol_px / view.viewport.zoom;
-        let candidate_ids = visible_alignment_candidates(source, view, viewport_size);
+        visible_alignment_candidates_into(source, view, viewport_size, candidate_ids);
         let mut best_x: Option<(f32, f32, NodeId)> = None;
         let mut best_y: Option<(f32, f32, NodeId)> = None;
 
-        for candidate_id in candidate_ids {
+        for &candidate_id in candidate_ids.iter() {
             if excluded(candidate_id) {
                 continue;
             }
@@ -731,15 +730,6 @@ pub(super) fn snap_resize_bounds<S: GraphSource + ?Sized>(
     )
 }
 
-fn visible_alignment_candidates<S: GraphSource + ?Sized>(
-    source: &S,
-    view: &CanvasView,
-    viewport_size: ViewSize,
-) -> Vec<NodeId> {
-    let mut all = Vec::new();
-    visible_alignment_candidates_into(source, view, viewport_size, &mut all);
-    all
-}
 fn visible_alignment_candidates_into<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,

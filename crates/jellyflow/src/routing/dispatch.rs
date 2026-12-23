@@ -162,6 +162,81 @@ pub fn straight_edge_path(
     })
 }
 
+pub(crate) fn refill_arc_path(
+    endpoints: EdgePosition,
+    curvature: f32,
+    center: Option<CanvasPoint>,
+    path: &mut EdgePath,
+) -> Option<()> {
+    if !EdgeRoute::arc(curvature).with_center(center).is_valid() {
+        return None;
+    }
+    let from = endpoints.source.point;
+    let to = endpoints.target.point;
+    path.commands.clear();
+    if let Some(mid) = center.filter(|p| p.is_finite()) {
+        // Degree elevation of the unique quadratic Bezier passing through `mid` at t = 0.5:
+        // Q = 2 * mid - 0.5 * (from + to).
+        let elevate = |a: f32, b: f32, m: f32| {
+            let (a, b, m) = (f64::from(a), f64::from(b), f64::from(m));
+            let q = 2.0 * m - 0.5 * (a + b);
+            (
+                (a + (2.0 / 3.0) * (q - a)) as f32,
+                (b + (2.0 / 3.0) * (q - b)) as f32,
+            )
+        };
+        let (x1, x2) = elevate(from.x, to.x, mid.x);
+        let (y1, y2) = elevate(from.y, to.y, mid.y);
+        path.commands.push(PathCommand::MoveTo(from));
+        path.commands.push(PathCommand::CubicTo {
+            control1: CanvasPoint::new(x1, y1),
+            control2: CanvasPoint::new(x2, y2),
+            to,
+        });
+        path.label = EdgePathLabel {
+            point: mid,
+            offset_x: (mid.x - from.x).abs(),
+            offset_y: (mid.y - from.y).abs(),
+        };
+        return path.is_finite().then_some(());
+    }
+    let dx = f64::from(to.x) - f64::from(from.x);
+    let dy = f64::from(to.y) - f64::from(from.y);
+    let length = dx.hypot(dy);
+    if length <= 1e-4 {
+        let label = edge_center_label(from, to)?;
+        path.commands.push(PathCommand::MoveTo(from));
+        path.commands.push(PathCommand::LineTo(to));
+        path.label = label;
+        return path.is_finite().then_some(());
+    }
+    let bulge = f64::from(curvature) * length;
+    let coordinate = |a: f32, b: f32, normal: f64| {
+        let (a, b) = (f64::from(a), f64::from(b));
+        let mid = (a + b) * 0.5;
+        let q = mid + normal * bulge;
+        (
+            (a + (2.0 / 3.0) * (q - a)) as f32,
+            (b + (2.0 / 3.0) * (q - b)) as f32,
+            (mid + 0.5 * normal * bulge) as f32,
+        )
+    };
+    let (x1, x2, x) = coordinate(from.x, to.x, -dy / length);
+    let (y1, y2, y) = coordinate(from.y, to.y, dx / length);
+    path.commands.push(PathCommand::MoveTo(from));
+    path.commands.push(PathCommand::CubicTo {
+        control1: CanvasPoint::new(x1, y1),
+        control2: CanvasPoint::new(x2, y2),
+        to,
+    });
+    path.label = EdgePathLabel {
+        point: CanvasPoint::new(x, y),
+        offset_x: (x - from.x).abs(),
+        offset_y: (y - from.y).abs(),
+    };
+    path.is_finite().then_some(())
+}
+
 pub(crate) fn arc_path(
     endpoints: EdgePosition,
     curvature: f32,
@@ -281,13 +356,24 @@ pub fn bezier_edge_path(
     bezier_edge_path_with_offset(source, target, curvature, None, 0.0)
 }
 
-fn bezier_edge_path_with_offset(
+pub(crate) fn refill_bezier_path(
+    source: EdgeEndpointPosition,
+    target: EdgeEndpointPosition,
+    curvature: f32,
+    center: Option<CanvasPoint>,
+    path: &mut EdgePath,
+) -> Option<()> {
+    refill_bezier_path_with_offset(source, target, curvature, center, 0.0, path)
+}
+
+fn refill_bezier_path_with_offset(
     source: EdgeEndpointPosition,
     target: EdgeEndpointPosition,
     curvature: f32,
     center: Option<CanvasPoint>,
     parallel_offset: f32,
-) -> Option<EdgePath> {
+    path: &mut EdgePath,
+) -> Option<()> {
     if !source.point.is_finite() || !target.point.is_finite() {
         return None;
     }
@@ -300,6 +386,7 @@ fn bezier_edge_path_with_offset(
         control_with_curvature(source.position, source.point, target.point, curvature);
     let mut control2 =
         control_with_curvature(target.position, target.point, source.point, curvature);
+    path.commands.clear();
     if let Some(mid) = center.filter(|p| p.is_finite()) {
         // Shift both cubic controls by (4/3) * (mid - M0) so B(0.5) passes 1:1 through `mid`
         // while keeping smooth relative handle spacing. If that shift would invert either
@@ -336,33 +423,31 @@ fn bezier_edge_path_with_offset(
                     CanvasPoint::new(1.0, 0.0)
                 }
             };
-            let h0 = (d0 * 0.45).max(16.0 * curvature.max(0.25));
-            let h1 = (d1 * 0.45).max(16.0 * curvature.max(0.25));
+            let clamped = curvature.clamp(0.25, 2.0);
+            let h0 = (d0 * 0.45).max(16.0 * clamped);
+            let h1 = (d1 * 0.45).max(16.0 * clamped);
             let m_handle = (d0.min(d1) * 0.35).clamp(8.0, 120.0);
             let a1 = source.point.offset(n0.scale(h0));
             let a2 = mid.offset(dir.scale(-m_handle));
             let b1 = mid.offset(dir.scale(m_handle));
             let b2 = target.point.offset(n1.scale(h1));
-            return Some(EdgePath {
-                commands: vec![
-                    PathCommand::MoveTo(source.point),
-                    PathCommand::CubicTo {
-                        control1: a1,
-                        control2: a2,
-                        to: mid,
-                    },
-                    PathCommand::CubicTo {
-                        control1: b1,
-                        control2: b2,
-                        to: target.point,
-                    },
-                ],
-                label: EdgePathLabel {
-                    point: mid,
-                    offset_x: (mid.x - source.point.x).abs(),
-                    offset_y: (mid.y - source.point.y).abs(),
-                },
+            path.commands.push(PathCommand::MoveTo(source.point));
+            path.commands.push(PathCommand::CubicTo {
+                control1: a1,
+                control2: a2,
+                to: mid,
             });
+            path.commands.push(PathCommand::CubicTo {
+                control1: b1,
+                control2: b2,
+                to: target.point,
+            });
+            path.label = EdgePathLabel {
+                point: mid,
+                offset_x: (mid.x - source.point.x).abs(),
+                offset_y: (mid.y - source.point.y).abs(),
+            };
+            return path.is_finite().then_some(());
         }
     } else if parallel_offset.abs() > 1e-3 {
         let normal = chord_normal(source.point, target.point).scale(parallel_offset * 1.35);
@@ -370,17 +455,40 @@ fn bezier_edge_path_with_offset(
         control2 = control2.offset(normal);
     }
     let label = bezier_label(source.point, control1, control2, target.point)?;
-    Some(EdgePath {
-        commands: vec![
-            PathCommand::MoveTo(source.point),
-            PathCommand::CubicTo {
-                control1,
-                control2,
-                to: target.point,
-            },
-        ],
-        label,
-    })
+    path.commands.push(PathCommand::MoveTo(source.point));
+    path.commands.push(PathCommand::CubicTo {
+        control1,
+        control2,
+        to: target.point,
+    });
+    path.label = label;
+    path.is_finite().then_some(())
+}
+
+fn bezier_edge_path_with_offset(
+    source: EdgeEndpointPosition,
+    target: EdgeEndpointPosition,
+    curvature: f32,
+    center: Option<CanvasPoint>,
+    parallel_offset: f32,
+) -> Option<EdgePath> {
+    let mut path = EdgePath {
+        commands: Vec::with_capacity(3),
+        label: EdgePathLabel {
+            point: CanvasPoint::default(),
+            offset_x: 0.0,
+            offset_y: 0.0,
+        },
+    };
+    refill_bezier_path_with_offset(
+        source,
+        target,
+        curvature,
+        center,
+        parallel_offset,
+        &mut path,
+    )?;
+    Some(path)
 }
 
 /// Organic mindmap S-curve branch connector between parent and child cards.

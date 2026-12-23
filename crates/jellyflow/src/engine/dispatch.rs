@@ -263,11 +263,15 @@ impl CanvasEngine {
                 self.text_surface = None;
                 if self.pointer.is_none() {
                     self.last_sample = None;
+                    self.over_overlay = false;
+                    self.over_occluder = false;
                 }
                 let mut effects = self.controller.on_pointer_leave();
                 if self.controller.is_external_dragging() {
                     self.awaiting_drop_label_publish = false;
                     self.last_sample = None;
+                    self.over_overlay = false;
+                    self.over_occluder = false;
                     effects.redraw |= self.controller.pause_external_drag(None).redraw;
                 }
                 effects
@@ -748,6 +752,10 @@ impl CanvasEngine {
                         .overlays
                         .iter()
                         .any(|overlay| overlay.bounds.contains_point(s.view_pos))
+                    || self
+                        .hit_plan
+                        .as_ref()
+                        .is_some_and(|plan| plan.overlay_at(s.view_pos).is_some())
             })
         {
             return C::Default;
@@ -1222,6 +1230,7 @@ impl CanvasEngine {
         }
         if self.edit.is_some() {
             if escape {
+                self.clear_space_pan();
                 self.change_editing_node(None, crate::EditEndReason::Cancelled);
                 let mut effects = self.cancel_gesture();
                 effects.redraw = true;

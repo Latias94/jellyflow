@@ -73,15 +73,10 @@ impl EdgeLabelPass {
             .edge_attach_target()
             .and_then(|(edge, slot)| {
                 let slot = slot?;
-                let item = frame
-                    .edge_plan
-                    .resting_edges
-                    .iter()
-                    .chain(&frame.edge_plan.elevated_edges)
-                    .find(|item| item.authored_edge() == Some(edge))?;
-                crate::resolve_edge_visual_state(item, &frame.presentation)
-                    .highlights_label(slot)
-                    .then_some((edge, slot))
+                let view_edge = crate::ViewEdgeId::Authored(edge);
+                (!frame.presentation.is_edge_marked_for_cut(view_edge)
+                    && !frame.presentation.is_edge_splice_target(view_edge))
+                .then_some((edge, slot))
             });
         self.slots.clear();
         self.candidates.clear();

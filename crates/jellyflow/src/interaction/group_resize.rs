@@ -113,6 +113,7 @@ pub(super) struct GroupResizeState {
     /// Hidden members follow the translation of their nearest selected collapsed container.
     followers: BTreeMap<NodeId, (NodeId, CanvasRect)>,
     pub preview: GroupResizePreview,
+    snap_candidates: Vec<NodeId>,
 }
 
 impl CanvasController {
@@ -151,6 +152,7 @@ impl CanvasController {
                 members,
                 followers,
                 preview: GroupResizePreview::new(handle, bounds, BTreeMap::new(), Vec::new()),
+                snap_candidates: Vec::new(),
             }),
         };
         self.track_pointer(sample, view);
@@ -324,6 +326,7 @@ impl GroupResizeState {
                         delta,
                         resize,
                         &self.preview.guides,
+                        &mut self.snap_candidates,
                     );
                     (bounds, guides, None)
                 }

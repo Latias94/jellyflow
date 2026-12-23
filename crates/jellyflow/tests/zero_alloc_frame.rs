@@ -558,3 +558,535 @@ fn active_group_resize_drag_with_selected_edge_and_offscreen_dirty_edges_is_allo
         }
     }
 }
+
+#[test]
+fn minimap_drag_pointer_move_is_allocation_free() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(node_at(100., 100.).with_fixed_size(CanvasSize::new(100., 60.)));
+    let b = g.add_node(node_at(500., 300.).with_fixed_size(CanvasSize::new(100., 60.)));
+    g.add_edge(Edge::between_nodes(a, b));
+    let mut store = GraphStore::new(g);
+    let mut engine = CanvasEngine::default();
+    let size = ViewSize::new(800., 600.);
+    let panel = ViewRect::new(ViewPoint::new(580., 430.), ViewSize::new(200., 150.));
+    engine.set_minimap_override(Some(Some(panel)), None);
+    let mut mount = MountPlan::default();
+    let mut frame = FramePlan::default();
+    let mut fx = CanvasEffects::default();
+    engine.begin_frame_into(&store, size, &mut mount);
+    assert_eq!(
+        engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+        FinishFrameStatus::Accepted
+    );
+    let sample = |x, y| {
+        PointerSample::new(
+            ViewPoint::new(x, y),
+            PointerButton::Left,
+            Default::default(),
+            size,
+            1.,
+            1,
+        )
+    };
+    engine.dispatch_into(
+        &mut store,
+        CanvasInput::PointerDown(sample(640., 480.)),
+        Default::default(),
+        &mut fx,
+    );
+    assert!(engine.is_minimap_dragging());
+    let start_pan = engine.viewport().pan;
+    for i in 0..16 {
+        let p = sample(642. + i as f32 * 3., 482. + i as f32 * 2.);
+        let input = allocations(|| {
+            engine.dispatch_into(
+                &mut store,
+                CanvasInput::PointerMove(p),
+                Default::default(),
+                &mut fx,
+            );
+        });
+        assert!(
+            fx.events
+                .iter()
+                .any(|e| matches!(e, CanvasEvent::ViewportChanged { .. }))
+        );
+        let tick = allocations(|| engine.tick_into(&store, 0.016, &mut fx));
+        let begin = allocations(|| engine.begin_frame_into(&store, size, &mut mount));
+        let finish = allocations(|| {
+            assert_eq!(
+                engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+                FinishFrameStatus::Accepted
+            );
+        });
+        if i >= 6 {
+            assert_eq!(
+                [input, tick, begin, finish],
+                [0, 0, 0, 0],
+                "minimap drag allocated on frame {i}"
+            );
+        }
+    }
+    assert_ne!(engine.viewport().pan, start_pan);
+}
+
+#[test]
+fn single_and_group_resize_with_alignment_snap_are_allocation_free() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(
+        node_at(80., 80.)
+            .with_fixed_size(CanvasSize::new(100., 60.))
+            .with_expand_container(true),
+    );
+    let b = g.add_node(node_at(260., 140.).with_fixed_size(CanvasSize::new(120., 70.)));
+    let neighbor = g.add_node(node_at(520., 80.).with_fixed_size(CanvasSize::new(100., 60.)));
+    g.add_edge(Edge::between_nodes(a, b));
+    let mut store = GraphStore::new(g).with_policy(GraphPolicy::default().with_resizable(true));
+    let mut profile = CanvasProfile::default();
+    assert!(profile.gestures.alignment_snap_px.is_some());
+    profile.gestures.alignment_snap_px = Some(8.0);
+    let mut engine = CanvasEngine::new(profile);
+    let size = ViewSize::new(900., 600.);
+    let mut mount = MountPlan::default();
+    let mut frame = FramePlan::default();
+    let mut fx = CanvasEffects::default();
+    let sample = |p| PointerSample::new(p, PointerButton::Left, Default::default(), size, 1., 1);
+
+    // 1. Single-node resize with alignment_snap_px = Some(8.0) and expand_container = true.
+    engine.select_node(&store, Some(a));
+    engine.begin_frame_into(&store, size, &mut mount);
+    assert_eq!(
+        engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+        FinishFrameStatus::Accepted
+    );
+    let handle = frame
+        .resize_handles()
+        .iter()
+        .find(|h| h.node == a && h.handle == ResizeHandle::BottomRight)
+        .expect("single resize handle")
+        .screen_pos;
+    engine.dispatch_into(
+        &mut store,
+        CanvasInput::PointerDown(sample(handle)),
+        Default::default(),
+        &mut fx,
+    );
+    for i in 0..16 {
+        let p = ViewPoint::new(handle.x + 8. + i as f32 * 2., handle.y + 8. + i as f32 * 2.);
+        let input = allocations(|| {
+            engine.dispatch_into(
+                &mut store,
+                CanvasInput::PointerMove(sample(p)),
+                Default::default(),
+                &mut fx,
+            );
+        });
+        let tick = allocations(|| engine.tick_into(&store, 0.016, &mut fx));
+        let begin = allocations(|| engine.begin_frame_into(&store, size, &mut mount));
+        let finish = allocations(|| {
+            assert_eq!(
+                engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+                FinishFrameStatus::Accepted
+            );
+        });
+        assert!(frame.presentation.resizing_node.is_some());
+        if i >= 6 {
+            assert_eq!(
+                [input, tick, begin, finish],
+                [0, 0, 0, 0],
+                "single resize with alignment snap allocated on frame {i}"
+            );
+        }
+    }
+    engine.dispatch_into(
+        &mut store,
+        CanvasInput::PointerCancel,
+        Default::default(),
+        &mut fx,
+    );
+
+    // 2. Group resize with default alignment_snap_px = Some(8.0).
+    let _ = neighbor;
+    engine.set_selection(
+        &store,
+        Selection {
+            nodes: [a, b].into_iter().collect(),
+            ..Selection::default()
+        },
+    );
+    engine.begin_frame_into(&store, size, &mut mount);
+    assert_eq!(
+        engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+        FinishFrameStatus::Accepted
+    );
+    let group_handle = frame
+        .group_resize_handles()
+        .iter()
+        .find(|h| h.handle == ResizeHandle::BottomRight)
+        .expect("group resize handle")
+        .screen_pos;
+    engine.dispatch_into(
+        &mut store,
+        CanvasInput::PointerDown(sample(group_handle)),
+        Default::default(),
+        &mut fx,
+    );
+    for i in 0..16 {
+        let p = ViewPoint::new(
+            group_handle.x + 8. + i as f32 * 2.,
+            group_handle.y + 8. + i as f32 * 2.,
+        );
+        let input = allocations(|| {
+            engine.dispatch_into(
+                &mut store,
+                CanvasInput::PointerMove(sample(p)),
+                Default::default(),
+                &mut fx,
+            );
+        });
+        let tick = allocations(|| engine.tick_into(&store, 0.016, &mut fx));
+        let begin = allocations(|| engine.begin_frame_into(&store, size, &mut mount));
+        let finish = allocations(|| {
+            assert_eq!(
+                engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+                FinishFrameStatus::Accepted
+            );
+        });
+        assert!(frame.presentation.group_resize.is_some());
+        if i >= 6 {
+            assert_eq!(
+                [input, tick, begin, finish],
+                [0, 0, 0, 0],
+                "group resize with alignment snap allocated on frame {i}"
+            );
+        }
+    }
+    engine.dispatch_into(
+        &mut store,
+        CanvasInput::PointerCancel,
+        Default::default(),
+        &mut fx,
+    );
+
+    // 3. NodeDrag on a freestanding node with `expand_container = true` must not allocate.
+    engine.select_node(&store, Some(a));
+    engine.begin_frame_into(&store, size, &mut mount);
+    assert_eq!(
+        engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+        FinishFrameStatus::Accepted
+    );
+    engine.dispatch_into(
+        &mut store,
+        CanvasInput::PointerDown(sample(ViewPoint::new(120., 110.))),
+        Default::default(),
+        &mut fx,
+    );
+    for i in 0..16 {
+        let p = ViewPoint::new(140. + i as f32 * 2., 130. + i as f32);
+        let input = allocations(|| {
+            engine.dispatch_into(
+                &mut store,
+                CanvasInput::PointerMove(sample(p)),
+                Default::default(),
+                &mut fx,
+            );
+        });
+        let tick = allocations(|| engine.tick_into(&store, 0.016, &mut fx));
+        let begin = allocations(|| engine.begin_frame_into(&store, size, &mut mount));
+        let finish = allocations(|| {
+            assert_eq!(
+                engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+                FinishFrameStatus::Accepted
+            );
+        });
+        assert_eq!(frame.presentation.dragging_nodes.len(), 1);
+        if i >= 6 {
+            assert_eq!(
+                [input, tick, begin, finish],
+                [0, 0, 0, 0],
+                "node drag with expand_container=true allocated on frame {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn edge_bend_drag_pointer_move_is_allocation_free() {
+    for route in [
+        EdgeRoute::bezier(),
+        EdgeRoute::arc(0.25),
+        EdgeRoute::orthogonal(),
+        EdgeRoute::smooth_step(),
+    ] {
+        let mut g: Graph = Graph::new();
+        let a = g.add_node(node_at(100., 160.).with_fixed_size(CanvasSize::new(100., 60.)));
+        let b = g.add_node(node_at(480., 160.).with_fixed_size(CanvasSize::new(100., 60.)));
+        let e = g.add_edge(Edge::between_nodes(a, b).with_route(route));
+        let mut store = GraphStore::new(g);
+        let mut engine = CanvasEngine::default();
+        engine.set_selection(
+            &store,
+            Selection {
+                edges: [e].into_iter().collect(),
+                ..Selection::default()
+            },
+        );
+        let size = ViewSize::new(900., 600.);
+        let mut mount = MountPlan::default();
+        let mut frame = FramePlan::default();
+        let mut fx = CanvasEffects::default();
+        engine.begin_frame_into(&store, size, &mut mount);
+        assert_eq!(
+            engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+            FinishFrameStatus::Accepted
+        );
+        let handle = frame
+            .bend_handles()
+            .iter()
+            .find(|h| h.edge == e)
+            .expect("bend handle")
+            .screen_pos;
+        let sample =
+            |p| PointerSample::new(p, PointerButton::Left, Default::default(), size, 1., 1);
+        engine.dispatch_into(
+            &mut store,
+            CanvasInput::PointerDown(sample(handle)),
+            Default::default(),
+            &mut fx,
+        );
+        for i in 0..16 {
+            let p = ViewPoint::new(
+                handle.x + 12. + i as f32 * 2.,
+                handle.y + 30. + i as f32 * 2.,
+            );
+            let input = allocations(|| {
+                engine.dispatch_into(
+                    &mut store,
+                    CanvasInput::PointerMove(sample(p)),
+                    Default::default(),
+                    &mut fx,
+                );
+            });
+            let tick = allocations(|| engine.tick_into(&store, 0.016, &mut fx));
+            let begin = allocations(|| engine.begin_frame_into(&store, size, &mut mount));
+            let finish = allocations(|| {
+                assert_eq!(
+                    engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+                    FinishFrameStatus::Accepted
+                );
+            });
+            assert!(frame.presentation.bending_edge.is_some());
+            if i >= 6 {
+                assert_eq!(
+                    [input, tick, begin, finish],
+                    [0, 0, 0, 0],
+                    "edge bend drag ({route:?}) allocated on frame {i}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn node_anchored_connect_drag_pointer_move_is_allocation_free() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(node_at(120., 180.).with_fixed_size(CanvasSize::new(100., 60.)));
+    let _b = g.add_node(node_at(460., 180.).with_fixed_size(CanvasSize::new(100., 60.)));
+    let mut store = GraphStore::new(g);
+    let mut profile = CanvasProfile::default();
+    profile.connection.small_card_retreat_extent_px = 0.0;
+    let mut engine = CanvasEngine::new(profile);
+    engine.select_node(&store, Some(a));
+    let size = ViewSize::new(900., 600.);
+    let mut mount = MountPlan::default();
+    let mut frame = FramePlan::default();
+    let mut fx = CanvasEffects::default();
+    engine.begin_frame_into(&store, size, &mut mount);
+    assert_eq!(
+        engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+        FinishFrameStatus::Accepted
+    );
+    let handle = frame
+        .connect_handles()
+        .iter()
+        .find(|h| h.node == a && h.side == HandlePosition::Right)
+        .expect("right connect handle")
+        .screen_pos;
+    let sample = |p| PointerSample::new(p, PointerButton::Left, Default::default(), size, 1., 1);
+    engine.dispatch_into(
+        &mut store,
+        CanvasInput::PointerDown(sample(handle)),
+        Default::default(),
+        &mut fx,
+    );
+    for i in 0..16 {
+        // Oscillate near and onto target card `b` (x = 460..560) so `live_nodes_in_rect_into`
+        // warms on early frames and steady-state moves exercise both proximity and snap paths.
+        let p = ViewPoint::new(452. + (i % 4) as f32 * 4., 200. + (i % 3) as f32 * 3.);
+        let input = allocations(|| {
+            engine.dispatch_into(
+                &mut store,
+                CanvasInput::PointerMove(sample(p)),
+                Default::default(),
+                &mut fx,
+            );
+        });
+        let tick = allocations(|| engine.tick_into(&store, 0.016, &mut fx));
+        let begin = allocations(|| engine.begin_frame_into(&store, size, &mut mount));
+        let finish = allocations(|| {
+            assert_eq!(
+                engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+                FinishFrameStatus::Accepted
+            );
+        });
+        assert!(frame.presentation.connection_preview.is_some());
+        if i >= 6 {
+            assert_eq!(
+                [input, tick, begin, finish],
+                [0, 0, 0, 0],
+                "node-anchored connect drag allocated on frame {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn marquee_and_lasso_selection_pointer_move_are_allocation_free() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(node_at(160., 160.).with_fixed_size(CanvasSize::new(100., 60.)));
+    let b = g.add_node(node_at(380., 160.).with_fixed_size(CanvasSize::new(100., 60.)));
+    let c = g.add_node(node_at(600., 360.).with_fixed_size(CanvasSize::new(100., 60.)));
+    g.add_edge(Edge::between_nodes(a, b));
+    let mut store = GraphStore::new(g);
+    let mut engine = CanvasEngine::default();
+    let size = ViewSize::new(900., 600.);
+    let mut mount = MountPlan::default();
+    let mut frame = FramePlan::default();
+    let mut fx = CanvasEffects::default();
+    engine.begin_frame_into(&store, size, &mut mount);
+    assert_eq!(
+        engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+        FinishFrameStatus::Accepted
+    );
+    let sample = |x, y, mods| {
+        PointerSample::new(ViewPoint::new(x, y), PointerButton::Left, mods, size, 1., 1)
+    };
+
+    // 1. Marquee selection in Replace and Shift (Add) modes.
+    for mods in [
+        ModifiersState::default(),
+        ModifiersState::new(true, false, false, false, false),
+    ] {
+        engine.select_node(&store, Some(c));
+        engine.begin_frame_into(&store, size, &mut mount);
+        assert_eq!(
+            engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+            FinishFrameStatus::Accepted
+        );
+        engine.dispatch_into(
+            &mut store,
+            CanvasInput::PointerDown(sample(100., 100., mods)),
+            Default::default(),
+            &mut fx,
+        );
+        for i in 0..16 {
+            let p = sample(310. + i as f32 * 2., 260. + i as f32, mods);
+            let input = allocations(|| {
+                engine.dispatch_into(
+                    &mut store,
+                    CanvasInput::PointerMove(p),
+                    Default::default(),
+                    &mut fx,
+                );
+            });
+            let tick = allocations(|| engine.tick_into(&store, 0.016, &mut fx));
+            let begin = allocations(|| engine.begin_frame_into(&store, size, &mut mount));
+            let finish = allocations(|| {
+                assert_eq!(
+                    engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+                    FinishFrameStatus::Accepted
+                );
+            });
+            assert!(frame.presentation.marquee_rect.is_some());
+            assert!(engine.view().selection().nodes.contains(&a));
+            if i >= 6 {
+                assert_eq!(
+                    [input, tick, begin, finish],
+                    [0, 0, 0, 0],
+                    "marquee selection ({mods:?}) allocated on frame {i}"
+                );
+            }
+        }
+        engine.dispatch_into(
+            &mut store,
+            CanvasInput::PointerCancel,
+            Default::default(),
+            &mut fx,
+        );
+    }
+
+    // 2. Lasso selection in steady-state polygon sweep.
+    engine.set_tool_mode(ToolMode::Lasso);
+    engine.select_node(&store, Some(c));
+    engine.begin_frame_into(&store, size, &mut mount);
+    assert_eq!(
+        engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+        FinishFrameStatus::Accepted
+    );
+    let toggle = ModifiersState::new(false, false, true, false, true);
+    engine.dispatch_into(
+        &mut store,
+        CanvasInput::PointerDown(sample(100., 100., toggle)),
+        Default::default(),
+        &mut fx,
+    );
+    // Warm the polygon enclosing `a` (and pre-grow `mount.presentation.lasso_polygon` past 16
+    // points) before measuring steady-state zero-alloc sweeps along the outer rim.
+    for (x, y) in [
+        (320., 100.),
+        (320., 160.),
+        (320., 220.),
+        (320., 280.),
+        (260., 280.),
+        (200., 280.),
+        (140., 280.),
+        (100., 280.),
+    ] {
+        engine.dispatch_into(
+            &mut store,
+            CanvasInput::PointerMove(sample(x, y, toggle)),
+            Default::default(),
+            &mut fx,
+        );
+        engine.begin_frame_into(&store, size, &mut mount);
+        engine.finish_frame_into(&store, &mut mount, &[], &mut frame);
+    }
+    for i in 0..16 {
+        let p = sample(100., 275. - i as f32 * 5., toggle);
+        let input = allocations(|| {
+            engine.dispatch_into(
+                &mut store,
+                CanvasInput::PointerMove(p),
+                Default::default(),
+                &mut fx,
+            );
+        });
+        let tick = allocations(|| engine.tick_into(&store, 0.016, &mut fx));
+        let begin = allocations(|| engine.begin_frame_into(&store, size, &mut mount));
+        let finish = allocations(|| {
+            assert_eq!(
+                engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+                FinishFrameStatus::Accepted
+            );
+        });
+        assert!(!frame.presentation.lasso_polygon.is_empty());
+        assert_eq!(input, 0, "lasso input allocated on frame {i}");
+        if (10..16).contains(&i) {
+            assert_eq!(
+                [input, tick, begin, finish],
+                [0, 0, 0, 0],
+                "lasso selection allocated on frame {i}"
+            );
+        }
+    }
+}

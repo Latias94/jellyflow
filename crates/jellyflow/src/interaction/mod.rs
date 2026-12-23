@@ -95,6 +95,7 @@ struct ResizeState {
     current_sizing: NodeSizing,
     guides: Vec<AlignmentGuide>,
     fitted_containers: BTreeMap<NodeId, CanvasRect>,
+    snap_candidates: Vec<NodeId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -265,6 +266,9 @@ pub(crate) struct CanvasController {
     hovered_pointer_pos: Option<ViewPoint>,
     hovered_connect_side: Option<(NodeId, HandlePosition)>,
     connect_side_changed: bool,
+    bend_route_scratch: Option<crate::view::CachedEdgeRoute>,
+    connect_candidates: Vec<NodeId>,
+    selection_scratch: selection::SelectionScratch,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -310,6 +314,9 @@ impl CanvasController {
             hovered_pointer_pos: None,
             hovered_connect_side: None,
             connect_side_changed: false,
+            bend_route_scratch: None,
+            connect_candidates: Vec::new(),
+            selection_scratch: selection::SelectionScratch::default(),
         }
     }
 

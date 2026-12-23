@@ -342,6 +342,11 @@ impl CanvasView {
                 .chain(self.manual_container_rect_overrides.keys())
                 .chain(self.container_rect_overrides.keys())
                 .chain(self.projected_scopes.keys())
+                .chain(
+                    self.projected_scopes
+                        .values()
+                        .flat_map(|s| s.container_rects.keys()),
+                )
                 .filter(|id| !live_nodes.contains(id))
                 .copied()
                 .collect();
@@ -556,6 +561,14 @@ impl CanvasView {
         if !node.is_container {
             self.manual_container_rect_overrides.remove(&node.id);
             self.container_rect_overrides.remove(&node.id);
+            let mut pruned = false;
+            for scope in self.projected_scopes.values_mut() {
+                pruned |= scope.container_rects.remove(&node.id).is_some();
+            }
+            if pruned {
+                self.projected_scopes
+                    .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
+            }
         }
         self.resting_override_at(node.id, normalized_origin(node.origin))
             .unwrap_or(node.pos)

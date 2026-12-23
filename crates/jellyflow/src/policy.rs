@@ -507,7 +507,13 @@ pub(crate) fn evaluate_connection_with_cycle_check<S: GraphSource + ?Sized>(
                 }
             });
             if !existing.is_empty() {
-                if policy.replace_on_single_capacity {
+                if policy.replace_on_single_capacity
+                    && existing.iter().all(|&id| {
+                        source
+                            .edge(id)
+                            .is_some_and(|edge| policy.edge_deletable(&edge))
+                    })
+                {
                     replaced_edges.extend(existing);
                 } else {
                     return ConnectionDecision::Rejected(ConnectionRejection::CapacityExceeded(

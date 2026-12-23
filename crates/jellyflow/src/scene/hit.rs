@@ -695,6 +695,14 @@ impl FrameHits {
         self.adornments.get(&(node, slot)).map(|&(rect, _)| rect)
     }
 
+    pub(crate) fn host_part_rect(&self, id: HostPartId) -> Option<ViewRect> {
+        self.host_parts.get(&id).map(|&(rect, _, _)| rect)
+    }
+
+    pub(crate) fn indicator_rect(&self, representative: NodeId) -> Option<ViewRect> {
+        self.indicators.get(&representative).copied()
+    }
+
     pub(crate) fn has_adornment(&self, node: NodeId, slot: u32) -> bool {
         self.adornments.contains_key(&(node, slot))
     }
@@ -876,8 +884,9 @@ impl HitPlan {
         minimap: Option<ViewRect>,
     ) {
         self.clip_changed = false;
+        let handle_radius = positive_px(profile.scene.handle_hit_radius_px);
         let clip = HandleClip::new(options.viewport_size, &self.occluders, minimap);
-        clip.cull(layout, positive_px(profile.scene.handle_hit_radius_px));
+        clip.cull(layout, handle_radius);
         let geometry = Arc::get_mut(&mut self.geometry).expect("exclusive frame geometry");
         let chrome = &mut geometry.chrome;
         chrome.branch_handles.clear();
@@ -902,7 +911,7 @@ impl HitPlan {
                         layout.viewport,
                         route.flattened.segments.first()?.from,
                         route.endpoints.target.point,
-                        profile.scene.handle_hit_radius_px,
+                        handle_radius,
                     )?;
                     Some((child, start))
                 }),
@@ -981,7 +990,7 @@ impl HitPlan {
         chrome.bends = std::mem::take(&mut layout.bend_handles);
         chrome.reconnect = std::mem::take(&mut layout.reconnect_knobs);
         chrome.labels = std::mem::take(&mut layout.edge_labels);
-        geometry.handle_radius = positive_px(profile.scene.handle_hit_radius_px);
+        geometry.handle_radius = handle_radius;
         geometry.port_radius = positive_px(profile.connection.acquire_radius_px);
         geometry.edge_radius = positive_px(profile.scene.edge_pick_radius_px);
         geometry.min_node_hit_size_px = profile.scene.min_node_hit_size_px;
@@ -1010,6 +1019,24 @@ impl HitPlan {
 
     pub(crate) fn offscreen_indicators(&self) -> &[super::OffscreenIndicatorItem] {
         &self.geometry.indicators
+    }
+
+    pub(crate) fn part_hit_rect(&self, part: CanvasPart) -> Option<ViewRect> {
+        match part {
+            CanvasPart::EdgeLabel { edge, slot } => self.hits.bounds(edge, slot),
+            CanvasPart::Host(id) => self.hits.host_part_rect(id),
+            CanvasPart::OffscreenIndicator { representative } => {
+                self.hits.indicator_rect(representative).or_else(|| {
+                    self.geometry
+                        .indicators
+                        .iter()
+                        .find(|item| item.representative == representative)
+                        .map(|item| item.screen_rect)
+                })
+            }
+            CanvasPart::NodeAdornment { node, slot } => self.hits.adornment_rect(node, slot),
+            _ => None,
+        }
     }
 
     /// Parent-end handles are keyed by child identity. The shared trunk has no handle.

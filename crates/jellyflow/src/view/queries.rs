@@ -1040,8 +1040,21 @@ impl CanvasView {
         overrides: Option<&LiveEdgeRoutes>,
         label_filter: Option<&dyn Fn(CanvasPoint) -> bool>,
     ) -> Vec<EdgeId> {
-        self.resolve_dirty_edges_in_rect(source, rect);
         let mut out = Vec::new();
+        self.live_edges_in_rect_into(source, rect, overrides, label_filter, &mut out);
+        out
+    }
+
+    pub(crate) fn live_edges_in_rect_into<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        rect: CanvasRect,
+        overrides: Option<&LiveEdgeRoutes>,
+        label_filter: Option<&dyn Fn(CanvasPoint) -> bool>,
+        out: &mut Vec<EdgeId>,
+    ) {
+        self.resolve_dirty_edges_in_rect(source, rect);
+        out.clear();
         self.visit_edge_routes(source, rect, overrides, |id, route| {
             if ((route.trunk_segment.is_none()
                 && rect.contains_point(route.endpoints.source.point))
@@ -1052,8 +1065,8 @@ impl CanvasView {
                 out.push(id);
             }
         });
-        out.sort();
-        out
+        out.sort_unstable();
+        out.dedup();
     }
 
     /// Returns effectively visible nodes whose bounding box intersects `node`'s bounding box.

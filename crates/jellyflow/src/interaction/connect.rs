@@ -601,6 +601,7 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
     profile: CanvasProfile,
     hit_plan: Option<&HitPlan>,
     pointer_occluded: bool,
+    candidates: &mut Vec<NodeId>,
 ) -> Option<(ConnectionEndpoint, ConnectionDecision)> {
     if pointer_occluded {
         return None;
@@ -729,14 +730,14 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
                     .is_some_and(|e| view.explicit_branch(&e).is_some())
             })
     };
-    let node_hit = || {
-        if let Some(overrides) = live {
+    let mut node_hit = || {
+        if let (Some(plan), Some(overrides)) = (hit_plan, live) {
             view.pick_live_node(
                 pointer,
                 profile.scene.min_node_hit_size_px,
                 overrides,
                 &Default::default(),
-                &view.frame_hulls(overrides),
+                plan.hulls(),
                 None,
             )
         } else {
@@ -747,8 +748,10 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
             let margin = acquire.min(12.) / view.viewport.zoom;
             let query =
                 crate::CanvasRect::new(canvas, crate::CanvasSize::default()).expand(margin)?;
-            view.live_nodes_in_rect(query, live, hit_plan.map(HitPlan::hulls))
-                .into_iter()
+            view.live_nodes_in_rect_into(query, live, hit_plan.map(HitPlan::hulls), candidates);
+            candidates
+                .iter()
+                .copied()
                 .rev()
                 .filter(|&id| accepts_node(id))
                 .filter_map(|id| {
