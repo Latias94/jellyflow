@@ -26,7 +26,7 @@ fn fit_when_reader_sidebar_is_open() {
     e.set_minimap_override(Some(None), None);
     let target = rect(360., 90., 800., 190.);
     let hud = pane(700., 0., 300., 700.);
-    e.set_occluders(vec![hud]);
+    e.set_occluders(&[hud]);
     let a = plan(&e, &s, target);
     let b = e
         .plan_reveal(
@@ -55,7 +55,7 @@ fn movement_after_constraints() {
     let mut e = CanvasEngine::new(p);
     e.sync(&s);
     e.set_minimap_override(Some(None), None);
-    e.set_occluders(vec![pane(700., 0., 300., 700.)]);
+    e.set_occluders(&[pane(700., 0., 300., 700.)]);
     let a = plan(&e, &s, rect(790., 90., 120., 100.));
     let before = e.viewport();
     e.apply_reveal(&s, &a, None);
@@ -131,8 +131,8 @@ fn distinct_labels_share_the_same_pick() {
     let m = e.begin_frame(&s, SIZE);
     let mut f = e.finish_frame(&s, m, []);
     let mut hits = FrameHits::default();
-    assert_eq!(f.edge_labels.len(), 2);
-    for l in &f.edge_labels {
+    assert_eq!(f.edge_labels().len(), 2);
+    for l in f.edge_labels() {
         hits.push_label(
             l.edge,
             l.label_index,
@@ -140,7 +140,7 @@ fn distinct_labels_share_the_same_pick() {
         );
     }
     e.publish_frame_hits(&mut f, hits);
-    for l in &f.edge_labels {
+    for l in f.edge_labels() {
         let p = ViewPoint::new(l.screen_pos.x + 32., l.screen_pos.y);
         let hit = e.hit_plan().unwrap();
         let detail = hit.pick_detail(e.view(), &s, p);
@@ -157,7 +157,7 @@ fn distinct_labels_share_the_same_pick() {
         assert_eq!(detail.frame_rev, f.frame_rev);
     }
 
-    let label = f.edge_labels[1];
+    let label = f.edge_labels()[1];
     let p = ViewPoint::new(label.screen_pos.x + 32., label.screen_pos.y);
     let part = CanvasPart::EdgeLabel { edge, slot: 1 };
     let ctx = InputContext::default();
@@ -244,7 +244,7 @@ fn reveal_guard_accepts_settled_clone_and_rejects_changed_camera_or_panels() {
     assert_eq!(plan.start_viewport(), destination);
     assert!(e.is_reveal_plan_fresh(&s, &plan));
     let mut changed = e.clone();
-    changed.set_occluders(vec![pane(700., 0., 300., 700.)]);
+    changed.set_occluders(&[pane(700., 0., 300., 700.)]);
     assert!(!changed.is_reveal_plan_fresh(&s, &plan));
     let mut changed = e.clone();
     assert!(changed.set_focus_root(&s, Some(node)));
@@ -268,12 +268,12 @@ fn reveal_prefers_an_unscaled_clear_strip_and_reports_partial_or_total_clip() {
     let mut e = CanvasEngine::default();
     e.sync(&s);
     e.set_minimap_override(Some(None), None);
-    e.set_occluders(vec![pane(100., 100., 800., 300.)]);
+    e.set_occluders(&[pane(100., 100., 800., 300.)]);
     let a = plan(&e, &s, rect(300., 30., 320., 180.));
     assert_eq!(a.target_viewport.zoom, 1.);
     assert_eq!(a.applied_delta_view, ViewPoint::new(0., 370.));
     assert_eq!(a.remaining_clip_px, ViewSize::default());
-    e.set_occluders(vec![pane(700., 0., 300., 700.)]);
+    e.set_occluders(&[pane(700., 0., 300., 700.)]);
     let a = e
         .plan_reveal(
             &s,
@@ -284,7 +284,7 @@ fn reveal_prefers_an_unscaled_clear_strip_and_reports_partial_or_total_clip() {
         .unwrap();
     assert_eq!(a.outcome, RevealOutcome::Partial);
     assert_eq!(a.remaining_clip_px, ViewSize::new(100., 0.));
-    e.set_occluders(vec![pane(0., 0., 1000., 700.)]);
+    e.set_occluders(&[pane(0., 0., 1000., 700.)]);
     let a = plan(&e, &s, rect(50., 90., 100., 80.));
     assert_eq!(a.outcome, RevealOutcome::Blocked);
     assert_eq!(a.remaining_clip_px, ViewSize::new(100., 80.));
@@ -294,7 +294,7 @@ fn reveal_prefers_an_unscaled_clear_strip_and_reports_partial_or_total_clip() {
 fn combined_pinch_keeps_one_owner_and_updates_the_camera_once() {
     let mut s = GraphStore::new(Graph::<()>::new());
     let mut e = CanvasEngine::default();
-    e.set_occluders(vec![pane(700., 0., 300., 700.)]);
+    e.set_occluders(&[pane(700., 0., 300., 700.)]);
     let ctx = InputContext::default();
     let clear = ViewPoint::new(100., 100.);
     let covered = ViewPoint::new(800., 100.);
@@ -566,7 +566,11 @@ fn adornments_and_summary_brackets_use_the_painted_frame() {
         }
     );
     assert_eq!(adornment.bounds, Some(bounds));
-    let path = &frame.edge_plan.summary_brackets[0].path;
+    let path = &frame
+        .edge_plan
+        .bracket_path(&frame.edge_plan.summary_brackets[0])
+        .unwrap()
+        .to_owned();
     let flat = flatten_edge_path(path, EdgeFlattenOptions::default()).unwrap();
     assert!(flat.segments.iter().any(|segment| {
         let pos = frame

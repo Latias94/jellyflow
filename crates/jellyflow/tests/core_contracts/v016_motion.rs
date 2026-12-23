@@ -127,7 +127,16 @@ fn hover_is_paint_only_interruptible_and_finitely_idle() {
     );
     let t = tick(&mut e, &mut s, 0.02);
     assert!(t.redraw);
-    assert_eq!(t.viewport_settle, ViewportSettleAction::None);
+    assert_eq!(
+        t.events
+            .iter()
+            .find_map(|event| if let CanvasEvent::ViewportSettled(value) = event {
+                Some(*value)
+            } else {
+                None
+            }),
+        None
+    );
     let f = frame(&mut e, &s);
     let item = f.foreground_nodes.iter().find(|n| n.id == a).unwrap();
     assert!(item.accepts_canonical_measurement());
@@ -239,15 +248,22 @@ fn wheel_accumulates_for_both_curves_and_wakes_reject_stale_timers() {
         assert!(new.generation > old.generation);
         assert_eq!(
             e.on_viewport_settle_timer_elapsed_for(old.generation)
-                .viewport_settle,
-            ViewportSettleAction::None
+                .events
+                .iter()
+                .find_map(|event| if let CanvasEvent::ViewportSettled(value) = event {
+                    Some(*value)
+                } else {
+                    None
+                }),
+            None
         );
         assert_eq!(e.pending_viewport_settle_wake(), Some(new));
-        assert!(matches!(
+        assert!(
             e.on_viewport_settle_timer_elapsed_for(new.generation)
-                .viewport_settle,
-            ViewportSettleAction::Settled(_)
-        ));
+                .events
+                .iter()
+                .any(|event| matches!(event, CanvasEvent::ViewportSettled(_)))
+        );
         let mut p = pointer(300.0, 300.0);
         p.button = PointerButton::Middle;
         let before = e.viewport();
@@ -344,7 +360,7 @@ fn centered_container_reverses_at_the_displayed_rect() {
                 assert!(edge.proxied);
                 assert_eq!(edge.effective_source, container);
                 assert!(matches!(edge.path, EdgePathRef::Dynamic(_)));
-                let path = edge.path.path(e.view()).unwrap();
+                let path = f.edge_plan.path(edge, e.view()).unwrap();
                 assert_eq!(
                     path.commands[0],
                     PathCommand::MoveTo(point(r.right(), r.top() + r.size.height * 0.5))
@@ -430,7 +446,7 @@ fn final_sample_handoff_and_second_drag_preserve_the_document_baseline() {
         &mut s,
         CanvasInput::PointerUp(pointer(240.0, 250.0)),
         InputContext::default(),
-        |store, request| {
+        |store, _, request| {
             let mut batch = request.default_batch;
             batch.changes = vec![GraphChange::MoveNodes(vec![(a, end)])];
             DropCommitOutcome::from_apply(store.apply_change_batch(&batch), true)
@@ -611,13 +627,13 @@ fn bounded_channels_snap_excess_and_occlusion_reverses_hover() {
     assert_eq!(n.hover_progress, 0.0);
     assert_eq!(n.hover_handle_progress, 1.0);
     tick(&mut e, &mut s, 0.02);
-    e.set_occluders(vec![ViewRect::new(
+    e.set_occluders(&[ViewRect::new(
         ViewPoint::new(100.0, 100.0),
         ViewSize::new(100.0, 60.0),
     )]);
     assert!(e.needs_visual_frame());
     drain(&mut e, &mut s);
-    e.set_occluders(vec![]);
+    e.set_occluders(&[]);
     motion.optical.hover_tau_secs = 0.0;
     e.set_motion_profile(motion);
     send(&mut e, &mut s, hover);
@@ -664,7 +680,11 @@ fn edge_hover_and_edge_only_deletion_have_no_physical_motion() {
     let initial = frame(&mut engine, &store);
     let edge = &initial.edge_plan.resting_edges[0];
     let id = edge.authored_edge().unwrap();
-    let path = edge.path.path(engine.view()).unwrap().clone();
+    let path = initial
+        .edge_plan
+        .path(edge, engine.view())
+        .unwrap()
+        .to_owned();
     let p = path.label.point;
     send(
         &mut engine,
@@ -679,7 +699,7 @@ fn edge_hover_and_edge_only_deletion_have_no_physical_motion() {
     engine.command(&mut store, vec![GraphChange::Disconnect(id)]);
     let f = frame(&mut engine, &store);
     assert!(f.exiting_nodes.is_empty());
-    assert_eq!(f.exiting_edges[0].path, path);
+    assert_eq!(*f.exiting_edges[0].path, path);
     assert_eq!(f.exiting_edges[0].view_edge, ViewEdgeId::Authored(id));
     assert!(engine.needs_visual_frame() && !engine.needs_tick());
     drain(&mut engine, &mut store);
@@ -704,12 +724,26 @@ fn resize_settlement_replaces_wheel_deadlines_and_coalesces_with_flights() {
     assert!(resize.generation < wheel.generation && wheel.generation < final_wake.generation);
     assert_eq!(
         e.on_viewport_settle_timer_elapsed_for(wheel.generation)
-            .viewport_settle,
-        ViewportSettleAction::None
+            .events
+            .iter()
+            .find_map(|event| if let CanvasEvent::ViewportSettled(value) = event {
+                Some(*value)
+            } else {
+                None
+            }),
+        None
     );
-    let ViewportSettleAction::Settled(done) = e
+    let Some(done) = e
         .on_viewport_settle_timer_elapsed_for(final_wake.generation)
-        .viewport_settle
+        .events
+        .iter()
+        .find_map(|event| {
+            if let CanvasEvent::ViewportSettled(value) = event {
+                Some(*value)
+            } else {
+                None
+            }
+        })
     else {
         panic!("resize did not settle")
     };
@@ -722,7 +756,13 @@ fn resize_settlement_replaces_wheel_deadlines_and_coalesces_with_flights() {
     assert!(e.needs_tick() && e.pending_viewport_settle_wake().is_none());
     let mut settlements = Vec::new();
     for _ in 0..24 {
-        if let ViewportSettleAction::Settled(value) = tick(&mut e, &mut s, 0.02).viewport_settle {
+        if let Some(value) = tick(&mut e, &mut s, 0.02).events.iter().find_map(|event| {
+            if let CanvasEvent::ViewportSettled(value) = event {
+                Some(*value)
+            } else {
+                None
+            }
+        }) {
             settlements.push(value);
         }
     }
@@ -736,11 +776,17 @@ fn resize_settlement_replaces_wheel_deadlines_and_coalesces_with_flights() {
     assert_eq!(wake.delay_secs, 0.0);
     let immediate = e.on_viewport_settle_timer_elapsed_for(wake.generation);
     assert!(
-        matches!(immediate.viewport_settle, ViewportSettleAction::Settled(v) if v.viewport_size == wide)
+        matches!(immediate.events.iter().find_map(|event|if let CanvasEvent::ViewportSettled(value)=event{Some(*value)}else{None}), Some(v) if v.viewport_size == wide)
     );
     assert_eq!(
-        tick(&mut e, &mut s, 0.01).viewport_settle,
-        ViewportSettleAction::None
+        tick(&mut e, &mut s, 0.01).events.iter().find_map(|event| {
+            if let CanvasEvent::ViewportSettled(value) = event {
+                Some(*value)
+            } else {
+                None
+            }
+        }),
+        None
     );
 }
 
@@ -796,7 +842,7 @@ fn instant_preset_allows_camera_override_and_snap_effects_are_delivered_once() {
             }
         };
         assert!(
-            matches!(effects.viewport_settle, ViewportSettleAction::Settled(v) if v.viewport.zoom == 1.5)
+            matches!(effects.events.iter().find_map(|event|if let CanvasEvent::ViewportSettled(value)=event{Some(*value)}else{None}), Some(v) if v.viewport.zoom == 1.5)
         );
         assert_eq!(
             effects
@@ -895,26 +941,54 @@ fn immediate_fit_can_be_delivered_without_an_input_and_only_once() {
     assert_eq!(wake.delay_secs, 0.);
     assert!(!e.is_viewport_moving() && !e.needs_tick());
     let hover = send(&mut e, &mut s, CanvasInput::PointerMove(pointer(40., 50.)));
-    assert_eq!(hover.viewport_settle, ViewportSettleAction::None);
+    assert_eq!(
+        hover
+            .events
+            .iter()
+            .find_map(|event| if let CanvasEvent::ViewportSettled(value) = event {
+                Some(*value)
+            } else {
+                None
+            }),
+        None
+    );
     // Optical work may tick before the host checks the wake.
     assert_eq!(
-        tick(&mut e, &mut s, 0.01).viewport_settle,
-        ViewportSettleAction::None
+        tick(&mut e, &mut s, 0.01).events.iter().find_map(|event| {
+            if let CanvasEvent::ViewportSettled(value) = event {
+                Some(*value)
+            } else {
+                None
+            }
+        }),
+        None
     );
     assert_eq!(e.pending_viewport_settle_wake(), Some(wake));
     let result = e.on_viewport_settle_timer_elapsed_for(wake.generation);
     assert!(
-        matches!(result.viewport_settle,ViewportSettleAction::Settled(s) if s.viewport == e.viewport() && s.viewport_size == SIZE)
+        matches!(result.events.iter().find_map(|event|if let CanvasEvent::ViewportSettled(value)=event{Some(*value)}else{None}),Some(s) if s.viewport == e.viewport() && s.viewport_size == SIZE)
     );
     assert_eq!(e.pending_viewport_settle_wake(), None);
     assert_eq!(
         e.on_viewport_settle_timer_elapsed_for(wake.generation)
-            .viewport_settle,
-        ViewportSettleAction::None
+            .events
+            .iter()
+            .find_map(|event| if let CanvasEvent::ViewportSettled(value) = event {
+                Some(*value)
+            } else {
+                None
+            }),
+        None
     );
     assert_eq!(
-        tick(&mut e, &mut s, 0.01).viewport_settle,
-        ViewportSettleAction::None
+        tick(&mut e, &mut s, 0.01).events.iter().find_map(|event| {
+            if let CanvasEvent::ViewportSettled(value) = event {
+                Some(*value)
+            } else {
+                None
+            }
+        }),
+        None
     );
 }
 
@@ -934,8 +1008,14 @@ fn resize_debounce_is_idle_and_motion_channels_are_independent() {
     assert_eq!(presentation.viewport_motion_kind, ViewportMotionKind::Idle);
     let settled = e.on_viewport_settle_timer_elapsed_for(wake.generation);
     assert_eq!(
-        settled.viewport_settle,
-        ViewportSettleAction::Settled(ViewportSettled::new(
+        settled.events.iter().find_map(
+            |event| if let CanvasEvent::ViewportSettled(value) = event {
+                Some(*value)
+            } else {
+                None
+            }
+        ),
+        Some(ViewportSettled::new(
             e.viewport(),
             ViewSize::new(910., 610.),
             e.lod()

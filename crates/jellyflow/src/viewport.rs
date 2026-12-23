@@ -848,6 +848,14 @@ impl Default for ViewportTransform {
 }
 
 impl ViewportTransform {
+    pub fn to_affine_2d(self) -> [f32; 6] {
+        let z = self.zoom;
+        [z, 0., 0., z, z * self.pan.x, z * self.pan.y]
+    }
+    pub fn to_inverse_affine_2d(self) -> [f32; 6] {
+        let z = self.zoom.recip();
+        [z, 0., 0., z, -self.pan.x, -self.pan.y]
+    }
     #[must_use]
     pub fn new(pan: CanvasPoint, zoom: f32) -> Option<Self> {
         let transform = Self { pan, zoom };

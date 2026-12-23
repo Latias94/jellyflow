@@ -65,7 +65,7 @@ impl CanvasController {
         self.track_pointer(sample, view);
         CanvasEffects {
             events,
-            cursor: self.cursor_hint(),
+            cursor: Some(self.cursor_hint()),
             redraw: true,
             ..CanvasEffects::default()
         }
@@ -132,7 +132,7 @@ impl CanvasController {
         self.track_pointer(sample, view);
         CanvasEffects {
             events,
-            cursor: self.cursor_hint(),
+            cursor: Some(self.cursor_hint()),
             redraw: true,
             ..CanvasEffects::default()
         }

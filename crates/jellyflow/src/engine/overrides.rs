@@ -4,6 +4,30 @@ use crate::{AnimationSource, CanvasEffects, CanvasEvent, CanvasView, GraphSource
 type FoldUpdate = (NodeId, Option<bool>);
 
 impl CanvasEngine {
+    pub fn set_view_container_rect_overrides(
+        &mut self,
+        rects: impl IntoIterator<Item = (NodeId, crate::CanvasRect)>,
+    ) -> bool {
+        let changed = self.view.set_view_container_rect_overrides(rects);
+        if changed {
+            self.drop_probe_dirty = true;
+            self.invalidate_frame();
+        }
+        changed
+    }
+    pub fn auto_fit_projected_containers<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        padding: f32,
+    ) -> bool {
+        self.sync(source);
+        let changed = self.view.auto_fit_projected_containers(source, padding);
+        if changed {
+            self.drop_probe_dirty = true;
+            self.invalidate_frame();
+        }
+        changed
+    }
     /// Open branches above the requested depth and close every branch at or below it.
     /// Visible roots, including a hoisted focus root, have depth zero.
     pub fn set_view_collapsed_to_depth<S: GraphSource + ?Sized>(
@@ -230,6 +254,7 @@ impl CanvasEngine {
             }
         }
         self.finish_projection_with_animation(source, previous, animate);
+        self.refresh_emphasis(source);
         self.prune_transients(source);
         self.drop_probe_dirty = true;
         self.invalidate_frame();
@@ -298,6 +323,7 @@ impl CanvasEngine {
         if changed {
             self.prune_transients(source);
             self.finish_projection(source, Default::default());
+            self.refresh_emphasis(source);
             self.drop_probe_dirty = true;
             self.invalidate_frame();
         }

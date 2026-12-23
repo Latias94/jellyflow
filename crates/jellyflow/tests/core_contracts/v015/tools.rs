@@ -20,7 +20,7 @@ fn custom_strokes_sample_both_spaces_and_bypass_canvas_click_tracking() {
     engine.set_viewport(ViewportTransform::new(point(20.0, 30.0), 2.0).unwrap());
     assert_eq!(
         engine.set_tool_mode(ToolMode::Custom).cursor,
-        CursorHint::Crosshair
+        Some(CursorHint::Crosshair)
     );
     let doc = store.document_key();
     let revisions = store.revisions();
@@ -52,7 +52,7 @@ fn custom_strokes_sample_both_spaces_and_bypass_canvas_click_tracking() {
             let effects = send(&mut engine, &mut store, input);
             assert!(effects.consumed);
             assert_eq!(effects.capture, capture);
-            assert_eq!(effects.cursor, CursorHint::Crosshair);
+            assert_eq!(effects.cursor, Some(CursorHint::Crosshair));
             assert_eq!(
                 effects.events,
                 [CanvasEvent::CustomPointer(CustomPointerEvent::new(
@@ -214,7 +214,9 @@ fn native_press_owners_keep_custom_from_cancelling_an_active_camera_flight() {
         let overlay = OverlayId::new(3);
         match surface {
             "child" => context.over_interactive_child = true,
-            "occluder" => engine.set_occluders(vec![panel]),
+            "occluder" => {
+                engine.set_occluders(&[panel]);
+            }
             "overlay" => {
                 context.minimap_rect = Some(panel);
                 context.over_overlay = Some(overlay);
@@ -239,9 +241,9 @@ fn native_press_owners_keep_custom_from_cancelling_an_active_camera_flight() {
         assert!(engine.captured_button().is_none(), "{surface}");
         if surface == "editor" {
             assert_eq!(engine.editing_node(), Some(node));
-            assert_eq!(effects.cursor, CursorHint::Text);
+            assert_eq!(effects.cursor, Some(CursorHint::Text));
         } else if surface.contains("overlay") || surface == "occluder" {
-            assert_ne!(effects.cursor, CursorHint::Crosshair, "{surface}");
+            assert_ne!(effects.cursor, Some(CursorHint::Crosshair), "{surface}");
         }
     }
 }
@@ -265,7 +267,7 @@ fn custom_preserves_minimap_context_menu_and_both_pan_bindings() {
         .unwrap();
     let sample = pointer(p.x, p.y, 1.0);
     let down = send(&mut engine, &mut store, CanvasInput::PointerDown(sample));
-    assert_eq!(down.cursor, CursorHint::Grabbing);
+    assert_eq!(down.cursor, Some(CursorHint::Grabbing));
     assert!(custom_events(&down.events).is_empty());
     send(&mut engine, &mut store, CanvasInput::PointerUp(sample));
     let mut right = pointer(200.0, 250.0, 1.2);
@@ -289,7 +291,7 @@ fn custom_preserves_minimap_context_menu_and_both_pan_bindings() {
                 &mut store,
                 CanvasInput::Key(KeySample::new(LogicalKey::Space, ModifiersState::default())),
             );
-            assert_eq!(effects.cursor, CursorHint::Grab);
+            assert_eq!(effects.cursor, Some(CursorHint::Grab));
         }
         let mut down = pointer(200.0, 250.0, 2.0);
         down.button = button;
@@ -419,7 +421,7 @@ fn connect_handle_role_policy_avoids_branch_axes_and_keeps_free_cards_symmetric(
     // Free card keeps all 4 sides under AvoidBranchAxes.
     engine.select_node(&store, Some(free_card));
     let sides: Vec<_> = frame(&mut engine, &store)
-        .connect_handles
+        .connect_handles()
         .iter()
         .map(|h| h.side)
         .collect();
@@ -436,7 +438,7 @@ fn connect_handle_role_policy_avoids_branch_axes_and_keeps_free_cards_symmetric(
     // Bilateral mindmap root omits Left/Right growth axes, keeping Top/Bottom.
     engine.select_node(&store, Some(root));
     let root_sides: Vec<_> = frame(&mut engine, &store)
-        .connect_handles
+        .connect_handles()
         .iter()
         .map(|h| h.side)
         .collect();
@@ -449,7 +451,7 @@ fn connect_handle_role_policy_avoids_branch_axes_and_keeps_free_cards_symmetric(
     for child in [right_child, left_child] {
         engine.select_node(&store, Some(child));
         let child_sides: Vec<_> = frame(&mut engine, &store)
-            .connect_handles
+            .connect_handles()
             .iter()
             .map(|h| h.side)
             .collect();
@@ -463,9 +465,9 @@ fn connect_handle_role_policy_avoids_branch_axes_and_keeps_free_cards_symmetric(
     profile.connection.node_connect_handle_role_policy = NodeConnectHandleRolePolicy::FreeNodesOnly;
     engine.set_profile(profile);
     engine.select_node(&store, Some(right_child));
-    assert!(frame(&mut engine, &store).connect_handles.is_empty());
+    assert!(frame(&mut engine, &store).connect_handles().is_empty());
     engine.select_node(&store, Some(free_card));
-    assert_eq!(frame(&mut engine, &store).connect_handles.len(), 4);
+    assert_eq!(frame(&mut engine, &store).connect_handles().len(), 4);
 }
 
 #[test]
@@ -485,9 +487,9 @@ fn connect_handle_visibility_modes_support_selected_only_and_nearest_side_proxim
         &mut store,
         CanvasInput::PointerMove(pointer(510.0, 230.0, 1.0)),
     );
-    assert!(frame(&mut engine, &store).connect_handles.is_empty());
+    assert!(frame(&mut engine, &store).connect_handles().is_empty());
     engine.select_node(&store, Some(card_a));
-    assert_eq!(frame(&mut engine, &store).connect_handles.len(), 4);
+    assert_eq!(frame(&mut engine, &store).connect_handles().len(), 4);
 
     // NearestSideOnHover illuminates only the single closest eligible side and updates on move.
     profile.connection.node_connect_handle_visibility =
@@ -496,7 +498,7 @@ fn connect_handle_visibility_modes_support_selected_only_and_nearest_side_proxim
     send(&mut engine, &mut store, CanvasInput::PointerLeave);
     engine.select_node(&store, Some(card_a));
     // No pointer over the canvas -> zero visual noise.
-    assert!(frame(&mut engine, &store).connect_handles.is_empty());
+    assert!(frame(&mut engine, &store).connect_handles().is_empty());
 
     // Hover near top edge of card_a (200..300, 200..260).
     let near_top = send(
@@ -505,7 +507,8 @@ fn connect_handle_visibility_modes_support_selected_only_and_nearest_side_proxim
         CanvasInput::PointerMove(pointer(250.0, 204.0, 2.0)),
     );
     assert!(near_top.redraw);
-    let handles = frame(&mut engine, &store).connect_handles;
+    let presented = frame(&mut engine, &store);
+    let handles = presented.connect_handles();
     assert_eq!(handles.len(), 1);
     assert_eq!(handles[0].node, card_a);
     assert_eq!(handles[0].side, HandlePosition::Top);
@@ -517,7 +520,8 @@ fn connect_handle_visibility_modes_support_selected_only_and_nearest_side_proxim
         CanvasInput::PointerMove(pointer(296.0, 230.0, 2.1)),
     );
     assert!(near_right.redraw);
-    let handles = frame(&mut engine, &store).connect_handles;
+    let presented = frame(&mut engine, &store);
+    let handles = presented.connect_handles();
     assert_eq!(handles.len(), 1);
     assert_eq!(handles[0].side, HandlePosition::Right);
 
@@ -527,7 +531,7 @@ fn connect_handle_visibility_modes_support_selected_only_and_nearest_side_proxim
         &mut store,
         CanvasInput::PointerMove(pointer(10.0, 10.0, 2.2)),
     );
-    assert!(frame(&mut engine, &store).connect_handles.is_empty());
+    assert!(frame(&mut engine, &store).connect_handles().is_empty());
 }
 
 #[test]
@@ -552,17 +556,17 @@ fn mixed_branch_axes_reserve_the_incoming_axis_and_the_child_growth_side() {
         let mut engine = CanvasEngine::new(profile);
         engine.select_node(&store, Some(vertical));
         let plan = frame(&mut engine, &store);
-        let [top] = plan.connect_handles.as_slice() else {
+        let [top] = plan.connect_handles() else {
             panic!(
                 "expected only the unoccupied top side: {:?}",
-                plan.connect_handles
+                plan.connect_handles()
             );
         };
         assert_eq!(top.side, HandlePosition::Top);
         engine.select_node(&store, Some(leaf));
         let plan = frame(&mut engine, &store);
         let sides = plan
-            .connect_handles
+            .connect_handles()
             .iter()
             .map(|handle| handle.side)
             .collect::<Vec<_>>();
@@ -590,12 +594,12 @@ fn pointer_leave_and_hidden_hover_owner_clear_selected_proximity_handles() {
         engine.presentation(&store).hovered_target,
         HitTarget::Background
     );
-    assert_eq!(frame(&mut engine, &store).connect_handles.len(), 1);
+    assert_eq!(frame(&mut engine, &store).connect_handles().len(), 1);
     let leave = send(&mut engine, &mut store, CanvasInput::PointerLeave);
     assert!(leave.redraw);
     assert!(leave.events.is_empty());
     assert!(engine.presentation(&store).pointer_view_pos.is_none());
-    assert!(frame(&mut engine, &store).connect_handles.is_empty());
+    assert!(frame(&mut engine, &store).connect_handles().is_empty());
 
     send(
         &mut engine,
@@ -607,7 +611,7 @@ fn pointer_leave_and_hidden_hover_owner_clear_selected_proximity_handles() {
     let pruned = engine.presentation(&store);
     assert!(pruned.hovered_node.is_none());
     assert!(pruned.pointer_view_pos.is_none());
-    assert!(frame(&mut engine, &store).connect_handles.is_empty());
+    assert!(frame(&mut engine, &store).connect_handles().is_empty());
 }
 
 #[test]
@@ -677,7 +681,7 @@ fn backdrop_hover_moves_the_selected_handle_and_preserves_native_hits() {
     let leave = send(&mut engine, &mut store, CanvasInput::PointerLeave);
     assert!(leave.redraw);
     assert!(engine.presentation(&store).pointer_view_pos.is_none());
-    assert!(frame(&mut engine, &store).connect_handles.is_empty());
+    assert!(frame(&mut engine, &store).connect_handles().is_empty());
 
     send(
         &mut engine,
@@ -689,5 +693,5 @@ fn backdrop_hover_moves_the_selected_handle_and_preserves_native_hits() {
     let pruned = engine.presentation(&store);
     assert_eq!(pruned.hovered_node, Some(backdrop));
     assert!(pruned.pointer_view_pos.is_none());
-    assert!(frame(&mut engine, &store).connect_handles.is_empty());
+    assert!(frame(&mut engine, &store).connect_handles().is_empty());
 }

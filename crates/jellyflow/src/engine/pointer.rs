@@ -246,18 +246,20 @@ impl CanvasEngine {
                 doc: stamp.key,
                 last_view: sample.view_pos,
                 last_canvas: canvas_pos,
+                pressure: sample.pressure,
                 modifiers: sample.modifiers,
             });
             let mut effects = CanvasEffects::default();
-            effects
-                .events
-                .push(CanvasEvent::CustomPointer(CustomPointerEvent::new(
+            effects.events.push(CanvasEvent::CustomPointer(
+                CustomPointerEvent::new(
                     CustomPointerPhase::Down,
                     stamp.key,
                     sample.view_pos,
                     canvas_pos,
                     sample.modifiers,
-                )));
+                )
+                .with_pressure(sample.pressure),
+            ));
             effects
         } else if primary
             && tool == ToolMode::Select
@@ -403,6 +405,14 @@ impl CanvasEngine {
                 });
                 CanvasEffects::default()
             }
+            HitTarget::SummaryBracket(_) if !connect_tool && !connection_active => {
+                self.pointer = Some(HeldPointer::Click {
+                    part,
+                    start: sample.view_pos,
+                    mode: selection,
+                });
+                CanvasEffects::default()
+            }
             HitTarget::Edge(_) | HitTarget::Background
                 if !connect_tool
                     && !connection_active
@@ -440,7 +450,7 @@ impl CanvasEngine {
             && !self.controller.is_connecting()
             && (self.controller.is_pointer_captured() || self.pointer.is_some());
         match hit {
-            HitTarget::Background | HitTarget::Edge(_) if track => {
+            HitTarget::SummaryBracket(_) | HitTarget::Background | HitTarget::Edge(_) if track => {
                 let threshold = if matches!(part, CanvasPart::EdgeLabel { .. }) {
                     profile.gestures.node_drag_threshold_px
                 } else {
@@ -528,6 +538,7 @@ impl CanvasEngine {
         target: &T,
         sample: PointerSample,
         ctx: InputContext,
+        events: &mut Vec<CanvasEvent>,
     ) -> CanvasEffects {
         if !sample.view_pos.is_finite()
             || self.tool_mode() == ToolMode::Passthrough
@@ -545,21 +556,23 @@ impl CanvasEngine {
                 doc,
                 last_view: sample.view_pos,
                 last_canvas: canvas_pos,
+                pressure: sample.pressure,
                 modifiers: sample.modifiers,
             });
-            let mut effects = CanvasEffects {
+            let effects = CanvasEffects {
                 consumed: true,
-                ..CanvasEffects::default()
+                ..Default::default()
             };
-            effects
-                .events
-                .push(CanvasEvent::CustomPointer(CustomPointerEvent::new(
+            events.push(CanvasEvent::CustomPointer(
+                CustomPointerEvent::new(
                     CustomPointerPhase::Move,
                     doc,
                     sample.view_pos,
                     canvas_pos,
                     sample.modifiers,
-                )));
+                )
+                .with_pressure(sample.pressure),
+            ));
             return effects;
         }
         self.clicks.moved(sample);
@@ -617,7 +630,7 @@ impl CanvasEngine {
         }
         let layout = self.gesture_layout_geometry(target);
         let validator = |from, to, kind| target.validate_custom_connection(from, to, kind);
-        let mut effects = self.controller.on_pointer_move(
+        let mut effects = self.controller.advance_pointer(
             target,
             &mut self.view,
             sample,
@@ -628,6 +641,8 @@ impl CanvasEngine {
                 plan: self.hit_plan.as_ref(),
                 layout: layout.as_ref(),
             },
+            false,
+            events,
         );
         effects.consumed = true;
         effects
@@ -660,15 +675,16 @@ impl CanvasEngine {
                 redraw: true,
                 ..CanvasEffects::default()
             };
-            effects
-                .events
-                .push(CanvasEvent::CustomPointer(CustomPointerEvent::new(
+            effects.events.push(CanvasEvent::CustomPointer(
+                CustomPointerEvent::new(
                     CustomPointerPhase::Up,
                     doc,
                     sample.view_pos,
                     canvas_pos,
                     sample.modifiers,
-                )));
+                )
+                .with_pressure(sample.pressure),
+            ));
             return effects;
         }
         self.clicks.moved(sample);
@@ -724,7 +740,7 @@ impl CanvasEngine {
                 can_reparent,
                 mode,
             } => {
-                let mut effects = self.controller.on_hover(
+                let effects = self.controller.on_hover(
                     target,
                     &self.view,
                     part,
@@ -753,12 +769,13 @@ impl CanvasEngine {
                             .last()
                             .and_then(|&id| target.node(id))
                             .map_or(0, |n| n.sibling_order.saturating_add(10));
-                        effects.batch = ChangeBatch::new(vec![GraphChange::ReparentBranch {
-                            node: child,
-                            parent: Some(parent),
-                            sibling_order: order,
-                            side: Some(crate::BranchSide::Auto),
-                        }]);
+                        self.controller.output.batch =
+                            ChangeBatch::new(vec![GraphChange::ReparentBranch {
+                                node: child,
+                                parent: Some(parent),
+                                sibling_order: order,
+                                side: Some(crate::BranchSide::Auto),
+                            }]);
                     }
                 }
                 (effects, false)
@@ -781,6 +798,15 @@ impl CanvasEngine {
             None
         };
         if let (Some((_, _, double)), HeldPointer::Click { mode, .. }) = (click, pointer) {
+            if let HitTarget::SummaryBracket(id) = hit
+                && self.view.is_node_effectively_visible(id)
+                && target
+                    .node(id)
+                    .is_some_and(|n| target.policy().node_selectable(&n))
+            {
+                self.view.selection.select_node(id, mode);
+                effects.consumed = true;
+            }
             if let HitTarget::OffscreenIndicator(representative) = hit
                 && let Some(item) = self.hit_plan.as_ref().and_then(|plan| {
                     plan.offscreen_indicators()
@@ -788,14 +814,19 @@ impl CanvasEngine {
                         .find(|item| item.representative == representative)
                 })
             {
-                effects.events.push(CanvasEvent::OffscreenIndicatorClicked {
-                    representative,
-                    count: item.count,
-                    includes_selected: item.includes_selected,
-                });
-                let options =
-                    crate::FocusOptions::default().with_transition(self.effective_motion().camera);
-                effects.merge(self.focus_node_with(target, representative, options));
+                let policy = self.profile().interaction.offscreen_indicator_click_policy;
+                if policy != crate::OffscreenIndicatorClickPolicy::Focus {
+                    effects.events.push(CanvasEvent::OffscreenIndicatorClicked {
+                        representative,
+                        count: item.count,
+                        includes_selected: item.includes_selected,
+                    });
+                }
+                if policy != crate::OffscreenIndicatorClickPolicy::EmitEvent {
+                    let options = crate::FocusOptions::default()
+                        .with_transition(self.effective_motion().camera);
+                    effects.merge(self.focus_node_with_inner(target, representative, options));
+                }
             }
             if let HitTarget::Edge(edge) = hit {
                 effects = self.select_edge(target, edge, sample, mode);
@@ -927,7 +958,7 @@ impl CanvasEngine {
     }
 
     fn double_click<S: GraphSource + ?Sized>(
-        &self,
+        &mut self,
         source: &S,
         hit: HitTarget,
         view_pos: ViewPoint,
@@ -953,11 +984,12 @@ impl CanvasEngine {
                     && source.policy().edge_bendable(&facts)
                     && facts.route.center().is_some()
                 {
-                    effects.batch = ChangeBatch::new(vec![GraphChange::SetEdgeRoute {
-                        edge,
-                        route: facts.route.with_center(None),
-                        waypoints: None,
-                    }]);
+                    self.controller.output.batch =
+                        ChangeBatch::new(vec![GraphChange::SetEdgeRoute {
+                            edge,
+                            route: facts.route.with_center(None),
+                            waypoints: None,
+                        }]);
                 }
             }
             _ => {}

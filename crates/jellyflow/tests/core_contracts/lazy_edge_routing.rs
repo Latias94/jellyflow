@@ -83,8 +83,12 @@ fn cold_frame_and_panning_match_every_eager_path() {
         {
             let id = item.authored_edge().unwrap();
             assert_eq!(
-                item.path.path(engine.view()).unwrap(),
-                &eager.edge_route(id).unwrap().path
+                frame
+                    .edge_plan
+                    .path(item, engine.view())
+                    .unwrap()
+                    .to_owned(),
+                eager.edge_route(id).unwrap().path
             );
             painted.push(id);
         }
@@ -155,8 +159,8 @@ fn check_crossing(graph: &Graph, id: EdgeId, point: CanvasPoint) {
     let item = &frame.edge_plan.resting_edges[0];
     assert_eq!(item.authored_edge(), Some(id));
     assert_eq!(
-        item.path.path(engine.view()),
-        Some(&hit.edge_route(id).unwrap().path)
+        frame.edge_plan.path(item, engine.view()),
+        Some((&hit.edge_route(id).unwrap().path).into())
     );
     assert_eq!(
         frame.hit_plan.pick(engine.view(), graph, screen),

@@ -142,7 +142,7 @@ fn click_to_connect_works_across_arbitrarily_distant_ports() {
         CanvasInput::PointerUp,
         (200.0, 50.0),
     );
-    assert!(armed.apply_outcome.is_none());
+    assert!(armed.last_apply_outcome().cloned().is_none());
     assert_eq!(engine.captured_button(), None);
     assert_eq!(
         engine.presentation(&store).connection_preview.unwrap().from,
@@ -170,8 +170,11 @@ fn click_to_connect_works_across_arbitrarily_distant_ports() {
         CanvasInput::PointerDown,
         (640.0, 90.0),
     );
-    let Some(ApplyOutcome::Applied(receipt)) = committed.apply_outcome else {
-        panic!("wire not committed: {:?}", committed.apply_outcome);
+    let Some(ApplyOutcome::Applied(receipt)) = committed.last_apply_outcome().cloned() else {
+        panic!(
+            "wire not committed: {:?}",
+            committed.last_apply_outcome().cloned()
+        );
     };
     let edge = &store.graph().edges[&receipt.summary.added_edges[0]];
     assert_eq!(
@@ -258,7 +261,7 @@ fn selected_edge_knob_click_keeps_edge_and_drag_reconnects_or_disconnects() {
         select_edge(&mut engine, &store, edge);
         let target_knob = |plan: FramePlan| {
             let knob = plan
-                .reconnect_knobs
+                .reconnect_knobs()
                 .iter()
                 .find(|knob| knob.endpoint == EdgeEndpoint::Target)
                 .unwrap();
@@ -272,7 +275,7 @@ fn selected_edge_knob_click_keeps_edge_and_drag_reconnects_or_disconnects() {
         );
         let click = pointer(&mut engine, &mut store, CanvasInput::PointerUp, knob);
         assert_eq!(click.capture, PointerCaptureEffect::Release);
-        assert!(click.apply_outcome.is_none());
+        assert!(click.last_apply_outcome().cloned().is_none());
         assert!(click.redraw && engine.presentation(&store).connection_preview.is_none());
         assert!(engine.view().selection().edges.contains(&edge));
         assert_eq!(
@@ -292,7 +295,10 @@ fn selected_edge_knob_click_keeps_edge_and_drag_reconnects_or_disconnects() {
         assert_eq!(endpoint, ConnectionEndpoint::port(n2, other_port));
         assert!(decision.is_allowed());
         let drag = pointer(&mut engine, &mut store, CanvasInput::PointerUp, target);
-        assert!(matches!(drag.apply_outcome, Some(ApplyOutcome::Applied(_))));
+        assert!(matches!(
+            drag.last_apply_outcome().cloned(),
+            Some(ApplyOutcome::Applied(_))
+        ));
         assert_eq!(
             store.graph().edges[&edge].target_anchor,
             EdgeAnchor::Port(other_port)
@@ -309,7 +315,7 @@ fn selected_edge_knob_click_keeps_edge_and_drag_reconnects_or_disconnects() {
                 .iter()
                 .any(|event| matches!(event, CanvasEvent::WireDropped(_)))
         );
-        let Some(ApplyOutcome::Applied(receipt)) = drop.apply_outcome else {
+        let Some(ApplyOutcome::Applied(receipt)) = drop.last_apply_outcome().cloned() else {
             panic!("expected disconnect");
         };
         assert_eq!(receipt.delta.removed_edges, [edge]);
@@ -440,7 +446,7 @@ fn wave7_loose_source_reconnect_blueprint_zero_drag_click_and_auto_pan() {
     let mut engine = CanvasEngine::new(CanvasProfile::shader_graph());
     let source_knob = |plan: FramePlan| {
         let knob = plan
-            .reconnect_knobs
+            .reconnect_knobs()
             .iter()
             .find(|knob| knob.endpoint == EdgeEndpoint::Source)
             .unwrap();
@@ -495,7 +501,7 @@ fn wave7_loose_source_reconnect_blueprint_zero_drag_click_and_auto_pan() {
         CanvasInput::PointerUp,
         (240.0, 30.0),
     );
-    assert!(clicked.apply_outcome.is_none());
+    assert!(clicked.last_apply_outcome().cloned().is_none());
     assert!(
         !clicked
             .events

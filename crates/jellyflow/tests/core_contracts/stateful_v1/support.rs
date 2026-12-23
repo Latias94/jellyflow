@@ -126,7 +126,7 @@ pub(super) fn resize_handle_pos(
 ) -> ViewPoint {
     let plan = frame(engine, source, VIEWPORT);
     let item = plan
-        .resize_handles
+        .resize_handles()
         .iter()
         .find(|item| item.node == node && item.handle == handle)
         .expect("selected node has a resize handle");

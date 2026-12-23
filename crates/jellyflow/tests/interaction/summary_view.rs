@@ -146,7 +146,7 @@ fn underline_brace_uses_the_bottom_corner_and_culls_offscreen_paths() {
         graph.nodes.get_mut(&owner).unwrap().pos.y = y;
         view.sync_graph(&graph);
         let plan = view.build_edge_paint_plan_for_edges(&graph, &Default::default(), &[]);
-        let path = &plan.summary_brackets[0].path;
+        let path = plan.bracket_path(&plan.summary_brackets[0]).unwrap();
         assert_eq!(path.label.point, CanvasPoint::new(320., y + 37.));
         let controls: Vec<_> = path
             .commands
@@ -317,8 +317,19 @@ fn a_summary_above_its_sector_uses_the_facing_edge() {
     let plan = view.build_edge_paint_plan_for_edges(&graph, &Default::default(), &[]);
     let bracket = &plan.summary_brackets[0];
     assert_eq!(bracket.side, HandlePosition::Top);
-    assert_eq!(bracket.path.label.point, CanvasPoint::new(220., -160.));
-    assert!(bracket.path.conservative_bounds().unwrap().bottom() <= 0.);
+    assert_eq!(
+        plan.bracket_path(bracket).unwrap().label.point,
+        CanvasPoint::new(220., -160.)
+    );
+    assert!(
+        plan.bracket_path(bracket)
+            .unwrap()
+            .to_owned()
+            .conservative_bounds()
+            .unwrap()
+            .bottom()
+            <= 0.
+    );
 }
 
 #[test]

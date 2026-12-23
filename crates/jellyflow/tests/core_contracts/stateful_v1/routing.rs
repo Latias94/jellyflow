@@ -373,7 +373,7 @@ fn parallel_step_bend_handles_stay_on_the_editable_leg() {
         let layout = frame(&mut engine, &graph, VIEWPORT);
         for (edge, expected_x) in edges.into_iter().zip([271.0, 249.0]) {
             let item = layout
-                .bend_handles
+                .bend_handles()
                 .iter()
                 .find(|item| item.edge == edge)
                 .unwrap();

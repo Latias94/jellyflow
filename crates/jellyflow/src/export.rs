@@ -734,7 +734,7 @@ fn paint_edges<S: GraphSource + ?Sized>(
     }
     let selected_trunks;
     let trunks = if matches!(scope, ExportScope::Selection) {
-        selected_trunks = selection_trunks(view, &items);
+        selected_trunks = selection_trunks(view, &items, &plan);
         &selected_trunks
     } else {
         &plan.fork_trunks
@@ -774,7 +774,10 @@ fn paint_edges<S: GraphSource + ?Sized>(
         let key = format!("summary-{id}");
         paint_path(
             scene,
-            &bracket.path,
+            &plan
+                .bracket_path(bracket)
+                .expect("current bracket")
+                .to_owned(),
             None,
             scope,
             &knockouts,
@@ -784,7 +787,7 @@ fn paint_edges<S: GraphSource + ?Sized>(
         );
     }
     for (slot, edge) in items.iter().enumerate() {
-        let Some(path) = edge.path.path(view) else {
+        let Some(path) = plan.path(edge, view) else {
             continue;
         };
         let (attribute, id, key, flattened) = match edge.view_edge {
@@ -808,7 +811,7 @@ fn paint_edges<S: GraphSource + ?Sized>(
         };
         paint_path(
             scene,
-            path,
+            &path.to_owned(),
             flattened,
             scope,
             &knockouts,
@@ -955,7 +958,11 @@ impl ExportScope {
     }
 }
 
-fn selection_trunks(view: &CanvasView, edges: &[&EdgePaintItem]) -> Vec<ForkTrunkPaintItem> {
+fn selection_trunks(
+    view: &CanvasView,
+    edges: &[&EdgePaintItem],
+    plan: &crate::EdgePaintPlan,
+) -> Vec<ForkTrunkPaintItem> {
     let mut stems = FxHashSet::default();
     let mut spines = FxHashMap::default();
     let mut trunks = Vec::<ForkTrunkPaintItem>::new();
@@ -987,7 +994,7 @@ fn selection_trunks(view: &CanvasView, edges: &[&EdgePaintItem]) -> Vec<ForkTrun
             });
         }
         let Some(&PathCommand::MoveTo(leg)) =
-            edge.path.path(view).and_then(|path| path.commands.first())
+            plan.path(edge, view).and_then(|path| path.commands.first())
         else {
             continue;
         };

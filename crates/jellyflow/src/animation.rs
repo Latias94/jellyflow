@@ -637,6 +637,18 @@ impl LayoutAnimator {
             .map_or(canonical_size, Motion::size)
     }
 
+    pub(crate) fn positions(
+        &self,
+        excluded: Option<AnimationSource>,
+    ) -> impl Iterator<Item = (NodeId, CanvasPoint)> + '_ {
+        self.active
+            .iter()
+            .filter(move |(_, m)| Some(m.source) != excluded)
+            .map(|(&id, m)| (id, m.position()))
+    }
+    pub(crate) fn sizes(&self) -> impl Iterator<Item = (NodeId, CanvasSize)> + '_ {
+        self.active_sizes.iter().map(|(&id, m)| (id, m.size()))
+    }
     /// Projects active interpolated visual positions into a deterministic map for scene planning.
     #[must_use]
     pub fn visual_overrides(&self) -> BTreeMap<NodeId, CanvasPoint> {

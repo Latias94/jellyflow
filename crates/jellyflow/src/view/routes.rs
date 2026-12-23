@@ -172,6 +172,13 @@ impl FanOut {
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct FanScratch {
+    nodes: FxHashSet<NodeId>,
+    sides: FxHashMap<HandlePosition, Vec<(f32, ParallelAnchor, EdgeId)>>,
+    ratios: FxHashMap<EdgeId, (usize, f32)>,
+    changes: FxHashMap<EdgeId, [f32; 2]>,
+}
 impl CanvasView {
     /// Changes how centered side anchors share space with other logical peers.
     pub fn set_side_anchor_fan_out(&mut self, policy: crate::SideAnchorFanOutPolicy) -> bool {
@@ -195,14 +202,33 @@ impl CanvasView {
     // node once and only return endpoints whose cached ratio actually changed.
     fn fan_deltas(
         &self,
-        mut nodes: FxHashSet<NodeId>,
+        nodes: FxHashSet<NodeId>,
         dirty: impl IntoIterator<Item = EdgeId>,
         rect: impl Fn(NodeId) -> Option<CanvasRect>,
     ) -> FxHashMap<EdgeId, [f32; 2]> {
+        let mut scratch = FanScratch {
+            nodes,
+            ..Default::default()
+        };
+        self.fan_deltas_into(&mut scratch, dirty, rect);
+        scratch.changes
+    }
+    fn fan_deltas_into(
+        &self,
+        scratch: &mut FanScratch,
+        dirty: impl IntoIterator<Item = EdgeId>,
+        rect: impl Fn(NodeId) -> Option<CanvasRect>,
+    ) {
         use crate::SideAnchorFanOutPolicy::*;
-        let mut changes = FxHashMap::default();
+        let FanScratch {
+            nodes,
+            sides,
+            ratios,
+            changes,
+        } = scratch;
+        changes.clear();
         if self.fan_out.policy == Off && self.fan_out.ratios.is_empty() {
-            return changes;
+            return;
         }
         for edge in dirty {
             if let Some(fp) = self.edge_fingerprints.get(&edge) {
@@ -210,15 +236,17 @@ impl CanvasView {
                 nodes.extend(fp.effective_target);
             }
         }
-        for node in nodes {
+        for node in nodes.drain() {
             let Some(edges) = self.node_route_edges.get(&node) else {
                 continue;
             };
             let Some(bounds) = rect(node) else {
                 continue;
             };
-            let mut sides = FxHashMap::default();
-            let mut ratios = FxHashMap::default();
+            for entries in sides.values_mut() {
+                entries.clear()
+            }
+            ratios.clear();
             for &id in edges {
                 let Some(fp) = self.edge_fingerprints.get(&id) else {
                     continue;
@@ -302,7 +330,7 @@ impl CanvasView {
                 } else {
                     0.0
                 };
-                for (side, mut entries) in sides {
+                for (&side, entries) in sides.iter_mut() {
                     entries.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                     let steps = entries
                         .windows(2)
@@ -319,7 +347,7 @@ impl CanvasView {
                         .min((1.0 - 2.0 * inset) / steps as f32);
                     let mut rank = 0;
                     let mut prev = entries[0].1;
-                    for (_, peer, id) in entries {
+                    for &(_, peer, id) in entries.iter() {
                         rank += usize::from(prev != peer);
                         prev = peer;
                         ratios.get_mut(&id).unwrap().1 =
@@ -327,16 +355,29 @@ impl CanvasView {
                     }
                 }
             }
-            for (id, (index, ratio)) in ratios {
+            for (id, (index, ratio)) in ratios.drain() {
                 let old = self.fan_ratios(id);
                 if (old[index] - ratio).abs() > 1e-5 {
                     changes.entry(id).or_insert(old)[index] = ratio;
                 }
             }
         }
-        changes
     }
-
+    pub(crate) fn with_live_fan<R>(
+        &self,
+        active: &mut FxHashSet<EdgeId>,
+        presentation: &crate::InteractionPresentation,
+        f: impl FnOnce(&mut FxHashSet<EdgeId>, &FxHashMap<EdgeId, [f32; 2]>) -> R,
+    ) -> R {
+        self.fan_scratch.with(|scratch| {
+            scratch.nodes.clear();
+            self.fan_deltas_into(scratch, active.iter().copied(), |id| {
+                self.effective_node_rect(id, presentation)
+            });
+            active.extend(scratch.changes.keys().copied());
+            f(active, &scratch.changes)
+        })
+    }
     pub(crate) fn edge_fan_delta(
         &self,
         edge: EdgeId,
@@ -367,15 +408,22 @@ impl CanvasView {
         &self,
         nodes: impl Iterator<Item = NodeId>,
     ) -> FxHashSet<EdgeId> {
-        nodes
-            .flat_map(|id| {
-                self.node_route_edges
-                    .get(&id)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-            })
-            .collect()
+        let mut out = FxHashSet::default();
+        self.incident_route_ids_into(nodes, &mut out);
+        out
+    }
+    pub(crate) fn incident_route_ids_into(
+        &self,
+        nodes: impl Iterator<Item = NodeId>,
+        out: &mut FxHashSet<EdgeId>,
+    ) {
+        out.extend(nodes.flat_map(|id| {
+            self.node_route_edges
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .copied()
+        }));
     }
 
     /// Borrows an exact route if it has been resolved since the last invalidation.
@@ -390,6 +438,7 @@ impl CanvasView {
         self.routes
             .get(&edge)
             .filter(|_| !self.dirty_edges.pending.contains(&edge))
+            .map(AsRef::as_ref)
     }
 
     /// Resolves a single resting route, including edges outside the viewport.
@@ -460,6 +509,7 @@ impl CanvasView {
             |id| self.node_rect(source, id),
             |_| None,
             self.fan_ratios(edge.id),
+            None,
         )
     }
 
@@ -477,6 +527,7 @@ impl CanvasView {
             |id| self.node_rect(source, id),
             |_| None,
             self.fan_ratios(edge.id),
+            None,
         )
     }
 
@@ -493,6 +544,7 @@ impl CanvasView {
         rect_for_node: impl Fn(NodeId) -> Option<CanvasRect>,
         delta_for_node: impl Fn(NodeId) -> Option<CanvasPoint>,
         ratios: [f32; 2],
+        reusable: Option<CachedEdgeRoute>,
     ) -> Option<CachedEdgeRoute> {
         let (eff_src, eff_dst) = self.resolve_effective_edge_endpoints(edge)?;
         let proxied = eff_src != edge.source || eff_dst != edge.target;
@@ -611,7 +663,21 @@ impl CanvasView {
         };
 
         let mut prepared = None;
-        let (mut path, trunk_segment) = if let EdgeRoute::Polyline { border_radius } = route
+        let mut extra = Vec::new();
+        let recycled = reusable.and_then(|old| {
+            extra = old.label_anchors.extra;
+            extra.clear();
+            if !waypoints.is_empty() || lane.abs() > 1e-3 {
+                return None;
+            }
+            let path = super::live_path::refill_path(old.path, route, endpoints)?;
+            prepared = super::live_path::refill_query(&path, old.flattened)
+                .map(|flat| (flat, Default::default()));
+            Some(path)
+        });
+        let (mut path, trunk_segment) = if let Some(path) = recycled {
+            (path, None)
+        } else if let EdgeRoute::Polyline { border_radius } = route
             && border_radius > 0.0
         {
             let (path, flat, curves) =
@@ -713,9 +779,11 @@ impl CanvasView {
         {
             primary_anchor.point = center + delta;
         }
-        let label_anchors: Vec<_> = std::iter::once(primary_anchor)
-            .chain(edge.extra_labels.iter().map(|l| resolve(l.placement)))
-            .collect();
+        extra.extend(edge.extra_labels.iter().map(|l| resolve(l.placement)));
+        let label_anchors = super::LabelAnchors {
+            primary: primary_anchor,
+            extra,
+        };
         path.label.point = label_anchors[0].point;
         let mut bounds = flattened
             .conservative_bounds
@@ -734,7 +802,7 @@ impl CanvasView {
         }
 
         // Include displaced labels in broad-phase queries only. The segments stay unchanged.
-        for anchor in &label_anchors {
+        for anchor in label_anchors.iter() {
             if let Some(label) = CanvasRect::from_points(anchor.point, anchor.point)
                 .and_then(|rect| rect.expand(1.0))
             {
@@ -800,6 +868,7 @@ impl CanvasView {
             rect,
             translation,
             fan.unwrap_or_else(|| self.fan_ratios(edge.id)),
+            None,
         )
     }
 
@@ -968,6 +1037,7 @@ impl CanvasView {
         labels: CanvasRect,
         include_empty: bool,
         live: &super::LiveEdgeRoutes,
+        buffers: (Vec<EdgeId>, Vec<EdgeId>),
     ) -> (Vec<EdgeId>, Vec<EdgeId>) {
         self.index_dirty_edges();
         // Resolve unbounded entries before querying, since they have no cells yet.
@@ -976,8 +1046,9 @@ impl CanvasView {
         let ids = self
             .edge_index
             .query_rect_into_with_scratch(labels, &mut scratch);
-        let mut visible = Vec::new();
-        let mut extra = Vec::new();
+        let (mut visible, mut extra) = buffers;
+        visible.clear();
+        extra.clear();
         for &id in ids {
             if live.contains_key(&id) {
                 continue;
@@ -1002,7 +1073,7 @@ impl CanvasView {
             }
         }
         self.edge_scratch = scratch;
-        if !self.selection.edges.is_empty() {
+        if !self.selection.edges.is_empty() && !self.dirty_edges.bounds.is_empty() {
             let selected: Vec<_> = self
                 .selection
                 .edges
@@ -1123,7 +1194,7 @@ impl CanvasView {
                 .filter(|padded| padded.contains_rect(route.bounds))
                 .unwrap_or(route.bounds);
             self.edge_index.upsert(id, padded);
-            self.routes.insert(id, route);
+            self.routes.insert(id, route.into());
         } else {
             self.edge_index.remove(id);
         }

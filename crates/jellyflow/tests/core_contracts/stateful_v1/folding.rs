@@ -162,7 +162,7 @@ fn cyclic_external_branch_and_container_hierarchies_terminate() {
         DropIntent::Canvas { .. }
     ));
     let effects = release(&mut engine, &mut target, end);
-    let receipt = applied(effects.apply_outcome.unwrap());
+    let receipt = applied(effects.last_apply_outcome().cloned().unwrap());
     assert_eq!(receipt.delta.dirty_nodes, [a, b, c]);
     assert!(!receipt.delta.hierarchy_changed);
     let batch = target.last_batch.as_ref().unwrap();

@@ -248,7 +248,7 @@ fn bend_policy_revocation_during_move_or_before_release_discards_the_preview() {
         selection.edges.insert(edge);
         engine.set_selection(&store, selection);
         let plan = frame(&mut engine, &store);
-        let at = plan.bend_handles[0].screen_pos;
+        let at = plan.bend_handles()[0].screen_pos;
         let down = pointer(at.x, at.y, 1.0);
         let end = pointer(at.x, at.y - 42.0, 1.1);
         send(&mut engine, &mut store, CanvasInput::PointerDown(down));
@@ -262,7 +262,7 @@ fn bend_policy_revocation_during_move_or_before_release_discards_the_preview() {
         }
         let result = send(&mut engine, &mut store, CanvasInput::PointerUp(end));
         assert!(!matches!(
-            result.apply_outcome,
+            result.last_apply_outcome().cloned(),
             Some(ApplyOutcome::Applied(_))
         ));
         assert_eq!(store.graph(), &graph);
@@ -294,7 +294,7 @@ fn equal_setters_keep_pending_frames_and_disabling_space_pan_releases_the_latch(
     let space = CanvasInput::Key(KeySample::new(LogicalKey::Space, ModifiersState::default()));
     assert_eq!(
         send(&mut engine, &mut store, space).cursor,
-        CursorHint::Grab
+        Some(CursorHint::Grab)
     );
     let mut bindings = profile.bindings;
     bindings.space_left_pan = false;

@@ -65,7 +65,19 @@ impl CanvasController {
         validator: Option<ConnectionValidator<'_>>,
         hits: GestureHits<'_>,
     ) -> CanvasEffects {
-        self.advance_pointer(source, view, sample, policy, validator, hits, false)
+        let mut events = Vec::new();
+        let mut effects = self.advance_pointer(
+            source,
+            view,
+            sample,
+            policy,
+            validator,
+            hits,
+            false,
+            &mut events,
+        );
+        effects.events.extend(events);
+        effects
     }
 
     /// Re-evaluates the active gesture in place when keyboard modifiers change while the pointer
@@ -164,14 +176,14 @@ impl CanvasController {
         self.track_pointer(sample, view);
         CanvasEffects {
             redraw,
-            cursor: self.cursor_hint(),
+            cursor: Some(self.cursor_hint()),
             needs_tick: self.auto_pan_active(view, sample),
             ..CanvasEffects::default()
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn advance_pointer<S: GraphSource + ?Sized>(
+    pub(crate) fn advance_pointer<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         view: &mut CanvasView,
@@ -180,6 +192,7 @@ impl CanvasController {
         validator: Option<ConnectionValidator<'_>>,
         hits: GestureHits<'_>,
         releasing: bool,
+        events: &mut Vec<CanvasEvent>,
     ) -> CanvasEffects {
         let pos = sample.view_pos;
         let Some(canvas_pos) = pos.to_canvas_point(view.viewport) else {
@@ -212,7 +225,6 @@ impl CanvasController {
             InteractionMode::Marquee { .. } | InteractionMode::Lassoing { .. }
         )
         .then(|| view.selection.clone());
-        let mut events = Vec::new();
         match &mut self.mode {
             InteractionMode::Idle
             | InteractionMode::PendingClick { .. }
@@ -396,7 +408,6 @@ impl CanvasController {
         }
         self.track_pointer(sample, view);
         CanvasEffects {
-            events,
             redraw: true,
             needs_tick: self.auto_pan_active(view, sample),
             ..self.idle_output()
@@ -555,6 +566,7 @@ impl NodeDrag {
             primary_nodes.retain(|&id| !has_selected_ancestor(id));
         }
         let mut drag = Self {
+            snap_scratch: Default::default(),
             display_offsets: Default::default(),
             primary_nodes,
             has_locked_selection,
@@ -651,18 +663,22 @@ impl NodeDrag {
             settings.grid_snap = None;
             settings.alignment_snap_px = None;
         }
-        let snap_origins: Vec<_> = self
-            .origins
-            .iter()
-            .copied()
-            .filter(|(id, _)| !self.carried_followers.contains(id))
-            .collect();
+        let scratch = &mut self.snap_scratch;
+        scratch.origins.clear();
+        scratch.origins.extend(
+            self.origins
+                .iter()
+                .copied()
+                .filter(|(id, _)| !self.carried_followers.contains(id)),
+        );
+        scratch.guides = std::mem::take(&mut self.guides);
+        scratch.spacing = std::mem::take(&mut self.spacing);
         let (mut snapped, mut guides, mut spacing, mut locks) = snap_drag_delta_with_config(
             settings,
             source,
             view,
             sample.viewport_size,
-            &snap_origins,
+            scratch,
             raw,
             self.locks,
         );
@@ -778,8 +794,17 @@ impl NodeDrag {
             preview.intent = DropIntent::DetachBranch { pos: canvas_pos };
         }
         self.drop_preview = Some(preview);
+        if host_only
+            || !self
+                .origins
+                .iter()
+                .any(|(id, _)| source.node(*id).is_some_and(|n| n.expand_container))
+        {
+            self.fitted_containers.clear();
+            return;
+        }
         let mut proposed = BTreeMap::new();
-        if !host_only {
+        {
             if delta != CanvasPoint::default() {
                 proposed = translated_rects(source, view, &self.origins, delta);
             } else {

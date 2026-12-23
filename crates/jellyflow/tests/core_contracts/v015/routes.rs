@@ -120,15 +120,13 @@ fn live_route(
         .node_visual_overrides
         .extend(changes.iter().copied());
     let plan = view.build_edge_paint_plan_for_edges(store, &presentation, &[edge]);
-    plan.resting_edges
+    let item = plan
+        .resting_edges
         .iter()
         .chain(&plan.elevated_edges)
         .find(|item| item.authored_edge() == Some(edge))
-        .unwrap()
-        .path
-        .path(view)
-        .unwrap()
-        .clone()
+        .unwrap();
+    plan.path(item, view).unwrap().to_owned()
 }
 
 #[test]
@@ -248,7 +246,12 @@ fn derived_routes_do_not_double_offset_parallel_lanes_or_expose_bend_handles() {
     engine.set_selection(&store, selection);
     let mount = engine.begin_frame(&store, SIZE);
     let frame = engine.finish_frame(&store, mount, []);
-    assert!(frame.bend_handles.iter().all(|handle| handle.edge != edge));
+    assert!(
+        frame
+            .bend_handles()
+            .iter()
+            .all(|handle| handle.edge != edge)
+    );
 }
 
 #[test]
@@ -283,7 +286,10 @@ fn derived_routes_follow_only_uniform_dual_translation_and_resting_sync_prunes()
         .insert(source, CanvasSize::new(150.0, 60.0));
     let plan = view.build_edge_paint_plan_for_edges(&store, &resize, &[edge]);
     assert_ne!(
-        plan.resting_edges[0].path.path(&view).unwrap().label.point,
+        plan.path(&plan.resting_edges[0], &view)
+            .unwrap()
+            .label
+            .point,
         initial.label.point
     );
     store

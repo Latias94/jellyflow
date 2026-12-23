@@ -7,6 +7,8 @@ mod chrome;
 mod edge_paint;
 mod frame;
 mod hit;
+pub use frame::{NodeMeasurementRef, PortMeasurementRef, place_offscreen_indicators};
+pub(crate) use hit::HitGeometry;
 mod items;
 mod labels;
 mod lod;
@@ -18,11 +20,11 @@ use crate::{InteractionPresentation, ViewPoint, ViewRect, ViewSize};
 use chrome::{push_resize_handles, shows_resize_handles};
 use edge_paint::reconnecting_edge;
 
-pub(crate) use frame::minimap_panel;
 pub use frame::{
     FramePlan, FrameStats, MeasurementDelta, MountPlan, NodeMeasurement, PortMeasurement,
     resolve_minimap_panel_rect,
 };
+pub(crate) use frame::{Measurement, minimap_panel};
 pub use hit::{
     AdornmentPlacement, CanvasPart, FrameHits, HitDetail, HitPlan, HitTarget, HostPartId,
     NodeConnectHandleItem, OverlayId, clip_hit_rect,
@@ -30,14 +32,15 @@ pub use hit::{
 pub(crate) use hit::{connect_handles, nearest_connect_handle_side, project_rect};
 pub use items::{
     BendHandleItem, CanvasHitTarget, CanvasPaintLayer, EdgeLabelItem, EdgePaintItem, EdgePaintPlan,
-    EdgePathRef, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem, ForkTrunkPaintItem, NodeLayer,
-    NodeLayoutItem, ReconnectKnobItem, RenderLayoutPlan, ResizeHandleItem, SummaryBracketPaintItem,
+    EdgePathRef, EdgePathView, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem,
+    ForkTrunkPaintItem, NodeLayer, NodeLayoutItem, ReconnectKnobItem, RenderLayoutPlan,
+    ResizeHandleItem, SummaryBracketPaintItem,
 };
 pub use labels::{EdgeLabelCandidate, resolve_edge_label_rect, resolve_edge_label_rects};
 pub use lod::{NodeLod, RenderLayoutOptions, ZoomMeasurementPolicy};
 pub use minimap::{
     MiniMapNodeRect, MiniMapOptions, MiniMapPlacement, MiniMapProjection, MiniMapScene,
-    build_minimap_scene,
+    build_minimap_scene, build_minimap_scene_into,
 };
 
 /// Read interaction fields such as `hovered_part` directly from the frame's presentation.

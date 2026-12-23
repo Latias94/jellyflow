@@ -34,7 +34,7 @@ fn screen_chrome_anchors_use_visible_geometry_and_hide_during_gestures() {
         ))
     );
     assert_eq!(idle.hovered_edge_midpoint, Some((edge, midpoint)));
-    assert!(idle.edge_labels.is_empty());
+    assert!(idle.edge_labels().is_empty());
 
     start_drag(&mut engine, &mut store, ViewPoint::new(140.0, 120.0));
     drag_move(&mut engine, &mut store, ViewPoint::new(200.0, 120.0));

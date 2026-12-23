@@ -85,7 +85,7 @@ fn shift_all_eight_handles_preserve_anchor_and_commit_both_dimensions() {
         engine.select_node(&store, Some(id));
         let plan = frame(&mut engine, &store);
         let at = plan
-            .resize_handles
+            .resize_handles()
             .iter()
             .find(|i| i.handle == handle)
             .unwrap()
@@ -116,7 +116,7 @@ fn shift_all_eight_handles_preserve_anchor_and_commit_both_dimensions() {
         assert_eq!(preview.sizing, NodeSizing::fixed_size(rect.size));
         let effects = send(&mut engine, &mut store, CanvasInput::PointerUp(end));
         assert!(matches!(
-            effects.apply_outcome,
+            effects.last_apply_outcome().cloned(),
             Some(ApplyOutcome::Applied(_))
         ));
         assert_eq!(
@@ -169,7 +169,7 @@ fn shift_intersects_both_ranges_minima_and_all_extent_edges() {
             )],
         );
         let at = plan
-            .resize_handles
+            .resize_handles()
             .iter()
             .find(|i| i.handle == ResizeHandle::Right)
             .unwrap()
@@ -224,7 +224,7 @@ fn shift_group_uses_one_scale_for_every_member_and_handle() {
             )],
         );
         let at = plan
-            .group_resize_handles
+            .group_resize_handles()
             .iter()
             .find(|i| i.handle == handle)
             .unwrap()
@@ -310,7 +310,7 @@ fn spatial_cone_prefers_short_edge_gap_and_selectable_backdrop() {
         engine.select_node(&store, Some(a));
         frame(&mut engine, &store);
         let result = key(&mut engine, &mut store, LogicalKey::ArrowRight, false);
-        assert!(result.consumed && result.apply_outcome.is_none());
+        assert!(result.consumed && result.last_apply_outcome().cloned().is_none());
         assert_eq!(engine.view().selection().nodes.first(), Some(&container));
         assert!(
             engine.keyboard_focus_visible() && frame(&mut engine, &store).keyboard_focus_visible
@@ -397,8 +397,8 @@ fn indicators_use_inset_border_cluster_and_prioritize_selected() {
     engine.set_scene_settings(scene);
     assert_eq!(
         frame(&mut engine, &GraphStore::new(g.clone()))
-            .offscreen_indicators
-            .capacity(),
+            .offscreen_indicators()
+            .len(),
         0
     );
     let far = g.add_node(card(1500., 260.));
@@ -408,14 +408,12 @@ fn indicators_use_inset_border_cluster_and_prioritize_selected() {
     }
     let store = GraphStore::new(g);
     engine.set_scene_settings(SceneSettings::default());
-    assert_eq!(
-        frame(&mut engine, &store).offscreen_indicators.capacity(),
-        0
-    );
+    assert_eq!(frame(&mut engine, &store).offscreen_indicators().len(), 0);
     engine.set_safe_insets(ViewInsets::all(20.));
     engine.select_node(&store, Some(far));
     engine.set_scene_settings(scene);
-    let items = frame(&mut engine, &store).offscreen_indicators;
+    let presented = frame(&mut engine, &store);
+    let items = presented.offscreen_indicators();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].count, 2);
     assert_eq!(items[1].count, 3);
@@ -431,7 +429,8 @@ fn indicators_use_inset_border_cluster_and_prioritize_selected() {
             include_containers: false,
         };
         engine.set_scene_settings(scene);
-        let items = frame(&mut engine, &store).offscreen_indicators;
+        let presented = frame(&mut engine, &store);
+        let items = presented.offscreen_indicators();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].representative, far);
         assert_eq!(items[0].count, if selected_only { 1 } else { 2 });
@@ -488,7 +487,7 @@ fn shift_respects_secondary_minimum_extent_and_alt_bypass() {
         engine.select_node(&store, Some(id));
         let plan = frame(&mut engine, &store);
         let at = plan
-            .resize_handles
+            .resize_handles()
             .iter()
             .find(|i| i.handle == ResizeHandle::Right)
             .unwrap()
@@ -557,7 +556,7 @@ fn stationary_text_cursor_follows_selection_without_a_pointer_move() {
     let hover = CanvasInput::PointerMove(pointer(ViewPoint::new(165., 140.), 1.));
     assert_ne!(
         engine.dispatch(&mut store, hover, ctx).cursor,
-        CursorHint::Text
+        Some(CursorHint::Text)
     );
     for selection in [Some(a), None] {
         engine.select_node(&store, selection);
@@ -566,7 +565,10 @@ fn stationary_text_cursor_follows_selection_without_a_pointer_move() {
             &mut store,
             CanvasInput::ModifiersChanged(ModifiersState::default()),
         );
-        assert_eq!(changed.cursor == CursorHint::Text, selection.is_some());
+        assert_eq!(
+            changed.cursor == Some(CursorHint::Text),
+            selection.is_some()
+        );
     }
 }
 
@@ -593,7 +595,7 @@ fn horizontal_resize_preserves_untouched_sizing_and_fractional_height() {
                 )],
             );
             let at = plan
-                .resize_handles
+                .resize_handles()
                 .iter()
                 .find(|h| h.handle == handle)
                 .unwrap()
@@ -643,13 +645,13 @@ fn shift_small_cards_grow_from_current_size_in_single_and_group_resizes() {
         engine.set_selection(&store, selection);
         let plan = frame(&mut engine, &store);
         let at = if grouped {
-            plan.group_resize_handles
+            plan.group_resize_handles()
                 .iter()
                 .find(|h| h.handle == ResizeHandle::Right)
                 .unwrap()
                 .screen_pos
         } else {
-            plan.resize_handles
+            plan.resize_handles()
                 .iter()
                 .find(|h| h.handle == ResizeHandle::Right)
                 .unwrap()
@@ -687,7 +689,7 @@ fn shift_expands_only_a_growable_parent() {
         let mut engine = CanvasEngine::new(unsnapped());
         engine.select_node(&store, Some(id));
         let at = frame(&mut engine, &store)
-            .resize_handles
+            .resize_handles()
             .iter()
             .find(|h| h.handle == ResizeHandle::Right)
             .unwrap()
@@ -732,7 +734,7 @@ fn shift_group_intersects_fixed_member_and_hidden_follower_extents() {
         selection.nodes.extend([a, b, owner]);
         engine.set_selection(&store, selection);
         let at = frame(&mut engine, &store)
-            .group_resize_handles
+            .group_resize_handles()
             .iter()
             .find(|h| h.handle == ResizeHandle::Right)
             .unwrap()
@@ -780,7 +782,7 @@ fn dragging_a_settled_card_takes_over_a_selected_peers_drop_offset() {
         &mut store,
         CanvasInput::PointerUp(at(490., 240.)),
         InputContext::default(),
-        |store, request| {
+        |store, _, request| {
             let mut batch = request.default_batch;
             batch.changes = vec![GraphChange::MoveNodes(vec![(b, target)])];
             DropCommitOutcome::from_apply(store.apply_change_batch(&batch), true)
@@ -836,7 +838,7 @@ fn vertical_resize_keeps_auto_width_across_remote_geometry_rebase() {
         )],
     );
     let at = plan
-        .resize_handles
+        .resize_handles()
         .iter()
         .find(|h| h.handle == ResizeHandle::Bottom)
         .unwrap()
@@ -1048,17 +1050,17 @@ fn custom_tool_hover_and_effect_merging_preserve_latest_directives() {
     let mut merged = fx;
     merged.focus = FocusEffect::RequestCanvas;
     merged.capture = PointerCaptureEffect::Capture(PointerButton::Left);
-    merged.viewport_settle = ViewportSettleAction::ScheduleAfterSecs(0.2);
+    merged.viewport_timer = ViewportTimerAction::Schedule(ViewportSettleWake::new(None, 1, 0.2));
     merged.needs_tick = true;
-    merged.apply_outcome = Some(ApplyOutcome::Noop);
+    merged.apply_outcomes.push(ApplyOutcome::Noop);
     merged.merge(CanvasEffects::default());
     assert_eq!(
         merged.capture,
         PointerCaptureEffect::Capture(PointerButton::Left)
     );
     assert_eq!(
-        merged.viewport_settle,
-        ViewportSettleAction::ScheduleAfterSecs(0.2)
+        merged.viewport_timer,
+        ViewportTimerAction::Schedule(ViewportSettleWake::new(None, 1, 0.2))
     );
     let mut later = CanvasEffects::default();
     later.capture = PointerCaptureEffect::Release;
@@ -1068,13 +1070,16 @@ fn custom_tool_hover_and_effect_merging_preserve_latest_directives() {
         undo: true,
         skipped_conflicted: 2,
     });
-    later.apply_outcome = Some(ApplyOutcome::Rejected(CommitError::ReadOnly));
+    later
+        .apply_outcomes
+        .push(ApplyOutcome::Rejected(CommitError::ReadOnly));
     let done = ViewportSettled::new(vp, SIZE, NodeLod::Full);
-    later.viewport_settle = ViewportSettleAction::Settled(done);
+    later.events.push(CanvasEvent::ViewportSettled(done));
+    later.viewport_timer = ViewportTimerAction::Cancel;
     merged.merge(later);
     assert!(merged.redraw && merged.consumed && merged.needs_tick && merged.needs_visual_frame);
     assert_eq!(
-        merged.events.last(),
+        merged.events.iter().rev().nth(1),
         Some(&CanvasEvent::UndoConflict {
             undo: true,
             skipped_conflicted: 2,
@@ -1083,10 +1088,20 @@ fn custom_tool_hover_and_effect_merging_preserve_latest_directives() {
     assert_eq!(merged.focus, FocusEffect::RequestCanvas);
     assert_eq!(merged.capture, PointerCaptureEffect::Release);
     assert_eq!(
-        merged.apply_outcome,
+        merged.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Rejected(CommitError::ReadOnly))
     );
-    assert_eq!(merged.viewport_settle, ViewportSettleAction::Settled(done));
+    assert_eq!(
+        merged
+            .events
+            .iter()
+            .find_map(|event| if let CanvasEvent::ViewportSettled(value) = event {
+                Some(*value)
+            } else {
+                None
+            }),
+        Some(done)
+    );
 }
 
 #[test]

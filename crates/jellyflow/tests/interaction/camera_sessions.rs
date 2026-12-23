@@ -67,12 +67,8 @@ fn camera_scrub_coalesces_preserves_forward_on_cancel_and_clears_on_reload() {
         let target = camera(i as f32);
         let effects = engine.preview_viewport(target);
         assert!(effects.redraw && !effects.needs_tick);
-        assert_eq!(
-            effects.events,
-            [CanvasEvent::ViewportChanged {
-                viewport: target,
-                origin: ChangeOrigin::Programmatic
-            }]
+        assert!(
+            matches!(effects.events.as_slice(),[CanvasEvent::ViewportChanged {viewport,origin:ChangeOrigin::Programmatic}, CanvasEvent::ViewportSettled(_)] if *viewport==target)
         );
         assert!(!engine.can_navigate_back());
     }

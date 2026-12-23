@@ -63,7 +63,7 @@ fn sibling_gap_normalizes_dense_orders_and_keeps_multi_selection_order() {
         "{preview:?}"
     );
     let effects = release(&mut engine, &mut store, gap);
-    let receipt = applied(effects.apply_outcome.unwrap());
+    let receipt = applied(effects.last_apply_outcome().cloned().unwrap());
     assert!(receipt.delta.hierarchy_changed);
     assert_eq!(
         [upper, same_parent, lower].map(|id| store.node(id).unwrap().sibling_order),
@@ -84,7 +84,7 @@ fn sibling_gap_normalizes_dense_orders_and_keeps_multi_selection_order() {
     start_drag(&mut engine, &mut store, ViewPoint::new(650.0, 420.0));
     drag_move(&mut engine, &mut store, gap);
     let effects = release(&mut engine, &mut store, ViewPoint::new(350.0, 230.0));
-    let receipt = applied(effects.apply_outcome.unwrap());
+    let receipt = applied(effects.last_apply_outcome().cloned().unwrap());
     assert_eq!(
         [upper, same_parent, lower].map(|id| store.node(id).unwrap().sibling_order),
         [0, 10, 20]
@@ -134,7 +134,12 @@ fn gap_requires_document_adjacency_after_excluding_dragged_siblings() {
             if before == top && after == bottom
     ));
     let previous_topology = store.revisions().topology;
-    let receipt = applied(release(&mut engine, &mut store, gap).apply_outcome.unwrap());
+    let receipt = applied(
+        release(&mut engine, &mut store, gap)
+            .last_apply_outcome()
+            .cloned()
+            .unwrap(),
+    );
     assert_eq!(receipt.delta.dirty_nodes, [middle]);
     assert!(!receipt.delta.hierarchy_changed);
     assert_eq!(store.revisions().topology, previous_topology);
@@ -236,7 +241,8 @@ fn branch_and_container_targets_are_excluded_on_their_own_axes() {
         );
         let receipt = applied(
             release(&mut engine, &mut store, destination)
-                .apply_outcome
+                .last_apply_outcome()
+                .cloned()
                 .unwrap(),
         );
         assert_eq!(receipt.delta.dirty_nodes, [dragged]);
@@ -273,7 +279,7 @@ fn branch_drop_moves_selected_descendants_without_reparenting_them() {
         drag_move(&mut engine, &mut store, destination);
         let effects = engine.dispatch_with_drop_handler(
             &mut store, CanvasInput::PointerUp(pointer(destination)), input_context(),
-            |_, request| {
+            |_, _, request| {
                 let batch = request.default_batch;
                 assert!(matches!(batch.changes.as_slice(), [
                     GraphChange::MoveNodes(moves),
@@ -285,7 +291,7 @@ fn branch_drop_moves_selected_descendants_without_reparenting_them() {
             },
         );
         assert!(effects.events.iter().any(|event| matches!(event, CanvasEvent::DropCommitted { drag_roots, dragging_nodes, .. } if drag_roots == &[root] && dragging_nodes == &[root, intermediate, leaf])));
-        let receipt = applied(effects.apply_outcome.unwrap());
+        let receipt = applied(effects.last_apply_outcome().cloned().unwrap());
         assert_eq!(receipt.delta.dirty_nodes, [root, intermediate, leaf]);
         assert!(receipt.delta.hierarchy_changed);
         let expected: &[_] = if insert_sibling {
@@ -329,7 +335,7 @@ fn sibling_insert_uses_remaining_keys_before_normalizing_at_i64_limits() {
         };
         let effects = engine.dispatch_with_drop_handler(
             &mut store, CanvasInput::PointerUp(pointer(destination)), input_context(),
-            |_, request| {
+            |_, _, request| {
                 let batch = request.default_batch;
                 assert_eq!(batch.changes.iter().any(|change| matches!(change,
                     GraphChange::ReorderSiblings { parent: Some(id), ordered_nodes } if *id == parent && ordered_nodes == &expected
@@ -337,7 +343,7 @@ fn sibling_insert_uses_remaining_keys_before_normalizing_at_i64_limits() {
                 DropCommitOutcome::Unhandled
             },
         );
-        let receipt = applied(effects.apply_outcome.unwrap());
+        let receipt = applied(effects.last_apply_outcome().cloned().unwrap());
         assert_eq!(receipt.delta.dirty_nodes.contains(&neighbor), exhausted);
         assert_eq!(engine.view().branch_children(Some(parent)), &expected);
         if exhausted {
@@ -378,7 +384,12 @@ fn free_canvas_detach_respects_frame_boundary_extent_and_config() {
         start_drag(&mut engine, &mut store, ViewPoint::new(170.0, 160.0));
         let pos = ViewPoint::new(release_x, 160.0);
         drag_move(&mut engine, &mut store, pos);
-        let receipt = applied(release(&mut engine, &mut store, pos).apply_outcome.unwrap());
+        let receipt = applied(
+            release(&mut engine, &mut store, pos)
+                .last_apply_outcome()
+                .cloned()
+                .unwrap(),
+        );
         assert_eq!(receipt.delta.hierarchy_changed, detached);
         assert_eq!(
             store.node(member).unwrap().container,
@@ -412,7 +423,8 @@ fn selected_cards_detach_independently_using_their_final_centers() {
     drag_move(&mut engine, &mut store, destination);
     let receipt = applied(
         release(&mut engine, &mut store, destination)
-            .apply_outcome
+            .last_apply_outcome()
+            .cloned()
             .unwrap(),
     );
     assert_eq!(receipt.delta.dirty_nodes, [stays, leaves]);
@@ -445,7 +457,8 @@ fn reassignment_expands_only_the_new_container() {
     drag_move(&mut engine, &mut store, destination);
     let receipt = applied(
         release(&mut engine, &mut store, destination)
-            .apply_outcome
+            .last_apply_outcome()
+            .cloned()
             .unwrap(),
     );
     assert_eq!(receipt.delta.dirty_nodes.len(), 2);

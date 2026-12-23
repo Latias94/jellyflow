@@ -11,15 +11,24 @@ use rustc_hash::{FxHashMap, FxHashSet};
 #[derive(Debug, Default)]
 pub(super) struct SummaryBoundsCache {
     revision: u64,
+    braces: RwLock<FxHashMap<NodeId, Brace>>,
     brackets: FxHashMap<NodeId, (EdgePath, Arc<FlattenedEdgePath>)>,
     resting: RwLock<Option<Arc<SummaryBounds>>>,
     preview: RwLock<Option<Arc<SummaryBounds>>>,
 }
 
+#[derive(Debug)]
+struct Brace {
+    bounds: CanvasRect,
+    side: crate::HandlePosition,
+    apex: CanvasPoint,
+    path: EdgePath,
+}
 impl SummaryBoundsCache {
     pub(super) fn invalidate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.brackets.clear();
+        self.braces.get_mut().unwrap().clear();
     }
 }
 
@@ -27,6 +36,7 @@ impl Clone for SummaryBoundsCache {
     fn clone(&self) -> Self {
         Self {
             revision: self.revision,
+            braces: Default::default(),
             brackets: Default::default(),
             resting: RwLock::new(self.resting.read().ok().and_then(|entry| entry.clone())),
             preview: RwLock::default(),
@@ -199,7 +209,7 @@ impl CanvasView {
 
     #[must_use]
     pub fn structural_route(&self, child: NodeId) -> Option<&CachedStructuralRoute> {
-        self.structural_routes.get(&child)
+        self.structural_routes.get(&child).map(AsRef::as_ref)
     }
 
     /// Returns `true` when `node` currently receives a structural bottom-underline connector.
@@ -244,8 +254,24 @@ impl CanvasView {
     }
 
     fn incident_branches(&self, ids: impl IntoIterator<Item = NodeId>) -> FxHashSet<NodeId> {
-        let mut affected = FxHashSet::default();
-        let mut wings = Vec::new();
+        let mut scratch = super::LiveGeometryScratch::default();
+        self.collect_incident(ids, &mut scratch);
+        scratch.affected
+    }
+    fn collect_incident(
+        &self,
+        ids: impl IntoIterator<Item = NodeId>,
+        scratch: &mut super::LiveGeometryScratch,
+    ) {
+        let super::LiveGeometryScratch {
+            affected,
+            wings,
+            visited,
+            ..
+        } = scratch;
+        affected.clear();
+        wings.clear();
+        visited.clear();
         for id in ids {
             affected.insert(id);
             affected.extend(self.hierarchy_children(id).copied());
@@ -267,7 +293,6 @@ impl CanvasView {
                 }));
             }
         }
-        let mut visited = FxHashSet::default();
         while let Some(parent) = wings.pop() {
             if visited.insert(parent) {
                 for &child in self.hierarchy_children(parent) {
@@ -282,14 +307,13 @@ impl CanvasView {
                 }
             }
         }
-        affected
     }
 
     fn refresh_structural(&mut self, child: NodeId) {
         if let Some(route) = self.compute_structural(child, None, None) {
             let bounds = route.bounds.expand(1.0).unwrap_or(route.bounds);
             self.structural_index.upsert(child, bounds);
-            self.structural_routes.insert(child, route);
+            self.structural_routes.insert(child, route.into());
         } else {
             self.structural_routes.remove(&child);
             self.structural_index.remove(child);
@@ -303,7 +327,7 @@ impl CanvasView {
         live: Option<&LiveNodeRects>,
         dragging_parent: Option<CanvasPoint>,
     ) -> Option<CachedStructuralRoute> {
-        self.compute_structural_in(child, live, dragging_parent, None)
+        self.compute_structural_in(child, live, dragging_parent, None, None)
     }
 
     fn compute_structural_in(
@@ -312,6 +336,7 @@ impl CanvasView {
         live: Option<&LiveNodeRects>,
         dragging_parent: Option<CanvasPoint>,
         query: Option<CanvasRect>,
+        reusable: Option<CachedStructuralRoute>,
     ) -> Option<CachedStructuralRoute> {
         let StructuralConnectorMode::DerivedFromBranchHierarchy { route, attachment } =
             self.structural_connectors
@@ -382,6 +407,7 @@ impl CanvasView {
         } else {
             None
         };
+        let mut prepared = None;
         let (source, target, mut path, trunk_segment) = if let Some((rail_x, target_y)) =
             outline_rail
         {
@@ -445,7 +471,16 @@ impl CanvasView {
                     crate::routing::interactive_fork(source, target, spine_offset, border_radius)?;
                 (split.branch_path, split.trunk_segment)
             } else {
-                (resolve_edge_path(route, endpoints)?, None)
+                let recycled = reusable.and_then(|old| {
+                    let path = super::live_path::refill_path(old.path, route, endpoints)?;
+                    prepared = super::live_path::refill_query(&path, old.flattened)
+                        .map(|flat| (flat, Default::default()));
+                    Some(path)
+                });
+                (
+                    recycled.or_else(|| resolve_edge_path(route, endpoints))?,
+                    None,
+                )
             };
             (source, target, path, trunk_segment)
         };
@@ -468,8 +503,8 @@ impl CanvasView {
         }
         // Underlines are paint-only.
         let commands = &path.commands[..path.commands.len() - usize::from(underline_end.is_some())];
-        let (flattened, curves) =
-            crate::routing::flatten_for_queries(commands, Default::default()).ok()?;
+        let (flattened, curves) = prepared
+            .or_else(|| crate::routing::flatten_for_queries(commands, Default::default()).ok())?;
         Some(CachedStructuralRoute {
             underline_end,
             parent,
@@ -546,17 +581,19 @@ impl CanvasView {
     pub(crate) fn flattened_bracket(
         &mut self,
         id: NodeId,
-        path: &EdgePath,
+        path: crate::EdgePathView<'_>,
     ) -> Option<Arc<FlattenedEdgePath>> {
         let cache = &mut self.summary_bounds_cache.brackets;
         // A preview can move a target without changing resting geometry.
         if let Some((old, flat)) = cache.get(&id)
-            && old == path
+            && old.commands == path.commands
+            && old.label == path.label
         {
             return Some(Arc::clone(flat));
         }
-        let flat = Arc::new(crate::flatten_edge_path(path, Default::default()).ok()?);
-        cache.insert(id, (path.clone(), Arc::clone(&flat)));
+        let path = path.to_owned();
+        let flat = Arc::new(crate::flatten_edge_path(&path, Default::default()).ok()?);
+        cache.insert(id, (path, Arc::clone(&flat)));
         Some(flat)
     }
 
@@ -564,13 +601,14 @@ impl CanvasView {
         &self,
         live: &LiveNodeRects,
         viewport: Option<CanvasRect>,
-    ) -> Vec<crate::SummaryBracketPaintItem> {
+        plan: &mut crate::EdgePaintPlan,
+    ) {
         if self.summaries_by_parent.is_empty() {
-            return Vec::new();
+            return;
         }
         let viewport = viewport.and_then(|r| r.expand(128.0 / self.viewport.zoom));
         let cached = self.summary_bounds(live);
-        let mut items = Vec::new();
+        let mut braces = self.summary_bounds_cache.braces.write().unwrap();
         for &id in self.summaries_by_parent.values().flatten() {
             if self.focus_root == Some(id) || !self.is_node_effectively_visible(id) {
                 continue;
@@ -672,7 +710,19 @@ impl CanvasView {
             ) else {
                 continue;
             };
-            let path = crate::routing::summary_brace(bounds, axes.growth_handle, anchor.point);
+            let side = axes.growth_handle;
+            let apex = anchor.point;
+            let build = || Brace {
+                bounds,
+                side,
+                apex,
+                path: crate::routing::summary_brace(bounds, side, apex),
+            };
+            let brace = braces.entry(id).or_insert_with(build);
+            if (brace.bounds, brace.side, brace.apex) != (bounds, side, apex) {
+                *brace = build()
+            }
+            let path = &brace.path;
             if let Some(viewport) = viewport
                 && path
                     .conservative_bounds()
@@ -680,14 +730,12 @@ impl CanvasView {
             {
                 continue;
             }
-            let mut item =
-                crate::SummaryBracketPaintItem::new(id, parent, axes.growth_handle, path);
+            let item = plan.push_bracket(id, parent, axes.growth_handle, path);
             (item.branch_depth, item.root_branch) = self.branch_metadata(id);
             item.selected = self.selection.nodes.contains(&id);
-            items.push(item);
         }
-        items.sort_unstable_by_key(|item| item.summary_node);
-        items
+        plan.summary_brackets
+            .sort_unstable_by_key(|item| item.summary_node);
     }
 
     pub(crate) fn gesture_branches(&self, nodes: &LiveNodeRects) -> LiveStructuralRoutes {
@@ -715,27 +763,44 @@ impl CanvasView {
         nodes: &LiveNodeRects,
         query: Option<CanvasRect>,
     ) -> LiveStructuralRoutes {
-        if self.derived_route().is_none() {
-            return Default::default();
-        }
-        let mut affected = self.incident_branches(visual_node_ids(presentation));
-        if let Some((child, _)) = presentation.branch_reconnect {
-            affected.insert(child);
-        }
         let mut routes = LiveStructuralRoutes::default();
-        for id in affected {
-            let drag = presentation
-                .branch_reconnect
-                .filter(|&(child, _)| child == id)
-                .map(|(_, p)| p);
-            // Store just the mask for rejected branches, never a full route-sized slot.
-            if let Some(route) = self.compute_structural_in(id, Some(nodes), drag, query) {
-                routes.ready.insert(id, Some(route));
-            } else {
-                routes.culled.insert(id);
-            }
-        }
+        self.live_structural_into(presentation, nodes, query, &mut routes);
         routes
+    }
+    pub(crate) fn live_structural_into(
+        &self,
+        presentation: &InteractionPresentation,
+        nodes: &LiveNodeRects,
+        query: Option<CanvasRect>,
+        routes: &mut LiveStructuralRoutes,
+    ) {
+        routes.culled.clear();
+        routes.deferred = None;
+        if self.derived_route().is_none() {
+            routes.ready.clear();
+            return;
+        }
+        self.live_scratch.with(|scratch| {
+            self.collect_incident(visual_node_ids(presentation), scratch);
+            let affected = &mut scratch.affected;
+            if let Some((child, _)) = presentation.branch_reconnect {
+                affected.insert(child);
+            }
+            routes.ready.retain(|id, _| affected.contains(id));
+            for id in affected.drain() {
+                let old = routes.ready.remove(&id).flatten();
+                let drag = presentation
+                    .branch_reconnect
+                    .filter(|&(child, _)| child == id)
+                    .map(|(_, p)| p);
+                // Store just the mask for rejected branches, never a full route-sized slot.
+                if let Some(route) = self.compute_structural_in(id, Some(nodes), drag, query, old) {
+                    routes.ready.insert(id, Some(route));
+                } else {
+                    routes.culled.insert(id);
+                }
+            }
+        });
     }
 
     pub(crate) fn structural_candidates(
@@ -743,39 +808,50 @@ impl CanvasView {
         bounds: CanvasRect,
         live: Option<&LiveStructuralRoutes>,
     ) -> Vec<NodeId> {
-        let mut ids = self.node_query.with(|scratch| {
+        let mut out = Vec::new();
+        self.visit_structural_candidates(bounds, live, |id| out.push(id));
+        out
+    }
+    pub(crate) fn visit_structural_candidates(
+        &self,
+        bounds: CanvasRect,
+        live: Option<&LiveStructuralRoutes>,
+        mut visit: impl FnMut(NodeId),
+    ) {
+        self.node_query.with(|scratch| {
             self.structural_index
-                .query_rect_into_with_scratch(bounds, scratch)
-                .to_vec()
-        });
-        if let Some(live) = live {
-            ids.retain(|id| !live.contains_key(id));
-            ids.extend(
-                live.ready
-                    .iter()
-                    .filter_map(|(&id, r)| r.is_some().then_some(id)),
-            );
-            if let Some(deferred) = &live.deferred {
-                for (&id, slot) in &deferred.candidates {
-                    if slot.get().is_none()
-                        && let Some(route) = self.compute_structural_in(
-                            id,
-                            Some(&deferred.nodes),
-                            None,
-                            Some(bounds),
-                        )
-                    {
-                        let _ = slot.set(Box::new(Some(route)));
-                    }
-                    if slot.get().is_some() {
-                        ids.push(id);
+                .query_rect_into_with_scratch(bounds, scratch);
+            let ids = &mut scratch.keys;
+            if let Some(live) = live {
+                ids.retain(|id| !live.contains_key(id));
+                ids.extend(
+                    live.ready
+                        .iter()
+                        .filter_map(|(&id, r)| r.is_some().then_some(id)),
+                );
+                if let Some(deferred) = &live.deferred {
+                    for (&id, slot) in &deferred.candidates {
+                        if slot.get().is_none()
+                            && let Some(route) = self.compute_structural_in(
+                                id,
+                                Some(&deferred.nodes),
+                                None,
+                                Some(bounds),
+                                None,
+                            )
+                        {
+                            let _ = slot.set(Box::new(Some(route)));
+                        }
+                        if slot.get().is_some() {
+                            ids.push(id);
+                        }
                     }
                 }
             }
-        }
-        ids.sort_unstable();
-        ids.dedup();
-        ids
+            ids.sort_unstable();
+            ids.dedup();
+            ids.iter().copied().for_each(&mut visit);
+        });
     }
 }
 

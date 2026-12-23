@@ -43,6 +43,28 @@ impl CanvasEngine {
         extra_label_rects: impl IntoIterator<Item = ViewRect>,
     ) -> DebugOverlayScene {
         let mut scene = DebugOverlayScene::default();
+        self.build_debug_overlay_scene_into(source, frame, layers, extra_label_rects, &mut scene);
+        scene
+    }
+    pub fn build_debug_overlay_scene_into<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        frame: &FramePlan,
+        layers: DebugOverlayLayers,
+        extra_label_rects: impl IntoIterator<Item = ViewRect>,
+        scene: &mut DebugOverlayScene,
+    ) {
+        scene.spatial_bounds.clear();
+        scene.label_obstacles.clear();
+        scene.port_anchors.clear();
+        scene.lod_badges.clear();
+        scene.hit_rects.clear();
+        scene.hit_circles.clear();
+        scene.diagnostics = None;
+        scene.frame_stats = None;
+        if !layers.stats_hud {
+            scene.stats_lines.clear()
+        }
         if layers.spatial_bounds {
             scene.spatial_bounds.extend(
                 self.extra_content_bounds()
@@ -98,7 +120,7 @@ impl CanvasEngine {
                 .iter()
                 .chain(&frame.edge_plan.elevated_edges)
             {
-                if let Some(path) = edge.path.path(self.view()) {
+                if let Some(path) = frame.edge_plan.path(edge, self.view()) {
                     for command in [path.commands.first(), path.commands.last()]
                         .into_iter()
                         .flatten()
@@ -122,7 +144,7 @@ impl CanvasEngine {
             );
             scene.hit_circles.extend(
                 frame
-                    .connect_handles
+                    .connect_handles()
                     .iter()
                     .chain(&frame.active_connect_handle)
                     .map(|h| DebugHitCircle {
@@ -133,13 +155,13 @@ impl CanvasEngine {
             let radius_px = self.profile().scene.handle_hit_radius_px;
             scene.hit_circles.extend(
                 frame
-                    .resize_handles
+                    .resize_handles()
                     .iter()
-                    .chain(&frame.group_resize_handles)
+                    .chain(frame.group_resize_handles())
                     .map(|h| h.screen_pos)
-                    .chain(frame.bend_handles.iter().map(|h| h.screen_pos))
-                    .chain(frame.reconnect_knobs.iter().map(|h| h.screen_pos))
-                    .chain(frame.branch_reconnect_knobs.iter().map(|(_, p)| *p))
+                    .chain(frame.bend_handles().iter().map(|h| h.screen_pos))
+                    .chain(frame.reconnect_knobs().iter().map(|h| h.screen_pos))
+                    .chain(frame.branch_reconnect_knobs().iter().map(|(_, p)| *p))
                     .map(|center| DebugHitCircle { center, radius_px }),
             );
         }
@@ -148,28 +170,34 @@ impl CanvasEngine {
             let stats = frame.stats;
             scene.diagnostics = Some(d);
             scene.frame_stats = Some(stats);
-            scene.stats_lines = vec![
-                format!(
-                    "Nodes {} mounted / {} culled / {} total",
-                    stats.mounted_nodes, stats.culled_nodes, d.total_nodes
-                ),
-                format!(
-                    "Edges {} painted / {} dirty   Cache {}",
-                    stats.routed_edges, d.dirty_edges, d.cached_routes
-                ),
-                format!(
-                    "Zoom {:.0}%  {:?}  Sync {:?}",
-                    frame.viewport.zoom * 100.,
-                    stats.lod,
-                    d.last_sync_kind
-                ),
-                format!(
-                    "Tick {}  Visual {}",
-                    self.needs_tick(),
-                    self.needs_visual_frame()
-                ),
-            ];
+            use std::fmt::Write;
+            scene.stats_lines.resize_with(4, String::new);
+            for line in &mut scene.stats_lines {
+                line.clear()
+            }
+            let _ = write!(
+                scene.stats_lines[0],
+                "Nodes {} mounted / {} culled / {} total",
+                stats.mounted_nodes, stats.culled_nodes, d.total_nodes
+            );
+            let _ = write!(
+                scene.stats_lines[1],
+                "Edges {} painted / {} dirty   Cache {}",
+                stats.routed_edges, d.dirty_edges, d.cached_routes
+            );
+            let _ = write!(
+                scene.stats_lines[2],
+                "Zoom {:.0}%  {:?}  Sync {:?}",
+                frame.viewport.zoom * 100.,
+                stats.lod,
+                d.last_sync_kind
+            );
+            let _ = write!(
+                scene.stats_lines[3],
+                "Tick {}  Visual {}",
+                self.needs_tick(),
+                self.needs_visual_frame()
+            );
         }
-        scene
     }
 }

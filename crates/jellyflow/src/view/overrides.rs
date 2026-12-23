@@ -2,6 +2,79 @@ use super::geometry::rect_at;
 use super::{CanvasPoint, CanvasView, FxHashMap, FxHashSet, NodeId};
 
 impl CanvasView {
+    pub fn view_container_rect_overrides(&self) -> &FxHashMap<NodeId, crate::CanvasRect> {
+        &self.container_rect_overrides
+    }
+    pub fn set_view_container_rect_overrides(
+        &mut self,
+        rects: impl IntoIterator<Item = (NodeId, crate::CanvasRect)>,
+    ) -> bool {
+        let next: FxHashMap<_, _> = rects
+            .into_iter()
+            .filter(|(id, r)| {
+                self.nodes.get(id).is_some_and(|n| n.is_container) && r.is_positive_finite()
+            })
+            .collect();
+        if self.container_rect_overrides == next {
+            return false;
+        }
+        let ids = self
+            .container_rect_overrides
+            .keys()
+            .chain(next.keys())
+            .copied()
+            .collect();
+        self.container_rect_overrides = next;
+        self.refresh_resting(ids);
+        true
+    }
+    pub fn auto_fit_projected_containers<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        padding: f32,
+    ) -> bool {
+        if !padding.is_finite() || padding < 0. {
+            return false;
+        }
+        self.sync_graph(source);
+        let mut result = FxHashMap::default();
+        let mut pending: Vec<_> = self
+            .container_children
+            .keys()
+            .copied()
+            .filter(|id| self.is_node_effectively_visible(*id) && !self.is_container_collapsed(*id))
+            .collect();
+        // Resolve nested frames bottom-up. Stop if malformed membership contains a cycle.
+        while !pending.is_empty() {
+            let old = pending.len();
+            let waiting: FxHashSet<_> = pending.iter().copied().collect();
+            pending.retain(|id| {
+                let children = &self.container_children[id];
+                if children.iter().any(|c| waiting.contains(c)) {
+                    return true;
+                }
+                let bounds = children
+                    .iter()
+                    .filter(|c| self.is_node_effectively_visible(**c))
+                    .filter_map(|c| {
+                        result
+                            .get(c)
+                            .copied()
+                            .or_else(|| self.node_rect(source, *c))
+                    })
+                    .reduce(|a, b| a.union(b).unwrap_or(a));
+                if let Some(rect) = bounds.and_then(|b| b.expand(padding)) {
+                    result.insert(*id, rect);
+                }
+                false
+            });
+            if pending.len() == old {
+                break;
+            }
+        }
+        self.set_view_container_rect_overrides(result)
+    }
+
     #[must_use]
     pub fn doc_pos(&self, id: NodeId) -> Option<CanvasPoint> {
         self.nodes.get(&id).map(|node| node.doc_pos)
@@ -67,6 +140,20 @@ impl CanvasView {
     }
 
     pub(super) fn resting_override(&self, id: NodeId) -> Option<CanvasPoint> {
+        self.resting_override_at(id, self.nodes.get(&id)?.origin)
+    }
+
+    pub(super) fn resting_override_at(
+        &self,
+        id: NodeId,
+        origin: (f32, f32),
+    ) -> Option<CanvasPoint> {
+        if let Some(rect) = self.container_rect_overrides.get(&id) {
+            return Some(CanvasPoint::new(
+                rect.origin.x + rect.size.width * origin.0,
+                rect.origin.y + rect.size.height * origin.1,
+            ));
+        }
         // Overlapping roots retain the previous greatest-root precedence.
         self.resting_roots
             .get(&id)?
@@ -159,13 +246,31 @@ impl CanvasView {
                 continue;
             };
             let next = pos.unwrap_or(node.doc_pos);
-            if node.pos == next {
+            let expanded = self
+                .container_rect_overrides
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| {
+                    rect_at(
+                        next,
+                        node.origin,
+                        node.sizing.resolve(
+                            node.resolved_measurement(self.default_node_size),
+                            self.default_node_size,
+                        ),
+                    )
+                });
+            if node.pos == next && node.expanded_rect == expanded {
                 continue;
             }
             changed.push((id, node.pos, next));
             node.pos = next;
-            node.expanded_rect = rect_at(next, node.origin, node.expanded_rect.size);
-            let rect = crate::CanvasRect::new(node.expanded_rect.origin, node.rect.size);
+            node.expanded_rect = expanded;
+            let rect = if self.collapsed_containers.contains(&id) {
+                crate::CanvasRect::new(node.expanded_rect.origin, node.rect.size)
+            } else {
+                node.expanded_rect
+            };
             node.rect = rect;
             if node.effectively_visible {
                 self.node_index.upsert(id, rect);
@@ -195,6 +300,13 @@ impl CanvasView {
         moved: &mut FxHashSet<NodeId>,
     ) {
         let mut affected = FxHashSet::default();
+        if clear_all {
+            affected.extend(self.container_rect_overrides.drain().map(|(id, _)| id));
+        } else {
+            for id in removed {
+                self.container_rect_overrides.remove(id);
+            }
+        }
         if clear_all {
             self.resting_roots.clear();
             for map in std::mem::take(&mut self.view_layout_overrides).into_values() {

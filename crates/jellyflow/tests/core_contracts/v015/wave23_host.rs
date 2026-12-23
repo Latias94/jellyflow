@@ -355,7 +355,7 @@ fn active_source_handle_uses_the_same_core_offset_as_the_resting_handle() {
         engine.select_node(&store, Some(node));
         let initial = frame(&mut engine, &store);
         let handle = initial
-            .connect_handles
+            .connect_handles()
             .iter()
             .find(|item| item.side == side)
             .copied()
@@ -400,7 +400,7 @@ fn active_source_handle_follows_a_floating_wire_anchor() {
     let initial = frame(&mut engine, &store);
     let handle_for = |side| {
         *initial
-            .connect_handles
+            .connect_handles()
             .iter()
             .find(|item| item.side == side)
             .unwrap()
@@ -470,7 +470,7 @@ fn drop_requests_report_final_release_coordinates_for_internal_and_external_drag
                 CanvasInput::PointerUp(release)
             },
             focused(),
-            |_, drop| {
+            |_, _, drop| {
                 request = Some(drop);
                 DropCommitOutcome::Noop
             },

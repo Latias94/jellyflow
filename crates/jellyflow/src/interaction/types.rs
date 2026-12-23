@@ -47,6 +47,7 @@ pub enum CustomPointerPhase {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct CustomPointerEvent {
+    pub pressure: Option<f32>,
     pub phase: CustomPointerPhase,
     pub document: crate::DocumentKey,
     pub view_pos: ViewPoint,
@@ -55,6 +56,10 @@ pub struct CustomPointerEvent {
 }
 
 impl CustomPointerEvent {
+    pub const fn with_pressure(mut self, pressure: Option<f32>) -> Self {
+        self.pressure = pressure;
+        self
+    }
     pub const fn new(
         phase: CustomPointerPhase,
         document: crate::DocumentKey,
@@ -64,6 +69,7 @@ impl CustomPointerEvent {
     ) -> Self {
         Self {
             phase,
+            pressure: None,
             document,
             view_pos,
             canvas_pos,
@@ -499,6 +505,7 @@ impl DropCommitOutcome {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum CanvasEvent {
+    ViewportSettled(crate::ViewportSettled),
     EditingNodeChanged {
         previous: Option<NodeId>,
         current: Option<NodeId>,
@@ -901,10 +908,10 @@ pub struct InteractionPresentation {
     pub(crate) gesture_active: bool,
     /// Explicitly dragged root nodes (excludes visually carried branch descendants, carried
     /// container members, and non-draggable locked nodes).
-    pub drag_roots: BTreeSet<NodeId>,
+    pub drag_roots: rustc_hash::FxHashSet<NodeId>,
     /// All nodes currently translated by the drag (roots plus carried subtrees and container
     /// members, excluding containers expanding in place).
-    pub dragging_nodes: BTreeSet<NodeId>,
+    pub dragging_nodes: rustc_hash::FxHashSet<NodeId>,
     pub drag_delta: CanvasPoint,
     pub resizing_node: Option<NodeResizePreview>,
     pub group_resize: Option<GroupResizePreview>,
@@ -917,8 +924,8 @@ pub struct InteractionPresentation {
     /// Active knife polyline in canvas coordinates during [`ToolMode::Cut`] or Ctrl+Right-Drag cut.
     pub cut_polyline: Vec<CanvasPoint>,
     /// Edges currently intersected by `cut_polyline` that will disconnect on pointer release.
-    pub cut_edges: BTreeSet<EdgeId>,
-    pub cut_structural_branches: BTreeSet<NodeId>,
+    pub cut_edges: rustc_hash::FxHashSet<EdgeId>,
+    pub cut_structural_branches: rustc_hash::FxHashSet<NodeId>,
     /// The child stays attached while its parent endpoint follows the pointer.
     pub branch_reconnect: Option<(NodeId, CanvasPoint)>,
     pub connection_preview: Option<ConnectionPreview>,
@@ -935,10 +942,10 @@ pub struct InteractionPresentation {
     pub hovered_adornment: Option<(NodeId, u32)>,
     /// Latest finite view-local pointer position while hovering the canvas (cleared on pointer leave).
     pub pointer_view_pos: Option<ViewPoint>,
-    pub node_visual_overrides: BTreeMap<NodeId, CanvasPoint>,
+    pub node_visual_overrides: rustc_hash::FxHashMap<NodeId, CanvasPoint>,
     /// Active interpolated visual sizes (e.g. smooth container frame reflow transitions).
-    pub node_size_overrides: BTreeMap<NodeId, CanvasSize>,
-    pub(crate) folding_containers: BTreeSet<NodeId>,
+    pub node_size_overrides: rustc_hash::FxHashMap<NodeId, CanvasSize>,
+    pub(crate) folding_containers: rustc_hash::FxHashSet<NodeId>,
     /// `true` while the camera is actively panning, minimap-dragging, edge auto-panning, or
     /// running a [`crate::ViewportAnimator`] transition.
     pub is_camera_active: bool,
@@ -969,6 +976,33 @@ impl super::DropIntent {
 }
 
 impl InteractionPresentation {
+    pub fn clear(&mut self) {
+        self.drag_roots.clear();
+        self.dragging_nodes.clear();
+        self.alignment_guides.clear();
+        self.spacing_guides.clear();
+        self.lasso_polygon.clear();
+        self.cut_polyline.clear();
+        self.cut_edges.clear();
+        self.cut_structural_branches.clear();
+        self.node_visual_overrides.clear();
+        self.node_size_overrides.clear();
+        self.folding_containers.clear();
+        *self = Self {
+            drag_roots: std::mem::take(&mut self.drag_roots),
+            dragging_nodes: std::mem::take(&mut self.dragging_nodes),
+            alignment_guides: std::mem::take(&mut self.alignment_guides),
+            spacing_guides: std::mem::take(&mut self.spacing_guides),
+            lasso_polygon: std::mem::take(&mut self.lasso_polygon),
+            cut_polyline: std::mem::take(&mut self.cut_polyline),
+            cut_edges: std::mem::take(&mut self.cut_edges),
+            cut_structural_branches: std::mem::take(&mut self.cut_structural_branches),
+            node_visual_overrides: std::mem::take(&mut self.node_visual_overrides),
+            node_size_overrides: std::mem::take(&mut self.node_size_overrides),
+            folding_containers: std::mem::take(&mut self.folding_containers),
+            ..Default::default()
+        };
+    }
     #[must_use]
     pub const fn viewport_motion_kind(&self) -> crate::ViewportMotionKind {
         self.viewport_motion_kind

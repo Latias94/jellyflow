@@ -289,7 +289,9 @@ fn point_in_polygon(point: CanvasPoint, polygon: &[CanvasPoint]) -> bool {
 }
 
 /// Deleting a branch connector and detaching the child share a single undo boundary.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn delete_selection<S: GraphSource + ?Sized>(
+    batch: &mut crate::ChangeBatch,
     source: &S,
     view: &CanvasView,
     nodes: Vec<NodeId>,
@@ -333,7 +335,7 @@ pub(super) fn delete_selection<S: GraphSource + ?Sized>(
         for &node in &detach {
             normalize |= order.checked_add(10).is_none();
             order = order.saturating_add(10);
-            effects.batch.changes.push(GraphChange::ReparentBranch {
+            batch.changes.push(GraphChange::ReparentBranch {
                 node,
                 parent: None,
                 sibling_order: order,
@@ -342,7 +344,7 @@ pub(super) fn delete_selection<S: GraphSource + ?Sized>(
             roots.push(node);
         }
         if normalize {
-            effects.batch.changes.push(GraphChange::ReorderSiblings {
+            batch.changes.push(GraphChange::ReorderSiblings {
                 parent: None,
                 ordered_nodes: roots,
             });
@@ -352,9 +354,6 @@ pub(super) fn delete_selection<S: GraphSource + ?Sized>(
         });
     }
     if !nodes.is_empty() || !edges.is_empty() {
-        effects
-            .batch
-            .changes
-            .push(GraphChange::Delete { nodes, edges });
+        batch.changes.push(GraphChange::Delete { nodes, edges });
     }
 }

@@ -73,7 +73,10 @@ mod tests {
             ..InteractionPresentation::default()
         };
         let plan = view.build_edge_paint_plan_for_edges(&store, &presentation, &[edge]);
-        assert_eq!(plan.resting_edges[0].path.path(&view), Some(&baseline));
+        assert_eq!(
+            plan.path(&plan.resting_edges[0], &view),
+            Some((&baseline).into())
+        );
         assert!(view.has_active_derived_route(edge));
         let resting = view.resolve_edge_route(&store, edge).unwrap();
         assert_eq!(resting.path.label.point, CanvasPoint::new(250.0, 300.0));

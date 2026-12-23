@@ -19,6 +19,27 @@ impl CanvasEngine {
         self.submit_batch(target, &batch)
     }
 
+    pub fn apply_batch<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        batch: impl std::borrow::Borrow<ChangeBatch>,
+    ) -> ApplyOutcome {
+        self.sync(target);
+        self.submit_batch(target, batch.borrow())
+    }
+    pub fn apply_batch_animated<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        batch: impl std::borrow::Borrow<ChangeBatch>,
+    ) -> ApplyOutcome {
+        self.sync(target);
+        let before = self.capture_layout_rect_snapshot(target);
+        let result = self.submit_batch(target, batch.borrow());
+        if matches!(result, ApplyOutcome::Applied(_)) {
+            self.animate_layout_from_rect_snapshot(&before, target);
+        }
+        result
+    }
     /// Dissolves a node in one undoable command.
     pub fn dissolve_node<T: GraphCommandTarget + ?Sized>(
         &mut self,
@@ -55,9 +76,20 @@ impl CanvasEngine {
         on_drop: &mut F,
     ) where
         T: GraphCommandTarget + ?Sized,
-        F: FnMut(&mut T, DropRequest) -> DropCommitOutcome,
+        F: FnMut(&mut T, &crate::CanvasView, DropRequest) -> DropCommitOutcome,
     {
-        let mut batch = std::mem::take(&mut effects.batch);
+        let mut batch = std::mem::take(&mut self.controller.output.batch);
+        if self.profile().interaction.layout_coordinate_policy
+            == crate::LayoutCoordinatePolicy::ProjectedView
+        {
+            batch.changes.retain(|c| match c {
+                GraphChange::MoveNodes(_) => false,
+                GraphChange::ResizeNode { node, .. } => {
+                    target.node(*node).is_some_and(|n| !n.is_container)
+                }
+                _ => true,
+            })
+        }
         let request = effects
             .events
             .iter()
@@ -118,7 +150,7 @@ impl CanvasEngine {
                     request.drop_view_pos = drop_view_pos;
                     request.drop_canvas_pos =
                         drop_view_pos.and_then(|point| point.to_canvas_point(self.viewport()));
-                    on_drop(target, request)
+                    on_drop(target, &self.view, request)
                 }
             };
             let (outcome, completed) = match result {
@@ -285,7 +317,7 @@ impl CanvasEngine {
                 &mut effects,
                 ApplyOutcome::Rejected(crate::CommitError::StaleInstance),
             );
-            return self.finish_effects(effects);
+            return effects;
         }
         if self.document != Some(current.key) {
             self.sync(source);
@@ -375,6 +407,7 @@ impl CanvasEngine {
         }
         self.invalidate_frame();
         self.prune_transients(source);
+        self.refresh_emphasis(source);
         if focus != self.view.focus_root() {
             effects.events.push(CanvasEvent::FocusRootChanged {
                 root: self.view.focus_root(),
@@ -465,7 +498,7 @@ impl CanvasEngine {
                 .push(CanvasEvent::MutationRejected(error.clone())),
             ApplyOutcome::Noop => {}
         }
-        effects.apply_outcome = Some(outcome);
+        effects.apply_outcomes.push(outcome);
     }
 
     pub(super) fn history_command<T: GraphCommandTarget + ?Sized>(
@@ -562,7 +595,7 @@ impl CanvasEngine {
         }
         let mut effects = action(self, target);
         effects.consumed |= matches!(
-            effects.apply_outcome,
+            effects.last_apply_outcome(),
             Some(ApplyOutcome::Applied(_) | ApplyOutcome::Rejected(_))
         );
         if before != self.view.selection {
@@ -603,7 +636,7 @@ impl CanvasEngine {
             );
             effects.redraw |= canceled.redraw;
             let stamp = DocumentStamp::of(target);
-            engine.resolve_changes(target, &mut effects, stamp, None, &mut |_, _| {
+            engine.resolve_changes(target, &mut effects, stamp, None, &mut |_, _, _| {
                 DropCommitOutcome::Unhandled
             });
             effects
@@ -696,7 +729,7 @@ impl CanvasEngine {
         {
             let mut effects = self.handle_paste(target, text, has_image, handler);
             effects.clear_text_selection = context.has_text_selection
-                && matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
+                && matches!(effects.last_apply_outcome(), Some(ApplyOutcome::Applied(_)));
             return effects;
         }
         self.dispatch(target, input, context)

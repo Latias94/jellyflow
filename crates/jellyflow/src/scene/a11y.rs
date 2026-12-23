@@ -279,8 +279,9 @@ pub trait CanvasA11yFormatter {
 
     fn minimap_label(&self, summary: MiniMapA11ySummary) -> String {
         format!(
-            "Canvas minimap, {} nodes, {:.0}% zoom",
-            summary.total_nodes,
+            "Canvas minimap, {}, {} displayed, {:.0}% zoom",
+            count(summary.total_nodes, "node"),
+            count(summary.visible_nodes, "node"),
             zoom_percent(summary.zoom)
         )
     }
@@ -293,17 +294,44 @@ pub trait CanvasA11yFormatter {
                 .map_or_else(|| format!("Node {id}"), str::to_owned)
         };
         format!(
-            "Branch from {} to {}",
+            "Branch from {} to {}{}",
             name(ctx.source, ctx.source_title),
-            name(ctx.target, ctx.target_title)
+            name(ctx.target, ctx.target_title),
+            if ctx.selected { ", selected" } else { "" }
         )
     }
 
     fn port_label(&self, ctx: PortA11yContext<'_>) -> String {
-        ctx.label
+        let mut label = ctx
+            .label
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map_or_else(|| format!("Port {}", ctx.port), str::to_owned)
+            .map_or_else(|| format!("Port {}", ctx.port), str::to_owned);
+        if !ctx.enabled {
+            label.push_str(", disabled")
+        }
+        label
+    }
+    fn edge_label(&self, ctx: BranchA11yContext<'_>) -> String {
+        self.branch_label(ctx).replacen("Branch", "Edge", 1)
+    }
+    fn summary_bracket_label(&self, item: &crate::SummaryBracketPaintItem) -> String {
+        format!(
+            "Summary {}{}",
+            item.summary_node,
+            if item.selected { ", selected" } else { "" }
+        )
+    }
+    fn offscreen_indicator_label(&self, item: &crate::OffscreenIndicatorItem) -> String {
+        format!(
+            "{} offscreen{}",
+            count(item.count, "node"),
+            if item.includes_selected {
+                ", includes selection"
+            } else {
+                ""
+            }
+        )
     }
 }
 

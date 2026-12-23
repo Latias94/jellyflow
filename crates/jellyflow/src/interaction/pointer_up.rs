@@ -74,14 +74,26 @@ impl CanvasController {
                 }
         );
         let mut effects = if needs_final_point || !self.was_sampled(sample, view) {
-            self.advance_pointer(source, view, sample, policy, validator, hits, true)
+            let mut events = Vec::new();
+            let mut effects = self.advance_pointer(
+                source,
+                view,
+                sample,
+                policy,
+                validator,
+                hits,
+                true,
+                &mut events,
+            );
+            effects.events.extend(events);
+            effects
         } else {
             self.idle_output()
         };
         let mode = std::mem::replace(&mut self.mode, InteractionMode::Idle);
         self.pan_residual = [0.; 2];
         self.last_sample = None;
-        effects.cursor = self.cursor_hint();
+        effects.cursor = Some(self.cursor_hint());
         effects.needs_tick = false;
 
         let confirmed = match mode {
@@ -120,20 +132,23 @@ impl CanvasController {
             | InteractionMode::PendingLabelDrag { .. } => true,
             InteractionMode::PendingGroupResize { .. } => false,
             InteractionMode::ResizingGroup(state) => {
-                effects.batch = ChangeBatch::new(state.changes(source, view, policy));
+                self.output.batch = ChangeBatch::new(state.changes(source, view, policy));
                 effects.redraw = true;
                 false
             }
             InteractionMode::DraggingEdgeLabel(state) => {
-                effects.batch =
+                self.output.batch =
                     ChangeBatch::new(state.finish(source, view, policy).into_iter().collect());
                 effects.redraw = true;
                 false
             }
             InteractionMode::DraggingNodes(state) => {
                 // The final sample can move the drag even without a preceding move event.
-                if self.profile.motion.drop_settle.is_some() {
-                    effects.released_positions = state
+                if self.profile.motion.drop_settle.is_some()
+                    || self.profile.interaction.layout_coordinate_policy
+                        == crate::LayoutCoordinatePolicy::ProjectedView
+                {
+                    self.output.released_positions = state
                         .origins
                         .iter()
                         .filter_map(|&(id, _)| {
@@ -143,6 +158,9 @@ impl CanvasController {
                         .collect();
                 }
                 finish_drag(
+                    &mut self.output.batch,
+                    self.profile.interaction.layout_coordinate_policy
+                        == crate::LayoutCoordinatePolicy::ProjectedView,
                     source,
                     view,
                     *state,
@@ -177,7 +195,7 @@ impl CanvasController {
                         &state.fitted_containers,
                     ));
                 }
-                effects.batch = ChangeBatch::new(changes);
+                self.output.batch = ChangeBatch::new(changes);
                 effects.redraw = true;
                 false
             }
@@ -188,7 +206,7 @@ impl CanvasController {
                         policy.edge_bendable(&edge) && edge_effectively_visible(view, &edge)
                     })
                 {
-                    effects.batch = ChangeBatch::new(vec![GraphChange::SetEdgeRoute {
+                    self.output.batch = ChangeBatch::new(vec![GraphChange::SetEdgeRoute {
                         edge: state.edge,
                         route: state.current_route,
                         waypoints: None,
@@ -277,6 +295,7 @@ impl CanvasController {
                     });
                 }
                 super::selection::delete_selection(
+                    &mut self.output.batch,
                     source,
                     view,
                     Vec::new(),
@@ -318,7 +337,7 @@ impl CanvasController {
                             snapped_target,
                             cycle_cache,
                         };
-                        effects.cursor = self.cursor_hint();
+                        effects.cursor = Some(self.cursor_hint());
                     }
                 } else if let Some((target, _)) = snapped_target {
                     return (
@@ -331,7 +350,8 @@ impl CanvasController {
                             target,
                             kind,
                             reconnecting,
-                            effects.cursor,
+                            self.cursor_hint(),
+                            &mut self.output.batch,
                         ),
                         false,
                     );
@@ -353,12 +373,12 @@ impl CanvasController {
                                     .edge(edge)
                                     .is_some_and(|edge| policy.edge_deletable(&edge))
                             {
-                                effects.batch =
+                                self.output.batch =
                                     ChangeBatch::new(vec![GraphChange::Disconnect(edge)]);
                                 if let Some(child) =
                                     source.edge(edge).and_then(|e| view.explicit_branch(&e))
                                 {
-                                    effects.batch.changes.extend(branch_drop_changes(
+                                    self.output.batch.changes.extend(branch_drop_changes(
                                         source,
                                         view,
                                         &mut vec![child],
@@ -386,7 +406,10 @@ impl CanvasController {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_drag<S: GraphSource + ?Sized>(
+    batch: &mut ChangeBatch,
+    projected: bool,
     source: &S,
     view: &CanvasView,
     mut state: NodeDrag,
@@ -416,7 +439,8 @@ fn finish_drag<S: GraphSource + ?Sized>(
         .collect();
     dragging_nodes.sort_unstable();
     let mut changes = Vec::new();
-    if delta != CanvasPoint::default()
+    if !projected
+        && delta != CanvasPoint::default()
         && !drop_preview.is_some_and(|preview| preview.intent.is_host_only())
     {
         let moves: Vec<_> = origins
@@ -503,6 +527,6 @@ fn finish_drag<S: GraphSource + ?Sized>(
             });
         }
     }
-    effects.batch = ChangeBatch::new(changes);
+    *batch = ChangeBatch::new(changes);
     effects.redraw = true;
 }

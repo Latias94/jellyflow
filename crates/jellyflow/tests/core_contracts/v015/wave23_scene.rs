@@ -234,13 +234,13 @@ fn adaptive_edges_keep_selection_hover_and_active_drop_at_full_detail() {
     engine.set_viewport(ViewportTransform::new(point(0.0, 0.0), 0.2).unwrap());
     let passive = frame(&mut engine, &store);
     assert_eq!(item(&passive), (true, true, 0.45));
-    assert!(passive.edge_labels.is_empty());
+    assert!(passive.edge_labels().is_empty());
     let mut selection = Selection::default();
     selection.edges.insert(edge);
     engine.set_selection(&store, selection);
     let selected = frame(&mut engine, &store);
     assert_eq!(item(&selected), (false, false, 1.0));
-    assert_eq!(selected.edge_labels.len(), 1);
+    assert_eq!(selected.edge_labels().len(), 1);
     engine.set_selection(&store, Selection::default());
 
     let sample = pointer(110.0, 26.0, 1.0);
@@ -248,7 +248,7 @@ fn adaptive_edges_keep_selection_hover_and_active_drop_at_full_detail() {
     let hovered = frame(&mut engine, &store);
     assert_eq!(hovered.hovered_edge, Some(edge));
     assert_eq!(item(&hovered), (false, false, 1.0));
-    assert_eq!(hovered.edge_labels.len(), 1);
+    assert_eq!(hovered.edge_labels().len(), 1);
     send(&mut engine, &mut store, CanvasInput::PointerLeave);
     send(
         &mut engine,
@@ -263,13 +263,13 @@ fn adaptive_edges_keep_selection_hover_and_active_drop_at_full_detail() {
         matches!(active.drop_preview.unwrap().intent, DropIntent::AttachToEdge { edge: target, .. } if target == edge)
     );
     assert_eq!(item(&active), (false, false, 1.0));
-    assert_eq!(active.edge_labels.len(), 1);
+    assert_eq!(active.edge_labels().len(), 1);
 
     let mut default = CanvasEngine::default();
     default.set_viewport(engine.viewport());
     let plan = frame(&mut default, &store);
     assert_eq!(item(&plan), (false, false, 1.0));
-    assert_eq!(plan.edge_labels.len(), 1);
+    assert_eq!(plan.edge_labels().len(), 1);
 }
 
 #[test]
