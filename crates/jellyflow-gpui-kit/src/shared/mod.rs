@@ -1,11 +1,13 @@
 mod canvas;
 mod node;
 mod paint;
+mod raster_slot;
 mod source;
+pub use raster_slot::{CachedRasterSlot, RasterRequest};
 
 pub use canvas::{
     DragPreviewHandler, DropHandler, EdgeSpliceResolver, FlowCanvas, FlowCanvasEvent,
-    KeyInterceptor, TextSelectionHost, key_sample_from_keystroke,
+    KeyInterceptor, KeyResolver, TextSelectionHost, key_sample_from_keystroke,
 };
 pub use node::{
     CanvasLayerPainter, CanvasPaintContext, DropPreviewOverlay, DropPreviewRenderContext,

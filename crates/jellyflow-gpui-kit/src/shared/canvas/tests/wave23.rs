@@ -104,7 +104,7 @@ fn dragging_a_wire_keeps_the_source_connect_handle_visible() {
         let canvas = canvas.read(cx);
         let offset = canvas.profile().connection.node_connect_handle_offset_px;
         let center = canvas.view_to_window(ViewPoint::new(196. + offset, 122.));
-        (center, canvas.appearance().theme.handle_stroke)
+        (center, canvas.appearance().theme.handle_fill)
     });
     assert_eq!(
         ui.read(|cx| canvas
@@ -149,6 +149,7 @@ fn edge_animation_uses_executor_time_and_reduced_motion_stops_it() {
     ui.refresh().unwrap();
     ui.update(|window, cx| window.simulate_next_frame(cx));
     ui.refresh().unwrap();
+    assert!(ui.read(|cx| canvas.read(cx).wake_demand().motion.animated_edges));
     let before = ui.read(|cx| canvas.read(cx).edge_anim_phase.get());
     ui.executor().advance_clock(Duration::from_millis(37));
     ui.update(|window, cx| window.simulate_next_frame(cx));
@@ -156,17 +157,16 @@ fn edge_animation_uses_executor_time_and_reduced_motion_stops_it() {
     assert!((after - before - 0.037).abs() < 1e-6, "{before} -> {after}");
     ui.update(|_, cx| canvas.update(cx, |c, cx| c.set_host_reduce_motion(true, cx)));
     ui.refresh().unwrap();
-    assert!(!ui.read(|cx| canvas.read(cx).edge_anim_scheduled.is_scheduled()));
     ui.update(|_, cx| {
         cx.set_reduce_motion(true);
         canvas.update(cx, |c, cx| c.set_host_reduce_motion(false, cx));
     });
     ui.refresh().unwrap();
     assert!(ui.read(|cx| canvas.read(cx).is_motion_disabled()));
+    assert!(!ui.read(|cx| canvas.read(cx).wake_demand().motion.animated_edges));
     ui.executor().advance_clock(Duration::from_secs(2));
     ui.update(|window, cx| window.simulate_next_frame(cx));
     assert_eq!(ui.read(|cx| canvas.read(cx).edge_anim_phase.get()), after);
-    assert!(ui.read(|cx| canvas.read(cx).last_edge_anim_at.get().is_none()));
     ui.update(|_, cx| {
         cx.set_reduce_motion(false);
         canvas.update(cx, |c, cx| {
@@ -174,7 +174,6 @@ fn edge_animation_uses_executor_time_and_reduced_motion_stops_it() {
         });
     });
     ui.refresh().unwrap();
-    assert!(!ui.read(|cx| canvas.read(cx).edge_anim_scheduled.is_scheduled()));
 }
 
 #[test]

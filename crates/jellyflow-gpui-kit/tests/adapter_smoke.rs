@@ -583,7 +583,7 @@ fn external_drop_has_one_commit_or_one_host_fallback(cx: &mut TestAppContext) {
             cx,
         )
         .with_mindmap_preset()
-        .with_drop_handler(move |store, request| {
+        .with_drop_handler(move |store, _view, request| {
             let id = request.external_payload_id.unwrap();
             observed.borrow_mut().push(id.clone());
             match id.as_str() {
@@ -1164,7 +1164,7 @@ mod measured_canvas {
             window.focus(&canvas.read(cx).focus_handle(cx), cx);
             canvas.update(cx, |c, cx| {
                 c.set_occluders(
-                    vec![ViewRect::new(
+                    &[ViewRect::new(
                         ViewPoint::default(),
                         ViewSize::new(160., 400.),
                     )],

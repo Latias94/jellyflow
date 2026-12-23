@@ -66,6 +66,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     #[must_use]
+    pub fn is_zooming(&self) -> bool {
+        self.engine().is_zooming()
+    }
+    #[must_use]
     pub fn is_camera_active(&self) -> bool {
         self.engine().is_camera_active()
     }
@@ -324,5 +328,189 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     ) {
         self.key_interceptor = callback;
         cx.notify();
+    }
+}
+
+impl<S: jellyflow::GraphCommandTarget + 'static> super::FlowCanvas<S> {
+    #[must_use]
+    pub fn with_keymap_overrides(self, overrides: jellyflow::KeymapOverrides) -> Self {
+        self.engine_mut().set_keymap_overrides(overrides);
+        self
+    }
+
+    pub fn set_keymap_overrides(
+        &mut self,
+        overrides: jellyflow::KeymapOverrides,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_engine_mut(cx, |engine, _| engine.set_keymap_overrides(overrides));
+    }
+
+    #[must_use]
+    pub fn keymap_overrides(&self) -> std::cell::Ref<'_, jellyflow::KeymapOverrides> {
+        std::cell::Ref::map(self.engine(), |engine| engine.keymap_overrides())
+    }
+
+    pub fn set_key_resolver(&mut self, resolver: Option<Rc<super::KeyResolver>>) {
+        self.key_resolver = resolver;
+    }
+
+    #[must_use]
+    pub fn with_key_resolver(
+        mut self,
+        resolver: impl Fn(jellyflow::KeySample) -> jellyflow::KeyBindingOverride + 'static,
+    ) -> Self {
+        self.set_key_resolver(Some(Rc::new(resolver)));
+        self
+    }
+
+    pub fn dispatch_key_binding(
+        &mut self,
+        binding: jellyflow::KeyBinding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut context = jellyflow::InputContext::default();
+        context.has_keyboard_focus = self.focus_handle.is_focused(window);
+        context.has_text_selection = self.has_text_selection(window, cx);
+        if context.has_keyboard_focus
+            && !self.is_text_editing()
+            && self.tool_mode() != jellyflow::ToolMode::Passthrough
+        {
+            match binding {
+                jellyflow::KeyBinding::Shortcut(jellyflow::HostShortcut::Copy)
+                    if context.has_text_selection =>
+                {
+                    self.copy_owned_text_to_clipboard(window, cx);
+                    return true;
+                }
+                jellyflow::KeyBinding::Shortcut(jellyflow::HostShortcut::Cut)
+                    if context.has_text_selection =>
+                {
+                    return false;
+                }
+                jellyflow::KeyBinding::Shortcut(jellyflow::HostShortcut::Paste) => {
+                    return self.paste_native(window, cx);
+                }
+                _ => {}
+            }
+        }
+        self.forward(
+            jellyflow::CanvasInput::KeyBinding(binding),
+            context,
+            window,
+            cx,
+        )
+    }
+
+    #[must_use]
+    pub fn with_resize_handle_style(self, style: jellyflow::ResizeHandleStyle) -> Self {
+        let mut scene = self.profile().scene;
+        scene.resize_handle_style = style;
+        self.engine_mut().set_scene_settings(scene);
+        self
+    }
+
+    pub fn set_resize_handle_style(
+        &mut self,
+        style: jellyflow::ResizeHandleStyle,
+        cx: &mut Context<Self>,
+    ) {
+        let mut scene = self.profile().scene;
+        scene.resize_handle_style = style;
+        self.with_engine_mut(cx, |engine, _| engine.set_scene_settings(scene));
+    }
+
+    #[must_use]
+    pub fn with_layout_coordinate_policy(self, policy: jellyflow::LayoutCoordinatePolicy) -> Self {
+        let mut profile = self.profile();
+        profile.interaction.layout_coordinate_policy = policy;
+        self.with_profile(profile)
+    }
+
+    pub fn set_layout_coordinate_policy(
+        &mut self,
+        policy: jellyflow::LayoutCoordinatePolicy,
+        cx: &mut Context<Self>,
+    ) {
+        let mut profile = self.profile();
+        profile.interaction.layout_coordinate_policy = policy;
+        self.set_profile(profile, cx);
+    }
+
+    #[must_use]
+    pub fn with_offscreen_indicator_click_policy(
+        self,
+        policy: jellyflow::OffscreenIndicatorClickPolicy,
+    ) -> Self {
+        let mut profile = self.profile();
+        profile.interaction.offscreen_indicator_click_policy = policy;
+        self.with_profile(profile)
+    }
+
+    pub fn set_offscreen_indicator_click_policy(
+        &mut self,
+        policy: jellyflow::OffscreenIndicatorClickPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        let mut profile = self.profile();
+        profile.interaction.offscreen_indicator_click_policy = policy;
+        self.set_profile(profile, cx);
+    }
+
+    #[must_use]
+    pub fn with_frame_budget_policy(self, policy: jellyflow::FrameBudgetPolicy) -> Self {
+        self.engine_mut().set_frame_budget_policy(policy);
+        self
+    }
+
+    pub fn set_frame_budget_policy(
+        &mut self,
+        policy: jellyflow::FrameBudgetPolicy,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.with_engine_mut(cx, |engine, _| engine.set_frame_budget_policy(policy))
+    }
+
+    pub fn set_custom_drop_regions(
+        &mut self,
+        regions: &[jellyflow::CustomDropRegion],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.with_engine_mut(cx, |engine, _| engine.set_custom_drop_regions(regions))
+    }
+
+    #[must_use]
+    pub fn view_container_rect_overrides(
+        &self,
+    ) -> std::cell::Ref<'_, FxHashMap<NodeId, jellyflow::CanvasRect>> {
+        std::cell::Ref::map(self.engine(), |engine| {
+            engine.view().view_container_rect_overrides()
+        })
+    }
+
+    pub fn set_view_container_rect_overrides(
+        &mut self,
+        rects: impl IntoIterator<Item = (jellyflow::NodeId, jellyflow::CanvasRect)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.with_engine_mut(cx, |engine, _| {
+            engine.set_view_container_rect_overrides(rects)
+        })
+    }
+
+    pub fn clear_view_container_rect_overrides(&mut self, cx: &mut Context<Self>) -> bool {
+        self.set_view_container_rect_overrides([], cx)
+    }
+
+    pub fn auto_fit_projected_containers(&mut self, padding: f32, cx: &mut Context<Self>) -> bool {
+        self.with_engine_mut(cx, |engine, source| {
+            engine.auto_fit_projected_containers(source, padding)
+        })
+    }
+
+    #[must_use]
+    pub fn wake_demand(&self) -> jellyflow::CanvasWake {
+        self.engine().wake_demand()
     }
 }

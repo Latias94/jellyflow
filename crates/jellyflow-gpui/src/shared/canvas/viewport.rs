@@ -427,57 +427,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         place: impl Fn(ViewRect) -> ViewRect,
     ) -> Option<ViewRect> {
         let safe = self.safe_insets().inset_rect(self.viewport_size())?;
-        let preferred = place(safe);
-        if !preferred.is_positive_finite() {
-            return None;
-        }
-        let Some(panel) = self
-            .minimap_bounds()
-            .and_then(|panel| panel.intersect(safe))
-            .filter(|panel| panel.intersects(preferred))
-        else {
-            return Some(preferred);
-        };
-        let strips = [
-            ViewRect::new(
-                safe.origin,
-                ViewSize::new(panel.left() - safe.left(), safe.size.height),
-            ),
-            ViewRect::new(
-                ViewPoint::new(panel.right(), safe.top()),
-                ViewSize::new(safe.right() - panel.right(), safe.size.height),
-            ),
-            ViewRect::new(
-                safe.origin,
-                ViewSize::new(safe.size.width, panel.top() - safe.top()),
-            ),
-            ViewRect::new(
-                ViewPoint::new(safe.left(), panel.bottom()),
-                ViewSize::new(safe.size.width, safe.bottom() - panel.bottom()),
-            ),
-        ];
-        strips
-            .into_iter()
-            .filter(|area| area.is_positive_finite())
-            .map(place)
-            .filter(|rect| {
-                rect.is_positive_finite()
-                    && !rect.intersects(panel)
-                    && rect.left() >= safe.left()
-                    && rect.top() >= safe.top()
-                    && rect.right() <= safe.right()
-                    && rect.bottom() <= safe.bottom()
-            })
-            .max_by(|left, right| {
-                let fit = |rect: &ViewRect| {
-                    (rect.size.width / size.width).min(rect.size.height / size.height)
-                };
-                fit(left).total_cmp(&fit(right)).then_with(|| {
-                    let distance = |rect: &ViewRect| rect.origin.distance_to(preferred.origin);
-                    distance(right).total_cmp(&distance(left))
-                })
-            })
-            .or(Some(preferred))
+        jellyflow::place_overlay_avoiding_panel(safe, size, self.minimap_bounds(), 0., |area| {
+            Some(place(area))
+        })
     }
 
     #[must_use]
@@ -515,7 +467,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     /// Replaces the host HUD hit regions in canvas-local logical pixels.
-    pub fn set_occluders(&mut self, rects: Vec<ViewRect>, cx: &mut Context<Self>) {
+    pub fn set_occluders(&mut self, rects: &[ViewRect], cx: &mut Context<Self>) {
         if self.engine().occluders() != rects {
             self.with_engine_mut(cx, |engine, _| engine.set_occluders(rects));
         }
@@ -1030,7 +982,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.update_branch_fold(node, window, cx, |engine, source| {
+        self.with_engine_mut_and_tick(window, cx, |engine, source| {
             engine.toggle_view_collapsed(source, node)
         });
     }
@@ -1044,33 +996,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.update_branch_fold(node, window, cx, |engine, source| {
+        self.with_engine_mut_and_tick(window, cx, |engine, source| {
             engine.set_view_collapsed_with_animation(source, node, collapsed, animate)
         })
-    }
-
-    fn update_branch_fold(
-        &mut self,
-        node: NodeId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        update: impl FnOnce(&mut CanvasEngine, &S) -> bool,
-    ) -> bool {
-        let (changed, fold) = self.with_engine_mut_and_tick(window, cx, |engine, source| {
-            engine.sync(source);
-            let before = engine.view().is_collapsed(node);
-            let changed = update(engine, source);
-            let after = engine.view().is_collapsed(node);
-            (changed, (before != after).then_some(after))
-        });
-        if let Some(collapsed) = fold {
-            cx.emit(FlowCanvasEvent::Engine(CanvasEvent::NodeFoldToggled {
-                node,
-                collapsed,
-                view_local: true,
-            }));
-        }
-        changed
     }
 
     /// Sets or clears a view-local container fold override.
@@ -1178,10 +1106,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         if changed {
             self.capture_focus = None;
             self.reset_input_streams();
-            cx.emit(FlowCanvasEvent::Engine(CanvasEvent::FocusRootChanged {
-                root,
-                origin: ChangeOrigin::Programmatic,
-            }));
             cx.notify();
         }
         if fit_after {
@@ -1265,7 +1189,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub(super) fn reconcile_viewport_settle(&mut self, cx: &mut Context<Self>) {
-        let wake = self.engine.borrow().pending_viewport_settle_wake();
+        let wake = self.engine.borrow().wake_demand().settle;
         let Some(wake) = wake else {
             self.viewport_settle_task = None;
             // Raw engine edits and bool-returning camera helpers can discard CanvasEffects.
@@ -1298,7 +1222,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             cx.background_executor().timer(delay).await;
             let _ = weak.update(cx, |canvas, cx| {
                 canvas.sync_document(cx);
-                if canvas.engine().pending_viewport_settle_wake() != Some(wake) {
+                if canvas.engine().wake_demand().settle != Some(wake) {
                     canvas.reconcile_viewport_settle(cx);
                     return;
                 }

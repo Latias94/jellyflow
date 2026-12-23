@@ -79,6 +79,8 @@ mod interaction;
 mod markers;
 mod minimap;
 mod stroke;
+pub(super) use interaction::IndicatorBuffers;
+pub(super) use stroke::StrokeBuffers;
 
 pub(super) use debug::{DebugPaint, paint_debug};
 pub(super) use edges::{EdgePaintContext, ResolvedEdgeStyles, paint_edges};

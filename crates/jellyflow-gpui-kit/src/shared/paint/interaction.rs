@@ -1,51 +1,180 @@
-use super::{Wire, canvas_to_window, opacity, positive, view_rect_to_window, view_to_window};
+use super::drop_preview::{circle, faded, line, paint_drop_preview, plus};
+use super::{ScreenPoint, Wire, opacity, positive, view_rect_to_window, view_to_window};
 use crate::backend::{
     App, BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder, Pixels, Point, Window,
-    fill, point, px, size,
+    fill, point, px,
 };
 use crate::{CanvasAppearance, EdgeHalo, EdgeStyle};
 use jellyflow::{
-    AlignmentAxis, AlignmentGuide, CanvasPoint, EdgeMarkerKind, FramePlan, HitTarget,
-    MAX_STROKE_WIDTH_PX, NodeLayer, SpacingGuide, ViewPoint, ViewRect, ViewportTransform,
+    EdgeMarkerKind, FramePlan, HitTarget, MAX_STROKE_WIDTH_PX, ViewRect, ViewSize,
+    paint::{InteractionOverlayScene, OverlayLayer as L, OverlayPrimitive as P},
 };
 
-use super::drop_preview::{CanvasBoxPaint, paint_canvas_box, paint_drop_preview};
-
-fn paint_dim(card: Bounds<Pixels>, background: Hsla, dim: f32, window: &mut Window) {
-    window.paint_quad(
-        fill(
-            card,
-            Hsla {
-                a: 0.16 * dim,
-                ..background
-            },
-        )
-        .corner_radii(px(6.)),
-    );
-}
-
-// A container's wash must stay below its wires and foreground members.
-pub(in crate::shared) fn paint_backdrop_dim(
-    bounds: Bounds<Pixels>,
-    frame: &FramePlan,
-    appearance: &CanvasAppearance,
+fn paint_layer(
+    origin: ScreenPoint,
+    scene: &InteractionOverlayScene,
+    layer: L,
+    theme: &crate::CanvasTheme,
     window: &mut Window,
 ) {
-    for node in &frame.backdrop_nodes {
-        let dim = opacity(node.emphasis_dim);
-        if dim > 0. {
-            let card = view_rect_to_window(bounds.origin, node.screen_rect());
-            if card.intersects(&bounds) {
-                paint_dim(card, appearance.theme.background, dim, window);
+    for &primitive in scene.layer(layer) {
+        match primitive {
+            P::Wash { rect, opacity, .. } => window.paint_quad(
+                fill(
+                    view_rect_to_window(origin, rect),
+                    faded(theme.background, opacity),
+                )
+                .corner_radii(px(6.)),
+            ),
+            P::Ring {
+                rect,
+                width,
+                opacity,
+                focus,
+                background,
+                ..
+            } => {
+                let color = if background {
+                    theme.background
+                } else if focus {
+                    theme.edge_selected
+                } else {
+                    theme.edge_hover
+                };
+                window.paint_quad(
+                    fill(view_rect_to_window(origin, rect), Hsla::transparent_black())
+                        .corner_radii(px(if focus { 10. } else { 7. }))
+                        .border_widths(px(width))
+                        .border_color(faded(color, opacity)),
+                );
             }
+            P::Line { start, end, width } => line(
+                view_to_window(origin, start),
+                view_to_window(origin, end),
+                width,
+                if layer == L::Handles {
+                    theme.handle_fill
+                } else {
+                    theme.guide
+                },
+                window,
+            ),
+            P::Marquee {
+                rect,
+                radius,
+                width,
+            } => window.paint_quad(
+                fill(view_rect_to_window(origin, rect), theme.marquee_fill)
+                    .corner_radii(px(radius))
+                    .border_widths(px(width))
+                    .border_color(theme.marquee_stroke),
+            ),
+            P::DashedRect { rect, opacity, .. } => window.paint_quad(PaintQuad {
+                bounds: view_rect_to_window(origin, rect),
+                corner_radii: Corners::all(px(0.)),
+                background: Hsla::transparent_black().into(),
+                border_widths: Edges::all(px(1.)),
+                border_color: faded(theme.edge_selected, opacity),
+                border_style: BorderStyle::Dashed,
+            }),
+            P::Polyline { start, len, closed } => {
+                let pts = &scene.points[start..start + len];
+                let mut draw = |mut builder: PathBuilder, color: Hsla| {
+                    builder.move_to(view_to_window(origin, pts[0]));
+                    for &p in &pts[1..] {
+                        builder.line_to(view_to_window(origin, p));
+                    }
+                    if closed {
+                        builder.close();
+                    }
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, color);
+                    }
+                };
+                if layer == L::Knife {
+                    draw(PathBuilder::stroke(px(7.)), faded(theme.cut_line, 0.24));
+                    draw(
+                        PathBuilder::stroke(px(2.2)).dash_array(&[px(7.), px(5.)]),
+                        theme.cut_line,
+                    );
+                } else {
+                    if closed {
+                        draw(PathBuilder::fill(), theme.lasso_fill);
+                    }
+                    draw(PathBuilder::stroke(px(1.75)), theme.lasso_stroke);
+                }
+            }
+            P::KnifeTip { center, radius } => window.paint_quad(
+                fill(circle(origin, center, radius), theme.cut_line).corner_radii(px(radius)),
+            ),
+            P::Halo {
+                center,
+                radius,
+                opacity,
+                target,
+            } => {
+                let color = if matches!(target, HitTarget::Bend(_)) {
+                    theme.handle_fill
+                } else {
+                    theme.handle_stroke
+                };
+                window.paint_quad(
+                    fill(circle(origin, center, radius), faded(color, opacity))
+                        .corner_radii(px(radius)),
+                );
+            }
+            P::Handle {
+                center,
+                radius,
+                corner_radius,
+                width,
+                hot,
+                filled,
+                opacity,
+                ..
+            } => {
+                let (bg, border) = if filled || hot {
+                    (theme.handle_stroke, theme.handle_fill)
+                } else {
+                    (theme.handle_fill, theme.handle_stroke)
+                };
+                window.paint_quad(
+                    fill(circle(origin, center, radius), faded(bg, opacity))
+                        .corner_radii(px(corner_radius))
+                        .border_widths(px(width))
+                        .border_color(faded(border, opacity)),
+                );
+            }
+            P::Plus {
+                center,
+                arm,
+                opacity,
+                ..
+            } => plus(
+                view_to_window(origin, center),
+                arm,
+                1.5,
+                faded(theme.handle_fill, opacity),
+                window,
+            ),
+            _ => {}
         }
     }
 }
-
-/// Paints interactive overlays on top of cards: handles, connection wire, guides, marquee, lasso,
-/// knife cut stroke and semantic drop preview.
-///
-/// Returns `true` when an active visible connection preview wire requested flow animation.
+pub(in crate::shared) fn paint_backdrop_dim(
+    bounds: Bounds<Pixels>,
+    scene: &InteractionOverlayScene,
+    appearance: &CanvasAppearance,
+    window: &mut Window,
+) {
+    paint_layer(
+        bounds.origin,
+        scene,
+        L::BackdropWash,
+        &appearance.theme,
+        window,
+    );
+}
 pub(in crate::shared) struct OverlayPaintContext<'a> {
     pub bounds: Bounds<Pixels>,
     pub frame: &'a FramePlan,
@@ -54,7 +183,9 @@ pub(in crate::shared) struct OverlayPaintContext<'a> {
     pub edge_anim_phase: f32,
     pub reduce_motion: bool,
     pub show_drop_preview: bool,
-    pub attach_label: Option<ViewRect>,
+    pub scene: &'a InteractionOverlayScene,
+    pub drop_scene: &'a jellyflow::paint::DropPreviewScene,
+    pub strokes: &'a mut super::StrokeBuffers,
 }
 
 pub(in crate::shared) fn paint_overlays(
@@ -69,7 +200,9 @@ pub(in crate::shared) fn paint_overlays(
         edge_anim_phase,
         reduce_motion,
         show_drop_preview,
-        attach_label,
+        scene,
+        drop_scene,
+        strokes,
     } = context;
     let viewport = frame.viewport;
     let presentation = &frame.presentation;
@@ -78,80 +211,13 @@ pub(in crate::shared) fn paint_overlays(
     }
     let origin = bounds.origin;
     let theme = &appearance.theme;
-    let chrome = &appearance.chrome;
     let mut preview_animated = false;
-    let handles_owner = frame
-        .connect_handles
-        .first()
-        .or(frame.active_connect_handle.as_ref())
-        .map(|h| h.node);
-    let mut handle_progress = 1.;
-    for node in frame.backdrop_nodes.iter().chain(&frame.foreground_nodes) {
-        if handles_owner == Some(node.id) {
-            handle_progress = opacity(node.hover_handle_progress);
-        }
-        let focus = frame.keyboard_focus_visible && node.selected;
-        if !focus
-            && node.hover_progress <= 0.
-            && node.drag_elevation <= 0.
-            && node.emphasis_dim <= 0.
-        {
-            continue;
-        }
-        let card = view_rect_to_window(origin, node.screen_rect());
-        if !card.intersects(&bounds) {
-            continue;
-        }
-        let dim = opacity(node.emphasis_dim);
-        if node.layer == NodeLayer::Foreground && dim > 0. {
-            paint_dim(card, theme.background, dim, window);
-        }
-        let ring = |pad: f32, width: f32, color| {
-            fill(card.dilate(px(pad)), Hsla::transparent_black())
-                .corner_radii(px(6. + pad))
-                .border_widths(px(width))
-                .border_color(color)
-        };
-        if focus {
-            window.paint_quad(ring(5., 5., theme.background));
-            window.paint_quad(ring(4., 2., theme.edge_selected));
-        } else {
-            let lift = opacity(node.drag_elevation);
-            let alpha = (0.34 * opacity(node.hover_progress) + 0.52 * lift) * (1. - dim);
-            if alpha > 0. {
-                window.paint_quad(ring(
-                    1. + 2. * lift,
-                    1. + lift,
-                    Hsla {
-                        a: theme.edge_hover.a * alpha,
-                        ..theme.edge_hover
-                    },
-                ));
-            }
-        }
+    for layer in [L::ForegroundWash, L::NodeRings, L::Guides] {
+        paint_layer(origin, scene, layer, theme, window);
     }
-
-    // 1. Alignment and equal-spacing guides.
-    for guide in &presentation.alignment_guides {
-        paint_guide(bounds, viewport, *guide, theme.guide, window);
+    if show_drop_preview {
+        paint_drop_preview(origin, drop_scene, appearance, window);
     }
-    for &guide in &presentation.spacing_guides {
-        paint_spacing_guide(origin, viewport, guide, theme.guide, window);
-    }
-
-    // 2. Semantic drop preview.
-    if show_drop_preview && let Some(preview) = presentation.drop_preview {
-        paint_drop_preview(
-            origin,
-            viewport,
-            preview,
-            attach_label,
-            appearance,
-            frame.drop_preview_opacity,
-            window,
-        );
-    }
-
     // 3. Active connection wire preview (honoring custom colors, gradients, dashes, and animation).
     if let Some(conn) = &presentation.connection_preview
         && let Some(path) = &conn.path
@@ -202,383 +268,19 @@ pub(in crate::shared) fn paint_overlays(
             simplified: false,
         };
         let (wire, animated) = wire.resolve(valid != Some(false), reduce_motion, edge_anim_phase);
-        preview_animated = wire.paint(
-            bounds,
-            viewport,
-            path,
-            (&[], &[]),
-            &mut Default::default(),
-            window,
-        ) && animated;
+        preview_animated =
+            wire.paint(bounds, viewport, path.into(), (&[], &[]), strokes, window) && animated;
     }
 
-    // 3b. Active knife-cut polyline stroke (Blender Ctrl+RightDrag / ToolMode::Cut).
-    if presentation.cut_polyline.len() >= 2 {
-        let pts: Vec<Point<Pixels>> = presentation
-            .cut_polyline
-            .iter()
-            .filter_map(|&p| canvas_to_window(origin, viewport, p))
-            .collect();
-        if pts.len() >= 2 {
-            let mut glow_builder = PathBuilder::stroke(px(7.0));
-            glow_builder.move_to(pts[0]);
-            for &p in &pts[1..] {
-                glow_builder.line_to(p);
-            }
-            if let Ok(path) = glow_builder.build() {
-                window.paint_path(
-                    path,
-                    Hsla {
-                        a: theme.cut_line.a * 0.24,
-                        ..theme.cut_line
-                    },
-                );
-            }
-            let mut stroke_builder = PathBuilder::stroke(px(2.2)).dash_array(&[px(7.0), px(5.0)]);
-            stroke_builder.move_to(pts[0]);
-            for &p in &pts[1..] {
-                stroke_builder.line_to(p);
-            }
-            if let Ok(path) = stroke_builder.build() {
-                window.paint_path(path, theme.cut_line);
-            }
-            if let Some(&tip) = pts.last() {
-                let r = 4.0_f32;
-                window.paint_quad(
-                    fill(
-                        Bounds::new(
-                            point(tip.x - px(r), tip.y - px(r)),
-                            size(px(r * 2.0), px(r * 2.0)),
-                        ),
-                        theme.cut_line,
-                    )
-                    .corner_radii(px(r)),
-                );
-            }
-        }
+    for layer in [L::Marquee, L::Lasso, L::Knife, L::GroupResize, L::Handles] {
+        paint_layer(origin, scene, layer, theme, window);
     }
-
-    // 4. Marquee rectangle.
-    if let Some(rect) = presentation.marquee_rect {
-        paint_canvas_box(
-            origin,
-            viewport,
-            rect,
-            CanvasBoxPaint {
-                bg: theme.marquee_fill,
-                border: theme.marquee_stroke,
-                border_width: chrome.marquee_border_width,
-                radius: chrome.marquee_corner_radius,
-                border_style: BorderStyle::Solid,
-            },
-            window,
-        );
-    }
-
-    // 5. Freehand Lasso polygon.
-    if presentation.lasso_polygon.len() >= 2 {
-        let pts: Vec<Point<Pixels>> = presentation
-            .lasso_polygon
-            .iter()
-            .filter_map(|&p| canvas_to_window(origin, viewport, p))
-            .collect();
-        if pts.len() >= 3 {
-            let mut fill_builder = PathBuilder::fill();
-            fill_builder.move_to(pts[0]);
-            for &p in &pts[1..] {
-                fill_builder.line_to(p);
-            }
-            fill_builder.close();
-            if let Ok(path) = fill_builder.build() {
-                window.paint_path(path, theme.lasso_fill);
-            }
-        }
-        let mut stroke_builder = PathBuilder::stroke(px(1.75));
-        stroke_builder.move_to(pts[0]);
-        for &p in &pts[1..] {
-            stroke_builder.line_to(p);
-        }
-        if pts.len() >= 3 {
-            stroke_builder.line_to(pts[0]);
-        }
-        if let Ok(path) = stroke_builder.build() {
-            window.paint_path(path, theme.lasso_stroke);
-        }
-    }
-
-    if let Some(rect) = frame.group_resize_bounds {
-        let alpha = if presentation.group_resize.is_some() {
-            0.9
-        } else {
-            0.55
-        };
-        window.paint_quad(PaintQuad {
-            bounds: view_rect_to_window(origin, rect),
-            corner_radii: Corners::all(px(0.0)),
-            background: Hsla::transparent_black().into(),
-            border_widths: Edges::all(px(1.0)),
-            border_color: Hsla {
-                a: theme.edge_selected.a * alpha,
-                ..theme.edge_selected
-            },
-            border_style: BorderStyle::Dashed,
-        });
-    }
-
-    // Keep hover feedback visual only. The hit plan retains the resting hit radius.
-    let mut handle = |target: HitTarget,
-                      pos: ViewPoint,
-                      base: f32,
-                      corner: Option<f32>,
-                      width: f32,
-                      bg: Hsla,
-                      border: Hsla| {
-        let center = view_to_window(origin, pos);
-        let hovered = presentation.hovered_target == target
-            || presentation
-                .group_resize
-                .as_ref()
-                .is_some_and(|resize| target == HitTarget::GroupResize(resize.handle));
-        let r = base
-            * if hovered {
-                chrome.handle_hover_scale
-            } else {
-                1.0
-            };
-        if !r.is_finite() || r <= 0.0 {
-            return;
-        }
-        let handle_bounds = |radius| {
-            Bounds::new(
-                point(center.x - px(radius), center.y - px(radius)),
-                size(px(2.0 * radius), px(2.0 * radius)),
-            )
-        };
-        if let HitTarget::Connect(id, _) = target
-            && Some(id) == handles_owner
-            && handle_progress > 0.
-        {
-            let halo = r + 3. * handle_progress;
-            window.paint_quad(
-                fill(
-                    handle_bounds(halo),
-                    Hsla {
-                        a: 0.16 * handle_progress,
-                        ..theme.handle_stroke
-                    },
-                )
-                .corner_radii(px(halo)),
-            );
-        }
-        let bend = matches!(target, HitTarget::Bend(_));
-        if bend {
-            let halo = r + 2.0;
-            window.paint_quad(fill(handle_bounds(halo), theme.handle_fill).corner_radii(px(halo)));
-        }
-        let (bg, border) = if hovered && !bend {
-            (theme.handle_stroke, theme.handle_fill)
-        } else {
-            (bg, border)
-        };
-        window.paint_quad(PaintQuad {
-            bounds: handle_bounds(r),
-            corner_radii: Corners::all(px(corner.unwrap_or(r).clamp(0.0, r))),
-            background: bg.into(),
-            border_widths: Edges::all(px(width.max(0.0))),
-            border_color: border,
-            border_style: BorderStyle::Solid,
-        });
-        if chrome.connect_handle_show_plus && matches!(target, HitTarget::Connect(..)) {
-            let arm = px((r - width).max(0.0) * 0.72);
-            let half = px((r * 0.12).clamp(0.5, 1.0));
-            for (x, y) in [(arm, half), (half, arm)] {
-                window.paint_quad(fill(
-                    Bounds::new(point(center.x - x, center.y - y), size(x * 2.0, y * 2.0)),
-                    border,
-                ));
-            }
-        }
-    };
-    let resize_handles = frame
-        .resize_handles
-        .iter()
-        .map(|h| (HitTarget::Resize(h.node, h.handle), h))
-        .chain(
-            frame
-                .group_resize_handles
-                .iter()
-                .map(|h| (HitTarget::GroupResize(h.handle), h)),
-        );
-    for (target, h) in resize_handles {
-        handle(
-            target,
-            h.screen_pos,
-            chrome.resize_handle_radius,
-            Some(chrome.resize_handle_corner_radius),
-            chrome.resize_handle_border_width,
-            theme.handle_fill,
-            theme.handle_stroke,
-        );
-    }
-    for h in &frame.bend_handles {
-        handle(
-            HitTarget::Bend(h.edge),
-            h.screen_pos,
-            chrome.bend_handle_radius,
-            None,
-            1.5_f32.min(chrome.bend_handle_radius),
-            if h.has_custom_center {
-                theme.edge_selected
-            } else {
-                theme.handle_fill
-            },
-            theme.handle_stroke,
-        );
-    }
-    for h in &frame.reconnect_knobs {
-        handle(
-            HitTarget::Reconnect(h.edge, h.endpoint),
-            h.screen_pos,
-            chrome.reconnect_knob_radius,
-            None,
-            1.75,
-            theme.handle_fill,
-            theme.edge_selected,
-        );
-    }
-    for &(child, pos) in &frame.branch_reconnect_knobs {
-        handle(
-            HitTarget::StructuralBranch(child),
-            pos,
-            chrome.reconnect_knob_radius,
-            None,
-            1.75,
-            theme.handle_fill,
-            theme.edge_selected,
-        );
-    }
-    for h in frame
-        .connect_handles
-        .iter()
-        .chain(frame.active_connect_handle.as_ref())
-    {
-        handle(
-            HitTarget::Connect(h.node, h.side),
-            h.screen_pos,
-            h.radius_px,
-            None,
-            chrome.connect_handle_border_width,
-            theme.handle_fill,
-            theme.handle_stroke,
-        );
-    }
-
     preview_animated
 }
 
-fn paint_spacing_guide(
-    origin: Point<Pixels>,
-    viewport: ViewportTransform,
-    guide: SpacingGuide,
-    color: Hsla,
-    window: &mut Window,
-) {
-    let horizontal = match guide.axis {
-        AlignmentAxis::Horizontal => true,
-        AlignmentAxis::Vertical => false,
-        _ => return,
-    };
-    let line_width = px(1.0);
-    let tick_half_length = px(3.0);
-    let mut paint_span = |start, cross, length, width| {
-        let bounds = if horizontal {
-            Bounds::new(point(start, cross), size(length, width))
-        } else {
-            Bounds::new(point(cross, start), size(width, length))
-        };
-        window.paint_quad(fill(bounds, color));
-    };
-    for (start, end) in [guide.span_a, guide.span_b] {
-        let (Some(start), Some(end)) = (
-            canvas_to_window(origin, viewport, start),
-            canvas_to_window(origin, viewport, end),
-        ) else {
-            continue;
-        };
-        let (a, b, cross) = if horizontal {
-            (start.x, end.x, start.y)
-        } else {
-            (start.y, end.y, start.x)
-        };
-        let length = a.max(b) - a.min(b);
-        if length > px(0.0) && length.as_f32().is_finite() {
-            paint_span(a.min(b), cross - line_width * 0.5, length, line_width);
-            for end in [a, b] {
-                paint_span(
-                    end - line_width * 0.5,
-                    cross - tick_half_length,
-                    line_width,
-                    tick_half_length * 2.0,
-                );
-            }
-        }
-    }
-}
-
-fn paint_guide(
-    bounds: Bounds<Pixels>,
-    viewport: ViewportTransform,
-    guide: AlignmentGuide,
-    color: Hsla,
-    window: &mut Window,
-) {
-    match guide.axis {
-        AlignmentAxis::Vertical => {
-            if let Some(pt) = canvas_to_window(
-                bounds.origin,
-                viewport,
-                CanvasPoint::new(guide.coordinate, 0.0),
-            ) {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(pt.x, bounds.origin.y),
-                        size(px(1.0), bounds.size.height),
-                    ),
-                    color,
-                ));
-            }
-        }
-        AlignmentAxis::Horizontal => {
-            if let Some(pt) = canvas_to_window(
-                bounds.origin,
-                viewport,
-                CanvasPoint::new(0.0, guide.coordinate),
-            ) {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(bounds.origin.x, pt.y),
-                        size(bounds.size.width, px(1.0)),
-                    ),
-                    color,
-                ));
-            }
-        }
-        _ => {}
-    }
-}
-
+#[cfg(test)]
 pub(in crate::shared) fn shell_rect(item: &jellyflow::ExitingNodeItem) -> ViewRect {
-    let size = jellyflow::ViewSize::new(
-        item.screen_size.width * item.scale,
-        item.screen_size.height * item.scale,
-    );
-    ViewRect::new(
-        ViewPoint::new(
-            item.screen_top_left.x + (item.screen_size.width - size.width) * 0.5,
-            item.screen_top_left.y + (item.screen_size.height - size.height) * 0.5,
-        ),
-        size,
-    )
+    item.scaled_screen_rect()
 }
 
 // Paint snapshots directly. Their graph rows and native element identities can be gone.
@@ -589,7 +291,7 @@ pub(in crate::shared) fn paint_exiting_nodes(
     window: &mut Window,
 ) {
     for item in &frame.exiting_nodes {
-        let rect = shell_rect(item);
+        let rect = item.scaled_screen_rect();
         if !rect.is_positive_finite() || item.opacity <= 0. {
             continue;
         }
@@ -615,70 +317,47 @@ pub(in crate::shared) fn paint_exiting_nodes(
     }
 }
 
-// Find the closest gap along the edge. Sorting blocked spans keeps crowded
-// edges from requiring a full obstacle scan for each candidate position.
-fn indicator_gap(
-    safe: ViewRect,
-    pill: ViewRect,
-    vertical: bool,
-    obstacles: &[ViewRect],
-) -> Option<ViewRect> {
-    let span = |r: ViewRect| {
-        if vertical {
-            (r.top(), r.bottom())
-        } else {
-            (r.left(), r.right())
-        }
-    };
-    let (start, end) = span(safe);
-    let (desired, _) = span(pill);
-    let extent = if vertical {
-        pill.size.height
-    } else {
-        pill.size.width
-    };
-    let mut strip = pill;
-    if vertical {
-        strip.origin.y = start;
-        strip.size.height = safe.size.height;
-    } else {
-        strip.origin.x = start;
-        strip.size.width = safe.size.width;
-    }
-    let mut blocked: Vec<_> = obstacles
-        .iter()
-        .copied()
-        .filter(|r| strip.intersects(*r))
-        .map(span)
-        .map(|(lo, hi)| (lo - 2., hi + 2.))
-        .collect();
-    blocked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let mut cursor = start;
-    let mut best = None;
-    let mut distance = f32::INFINITY;
-    for (lo, hi) in blocked.into_iter().chain([(end, end)]) {
-        if cursor <= lo - extent {
-            let pos = desired.clamp(cursor, lo - extent);
-            if (pos - desired).abs() < distance {
-                distance = (pos - desired).abs();
-                best = Some(pos);
-            }
-        }
-        cursor = cursor.max(hi);
-    }
-    let mut result = pill;
-    if vertical {
-        result.origin.y = best?;
-    } else {
-        result.origin.x = best?;
-    }
-    Some(result)
+#[derive(Default)]
+pub(in crate::shared) struct IndicatorBuffers {
+    pub items: Vec<jellyflow::OffscreenIndicatorItem>,
+    measured: Vec<ViewSize>,
+    obstacles: Vec<ViewRect>,
 }
-
+impl IndicatorBuffers {
+    pub fn prepare(&mut self, frame: &FramePlan, safe: ViewRect, scale: f32) {
+        self.items.clear();
+        self.measured.clear();
+        self.obstacles.clear();
+        self.items.extend_from_slice(frame.offscreen_indicators());
+        if self.items.is_empty() {
+            return;
+        }
+        self.measured.extend(self.items.iter().map(|item| {
+            let size = item.screen_rect.size;
+            ViewSize::new(size.width * scale, size.height * scale)
+        }));
+        self.obstacles.extend(
+            frame
+                .foreground_nodes
+                .iter()
+                .map(|n| n.screen_rect())
+                .filter(|r| safe.intersects(*r)),
+        );
+        if let Some(map) = frame.minimap_projection {
+            self.obstacles.push(map.panel_rect);
+        }
+        jellyflow::place_offscreen_indicators(
+            safe,
+            &mut self.items,
+            &self.measured,
+            &self.obstacles,
+        );
+    }
+}
 pub(in crate::shared) fn paint_indicators(
     origin: Point<Pixels>,
     frame: &FramePlan,
-    safe: ViewRect,
+    placed: &IndicatorBuffers,
     appearance: &CanvasAppearance,
     hits: &mut jellyflow::FrameHits,
     window: &mut Window,
@@ -686,28 +365,7 @@ pub(in crate::shared) fn paint_indicators(
 ) {
     let theme = &appearance.theme;
     let scale = appearance.resolved_ui_scale(window);
-    let band = frame
-        .offscreen_indicators
-        .iter()
-        .map(|item| item.screen_rect.size.width * scale.max(1.))
-        .fold(0., f32::max);
-    let visible_edge_cards = frame
-        .foreground_nodes
-        .iter()
-        .map(|node| node.screen_rect())
-        .filter(|rect| {
-            safe.intersects(*rect)
-                && (rect.left() <= safe.left() + band
-                    || rect.right() >= safe.right() - band
-                    || rect.top() <= safe.top() + band
-                    || rect.bottom() >= safe.bottom() - band)
-        });
-    let mut obstacles: Vec<_> = visible_edge_cards.collect();
-    let cards = obstacles.len();
-    if let Some(projection) = frame.minimap_projection {
-        obstacles.push(projection.panel_rect);
-    }
-    for item in &frame.offscreen_indicators {
+    for (item, original) in placed.items.iter().zip(frame.offscreen_indicators()) {
         let hovered =
             frame.presentation.hovered_target == HitTarget::OffscreenIndicator(item.representative);
         let (bg, fg) = if item.includes_selected || hovered {
@@ -715,55 +373,15 @@ pub(in crate::shared) fn paint_indicators(
         } else {
             (theme.edge_label_bg, theme.edge_label_text)
         };
-        let Some(center) = item.screen_rect.center() else {
-            continue;
-        };
-        let scale = scale
-            .min(safe.size.width / item.screen_rect.size.width)
-            .min(safe.size.height / item.screen_rect.size.height);
-        if !scale.is_finite() || scale <= 0. {
+        let rect = item.screen_rect;
+        if !rect.is_positive_finite() {
             continue;
         }
-        let width = item.screen_rect.size.width * scale;
-        let height = item.screen_rect.size.height * scale;
-        let rect = safe.clamp_child(
-            ViewRect::new(
-                ViewPoint::new(center.x - width * 0.5, center.y - height * 0.5),
-                jellyflow::ViewSize::new(width, height),
-            ),
-            0.,
-        );
-        let rect = if obstacles.iter().any(|r| rect.intersects(*r)) {
-            let vertical = (rect.left() - safe.left()).min(safe.right() - rect.right())
-                < (rect.top() - safe.top()).min(safe.bottom() - rect.bottom());
-            // Try the projected edge first. If cards occupy the entire perimeter,
-            // keep the minimap and previously placed pills accessible first.
-            let place = |obstacles: &[ViewRect]| {
-                indicator_gap(safe, rect, vertical, obstacles).or_else(|| {
-                    [
-                        (ViewPoint::new(safe.left(), rect.top()), true),
-                        (ViewPoint::new(safe.right() - width, rect.top()), true),
-                        (ViewPoint::new(rect.left(), safe.top()), false),
-                        (ViewPoint::new(rect.left(), safe.bottom() - height), false),
-                    ]
-                    .into_iter()
-                    .filter_map(|(origin, axis)| {
-                        indicator_gap(safe, ViewRect::new(origin, rect.size), axis, obstacles)
-                    })
-                    .min_by(|a, b| {
-                        a.origin
-                            .distance_to(rect.origin)
-                            .total_cmp(&b.origin.distance_to(rect.origin))
-                    })
-                })
-            };
-            place(&obstacles)
-                .or_else(|| place(&obstacles[cards..]))
-                .unwrap_or(rect)
-        } else {
-            rect
-        };
-        obstacles.push(rect);
+        let width = rect.size.width;
+        let height = rect.size.height;
+        let scale = scale
+            .min(width / original.screen_rect.size.width)
+            .min(height / original.screen_rect.size.height);
         hits.push_offscreen_indicator(item.representative, rect);
         let count = super::debug::shape(item.count.to_string(), 12. * scale, fg, window);
         let pill = view_rect_to_window(origin, rect);

@@ -145,7 +145,10 @@ fn paired_labels_clear_the_folded_header_and_share_exact_attach_geometry(cx: &mu
     });
     vcx.refresh().unwrap();
 
-    let end = point(px(430.0), px(230.0));
+    // W1-L label drag preserves the grab offset from the edge route anchor, so a horizontal
+    // drag from the obstacle-avoided resting label lands on the edge line inside `header_rect`
+    // regardless of which paired edge staggered to x=368 vs x=432.
+    let end = point(start.x + px(30.0), start.y);
     vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
     vcx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
     vcx.refresh().unwrap();
@@ -154,7 +157,11 @@ fn paired_labels_clear_the_folded_header_and_share_exact_attach_geometry(cx: &mu
         let drag = c.current_presentation(cx).dragging_edge_label.unwrap();
         assert_eq!((drag.edge, drag.label_index), (forward, 0));
         let dragged = view_rect(painted.borrow()[&forward]);
-        assert!(dragged.center().unwrap().distance_to(c.window_to_view(end)) < 0.01);
+        let expected = drag.canvas_pos.to_view_point(c.viewport()).unwrap();
+        assert!(
+            dragged.center().unwrap().distance_to(expected) < 0.01,
+            "{dragged:?} {drag:?} expected {expected:?}"
+        );
         assert!(dragged.intersects(header_rect));
         assert!(!dragged.intersects(view_rect(painted.borrow()[&reverse])));
     });

@@ -542,7 +542,7 @@ fn hud_occlusion_pauses_external_drag_and_safe_area_clamps_chrome(cx: &mut TestA
     let hud = ViewRect::new(ViewPoint::new(100.0, 110.0), ViewSize::new(200.0, 120.0));
     vcx.update(|_, cx| {
         canvas.update(cx, |c, cx| {
-            c.set_occluders(vec![hud], cx);
+            c.set_occluders(&[hud], cx);
             assert_eq!(c.occluders(), [hud]);
         })
     });
@@ -591,7 +591,7 @@ fn hud_occlusion_pauses_external_drag_and_safe_area_clamps_chrome(cx: &mut TestA
                 )
                 .is_none()
             );
-            c.set_occluders(vec![], cx);
+            c.set_occluders(&[], cx);
             c.update_appearance(|appearance| appearance.overlay_margin_px = 0., cx);
             c.set_safe_insets(ViewInsets::new(150.0, 0.0, 100.0, 170.0), cx);
             c.select_node(Some(a), cx);
@@ -769,13 +769,25 @@ fn background_and_connect_handles_follow_world_and_hover_state(cx: &mut TestAppC
     });
     let handle = point(px(296.0), px(180.0));
     vcx.simulate_mouse_move(handle, None, Modifiers::default());
+    for _ in 0..24 {
+        vcx.refresh().unwrap();
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        vcx.update(|w, cx| w.simulate_next_frame(cx));
+    }
     vcx.refresh().unwrap();
     assert_eq!(side.get(), Some(HandlePosition::Right));
     vcx.update(|w, _| {
         let quads = w.painted_quads();
+        let target = handle.scale(w.scale_factor());
+        // Odd device-pixel stroke widths (e.g. 1.5 logical px = 3 device px at 2x) snap by 0.5 device px.
         let centered: Vec<_> = quads
             .iter()
-            .filter(|q| q.bounds.center() == handle.scale(w.scale_factor()))
+            .filter(|q| {
+                let c = q.bounds.center();
+                (c.x.as_f32() - target.x.as_f32()).abs() <= 1.0
+                    && (c.y.as_f32() - target.y.as_f32()).abs() <= 1.0
+            })
             .collect();
         // A rounded quad can be split into multiple masked strips. Check both plus arms independently.
         for horizontal in [true, false] {
@@ -790,7 +802,7 @@ fn background_and_connect_handles_follow_world_and_hover_state(cx: &mut TestAppC
         assert!(
             centered
                 .iter()
-                .any(|q| q.bounds.size.width.as_f32() == 12.0 * w.scale_factor())
+                .any(|q| (q.bounds.size.width.as_f32() - 15.0 * w.scale_factor()).abs() < 0.1)
         );
     });
     vcx.simulate_mouse_down(handle, MouseButton::Left, Modifiers::default());
