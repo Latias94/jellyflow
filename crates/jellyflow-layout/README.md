@@ -11,11 +11,11 @@ geometry that callers can turn into a batch of graph edits.
 | `Dagre` | `dagre` |
 | `Force` | `force` |
 
-## v0.17.0 pane layouts
+## v0.18.0 projected views & stamped application
 
-Capture `LayoutGeometry::from_view` for the pane being solved. Pass its engine to `layout_stamped` or `route_edges_stamped` and check `is_fresh_for` against that pane before using a delayed result. Use `ViewLayoutPatch::apply_to` to keep shared document positions intact.
+Capture `LayoutGeometry::from_view` for the pane being solved and pass its engine to `layout_stamped` / `layout_stamped_with_scratch` or `route_edges_stamped`. For read-only projected views (`LayoutCoordinatePolicy::ProjectedView`, `CanvasProfile::projected_mindmap()` / `projected_outline()`), install solves directly with `StampedLayoutResult::try_apply_view_patch`—projected positions, pane-local `view_container_rect_overrides`, derived routes, and transient hulls stay scope-layered inside `CanvasView` without mutating persisted freeform coordinates. For persistent solves, call `apply_stamped_layout_to_engine` (`PreparedLayoutApply`, `LayoutApplyReport`, `RouteInstallationStatus`) to validate freshness, commit edits, install derived routes, and animate in one step.
 
-Reuse `LayoutScratch` for repeated solves. Internal hash collections speed up lookup during placement. Keep solver corridors in `LayoutResult::to_derived_edge_routes` and install them with `CanvasEngine::set_derived_edge_routes`. The engine handles motion, live edge culling, side-anchor fan-out and crossing gaps. For selection commands, use the core arrangement planners and `GraphStore::group_into_container`.
+Reuse `LayoutScratch` for repeated solves. Keep solver corridors in `LayoutResult::to_derived_edge_routes` and install them with `CanvasEngine::set_derived_edge_routes`. The engine handles motion, live edge culling, side-anchor fan-out, and exact two-curve crossing gaps. For selection commands, use the core arrangement planners and `GraphStore::group_into_container`.
 
 Headless `engine_bench` results for the integrated canvas. Layout animation measures frame presentation after placement. [Full measurements and workload definitions](https://github.com/Latias94/jellyflow/blob/main/docs/adr/0007-v016-motion-perf-readability-remote-sync.md#measured-benchmark-impact)
 

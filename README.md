@@ -14,14 +14,14 @@ Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial graph ca
 
 ![Jellyflow Multi-Paradigm Spatial Canvas Engine — Extraction Tree, Bidirectional Knowledge Graph, Academic Genealogy Timeline, and PBR Shader Graph](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/jellyflow-hero.png)
 
-## What's new in v0.17.0
+## What's new in v0.18.0
 
-- **Split editors** can share a document and graph clipboard while keeping selection, focus, folds and layout local to each pane. Delayed solves carry the document and view revisions they used.
-- **Controlled stores** can commit mindmap drops, cuts and pastes atomically, publish exact receipts and report skipped undo conflicts. Menus and toolbars can call editing commands directly.
-- **Narrow panes** can frame a branch, anchor a search result inside the safe area or follow a clickable offscreen indicator. Camera motion and resize settlement have separate signals.
-- **Multilingual canvases** can localize AccessKit labels, wrap CJK cards at a bounded width and export SVG with native font metrics. GPUI resumes animation when a hidden window returns.
+- **Zero-allocation frame loop & orthogonal wake demand**: Reuse caller-owned `MountPlan`, `FramePlan`, and `StrokeWalkScratch` buffers via `begin_frame_into` / `finish_frame_measurements_into` / `finish_frame_into` (gated at 0 steady-state allocations across 26 workloads), drive repaints and settle timers from orthogonal `engine.wake_demand() -> CanvasWake`, advance animations read-only via `engine.tick(&source, dt)`, and fold turns with `CanvasEffects::merge` / `take_pending_effects()`.
+- **Shared render primitives & SWR raster caching**: `jellyflow::{paint, stroke, routing, grid}` lift edge ink (`resolve_edge_ink`), stroke preparation (`prepare_edge_stroke_into`), cusp-safe cubics, exact two-curve crossing cuts, canonical markers, ribbons (with variable-width ink & `PointerSample::pressure`), 2-phase `EdgeLabelPass`, overlays, and generic style configs into core, paired with zoom-frozen `SwrRasterCache` / `RasterSlot` / GPUI `CachedRasterSlot` (`is_raster_frozen()`).
+- **Read-only projected views & atomic apply helpers**: `LayoutCoordinatePolicy::ProjectedView` (`CanvasProfile::projected_mindmap()` / `projected_outline()`) isolates projected trees and outlines with pane-local scope-layered container rects and hulls inside `CanvasView`, backed by `StampedLayoutResult::try_apply_view_patch`, `apply_stamped_layout_to_engine`, and `apply_mindmap_plan_to_engine`.
+- **Tactile handle craft & customizable keymaps**: `ResizeHandleStyle::CornersWithEdgeHit` (default) decouples corner resize dots and invisible `±4 px` edge bands from progressive cardinal connect handles (`ConnectTriggerMode::ClickEmitOrDrag`, universal occluder/minimap/LOD/small-card culling), while engine-owned `KeymapOverrides` (`KeyChord::secondary`), `WireDropPlan`, `CustomDropRegion`, and adapter `with_key_resolver` unify host ergonomics across `gpui 0.3`, `gpui-kit 1.1`, and `egui 0.38`.
 
-[Host recipes](docs/best-practices.md#v017-host-recipes) · [Migration notes](CHANGELOG.md#0170---2026-12-23) · [Architecture decisions](docs/adr/0008-v017-production-host-seams.md)
+[Host recipes](docs/best-practices.md#v018-host-recipes) · [Migration notes](CHANGELOG.md#0180---2026-12-23) · [Architecture decisions](docs/adr/0009-v018-zero-alloc-render-primitives-and-tactile-craft.md)
 
 ### [v0.16.0 release benchmarks](docs/adr/0007-v016-motion-perf-readability-remote-sync.md#measured-benchmark-impact)
 
@@ -132,11 +132,11 @@ Pan, zoom, and drag across eight clusters of cards. On a 5,000-node grid with 9,
 
 ## Architecture at a Glance
 
-`Graph<N, E, P>` owns persistent topology and payloads. `GraphStore` commits atomic delta transactions and tracks undo/redo history; hosts with their own domain store can implement `GraphSource` and `GraphCommandTarget` (with `delegate_graph_source!` / `delegate_graph_command_target!` macros to eliminate forwarding boilerplate, or `ReadOnly<S>` for read-only views). Each viewport maintains its own `CanvasView` for measurements, spatial indexes, routed paths, selection, hover, folding, focus, and LOD overrides.
+`Graph<N, E, P>` owns persistent topology and payloads. `GraphStore` commits atomic delta transactions and tracks undo/redo history; hosts with their own domain store can implement `GraphSource` and `GraphCommandTarget` (with `delegate_graph_source!` / `delegate_graph_command_target!` macros to eliminate forwarding boilerplate, or `ReadOnly<S>` for read-only views). Each viewport maintains its own `CanvasView` for measurements, spatial indexes, routed paths, scope-layered projected overrides, selection, hover, folding, focus, and LOD state.
 
-1. **`CanvasEngine::begin_frame`** returns a frame-tokenized `MountPlan` for the visible nodes.
-2. **Host native layout** lays out widgets and reports `NodeMeasurement` (sizes and measured ports). Only resting `NodeLod::Full` passes update canonical sizes.
-3. **`CanvasEngine::finish_frame`** produces the `FramePlan` (resolving only visible/active edge routes on demand) including its `HitPlan` from updated geometry; adapters publish measured edge-label, adornment, and host-part hit rects atomically via `FrameHits` (with optional `push_label_with_min_hit` expansion).
+1. **`CanvasEngine::begin_frame_into`** populates a reused, frame-tokenized `MountPlan` for the visible nodes (with `begin_frame` as an allocating convenience wrapper).
+2. **Host native layout** lays out widgets and reports `NodeMeasurement` (or zero-copy `NodeMeasurementRef`) sizes and measured ports. Only resting `NodeLod::Full` passes update canonical sizes.
+3. **`CanvasEngine::finish_frame_measurements_into` / `finish_frame_into`** builds a reused `FramePlan` and synchronized `HitPlan` with 0 steady-state allocations; adapters lay out labels with `jellyflow::paint::EdgeLabelPass`, publish hits atomically via `publish_frame_hits_reusing`, render strokes/overlays through shared `jellyflow::{paint, stroke, routing, grid}` primitives, and drive repaints/timers from orthogonal `engine.wake_demand() -> CanvasWake`.
 
 [Architecture overview](ARCHITECTURE.md) · [Architecture Decision Records](docs/adr/) · [**Integration & Best-Practices Guide**](docs/best-practices.md) (complete crate map, library-vs-host boundary, 8-paradigm recipes, `egui` & GPUI wiring, and anti-patterns)
 

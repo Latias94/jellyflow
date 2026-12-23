@@ -4,9 +4,9 @@ Headless, synchronous editing for ordered forests in [Jellyflow](https://github.
 The default build enables no optional layout backends. The optional `shoal` feature forwards to
 `jellyflow-layout/shoal`. Both the editor and its view queries work without a window or a clock.
 
-## v0.17.0 controlled mindmaps
+## v0.18.0 atomic commits & projected mindmaps
 
-Plan a drop with `try_plan_external_mindmap_drop` and pass the accepted plan to `apply_mindmap_plan_to`. Implement `MindmapCommitTarget` to create nodes with `PendingNodePlacement::into_node` and apply the stamped edits in one transaction. Only `Ok(None)` from the planner permits fallback.
+Call `apply_mindmap_plan_to_engine` to commit a `MindmapPlan` against any `MindmapCommitTarget`, sync locally via `sync_local_receipt_selecting`, compensate world shift, animate, and return a `MindmapCommitReport` (including `CanvasEffects`) in one step. Use `CanvasProfile::projected_mindmap()` or `projected_outline()` (`LayoutCoordinatePolicy::ProjectedView`) when a pane should project branches without persisting freeform `MoveNodes` drags. For external drops, plan with `try_plan_external_mindmap_drop` (only `Ok(None)` permits fallback) and implement `MindmapCommitTarget` using `PendingNodePlacement::into_node`.
 
 ## Fold and reveal
 
@@ -82,8 +82,7 @@ A full solve after an inapplicable local reflow receives the remaining work allo
 - The merge callback can edit payloads and call `GraphTransaction::merge_node_topology`.
   The external factory supplies a new node for a recognized payload. Returning `None` hands it
   back to the host. Both paths share the drop transaction and receipt contract.
-- After a local fold, install `compact_view_for_fold` results with
-  `CanvasView::set_view_layout_overrides` on that window alone. Synchronize the view before queries.
+- For local fold/unfold compaction and animated layout/theme/undo transitions with folded branches, use atomic `toggle_fold_compacted` and `sync_and_animate_from_snapshot` with `CompactionOptions` so resting targets solve once without fighting stale springs.
 - Save reveal return points with `RevealReturnStack::push(plan.restore, payload)` (use `()` for
   history without an extra payload). Use `pop_reveal_return_compacted` to restore a stop, reflow the restored
   view, and retrieve the payload.

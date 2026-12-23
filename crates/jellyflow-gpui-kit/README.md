@@ -13,11 +13,13 @@ when a press selects text or starts a card gesture. `set_editing_node` registers
 editor. A standalone canvas provides a text-selection layer. A window whose root is
 `gpui_kit::base::Root` uses the layer already supplied by Kit.
 
-The canvas, renderer hooks (`with_edge_splice_resolver`, `with_minimap_overlay_painter`, `CanvasPaintContext::paint_path_commands`), zoom-aware `NodeRenderContext` helpers, safe-area popovers, `key_sample_from_keystroke`, `frame_stats()`, and presets match the official GPUI adapter, with Kit-native element and entity types. Shared canvas sources are maintained in `jellyflow-gpui`. Run `python tools/sync_gpui_sources.py` after editing them, and `python tools/sync_gpui_sources.py --check` to verify the mirror.
+The canvas, renderer hooks (`with_drop_handler` receiving `&CanvasView`, `with_edge_splice_resolver`, `with_minimap_overlay_painter`, `with_keymap_overrides`, `with_key_resolver`, `CanvasPaintContext::paint_path_commands`), `CachedRasterSlot`, zoom-aware `NodeRenderContext` helpers, safe-area popovers, `key_sample_from_keystroke`, `frame_stats()`, and presets match the official GPUI adapter, with Kit-native element and entity types. Shared canvas sources are maintained in `jellyflow-gpui`. Run `python3 tools/sync_gpui_sources.py` after editing them, and `python3 tools/sync_gpui_sources.py --check` to verify the mirror.
 
-## v0.17.0 split panes
+## v0.18.0 `gpui-kit 1.1`, `CachedRasterSlot` & tactile craft
 
-Share the document entity across canvases. Observe `FlowCanvasEvent::DocumentCommitted` for edits and `MeasurementDelta` for local sizing. Call `NodeViewCache::sync_document` on document changes. Native text selection follows the owning canvas hitbox. Use `EndEditFocusPolicy::Preserve` when an asynchronous completion arrives after focus moved to another editor. The frame pump resumes when a hidden window returns.
+- **Upgraded backend & zero-alloc pipeline**: Targets `gpui-kit 1.1.0` (`gpui-pre` default on official `gpui 0.3`, or `gpui-fast 0.1.24`), reuses zero-alloc core frame/measurement buffers and shared `jellyflow::{paint, stroke, routing, grid}` primitives, and drives scheduling from orthogonal `CanvasWake`.
+- **Zoom-frozen media caching & tactile craft**: Use `CachedRasterSlot::for_canvas(...)` + `is_raster_frozen()` for crisp post-zoom card bitmaps; customize `ResizeHandleStyle`, progressive connect handles, `CanvasAppearance::with_comfortable_hit_targets()`, `with_keymap_overrides`, and `with_key_resolver`.
+- **Split panes**: Share the document entity across canvases, observe `FlowCanvasEvent::DocumentCommitted` and `MeasurementDelta`, call `NodeViewCache::sync_document` on reloads, confine native text selection to the owning pane hitbox, and use `EndEditFocusPolicy::Preserve` for asynchronous editor completions. The frame pump resumes when a hidden window returns.
 
 ## Accessibility, motion and diagnostics
 

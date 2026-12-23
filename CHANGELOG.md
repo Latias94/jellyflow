@@ -8,6 +8,42 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.18.0] - 2026-12-23
+
+Steady-state frames now run with zero heap allocations across reused scene buffers while sharing edge ink, stroke preparation, crossing cuts, markers, overlays, and SWR raster caching directly from core across GPUI, `gpui-kit 1.1`, `egui`, and SVG export. Read-only projected views, decoupled tactile handles, and customizable keymaps simplify split-pane and knowledge-canvas hosts. See [ADR-0009](docs/adr/0009-v018-zero-alloc-render-primitives-and-tactile-craft.md) and the [host recipes](docs/best-practices.md#v018-host-recipes).
+
+### Added
+
+- Zero-allocation frame pipeline (`begin_frame_into`, `finish_frame_into`, `finish_frame_measurements_into`, `FinishFrameStatus`, flat `EdgePaintPlan` arena with `EdgePathView`, single-owner `FrameChrome`, bounded `HitGeometry`/`FrameHits` pools, lazy exit ghosts, and a 26-workload zero-allocation gate in `tests/zero_alloc_frame.rs`) alongside deterministic `FrameBudgetPolicy`, `CrossingBudgetPolicy`, and pull-only `FrameProtocolCounters`.
+- Orthogonal event-loop wake demand and monoid effects (`engine.wake_demand() -> CanvasWake { redraw, motion, settle }`, read-only `engine.tick(&source, dt)` / `tick_with_handlers`, `CanvasEffects::merge`, `take_pending_effects()`, single-delivery `NodeFoldToggled` / `FocusRootChanged` / `ViewportSettled` events, and `hide_minimap_override()` / `clear_minimap_override()`).
+- Shared backend-agnostic rendering, stroke, routing, grid, raster-cache, and input primitives in core (`resolve_edge_ink`, `prepare_edge_stroke_into` & `FramePlan::prepare_edge_stroke_into`, cusp-safe `ScreenCubic`, `RibbonMeshBuilder` with variable-width ink & `PointerSample::pressure`, `GradientBandBuilder`, 2-phase `EdgeLabelPass`, `InteractionOverlayScene`, `DropPreviewScene`, `DropPreviewLabels`, `build_vignette_trapezoids`, `walk_even_odd_scanlines`, `resolve_marker_shape`, `resolve_edge_marker_poses`, `halo_total_extra_width_px` / `halo_per_side_spread_px`, `BackgroundPattern::sanitized()`, `FramePlan::place_offscreen_indicators_into`, `SwrRasterCache` / `RasterSlot` / GPUI `CachedRasterSlot` + `is_raster_frozen()`, `ImeState`, `ClipboardOwnershipTracker`, and `resolve_clipboard_shortcut`).
+- Read-only projected views and unified stamped application (`LayoutCoordinatePolicy::ProjectedView`, `CanvasProfile::projected_mindmap()` / `projected_outline()`, scope-layered projected positions, pane-local `view_container_rect_overrides`, routes, and transient hulls in `CanvasView`, `StampedLayoutResult::try_apply_view_patch`, `apply_stamped_layout_to_engine` with `PreparedLayoutApply` / `LayoutApplyReport`, and `apply_mindmap_plan_to_engine` with `MindmapCommitReport`).
+- Tactile handle craft, semantic drop extensions, and customizable keymaps (`ResizeHandleStyle::{CornersWithEdgeHit, EdgeHitOnly, EightHandles}`, `ConnectTriggerMode::ClickEmitOrDrag` + `CanvasEvent::ConnectHandleClicked`, progressive connect handles via `ConnectHandleVisualStyle` & `ConnectHandleGlyph`, universal occluder/minimap/LOD/small-card handle culling, `WireDropPlan` / `plan_wire_drop_creation`, `CustomDropRegion` / `DropIntent::CustomRegion`, mixed-anchor `resolve_splice_anchors` / `commit_resolved_splice_drop`, `HitTarget::SummaryBracket`, `KeymapOverrides` with portable `KeyChord::secondary` / `ModifiersState::SECONDARY`, `CanvasInput::KeyBinding` / `dispatch_key_binding`, and cross-adapter `with_key_resolver`, `with_comfortable_hit_targets`, and re-export parity).
+
+### Changed
+
+- Thinned `jellyflow-gpui`, `jellyflow-gpui-kit`, and `jellyflow-egui` onto shared core style, edge-ink, stroke-preparation, grid, marker, overlay, label-pass, IME, and clipboard primitives so all native backends and SVG export share one geometric source of truth.
+- Upgraded `jellyflow-gpui-kit` and the GPUI showcase examples (`study-canvas`, `shader-graph`) to `gpui-kit 1.1.0` and `gpui-fast 0.1.24`.
+- Made `ResizeHandleStyle::CornersWithEdgeHit` (4 visible corner dots plus invisible `±4 px` edge hit bands) and `ConnectHandleVisualStyle::Progressive` the defaults, with `Alt` centered resize, continuous diagonal `Shift` uniform resize, double-click auto-fit resize reset, and HUD-safe cursor suppression.
+- Upgraded `FramePlan` edge crossings to exact two-curve narrow-phase cuts governed by `CrossingBudgetPolicy` and deferred exit-ghost materialization lazily by version.
+
+### Fixed
+
+- Anchored obstacle-displaced edge-label drags to their published `FrameHits` visual center to prevent grab jumps, kept sharp-corner backed-off arrowheads axially aligned in `walk_corner_safe_chord_back`, and fixed coarse bounds for bent `Bezier { center: Some(_) }` routes.
+- Preserved pane-local host settings across `reset_profile_preserving_view`, reconciled `edit.focus_root` in `sync_receipt_effects` when the focused node is deleted, and cleared `PointerLeave` occlusion latches while keeping `FrameHits` overlay cursor parity.
+- Guarded `UndoOp::{Connect, Reconnect}` replay against deleting remotely reconnected edges, made `replace_on_single_capacity` respect non-deletable and hidden edges, and fixed `ConnectionMode::Loose` splice backtracking when a custom validator rejects an anchor pair.
+- Fixed GPUI literal `+`, `=`, and `-` keystroke mapping, flushed deferred minimap overrides cleanly on drag end or cancellation, and preserved hidden members of pinned inner containers inside unpinned collapsed outer containers during mindmap fold compaction.
+
+### Breaking Changes
+
+- `DropHandler` and `on_drop_handler` now receive `(target, view: &CanvasView, request)`, and only `DropCommitOutcome::Unhandled` allows fallback; add the `&CanvasView` parameter to custom drop closures.
+- Removed `CanvasChromeStyle::connect_handle_show_plus`; configure connect-handle visuals with `with_connect_handle_visual_style(ConnectHandleVisualStyle::*)` and `with_connect_handle_hover_glyph(ConnectHandleGlyph::{Plus, DirectionalArrow, None})`.
+- `ResizeHandleStyle::CornersWithEdgeHit` replaces 8 always-visible resize squares by default; restore the previous chrome with `ResizeHandleStyle::EightHandles`.
+- Renamed the `SwrRasterCache::lookup` / `lookup_or_schedule` boolean parameter to `allow_stale`; use read-only `SwrRasterCache::peek` or `RasterSlot::request(..., engine.is_raster_frozen(), ...)` while zoom-frozen.
+- `EdgePaintPlan` stores flattened paths and crossing gaps in borrowed arenas (`frame.edge_plan.path(item, view)` / `crossing_gaps(item)`), `FrameChrome` is single-owned on `FramePlan` (`frame.resize_handles()`, `connect_handles()`, `edge_labels()`), adapters re-alias generic core style types (`CanvasBackground<C>`, `MiniMapStyle<C>`, `EdgeStyle<C>` with `with_dash`), and `jellyflow-gpui-kit` now requires `gpui-kit 1.1`.
+
+---
+
 ## [0.17.0] - 2026-12-23
 
 Several panes can now edit one document while keeping independent cameras, folds and layouts. Controlled stores can report exactly what each command changed. See [ADR-0008](docs/adr/0008-v017-production-host-seams.md) and the [host recipes](docs/best-practices.md#v017-host-recipes).
@@ -555,7 +591,8 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
-[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/Latias94/jellyflow/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/Latias94/jellyflow/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/Latias94/jellyflow/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/Latias94/jellyflow/compare/v0.14.0...v0.15.0
