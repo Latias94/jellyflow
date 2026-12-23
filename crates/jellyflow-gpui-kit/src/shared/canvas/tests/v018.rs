@@ -672,7 +672,21 @@ fn minimap_paint_clamps_nonfinite_and_oversized_decorations() {
             .with_node_corner_radius(500.0)
             .with_edge_width(500.0)
             .with_viewport_corner_radius(500.0)
-            .with_viewport_border_width(500.0),
+            .with_viewport_border_width(500.0)
+            .with_shadow(jellyflow::paint::MiniMapShadow::new(
+                1e38,
+                -1e38,
+                1e38,
+                -1e38,
+                crate::backend::Hsla::black(),
+            )),
+        MiniMapStyle::default().with_shadow(jellyflow::paint::MiniMapShadow::new(
+            -1e38,
+            1e38,
+            -50.0,
+            1e38,
+            crate::backend::Hsla::black(),
+        )),
     ];
 
     for (case_idx, style) in bad_styles.into_iter().enumerate() {

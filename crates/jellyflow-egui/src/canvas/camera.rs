@@ -525,13 +525,8 @@ impl FlowCanvasState {
         self.sync_reduce_motion();
         let result = update(self);
         let minimap_drag_ended = was_minimap_dragging && !self.engine.is_minimap_dragging();
-        if minimap_drag_ended
-            && let Some(size) = self.camera_size().or_else(|| {
-                let size = self.engine.viewport_size();
-                size.is_positive_finite().then_some(size)
-            })
-        {
-            self.sync_scene_settings(size);
+        if minimap_drag_ended {
+            self.sync_scene_settings_if_known();
         }
         self.drain_engine_events();
         let wake = self.wake_demand();

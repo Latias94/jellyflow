@@ -1,9 +1,9 @@
-use super::edges::{StrokeState, fork_path, paint_fork_trunks, styled_wire};
+use super::edges::{fork_path, paint_fork_trunks, resolve_test_wire};
 use super::grid::vignette_panels;
 use super::stroke::{
     add_outline, gradient_bands, ribbon_builder, screen_length, screen_segments, stroke_clip,
 };
-use super::{ScreenPoint, opacity, positive, view_to_window};
+use super::{ScreenPoint, opacity, view_to_window};
 use crate::BackgroundVignette;
 use crate::backend::{
     Bounds, ContentMask, Hsla, linear_color_stop, linear_gradient, point, px, size,
@@ -11,11 +11,12 @@ use crate::backend::{
 use crate::backend::{PaintedPath, hsla};
 use crate::{CanvasAppearance, EdgeStyle, StrokeCap};
 use jellyflow::{
-    CanvasPoint, CanvasView, DropIntent, DropPreview, EdgeMarkerKind, EdgePaintPlan,
-    EdgeStrokeInterval, InteractionPresentation, MAX_HALO_WIDTH_PX, MAX_STROKE_WIDTH_PX,
-    MAX_VISIBLE_DASHES, NodeEmphasis, NodeId, PathCommand, StrokeSample, SummaryBracketPaintItem,
-    ViewEdgeId, ViewPoint, ViewRect, ViewSize, ViewportTransform, resolve_edge_stroke_interval,
-    ribbon_outline_polygon, sanitize_dash_pattern, solve_ribbon_sections, walk_visible_stroke_runs,
+    CanvasPoint, CanvasView, DropIntent, DropPreview, EdgeInkInput, EdgeKind, EdgeMarkerKind,
+    EdgePaintPlan, EdgeStrokeInterval, InteractionPresentation, MAX_HALO_WIDTH_PX,
+    MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, NodeEmphasis, NodeId, PathCommand, StrokeSample,
+    SummaryBracketPaintItem, ViewEdgeId, ViewPoint, ViewRect, ViewSize, ViewportTransform,
+    resolve_edge_stroke_interval, ribbon_outline_polygon, sanitize_dash_pattern,
+    solve_ribbon_sections, walk_visible_stroke_runs,
 };
 
 fn pt(x: f32, y: f32) -> ScreenPoint {
@@ -302,10 +303,16 @@ fn vignette_trapezoids_tile_the_ring_once_and_reject_nonfinite_inputs() {
 
 #[test]
 fn invalid_end_widths_disable_taper_and_opacities_stay_finite() {
+    let appearance = CanvasAppearance::default();
     for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0., -2.] {
         let style = EdgeStyle::default().with_taper(4., invalid);
-        assert_eq!(positive(style.end_width), None);
-        assert_eq!(positive(style.width), Some(4.));
+        let (wire, _) = resolve_test_wire(
+            EdgeInkInput::new(EdgeKind::Flow, style, 1., appearance.edge_stroke_width),
+            &appearance,
+        );
+        assert!(!wire.0.tapered);
+        assert_eq!(wire.0.width_px, 4.);
+        assert_eq!(wire.0.end_width_px, 4.);
         assert!((0.0..=1.0).contains(&opacity(invalid)));
     }
 }
@@ -530,19 +537,15 @@ fn summary_stroke_uses_structural_feedback_and_dims_custom_halos() {
     let item = &mut plan.summary_brackets[0];
     let appearance = CanvasAppearance::default();
     let stroke = |item: &SummaryBracketPaintItem, style| {
-        styled_wire(
-            StrokeState::bracket(item),
-            style,
+        resolve_test_wire(
+            EdgeInkInput::from_summary_bracket(item, style, 1., appearance.edge_stroke_width),
             &appearance,
-            1.,
-            false,
-            0.,
         )
         .0
     };
     let resting = stroke(item, EdgeStyle::default());
-    assert_eq!(resting.color, appearance.theme.edge_structural);
-    assert!(resting.halo.is_none());
+    assert_eq!(resting.0.start_color, appearance.theme.edge_structural);
+    assert!(resting.0.halo.is_none());
     item.emphasis = NodeEmphasis::Dimmed;
     item.emphasis_dim = 1.;
     let ink = hsla(0.4, 0.7, 0.5, 0.8);
@@ -554,22 +557,22 @@ fn summary_stroke_uses_structural_feedback_and_dims_custom_halos() {
         .with_cap(StrokeCap::Square);
     let dim = stroke(item, style);
     let alpha = ink.a * appearance.chrome.dimmed_edge_opacity;
-    assert_eq!(dim.color, Hsla { a: alpha, ..ink });
-    assert_eq!(dim.width, 4. * 0.9);
-    assert_eq!(dim.dash, Some((6., 3.)));
-    assert_eq!(dim.halo().unwrap().color.a, alpha);
-    assert_eq!(dim.cap(), StrokeCap::Square);
+    assert_eq!(dim.0.start_color, Hsla { a: alpha, ..ink });
+    assert_eq!(dim.0.width_px, 4. * 0.9);
+    assert_eq!(dim.0.dash, Some((6., 3.)));
+    assert_eq!(dim.0.halo.unwrap().color.a, alpha);
+    assert_eq!(dim.0.cap, StrokeCap::Square);
     item.hovered = true;
     item.hover_progress = 1.;
     item.emphasis_dim = 0.;
     let hover = stroke(item, EdgeStyle::default());
-    assert_eq!(hover.color, appearance.theme.edge_hover);
-    assert!(hover.width > resting.width && hover.halo.is_some());
+    assert_eq!(hover.0.start_color, appearance.theme.edge_hover);
+    assert!(hover.0.width_px > resting.0.width_px && hover.0.halo.is_some());
     item.selected = true;
     let selected = stroke(item, EdgeStyle::default());
-    assert_eq!(selected.color, appearance.theme.edge_selected);
-    assert!(selected.width > hover.width && selected.halo.is_some());
-    assert_eq!(stroke(item, style).color, ink);
+    assert_eq!(selected.0.start_color, appearance.theme.edge_selected);
+    assert!(selected.0.width_px > hover.0.width_px && selected.0.halo.is_some());
+    assert_eq!(stroke(item, style).0.start_color, ink);
 }
 
 #[test]
@@ -596,16 +599,19 @@ fn tapered_underline_floating_and_summary_geometry_at_three_zooms() {
     let bounds = Bounds::new(pt(0., 0.), size(px(2000.), px(1200.)));
     for zoom in [0.25, 1., 4.] {
         let viewport = ViewportTransform::new(CanvasPoint::new(0., 0.), zoom).unwrap();
-        let (wire, _) = styled_wire(
-            StrokeState::bracket(bracket),
-            EdgeStyle::default().with_taper(6., 1.8),
-            &CanvasAppearance::default(),
-            zoom,
-            false,
-            0.,
+        let appearance = CanvasAppearance::default();
+        let (wire, _) = resolve_test_wire(
+            EdgeInkInput::from_summary_bracket(
+                bracket,
+                EdgeStyle::default().with_taper(6., 1.8),
+                zoom,
+                appearance.edge_stroke_width,
+            ),
+            &appearance,
         );
-        assert!((wire.width - (6. * zoom.sqrt()).max(1.) * 1.12).abs() < 1e-4);
-        assert!((wire.end_width.unwrap() - (1.8 * zoom.sqrt()).max(1.) * 1.12).abs() < 1e-4);
+        assert!((wire.0.width_px - (6. * zoom.sqrt()).max(1.) * 1.12).abs() < 1e-4);
+        assert!(wire.0.tapered);
+        assert!((wire.0.end_width_px - (1.8 * zoom.sqrt()).max(1.) * 1.12).abs() < 1e-4);
         for path in [
             jellyflow::EdgePathView::from(&underline.path),
             jellyflow::EdgePathView::from(&floating.path),
@@ -667,7 +673,7 @@ fn tapered_underline_floating_and_summary_geometry_at_three_zooms() {
                 builder.build().unwrap(),
                 1.,
                 ContentMask { bounds },
-                wire.color.into(),
+                wire.0.start_color.into(),
             );
             assert!(painted.tile_count() > 0);
         }
@@ -685,17 +691,19 @@ fn invalid_defaults_and_extreme_tapers_produce_finite_ribbons() {
             EdgeStyle::default(),
             EdgeStyle::default().with_taper(f32::MAX, f32::MAX),
         ] {
-            let (wire, _) = styled_wire(
-                StrokeState::bracket(bracket),
-                style,
+            let (wire, _) = resolve_test_wire(
+                EdgeInkInput::from_summary_bracket(
+                    bracket,
+                    style,
+                    zoom,
+                    appearance.edge_stroke_width,
+                ),
                 &appearance,
-                zoom,
-                false,
-                0.,
             );
-            assert!(wire.width > 0. && wire.width <= MAX_STROKE_WIDTH_PX);
+            assert!(wire.0.width_px > 0. && wire.0.width_px <= MAX_STROKE_WIDTH_PX);
             if style.end_width.is_some() {
-                assert_eq!(wire.end_width, Some(MAX_STROKE_WIDTH_PX));
+                assert!(wire.0.tapered);
+                assert_eq!(wire.0.end_width_px, MAX_STROKE_WIDTH_PX);
             }
             let run = [
                 (ViewPoint::new(0., 0.), 0.),
@@ -776,9 +784,13 @@ fn extreme_halos_and_dashes_are_bounded_and_follow_the_shaft() {
             .with_animated(true)
             .with_speed(3.)
             .with_halo(crate::EdgeHalo::new(appearance.theme.edge_structural).with_width(width));
-        let (wire, _) = styled_wire(StrokeState::default(), style, &appearance, 1., false, 1.);
-        assert_eq!(wire.width, 220.);
-        let extra = wire.halo().unwrap().width_px;
+        let (wire, _) = resolve_test_wire(
+            EdgeInkInput::new(EdgeKind::Flow, style, 1., appearance.edge_stroke_width)
+                .with_motion(false, 1.),
+            &appearance,
+        );
+        assert_eq!(wire.0.width_px, 220.);
+        let extra = wire.0.halo_extra_width_px();
         assert_eq!(extra, MAX_HALO_WIDTH_PX);
         assert_eq!(
             wire.radius_at(1., &untrimmed(2.), extra),
@@ -792,8 +804,8 @@ fn extreme_halos_and_dashes_are_bounded_and_follow_the_shaft() {
             0.0..f64::INFINITY,
             stroke_clip(bounds, MAX_STROKE_WIDTH_PX),
             &[],
-            wire.dash,
-            wire.phase,
+            wire.0.dash,
+            wire.0.phase_px,
             MAX_VISIBLE_DASHES,
             |run| {
                 count += 1;
@@ -825,20 +837,23 @@ fn splice_intent_identifies_target_without_preview_hint() {
 #[test]
 fn knockout_keeps_absolute_dash_phase_gradient_and_taper_across_holes() {
     let gap = ViewRect::new(ViewPoint::new(24., -5.), ViewSize::new(21., 10.));
-    let (wire, animated) = styled_wire(
-        StrokeState::default(),
-        EdgeStyle::default()
-            .with_taper(10., 2.)
-            .with_source_marker(EdgeMarkerKind::Circle)
-            .with_target_marker(EdgeMarkerKind::ArrowClosed)
-            .with_endpoint_backoff(6., 4.)
-            .with_dash(6., 4.)
-            .with_animated(true)
-            .with_speed(2.),
-        &CanvasAppearance::default(),
-        1.,
-        false,
-        1.,
+    let appearance = CanvasAppearance::default();
+    let (wire, animated) = resolve_test_wire(
+        EdgeInkInput::new(
+            EdgeKind::Flow,
+            EdgeStyle::default()
+                .with_taper(10., 2.)
+                .with_source_marker(EdgeMarkerKind::Circle)
+                .with_target_marker(EdgeMarkerKind::ArrowClosed)
+                .with_endpoint_backoff(6., 4.)
+                .with_dash(6., 4.)
+                .with_animated(true)
+                .with_speed(2.),
+            1.,
+            appearance.edge_stroke_width,
+        )
+        .with_motion(false, 1.),
+        &appearance,
     );
     assert!(animated);
     let total = 100.;
@@ -851,8 +866,8 @@ fn knockout_keeps_absolute_dash_phase_gradient_and_taper_across_holes() {
         interval.shaft.clone(),
         clip,
         &[gap],
-        wire.dash,
-        wire.phase,
+        wire.0.dash,
+        wire.0.phase_px,
         MAX_VISIBLE_DASHES,
         |run| runs.push(run.to_vec()),
     );
@@ -915,14 +930,11 @@ fn knockout_keeps_subpixel_segments_after_long_prefix() {
 fn animation_requires_visible_stroke_gradient_or_halo() {
     let clear = hsla(0., 0., 0., 0.);
     let ink = hsla(0., 0., 0., 1.);
+    let appearance = CanvasAppearance::default();
     let animated = |style| {
-        styled_wire(
-            StrokeState::default(),
-            style,
-            &CanvasAppearance::default(),
-            1.,
-            false,
-            0.,
+        resolve_test_wire(
+            EdgeInkInput::new(EdgeKind::Flow, style, 1., appearance.edge_stroke_width),
+            &appearance,
         )
         .1
     };
@@ -976,20 +988,22 @@ fn tiny_dashes_only_expand_inside_the_viewport() {
 
 #[test]
 fn marker_scale_and_port_backoff_apply_to_the_complete_shaft() {
+    let appearance = CanvasAppearance::default();
     for scale in [0., -1., f32::NAN, f32::INFINITY, 1.] {
-        let (mut wire, _) = styled_wire(
-            StrokeState::default(),
-            EdgeStyle::default()
-                .with_source_marker(EdgeMarkerKind::Circle)
-                .with_target_marker(EdgeMarkerKind::ArrowClosed)
-                .with_marker_scale(scale)
-                .with_endpoint_backoff(3., 5.),
-            &CanvasAppearance::default(),
-            1.,
-            false,
-            0.,
+        let (wire, _) = resolve_test_wire(
+            EdgeInkInput::new(
+                EdgeKind::Flow,
+                EdgeStyle::default()
+                    .with_source_marker(EdgeMarkerKind::Circle)
+                    .with_target_marker(EdgeMarkerKind::ArrowClosed)
+                    .with_marker_scale(scale)
+                    .with_endpoint_backoff(3., 5.),
+                1.,
+                appearance.edge_stroke_width,
+            )
+            .with_markers(EdgeMarkerKind::None, EdgeMarkerKind::ArrowClosed, 7.),
+            &appearance,
         );
-        wire.target_marker_backoff = 7.;
         let interval = wire.stroke_interval(100., 1.).unwrap();
         assert_eq!(interval.source_tip_px, 3.);
         assert_eq!(interval.target_tip_px, 88.);
@@ -1105,16 +1119,18 @@ fn high_contrast_palettes_have_aaa_text_and_semantic_ink() {
 #[test]
 fn native_arrow_trim_inverts_screen_arc_at_both_ends() {
     use jellyflow::ScreenCubic as Cubic;
-    let (wire, _) = styled_wire(
-        StrokeState::default(),
-        EdgeStyle::default()
-            .with_source_marker(EdgeMarkerKind::Arrow)
-            .with_target_marker(EdgeMarkerKind::Arrow)
-            .with_endpoint_backoff(12., 23.),
-        &CanvasAppearance::default(),
-        1.,
-        false,
-        0.,
+    let appearance = CanvasAppearance::default();
+    let (wire, _) = resolve_test_wire(
+        EdgeInkInput::new(
+            EdgeKind::Flow,
+            EdgeStyle::default()
+                .with_source_marker(EdgeMarkerKind::Arrow)
+                .with_target_marker(EdgeMarkerKind::Arrow)
+                .with_endpoint_backoff(12., 23.),
+            1.,
+            appearance.edge_stroke_width,
+        ),
+        &appearance,
     );
     assert!(wire.native_eligible(&[], &[]));
     let p = ViewPoint::new;
@@ -1151,13 +1167,15 @@ fn native_arrow_trim_inverts_screen_arc_at_both_ends() {
 
 #[test]
 fn crossing_gaps_split_the_shaft_and_keep_native_curves() {
-    let (mut wire, _) = styled_wire(
-        StrokeState::default(),
-        EdgeStyle::default().with_target_marker(EdgeMarkerKind::Arrow),
-        &CanvasAppearance::default(),
-        1.,
-        false,
-        0.,
+    let appearance = CanvasAppearance::default();
+    let (mut wire, _) = resolve_test_wire(
+        EdgeInkInput::new(
+            EdgeKind::Flow,
+            EdgeStyle::default().with_target_marker(EdgeMarkerKind::Arrow),
+            1.,
+            appearance.edge_stroke_width,
+        ),
+        &appearance,
     );
     let gaps = [jellyflow::EdgeCrossingGap::new(
         CanvasPoint::new(50., 0.),
@@ -1184,16 +1202,16 @@ fn crossing_gaps_split_the_shaft_and_keep_native_curves() {
         runs,
         [(interval.shaft.start, 44.), (56., interval.shaft.end)]
     );
-    wire.dash = Some((3., 4.));
+    wire.0.dash = Some((3., 4.));
     assert!(!wire.native_eligible(&[], &[]));
-    wire.dash = None;
-    wire.end_width = Some(3.);
+    wire.0.dash = None;
+    wire.0.tapered = true;
     assert!(!wire.native_eligible(&[], &[]));
-    wire.end_width = None;
-    wire.target = Some(wire.color);
+    wire.0.tapered = false;
+    wire.0.has_gradient = true;
     assert!(!wire.native_eligible(&[], &[]));
-    wire.target = None;
-    wire.source_marker = EdgeMarkerKind::Circle;
+    wire.0.has_gradient = false;
+    wire.0.source_marker = EdgeMarkerKind::Circle;
     assert!(!wire.native_eligible(&[], &[]));
 }
 
@@ -1529,7 +1547,8 @@ fn indicator_buffers_avoid_hud_occluders_and_ignore_expanded_containers() {
 
 #[test]
 fn minimap_clamp_decoration_rejects_nonfinite_and_caps_at_half_min_extent() {
-    use super::minimap::clamp_decoration;
+    use super::minimap::{clamp_decoration, sanitize_minimap_shadow};
+    use jellyflow::paint::MiniMapShadow;
 
     let rect = ViewRect::new(ViewPoint::new(10., 20.), ViewSize::new(120., 80.));
     assert_eq!(clamp_decoration(4.0, rect), 4.0);
@@ -1544,6 +1563,39 @@ fn minimap_clamp_decoration_rejects_nonfinite_and_caps_at_half_min_extent() {
         ViewSize::new(f32::INFINITY, f32::INFINITY),
     );
     assert_eq!(clamp_decoration(5.0, bad_rect), 0.0);
+
+    // Shadow sanitization drops non-finite fields and clamps extreme finite bounds safely.
+    assert!(
+        sanitize_minimap_shadow(MiniMapShadow::new(f32::NAN, 0.0, 4.0, 0.0, Hsla::black()))
+            .is_none()
+    );
+    assert!(
+        sanitize_minimap_shadow(MiniMapShadow::new(
+            0.0,
+            f32::INFINITY,
+            4.0,
+            0.0,
+            Hsla::black()
+        ))
+        .is_none()
+    );
+    let clamped_hi =
+        sanitize_minimap_shadow(MiniMapShadow::new(1e38, 1e38, 1e38, 1e38, Hsla::black()))
+            .expect("finite extreme shadow must clamp");
+    assert_eq!(clamped_hi.offset, point(px(128.0), px(128.0)));
+    assert_eq!(clamped_hi.blur_radius, px(256.0));
+    assert_eq!(clamped_hi.spread_radius, px(128.0));
+    let clamped_lo = sanitize_minimap_shadow(MiniMapShadow::new(
+        -1e38,
+        -1e38,
+        -50.0,
+        -1e38,
+        Hsla::black(),
+    ))
+    .expect("negative extreme shadow must clamp");
+    assert_eq!(clamped_lo.offset, point(px(-128.0), px(-128.0)));
+    assert_eq!(clamped_lo.blur_radius, px(0.0));
+    assert_eq!(clamped_lo.spread_radius, px(-128.0));
 }
 
 #[test]
@@ -1564,21 +1616,19 @@ fn native_wire_paint_rejects_nonfinite_backoffs_and_pads_culling_for_markers() {
 
     impl Render for WireProbe {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            let base_wire = |style: EdgeStyle, source_marker, target_marker| Wire {
-                style,
-                bg_fill: hsla(0., 0., 0.1, 1.),
-                color: hsla(0.55, 0.8, 0.5, 1.),
-                target: None,
-                width: 2.0,
-                end_width: None,
-                halo: None,
-                dash: None,
-                phase: 0.0,
-                source_marker,
-                target_marker,
-                target_marker_backoff: 0.0,
-                hide_markers: false,
-                simplified: false,
+            let appearance = CanvasAppearance::default();
+            let base_wire = move |style: EdgeStyle, source_marker, target_marker| {
+                resolve_test_wire(
+                    EdgeInkInput::new(
+                        EdgeKind::Flow,
+                        style.with_color(hsla(0.55, 0.8, 0.5, 1.)).with_width(2.0),
+                        1.0,
+                        2.0,
+                    )
+                    .with_markers(source_marker, target_marker, 0.0),
+                    &appearance,
+                )
+                .0
             };
             let results = self.results.clone();
             canvas(
@@ -1686,19 +1736,19 @@ fn native_wire_paint_rejects_nonfinite_backoffs_and_pads_culling_for_markers() {
                         bounds,
                         viewport,
                         line_view,
-                        unmarked.width + unmarked.marker_culling_extent(viewport.zoom),
+                        unmarked.0.width_px + unmarked.marker_culling_extent(viewport.zoom),
                     ));
                     assert!(super::stroke::edge_intersects_bounds(
                         bounds,
                         viewport,
                         line_view,
-                        target_arrow.width + target_arrow.marker_culling_extent(viewport.zoom),
+                        target_arrow.0.width_px + target_arrow.marker_culling_extent(viewport.zoom),
                     ));
                     assert!(super::stroke::edge_intersects_bounds(
                         bounds,
                         viewport,
                         line_view,
-                        source_arrow.width + source_arrow.marker_culling_extent(viewport.zoom),
+                        source_arrow.0.width_px + source_arrow.marker_culling_extent(viewport.zoom),
                     ));
                     run("above_line_no_marker", unmarked, &above_line);
                     run(

@@ -1,19 +1,19 @@
-use super::{ScreenPoint, Wire, canvas_to_window, opacity, view_to_window};
+use super::{ScreenPoint, Wire, canvas_to_window, view_to_window};
+use crate::StrokeCap;
 use crate::backend::{
     Background, Bounds, FillOptions, FillRule, Hsla, LineCap, LineJoin, LinearColorStop, Path,
     PathBuilder, PathStyle, Pixels, Rgba, StrokeOptions, Window, linear_color_stop,
     linear_gradient, point, px, size,
 };
-use crate::{EdgeHalo, StrokeCap};
 use jellyflow::{
     CanvasPoint, EdgeCrossingGap, EdgeMarkerKind, EdgePathView, EdgeStrokeInterval,
     MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, PathCommand, RibbonScratch, RibbonSection,
     ScreenCubic, StrokeCapPolicy, StrokeSample, ViewPoint, ViewRect, ViewSize, ViewportTransform,
-    clip_segment_to_rect_f64, expand_knockout_rects_into, flatten_edge_path_to_screen_into,
-    halo_per_side_spread_px, halo_total_extra_width_px, knockout_margin_px,
-    resolve_crossing_arc_gaps_into, resolve_edge_stroke_interval_with_cap,
-    ribbon_outline_polygon_into, sanitize_dash_pattern_min, solve_ribbon_sections_with_caps,
-    walk_visible_stroke_runs, walk_visible_stroke_runs_with_scratch,
+    clip_segment_to_rect_f64, flatten_edge_path_to_screen_into, halo_per_side_spread_px,
+    halo_total_extra_width_px, prepare_edge_stroke_into, resolve_crossing_arc_gaps_into,
+    resolve_edge_marker_poses, resolve_edge_stroke_interval_with_cap, ribbon_outline_polygon_into,
+    sanitize_dash_pattern_min, solve_ribbon_sections_with_caps, walk_visible_stroke_runs,
+    walk_visible_stroke_runs_with_scratch,
 };
 
 pub(super) fn edge_intersects_bounds(
@@ -259,70 +259,20 @@ fn append_caps(
 }
 
 impl Wire {
-    #[inline]
-    pub(super) fn cap(&self) -> StrokeCap {
-        self.style.cap.unwrap_or(StrokeCap::Round)
-    }
-
-    // Apply opacity, marker overrides and invisible-ink gating using the already resolved spec.
-    pub(super) fn finalize_ink(mut self, moving: bool, phase_px: f64) -> (Self, bool) {
-        self.source_marker = self.style.source_marker.unwrap_or(self.source_marker);
-        self.target_marker = self.style.target_marker.unwrap_or(self.target_marker);
-        if self.hide_markers {
-            self.source_marker = EdgeMarkerKind::None;
-            self.target_marker = EdgeMarkerKind::None;
-        }
-        let alpha = opacity(self.style.opacity.unwrap_or(1.0));
-        let fade = |color: &mut Hsla| color.a = opacity(color.a) * alpha;
-        fade(&mut self.color);
-        fade(&mut self.bg_fill);
-        for color in [
-            &mut self.target,
-            &mut self.style.marker_color,
-            &mut self.style.source_marker_color,
-            &mut self.style.target_marker_color,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            fade(color);
-        }
-        match &mut self.style.halo {
-            Some(Some(halo)) => {
-                halo.color.a = opacity(halo.color.a) * opacity(halo.opacity) * alpha;
-                halo.opacity = 1.0;
-            }
-            Some(None) => {
-                self.halo = None;
-            }
-            None => {
-                if let Some(halo) = &mut self.halo {
-                    halo.color.a = opacity(halo.color.a) * opacity(halo.opacity) * alpha;
-                    halo.opacity = 1.0;
-                }
-            }
-        }
-        let visible_ink = self.color.a > 0.
-            || self.target.is_some_and(|c| c.a > 0.)
-            || self.halo().is_some_and(|halo| halo.color.a > 0.);
-        let animated = moving && visible_ink;
-        self.phase = if animated { phase_px } else { 0.0 };
-        (self, animated)
-    }
-
     pub(super) fn stroke_interval(&self, total: f64, zoom: f32) -> Option<EdgeStrokeInterval> {
+        let ink = &self.0;
         resolve_edge_stroke_interval_with_cap(
             total,
-            f64::from(self.style.source_backoff_px),
-            f64::from(self.style.target_backoff_px),
+            f64::from(ink.source_backoff_px),
+            f64::from(ink.target_backoff_px),
             zoom,
-            self.style.marker_scale.unwrap_or(1.),
-            self.source_marker,
-            self.target_marker,
-            self.width,
-            self.end_width.unwrap_or(self.width),
-            self.cap(),
-            self.target_marker_backoff,
+            ink.marker_scale,
+            ink.source_marker,
+            ink.target_marker,
+            ink.width_px,
+            ink.end_width_px,
+            ink.cap,
+            ink.target_marker_backoff_px,
         )
     }
 
@@ -332,25 +282,11 @@ impl Wire {
         interval: &EdgeStrokeInterval,
         extra_halo_diameter: f32,
     ) -> f32 {
-        let end = self.end_width.unwrap_or(self.width);
-        let shaft_half =
-            (self.width + (end - self.width) * interval.progress(distance) as f32) * 0.5;
+        let ink = &self.0;
+        let shaft_half = (ink.width_px
+            + (ink.end_width_px - ink.width_px) * interval.progress(distance) as f32)
+            * 0.5;
         (shaft_half + halo_per_side_spread_px(extra_halo_diameter)).min(MAX_STROKE_WIDTH_PX * 0.5)
-    }
-
-    pub(super) fn halo(&self) -> Option<EdgeHalo> {
-        let mut halo = match self.style.halo {
-            Some(custom) => custom?,
-            None => self.halo?,
-        };
-        let width_px = halo_total_extra_width_px(halo.width_px);
-        if width_px <= 0.0 {
-            return None;
-        }
-        halo.width_px = width_px;
-        halo.color.a = opacity(halo.color.a) * opacity(halo.opacity);
-        halo.opacity = 1.0;
-        Some(halo)
     }
 
     pub(super) fn native_eligible(
@@ -358,19 +294,20 @@ impl Wire {
         labels: &[ViewRect],
         _crossing_gaps: &[EdgeCrossingGap],
     ) -> bool {
+        let ink = &self.0;
         let supported = |kind| matches!(kind, EdgeMarkerKind::None | EdgeMarkerKind::Arrow);
-        supported(self.source_marker)
-            && supported(self.target_marker)
+        supported(ink.source_marker)
+            && supported(ink.target_marker)
             && labels.is_empty()
-            && self.dash.is_none()
-            && self.end_width.is_none()
-            && self.target.is_none()
+            && ink.dash.is_none()
+            && !ink.tapered
+            && !ink.has_gradient
     }
 
     pub(super) fn marker_culling_extent(&self, zoom: f32) -> f32 {
-        let marker_scale = self.style.marker_scale.unwrap_or(1.0);
+        let ink = &self.0;
         let extent = |kind| {
-            let metrics = jellyflow::marker_metrics(kind, zoom, marker_scale);
+            let metrics = jellyflow::marker_metrics(kind, zoom, ink.marker_scale);
             if metrics.is_visible() {
                 metrics
                     .wing_px
@@ -380,7 +317,7 @@ impl Wire {
                 0.0
             }
         };
-        extent(self.source_marker).max(extent(self.target_marker))
+        extent(ink.source_marker).max(extent(ink.target_marker))
     }
 
     pub(super) fn paint(
@@ -392,34 +329,23 @@ impl Wire {
         scratch: &mut StrokeBuffers,
         window: &mut Window,
     ) -> bool {
-        if !self.style.source_backoff_px.is_finite() || !self.style.target_backoff_px.is_finite() {
+        let ink = &self.0;
+        if !ink.source_backoff_px.is_finite() || !ink.target_backoff_px.is_finite() {
             return false;
         }
-        let cap = self.cap();
+        let cap = ink.cap;
         let cap_policy = StrokeCapPolicy {
             endpoint_cap: cap,
             crossing_cut_cap: StrokeCap::Butt,
         };
-        let max_width = self.width.max(self.end_width.unwrap_or_default());
-        let halo_width = self.halo().map_or(0., |halo| halo.width_px);
+        let max_width = ink.max_width_px();
+        let halo_width = ink.halo_extra_width_px();
         let StrokeBuffers {
             walk,
             ribbon: ribbon_scratch,
             gradient: bands,
             outline,
         } = scratch;
-        walk.knockouts.clear();
-        if let Some(pad) = self
-            .style
-            .label_knockout
-            .filter(|pad| !labels.is_empty() && pad.is_finite() && *pad >= 0.)
-        {
-            expand_knockout_rects_into(
-                labels,
-                knockout_margin_px(pad, max_width * 0.5, halo_width, cap),
-                &mut walk.knockouts,
-            );
-        }
         let safe = stroke_clip(bounds, 4096.);
         let inside = |p| {
             viewport
@@ -446,10 +372,10 @@ impl Wire {
             ) {
                 return false;
             }
-            let untrimmed = self.source_marker == EdgeMarkerKind::None
-                && self.target_marker == EdgeMarkerKind::None
-                && self.style.source_backoff_px <= 0.
-                && self.style.target_backoff_px <= 0.;
+            let untrimmed = ink.source_marker == EdgeMarkerKind::None
+                && ink.target_marker == EdgeMarkerKind::None
+                && ink.source_backoff_px <= 0.
+                && ink.target_backoff_px <= 0.;
             let direct = untrimmed && crossing_gaps.is_empty();
             let curve = if direct {
                 None
@@ -476,7 +402,7 @@ impl Wire {
                 });
                 let mut paint = |extra: f32, color: Hsla| {
                     let width =
-                        (self.width + halo_total_extra_width_px(extra)).min(MAX_STROKE_WIDTH_PX);
+                        (ink.width_px + halo_total_extra_width_px(extra)).min(MAX_STROKE_WIDTH_PX);
                     let mut builder =
                         stroke_builder(width, if cuts { StrokeCap::Butt } else { cap });
                     let mut caps = PathBuilder::fill();
@@ -517,37 +443,41 @@ impl Wire {
                         window.paint_path(path, color);
                     }
                 };
-                if let Some(halo) = self.halo() {
+                if let Some(halo) = ink.halo {
                     paint(halo.width_px, halo.color);
                 }
-                paint(0., self.color);
+                paint(0., ink.start_color);
                 if let Some((curve, interval)) = trim {
-                    self.paint_markers(
-                        bounds.origin,
+                    let poses = resolve_edge_marker_poses(
                         path.commands,
                         &[],
                         &interval,
                         Some(&curve),
                         viewport.zoom,
-                        window,
+                        (
+                            ink.source_backoff_px.max(0.0),
+                            ink.effective_target_marker_backoff_px(),
+                        ),
                     );
+                    self.paint_marker_poses(bounds.origin, poses, window);
                 }
                 return true;
             }
         }
 
-        // One untrimmed polyline supplies both marker chords, halo and shaft. Every
-        // run keeps absolute arc length through backoffs, label holes and clipping.
-        // Simplified edge LOD relaxes flatten tolerance (2px, matching egui) while preserving
-        // exact route geometry so painted strokes always match core hit testing.
-        let error_px = if self.simplified { 2.0 } else { 0.1 };
-        let Some(total) = flatten_edge_path_to_screen_into(path.commands, viewport, error_px, walk)
-        else {
+        // One untrimmed polyline supplies marker poses, crossing gaps, label knockouts, halo,
+        // and shaft while keeping absolute arc length through backoffs, holes, and clipping.
+        let Some(prepared) = prepare_edge_stroke_into(
+            path.commands,
+            viewport,
+            crossing_gaps,
+            labels,
+            ink.stroke_prepare_options(),
+            walk,
+        ) else {
             return false;
         };
-        let Some(interval) = self.stroke_interval(total, viewport.zoom) else {
-            return false;
-        };
+        let interval = prepared.interval;
         let jellyflow::StrokeWalkScratch {
             screen_segments: segments,
             gaps,
@@ -556,7 +486,6 @@ impl Wire {
             run,
             ..
         } = walk;
-        resolve_crossing_arc_gaps_into(total, crossing_gaps, gaps);
         let clip = stroke_clip(
             bounds,
             max_width * 0.5 + halo_per_side_spread_px(halo_width),
@@ -577,15 +506,15 @@ impl Wire {
         if visible {
             let mut stroke = |extra: f32, color: Hsla, gradient: Option<Hsla>| {
                 let extra = halo_total_extra_width_px(extra);
-                let ribbon = self.end_width.is_some()
+                let ribbon = ink.tapered
                     || gradient.is_some()
-                    || self.dash.is_some()
+                    || ink.dash.is_some()
                     || !knockouts.is_empty()
                     || !gaps.is_empty();
                 let mut builder = if ribbon {
                     ribbon_builder()
                 } else {
-                    stroke_builder((self.width + extra).min(MAX_STROKE_WIDTH_PX), cap)
+                    stroke_builder((ink.width_px + extra).min(MAX_STROKE_WIDTH_PX), cap)
                 };
                 let clip = stroke_clip(bounds, (max_width + extra).clamp(64., MAX_STROKE_WIDTH_PX));
                 walk_visible_stroke_runs_with_scratch(
@@ -594,8 +523,8 @@ impl Wire {
                     clip,
                     knockouts,
                     gaps,
-                    self.dash,
-                    self.phase,
+                    ink.dash,
+                    ink.phase_px,
                     MAX_VISIBLE_DASHES,
                     intervals,
                     run,
@@ -639,20 +568,16 @@ impl Wire {
                     window.paint_path(path, color);
                 }
             };
-            if let Some(halo) = self.halo() {
+            if let Some(halo) = ink.halo {
                 stroke(halo.width_px, halo.color, None);
             }
-            stroke(0., self.color, self.target);
+            stroke(
+                0.,
+                ink.start_color,
+                ink.has_gradient.then_some(ink.end_color),
+            );
         }
-        self.paint_markers(
-            bounds.origin,
-            path.commands,
-            segments,
-            &interval,
-            None,
-            viewport.zoom,
-            window,
-        );
+        self.paint_marker_poses(bounds.origin, prepared.marker_poses, window);
         visible
     }
 }

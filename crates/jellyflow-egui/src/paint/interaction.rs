@@ -240,6 +240,7 @@ pub(crate) fn exiting(
     frame: &FramePlan,
 ) -> Shape {
     let theme = appearance.theme;
+    let palette = edge_ink_palette(theme);
     let mut shapes = Vec::with_capacity(frame.exiting_edges.len() + frame.exiting_nodes.len());
     for item in &frame.exiting_edges {
         let Some(options) = EdgeFlattenOptions::new(0.25).for_zoom(frame.viewport.zoom) else {
@@ -248,16 +249,9 @@ pub(crate) fn exiting(
         let Ok(path) = flatten_edge_path(&item.path, options) else {
             continue;
         };
-        let color = match item.kind {
-            EdgeKind::Structural => theme.structural,
-            EdgeKind::Reference => theme.reference,
-            _ => theme.flow,
-        };
-        let Some(spec) = jellyflow::resolve_edge_visual_spec(jellyflow::EdgeVisualOptions::new(
-            item.kind,
-            frame.viewport.zoom,
-            appearance.edge_width,
-        )) else {
+        let input =
+            EdgeInkInput::from_exiting_edge(item, frame.viewport.zoom, appearance.edge_width);
+        let Some(ink) = resolve_color32_ink(input, &palette) else {
             continue;
         };
         let points: Vec<_> = path
@@ -271,7 +265,7 @@ pub(crate) fn exiting(
         if points.len() >= 2 {
             shapes.push(Shape::line(
                 points,
-                Stroke::new(spec.width_px, color.gamma_multiply(item.opacity)),
+                Stroke::new(ink.width_px, ink.start_color),
             ));
         }
     }

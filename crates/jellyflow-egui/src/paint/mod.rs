@@ -17,20 +17,20 @@ use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
 };
 use jellyflow::{
-    CanvasPoint, CanvasView, DropIntent, EdgeFlattenOptions, EdgeKind, EdgeMarkerKind,
-    EdgePaintPlan, ForkWingAccumulator, FramePlan, GraphSource, GridOctave, HandlePosition,
-    HitTarget, InteractionPresentation, MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, MiniMapScene,
-    NodeEmphasis, PathCommand, ViewPoint, ViewRect, ViewSize, ViewportTransform,
-    clip_segment_to_rect_f64, compute_grid_octaves, flatten_edge_path, sanitize_dash_pattern_min,
-    walk_visible_stroke_runs,
+    CanvasPoint, CanvasView, DropIntent, EdgeFlattenOptions, EdgeInkInput, EdgeInkPalette,
+    EdgeKind, EdgeMarkerKind, EdgePaintPlan, ForkWingAccumulator, FramePlan, GraphSource,
+    GridOctave, HandlePosition, HitTarget, InteractionPresentation, MAX_STROKE_WIDTH_PX,
+    MAX_VISIBLE_DASHES, MiniMapScene, NodeEmphasis, PathCommand, ResolvedEdgeInk, ViewPoint,
+    ViewRect, ViewSize, ViewportTransform, clip_segment_to_rect_f64, compute_grid_octaves,
+    flatten_edge_path, resolve_edge_ink, sanitize_dash_pattern_min, walk_visible_stroke_runs,
 };
 
 use rustc_hash::FxHashMap;
 
 use crate::theme::finite_opacity;
 use crate::{
-    BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasTheme, EdgeHalo, EdgeStyle,
-    EdgeStyleTarget, FlowCanvasCallbacks,
+    BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasTheme, EdgeStyleTarget,
+    FlowCanvasCallbacks,
 };
 
 #[derive(Clone, Copy)]
@@ -176,17 +176,26 @@ pub(crate) fn path_commands(
     }
 }
 
-struct Ink {
-    style: EdgeStyle,
-    halo: Option<EdgeHalo>,
-    marker_fill: Color32,
-    end_width: f32,
-    width: f32,
-    start: Color32,
-    end: Color32,
-    dash: Option<(f32, f32)>,
-    markers: [EdgeMarkerKind; 2],
-    target_backoff: f32,
+pub(super) fn edge_ink_palette(theme: CanvasTheme) -> EdgeInkPalette<Color32> {
+    EdgeInkPalette::new(theme.background, theme.flow)
+        .with_structural(theme.structural)
+        .with_flow(theme.flow)
+        .with_reference(theme.reference)
+        .with_proxied(theme.proxied)
+        .with_selected(theme.accent)
+        .with_hover(theme.accent)
+        .with_cut(theme.cut)
+        .with_splice(theme.valid)
+        .with_attach(theme.accent)
+        .with_valid(theme.valid)
+        .with_invalid(theme.invalid)
+}
+
+pub(super) fn resolve_color32_ink(
+    input: EdgeInkInput<Color32>,
+    palette: &EdgeInkPalette<Color32>,
+) -> Option<ResolvedEdgeInk<Color32>> {
+    resolve_edge_ink(input, palette, |c, a| c.gamma_multiply(a), |c| c.a() > 0)
 }
 
 fn blend(a: Color32, b: Color32, t: f32) -> Color32 {

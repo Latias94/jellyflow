@@ -3,16 +3,19 @@ use super::*;
 pub(crate) fn background(painter: &Painter, projection: Projection, appearance: CanvasAppearance) {
     let rect = painter.clip_rect();
     painter.rect_filled(rect, 0, appearance.theme.background);
-    let pattern = appearance.background.map_or_else(
-        || {
-            BackgroundPattern::from_legacy(
-                appearance.grid,
-                appearance.grid_spacing,
-                projection.viewport.zoom,
-            )
-        },
-        |bg| bg.pattern,
-    );
+    let pattern = appearance
+        .background
+        .map_or_else(
+            || {
+                BackgroundPattern::from_legacy(
+                    appearance.grid,
+                    appearance.grid_spacing,
+                    projection.viewport.zoom,
+                )
+            },
+            |bg| bg.pattern,
+        )
+        .sanitized();
     let legacy = appearance.background.is_none();
     let fade = appearance.background.is_some_and(|bg| bg.fade_at_low_zoom);
     if projection.viewport.is_valid()
@@ -55,7 +58,6 @@ fn grid_layer(
     }
     let rect = painter.clip_rect();
     let (minor, major) = match pattern {
-        BackgroundPattern::None => return,
         BackgroundPattern::Lines {
             width, major_width, ..
         } => (width, major_width),
@@ -64,26 +66,16 @@ fn grid_layer(
             major_radius,
             ..
         } => (radius, major_radius),
-        BackgroundPattern::Cross {
-            arm_length, width, ..
-        } => {
-            if !is_positive_finite(arm_length) {
-                return;
-            }
-            (width, width)
-        }
+        BackgroundPattern::Cross { width, .. } => (width, width),
         _ => return,
     };
-    if !is_positive_finite(minor) && (major_every.is_none() || !is_positive_finite(major)) {
-        return;
-    }
     let ink = |is_major| {
         let (size, color) = if is_major {
             (major, theme.grid_major)
         } else {
             (minor, theme.grid)
         };
-        is_positive_finite(size).then(|| Stroke::new(size, color.gamma_multiply(alpha)))
+        (size > 0.0).then(|| Stroke::new(size, color.gamma_multiply(alpha)))
     };
     // Anchor ticks at the canvas origin even when a parent clips part of the grid.
     let viewport = projection.viewport;
@@ -140,10 +132,6 @@ fn grid_layer(
             }
         }
     }
-}
-
-fn is_positive_finite(value: f32) -> bool {
-    value.is_finite() && value > 0.0
 }
 
 fn paint_vignette(painter: &Painter, rect: Rect, vignette: BackgroundVignette) {

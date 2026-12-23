@@ -22,6 +22,26 @@ pub(super) fn clamp_decoration(value: f32, rect: ViewRect) -> f32 {
     }
 }
 
+pub(super) fn sanitize_minimap_shadow(shadow: crate::MiniMapShadow) -> Option<BoxShadow> {
+    if !shadow.offset_x.is_finite()
+        || !shadow.offset_y.is_finite()
+        || !shadow.blur_radius.is_finite()
+        || !shadow.spread_radius.is_finite()
+    {
+        return None;
+    }
+    Some(BoxShadow {
+        color: shadow.color,
+        offset: point(
+            px(shadow.offset_x.clamp(-128.0, 128.0)),
+            px(shadow.offset_y.clamp(-128.0, 128.0)),
+        ),
+        blur_radius: px(shadow.blur_radius.clamp(0.0, 256.0)),
+        spread_radius: px(shadow.spread_radius.clamp(-128.0, 128.0)),
+        inset: false,
+    })
+}
+
 pub(in crate::shared) fn paint_minimap(
     bounds: Bounds<Pixels>,
     scene: &MiniMapScene,
@@ -39,23 +59,8 @@ pub(in crate::shared) fn paint_minimap(
     let panel_bounds = context.panel_rect;
     let radius = clamp_decoration(panel.corner_radius, panel_rect);
     let corners = Corners::all(px(radius));
-    if let Some(shadow) = panel.shadow
-        && shadow.offset_x.is_finite()
-        && shadow.offset_y.is_finite()
-        && shadow.blur_radius.is_finite()
-        && shadow.spread_radius.is_finite()
-    {
-        window.paint_drop_shadows(
-            panel_bounds,
-            corners,
-            &[BoxShadow {
-                color: shadow.color,
-                offset: point(px(shadow.offset_x), px(shadow.offset_y)),
-                blur_radius: px(shadow.blur_radius.max(0.0)),
-                spread_radius: px(shadow.spread_radius),
-                inset: false,
-            }],
-        );
+    if let Some(shadow) = panel.shadow.and_then(sanitize_minimap_shadow) {
+        window.paint_drop_shadows(panel_bounds, corners, &[shadow]);
     }
     let border = clamp_decoration(panel.border_width, panel_rect);
     window.paint_quad(PaintQuad {

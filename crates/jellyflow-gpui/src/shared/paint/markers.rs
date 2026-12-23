@@ -1,63 +1,28 @@
-use super::{ScreenPoint, ScreenSegment, Wire, view_to_window};
+use super::{ScreenPoint, Wire, view_to_window};
 use crate::StrokeCap;
 use crate::backend::{Bounds, Hsla, PathBuilder, Window, fill, point, px, size};
-use jellyflow::{
-    EdgeMarkerKind, EdgeStrokeInterval, MeasuredScreenCubic, PathCommand, ViewPoint,
-    resolve_edge_marker_poses,
-};
+use jellyflow::{EdgeMarkerKind, ViewPoint};
 
 use super::stroke::stroke_builder;
 
 impl Wire {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn paint_markers(
-        &self,
-        origin: ScreenPoint,
-        commands: &[PathCommand],
-        segments: &[ScreenSegment],
-        interval: &EdgeStrokeInterval,
-        cubic: Option<&MeasuredScreenCubic>,
-        zoom: f32,
-        window: &mut Window,
-    ) {
-        let target_backoff = self.style.target_backoff_px.max(0.0)
-            + if self.target_marker == EdgeMarkerKind::None {
-                0.0
-            } else {
-                self.target_marker_backoff.max(0.0)
-            };
-        let [source_pose, target_pose] = resolve_edge_marker_poses(
-            commands,
-            segments,
-            interval,
-            cubic,
-            zoom,
-            (self.style.source_backoff_px, target_backoff),
-        );
-        self.paint_marker_poses(origin, [source_pose, target_pose], window);
-    }
-
     pub(super) fn paint_marker_poses(
         &self,
         origin: ScreenPoint,
         poses: [Option<jellyflow::MarkerPose>; 2],
         window: &mut Window,
     ) {
-        let cap = self.cap();
+        let ink = &self.0;
         if let Some(pose) = poses[0] {
             paint_marker(
                 origin,
                 pose,
                 MarkerPaint {
-                    kind: self.source_marker,
-                    color: self
-                        .style
-                        .source_marker_color
-                        .or(self.style.marker_color)
-                        .unwrap_or(self.color),
-                    bg_fill: self.bg_fill,
-                    stroke_width: self.width,
-                    cap,
+                    kind: ink.source_marker,
+                    color: ink.source_marker_color,
+                    bg_fill: ink.marker_fill,
+                    stroke_width: ink.width_px,
+                    cap: ink.cap,
                 },
                 window,
             );
@@ -67,16 +32,11 @@ impl Wire {
                 origin,
                 pose,
                 MarkerPaint {
-                    kind: self.target_marker,
-                    color: self
-                        .style
-                        .target_marker_color
-                        .or(self.style.marker_color)
-                        .or(self.target)
-                        .unwrap_or(self.color),
-                    bg_fill: self.bg_fill,
-                    stroke_width: self.end_width.unwrap_or(self.width),
-                    cap,
+                    kind: ink.target_marker,
+                    color: ink.target_marker_color,
+                    bg_fill: ink.marker_fill,
+                    stroke_width: ink.end_width_px,
+                    cap: ink.cap,
                 },
                 window,
             );

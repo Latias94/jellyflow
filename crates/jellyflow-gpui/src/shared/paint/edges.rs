@@ -1,29 +1,16 @@
-use super::{Wire, opacity, positive};
+use super::{Wire, edge_ink_palette, opacity};
 use crate::backend::{Bounds, Hsla, PathBuilder, Pixels, Window};
-use crate::{CanvasAppearance, EdgeHalo, EdgeStyle, StrokeCap};
+use crate::{CanvasAppearance, EdgeStyle, StrokeCap};
 use jellyflow::{
-    CanvasView, EdgeCrossingGap, EdgeKind, EdgeMarkerKind, EdgePaintItem, EdgePaintPlan,
-    EdgeVisualOptions, EdgeVisualRole, ForkTrunkPaintItem, ForkWingAccumulator,
-    InteractionPresentation, MAX_VISIBLE_DASHES, RibbonScratch, SummaryBracketPaintItem,
-    ViewEdgeId, ViewPoint, ViewRect, ViewportTransform, resolve_edge_visual_spec,
-    resolve_edge_visual_state, resolve_summary_bracket_visual_state, ribbon_outline_polygon_into,
+    CanvasView, EdgeCrossingGap, EdgeInkInput, EdgeKind, EdgePaintItem, EdgePaintPlan,
+    EdgeVisualOptions, ForkTrunkPaintItem, ForkWingAccumulator, InteractionPresentation,
+    MAX_VISIBLE_DASHES, RibbonScratch, ViewEdgeId, ViewPoint, ViewRect, ViewportTransform,
+    resolve_edge_visual_spec, ribbon_outline_polygon_into,
     stroke::ribbon::solve_ribbon_sections_with_scratch, walk_visible_stroke_runs,
 };
 use rustc_hash::FxHashMap;
 
 use super::stroke::{add_outline, ribbon_builder, screen_length, stroke_clip};
-
-fn base_color(kind: EdgeKind, proxied: bool, appearance: &CanvasAppearance) -> Hsla {
-    let theme = &appearance.theme;
-    if proxied {
-        return theme.edge_proxied;
-    }
-    match kind {
-        EdgeKind::Structural => theme.edge_structural,
-        EdgeKind::Flow => theme.edge_flow,
-        EdgeKind::Reference => theme.edge_reference,
-    }
-}
 
 pub(super) fn paint_fork_trunks(
     plan: &EdgePaintPlan,
@@ -35,6 +22,7 @@ pub(super) fn paint_fork_trunks(
     if plan.fork_trunks.is_empty() {
         return;
     }
+    let palette = edge_ink_palette(&appearance.theme);
     // A wing can span both paint layers. Resolve its base stroke before hover and cut feedback.
     let mut wings = ForkWingAccumulator::new();
     for (index, item) in plan
@@ -49,7 +37,7 @@ pub(super) fn paint_fork_trunks(
         let style = style(index, item);
         let mut color = style
             .color
-            .unwrap_or_else(|| base_color(item.kind, item.proxied, appearance));
+            .unwrap_or_else(|| palette.base_color(item.kind, item.proxied));
         color.a =
             opacity(color.a) * opacity(style.opacity.unwrap_or(1.0)) * opacity(item.lod_opacity);
         let Some(spec) = resolve_edge_visual_spec(EdgeVisualOptions::new(
@@ -186,26 +174,22 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
             .unwrap_or_default()
     };
 
+    let palette = edge_ink_palette(&appearance.theme);
+    let dim_opacity = appearance.chrome.dimmed_edge_opacity;
     for edge in exiting {
-        let (wire, _) = styled_wire(
-            StrokeState {
-                kind: edge.kind,
-                ..Default::default()
-            },
-            EdgeStyle::default().with_opacity(edge.opacity),
-            appearance,
-            viewport.zoom,
-            true,
-            0.,
-        );
-        wire.paint(
-            bounds,
-            viewport,
-            edge.path.as_ref().into(),
-            (&[], &[]),
-            scratch,
-            window,
-        );
+        let input =
+            EdgeInkInput::from_exiting_edge(edge, viewport.zoom, appearance.edge_stroke_width)
+                .with_dimmed_edge_opacity(dim_opacity);
+        if let Some(wire) = Wire::resolve(input, &palette) {
+            wire.paint(
+                bounds,
+                viewport,
+                edge.path.as_ref().into(),
+                (&[], &[]),
+                scratch,
+                window,
+            );
+        }
     }
     paint_fork_trunks(
         plan,
@@ -228,20 +212,18 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
         },
     );
     let mut paint = |path: jellyflow::EdgePathView<'_>,
-                     state,
-                     style,
+                     input: EdgeInkInput<Hsla>,
                      labels: &[ViewRect],
                      gaps: &[EdgeCrossingGap]| {
-        let (wire, animated) = styled_wire(
-            state,
-            style,
-            appearance,
-            viewport.zoom,
-            reduce_motion,
-            edge_anim_phase,
-        );
-        any_animated |=
-            wire.paint(bounds, viewport, path, (labels, gaps), scratch, window) && animated;
+        if let Some(wire) = Wire::resolve(
+            input
+                .with_dimmed_edge_opacity(dim_opacity)
+                .with_motion(reduce_motion, f64::from(edge_anim_phase)),
+            &palette,
+        ) {
+            any_animated |= wire.paint(bounds, viewport, path, (labels, gaps), scratch, window)
+                && wire.0.moving;
+        }
     };
     let elevated_start = plan.resting_edges.len();
     let bracket_start = elevated_start + plan.elevated_edges.len();
@@ -257,8 +239,13 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
                 };
                 paint(
                     path,
-                    StrokeState::edge(item, presentation),
-                    style_at(offset + index),
+                    EdgeInkInput::from_edge_item(
+                        item,
+                        presentation,
+                        style_at(offset + index),
+                        viewport.zoom,
+                        appearance.edge_stroke_width,
+                    ),
                     labels,
                     plan.crossing_gaps(item),
                 );
@@ -270,8 +257,12 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
             {
                 paint(
                     path,
-                    StrokeState::bracket(item),
-                    style_at(bracket_start + index),
+                    EdgeInkInput::from_summary_bracket(
+                        item,
+                        style_at(bracket_start + index),
+                        viewport.zoom,
+                        appearance.edge_stroke_width,
+                    ),
                     &[],
                     &[],
                 );
@@ -281,154 +272,31 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
     any_animated
 }
 
-#[derive(Default)]
-pub(super) struct StrokeState {
-    kind: EdgeKind,
-    proxied: bool,
-    role: EdgeVisualRole,
-    source_marker: EdgeMarkerKind,
-    target_marker: EdgeMarkerKind,
-    target_marker_backoff_px: f32,
-    simplified_lod: bool,
-    hide_markers: bool,
-    lod_opacity: Option<f32>,
-    optical: Option<(f32, f32)>,
-}
-
-impl StrokeState {
-    pub(super) fn edge(item: &EdgePaintItem, presentation: &InteractionPresentation) -> Self {
-        Self {
-            kind: item.kind,
-            proxied: item.proxied,
-            role: resolve_edge_visual_state(item, presentation),
-            source_marker: item.source_marker,
-            target_marker: item.target_marker,
-            target_marker_backoff_px: item.target_marker_backoff_px,
-            simplified_lod: item.simplified_lod,
-            hide_markers: item.hide_markers,
-            lod_opacity: Some(item.lod_opacity),
-            optical: Some((item.hover_progress, item.emphasis_dim)),
-        }
-    }
-
-    pub(super) fn bracket(item: &SummaryBracketPaintItem) -> Self {
-        Self {
-            kind: EdgeKind::Structural,
-            role: resolve_summary_bracket_visual_state(item),
-            optical: Some((item.hover_progress, item.emphasis_dim)),
-            ..Self::default()
-        }
-    }
-}
-
-pub(super) fn styled_wire(
-    item: StrokeState,
-    mut custom_style: EdgeStyle,
+#[cfg(test)]
+pub(super) fn resolve_test_wire(
+    input: EdgeInkInput<Hsla>,
     appearance: &CanvasAppearance,
-    zoom: f32,
-    reduce_motion: bool,
-    edge_anim_phase: f32,
 ) -> (Wire, bool) {
-    let theme = &appearance.theme;
-    let mut options = EdgeVisualOptions::new(
-        item.kind,
-        zoom,
-        custom_style.width.unwrap_or(appearance.edge_stroke_width),
+    let palette = edge_ink_palette(&appearance.theme);
+    let wire = Wire::resolve(
+        input.with_dimmed_edge_opacity(appearance.chrome.dimmed_edge_opacity),
+        &palette,
     )
-    .with_role(item.role)
-    .with_proxied(item.proxied)
-    .with_reduce_motion(reduce_motion);
-    if let Some((hover, dim)) = item.optical {
-        options = options.with_hover_progress(hover).with_emphasis_dim(dim);
-    }
-    options.end_width_px = custom_style.end_width;
-    options.dash = if item.simplified_lod {
-        Some(None)
-    } else {
-        custom_style.dash
-    };
-    options.animated = custom_style.animated.unwrap_or(false) && !item.simplified_lod;
-    options.speed_px_per_sec = custom_style.speed.unwrap_or(36.0);
-    options.elapsed_secs = f64::from(edge_anim_phase);
-    let spec = resolve_edge_visual_spec(options).unwrap_or_else(|| {
-        let mut fallback = EdgeVisualOptions::default();
-        fallback.kind = item.kind;
-        fallback.role = item.role;
-        fallback.proxied = item.proxied;
-        fallback.dash = options.dash;
-        fallback.animated = options.animated;
-        fallback.speed_px_per_sec = options.speed_px_per_sec;
-        fallback.elapsed_secs = options.elapsed_secs;
-        fallback.reduce_motion = reduce_motion;
-        resolve_edge_visual_spec(fallback).expect("valid default visual spec")
-    });
-    let base_opacity =
-        opacity(custom_style.opacity.unwrap_or(1.0)) * opacity(item.lod_opacity.unwrap_or(1.0));
-    let dim = item.optical.map_or(
-        f32::from(item.role == EdgeVisualRole::Dimmed),
-        |(_, dim)| opacity(dim),
-    );
-    custom_style.opacity =
-        Some(base_opacity * ((1. - dim) + dim * opacity(appearance.chrome.dimmed_edge_opacity)));
-    let feedback = match item.role {
-        EdgeVisualRole::KnifeCut => Some(theme.cut_edge),
-        EdgeVisualRole::SpliceTarget => Some(theme.drop_splice),
-        EdgeVisualRole::AttachTarget { .. } => Some(theme.drop_attach),
-        _ => None,
-    };
-    let color = feedback
-        .or(custom_style.color)
-        .unwrap_or_else(|| match item.role {
-            EdgeVisualRole::Selected => theme.edge_selected,
-            EdgeVisualRole::Hovered => theme.edge_hover,
-            _ => base_color(item.kind, item.proxied, appearance),
-        });
-    let target_color = custom_style.target_color.filter(|_| feedback.is_none());
-    if feedback.is_some() {
-        custom_style.marker_color = None;
-        custom_style.source_marker_color = None;
-        custom_style.target_marker_color = None;
-    }
-    let halo = (spec.halo_alpha > 0.0).then_some(
-        EdgeHalo::new(Hsla {
-            a: opacity(color.a) * spec.halo_alpha,
-            ..color
-        })
-        .with_width(spec.halo_width_px),
-    );
-    if item.simplified_lod {
-        custom_style = custom_style.with_solid().with_animated(false);
-    }
-    let wire = Wire {
-        style: custom_style,
-        bg_fill: theme.background,
-        color,
-        target: target_color,
-        width: spec.width_px,
-        end_width: positive(custom_style.end_width).map(|_| spec.end_width_px),
-        halo,
-        dash: spec.dash,
-        phase: 0.,
-        source_marker: item.source_marker,
-        target_marker: item.target_marker,
-        target_marker_backoff: item.target_marker_backoff_px,
-        hide_markers: item.hide_markers,
-        simplified: item.simplified_lod,
-    };
-    wire.finalize_ink(spec.moving, spec.phase_px)
+    .expect("valid edge ink");
+    let moving = wire.0.moving;
+    (wire, moving)
 }
 
 #[test]
 fn implicit_dashes_require_motion_but_authored_and_reference_dashes_survive() {
+    use jellyflow::EdgeVisualRole;
     let appearance = CanvasAppearance::default();
     let resolve = |kind, role, style| {
-        let state = StrokeState {
-            kind,
-            role,
-            ..Default::default()
-        };
-        let (wire, animated) = styled_wire(state, style, &appearance, 1., false, 1.);
-        (wire.dash, animated)
+        let input = EdgeInkInput::new(kind, style, 1., appearance.edge_stroke_width)
+            .with_role(role)
+            .with_motion(false, 1.);
+        let (wire, animated) = resolve_test_wire(input, &appearance);
+        (wire.0.dash, animated)
     };
     let moving = EdgeStyle::default().with_animated(true).with_speed(20.);
     assert_eq!(
@@ -457,25 +325,17 @@ fn implicit_dashes_require_motion_but_authored_and_reference_dashes_survive() {
 
 #[test]
 fn resolved_marker_kinds_control_port_backoff_and_shaft_cap_trim() {
+    use jellyflow::EdgeMarkerKind;
     let appearance = CanvasAppearance::default();
     let resolve = |target| {
-        styled_wire(
-            StrokeState {
-                target_marker: EdgeMarkerKind::Arrow,
-                target_marker_backoff_px: 2.5,
-                ..StrokeState::default()
-            },
-            EdgeStyle::default()
-                .with_taper(24.0, 8.0)
-                .with_source_marker(EdgeMarkerKind::Bar)
-                .with_target_marker(target)
-                .with_endpoint_backoff(0.0, 3.0),
-            &appearance,
-            1.0,
-            false,
-            0.0,
-        )
-        .0
+        let style = EdgeStyle::default()
+            .with_taper(24.0, 8.0)
+            .with_source_marker(EdgeMarkerKind::Bar)
+            .with_target_marker(target)
+            .with_endpoint_backoff(0.0, 3.0);
+        let input = EdgeInkInput::new(EdgeKind::Flow, style, 1.0, appearance.edge_stroke_width)
+            .with_markers(EdgeMarkerKind::None, EdgeMarkerKind::Arrow, 2.5);
+        resolve_test_wire(input, &appearance).0
     };
     let wire = resolve(EdgeMarkerKind::None);
     let interval = wire.stroke_interval(100.0, 1.0).unwrap();
@@ -495,6 +355,7 @@ fn resolved_marker_kinds_control_port_backoff_and_shaft_cap_trim() {
 
 #[test]
 fn edge_visual_contract_matches_core_across_roles_zooms_dashes_and_motion() {
+    use jellyflow::EdgeVisualRole;
     let appearance = CanvasAppearance::default();
     for kind in [EdgeKind::Structural, EdgeKind::Flow, EdgeKind::Reference] {
         for role in [
@@ -518,18 +379,12 @@ fn edge_visual_contract_matches_core_across_roles_zooms_dashes_and_motion() {
                                 .with_animated(true)
                                 .with_speed(36.);
                             style.dash = dash;
-                            let (wire, animated) = styled_wire(
-                                StrokeState {
-                                    kind,
-                                    role,
-                                    proxied,
-                                    ..Default::default()
-                                },
-                                style,
+                            let (wire, animated) = resolve_test_wire(
+                                EdgeInkInput::new(kind, style, zoom, appearance.edge_stroke_width)
+                                    .with_role(role)
+                                    .with_proxied(proxied)
+                                    .with_motion(reduce_motion, 0.375),
                                 &appearance,
-                                zoom,
-                                reduce_motion,
-                                0.375,
                             );
                             let mut options = EdgeVisualOptions::new(kind, zoom, 5.)
                                 .with_role(role)
@@ -540,20 +395,20 @@ fn edge_visual_contract_matches_core_across_roles_zooms_dashes_and_motion() {
                             options.dash = dash;
                             let spec = resolve_edge_visual_spec(options).unwrap();
                             assert_eq!(
-                                (wire.width, wire.end_width),
-                                (spec.width_px, Some(spec.end_width_px))
+                                (wire.0.width_px, wire.0.tapered, wire.0.end_width_px),
+                                (spec.width_px, true, spec.end_width_px)
                             );
                             assert_eq!(
-                                (wire.dash, wire.phase, animated),
+                                (wire.0.dash, wire.0.phase_px, animated),
                                 (spec.dash, spec.phase_px, spec.moving)
                             );
-                            assert_eq!(
-                                wire.halo().map_or(0., |halo| halo.width_px),
-                                spec.halo_width_px
-                            );
+                            assert_eq!(wire.0.halo_extra_width_px(), spec.halo_width_px);
                             if reduce_motion && kind == EdgeKind::Flow && !proxied && dash.is_none()
                             {
-                                assert_eq!((wire.dash, wire.phase, animated), (None, 0., false));
+                                assert_eq!(
+                                    (wire.0.dash, wire.0.phase_px, animated),
+                                    (None, 0., false)
+                                );
                             }
                         }
                     }
@@ -566,8 +421,8 @@ fn edge_visual_contract_matches_core_across_roles_zooms_dashes_and_motion() {
 #[test]
 fn adaptive_lod_controls_markers_opacity_simplification_and_animation() {
     use jellyflow::{
-        CanvasEngine, CanvasPoint, CanvasProfile, Edge, EdgeLodPolicy, Graph, Node, Selection,
-        ViewSize,
+        CanvasEngine, CanvasPoint, CanvasProfile, Edge, EdgeLodPolicy, EdgeMarkerKind, Graph, Node,
+        Selection, ViewSize,
     };
     let mut graph: Graph = Graph::new();
     let source = graph.add_node(Node::new("source", CanvasPoint::new(80., 80.), ()));
@@ -604,24 +459,28 @@ fn adaptive_lod_controls_markers_opacity_simplification_and_animation() {
             .with_target_marker(EdgeMarkerKind::Arrow)
             .with_dash(6., 3.)
             .with_animated(true);
-        let (wire, animated) = styled_wire(
-            StrokeState::edge(item, &frame.presentation),
-            style,
-            &CanvasAppearance::default(),
-            frame.viewport.zoom,
-            false,
-            0.5,
+        let appearance = CanvasAppearance::default();
+        let (wire, animated) = resolve_test_wire(
+            EdgeInkInput::from_edge_item(
+                item,
+                &frame.presentation,
+                style,
+                frame.viewport.zoom,
+                appearance.edge_stroke_width,
+            )
+            .with_motion(false, 0.5),
+            &appearance,
         );
-        assert_eq!(wire.color.a, color.a * 0.5 * item.lod_opacity);
+        assert_eq!(wire.0.start_color.a, color.a * 0.5 * item.lod_opacity);
         if selected {
-            assert_eq!(wire.dash, Some((6., 3.)));
+            assert_eq!(wire.0.dash, Some((6., 3.)));
             assert!(animated);
-            assert_eq!(wire.target_marker, EdgeMarkerKind::Arrow);
+            assert_eq!(wire.0.target_marker, EdgeMarkerKind::Arrow);
         } else {
             assert_eq!(item.lod_opacity, 0.45);
-            assert_eq!((wire.dash, wire.phase, animated), (None, 0., false));
+            assert_eq!((wire.0.dash, wire.0.phase_px, animated), (None, 0., false));
             assert_eq!(
-                (wire.source_marker, wire.target_marker),
+                (wire.0.source_marker, wire.0.target_marker),
                 (EdgeMarkerKind::None, EdgeMarkerKind::None)
             );
             let original = frame.edge_plan.path(item, engine.view()).unwrap();

@@ -2,9 +2,8 @@ use super::*;
 
 use super::markers::marker;
 use jellyflow::{
-    EdgeStrokeInterval, EdgeVisualOptions, EdgeVisualRole, EdgeVisualSpec,
-    halo_total_extra_width_px, resolve_edge_marker_poses, resolve_edge_stroke_interval_with_cap,
-    resolve_edge_visual_spec, resolve_edge_visual_state, resolve_summary_bracket_visual_state,
+    EdgeVisualOptions, EdgeVisualRole, prepare_edge_stroke_into, resolve_edge_visual_spec,
+    resolve_edge_visual_state, resolve_summary_bracket_visual_state,
 };
 
 pub(crate) type LabelBounds = jellyflow::paint::EdgeLabelPassScratch;
@@ -40,6 +39,8 @@ impl EdgePainter<'_> {
     ) -> (Vec<Shape>, bool) {
         let mut animated = false;
         let theme = self.appearance.theme;
+        let palette = edge_ink_palette(theme);
+        let dim_opacity = dimmed_opacity(&self.appearance);
         let zoom = self.projection.viewport.zoom;
         let default_width = base_width(Some(self.appearance.edge_width), 2.0);
         // Reserve the back layer so even stateful resolvers run only once per branch.
@@ -55,54 +56,25 @@ impl EdgePainter<'_> {
                 let role = resolve_edge_visual_state(item, presentation);
                 let target = EdgeStyleTarget::from_edge_item(item, presentation);
                 let authored_edge = target.authored_edge();
-                let default = if item.proxied {
-                    theme.proxied
-                } else {
-                    match item.kind {
-                        EdgeKind::Structural => theme.structural,
-                        EdgeKind::Reference => theme.reference,
-                        _ => theme.flow,
-                    }
-                };
-                let mut style = callbacks.resolve_edge_style(source, target, role);
-                if item.simplified_lod {
-                    style.dash = Some(None);
-                }
-                let options =
-                    EdgeVisualOptions::new(item.kind, zoom, base_width(style.width, default_width))
-                        .with_role(role)
-                        .with_proxied(item.proxied)
-                        .with_hover_progress(item.hover_progress)
-                        .with_emphasis_dim(item.emphasis_dim);
-                let Some(spec) = self.visual_spec(style, options) else {
+                let style = callbacks.resolve_edge_style(source, target, role);
+                let input =
+                    EdgeInkInput::from_edge_item(item, presentation, style, zoom, default_width)
+                        .with_dimmed_edge_opacity(dim_opacity)
+                        .with_motion(self.reduce_motion, self.time);
+                let Some(ink) = resolve_color32_ink(input, &palette) else {
                     continue;
                 };
-                let opacity = finite_opacity(style.opacity.unwrap_or(1.0), 1.0) * item.lod_opacity;
-                let resting_color = style.color.unwrap_or(default).gamma_multiply(opacity);
+                let resting_opacity = finite_opacity(style.opacity.unwrap_or(1.0), 1.0)
+                    * finite_opacity(item.lod_opacity, 1.0);
+                let resting_color = style
+                    .color
+                    .unwrap_or_else(|| palette.base_color(item.kind, item.proxied))
+                    .gamma_multiply(resting_opacity);
                 self.batch
                     .wings
-                    .record_edge_item(item, resting_color, spec.resting_width_px);
-                let mut ink = self.ink(style, spec, role, default);
-                if item.hide_markers {
-                    ink.style.source_marker = None;
-                    ink.style.target_marker = None;
-                } else {
-                    ink.markers = [item.source_marker, item.target_marker];
-                    ink.target_backoff = item.target_marker_backoff_px;
-                }
-                let dim = finite_opacity(item.emphasis_dim, 0.0);
-                ink.apply_opacity(
-                    opacity * egui::lerp(1.0..=dimmed_opacity(&self.appearance), dim),
-                );
+                    .record_edge_item(item, resting_color, ink.resting_width_px);
                 let bounds = authored_edge.map_or(&[][..], |id| labels.knockouts_for_edge(id));
-                animated |= self.path(
-                    path.commands,
-                    &ink,
-                    bounds,
-                    spec.phase_px,
-                    item.simplified_lod,
-                    plan.crossing_gaps(item),
-                );
+                animated |= self.path(path.commands, &ink, bounds, plan.crossing_gaps(item));
             }
             for item in &plan.summary_brackets {
                 if item.is_elevated() != elevated {
@@ -111,26 +83,13 @@ impl EdgePainter<'_> {
                 let target = EdgeStyleTarget::from_summary_bracket(item);
                 let role = resolve_summary_bracket_visual_state(item);
                 let style = callbacks.resolve_edge_style(source, target, role);
-                let options = EdgeVisualOptions::new(
-                    EdgeKind::Structural,
-                    zoom,
-                    base_width(style.width, default_width),
-                )
-                .with_role(role)
-                .with_hover_progress(item.hover_progress)
-                .with_emphasis_dim(item.emphasis_dim);
-                if let Some(spec) = self.visual_spec(style, options) {
-                    let mut ink = self.ink(style, spec, role, theme.structural);
-                    ink.apply_opacity(
-                        finite_opacity(style.opacity.unwrap_or(1.0), 1.0)
-                            * egui::lerp(
-                                1.0..=dimmed_opacity(&self.appearance),
-                                finite_opacity(item.emphasis_dim, 0.),
-                            ),
-                    );
-                    if let Some(path) = plan.bracket_path(item) {
-                        animated |= self.path(path.commands, &ink, &[], spec.phase_px, false, &[]);
-                    }
+                let input = EdgeInkInput::from_summary_bracket(item, style, zoom, default_width)
+                    .with_dimmed_edge_opacity(dim_opacity)
+                    .with_motion(self.reduce_motion, self.time);
+                if let Some(ink) = resolve_color32_ink(input, &palette)
+                    && let Some(path) = plan.bracket_path(item)
+                {
+                    animated |= self.path(path.commands, &ink, &[], &[]);
                 }
             }
         }
@@ -149,7 +108,7 @@ impl EdgePainter<'_> {
                     .wings
                     .resolve(trunk.parent, trunk.side, theme.structural, trunk_width);
             if dimmed {
-                color = color.gamma_multiply(dimmed_opacity(&self.appearance));
+                color = color.gamma_multiply(dim_opacity);
             }
             let stroke = Stroke::new(width, color);
             let (Some(a), Some(b)) = (
@@ -227,105 +186,32 @@ impl EdgePainter<'_> {
         let Some(path) = wire.path.as_ref() else {
             return false;
         };
-        let theme = self.appearance.theme;
+        let palette = edge_ink_palette(self.appearance.theme);
         let target = EdgeStyleTarget::ConnectionPreview(wire.clone());
         let role = EdgeVisualRole::Default;
-        let mut style = callbacks.resolve_edge_style(source, target, role);
-        let valid = wire
-            .target
-            .as_ref()
-            .map(|(_, decision)| decision.is_allowed());
-        if let Some(valid) = valid {
-            style.color = Some(if valid { theme.valid } else { theme.invalid });
-            style.target_color = None;
-            if !valid {
-                style.animated = Some(false);
-            }
-        }
-        let options = EdgeVisualOptions::new(
-            wire.kind,
+        let style = callbacks.resolve_edge_style(source, target, role);
+        let input = EdgeInkInput::from_connection_preview(
+            wire,
+            style,
+            &palette,
             self.projection.viewport.zoom,
-            style.width.unwrap_or(2.0),
+            2.0,
         )
-        .with_dash(6.0, 4.0);
-        let Some(spec) = self.visual_spec(style, options) else {
+        .with_dimmed_edge_opacity(dimmed_opacity(&self.appearance))
+        .with_motion(self.reduce_motion, self.time);
+        let Some(ink) = resolve_color32_ink(input, &palette) else {
             return false;
         };
-        let mut ink = self.ink(style, spec, role, theme.accent);
-        ink.apply_opacity(finite_opacity(style.opacity.unwrap_or(1.0), 1.0));
-        let animated = self.path(&path.commands, &ink, &[], spec.phase_px, false, &[]);
+        let animated = self.path(&path.commands, &ink, &[], &[]);
         painter.extend(self.batch.shapes.drain(..));
         animated
-    }
-
-    fn visual_spec(
-        &self,
-        style: EdgeStyle,
-        mut options: EdgeVisualOptions,
-    ) -> Option<EdgeVisualSpec> {
-        options.dash = style.dash.or(options.dash);
-        options.animated = style.animated.unwrap_or(options.animated);
-        options.end_width_px = style.end_width;
-        if let Some(speed) = style.speed {
-            options.speed_px_per_sec = speed;
-        }
-        options.elapsed_secs = self.time;
-        resolve_edge_visual_spec(options.with_reduce_motion(self.reduce_motion))
-    }
-
-    fn ink(
-        &self,
-        mut style: EdgeStyle,
-        spec: EdgeVisualSpec,
-        role: EdgeVisualRole,
-        default: Color32,
-    ) -> Ink {
-        let theme = self.appearance.theme;
-        let feedback = match role {
-            EdgeVisualRole::KnifeCut => Some(theme.cut),
-            EdgeVisualRole::SpliceTarget => Some(theme.valid),
-            EdgeVisualRole::AttachTarget { .. } => Some(theme.accent),
-            _ => None,
-        };
-        let selected = matches!(role, EdgeVisualRole::Selected | EdgeVisualRole::Hovered);
-        let start =
-            feedback
-                .or(style.color)
-                .unwrap_or(if selected { theme.accent } else { default });
-        let end = feedback.or(style.target_color).unwrap_or(start);
-        if feedback.is_some() {
-            style.marker_color = None;
-            style.source_marker_color = None;
-            style.target_marker_color = None;
-        }
-        style.animated = Some(spec.moving);
-        Ink {
-            style,
-            start,
-            end,
-            width: spec.width_px,
-            end_width: spec.end_width_px,
-            dash: spec.dash,
-            halo: style.halo.unwrap_or_else(|| {
-                (spec.halo_alpha > 0.0).then(|| {
-                    EdgeHalo::new(start)
-                        .with_width(spec.halo_width_px)
-                        .with_opacity(spec.halo_alpha)
-                })
-            }),
-            marker_fill: theme.background,
-            markers: [EdgeMarkerKind::None; 2],
-            target_backoff: 0.0,
-        }
     }
 
     fn path(
         &mut self,
         commands: &[PathCommand],
-        ink: &Ink,
+        ink: &ResolvedEdgeInk<Color32>,
         labels: &[ViewRect],
-        phase: f64,
-        simplified: bool,
         crossings: &[jellyflow::EdgeCrossingGap],
     ) -> bool {
         let EdgeBatch {
@@ -334,90 +220,46 @@ impl EdgePainter<'_> {
             scratch,
             ..
         } = self.batch;
-        let Some(total) = jellyflow::stroke::flatten_edge_path_to_screen_into(
+        let Some(prepared) = prepare_edge_stroke_into(
             commands,
             self.projection.viewport,
-            if simplified { 2. } else { 0.1 },
+            crossings,
+            labels,
+            ink.stroke_prepare_options(),
             walk,
         ) else {
             return false;
         };
-        jellyflow::resolve_crossing_arc_gaps_into(total, crossings, &mut walk.gaps);
-        let segments = &walk.screen_segments;
-        let source_kind = ink.style.source_marker.unwrap_or(ink.markers[0]);
-        let target_kind = ink.style.target_marker.unwrap_or(ink.markers[1]);
-        let Some(interval) = ink.stroke_interval(
-            total,
-            self.projection.viewport.zoom,
-            source_kind,
-            target_kind,
-        ) else {
-            return false;
-        };
+        let interval = &prepared.interval;
         let has_visible_geometry = !interval.shaft.is_empty()
             && ribbon::paint(
                 shapes,
                 self.clip,
-                segments,
-                &interval,
+                &walk.screen_segments,
+                interval,
                 scratch,
                 ribbon::RibbonPaintStyle {
                     debug_knockouts: self.debug_knockouts.as_mut(),
                     gaps: &walk.gaps,
+                    knockouts: &walk.knockouts,
                     pixels_per_point: self.pixels_per_point,
                     ink,
-                    phase,
-                    labels,
                     origin: self.projection.rect.min,
-                    simplified,
                 },
             );
-        let animated = ink.style.animated.unwrap_or(false)
-            && has_visible_geometry
-            && (ink.start.a() > 0
-                || ink.end.a() > 0
-                || ink.halo.is_some_and(|h| {
-                    h.color.gamma_multiply(finite_opacity(h.opacity, 1.0)).a() > 0
-                        && halo_total_extra_width_px(h.width_px) > 0.
-                }));
-        if !interval.source_metrics.is_visible() && !interval.target_metrics.is_visible() {
-            return animated;
-        }
-        let target_backoff = if target_kind == EdgeMarkerKind::None {
-            0.0
-        } else {
-            ink.target_backoff.max(0.0)
-        };
-        let poses = resolve_edge_marker_poses(
-            commands,
-            segments,
-            &interval,
-            None,
-            self.projection.viewport.zoom,
-            (
-                ink.style.source_backoff_px.max(0.0),
-                ink.style.target_backoff_px.max(0.0) + target_backoff,
-            ),
-        );
-        let cap = ink.style.cap.unwrap_or_default();
+        let animated = ink.moving && has_visible_geometry;
         for (pose, color, kind, width) in [
             (
-                poses[0],
-                ink.style
-                    .source_marker_color
-                    .or(ink.style.marker_color)
-                    .unwrap_or(ink.start),
-                source_kind,
-                ink.width,
+                prepared.marker_poses[0],
+                ink.source_marker_color,
+                ink.source_marker,
+                ink.width_px,
             ),
             (
-                poses[1],
-                ink.style
-                    .target_marker_color
-                    .or(ink.style.marker_color)
-                    .unwrap_or(ink.end),
-                target_kind,
-                ink.end_width,
+                prepared.marker_poses[1],
+                ink.target_marker_color,
+                ink.target_marker,
+                ink.end_width_px,
             ),
         ] {
             if let Some(mut pose) = pose {
@@ -430,7 +272,7 @@ impl EdgePainter<'_> {
                     color,
                     ink.marker_fill,
                     width,
-                    cap,
+                    ink.cap,
                     self.pixels_per_point,
                     scratch,
                 ));
@@ -453,53 +295,10 @@ fn dimmed_opacity(appearance: &CanvasAppearance) -> f32 {
     )
 }
 
-impl Ink {
-    fn stroke_interval(
-        &self,
-        total: f64,
-        zoom: f32,
-        source: EdgeMarkerKind,
-        target: EdgeMarkerKind,
-    ) -> Option<EdgeStrokeInterval> {
-        resolve_edge_stroke_interval_with_cap(
-            total,
-            f64::from(self.style.source_backoff_px),
-            f64::from(self.style.target_backoff_px),
-            zoom,
-            self.style.marker_scale.unwrap_or(1.0),
-            source,
-            target,
-            self.width,
-            self.end_width,
-            self.style.cap.unwrap_or_default(),
-            self.target_backoff,
-        )
-    }
-
-    fn apply_opacity(&mut self, opacity: f32) {
-        self.start = self.start.gamma_multiply(opacity);
-        self.end = self.end.gamma_multiply(opacity);
-        self.marker_fill = self.marker_fill.gamma_multiply(opacity);
-        if let Some(halo) = &mut self.halo {
-            halo.color = halo.color.gamma_multiply(opacity);
-        }
-        for color in [
-            &mut self.style.marker_color,
-            &mut self.style.source_marker_color,
-            &mut self.style.target_marker_color,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            *color = color.gamma_multiply(opacity);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::StrokeCap;
+    use crate::{EdgeStyle, StrokeCap};
 
     #[test]
     fn backed_off_bar_marker_aligns_with_curved_bezier_tangent() {
@@ -526,48 +325,33 @@ mod tests {
             time: 0.0,
             reduce_motion: false,
         };
-        let mut style = EdgeStyle::default()
+        let style = EdgeStyle::default()
+            .with_color(Color32::RED)
+            .with_width(2.0)
             .with_target_marker(EdgeMarkerKind::Bar)
-            .with_cap(StrokeCap::Butt);
-        style.target_backoff_px = 28.0;
-        let ink = Ink {
-            style,
-            halo: None,
-            marker_fill: Color32::TRANSPARENT,
-            width: 2.0,
-            end_width: 2.0,
-            start: Color32::RED,
-            end: Color32::RED,
-            dash: None,
-            markers: [EdgeMarkerKind::None, EdgeMarkerKind::Bar],
-            target_backoff: 0.0,
-        };
-        painter.path(&commands, &ink, &[], 0.0, false, &[]);
+            .with_cap(StrokeCap::Butt)
+            .with_endpoint_backoff(0.0, 28.0);
+        let palette =
+            edge_ink_palette(painter.appearance.theme).with_background(Color32::TRANSPARENT);
+        let ink = resolve_color32_ink(EdgeInkInput::new(EdgeKind::Flow, style, 1.0, 2.0), &palette)
+            .unwrap();
+        painter.path(&commands, &ink, &[], &[]);
         // The shaft mesh is shapes[0], and the backed-off Bar marker is shapes[1].
         assert_eq!(painter.batch.shapes.len(), 2);
         let Shape::Mesh(bar_mesh) = &painter.batch.shapes[1] else {
             panic!("expected Bar marker mesh");
         };
         let mut walk = jellyflow::StrokeWalkScratch::default();
-        let total = jellyflow::stroke::flatten_edge_path_to_screen_into(
+        let prepared = prepare_edge_stroke_into(
             &commands,
             painter.projection.viewport,
-            0.1,
+            &[],
+            &[],
+            ink.stroke_prepare_options(),
             &mut walk,
         )
         .unwrap();
-        let interval = ink
-            .stroke_interval(total, 1.0, EdgeMarkerKind::None, EdgeMarkerKind::Bar)
-            .unwrap();
-        let expected_pose = resolve_edge_marker_poses(
-            &commands,
-            &walk.screen_segments,
-            &interval,
-            None,
-            1.0,
-            (0.0, 28.0),
-        )[1]
-        .unwrap();
+        let expected_pose = prepared.marker_poses[1].unwrap();
         let bar_center = bar_mesh.calc_bounds().center();
         let expected_center = pos2(expected_pose.tip.x, expected_pose.tip.y);
         assert!(

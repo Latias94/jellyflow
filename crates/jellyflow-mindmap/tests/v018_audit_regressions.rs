@@ -752,3 +752,105 @@ fn fold_compaction_does_not_teleport_hidden_members_of_pinned_collapsed_containe
         );
     }
 }
+
+#[test]
+fn fold_compaction_preserves_members_of_pinned_expanded_inner_container_inside_unpinned_collapsed_outer()
+ {
+    let mut rows: Graph = Graph::new();
+    let root = rows.add_node(card(0., 0.));
+    let folded_sibling = rows.add_node(
+        card(200., 0.)
+            .with_branch_parent(root, 0)
+            .with_branch_side(BranchSide::Right)
+            .with_collapsed(true),
+    );
+    let _hidden_leaf = rows.add_node(
+        card(420., 0.)
+            .with_branch_parent(folded_sibling, 0)
+            .with_branch_side(BranchSide::Right),
+    );
+    let outer_origin = CanvasPoint::new(200., 460.);
+    let outer = rows.add_node(
+        Node::container_frame(
+            "outer",
+            CanvasRect::new(outer_origin, CanvasSize::new(320., 220.)),
+            (),
+        )
+        .with_branch_parent(root, 1)
+        .with_branch_side(BranchSide::Right)
+        .with_container_collapsed(true),
+    );
+    let outer_direct_pos = CanvasPoint::new(220., 490.);
+    let outer_direct = rows.add_node(
+        Node::new("outer-direct", outer_direct_pos, ())
+            .with_sizing(NodeSizing::fixed(60., 40.))
+            .with_container(outer),
+    );
+    let inner_pinned_rect =
+        CanvasRect::new(CanvasPoint::new(2000., 1000.), CanvasSize::new(180., 120.));
+    // Inner container is EXPANDED (not container_collapsed) and pinned in view_container_rect_overrides.
+    let inner = rows.add_node(
+        Node::container_frame(
+            "inner",
+            CanvasRect::new(CanvasPoint::new(300., 500.), CanvasSize::new(180., 120.)),
+            (),
+        )
+        .with_container(outer),
+    );
+    let deep_pos = CanvasPoint::new(2025., 1030.);
+    let deep = rows.add_node(
+        Node::new("deep", deep_pos, ())
+            .with_sizing(NodeSizing::fixed(50., 36.))
+            .with_container(inner),
+    );
+    let deep_projected = rows.add_node(
+        Node::new("deep-projected", CanvasPoint::new(315., 525.), ())
+            .with_sizing(NodeSizing::fixed(50., 36.))
+            .with_container(inner),
+    );
+    let deep_projected_pos = CanvasPoint::new(2090., 1060.);
+
+    let store = GraphStore::new(rows);
+    let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+    engine.sync(&store);
+    assert!(engine.set_view_container_rect_overrides([(inner, inner_pinned_rect)]));
+    assert!(engine.set_view_layout_overrides(root, [(deep_projected, deep_projected_pos)], false,));
+
+    let mut policy = MindmapPolicy::default();
+    policy.layout = MindmapLayout::Right;
+    let mut scratch = LayoutScratch::default();
+    sync_fold_compaction(&store, &mut engine, &policy, &mut scratch, false).unwrap();
+
+    // Unpinned collapsed outer container compacts upward.
+    let outer_after = engine.view().view_resting_pos(outer).unwrap();
+    let outer_delta = outer_after - outer_origin;
+    assert!(
+        outer_delta.y < -50.,
+        "expected unpinned outer container to compact upward, got delta {outer_delta:?}"
+    );
+
+    // Unfolding outer reveals `inner` pinned at `inner_pinned_rect` with both `deep` and
+    // `deep_projected` anchored inside `inner_pinned_rect` (never teleported by `outer_delta`),
+    // while `outer_direct` (not inside `inner`) still moved cleanly with `outer`.
+    assert!(engine.set_view_container_collapsed(&store, outer, Some(false)));
+    assert_eq!(
+        engine.view().view_resting_pos(outer_direct),
+        Some(outer_direct_pos + outer_delta)
+    );
+    assert_eq!(
+        engine.view().view_resting_pos(inner),
+        Some(inner_pinned_rect.origin)
+    );
+    assert_eq!(engine.view().view_resting_pos(deep), Some(deep_pos));
+    assert_eq!(
+        engine.view().view_resting_pos(deep_projected),
+        Some(deep_projected_pos)
+    );
+    for id in [deep, deep_projected] {
+        let pos = engine.view().view_resting_pos(id).unwrap();
+        assert!(
+            inner_pinned_rect.contains_point(pos),
+            "unfolded member {id:?} at {pos:?} must remain anchored inside pinned inner {inner_pinned_rect:?}"
+        );
+    }
+}

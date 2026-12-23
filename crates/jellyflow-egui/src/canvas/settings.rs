@@ -54,7 +54,12 @@ impl FlowCanvasState {
     }
 
     pub fn set_scene_settings(&mut self, value: jellyflow::SceneSettings) {
-        self.mutate_engine(|state| state.engine.set_scene_settings(value))
+        self.mutate_engine(|state| {
+            state.engine.set_scene_settings(value);
+            if !state.engine.is_minimap_dragging() {
+                state.sync_scene_settings_if_known();
+            }
+        });
     }
 
     pub fn set_zoom_range(&mut self, value: jellyflow::ZoomRange) -> bool {

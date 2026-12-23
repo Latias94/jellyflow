@@ -1308,4 +1308,180 @@ fn badge_slot_caption_fits_or_falls_back_to_plus_and_empty_detach_skips_text() {
         !empty_text,
         "empty detach label must not emit empty text shape"
     );
+    let surface = detach_canvas.appearance.theme.surface;
+    let accent = detach_canvas.appearance.theme.accent;
+    let blank_pill = out.shapes.iter().any(|s| match &s.shape {
+        egui::Shape::Rect(rect) => {
+            rect.fill == surface
+                && rect.stroke.color == accent
+                && rect.rect.width() >= 65.0
+                && (rect.rect.height() - 22.0).abs() < 1.5
+        }
+        _ => false,
+    });
+    assert!(
+        !blank_pill,
+        "empty detach label must omit blank 66x22 PillAnchor"
+    );
+    let has_solid_icon = out.shapes.iter().any(|s| match &s.shape {
+        egui::Shape::Rect(rect) => {
+            rect.fill == accent
+                && (rect.rect.width() - 10.0).abs() < 0.5
+                && (rect.rect.height() - 8.0).abs() < 0.5
+        }
+        _ => false,
+    });
+    let has_dashed_ring_fill = out.shapes.iter().any(|s| match &s.shape {
+        egui::Shape::Rect(rect) => {
+            rect.fill.a() > 0
+                && (rect.rect.width() - 28.0).abs() < 0.5
+                && (rect.rect.height() - 28.0).abs() < 0.5
+        }
+        _ => false,
+    });
+    let dashed_ring_strokes = out
+        .shapes
+        .iter()
+        .filter(|s| {
+            matches!(
+                &s.shape,
+                egui::Shape::Path(p) if p.stroke.color == egui::epaint::ColorMode::Solid(accent)
+            )
+        })
+        .count();
+    assert!(
+        has_solid_icon && has_dashed_ring_fill && dashed_ring_strokes >= 2,
+        "empty detach label should paint icon-only DashedRect + SolidRect detach ring"
+    );
+
+    // Non-empty detach label still paints the localized PillAnchor cleanly.
+    detach_canvas.appearance = detach_canvas
+        .appearance
+        .with_drop_preview_labels(DropPreviewLabels::new("+", "Detach Branch"));
+    let labeled_out = run_frame(
+        &ctx,
+        raw_frame(0.15, vec![Event::PointerMoved(far)]),
+        |ui| {
+            detach_canvas.show(
+                ui,
+                &mut detach_store,
+                &mut FlowCanvasCallbacks::new(&mut card),
+            );
+        },
+    );
+    assert!(
+        labeled_out.shapes.iter().any(
+            |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Detach Branch")
+        )
+    );
+}
+
+#[test]
+fn immediate_sync_scene_settings_applies_on_settings_profile_reset_and_remote_sync() {
+    use jellyflow::{ApplyOutcome, GraphChange};
+
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("a", CanvasPoint::new(120.0, 120.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default().with_host_reduce_motion(true);
+    canvas.appearance.minimap = MiniMapPlacement::BottomRight;
+
+    // Prime viewport geometry via one frame.
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+    let initial_rect = canvas.engine.minimap_panel_rect().unwrap();
+    assert_eq!(
+        initial_rect.size,
+        canvas.engine.profile().scene.minimap_size
+    );
+
+    // 1. set_scene_settings updates minimap_panel_rect immediately without waiting for show().
+    let mut scene = canvas.engine.profile().scene;
+    scene.minimap_size = ViewSize::new(240.0, 150.0);
+    canvas.set_scene_settings(scene);
+    assert_eq!(
+        canvas.engine.minimap_panel_rect().unwrap().size,
+        ViewSize::new(240.0, 150.0)
+    );
+
+    // 2. set_profile updates minimap_panel_rect immediately without waiting for show().
+    let mut profile = *canvas.engine.profile();
+    profile.scene.minimap_size = ViewSize::new(180.0, 110.0);
+    canvas.set_profile(profile);
+    assert_eq!(
+        canvas.engine.minimap_panel_rect().unwrap().size,
+        ViewSize::new(180.0, 110.0)
+    );
+
+    // 3. reset_profile_preserving_view updates minimap_panel_rect immediately.
+    let mut reset_profile = *canvas.engine.profile();
+    reset_profile.scene.minimap_size = ViewSize::new(210.0, 130.0);
+    canvas.reset_profile_preserving_view(reset_profile);
+    assert_eq!(
+        canvas.engine.minimap_panel_rect().unwrap().size,
+        ViewSize::new(210.0, 130.0)
+    );
+
+    // 4. Both sync_remote_receipt and sync_remote_receipt_animated flush deferred minimap
+    //    overrides immediately when remote sync cancels an active minimap drag (e.g. doc reload).
+    for (idx, animated) in [(0usize, false), (1usize, true)] {
+        let t = 0.1 + idx as f64 * 0.2;
+        canvas.appearance.minimap = MiniMapPlacement::BottomRight;
+        step_canvas(&ctx, &mut canvas, &mut store, t, vec![]);
+        let drag_start = canvas.minimap_screen_rect().unwrap().center();
+        let before_drag = canvas.engine.minimap_panel_rect().unwrap();
+        step_canvas(
+            &ctx,
+            &mut canvas,
+            &mut store,
+            t + 0.05,
+            vec![Event::PointerMoved(drag_start), button(drag_start, true)],
+        );
+        assert!(canvas.engine.is_minimap_dragging());
+
+        // Defer placement move to TopLeft while minimap drag is active.
+        canvas.appearance.minimap = MiniMapPlacement::TopLeft;
+        step_canvas(
+            &ctx,
+            &mut canvas,
+            &mut store,
+            t + 0.08,
+            vec![Event::PointerMoved(drag_start + vec2(3.0, 3.0))],
+        );
+        assert!(canvas.engine.is_minimap_dragging());
+        assert_eq!(canvas.engine.minimap_panel_rect(), Some(before_drag));
+
+        // Deliver a remote receipt for a fresh document instance (cancels drag immediately).
+        let mut next_graph: Graph = Graph::new();
+        let next_a = next_graph.add_node(
+            Node::new("a", CanvasPoint::new(120.0, 120.0), ())
+                .with_fixed_size(CanvasSize::new(100.0, 60.0))
+                .with_id(a),
+        );
+        let mut next_store = GraphStore::new(next_graph);
+        let ApplyOutcome::Applied(receipt) =
+            next_store.apply_remote_batch(&jellyflow::ChangeBatch::new(vec![
+                GraphChange::MoveNodes(vec![(next_a, CanvasPoint::new(140.0, 130.0))]),
+            ]))
+        else {
+            panic!("expected remote receipt");
+        };
+        let effects = if animated {
+            canvas.sync_remote_receipt_animated(&next_store, &receipt)
+        } else {
+            canvas.sync_remote_receipt(&next_store, &receipt)
+        };
+        assert!(!canvas.engine.is_minimap_dragging());
+        assert!(effects.redraw);
+        let flushed = canvas.engine.minimap_panel_rect().unwrap();
+        assert_ne!(flushed, before_drag);
+        assert!(
+            flushed.origin.x < 100.0 && flushed.origin.y < 100.0,
+            "expected immediate TopLeft flush on remote sync (animated={animated}), got {flushed:?}"
+        );
+        store = next_store;
+    }
 }

@@ -1,15 +1,13 @@
 use super::drop_preview::{circle, faded, line, paint_drop_preview, plus};
-use super::{ScreenPoint, Wire, opacity, positive, view_rect_to_window, view_to_window};
+use super::{ScreenPoint, Wire, edge_ink_palette, opacity, view_rect_to_window, view_to_window};
 use crate::backend::{
     App, BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder, Pixels, Point, Window,
     fill, point, px,
 };
-use crate::{CanvasAppearance, CanvasTheme, EdgeHalo, EdgeStyle};
+use crate::{CanvasAppearance, CanvasTheme, EdgeStyle};
 use jellyflow::{
-    EdgeMarkerKind, EdgeVisualOptions, EdgeVisualRole, FramePlan, HitTarget, MAX_STROKE_WIDTH_PX,
-    ViewRect, ViewSize,
+    EdgeInkInput, FramePlan, HitTarget, ViewRect, ViewSize,
     paint::{InteractionOverlayScene, OverlayLayer as L, OverlayPrimitive as P},
-    resolve_edge_visual_spec,
 };
 
 pub(super) fn overlay_line_color(theme: &CanvasTheme, layer: L, opacity: f32) -> Hsla {
@@ -252,66 +250,21 @@ pub(in crate::shared) fn paint_overlays(
     if let Some(conn) = &presentation.connection_preview
         && let Some(path) = &conn.path
     {
-        let custom_style = preview_style.unwrap_or_default();
-        let valid = conn
-            .target
-            .as_ref()
-            .map(|(_, decision)| decision.is_allowed());
-        let color = match valid {
-            Some(false) => theme.connection_invalid,
-            Some(true) => custom_style.color.unwrap_or(theme.connection_valid),
-            None => custom_style.color.unwrap_or(theme.edge_selected),
-        };
-        let target_color = if valid == Some(false) {
-            None
-        } else {
-            custom_style.target_color
-        };
-        let stroke_width = positive(custom_style.width)
-            .unwrap_or(2.6)
-            .min(MAX_STROKE_WIDTH_PX);
-        let default_dash = if valid == Some(true) {
-            None
-        } else {
-            Some((6.0, 4.0))
-        };
-        let mut options = EdgeVisualOptions::default();
-        options.role = if valid == Some(false) {
-            EdgeVisualRole::Dimmed
-        } else {
-            EdgeVisualRole::Default
-        };
-        options.animated = custom_style.animated.unwrap_or(false);
-        options.speed_px_per_sec = custom_style.speed.unwrap_or(36.0);
-        options.elapsed_secs = f64::from(edge_anim_phase);
-        options.reduce_motion = reduce_motion;
-        options.dash = custom_style.dash.or_else(|| default_dash.map(Some));
-        let spec = resolve_edge_visual_spec(options).expect("valid unit zoom");
-        let wire = Wire {
-            style: custom_style,
-            bg_fill: theme.background,
-            color,
-            target: target_color,
-            width: stroke_width,
-            end_width: positive(custom_style.end_width).map(|width| width.min(MAX_STROKE_WIDTH_PX)),
-            halo: Some(
-                EdgeHalo::new(Hsla {
-                    a: opacity(color.a) * 0.24,
-                    ..color
-                })
-                .with_width(5.0),
-            ),
-            dash: spec.dash,
-            phase: 0.,
-            source_marker: EdgeMarkerKind::None,
-            target_marker: EdgeMarkerKind::None,
-            target_marker_backoff: 0.0,
-            hide_markers: false,
-            simplified: false,
-        };
-        let (wire, animated) = wire.finalize_ink(spec.moving, spec.phase_px);
-        preview_animated =
-            wire.paint(bounds, viewport, path.into(), (&[], &[]), strokes, window) && animated;
+        let palette = edge_ink_palette(theme);
+        let input = EdgeInkInput::from_connection_preview(
+            conn,
+            preview_style.unwrap_or_default(),
+            &palette,
+            viewport.zoom,
+            2.6,
+        )
+        .with_dimmed_edge_opacity(appearance.chrome.dimmed_edge_opacity)
+        .with_motion(reduce_motion, f64::from(edge_anim_phase));
+        if let Some(wire) = Wire::resolve(input, &palette) {
+            preview_animated =
+                wire.paint(bounds, viewport, path.into(), (&[], &[]), strokes, window)
+                    && wire.0.moving;
+        }
     }
 
     for layer in [L::Marquee, L::Lasso, L::Knife, L::GroupResize, L::Handles] {

@@ -39,14 +39,13 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
         options.chrome = appearance.chrome;
         options.attach_label_rect = label_rect.map(|r| projection.local_rect(r));
         let font = FontId::proportional(12.);
-        if matches!(drop.intent, DropIntent::DetachBranch { .. }) && !labels.detach.is_empty() {
-            let size = painter
-                .layout_no_wrap(labels.detach.to_owned(), font.clone(), theme.text)
-                .size();
-            options.detach_pill_size = Some(ViewSize::new(
-                66f32.max(size.x + 16.),
-                22f32.max(size.y + 6.),
-            ));
+        if matches!(drop.intent, DropIntent::DetachBranch { .. }) {
+            options.detach_pill_size = (!labels.detach.is_empty()).then(|| {
+                let size = painter
+                    .layout_no_wrap(labels.detach.to_owned(), font.clone(), theme.text)
+                    .size();
+                ViewSize::new(66f32.max(size.x + 16.), 22f32.max(size.y + 6.))
+            });
         }
         build_drop_preview_primitives(frame, &options, scene);
         for &primitive in &scene.primitives {
@@ -166,6 +165,33 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                         );
                     }
                 }
+                DashedRect {
+                    rect,
+                    radius,
+                    width,
+                } => {
+                    let screen_rect = projection.screen_rect(rect);
+                    let fill_alpha = if matches!(drop.intent, DropIntent::DetachBranch { .. }) {
+                        0.16
+                    } else {
+                        0.12
+                    };
+                    painter.rect_filled(
+                        screen_rect,
+                        radius,
+                        theme.accent.gamma_multiply(fill_alpha),
+                    );
+                    let points = rounded_rect_outline(screen_rect, radius);
+                    super::interaction::dashed_line(
+                        painter,
+                        &points,
+                        Stroke::new(width, theme.accent),
+                        (5.0, 4.0),
+                    );
+                }
+                SolidRect { rect, radius } => {
+                    painter.rect_filled(projection.screen_rect(rect), radius, theme.accent);
+                }
                 PillAnchor { rect, radius } => {
                     let rect = projection.screen_rect(rect);
                     painter.rect(
@@ -189,4 +215,58 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
             }
         }
     }
+}
+
+fn rounded_rect_outline(rect: Rect, radius: f32) -> Vec<Pos2> {
+    let r = if radius.is_finite() {
+        radius.clamp(0.0, rect.width().min(rect.height()) * 0.5)
+    } else {
+        0.0
+    };
+    if r <= 0.5 {
+        return vec![
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+            rect.left_top(),
+        ];
+    }
+    const STEPS: usize = 6;
+    let corners = [
+        (
+            pos2(rect.right() - r, rect.top() + r),
+            -std::f32::consts::FRAC_PI_2,
+            0.0,
+        ),
+        (
+            pos2(rect.right() - r, rect.bottom() - r),
+            0.0,
+            std::f32::consts::FRAC_PI_2,
+        ),
+        (
+            pos2(rect.left() + r, rect.bottom() - r),
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        ),
+        (
+            pos2(rect.left() + r, rect.top() + r),
+            std::f32::consts::PI,
+            3.0 * std::f32::consts::FRAC_PI_2,
+        ),
+    ];
+    let mut points = Vec::<Pos2>::with_capacity(4 * (STEPS + 1) + 1);
+    for (center, start, end) in corners {
+        for i in 0..=STEPS {
+            let angle = start + (end - start) * (i as f32 / STEPS as f32);
+            let p = pos2(center.x + r * angle.cos(), center.y + r * angle.sin());
+            if points.last().is_none_or(|prev| prev.distance_sq(p) > 1e-4) {
+                points.push(p);
+            }
+        }
+    }
+    if let Some(&first) = points.first() {
+        points.push(first);
+    }
+    points
 }

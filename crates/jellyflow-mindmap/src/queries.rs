@@ -559,7 +559,7 @@ fn preserve_pinned_collapsed_members<S: GraphSource + ?Sized>(
         .keys()
         .copied()
         .filter(|&id| {
-            view.is_container_collapsed(id)
+            (view.is_container_collapsed(id) || !view.is_node_effectively_visible(id))
                 && (positions.contains_key(&id) || has_container_ancestor_in(source, id, positions))
         })
         .collect();

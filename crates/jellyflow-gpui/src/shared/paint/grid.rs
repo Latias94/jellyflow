@@ -99,7 +99,8 @@ fn paint_grid(
     appearance: &CanvasAppearance,
     window: &mut Window,
 ) {
-    let Some((spacing, major_every)) = background.pattern.spacing_and_major() else {
+    let pattern = background.pattern.sanitized();
+    let Some((spacing, major_every)) = pattern.spacing_and_major() else {
         return;
     };
     let legacy = appearance.background.is_none();
@@ -142,7 +143,7 @@ fn paint_grid(
         let ys = grid_axis(octave, viewport.pan.y, h, major_every);
         if let BackgroundPattern::Lines {
             width, major_width, ..
-        } = background.pattern
+        } = pattern
         {
             for (x, major) in xs {
                 let width = if major { major_width } else { width };
@@ -170,7 +171,7 @@ fn paint_grid(
             for (y, my) in ys {
                 for (x, mx) in xs.clone() {
                     let major = mx && my;
-                    match background.pattern {
+                    match pattern {
                         BackgroundPattern::Dots {
                             radius,
                             major_radius,

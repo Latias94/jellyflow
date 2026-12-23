@@ -61,6 +61,18 @@ impl FlowCanvasState {
         );
     }
 
+    pub(super) fn sync_scene_settings_if_known(&mut self) -> bool {
+        if let Some(size) = self.camera_size().or_else(|| {
+            let size = self.engine.viewport_size();
+            size.is_positive_finite().then_some(size)
+        }) {
+            self.sync_scene_settings(size);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn paint_minimap<T: GraphSource + ?Sized>(
         &mut self,
         painter: &egui::Painter,

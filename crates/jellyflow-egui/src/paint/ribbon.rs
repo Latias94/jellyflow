@@ -1,12 +1,11 @@
 //! Screen-space stroke tessellation. Measure before clipping so panning does
 //! not change dash phase, taper, or gradient stops.
-use super::{Ink, blend, screen_clip, view_point};
+use super::{blend, screen_clip, view_point};
 use crate::theme::finite_opacity;
 use egui::{Color32, Mesh, Pos2, Rect, Shape, Stroke};
 use jellyflow::{
-    MAX_VISIBLE_DASHES, StrokeCap, StrokeCapPolicy, StrokeSample, ViewPoint, ViewRect,
-    expand_knockout_rects_into, halo_per_side_spread_px, halo_total_extra_width_px,
-    knockout_margin_px,
+    MAX_VISIBLE_DASHES, ResolvedEdgeInk, StrokeCap, StrokeCapPolicy, StrokeSample, ViewPoint,
+    ViewRect, halo_per_side_spread_px, halo_total_extra_width_px,
     paint::{RibbonMeshBuilder, RibbonMeshOptions, RibbonVertex},
     stroke::{segments_intersect_rect_with_gaps_scratch, walk_visible_stroke_runs_with_scratch},
 };
@@ -18,7 +17,6 @@ pub(super) struct Scratch {
     indices: Vec<u32>,
     glow: Mesh,
     stroke: Mesh,
-    holes: Vec<ViewRect>,
     intervals: Vec<(f64, f64)>,
     run: Vec<StrokeSample>,
 }
@@ -64,12 +62,10 @@ fn append_mesh(shapes: &mut Vec<Shape>, mesh: &mut Mesh) {
 pub(super) struct RibbonPaintStyle<'a> {
     pub debug_knockouts: Option<&'a mut Vec<ViewRect>>,
     pub gaps: &'a [std::ops::Range<f64>],
+    pub knockouts: &'a [ViewRect],
     pub pixels_per_point: f32,
-    pub ink: &'a Ink,
-    pub phase: f64,
-    pub labels: &'a [ViewRect],
+    pub ink: &'a ResolvedEdgeInk<Color32>,
     pub origin: Pos2,
-    pub simplified: bool,
 }
 
 pub(super) fn paint(
@@ -82,22 +78,20 @@ pub(super) fn paint(
 ) -> bool {
     let RibbonPaintStyle {
         debug_knockouts,
-        ink,
-        phase,
-        labels,
-        origin,
-        simplified,
         gaps,
+        knockouts,
         pixels_per_point,
+        ink,
+        origin,
     } = style;
-    let cap = ink.style.cap.unwrap_or_default();
+    let cap = ink.cap;
     let halo = ink.halo.and_then(|h| {
         let extra_width = halo_total_extra_width_px(h.width_px);
         let spread = halo_per_side_spread_px(h.width_px);
         let color = h.color.gamma_multiply(finite_opacity(h.opacity, 1.0));
         (extra_width > 0.0 && color.a() > 0).then_some((color, extra_width, spread))
     });
-    let clip = clip.expand(ink.width.max(ink.end_width) + halo.map_or(AA, |(_, _, s)| s.max(AA)));
+    let clip = clip.expand(ink.max_width_px() + halo.map_or(AA, |(_, _, s)| s.max(AA)));
 
     let Scratch {
         builder,
@@ -105,26 +99,11 @@ pub(super) fn paint(
         indices,
         glow,
         stroke,
-        holes,
         intervals,
         run,
     } = scratch;
-    holes.clear();
-    if let Some(pad) = ink
-        .style
-        .label_knockout
-        .filter(|p| p.is_finite() && *p >= 0.)
-    {
-        let margin = knockout_margin_px(
-            pad,
-            ink.width.max(ink.end_width) * 0.5,
-            halo.map_or(0., |(_, extra_width, _)| extra_width),
-            cap,
-        );
-        expand_knockout_rects_into(labels, margin, holes);
-        if let Some(debug) = debug_knockouts {
-            debug.extend_from_slice(holes);
-        }
+    if let Some(debug) = debug_knockouts {
+        debug.extend_from_slice(knockouts);
     }
     let clip = screen_clip(clip.translate(-origin.to_vec2()));
     stroke.clear();
@@ -133,10 +112,10 @@ pub(super) fn paint(
         segments,
         interval.shaft.clone(),
         clip,
-        holes,
+        knockouts,
         gaps,
         ink.dash,
-        phase,
+        ink.phase_px,
         MAX_VISIBLE_DASHES,
         intervals,
         run,
@@ -144,12 +123,12 @@ pub(super) fn paint(
             let (Some(first), Some(last)) = (samples.first(), samples.last()) else {
                 return;
             };
-            if simplified && gaps.is_empty() {
+            if ink.simplified_lod && gaps.is_empty() {
                 let points: Vec<_> = samples
                     .iter()
                     .map(|s| origin + egui::vec2(s.point.x, s.point.y))
                     .collect();
-                let width = (ink.width + ink.end_width) * 0.5;
+                let width = (ink.width_px + ink.end_width_px) * 0.5;
                 if let Some((halo_color, halo_extra_width, _)) = halo {
                     shapes.push(Shape::line(
                         points.clone(),
@@ -158,7 +137,7 @@ pub(super) fn paint(
                 }
                 shapes.push(Shape::line(
                     points,
-                    Stroke::new(width, blend(ink.start, ink.end, 0.5)),
+                    Stroke::new(width, blend(ink.start_color, ink.end_color, 0.5)),
                 ));
                 return;
             }
@@ -175,7 +154,7 @@ pub(super) fn paint(
                 let options = RibbonMeshOptions {
                     pixels_per_point,
                     caps,
-                    half_widths: [ink.width, ink.end_width].map(|w| w * 0.5),
+                    half_widths: [ink.width_px, ink.end_width_px].map(|w| w * 0.5),
                     fringe_px,
                     cap_fringe_px: (is_glow && caps.contains(&StrokeCap::Butt)).then_some(0.0),
                     ..Default::default()
@@ -189,19 +168,19 @@ pub(super) fn paint(
             if let Some((halo_color, _, spread)) = halo {
                 draw(glow, [halo_color; 2], spread, true);
             }
-            draw(stroke, [ink.start, ink.end], AA, false);
+            draw(stroke, [ink.start_color, ink.end_color], AA, false);
         },
     );
     append_mesh(shapes, glow);
     append_mesh(shapes, stroke);
     emitted
-        || (ink.style.animated.unwrap_or(false)
+        || (ink.moving
             && ink.dash.is_some()
             && segments_intersect_rect_with_gaps_scratch(
                 segments,
                 interval.shaft.clone(),
                 clip,
-                holes,
+                knockouts,
                 gaps,
                 intervals,
             ))
@@ -420,8 +399,8 @@ mod tests {
     #[test]
     fn coverage_multiplies_resolved_gradient_alpha_once() {
         let mut ink = ink();
-        ink.start = Color32::from_white_alpha(128);
-        ink.end = Color32::from_white_alpha(64);
+        ink.start_color = Color32::from_white_alpha(128);
+        ink.end_color = Color32::from_white_alpha(64);
         let shapes = draw(&[pos2(1., 2.), pos2(20., 2.)], Rect::EVERYTHING, &ink);
         let [Shape::Mesh(mesh)] = shapes.as_slice() else {
             panic!()
@@ -433,32 +412,36 @@ mod tests {
         assert!(alphas.iter().all(|a| *a <= 128));
     }
 
-    fn ink() -> Ink {
-        Ink {
-            style: EdgeStyle::default().with_cap(StrokeCap::Butt),
-            halo: None,
-            marker_fill: Color32::TRANSPARENT,
-            width: 12.,
-            end_width: 12.,
-            start: Color32::BLUE,
-            end: Color32::BLUE,
-            dash: None,
-            markers: [EdgeMarkerKind::None; 2],
-            target_backoff: 0.,
-        }
+    fn ink() -> ResolvedEdgeInk<Color32> {
+        let palette = jellyflow::EdgeInkPalette::new(Color32::TRANSPARENT, Color32::BLUE);
+        super::super::resolve_color32_ink(
+            jellyflow::EdgeInkInput::new(
+                jellyflow::EdgeKind::Flow,
+                EdgeStyle::default()
+                    .with_color(Color32::BLUE)
+                    .with_width(12.)
+                    .with_cap(StrokeCap::Butt),
+                1.0,
+                12.0,
+            ),
+            &palette,
+        )
+        .unwrap()
     }
 
-    fn draw(points: &[Pos2], clip: Rect, ink: &Ink) -> Vec<Shape> {
+    fn draw(points: &[Pos2], clip: Rect, ink: &ResolvedEdgeInk<Color32>) -> Vec<Shape> {
         draw_with(points, clip, ink, &[], false)
     }
 
     fn draw_with(
         points: &[Pos2],
         clip: Rect,
-        ink: &Ink,
+        ink: &ResolvedEdgeInk<Color32>,
         gaps: &[std::ops::Range<f64>],
         simplified: bool,
     ) -> Vec<Shape> {
+        let mut ink = *ink;
+        ink.simplified_lod = simplified;
         let segments: Vec<_> = points
             .windows(2)
             .map(|p| super::super::stroke_segment(p[0], p[1]))
@@ -474,12 +457,10 @@ mod tests {
             RibbonPaintStyle {
                 debug_knockouts: None,
                 gaps,
+                knockouts: &[],
                 pixels_per_point: 1.,
-                ink,
-                phase: 0.,
-                labels: &[],
+                ink: &ink,
                 origin: Pos2::ZERO,
-                simplified,
             },
         );
         shapes
@@ -490,8 +471,8 @@ mod tests {
         // 1. Transverse width = stroke width + halo_total_extra_width_px(halo.width_px)
         //    in BOTH ribbon mesh and simplified line paths, and Butt cap never protrudes longitudinally.
         let mut butt_ink = ink();
-        butt_ink.width = 4.0;
-        butt_ink.end_width = 4.0;
+        butt_ink.width_px = 4.0;
+        butt_ink.end_width_px = 4.0;
         butt_ink.halo = Some(EdgeHalo::new(Color32::GOLD).with_width(10.0));
         let pts = [pos2(0.0, 50.0), pos2(100.0, 50.0)];
 
@@ -536,7 +517,7 @@ mod tests {
         // 2. Round cap with a wide halo (24px extra diameter => 12px/side) must NEVER protrude
         //    longitudinally into an interior Butt crossing gap (45..55).
         let mut round_ink = butt_ink;
-        round_ink.style = EdgeStyle::default().with_cap(StrokeCap::Round);
+        round_ink.cap = StrokeCap::Round;
         round_ink.halo = Some(EdgeHalo::new(Color32::GOLD).with_width(24.0));
         let cut_shapes = draw_with(&pts, Rect::EVERYTHING, &round_ink, &[45.0..55.0], false);
         let [Shape::Mesh(cut_batch)] = cut_shapes.as_slice() else {
@@ -563,7 +544,8 @@ mod tests {
     fn forward_dash_phase_starts_at_the_path_origin_and_keeps_gaps_animated() {
         let mut ink = ink();
         ink.dash = Some(jellyflow::DEFAULT_ANIMATED_DASH_PATTERN);
-        ink.style = ink.style.with_animated(true).with_speed(1.);
+        ink.moving = true;
+        ink.phase_px = 3.0;
         let segments = [super::super::stroke_segment(Pos2::ZERO, pos2(40., 0.))];
         let render = |start, end| {
             let mut shapes = Vec::new();
@@ -585,12 +567,10 @@ mod tests {
                 RibbonPaintStyle {
                     debug_knockouts: None,
                     gaps: &[],
+                    knockouts: &[],
                     pixels_per_point: 1.,
                     ink: &ink,
-                    phase: 3.,
-                    labels: &[],
                     origin: Pos2::ZERO,
-                    simplified: false
                 }
             ));
             shapes
@@ -603,7 +583,7 @@ mod tests {
         let xs: Vec<_> = mesh
             .vertices
             .iter()
-            .filter(|v| v.color == ink.start)
+            .filter(|v| v.color == ink.start_color)
             .map(|v| v.pos.x)
             .collect();
         assert_eq!(xs, [5., 5., 11., 11., 17., 17., 21., 21.]);

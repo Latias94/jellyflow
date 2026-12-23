@@ -310,6 +310,9 @@ impl FlowCanvasState {
                 let effects = state.engine.set_profile(profile);
                 state.queue_effects(effects);
                 state.input.reset_after_gesture_cancel();
+                if !state.engine.is_minimap_dragging() {
+                    state.sync_scene_settings_if_known();
+                }
             });
         }
     }
@@ -571,8 +574,9 @@ impl FlowCanvasState {
     ) -> jellyflow::CanvasEffects {
         self.sync_reduce_motion();
         let was_visual = self.engine.wake_demand().needs_visual_frame();
+        let was_minimap_dragging = self.engine.is_minimap_dragging();
         let effects = self.engine.sync_remote_receipt(source, receipt);
-        self.remote_effects(was_visual, effects)
+        self.remote_effects(was_visual, was_minimap_dragging, effects)
     }
 
     /// Reconcile a remote change, animating moves outside the active gesture.
@@ -583,15 +587,21 @@ impl FlowCanvasState {
     ) -> jellyflow::CanvasEffects {
         self.sync_reduce_motion();
         let was_visual = self.engine.wake_demand().needs_visual_frame();
+        let was_minimap_dragging = self.engine.is_minimap_dragging();
         let effects = self.engine.sync_remote_receipt_animated(source, receipt);
-        self.remote_effects(was_visual, effects)
+        self.remote_effects(was_visual, was_minimap_dragging, effects)
     }
 
     fn remote_effects(
         &mut self,
         was_visual: bool,
-        effects: jellyflow::CanvasEffects,
+        was_minimap_dragging: bool,
+        mut effects: jellyflow::CanvasEffects,
     ) -> jellyflow::CanvasEffects {
+        let minimap_drag_ended = was_minimap_dragging && !self.engine.is_minimap_dragging();
+        if minimap_drag_ended && self.sync_scene_settings_if_known() {
+            effects.redraw = true;
+        }
         if effects.capture == jellyflow::PointerCaptureEffect::Release {
             self.input.reset_after_gesture_cancel();
         }
@@ -627,6 +637,9 @@ impl FlowCanvasState {
                 .engine
                 .set_viewport_settle_delay_secs(state.settle_delay.as_secs_f32());
             state.viewport_settle_deadline = None;
+            if !state.engine.is_minimap_dragging() {
+                state.sync_scene_settings_if_known();
+            }
         });
     }
 
