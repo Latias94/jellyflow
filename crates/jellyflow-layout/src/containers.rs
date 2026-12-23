@@ -64,6 +64,7 @@ impl ContainerFitOptions {
 pub struct ContainerFitGeometry {
     base: LayoutGeometry,
     proposed: Option<ProposedNodes>,
+    preapplied_moves: bool,
     restore_pinned_moves: bool,
     pinned_nodes: BTreeSet<NodeId>,
     anchor_node: Option<NodeId>,
@@ -126,6 +127,8 @@ impl ContainerFitGeometry {
                 })
                 .collect(),
         );
+        self.preapplied_moves = false;
+        self.restore_pinned_moves = false;
         self
     }
 
@@ -153,6 +156,7 @@ impl ContainerFitGeometry {
                 })
                 .collect(),
         );
+        geometry.preapplied_moves = true;
         geometry.restore_pinned_moves = true;
         geometry
     }
@@ -175,6 +179,7 @@ impl ContainerFitGeometry {
         Self {
             base,
             proposed: Some(result.proposed_nodes(source)),
+            preapplied_moves: true,
             pinned_nodes: result.pinned_nodes.clone(),
             anchor_node: result.anchor_node,
             ..Self::default()
@@ -246,10 +251,11 @@ pub fn try_fit_containers<S: GraphSource + ?Sized>(
             continue;
         };
         let before = geometry
-            .proposed
-            .as_ref()
+            .preapplied_moves
+            .then_some(geometry.proposed.as_ref())
+            .flatten()
             .and_then(|proposed| proposed.get(&id))
-            .map_or_else(|| geometry.base.position_of(&node), |proposed| proposed.pos);
+            .map_or(node.pos, |proposed| proposed.pos);
         if fit.pos != before {
             moves.push((id, fit.pos));
         }

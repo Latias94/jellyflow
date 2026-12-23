@@ -270,6 +270,7 @@ fn replace_scope_preserves_other_frames_routes_and_host_rounding() {
 #[test]
 fn stamped_patch_uses_the_declared_scope_and_consumes_its_generation() {
     let (store, mut engine, root, child, edge) = scene();
+    assert!(engine.set_layout_coordinate_policy(LayoutCoordinatePolicy::ProjectedView));
     let solved = solve(&store, &engine, child, edge);
     let scope = ViewLayoutScope { root };
     let effects = solved
@@ -1107,4 +1108,147 @@ fn apply_stamped_layout_rejection_populates_wake_and_invalid_route_is_atomic() {
         "e_ok must not be partially installed when e_structural is suppressed"
     );
     assert!(!mindmap_engine.has_active_derived_route(e_structural));
+}
+
+#[test]
+fn try_fit_containers_emits_move_nodes_when_view_container_rect_matches_fit_pos() {
+    let projected_rect = CanvasRect::new(CanvasPoint::new(10., 20.), CanvasSize::new(180., 140.));
+    let projected_center = CanvasPoint::new(100., 90.);
+    let padding = GroupPadding::all(10.);
+
+    // Member sits symmetrically inside `projected_rect` with `padding` so BOTH ExpandOnly and
+    // Tight compute `fit.rect == projected_rect` and `fit.pos == (100, 90) == base.position_of`.
+    // Authored frame sits at (250, 100) with origin (0.5, 0.5), so document pos != fit.pos.
+    let build_scene = |authored_size: CanvasSize, member_rect: CanvasRect| {
+        let mut graph: Graph = Graph::new();
+        let frame = graph.add_node(
+            Node::new("frame", CanvasPoint::new(250., 100.), ())
+                .with_is_container(true)
+                .with_fixed_size(authored_size)
+                .with_origin((0.5, 0.5)),
+        );
+        let member = graph.add_node(
+            Node::new("member", member_rect.origin, ())
+                .with_fixed_size(member_rect.size)
+                .with_container(frame),
+        );
+        let store = GraphStore::new(graph);
+        let mut profile = CanvasProfile::default();
+        profile.interaction.layout_coordinate_policy = LayoutCoordinatePolicy::ProjectedView;
+        let mut engine = CanvasEngine::new(profile);
+        engine.sync(&store);
+        assert!(engine.set_view_container_rect_overrides([(frame, projected_rect)]));
+        (store, engine, frame, member)
+    };
+
+    let tight_member = CanvasRect::new(CanvasPoint::new(20., 30.), CanvasSize::new(160., 120.));
+    let inner_member = CanvasRect::new(CanvasPoint::new(40., 50.), CanvasSize::new(60., 40.));
+
+    for (label, authored_size, member_rect, mode, affected_target) in [
+        (
+            "expand_only_all",
+            CanvasSize::new(500., 200.),
+            inner_member,
+            ContainerFitMode::ExpandOnly,
+            None,
+        ),
+        (
+            "expand_only_same_size_move_only",
+            projected_rect.size,
+            inner_member,
+            ContainerFitMode::ExpandOnly,
+            None,
+        ),
+        (
+            "tight_all",
+            CanvasSize::new(500., 200.),
+            tight_member,
+            ContainerFitMode::Tight,
+            None,
+        ),
+        (
+            "expand_only_affected_frame",
+            CanvasSize::new(500., 200.),
+            inner_member,
+            ContainerFitMode::ExpandOnly,
+            Some(true),
+        ),
+        (
+            "expand_only_affected_member",
+            CanvasSize::new(500., 200.),
+            inner_member,
+            ContainerFitMode::ExpandOnly,
+            Some(false),
+        ),
+        (
+            "tight_affected_frame",
+            CanvasSize::new(500., 200.),
+            tight_member,
+            ContainerFitMode::Tight,
+            Some(true),
+        ),
+        (
+            "tight_affected_member",
+            CanvasSize::new(500., 200.),
+            tight_member,
+            ContainerFitMode::Tight,
+            Some(false),
+        ),
+    ] {
+        let (mut store, engine, frame, member) = build_scene(authored_size, member_rect);
+        let mut fit_geom = ContainerFitGeometry::from_view(&store, engine.view());
+        if let Some(use_frame) = affected_target {
+            fit_geom =
+                fit_geom.with_affected_nodes(&store, [if use_frame { frame } else { member }]);
+        }
+        let options = ContainerFitOptions::new(mode, padding);
+        let report = try_fit_containers(&store, &fit_geom, &options);
+        assert!(
+            report.skipped_containers.is_empty(),
+            "{label}: unexpected skipped containers {:?}",
+            report.skipped_containers
+        );
+        assert!(
+            report.changes.iter().any(|change| {
+                matches!(
+                    change,
+                    GraphChange::MoveNodes(moves) if moves.contains(&(frame, projected_center))
+                )
+            }),
+            "{label}: expected MoveNodes for frame to {projected_center:?}, got {:?}",
+            report.changes
+        );
+
+        store.apply_changes(&report.changes).unwrap();
+        let updated = store.node(frame).unwrap();
+        let bounds = node_bounds_checked(
+            updated.pos,
+            updated.sizing.resolve(None, CanvasSize::new(1., 1.)),
+            updated.origin,
+        )
+        .expect("updated frame bounds must be valid");
+        assert_eq!(bounds, projected_rect, "{label}: document bounds mismatch");
+        assert!(
+            bounds.contains_rect(member_rect),
+            "{label}: document bounds {bounds:?} must enclose member {member_rect:?}"
+        );
+    }
+
+    // Pre-applied move via `after_moves` for `frame` itself must still avoid a duplicate MoveNodes.
+    let (store, engine, frame, _) = build_scene(CanvasSize::new(500., 200.), tight_member);
+    let after =
+        ContainerFitGeometry::after_moves(&store, engine.view(), &[(frame, projected_center)]);
+    let report = try_fit_containers(
+        &store,
+        &after,
+        &ContainerFitOptions::new(ContainerFitMode::Tight, padding),
+    );
+    assert!(
+        !report
+            .changes
+            .iter()
+            .any(|change| matches!(change, GraphChange::MoveNodes(_))),
+        "after_moves with frame already at fit.pos should not emit duplicate MoveNodes: {:?}",
+        report.changes
+    );
 }

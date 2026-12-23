@@ -117,3 +117,76 @@ fn a_tail_inherits_its_actual_cycle_parent() {
     }
     assert!(projected.is_node_effectively_visible(id(1)));
 }
+
+#[test]
+fn header_size_matches_live_focus_exit_clearing_container_rect_overrides() {
+    let id = NodeId::from_u64;
+    let mut graph: Graph = Graph::new();
+    graph.add_node(Node::new("root", CanvasPoint::default(), ()).with_id(id(1)));
+    graph.add_node(
+        Node::new("focus", CanvasPoint::new(220., 0.), ())
+            .with_id(id(2))
+            .with_branch_parent(id(1), 0),
+    );
+    graph.add_node(
+        Node::container_frame(
+            "default_header",
+            CanvasRect::new(CanvasPoint::new(220., 160.), CanvasSize::new(500., 220.)),
+            (),
+        )
+        .with_id(id(3))
+        .with_branch_parent(id(1), 1)
+        .with_container_collapsed(true),
+    );
+    graph.add_node(
+        Node::container_frame(
+            "custom_header",
+            CanvasRect::new(CanvasPoint::new(220., 420.), CanvasSize::new(500., 220.)),
+            (),
+        )
+        .with_id(id(4))
+        .with_branch_parent(id(1), 2)
+        .with_container_collapsed(true),
+    );
+    let mut base = CanvasView::new();
+    base.sync_graph(&graph);
+    assert!(base.set_focus_root(&graph, Some(id(2))));
+    assert!(base.set_collapsed_container_size(&graph, id(4), Some(CanvasSize::new(150., 28.))));
+    assert!(base.set_view_container_rect_overrides([
+        (
+            id(3),
+            CanvasRect::new(CanvasPoint::new(220., 160.), CanvasSize::new(120., 80.)),
+        ),
+        (
+            id(4),
+            CanvasRect::new(CanvasPoint::new(220., 420.), CanvasSize::new(120., 80.)),
+        ),
+    ]));
+
+    let mut live = base.clone();
+    assert!(live.set_focus_root(&graph, None));
+    assert!(live.view_container_rect_overrides().is_empty());
+
+    let projected = SpeculativeView::project(
+        &graph,
+        &base,
+        Overrides {
+            focus: Some(None),
+            ..Overrides::default()
+        },
+    );
+    for node in [id(3), id(4)] {
+        assert_eq!(
+            projected.header_size(&graph, node),
+            Some(live.node_rect(&graph, node).unwrap().size)
+        );
+    }
+    assert_eq!(
+        projected.header_size(&graph, id(3)),
+        Some(CanvasSize::new(500., 44.))
+    );
+    assert_eq!(
+        projected.header_size(&graph, id(4)),
+        Some(CanvasSize::new(150., 28.))
+    );
+}

@@ -124,7 +124,8 @@ fn compact_reveal<S: GraphSource + ?Sized>(
     let changed = !changes.is_empty();
     let mut reframe = None;
     if changed || matches!(action, RevealAction::Peek(_)) || compaction.preserve_measured_roots {
-        let view = SpeculativeView::project(source, current.view(), changes);
+        let view = SpeculativeView::project(source, current.view(), changes)
+            .with_collapsed_container_sizing(current.profile().scene.collapsed_container_sizing);
         let layouts = plan_fold_compaction(source, &view, policy, scratch, compaction)?;
         if changed || &layouts != current.view().view_layout_overrides() {
             let Some(rect) = view.resting_target(source, &layouts, target) else {
@@ -194,9 +195,11 @@ pub fn end_peek_reveal_compacted<S: GraphSource + ?Sized>(
         return Ok(None);
     };
     let fresh = fresh_projection(source, engine);
-    let base = fresh.as_deref().unwrap_or(engine).view();
+    let current = fresh.as_deref().unwrap_or(engine);
+    let base = current.view();
     let changes = Overrides::restore(source, base, restore);
-    let view = SpeculativeView::project(source, base, changes);
+    let view = SpeculativeView::project(source, base, changes)
+        .with_collapsed_container_sizing(current.profile().scene.collapsed_container_sizing);
     let layouts = plan_fold_compaction(source, &view, policy, scratch, compaction)?;
     let Some(mut effects) = engine.end_peek_reveal(source, transition) else {
         return Ok(None);
@@ -231,9 +234,13 @@ pub fn pop_reveal_return_compacted<S: GraphSource + ?Sized, T>(
         || compaction.preserve_measured_roots
     {
         let fresh = fresh_projection(source, engine);
-        let base = fresh.as_deref().unwrap_or(engine).view();
+        let current = fresh.as_deref().unwrap_or(engine);
+        let base = current.view();
         let view =
-            SpeculativeView::project(source, base, Overrides::restore(source, base, restore));
+            SpeculativeView::project(source, base, Overrides::restore(source, base, restore))
+                .with_collapsed_container_sizing(
+                    current.profile().scene.collapsed_container_sizing,
+                );
         Some(plan_fold_compaction(
             source, &view, policy, scratch, compaction,
         )?)
