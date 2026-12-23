@@ -1,49 +1,40 @@
 //! Host-rendered content with a stable logical size across camera and DPI changes.
+
 use crate::{FlowCanvas, backend::RenderImage};
-use jellyflow::{GraphCommandTarget, SwrLookup, SwrRasterCache};
+use jellyflow::{GraphCommandTarget, RasterRequest, RasterSlot};
 use std::{hash::Hash, sync::Arc};
 
-/// One asynchronous render. Keep this ticket with the job and use its quantized
-/// scale for rasterization. The key must include every content variant except scale.
-#[derive(Debug, Clone)]
-pub struct RasterRequest<K> {
-    key: K,
-    content_rev: u64,
-    generation: u64,
-    bucket: u32,
-    scale: f32,
-}
-impl<K> RasterRequest<K> {
-    pub fn key(&self) -> &K {
-        &self.key
-    }
-    pub fn content_rev(&self) -> u64 {
-        self.content_rev
-    }
-    pub fn scale(&self) -> f32 {
-        self.scale
-    }
+/// Per-pane raster cache backed directly by [`jellyflow::RasterSlot`]. Draw the returned image
+/// at the current logical bounds, including while a replacement is being rendered. Notify the
+/// view on completion. The default value type is GPUI's native [`RenderImage`].
+#[derive(Debug)]
+pub struct CachedRasterSlot<K, V = RenderImage> {
+    slot: RasterSlot<K, Arc<V>>,
 }
 
-/// Per-pane raster cache. Draw the returned image at the current logical bounds,
-/// including while a replacement is being rendered. Notify the view on completion.
-/// The default value type is GPUI's native image. Other host textures are supported.
-pub struct CachedRasterSlot<K, V = RenderImage> {
-    cache: SwrRasterCache<K, Arc<V>>,
-    pending: rustc_hash::FxHashMap<K, u64>,
-    limit: usize,
-}
 impl<K: Eq + Hash + Clone, V> CachedRasterSlot<K, V> {
+    #[must_use]
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
-        Self::with_quantization(max_entries, max_bytes, 64)
-    }
-    pub fn with_quantization(max_entries: usize, max_bytes: usize, buckets_per_unit: u32) -> Self {
         Self {
-            cache: SwrRasterCache::with_quantization(max_entries, max_bytes, buckets_per_unit),
-            pending: Default::default(),
-            limit: max_entries,
+            slot: RasterSlot::new(max_entries, max_bytes),
         }
     }
+
+    #[must_use]
+    pub fn with_quantization(max_entries: usize, max_bytes: usize, buckets_per_unit: u32) -> Self {
+        Self {
+            slot: RasterSlot::with_quantization(max_entries, max_bytes, buckets_per_unit),
+        }
+    }
+
+    /// Read-only lookup at `zoom * scale_factor`. Never evicts warm entries or mutates in-flight state.
+    #[must_use]
+    pub fn peek(&self, key: &K, content_rev: u64, zoom: f32, scale_factor: f32) -> Option<Arc<V>> {
+        self.slot
+            .peek(key, content_rev, zoom, scale_factor)
+            .cloned()
+    }
+
     /// Schedule a render only for a missing settled bucket. Pass the window scale factor.
     pub fn for_canvas<S: GraphCommandTarget + 'static>(
         &mut self,
@@ -62,6 +53,7 @@ impl<K: Eq + Hash + Clone, V> CachedRasterSlot<K, V> {
             render,
         )
     }
+
     /// Explicit camera state for renderers which already have a frame snapshot.
     pub fn request(
         &mut self,
@@ -72,102 +64,74 @@ impl<K: Eq + Hash + Clone, V> CachedRasterSlot<K, V> {
         frozen: bool,
         render: impl FnOnce(RasterRequest<K>),
     ) -> Option<Arc<V>> {
-        if zoom <= 0. || scale_factor <= 0. {
-            return None;
-        }
-        // Ask for stale pixels even on the first settled frame, until the job finishes.
-        let (cached, bucket, generation) =
-            match self
-                .cache
-                .lookup(key.clone(), content_rev, zoom * scale_factor, true)
-            {
-                SwrLookup::Exact(image) => {
-                    self.pending.remove(&key);
-                    return Some(image.clone());
-                }
-                SwrLookup::StaleFallback {
-                    cached,
-                    request_bucket,
-                    generation,
-                    ..
-                } => (Some(cached.clone()), request_bucket, generation),
-                SwrLookup::Empty {
-                    request_bucket,
-                    generation,
-                } => (None, request_bucket, generation),
-            };
-        if generation == 0 || frozen || self.pending.get(&key) == Some(&generation) {
-            return cached;
-        }
-        if self.pending.len() >= self.limit && !self.pending.contains_key(&key) {
-            // Entries can be evicted before their jobs complete.
-            if let Some(oldest) = self
-                .pending
-                .iter()
-                .min_by_key(|(_, g)| **g)
-                .map(|(k, _)| k.clone())
-            {
-                self.pending.remove(&oldest);
-            }
-        }
-        self.pending.insert(key.clone(), generation);
-        render(RasterRequest {
-            key,
-            content_rev,
-            generation,
-            bucket,
-            scale: self.cache.scale_for_bucket(bucket),
-        });
-        cached
+        self.slot
+            .request(key, content_rev, zoom, scale_factor, frozen, render)
+            .cloned()
     }
-    /// Reject results superseded by a newer revision, bucket or eviction.
+
+    /// Reject results superseded by a newer revision, bucket, cancellation, or eviction.
     pub fn complete(&mut self, request: RasterRequest<K>, image: Arc<V>, bytes: usize) -> bool {
-        if self.pending.get(&request.key) == Some(&request.generation) {
-            self.pending.remove(&request.key);
-        }
-        self.cache.commit(
-            request.key,
-            request.content_rev,
-            request.bucket,
-            request.generation,
-            image,
-            bytes,
-        )
+        self.slot.complete(request, image, bytes)
     }
+
     /// Allow a failed job to be retried without discarding the previous image.
-    pub fn cancel(&mut self, request: RasterRequest<K>) {
-        if self.pending.get(&request.key) == Some(&request.generation) {
-            self.pending.remove(&request.key);
-        }
+    /// Invalidates the canceled generation so late completions cannot clobber subsequent retries.
+    pub fn cancel(&mut self, request: RasterRequest<K>) -> bool {
+        self.slot.cancel(request)
     }
+
+    #[must_use]
+    pub fn in_flight(&self, key: &K) -> Option<(u32, u64)> {
+        self.slot.in_flight(key)
+    }
+
     pub fn invalidate(&mut self, key: &K) -> bool {
-        self.pending.remove(key);
-        self.cache.invalidate(key)
+        self.slot.invalidate(key)
     }
+
+    pub fn invalidate_where(&mut self, matches: impl FnMut(&K) -> bool) {
+        self.slot.invalidate_where(matches);
+    }
+
+    pub fn invalidate_prefix(&mut self, prefix: &str)
+    where
+        K: AsRef<str>,
+    {
+        self.slot.invalidate_prefix(prefix);
+    }
+
     pub fn clear(&mut self) {
-        self.pending.clear();
-        self.cache.clear();
+        self.slot.clear();
     }
+
+    #[must_use]
     pub fn byte_size(&self) -> usize {
-        self.cache.byte_size()
+        self.slot.byte_size()
     }
+
+    #[must_use]
     pub fn len(&self) -> usize {
-        self.cache.len()
+        self.slot.len()
     }
+
+    #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.cache.is_empty()
+        self.slot.is_empty()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     type Cache = CachedRasterSlot<u8, u8>;
+
     fn miss(cache: &mut Cache, key: u8, rev: u64, zoom: f32) -> RasterRequest<u8> {
         let mut ticket = None;
         cache.request(key, rev, zoom, 2., false, |t| ticket = Some(t));
         ticket.unwrap()
     }
+
     #[test]
     fn zoom_freezes_and_settle_schedules_one_replacement() {
         let mut cache = Cache::with_quantization(2, 16, 4);
@@ -192,6 +156,32 @@ mod tests {
             Some(Arc::new(2))
         );
     }
+
+    #[test]
+    fn frozen_peek_never_evicts_warm_entries() {
+        let mut cache = Cache::with_quantization(2, 16, 4);
+        for key in [1u8, 2u8] {
+            let t = miss(&mut cache, key, 1, 1.0);
+            assert!(cache.complete(t, Arc::new(key * 10), 4));
+        }
+        assert_eq!((cache.len(), cache.byte_size()), (2, 8));
+
+        // Requesting uncached keys while frozen uses read-only peek and must never evict warm entries.
+        for missing in [3u8, 4u8, 5u8] {
+            assert!(
+                cache
+                    .request(missing, 1, 1.0, 2.0, true, |_| panic!("frozen"))
+                    .is_none()
+            );
+            assert!(cache.peek(&missing, 1, 1.0, 2.0).is_none());
+        }
+        assert_eq!((cache.len(), cache.byte_size()), (2, 8));
+        assert_eq!(cache.peek(&1, 1, 1.0, 2.0), Some(Arc::new(10)));
+        assert_eq!(cache.peek(&2, 1, 1.0, 2.0), Some(Arc::new(20)));
+        assert_eq!(cache.in_flight(&1), None);
+        assert_eq!(cache.in_flight(&2), None);
+    }
+
     #[test]
     fn stale_bucket_and_revision_cannot_replace_current_job() {
         let mut cache = Cache::new(2, 16);
@@ -203,6 +193,7 @@ mod tests {
         }
         assert!(cache.complete(c, Arc::new(2), 5));
     }
+
     #[test]
     fn lru_respects_both_limits() {
         for (entries, bytes) in [(2, 100), (5, 10)] {
@@ -219,24 +210,31 @@ mod tests {
             assert!(cache.invalidate(&1));
         }
     }
+
     #[test]
-    fn cancel_allows_retry_while_keeping_stale_fallback_and_eviction_rejects_late_jobs() {
+    fn cancel_allows_retry_and_rejects_late_stale_commits_without_clobbering() {
         let mut cache = Cache::with_quantization(2, 16, 4);
         let initial = miss(&mut cache, 1, 1, 1.);
         let v1 = Arc::new(10);
         assert!(cache.complete(initial, v1.clone(), 4));
 
-        // Failed job at a new zoom cancels cleanly and keeps the previous image as fallback.
+        // Failed job at a new zoom cancels cleanly, keeps stale fallback, and rejects late commits.
         let failed = miss(&mut cache, 1, 1, 2.);
-        cache.cancel(failed);
+        let late_copy = failed.clone();
+        assert!(cache.cancel(failed));
         let mut retried = None;
         let fallback = cache.request(1, 1, 2., 2., false, |t| retried = Some(t));
         assert!(Arc::ptr_eq(&v1, &fallback.unwrap()));
         let retried = retried.expect("canceled job must reschedule on next settled request");
+        assert_ne!(late_copy.generation(), retried.generation());
+        assert!(
+            !cache.complete(late_copy, Arc::new(99), 4),
+            "late canceled job must never clobber the retried in-flight slot"
+        );
         assert!(cache.complete(retried, Arc::new(20), 4));
+        assert_eq!(cache.peek(&1, 1, 2., 2.), Some(Arc::new(20)));
 
-        // Evicting a pending slot rejects its late completion (capacity is 2: key 1 is cached,
-        // key 2 is pending, then key 3 evicts 1 and key 4 evicts pending key 2).
+        // Evicting a pending slot rejects its late completion.
         let pending_a = miss(&mut cache, 2, 1, 1.);
         let _pending_b = miss(&mut cache, 3, 1, 1.);
         let pending_c = miss(&mut cache, 4, 1, 1.);

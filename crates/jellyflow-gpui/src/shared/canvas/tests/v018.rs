@@ -283,3 +283,133 @@ fn programmatic_fold_and_focus_emit_single_events_without_duplicates() {
     assert_eq!(*folds.borrow(), vec![(root, true)]);
     assert_eq!(*focuses.borrow(), vec![Some(root), None]);
 }
+
+#[test]
+fn detach_branch_preview_shapes_localized_pill_and_paints_pill_anchor() {
+    use crate::DropPreviewLabels;
+    use jellyflow::paint::DropPreviewPrimitive;
+
+    let mut graph = Graph::new();
+    let root = graph.add_node(card(140., 220.));
+    let child = graph.add_node(card(340., 220.).with_branch_parent(root, 0));
+    let mut profile = jellyflow::CanvasProfile::mindmap();
+    profile.drop.enable_detach_zone = true;
+    profile.drop.detach_distance_px = 120.0;
+    let (_, mut ui, canvas) = mount(graph);
+    ui.update(|_, cx| {
+        canvas.update(cx, |canvas, cx| {
+            canvas.set_profile(profile, cx);
+            canvas.set_appearance(
+                crate::CanvasAppearance::default().with_drop_preview_labels(
+                    DropPreviewLabels::new("+ Subtopic", "Detach Branch"),
+                ),
+                cx,
+            );
+        });
+    });
+    ui.refresh().unwrap();
+
+    // Drag the child far enough from its parent to trigger DropIntent::DetachBranch.
+    let start = ui.read(|cx| {
+        canvas
+            .read(cx)
+            .node_screen_bounds(child, cx)
+            .unwrap()
+            .center()
+    });
+    let far = point(start.x + px(320.), start.y + px(180.));
+    ui.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    ui.simulate_mouse_move(far, Some(MouseButton::Left), Modifiers::default());
+    ui.refresh().unwrap();
+
+    ui.read(|cx| {
+        let c = canvas.read(cx);
+        let buffers = c.buffers.borrow();
+        assert!(matches!(
+            buffers.drop_scene.intent,
+            Some(DropIntent::DetachBranch { .. })
+        ));
+        let pill = buffers
+            .drop_scene
+            .primitives
+            .iter()
+            .find_map(|p| match *p {
+                DropPreviewPrimitive::PillAnchor { rect, radius } => Some((rect, radius)),
+                _ => None,
+            })
+            .expect("DetachBranch must emit PillAnchor when detach label is shaped");
+        assert!(pill.0.is_positive_finite());
+        assert!(pill.0.size.width >= 66.0);
+        assert!(pill.1 >= 0.0);
+    });
+    ui.simulate_mouse_up(far, MouseButton::Left, Modifiers::default());
+}
+
+#[test]
+fn in_place_setters_preserve_camera_motion_and_parity_apis_work() {
+    use jellyflow::{
+        ConnectTriggerMode, HostShortcut, KeyBinding, KeySample, KeymapOverrides,
+        LayoutCoordinatePolicy, LogicalKey, ModifiersState, OffscreenIndicatorClickPolicy,
+        ResizeHandleStyle,
+    };
+
+    let mut graph = Graph::new();
+    graph.add_node(card(120., 120.));
+    let (_, mut ui, canvas) = mount(graph);
+
+    ui.update(|window, cx| {
+        canvas.update(cx, |canvas, cx| {
+            // Start an animated camera transition, then exercise all in-place setters.
+            canvas.set_zoom(1.6, Some(ViewportTransition::SPRING), window, cx);
+            assert!(canvas.is_camera_active());
+            canvas.set_resize_handle_style(ResizeHandleStyle::CornersWithEdgeHit, cx);
+            canvas.set_connect_trigger_mode(ConnectTriggerMode::ClickEmitOrDrag, cx);
+            canvas.set_layout_coordinate_policy(LayoutCoordinatePolicy::ProjectedView, cx);
+            canvas
+                .set_offscreen_indicator_click_policy(OffscreenIndicatorClickPolicy::EmitEvent, cx);
+            assert!(
+                canvas.is_camera_active(),
+                "in-place setters must not cancel active camera animations"
+            );
+            assert_eq!(
+                canvas.profile().scene.resize_handle_style,
+                ResizeHandleStyle::CornersWithEdgeHit
+            );
+            assert_eq!(
+                canvas.profile().connection.node_handle_trigger,
+                ConnectTriggerMode::ClickEmitOrDrag
+            );
+            assert_eq!(
+                canvas.profile().interaction.layout_coordinate_policy,
+                LayoutCoordinatePolicy::ProjectedView
+            );
+            assert_eq!(
+                canvas
+                    .profile()
+                    .interaction
+                    .offscreen_indicator_click_policy,
+                OffscreenIndicatorClickPolicy::EmitEvent
+            );
+
+            // Parity APIs: frame protocol counters/status/reset and resolve_key_binding.
+            assert_eq!(canvas.frame_protocol_counters().unpublished_hit_frames, 0);
+            assert!(!canvas.frame_protocol_status().awaiting_hit_publish);
+            canvas.reset_frame_protocol_counters();
+            let sample = KeySample::new(
+                LogicalKey::Char('z'),
+                ModifiersState::new(false, false, true, false, true),
+            );
+            assert_eq!(
+                canvas.resolve_key_binding(sample),
+                Some(KeyBinding::Shortcut(HostShortcut::Undo))
+            );
+            let mut overrides = KeymapOverrides::default();
+            overrides.unbind(jellyflow::KeyChord::new(
+                LogicalKey::Char('z'),
+                ModifiersState::new(false, false, true, false, true),
+            ));
+            canvas.set_keymap_overrides(overrides, cx);
+            assert_eq!(canvas.resolve_key_binding(sample), None);
+        });
+    });
+}

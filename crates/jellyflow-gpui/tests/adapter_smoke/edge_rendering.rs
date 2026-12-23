@@ -403,7 +403,7 @@ fn summary_bracket_and_mixed_fork_use_independent_styles(cx: &mut TestAppContext
                 EdgeStyle::default()
                     .with_color(ink)
                     .with_width(3.)
-                    .with_dashed(8., 4.)
+                    .with_dash(8., 4.)
                     .with_cap(StrokeCap::Square)
                     .with_halo(jellyflow_gpui::EdgeHalo::new(ink).with_width(2.))
                     .with_target_marker(EdgeMarkerKind::Circle)

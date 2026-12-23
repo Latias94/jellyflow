@@ -758,16 +758,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 jellyflow::KeyBindingOverride::Bind(binding) if !repeat => Some(binding),
                 _ => None,
             };
-            match binding {
-                Some(KeyBinding::Shortcut(HostShortcut::Copy)) if context.has_text_selection => {
-                    self.copy_owned_text(window, cx);
+            match jellyflow::resolve_clipboard_shortcut(
+                binding,
+                context.has_text_selection,
+                self.is_text_editing(),
+                self.tool_mode(),
+            ) {
+                // A read-only text range owns Copy/Cut and must never turn Cut into card deletion.
+                jellyflow::ClipboardShortcutAction::NativeTextSelection => {
+                    if binding == Some(KeyBinding::Shortcut(HostShortcut::Copy)) {
+                        self.copy_owned_text(window, cx);
+                    }
                     return;
                 }
-                // A read-only text range must never turn Cut into a card deletion.
-                Some(KeyBinding::Shortcut(HostShortcut::Cut)) if context.has_text_selection => {
-                    return;
-                }
-                Some(KeyBinding::Shortcut(HostShortcut::Paste)) => {
+                jellyflow::ClipboardShortcutAction::CanvasPaste => {
                     if self.paste_native(window, cx) {
                         cx.stop_propagation();
                     }

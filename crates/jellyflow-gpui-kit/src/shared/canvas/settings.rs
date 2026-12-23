@@ -364,6 +364,36 @@ impl<S: jellyflow::GraphCommandTarget + 'static> super::FlowCanvas<S> {
         self
     }
 
+    #[must_use]
+    pub fn resolve_key_binding(
+        &self,
+        sample: jellyflow::KeySample,
+    ) -> Option<jellyflow::KeyBinding> {
+        if sample.composing {
+            return None;
+        }
+        let decision = self
+            .key_resolver
+            .as_ref()
+            .map_or(jellyflow::KeyBindingOverride::Inherit, |resolver| {
+                resolver(sample)
+            });
+        match decision {
+            jellyflow::KeyBindingOverride::Inherit => self
+                .keymap_overrides()
+                .resolve(self.profile().bindings, sample),
+            jellyflow::KeyBindingOverride::Bind(jellyflow::KeyBinding::SpacePan(_))
+                if !sample.pressed =>
+            {
+                Some(jellyflow::KeyBinding::SpacePan(false))
+            }
+            jellyflow::KeyBindingOverride::Bind(binding) if sample.pressed && !sample.repeat => {
+                Some(binding)
+            }
+            _ => None,
+        }
+    }
+
     pub fn dispatch_key_binding(
         &mut self,
         binding: jellyflow::KeyBinding,
@@ -373,23 +403,21 @@ impl<S: jellyflow::GraphCommandTarget + 'static> super::FlowCanvas<S> {
         let mut context = jellyflow::InputContext::default();
         context.has_keyboard_focus = self.focus_handle.is_focused(window);
         context.has_text_selection = self.has_text_selection(window, cx);
-        if context.has_keyboard_focus
-            && !self.is_text_editing()
-            && self.tool_mode() != jellyflow::ToolMode::Passthrough
-        {
-            match binding {
-                jellyflow::KeyBinding::Shortcut(jellyflow::HostShortcut::Copy)
-                    if context.has_text_selection =>
-                {
-                    self.copy_owned_text_to_clipboard(window, cx);
-                    return true;
-                }
-                jellyflow::KeyBinding::Shortcut(jellyflow::HostShortcut::Cut)
-                    if context.has_text_selection =>
-                {
+        if context.has_keyboard_focus {
+            match jellyflow::resolve_clipboard_shortcut(
+                Some(binding),
+                context.has_text_selection,
+                self.is_text_editing(),
+                self.tool_mode(),
+            ) {
+                jellyflow::ClipboardShortcutAction::NativeTextSelection => {
+                    if binding == jellyflow::KeyBinding::Shortcut(jellyflow::HostShortcut::Copy) {
+                        self.copy_owned_text_to_clipboard(window, cx);
+                        return true;
+                    }
                     return false;
                 }
-                jellyflow::KeyBinding::Shortcut(jellyflow::HostShortcut::Paste) => {
+                jellyflow::ClipboardShortcutAction::CanvasPaste => {
                     return self.paste_native(window, cx);
                 }
                 _ => {}
@@ -405,9 +433,7 @@ impl<S: jellyflow::GraphCommandTarget + 'static> super::FlowCanvas<S> {
 
     #[must_use]
     pub fn with_resize_handle_style(self, style: jellyflow::ResizeHandleStyle) -> Self {
-        let mut scene = self.profile().scene;
-        scene.resize_handle_style = style;
-        self.engine_mut().set_scene_settings(scene);
+        self.engine_mut().set_resize_handle_style(style);
         self
     }
 
@@ -416,16 +442,27 @@ impl<S: jellyflow::GraphCommandTarget + 'static> super::FlowCanvas<S> {
         style: jellyflow::ResizeHandleStyle,
         cx: &mut Context<Self>,
     ) {
-        let mut scene = self.profile().scene;
-        scene.resize_handle_style = style;
-        self.with_engine_mut(cx, |engine, _| engine.set_scene_settings(scene));
+        self.with_engine_mut(cx, |engine, _| engine.set_resize_handle_style(style));
+    }
+
+    #[must_use]
+    pub fn with_connect_trigger_mode(self, mode: jellyflow::ConnectTriggerMode) -> Self {
+        self.engine_mut().set_connect_trigger_mode(mode);
+        self
+    }
+
+    pub fn set_connect_trigger_mode(
+        &mut self,
+        mode: jellyflow::ConnectTriggerMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_engine_mut(cx, |engine, _| engine.set_connect_trigger_mode(mode));
     }
 
     #[must_use]
     pub fn with_layout_coordinate_policy(self, policy: jellyflow::LayoutCoordinatePolicy) -> Self {
-        let mut profile = self.profile();
-        profile.interaction.layout_coordinate_policy = policy;
-        self.with_profile(profile)
+        self.engine_mut().set_layout_coordinate_policy(policy);
+        self
     }
 
     pub fn set_layout_coordinate_policy(
@@ -433,9 +470,7 @@ impl<S: jellyflow::GraphCommandTarget + 'static> super::FlowCanvas<S> {
         policy: jellyflow::LayoutCoordinatePolicy,
         cx: &mut Context<Self>,
     ) {
-        let mut profile = self.profile();
-        profile.interaction.layout_coordinate_policy = policy;
-        self.set_profile(profile, cx);
+        self.with_engine_mut(cx, |engine, _| engine.set_layout_coordinate_policy(policy));
     }
 
     #[must_use]
@@ -443,9 +478,9 @@ impl<S: jellyflow::GraphCommandTarget + 'static> super::FlowCanvas<S> {
         self,
         policy: jellyflow::OffscreenIndicatorClickPolicy,
     ) -> Self {
-        let mut profile = self.profile();
-        profile.interaction.offscreen_indicator_click_policy = policy;
-        self.with_profile(profile)
+        self.engine_mut()
+            .set_offscreen_indicator_click_policy(policy);
+        self
     }
 
     pub fn set_offscreen_indicator_click_policy(
@@ -453,9 +488,23 @@ impl<S: jellyflow::GraphCommandTarget + 'static> super::FlowCanvas<S> {
         policy: jellyflow::OffscreenIndicatorClickPolicy,
         cx: &mut Context<Self>,
     ) {
-        let mut profile = self.profile();
-        profile.interaction.offscreen_indicator_click_policy = policy;
-        self.set_profile(profile, cx);
+        self.with_engine_mut(cx, |engine, _| {
+            engine.set_offscreen_indicator_click_policy(policy)
+        });
+    }
+
+    #[must_use]
+    pub fn frame_protocol_counters(&self) -> jellyflow::FrameProtocolCounters {
+        self.engine().frame_protocol_counters()
+    }
+
+    #[must_use]
+    pub fn frame_protocol_status(&self) -> jellyflow::FrameProtocolStatus {
+        self.engine().frame_protocol_status()
+    }
+
+    pub fn reset_frame_protocol_counters(&mut self) {
+        self.engine_mut().reset_frame_protocol_counters();
     }
 
     #[must_use]

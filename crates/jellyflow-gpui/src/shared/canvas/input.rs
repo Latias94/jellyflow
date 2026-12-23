@@ -230,20 +230,17 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.mutate_engine(Some(window), cx, |canvas, engine, cx| {
             let source = canvas.source.read(cx);
             let validator = |from, to, kind| source.validate_custom_connection(from, to, kind);
-            let mut next = None;
-            let mut effects = engine.tick_with_handlers(
+            let effects = engine.tick_with_handlers(
                 source,
                 dt_secs,
                 Some(&validator),
                 |source, view, preview, roots| {
-                    if let Some(handler) = &canvas.drag_preview {
-                        next = handler(source, view, preview, roots);
-                    }
+                    canvas
+                        .drag_preview
+                        .as_ref()
+                        .and_then(|handler| handler(source, view, preview, roots))
                 },
             );
-            if let Some(map) = next {
-                effects.redraw |= engine.set_drag_preview_overrides(map, true);
-            }
             ((), Some(effects))
         });
     }

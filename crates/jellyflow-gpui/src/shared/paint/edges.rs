@@ -50,7 +50,8 @@ pub(super) fn paint_fork_trunks(
         let mut color = style
             .color
             .unwrap_or_else(|| base_color(item.kind, item.proxied, appearance));
-        color.a = opacity(color.a) * opacity(style.opacity) * opacity(item.lod_opacity);
+        color.a =
+            opacity(color.a) * opacity(style.opacity.unwrap_or(1.0)) * opacity(item.lod_opacity);
         let Some(spec) = resolve_edge_visual_spec(EdgeVisualOptions::new(
             item.kind,
             zoom,
@@ -335,20 +336,40 @@ pub(super) fn styled_wire(
         custom_style.width.unwrap_or(appearance.edge_stroke_width),
     )
     .with_role(item.role)
-    .with_proxied(item.proxied);
+    .with_proxied(item.proxied)
+    .with_reduce_motion(reduce_motion);
     if let Some((hover, dim)) = item.optical {
         options = options.with_hover_progress(hover).with_emphasis_dim(dim);
     }
     options.end_width_px = custom_style.end_width;
+    options.dash = if item.simplified_lod {
+        Some(None)
+    } else {
+        custom_style.dash
+    };
+    options.animated = custom_style.animated.unwrap_or(false) && !item.simplified_lod;
+    options.speed_px_per_sec = custom_style.speed.unwrap_or(36.0);
+    options.elapsed_secs = f64::from(edge_anim_phase);
     let spec = resolve_edge_visual_spec(options).unwrap_or_else(|| {
-        resolve_edge_visual_spec(EdgeVisualOptions::default()).expect("valid default visual spec")
+        let mut fallback = EdgeVisualOptions::default();
+        fallback.kind = item.kind;
+        fallback.role = item.role;
+        fallback.proxied = item.proxied;
+        fallback.dash = options.dash;
+        fallback.animated = options.animated;
+        fallback.speed_px_per_sec = options.speed_px_per_sec;
+        fallback.elapsed_secs = options.elapsed_secs;
+        fallback.reduce_motion = reduce_motion;
+        resolve_edge_visual_spec(fallback).expect("valid default visual spec")
     });
-    custom_style.opacity = opacity(custom_style.opacity) * opacity(item.lod_opacity.unwrap_or(1.0));
+    let base_opacity =
+        opacity(custom_style.opacity.unwrap_or(1.0)) * opacity(item.lod_opacity.unwrap_or(1.0));
     let dim = item.optical.map_or(
         f32::from(item.role == EdgeVisualRole::Dimmed),
         |(_, dim)| opacity(dim),
     );
-    custom_style.opacity *= (1. - dim) + dim * opacity(appearance.chrome.dimmed_edge_opacity);
+    custom_style.opacity =
+        Some(base_opacity * ((1. - dim) + dim * opacity(appearance.chrome.dimmed_edge_opacity)));
     let feedback = match item.role {
         EdgeVisualRole::KnifeCut => Some(theme.cut_edge),
         EdgeVisualRole::SpliceTarget => Some(theme.drop_splice),
@@ -362,9 +383,7 @@ pub(super) fn styled_wire(
             EdgeVisualRole::Hovered => theme.edge_hover,
             _ => base_color(item.kind, item.proxied, appearance),
         });
-    let target_color = custom_style
-        .gradient_end_color
-        .filter(|_| feedback.is_none());
+    let target_color = custom_style.target_color.filter(|_| feedback.is_none());
     if feedback.is_some() {
         custom_style.marker_color = None;
         custom_style.source_marker_color = None;
@@ -396,11 +415,7 @@ pub(super) fn styled_wire(
         hide_markers: item.hide_markers,
         simplified: item.simplified_lod,
     };
-    wire.resolve(
-        item.role.allows_dash_animation(),
-        reduce_motion,
-        edge_anim_phase,
-    )
+    wire.finalize_ink(spec.moving, spec.phase_px)
 }
 
 #[test]
@@ -430,7 +445,7 @@ fn implicit_dashes_require_motion_but_authored_and_reference_dashes_survive() {
     ] {
         assert_eq!(resolve(EdgeKind::Flow, role, style), (None, false));
         assert_eq!(
-            resolve(EdgeKind::Flow, role, style.with_dashed(6., 3.)),
+            resolve(EdgeKind::Flow, role, style.with_dash(6., 3.)),
             (Some((6., 3.)), false)
         );
         assert_eq!(
@@ -497,12 +512,12 @@ fn edge_visual_contract_matches_core_across_roles_zooms_dashes_and_motion() {
             for zoom in [0.04, 0.3, 1.0, 8.0] {
                 for reduce_motion in [false, true] {
                     for proxied in [false, true] {
-                        for dash in [None, Some((6., 3.)), Some((0., 0.))] {
+                        for dash in [None, Some(Some((6., 3.))), Some(None)] {
                             let mut style = EdgeStyle::default()
                                 .with_taper(5., 1.8)
                                 .with_animated(true)
                                 .with_speed(36.);
-                            style.dash_pattern = dash;
+                            style.dash = dash;
                             let (wire, animated) = styled_wire(
                                 StrokeState {
                                     kind,
@@ -522,7 +537,7 @@ fn edge_visual_contract_matches_core_across_roles_zooms_dashes_and_motion() {
                                 .with_end_width(1.8)
                                 .with_animation(36., 0.375)
                                 .with_reduce_motion(reduce_motion);
-                            options.dash = dash.map(Some);
+                            options.dash = dash;
                             let spec = resolve_edge_visual_spec(options).unwrap();
                             assert_eq!(
                                 (wire.width, wire.end_width),
@@ -587,7 +602,7 @@ fn adaptive_lod_controls_markers_opacity_simplification_and_animation() {
             .with_opacity(0.5)
             .with_source_marker(EdgeMarkerKind::Bar)
             .with_target_marker(EdgeMarkerKind::Arrow)
-            .with_dashed(6., 3.)
+            .with_dash(6., 3.)
             .with_animated(true);
         let (wire, animated) = styled_wire(
             StrokeState::edge(item, &frame.presentation),
@@ -609,12 +624,7 @@ fn adaptive_lod_controls_markers_opacity_simplification_and_animation() {
                 (wire.source_marker, wire.target_marker),
                 (EdgeMarkerKind::None, EdgeMarkerKind::None)
             );
-            let owned = frame
-                .edge_plan
-                .path(item, engine.view())
-                .unwrap()
-                .to_owned();
-            let original = &owned;
+            let original = frame.edge_plan.path(item, engine.view()).unwrap();
             let fine = super::stroke::screen_segments(frame.viewport, original).unwrap();
             let coarse =
                 super::stroke::screen_segments_with_error(frame.viewport, original, 2.0).unwrap();

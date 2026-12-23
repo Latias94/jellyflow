@@ -12,13 +12,18 @@ use crate::backend::{
 };
 use jellyflow::{
     CanvasPoint, CanvasRect, ConnectionPreview, DropIntent, DropPreview, DropSideBadge, EdgeId,
-    EdgeKind, EdgeLabelItem, EdgeMarkerKind, FrameHits, HandlePosition, HostPartId,
-    MiniMapProjection, NodeEmphasis, NodeId, NodeLayoutItem, NodeLod, PortId, ViewEdgeId,
-    ViewPoint, ViewRect, ViewSize, ViewportTransform,
+    EdgeKind, EdgeLabelItem, FrameHits, HandlePosition, HostPartId, MiniMapProjection,
+    NodeEmphasis, NodeId, NodeLayoutItem, NodeLod, PortId, ViewPoint, ViewRect, ViewSize,
+    ViewportTransform,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-pub use jellyflow::{CanvasPaintLayer, ExternalDragPayload, StrokeCap};
+pub use jellyflow::{CanvasPaintLayer, EdgeStyleTarget, ExternalDragPayload, StrokeCap};
+
+pub type EdgeHalo = jellyflow::EdgeHalo<Hsla>;
+pub type EdgeStyle = jellyflow::EdgeStyle<Hsla>;
+pub type MiniMapNodeStyle = jellyflow::MiniMapNodeStyle<Hsla>;
+pub type MiniMapNodeTarget = jellyflow::MiniMapNodeRect;
 
 /// Frame context passed to a [`CanvasLayerPainter`] during painting.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,16 +139,9 @@ impl MiniMapPaintContext {
     /// Projects a positive world rectangle at the minimap scale.
     #[must_use]
     pub fn canvas_rect_to_window(&self, rect: CanvasRect) -> Option<Bounds<Pixels>> {
-        if !rect.is_positive_finite() {
-            return None;
-        }
-        let view = ViewRect::new(
-            self.projection.canvas_to_minimap(rect.origin),
-            rect.size.to_view_size(self.projection.scale)?,
-        );
+        let view = self.projection.canvas_rect_to_minimap_unclamped(rect)?;
         let bounds = self.view_rect_to_window(view);
-        (view.is_positive_finite()
-            && bounds.left().as_f32().is_finite()
+        (bounds.left().as_f32().is_finite()
             && bounds.top().as_f32().is_finite()
             && bounds.right().as_f32().is_finite()
             && bounds.bottom().as_f32().is_finite())
@@ -413,43 +411,30 @@ impl NodeRenderContext {
 
     #[must_use]
     pub fn scale_px(&self, canvas_px: f32) -> f32 {
-        canvas_px * self.zoom
+        self.item.scale_px(canvas_px, self.zoom)
     }
 
     #[must_use]
     pub fn scale_clamped(&self, canvas_px: f32, min_px: f32, max_px: f32) -> f32 {
-        let minimum = if min_px.is_finite() {
-            min_px.max(0.0)
-        } else {
-            0.0
-        };
-        let maximum = if max_px.is_finite() {
-            max_px.max(minimum)
-        } else {
-            f32::MAX
-        };
-        self.scale_px(canvas_px).max(minimum).min(maximum)
+        self.item
+            .scale_clamped(canvas_px, self.zoom, min_px, max_px)
     }
 
     /// Scales a logical font size within screen-space limits (matching `jellyflow-egui`).
     #[must_use]
     pub fn font_px(&self, base_px: f32, min_px: f32, max_px: f32) -> f32 {
-        self.scale_clamped(base_px, min_px, max_px)
+        self.item.font_px(base_px, self.zoom, min_px, max_px)
     }
 
     /// Rounds zoom to the nearest positive step; invalid steps leave zoom unchanged.
     #[must_use]
     pub fn quantized_zoom(&self, step: f32) -> f32 {
-        if step.is_finite() && step > 0.0 {
-            ((f64::from(self.zoom) / f64::from(step)).round().max(1.0) * f64::from(step)) as f32
-        } else {
-            self.zoom
-        }
+        self.item.quantized_zoom(self.zoom, step)
     }
 
     #[must_use]
     pub fn fits_screen_px(&self, min_w: f32, min_h: f32) -> bool {
-        self.item.screen_size.width >= min_w && self.item.screen_size.height >= min_h
+        self.item.fits_screen_px(min_w, min_h)
     }
 
     #[must_use]
@@ -892,290 +877,6 @@ where
     Rc::new(render)
 }
 
-/// Additional stroke behind an edge. Width is added to the full stroke width.
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub struct EdgeHalo {
-    pub color: Hsla,
-    pub width_px: f32,
-}
-
-impl EdgeHalo {
-    #[must_use]
-    pub const fn new(color: Hsla) -> Self {
-        Self {
-            color,
-            width_px: 5.5,
-        }
-    }
-
-    #[must_use]
-    pub const fn with_color(mut self, color: Hsla) -> Self {
-        self.color = color;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_width(mut self, width_px: f32) -> Self {
-        self.width_px = width_px;
-        self
-    }
-}
-
-/// Visual override for an edge, summary bracket, or live wire.
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub struct EdgeStyle {
-    /// Alpha multiplier for the entire wire, including halos and markers (default 1.0).
-    pub opacity: f32,
-    /// Overrides the primary stroke color, or the source end of a gradient.
-    pub color: Option<Hsla>,
-    /// Optional target-end color for smooth source→target type-cast gradients.
-    pub gradient_end_color: Option<Hsla>,
-    /// Overrides the base stroke width in screen pixels at zoom 1.0.
-    pub width: Option<f32>,
-    /// A positive target width enables a tapered ribbon.
-    pub end_width: Option<f32>,
-    /// Custom halo; zero width suppresses the role's default halo.
-    pub halo: Option<EdgeHalo>,
-    pub cap: StrokeCap,
-    pub source_marker: Option<EdgeMarkerKind>,
-    pub target_marker: Option<EdgeMarkerKind>,
-    pub marker_scale: Option<f32>,
-    pub marker_color: Option<Hsla>,
-    /// Overrides the shared marker color at the source end.
-    pub source_marker_color: Option<Hsla>,
-    /// Overrides the shared marker color at the target end.
-    pub target_marker_color: Option<Hsla>,
-    /// Distance to trim along the path from its source, in logical pixels.
-    pub source_backoff_px: f32,
-    /// Distance to trim along the path from its target, in logical pixels.
-    pub target_backoff_px: f32,
-    /// Explicit dash and gap lengths. A zero pattern forces a solid stroke.
-    pub dash_pattern: Option<(f32, f32)>,
-    /// Clear the stroke under measured labels, with extra space in logical pixels.
-    pub label_knockout_padding_px: Option<f32>,
-    /// Enables smooth marching-dash flow animation along the wire.
-    pub animated: bool,
-    /// Flow animation speed in screen pixels per second (default `36.0`).
-    pub speed: f32,
-}
-
-impl Default for EdgeStyle {
-    fn default() -> Self {
-        Self {
-            opacity: 1.0,
-            color: None,
-            gradient_end_color: None,
-            width: None,
-            end_width: None,
-            halo: None,
-            cap: StrokeCap::Round,
-            source_marker: None,
-            target_marker: None,
-            marker_scale: None,
-            marker_color: None,
-            source_marker_color: None,
-            target_marker_color: None,
-            source_backoff_px: 0.0,
-            target_backoff_px: 0.0,
-            dash_pattern: None,
-            label_knockout_padding_px: None,
-            animated: false,
-            speed: 36.0,
-        }
-    }
-}
-
-impl EdgeStyle {
-    #[must_use]
-    pub const fn with_opacity(mut self, opacity: f32) -> Self {
-        self.opacity = opacity;
-        self
-    }
-
-    /// Negative or non-finite padding disables knockout.
-    #[must_use]
-    pub fn with_label_knockout(mut self, padding_px: f32) -> Self {
-        self.label_knockout_padding_px =
-            (padding_px.is_finite() && padding_px >= 0.).then_some(padding_px);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_taper(mut self, start_width_px: f32, end_width_px: f32) -> Self {
-        self.width = Some(start_width_px);
-        self.end_width = Some(end_width_px);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_halo(mut self, halo: EdgeHalo) -> Self {
-        self.halo = Some(halo);
-        self
-    }
-
-    #[must_use]
-    pub const fn without_halo(mut self) -> Self {
-        self.halo = Some(EdgeHalo::new(Hsla::transparent_black()).with_width(0.0));
-        self
-    }
-
-    #[must_use]
-    pub const fn with_endpoint_backoff(mut self, source_px: f32, target_px: f32) -> Self {
-        self.source_backoff_px = source_px;
-        self.target_backoff_px = target_px;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_cap(mut self, value: StrokeCap) -> Self {
-        self.cap = value;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_source_marker(mut self, value: EdgeMarkerKind) -> Self {
-        self.source_marker = Some(value);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_target_marker(mut self, value: EdgeMarkerKind) -> Self {
-        self.target_marker = Some(value);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_marker_scale(mut self, value: f32) -> Self {
-        self.marker_scale = Some(value);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_marker_color(mut self, value: Hsla) -> Self {
-        self.marker_color = Some(value);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_source_marker_color(mut self, color: Hsla) -> Self {
-        self.source_marker_color = Some(color);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_target_marker_color(mut self, color: Hsla) -> Self {
-        self.target_marker_color = Some(color);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_color(mut self, color: Hsla) -> Self {
-        self.color = Some(color);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_gradient(mut self, source_color: Hsla, target_color: Hsla) -> Self {
-        self.color = Some(source_color);
-        self.gradient_end_color = Some(target_color);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_width(mut self, width_px: f32) -> Self {
-        self.width = Some(width_px);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_dashed(mut self, dash_px: f32, gap_px: f32) -> Self {
-        self.dash_pattern = Some((dash_px, gap_px));
-        self
-    }
-
-    #[must_use]
-    pub const fn with_solid(mut self) -> Self {
-        self.dash_pattern = Some((0.0, 0.0));
-        self
-    }
-
-    #[must_use]
-    pub const fn with_animated(mut self, animated: bool) -> Self {
-        self.animated = animated;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_speed(mut self, speed_px_per_sec: f32) -> Self {
-        self.speed = speed_px_per_sec;
-        self
-    }
-}
-
-/// Target passed to [`EdgeStyleResolver`] for an edge, summary bracket, or live wire.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "The resolver borrows a single temporary target per edge, so boxing would allocate on preview frames."
-)]
-pub enum EdgeStyleTarget {
-    Edge {
-        /// Stable identity for both authored edges and branch-derived connectors.
-        view_edge: ViewEdgeId,
-        source: NodeId,
-        target: NodeId,
-        effective_source: NodeId,
-        effective_target: NodeId,
-        branch_depth: u16,
-        root_branch: Option<NodeId>,
-        kind: EdgeKind,
-        selected: bool,
-        hovered: bool,
-        proxied: bool,
-        marked_for_cut: bool,
-        splice_target: bool,
-        emphasis: NodeEmphasis,
-    },
-    /// Paint-only connector owned by the summary node.
-    SummaryBracket {
-        summary_node: NodeId,
-        parent: NodeId,
-        branch_depth: u16,
-        root_branch: Option<NodeId>,
-        selected: bool,
-        hovered: bool,
-        emphasis: NodeEmphasis,
-    },
-    ConnectionPreview(ConnectionPreview),
-}
-
-impl EdgeStyleTarget {
-    #[must_use]
-    pub const fn authored_edge(&self) -> Option<EdgeId> {
-        match self {
-            Self::Edge {
-                view_edge: ViewEdgeId::Authored(id),
-                ..
-            } => Some(*id),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn is_derived_structural(&self) -> bool {
-        matches!(
-            self,
-            Self::Edge {
-                view_edge: ViewEdgeId::Structural(_),
-                ..
-            }
-        )
-    }
-}
-
 /// Like [EdgeStyleResolver], with the core's resolved visual role for each edge.
 /// Summary brackets and connection previews have no edge role. Attachment targets
 /// carry the exact label slot, or no slot when the pointer is over the wire.
@@ -1194,46 +895,6 @@ where
     F: Fn(&Entity<S>, &EdgeStyleTarget, &App) -> EdgeStyle + 'static,
 {
     Rc::new(resolve)
-}
-
-/// Custom per-node minimap fill/border colors returned by [`MiniMapStyleResolver`].
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-#[non_exhaustive]
-pub struct MiniMapNodeStyle {
-    pub accent_bar: Option<Hsla>,
-    pub fill: Option<Hsla>,
-    pub border: Option<Hsla>,
-}
-
-impl MiniMapNodeStyle {
-    #[must_use]
-    pub const fn with_accent_bar(mut self, color: Hsla) -> Self {
-        self.accent_bar = Some(color);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_fill(mut self, color: Hsla) -> Self {
-        self.fill = Some(color);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_border(mut self, color: Hsla) -> Self {
-        self.border = Some(color);
-        self
-    }
-}
-
-/// Target passed to [`MiniMapStyleResolver`] for each visible node or backdrop container in the
-/// minimap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct MiniMapNodeTarget {
-    pub node: NodeId,
-    pub selected: bool,
-    pub is_container: bool,
-    pub emphasis: NodeEmphasis,
 }
 
 /// Optional borrow-safe callback customizing per-node colors in the interactive minimap

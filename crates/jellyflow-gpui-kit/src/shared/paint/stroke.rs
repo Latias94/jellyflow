@@ -1,4 +1,4 @@
-use super::{ScreenPoint, Wire, canvas_to_window, opacity, positive, view_to_window};
+use super::{ScreenPoint, Wire, canvas_to_window, opacity, view_to_window};
 use crate::backend::{
     Background, Bounds, FillOptions, FillRule, Hsla, LineCap, LineJoin, LinearColorStop, Path,
     PathBuilder, PathStyle, Pixels, Rgba, StrokeOptions, Window, linear_color_stop,
@@ -6,24 +6,23 @@ use crate::backend::{
 };
 use crate::{EdgeHalo, StrokeCap};
 use jellyflow::{
-    CanvasPoint, EdgeCrossingGap, EdgeMarkerKind, EdgePath, EdgeStrokeInterval, EdgeVisualOptions,
-    EdgeVisualRole, MAX_HALO_WIDTH_PX, MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, PathCommand,
-    RibbonScratch, RibbonSection, StrokeSample, ViewPoint, ViewRect, ViewSize, ViewportTransform,
+    CanvasPoint, EdgeCrossingGap, EdgeMarkerKind, EdgePathView, EdgeStrokeInterval,
+    MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, PathCommand, RibbonScratch, RibbonSection,
+    ScreenCubic, StrokeCapPolicy, StrokeSample, ViewPoint, ViewRect, ViewSize, ViewportTransform,
     clip_segment_to_rect_f64, expand_knockout_rects_into, flatten_edge_path_to_screen_into,
-    knockout_margin_px, resolve_crossing_arc_gaps_into, resolve_edge_stroke_interval_with_cap,
-    resolve_edge_visual_spec, ribbon_outline_polygon_into, sanitize_dash_pattern_min,
-    stroke::ribbon::solve_ribbon_sections_with_scratch,
-    stroke::{MeasuredScreenCubic, ScreenCubic},
+    halo_per_side_spread_px, halo_total_extra_width_px, knockout_margin_px,
+    resolve_crossing_arc_gaps_into, resolve_edge_stroke_interval_with_cap,
+    ribbon_outline_polygon_into, sanitize_dash_pattern_min, solve_ribbon_sections_with_caps,
     walk_visible_stroke_runs, walk_visible_stroke_runs_with_scratch,
 };
 
 fn edge_intersects_bounds(
     bounds: Bounds<Pixels>,
     viewport: ViewportTransform,
-    path: &EdgePath,
+    path: EdgePathView<'_>,
     stroke_width: f32,
 ) -> bool {
-    if let [PathCommand::MoveTo(a), PathCommand::LineTo(b)] = path.commands.as_slice() {
+    if let [PathCommand::MoveTo(a), PathCommand::LineTo(b)] = path.commands {
         let Some((a, b)) = viewport
             .screen_point_for_canvas(*a)
             .zip(viewport.screen_point_for_canvas(*b))
@@ -179,18 +178,19 @@ pub(super) fn stroke_clip(bounds: Bounds<Pixels>, pad: f32) -> ViewRect {
 #[cfg(test)]
 pub(super) fn screen_segments(
     viewport: ViewportTransform,
-    path: &EdgePath,
+    path: EdgePathView<'_>,
 ) -> Option<Vec<super::ScreenSegment>> {
     screen_segments_with_error(viewport, path, 0.1)
 }
+
 #[cfg(test)]
 pub(super) fn screen_segments_with_error(
     viewport: ViewportTransform,
-    path: &EdgePath,
+    path: EdgePathView<'_>,
     error_px: f32,
 ) -> Option<Vec<super::ScreenSegment>> {
     let mut scratch = jellyflow::StrokeWalkScratch::default();
-    flatten_edge_path_to_screen_into(&path.commands, viewport, error_px, &mut scratch)?;
+    flatten_edge_path_to_screen_into(path.commands, viewport, error_px, &mut scratch)?;
     Some(scratch.screen_segments)
 }
 
@@ -217,40 +217,6 @@ pub(in crate::shared) struct StrokeBuffers {
     walk: jellyflow::StrokeWalkScratch,
     pub(super) outline: Vec<ViewPoint>,
     gradient: jellyflow::paint::GradientBandBuilder,
-    commands: Vec<PathCommand>,
-}
-
-// GPUI has one cap per path. Cut every subpath flush, then restore only the two
-// real endpoints, so even a thick halo cannot bridge an interior crossing.
-fn native_cubic_runs(
-    curve: MeasuredScreenCubic,
-    shaft: std::ops::Range<f64>,
-    gaps: &[std::ops::Range<f64>],
-    cap: StrokeCap,
-    mut emit: impl FnMut(ScreenCubic, StrokeCap, StrokeCap),
-) {
-    let mut start = shaft.start;
-    let mut spans = gaps
-        .iter()
-        .filter(|gap| gap.end > shaft.start && gap.start < shaft.end)
-        .peekable();
-    curve.split_outside_gaps(shaft.clone(), gaps, |piece| {
-        while let Some(gap) = spans.next_if(|gap| gap.start <= start) {
-            start = start.max(gap.end);
-        }
-        let left = if start == shaft.start {
-            cap
-        } else {
-            StrokeCap::Butt
-        };
-        let right = if let Some(gap) = spans.next() {
-            start = gap.end;
-            StrokeCap::Butt
-        } else {
-            cap
-        };
-        emit(piece, left, right);
-    });
 }
 
 fn append_caps(
@@ -293,20 +259,20 @@ fn append_caps(
 }
 
 impl Wire {
-    // Resolve explicit solids, invalid patterns and invisible ink before requesting ticks.
-    pub(super) fn resolve(
-        mut self,
-        allow_animation: bool,
-        reduce_motion: bool,
-        elapsed: f32,
-    ) -> (Self, bool) {
+    #[inline]
+    pub(super) fn cap(&self) -> StrokeCap {
+        self.style.cap.unwrap_or(StrokeCap::Round)
+    }
+
+    // Apply opacity, marker overrides and invisible-ink gating using the already resolved spec.
+    pub(super) fn finalize_ink(mut self, moving: bool, phase_px: f64) -> (Self, bool) {
         self.source_marker = self.style.source_marker.unwrap_or(self.source_marker);
         self.target_marker = self.style.target_marker.unwrap_or(self.target_marker);
         if self.hide_markers {
             self.source_marker = EdgeMarkerKind::None;
             self.target_marker = EdgeMarkerKind::None;
         }
-        let alpha = opacity(self.style.opacity);
+        let alpha = opacity(self.style.opacity.unwrap_or(1.0));
         let fade = |color: &mut Hsla| color.a = opacity(color.a) * alpha;
         fade(&mut self.color);
         fade(&mut self.bg_fill);
@@ -321,31 +287,26 @@ impl Wire {
         {
             fade(color);
         }
-        if let Some(halo) = self.style.halo.as_mut().or(self.halo.as_mut()) {
-            fade(&mut halo.color);
+        match &mut self.style.halo {
+            Some(Some(halo)) => {
+                halo.color.a = opacity(halo.color.a) * opacity(halo.opacity) * alpha;
+                halo.opacity = 1.0;
+            }
+            Some(None) => {
+                self.halo = None;
+            }
+            None => {
+                if let Some(halo) = &mut self.halo {
+                    halo.color.a = opacity(halo.color.a) * opacity(halo.opacity) * alpha;
+                    halo.opacity = 1.0;
+                }
+            }
         }
-        let mut options = EdgeVisualOptions::default();
-        options.role = if allow_animation {
-            EdgeVisualRole::Default
-        } else {
-            EdgeVisualRole::Dimmed
-        };
-        options.animated = self.style.animated && !self.simplified;
-        options.speed_px_per_sec = self.style.speed;
-        options.elapsed_secs = f64::from(elapsed);
-        options.reduce_motion = reduce_motion;
-        options.dash = if self.simplified {
-            Some(None)
-        } else {
-            self.style.dash_pattern.or(self.dash).map(Some)
-        };
-        let spec = resolve_edge_visual_spec(options).expect("valid unit zoom");
-        self.dash = spec.dash;
         let visible_ink = self.color.a > 0.
             || self.target.is_some_and(|c| c.a > 0.)
             || self.halo().is_some_and(|halo| halo.color.a > 0.);
-        let animated = spec.moving && visible_ink;
-        self.phase = if animated { spec.phase_px } else { 0.0 };
+        let animated = moving && visible_ink;
+        self.phase = if animated { phase_px } else { 0.0 };
         (self, animated)
     }
 
@@ -360,7 +321,7 @@ impl Wire {
             self.target_marker,
             self.width,
             self.end_width.unwrap_or(self.width),
-            self.style.cap,
+            self.cap(),
             self.target_marker_backoff,
         )
     }
@@ -369,17 +330,26 @@ impl Wire {
         &self,
         distance: f64,
         interval: &EdgeStrokeInterval,
-        extra: f32,
+        extra_halo_diameter: f32,
     ) -> f32 {
         let end = self.end_width.unwrap_or(self.width);
-        (self.width + (end - self.width) * interval.progress(distance) as f32 + extra)
-            .min(MAX_STROKE_WIDTH_PX)
-            * 0.5
+        let shaft_half =
+            (self.width + (end - self.width) * interval.progress(distance) as f32) * 0.5;
+        (shaft_half + halo_per_side_spread_px(extra_halo_diameter)).min(MAX_STROKE_WIDTH_PX * 0.5)
     }
 
     pub(super) fn halo(&self) -> Option<EdgeHalo> {
-        let mut halo = self.style.halo.or(self.halo)?;
-        halo.width_px = positive(Some(halo.width_px))?.min(MAX_HALO_WIDTH_PX);
+        let mut halo = match self.style.halo {
+            Some(custom) => custom?,
+            None => self.halo?,
+        };
+        let width_px = halo_total_extra_width_px(halo.width_px);
+        if width_px <= 0.0 {
+            return None;
+        }
+        halo.width_px = width_px;
+        halo.color.a = opacity(halo.color.a) * opacity(halo.opacity);
+        halo.opacity = 1.0;
         Some(halo)
     }
 
@@ -401,39 +371,16 @@ impl Wire {
         &self,
         bounds: Bounds<Pixels>,
         viewport: ViewportTransform,
-        path: jellyflow::EdgePathView<'_>,
+        path: EdgePathView<'_>,
         (labels, crossing_gaps): (&[ViewRect], &[EdgeCrossingGap]),
         scratch: &mut StrokeBuffers,
         window: &mut Window,
     ) -> bool {
-        // EdgePath exposes exact endpoint tangents and conservative bounds on owned commands.
-        let mut owned = EdgePath {
-            commands: std::mem::take(&mut scratch.commands),
-            label: path.label,
+        let cap = self.cap();
+        let cap_policy = StrokeCapPolicy {
+            endpoint_cap: cap,
+            crossing_cut_cap: StrokeCap::Butt,
         };
-        owned.commands.clear();
-        owned.commands.extend_from_slice(path.commands);
-        let visible = self.paint_path(
-            bounds,
-            viewport,
-            &owned,
-            (labels, crossing_gaps),
-            scratch,
-            window,
-        );
-        scratch.commands = owned.commands;
-        visible
-    }
-    fn paint_path(
-        &self,
-        bounds: Bounds<Pixels>,
-        viewport: ViewportTransform,
-        path: &EdgePath,
-        (labels, crossing_gaps): (&[ViewRect], &[EdgeCrossingGap]),
-        scratch: &mut StrokeBuffers,
-        window: &mut Window,
-    ) -> bool {
-        let cap = self.style.cap;
         let max_width = self.width.max(self.end_width.unwrap_or_default());
         let halo_width = self.halo().map_or(0., |halo| halo.width_px);
         let StrokeBuffers {
@@ -441,12 +388,11 @@ impl Wire {
             ribbon: ribbon_scratch,
             gradient: bands,
             outline,
-            ..
         } = scratch;
         walk.knockouts.clear();
         if let Some(pad) = self
             .style
-            .label_knockout_padding_px
+            .label_knockout
             .filter(|pad| !labels.is_empty() && pad.is_finite() && *pad >= 0.)
         {
             expand_knockout_rects_into(
@@ -471,7 +417,12 @@ impl Wire {
                 } => inside(control1) && inside(control2) && inside(to),
             });
         if native {
-            if !edge_intersects_bounds(bounds, viewport, path, max_width + halo_width) {
+            if !edge_intersects_bounds(
+                bounds,
+                viewport,
+                path,
+                max_width + halo_total_extra_width_px(halo_width),
+            ) {
                 return false;
             }
             let untrimmed = self.source_marker == EdgeMarkerKind::None
@@ -482,7 +433,7 @@ impl Wire {
             let curve = if direct {
                 None
             } else {
-                ScreenCubic::project(viewport, &path.commands).and_then(ScreenCubic::measure)
+                ScreenCubic::project(viewport, path.commands).and_then(ScreenCubic::measure)
             };
             if direct || curve.is_some() {
                 let mut trim = None;
@@ -495,18 +446,24 @@ impl Wire {
                     resolve_crossing_arc_gaps_into(total, crossing_gaps, &mut walk.gaps);
                     trim = Some((curve, interval));
                 }
+                // Only switch to Butt + explicit cap polygons when a crossing gap actually splits
+                // the active shaft; otherwise let GPUI stroke Round/Square caps natively.
+                let cuts = trim.as_ref().is_some_and(|(_, interval)| {
+                    walk.gaps
+                        .iter()
+                        .any(|gap| gap.end > interval.shaft.start && gap.start < interval.shaft.end)
+                });
                 let mut paint = |extra: f32, color: Hsla| {
-                    let width = (self.width + extra).min(MAX_STROKE_WIDTH_PX);
-                    let cuts = !walk.gaps.is_empty();
+                    let width =
+                        (self.width + halo_total_extra_width_px(extra)).min(MAX_STROKE_WIDTH_PX);
                     let mut builder =
                         stroke_builder(width, if cuts { StrokeCap::Butt } else { cap });
                     let mut caps = PathBuilder::fill();
                     if let Some((curve, interval)) = &trim {
-                        native_cubic_runs(
-                            *curve,
+                        curve.split_outside_gaps_with_caps(
                             interval.shaft.clone(),
                             &walk.gaps,
-                            cap,
+                            cap_policy,
                             |piece, left, right| {
                                 let [a, b, c, d] =
                                     piece.0.map(|v| view_to_window(bounds.origin, v));
@@ -525,7 +482,7 @@ impl Wire {
                             },
                         );
                     } else {
-                        append_commands(&mut builder, &path.commands, |p| {
+                        append_commands(&mut builder, path.commands, |p| {
                             canvas_to_window(bounds.origin, viewport, p)
                         });
                     }
@@ -544,9 +501,13 @@ impl Wire {
                 }
                 paint(0., self.color);
                 if let Some((curve, interval)) = trim {
-                    self.paint_marker_poses(
+                    self.paint_markers(
                         bounds.origin,
-                        |start| curve.marker_pose(&interval, start),
+                        path.commands,
+                        &[],
+                        &interval,
+                        Some(&curve),
+                        viewport.zoom,
                         window,
                     );
                 }
@@ -559,8 +520,7 @@ impl Wire {
         // Simplified edge LOD relaxes flatten tolerance (2px, matching egui) while preserving
         // exact route geometry so painted strokes always match core hit testing.
         let error_px = if self.simplified { 2.0 } else { 0.1 };
-        let Some(total) =
-            flatten_edge_path_to_screen_into(&path.commands, viewport, error_px, walk)
+        let Some(total) = flatten_edge_path_to_screen_into(path.commands, viewport, error_px, walk)
         else {
             return false;
         };
@@ -576,7 +536,10 @@ impl Wire {
             ..
         } = walk;
         resolve_crossing_arc_gaps_into(total, crossing_gaps, gaps);
-        let clip = stroke_clip(bounds, (max_width + halo_width) * 0.5);
+        let clip = stroke_clip(
+            bounds,
+            max_width * 0.5 + halo_per_side_spread_px(halo_width),
+        );
         let visible = walk_visible_stroke_runs_with_scratch(
             segments,
             interval.shaft.clone(),
@@ -592,6 +555,7 @@ impl Wire {
         );
         if visible {
             let mut stroke = |extra: f32, color: Hsla, gradient: Option<Hsla>| {
+                let extra = halo_total_extra_width_px(extra);
                 let ribbon = self.end_width.is_some()
                     || gradient.is_some()
                     || self.dash.is_some()
@@ -616,9 +580,14 @@ impl Wire {
                     run,
                     |run| {
                         if ribbon {
-                            solve_ribbon_sections_with_scratch(
+                            let caps = cap_policy.caps(
+                                run[0].distance_px..run[run.len() - 1].distance_px,
+                                interval.shaft.clone(),
+                                gaps,
+                            );
+                            solve_ribbon_sections_with_caps(
                                 run,
-                                cap,
+                                caps,
                                 |d| self.radius_at(d, &interval, extra),
                                 |sections| {
                                     if let Some(dst) = gradient {
@@ -654,7 +623,15 @@ impl Wire {
             }
             stroke(0., self.color, self.target);
         }
-        self.paint_markers(bounds.origin, path, segments, &interval, window);
+        self.paint_markers(
+            bounds.origin,
+            path.commands,
+            segments,
+            &interval,
+            None,
+            viewport.zoom,
+            window,
+        );
         visible
     }
 }

@@ -235,6 +235,7 @@ fn attachment_tracks_only_the_measured_slot_then_wire_leave_and_cancel(cx: &mut 
                 cx,
             )
             .with_profile(profile)
+            .with_host_reduce_motion(true)
             .with_appearance(CanvasAppearance::default().with_min_hit_size(ViewSize::new(80., 48.)))
             .with_edge_label_renderer(edge_label_renderer(move |_, ctx, _, _| {
                 slots[ctx.item.label_index].set(ctx.attach_target);

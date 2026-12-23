@@ -371,6 +371,7 @@ fn external_badge_is_drawn_and_reachable_inside_a_380_pixel_split_pane(cx: &mut 
             profile.drop.merge_mode = DropMergeMode::AltOnly;
             FlowCanvas::new("narrow-badge", store, node_renderer(|_, _, _, _| div()), cx)
                 .with_profile(profile)
+                .with_host_reduce_motion(true)
                 .with_appearance(CanvasAppearance::default().with_minimap(MiniMapPlacement::Hidden))
                 .with_drop_preview_renderer(drop_preview_renderer(move |_, ctx, _, _| {
                     seen.set(ctx.side_badge_screen_rects().into_iter().next());

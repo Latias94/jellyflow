@@ -2,53 +2,49 @@ use super::{ScreenPoint, ScreenSegment, Wire, view_to_window};
 use crate::StrokeCap;
 use crate::backend::{Bounds, Hsla, PathBuilder, Window, fill, point, px, size};
 use jellyflow::{
-    EdgeMarkerKind, EdgePath, EdgeStrokeInterval, ViewPoint,
-    sample_polyline_marker_pose_with_tangent,
+    EdgeMarkerKind, EdgeStrokeInterval, MeasuredScreenCubic, PathCommand, ViewPoint,
+    resolve_edge_marker_poses,
 };
 
 use super::stroke::stroke_builder;
 
 impl Wire {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_markers(
         &self,
         origin: ScreenPoint,
-        path: &EdgePath,
+        commands: &[PathCommand],
         segments: &[ScreenSegment],
         interval: &EdgeStrokeInterval,
+        cubic: Option<&MeasuredScreenCubic>,
+        zoom: f32,
         window: &mut Window,
     ) {
-        let start = interval.source_tip_px;
-        let end = interval.target_tip_px;
-        self.paint_marker_poses(
-            origin,
-            |source| {
-                let (distance, metrics, tangent) = if source {
-                    (start, interval.source_metrics, path.source_tangent())
-                } else {
-                    (end, interval.target_metrics, path.target_tangent())
-                };
-                sample_polyline_marker_pose_with_tangent(
-                    segments,
-                    start,
-                    end,
-                    distance,
-                    source,
-                    metrics,
-                    tangent.map(|t| ViewPoint::new(t.x, t.y)),
-                )
-            },
-            window,
+        let target_backoff = self.style.target_backoff_px.max(0.0)
+            + if self.target_marker == EdgeMarkerKind::None {
+                0.0
+            } else {
+                self.target_marker_backoff.max(0.0)
+            };
+        let [source_pose, target_pose] = resolve_edge_marker_poses(
+            commands,
+            segments,
+            interval,
+            cubic,
+            zoom,
+            (self.style.source_backoff_px, target_backoff),
         );
+        self.paint_marker_poses(origin, [source_pose, target_pose], window);
     }
 
     pub(super) fn paint_marker_poses(
         &self,
         origin: ScreenPoint,
-        pose: impl Fn(bool) -> Option<jellyflow::MarkerPose>,
+        poses: [Option<jellyflow::MarkerPose>; 2],
         window: &mut Window,
     ) {
-        let cap = self.style.cap;
-        if let Some(pose) = pose(true) {
+        let cap = self.cap();
+        if let Some(pose) = poses[0] {
             paint_marker(
                 origin,
                 pose,
@@ -66,7 +62,7 @@ impl Wire {
                 window,
             );
         }
-        if let Some(pose) = pose(false) {
+        if let Some(pose) = poses[1] {
             paint_marker(
                 origin,
                 pose,

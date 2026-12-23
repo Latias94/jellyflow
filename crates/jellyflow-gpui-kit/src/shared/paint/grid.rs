@@ -3,7 +3,7 @@ use crate::backend::{
     Background, Bounds, Hsla, PathBuilder, Pixels, Window, fill, linear_color_stop,
     linear_gradient, point, px, size,
 };
-use crate::{BackgroundPattern, CanvasAppearance, CanvasBackground, GridStyle};
+use crate::{BackgroundPattern, CanvasAppearance, CanvasBackground};
 use jellyflow::{GridOctave, ViewportTransform, compute_grid_octaves};
 
 /// Paints the infinite canvas background color and zoom-adaptive grid pattern.
@@ -16,15 +16,11 @@ pub(crate) fn paint_background_and_grid(
     window.paint_quad(fill(bounds, appearance.theme.background));
 
     let background = appearance.background.unwrap_or_else(|| {
-        let spacing = appearance.grid_spacing;
-        match appearance.grid {
-            GridStyle::Dots => {
-                CanvasBackground::dots(spacing, (viewport.zoom * 0.8).clamp(0.6, 1.3))
-            }
-            GridStyle::Lines => CanvasBackground::lines(spacing, 1.0),
-            GridStyle::Cross => CanvasBackground::cross(spacing, 2.0, 1.0),
-            _ => CanvasBackground::none(),
-        }
+        CanvasBackground::new(BackgroundPattern::from_legacy(
+            appearance.grid,
+            appearance.grid_spacing,
+            viewport.zoom,
+        ))
         .with_fade_at_low_zoom(false)
     });
     if viewport.is_valid() {
@@ -103,23 +99,8 @@ fn paint_grid(
     appearance: &CanvasAppearance,
     window: &mut Window,
 ) {
-    let (spacing, major_every) = match background.pattern {
-        BackgroundPattern::None => return,
-        BackgroundPattern::Dots {
-            spacing,
-            major_every,
-            ..
-        }
-        | BackgroundPattern::Lines {
-            spacing,
-            major_every,
-            ..
-        }
-        | BackgroundPattern::Cross {
-            spacing,
-            major_every,
-            ..
-        } => (spacing, major_every),
+    let Some((spacing, major_every)) = background.pattern.spacing_and_major() else {
+        return;
     };
     let legacy = appearance.background.is_none();
     let Some(octaves) =
