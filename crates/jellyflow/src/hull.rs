@@ -130,10 +130,18 @@ impl RoundedHull {
     }
 }
 
-fn chain(points: impl Iterator<Item = Point>) -> Vec<Point> {
-    let mut chain: Vec<Point> = Vec::new();
+/// Monotone-chain workspace, including the reusable result contour.
+#[derive(Debug, Default, Clone)]
+pub struct HullScratch {
+    points: Vec<Point>,
+    polygon: Vec<Point>,
+    pub(crate) hull: Option<RoundedHull>,
+}
+
+fn chain(points: impl Iterator<Item = Point>, chain: &mut Vec<Point>) {
+    let base = chain.len();
     for p in points {
-        while chain.len() >= 2 {
+        while chain.len() >= base + 2 {
             let a = chain[chain.len() - 2];
             let b = chain[chain.len() - 1];
             if b.minus(a).cross(p.minus(a)) > 0.0 {
@@ -144,7 +152,6 @@ fn chain(points: impl Iterator<Item = Point>) -> Vec<Point> {
         chain.push(p);
     }
     chain.pop();
-    chain
 }
 
 /// Andrew monotone chain over padded member corners, followed by tangent fillets.
@@ -154,9 +161,26 @@ pub fn compute_rounded_hull(
     padding: f32,
     corner_radius: f32,
 ) -> Option<RoundedHull> {
+    let mut scratch = HullScratch::default();
+    compute_rounded_hull_with_scratch(rects, padding, corner_radius, &mut scratch)?;
+    scratch.hull
+}
+
+/// Borrow the completed hull until the next scratch use.
+pub fn compute_rounded_hull_with_scratch<'a>(
+    rects: &[CanvasRect],
+    padding: f32,
+    corner_radius: f32,
+    scratch: &'a mut HullScratch,
+) -> Option<&'a RoundedHull> {
+    let HullScratch {
+        points,
+        polygon,
+        hull,
+    } = scratch;
     let options = HullOptions::new(padding, corner_radius).clamped()?;
     let pad = f64::from(padding);
-    let mut points = Vec::with_capacity(rects.len() * 4);
+    points.clear();
     for &rect in rects {
         if !rect.is_positive_finite() {
             return None;
@@ -171,25 +195,38 @@ pub fn compute_rounded_hull(
     }
     points.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     points.dedup();
-    let mut polygon = chain(points.iter().copied());
-    polygon.extend(chain(points.iter().rev().copied()));
+    polygon.clear();
+    chain(points.iter().copied(), polygon);
+    chain(points.iter().rev().copied(), polygon);
     let n = polygon.len();
     if n < 3 {
         return None;
     }
-    let vertices = polygon
-        .iter()
-        .map(|p| p.canvas())
-        .collect::<Option<Vec<_>>>()?;
+    let hull = hull.get_or_insert_with(|| RoundedHull {
+        vertices: Vec::new(),
+        path: Vec::new(),
+        bounds: CanvasRect::default(),
+        corners: Vec::new(),
+    });
+    let RoundedHull {
+        vertices,
+        path,
+        corners,
+        ..
+    } = hull;
+    vertices.clear();
+    for &point in polygon.iter() {
+        vertices.push(point.canvas()?);
+    }
     let mut bounds = CanvasRect::from_points(vertices[0], vertices[0])?;
-    for &point in &vertices {
+    for &point in vertices.iter() {
         bounds = bounds.union(CanvasRect::from_points(point, point)?)?;
     }
     if !bounds.is_positive_finite() {
         return None;
     }
-    let mut corners = Vec::with_capacity(n);
-    let mut path = Vec::new();
+    corners.clear();
+    path.clear();
     for (i, &vertex) in polygon.iter().enumerate() {
         let (incoming, prev) = vertex.minus(polygon[(i + n - 1) % n]).unit();
         let (outgoing, next) = polygon[(i + 1) % n].minus(vertex).unit();
@@ -224,10 +261,6 @@ pub fn compute_rounded_hull(
     if let PathCommand::MoveTo(start) = path[0] {
         path.push(PathCommand::LineTo(start));
     }
-    Some(RoundedHull {
-        vertices,
-        path,
-        bounds,
-        corners,
-    })
+    hull.bounds = bounds;
+    Some(hull)
 }

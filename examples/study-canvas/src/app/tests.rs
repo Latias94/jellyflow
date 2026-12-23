@@ -271,7 +271,7 @@ fn drag_with_study_handler(
         store,
         CanvasInput::PointerUp(sample(end, 0.2, alt)),
         context,
-        |source, request| source.handle_drop(request, layout, None, estimated_size),
+        |source, _view, request| source.handle_drop(request, layout, None, estimated_size),
     )
 }
 
@@ -337,7 +337,7 @@ fn outline_activation_targets_only_the_clicked_row_and_restores_selection() {
         engine
             .dispatch(&mut store, CanvasInput::PointerMove(sample), text)
             .cursor,
-        jellyflow::CursorHint::Text
+        Some(jellyflow::CursorHint::Text)
     );
     let press = engine.dispatch(&mut store, CanvasInput::PointerDown(sample), text);
     assert!(!press.consumed && !press.suppress_text_selection);
@@ -549,7 +549,7 @@ fn engine_merge_keeps_multiple_titles_text_provenance_and_reference_edges() {
         true,
     );
     assert!(matches!(
-        effects.apply_outcome,
+        effects.last_apply_outcome(),
         Some(ApplyOutcome::Applied(_))
     ));
     assert_eq!(effects.events.iter().filter(|event| matches!(event, CanvasEvent::DropCommitted { preview, drag_roots, .. }
@@ -684,7 +684,7 @@ fn engine_rejected_merge_leaves_no_commit_or_undo_step() {
         true,
     );
     assert!(
-        matches!(effects.apply_outcome, Some(ApplyOutcome::Rejected(CommitError::NotDeletable(id))) if id == source)
+        matches!(effects.last_apply_outcome(), Some(ApplyOutcome::Rejected(CommitError::NotDeletable(id))) if *id == source)
     );
     assert!(
         effects
@@ -726,7 +726,7 @@ fn engine_reparent_reflows_and_fits_a_frame_with_its_structural_edges_in_one_und
         false,
     );
     assert!(matches!(
-        effects.apply_outcome,
+        effects.last_apply_outcome(),
         Some(ApplyOutcome::Applied(_))
     ));
     assert_eq!(

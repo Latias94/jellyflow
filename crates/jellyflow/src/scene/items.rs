@@ -82,6 +82,19 @@ pub struct NodeLayoutItem {
 }
 
 impl NodeLayoutItem {
+    pub fn resolve_screen_rect_for_measured_size(&self, size: ViewSize) -> ViewRect {
+        if !size.is_positive_finite() || !self.accepts_canonical_measurement() {
+            return self.screen_rect();
+        }
+        ViewRect::new(
+            ViewPoint::new(
+                self.screen_top_left.x + (self.screen_size.width - size.width) * self.origin.0,
+                self.screen_top_left.y + (self.screen_size.height - size.height) * self.origin.1,
+            ),
+            size,
+        )
+    }
+
     #[must_use]
     pub fn screen_rect(&self) -> ViewRect {
         ViewRect::new(self.screen_top_left, self.screen_size)
@@ -112,6 +125,72 @@ impl NodeLayoutItem {
             && !self.zoom_measurement_frozen
             && !self.moving
             && !self.container_collapsed
+    }
+
+    /// Scales a canvas-space length into logical screen pixels at `zoom`.
+    /// Non-finite inputs or non-positive zoom return `0.0`.
+    #[must_use]
+    pub fn scale_px(&self, canvas_px: f32, zoom: f32) -> f32 {
+        if !canvas_px.is_finite() || !zoom.is_finite() || zoom <= 0.0 {
+            return 0.0;
+        }
+        let scaled = canvas_px * zoom;
+        if scaled.is_finite() { scaled } else { 0.0 }
+    }
+
+    /// Scales a canvas-space length into logical screen pixels at `zoom`, clamped to
+    /// `[min_px, max_px]`. Non-finite bounds fall back safely (`min_px -> 0.0`,
+    /// `max_px -> f32::MAX`), and `max_px < min_px` clamps to `min_px`.
+    #[must_use]
+    pub fn scale_clamped(&self, canvas_px: f32, zoom: f32, min_px: f32, max_px: f32) -> f32 {
+        let minimum = if min_px.is_finite() {
+            min_px.max(0.0)
+        } else {
+            0.0
+        };
+        let maximum = if max_px.is_finite() {
+            max_px.max(minimum)
+        } else {
+            f32::MAX
+        };
+        self.scale_px(canvas_px, zoom).clamp(minimum, maximum)
+    }
+
+    /// Scales a logical font size into screen pixels clamped to `[min_px, max_px]`.
+    #[must_use]
+    pub fn font_px(&self, base_px: f32, zoom: f32, min_px: f32, max_px: f32) -> f32 {
+        self.scale_clamped(base_px, zoom, min_px, max_px)
+    }
+
+    /// Rounds `zoom` to the nearest positive multiple of `step` (at least `step`).
+    /// Invalid `step` leaves `zoom` unchanged; invalid `zoom` falls back to `1.0`.
+    #[must_use]
+    pub fn quantized_zoom(&self, zoom: f32, step: f32) -> f32 {
+        if !zoom.is_finite() || zoom <= 0.0 {
+            return 1.0;
+        }
+        if !step.is_finite() || step <= 0.0 {
+            return zoom;
+        }
+        let quantized =
+            ((f64::from(zoom) / f64::from(step)).round().max(1.0) * f64::from(step)) as f32;
+        if quantized.is_finite() && quantized > 0.0 {
+            quantized
+        } else {
+            zoom
+        }
+    }
+
+    /// Returns whether the card's current screen bounds are at least `(min_w, min_h)` logical
+    /// pixels. Non-finite dimensions return `false`.
+    #[must_use]
+    pub fn fits_screen_px(&self, min_w: f32, min_h: f32) -> bool {
+        min_w.is_finite()
+            && min_h.is_finite()
+            && self.screen_size.width.is_finite()
+            && self.screen_size.height.is_finite()
+            && self.screen_size.width >= min_w
+            && self.screen_size.height >= min_h
     }
 }
 
@@ -172,6 +251,7 @@ pub struct RenderLayoutPlan {
     /// frame without re-querying the edge spatial index.
     pub visible_edges: Vec<EdgeId>,
     pub resize_handles: Vec<ResizeHandleItem>,
+    pub(crate) resize_bands: Vec<(crate::CanvasPart, ViewRect)>,
     pub group_resize_bounds: Option<ViewRect>,
     pub group_resize_handles: Vec<ResizeHandleItem>,
     pub edge_labels: Vec<EdgeLabelItem>,
@@ -192,29 +272,103 @@ impl RenderLayoutPlan {
     }
 }
 
-/// A stationary path is borrowed from the frame's view cache when painted.
-#[derive(Debug, Clone, PartialEq)]
-pub enum EdgePathRef {
-    Cached(EdgeId),
-    /// Cached branch paths have a separate identity and storage from authored paths.
-    Structural(NodeId),
-    Dynamic(EdgePath),
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ArenaSpan {
+    start: u32,
+    len: u32,
 }
-
-impl EdgePathRef {
-    #[must_use]
-    pub fn path<'a>(&'a self, view: &'a CanvasView) -> Option<&'a EdgePath> {
-        match self {
-            Self::Cached(edge) => view.edge_route(*edge).map(|route| &route.path),
-            Self::Structural(child) => view.structural_route(*child).map(|route| &route.path),
-            Self::Dynamic(path) => Some(path),
+impl ArenaSpan {
+    pub(super) fn append<T: Copy>(out: &mut Vec<T>, data: &[T]) -> Self {
+        let start = u32::try_from(out.len()).expect("arena offset exceeds u32");
+        let len = u32::try_from(data.len()).expect("arena length exceeds u32");
+        start.checked_add(len).expect("arena exceeds u32");
+        out.extend_from_slice(data);
+        Self { start, len }
+    }
+    pub(super) fn get<T>(self, pool: &[T]) -> Option<&[T]> {
+        pool.get(self.start as usize..self.start.checked_add(self.len)? as usize)
+    }
+    pub(super) fn push<T: Copy>(&mut self, out: &mut Vec<T>, value: T) {
+        let next = Self::append(out, &[value]);
+        if self.len == 0 {
+            *self = next
+        } else {
+            debug_assert_eq!(self.start + self.len, next.start);
+            self.len += 1;
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgePathView<'a> {
+    pub commands: &'a [crate::PathCommand],
+    pub label: crate::EdgePathLabel,
+}
+impl EdgePathView<'_> {
+    pub fn to_owned(self) -> EdgePath {
+        EdgePath {
+            commands: self.commands.to_vec(),
+            label: self.label,
+        }
+    }
 
-#[derive(Debug, Clone, PartialEq)]
+    /// Analytic unit source-to-target tangent at the path's start endpoint without cloning.
+    #[must_use]
+    pub fn source_tangent(&self) -> Option<CanvasPoint> {
+        crate::routing::commands_source_tangent(self.commands)
+    }
+
+    /// Analytic unit source-to-target tangent at the path's end endpoint without cloning.
+    #[must_use]
+    pub fn target_tangent(&self) -> Option<CanvasPoint> {
+        crate::routing::commands_target_tangent(self.commands)
+    }
+
+    /// Conservative canvas-space bounding box of all command control points without cloning.
+    #[must_use]
+    pub fn conservative_bounds(&self) -> Option<crate::CanvasRect> {
+        crate::routing::commands_conservative_bounds(self.commands)
+    }
+}
+impl<'a> From<&'a EdgePath> for EdgePathView<'a> {
+    fn from(p: &'a EdgePath) -> Self {
+        Self {
+            commands: &p.commands,
+            label: p.label,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DynamicPath {
+    generation: u64,
+    commands: ArenaSpan,
+    query: ArenaSpan,
+    label: crate::EdgePathLabel,
+}
+impl DynamicPath {
+    pub(crate) fn resolve(
+        self,
+        generation: u64,
+        commands: &[crate::PathCommand],
+    ) -> Option<EdgePathView<'_>> {
+        if self.generation != generation {
+            return None;
+        }
+        Some(EdgePathView {
+            commands: self.commands.get(commands)?,
+            label: self.label,
+        })
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EdgePathRef {
+    Cached(EdgeId),
+    Structural(NodeId),
+    Dynamic(DynamicPath),
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct EdgePaintItem {
+    pub(crate) generation: u64,
     pub has_fork_trunk: bool,
     pub view_edge: crate::ViewEdgeId,
     pub source: NodeId,
@@ -239,7 +393,8 @@ pub struct EdgePaintItem {
     pub path: EdgePathRef,
     pub hover_progress: f32,
     pub emphasis_dim: f32,
-    pub crossing_gaps: Vec<EdgeCrossingGap>,
+    pub(crate) crossing_gaps: ArenaSpan,
+    pub(crate) paint: ArenaSpan,
 }
 
 impl EdgePaintItem {
@@ -271,6 +426,8 @@ pub struct ForkTrunkPaintItem {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SummaryBracketPaintItem {
+    pub hover_progress: f32,
+    pub emphasis_dim: f32,
     pub summary_node: NodeId,
     pub parent: NodeId,
     pub side: HandlePosition,
@@ -279,9 +436,17 @@ pub struct SummaryBracketPaintItem {
     pub selected: bool,
     pub hovered: bool,
     pub emphasis: NodeEmphasis,
-    pub path: EdgePath,
+    path: BracketPath,
 }
-
+#[derive(Debug, Clone, PartialEq)]
+enum BracketPath {
+    Owned(EdgePath),
+    Arena {
+        generation: u64,
+        commands: ArenaSpan,
+        label: crate::EdgePathLabel,
+    },
+}
 impl SummaryBracketPaintItem {
     #[must_use]
     pub const fn is_elevated(&self) -> bool {
@@ -295,10 +460,12 @@ impl SummaryBracketPaintItem {
 
     pub fn new(summary_node: NodeId, parent: NodeId, side: HandlePosition, path: EdgePath) -> Self {
         Self {
+            hover_progress: 0.,
+            emphasis_dim: 0.,
             summary_node,
             parent,
             side,
-            path,
+            path: BracketPath::Owned(path),
             branch_depth: 0,
             root_branch: None,
             selected: false,
@@ -309,15 +476,238 @@ impl SummaryBracketPaintItem {
 }
 
 /// Phase B. Build after flushing measurements and use with the same frame's view cache.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct EdgePaintPlan {
+    pub(super) scratch: super::edge_paint::EdgePaintScratch,
+    pub(crate) generation: u64,
+    pub(crate) dynamic_commands: std::sync::Arc<Vec<crate::PathCommand>>,
+    pub(super) dynamic_query_segments: Vec<crate::EdgePathSegment>,
+    pub(super) dynamic_paint_segments: Vec<crate::EdgePathSegment>,
+    pub(super) crossing_gaps: Vec<EdgeCrossingGap>,
+    pub(super) bracket_commands: Vec<crate::PathCommand>,
+
     pub summary_brackets: Vec<SummaryBracketPaintItem>,
     pub fork_trunks: Vec<ForkTrunkPaintItem>,
     pub resting_edges: Vec<EdgePaintItem>,
     pub elevated_edges: Vec<EdgePaintItem>,
 }
 
+// Generations guard lookups, but independent builds can have identical paint content.
+impl PartialEq for EdgePaintPlan {
+    fn eq(&self, other: &Self) -> bool {
+        let normalize_bracket = |item: &SummaryBracketPaintItem| {
+            let mut copy = item.clone();
+            if let BracketPath::Arena { generation, .. } = &mut copy.path {
+                *generation = 0;
+            }
+            copy
+        };
+        let normalize = |item: &EdgePaintItem| {
+            let mut copy = *item;
+            copy.generation = 0;
+            if let EdgePathRef::Dynamic(p) = &mut copy.path {
+                p.generation = 0
+            }
+            copy
+        };
+        self.resting_edges
+            .iter()
+            .map(normalize)
+            .eq(other.resting_edges.iter().map(normalize))
+            && self
+                .elevated_edges
+                .iter()
+                .map(normalize)
+                .eq(other.elevated_edges.iter().map(normalize))
+            && self.fork_trunks == other.fork_trunks
+            && self
+                .summary_brackets
+                .iter()
+                .map(normalize_bracket)
+                .eq(other.summary_brackets.iter().map(normalize_bracket))
+            && self.crossing_gaps == other.crossing_gaps
+            && self.dynamic_commands == other.dynamic_commands
+            && self.dynamic_query_segments == other.dynamic_query_segments
+            && self.dynamic_paint_segments == other.dynamic_paint_segments
+            && self.bracket_commands == other.bracket_commands
+    }
+}
+impl EdgePaintPlan {
+    pub fn bracket_path<'a>(
+        &'a self,
+        item: &'a SummaryBracketPaintItem,
+    ) -> Option<EdgePathView<'a>> {
+        match &item.path {
+            BracketPath::Owned(path) => Some(path.into()),
+            BracketPath::Arena {
+                generation,
+                commands,
+                label,
+            } if *generation == self.generation => Some(EdgePathView {
+                commands: commands.get(&self.bracket_commands)?,
+                label: *label,
+            }),
+            _ => None,
+        }
+    }
+    pub(crate) fn push_bracket(
+        &mut self,
+        summary_node: NodeId,
+        parent: NodeId,
+        side: HandlePosition,
+        path: &EdgePath,
+    ) -> &mut SummaryBracketPaintItem {
+        let path = BracketPath::Arena {
+            generation: self.generation,
+            commands: ArenaSpan::append(&mut self.bracket_commands, &path.commands),
+            label: path.label,
+        };
+        self.summary_brackets.push(SummaryBracketPaintItem {
+            summary_node,
+            parent,
+            side,
+            path,
+            hover_progress: 0.,
+            emphasis_dim: 0.,
+            branch_depth: 0,
+            root_branch: None,
+            selected: false,
+            hovered: false,
+            emphasis: NodeEmphasis::Normal,
+        });
+        self.summary_brackets.last_mut().unwrap()
+    }
+    pub(crate) fn arena_capacity(&self) -> usize {
+        self.dynamic_commands.capacity()
+            + self.dynamic_paint_segments.capacity()
+            + self.dynamic_query_segments.capacity()
+            + self.crossing_gaps.capacity()
+            + self.bracket_commands.capacity()
+            + self.resting_edges.capacity()
+            + self.elevated_edges.capacity()
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn path<'a>(
+        &'a self,
+        item: &EdgePaintItem,
+        view: &'a CanvasView,
+    ) -> Option<EdgePathView<'a>> {
+        if item.generation != self.generation {
+            return None;
+        }
+        match item.path {
+            EdgePathRef::Cached(e) => Some((&view.edge_route(e)?.path).into()),
+            EdgePathRef::Structural(n) => Some((&view.structural_route(n)?.path).into()),
+            EdgePathRef::Dynamic(p) => p.resolve(self.generation, &self.dynamic_commands),
+        }
+    }
+    pub fn paint_commands<'a>(
+        &'a self,
+        item: &EdgePaintItem,
+        view: &'a CanvasView,
+    ) -> Option<&'a [crate::PathCommand]> {
+        Some(self.path(item, view)?.commands)
+    }
+    pub fn query_segments<'a>(
+        &'a self,
+        item: &EdgePaintItem,
+        view: &'a CanvasView,
+    ) -> Option<&'a [crate::EdgePathSegment]> {
+        if item.generation != self.generation {
+            return None;
+        }
+        match item.path {
+            EdgePathRef::Cached(e) => Some(&view.edge_route(e)?.flattened.segments),
+            EdgePathRef::Structural(n) => Some(&view.structural_route(n)?.flattened.segments),
+            EdgePathRef::Dynamic(p) if p.generation == self.generation => {
+                p.query.get(&self.dynamic_query_segments)
+            }
+            _ => None,
+        }
+    }
+    /// Screen-precision segments in canvas coordinates, including decorative underlines.
+    pub fn paint_segments<'a>(
+        &'a self,
+        item: &EdgePaintItem,
+        _view: &CanvasView,
+    ) -> Option<&'a [crate::EdgePathSegment]> {
+        self.paint_span(item)
+    }
+    pub(crate) fn paint_span(&self, item: &EdgePaintItem) -> Option<&[crate::EdgePathSegment]> {
+        if item.generation != self.generation {
+            return None;
+        }
+        item.paint.get(&self.dynamic_paint_segments)
+    }
+    pub fn crossing_gaps(&self, item: &EdgePaintItem) -> &[EdgeCrossingGap] {
+        if item.generation != self.generation {
+            return &[];
+        }
+        item.crossing_gaps
+            .get(&self.crossing_gaps)
+            .unwrap_or_default()
+    }
+    pub(crate) fn dynamic(
+        &mut self,
+        path: &EdgePath,
+        query: &[crate::EdgePathSegment],
+    ) -> EdgePathRef {
+        let commands =
+            std::sync::Arc::get_mut(&mut self.dynamic_commands).expect("exclusive command buffer");
+        EdgePathRef::Dynamic(DynamicPath {
+            generation: self.generation,
+            label: path.label,
+            commands: ArenaSpan::append(commands, &path.commands),
+            query: ArenaSpan::append(&mut self.dynamic_query_segments, query),
+        })
+    }
+    pub(crate) fn detach(&mut self, view: &CanvasView) {
+        for i in 0..self.resting_edges.len() + self.elevated_edges.len() {
+            let item = if i < self.resting_edges.len() {
+                self.resting_edges[i]
+            } else {
+                self.elevated_edges[i - self.resting_edges.len()]
+            };
+            let path = match item.path {
+                EdgePathRef::Cached(e) => view
+                    .edge_route(e)
+                    .map(|r| self.dynamic(&r.path, &r.flattened.segments)),
+                EdgePathRef::Structural(n) => view
+                    .structural_route(n)
+                    .map(|r| self.dynamic(&r.path, &r.flattened.segments)),
+                _ => None,
+            };
+            if let Some(path) = path {
+                if i < self.resting_edges.len() {
+                    self.resting_edges[i].path = path
+                } else {
+                    self.elevated_edges[i - self.resting_edges.len()].path = path
+                }
+            }
+        }
+    }
+    pub fn clear(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.generation = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.dynamic_query_segments.clear();
+        self.dynamic_paint_segments.clear();
+        self.crossing_gaps.clear();
+        self.bracket_commands.clear();
+        if let Some(c) = std::sync::Arc::get_mut(&mut self.dynamic_commands) {
+            c.clear()
+        } else {
+            self.dynamic_commands = Default::default()
+        }
+        self.summary_brackets.clear();
+        self.resting_edges.clear();
+        self.elevated_edges.clear();
+        self.fork_trunks.clear();
+    }
+}
 /// Why a previously painted item is leaving the live scene.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -344,6 +734,21 @@ pub struct ExitingNodeItem {
     pub root_branch: Option<NodeId>,
 }
 
+impl ExitingNodeItem {
+    pub fn scaled_screen_rect(&self) -> ViewRect {
+        let s = ViewSize::new(
+            self.screen_size.width * self.scale,
+            self.screen_size.height * self.scale,
+        );
+        ViewRect::new(
+            ViewPoint::new(
+                self.screen_top_left.x + (self.screen_size.width - s.width) * 0.5,
+                self.screen_top_left.y + (self.screen_size.height - s.height) * 0.5,
+            ),
+            s,
+        )
+    }
+}
 /// An owned canvas-space path that never participates in hit testing.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -351,7 +756,7 @@ pub struct ExitingEdgeItem {
     pub view_edge: crate::ViewEdgeId,
     pub reason: ExitGhostReason,
     pub kind: EdgeKind,
-    pub path: EdgePath,
+    pub path: std::sync::Arc<EdgePath>,
     pub opacity: f32,
     pub branch_depth: u16,
     pub root_branch: Option<NodeId>,

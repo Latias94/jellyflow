@@ -21,8 +21,7 @@ use jellyflow::{
     LayoutPositionSource, LayoutSnapshot, NodeId, NodeLayoutItem, NodeLod, NodeMeasurement,
     OverlayId, PortMeasurement, RevealOptions, RevealOutcome, RevealPlan, RevealRestore,
     RevealTarget, ToolMode, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportBookmark,
-    ViewportMetrics, ViewportSettleAction, ViewportSettled, ViewportTransform, ViewportTransition,
-    WireDrop, resolve_minimap_panel_rect,
+    ViewportMetrics, ViewportSettled, ViewportTransform, ViewportTransition, WireDrop,
 };
 use rustc_hash::FxHashMap;
 
@@ -200,6 +199,9 @@ impl FlowCanvasResponse {
     }
 }
 
+/// Override individual shortcuts before looking up the pane keymap.
+pub type KeyResolver = dyn Fn(jellyflow::KeySample) -> jellyflow::KeyBindingOverride;
+
 /// Persistent state for one egui Jellyflow canvas.
 pub struct FlowCanvasState {
     pub engine: CanvasEngine,
@@ -207,8 +209,11 @@ pub struct FlowCanvasState {
     /// System preference, combined with the independent host motion setting.
     pub reduce_motion: bool,
     input: NativeInput,
+    frame_buffers: Option<Box<FrameBuffers>>,
+    minimap_scene: jellyflow::MiniMapScene,
     id_salt: Option<Id>,
     formatter: std::rc::Rc<dyn jellyflow::CanvasA11yFormatter>,
+    key_resolver: Option<std::rc::Rc<KeyResolver>>,
     pending_receipts: Vec<(DocumentKey, jellyflow::ChangeReceipt)>,
     pending_motion_events: Vec<(Option<DocumentKey>, CanvasEvent)>,
     last_rendered: Option<RenderedFrame>,
@@ -216,19 +221,17 @@ pub struct FlowCanvasState {
     canvas_id: Option<Id>,
     visible_node_ids: Vec<NodeId>,
     repaint_target: Option<RepaintTarget>,
+    queued_redraw: bool,
     hovered_part: Option<CanvasPart>,
     minimap_bounds: Option<ViewRect>,
-    edge_action: Option<(EdgeId, Rect)>,
     // Preserve the exact Duration supplied to the public const getter.
     settle_delay: Duration,
     viewport_settle_deadline: Option<(u64, f64)>,
-    queued_settle: Option<(Option<DocumentKey>, ViewportSettled)>,
     debug_overlay: jellyflow::DebugOverlayOptions,
 }
 
 #[derive(Clone, Copy)]
 struct RenderedFrame {
-    animated: bool,
     frame_nr: u64,
     pass_nr: u64,
     viewport_id: egui::ViewportId,
@@ -237,6 +240,21 @@ struct RenderedFrame {
     scene_rev: u64,
 }
 
+#[derive(Default)]
+struct FrameBuffers {
+    mount: jellyflow::MountPlan,
+    frame: FramePlan,
+    measurements: Vec<NodeMeasurement>,
+    hits: RefCell<jellyflow::FrameHits>,
+    labels: jellyflow::paint::EdgeLabelPass,
+    label_scratch: jellyflow::paint::EdgeLabelPassScratch,
+    edges: paint::EdgeBatch,
+    interaction: jellyflow::paint::InteractionOverlayScene,
+    drop_preview: jellyflow::paint::DropPreviewScene,
+    crossings: Vec<f32>,
+    indicator_items: Vec<jellyflow::OffscreenIndicatorItem>,
+    indicator_obstacles: Vec<ViewRect>,
+}
 struct RepaintTarget {
     ctx: egui::Context,
     viewport: egui::ViewportId,
@@ -256,8 +274,11 @@ impl FlowCanvasState {
             appearance: CanvasAppearance::default(),
             reduce_motion: false,
             input: NativeInput::default(),
+            frame_buffers: Default::default(),
+            minimap_scene: Default::default(),
             id_salt: None,
             formatter: std::rc::Rc::new(jellyflow::DefaultCanvasA11yFormatter),
+            key_resolver: None,
             pending_receipts: Vec::new(),
             pending_motion_events: Vec::new(),
             last_rendered: None,
@@ -265,13 +286,12 @@ impl FlowCanvasState {
             canvas_id: None,
             visible_node_ids: Vec::new(),
             repaint_target: None,
+            queued_redraw: false,
             hovered_part: None,
             minimap_bounds: None,
-            edge_action: None,
             settle_delay: Duration::from_millis(
                 (DEFAULT_VIEWPORT_SETTLE_DELAY_SECS * 1000.).round() as u64,
             ),
-            queued_settle: None,
             debug_overlay: jellyflow::DebugOverlayOptions::Off,
             viewport_settle_deadline: None,
         }
@@ -295,6 +315,7 @@ impl FlowCanvasState {
                 let effects = state.engine.set_profile(profile);
                 state.queue_effects(effects);
                 state.input.reset_after_gesture_cancel();
+                state.sync_scene_settings_if_known();
             });
         }
     }
@@ -364,6 +385,16 @@ impl FlowCanvasState {
     #[must_use]
     pub fn with_shader_graph_preset(self) -> Self {
         self.with_profile(CanvasProfile::shader_graph())
+    }
+
+    #[must_use]
+    pub fn with_projected_mindmap_preset(self) -> Self {
+        self.with_profile(CanvasProfile::projected_mindmap())
+    }
+
+    #[must_use]
+    pub fn with_projected_outline_preset(self) -> Self {
+        self.with_profile(CanvasProfile::projected_outline())
     }
 
     /// `true` while a layout transition animation is in flight.
@@ -545,9 +576,10 @@ impl FlowCanvasState {
         receipt: &jellyflow::ChangeReceipt,
     ) -> jellyflow::CanvasEffects {
         self.sync_reduce_motion();
-        let was_visual = self.engine.needs_visual_frame();
+        let was_visual = self.engine.wake_demand().needs_visual_frame();
+        let was_minimap_dragging = self.engine.is_minimap_dragging();
         let effects = self.engine.sync_remote_receipt(source, receipt);
-        self.remote_effects(was_visual, effects)
+        self.remote_effects(was_visual, was_minimap_dragging, effects)
     }
 
     /// Reconcile a remote change, animating moves outside the active gesture.
@@ -557,20 +589,27 @@ impl FlowCanvasState {
         receipt: &jellyflow::ChangeReceipt,
     ) -> jellyflow::CanvasEffects {
         self.sync_reduce_motion();
-        let was_visual = self.engine.needs_visual_frame();
+        let was_visual = self.engine.wake_demand().needs_visual_frame();
+        let was_minimap_dragging = self.engine.is_minimap_dragging();
         let effects = self.engine.sync_remote_receipt_animated(source, receipt);
-        self.remote_effects(was_visual, effects)
+        self.remote_effects(was_visual, was_minimap_dragging, effects)
     }
 
     fn remote_effects(
         &mut self,
         was_visual: bool,
-        effects: jellyflow::CanvasEffects,
+        was_minimap_dragging: bool,
+        mut effects: jellyflow::CanvasEffects,
     ) -> jellyflow::CanvasEffects {
+        let minimap_drag_ended = was_minimap_dragging && !self.engine.is_minimap_dragging();
+        if minimap_drag_ended && self.sync_scene_settings_if_known() {
+            effects.redraw = true;
+        }
         if effects.capture == jellyflow::PointerCaptureEffect::Release {
             self.input.reset_after_gesture_cancel();
         }
-        self.wake_for_motion(was_visual, effects.redraw || effects.needs_visual_frame);
+        let redraw = std::mem::take(&mut self.queued_redraw) || effects.redraw;
+        self.wake_for_motion(was_visual, redraw || !self.wake_demand().is_idle());
         effects
     }
 
@@ -601,7 +640,7 @@ impl FlowCanvasState {
                 .engine
                 .set_viewport_settle_delay_secs(state.settle_delay.as_secs_f32());
             state.viewport_settle_deadline = None;
-            state.queued_settle = None;
+            state.sync_scene_settings_if_known();
         });
     }
 
@@ -620,8 +659,8 @@ impl FlowCanvasState {
     }
 
     fn drain_engine_events(&mut self) {
-        let events = self.engine.drain_pending_events();
-        self.queue_events(events);
+        let effects = self.engine.take_pending_effects();
+        self.queue_effects(effects);
     }
 
     /// Precise part under the pointer at the end of the last frame.
@@ -701,7 +740,7 @@ impl FlowCanvasState {
     }
 
     fn wake_for_motion(&mut self, was_visual: bool, redraw: bool) {
-        let started = !was_visual && self.engine.needs_visual_frame();
+        let started = !was_visual && self.engine.wake_demand().needs_visual_frame();
         if started && self.engine.captured_button().is_none() {
             self.input.clear_timebase();
         }
@@ -759,8 +798,8 @@ impl FlowCanvasState {
     }
 
     /// Reserves canvas-local HUD rectangles for host input.
-    pub fn set_occluders(&mut self, rects: Vec<ViewRect>) {
-        self.mutate_engine(|state| state.engine.set_occluders(rects));
+    pub fn set_occluders(&mut self, rects: &[ViewRect]) -> bool {
+        self.mutate_engine(|state| state.engine.set_occluders(rects))
     }
 
     pub fn occluders(&self) -> &[ViewRect] {
@@ -1007,9 +1046,9 @@ impl FlowCanvasState {
         callbacks: &mut impl CanvasCallbacks<'a, T>,
     ) -> FlowCanvasResponse {
         self.drain_engine_events();
+        self.queued_redraw = false;
         let (callbacks, minimap_overlay) = callbacks.parts();
-        let mut response = self.show_frame(ui, id, target, callbacks, minimap_overlay);
-        response.events.extend(self.engine.drain_pending_events());
+        let response = self.show_frame(ui, id, target, callbacks, minimap_overlay);
         self.repaint_target = Some(RepaintTarget {
             ctx: ui.ctx().clone(),
             viewport: ui.ctx().viewport_id(),

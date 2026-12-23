@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 
 use rustc_hash::FxHashSet;
 
@@ -37,7 +37,7 @@ impl CanvasController {
         else {
             self.mode = InteractionMode::Idle;
             return CanvasEffects {
-                cursor: self.cursor_hint(),
+                cursor: Some(self.cursor_hint()),
                 redraw: was_active,
                 ..CanvasEffects::default()
             };
@@ -98,7 +98,7 @@ impl CanvasController {
 
         CanvasEffects {
             events,
-            cursor: self.cursor_hint(),
+            cursor: Some(self.cursor_hint()),
             redraw: needs_redraw,
             ..CanvasEffects::default()
         }
@@ -360,26 +360,26 @@ pub(super) fn detached_containers<S: GraphSource + ?Sized>(
     primary_nodes: &[NodeId],
     moved_nodes: &FxHashSet<NodeId>,
     delta: CanvasPoint,
-) -> BTreeMap<NodeId, Option<NodeId>> {
-    primary_nodes
-        .iter()
-        .filter(|id| moved_nodes.contains(id))
-        .filter_map(|&id| {
-            let node = source.node(id)?;
-            let container = node.container?;
-            if node.extent == NodeExtent::Container || moved_nodes.contains(&container) {
-                return None;
-            }
-            let frame = view.node_rect(source, container)?;
-            let final_rect = view.node_rect(source, id)?.translated(delta)?;
-            let center = final_rect.center()?;
-            let inside = view.container_hull(container).map_or_else(
-                || frame.contains_point(center),
-                |hull| hull.contains_point(center),
-            );
-            (frame.is_positive_finite() && !inside).then_some((id, None))
-        })
-        .collect()
+    out: &mut crate::FxHashMap<NodeId, Option<NodeId>>,
+) {
+    out.clear();
+    out.extend(
+        primary_nodes
+            .iter()
+            .filter(|id| moved_nodes.contains(id))
+            .filter_map(|&id| {
+                let node = source.node(id)?;
+                let container = node.container?;
+                if node.extent == NodeExtent::Container || moved_nodes.contains(&container) {
+                    return None;
+                }
+                let frame = view.node_rect(source, container)?;
+                let final_rect = view.node_rect(source, id)?.translated(delta)?;
+                let center = final_rect.center()?;
+                let inside = view.container_hit_contains(container, frame, None, center, 0.0);
+                (frame.is_positive_finite() && !inside).then_some((id, None))
+            }),
+    );
 }
 
 pub(super) fn assigned_containers<S: GraphSource + ?Sized>(
@@ -387,24 +387,27 @@ pub(super) fn assigned_containers<S: GraphSource + ?Sized>(
     primary_nodes: &[NodeId],
     moving_nodes: &FxHashSet<NodeId>,
     container: Option<NodeId>,
-) -> BTreeMap<NodeId, Option<NodeId>> {
+    out: &mut crate::FxHashMap<NodeId, Option<NodeId>>,
+) {
+    out.clear();
     let Some(container) = container else {
-        return BTreeMap::new();
+        return;
     };
-    primary_nodes
-        .iter()
-        .copied()
-        .filter(|id| moving_nodes.contains(id))
-        .filter_map(|id| {
-            let node = source.node(id)?;
-            // Keep selected/carried children owned by a frame moving with them.
-            (node.container != Some(container)
-                && node
-                    .container
-                    .is_none_or(|owner| !moving_nodes.contains(&owner)))
-            .then_some((id, Some(container)))
-        })
-        .collect()
+    out.extend(
+        primary_nodes
+            .iter()
+            .copied()
+            .filter(|id| moving_nodes.contains(id))
+            .filter_map(|id| {
+                let node = source.node(id)?;
+                // Keep selected/carried children owned by a frame moving with them.
+                (node.container != Some(container)
+                    && node
+                        .container
+                        .is_none_or(|owner| !moving_nodes.contains(&owner)))
+                .then_some((id, Some(container)))
+            }),
+    );
 }
 
 pub(super) fn branch_drop_changes<S: GraphSource + ?Sized>(

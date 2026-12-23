@@ -23,7 +23,7 @@ impl CanvasView {
         let spatial_key = source.revisions().map(|r| r.spatial_key());
         if spatial_key.is_some() && self.last_sync == Some((document, spatial_key)) {
             self.last_sync_kind = super::SyncKind::Noop;
-            if !self.derived_routes.is_empty() {
+            if self.has_any_derived_routes() {
                 self.index_dirty_edges();
             }
             return;
@@ -54,6 +54,54 @@ impl CanvasView {
                 seed.sizing = old.sizing;
             }
         }
+    }
+
+    /// Copy view-local layout overrides, projected container frames, and container hulls
+    /// into a freshly synced projection view without duplicating route caches.
+    pub(crate) fn copy_projection_overrides<S: GraphSource + ?Sized>(
+        &mut self,
+        _source: &S,
+        previous: &Self,
+    ) {
+        self.replace_all_resting(previous.view_layout_overrides.clone());
+        self.manual_container_rect_overrides = previous
+            .manual_container_rect_overrides
+            .iter()
+            .filter(|(id, rect)| {
+                self.nodes.get(id).is_some_and(|n| n.is_container) && rect.is_positive_finite()
+            })
+            .map(|(&id, &rect)| (id, rect))
+            .collect();
+        self.projected_scopes = previous
+            .projected_scopes
+            .iter()
+            .filter_map(|(&root, scope)| {
+                if !self.nodes.contains_key(&root) {
+                    return None;
+                }
+                let container_rects: FxHashMap<_, _> = scope
+                    .container_rects
+                    .iter()
+                    .filter(|(id, rect)| {
+                        self.nodes.get(id).is_some_and(|n| n.is_container)
+                            && rect.is_positive_finite()
+                    })
+                    .map(|(&id, &rect)| (id, rect))
+                    .collect();
+                (!container_rects.is_empty()).then_some((
+                    root,
+                    super::overrides::ProjectedScope {
+                        container_rects,
+                        derived_routes: FxHashMap::default(),
+                    },
+                ))
+            })
+            .collect();
+        self.recompute_effective_container_rects();
+        for (&id, &options) in &previous.hulls.options {
+            self.set_container_hull(id, Some(options));
+        }
+        self.recompute_projected_hulls_from_scopes();
     }
 
     /// True only for a known, synchronized document and spatial revision pair.
@@ -107,14 +155,20 @@ impl CanvasView {
                     && old.origin == normalized_origin(node.origin)
                     && old.pos == self.resting_override(node.id).unwrap_or(node.pos)
                     && old.expanded_rect
-                        == super::geometry::rect_at(
-                            old.pos,
-                            old.origin,
-                            node.sizing.resolve(
-                                old.resolved_measurement(self.default_node_size),
-                                self.default_node_size,
-                            ),
-                        )
+                        == self
+                            .container_rect_overrides
+                            .get(&node.id)
+                            .copied()
+                            .unwrap_or_else(|| {
+                                super::geometry::rect_at(
+                                    old.pos,
+                                    old.origin,
+                                    node.sizing.resolve(
+                                        old.resolved_measurement(self.default_node_size),
+                                        self.default_node_size,
+                                    ),
+                                )
+                            })
             });
         });
         if !current
@@ -285,6 +339,14 @@ impl CanvasView {
                 .view_layout_overrides
                 .keys()
                 .chain(self.resting_roots.keys())
+                .chain(self.manual_container_rect_overrides.keys())
+                .chain(self.container_rect_overrides.keys())
+                .chain(self.projected_scopes.keys())
+                .chain(
+                    self.projected_scopes
+                        .values()
+                        .flat_map(|s| s.container_rects.keys()),
+                )
                 .filter(|id| !live_nodes.contains(id))
                 .copied()
                 .collect();
@@ -293,12 +355,17 @@ impl CanvasView {
                 .hulls
                 .options
                 .keys()
+                .chain(self.hulls.projected_options.keys())
                 .filter(|id| !self.nodes.get(id).is_some_and(|n| n.is_container))
                 .copied()
                 .collect();
             for id in stale_hulls {
                 self.hulls.remove(id);
             }
+            for (id, _, _) in self.recompute_effective_container_rects() {
+                moved_or_changed_nodes.insert(id);
+            }
+            self.refresh_projected_hull_visibility();
         }
         self.fold_overrides.retain(|id, _| live_nodes.contains(id));
         self.container_fold_overrides
@@ -315,6 +382,9 @@ impl CanvasView {
         if hierarchy_dirty {
             self.rebuild_hierarchy_and_visibility(&mut moved_or_changed_nodes);
             bounds_dirty = true;
+            if cold && !self.projected_scopes.is_empty() {
+                self.recompute_projected_hulls_from_scopes();
+            }
         }
         if bounds_dirty {
             self.cached_content_bounds = None;
@@ -391,6 +461,29 @@ impl CanvasView {
         for id in dead_edges {
             self.remove_synced_edge(id, &mut pair_members_changed);
         }
+        if cold && self.has_any_derived_routes() {
+            let stale_edges: Vec<_> = self
+                .derived_routes
+                .keys()
+                .chain(self.external_derived_routes.keys())
+                .chain(
+                    self.projected_scopes
+                        .values()
+                        .flat_map(|s| s.derived_routes.keys()),
+                )
+                .filter(|id| !live_edges.contains(id))
+                .copied()
+                .collect();
+            for id in stale_edges {
+                self.derived_routes.remove(&id);
+                self.external_derived_routes.remove(&id);
+                for scope in self.projected_scopes.values_mut() {
+                    scope.derived_routes.remove(&id);
+                }
+            }
+            self.projected_scopes
+                .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
+        }
 
         // Parallel siblings need fresh offsets whenever group cardinality changes.
         scene_dirty |= self.prune_stale_derived_routes();
@@ -412,9 +505,14 @@ impl CanvasView {
 
     fn insert_synced_node(&mut self, node: &NodeFacts<'_>) {
         let expected_size = node.sizing.resolve(None, self.default_node_size);
-        let pos = self.resting_override(node.id).unwrap_or(node.pos);
-        let expanded_rect =
-            super::geometry::rect_at(pos, normalized_origin(node.origin), expected_size);
+        let pos = self.synced_position(node);
+        let expanded_rect = self
+            .container_rect_overrides
+            .get(&node.id)
+            .copied()
+            .unwrap_or_else(|| {
+                super::geometry::rect_at(pos, normalized_origin(node.origin), expected_size)
+            });
         let rect = if self
             .container_fold_override(node.id)
             .unwrap_or(node.container_collapsed)
@@ -458,8 +556,26 @@ impl CanvasView {
         );
     }
 
+    // Cold profile resets preserve overrides before the node cache is populated.
+    fn synced_position(&mut self, node: &NodeFacts<'_>) -> crate::CanvasPoint {
+        if !node.is_container {
+            self.manual_container_rect_overrides.remove(&node.id);
+            self.container_rect_overrides.remove(&node.id);
+            let mut pruned = false;
+            for scope in self.projected_scopes.values_mut() {
+                pruned |= scope.container_rects.remove(&node.id).is_some();
+            }
+            if pruned {
+                self.projected_scopes
+                    .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
+            }
+        }
+        self.resting_override_at(node.id, normalized_origin(node.origin))
+            .unwrap_or(node.pos)
+    }
+
     fn update_synced_node(&mut self, node: &NodeFacts<'_>) -> bool {
-        let pos = self.resting_override(node.id).unwrap_or(node.pos);
+        let pos = self.synced_position(node);
         let folded = self
             .container_fold_override(node.id)
             .unwrap_or(node.container_collapsed);
@@ -490,6 +606,9 @@ impl CanvasView {
                 normalized_origin(node.origin),
                 node.sizing.resolve(None, self.default_node_size),
             );
+        }
+        if let Some(&projected) = self.container_rect_overrides.get(&node.id) {
+            rect = projected;
         }
         let prev_rect = existing.rect;
         let layout_changed = existing.sizing != node.sizing
@@ -775,14 +894,24 @@ impl CanvasView {
             self.dirty_edges
                 .extend(self.node_route_edges.get(id).into_iter().flatten().copied());
         }
-        if !self.derived_routes.is_empty() {
+        if self.has_any_derived_routes() {
+            let derived = &self.derived_routes;
+            let external = &self.external_derived_routes;
+            let scopes = &self.projected_scopes;
+            let node_edges = &self.node_document_edges;
             self.dirty_edges.extend(geometry.iter().flat_map(|id| {
-                self.node_document_edges
+                node_edges
                     .get(id)
                     .into_iter()
                     .flatten()
                     .copied()
-                    .filter(|edge| self.derived_routes.contains_key(edge))
+                    .filter(|edge| {
+                        derived.contains_key(edge)
+                            || external.contains_key(edge)
+                            || scopes
+                                .values()
+                                .any(|scope| scope.derived_routes.contains_key(edge))
+                    })
             }));
         }
         self.refresh_hulls(geometry.iter().chain(&changed).copied());
@@ -981,6 +1110,9 @@ impl CanvasView {
         self.nodes.clear();
         self.resting_roots.clear();
         self.view_layout_overrides.clear();
+        self.manual_container_rect_overrides.clear();
+        self.container_rect_overrides.clear();
+        self.projected_scopes.clear();
         self.drag_preview_overrides.clear();
         self.structural_routes.clear();
         self.structural_index.clear();
@@ -1010,6 +1142,7 @@ impl CanvasView {
         self.node_ports.clear();
         self.port_geometry.clear();
         self.routes.clear();
+        self.external_derived_routes.clear();
         self.derived_routes.clear();
         self.edge_fingerprints.clear();
         self.fan_out.reset();

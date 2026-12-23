@@ -19,10 +19,23 @@ impl CanvasView {
 
     #[must_use]
     pub fn visible_descendant_count(&self, node: NodeId) -> usize {
-        self.descendants(node)
-            .into_iter()
-            .filter(|&id| self.is_node_effectively_visible(id))
-            .count()
+        self.node_query.with(|scratch| {
+            scratch.reset();
+            scratch.push_unique(node);
+            let mut n = 0;
+            let mut i = 0;
+            while i < scratch.keys.len() {
+                let parent = scratch.keys[i];
+                i += 1;
+                if parent != node && self.is_node_effectively_visible(parent) {
+                    n += 1
+                }
+                for &id in self.hierarchy_children(parent) {
+                    scratch.push_unique(id)
+                }
+            }
+            n
+        })
     }
 
     #[must_use]

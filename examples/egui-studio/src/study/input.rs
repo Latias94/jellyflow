@@ -236,8 +236,7 @@ impl StudyScene {
                         CanvasInput::Key(sample),
                         context,
                     );
-                    batch.changed |=
-                        matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
+                    batch.changed |= effects.committed_receipts().next().is_some();
                     for event in effects.events {
                         if self.topics
                             && let CanvasEvent::NodeFoldToggled {

@@ -117,7 +117,12 @@ fn five_thousand_nodes_combine_typing_subtree_drag_minimap_and_animation() {
     );
 
     let before = engine.capture_layout_snapshot(&store);
-    let receipt = applied(release(&mut engine, &mut store, gap).apply_outcome.unwrap());
+    let receipt = applied(
+        release(&mut engine, &mut store, gap)
+            .last_apply_outcome()
+            .cloned()
+            .unwrap(),
+    );
     assert!(
         (1..=ROWS)
             .map(NodeId::from_u64)
@@ -159,6 +164,12 @@ fn five_thousand_nodes_combine_typing_subtree_drag_minimap_and_animation() {
 
 #[test]
 fn seeded_gestures_and_graph_deltas_keep_engine_and_store_consistent() {
+    fn gesture_events(effects: &jellyflow::CanvasEffects) -> &[CanvasEvent] {
+        match effects.events.as_slice() {
+            [events @ .., CanvasEvent::ViewportSettled(_)] => events,
+            events => events,
+        }
+    }
     #[derive(Clone, Copy)]
     enum Step {
         Tool(ToolMode),
@@ -237,7 +248,7 @@ fn seeded_gestures_and_graph_deltas_keep_engine_and_store_consistent() {
                                 CanvasInput::PointerUp(wrong),
                                 input_context(),
                             );
-                            assert!(wrong_button.apply_outcome.is_none());
+                            assert!(wrong_button.last_apply_outcome().cloned().is_none());
                             assert_eq!(engine.captured_button(), Some(PointerButton::Left));
                             let escape = key(
                                 &mut engine,
@@ -247,9 +258,10 @@ fn seeded_gestures_and_graph_deltas_keep_engine_and_store_consistent() {
                             );
                             assert_eq!(escape.capture, PointerCaptureEffect::Release);
                             assert!(
-                                escape.apply_outcome.is_none()
+                                escape.last_apply_outcome().cloned().is_none()
                                     && release(&mut engine, &mut store, shifted)
-                                        .apply_outcome
+                                        .last_apply_outcome()
+                                        .cloned()
                                         .is_none()
                             );
                         }
@@ -259,7 +271,8 @@ fn seeded_gestures_and_graph_deltas_keep_engine_and_store_consistent() {
                             drag_move(&mut engine, &mut store, end);
                             assert!(
                                 release(&mut engine, &mut store, end)
-                                    .apply_outcome
+                                    .last_apply_outcome()
+                                    .cloned()
                                     .is_none()
                             );
                             assert_ne!(engine.viewport(), viewport);
@@ -297,7 +310,10 @@ fn seeded_gestures_and_graph_deltas_keep_engine_and_store_consistent() {
                                 assert_eq!(engine.port_compatibility(&store, output), None);
                             }
                             let receipt = applied(
-                                release(&mut engine, &mut store, to).apply_outcome.unwrap(),
+                                release(&mut engine, &mut store, to)
+                                    .last_apply_outcome()
+                                    .cloned()
+                                    .unwrap(),
                             );
                             let [edge] = receipt.delta.added_edges.as_slice() else {
                                 panic!("expected one added wire");
@@ -316,10 +332,10 @@ fn seeded_gestures_and_graph_deltas_keep_engine_and_store_consistent() {
                             drag_move(&mut engine, &mut store, empty);
                             let dropped = release(&mut engine, &mut store, empty);
                             assert!(
-                                matches!(dropped.events.as_slice(), [CanvasEvent::WireDropped(wire)]
+                                matches!(gesture_events(&dropped), [CanvasEvent::WireDropped(wire)]
                                 if wire.from.node == a && wire.from.anchor.port_id() == use_ports.then_some(output))
                             );
-                            assert!(dropped.apply_outcome.is_none());
+                            assert!(dropped.last_apply_outcome().cloned().is_none());
                         }
                         ToolMode::Lasso => {
                             let corner = ViewPoint::new(start.x - 55.0, start.y - 35.0);
@@ -336,7 +352,8 @@ fn seeded_gestures_and_graph_deltas_keep_engine_and_store_consistent() {
                             assert!(engine.presentation(&store).lasso_polygon.len() >= 4);
                             assert!(
                                 release(&mut engine, &mut store, corner)
-                                    .apply_outcome
+                                    .last_apply_outcome()
+                                    .cloned()
                                     .is_none()
                             );
                             assert!(engine.view().selection().nodes.contains(&a));
@@ -352,7 +369,8 @@ fn seeded_gestures_and_graph_deltas_keep_engine_and_store_consistent() {
                             assert_eq!(ignored.capture, PointerCaptureEffect::NoChange);
                             assert!(
                                 release(&mut engine, &mut store, shifted)
-                                    .apply_outcome
+                                    .last_apply_outcome()
+                                    .cloned()
                                     .is_none()
                             );
                             assert_eq!(engine.view().save_state(), before);
@@ -385,7 +403,7 @@ fn seeded_gestures_and_graph_deltas_keep_engine_and_store_consistent() {
                             &mut store,
                             drop,
                             input_context(),
-                            |source, request| {
+                            |source, _, request| {
                                 assert_eq!(
                                     request.preview.intent,
                                     DropIntent::MergeInto { target: a }
@@ -408,11 +426,15 @@ fn seeded_gestures_and_graph_deltas_keep_engine_and_store_consistent() {
                             },
                         );
                         assert!(
-                            matches!(result.events.as_slice(), [CanvasEvent::DropRequested { .. }, CanvasEvent::DropCommitted { preview, drag_roots, dragging_nodes, external_payload_id: Some(id) }]
-                            if preview.intent == (DropIntent::MergeInto { target: a }) && drag_roots.is_empty() && dragging_nodes.is_empty() && id == &payload)
+                            matches!(gesture_events(&result), [CanvasEvent::DropRequested { .. }, CanvasEvent::DropCommitted { preview, drag_roots, dragging_nodes, external_payload_id: Some(id) }]
+                            if preview.intent == (DropIntent::MergeInto { target: a }) && drag_roots.is_empty() && dragging_nodes.is_empty() && id == &payload),
+                            "{:?}",
+                            result.events
                         );
                         assert_eq!(
-                            applied(result.apply_outcome.unwrap()).delta.dirty_nodes,
+                            applied(result.last_apply_outcome().cloned().unwrap())
+                                .delta
+                                .dirty_nodes,
                             [a]
                         );
                         assert_eq!(store.node(a).unwrap().muted, !muted);
@@ -426,7 +448,10 @@ fn seeded_gestures_and_graph_deltas_keep_engine_and_store_consistent() {
                             input_context(),
                         );
                         let result = engine.dispatch(&mut store, drop, input_context());
-                        assert!(result.events.is_empty() && result.apply_outcome.is_none());
+                        assert!(
+                            gesture_events(&result).is_empty()
+                                && result.last_apply_outcome().is_none()
+                        );
                     }
                 }
                 Step::ResizeEscape => {
@@ -449,9 +474,10 @@ fn seeded_gestures_and_graph_deltas_keep_engine_and_store_consistent() {
                     );
                     assert_eq!(cancel.capture, PointerCaptureEffect::Release);
                     assert!(
-                        cancel.apply_outcome.is_none()
+                        cancel.last_apply_outcome().cloned().is_none()
                             && release(&mut engine, &mut store, end)
-                                .apply_outcome
+                                .last_apply_outcome()
+                                .cloned()
                                 .is_none()
                     );
                     assert_eq!(engine.view().node_rect(&store, a), Some(rect));
@@ -473,10 +499,13 @@ fn seeded_gestures_and_graph_deltas_keep_engine_and_store_consistent() {
                         actual_geometry: actual.geometry,
                     };
                     assert_eq!(
-                        rejected.apply_outcome,
+                        rejected.last_apply_outcome().cloned(),
                         Some(ApplyOutcome::Rejected(error.clone()))
                     );
-                    assert_eq!(rejected.events, [CanvasEvent::MutationRejected(error)]);
+                    assert_eq!(
+                        gesture_events(&rejected),
+                        [CanvasEvent::MutationRejected(error)]
+                    );
                     assert_eq!(store.revisions(), actual);
                     assert_eq!(store.node(a).unwrap().pos, original);
                     assert_eq!(store.node(b).unwrap().collapsed, !collapsed);

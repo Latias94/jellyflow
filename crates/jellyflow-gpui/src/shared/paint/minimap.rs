@@ -1,10 +1,46 @@
 use super::{opacity, view_to_window};
 use crate::backend::{
     BorderStyle, Bounds, BoxShadow, ContentMask, Corners, Edges, Hsla, PaintQuad, PathBuilder,
-    Pixels, Window, fill, point, px, size,
+    Pixels, Window, fill, point, px,
 };
 use crate::{CanvasAppearance, MiniMapNodeStyle, MiniMapPaintContext};
-use jellyflow::{MiniMapScene, NodeEmphasis, ViewPoint, ViewRect};
+use jellyflow::{
+    MiniMapScene, NodeEmphasis, ViewRect, minimap_accent_bar_rect, minimap_node_display_rect,
+    minimap_top_rim_rect,
+};
+
+pub(super) fn clamp_decoration(value: f32, rect: ViewRect) -> f32 {
+    if value.is_finite() {
+        let max = (rect.size.width.min(rect.size.height) * 0.5).max(0.0);
+        if max.is_finite() {
+            value.clamp(0.0, max)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    }
+}
+
+pub(super) fn sanitize_minimap_shadow(shadow: crate::MiniMapShadow) -> Option<BoxShadow> {
+    if !shadow.offset_x.is_finite()
+        || !shadow.offset_y.is_finite()
+        || !shadow.blur_radius.is_finite()
+        || !shadow.spread_radius.is_finite()
+    {
+        return None;
+    }
+    Some(BoxShadow {
+        color: shadow.color,
+        offset: point(
+            px(shadow.offset_x.clamp(-128.0, 128.0)),
+            px(shadow.offset_y.clamp(-128.0, 128.0)),
+        ),
+        blur_radius: px(shadow.blur_radius.clamp(0.0, 256.0)),
+        spread_radius: px(shadow.spread_radius.clamp(-128.0, 128.0)),
+        inset: false,
+    })
+}
 
 pub(in crate::shared) fn paint_minimap(
     bounds: Bounds<Pixels>,
@@ -21,25 +57,12 @@ pub(in crate::shared) fn paint_minimap(
     let dim = opacity(appearance.chrome.dimmed_minimap_opacity);
     let panel_rect = context.projection.panel_rect;
     let panel_bounds = context.panel_rect;
-    let radius = panel
-        .corner_radius
-        .max(0.0)
-        .min(panel_rect.size.width.min(panel_rect.size.height) * 0.5);
+    let radius = clamp_decoration(panel.corner_radius, panel_rect);
     let corners = Corners::all(px(radius));
-    if let Some(shadow) = panel.shadow {
-        window.paint_drop_shadows(
-            panel_bounds,
-            corners,
-            &[BoxShadow {
-                color: shadow.color,
-                offset: point(px(shadow.offset_x), px(shadow.offset_y)),
-                blur_radius: px(shadow.blur_radius.max(0.0)),
-                spread_radius: px(shadow.spread_radius),
-                inset: false,
-            }],
-        );
+    if let Some(shadow) = panel.shadow.and_then(sanitize_minimap_shadow) {
+        window.paint_drop_shadows(panel_bounds, corners, &[shadow]);
     }
-    let border = panel.border_width.max(0.0);
+    let border = clamp_decoration(panel.border_width, panel_rect);
     window.paint_quad(PaintQuad {
         bounds: panel_bounds,
         corner_radii: corners,
@@ -48,17 +71,10 @@ pub(in crate::shared) fn paint_minimap(
         border_color: theme.minimap_border,
         border_style: BorderStyle::Solid,
     });
-    if let Some(color) = panel.top_rim {
-        let inset = radius.min(panel_rect.size.width * 0.25).max(border);
-        if panel_rect.size.width > inset * 2.0 && panel_rect.size.height > border * 2.0 + 1.0 {
-            window.paint_quad(fill(
-                Bounds::new(
-                    panel_bounds.origin + point(px(inset), px(border)),
-                    size(panel_bounds.size.width - px(inset * 2.0), px(1.0)),
-                ),
-                color,
-            ));
-        }
+    if let Some(color) = panel.top_rim
+        && let Some(rim) = minimap_top_rim_rect(panel_rect, radius, border)
+    {
+        window.paint_quad(fill(context.view_rect_to_window(rim), color));
     }
     let mask = ContentMask {
         bounds: panel_bounds.intersect(&bounds),
@@ -67,12 +83,8 @@ pub(in crate::shared) fn paint_minimap(
         let paint_node = |node: &jellyflow::MiniMapNodeRect, window: &mut Window| {
             let style = resolve(node);
             let container = node.is_container;
-            let width = node.rect.size.width.max(if container { 2.0 } else { 3.0 });
-            let height = node.rect.size.height.max(if container { 2.0 } else { 2.5 });
-            let b = Bounds::new(
-                view_to_window(origin, node.rect.origin),
-                size(px(width), px(height)),
-            );
+            let display = minimap_node_display_rect(node);
+            let b = context.view_rect_to_window(display);
             let tint = |mut c: Hsla| {
                 if node.emphasis == NodeEmphasis::Dimmed && !node.selected {
                     c.a *= dim;
@@ -95,10 +107,7 @@ pub(in crate::shared) fn paint_minimap(
             } else {
                 None
             });
-            let r = panel
-                .node_corner_radius
-                .max(0.0)
-                .min(width.min(height) * 0.5);
+            let r = clamp_decoration(panel.node_corner_radius, display);
             if let Some(color) = border {
                 window.paint_quad(PaintQuad {
                     bounds: b,
@@ -112,24 +121,17 @@ pub(in crate::shared) fn paint_minimap(
                 window.paint_quad(fill(b, tint(bg)).corner_radii(px(r)));
             }
             if let Some(color) = style.accent_bar
-                && height >= 4.0
+                && let Some(strip) = minimap_accent_bar_rect(display, r, border.is_some())
             {
-                let inset = r.min(width * 0.25);
-                let top = if border.is_some() { 1.0 } else { 0.0 };
-                window.paint_quad(fill(
-                    Bounds::new(
-                        b.origin + point(px(inset), px(top)),
-                        size(px(width - 2.0 * inset), px((height * 0.25).clamp(1.5, 2.0))),
-                    ),
-                    tint(color),
-                ));
+                window.paint_quad(fill(context.view_rect_to_window(strip), tint(color)));
             }
         };
         for node in &scene.containers {
             paint_node(node, window);
         }
-        if !scene.edges.is_empty() && panel.edge_width.is_finite() && panel.edge_width > 0.0 {
-            let mut builder = PathBuilder::stroke(px(panel.edge_width));
+        let edge_width = clamp_decoration(panel.edge_width, panel_rect);
+        if !scene.edges.is_empty() && edge_width > 0.0 {
+            let mut builder = PathBuilder::stroke(px(edge_width));
             for &(a, b) in &scene.edges {
                 builder.move_to(view_to_window(origin, a));
                 builder.line_to(view_to_window(origin, b));
@@ -142,32 +144,18 @@ pub(in crate::shared) fn paint_minimap(
             paint_node(node, window);
         }
         overlay(context, window);
-        if let Some(lens) = lens_rect(panel_rect, scene.viewport_rect) {
+        if let Some(lens) = scene.clamped_lens_rect_inset(panel_rect, 2.0) {
             window.paint_quad(PaintQuad {
                 bounds: context.view_rect_to_window(lens),
-                corner_radii: Corners::all(px(panel.viewport_corner_radius.max(0.0))),
+                corner_radii: Corners::all(px(clamp_decoration(
+                    panel.viewport_corner_radius,
+                    lens,
+                ))),
                 background: theme.minimap_viewport_fill.into(),
-                border_widths: Edges::all(px(panel.viewport_border_width.max(0.0))),
+                border_widths: Edges::all(px(clamp_decoration(panel.viewport_border_width, lens))),
                 border_color: theme.minimap_viewport_stroke,
                 border_style: BorderStyle::Solid,
             });
         }
     });
-}
-
-/// Keep the lens border visible even when the viewport exceeds the frozen projection.
-pub(super) fn lens_rect(panel: ViewRect, viewport: ViewRect) -> Option<ViewRect> {
-    const INSET: f32 = 2.;
-    let left = viewport.origin.x.max(panel.origin.x + INSET);
-    let top = viewport.origin.y.max(panel.origin.y + INSET);
-    let right =
-        (viewport.origin.x + viewport.size.width).min(panel.origin.x + panel.size.width - INSET);
-    let bottom =
-        (viewport.origin.y + viewport.size.height).min(panel.origin.y + panel.size.height - INSET);
-    (right - left > 2. && bottom - top > 2.).then(|| {
-        ViewRect::new(
-            ViewPoint::new(left, top),
-            jellyflow::ViewSize::new(right - left, bottom - top),
-        )
-    })
 }

@@ -84,14 +84,23 @@ fn motion_and_one_shot_wake() {
     engine.dispatch(&mut store, wheel, InputContext::default());
     let wake = engine.pending_viewport_settle_wake().unwrap();
     assert_eq!(
-        timer_fired(&mut engine, stale).viewport_settle,
-        ViewportSettleAction::None
+        timer_fired(&mut engine, stale)
+            .events
+            .iter()
+            .find_map(|event| if let CanvasEvent::ViewportSettled(value) = event {
+                Some(*value)
+            } else {
+                None
+            }),
+        None
     );
     assert_eq!(engine.pending_viewport_settle_wake(), Some(wake));
-    assert!(matches!(
-        timer_fired(&mut engine, wake).viewport_settle,
-        ViewportSettleAction::Settled(_)
-    ));
+    assert!(
+        timer_fired(&mut engine, wake)
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::ViewportSettled(_)))
+    );
     assert!(engine.pending_viewport_settle_wake().is_none());
     frame(&mut engine, &store);
     store
@@ -108,6 +117,7 @@ fn motion_and_one_shot_wake() {
 
 fn workflow() -> CanvasProfile {
     let mut profile = CanvasProfile::workflow();
+    profile.scene.resize_handle_style = jellyflow::ResizeHandleStyle::EightHandles;
     profile.scene.side_anchor_fan_out = SideAnchorFanOutPolicy::balanced();
     profile.scene.parallel_edge_spacing = 12.0;
     profile.scene.edge_crossings = EdgeCrossingPolicy::subtle();
@@ -126,7 +136,7 @@ fn readable_workflow_and_keyboard_focus() {
     let mut store = GraphStore::new(graph);
     let mut engine = CanvasEngine::new(workflow());
     engine.select_node(&store, Some(a));
-    assert_eq!(frame(&mut engine, &store).offscreen_indicators.len(), 1);
+    assert_eq!(frame(&mut engine, &store).offscreen_indicators().len(), 1);
     let mut context = InputContext::default();
     context.has_keyboard_focus = true;
     let mut mods = ModifiersState::default();
@@ -205,8 +215,8 @@ fn arrow_modes_and_shift_resize() {
         let mut engine = CanvasEngine::new(workflow());
         engine.select_node(&store, Some(id));
         let start = frame(&mut engine, &store)
-            .resize_handles
-            .into_iter()
+            .resize_handles()
+            .iter()
             .find(|item| item.handle == handle)
             .unwrap()
             .screen_pos;
@@ -398,7 +408,10 @@ fn remote_during_drag_preserves_history_and_advances_the_gesture() {
         CanvasInput::PointerUp(end),
         InputContext::default(),
     );
-    assert!(matches!(up.apply_outcome, Some(ApplyOutcome::Applied(_))));
+    assert!(matches!(
+        up.last_apply_outcome().cloned(),
+        Some(ApplyOutcome::Applied(_))
+    ));
     assert_eq!(
         store.node(local).unwrap().pos,
         CanvasPoint::new(215.0, 134.0)

@@ -162,8 +162,8 @@ pub fn build_study_card_renderer(
                 underline,
             )
             .opacity(card_opacity(ctx, dimmed));
-            match item.lod {
-                NodeLod::Full => render_full_card(
+            if item.shows_full_detail() {
+                render_full_card(
                     card,
                     ctx,
                     dark,
@@ -172,10 +172,9 @@ pub fn build_study_card_renderer(
                     shell,
                     &interactions,
                     editor.map(|title| (title, &note_input)),
-                ),
-                NodeLod::Compact | NodeLod::Overview => {
-                    render_compact_card(card, ctx, style, dark, shell)
-                }
+                )
+            } else {
+                render_compact_card(card, ctx, style, dark, shell)
             }
         },
     )

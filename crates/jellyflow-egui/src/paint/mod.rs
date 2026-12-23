@@ -8,29 +8,29 @@ mod minimap;
 mod ribbon;
 
 pub(crate) use drop_preview::paint as drop_preview;
-pub(crate) use edges::{EdgePainter, LabelBounds};
+pub(crate) use edges::{EdgeBatch, EdgePainter};
 pub(crate) use grid::background;
-pub(crate) use interaction::{emphasis_wash, exiting, indicators, interaction};
+pub(crate) use interaction::{exiting, indicators, interaction};
 pub(crate) use minimap::minimap;
 
 use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2,
 };
 use jellyflow::{
-    AlignmentAxis, CanvasPoint, CanvasView, DEFAULT_AS_CHILD_STUB_PX, DropIntent,
-    EdgeFlattenOptions, EdgeKind, EdgeMarkerKind, EdgePaintPlan, EdgePath, ForkWingAccumulator,
-    FramePlan, GraphSource, GridOctave, HandlePosition, HitTarget, InteractionPresentation,
-    MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, MiniMapScene, NodeEmphasis, PathCommand, ViewPoint,
+    CanvasPoint, CanvasView, DropIntent, EdgeFlattenOptions, EdgeInkInput, EdgeInkPalette,
+    EdgeKind, EdgeMarkerKind, EdgePaintPlan, ForkWingAccumulator, FramePlan, GraphSource,
+    GridOctave, HandlePosition, HitTarget, InteractionPresentation, MAX_STROKE_WIDTH_PX,
+    MAX_VISIBLE_DASHES, MiniMapScene, NodeEmphasis, PathCommand, ResolvedEdgeInk, ViewPoint,
     ViewRect, ViewSize, ViewportTransform, clip_segment_to_rect_f64, compute_grid_octaves,
-    flatten_edge_path, sanitize_dash_pattern_min, walk_visible_stroke_runs,
+    flatten_edge_path, resolve_edge_ink, sanitize_dash_pattern_min, walk_visible_stroke_runs,
 };
 
 use rustc_hash::FxHashMap;
 
 use crate::theme::finite_opacity;
 use crate::{
-    BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasTheme, EdgeHalo, EdgeStyle,
-    EdgeStyleTarget, FlowCanvasCallbacks, GridStyle,
+    BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasTheme, EdgeStyleTarget,
+    FlowCanvasCallbacks,
 };
 
 #[derive(Clone, Copy)]
@@ -75,13 +75,6 @@ impl Projection {
     pub fn canvas(self, point: CanvasPoint) -> Option<Pos2> {
         let position = self.screen(self.viewport.screen_point_for_canvas(point)?);
         position.is_finite().then_some(position)
-    }
-
-    pub fn clamp_to_canvas(self, desired: Rect, margin: f32) -> Rect {
-        let size = desired.size().min(self.rect.size());
-        let margin = margin.min((self.rect.size() - size).min_elem() * 0.5);
-        let panel = self.local_rect(Rect::from_min_size(desired.min, size));
-        self.screen_rect(self.local_rect(self.rect).clamp_child(panel, margin))
     }
 
     pub fn size(self) -> ViewSize {
@@ -167,54 +160,42 @@ pub(crate) fn path_commands(
         points.clear();
     };
     let mut points = Vec::new();
-    for &command in commands {
-        match command {
-            PathCommand::MoveTo(start) => {
-                paint(&mut points);
-                points.extend(projection.canvas(start));
-            }
-            PathCommand::LineTo(end) => {
-                if !points.is_empty() {
-                    points.extend(projection.canvas(end));
-                }
-            }
-            PathCommand::CubicTo {
-                control1,
-                control2,
-                to,
-            } => {
-                let (Some(&start), Some(a), Some(b), Some(end)) = (
-                    points.last(),
-                    projection.canvas(control1),
-                    projection.canvas(control2),
-                    projection.canvas(to),
-                ) else {
-                    continue;
-                };
-                let curve = egui::epaint::CubicBezierShape::from_points_stroke(
-                    [start, a, b, end],
-                    false,
-                    Color32::TRANSPARENT,
-                    Stroke::NONE,
-                );
-                points.extend(curve.flatten(Some(0.2)).into_iter().skip(1));
-            }
+    let Some(options) = EdgeFlattenOptions::new(0.2).for_zoom(projection.viewport.zoom) else {
+        return;
+    };
+    let mut segments = Vec::new();
+    for contour in commands.chunk_by(|_, next| !matches!(next, PathCommand::MoveTo(_))) {
+        if jellyflow::flatten_commands_into(contour, options, &mut segments).is_err() {
+            continue;
         }
+        if let Some(first) = segments.first() {
+            points.extend(projection.canvas(first.from));
+        }
+        points.extend(segments.iter().filter_map(|s| projection.canvas(s.to)));
+        paint(&mut points);
     }
-    paint(&mut points);
 }
 
-struct Ink {
-    style: EdgeStyle,
-    halo: Option<EdgeHalo>,
-    marker_fill: Color32,
-    end_width: f32,
-    width: f32,
-    start: Color32,
-    end: Color32,
-    dash: Option<(f32, f32)>,
-    markers: [EdgeMarkerKind; 2],
-    target_backoff: f32,
+pub(super) fn edge_ink_palette(theme: CanvasTheme) -> EdgeInkPalette<Color32> {
+    EdgeInkPalette::new(theme.background, theme.flow)
+        .with_structural(theme.structural)
+        .with_flow(theme.flow)
+        .with_reference(theme.reference)
+        .with_proxied(theme.proxied)
+        .with_selected(theme.accent)
+        .with_hover(theme.accent)
+        .with_cut(theme.cut)
+        .with_splice(theme.valid)
+        .with_attach(theme.accent)
+        .with_valid(theme.valid)
+        .with_invalid(theme.invalid)
+}
+
+pub(super) fn resolve_color32_ink(
+    input: EdgeInkInput<Color32>,
+    palette: &EdgeInkPalette<Color32>,
+) -> Option<ResolvedEdgeInk<Color32>> {
+    resolve_edge_ink(input, palette, |c, a| c.gamma_multiply(a), |c| c.a() > 0)
 }
 
 fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -224,13 +205,6 @@ fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
     let a = egui::Rgba::from(a);
     let b = egui::Rgba::from(b);
     (a * (1.0 - t) + b * t).into()
-}
-
-pub(crate) fn project_rect(projection: Projection, world: jellyflow::CanvasRect) -> Option<Rect> {
-    Some(Rect::from_min_max(
-        projection.canvas(world.origin)?,
-        projection.canvas(world.checked_max()?)?,
-    ))
 }
 
 // These batches contain only untextured primitives. Keep egui's rounding,

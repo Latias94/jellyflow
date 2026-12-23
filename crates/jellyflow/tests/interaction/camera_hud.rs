@@ -379,10 +379,10 @@ fn handles_report_exact_hover_and_labels_follow_the_route() {
     let mut engine = CanvasEngine::new(profile);
     engine.select_node(&store, Some(a));
     let plan = frame(&mut engine, &store);
-    let label = plan.edge_labels[0];
+    let label = plan.edge_labels()[0];
     assert_eq!(label.kind, EdgeKind::Reference);
     assert_eq!(label.tangent, CanvasPoint::new(1.0, 0.0));
-    assert_eq!(plan.connect_handles.len(), 2);
+    assert_eq!(plan.connect_handles().len(), 2);
     let hover = |engine: &mut CanvasEngine, store: &mut GraphStore, pos, target| {
         assert!(send(engine, store, CanvasInput::PointerMove(sample(pos, 1.0))).redraw);
         assert_eq!(engine.presentation(store).hovered_target, target);
@@ -394,7 +394,7 @@ fn handles_report_exact_hover_and_labels_follow_the_route() {
         ViewPoint::new(180.0, 160.0),
         HitTarget::Node(a),
     );
-    for handle in &plan.resize_handles[..2] {
+    for handle in &plan.resize_handles()[..2] {
         hover(
             &mut engine,
             &mut store,
@@ -402,7 +402,7 @@ fn handles_report_exact_hover_and_labels_follow_the_route() {
             HitTarget::Resize(a, handle.handle),
         );
     }
-    for handle in plan.connect_handles {
+    for handle in plan.connect_handles() {
         assert!(matches!(handle.side, Left | Right));
         hover(
             &mut engine,
@@ -418,11 +418,11 @@ fn handles_report_exact_hover_and_labels_follow_the_route() {
     hover(
         &mut engine,
         &mut store,
-        plan.bend_handles[0].screen_pos,
+        plan.bend_handles()[0].screen_pos,
         HitTarget::Bend(edge),
     );
-    assert_eq!(plan.reconnect_knobs.len(), 2);
-    for knob in plan.reconnect_knobs {
+    assert_eq!(plan.reconnect_knobs().len(), 2);
+    for knob in plan.reconnect_knobs() {
         hover(
             &mut engine,
             &mut store,
@@ -467,7 +467,7 @@ fn persistent_occluders_win_over_nodes_background_and_minimap() {
     assert_eq!(panel, first.minimap_projection.unwrap().panel_rect);
     assert_eq!(panel.origin, ViewPoint::new(764.0, 544.0));
     let dock = ViewRect::new(ViewPoint::new(80.0, 100.0), ViewSize::new(360.0, 320.0));
-    engine.set_occluders(vec![dock, panel]);
+    engine.set_occluders(&[dock, panel]);
     assert_eq!(engine.occluders(), &[dock, panel]);
     let blocked = HitTarget::Occluder;
     assert_eq!(
@@ -495,7 +495,7 @@ fn persistent_occluders_win_over_nodes_background_and_minimap() {
         );
         assert_eq!(engine.captured_button(), None);
     }
-    engine.set_occluders(Vec::new());
+    engine.set_occluders(&[]);
     send(
         &mut engine,
         &mut store,
@@ -511,7 +511,7 @@ fn external_drag_pauses_resumes_and_never_drops_through_a_hud() {
     frame(&mut engine, &store);
     let panel = engine.minimap_panel_rect().unwrap();
     let dock = ViewRect::new(ViewPoint::default(), ViewSize::new(270.0, 240.0));
-    engine.set_occluders(vec![dock]);
+    engine.set_occluders(&[dock]);
     let clear = sample(ViewPoint::new(550.0, 150.0), 1.0);
     for pos in [
         dock.center().unwrap(),
@@ -605,7 +605,7 @@ fn maximum_overlay_id_retains_its_owner_behind_a_distinct_occluder() {
         (vec![rect], HitTarget::Occluder, None),
         (vec![], HitTarget::Overlay(id), Some(a)),
     ] {
-        engine.set_occluders(occluders);
+        engine.set_occluders(&occluders);
         frame(&mut engine, &store);
         engine.register_overlay(id, rect, Some((a, owner)));
         assert_eq!(
@@ -701,7 +701,7 @@ fn paused_external_enter_is_consumed_and_cancel_releases_the_session() {
     let mut engine = CanvasEngine::default();
     frame(&mut engine, &store);
     let hud = ViewRect::new(ViewPoint::default(), ViewSize::new(280.0, 240.0));
-    engine.set_occluders(vec![hud]);
+    engine.set_occluders(&[hud]);
     for panel in [hud, engine.minimap_panel_rect().unwrap()] {
         let enter = ExternalDragInput::Enter {
             payload_id: "card".into(),
@@ -728,7 +728,7 @@ fn blocked_camera_inputs_preserve_editing_and_in_flight_motion() {
     frame(&mut engine, &store);
     engine.set_editing_node(Some(a));
     let hud = ViewRect::new(ViewPoint::default(), ViewSize::new(260.0, 200.0));
-    engine.set_occluders(vec![hud]);
+    engine.set_occluders(&[hud]);
     let target = ViewportTransform::new(CanvasPoint::new(200.0, 0.0), 2.0).unwrap();
     engine.animate_viewport_to(target, ViewportTransition::SMOOTH);
     let mut inputs = vec![CanvasInput::PointerDown(sample(hud.origin, 0.0))];
@@ -754,7 +754,7 @@ fn cover_drop_area(engine: &mut CanvasEngine, minimap: bool) {
     if minimap {
         engine.set_minimap_override(Some(Some(rect)), None);
     } else {
-        engine.set_occluders(vec![rect]);
+        engine.set_occluders(&[rect]);
     }
 }
 
@@ -778,7 +778,7 @@ fn covered_wire_clears_sticky_snap_resumes_and_cancels_without_empty_drop() {
             assert_eq!(preview.target.is_some(), snapped);
         }
         let release = send(&mut engine, &mut store, CanvasInput::PointerUp(covered));
-        assert!(release.apply_outcome.is_none());
+        assert!(release.last_apply_outcome().cloned().is_none());
         assert!(
             !release
                 .events
@@ -801,7 +801,7 @@ fn covered_reconnect_does_not_disconnect_the_original_edge() {
     selection.select_edge(edge, SelectionMode::Replace);
     engine.set_selection(&store, selection);
     let plan = frame(&mut engine, &store);
-    let knob = plan.reconnect_knobs[0].screen_pos;
+    let knob = plan.reconnect_knobs()[0].screen_pos;
     let hidden = sample(plan.minimap_projection.unwrap().panel_rect.origin, 1.1);
     send(
         &mut engine,
@@ -818,7 +818,9 @@ fn covered_reconnect_does_not_disconnect_the_original_edge() {
         Some(edge)
     );
     let release = send(&mut engine, &mut store, CanvasInput::PointerUp(hidden));
-    assert!(release.apply_outcome.is_none() && store.graph().edges.contains_key(&edge));
+    assert!(
+        release.last_apply_outcome().cloned().is_none() && store.graph().edges.contains_key(&edge)
+    );
     assert!(engine.presentation(&store).connection_preview.is_none());
 }
 
@@ -1289,7 +1291,7 @@ fn reduced_motion_reports_camera_and_layout_snaps_and_then_stays_idle() {
     let snap = engine.set_reduce_motion_with_effects(true);
     assert!(snap.redraw && !snap.needs_tick);
     assert!(
-        matches!(snap.events.as_slice(), [CanvasEvent::ViewportChanged {viewport, ..}] if *viewport == target)
+        matches!(snap.events.as_slice(), [CanvasEvent::ViewportChanged {viewport, ..},CanvasEvent::ViewportSettled(_)] if *viewport == target)
     );
     assert!(!engine.set_reduce_motion_with_effects(true).redraw);
     engine.set_reduce_motion(false);
@@ -1297,7 +1299,9 @@ fn reduced_motion_reports_camera_and_layout_snaps_and_then_stays_idle() {
     before.insert(a, CanvasPoint::default());
     assert!(engine.animate_layout_from(&before, &store));
     let snap = engine.set_reduce_motion_with_effects(true);
-    assert!(snap.redraw && snap.events.is_empty() && !snap.needs_tick);
+    assert!(
+        snap.redraw && snap.events == [CanvasEvent::LayoutAnimationSettled] && !snap.needs_tick
+    );
 }
 
 #[test]

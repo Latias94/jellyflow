@@ -3,7 +3,7 @@ use crate::backend::{
     Background, Bounds, Hsla, PathBuilder, Pixels, Window, fill, linear_color_stop,
     linear_gradient, point, px, size,
 };
-use crate::{BackgroundPattern, CanvasAppearance, CanvasBackground, GridStyle};
+use crate::{BackgroundPattern, CanvasAppearance, CanvasBackground};
 use jellyflow::{GridOctave, ViewportTransform, compute_grid_octaves};
 
 /// Paints the infinite canvas background color and zoom-adaptive grid pattern.
@@ -16,15 +16,11 @@ pub(crate) fn paint_background_and_grid(
     window.paint_quad(fill(bounds, appearance.theme.background));
 
     let background = appearance.background.unwrap_or_else(|| {
-        let spacing = appearance.grid_spacing;
-        match appearance.grid {
-            GridStyle::Dots => {
-                CanvasBackground::dots(spacing, (viewport.zoom * 0.8).clamp(0.6, 1.3))
-            }
-            GridStyle::Lines => CanvasBackground::lines(spacing, 1.0),
-            GridStyle::Cross => CanvasBackground::cross(spacing, 2.0, 1.0),
-            _ => CanvasBackground::none(),
-        }
+        CanvasBackground::new(BackgroundPattern::from_legacy(
+            appearance.grid,
+            appearance.grid_spacing,
+            viewport.zoom,
+        ))
         .with_fade_at_low_zoom(false)
     });
     if viewport.is_valid() {
@@ -59,23 +55,19 @@ pub(super) fn vignette_panels(
     }
     let from = linear_color_stop(color, 0.0);
     let to = linear_color_stop(Hsla { a: 0.0, ..color }, 1.0);
-    let corners = |inset: f32| {
-        let dx = bounds.size.width * inset;
-        let dy = bounds.size.height * inset;
-        let l = bounds.left() + dx;
-        let r = bounds.right() - dx;
-        let t = bounds.top() + dy;
-        let b = bounds.bottom() - dy;
-        [point(l, t), point(r, t), point(r, b), point(l, b)]
-    };
-    let outer = corners(0.0);
-    let inner = corners(ratio);
-    for (i, angle) in [180.0, 270.0, 0.0, 90.0].into_iter().enumerate() {
-        let j = (i + 1) % 4;
-        emit(
-            [outer[i], outer[j], inner[j], inner[i]],
-            linear_gradient(angle, from, to),
-        );
+    let rect = jellyflow::ViewRect::new(
+        jellyflow::ViewPoint::default(),
+        jellyflow::ViewSize::new(bounds.size.width.as_f32(), bounds.size.height.as_f32()),
+    );
+    if let Some(panels) = jellyflow::paint::build_vignette_trapezoids(rect, ratio) {
+        for (panel, angle) in panels.into_iter().zip([180., 270., 0., 90.]) {
+            emit(
+                panel
+                    .vertices
+                    .map(|p| super::view_to_window(bounds.origin, p)),
+                linear_gradient(angle, from, to),
+            );
+        }
     }
 }
 
@@ -107,23 +99,9 @@ fn paint_grid(
     appearance: &CanvasAppearance,
     window: &mut Window,
 ) {
-    let (spacing, major_every) = match background.pattern {
-        BackgroundPattern::None => return,
-        BackgroundPattern::Dots {
-            spacing,
-            major_every,
-            ..
-        }
-        | BackgroundPattern::Lines {
-            spacing,
-            major_every,
-            ..
-        }
-        | BackgroundPattern::Cross {
-            spacing,
-            major_every,
-            ..
-        } => (spacing, major_every),
+    let pattern = background.pattern.sanitized();
+    let Some((spacing, major_every)) = pattern.spacing_and_major() else {
+        return;
     };
     let legacy = appearance.background.is_none();
     let Some(octaves) =
@@ -165,7 +143,7 @@ fn paint_grid(
         let ys = grid_axis(octave, viewport.pan.y, h, major_every);
         if let BackgroundPattern::Lines {
             width, major_width, ..
-        } = background.pattern
+        } = pattern
         {
             for (x, major) in xs {
                 let width = if major { major_width } else { width };
@@ -193,7 +171,7 @@ fn paint_grid(
             for (y, my) in ys {
                 for (x, mx) in xs.clone() {
                     let major = mx && my;
-                    match background.pattern {
+                    match pattern {
                         BackgroundPattern::Dots {
                             radius,
                             major_radius,

@@ -85,8 +85,20 @@ impl LabelLayoutScratch {
         candidates: &[EdgeLabelCandidate],
         obstacles: &[ViewRect],
     ) -> Vec<Option<ViewRect>> {
+        let mut out = Vec::new();
+        self.resolve_into(viewport, candidates, obstacles, &mut out);
+        out
+    }
+    pub fn resolve_into(
+        &mut self,
+        viewport: ViewRect,
+        candidates: &[EdgeLabelCandidate],
+        obstacles: &[ViewRect],
+        results: &mut Vec<Option<ViewRect>>,
+    ) {
+        results.clear();
         if candidates.is_empty() {
-            return Vec::new();
+            return;
         }
         let Self {
             index,
@@ -112,7 +124,7 @@ impl LabelLayoutScratch {
         for stale in occupied.len()..previous {
             index.remove(stale);
         }
-        let mut results = vec![None; candidates.len()];
+        results.resize(candidates.len(), None);
 
         for pinned in [true, false] {
             for (slot, &candidate) in candidates
@@ -134,7 +146,6 @@ impl LabelLayoutScratch {
                 results[slot] = rect;
             }
         }
-        results
     }
 }
 

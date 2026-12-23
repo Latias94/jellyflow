@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use rustc_hash::FxHashSet;
 
 use crate::geometry::CanvasPoint;
@@ -29,7 +27,7 @@ impl CanvasController {
                 selection: view.selection.clone(),
                 origin: ChangeOrigin::User,
             }],
-            cursor: self.cursor_hint(),
+            cursor: Some(self.cursor_hint()),
             redraw: true,
             ..CanvasEffects::default()
         }
@@ -43,6 +41,12 @@ impl CanvasController {
         action: CanvasKeyAction,
         policy: &GraphPolicy,
     ) -> CanvasEffects {
+        if self.profile.interaction.layout_coordinate_policy
+            == crate::LayoutCoordinatePolicy::ProjectedView
+            && matches!(action, CanvasKeyAction::Nudge { .. })
+        {
+            return self.idle_output();
+        }
         if policy.is_read_only()
             && matches!(
                 action,
@@ -65,7 +69,7 @@ impl CanvasController {
                             selection: view.selection.clone(),
                             origin: ChangeOrigin::User,
                         }],
-                        cursor: self.cursor_hint(),
+                        cursor: Some(self.cursor_hint()),
                         redraw: true,
                         ..CanvasEffects::default()
                     };
@@ -78,7 +82,7 @@ impl CanvasController {
                 self.last_sample = None;
                 if view.selection.is_empty() {
                     return CanvasEffects {
-                        cursor: self.cursor_hint(),
+                        cursor: Some(self.cursor_hint()),
                         redraw: canceled,
                         ..CanvasEffects::default()
                     };
@@ -105,11 +109,12 @@ impl CanvasController {
                     })
                     .collect();
                 let mut effects = CanvasEffects {
-                    cursor: self.cursor_hint(),
+                    cursor: Some(self.cursor_hint()),
                     redraw: canceled,
                     ..Default::default()
                 };
                 super::selection::delete_selection(
+                    &mut self.output.batch,
                     source,
                     view,
                     nodes,
@@ -118,7 +123,7 @@ impl CanvasController {
                     self.profile.gestures.structural_edge_delete_detaches_branch,
                     &mut effects,
                 );
-                effects.redraw |= !effects.batch.is_empty();
+                effects.redraw |= !self.output.batch.is_empty();
                 effects
             }
             CanvasKeyAction::EditSelection => {
@@ -160,7 +165,7 @@ impl CanvasController {
                 };
                 CanvasEffects {
                     events,
-                    cursor: self.cursor_hint(),
+                    cursor: Some(self.cursor_hint()),
                     redraw: changed,
                     ..CanvasEffects::default()
                 }
@@ -198,7 +203,7 @@ impl CanvasController {
                     return self.idle_output();
                 }
                 let moving: FxHashSet<_> = moving_ids.into_iter().collect();
-                let containers = BTreeMap::new();
+                let containers = crate::FxHashMap::default();
                 let Some(delta) = clamp_drag_delta_to_extents(
                     source,
                     view,
@@ -211,7 +216,13 @@ impl CanvasController {
                     return self.idle_output();
                 };
                 let proposed = translated_rects(source, view, &origins, delta);
-                let fitted = expanded_containers(source, view, proposed, &containers);
+                let fitted = expanded_containers(
+                    source,
+                    view,
+                    proposed,
+                    &containers,
+                    self.profile.gestures.container_drag_header_height,
+                );
                 let moves: Vec<_> = origins
                     .iter()
                     .filter_map(|&(id, pos)| {
@@ -226,9 +237,9 @@ impl CanvasController {
                     changes.extend(shifted_bent_edge_changes(source, &translated, delta));
                 }
                 changes.extend(expanded_container_changes(source, view, &fitted));
+                self.output.batch = ChangeBatch::new(changes);
                 CanvasEffects {
-                    batch: ChangeBatch::new(changes),
-                    cursor: self.cursor_hint(),
+                    cursor: Some(self.cursor_hint()),
                     redraw: true,
                     ..CanvasEffects::default()
                 }
@@ -307,7 +318,7 @@ impl CanvasController {
                             collapsed,
                             view_local: true,
                         }],
-                        cursor: self.cursor_hint(),
+                        cursor: Some(self.cursor_hint()),
                         redraw: true,
                         ..CanvasEffects::default()
                     };
@@ -327,7 +338,7 @@ impl CanvasController {
                             root: Some(current),
                             origin: ChangeOrigin::User,
                         }],
-                        cursor: self.cursor_hint(),
+                        cursor: Some(self.cursor_hint()),
                         redraw: true,
                         ..CanvasEffects::default()
                     };
@@ -341,7 +352,7 @@ impl CanvasController {
                             root: None,
                             origin: ChangeOrigin::User,
                         }],
-                        cursor: self.cursor_hint(),
+                        cursor: Some(self.cursor_hint()),
                         redraw: true,
                         ..CanvasEffects::default()
                     };

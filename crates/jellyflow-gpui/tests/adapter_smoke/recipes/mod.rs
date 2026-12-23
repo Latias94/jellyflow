@@ -52,7 +52,7 @@ fn best_practices_gpui_integration_recipe_compiles_and_runs(cx: &mut TestAppCont
         mount_canvas(cx, move |cx: &mut Context<FlowCanvas<GraphStore>>| {
             FlowCanvas::new("my-canvas", store, renderer, cx)
                 .with_workflow_preset()
-                .with_drop_handler(|target, request| {
+                .with_drop_handler(|target, _view, request| {
                     if let (DropIntent::SpliceEdge { edge, .. }, [node]) =
                         (request.preview.intent, request.drag_roots.as_slice())
                     {

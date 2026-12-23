@@ -141,7 +141,7 @@ fn custom_paste_resyncs_existing_nodes_and_releases_capture() {
         target.move_nodes([(other, destination)]).unwrap();
         target.duplicate_selection_outcome(&[owner], CanvasPoint::new(40., 40.))
     });
-    assert!(applied(effects.apply_outcome.unwrap()).full_resync);
+    assert!(applied(effects.last_apply_outcome().cloned().unwrap()).full_resync);
     assert_eq!(effects.capture, PointerCaptureEffect::Release);
     assert_eq!(
         engine.view().node_rect(&store, other).unwrap().origin,
@@ -190,11 +190,11 @@ fn text_escape_precedes_graph_deselection_and_camera_motion_expires_text_cursor(
     let hover = CanvasInput::PointerMove(pointer(ViewPoint::new(140., 120.)));
     assert_eq!(
         engine.dispatch(&mut store, hover, ctx).cursor,
-        CursorHint::Text
+        Some(CursorHint::Text)
     );
     engine.set_viewport(ViewportTransform::new(CanvasPoint::new(800., 0.), 1.).unwrap());
     let effects = engine.handle_paste(&mut store, None, false, |_, _| PasteOutcome::Unhandled);
-    assert_ne!(effects.cursor, CursorHint::Text);
+    assert_ne!(effects.cursor, Some(CursorHint::Text));
 }
 
 #[test]
@@ -222,7 +222,7 @@ fn hull_header_and_cached_bounds_follow_members() {
         CanvasInput::PointerMove(pointer(at)),
         input_context(),
     );
-    assert_eq!(effects.cursor, CursorHint::Pointer);
+    assert_eq!(effects.cursor, Some(CursorHint::Pointer));
     start_drag(&mut engine, &mut store, at);
     drag_move(&mut engine, &mut store, ViewPoint::new(at.x + 70., at.y));
     assert!(engine.presentation(&store).dragging_nodes.contains(&owner));
@@ -320,7 +320,7 @@ fn zero_arc_and_straight_get_distinct_parallel_channels() {
     }
     let plan = frame(&mut CanvasEngine::default(), &graph, VIEWPORT);
     assert_ne!(
-        plan.edge_labels[0].canvas_pos,
-        plan.edge_labels[1].canvas_pos
+        plan.edge_labels()[0].canvas_pos,
+        plan.edge_labels()[1].canvas_pos
     );
 }

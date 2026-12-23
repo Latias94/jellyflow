@@ -7,6 +7,9 @@ mod best_practices_v016;
 #[path = "core_contracts/best_practices_v017.rs"]
 mod best_practices_v017;
 
+#[path = "core_contracts/best_practices_v018.rs"]
+mod best_practices_v018;
+
 #[path = "core_contracts/edge_styling.rs"]
 mod edge_styling;
 
@@ -60,3 +63,8 @@ mod v017_camera;
 
 #[path = "core_contracts/v017_blackbox_host.rs"]
 mod v017_blackbox_host;
+
+#[path = "core_contracts/handle_craft.rs"]
+mod handle_craft;
+#[path = "core_contracts/v018_keymap.rs"]
+mod v018_keymap;

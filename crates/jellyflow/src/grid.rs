@@ -216,6 +216,359 @@ fn ticks_at_step(
     }
 }
 
+/// Spacing is in canvas units. Stroke sizes are in screen points.
+/// Set major_every to zero to disable the major tier.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub enum BackgroundPattern {
+    #[default]
+    None,
+    Dots {
+        spacing: f32,
+        radius: f32,
+        major_every: u32,
+        major_radius: f32,
+    },
+    Lines {
+        spacing: f32,
+        width: f32,
+        major_every: u32,
+        major_width: f32,
+    },
+    Cross {
+        spacing: f32,
+        arm_length: f32,
+        width: f32,
+        major_every: u32,
+    },
+}
+impl BackgroundPattern {
+    #[must_use]
+    pub const fn dots(spacing: f32) -> Self {
+        Self::Dots {
+            spacing,
+            radius: 1.0,
+            major_every: 5,
+            major_radius: 1.5,
+        }
+    }
+
+    #[must_use]
+    pub const fn lines(spacing: f32) -> Self {
+        Self::Lines {
+            spacing,
+            width: 1.0,
+            major_every: 5,
+            major_width: 1.5,
+        }
+    }
+
+    #[must_use]
+    pub const fn cross(spacing: f32) -> Self {
+        Self::Cross {
+            spacing,
+            arm_length: 2.0,
+            width: 1.0,
+            major_every: 5,
+        }
+    }
+
+    /// Returns the world-space spacing and optional non-zero major interval (`None` for
+    /// [`BackgroundPattern::None`]).
+    #[must_use]
+    pub const fn spacing_and_major(&self) -> Option<(f32, Option<u32>)> {
+        match *self {
+            Self::None => None,
+            Self::Dots {
+                spacing,
+                major_every,
+                ..
+            }
+            | Self::Lines {
+                spacing,
+                major_every,
+                ..
+            }
+            | Self::Cross {
+                spacing,
+                major_every,
+                ..
+            } => Some((
+                spacing,
+                if major_every > 0 {
+                    Some(major_every)
+                } else {
+                    None
+                },
+            )),
+        }
+    }
+
+    /// Returns a sanitized copy with invalid dimensions clamped to `0.0`, collapsing degenerate
+    /// patterns whose spacing or every visible stroke tier is non-positive or non-finite to
+    /// [`BackgroundPattern::None`].
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let pos = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        match self {
+            Self::None => Self::None,
+            Self::Lines {
+                spacing,
+                width,
+                major_every,
+                major_width,
+            } => {
+                let spacing = pos(spacing);
+                if spacing == 0.0 {
+                    return Self::None;
+                }
+                let width = pos(width);
+                let major_width = if major_every > 0 {
+                    pos(major_width)
+                } else {
+                    0.0
+                };
+                if width == 0.0 && major_width == 0.0 {
+                    Self::None
+                } else {
+                    Self::Lines {
+                        spacing,
+                        width,
+                        major_every,
+                        major_width,
+                    }
+                }
+            }
+            Self::Dots {
+                spacing,
+                radius,
+                major_every,
+                major_radius,
+            } => {
+                let spacing = pos(spacing);
+                if spacing == 0.0 {
+                    return Self::None;
+                }
+                let radius = pos(radius);
+                let major_radius = if major_every > 0 {
+                    pos(major_radius)
+                } else {
+                    0.0
+                };
+                if radius == 0.0 && major_radius == 0.0 {
+                    Self::None
+                } else {
+                    Self::Dots {
+                        spacing,
+                        radius,
+                        major_every,
+                        major_radius,
+                    }
+                }
+            }
+            Self::Cross {
+                spacing,
+                arm_length,
+                width,
+                major_every,
+            } => {
+                let spacing = pos(spacing);
+                let arm_length = pos(arm_length);
+                let width = pos(width);
+                if spacing == 0.0 || arm_length == 0.0 || width == 0.0 {
+                    Self::None
+                } else {
+                    Self::Cross {
+                        spacing,
+                        arm_length,
+                        width,
+                        major_every,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Translates legacy [`GridStyle`] + spacing settings into a [`BackgroundPattern`], scaling
+    /// dot radius with `zoom` while disabling the major tier.
+    #[must_use]
+    pub fn from_legacy(style: GridStyle, spacing: f32, zoom: f32) -> Self {
+        let dot_radius = if zoom.is_finite() {
+            (zoom * 0.8).clamp(0.6, 1.3)
+        } else {
+            1.0
+        };
+        match style {
+            GridStyle::None => Self::None,
+            GridStyle::Dots => Self::Dots {
+                spacing,
+                radius: dot_radius,
+                major_every: 0,
+                major_radius: dot_radius * 1.5,
+            },
+            GridStyle::Lines => Self::Lines {
+                spacing,
+                width: 1.0,
+                major_every: 0,
+                major_width: 1.5,
+            },
+            GridStyle::Cross => Self::Cross {
+                spacing,
+                arm_length: 2.0,
+                width: 1.0,
+                major_every: 0,
+            },
+        }
+    }
+}
+
+/// Soft edge shading. Extent is a fraction of the corresponding viewport dimension.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct BackgroundVignette<C = [u8; 4]> {
+    pub color: C,
+    pub strength: f32,
+    pub extent_ratio: f32,
+}
+
+impl<C> BackgroundVignette<C> {
+    #[must_use]
+    pub const fn new(color: C, strength: f32, extent_ratio: f32) -> Self {
+        Self {
+            color,
+            strength,
+            extent_ratio,
+        }
+    }
+
+    #[must_use]
+    pub fn with_color(mut self, color: C) -> Self {
+        self.color = color;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_strength(mut self, strength: f32) -> Self {
+        self.strength = strength;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_extent_ratio(mut self, extent_ratio: f32) -> Self {
+        self.extent_ratio = extent_ratio;
+        self
+    }
+
+    #[must_use]
+    pub fn map_color<D>(self, f: impl FnOnce(C) -> D) -> BackgroundVignette<D> {
+        BackgroundVignette {
+            color: f(self.color),
+            strength: self.strength,
+            extent_ratio: self.extent_ratio,
+        }
+    }
+}
+
+/// Background layers painted above the theme fill and below the graph.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct CanvasBackground<C = [u8; 4]> {
+    pub pattern: BackgroundPattern,
+    pub fade_at_low_zoom: bool,
+    pub vignette: Option<BackgroundVignette<C>>,
+}
+
+impl<C> Default for CanvasBackground<C> {
+    fn default() -> Self {
+        Self::new(BackgroundPattern::dots(28.0))
+    }
+}
+
+impl<C> CanvasBackground<C> {
+    #[must_use]
+    pub const fn new(pattern: BackgroundPattern) -> Self {
+        Self {
+            pattern,
+            fade_at_low_zoom: true,
+            vignette: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn none() -> Self {
+        Self::new(BackgroundPattern::None)
+    }
+
+    #[must_use]
+    pub const fn dots(spacing: f32, radius: f32) -> Self {
+        Self::new(BackgroundPattern::Dots {
+            spacing,
+            radius,
+            major_every: 0,
+            major_radius: radius * 1.5,
+        })
+    }
+
+    #[must_use]
+    pub const fn lines(spacing: f32, width: f32) -> Self {
+        Self::new(BackgroundPattern::Lines {
+            spacing,
+            width,
+            major_every: 0,
+            major_width: width * 1.5,
+        })
+    }
+
+    #[must_use]
+    pub const fn cross(spacing: f32, arm_length: f32, width: f32) -> Self {
+        Self::new(BackgroundPattern::Cross {
+            spacing,
+            arm_length,
+            width,
+            major_every: 0,
+        })
+    }
+
+    #[must_use]
+    pub const fn with_pattern(mut self, pattern: BackgroundPattern) -> Self {
+        self.pattern = pattern;
+        self
+    }
+
+    #[must_use]
+    pub fn with_major_every(mut self, every: impl Into<Option<u32>>) -> Self {
+        let every = every.into().unwrap_or(0);
+        match &mut self.pattern {
+            BackgroundPattern::None => {}
+            BackgroundPattern::Dots { major_every, .. }
+            | BackgroundPattern::Lines { major_every, .. }
+            | BackgroundPattern::Cross { major_every, .. } => *major_every = every,
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn with_fade_at_low_zoom(mut self, fade: bool) -> Self {
+        self.fade_at_low_zoom = fade;
+        self
+    }
+
+    #[must_use]
+    pub fn with_vignette(mut self, vignette: impl Into<Option<BackgroundVignette<C>>>) -> Self {
+        self.vignette = vignette.into();
+        self
+    }
+
+    #[must_use]
+    pub fn map_color<D>(self, f: impl FnOnce(C) -> D) -> CanvasBackground<D> {
+        CanvasBackground {
+            pattern: self.pattern,
+            fade_at_low_zoom: self.fade_at_low_zoom,
+            vignette: self.vignette.map(|v| v.map_color(f)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +632,182 @@ mod tests {
             assert_eq!(grid_axis_ticks(0., 1., 0., 10., value, None).next(), None);
             assert_eq!(grid_axis_ticks(0., 1., 0., value, 10., None).next(), None);
         }
+    }
+
+    #[test]
+    fn background_pattern_sanitized_collapses_invalid_and_preserves_valid_tiers() {
+        assert_eq!(BackgroundPattern::None.sanitized(), BackgroundPattern::None);
+        let invalid_values = [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        for bad in invalid_values {
+            // Invalid spacing collapses every variant to None.
+            assert_eq!(
+                BackgroundPattern::Lines {
+                    spacing: bad,
+                    width: 1.0,
+                    major_every: 5,
+                    major_width: 2.0,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+            assert_eq!(
+                BackgroundPattern::Dots {
+                    spacing: bad,
+                    radius: 1.0,
+                    major_every: 5,
+                    major_radius: 2.0,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+            assert_eq!(
+                BackgroundPattern::Cross {
+                    spacing: bad,
+                    arm_length: 2.0,
+                    width: 1.0,
+                    major_every: 5,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+
+            // Both minor and major invalid -> None.
+            assert_eq!(
+                BackgroundPattern::Lines {
+                    spacing: 20.0,
+                    width: bad,
+                    major_every: 5,
+                    major_width: bad,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+            assert_eq!(
+                BackgroundPattern::Dots {
+                    spacing: 20.0,
+                    radius: bad,
+                    major_every: 5,
+                    major_radius: bad,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+            // Invalid minor with major_every == 0 collapses even when major_width/radius is positive.
+            assert_eq!(
+                BackgroundPattern::Lines {
+                    spacing: 20.0,
+                    width: bad,
+                    major_every: 0,
+                    major_width: 2.0,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+            assert_eq!(
+                BackgroundPattern::Dots {
+                    spacing: 20.0,
+                    radius: bad,
+                    major_every: 0,
+                    major_radius: 2.0,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+
+            // Partial valid minor tier with invalid major tier zeroes only major tier.
+            assert_eq!(
+                BackgroundPattern::Lines {
+                    spacing: 20.0,
+                    width: 1.5,
+                    major_every: 5,
+                    major_width: bad,
+                }
+                .sanitized(),
+                BackgroundPattern::Lines {
+                    spacing: 20.0,
+                    width: 1.5,
+                    major_every: 5,
+                    major_width: 0.0,
+                }
+            );
+            assert_eq!(
+                BackgroundPattern::Dots {
+                    spacing: 20.0,
+                    radius: 1.25,
+                    major_every: 4,
+                    major_radius: bad,
+                }
+                .sanitized(),
+                BackgroundPattern::Dots {
+                    spacing: 20.0,
+                    radius: 1.25,
+                    major_every: 4,
+                    major_radius: 0.0,
+                }
+            );
+
+            // Partial valid major tier with invalid minor tier zeroes only minor tier.
+            assert_eq!(
+                BackgroundPattern::Lines {
+                    spacing: 20.0,
+                    width: bad,
+                    major_every: 5,
+                    major_width: 2.0,
+                }
+                .sanitized(),
+                BackgroundPattern::Lines {
+                    spacing: 20.0,
+                    width: 0.0,
+                    major_every: 5,
+                    major_width: 2.0,
+                }
+            );
+            assert_eq!(
+                BackgroundPattern::Dots {
+                    spacing: 20.0,
+                    radius: bad,
+                    major_every: 5,
+                    major_radius: 2.5,
+                }
+                .sanitized(),
+                BackgroundPattern::Dots {
+                    spacing: 20.0,
+                    radius: 0.0,
+                    major_every: 5,
+                    major_radius: 2.5,
+                }
+            );
+
+            // Cross requires both arm_length and width positive finite.
+            assert_eq!(
+                BackgroundPattern::Cross {
+                    spacing: 20.0,
+                    arm_length: bad,
+                    width: 1.0,
+                    major_every: 5,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+            assert_eq!(
+                BackgroundPattern::Cross {
+                    spacing: 20.0,
+                    arm_length: 2.0,
+                    width: bad,
+                    major_every: 5,
+                }
+                .sanitized(),
+                BackgroundPattern::None
+            );
+        }
+
+        // Valid Cross survives intact.
+        let cross = BackgroundPattern::Cross {
+            spacing: 24.0,
+            arm_length: 3.0,
+            width: 1.0,
+            major_every: 4,
+        };
+        assert_eq!(cross.sanitized(), cross);
     }
 }

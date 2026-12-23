@@ -300,7 +300,7 @@ impl StudyCanvasWorkspace {
                     },
                 ))
                 .with_minimap_style_resolver(minimap_resolver);
-            canvas.on_drop_handler(move |store, request| {
+            canvas.on_drop_handler(move |store, _view, request| {
                 let layout = drop_layout.borrow();
                 let theme = &layout.preset.theme;
                 let style = match request.preview.intent {

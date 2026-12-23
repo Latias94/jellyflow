@@ -173,7 +173,8 @@ fn cross_wing_insert_preserves_hidden_and_opposite_siblings_and_undo() {
     );
     applied(
         release(&mut engine, &mut store, point)
-            .apply_outcome
+            .last_apply_outcome()
+            .cloned()
             .unwrap(),
     );
     assert_eq!(store.graph().nodes[&moving].branch_side, BranchSide::Left);
@@ -313,7 +314,7 @@ fn structural_hover_tracks_child_transitions_leave_occlusion_and_delete() {
         let effects = engine.dispatch(store, input, input_context());
         assert!(
             matches!(effects.events.as_slice(),
-                [CanvasEvent::HoverChanged { structural_branch, edge: None, .. }] if *structural_branch == expected
+                [CanvasEvent::HoverChanged { structural_branch, edge: None, .. }] | [CanvasEvent::NodeFoldToggled{..}, CanvasEvent::HoverChanged { structural_branch, edge: None, .. }] if *structural_branch == expected
             ),
             "{:?}",
             effects.events
@@ -333,12 +334,12 @@ fn structural_hover_tracks_child_transitions_leave_occlusion_and_delete() {
     check(&mut engine, &mut store, over(320.), Some(lower));
     check(&mut engine, &mut store, CanvasInput::PointerLeave, None);
     check(&mut engine, &mut store, over(120.), Some(upper));
-    engine.set_occluders(vec![ViewRect::new(
+    engine.set_occluders(&[ViewRect::new(
         ViewPoint::new(290., 110.),
         ViewSize::new(20., 20.),
     )]);
     check(&mut engine, &mut store, over(120.), None);
-    engine.set_occluders(vec![]);
+    engine.set_occluders(&[]);
     check(&mut engine, &mut store, over(120.), Some(upper));
     applied(engine.command(
         &mut store,
@@ -462,8 +463,8 @@ fn derived_projection_is_typed_and_fork_trunks_are_paint_only() {
     assert!(engine.view().selection().edges.is_empty());
     engine.set_emphasis_mode(EmphasisMode::SelectionNeighborhood { hops: 1 });
     let selected = frame(&mut engine, &store, VIEWPORT);
-    assert_eq!(selected.branch_reconnect_knobs.len(), 1);
-    assert_eq!(selected.branch_reconnect_knobs[0].0, child);
+    assert_eq!(selected.branch_reconnect_knobs().len(), 1);
+    assert_eq!(selected.branch_reconnect_knobs()[0].0, child);
     let reach = engine.view().resolve_emphasis(&store).unwrap();
     assert!(reach.nodes.contains(&sibling));
     assert!(!reach.nodes.contains(&x));
@@ -593,7 +594,7 @@ fn external_drop_is_validated_and_consumed_exactly_once() {
             &mut store,
             CanvasInput::ExternalDrag(ExternalDragInput::Drop(pointer(point))),
             input_context(),
-            |target, req| {
+            |target, _, req| {
                 calls += 1;
                 assert_eq!(req.external_payload_id.as_deref(), Some("card"));
                 assert_eq!(
@@ -646,14 +647,17 @@ fn external_drop_is_validated_and_consumed_exactly_once() {
             usize::from(case != 5)
         );
         match case {
-            0 | 1 => assert!(matches!(effects.apply_outcome, Some(ApplyOutcome::Noop))),
+            0 | 1 => assert!(matches!(
+                effects.last_apply_outcome().cloned(),
+                Some(ApplyOutcome::Noop)
+            )),
             2 | 5 => assert!(matches!(
-                effects.apply_outcome,
+                effects.last_apply_outcome().cloned(),
                 Some(ApplyOutcome::Rejected(_))
             )),
             _ => {
                 assert_eq!(
-                    applied(effects.apply_outcome.unwrap()).base_revisions,
+                    applied(effects.last_apply_outcome().cloned().unwrap()).base_revisions,
                     Some(revs)
                 );
                 assert_eq!(
@@ -683,7 +687,7 @@ fn receipt_discontinuity_rescans_even_when_the_reported_delta_omits_a_move() {
             &mut store,
             CanvasInput::ExternalDrag(ExternalDragInput::Drop(pointer(point))),
             input_context(),
-            |target, _| {
+            |target, _, _| {
                 let mut receipt = applied(target.apply_change_batch(&ChangeBatch::new(vec![
                     GraphChange::MoveNodes(vec![(node, moved)]),
                 ])));
@@ -726,7 +730,7 @@ fn blank_canvas_request_preserves_raw_and_snapped_delta_and_optional_detach() {
             &mut store,
             CanvasInput::PointerUp(pointer(end)),
             input_context(),
-            |target, req| {
+            |target, _, req| {
                 assert_eq!(req.raw_delta, CanvasPoint::new(203., 217.));
                 assert_eq!(req.drag_delta, CanvasPoint::new(200., 220.));
                 assert_eq!(req.drag_roots, [node]);
@@ -792,7 +796,12 @@ fn resting_layout_accepts_measurements_and_drag_grabs_presented_origin() {
     start_drag(&mut engine, &mut store, ViewPoint::new(400., 280.));
     let end = ViewPoint::new(420., 300.);
     drag_move(&mut engine, &mut store, end);
-    applied(release(&mut engine, &mut store, end).apply_outcome.unwrap());
+    applied(
+        release(&mut engine, &mut store, end)
+            .last_apply_outcome()
+            .cloned()
+            .unwrap(),
+    );
     let doc = doc + CanvasPoint::new(20., 20.);
     assert_eq!(engine.view().doc_pos(node), Some(doc));
     assert!(engine.set_focus_root(&store, Some(node)));
@@ -834,7 +843,7 @@ fn stationary_preview_does_not_probe_its_own_spring() {
                 );
                 Some([(target, ghost)].into_iter().collect())
             },
-            |_, _| unreachable!(),
+            |_, _, _| unreachable!(),
         );
         assert_eq!(
             engine.drop_probe_pos(target),
@@ -917,7 +926,7 @@ fn deleting_a_selected_child_and_its_connector_does_not_emit_detach() {
         LogicalKey::Delete,
         Default::default(),
     );
-    applied(effects.apply_outcome.unwrap());
+    applied(effects.last_apply_outcome().cloned().unwrap());
     assert!(
         !effects
             .events
@@ -1006,7 +1015,7 @@ fn history_tears_down_ghost_and_layout_even_during_external_drag() {
             LogicalKey::Char('z'),
             ModifiersState::new(redo, false, false, false, true),
         );
-        applied(effects.apply_outcome.unwrap());
+        applied(effects.last_apply_outcome().cloned().unwrap());
         assert!(effects.needs_tick);
         assert!(engine.view().drag_preview_overrides().is_empty());
         for _ in 0..20 {
@@ -1075,19 +1084,26 @@ fn resize_commits_only_anchor_displacement_under_resting_overrides() {
                 .with_resizable(true),
         );
         let mut store = GraphStore::new(graph.clone());
-        let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+        let mut profile = CanvasProfile::mindmap();
+        profile.scene.resize_handle_style = jellyflow::ResizeHandleStyle::EightHandles;
+        let mut engine = CanvasEngine::new(profile);
         engine.select_node(&store, Some(id));
         engine.set_view_layout_overrides(id, [(id, CanvasPoint::new(500., 300.))], false);
         let start = frame(&mut engine, &store, VIEWPORT)
-            .resize_handles
-            .into_iter()
+            .resize_handles()
+            .iter()
             .find(|h| h.handle == handle)
             .unwrap()
             .screen_pos;
         let end = ViewPoint::new(start.x + dx, start.y);
         start_drag(&mut engine, &mut store, start);
         drag_move(&mut engine, &mut store, end);
-        applied(release(&mut engine, &mut store, end).apply_outcome.unwrap());
+        applied(
+            release(&mut engine, &mut store, end)
+                .last_apply_outcome()
+                .cloned()
+                .unwrap(),
+        );
         assert_eq!(
             store.node(id).unwrap().pos,
             CanvasPoint::new(100. + expected, 150.)
@@ -1139,7 +1155,12 @@ fn expanded_container_uses_resting_anchor_delta_at_nonzero_origin() {
     start_drag(&mut engine, &mut store, ViewPoint::new(570., 160.));
     let end = ViewPoint::new(690., 160.);
     drag_move(&mut engine, &mut store, end);
-    applied(release(&mut engine, &mut store, end).apply_outcome.unwrap());
+    applied(
+        release(&mut engine, &mut store, end)
+            .last_apply_outcome()
+            .cloned()
+            .unwrap(),
+    );
     assert_eq!(
         store
             .node(owner)
@@ -1213,9 +1234,9 @@ fn authored_branch_reconnect_and_disconnect_are_atomic_and_cycle_safe() {
         selection.edges.insert(edge);
         engine.set_selection(&store, selection);
         let plan = frame(&mut engine, &store, VIEWPORT);
-        assert_eq!(plan.reconnect_knobs.len(), if case == 3 { 2 } else { 1 });
+        assert_eq!(plan.reconnect_knobs().len(), if case == 3 { 2 } else { 1 });
         let knob = plan
-            .reconnect_knobs
+            .reconnect_knobs()
             .iter()
             .find(|k| k.endpoint == EdgeEndpoint::Source)
             .unwrap();
@@ -1242,14 +1263,14 @@ fn authored_branch_reconnect_and_disconnect_are_atomic_and_cycle_safe() {
         let effects = release(&mut engine, &mut store, end);
         if case == 1 {
             assert!(matches!(
-                effects.apply_outcome,
+                effects.last_apply_outcome().cloned(),
                 Some(ApplyOutcome::Rejected(_))
             ));
             assert_eq!(store.graph(), &graph);
             assert!(!store.can_undo());
             continue;
         }
-        applied(effects.apply_outcome.unwrap());
+        applied(effects.last_apply_outcome().cloned().unwrap());
         assert_eq!(
             effects
                 .events
@@ -1438,7 +1459,7 @@ fn programmatic_probe_changes_invalidate_stationary_slots_before_mount() {
             external(point),
             input_context(),
             |_, _, _, _| Some([(id, CanvasPoint::new(610., 500.))].into_iter().collect()),
-            |_, _| unreachable!(),
+            |_, _, _| unreachable!(),
         );
         assert_eq!(
             engine
@@ -1526,7 +1547,7 @@ fn native_and_registered_overlays_block_internal_and_external_drops() {
             } else {
                 CanvasInput::ExternalDrag(ExternalDragInput::Drop(pointer(point)))
             };
-            let effects = engine.dispatch_with_drop_handler(&mut store, up, ctx, |_, _| {
+            let effects = engine.dispatch_with_drop_handler(&mut store, up, ctx, |_, _, _| {
                 panic!("occluded drop reached handler")
             });
             assert!(
@@ -1587,7 +1608,7 @@ fn custom_emphasis_select_all_and_minimap_use_visible_projected_branches() {
         [child].into_iter().collect()
     );
     let plan = frame(&mut engine, &store, VIEWPORT);
-    let knob = plan.branch_reconnect_knobs[0].1;
+    let knob = plan.branch_reconnect_knobs()[0].1;
     start_drag(&mut engine, &mut store, knob);
     drag_move(&mut engine, &mut store, ViewPoint::new(300., 380.));
     let live = frame(&mut engine, &store, VIEWPORT);

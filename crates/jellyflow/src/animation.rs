@@ -288,6 +288,18 @@ impl LayoutAnimator {
         self.active.contains_key(&node) || self.active_sizes.contains_key(&node)
     }
 
+    /// Tests whether a node has an active position override.
+    #[must_use]
+    pub(crate) fn has_pos_override(&self, node: NodeId) -> bool {
+        self.active.contains_key(&node)
+    }
+
+    /// Tests whether a node has an active size override.
+    #[must_use]
+    pub(crate) fn has_size_override(&self, node: NodeId) -> bool {
+        self.active_sizes.contains_key(&node)
+    }
+
     #[must_use]
     pub fn active_count(&self) -> usize {
         if self.active_sizes.is_empty() {
@@ -637,6 +649,18 @@ impl LayoutAnimator {
             .map_or(canonical_size, Motion::size)
     }
 
+    pub(crate) fn positions(
+        &self,
+        excluded: Option<AnimationSource>,
+    ) -> impl Iterator<Item = (NodeId, CanvasPoint)> + '_ {
+        self.active
+            .iter()
+            .filter(move |(_, m)| Some(m.source) != excluded)
+            .map(|(&id, m)| (id, m.position()))
+    }
+    pub(crate) fn sizes(&self) -> impl Iterator<Item = (NodeId, CanvasSize)> + '_ {
+        self.active_sizes.iter().map(|(&id, m)| (id, m.size()))
+    }
     /// Projects active interpolated visual positions into a deterministic map for scene planning.
     #[must_use]
     pub fn visual_overrides(&self) -> BTreeMap<NodeId, CanvasPoint> {

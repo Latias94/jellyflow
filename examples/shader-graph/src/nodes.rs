@@ -73,7 +73,7 @@ pub fn build_shader_edge_style_resolver(
                 style = style.with_width(width);
                 if animate {
                     style = style
-                        .with_dashed(10.0, 6.0)
+                        .with_dash(10.0, 6.0)
                         .with_animated(true)
                         .with_speed(46.0);
                 }

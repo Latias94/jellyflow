@@ -488,8 +488,8 @@ fn endpoint_marker_styles_paint_on_both_kit_backends(cx: &mut TestAppContext) {
 fn styled_panel_and_safe_camera_work_on_both_kit_backends(cx: &mut TestAppContext) {
     use jellyflow::{EdgeMarkerKind, ViewInsets, ViewPoint, ViewRect, ViewSize};
     use jellyflow_gpui_kit::{
-        BackgroundVignette, CanvasAppearance, CanvasBackground, CanvasChromeStyle, CanvasTheme,
-        EdgeStyle, MiniMapNodeStyle, MiniMapPlacement, MiniMapStyle, StrokeCap,
+        CanvasAppearance, CanvasBackground, CanvasChromeStyle, CanvasTheme, ConnectHandleGlyph,
+        ConnectHandleVisualStyle, EdgeStyle, MiniMapNodeStyle, MiniMapPlacement, StrokeCap,
         edge_style_resolver, minimap_style_resolver,
     };
     let mut graph = Graph::new();
@@ -510,7 +510,7 @@ fn styled_panel_and_safe_camera_work_on_both_kit_backends(cx: &mut TestAppContex
         .with_theme(theme)
         .with_minimap(MiniMapPlacement::TopLeft)
         .with_minimap_style(
-            MiniMapStyle::floating_dark()
+            CanvasTheme::floating_minimap_dark()
                 .with_insets(insets)
                 .with_size(panel.size)
                 .with_show_edges(false)
@@ -519,9 +519,13 @@ fn styled_panel_and_safe_camera_work_on_both_kit_backends(cx: &mut TestAppContex
         .with_background(
             CanvasBackground::cross(24.0, 3.0, 1.0)
                 .with_major_every(5)
-                .with_vignette(BackgroundVignette::subtle_dark()),
+                .with_vignette(CanvasTheme::subtle_vignette_dark()),
         )
-        .with_chrome(CanvasChromeStyle::default().with_connect_handle_show_plus(true));
+        .with_chrome(
+            CanvasChromeStyle::default()
+                .with_connect_handle_visual_style(ConnectHandleVisualStyle::Progressive)
+                .with_connect_handle_hover_glyph(ConnectHandleGlyph::Plus),
+        );
     let (_, mut vcx, canvas) = mount(cx, false, move |cx| {
         FlowCanvas::new(
             "wave2",
@@ -583,7 +587,7 @@ fn external_drop_has_one_commit_or_one_host_fallback(cx: &mut TestAppContext) {
             cx,
         )
         .with_mindmap_preset()
-        .with_drop_handler(move |store, request| {
+        .with_drop_handler(move |store, _view, request| {
             let id = request.external_payload_id.unwrap();
             observed.borrow_mut().push(id.clone());
             match id.as_str() {
@@ -781,7 +785,7 @@ fn summary_bracket_and_mixed_fork_use_independent_styles(cx: &mut TestAppContext
                 EdgeStyle::default()
                     .with_color(ink)
                     .with_width(3.)
-                    .with_dashed(8., 4.)
+                    .with_dash(8., 4.)
                     .with_cap(StrokeCap::Square)
                     .with_halo(jellyflow_gpui_kit::EdgeHalo::new(ink).with_width(2.))
                     .with_target_marker(EdgeMarkerKind::Circle)
@@ -1164,7 +1168,7 @@ mod measured_canvas {
             window.focus(&canvas.read(cx).focus_handle(cx), cx);
             canvas.update(cx, |c, cx| {
                 c.set_occluders(
-                    vec![ViewRect::new(
+                    &[ViewRect::new(
                         ViewPoint::default(),
                         ViewSize::new(160., 400.),
                     )],
@@ -1307,9 +1311,7 @@ mod measured_canvas {
         use jellyflow::{EdgeLabel, EdgeLabelPlacement, ViewPoint};
         for bad in [-1., f32::NAN, f32::INFINITY] {
             assert_eq!(
-                EdgeStyle::default()
-                    .with_label_knockout(bad)
-                    .label_knockout_padding_px,
+                EdgeStyle::default().with_label_knockout(bad).label_knockout,
                 None
             );
         }
@@ -1363,7 +1365,7 @@ mod measured_canvas {
                     .with_halo(
                         jellyflow_gpui_kit::EdgeHalo::new(hsla(0.2, 1., 0.5, 0.4)).with_width(5.),
                     )
-                    .with_dashed(12., 4.)
+                    .with_dash(12., 4.)
                     .with_animated(true)
                     .with_speed(36.)
             }))

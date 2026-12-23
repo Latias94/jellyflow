@@ -1,5 +1,6 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint<T: GraphSource + ?Sized>(
     painter: &Painter,
     projection: Projection,
@@ -7,11 +8,14 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
     frame: &FramePlan,
     source: &T,
     label_rect: Option<Rect>,
+    scene: &mut jellyflow::paint::DropPreviewScene,
     callbacks: &mut FlowCanvasCallbacks<'_, T>,
 ) {
     let presentation = &frame.presentation;
     let theme = appearance.theme;
-    let chrome = appearance.chrome;
+    use jellyflow::paint::{
+        DropPreviewOptions, DropPreviewPrimitive::*, build_drop_preview_primitives,
+    };
     if let Some(drop) = presentation.drop_preview {
         let mut faded = painter.clone();
         faded.multiply_opacity(frame.drop_preview_opacity);
@@ -30,222 +34,272 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
         {
             return;
         }
-        if let Some(rect) = label_rect {
-            painter.rect(
-                rect.expand(2.),
-                rect.height() * 0.5,
-                theme.accent.gamma_multiply(0.12),
-                Stroke::new(2., theme.accent),
-                StrokeKind::Inside,
-            );
+        let labels = appearance.drop_preview_labels;
+        let mut options = DropPreviewOptions::egui_defaults();
+        options.chrome = appearance.chrome;
+        options.attach_label_rect = label_rect.map(|r| projection.local_rect(r));
+        let font = FontId::proportional(12.);
+        if matches!(drop.intent, DropIntent::DetachBranch { .. }) {
+            options.detach_pill_size = (!labels.detach.is_empty()).then(|| {
+                let size = painter
+                    .layout_no_wrap(labels.detach.to_owned(), font.clone(), theme.text)
+                    .size();
+                ViewSize::new(66f32.max(size.x + 16.), 22f32.max(size.y + 6.))
+            });
         }
-        let mut painted_side_badge = false;
-        for badge in drop.side_badges_iter() {
-            if let Some(rect) = project_rect(projection, badge.rect) {
-                let border_color = if badge.active {
-                    theme.valid
-                } else {
-                    theme.valid.gamma_multiply(0.55)
-                };
-                let fill_color = if badge.active {
-                    theme.valid.gamma_multiply(0.16)
-                } else {
-                    theme.surface.gamma_multiply(0.90)
-                };
-                painter.rect(
+        build_drop_preview_primitives(frame, &options, scene);
+        for &primitive in &scene.primitives {
+            match primitive {
+                RingRect {
                     rect,
-                    chrome.drop_side_badge_corner_radius,
-                    fill_color,
-                    Stroke::new(if badge.active { 1.8 } else { 1.2 }, border_color),
-                    StrokeKind::Inside,
-                );
-                painter.text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    appearance.drop_preview_labels.child,
-                    FontId::proportional(12.0),
-                    border_color,
-                );
-                painted_side_badge = true;
-            }
-        }
-        match drop.intent {
-            DropIntent::Canvas { pos } => {
-                if let Some(point) = projection.canvas(pos) {
-                    painter.circle(
-                        point,
-                        6.0,
-                        theme.valid.gamma_multiply(0.16),
-                        Stroke::new(1.5, theme.valid),
+                    radius,
+                    width,
+                } => {
+                    let (fill, color) = match drop.intent {
+                        DropIntent::AsChild { .. } => {
+                            (theme.valid.gamma_multiply(0.12), theme.valid)
+                        }
+                        DropIntent::MergeInto { .. } if width < 2. => {
+                            (Color32::TRANSPARENT, theme.invalid.gamma_multiply(0.85))
+                        }
+                        DropIntent::MergeInto { .. } => {
+                            (theme.invalid.gamma_multiply(0.18), theme.invalid)
+                        }
+                        _ => (theme.accent.gamma_multiply(0.12), theme.accent),
+                    };
+                    painter.rect(
+                        projection.screen_rect(rect),
+                        radius,
+                        fill,
+                        Stroke::new(width, color),
+                        StrokeKind::Inside,
                     );
                 }
-            }
-            DropIntent::InsertSibling {
-                indicator_start,
-                indicator_end,
-                ..
-            } => {
-                if let (Some(a), Some(b)) = (
-                    projection.canvas(indicator_start),
-                    projection.canvas(indicator_end),
-                ) {
-                    // The core supplies oriented endpoints, including vertical sibling bands.
-                    painter.line_segment([a, b], Stroke::new(3.0, theme.valid));
-                    for end in [a, b] {
-                        painter.circle_filled(end, 3.5, theme.valid);
+                LineWithCaps {
+                    start,
+                    end,
+                    width,
+                    start_radius,
+                    end_radius,
+                } => {
+                    let points = [start, end].map(|p| projection.screen(p));
+                    painter.line_segment(points, Stroke::new(width, theme.valid));
+                    for (point, radius) in points.into_iter().zip([start_radius, end_radius]) {
+                        if radius > 0. {
+                            painter.circle_filled(point, radius, theme.valid);
+                        }
                     }
                 }
-            }
-            DropIntent::DetachBranch { pos } => {
-                if let Some(point) = projection.canvas(pos) {
-                    painter.circle_stroke(point, 8.0, Stroke::new(2.0, theme.accent));
-                    let card = frame
-                        .foreground_nodes
-                        .iter()
-                        .chain(&frame.backdrop_nodes)
-                        .filter(|item| presentation.drag_roots.contains(&item.id))
-                        .map(|item| projection.screen_rect(item.screen_rect()))
-                        .find(|rect| rect.contains(point))
-                        .unwrap_or_else(|| Rect::from_center_size(point, Vec2::splat(16.0)));
-                    let y = if card.top() - projection.rect.top() >= 32.0 {
-                        card.top() - 18.0
-                    } else {
-                        card.bottom() + 18.0
+                Circle {
+                    center,
+                    radius,
+                    width,
+                } => {
+                    let (fill, color) = match drop.intent {
+                        DropIntent::Canvas { .. } => {
+                            (theme.valid.gamma_multiply(0.16), theme.valid)
+                        }
+                        DropIntent::DetachBranch { .. } => (Color32::TRANSPARENT, theme.accent),
+                        DropIntent::AttachToEdge { .. } if radius > 5. => {
+                            (theme.accent, theme.surface)
+                        }
+                        DropIntent::AttachToEdge { .. } => (Color32::TRANSPARENT, theme.background),
+                        _ => (theme.surface, theme.valid),
                     };
-                    let badge = projection.clamp_to_canvas(
-                        Rect::from_center_size(pos2(point.x, y), vec2(66.0, 22.0)),
-                        4.0,
+                    painter.circle(
+                        projection.screen(center),
+                        radius,
+                        fill,
+                        Stroke::new(width, color),
                     );
+                }
+                Crosshair { center, arm, width } => {
+                    let p = projection.screen(center);
+                    for delta in [Vec2::X, Vec2::Y] {
+                        painter.line_segment(
+                            [p - delta * arm, p + delta * arm],
+                            Stroke::new(width, theme.valid),
+                        );
+                    }
+                }
+                BadgeSlot {
+                    rect,
+                    active,
+                    side,
+                    radius,
+                } => {
+                    let rect = projection.screen_rect(rect);
+                    let (fill, width, color) = match (side, active) {
+                        (None, _) => (theme.surface, 1.5, theme.valid),
+                        (_, true) => (theme.valid.gamma_multiply(0.16), 1.8, theme.valid),
+                        (_, false) => (
+                            theme.surface.gamma_multiply(0.9),
+                            1.2,
+                            theme.valid.gamma_multiply(0.55),
+                        ),
+                    };
                     painter.rect(
-                        badge,
-                        chrome.drop_side_badge_corner_radius,
+                        rect,
+                        radius,
+                        fill,
+                        Stroke::new(width, color),
+                        StrokeKind::Inside,
+                    );
+                    let galley = (!labels.child.is_empty())
+                        .then(|| {
+                            painter.layout_no_wrap(labels.child.to_owned(), font.clone(), color)
+                        })
+                        .filter(|galley| {
+                            galley.size().x + 8.0 <= rect.width()
+                                && galley.size().y <= rect.height()
+                        });
+                    if let Some(galley) = galley {
+                        painter.galley(rect.center() - galley.size() * 0.5, galley, color);
+                    } else {
+                        painter.text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            "+",
+                            font.clone(),
+                            color,
+                        );
+                    }
+                }
+                DashedRect {
+                    rect,
+                    radius,
+                    width,
+                } => {
+                    let screen_rect = projection.screen_rect(rect);
+                    let fill_alpha = if matches!(drop.intent, DropIntent::DetachBranch { .. }) {
+                        0.16
+                    } else {
+                        0.12
+                    };
+                    painter.rect_filled(
+                        screen_rect,
+                        radius,
+                        theme.accent.gamma_multiply(fill_alpha),
+                    );
+                    let points = rounded_rect_outline(screen_rect, radius);
+                    super::interaction::dashed_line(
+                        painter,
+                        &points,
+                        Stroke::new(width, theme.accent),
+                        (5.0, 4.0),
+                    );
+                }
+                SolidRect { rect, radius } => {
+                    painter.rect_filled(projection.screen_rect(rect), radius, theme.accent);
+                }
+                PillAnchor { rect, radius } => {
+                    let rect = projection.screen_rect(rect);
+                    painter.rect(
+                        rect,
+                        radius,
                         theme.surface,
                         Stroke::new(1.5, theme.accent),
                         StrokeKind::Inside,
                     );
-                    painter.text(
-                        badge.center(),
-                        Align2::CENTER_CENTER,
-                        appearance.drop_preview_labels.detach,
-                        FontId::proportional(12.0),
-                        theme.text,
-                    );
-                }
-            }
-            DropIntent::AttachToEdge { position, .. } => {
-                if let Some(point) = label_rect
-                    .map(|r| r.right_top())
-                    .or_else(|| projection.canvas(position))
-                {
-                    let center = projection
-                        .clamp_to_canvas(Rect::from_center_size(point, Vec2::splat(20.)), 1.)
-                        .center();
-                    painter.circle(center, 9., theme.accent, Stroke::new(1.5, theme.surface));
-                    // Two linked rings distinguish attachment from inserting a node.
-                    for offset in [-2.25, 2.25] {
-                        painter.circle_stroke(
-                            center + vec2(offset, -offset),
-                            3.75,
-                            Stroke::new(1.6, theme.background),
+                    if !labels.detach.is_empty() {
+                        painter.text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            labels.detach,
+                            font.clone(),
+                            theme.text,
                         );
                     }
                 }
+                _ => {}
             }
-            DropIntent::SpliceEdge { canvas_pos, .. } => {
-                if let Some(point) = projection.canvas(canvas_pos) {
-                    painter.circle(point, 7.0, theme.surface, Stroke::new(2.0, theme.valid));
-                    for delta in [Vec2::X, Vec2::Y] {
-                        painter.line_segment(
-                            [point - delta * 3., point + delta * 3.],
-                            Stroke::new(1.5, theme.valid),
-                        );
-                    }
-                }
-            }
-            DropIntent::AsChild { side, .. } => {
-                if let Some(rect) = drop
-                    .target_rect
-                    .and_then(|rect| project_rect(projection, rect))
-                {
-                    painter.rect(
-                        rect.expand(3.0),
-                        chrome.drop_ring_corner_radius,
-                        theme.valid.gamma_multiply(0.12),
-                        Stroke::new(chrome.drop_ring_border_width, theme.valid),
-                        StrokeKind::Inside,
-                    );
-                    if drop.badge_rect.is_none() && !painted_side_badge {
-                        let (ax, sx) = match side {
-                            jellyflow::BranchSide::Left => {
-                                (rect.left(), rect.left() - DEFAULT_AS_CHILD_STUB_PX)
-                            }
-                            _ => (rect.right(), rect.right() + DEFAULT_AS_CHILD_STUB_PX),
-                        };
-                        let cy = rect.center().y;
-                        painter.line_segment(
-                            [pos2(ax, cy), pos2(sx, cy)],
-                            Stroke::new(2.5, theme.valid),
-                        );
-                        painter.circle_filled(pos2(sx, cy), 4.5, theme.valid);
-                    }
-                }
-                if !painted_side_badge
-                    && let Some(rect) = drop
-                        .badge_rect
-                        .and_then(|rect| project_rect(projection, rect))
-                {
-                    painter.rect(
-                        rect,
-                        chrome.drop_side_badge_corner_radius,
-                        theme.surface,
-                        Stroke::new(1.5, theme.valid),
-                        StrokeKind::Inside,
-                    );
-                    painter.text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        appearance.drop_preview_labels.child,
-                        FontId::proportional(12.0),
-                        theme.valid,
-                    );
-                }
-            }
-            DropIntent::MergeInto { .. } => {
-                if let Some(rect) = drop
-                    .target_rect
-                    .and_then(|rect| project_rect(projection, rect))
-                {
-                    let merge_col = theme.invalid;
-                    painter.rect(
-                        rect.expand(2.0),
-                        chrome.drop_merge_corner_radius,
-                        merge_col.gamma_multiply(0.18),
-                        Stroke::new(2.2, merge_col),
-                        StrokeKind::Inside,
-                    );
-                    painter.rect_stroke(
-                        rect.shrink(4.0),
-                        (chrome.drop_merge_corner_radius - 2.0).max(0.0),
-                        Stroke::new(1.4, merge_col.gamma_multiply(0.85)),
-                        StrokeKind::Inside,
-                    );
-                }
-            }
-            DropIntent::InsideContainer { .. } => {
-                if let Some(rect) = drop
-                    .target_rect
-                    .and_then(|rect| project_rect(projection, rect))
-                {
-                    painter.rect(
-                        rect.expand(3.0),
-                        chrome.drop_container_corner_radius,
-                        theme.accent.gamma_multiply(0.12),
-                        Stroke::new(2.0, theme.accent),
-                        StrokeKind::Inside,
-                    );
-                }
-            }
-            _ => {}
         }
+    }
+}
+
+fn rounded_rect_outline(rect: Rect, radius: f32) -> Vec<Pos2> {
+    let max_r = (rect.width().min(rect.height()) * 0.5).max(0.0);
+    let r = if radius.is_finite() && max_r.is_finite() {
+        radius.clamp(0.0, max_r)
+    } else {
+        0.0
+    };
+    if r <= 0.5 {
+        return vec![
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+            rect.left_top(),
+        ];
+    }
+    const STEPS: usize = 6;
+    let corners = [
+        (
+            pos2(rect.right() - r, rect.top() + r),
+            -std::f32::consts::FRAC_PI_2,
+            0.0,
+        ),
+        (
+            pos2(rect.right() - r, rect.bottom() - r),
+            0.0,
+            std::f32::consts::FRAC_PI_2,
+        ),
+        (
+            pos2(rect.left() + r, rect.bottom() - r),
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        ),
+        (
+            pos2(rect.left() + r, rect.top() + r),
+            std::f32::consts::PI,
+            3.0 * std::f32::consts::FRAC_PI_2,
+        ),
+    ];
+    let mut points = Vec::<Pos2>::with_capacity(4 * (STEPS + 1) + 1);
+    for (center, start, end) in corners {
+        for i in 0..=STEPS {
+            let angle = start + (end - start) * (i as f32 / STEPS as f32);
+            let p = pos2(center.x + r * angle.cos(), center.y + r * angle.sin());
+            if points.last().is_none_or(|prev| prev.distance_sq(p) > 1e-4) {
+                points.push(p);
+            }
+        }
+    }
+    if let Some(&first) = points.first()
+        && points
+            .last()
+            .is_none_or(|prev| prev.distance_sq(first) > 1e-4)
+    {
+        points.push(first);
+    }
+    points
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounded_rect_outline_guards_inverted_rects_nonfinite_radii_and_duplicate_closure() {
+        // Inverted rect (negative width/height) must not panic in clamp().
+        let inverted = Rect::from_min_max(pos2(40.0, 40.0), pos2(10.0, 20.0));
+        let pts = rounded_rect_outline(inverted, 8.0);
+        assert_eq!(pts.len(), 5);
+
+        // Non-finite radius or infinite rect falls back to sharp corners cleanly.
+        let normal = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(28.0, 28.0));
+        assert_eq!(rounded_rect_outline(normal, f32::NAN).len(), 5);
+        assert_eq!(rounded_rect_outline(Rect::EVERYTHING, 10.0).len(), 5);
+
+        // Circular rect (radius == half side) closes cleanly without duplicating the closing vertex.
+        let circle = rounded_rect_outline(normal, 14.0);
+        assert!(circle.len() > 8);
+        let n = circle.len();
+        assert!(
+            circle[n - 1].distance_sq(circle[n - 2]) > 1e-4,
+            "duplicate closing vertex at end of circular outline: {:?}",
+            &circle[n - 2..]
+        );
     }
 }

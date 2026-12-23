@@ -2,8 +2,8 @@ use crate::interaction::GestureHits;
 use crate::{
     ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CanvasKeyAction, ChangeOrigin,
     CommitError, CustomPointerEvent, CustomPointerPhase, ExternalDragInput, GraphCommandTarget,
-    HostShortcut, InputContext, KeyBinding, KeySample, LogicalKey, ModifiersState,
-    PointerCaptureEffect, ToolMode,
+    HostShortcut, InputContext, KeyBinding, KeyBindingOverride, KeySample, LogicalKey,
+    ModifiersState, PointerCaptureEffect, ToolMode,
 };
 use crate::{CanvasPoint, CanvasView, DropCommitOutcome, DropPreview, DropRequest, NodeId};
 use rustc_hash::FxHashMap;
@@ -12,6 +12,13 @@ use super::{CameraGestureOwner, CanvasEngine, DocumentStamp, HeldPointer};
 use crate::GesturePhase;
 
 const MAX_SIMULATION_DT_SECS: f32 = 0.05;
+
+fn normalize_pan_key(key: LogicalKey) -> LogicalKey {
+    match key {
+        LogicalKey::Char(c) => LogicalKey::Char(c.to_lowercase().next().unwrap_or(c)),
+        other => other,
+    }
+}
 
 impl CanvasEngine {
     /// Routes a native input sample and applies any resulting graph command synchronously.
@@ -23,7 +30,50 @@ impl CanvasEngine {
         input: CanvasInput,
         context: InputContext,
     ) -> CanvasEffects {
-        self.dispatch_with_drop_handler(target, input, context, |_, _| DropCommitOutcome::Unhandled)
+        self.dispatch_with_drop_handler(target, input, context, |_, _, _| {
+            DropCommitOutcome::Unhandled
+        })
+    }
+
+    /// Dispatches a host-resolved command through the normal focus, editing and effect path.
+    /// The host owns composition and repeat filtering for semantic commands.
+    pub fn dispatch_key_binding<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        binding: KeyBinding,
+        ctx: InputContext,
+    ) -> CanvasEffects {
+        self.dispatch(target, CanvasInput::KeyBinding(binding), ctx)
+    }
+
+    /// Resolves a native key before consulting the pane's keymap and profile.
+    /// Return [KeyBindingOverride::Inherit] for normal lookup. Composition, semantic
+    /// commands and non-key inputs bypass the callback.
+    pub fn dispatch_with_key_resolver<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        input: CanvasInput,
+        ctx: InputContext,
+        resolver: impl FnMut(KeySample) -> KeyBindingOverride,
+    ) -> CanvasEffects {
+        self.dispatch_core(
+            target,
+            input,
+            ctx,
+            resolver,
+            (
+                None::<
+                    fn(
+                        &T,
+                        &CanvasView,
+                        &DropPreview,
+                        &[NodeId],
+                    ) -> Option<FxHashMap<NodeId, CanvasPoint>>,
+                >,
+                |_, _, _| DropCommitOutcome::Unhandled,
+            ),
+            CanvasEffects::default(),
+        )
     }
 
     /// Handles a validated spatial drop once, synchronously, with exclusive access to the target.
@@ -36,9 +86,26 @@ impl CanvasEngine {
     ) -> CanvasEffects
     where
         T: GraphCommandTarget + ?Sized,
-        F: FnMut(&mut T, DropRequest) -> DropCommitOutcome,
+        F: FnMut(&mut T, &crate::CanvasView, DropRequest) -> DropCommitOutcome,
     {
-        self.dispatch_with_handlers(target, input, context, |_, _, _, _| None, on_drop)
+        self.dispatch_core(
+            target,
+            input,
+            context,
+            |_| KeyBindingOverride::Inherit,
+            (
+                None::<
+                    fn(
+                        &T,
+                        &CanvasView,
+                        &DropPreview,
+                        &[NodeId],
+                    ) -> Option<FxHashMap<NodeId, CanvasPoint>>,
+                >,
+                on_drop,
+            ),
+            CanvasEffects::default(),
+        )
     }
 
     /// The preview callback sees probe geometry before any speculative layout is applied.
@@ -47,8 +114,8 @@ impl CanvasEngine {
         target: &mut T,
         input: CanvasInput,
         context: InputContext,
-        mut on_preview: P,
-        mut on_drop: F,
+        on_preview: P,
+        on_drop: F,
     ) -> CanvasEffects
     where
         T: GraphCommandTarget + ?Sized,
@@ -58,22 +125,51 @@ impl CanvasEngine {
             &DropPreview,
             &[NodeId],
         ) -> Option<FxHashMap<NodeId, CanvasPoint>>,
-        F: FnMut(&mut T, DropRequest) -> DropCommitOutcome,
+        F: FnMut(&mut T, &crate::CanvasView, DropRequest) -> DropCommitOutcome,
     {
+        self.dispatch_core(
+            target,
+            input,
+            context,
+            |_| KeyBindingOverride::Inherit,
+            (Some(on_preview), on_drop),
+            CanvasEffects::default(),
+        )
+    }
+    fn dispatch_core<T, P, F>(
+        &mut self,
+        target: &mut T,
+        input: CanvasInput,
+        context: InputContext,
+        resolver: impl FnMut(KeySample) -> KeyBindingOverride,
+        (mut on_preview, mut on_drop): (Option<P>, F),
+        mut effects: CanvasEffects,
+    ) -> CanvasEffects
+    where
+        T: GraphCommandTarget + ?Sized,
+        P: FnMut(
+            &T,
+            &CanvasView,
+            &DropPreview,
+            &[NodeId],
+        ) -> Option<FxHashMap<NodeId, CanvasPoint>>,
+        F: FnMut(&mut T, &crate::CanvasView, DropRequest) -> DropCommitOutcome,
+    {
+        if let CanvasInput::Tick { dt_secs } = input {
+            let validator = |from, to, kind| target.validate_custom_connection(from, to, kind);
+            return self.tick_core(target, dt_secs, Some(&validator), on_preview, effects);
+        }
         let queued_before = self.pending_events.len();
         let previous_editor = self.editing_node();
         let entering = matches!(
             input,
             CanvasInput::ExternalDrag(ExternalDragInput::Enter { .. })
         );
-        let refresh = matches!(
-            input,
-            CanvasInput::Tick { .. } | CanvasInput::Wheel(_) | CanvasInput::Pinch(_)
-        );
         let camera_input = matches!(input, CanvasInput::Wheel(_) | CanvasInput::Pinch(_));
         let dropping = self.controller.has_drop_preview();
         let previous_drop = self.controller.active_drop().map(|(preview, _)| preview);
         self.sync(target);
+        let focus_root_before = self.view.focus_root();
         // Preserve the last pointer's native overlay status across timer ticks.
         if matches!(
             input,
@@ -120,16 +216,14 @@ impl CanvasEngine {
         ) {
             self.keyboard_focus_visible = false;
         }
-        let keyboard = matches!(input, CanvasInput::Key(_));
-        let selection_before = matches!(
-            input,
-            CanvasInput::PointerUp(_)
-                | CanvasInput::Key(_)
-                | CanvasInput::ExternalDrag(ExternalDragInput::Drop(_))
-        )
+        let keyboard = matches!(input, CanvasInput::Key(_) | CanvasInput::KeyBinding(_));
+        let selection_before = (keyboard
+            || matches!(
+                input,
+                CanvasInput::PointerUp(_) | CanvasInput::ExternalDrag(ExternalDragInput::Drop(_))
+            ))
         .then(|| self.view.selection.clone());
         let viewport_before = self.viewport();
-        let visual_tick = matches!(input, CanvasInput::Tick { .. });
         let hover = matches!(input, CanvasInput::PointerMove(_))
             && self.pointer.is_none()
             && self.controller.is_idle();
@@ -143,20 +237,23 @@ impl CanvasEngine {
             self.controller
                 .prepare_drop_takeover(&self.layout_animator, &self.view);
         }
-        let mut effects = match input {
+        let action = match input {
             CanvasInput::PointerUp(_) | CanvasInput::ExternalDrag(ExternalDragInput::Drop(_))
                 if missing_label =>
             {
                 self.cancel_gesture()
             }
             CanvasInput::PointerDown(sample) => self.pointer_down(target, sample, context, current),
-            CanvasInput::PointerMove(sample) => self.pointer_move(target, sample, context),
+            CanvasInput::PointerMove(sample) => {
+                self.pointer_move(target, sample, context, &mut effects.events)
+            }
             CanvasInput::PointerUp(sample) => self.pointer_up(target, sample, context),
             CanvasInput::PointerCancel | CanvasInput::FocusLost | CanvasInput::WindowBlur => {
                 self.text_surface = None;
-                self.space_held = false;
+                self.clear_space_pan();
                 let mut effects = self.cancel_gesture();
                 if !matches!(input, CanvasInput::PointerCancel) {
+                    effects.focus = crate::FocusEffect::CancelRequest;
                     effects.redraw |=
                         self.change_editing_node(None, crate::EditEndReason::FocusLost);
                 }
@@ -166,15 +263,21 @@ impl CanvasEngine {
                 self.text_surface = None;
                 if self.pointer.is_none() {
                     self.last_sample = None;
+                    self.over_overlay = false;
+                    self.over_occluder = false;
                 }
                 let mut effects = self.controller.on_pointer_leave();
                 if self.controller.is_external_dragging() {
+                    self.awaiting_drop_label_publish = false;
                     self.last_sample = None;
+                    self.over_overlay = false;
+                    self.over_occluder = false;
                     effects.redraw |= self.controller.pause_external_drag(None).redraw;
                 }
                 effects
             }
-            CanvasInput::Key(sample) => self.key(target, sample, context),
+            CanvasInput::Key(sample) => self.key(target, sample, context, resolver),
+            CanvasInput::KeyBinding(binding) => self.key_binding(target, binding, context),
             CanvasInput::ModifiersChanged(modifiers) => self.modifiers_changed(target, modifiers),
             CanvasInput::Wheel(sample)
                 if self.owns_camera_gesture(
@@ -186,7 +289,8 @@ impl CanvasEngine {
                     context.accepts_wheel(),
                 ) =>
             {
-                self.on_wheel(sample)
+                self.on_wheel(sample, &mut effects);
+                std::mem::take(&mut effects)
             }
             CanvasInput::Pinch(sample)
                 if self.owns_camera_gesture(
@@ -198,14 +302,20 @@ impl CanvasEngine {
                     context.accepts_pinch(),
                 ) =>
             {
-                self.on_pinch(sample)
+                self.on_pinch(sample, &mut effects);
+                std::mem::take(&mut effects)
             }
             CanvasInput::ExternalDrag(input) => self.external_drag(target, input, current, context),
-            CanvasInput::Tick { dt_secs } => self.tick(target, dt_secs),
+            CanvasInput::Tick { .. } => unreachable!(),
             CanvasInput::Wheel(_) | CanvasInput::Pinch(_) => CanvasEffects::default(),
         };
+        if effects.events.capacity() == 0 && effects.apply_outcomes.capacity() == 0 {
+            effects = action
+        } else {
+            effects.merge(action)
+        }
         effects.redraw |= focus_before != self.keyboard_focus_visible;
-        if refresh && self.controller.has_drop_preview() {
+        if camera_input && self.controller.has_drop_preview() {
             self.refresh_drop_preview(target);
         }
         effects.redraw |=
@@ -213,13 +323,17 @@ impl CanvasEngine {
         if let Some((preview, roots)) = self.controller.active_drop()
             && (entering || self.preview_slot.is_none_or(|old| !old.same_slot(preview)))
         {
-            let next = on_preview(target, &self.view, &preview, roots).unwrap_or_default();
-            self.preview_slot = Some(preview);
-            effects.redraw |= self.set_drag_preview_overrides(next, true);
+            if let Some(cb) = on_preview.as_mut() {
+                let next = cb(target, &self.view, &preview, roots).unwrap_or_default();
+                self.preview_slot = Some(preview);
+                effects.redraw |= self.set_drag_preview_overrides(next, true);
+            } else if self.preview_slot.take().is_some() {
+                effects.redraw |= self.clear_drag_preview_overrides(true);
+            }
         }
         let leaving =
             self.controller.active_drop().is_none() && (dropping || self.preview_slot.is_some());
-        let mut released = std::mem::take(&mut effects.released_positions);
+        let mut released = std::mem::take(&mut self.controller.output.released_positions);
         let settle = self.effective_motion().drop_settle;
         if leaving && drop_view_pos.is_some() && settle.is_some() {
             for id in self
@@ -235,22 +349,65 @@ impl CanvasEngine {
             }
         }
         self.resolve_changes(target, &mut effects, stamp, drop_view_pos, &mut on_drop);
+        if self
+            .view
+            .focus_root()
+            .is_some_and(|root| !self.view.is_node_effectively_visible(root))
+        {
+            self.view.set_focus_root(target, None);
+            self.prune_transients(target);
+        }
+        if self.view.focus_root() != focus_root_before
+            && !effects
+                .events
+                .iter()
+                .any(|event| matches!(event, CanvasEvent::FocusRootChanged { .. }))
+        {
+            effects.redraw = true;
+            effects.events.push(CanvasEvent::FocusRootChanged {
+                root: self.view.focus_root(),
+                origin: ChangeOrigin::User,
+            });
+        }
         let committed = drop_view_pos.is_some()
-            && matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
+            && matches!(effects.last_apply_outcome(), Some(ApplyOutcome::Applied(_)));
         if leaving {
             self.preview_slot = None;
             effects.redraw |= self.clear_drag_preview_overrides(!committed);
+        }
+        if !committed
+            && self.profile().interaction.layout_coordinate_policy
+                == crate::LayoutCoordinatePolicy::ProjectedView
+            && self.document == Some(stamp.key)
+        {
+            let mut animated = false;
+            for (&id, &from) in &released {
+                if self.view.is_node_effectively_visible(id)
+                    && let Some(to) = self.view.view_resting_pos(id)
+                {
+                    animated |= self.layout_animator.animate_node(id, from, to);
+                }
+            }
+            if animated {
+                self.layout_generation = self.layout_generation.wrapping_add(1);
+            }
         }
         if committed
             && let Some(curve) = settle
             && self.document == Some(stamp.key)
         {
+            let mut changed = false;
             for (id, from) in released {
                 if self.view.is_node_effectively_visible(id)
                     && let Some(to) = self.view.view_resting_pos(id)
                 {
+                    let had = self.layout_animator.has_node_override(id);
                     self.layout_animator.animate_drop(id, from, to, curve);
+                    changed |= had || self.layout_animator.has_node_override(id);
                 }
+            }
+            if changed {
+                self.layout_generation = self.layout_generation.wrapping_add(1);
             }
         }
         if let Some(before) = selection_before {
@@ -260,7 +417,7 @@ impl CanvasEngine {
                 && context.has_text_selection
                 && effects.consumed
                 && (emit
-                    || matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(ref receipt))
+                    || matches!(effects.last_apply_outcome(), Some(ApplyOutcome::Applied(receipt))
                     if !receipt.delta.removed_nodes.is_empty() || !receipt.delta.added_nodes.is_empty()))
             {
                 effects.clear_text_selection = true;
@@ -283,6 +440,31 @@ impl CanvasEngine {
                 });
             }
         }
+        self.finish_input(
+            target,
+            effects,
+            old_capture,
+            hover,
+            false,
+            viewport_before,
+            camera_input,
+            queued_before,
+            previous_editor,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn finish_input<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        target: &S,
+        mut effects: CanvasEffects,
+        old_capture: Option<crate::PointerButton>,
+        hover: bool,
+        visual_tick: bool,
+        viewport_before: crate::ViewportTransform,
+        camera_input: bool,
+        queued_before: usize,
+        previous_editor: Option<NodeId>,
+    ) -> CanvasEffects {
         if self
             .pointer
             .is_some_and(|pointer| matches!(pointer, HeldPointer::Gesture(_)))
@@ -305,6 +487,14 @@ impl CanvasEngine {
         {
             self.refresh_emphasis(target);
         }
+        let camera_changed = self.viewport() != viewport_before;
+        if camera_changed
+            && (camera_input
+                || (visual_tick && self.motion_origin == ChangeOrigin::User)
+                || old_capture.is_some())
+        {
+            effects.redraw |= self.refresh_camera_hover(target);
+        }
         self.controller.flush_hover(&mut effects);
         let connect_side_changed = self.controller.take_connect_side_changed();
         effects.redraw |= connect_side_changed;
@@ -312,7 +502,6 @@ impl CanvasEngine {
         // targets themselves changed. Keep the current hit geometry available to hosts
         // registering overlays between pointer samples.
         // Layout steps invalidate geometry in tick, including their final frame.
-        let camera_changed = self.viewport() != viewport_before;
         let paint_only = (hover || (visual_tick && !camera_changed && !self.is_viewport_moving()))
             && effects.events.is_empty()
             && !connect_side_changed;
@@ -333,7 +522,7 @@ impl CanvasEngine {
         let ignored = !effects.consumed
             && !effects.redraw
             && effects.events.is_empty()
-            && effects.apply_outcome.is_none()
+            && effects.last_apply_outcome().is_none()
             && self.pending_events.len() == queued_before
             && previous_editor == self.editing_node()
             && self
@@ -343,6 +532,34 @@ impl CanvasEngine {
         self.complete_effects(effects, paint_only, !ignored)
     }
 
+    fn refresh_camera_hover<S: crate::GraphSource + ?Sized>(&mut self, source: &S) -> bool {
+        let Some((sample, minimap_rect)) = self.last_sample else {
+            return false;
+        };
+        if !self.controller.is_idle()
+            || self.pointer.is_some()
+            || self.over_overlay
+            || self.over_occluder
+            || !crate::ViewRect::new(Default::default(), self.viewport_size)
+                .contains_point(sample.view_pos)
+        {
+            return false;
+        }
+        let mut context = InputContext::default();
+        context.minimap_rect = minimap_rect;
+        let (part, bridge, hover_edge) = self.input_hit(source, sample.view_pos, context);
+        self.controller
+            .on_hover(
+                source,
+                &self.view,
+                part,
+                sample.view_pos,
+                bridge,
+                hover_edge,
+                self.hit_plan.as_ref(),
+            )
+            .redraw
+    }
     fn owns_camera_gesture(
         &mut self,
         stream: Option<crate::WheelSource>,
@@ -397,17 +614,20 @@ impl CanvasEngine {
             doc,
             last_view,
             last_canvas,
+            pressure,
             modifiers,
         }) = captured
         {
-            self.pending_events
-                .push(CanvasEvent::CustomPointer(CustomPointerEvent::new(
+            self.pending_events.push(CanvasEvent::CustomPointer(
+                CustomPointerEvent::new(
                     CustomPointerPhase::Cancel,
                     doc,
                     last_view,
                     last_canvas,
                     modifiers,
-                )));
+                )
+                .with_pressure(pressure),
+            ));
         }
         let had_capture = captured.is_some();
         self.release_pending |= had_capture;
@@ -447,14 +667,16 @@ impl CanvasEngine {
         if !matches!(settle, crate::ViewportSettleAction::None)
             || (pending && !self.viewport_settle.is_pending())
         {
-            self.settle_generation = self.settle_generation.saturating_add(1);
+            self.bump_settle_generation();
         }
         if !matches!(settle, crate::ViewportSettleAction::None) {
             if matches!(settle, crate::ViewportSettleAction::Settled(_)) {
                 effects.redraw = true;
                 self.invalidate_frame();
             }
-            effects.viewport_settle = settle;
+            if let crate::ViewportSettleAction::Settled(s) = settle {
+                effects.events.push(CanvasEvent::ViewportSettled(s))
+            }
             self.pending_settled = None;
         } else if active {
             self.pending_settled = None;
@@ -468,9 +690,9 @@ impl CanvasEngine {
         flush_pending: bool,
     ) -> CanvasEffects {
         if flush_pending && !self.pending_events.is_empty() {
-            let mut events = self.drain_pending_events();
-            events.append(&mut effects.events);
-            effects.events = events;
+            let count = self.pending_events.len();
+            effects.events.append(&mut self.pending_events);
+            effects.events.rotate_right(count);
         }
         if std::mem::take(&mut self.release_pending) {
             if effects.capture == PointerCaptureEffect::NoChange {
@@ -488,48 +710,251 @@ impl CanvasEngine {
         if effects.redraw && !paint_only {
             self.invalidate_frame();
         }
-        effects.cursor = if self.text_cursor() {
-            crate::CursorHint::Text
-        } else {
-            self.controller.cursor_hint()
-        };
-        if self.is_minimap_dragging() {
-            effects.cursor = crate::CursorHint::Grabbing;
-        } else if self.tool_mode() == ToolMode::Custom
-            && effects.cursor == crate::CursorHint::Default
-            && !self.over_overlay
-            && !self.over_occluder
-            && self.text_surface.is_none_or(|surface| {
-                !matches!(
-                    surface.hit,
-                    crate::HitTarget::Overlay(_)
-                        | crate::HitTarget::Occluder
-                        | crate::HitTarget::MiniMap
-                        | crate::HitTarget::OffscreenIndicator(_)
-                )
-            })
-            && self.last_sample.is_none_or(|(sample, minimap)| {
-                !self.occluded(sample.view_pos)
-                    && minimap.is_none_or(|rect| !rect.contains_point(sample.view_pos))
-            })
-        {
-            effects.cursor = if self.space_held {
-                crate::CursorHint::Grab
-            } else {
-                crate::CursorHint::Crosshair
-            };
-        }
+        effects.cursor = Some(self.resolved_cursor());
         self.refresh_optical();
-        let motion = self.tick_breakdown();
+        if effects.redraw && paint_only {
+            self.mark_redraw()
+        }
+        let wake = self.wake_demand();
+        effects.viewport_timer = wake.timer_transition(self.reported_timer);
+        self.reported_timer = wake.settle;
+        effects.wake = Some(wake);
+        let motion = wake.motion;
         effects.needs_tick = motion.needs_tick();
         effects.needs_visual_frame = motion.needs_visual_frame();
         effects
     }
 
-    fn tick<T: GraphCommandTarget + ?Sized>(&mut self, target: &T, dt_secs: f32) -> CanvasEffects {
-        if !self.needs_visual_frame() || !dt_secs.is_finite() || dt_secs <= 0.0 {
-            return CanvasEffects::default();
+    pub(super) fn resolved_cursor(&self) -> crate::CursorHint {
+        use crate::{CanvasPart, CursorHint as C};
+        if self.is_minimap_dragging() {
+            return C::Grabbing;
         }
+        if matches!(
+            self.pointer,
+            Some(HeldPointer::Branch {
+                can_reparent: true,
+                ..
+            })
+        ) {
+            return C::Crosshair;
+        }
+        if !self.controller.is_idle() {
+            return self.controller.cursor_hint();
+        }
+        let part = self.hovered_part();
+        if self.over_overlay
+            || self.over_occluder
+            || self.text_surface.is_some_and(|t| {
+                matches!(
+                    t.hit,
+                    crate::HitTarget::Occluder | crate::HitTarget::Overlay(_)
+                )
+            })
+            || matches!(part, Some(CanvasPart::Overlay(_) | CanvasPart::Occluder))
+            || self.last_sample.is_some_and(|(s, _)| {
+                self.occluded(s.view_pos)
+                    || self
+                        .overlays
+                        .iter()
+                        .any(|overlay| overlay.bounds.contains_point(s.view_pos))
+                    || self
+                        .hit_plan
+                        .as_ref()
+                        .is_some_and(|plan| plan.overlay_at(s.view_pos).is_some())
+            })
+        {
+            return C::Default;
+        }
+        if matches!(part, Some(CanvasPart::MiniMap))
+            || self.last_sample.is_some_and(|(s, p)| {
+                self.resolve_minimap_panel(s.viewport_size, p)
+                    .is_some_and(|r| r.contains_point(s.view_pos))
+            })
+        {
+            return C::Grab;
+        }
+        if matches!(part, Some(CanvasPart::OffscreenIndicator { .. })) {
+            return C::Pointer;
+        }
+        if self.space_held {
+            return C::Grab;
+        }
+        if self.text_cursor() {
+            return C::Text;
+        }
+        if self.tool_mode() == ToolMode::Custom {
+            return C::Crosshair;
+        }
+        self.controller.cursor_hint()
+    }
+    pub fn dispatch_into<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        input: CanvasInput,
+        context: InputContext,
+        out: &mut CanvasEffects,
+    ) {
+        out.clear();
+        *out = self.dispatch_core(
+            target,
+            input,
+            context,
+            |_| KeyBindingOverride::Inherit,
+            (
+                None::<
+                    fn(
+                        &T,
+                        &CanvasView,
+                        &DropPreview,
+                        &[NodeId],
+                    ) -> Option<FxHashMap<NodeId, CanvasPoint>>,
+                >,
+                |_, _, _| DropCommitOutcome::Unhandled,
+            ),
+            std::mem::take(out),
+        )
+    }
+    pub fn take_pending_effects(&mut self) -> CanvasEffects {
+        let mut out = CanvasEffects::default();
+        self.take_pending_effects_into(&mut out);
+        out
+    }
+    pub fn take_pending_effects_into(&mut self, out: &mut CanvasEffects) {
+        out.clear();
+        out.events.append(&mut self.pending_events);
+        self.controller.flush_hover(out);
+        if let Some(value) = self.pending_settled.take() {
+            self.bump_settle_generation();
+            out.events.push(CanvasEvent::ViewportSettled(value));
+            out.redraw = true;
+            self.invalidate_frame();
+        }
+        *out = self.complete_effects(std::mem::take(out), true, false);
+        out.redraw |= out.wake.is_some_and(|w| w.redraw);
+    }
+    pub fn tick<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        dt_secs: f32,
+    ) -> CanvasEffects {
+        let mut out = CanvasEffects::default();
+        self.tick_into(source, dt_secs, &mut out);
+        out
+    }
+    pub fn tick_into<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        dt_secs: f32,
+        out: &mut CanvasEffects,
+    ) {
+        out.clear();
+        *out = self.tick_core(
+            source,
+            dt_secs,
+            None,
+            None::<
+                fn(
+                    &S,
+                    &CanvasView,
+                    &DropPreview,
+                    &[NodeId],
+                ) -> Option<FxHashMap<NodeId, CanvasPoint>>,
+            >,
+            std::mem::take(out),
+        )
+    }
+    pub fn tick_with_handlers<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        target: &S,
+        dt_secs: f32,
+        validator: Option<crate::ConnectionValidator<'_>>,
+        on_preview: impl FnMut(
+            &S,
+            &CanvasView,
+            &DropPreview,
+            &[NodeId],
+        ) -> Option<FxHashMap<NodeId, CanvasPoint>>,
+    ) -> CanvasEffects {
+        self.tick_core(
+            target,
+            dt_secs,
+            validator,
+            Some(on_preview),
+            CanvasEffects::default(),
+        )
+    }
+    fn tick_core<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        target: &S,
+        dt_secs: f32,
+        validator: Option<crate::ConnectionValidator<'_>>,
+        mut on_preview: Option<
+            impl FnMut(
+                &S,
+                &CanvasView,
+                &DropPreview,
+                &[NodeId],
+            ) -> Option<FxHashMap<NodeId, CanvasPoint>>,
+        >,
+        scratch: CanvasEffects,
+    ) -> CanvasEffects {
+        let queued_before = self.pending_events.len();
+        let previous_editor = self.editing_node();
+        let dropping = self.controller.has_drop_preview();
+        let previous_drop = self.controller.active_drop().map(|(p, _)| p);
+        self.sync(target);
+        if (self.over_overlay || self.over_occluder)
+            && (self.controller.has_drop_preview()
+                || self.controller.hovered_structural_branch().is_some())
+        {
+            self.refresh_occlusion()
+        }
+        let old_capture = self.captured_button();
+        let viewport_before = self.viewport();
+        let mut effects = self.tick_inner(target, dt_secs, validator, scratch);
+        if self.controller.has_drop_preview() {
+            self.refresh_drop_preview(target)
+        }
+        effects.redraw |= previous_drop != self.controller.active_drop().map(|(p, _)| p);
+        if let Some((preview, roots)) = self.controller.active_drop() {
+            if self.preview_slot.is_none_or(|old| !old.same_slot(preview)) {
+                if let Some(cb) = on_preview.as_mut() {
+                    let next = cb(target, &self.view, &preview, roots).unwrap_or_default();
+                    self.preview_slot = Some(preview);
+                    effects.redraw |= self.set_drag_preview_overrides(next, true);
+                } else if self.preview_slot.take().is_some() {
+                    effects.redraw |= self.clear_drag_preview_overrides(true);
+                }
+            }
+        } else if dropping || self.preview_slot.is_some() {
+            self.preview_slot = None;
+            effects.redraw |= self.clear_drag_preview_overrides(true)
+        }
+        self.finish_input(
+            target,
+            effects,
+            old_capture,
+            false,
+            true,
+            viewport_before,
+            false,
+            queued_before,
+            previous_editor,
+        )
+    }
+    fn tick_inner<T: crate::GraphSource + ?Sized>(
+        &mut self,
+        target: &T,
+        dt_secs: f32,
+        validator: Option<crate::ConnectionValidator<'_>>,
+        mut effects: CanvasEffects,
+    ) -> CanvasEffects {
+        if !self.needs_visual_frame() || !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return effects;
+        }
+        effects.redraw |=
+            self.deferred_routes || (self.animated_edges_visible && !self.is_motion_disabled());
         let dt_secs = dt_secs.min(MAX_SIMULATION_DT_SECS);
         let auto_pan_active = self
             .last_sample
@@ -539,12 +964,12 @@ impl CanvasEngine {
             self.animator.cancel();
         }
         let constraints = self.camera_settings(self.viewport_size).constraints;
-        let mut effects = self
+        if let Some(next) = self
             .animator
             .advance(dt_secs, self.viewport_size, constraints)
-            .map_or_else(CanvasEffects::default, |next| {
-                self.update_viewport(next, self.motion_origin)
-            });
+        {
+            self.update_viewport_into(next, self.motion_origin, &mut effects);
+        }
         effects.redraw |= camera_was_active && !self.animator.is_active();
         let layout_was_active = self.is_layout_animating();
         let resting_changed = self.layout_animator.advance(dt_secs);
@@ -571,23 +996,25 @@ impl CanvasEngine {
                 self.ensure_hit_plan(target);
             }
             let layout = self.gesture_layout_geometry(target);
-            let validator = |from, to, kind| target.validate_custom_connection(from, to, kind);
+            let branch = self.dragging_branch(sample);
             let auto_pan = self.controller.on_tick(
                 target,
                 &mut self.view,
                 dt_secs,
                 sample,
                 &policy,
-                Some(&validator),
+                validator,
                 GestureHits {
                     pointer_occluded: false,
                     plan: self.hit_plan.as_ref(),
                     layout: layout.as_ref(),
                 },
+                &mut effects.events,
+                branch,
             );
             effects.events.extend(auto_pan.events);
             effects.redraw |= auto_pan.redraw;
-            effects.apply_outcome = auto_pan.apply_outcome;
+            effects.apply_outcomes.extend(auto_pan.apply_outcomes);
         }
         effects
     }
@@ -654,6 +1081,7 @@ impl CanvasEngine {
             ExternalDragInput::Move(_) if self.controller.is_external_dragging() => {
                 self.last_sample = (!blocked).then_some((sample, context.minimap_rect));
                 if blocked {
+                    self.awaiting_drop_label_publish = false;
                     return self.controller.pause_external_drag(None);
                 }
                 if self.awaiting_drop_label(target) {
@@ -669,6 +1097,7 @@ impl CanvasEngine {
             ExternalDragInput::Drop(_) if self.controller.is_external_dragging() => {
                 self.last_sample = None;
                 if blocked {
+                    self.awaiting_drop_label_publish = false;
                     return self.controller.on_external_drag_cancel();
                 }
                 let layout = self.animated_hit_geometry(target);
@@ -746,33 +1175,68 @@ impl CanvasEngine {
         target: &mut T,
         sample: KeySample,
         ctx: InputContext,
+        mut resolver: impl FnMut(KeySample) -> KeyBindingOverride,
     ) -> CanvasEffects {
-        if self.external_text_editing {
-            return CanvasEffects::default();
-        }
-        if let Some(surface) = &mut self.text_surface {
+        if !self.external_text_editing
+            && let Some(surface) = &mut self.text_surface
+        {
             surface.modifiers = sample.modifiers;
         }
-        if sample.key == LogicalKey::Space && !sample.pressed {
+        // A held pan must end even if focus, modifiers or bindings changed since key-down.
+        let normalized_key = normalize_pan_key(sample.key);
+        if !sample.pressed
+            && self
+                .space_pan_key
+                .map_or(sample.key == LogicalKey::Space, |k| k == normalized_key)
+        {
+            return self.key_binding(target, KeyBinding::SpacePan(false), ctx);
+        }
+        if self.external_text_editing || sample.composing {
+            return CanvasEffects::default();
+        }
+        let Some(binding) =
+            self.keymap
+                .resolve_with(self.profile().bindings, sample, resolver(sample))
+        else {
+            return CanvasEffects::default();
+        };
+        if binding == KeyBinding::SpacePan(false)
+            && self.space_pan_key.is_some_and(|k| k != normalized_key)
+        {
+            return CanvasEffects::default();
+        }
+        let effects = self.key_binding(target, binding, ctx);
+        if binding == KeyBinding::SpacePan(true) && self.space_held {
+            self.space_pan_key = Some(normalized_key);
+        }
+        effects
+    }
+
+    fn key_binding<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        binding: KeyBinding,
+        ctx: InputContext,
+    ) -> CanvasEffects {
+        if binding == KeyBinding::SpacePan(false) {
             return CanvasEffects {
-                consumed: std::mem::take(&mut self.space_held),
+                consumed: self.clear_space_pan(),
                 ..CanvasEffects::default()
             };
         }
-        if sample.composing || self.tool_mode() == ToolMode::Passthrough {
+        if self.external_text_editing || self.tool_mode() == ToolMode::Passthrough {
             return CanvasEffects::default();
         }
-        if sample.pressed
-            && sample.key == LogicalKey::Escape
-            && matches!(self.pointer, Some(HeldPointer::CustomPrimary { .. }))
-        {
+        let escape = binding == KeyBinding::Action(CanvasKeyAction::Escape);
+        if escape && matches!(self.pointer, Some(HeldPointer::CustomPrimary { .. })) {
             return self.key_action(target, CanvasKeyAction::Escape);
         }
         if !ctx.has_keyboard_focus {
             return CanvasEffects::default();
         }
         if self.edit.is_some() {
-            if sample.pressed && sample.key == LogicalKey::Escape {
+            if escape {
+                self.clear_space_pan();
                 self.change_editing_node(None, crate::EditEndReason::Cancelled);
                 let mut effects = self.cancel_gesture();
                 effects.redraw = true;
@@ -781,9 +1245,6 @@ impl CanvasEngine {
             }
             return CanvasEffects::default();
         }
-        let Some(binding) = self.profile().bindings.resolve(sample) else {
-            return CanvasEffects::default();
-        };
         if let KeyBinding::Action(CanvasKeyAction::FocusNext { reverse }) = binding
             && self.profile().bindings.tab_navigation == crate::TabNavigationPolicy::ExitAtBoundary
             && self
@@ -795,7 +1256,11 @@ impl CanvasEngine {
         }
         let mut effects = match binding {
             KeyBinding::SpacePan(pressed) => {
-                self.space_held = pressed;
+                if pressed {
+                    self.space_held = true;
+                } else {
+                    self.clear_space_pan();
+                }
                 CanvasEffects::default()
             }
             KeyBinding::Shortcut(HostShortcut::Copy | HostShortcut::Cut)
@@ -810,7 +1275,7 @@ impl CanvasEngine {
                     && self.controller.is_idle()
                     && !self.animator.is_active() =>
             {
-                self.space_held = false;
+                self.clear_space_pan();
                 self.clicks.clear();
                 CanvasEffects {
                     clear_text_selection: true,
@@ -823,8 +1288,10 @@ impl CanvasEngine {
         if !matches!(
             binding,
             KeyBinding::Shortcut(HostShortcut::Paste | HostShortcut::Cut)
-        ) || !matches!(effects.apply_outcome, None | Some(ApplyOutcome::Noop))
-        {
+        ) || !matches!(
+            effects.last_apply_outcome(),
+            None | Some(ApplyOutcome::Noop)
+        ) {
             effects.consumed = true;
         }
         effects
@@ -845,13 +1312,13 @@ impl CanvasEngine {
                 );
             }
             CanvasKeyAction::Escape => {
-                self.space_held = false;
+                self.clear_space_pan();
                 if self.pointer.is_none() && self.controller.is_idle() {
-                    if let Some(effects) = self.end_peek_reveal(target, None) {
+                    if let Some(effects) = self.end_peek_reveal_inner(target, None) {
                         return effects;
                     }
                     if self.is_camera_preview_active() {
-                        return self.cancel_camera_preview(None);
+                        return self.cancel_camera_preview_inner(None);
                     }
                 }
                 let camera_stopped = self.animator.cancel();
@@ -931,11 +1398,13 @@ impl CanvasEngine {
             )
             && plan.moved
         {
-            let reveal = self.apply_reveal(target, &plan, Some(self.effective_motion().camera));
+            let (_, reveal) = self.apply_reveal_checked_inner(
+                target,
+                &plan,
+                Some(self.effective_motion().camera),
+            );
             self.keyboard_reveal = self.animator.target().map(|destination| (id, destination));
-            effects.events.extend(reveal.events);
-            effects.redraw |= reveal.redraw;
-            effects.needs_tick |= reveal.needs_tick;
+            effects.merge(reveal);
         }
         if let Some((id, was_collapsed, descendants)) = candidate
             && was_collapsed != self.view.is_collapsed(id)
@@ -945,7 +1414,10 @@ impl CanvasEngine {
             effects.redraw = true;
         }
         if self.view.focus_root() != focus {
-            self.layout_animator.clear();
+            if self.layout_animator.is_active() {
+                self.layout_animator.clear();
+                self.layout_generation = self.layout_generation.wrapping_add(1);
+            }
             self.change_editing_node(None, crate::EditEndReason::FocusRootChanged);
             let canceled = self.cancel_gesture();
             effects.redraw |= canceled.redraw;
@@ -957,6 +1429,7 @@ impl CanvasEngine {
         }
         if let Some(previous) = previous {
             self.finish_projection(target, previous);
+            self.refresh_emphasis(target);
         }
         self.prune_transients(target);
         effects
@@ -1005,7 +1478,7 @@ impl CanvasEngine {
             HostShortcut::Paste | HostShortcut::Duplicate => {
                 self.clipboard_command(target, shortcut == HostShortcut::Duplicate)
             }
-            HostShortcut::Cut => self.cut_selection(target),
+            HostShortcut::Cut => self.cut_selected_nodes(target),
             HostShortcut::Copy => {
                 let mut effects = CanvasEffects::default();
                 if target.copy_selection(&self.selected_visible_nodes()) {

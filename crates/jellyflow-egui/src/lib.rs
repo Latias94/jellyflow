@@ -9,26 +9,31 @@ mod node;
 mod paint;
 mod theme;
 
-pub use canvas::{ExternalDrop, FlowCanvasResponse, FlowCanvasState};
+pub use canvas::{ExternalDrop, FlowCanvasResponse, FlowCanvasState, KeyResolver};
 pub use ime::{ImeState, ime_state};
 pub use input::key_sample_from_event;
 pub use jellyflow::{
-    self, AxisInputPolicy, CanvasPaintLayer, CanvasPart, CanvasProfile,
-    DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, DropCommitOutcome, DropRequest, EdgeVisualRole,
-    EmphasisMode, ExternalDragPayload, GesturePhase, GridStyle, HitDetail, HostPartId, InputPreset,
-    MiniMapPlacement, PopoverPlacement, RevealOptions, RevealOutcome, RevealPlan, RevealRestore,
-    RevealTarget, RevealZoomPolicy, StrokeCap, ToolMode, ViewEdgeId, ViewportSettled, WheelSource,
+    self, AxisInputPolicy, BackgroundPattern, CanvasChromeStyle, CanvasPaintLayer, CanvasPart,
+    CanvasProfile, CanvasWake, ConnectHandleGlyph, ConnectHandleVisualStyle, ConnectTriggerMode,
+    DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, DropCommitOutcome, DropPreviewLabels, DropRequest,
+    EdgeStyleTarget, EdgeVisualRole, EmphasisMode, ExternalDragPayload, FrameBudgetPolicy,
+    GesturePhase, GridStyle, HitDetail, HostPartId, InputPreset, KeyBinding, KeyBindingOverride,
+    KeyChord, KeySample, KeymapMode, KeymapOverrides, LayoutCoordinatePolicy, LogicalKey,
+    MiniMapPlacement, ModifiersState, OffscreenIndicatorClickPolicy, OverlayOwner,
+    PopoverPlacement, RasterRequest, RasterSlot, ResizeHandleStyle, RevealOptions, RevealOutcome,
+    RevealPlan, RevealRestore, RevealTarget, RevealZoomPolicy, StrokeCap, SwrLookup,
+    SwrRasterCache, SwrRequest, ToolMode, ViewEdgeId, ViewportSettled, WheelSource,
 };
 pub use node::{
     CanvasCallbacks, CanvasLayerPainter, CanvasPaintContext, DragPreviewHandler, DropHandler,
     DropPreviewContext, DropPreviewPainter, EdgeHalo, EdgeHoverActionContext, EdgeLabelContext,
-    EdgeSpliceResolver, EdgeStyle, EdgeStyleResolver, EdgeStyleTarget, EdgeVisualStyleResolver,
-    FlowCanvasCallbacks, FlowCanvasCallbacksWithMinimap, LabelSizeResolver, MiniMapNodeStyle,
-    MiniMapNodeTarget, MiniMapOverlayPainter, MiniMapPaintContext, MiniMapStyleResolver,
-    NodeAdornment, NodeAdornmentContext, NodeAdornments, NodeHoverChromeContext, NodeRenderContext,
-    NodeRenderer, ScreenOverlay, ScreenOverlaySizeResolver, SelectionOverlayContext,
+    EdgeSpliceResolver, EdgeStyle, EdgeStyleResolver, EdgeVisualStyleResolver, FlowCanvasCallbacks,
+    FlowCanvasCallbacksWithMinimap, LabelSizeResolver, MiniMapNodeStyle, MiniMapNodeTarget,
+    MiniMapOverlayPainter, MiniMapPaintContext, MiniMapStyleResolver, NodeAdornment,
+    NodeAdornmentContext, NodeAdornments, NodeHoverChromeContext, NodeRenderContext, NodeRenderer,
+    ScreenOverlay, ScreenOverlaySizeResolver, SelectionOverlayContext,
 };
 pub use theme::{
-    BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasBackground, CanvasChromeStyle,
-    CanvasTheme, DropPreviewLabels, MiniMapShadow, MiniMapStyle,
+    BackgroundVignette, CanvasAppearance, CanvasBackground, CanvasTheme, MiniMapShadow,
+    MiniMapStyle,
 };

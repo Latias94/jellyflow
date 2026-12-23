@@ -23,9 +23,21 @@ struct SpatialCell {
 #[derive(Debug, Clone)]
 struct Entry {
     level_slot: usize,
-    cells: Vec<(SpatialCell, usize)>,
+    origin: SpatialCell,
+    width: u8,
+    len: u8,
+    cells: [u64; 16],
 }
 
+impl Entry {
+    fn cell(&self, i: u8) -> SpatialCell {
+        SpatialCell {
+            level: self.origin.level,
+            x: self.origin.x + i64::from(i % self.width),
+            y: self.origin.y + i64::from(i / self.width),
+        }
+    }
+}
 /// Reusable query output and duplicate filter. Results are valid until the next query.
 #[derive(Debug, Clone)]
 pub struct SpatialQueryScratch<K> {
@@ -33,6 +45,10 @@ pub struct SpatialQueryScratch<K> {
     seen: FxHashSet<K>,
 }
 impl<K: Copy + Eq + Hash> SpatialQueryScratch<K> {
+    pub(crate) fn reset(&mut self) {
+        self.keys.clear();
+        self.seen.clear()
+    }
     pub(crate) fn push_unique(&mut self, key: K) {
         if self.seen.insert(key) {
             self.keys.push(key);
@@ -49,20 +65,21 @@ impl<K> Default for SpatialQueryScratch<K> {
 }
 
 /// Reuse shared query storage without holding a lock across reentrant host calls.
+pub(crate) type SharedQuery<K> = SharedScratch<SpatialQueryScratch<K>>;
 #[derive(Debug)]
-pub(crate) struct SharedQuery<K>(std::sync::Mutex<SpatialQueryScratch<K>>);
-impl<K> Default for SharedQuery<K> {
+pub(crate) struct SharedScratch<K>(std::sync::Mutex<K>);
+impl<K: Default> Default for SharedScratch<K> {
     fn default() -> Self {
         Self(Default::default())
     }
 }
-impl<K> Clone for SharedQuery<K> {
+impl<K: Default> Clone for SharedScratch<K> {
     fn clone(&self) -> Self {
         Self::default()
     }
 }
-impl<K> SharedQuery<K> {
-    pub(crate) fn with<R>(&self, query: impl FnOnce(&mut SpatialQueryScratch<K>) -> R) -> R {
+impl<K: Default> SharedScratch<K> {
+    pub(crate) fn with<R>(&self, query: impl FnOnce(&mut K) -> R) -> R {
         let mut scratch = self
             .0
             .lock()
@@ -90,6 +107,7 @@ pub struct LabelLayoutScratch {
 /// buffer queries via [`Self::query_rect_into`].
 #[derive(Debug, Clone)]
 pub struct HierarchicalSpatialIndex<K> {
+    free: Vec<Vec<(K, usize)>>,
     cells: FxHashMap<SpatialCell, Vec<(K, usize)>>,
     entries: FxHashMap<K, Entry>,
     levels: FxHashMap<u8, Vec<K>>,
@@ -99,6 +117,7 @@ impl<K> Default for HierarchicalSpatialIndex<K> {
     fn default() -> Self {
         Self {
             cells: FxHashMap::default(),
+            free: Vec::new(),
             entries: FxHashMap::default(),
             levels: FxHashMap::default(),
         }
@@ -112,76 +131,74 @@ impl<K: Copy + Eq + Hash> HierarchicalSpatialIndex<K> {
             self.remove(key);
             return;
         };
-        let mut cells = [SpatialCell { level, x: 0, y: 0 }; MAX_INSERT_CELLS as usize];
-        let mut count = 0;
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                cells[count] = SpatialCell { level, x, y };
-                count += 1;
-            }
-        }
-        let cells = &cells[..count];
+        let origin = SpatialCell {
+            level,
+            x: x0,
+            y: y0,
+        };
+        let width = (x1 - x0 + 1) as u8;
+        let len = width * (y1 - y0 + 1) as u8;
         if self
             .entries
             .get(&key)
-            .is_some_and(|old| old.cells.iter().map(|(cell, _)| cell).eq(cells))
+            .is_some_and(|old| old.origin == origin && old.width == width && old.len == len)
         {
             return;
         }
         self.remove(key);
         let keys = self.levels.entry(level).or_default();
-        let level_slot = keys.len();
+        let mut entry = Entry {
+            level_slot: keys.len(),
+            origin,
+            width,
+            len,
+            cells: [0; 16],
+        };
         keys.push(key);
-        let slots = cells
-            .iter()
-            .enumerate()
-            .map(|(index, &cell)| {
-                let bucket = self.cells.entry(cell).or_default();
-                let slot = bucket.len();
-                bucket.push((key, index));
-                (cell, slot)
-            })
-            .collect();
-        self.entries.insert(
-            key,
-            Entry {
-                level_slot,
-                cells: slots,
-            },
-        );
+        for i in 0..len {
+            let cell = entry.cell(i);
+            let bucket = self
+                .cells
+                .entry(cell)
+                .or_insert_with(|| self.free.pop().unwrap_or_default());
+            entry.cells[i as usize] = bucket.len() as u64;
+            bucket.push((key, i as usize));
+        }
+        self.entries.insert(key, entry);
     }
-
     /// Removes the key and repairs the back pointers of any swapped entries.
     pub fn remove(&mut self, key: K) -> bool {
         let Some(entry) = self.entries.remove(&key) else {
             return false;
         };
-        let level = entry.cells[0].0.level;
+        let level = entry.origin.level;
         let keys = self.levels.get_mut(&level).unwrap();
         keys.swap_remove(entry.level_slot);
         if let Some(other) = keys.get(entry.level_slot) {
             self.entries.get_mut(other).unwrap().level_slot = entry.level_slot;
         }
-        if keys.is_empty() {
-            self.levels.remove(&level);
-        }
-        for (cell, slot) in entry.cells {
+        for i in 0..entry.len {
+            let cell = entry.cell(i);
+            let slot = entry.cells[i as usize] as usize;
             let bucket = self.cells.get_mut(&cell).unwrap();
             bucket.swap_remove(slot);
             if let Some(&(other, index)) = bucket.get(slot) {
-                self.entries.get_mut(&other).unwrap().cells[index].1 = slot;
+                self.entries.get_mut(&other).unwrap().cells[index] = slot as u64;
             }
             if bucket.is_empty() {
-                self.cells.remove(&cell);
+                self.free.push(self.cells.remove(&cell).unwrap());
             }
         }
         true
     }
 
     pub fn clear(&mut self) {
-        self.cells.clear();
+        self.free.extend(self.cells.drain().map(|(_, mut b)| {
+            b.clear();
+            b
+        }));
         self.entries.clear();
-        self.levels.clear();
+        self.levels.values_mut().for_each(Vec::clear);
     }
 
     #[must_use]
@@ -209,7 +226,7 @@ impl<K: Copy + Eq + Hash> HierarchicalSpatialIndex<K> {
     }
     #[must_use]
     pub fn level_count(&self) -> usize {
-        self.levels.len()
+        self.levels.values().filter(|v| !v.is_empty()).count()
     }
 
     /// Visit nonempty cells as (level, canvas bounds, occupancy). Skip cells
@@ -276,6 +293,9 @@ impl<K: Copy + Eq + Hash> HierarchicalSpatialIndex<K> {
             return ControlFlow::Continue(());
         }
         for (&level, level_keys) in &self.levels {
+            if level_keys.is_empty() {
+                continue;
+            }
             match cell_bounds(bounds, level, MAX_QUERY_CELLS_PER_LEVEL) {
                 Some((min_x, min_y, max_x, max_y)) => {
                     for y in min_y..=max_y {
@@ -376,6 +396,6 @@ mod tests {
         for id in (0..2500).rev() {
             grid.remove(id);
         }
-        assert!(grid.cells.is_empty() && grid.levels.is_empty() && grid.is_empty());
+        assert!(grid.cells.is_empty() && grid.level_count() == 0 && grid.is_empty());
     }
 }

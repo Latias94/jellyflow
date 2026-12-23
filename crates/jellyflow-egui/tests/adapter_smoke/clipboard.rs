@@ -621,3 +621,82 @@ fn paste_batch_cannot_cross_focus_or_reload_in_either_order() {
         }
     }
 }
+
+#[test]
+fn repeated_custom_non_v_paste_key_is_consumed_without_duplicate_paste() {
+    use jellyflow::{
+        HostShortcut, KeyBinding, KeyChord, KeymapOverrides, LogicalKey, ModifiersState,
+    };
+
+    let ctx = egui::Context::default();
+    let mut overrides = KeymapOverrides::default();
+    overrides.bind(
+        KeyChord::new(
+            LogicalKey::Char('y'),
+            ModifiersState::new(false, false, false, false, true),
+        ),
+        KeyBinding::Shortcut(HostShortcut::Paste),
+    );
+    let mut canvas = FlowCanvasState::default().with_keymap_overrides(overrides);
+    let mut store = store_with_graph_clipboard();
+
+    let press = Event::Key {
+        key: Key::Y,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    let repeat = Event::Key {
+        key: Key::Y,
+        physical_key: None,
+        pressed: true,
+        repeat: true,
+        modifiers: Modifiers::COMMAND,
+    };
+    let release = Event::Key {
+        key: Key::Y,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+
+    let mut step = |time, event: Option<Event>| {
+        let mut response = None;
+        let mut leaked = false;
+        let events = event.clone().into_iter().collect();
+        run_frame(&ctx, raw_frame(time, events), |ui| {
+            let r = canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+            r.response.request_focus();
+            if let Some(ev) = &event {
+                leaked = ui.input(|i| i.events.contains(ev));
+            }
+            response = Some(r);
+        });
+        (response.unwrap(), leaked, store.graph().nodes.len())
+    };
+
+    step(0.0, None);
+    let (first, leaked_press, nodes_after_press) = step(0.1, Some(press));
+    assert!(first.changed);
+    assert!(!leaked_press, "initial custom paste key should be consumed");
+    assert_eq!(nodes_after_press, 2);
+
+    let (echo, leaked_repeat, nodes_after_repeat) = step(0.2, Some(repeat));
+    assert!(!echo.changed);
+    assert!(echo.paste_request.is_none());
+    assert!(
+        !leaked_repeat,
+        "repeated custom non-V paste key must hit PasteAction::Echo and be consumed"
+    );
+    assert_eq!(nodes_after_repeat, 2);
+
+    let (released, leaked_release, nodes_after_release) = step(0.3, Some(release));
+    assert!(!released.changed);
+    assert!(
+        !leaked_release,
+        "custom paste key release should be consumed"
+    );
+    assert_eq!(nodes_after_release, 2);
+}

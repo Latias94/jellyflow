@@ -35,7 +35,9 @@ pub(super) fn auto_pan_velocity(
     config: GestureSettings,
     safe_insets: crate::ViewInsets,
 ) -> ViewDelta {
-    let Some(safe) = safe_insets.inset_rect(viewport) else {
+    let Some(safe) = crate::ViewportMetrics::new(Default::default(), viewport, safe_insets)
+        .effective_safe_view_rect()
+    else {
         return ViewDelta::default();
     };
     let viewport = safe.size;
@@ -56,20 +58,27 @@ pub(super) fn auto_pan_velocity(
     }
     let speed = config.auto_pan_speed_px_per_sec;
     let vx = if pointer.x < band_x {
-        ((band_x - pointer.x) / band_x).clamp(0.0, 1.0) * speed
+        ((band_x - pointer.x) / band_x).clamp(0.0, 1.0).powi(2) * speed
     } else if pointer.x > viewport.width - band_x {
-        -((pointer.x - (viewport.width - band_x)) / band_x).clamp(0.0, 1.0) * speed
+        -((pointer.x - (viewport.width - band_x)) / band_x)
+            .clamp(0.0, 1.0)
+            .powi(2)
+            * speed
     } else {
         0.0
     };
     let vy = if pointer.y < band_y {
-        ((band_y - pointer.y) / band_y).clamp(0.0, 1.0) * speed
+        ((band_y - pointer.y) / band_y).clamp(0.0, 1.0).powi(2) * speed
     } else if pointer.y > viewport.height - band_y {
-        -((pointer.y - (viewport.height - band_y)) / band_y).clamp(0.0, 1.0) * speed
+        -((pointer.y - (viewport.height - band_y)) / band_y)
+            .clamp(0.0, 1.0)
+            .powi(2)
+            * speed
     } else {
         0.0
     };
-    ViewDelta::new(vx, vy)
+    let factor = speed / vx.hypot(vy).max(speed);
+    ViewDelta::new(vx * factor, vy * factor)
 }
 
 /// Finds a common translation for all moved nodes, or `None` for incompatible candidate extents.
@@ -78,7 +87,7 @@ pub(super) fn clamp_drag_delta_to_extents<S: GraphSource + ?Sized>(
     view: &CanvasView,
     origins: &[(NodeId, CanvasPoint)],
     moving: &FxHashSet<NodeId>,
-    containers: &BTreeMap<NodeId, Option<NodeId>>,
+    containers: &crate::FxHashMap<NodeId, Option<NodeId>>,
     delta: CanvasPoint,
 ) -> Option<CanvasPoint> {
     let mut x = AxisLimits::unbounded();
@@ -110,6 +119,7 @@ pub(super) fn clamp_drag_delta_to_extents<S: GraphSource + ?Sized>(
     Some(CanvasPoint::new(x.clamp(delta.x)?, y.clamp(delta.y)?))
 }
 
+#[derive(Clone, Copy)]
 struct AxisLimits {
     min: f32,
     max: f32,
@@ -135,13 +145,22 @@ impl AxisLimits {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Default, Clone)]
+pub(super) struct DragSnapScratch {
+    pub origins: Vec<(NodeId, CanvasPoint)>,
+    pub guides: Vec<AlignmentGuide>,
+    pub spacing: Vec<SpacingGuide>,
+    moving_set: FxHashSet<NodeId>,
+    ids: Vec<NodeId>,
+    neighbors: Vec<(NodeId, CanvasRect)>,
+    ranges: Vec<(f32, f32)>,
+}
 pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
     config: GestureSettings,
     source: &S,
     view: &CanvasView,
     viewport_size: ViewSize,
-    origins: &[(NodeId, CanvasPoint)],
+    scratch: &mut DragSnapScratch,
     raw_delta: CanvasPoint,
     locks: AlignmentSnapLocks,
 ) -> (
@@ -151,11 +170,22 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
     AlignmentSnapLocks,
 ) {
     let mut delta = raw_delta;
-    let mut guides = Vec::with_capacity(2);
+    let DragSnapScratch {
+        origins,
+        guides,
+        spacing: spacing_guides,
+        moving_set,
+        ids,
+        neighbors,
+        ranges,
+    } = scratch;
+    guides.clear();
+    let previous: [Option<SpacingGuide>; 2] = [AlignmentAxis::Horizontal, AlignmentAxis::Vertical]
+        .map(|axis| spacing_guides.iter().copied().find(|g| g.axis == axis));
+    spacing_guides.clear();
     let mut x_aligned = false;
     let mut y_aligned = false;
     let mut next_locks = AlignmentSnapLocks::default();
-    let mut spacing_guides = Vec::new();
 
     if let Some(tol_px) = config
         .alignment_snap_px
@@ -163,12 +193,13 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
     {
         let acquire = tol_px / view.viewport.zoom;
         let release = (tol_px * 1.5) / view.viewport.zoom;
-        let moving_set: FxHashSet<NodeId> = origins.iter().map(|(id, _)| *id).collect();
+        moving_set.clear();
+        moving_set.extend(origins.iter().map(|(id, _)| *id));
         let moving: Option<NodeFeatures> = if origins.len() == 1 {
             node_features(source, view, origins[0].0, raw_delta)
         } else {
             let mut union: Option<CanvasRect> = None;
-            for &(id, _) in origins {
+            for &(id, _) in origins.iter() {
                 if let Some(rect) = view.node_rect(source, id) {
                     union = Some(match union {
                         Some(acc) => acc.union(rect).unwrap_or(acc),
@@ -193,12 +224,15 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
             let x_locked = x_snap.is_some();
             let y_locked = y_snap.is_some();
 
-            let mut neighbors = visible_alignment_candidates(source, view, viewport_size)
-                .into_iter()
-                .filter(|id| !moving_set.contains(id))
-                .filter_map(|id| Some((id, view.node_rect(source, id)?)))
-                .collect::<Vec<_>>();
-            for &(candidate_id, bounds) in &neighbors {
+            visible_alignment_candidates_into(source, view, viewport_size, ids);
+            neighbors.clear();
+            neighbors.extend(
+                ids.iter()
+                    .copied()
+                    .filter(|id| !moving_set.contains(id))
+                    .filter_map(|id| Some((id, view.node_rect(source, id)?))),
+            );
+            for &(candidate_id, bounds) in neighbors.iter() {
                 let cx = axis_features(bounds.origin.x, bounds.size.width);
                 let cy = axis_features(bounds.origin.y, bounds.size.height);
                 if !x_locked {
@@ -236,9 +270,14 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
                 }
                 let origin = CanvasPoint::new(moving.x[0], moving.y[0]) + (delta - raw_delta);
                 let bounds = CanvasRect::new(origin, size);
-                if let Some((adjustment, guide)) =
-                    spacing_snap(bounds, &mut neighbors, horizontal, acquire)
-                {
+                if let Some((adjustment, guide)) = spacing_snap_into(
+                    bounds,
+                    neighbors,
+                    horizontal,
+                    acquire,
+                    ranges,
+                    previous[usize::from(!horizontal)],
+                ) {
                     if horizontal {
                         delta.x += adjustment;
                         x_aligned = true;
@@ -266,14 +305,37 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
         }
     }
 
-    (delta, guides, spacing_guides, next_locks)
+    (
+        delta,
+        std::mem::take(guides),
+        std::mem::take(spacing_guides),
+        next_locks,
+    )
 }
 
+#[cfg(test)]
 fn spacing_snap(
     moving: CanvasRect,
     neighbors: &mut [(NodeId, CanvasRect)],
     horizontal: bool,
     tolerance: f32,
+) -> Option<(f32, SpacingGuide)> {
+    spacing_snap_into(
+        moving,
+        neighbors,
+        horizontal,
+        tolerance,
+        &mut Vec::new(),
+        None,
+    )
+}
+fn spacing_snap_into(
+    moving: CanvasRect,
+    neighbors: &mut [(NodeId, CanvasRect)],
+    horizontal: bool,
+    tolerance: f32,
+    ranges: &mut Vec<(f32, f32)>,
+    previous: Option<SpacingGuide>,
 ) -> Option<(f32, SpacingGuide)> {
     let coordinates = |rect: CanvasRect| {
         if horizontal {
@@ -296,7 +358,7 @@ fn spacing_snap(
             (CanvasPoint::new(cross, start), CanvasPoint::new(cross, end))
         }
     };
-    neighbors.sort_by(|a, b| {
+    neighbors.sort_unstable_by(|a, b| {
         coordinates(a.1)
             .0
             .total_cmp(&coordinates(b.1).0)
@@ -313,15 +375,28 @@ fn spacing_snap(
         .max_by(|candidate, other| candidate.1.total_cmp(&other.1));
     let right = overlapping.clone().find(|&(start, _)| start >= far);
     let mut best: Option<(f32, SpacingGuide)> = None;
-    let mut consider = |delta: f32, first, second, gap: f32| {
+    let mut locked = false;
+    let mut consider = |delta: f32,
+                        first: (CanvasPoint, CanvasPoint),
+                        second: (CanvasPoint, CanvasPoint),
+                        gap: f32| {
+        let along = |p: CanvasPoint| if horizontal { p.x } else { p.y };
+        let retained = previous.is_some_and(|g| {
+            (along(g.span_a.0) - along(first.0)).abs() < 0.001
+                && (along(g.span_b.1) - along(second.1)).abs() < 0.001
+                && (g.gap - gap).abs() < 0.001
+        });
         if delta.is_finite()
             && gap > 0.0
             && gap.is_finite()
-            && delta.abs() <= tolerance
-            && best
-                .as_ref()
-                .is_none_or(|(previous, _)| delta.abs() < previous.abs())
+            && delta.abs() <= tolerance * if retained { 1.5 } else { 1. }
+            && (!locked || retained)
+            && (retained
+                || best
+                    .as_ref()
+                    .is_none_or(|(previous, _)| delta.abs() < previous.abs()))
         {
+            locked = retained;
             best = Some((delta, SpacingGuide::new(axis, first, second, gap)));
         }
     };
@@ -335,7 +410,7 @@ fn spacing_snap(
             gap,
         );
     }
-    let mut ranges: Vec<(f32, f32)> = Vec::new();
+    ranges.clear();
     for (start, end) in overlapping {
         if let Some(last) = ranges.last_mut()
             && start <= last.1
@@ -384,7 +459,19 @@ pub(super) fn snap_resize_rect_with_config<S: GraphSource + ?Sized>(
     handle: ResizeHandle,
     dx: f32,
     dy: f32,
-) -> (CanvasRect, CanvasPoint, Vec<AlignmentGuide>) {
+    centered: bool,
+    previous: &[AlignmentGuide],
+    candidate_ids: &mut Vec<NodeId>,
+) -> (CanvasRect, CanvasPoint, [Option<AlignmentGuide>; 2]) {
+    let mut resize =
+        UniformResize::new(initial, handle, CanvasPoint::new(dx, dy), config, centered);
+    if let Some(facts) = source.node(node) {
+        resize.constrain(
+            initial,
+            facts.sizing,
+            resize_extent(source, view, &facts, None),
+        );
+    }
     let (rect, guides) = snap_resize_bounds(
         config,
         source,
@@ -394,7 +481,9 @@ pub(super) fn snap_resize_rect_with_config<S: GraphSource + ?Sized>(
         initial,
         handle,
         CanvasPoint::new(dx, dy),
-        min_resize_size(config),
+        resize,
+        previous,
+        candidate_ids,
     );
     (rect, position_in_rect(rect, origin), guides)
 }
@@ -424,17 +513,17 @@ pub(super) fn snap_resize_bounds<S: GraphSource + ?Sized>(
     initial: CanvasRect,
     handle: ResizeHandle,
     delta: CanvasPoint,
-    min_size: CanvasSize,
-) -> (CanvasRect, Vec<AlignmentGuide>) {
-    let CanvasSize {
-        width: min_w,
-        height: min_h,
-    } = min_size;
+    resize: UniformResize,
+    previous: &[AlignmentGuide],
+    candidate_ids: &mut Vec<NodeId>,
+) -> (CanvasRect, [Option<AlignmentGuide>; 2]) {
+    let [x_limits, y_limits] = resize.limits;
+    let [min_w, min_h] = resize.minimum_lengths;
     let CanvasPoint { x: dx, y: dy } = delta;
-    let mut left = initial.origin.x;
-    let mut top = initial.origin.y;
-    let mut right = initial.origin.x + initial.size.width;
-    let mut bottom = initial.origin.y + initial.size.height;
+    let left = initial.origin.x;
+    let top = initial.origin.y;
+    let right = initial.origin.x + initial.size.width;
+    let bottom = initial.origin.y + initial.size.height;
 
     let moves_left = matches!(
         handle,
@@ -470,18 +559,18 @@ pub(super) fn snap_resize_bounds<S: GraphSource + ?Sized>(
 
     let mut snapped_x: Option<f32> = None;
     let mut snapped_y: Option<f32> = None;
-    let mut guides = Vec::with_capacity(2);
+    let mut guides: [Option<AlignmentGuide>; 2] = [None, None];
 
     if let Some(tol_px) = config
         .alignment_snap_px
         .filter(|&t| t.is_finite() && t > 0.0)
     {
         let tol = tol_px / view.viewport.zoom;
-        let candidate_ids = visible_alignment_candidates(source, view, viewport_size);
+        visible_alignment_candidates_into(source, view, viewport_size, candidate_ids);
         let mut best_x: Option<(f32, f32, NodeId)> = None;
         let mut best_y: Option<(f32, f32, NodeId)> = None;
 
-        for candidate_id in candidate_ids {
+        for &candidate_id in candidate_ids.iter() {
             if excluded(candidate_id) {
                 continue;
             }
@@ -499,7 +588,11 @@ pub(super) fn snap_resize_bounds<S: GraphSource + ?Sized>(
                         continue;
                     }
                     let dist = (cv - edge_x).abs();
-                    if dist <= tol
+                    let retained = previous
+                        .iter()
+                        .any(|g| g.axis == AlignmentAxis::Vertical && g.coordinate == cv);
+                    let dist = if retained { dist - tol * 1.5 } else { dist };
+                    if dist <= (if retained { 0. } else { tol })
                         && best_x.is_none_or(|(bd, _, bid)| {
                             dist.total_cmp(&bd).then_with(|| candidate_id.cmp(&bid))
                                 == Ordering::Less
@@ -520,7 +613,11 @@ pub(super) fn snap_resize_bounds<S: GraphSource + ?Sized>(
                         continue;
                     }
                     let dist = (cv - edge_y).abs();
-                    if dist <= tol
+                    let retained = previous
+                        .iter()
+                        .any(|g| g.axis == AlignmentAxis::Horizontal && g.coordinate == cv);
+                    let dist = if retained { dist - tol * 1.5 } else { dist };
+                    if dist <= (if retained { 0. } else { tol })
                         && best_y.is_none_or(|(bd, _, bid)| {
                             dist.total_cmp(&bd).then_with(|| candidate_id.cmp(&bid))
                                 == Ordering::Less
@@ -534,14 +631,14 @@ pub(super) fn snap_resize_bounds<S: GraphSource + ?Sized>(
 
         if let Some((_, coord, _)) = best_x {
             snapped_x = Some(coord);
-            guides.push(AlignmentGuide {
+            guides[0] = Some(AlignmentGuide {
                 axis: AlignmentAxis::Vertical,
                 coordinate: coord,
             });
         }
         if let Some((_, coord, _)) = best_y {
             snapped_y = Some(coord);
-            guides.push(AlignmentGuide {
+            guides[1] = Some(AlignmentGuide {
                 axis: AlignmentAxis::Horizontal,
                 coordinate: coord,
             });
@@ -557,60 +654,101 @@ pub(super) fn snap_resize_bounds<S: GraphSource + ?Sized>(
         _ => v,
     };
 
-    if moves_left {
-        left = snapped_x
-            .unwrap_or_else(|| grid_x(left + dx))
-            .min(right - min_w);
-    } else if moves_right {
-        right = snapped_x
-            .unwrap_or_else(|| grid_x(right + dx))
-            .max(left + min_w);
-    }
-    if moves_top {
-        top = snapped_y
-            .unwrap_or_else(|| grid_y(top + dy))
-            .min(bottom - min_h);
-    } else if moves_bottom {
-        bottom = snapped_y
-            .unwrap_or_else(|| grid_y(bottom + dy))
-            .max(top + min_h);
-    }
-
-    let width = if moves_left || moves_right {
-        (right - left).max(min_w)
-    } else {
-        initial.size.width
+    let axis = |start: f32,
+                len: f32,
+                negative: bool,
+                raw: Option<f32>,
+                limits: AxisLimits,
+                minimum: f32| {
+        let Some(coord) = raw else {
+            return (start, len);
+        };
+        let movement = if negative {
+            start - coord
+        } else {
+            coord - (start + len)
+        };
+        let wanted = len + movement * if resize.centered { 2. } else { 1. };
+        let bounds = AxisLimits {
+            min: if limits.min > minimum / len {
+                limits.min * len
+            } else {
+                minimum
+            },
+            max: limits.max * len,
+        };
+        let size = bounds.clamp(wanted).unwrap_or(len);
+        let shift = if resize.centered {
+            0.5
+        } else {
+            f32::from(negative)
+        };
+        (start + (len - size) * shift, size)
     };
-    let height = if moves_top || moves_bottom {
-        (bottom - top).max(min_h)
-    } else {
-        initial.size.height
-    };
+    let (x, w) = axis(
+        left,
+        initial.size.width,
+        moves_left,
+        snapped_x.or_else(|| raw_x.map(grid_x)),
+        x_limits,
+        min_w,
+    );
+    let (y, h) = axis(
+        top,
+        initial.size.height,
+        moves_top,
+        snapped_y.or_else(|| raw_y.map(grid_y)),
+        y_limits,
+        min_h,
+    );
+    for slot in &mut guides {
+        if let Some(g) = *slot {
+            let edge = match g.axis {
+                AlignmentAxis::Vertical => {
+                    if moves_left {
+                        x
+                    } else {
+                        x + w
+                    }
+                }
+                AlignmentAxis::Horizontal => {
+                    if moves_top {
+                        y
+                    } else {
+                        y + h
+                    }
+                }
+            };
+            if (edge - g.coordinate).abs() >= 0.001 {
+                *slot = None;
+            }
+        }
+    }
     (
-        CanvasRect::new(CanvasPoint::new(left, top), CanvasSize::new(width, height)),
+        CanvasRect::new(CanvasPoint::new(x, y), CanvasSize::new(w, h)),
         guides,
     )
 }
 
-fn visible_alignment_candidates<S: GraphSource + ?Sized>(
+fn visible_alignment_candidates_into<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
     viewport_size: ViewSize,
-) -> Vec<NodeId> {
+    all: &mut Vec<NodeId>,
+) {
+    all.clear();
     if viewport_size.is_positive_finite() {
-        view.visible_nodes(
-            source,
+        view.visible_nodes_into(
             ViewRect::new(ViewPoint::default(), viewport_size),
-            200.0,
+            200.,
+            all,
         )
     } else {
-        let mut all = Vec::new();
         source.for_each_node(&mut |n| {
             if view.is_node_effectively_visible(n.id) {
                 all.push(n.id);
             }
         });
-        all
     }
 }
 
@@ -735,8 +873,11 @@ fn best_axis_snap(
 pub(super) struct UniformResize {
     anchor: CanvasPoint,
     desired: f32,
-    limits: AxisLimits,
+    limits: [AxisLimits; 2],
+    centered: bool,
     minimum: CanvasSize,
+    initial: CanvasSize,
+    minimum_lengths: [f32; 2],
 }
 
 impl UniformResize {
@@ -745,6 +886,7 @@ impl UniformResize {
         handle: ResizeHandle,
         delta: CanvasPoint,
         settings: GestureSettings,
+        centered: bool,
     ) -> Self {
         use ResizeHandle::*;
         let ax = match handle {
@@ -757,38 +899,28 @@ impl UniformResize {
             Left | Right => 0.5,
             _ => 0.0,
         };
-        let anchor = position_in_rect(initial, (ax, ay));
-        let x_primary = handle.moves_horizontal()
-            && (!handle.moves_vertical()
-                || (delta.x / initial.size.width).abs() >= (delta.y / initial.size.height).abs());
-        let grid = settings.grid_snap.filter(|g| g.is_positive_finite());
-        let (length, origin, displacement, fraction, step) = if x_primary {
-            (
-                initial.size.width,
-                anchor.x,
-                delta.x,
-                ax,
-                grid.map(|g| g.width),
-            )
-        } else {
-            (
-                initial.size.height,
-                anchor.y,
-                delta.y,
-                ay,
-                grid.map(|g| g.height),
-            )
-        };
-        let signed = if fraction == 1.0 { -length } else { length };
-        let desired = if let Some(step) = step {
-            (((origin + signed + displacement) / step).round() * step - origin) / signed
-        } else {
-            1.0 + displacement / signed
-        };
+        let anchor = position_in_rect(initial, if centered { (0.5, 0.5) } else { (ax, ay) });
+        // Project onto the signed handle vector so crossing the diagonal never switches axes.
+        let factor = if centered { 0.5 } else { 1. };
+        let x = (1. - 2. * ax) * initial.size.width * factor;
+        let y = (1. - 2. * ay) * initial.size.height * factor;
+        let length = x.hypot(y);
+        let mut desired = 1. + (delta.x * (x / length) + delta.y * (y / length)) / length;
+        if !centered && let Some(grid) = settings.grid_snap.filter(|g| g.is_positive_finite()) {
+            let (offset, span, step) = if x.abs() >= y.abs() {
+                (anchor.x, x, grid.width)
+            } else {
+                (anchor.y, y, grid.height)
+            };
+            desired = (((offset + span * desired) / step).round() * step - offset) / span;
+        }
         Self {
             anchor,
             desired,
-            limits: AxisLimits::unbounded(),
+            centered,
+            initial: initial.size,
+            minimum_lengths: [0.; 2],
+            limits: [AxisLimits::unbounded(); 2],
             minimum: if settings.min_node_size.is_positive_finite() {
                 settings.min_node_size
             } else {
@@ -803,19 +935,25 @@ impl UniformResize {
         sizing: crate::NodeSizing,
         extent: Option<ResizeExtent>,
     ) {
-        for (len, axis, minimum) in [
+        for (i, (len, axis, minimum)) in [
             (rect.size.width, sizing.width, self.minimum.width),
             (rect.size.height, sizing.height, self.minimum.height),
-        ] {
-            self.limits.min = self.limits.min.max(effective_min_len(len, minimum) / len);
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let limits = &mut self.limits[i];
+            let mut low = effective_min_len(len, minimum);
             if let crate::AxisSize::Range { min, max } = axis {
-                if let Some(lo) = min {
-                    self.limits.min = self.limits.min.max(lo / len);
-                }
+                low = low.max(min.unwrap_or_default());
                 if let Some(hi) = max {
-                    self.limits.max = self.limits.max.min(hi / len);
+                    limits.max = limits.max.min(hi / len);
                 }
             }
+            limits.min = limits.min.max(low / len);
+            // Keep the bound in pixels too, avoiding a lossy round trip through scale.
+            let span = [self.initial.width, self.initial.height][i];
+            self.minimum_lengths[i] = self.minimum_lengths[i].max(low * (span / len));
         }
         if let Some(extent) = extent {
             let bounds = extent.bounds;
@@ -827,18 +965,22 @@ impl UniformResize {
                 self.anchor
             };
             // Each side imposes (side - anchor) * scale <= bound - anchor.
-            for (distance, available) in [
+            for (i, (distance, available)) in [
                 (a.x - rect.left(), a.x - bounds.left()),
                 (rect.right() - a.x, bounds.right() - a.x),
                 (a.y - rect.top(), a.y - bounds.top()),
                 (rect.bottom() - a.y, bounds.bottom() - a.y),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let limits = &mut self.limits[i / 2];
                 if distance > 0.0 {
-                    self.limits.max = self.limits.max.min(available / distance);
+                    limits.max = limits.max.min(available / distance);
                 } else if distance < 0.0 {
-                    self.limits.min = self.limits.min.max(available / distance);
+                    limits.min = limits.min.max(available / distance);
                 } else if available < 0.0 {
-                    self.limits.max = 0.0;
+                    limits.max = 0.0;
                 }
             }
         }
@@ -867,25 +1009,34 @@ impl UniformResize {
                 parent_center.y,
             )
         };
-        for (distance, gap) in [
+        for (i, (distance, gap)) in [
             (left - center.x, rect.left() - extent.left()),
             (center.x - right, extent.right() - rect.right()),
             (top - center.y, rect.top() - extent.top()),
             (center.y - bottom, extent.bottom() - rect.bottom()),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let limits = &mut self.limits[i / 2];
             // Relative displacement must satisfy (scale - 1) * distance <= gap.
             if distance > 0.0 {
-                self.limits.max = self.limits.max.min(1.0 + gap / distance);
+                limits.max = limits.max.min(1.0 + gap / distance);
             } else if distance < 0.0 {
-                self.limits.min = self.limits.min.max(1.0 + gap / distance);
+                limits.min = limits.min.max(1.0 + gap / distance);
             } else if gap < 0.0 {
-                self.limits.max = 0.0;
+                limits.max = 0.0;
             }
         }
     }
 
     pub fn scale(self) -> (CanvasPoint, f32) {
-        (self.anchor, self.limits.clamp(self.desired).unwrap_or(1.0))
+        let [x, y] = self.limits;
+        let limits = AxisLimits {
+            min: x.min.max(y.min),
+            max: x.max.min(y.max),
+        };
+        (self.anchor, limits.clamp(self.desired).unwrap_or(1.0))
     }
 }
 
@@ -943,6 +1094,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn uniform_diagonal_projection_is_continuous_across_opposite_signs() {
+        let initial = CanvasRect::new(CanvasPoint::default(), CanvasSize::new(100., 100.));
+        let settings = GestureSettings::default();
+        let width = |dy| {
+            UniformResize::new(
+                initial,
+                ResizeHandle::BottomRight,
+                CanvasPoint::new(30., dy),
+                settings,
+                false,
+            )
+            .scale()
+            .1 * 100.
+        };
+        assert!((width(-30.) - 100.).abs() < 0.001);
+        assert!((width(-29.9) - width(-30.1)).abs() < 0.11);
+    }
+    #[test]
+    fn quadratic_pan_caps_diagonals_and_uses_safe_edges() {
+        let settings = GestureSettings {
+            auto_pan_band_px: 40.,
+            auto_pan_speed_px_per_sec: 400.,
+            ..Default::default()
+        };
+        let velocity = |x, y| {
+            auto_pan_velocity(
+                ViewPoint::new(x, y),
+                ViewSize::new(800., 600.),
+                settings,
+                crate::ViewInsets::all(20.),
+            )
+        };
+        assert_eq!(velocity(40., 100.), ViewDelta::new(100., 0.));
+        let diagonal = velocity(20., 20.);
+        assert!((diagonal.x.hypot(diagonal.y) - 400.).abs() < 0.001);
+    }
+    #[test]
     fn equal_spacing_acquires_within_the_full_pointer_displacement_tolerance() {
         for horizontal in [true, false] {
             let rect = |start, length| {
@@ -961,6 +1149,20 @@ mod tests {
             assert_eq!(delta, 8.0);
             assert_eq!(guide.gap, 45.0);
             assert!(spacing_snap(rect(76.0, 30.0), &mut neighbors, horizontal, 8.0).is_none());
+            for (start, retained) in [(73., true), (72., false)] {
+                assert_eq!(
+                    spacing_snap_into(
+                        rect(start, 30.),
+                        &mut neighbors,
+                        horizontal,
+                        8.,
+                        &mut Vec::new(),
+                        Some(guide)
+                    )
+                    .is_some(),
+                    retained
+                );
+            }
         }
     }
 

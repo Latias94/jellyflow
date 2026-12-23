@@ -350,7 +350,7 @@ fn rejected_cut_preserves_clipboard_and_import_remaps_internal_edges() {
     editor.select_all(&doc);
     let cut = editor.cut_selection(&mut doc);
     assert_eq!(
-        cut.apply_outcome,
+        cut.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Rejected(CommitError::NotDeletable(denied)))
     );
     assert!(!cut.events.contains(&CanvasEvent::ClipboardCopied));
@@ -364,7 +364,7 @@ fn rejected_cut_preserves_clipboard_and_import_remaps_internal_edges() {
     let mut destination = CanvasEngine::default();
     frame(&mut destination, &other);
     let pasted = destination.paste_graph_clipboard(&mut other);
-    let Some(ApplyOutcome::Applied(receipt)) = pasted.apply_outcome else {
+    let Some(ApplyOutcome::Applied(receipt)) = pasted.last_apply_outcome().cloned() else {
         panic!("missing paste receipt")
     };
     let (nodes, edges) = pasted
@@ -452,12 +452,12 @@ fn indicators_avoid_clipped_cards_and_consume_clicks_when_the_edge_is_full() {
         let mut engine = CanvasEngine::default();
         engine.set_offscreen_indicator_policy(OffscreenIndicatorPolicy::standard());
         let plan = frame(&mut engine, &doc);
-        let [pill] = plan.offscreen_indicators.as_slice() else {
+        let [pill] = plan.offscreen_indicators() else {
             panic!("expected one card indicator")
         };
         assert_eq!(pill.representative, rep);
         let rect = ViewRect::new(ViewPoint::new(720., y), ViewSize::new(100., height));
-        assert_eq!(pill.screen_rect.intersects(rect), height == 600.);
+        assert!(!pill.screen_rect.intersects(rect));
         let pos = pill.screen_pos;
         assert_eq!(
             plan.hit_plan.pick(engine.view(), &doc, pos),
@@ -473,7 +473,7 @@ fn indicators_avoid_clipped_cards_and_consume_clicks_when_the_edge_is_full() {
         );
         assert_eq!(
             send(&mut engine, &mut doc, CanvasInput::PointerMove(sample)).cursor,
-            CursorHint::Pointer
+            Some(CursorHint::Pointer)
         );
         assert!(send(&mut engine, &mut doc, CanvasInput::PointerDown(sample)).consumed);
         let fx = send(&mut engine, &mut doc, CanvasInput::PointerUp(sample));
@@ -503,11 +503,15 @@ fn bottom_right_indicator_slides_clear_of_the_visible_minimap() {
     let panel = ViewRect::new(ViewPoint::new(600., 450.), ViewSize::new(190., 140.));
     engine.set_minimap_override(Some(None), None);
     let hidden = frame(&mut engine, &doc);
-    assert!(hidden.offscreen_indicators[0].screen_rect.intersects(panel));
+    assert!(
+        hidden.offscreen_indicators()[0]
+            .screen_rect
+            .intersects(panel)
+    );
     engine.set_minimap_override(Some(Some(panel)), None);
     let plan = frame(&mut engine, &doc);
     assert_eq!(plan.minimap_projection.unwrap().panel_rect, panel);
-    let pill = &plan.offscreen_indicators[0];
+    let pill = &plan.offscreen_indicators()[0];
     assert!(!pill.screen_rect.intersects(panel));
     assert_eq!(
         plan.hit_plan.pick(engine.view(), &doc, pill.screen_pos),

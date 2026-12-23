@@ -24,16 +24,16 @@ impl CanvasController {
             return None;
         };
         let now = sample.timestamp_secs;
-        let (last, _) = samples.0[3]?;
-        if !now.is_finite() || !(0.0..=0.08).contains(&(now - last)) {
+        let (last, end) = samples.0[11]?;
+        if !now.is_finite() || !(0.0..=0.035).contains(&(now - last)) {
             return None;
         }
         let &(time, pos) = samples.0.iter().flatten().find(|(t, _)| {
-            let dt = now - t;
-            dt > 0.0 && dt <= 0.12 && *t <= last
+            let dt = last - t;
+            (0.012..=0.08).contains(&dt)
         })?;
-        let delta = crate::ViewDelta::between(pos, sample.view_pos);
-        let dt = (now - time) as f32;
+        let delta = crate::ViewDelta::between(pos, end);
+        let dt = (last - time) as f32;
         Some(crate::ViewDelta::new(delta.x / dt, delta.y / dt))
     }
 
@@ -74,14 +74,26 @@ impl CanvasController {
                 }
         );
         let mut effects = if needs_final_point || !self.was_sampled(sample, view) {
-            self.advance_pointer(source, view, sample, policy, validator, hits, true)
+            let mut events = Vec::new();
+            let mut effects = self.advance_pointer(
+                source,
+                view,
+                sample,
+                policy,
+                validator,
+                hits,
+                true,
+                &mut events,
+            );
+            effects.events.extend(events);
+            effects
         } else {
             self.idle_output()
         };
         let mode = std::mem::replace(&mut self.mode, InteractionMode::Idle);
         self.pan_residual = [0.; 2];
         self.last_sample = None;
-        effects.cursor = self.cursor_hint();
+        effects.cursor = Some(self.cursor_hint());
         effects.needs_tick = false;
 
         let confirmed = match mode {
@@ -120,20 +132,23 @@ impl CanvasController {
             | InteractionMode::PendingLabelDrag { .. } => true,
             InteractionMode::PendingGroupResize { .. } => false,
             InteractionMode::ResizingGroup(state) => {
-                effects.batch = ChangeBatch::new(state.changes(source, view, policy));
+                self.output.batch = ChangeBatch::new(state.changes(source, view, policy));
                 effects.redraw = true;
                 false
             }
             InteractionMode::DraggingEdgeLabel(state) => {
-                effects.batch =
+                self.output.batch =
                     ChangeBatch::new(state.finish(source, view, policy).into_iter().collect());
                 effects.redraw = true;
                 false
             }
             InteractionMode::DraggingNodes(state) => {
                 // The final sample can move the drag even without a preceding move event.
-                if self.profile.motion.drop_settle.is_some() {
-                    effects.released_positions = state
+                if self.profile.motion.drop_settle.is_some()
+                    || self.profile.interaction.layout_coordinate_policy
+                        == crate::LayoutCoordinatePolicy::ProjectedView
+                {
+                    self.output.released_positions = state
                         .origins
                         .iter()
                         .filter_map(|&(id, _)| {
@@ -143,6 +158,9 @@ impl CanvasController {
                         .collect();
                 }
                 finish_drag(
+                    &mut self.output.batch,
+                    self.profile.interaction.layout_coordinate_policy
+                        == crate::LayoutCoordinatePolicy::ProjectedView,
                     source,
                     view,
                     *state,
@@ -177,7 +195,7 @@ impl CanvasController {
                         &state.fitted_containers,
                     ));
                 }
-                effects.batch = ChangeBatch::new(changes);
+                self.output.batch = ChangeBatch::new(changes);
                 effects.redraw = true;
                 false
             }
@@ -188,7 +206,7 @@ impl CanvasController {
                         policy.edge_bendable(&edge) && edge_effectively_visible(view, &edge)
                     })
                 {
-                    effects.batch = ChangeBatch::new(vec![GraphChange::SetEdgeRoute {
+                    self.output.batch = ChangeBatch::new(vec![GraphChange::SetEdgeRoute {
                         edge: state.edge,
                         route: state.current_route,
                         waypoints: None,
@@ -221,10 +239,7 @@ impl CanvasController {
                 } else {
                     container.filter(|&node| {
                         view.node_rect(source, node).is_some_and(|rect| {
-                            view.container_hull(node).map_or_else(
-                                || rect.contains_point(canvas_pos),
-                                |h| h.contains_point(canvas_pos),
-                            )
+                            view.container_hit_contains(node, rect, None, canvas_pos, 0.0)
                         })
                     })
                 };
@@ -277,6 +292,7 @@ impl CanvasController {
                     });
                 }
                 super::selection::delete_selection(
+                    &mut self.output.batch,
                     source,
                     view,
                     Vec::new(),
@@ -289,6 +305,7 @@ impl CanvasController {
                 false
             }
             InteractionMode::Connecting {
+                origin_handle_side,
                 from,
                 from_direction,
                 kind,
@@ -306,8 +323,20 @@ impl CanvasController {
                     ..
                 } = phase
                 {
-                    if trigger == ConnectTriggerMode::ClickOrDrag {
+                    if trigger == ConnectTriggerMode::ClickEmitOrDrag
+                        && let Some(side) = origin_handle_side
+                        && let Some(anchor_canvas) = view
+                            .node_rect(source, from.node)
+                            .and_then(|rect| rect.side_anchor(side, 0.5))
+                    {
+                        effects.events.push(CanvasEvent::ConnectHandleClicked {
+                            node: from.node,
+                            side,
+                            anchor_canvas,
+                        });
+                    } else if trigger == ConnectTriggerMode::ClickOrDrag {
                         self.mode = InteractionMode::Connecting {
+                            origin_handle_side,
                             from,
                             from_direction,
                             kind,
@@ -318,7 +347,7 @@ impl CanvasController {
                             snapped_target,
                             cycle_cache,
                         };
-                        effects.cursor = self.cursor_hint();
+                        effects.cursor = Some(self.cursor_hint());
                     }
                 } else if let Some((target, _)) = snapped_target {
                     return (
@@ -331,7 +360,8 @@ impl CanvasController {
                             target,
                             kind,
                             reconnecting,
-                            effects.cursor,
+                            self.cursor_hint(),
+                            &mut self.output.batch,
                         ),
                         false,
                     );
@@ -340,6 +370,8 @@ impl CanvasController {
                         EmptyWireDropPolicy::Cancel => {}
                         EmptyWireDropPolicy::EmitWireDrop if source.node(from.node).is_some() => {
                             effects.events.push(CanvasEvent::WireDropped(WireDrop {
+                                existing_is_source: !reverse_preview,
+                                new_anchor_mode: self.profile.connection.node_connect_anchor_mode,
                                 from,
                                 from_direction,
                                 kind,
@@ -353,12 +385,12 @@ impl CanvasController {
                                     .edge(edge)
                                     .is_some_and(|edge| policy.edge_deletable(&edge))
                             {
-                                effects.batch =
+                                self.output.batch =
                                     ChangeBatch::new(vec![GraphChange::Disconnect(edge)]);
                                 if let Some(child) =
                                     source.edge(edge).and_then(|e| view.explicit_branch(&e))
                                 {
-                                    effects.batch.changes.extend(branch_drop_changes(
+                                    self.output.batch.changes.extend(branch_drop_changes(
                                         source,
                                         view,
                                         &mut vec![child],
@@ -386,7 +418,10 @@ impl CanvasController {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_drag<S: GraphSource + ?Sized>(
+    batch: &mut ChangeBatch,
+    projected: bool,
     source: &S,
     view: &CanvasView,
     mut state: NodeDrag,
@@ -416,7 +451,8 @@ fn finish_drag<S: GraphSource + ?Sized>(
         .collect();
     dragging_nodes.sort_unstable();
     let mut changes = Vec::new();
-    if delta != CanvasPoint::default()
+    if !projected
+        && delta != CanvasPoint::default()
         && !drop_preview.is_some_and(|preview| preview.intent.is_host_only())
     {
         let moves: Vec<_> = origins
@@ -434,12 +470,17 @@ fn finish_drag<S: GraphSource + ?Sized>(
             changes.extend(shifted_bent_edge_changes(source, &translated, delta));
         }
     }
+    // Retain the deterministic commit order independently of the gesture scratch map.
+    let mut assignments: Vec<_> = container_overrides.iter().collect();
+    assignments.sort_unstable_by_key(|&(&node, _)| node);
     changes.extend(
-        container_overrides
-            .iter()
+        assignments
+            .into_iter()
             .map(|(&node, &container)| GraphChange::SetContainer { node, container }),
     );
-    changes.extend(expanded_container_changes(source, view, &fitted_containers));
+    if !projected {
+        changes.extend(expanded_container_changes(source, view, &fitted_containers));
+    }
     if let Some(preview) = drop_preview {
         let requested = match preview.intent {
             DropIntent::AsChild { parent, side } => {
@@ -470,7 +511,8 @@ fn finish_drag<S: GraphSource + ?Sized>(
                 ));
                 !primary_nodes.is_empty()
             }
-            DropIntent::InsideContainer { .. }
+            DropIntent::CustomRegion { .. }
+            | DropIntent::InsideContainer { .. }
             | DropIntent::MergeInto { .. }
             | DropIntent::AttachToEdge { .. }
             | DropIntent::SpliceEdge { .. } => true,
@@ -503,6 +545,6 @@ fn finish_drag<S: GraphSource + ?Sized>(
             });
         }
     }
-    effects.batch = ChangeBatch::new(changes);
+    *batch = ChangeBatch::new(changes);
     effects.redraw = true;
 }

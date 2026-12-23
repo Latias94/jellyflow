@@ -36,9 +36,9 @@ fn opposite_arcs_separate_by_at_least_the_requested_spacing() {
         profile.scene.parallel_edge_spacing = spacing;
         let mut engine = CanvasEngine::new(profile);
         let plan = frame(&mut engine, &graph, VIEWPORT);
-        assert_eq!(plan.edge_labels.len(), 2);
+        assert_eq!(plan.edge_labels().len(), 2);
         let routes: Vec<_> = plan
-            .edge_labels
+            .edge_labels()
             .iter()
             .map(|label| engine.view().edge_route(label.edge).unwrap())
             .collect();
@@ -191,21 +191,21 @@ fn shared_drag_nudge_and_copy_preserve_independent_slots_and_concurrent_edits() 
     let mut engine = CanvasEngine::new(CanvasProfile::workflow());
     select_nodes(&mut engine, &target, [a, b]);
     let idle = frame(&mut engine, &target, VIEWPORT);
-    assert_eq!(idle.edge_labels.len(), 3);
+    assert_eq!(idle.edge_labels().len(), 3);
     start_drag(&mut engine, &mut target, ViewPoint::new(140., 120.));
     let end = ViewPoint::new(200., 210.);
     drag_move(&mut engine, &mut target, end);
     let delta = engine.presentation(&target).drag_delta;
     let moved = frame(&mut engine, &target, VIEWPORT);
-    for item in &moved.edge_labels {
+    for item in moved.edge_labels() {
         let original = idle
-            .edge_labels
+            .edge_labels()
             .iter()
             .find(|label| label.label_index == item.label_index)
             .unwrap();
         assert_eq!(item.canvas_pos, original.canvas_pos + delta);
     }
-    assert_eq!(moved.edge_labels.len(), 3);
+    assert_eq!(moved.edge_labels().len(), 3);
     applied(target.store.apply_change_batch(&ChangeBatch::new(vec![
         GraphChange::SetEdgeExtraLabels {
             edge,
@@ -215,7 +215,8 @@ fn shared_drag_nudge_and_copy_preserve_independent_slots_and_concurrent_edits() 
     target.edge_scans.set(0);
     applied(
         release(&mut engine, &mut target, end)
-            .apply_outcome
+            .last_apply_outcome()
+            .cloned()
             .unwrap(),
     );
     assert_eq!(target.edge_scans.get(), 1);
@@ -235,7 +236,8 @@ fn shared_drag_nudge_and_copy_preserve_independent_slots_and_concurrent_edits() 
             LogicalKey::ArrowRight,
             ModifiersState::default(),
         )
-        .apply_outcome
+        .last_apply_outcome()
+        .cloned()
         .unwrap(),
     );
     assert_eq!(target.edge_scans.get(), 1);
@@ -271,8 +273,8 @@ fn extra_only_proxy_route_is_live_and_visible_even_when_the_wire_is_offscreen() 
         facts.label_at(1),
         Some(("only", Placement::CanvasPoint(point)))
     );
-    assert_eq!(plan.edge_labels.len(), 1);
-    assert_eq!(plan.edge_labels[0].label_index, 1);
+    assert_eq!(plan.edge_labels().len(), 1);
+    assert_eq!(plan.edge_labels()[0].label_index, 1);
     let delta = CanvasPoint::new(90., 20.);
     let route = engine
         .view()
@@ -642,7 +644,12 @@ fn hull_hit_testing_uses_live_members_but_detachment_uses_the_resting_outline() 
             .unwrap()
             .contains_point(center)
     );
-    applied(release(&mut engine, &mut store, end).apply_outcome.unwrap());
+    applied(
+        release(&mut engine, &mut store, end)
+            .last_apply_outcome()
+            .cloned()
+            .unwrap(),
+    );
     assert_eq!(store.node(a).unwrap().container, None);
     assert_eq!(engine.view().node_rect(&store, owner), Some(bounds));
 }
@@ -664,7 +671,7 @@ fn selected_text_cursor_and_press_share_ownership_without_losing_an_active_drag(
         engine
             .dispatch(&mut store, CanvasInput::PointerMove(body), text)
             .cursor,
-        CursorHint::Text
+        Some(CursorHint::Text)
     );
     assert!(
         engine
@@ -674,7 +681,7 @@ fn selected_text_cursor_and_press_share_ownership_without_losing_an_active_drag(
     let moved = pointer(ViewPoint::new(210., 210.));
     let drag = engine.dispatch(&mut store, CanvasInput::PointerMove(moved), text);
     assert!(drag.consumed);
-    assert_ne!(drag.cursor, CursorHint::Text);
+    assert_ne!(drag.cursor, Some(CursorHint::Text));
     assert!(engine.presentation(&store).dragging_nodes.contains(&a));
     engine.dispatch(&mut store, CanvasInput::PointerCancel, text);
     engine.select_node(&store, None);
@@ -685,7 +692,7 @@ fn selected_text_cursor_and_press_share_ownership_without_losing_an_active_drag(
         engine
             .dispatch(&mut store, CanvasInput::PointerMove(body), text)
             .cursor,
-        CursorHint::Text
+        Some(CursorHint::Text)
     );
     let yielded = engine.dispatch(&mut store, CanvasInput::PointerDown(body), text);
     assert_eq!(yielded.focus, FocusEffect::RequestCanvas);
@@ -699,25 +706,25 @@ fn selected_text_cursor_and_press_share_ownership_without_losing_an_active_drag(
     engine.dispatch(&mut store, CanvasInput::PointerMove(body), text);
     assert_ne!(
         engine.set_tool_mode(ToolMode::Hand).cursor,
-        CursorHint::Text
+        Some(CursorHint::Text)
     );
     assert_eq!(
         engine.set_tool_mode(ToolMode::Select).cursor,
-        CursorHint::Text
+        Some(CursorHint::Text)
     );
     let mut space = KeySample::new(LogicalKey::Space, ModifiersState::default());
     assert_ne!(
         engine
             .dispatch(&mut store, CanvasInput::Key(space), input_context())
             .cursor,
-        CursorHint::Text
+        Some(CursorHint::Text)
     );
     space.pressed = false;
     assert_eq!(
         engine
             .dispatch(&mut store, CanvasInput::Key(space), input_context())
             .cursor,
-        CursorHint::Text
+        Some(CursorHint::Text)
     );
     for toggle in [false, true] {
         select_nodes(&mut engine, &store, [a, b]);
@@ -729,7 +736,7 @@ fn selected_text_cursor_and_press_share_ownership_without_losing_an_active_drag(
             CanvasInput::ModifiersChanged(modified.modifiers),
             text,
         );
-        assert_ne!(effects.cursor, CursorHint::Text);
+        assert_ne!(effects.cursor, Some(CursorHint::Text));
         assert!(
             engine
                 .dispatch(&mut store, CanvasInput::PointerDown(modified), text)

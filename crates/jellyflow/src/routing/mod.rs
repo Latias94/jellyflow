@@ -14,7 +14,7 @@ pub use anchors::{
     EdgeEndpointPosition, EdgePosition, HandleBounds, handle_anchor_position,
     resolve_anchor_position, resolve_floating_anchor,
 };
-pub(crate) use dispatch::arc_path;
+pub(crate) use dispatch::{arc_path, refill_arc_path, refill_bezier_path};
 pub use dispatch::{
     bezier_edge_path, mindmap_branch_edge_path, resolve_edge_path, resolve_edge_path_ex,
     straight_edge_path,
@@ -22,21 +22,26 @@ pub use dispatch::{
 pub use flatten::{
     EdgeFlattenOptions, EdgeHitTestOptions, EdgePathFlattenError, EdgePathProjection,
     EdgePathSegment, FlattenedEdgePath, edge_path_contains_point, edge_path_distance,
-    flatten_edge_path, flattened_edge_distance,
+    flatten_commands, flatten_commands_into, flatten_edge_path, flattened_edge_distance,
 };
-pub(crate) use flatten::{QueryCurves, flatten_commands, flatten_for_queries};
+pub(crate) use flatten::{QueryCurves, flatten_for_queries};
 pub(crate) use fork::interactive_fork;
 pub use fork::{ForkSpineSegments, fork_spine_edge_path, fork_spine_segments};
 pub use markers::{
-    MarkerMetrics, MarkerPose, marker_metrics, sample_polyline_marker_pose,
+    MarkerFillMode, MarkerGeometry, MarkerMetrics, MarkerPose, MarkerShape, MarkerShapeOptions,
+    marker_metrics, resolve_edge_marker_poses, resolve_marker_shape, sample_polyline_marker_pose,
     sample_polyline_marker_pose_with_tangent,
 };
+pub(crate) use orthogonal::refill_orthogonal_path;
 pub use orthogonal::{orthogonal_edge_path, smoothstep_edge_path};
 pub use path::{
     EdgePath, EdgePathAnchor, EdgePathLabel, EdgePathSample, EdgePathSampleError, PathCommand,
     polyline_edge_path, rounded_polyline_edge_path,
 };
-pub(crate) use path::{PathLengths, label_tangent, summary_brace, unit_tangent};
+pub(crate) use path::{
+    PathLengths, command_endpoint, commands_conservative_bounds, commands_source_tangent,
+    commands_target_tangent, label_tangent, summary_brace, unit_tangent,
+};
 
 pub const DEFAULT_EDGE_INTERACTION_WIDTH: f32 = 18.0;
 pub const DEFAULT_EDGE_FLATTEN_ERROR: f32 = 0.75;

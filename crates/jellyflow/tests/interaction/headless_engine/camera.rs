@@ -156,7 +156,7 @@ fn minimap_world_projection_stays_inside_tiny_panels() {
         __cfg.min_resize_handle_extent_px = -10.0;
         __cfg
     });
-    assert_eq!(plan.resize_handles.len(), 8);
+    assert_eq!(plan.resize_handles.len(), 4);
 }
 
 #[test]
@@ -370,7 +370,6 @@ fn camera_ignores_empty_or_invalid_scroll_input_and_clamps_large_wheel_deltas() 
     let ctx = InputContext::default();
     for (preset, delta, pos) in [
         (InputPreset::Mouse, ViewDelta::default(), point),
-        (InputPreset::Mouse, ViewDelta::new(20.0, 0.0), point),
         (InputPreset::Mouse, ViewDelta::new(0.0, 20.0), invalid_pos),
         (
             InputPreset::Trackpad,

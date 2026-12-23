@@ -173,9 +173,9 @@ fn auto_pan_uses_independent_bands_and_cancels_camera_flight_before_advancing() 
         let mut engine = CanvasEngine::new(profile);
         let mut store = GraphStore::new(Graph::new());
         let (mut sample, expected) = if horizontal {
-            (pointer(60.0, 20.0, 1.0), point(10.0, 0.0))
+            (pointer(60.0, 20.0, 1.0), point(2.5, 0.0))
         } else {
-            (pointer(20.0, 60.0, 1.0), point(0.0, 10.0))
+            (pointer(20.0, 60.0, 1.0), point(0.0, 2.5))
         };
         sample.viewport_size = if horizontal {
             ViewSize::new(800.0, 40.0)
@@ -228,7 +228,7 @@ fn select(engine: &mut CanvasEngine, store: &GraphStore, nodes: impl IntoIterato
 }
 
 fn group_handle(plan: &FramePlan, handle: ResizeHandle) -> ViewPoint {
-    plan.group_resize_handles
+    plan.group_resize_handles()
         .iter()
         .find(|item| item.handle == handle)
         .unwrap()
@@ -263,7 +263,7 @@ fn group_resize_previews_cards_routes_and_collapsed_members_and_has_one_undo() {
     let initial = frame(&mut engine, &store);
     let bounds = initial.group_resize_bounds.unwrap();
     assert_eq!(bounds, screen_rect(100.0, 100.0, 360.0, 184.0));
-    assert_eq!(initial.group_resize_handles.len(), 8);
+    assert_eq!(initial.group_resize_handles().len(), 4);
     let at = group_handle(&initial, ResizeHandle::BottomRight);
     assert_eq!(
         initial.hit_plan.pick(engine.view(), &store, at),
@@ -271,7 +271,11 @@ fn group_resize_previews_cards_routes_and_collapsed_members_and_has_one_undo() {
     );
     let original_path = engine.view().edge_route(edge).unwrap().path.clone();
     let down = pointer(at.x, at.y, 1.0);
-    let mut end = pointer(at.x + bounds.size.width * 0.5, at.y, 1.1);
+    let mut end = pointer(
+        at.x + bounds.size.width * 0.5,
+        at.y + bounds.size.height * 0.5,
+        1.1,
+    );
     end.modifiers.shift = true;
     send(&mut engine, &mut store, CanvasInput::PointerDown(down));
     assert!(engine.presentation(&store).group_resize.is_none());
@@ -301,10 +305,13 @@ fn group_resize_previews_cards_routes_and_collapsed_members_and_has_one_undo() {
         .find(|item| item.authored_edge() == Some(edge))
         .unwrap();
     assert!(matches!(item.path, EdgePathRef::Dynamic(_)));
-    assert_ne!(item.path.path(engine.view()), Some(&original_path));
+    assert_ne!(
+        live.edge_plan.path(item, engine.view()),
+        Some((&original_path).into())
+    );
     assert_eq!(store.graph(), &graph);
     let result = send(&mut engine, &mut store, CanvasInput::PointerUp(end));
-    let Some(ApplyOutcome::Applied(receipt)) = result.apply_outcome else {
+    let Some(ApplyOutcome::Applied(receipt)) = result.last_apply_outcome().cloned() else {
         panic!("atomic resize")
     };
     assert_eq!(receipt.revisions.geometry, 1);
@@ -333,6 +340,7 @@ fn group_resize_snaps_outer_edges_clamps_member_size_and_obeys_handle_setting() 
     graph.add_node(card(3, 500.0, 300.0));
     let mut store = GraphStore::new(graph);
     let mut profile = CanvasProfile::workflow();
+    profile.scene.resize_handle_style = ResizeHandleStyle::EightHandles;
     profile.gestures.min_node_size = CanvasSize::new(50.0, 35.0);
     profile.gestures.alignment_snap_px = Some(6.0);
     let mut engine = CanvasEngine::new(profile);
@@ -370,7 +378,7 @@ fn group_resize_snaps_outer_edges_clamps_member_size_and_obeys_handle_setting() 
     profile.scene.show_resize_handles = false;
     engine.set_profile(profile);
     let locked = frame(&mut engine, &store);
-    assert!(locked.group_resize_handles.is_empty() && locked.group_resize_bounds.is_none());
+    assert!(locked.group_resize_handles().is_empty() && locked.group_resize_bounds.is_none());
 }
 
 #[test]

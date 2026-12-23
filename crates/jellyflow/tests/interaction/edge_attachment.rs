@@ -194,7 +194,7 @@ fn cards_and_excerpts_attach_to_measured_slots_or_wires_without_default_edits() 
                 };
                 let mut calls = 0;
                 let effects =
-                    engine.dispatch_with_drop_handler(&mut store, release, ctx, |_, request| {
+                    engine.dispatch_with_drop_handler(&mut store, release, ctx, |_, _, request| {
                         calls += 1;
                         assert_eq!(request.preview, preview);
                         assert_eq!(
@@ -248,7 +248,7 @@ fn attachment_commit_requires_host_semantic_completion_and_uses_release_slot() {
         );
         let input = CanvasInput::ExternalDrag(ExternalDragInput::Drop(pointer(LABELS[1], 1.1)));
         let effects =
-            engine.dispatch_with_drop_handler(&mut store, input, ctx, |target, request| {
+            engine.dispatch_with_drop_handler(&mut store, input, ctx, |target, _, request| {
                 assert!(matches!(
                     request.preview.intent,
                     DropIntent::AttachToEdge {
@@ -439,7 +439,7 @@ fn dynamic_occluder_blocks_captured_and_external_drop_reprobes() {
         } else {
             CanvasInput::PointerUp(pointer(LABELS[1], 1.3))
         };
-        engine.dispatch_with_drop_handler(&mut store, release, blocked, |_, _| {
+        engine.dispatch_with_drop_handler(&mut store, release, blocked, |_, _, _| {
             panic!("occluded drop")
         });
     }
@@ -491,12 +491,12 @@ fn preview_reflow_preserves_attachment_and_publication_reprobes_stationary_drag(
         enter(),
         Default::default(),
         |_, _, _, _| Some([(card, CanvasPoint::new(270., 410.))].into_iter().collect()),
-        |_, _| unreachable!(),
+        |_, _, _| unreachable!(),
     );
     let state = engine.presentation(&store);
     let mut view = engine.view().clone();
     let plan = view.build_edge_paint_plan(&store, SIZE, &state);
-    let mut item = plan.resting_edges[0].clone();
+    let mut item = plan.resting_edges[0];
     item.selected = true;
     let role = resolve_edge_visual_state(&item, &state);
     assert!(role.highlights_label(0) && !role.highlights_label(1));
@@ -512,7 +512,7 @@ fn preview_reflow_preserves_attachment_and_publication_reprobes_stationary_drag(
         &mut store,
         CanvasInput::ExternalDrag(ExternalDragInput::Drop(pointer(LABELS[0], 1.2))),
         Default::default(),
-        |_, request| {
+        |_, _, request| {
             called = true;
             assert!(matches!(
                 request.preview.intent,
@@ -602,9 +602,32 @@ fn release_during_native_publication_gap_cannot_splice() {
         &mut store,
         CanvasInput::ExternalDrag(ExternalDragInput::Drop(pointer(LABELS[0], 1.1))),
         Default::default(),
-        |_, _| panic!("must wait for publication"),
+        |_, _, _| panic!("must wait for publication"),
     );
     assert!(!store.can_undo());
+}
+
+#[test]
+fn missing_drop_label_publication_counts_once_per_accepted_frame() {
+    let (mut engine, mut store, _, _) = scene(EdgeDropMode::AttachOnLabelSpliceOnWire);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::ExternalDrag(ExternalDragInput::Enter {
+            payload_id: "x".into(),
+            sample: pointer(LABELS[0], 1.),
+        }),
+        Default::default(),
+    );
+    let m = engine.begin_frame(&store, SIZE);
+    engine.finish_frame(&store, m, []);
+    assert!(engine.frame_protocol_status().awaiting_drop_label_publish);
+    let m = engine.begin_frame(&store, SIZE);
+    let mut f = engine.finish_frame(&store, m, []);
+    assert!(engine.publish_frame_hits(&mut f, FrameHits::default()));
+    engine.begin_frame(&store, SIZE);
+    let counters = engine.frame_protocol_counters();
+    assert_eq!(counters.unpublished_hit_frames, 1);
+    assert_eq!(counters.missed_drop_label_publishes, 1);
 }
 
 #[test]
@@ -659,7 +682,7 @@ fn moves_during_publication_wait_for_labels_before_reprobing_or_releasing() {
                 } else {
                     CanvasInput::PointerUp(sample)
                 };
-                engine.dispatch_with_drop_handler(&mut store, release, ctx, |_, _| {
+                engine.dispatch_with_drop_handler(&mut store, release, ctx, |_, _, _| {
                     panic!("unpublished label")
                 });
                 assert!(engine.presentation(&store).drop_preview.is_none());

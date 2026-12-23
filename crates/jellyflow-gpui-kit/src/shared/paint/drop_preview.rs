@@ -1,400 +1,273 @@
-use super::{canvas_to_window, view_to_window};
-use crate::CanvasAppearance;
-use crate::backend::{
-    BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder, Pixels, Point, Size, Window,
-    fill, point, px, size,
+use super::{ScreenPoint, view_rect_to_window, view_to_window};
+use crate::{
+    CanvasAppearance, CanvasTheme,
+    backend::{
+        App, BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder, Pixels, ShapedLine,
+        TextAlign, Window, fill, point, px, size,
+    },
 };
 use jellyflow::{
-    BranchSide, CanvasPoint, CanvasRect, DEFAULT_AS_CHILD_STUB_PX, DropIntent, DropPreview,
-    ViewRect, ViewportTransform,
+    DropIntent, ViewPoint, ViewRect, ViewSize,
+    paint::{DropPreviewPrimitive as P, DropPreviewScene},
 };
 
-fn paint_side_badge(
-    origin: Point<Pixels>,
-    viewport: ViewportTransform,
-    badge: CanvasRect,
-    active: bool,
-    alpha: f32,
-    appearance: &CanvasAppearance,
-    window: &mut Window,
-) {
-    let theme = &appearance.theme;
-    let chrome = &appearance.chrome;
-    let fill_color = if active {
-        Hsla {
-            a: 0.16 * alpha,
-            ..theme.drop_attach
-        }
-    } else {
-        Hsla {
-            a: 0.86 * alpha,
-            ..theme.handle_fill
-        }
-    };
-    let border_color = if active {
-        theme.drop_attach
-    } else {
-        Hsla {
-            a: theme.drop_attach.a * 0.55,
-            ..theme.drop_attach
-        }
-    };
-    paint_canvas_box(
-        origin,
-        viewport,
-        badge,
-        CanvasBoxPaint {
-            bg: fill_color,
-            border: border_color,
-            border_width: if active { 2.0 } else { 1.5 },
-            radius: chrome.drop_side_badge_corner_radius,
-            border_style: if active {
-                BorderStyle::Solid
-            } else {
-                BorderStyle::Dashed
-            },
-        },
-        window,
-    );
-    if let Some(center) = badge
-        .center()
-        .and_then(|center| canvas_to_window(origin, viewport, center))
-    {
-        let arm = px(5.0);
-        let thickness = px(1.0);
+pub(super) fn faded(mut color: Hsla, alpha: f32) -> Hsla {
+    color.a *= super::opacity(alpha);
+    color
+}
+
+pub(super) fn circle(origin: ScreenPoint, center: ViewPoint, r: f32) -> Bounds<Pixels> {
+    let p = view_to_window(origin, center);
+    Bounds::new(
+        point(p.x - px(r), p.y - px(r)),
+        size(px(2. * r), px(2. * r)),
+    )
+}
+
+pub(super) fn plus(center: ScreenPoint, arm: f32, width: f32, color: Hsla, window: &mut Window) {
+    for (x, y) in [(arm, width * 0.5), (width * 0.5, arm)] {
         window.paint_quad(fill(
             Bounds::new(
-                point(center.x - arm, center.y - thickness),
-                size(arm * 2.0, thickness * 2.0),
+                point(center.x - px(x), center.y - px(y)),
+                size(px(2. * x), px(2. * y)),
             ),
-            border_color,
-        ));
-        window.paint_quad(fill(
-            Bounds::new(
-                point(center.x - thickness, center.y - arm),
-                size(thickness * 2.0, arm * 2.0),
-            ),
-            border_color,
+            color,
         ));
     }
+}
+
+pub(super) fn line(a: ScreenPoint, b: ScreenPoint, width: f32, color: Hsla, window: &mut Window) {
+    if a.x == b.x || a.y == b.y {
+        let half = px(width * 0.5);
+        let bounds = if a.x == b.x {
+            Bounds::new(
+                point(a.x - half, a.y.min(b.y)),
+                size(px(width), (a.y - b.y).abs()),
+            )
+        } else {
+            Bounds::new(
+                point(a.x.min(b.x), a.y - half),
+                size((a.x - b.x).abs(), px(width)),
+            )
+        };
+        window.paint_quad(fill(bounds, color));
+        return;
+    }
+    let mut path = PathBuilder::stroke(px(width));
+    path.move_to(a);
+    path.line_to(b);
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+pub(super) fn drop_preview_colors(
+    intent: DropIntent,
+    theme: &CanvasTheme,
+    opacity: f32,
+) -> (Hsla, Hsla) {
+    let (bg, ink) = match intent {
+        DropIntent::MergeInto { .. } => (theme.drop_merge_fill, theme.drop_merge_stroke),
+        DropIntent::InsideContainer { .. } => {
+            (theme.drop_container_fill, theme.drop_container_stroke)
+        }
+        DropIntent::SpliceEdge { .. } => (theme.background, theme.drop_splice),
+        DropIntent::AsChild { .. } | DropIntent::AttachToEdge { .. } => {
+            (faded(theme.drop_attach, 0.12), theme.drop_attach)
+        }
+        _ => (faded(theme.drop_insert, 0.16), theme.drop_insert),
+    };
+    (faded(bg, opacity), faded(ink, opacity))
+}
+
+pub(in crate::shared) fn measure_detach_pill(
+    caption: &str,
+    scale: f32,
+    window: &Window,
+) -> Option<ViewSize> {
+    if caption.is_empty() || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let shaped = super::debug::shape(
+        caption.to_owned(),
+        11.5 * scale,
+        Hsla::transparent_black(),
+        window,
+    );
+    let pill = ViewSize::new(
+        (66.0 * scale).max(shaped.width.as_f32() + 16.0 * scale),
+        (22.0 * scale).max(16.0 * scale + 6.0 * scale),
+    );
+    pill.is_positive_finite().then_some(pill)
+}
+
+pub(in crate::shared) fn shape_badge_caption(
+    rect: ViewRect,
+    caption: &str,
+    scale: f32,
+    color: Hsla,
+    window: &Window,
+) -> Option<(ShapedLine, f32)> {
+    if caption.is_empty() || !scale.is_finite() || scale <= 0.0 || !rect.is_positive_finite() {
+        return None;
+    }
+    let line_height = 16.0 * scale;
+    if line_height > rect.size.height {
+        return None;
+    }
+    let shaped = super::debug::shape(caption.to_owned(), 11.5 * scale, color, window);
+    let padding_x = 8.0 * scale;
+    (shaped.width.as_f32() + padding_x <= rect.size.width).then_some((shaped, line_height))
 }
 
 pub(super) fn paint_drop_preview(
-    origin: Point<Pixels>,
-    viewport: ViewportTransform,
-    preview: DropPreview,
-    attach_label: Option<ViewRect>,
+    origin: ScreenPoint,
+    scene: &DropPreviewScene,
     appearance: &CanvasAppearance,
-    progress: f32,
     window: &mut Window,
+    cx: &mut App,
 ) {
-    // Keep semantic outlines and endpoint caps visible on the first drag frame.
-    let alpha = super::opacity(progress);
-    let fade = |ink: Hsla| Hsla {
-        a: ink.a * alpha,
-        ..ink
-    };
     let theme = &appearance.theme;
-    let chrome = &appearance.chrome;
-    let mut painted_side_badge = false;
-    for side_badge in preview.side_badges_iter() {
-        paint_side_badge(
-            origin,
-            viewport,
-            side_badge.rect,
-            side_badge.active,
-            alpha,
-            appearance,
-            window,
-        );
-        painted_side_badge = true;
-    }
-    if !painted_side_badge && let Some(badge) = preview.badge_rect {
-        paint_side_badge(origin, viewport, badge, true, alpha, appearance, window);
-    }
-    match preview.intent {
-        DropIntent::InsertSibling {
-            indicator_start,
-            indicator_end,
-            ..
-        } => {
-            // The core supplies both endpoints in canvas space for either sibling axis.
-            if let (Some(a), Some(b)) = (
-                canvas_to_window(origin, viewport, indicator_start),
-                canvas_to_window(origin, viewport, indicator_end),
-            ) {
-                let mut builder = PathBuilder::stroke(px(3.0));
-                builder.move_to(a);
-                builder.line_to(b);
-                if let Ok(path) = builder.build() {
-                    window.paint_path(
-                        path,
-                        Hsla {
-                            a: theme.drop_insert.a * (0.6 + 0.4 * alpha),
-                            ..theme.drop_insert
-                        },
-                    );
-                }
-                for cap in [a, b] {
-                    window.paint_quad(
-                        fill(
-                            Bounds::new(
-                                point(cap.x - px(4.0), cap.y - px(4.0)),
-                                size(px(8.0), px(8.0)),
-                            ),
-                            theme.drop_insert,
-                        )
-                        .corner_radii(px(4.0)),
-                    );
-                }
-            }
-        }
-        DropIntent::AsChild { side, .. } => {
-            if let Some(rect) = preview.target_rect {
-                paint_canvas_box(
-                    origin,
-                    viewport,
-                    rect,
-                    CanvasBoxPaint {
-                        bg: Hsla {
-                            a: 0.08 * alpha,
-                            ..theme.drop_attach
-                        },
-                        border: theme.drop_attach,
-                        border_width: chrome.drop_ring_border_width,
-                        radius: chrome.drop_ring_corner_radius,
-                        border_style: BorderStyle::Solid,
-                    },
-                    window,
-                );
-                if preview.badge_rect.is_some() || painted_side_badge {
-                    return;
-                }
-                let anchor_x = match side {
-                    BranchSide::Left => rect.left(),
-                    BranchSide::Right | BranchSide::Auto => rect.right(),
-                };
-                let stub_x = match side {
-                    BranchSide::Left => rect.left() - DEFAULT_AS_CHILD_STUB_PX / viewport.zoom,
-                    BranchSide::Right | BranchSide::Auto => {
-                        rect.right() + DEFAULT_AS_CHILD_STUB_PX / viewport.zoom
-                    }
-                };
-                let mid_y = rect.top() + rect.size.height * 0.5;
-                if let (Some(start), Some(end)) = (
-                    canvas_to_window(origin, viewport, CanvasPoint::new(anchor_x, mid_y)),
-                    canvas_to_window(origin, viewport, CanvasPoint::new(stub_x, mid_y)),
-                ) {
-                    let mut builder = PathBuilder::stroke(px(3.0));
-                    builder.move_to(start);
-                    builder.line_to(end);
-                    if let Ok(path) = builder.build() {
-                        window.paint_path(path, theme.drop_attach);
-                    }
-                    window.paint_quad(
-                        fill(
-                            Bounds::new(
-                                point(end.x - px(5.0), end.y - px(5.0)),
-                                size(px(10.0), px(10.0)),
-                            ),
-                            theme.drop_attach,
-                        )
-                        .corner_radii(px(5.0)),
-                    );
-                }
-            }
-        }
-        DropIntent::MergeInto { .. } => {
-            if let Some(rect) = preview.target_rect {
-                paint_canvas_box(
-                    origin,
-                    viewport,
-                    rect,
-                    CanvasBoxPaint {
-                        bg: fade(theme.drop_merge_fill),
-                        border: theme.drop_merge_stroke,
-                        border_width: 2.5,
-                        radius: chrome.drop_merge_corner_radius,
-                        border_style: BorderStyle::Solid,
-                    },
-                    window,
-                );
-            }
-        }
-        DropIntent::InsideContainer { .. } => {
-            if let Some(rect) = preview.target_rect {
-                paint_canvas_box(
-                    origin,
-                    viewport,
-                    rect,
-                    CanvasBoxPaint {
-                        bg: fade(theme.drop_container_fill),
-                        border: theme.drop_container_stroke,
-                        border_width: chrome.drop_ring_border_width,
-                        radius: chrome.drop_container_corner_radius,
-                        border_style: BorderStyle::Dashed,
-                    },
-                    window,
-                );
-            }
-        }
-        DropIntent::AttachToEdge { position, .. } => {
-            let color = theme.drop_attach;
-            // Anchor the bullseye at the pill corner so the label remains readable.
-            let center = if let Some(rect) = attach_label {
-                let top_left = view_to_window(origin, rect.origin);
-                let bounds = Bounds::new(top_left, size(px(rect.size.width), px(rect.size.height)));
-                window.paint_quad(
-                    fill(
-                        bounds,
-                        Hsla {
-                            a: 0.12 * alpha,
-                            ..color
-                        },
-                    )
-                    .corner_radii(px(chrome.edge_label_corner_radius))
-                    .border_widths(px(2.))
-                    .border_color(color),
-                );
-                top_left + point(bounds.size.width, px(0.))
-            } else if let Some(pt) = canvas_to_window(origin, viewport, position) {
-                pt
-            } else {
-                return;
-            };
-            let circle = |r: f32, ink| {
-                fill(
-                    Bounds::new(center - point(px(r), px(r)), size(px(2. * r), px(2. * r))),
-                    ink,
-                )
-                .corner_radii(px(r))
-            };
-            window.paint_quad(
-                circle(8., theme.background)
-                    .border_widths(px(2.))
-                    .border_color(color),
-            );
-            window.paint_quad(circle(3.5, color));
-        }
-        DropIntent::SpliceEdge { canvas_pos, .. } => {
-            if let Some(pt) = canvas_to_window(origin, viewport, canvas_pos) {
-                let r = 12.0_f32;
-                window.paint_quad(PaintQuad {
-                    bounds: Bounds::new(
-                        point(pt.x - px(r), pt.y - px(r)),
-                        size(px(r * 2.0), px(r * 2.0)),
-                    ),
-                    corner_radii: Corners::all(px(r)),
-                    background: Hsla {
-                        a: 0.24 * alpha,
-                        ..theme.drop_splice
-                    }
-                    .into(),
-                    border_widths: Edges::all(px(2.2)),
-                    border_color: theme.drop_splice,
-                    border_style: BorderStyle::Solid,
-                });
-                let arm = 5.0_f32;
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(pt.x - px(arm), pt.y - px(1.0)),
-                        size(px(arm * 2.0), px(2.0)),
-                    ),
-                    theme.drop_splice,
-                ));
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(pt.x - px(1.0), pt.y - px(arm)),
-                        size(px(2.0), px(arm * 2.0)),
-                    ),
-                    theme.drop_splice,
-                ));
-            }
-        }
-        DropIntent::DetachBranch { pos } => {
-            if let Some(pt) = canvas_to_window(origin, viewport, pos) {
-                // An isolated root surrounded by a broken ring, independent of zoom.
-                let color = theme.drop_insert;
-                window.paint_quad(PaintQuad {
-                    bounds: Bounds::new(
-                        point(pt.x - px(14.0), pt.y - px(14.0)),
-                        size(px(28.0), px(28.0)),
-                    ),
-                    corner_radii: Corners::all(px(14.0)),
-                    background: Hsla {
-                        a: 0.16 * alpha,
-                        ..color
-                    }
-                    .into(),
-                    border_widths: Edges::all(px(2.0)),
-                    border_color: color,
-                    border_style: BorderStyle::Dashed,
-                });
-                window.paint_quad(
-                    fill(
-                        Bounds::new(
-                            point(pt.x - px(5.0), pt.y - px(4.0)),
-                            size(px(10.0), px(8.0)),
-                        ),
-                        color,
-                    )
-                    .corner_radii(px(2.0)),
-                );
-            }
-        }
-        DropIntent::Canvas { pos } => {
-            if let Some(pt) = canvas_to_window(origin, viewport, pos) {
-                let r = 6.0_f32;
-                window.paint_quad(PaintQuad {
-                    bounds: Bounds::new(
-                        point(pt.x - px(r), pt.y - px(r)),
-                        size(px(r * 2.0), px(r * 2.0)),
-                    ),
-                    corner_radii: Corners::all(px(r)),
-                    background: Hsla {
-                        a: 0.16 * alpha,
-                        ..theme.drop_insert
-                    }
-                    .into(),
-                    border_widths: Edges::all(px(1.5)),
-                    border_color: theme.drop_insert,
-                    border_style: BorderStyle::Solid,
-                });
-            }
-        }
-        _ => {}
-    }
-}
-
-pub(super) struct CanvasBoxPaint {
-    pub bg: Hsla,
-    pub border: Hsla,
-    pub border_width: f32,
-    pub radius: f32,
-    pub border_style: BorderStyle,
-}
-
-pub(super) fn paint_canvas_box(
-    origin: Point<Pixels>,
-    viewport: ViewportTransform,
-    rect: CanvasRect,
-    paint: CanvasBoxPaint,
-    window: &mut Window,
-) {
-    let Some(tl) = canvas_to_window(origin, viewport, rect.origin) else {
+    let Some(intent) = scene.intent else {
         return;
     };
-    let w = rect.size.width * viewport.zoom;
-    let h = rect.size.height * viewport.zoom;
-    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-        return;
+    let (bg, ink) = drop_preview_colors(intent, theme, scene.opacity);
+
+    for &primitive in &scene.primitives {
+        match primitive {
+            P::RingRect {
+                rect,
+                radius,
+                width,
+            }
+            | P::DashedRect {
+                rect,
+                radius,
+                width,
+            } => {
+                window.paint_quad(PaintQuad {
+                    bounds: view_rect_to_window(origin, rect),
+                    corner_radii: Corners::all(px(radius)),
+                    background: bg.into(),
+                    border_widths: Edges::all(px(width)),
+                    border_color: ink,
+                    border_style: if matches!(primitive, P::DashedRect { .. }) {
+                        BorderStyle::Dashed
+                    } else {
+                        BorderStyle::Solid
+                    },
+                });
+            }
+            P::SolidRect { rect, radius } => window
+                .paint_quad(fill(view_rect_to_window(origin, rect), ink).corner_radii(px(radius))),
+            P::Circle {
+                center,
+                radius,
+                width,
+            } => window.paint_quad(
+                fill(
+                    circle(origin, center, radius),
+                    if width > 0. { bg } else { ink },
+                )
+                .corner_radii(px(radius))
+                .border_widths(px(width))
+                .border_color(ink),
+            ),
+            P::Crosshair { center, arm, width } => {
+                plus(view_to_window(origin, center), arm, width, ink, window)
+            }
+            P::LineWithCaps {
+                start,
+                end,
+                width,
+                start_radius,
+                end_radius,
+            } => {
+                line(
+                    view_to_window(origin, start),
+                    view_to_window(origin, end),
+                    width,
+                    ink,
+                    window,
+                );
+                for (center, r) in [(start, start_radius), (end, end_radius)] {
+                    if r > 0. {
+                        window.paint_quad(fill(circle(origin, center, r), ink).corner_radii(px(r)));
+                    }
+                }
+            }
+            P::BadgeSlot {
+                rect,
+                radius,
+                active,
+                ..
+            } => {
+                let color = if active { ink } else { faded(ink, 0.55) };
+                let badge = view_rect_to_window(origin, rect);
+                window.paint_quad(PaintQuad {
+                    bounds: badge,
+                    corner_radii: Corners::all(px(radius)),
+                    background: if active {
+                        bg
+                    } else {
+                        faded(theme.handle_fill, 0.86 * scene.opacity)
+                    }
+                    .into(),
+                    border_widths: Edges::all(px(if active { 2. } else { 1.5 })),
+                    border_color: color,
+                    border_style: if active {
+                        BorderStyle::Solid
+                    } else {
+                        BorderStyle::Dashed
+                    },
+                });
+                let scale = appearance.resolved_ui_scale(window);
+                if let Some((shaped, line_height)) = shape_badge_caption(
+                    rect,
+                    appearance.drop_preview_labels.child,
+                    scale,
+                    color,
+                    window,
+                ) {
+                    let pos = badge.origin
+                        + point(
+                            px(((rect.size.width - shaped.width.as_f32()) * 0.5).max(0.0)),
+                            px(((rect.size.height - line_height) * 0.5).max(0.0)),
+                        );
+                    let _ = shaped.paint(pos, px(line_height), TextAlign::Left, None, window, cx);
+                } else if let Some(center) = rect.center() {
+                    plus(view_to_window(origin, center), 5., 2., color, window);
+                }
+            }
+            P::PillAnchor { rect, radius } => {
+                let pill = view_rect_to_window(origin, rect);
+                window.paint_quad(PaintQuad {
+                    bounds: pill,
+                    corner_radii: Corners::all(px(radius)),
+                    background: faded(theme.edge_label_bg, scene.opacity).into(),
+                    border_widths: Edges::all(px(1.5)),
+                    border_color: ink,
+                    border_style: BorderStyle::Solid,
+                });
+                let caption = appearance.drop_preview_labels.detach;
+                if !caption.is_empty() {
+                    let scale = appearance.resolved_ui_scale(window);
+                    let line_height = 16.0 * scale;
+                    let shaped = super::debug::shape(
+                        caption.to_owned(),
+                        11.5 * scale,
+                        faded(theme.edge_label_text, scene.opacity),
+                        window,
+                    );
+                    let pos = pill.origin
+                        + point(
+                            px(((rect.size.width - shaped.width.as_f32()) * 0.5).max(0.0)),
+                            px(((rect.size.height - line_height) * 0.5).max(0.0)),
+                        );
+                    let _ = shaped.paint(pos, px(line_height), TextAlign::Left, None, window, cx);
+                }
+            }
+            _ => {}
+        }
     }
-    window.paint_quad(PaintQuad {
-        bounds: Bounds::new(tl, Size::new(px(w), px(h))),
-        corner_radii: Corners::all(px(paint.radius)),
-        background: paint.bg.into(),
-        border_widths: Edges::all(px(paint.border_width)),
-        border_color: paint.border,
-        border_style: paint.border_style,
-    });
 }

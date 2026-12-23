@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use rustc_hash::FxHashSet;
 
 use crate::ids::{EdgeId, NodeId, PortId};
@@ -87,6 +85,7 @@ impl CanvasController {
         anchor: EdgeAnchor,
         kind: EdgeKind,
         trigger: ConnectTriggerMode,
+        origin_handle_side: Option<crate::HandlePosition>,
         sample: PointerSample,
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
@@ -118,7 +117,7 @@ impl CanvasController {
             self.last_sample = None;
             if from.node == node && from.anchor == anchor {
                 return CanvasEffects {
-                    cursor: self.cursor_hint(),
+                    cursor: Some(self.cursor_hint()),
                     redraw: true,
                     ..CanvasEffects::default()
                 };
@@ -133,12 +132,14 @@ impl CanvasController {
                 active_kind,
                 reconnecting,
                 self.cursor_hint(),
+                &mut self.output.batch,
             );
         }
 
         self.clear_hover();
         let cycle_cache = build_cycle_reach_cache(source, node, policy, None);
         self.mode = InteractionMode::Connecting {
+            origin_handle_side,
             from: ep,
             from_direction: None,
             kind,
@@ -155,7 +156,7 @@ impl CanvasController {
         };
         self.track_pointer(sample, view);
         CanvasEffects {
-            cursor: self.cursor_hint(),
+            cursor: Some(self.cursor_hint()),
             redraw: true,
             ..CanvasEffects::default()
         }
@@ -202,6 +203,7 @@ impl CanvasController {
         let reverse_preview = endpoint == EdgeEndpoint::Source;
         let cycle_cache = build_cycle_reach_cache(source, fixed_ep.node, policy, Some(edge_id));
         self.mode = InteractionMode::Connecting {
+            origin_handle_side: None,
             from: fixed_ep,
             from_direction,
             kind: edge.kind,
@@ -218,7 +220,7 @@ impl CanvasController {
         };
         self.track_pointer(sample, view);
         CanvasEffects {
-            cursor: self.cursor_hint(),
+            cursor: Some(self.cursor_hint()),
             redraw: true,
             ..CanvasEffects::default()
         }
@@ -264,7 +266,7 @@ impl CanvasController {
             self.last_sample = None;
             if from.anchor == EdgeAnchor::Port(port_id) {
                 return CanvasEffects {
-                    cursor: self.cursor_hint(),
+                    cursor: Some(self.cursor_hint()),
                     redraw: true,
                     ..CanvasEffects::default()
                 };
@@ -279,6 +281,7 @@ impl CanvasController {
                 kind,
                 reconnecting,
                 self.cursor_hint(),
+                &mut self.output.batch,
             );
         }
 
@@ -343,6 +346,7 @@ impl CanvasController {
             reconnecting.map(|(eid, _)| eid),
         );
         self.mode = InteractionMode::Connecting {
+            origin_handle_side: None,
             from: anchor_ep,
             from_direction: anchor_dir,
             kind: edge_kind,
@@ -360,7 +364,7 @@ impl CanvasController {
         self.track_pointer(sample, view);
 
         CanvasEffects {
-            cursor: self.cursor_hint(),
+            cursor: Some(self.cursor_hint()),
             redraw: true,
             ..CanvasEffects::default()
         }
@@ -510,6 +514,7 @@ pub(super) fn finish_connection<S: GraphSource + ?Sized>(
     kind: EdgeKind,
     reconnecting: Option<(EdgeId, EdgeEndpoint)>,
     cursor: CursorHint,
+    batch: &mut ChangeBatch,
 ) -> CanvasEffects {
     match evaluate_connection_for_gesture(
         source,
@@ -557,9 +562,9 @@ pub(super) fn finish_connection<S: GraphSource + ?Sized>(
                     Some(crate::BranchSide::Auto),
                 ));
             }
+            *batch = ChangeBatch::new(changes);
             CanvasEffects {
-                batch: ChangeBatch::new(changes),
-                cursor,
+                cursor: Some(cursor),
                 redraw: true,
                 ..CanvasEffects::default()
             }
@@ -571,9 +576,9 @@ pub(super) fn finish_connection<S: GraphSource + ?Sized>(
                 CommitError::ConnectionRejected(reason)
             };
             CanvasEffects {
-                cursor,
+                cursor: Some(cursor),
                 redraw: true,
-                apply_outcome: Some(ApplyOutcome::Rejected(error.clone())),
+                apply_outcomes: vec![ApplyOutcome::Rejected(error.clone())],
                 events: vec![CanvasEvent::MutationRejected(error)],
                 ..CanvasEffects::default()
             }
@@ -596,6 +601,7 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
     profile: CanvasProfile,
     hit_plan: Option<&HitPlan>,
     pointer_occluded: bool,
+    candidates: &mut Vec<NodeId>,
 ) -> Option<(ConnectionEndpoint, ConnectionDecision)> {
     if pointer_occluded {
         return None;
@@ -627,63 +633,61 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
     let canvas = pointer.to_canvas_point(view.viewport)?;
 
     // 1. Sticky hysteresis for previous valid target.
-    if let Some(prev) = previous_valid_target {
-        let still_within = if let Some(pid) = prev.anchor.port_id() {
-            if !shows_ports(prev.node) {
-                false
-            } else if let Some(overrides) = live {
-                source
-                    .port(pid)
-                    .is_some_and(|port| view.live_port_hit(&port, pointer, release, overrides))
-            } else {
-                view.port_anchor(source, pid)
-                    .and_then(|anchor| view.viewport.screen_point_for_canvas(anchor.point))
-                    .is_some_and(|screen| screen.distance_to(pointer) <= release)
-                    || view.measured_port_hit_contains(pid, canvas)
-            }
-        } else {
-            view.is_node_effectively_visible(prev.node)
-                && node_rect(prev.node).is_some_and(|rect| {
-                    rect.expand(release / view.viewport.zoom)
-                        .unwrap_or(rect)
-                        .contains_point(canvas)
-                })
-        };
-        if still_within {
-            let decision = evaluate_connection_for_gesture(
-                source,
-                view,
-                policy,
-                from,
-                prev,
-                kind,
-                reconnecting,
-                cycle_cache,
-                validator,
-            );
-            if decision.is_allowed() {
-                return Some((prev, decision));
-            }
-        }
-    }
-
-    // 2. Try typed ports near pointer first.
-    let from_port = from.anchor.port_id();
-    let candidates = if let Some(overrides) = live {
-        view.live_ports_near(source, pointer, acquire, overrides, |p| {
-            Some(p.id) != from_port && shows_ports(p.node)
-        })
-    } else {
-        view.ports_near(source, pointer, acquire, |p| {
-            Some(p.id) != from_port && shows_ports(p.node)
-        })
+    let node_endpoint = |node| {
+        let anchor = node_rect(node).and_then(|r| r.facing_side(canvas)).map_or(
+            EdgeAnchor::Floating(FloatingStrategy::NearestSide),
+            |side| config.resolve_node_handle_anchor(side, kind),
+        );
+        ConnectionEndpoint::new(node, anchor)
     };
-    let mut first_rejected = None;
-    for (pid, _) in candidates {
-        let Some(port) = source.port(pid) else {
-            continue;
+    let sticky = previous_valid_target.and_then(|prev| {
+        if !view.is_node_effectively_visible(prev.node) {
+            return None;
+        }
+        let (ep, distance) = if let Some(pid) = prev.anchor.port_id() {
+            if !shows_ports(prev.node) {
+                return None;
+            }
+            (
+                prev,
+                view.port_hit_distance(&source.port(pid)?, canvas, pointer, release, live)?,
+            )
+        } else {
+            let rect = node_rect(prev.node)?;
+            if !rect
+                .expand(release / view.viewport.zoom)?
+                .contains_point(canvas)
+            {
+                return None;
+            }
+            (node_endpoint(prev.node), f32::INFINITY)
         };
-        let ep = ConnectionEndpoint::port(port.node, pid);
+        let decision = evaluate_connection_for_gesture(
+            source,
+            view,
+            policy,
+            from,
+            ep,
+            kind,
+            reconnecting,
+            cycle_cache,
+            validator,
+        );
+        decision.is_allowed().then_some((distance, ep, decision))
+    });
+    let from_port = from.anchor.port_id();
+    let mut nearest = None;
+    let mut allowed = None;
+    view.nearest_port_by_distance(source, pointer, acquire, live, |p, distance| {
+        if Some(p.id) == from_port
+            || !shows_ports(p.node)
+            || sticky
+                .as_ref()
+                .is_some_and(|(prev, ..)| distance + 4.0 >= *prev)
+        {
+            return false;
+        }
+        let ep = ConnectionEndpoint::port(p.node, p.id);
         let decision = evaluate_connection_for_gesture(
             source,
             view,
@@ -696,47 +700,74 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
             validator,
         );
         if decision.is_allowed() {
-            return Some((ep, decision));
+            allowed = Some((ep, decision));
+            true
+        } else {
+            if nearest
+                .as_ref()
+                .is_none_or(|(d, id, _)| distance.total_cmp(d).then(p.id.cmp(id)).is_lt())
+            {
+                nearest = Some((distance, p.id, (ep, decision)))
+            }
+            false
         }
-        if first_rejected.is_none() {
-            first_rejected = Some((ep, decision));
-        }
+    });
+    if allowed.is_some() {
+        return allowed;
     }
-
+    if let Some((_, ep, decision)) = sticky {
+        return Some((ep, decision));
+    }
+    let mut first_rejected = nearest.map(|(_, _, pair)| pair);
     // 3. If connecting node-anchored (no source port), also allow snapping directly onto any
     //    visible target node card under pointer!
-    let node_hit = || {
-        if let Some(overrides) = live {
+    let accepts_node = |node| {
+        policy.allow_self_loops
+            || node != from.node
+            || reconnecting.is_some_and(|(edge, _)| {
+                source
+                    .edge(edge)
+                    .is_some_and(|e| view.explicit_branch(&e).is_some())
+            })
+    };
+    let mut node_hit = || {
+        if let (Some(plan), Some(overrides)) = (hit_plan, live) {
             view.pick_live_node(
                 pointer,
                 profile.scene.min_node_hit_size_px,
                 overrides,
-                &BTreeSet::new(),
-                &view.frame_hulls(overrides),
+                &Default::default(),
+                plan.hulls(),
                 None,
             )
         } else {
             view.pick_node(source, pointer)
         }
-        .filter(|&node| {
-            node != from.node
-                || reconnecting.is_some_and(|(edge, _)| {
-                    source
-                        .edge(edge)
-                        .is_some_and(|e| view.explicit_branch(&e).is_some())
+        .filter(|&id| accepts_node(id))
+        .or_else(|| {
+            let margin = acquire.min(12.) / view.viewport.zoom;
+            let query =
+                crate::CanvasRect::new(canvas, crate::CanvasSize::default()).expand(margin)?;
+            view.live_nodes_in_rect_into(query, live, hit_plan.map(HitPlan::hulls), candidates);
+            candidates
+                .iter()
+                .copied()
+                .rev()
+                .filter(|&id| accepts_node(id))
+                .filter_map(|id| {
+                    let rect = node_rect(id)?;
+                    let distance = (canvas.x - canvas.x.clamp(rect.left(), rect.right()))
+                        .hypot(canvas.y - canvas.y.clamp(rect.top(), rect.bottom()));
+                    (distance <= margin).then_some((id, distance))
                 })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _)| id)
         })
     };
     if from_port.is_none()
         && let Some(hit_node) = node_hit()
     {
-        let anchor = node_rect(hit_node)
-            .and_then(|rect| rect.facing_side(canvas))
-            .map_or(
-                EdgeAnchor::Floating(FloatingStrategy::NearestSide),
-                |side| profile.connection.resolve_node_handle_anchor(side, kind),
-            );
-        let ep = ConnectionEndpoint::new(hit_node, anchor);
+        let ep = node_endpoint(hit_node);
         let decision = evaluate_connection_for_gesture(
             source,
             view,

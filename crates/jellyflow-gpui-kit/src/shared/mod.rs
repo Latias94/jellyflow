@@ -1,11 +1,14 @@
 mod canvas;
 mod node;
 mod paint;
+mod raster_slot;
 mod source;
+
+pub use raster_slot::CachedRasterSlot;
 
 pub use canvas::{
     DragPreviewHandler, DropHandler, EdgeSpliceResolver, FlowCanvas, FlowCanvasEvent,
-    KeyInterceptor, TextSelectionHost, key_sample_from_keystroke,
+    KeyInterceptor, KeyResolver, TextSelectionHost, key_sample_from_keystroke,
 };
 pub use node::{
     CanvasLayerPainter, CanvasPaintContext, DropPreviewOverlay, DropPreviewRenderContext,
@@ -22,10 +25,16 @@ pub use node::{
 };
 pub use source::{
     BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasBackground, CanvasChromeStyle,
-    CanvasTheme, GridStyle, MiniMapPlacement, MiniMapShadow, MiniMapStyle,
+    CanvasTheme, DropPreviewLabels, GridStyle, MiniMapPlacement, MiniMapShadow, MiniMapStyle,
 };
 
 pub use jellyflow::{
-    AxisInputPolicy, CanvasPaintLayer, CanvasPart, DEFAULT_VIEWPORT_SETTLE_DELAY_SECS,
-    GesturePhase, HitDetail, HostPartId, RevealOutcome, ViewportSettled, WheelSource,
+    AxisInputPolicy, CanvasPaintLayer, CanvasPart, CanvasProfile, CanvasWake, ConnectHandleGlyph,
+    ConnectHandleVisualStyle, ConnectTriggerMode, DEFAULT_VIEWPORT_SETTLE_DELAY_SECS,
+    DropCommitOutcome, DropRequest, EdgeVisualRole, EmphasisMode, FrameBudgetPolicy, GesturePhase,
+    HitDetail, HostPartId, InputPreset, KeyBinding, KeyBindingOverride, KeyChord, KeySample,
+    KeymapMode, KeymapOverrides, LayoutCoordinatePolicy, LogicalKey, ModifiersState,
+    OffscreenIndicatorClickPolicy, OverlayOwner, PopoverPlacement, RasterRequest, RasterSlot,
+    ResizeHandleStyle, RevealOutcome, SwrLookup, SwrRasterCache, SwrRequest, ToolMode, ViewEdgeId,
+    ViewportSettled, WheelSource,
 };

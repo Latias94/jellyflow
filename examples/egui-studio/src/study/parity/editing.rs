@@ -342,8 +342,9 @@ fn summary_shortcut_creates_a_bracket_and_undo_restores_the_range() {
         assert_eq!(stroke.color, Some(color(expected.stroke_color)));
         assert_eq!(stroke.width, Some(expected.stroke_width_px));
         assert!(
-            bracket
-                .path
+            plan.edge_plan
+                .bracket_path(bracket)
+                .unwrap()
                 .commands
                 .iter()
                 .any(|c| matches!(c, jellyflow::PathCommand::CubicTo { .. }))

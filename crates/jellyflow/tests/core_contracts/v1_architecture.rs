@@ -211,9 +211,12 @@ fn live_resize_edges_and_escape_cancel_preserve_canonical_geometry() {
     assert_eq!(engine.view().node_size(root), Some(canonical_size));
 
     engine.set_viewport(ViewportTransform::default());
+    let mut scene = engine.profile().scene;
+    scene.resize_handle_style = jellyflow::ResizeHandleStyle::EightHandles;
+    engine.set_scene_settings(scene);
     let resting = frame(&mut engine, &store);
     let handle = resting
-        .resize_handles
+        .resize_handles()
         .iter()
         .find(|h| h.node == root && h.handle == ResizeHandle::Right)
         .expect("selected root has a right resize handle");
@@ -269,7 +272,7 @@ fn live_resize_edges_and_escape_cancel_preserve_canonical_geometry() {
         context,
     );
     assert_eq!(escape.capture, PointerCaptureEffect::Release);
-    assert!(escape.apply_outcome.is_none());
+    assert!(escape.last_apply_outcome().cloned().is_none());
     assert!(engine.presentation(&store).resizing_node.is_none());
     assert_eq!(store.revisions(), revisions);
     assert_eq!(engine.view().node_size(root), Some(canonical_size));
@@ -330,7 +333,7 @@ fn document_swap_at_equal_revisions_cancels_drag_and_rejects_stale_batch() {
         context,
     );
     assert_eq!(up.capture, PointerCaptureEffect::Release);
-    assert!(up.apply_outcome.is_none());
+    assert!(up.last_apply_outcome().cloned().is_none());
     assert_eq!(engine.document(), Some(current.source_id()));
     assert_eq!(engine.captured_button(), None);
     assert!(!engine.presentation(&current).has_active_gesture());
@@ -424,7 +427,7 @@ fn semantic_drag_drop_reparent_external_drop_and_cycle_guard() {
         &mut store,
         CanvasInput::PointerUp(pointer(drop_on_b_right, 1.2)),
         context,
-        |source, request| {
+        |source, _, request| {
             assert_eq!(request.preview.intent, reparent);
             assert_eq!(request.drag_roots, [d]);
             let mut batch = request.default_batch;
@@ -440,7 +443,7 @@ fn semantic_drag_drop_reparent_external_drop_and_cycle_guard() {
             DropCommitOutcome::from_apply(source.apply_change_batch(&batch), true)
         },
     );
-    let receipt = expect_applied(up.apply_outcome);
+    let receipt = expect_applied(up.last_apply_outcome().cloned());
     assert_eq!(receipt.document, store.source_id());
     assert_eq!(receipt.revisions, store.revisions());
     assert!(!receipt.full_resync);
@@ -510,7 +513,10 @@ fn semantic_drag_drop_reparent_external_drop_and_cycle_guard() {
         CanvasEvent::DropRequested { preview, external_payload_id: Some(id), .. }
             if preview.intent == (DropIntent::MergeInto { target: c }) && id == "pdf_excerpt_42"
     )));
-    assert_eq!(external.apply_outcome, Some(ApplyOutcome::Noop));
+    assert_eq!(
+        external.last_apply_outcome().cloned(),
+        Some(ApplyOutcome::Noop)
+    );
     assert!(
         !external
             .events
@@ -693,7 +699,9 @@ fn container_extent_clamping_and_expand_container_work() {
         context,
     );
     assert_eq!(
-        expect_applied(up.apply_outcome).delta.dirty_nodes,
+        expect_applied(up.last_apply_outcome().cloned())
+            .delta
+            .dirty_nodes,
         [clamped_child]
     );
     assert_eq!(
@@ -720,7 +728,12 @@ fn container_extent_clamping_and_expand_container_work() {
     );
     let mut expanded = [container, expanding_child];
     expanded.sort_unstable();
-    assert_eq!(expect_applied(up.apply_outcome).delta.dirty_nodes, expanded);
+    assert_eq!(
+        expect_applied(up.last_apply_outcome().cloned())
+            .delta
+            .dirty_nodes,
+        expanded
+    );
     let grown_width = store.graph().nodes[&container]
         .sizing
         .explicit_width()
@@ -728,9 +741,12 @@ fn container_extent_clamping_and_expand_container_work() {
     assert!(grown_width > 480.0);
 
     // Resizing the same child grows its container in both the live frame and the commit.
+    let mut scene = engine.profile().scene;
+    scene.resize_handle_style = jellyflow::ResizeHandleStyle::EightHandles;
+    engine.set_scene_settings(scene);
     let resting = frame(&mut engine, &store);
     let handle = resting
-        .resize_handles
+        .resize_handles()
         .iter()
         .find(|h| h.node == expanding_child && h.handle == ResizeHandle::Right)
         .expect("expanding child has a right resize handle")
@@ -760,7 +776,12 @@ fn container_extent_clamping_and_expand_container_work() {
         CanvasInput::PointerUp(pointer(farther, 3.2)),
         context,
     );
-    assert_eq!(expect_applied(up.apply_outcome).delta.dirty_nodes, expanded);
+    assert_eq!(
+        expect_applied(up.last_apply_outcome().cloned())
+            .delta
+            .dirty_nodes,
+        expanded
+    );
     assert_eq!(
         store.graph().nodes[&container].sizing.explicit_width(),
         Some(live_width)
@@ -791,7 +812,7 @@ fn container_extent_clamping_and_expand_container_work() {
         CanvasInput::PointerUp(pointer(across, 4.2)),
         context,
     );
-    let receipt = expect_applied(up.apply_outcome);
+    let receipt = expect_applied(up.last_apply_outcome().cloned());
     assert!(receipt.delta.hierarchy_changed);
     let moved = &store.graph().nodes[&clamped_child];
     assert_eq!(moved.container, Some(other));
@@ -913,7 +934,7 @@ fn knife_cut_gesture_disconnects_multiple_edges_in_single_undo() {
     assert!(up.events.iter().any(|event| matches!(event,
         CanvasEvent::EdgesCut { edges } if edges.as_slice() == removed
     )));
-    let receipt = expect_applied(up.apply_outcome);
+    let receipt = expect_applied(up.last_apply_outcome().cloned());
     assert_eq!(receipt.delta.removed_edges, removed);
     assert_eq!(receipt.summary.removed_edges, removed);
     assert!(store.graph().edges.is_empty());
@@ -986,7 +1007,7 @@ fn drop_on_edge_splice_and_atomic_store_splice_roundtrip_undo_redo() {
         &mut store,
         CanvasInput::PointerUp(pointer(drop, 1.2)),
         context,
-        |source, request| {
+        |source, _, request| {
             assert!(matches!(request.preview.intent, DropIntent::SpliceEdge { edge, .. } if edge == edge_id));
             assert_eq!(request.drag_roots, [mid]);
             let mut batch = request.default_batch;
@@ -1004,7 +1025,7 @@ fn drop_on_edge_splice_and_atomic_store_splice_roundtrip_undo_redo() {
         CanvasEvent::DropCommitted { preview, .. }
             if matches!(preview.intent, DropIntent::SpliceEdge { edge, .. } if edge == edge_id)
     )).count(), 1);
-    let receipt = expect_applied(up.apply_outcome);
+    let receipt = expect_applied(up.last_apply_outcome().cloned());
     assert!(!receipt.full_resync);
     assert_eq!(receipt.delta.removed_edges, [edge_id]);
     assert_eq!(receipt.delta.added_edges.len(), 2);
@@ -1122,7 +1143,7 @@ fn shared_phase_a_visible_edges_and_tiny_reroute_knot_hit_radius() {
             .iter()
             .any(|event| matches!(event, CanvasEvent::NodeClicked { node, .. } if *node == knot))
     );
-    assert!(up.apply_outcome.is_none());
+    assert!(up.last_apply_outcome().cloned().is_none());
 }
 
 #[test]
@@ -1147,7 +1168,7 @@ fn splice_rollback_preserves_outer_tx_rejects_same_single_port_and_splits_waypoi
     let mut edge = Edge::between_nodes(a, b);
     edge.route = EdgeRoute::polyline();
     edge.waypoints = vec![CanvasPoint::new(120.0, 60.0), CanvasPoint::new(280.0, 60.0)];
-    edge.deletable = Some(false);
+    edge.deletable = Some(true);
     edge.interaction_width = Some(28.0);
     let edge_id = graph.add_edge(edge);
 
@@ -1203,10 +1224,41 @@ fn splice_rollback_preserves_outer_tx_rejects_same_single_port_and_splits_waypoi
         store.graph().edges[&e2].waypoints,
         vec![CanvasPoint::new(280.0, 60.0)]
     );
-    assert_eq!(store.graph().edges[&e1].deletable, Some(false));
-    assert_eq!(store.graph().edges[&e2].deletable, Some(false));
+    assert_eq!(store.graph().edges[&e1].deletable, Some(true));
+    assert_eq!(store.graph().edges[&e2].deletable, Some(true));
     assert_eq!(store.graph().edges[&e1].interaction_width, Some(28.0));
     assert_eq!(store.graph().edges[&e2].interaction_width, Some(28.0));
+
+    // 4. Non-deletable edges reject local splice but allow remote splice preserving `deletable`.
+    store.undo();
+    let protected_id = store
+        .transaction(|tx| {
+            let mut protected = Edge::between_nodes(a, b);
+            protected.deletable = Some(false);
+            tx.add_edge(protected)
+        })
+        .unwrap();
+    assert_eq!(
+        store.splice_node_onto_edge(
+            protected_id,
+            mid,
+            EdgeAnchor::default(),
+            EdgeAnchor::default()
+        ),
+        Err(jellyflow::StoreError::EdgeNotDeletable(protected_id))
+    );
+    let ((r1, r2), _) = store
+        .remote_transaction(|tx| {
+            tx.splice_node_onto_edge(
+                protected_id,
+                mid,
+                EdgeAnchor::default(),
+                EdgeAnchor::default(),
+            )
+        })
+        .expect("remote splice bypasses interactive deletability");
+    assert_eq!(store.graph().edges[&r1].deletable, Some(false));
+    assert_eq!(store.graph().edges[&r2].deletable, Some(false));
 }
 
 #[test]
@@ -1282,7 +1334,7 @@ fn knife_release_flick_slices_final_segment_and_skips_proxied_edges() {
     assert!(up.events.iter().any(|event| matches!(event,
         CanvasEvent::EdgesCut { edges } if edges.as_slice() == [direct_edge]
     )));
-    let receipt = expect_applied(up.apply_outcome);
+    let receipt = expect_applied(up.last_apply_outcome().cloned());
     assert_eq!(receipt.delta.removed_edges, [direct_edge]);
     assert_eq!(receipt.summary.removed_edges, [direct_edge]);
     assert!(!store.graph().edges.contains_key(&direct_edge));
@@ -1321,13 +1373,13 @@ fn container_frame_header_drag_and_interior_marquee_excludes_enclosing_frame() {
         CanvasInput::PointerMove(pointer(header, 1.0)),
         context,
     );
-    assert_eq!(hover_header.cursor, CursorHint::Pointer);
+    assert_eq!(hover_header.cursor, Some(CursorHint::Pointer));
     let hover_interior = engine.dispatch(
         &mut store,
         CanvasInput::PointerMove(pointer(interior, 1.1)),
         context,
     );
-    assert_eq!(hover_interior.cursor, CursorHint::Default);
+    assert_eq!(hover_interior.cursor, Some(CursorHint::Default));
 
     let revisions = store.revisions();
     engine.dispatch(
@@ -1340,7 +1392,7 @@ fn container_frame_header_drag_and_interior_marquee_excludes_enclosing_frame() {
         CanvasInput::PointerUp(pointer(interior, 1.3)),
         context,
     );
-    assert!(up.apply_outcome.is_none());
+    assert!(up.last_apply_outcome().cloned().is_none());
     assert!(engine.view().selection().nodes.contains(&frame));
     assert_eq!(
         store.graph().nodes[&frame].pos,
@@ -1365,7 +1417,7 @@ fn container_frame_header_drag_and_interior_marquee_excludes_enclosing_frame() {
         CanvasInput::PointerUp(pointer(to, 2.2)),
         context,
     );
-    assert!(up.apply_outcome.is_none());
+    assert!(up.last_apply_outcome().cloned().is_none());
     assert_eq!(
         engine.view().selection().nodes,
         BTreeSet::from([card_a, card_b])
@@ -1405,7 +1457,9 @@ fn container_frame_header_drag_and_interior_marquee_excludes_enclosing_frame() {
             context,
         );
         assert_eq!(
-            expect_applied(up.apply_outcome).delta.dirty_nodes,
+            expect_applied(up.last_apply_outcome().cloned())
+                .delta
+                .dirty_nodes,
             moved_nodes
         );
         assert_eq!(store.graph().nodes[&frame].pos, frame_pos);
@@ -1433,7 +1487,7 @@ fn container_frame_header_drag_and_interior_marquee_excludes_enclosing_frame() {
     assert!(engine.presentation(&store).marquee_rect.is_some());
     sample.timestamp_secs = 5.2;
     let up = engine.dispatch(&mut store, CanvasInput::PointerUp(sample), context);
-    assert!(up.apply_outcome.is_none());
+    assert!(up.last_apply_outcome().cloned().is_none());
     assert_eq!(
         engine.view().selection().nodes,
         BTreeSet::from([card_a, card_b])
@@ -1541,7 +1595,7 @@ fn drop_zone_tightened_merge_alt_only_and_dify_right_ctrl_cut() {
         &mut store,
         CanvasInput::ExternalDrag(ExternalDragInput::Drop(sample)),
         context,
-        |source, request| {
+        |source, _, request| {
             assert_eq!(request.preview.intent, merge);
             assert_eq!(request.external_payload_id.as_deref(), Some("excerpt-1"));
             let mut batch = request.default_batch;
@@ -1553,7 +1607,9 @@ fn drop_zone_tightened_merge_alt_only_and_dify_right_ctrl_cut() {
         },
     );
     assert_eq!(
-        expect_applied(external.apply_outcome).delta.dirty_nodes,
+        expect_applied(external.last_apply_outcome().cloned())
+            .delta
+            .dirty_nodes,
         [dragged]
     );
     assert!(external.events.iter().any(|event| matches!(event,
@@ -1573,7 +1629,7 @@ fn drop_zone_tightened_merge_alt_only_and_dify_right_ctrl_cut() {
     cut_to.timestamp_secs = 2.1;
     engine.dispatch(&mut store, CanvasInput::PointerDown(cut_from), context);
     let dify = engine.dispatch(&mut store, CanvasInput::PointerUp(cut_to), context);
-    assert!(dify.apply_outcome.is_none());
+    assert!(dify.last_apply_outcome().cloned().is_none());
     assert!(
         !dify
             .events
@@ -1592,7 +1648,9 @@ fn drop_zone_tightened_merge_alt_only_and_dify_right_ctrl_cut() {
         CanvasEvent::EdgesCut { edges } if edges.as_slice() == [wire]
     )));
     assert_eq!(
-        expect_applied(opted_in.apply_outcome).delta.removed_edges,
+        expect_applied(opted_in.last_apply_outcome().cloned())
+            .delta
+            .removed_edges,
         [wire]
     );
     assert!(!store.graph().edges.contains_key(&wire));

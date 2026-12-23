@@ -796,15 +796,22 @@ pub(crate) fn bind_containers<S: GraphSource + ?Sized>(
             .node(placed.node)
             .ok_or(LayoutError::InvalidGeometry)?;
         let size = if result.collapsed_containers.contains_key(&placed.node) {
-            node.sizing.resolve(
-                request
-                    .geometry
-                    .node_sizes
-                    .get(&placed.node)
-                    .copied()
-                    .filter(|size| size.is_positive_finite()),
-                request.geometry.default_node_size,
-            )
+            if node.is_container
+                && let Some(&rect) = request.geometry.view_container_rects.get(&placed.node)
+                && rect.is_positive_finite()
+            {
+                rect.size
+            } else {
+                node.sizing.resolve(
+                    request
+                        .geometry
+                        .node_sizes
+                        .get(&placed.node)
+                        .copied()
+                        .filter(|size| size.is_positive_finite()),
+                    request.geometry.default_node_size,
+                )
+            }
         } else {
             placed.size
         };

@@ -37,7 +37,7 @@ fn engine_handles_drag_snap_connect_marquee_and_delete() {
         (400.0, 43.0),
     );
     assert!(matches!(
-        released.apply_outcome,
+        released.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Applied(_))
     ));
     assert_eq!(store.graph().nodes[&n2].pos.y, 0.0);
@@ -60,7 +60,7 @@ fn engine_handles_drag_snap_connect_marquee_and_delete() {
         CanvasInput::PointerUp,
         (320.0, 50.0),
     );
-    let Some(ApplyOutcome::Applied(receipt)) = connection.apply_outcome else {
+    let Some(ApplyOutcome::Applied(receipt)) = connection.last_apply_outcome().cloned() else {
         panic!("expected a connected edge");
     };
     let edge_id = receipt.delta.added_edges[0];
@@ -93,7 +93,7 @@ fn engine_handles_drag_snap_connect_marquee_and_delete() {
 
     let deleted = key(&mut engine, &mut store, LogicalKey::Delete);
     assert!(matches!(
-        deleted.apply_outcome,
+        deleted.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Applied(_))
     ));
     assert!(store.graph().nodes.is_empty());
@@ -118,6 +118,7 @@ fn backdrop_click_uses_release_position_and_only_raises_selected_group() {
     let mut profile = CanvasProfile::workflow();
     profile.gestures.container_drag_border_px = 0.0;
     profile.scene.handle_hit_radius_px = 1.0;
+    profile.scene.resize_handle_style = jellyflow::ResizeHandleStyle::EightHandles;
     let mut engine = CanvasEngine::new(profile);
     pointer(
         &mut engine,

@@ -593,14 +593,28 @@ impl CanvasEngine {
         plan: &RevealPlan,
         transition: Option<ViewportTransition>,
     ) -> (RevealOutcome, CanvasEffects) {
+        let (result, effects) = self.apply_reveal_checked_inner(source, plan, transition);
+        if result == RevealOutcome::Stale {
+            return (result, effects);
+        }
+        (result, self.finish_effects(effects))
+    }
+    pub(super) fn apply_reveal_checked_inner<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        plan: &RevealPlan,
+        transition: Option<ViewportTransition>,
+    ) -> (RevealOutcome, CanvasEffects) {
         if plan.outcome == RevealOutcome::Stale || !self.is_reveal_plan_fresh(source, plan) {
             return (RevealOutcome::Stale, CanvasEffects::default());
         }
         self.sync(source);
+        let mut fold_events = Vec::new();
         let changed = self.set_reveal_folds(
             source,
             plan.unfolded_ancestors.iter().map(|&id| (id, Some(false))),
             plan.unfolded_containers.iter().map(|&id| (id, Some(false))),
+            &mut fold_events,
         );
         let focus_changed = plan.exit_focus_root && self.project_focus_root(source, None);
         let mut effects = if plan.moved {
@@ -608,6 +622,7 @@ impl CanvasEngine {
         } else {
             CanvasEffects::default()
         };
+        effects.events.extend(fold_events);
         if focus_changed {
             effects.events.push(CanvasEvent::FocusRootChanged {
                 root: self.view.focus_root(),
@@ -615,7 +630,7 @@ impl CanvasEngine {
             });
         }
         effects.redraw |= changed || focus_changed || plan.moved;
-        (plan.outcome, self.finish_effects(effects))
+        (plan.outcome, effects)
     }
 
     /// Temporarily reveal a target without recording camera history. Chained peeks share
@@ -654,11 +669,19 @@ impl CanvasEngine {
         source: &S,
         transition: Option<ViewportTransition>,
     ) -> Option<CanvasEffects> {
+        self.end_peek_reveal_inner(source, transition)
+            .map(|e| self.finish_effects(e))
+    }
+    pub(super) fn end_peek_reveal_inner<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        transition: Option<ViewportTransition>,
+    ) -> Option<CanvasEffects> {
         if self.peek_restore.as_ref()?.document_key() != source.document_key() {
             return None;
         }
         let restore = self.peek_restore.take()?;
-        Some(self.restore_reveal(source, &restore, transition))
+        Some(self.restore_reveal_inner(source, &restore, transition))
     }
 
     /// Stay at the peek destination and hand the return point to the host's reveal stack.
@@ -698,6 +721,15 @@ impl CanvasEngine {
         restore: &RevealRestore,
         transition: Option<ViewportTransition>,
     ) -> CanvasEffects {
+        let effects = self.restore_reveal_inner(source, restore, transition);
+        self.finish_effects(effects)
+    }
+    pub(super) fn restore_reveal_inner<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        restore: &RevealRestore,
+        transition: Option<ViewportTransition>,
+    ) -> CanvasEffects {
         if source.document_key() != restore.document_key() {
             return CanvasEffects::default();
         }
@@ -724,6 +756,7 @@ impl CanvasEngine {
             .rev()
             .copied()
             .collect();
+        let mut fold_events = Vec::new();
         let mut changed = self.set_reveal_folds(
             source,
             folds,
@@ -731,6 +764,7 @@ impl CanvasEngine {
                 .unfolded_containers
                 .iter()
                 .map(|&id| (id, prior.get(&id).copied().flatten())),
+            &mut fold_events,
         );
         let focus_changed = if let Some(Some(previous)) = restore.previous_focus_root
             && self.view.focus_root().is_none()
@@ -748,6 +782,7 @@ impl CanvasEngine {
         }
         let mut effects =
             self.move_viewport(restore.viewport, transition, ChangeOrigin::Programmatic);
+        effects.events.extend(fold_events);
         if focus_changed {
             effects.events.push(CanvasEvent::FocusRootChanged {
                 root: self.view.focus_root(),
@@ -769,7 +804,7 @@ impl CanvasEngine {
             });
         }
         effects.redraw |= changed || focus_changed;
-        self.finish_effects(effects)
+        effects
     }
 
     fn set_reveal_folds<S: GraphSource + ?Sized>(
@@ -777,7 +812,12 @@ impl CanvasEngine {
         source: &S,
         ancestors: impl IntoIterator<Item = (NodeId, Option<bool>)>,
         containers: impl IntoIterator<Item = (NodeId, Option<bool>)>,
+        events: &mut Vec<CanvasEvent>,
     ) -> bool {
+        let ancestors: Vec<_> = ancestors
+            .into_iter()
+            .map(|(id, value)| (id, value, self.view.is_collapsed(id)))
+            .collect();
         let containers: Vec<_> = containers
             .into_iter()
             .map(|(id, value)| {
@@ -791,20 +831,41 @@ impl CanvasEngine {
             .collect();
         let changed = self.view.set_combined_fold_overrides(
             source,
-            ancestors,
+            ancestors.iter().map(|&(id, value, _)| (id, value)),
             containers.iter().map(|&(id, value, ..)| (id, value)),
         );
         if changed {
+            let mut seen_branches = FxHashSet::default();
+            for (id, _, before) in ancestors {
+                if seen_branches.insert(id) {
+                    let after = self.view.is_collapsed(id);
+                    if before != after {
+                        events.push(CanvasEvent::NodeFoldToggled {
+                            node: id,
+                            collapsed: after,
+                            view_local: true,
+                        });
+                    }
+                }
+            }
+            let mut seen_containers = FxHashSet::default();
             for (id, _, before, display) in containers {
-                if before != self.view.is_container_collapsed(id)
-                    && let (Some(from), Some(to)) = (display, self.view.node_rect(source, id))
-                {
-                    self.layout_animator.animate_fold_size(
-                        id,
-                        from.size,
-                        to.size,
-                        self.effective_motion().container_fold,
-                    );
+                if seen_containers.insert(id) {
+                    let after = self.view.is_container_collapsed(id);
+                    if before != after {
+                        events.push(CanvasEvent::ContainerFoldChanged {
+                            node: id,
+                            collapsed: after,
+                        });
+                        if let (Some(from), Some(to)) = (display, self.view.node_rect(source, id)) {
+                            self.layout_animator.animate_fold_size(
+                                id,
+                                from.size,
+                                to.size,
+                                self.effective_motion().container_fold,
+                            );
+                        }
+                    }
                 }
             }
             self.finish_projection(source, Default::default());
@@ -829,8 +890,12 @@ impl CanvasEngine {
         if self.is_camera_preview_active() || self.is_peek_reveal_active() {
             return false;
         }
-        self.animator.cancel();
+        let redraw = self.animator.cancel();
         self.camera_preview_start = Some(self.viewport());
+        self.reconcile_without_effects(CanvasEffects {
+            redraw,
+            ..Default::default()
+        });
         true
     }
 
@@ -875,16 +940,30 @@ impl CanvasEngine {
         &mut self,
         transition: Option<ViewportTransition>,
     ) -> CanvasEffects {
+        let effects = self.cancel_camera_preview_inner(transition);
+        self.finish_effects(effects)
+    }
+    pub(super) fn cancel_camera_preview_inner(
+        &mut self,
+        transition: Option<ViewportTransition>,
+    ) -> CanvasEffects {
         let Some(start) = self.camera_preview_start.take() else {
             return CanvasEffects::default();
         };
-        let effects = self.move_viewport(start, transition, ChangeOrigin::Programmatic);
-        self.finish_effects(effects)
+        self.move_viewport(start, transition, ChangeOrigin::Programmatic)
     }
 
     pub fn set_viewport(&mut self, target: ViewportTransform) -> CanvasEffects {
-        let effects = self.move_viewport(target, None, ChangeOrigin::Programmatic);
-        self.finish_effects(effects)
+        let mut out = CanvasEffects::default();
+        self.set_viewport_into(target, &mut out);
+        out
+    }
+
+    /// Set the camera immediately, retaining the host's event storage.
+    pub fn set_viewport_into(&mut self, target: ViewportTransform, out: &mut CanvasEffects) {
+        out.clear();
+        self.move_anchored_into(target, None, None, ChangeOrigin::Programmatic, out);
+        *out = self.finish_effects(std::mem::take(out));
     }
 
     pub fn animate_viewport_to(
@@ -912,9 +991,21 @@ impl CanvasEngine {
         transition: Option<ViewportTransition>,
         origin: ChangeOrigin,
     ) -> CanvasEffects {
+        let mut out = CanvasEffects::default();
+        self.move_anchored_into(target, anchor, transition, origin, &mut out);
+        out
+    }
+    fn move_anchored_into(
+        &mut self,
+        target: ViewportTransform,
+        anchor: Option<ViewPoint>,
+        transition: Option<ViewportTransition>,
+        origin: ChangeOrigin,
+        effects: &mut CanvasEffects,
+    ) {
         let camera = self.camera_settings(self.viewport_size);
         let Some(target) = camera.constrain(target) else {
-            return CanvasEffects::default();
+            return;
         };
         let before = self.view.viewport;
         let target = match transition.filter(|_| !self.is_motion_disabled()) {
@@ -937,9 +1028,21 @@ impl CanvasEngine {
                 target
             }
         };
-        let mut effects = self.update_viewport(target, origin);
+        self.update_viewport_into(target, origin, effects);
         effects.redraw |= self.animator.is_active();
-        effects
+    }
+
+    pub(super) fn move_viewport_events(
+        &mut self,
+        target: ViewportTransform,
+        origin: ChangeOrigin,
+        events: &mut Vec<CanvasEvent>,
+    ) -> bool {
+        let Some(target) = self.camera_settings(self.viewport_size).constrain(target) else {
+            return false;
+        };
+        self.animator.cancel();
+        self.update_viewport_events(target, origin, events)
     }
 
     pub(super) fn update_viewport(
@@ -947,25 +1050,40 @@ impl CanvasEngine {
         target: ViewportTransform,
         origin: ChangeOrigin,
     ) -> CanvasEffects {
+        let mut out = CanvasEffects::default();
+        self.update_viewport_into(target, origin, &mut out);
+        out
+    }
+    pub(super) fn update_viewport_events(
+        &mut self,
+        target: ViewportTransform,
+        origin: ChangeOrigin,
+        events: &mut Vec<CanvasEvent>,
+    ) -> bool {
         let Some(target) = self.camera_settings(self.viewport_size).constrain(target) else {
-            return CanvasEffects::default();
+            return false;
         };
         if target == self.view.viewport {
-            return CanvasEffects::default();
+            return false;
         }
         self.text_surface = None;
         self.view.viewport = target;
         self.view.advance_camera();
         self.drop_probe_dirty = true;
         self.invalidate_frame();
-        CanvasEffects {
-            events: vec![CanvasEvent::ViewportChanged {
-                viewport: target,
-                origin,
-            }],
-            redraw: true,
-            ..CanvasEffects::default()
-        }
+        events.push(CanvasEvent::ViewportChanged {
+            viewport: target,
+            origin,
+        });
+        true
+    }
+    pub(super) fn update_viewport_into(
+        &mut self,
+        target: ViewportTransform,
+        origin: ChangeOrigin,
+        out: &mut CanvasEffects,
+    ) {
+        out.redraw |= self.update_viewport_events(target, origin, &mut out.events);
     }
 
     #[must_use]
@@ -1089,7 +1207,7 @@ impl CanvasEngine {
             return CanvasEffects::default();
         }
         let changed = self.project_focus_root(source, bookmark.focus_root);
-        let mut effects = self.navigate_to(bookmark.viewport, transition);
+        let mut effects = self.navigate(bookmark.viewport, transition, ChangeOrigin::Programmatic);
         if changed {
             effects.redraw = true;
             effects.events.push(CanvasEvent::FocusRootChanged {
@@ -1097,7 +1215,7 @@ impl CanvasEngine {
                 origin: ChangeOrigin::Programmatic,
             });
         }
-        effects
+        self.finish_effects(effects)
     }
 
     /// Returns the current transform and safe-area geometry for the supplied viewport size.
@@ -1116,6 +1234,101 @@ impl CanvasEngine {
         self.viewport_metrics(viewport_size)
             .effective_safe_view_rect()
             .unwrap_or(ViewRect::new(ViewPoint::default(), viewport_size))
+    }
+
+    /// Clamps the top-left of a screen-space overlay inside the safe area while avoiding any
+    /// active minimap panel. Returns `pos` unchanged if the viewport or safe area is invalid.
+    #[must_use]
+    pub fn clamp_overlay_pos(
+        &self,
+        viewport_size: ViewSize,
+        pos: ViewPoint,
+        size: ViewSize,
+        margin_px: f32,
+    ) -> ViewPoint {
+        self.place_overlay(viewport_size, size, |safe| {
+            safe.clamp_child(ViewRect::new(pos, size), margin_px)
+        })
+        .map_or(pos, |rect| rect.origin)
+    }
+
+    /// Places a popover beside a visible node's live screen rectangle inside the unobstructed
+    /// safe area, avoiding any active minimap panel. Returns `None` if the document mismatches
+    /// or the node is not effectively visible.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_popover_for_node<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        node: NodeId,
+        viewport_size: ViewSize,
+        size: ViewSize,
+        placement: crate::PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+    ) -> Option<ViewRect> {
+        if self.document != Some(source.document_key())
+            || !self.view.is_node_effectively_visible(node)
+        {
+            return None;
+        }
+        let presentation = self.presentation(source);
+        let anchor = self
+            .view
+            .effective_node_rect(node, &presentation)?
+            .to_view_rect(self.viewport())?;
+        self.place_popover(viewport_size, anchor, size, placement, gap_px, margin_px)
+    }
+
+    /// Places a popover around a canvas-local logical pixel point inside the unobstructed safe
+    /// area, flipping sides if needed and avoiding any active minimap panel.
+    #[must_use]
+    pub fn place_popover_at_point(
+        &self,
+        viewport_size: ViewSize,
+        point: ViewPoint,
+        size: ViewSize,
+        placement: crate::PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+    ) -> Option<ViewRect> {
+        self.place_popover(
+            viewport_size,
+            ViewRect::new(point, ViewSize::default()),
+            size,
+            placement,
+            gap_px,
+            margin_px,
+        )
+    }
+
+    fn place_popover(
+        &self,
+        viewport_size: ViewSize,
+        anchor: ViewRect,
+        size: ViewSize,
+        placement: crate::PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+    ) -> Option<ViewRect> {
+        self.place_overlay(viewport_size, size, |area| {
+            crate::place_popover_in_safe_area(anchor, size, area, placement, gap_px, margin_px)
+        })
+    }
+
+    fn place_overlay(
+        &self,
+        viewport_size: ViewSize,
+        size: ViewSize,
+        place: impl Fn(ViewRect) -> ViewRect,
+    ) -> Option<ViewRect> {
+        let safe = self
+            .profile()
+            .camera
+            .safe_insets
+            .inset_rect(viewport_size)?;
+        let panel = self.resolve_minimap_panel(viewport_size, None);
+        crate::place_overlay_avoiding_panel(safe, size, panel, 0.0, |area| Some(place(area)))
     }
 
     pub(super) fn padded_insets(&self, padding_px: f32) -> Option<ViewInsets> {
@@ -1255,6 +1468,38 @@ impl CanvasEngine {
         })
     }
 
+    /// Frames the currently selected nodes, or falls back to the full view when no nodes are
+    /// selected.
+    pub fn fit_selection<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        viewport_size: ViewSize,
+        padding_px: f32,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        self.padded_insets(padding_px).is_some_and(|insets| {
+            self.fit_selection_with_insets(source, viewport_size, insets, transition)
+        })
+    }
+
+    /// Frames the currently selected nodes using explicit insets, or falls back to the full view
+    /// when no nodes are selected.
+    pub fn fit_selection_with_insets<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        viewport_size: ViewSize,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        self.sync(source);
+        if self.view.selection().nodes.is_empty() {
+            self.fit_view_with_insets(source, viewport_size, insets, transition)
+        } else {
+            let selected: Vec<_> = self.view.selection().nodes.iter().copied().collect();
+            self.fit_nodes_with_insets(source, &selected, viewport_size, insets, transition)
+        }
+    }
+
     /// Expand collapsed hierarchy parents, nearest first. The cached ancestor
     /// walk follows summary parents and visits each node at most once.
     pub fn unfold_ancestors<S: GraphSource + ?Sized>(
@@ -1273,7 +1518,14 @@ impl CanvasEngine {
     ) -> Vec<NodeId> {
         ancestors.retain(|&id| self.view.is_collapsed(id));
         if !ancestors.is_empty() {
-            self.set_reveal_folds(source, ancestors.iter().map(|&id| (id, Some(false))), []);
+            let mut events = Vec::new();
+            self.set_reveal_folds(
+                source,
+                ancestors.iter().map(|&id| (id, Some(false))),
+                [],
+                &mut events,
+            );
+            self.pending_events.extend(events);
             self.invalidate_frame();
         }
         ancestors
@@ -1313,7 +1565,7 @@ impl CanvasEngine {
                 origin: ChangeOrigin::Programmatic,
             });
         }
-        if self.set_reveal_folds(
+        let folds_changed = self.set_reveal_folds(
             source,
             restore
                 .unfolded_ancestors
@@ -1323,31 +1575,23 @@ impl CanvasEngine {
                 .unfolded_containers
                 .iter()
                 .map(|&id| (id, Some(false))),
-        ) {
-            effects
-                .events
-                .extend(restore.unfolded_ancestors.into_iter().map(|node| {
-                    CanvasEvent::NodeFoldToggled {
-                        node,
-                        collapsed: false,
-                        view_local: true,
-                    }
-                }));
-            effects
-                .events
-                .extend(restore.unfolded_containers.into_iter().map(|node| {
-                    CanvasEvent::ContainerFoldChanged {
-                        node,
-                        collapsed: false,
-                    }
-                }));
-        }
-        effects.redraw = !effects.events.is_empty();
+            &mut effects.events,
+        );
+        effects.redraw = folds_changed || !effects.events.is_empty();
         Some((rect, effects))
     }
 
     /// Frame a node at a relative position in the most recently supplied viewport.
     pub fn focus_node_with<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        node: NodeId,
+        options: FocusOptions,
+    ) -> CanvasEffects {
+        let effects = self.focus_node_with_inner(source, node, options);
+        self.finish_effects(effects)
+    }
+    pub(super) fn focus_node_with_inner<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         node: NodeId,
@@ -1394,7 +1638,7 @@ impl CanvasEngine {
                 self.report_programmatic_selection(&mut effects);
             }
         }
-        self.finish_effects(effects)
+        effects
     }
 
     /// Fit the visible branch subtree inside the padded safe area, opening the path to its root.
@@ -1587,21 +1831,21 @@ impl CanvasEngine {
         )?)
     }
 
-    pub(super) fn on_wheel(&mut self, sample: WheelSample) -> CanvasEffects {
+    pub(super) fn on_wheel(&mut self, sample: WheelSample, effects: &mut CanvasEffects) {
         if !sample.delta_px.is_finite() || sample.delta_px.is_zero() || !sample.view_pos.is_finite()
         {
-            return CanvasEffects::default();
+            return;
         }
         self.set_viewport_size(sample.viewport_size);
         let bindings = self.profile().bindings;
         let action = bindings.wheel_mode.resolve(sample.source);
         let zoom = match action {
-            WheelAction::Zoom => !sample.modifiers.shift,
+            WheelAction::Zoom => !sample.modifiers.shift && sample.delta_px.y != 0.0,
             WheelAction::Pan => sample.modifiers.secondary || sample.modifiers.control,
         };
         if zoom {
             if !bindings.wheel_zoom_sensitivity.is_finite() || sample.delta_px.y == 0.0 {
-                return CanvasEffects::default();
+                return;
             }
             let exponent =
                 f64::from(sample.delta_px.y) * f64::from(bindings.wheel_zoom_sensitivity);
@@ -1619,31 +1863,32 @@ impl CanvasEngine {
                 transition.and_then(|_| self.animator.wheel_smoothing_target()),
                 ViewDelta::default(),
                 transition,
+                effects,
             );
         }
-        let delta = if sample.modifiers.shift && sample.delta_px.x.abs() < 0.01 {
-            ViewDelta::new(sample.delta_px.y, 0.0)
-        } else {
-            sample.delta_px
-        };
+        let delta =
+            if sample.modifiers.shift && sample.delta_px.x.abs() < sample.delta_px.y.abs() * 0.15 {
+                ViewDelta::new(sample.delta_px.y, 0.0)
+            } else {
+                sample.delta_px
+            };
         let Some(target) = pan_viewport(
             self.view.viewport,
             delta,
             self.camera_settings(self.viewport_size).constraints,
         ) else {
-            return CanvasEffects::default();
+            return;
         };
-        let mut effects = self.move_viewport(target, None, ChangeOrigin::User);
+        self.move_anchored_into(target, None, None, ChangeOrigin::User, effects);
         effects.consumed = true;
-        effects
     }
 
-    pub(super) fn on_pinch(&mut self, sample: PinchSample) -> CanvasEffects {
+    pub(super) fn on_pinch(&mut self, sample: PinchSample, effects: &mut CanvasEffects) {
         if !sample.scale_factor.is_finite()
             || sample.scale_factor <= 0.0
             || !sample.pan_delta.is_finite()
         {
-            return CanvasEffects::default();
+            return;
         }
         self.set_viewport_size(sample.viewport_size);
         self.zoom_from_input(
@@ -1652,6 +1897,7 @@ impl CanvasEngine {
             None,
             sample.pan_delta,
             None,
+            effects,
         )
     }
 
@@ -1662,9 +1908,10 @@ impl CanvasEngine {
         wheel_target: Option<ViewportTransform>,
         pan_delta: ViewDelta,
         transition: Option<ViewportTransition>,
-    ) -> CanvasEffects {
+        effects: &mut CanvasEffects,
+    ) {
         if factor == 1.0 && pan_delta.is_zero() {
-            return CanvasEffects::default();
+            return;
         }
         let range = self.profile().camera.zoom_range;
         let mut base = self.viewport();
@@ -1687,14 +1934,19 @@ impl CanvasEngine {
             ViewportConstraints::unconstrained(),
         )
         .and_then(|zoomed| pan_viewport(zoomed, pan_delta, ViewportConstraints::unconstrained())) else {
-            return CanvasEffects::default();
+            return;
         };
-        let mut effects = self.move_anchored(target, Some(anchor), transition, ChangeOrigin::User);
+        self.move_anchored_into(
+            target,
+            Some(anchor),
+            transition,
+            ChangeOrigin::User,
+            effects,
+        );
         if transition.is_some() {
             self.animator.mark_wheel_smoothing();
         }
         effects.consumed = true;
-        effects
     }
 
     /// Sets the world-space bounds of host-painted content in this view.

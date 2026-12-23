@@ -9,6 +9,13 @@ use super::{
     NodeLayer, NodeLayoutItem, NodeLod, RenderLayoutOptions, RenderLayoutPlan, viewport_rect,
 };
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct NodeScratch {
+    ids: Vec<NodeId>,
+    seen: FxHashSet<NodeId>,
+    overrides: crate::view::LiveNodeRects,
+    hulls: crate::view::FrameHulls,
+}
 impl CanvasView {
     /// Plans node mounting and element-level chrome from the latest known geometry.
     pub fn build_render_layout_plan<S: GraphSource + ?Sized>(
@@ -47,33 +54,65 @@ impl CanvasView {
         policy: &GraphPolicy,
         options: RenderLayoutOptions,
     ) -> RenderLayoutPlan {
+        let mut plan = RenderLayoutPlan::default();
+        self.build_node_layout_into(
+            source,
+            presentation,
+            policy,
+            options,
+            &mut plan,
+            &mut NodeScratch::default(),
+        );
+        plan
+    }
+    pub(super) fn build_node_layout_into<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        presentation: &InteractionPresentation,
+        policy: &GraphPolicy,
+        options: RenderLayoutOptions,
+        plan: &mut RenderLayoutPlan,
+        scratch: &mut NodeScratch,
+    ) {
+        plan.foreground_nodes.clear();
+        plan.backdrop_nodes.clear();
+        plan.measure_only_nodes.clear();
         let viewport = self.viewport;
         let view_rect = viewport_rect(options.viewport_size);
         let lod = options.resolve_lod(viewport.zoom);
         let overview_mode = lod == NodeLod::Overview;
-        let mut plan = RenderLayoutPlan {
-            viewport,
-            viewport_size: options.viewport_size,
-            lod,
-            overview_mode,
-            ..RenderLayoutPlan::default()
-        };
-
-        let mut ids = if let Some(bounds) = view_rect.to_canvas_rect(viewport) {
+        plan.viewport = viewport;
+        plan.viewport_size = options.viewport_size;
+        plan.lod = lod;
+        plan.overview_mode = overview_mode;
+        let NodeScratch {
+            ids,
+            seen,
+            overrides,
+            hulls,
+        } = scratch;
+        ids.clear();
+        seen.clear();
+        if let Some(bounds) = view_rect.to_canvas_rect(viewport) {
             let margin = options.cull_margin_px.max(0.0);
-            let mut ids = self.visible_nodes(source, view_rect, margin);
+            self.visible_nodes_into(view_rect, margin, ids);
             let expanded = bounds.expand(margin / viewport.zoom).unwrap_or(bounds);
             ids.retain(|&id| !has_visual_override(presentation, id));
-            let mut seen: FxHashSet<NodeId> = FxHashSet::default();
+
             let visible_count = ids.len();
             if self.has_container_hulls() {
                 seen.extend(ids.iter().copied());
-                let hulls = self.frame_hulls(&self.live_node_overrides(presentation));
-                for id in self.hull_candidates(expanded, Some(&hulls)) {
+                overrides.clear();
+                overrides.extend(
+                    visual_node_ids(presentation)
+                        .map(|id| (id, self.effective_node_rect(id, presentation))),
+                );
+                self.frame_hulls_into(overrides, hulls);
+                self.visit_hull_candidates(expanded, Some(hulls), |id| {
                     if seen.insert(id) {
-                        ids.push(id);
+                        ids.push(id)
                     }
-                }
+                });
             }
             for id in visual_node_ids(presentation) {
                 if self
@@ -85,25 +124,24 @@ impl CanvasView {
                 }
             }
             if ids.len() != visible_count {
-                self.sort_nodes_for_paint(&mut ids);
+                self.sort_nodes_for_paint(ids);
             }
-            ids
         } else {
-            let mut ids: Vec<NodeId> = self
-                .draw_order
-                .iter()
-                .copied()
-                .filter(|&id| self.is_node_effectively_visible(id))
-                .collect();
-            self.sort_nodes_for_paint(&mut ids);
-            ids
+            ids.extend(
+                self.draw_order
+                    .iter()
+                    .copied()
+                    .filter(|&id| self.is_node_effectively_visible(id)),
+            );
+            self.sort_nodes_for_paint(ids);
         };
 
         let visible_count = ids.len();
         if options.include_unmeasured_offscreen && view_rect.is_positive_finite() {
-            let visible: FxHashSet<_> = ids.iter().copied().collect();
+            seen.clear();
+            seen.extend(ids.iter().copied());
             ids.extend(self.draw_order.iter().copied().filter(|id| {
-                !visible.contains(id)
+                !seen.contains(id)
                     && self.is_node_effectively_visible(*id)
                     && !self.is_container_collapsed(*id)
                     && self.node_size(*id).is_none()
@@ -111,7 +149,7 @@ impl CanvasView {
         }
 
         let emphasis_reach = self.cached_emphasis(source);
-        for (index, id) in ids.into_iter().enumerate() {
+        for (index, id) in ids.iter().copied().enumerate() {
             let measure_only = index >= visible_count;
             if !self.is_node_effectively_visible(id) {
                 continue;
@@ -138,7 +176,10 @@ impl CanvasView {
                 continue;
             };
             let container_collapsed = self.is_container_collapsed(id);
-            let effective_sizing = if container_collapsed || group_rect.is_some() {
+            let effective_sizing = if self.view_container_rect_overrides().contains_key(&id)
+                || container_collapsed
+                || group_rect.is_some()
+            {
                 NodeSizing::fixed_size(rect.size)
             } else if let Some(sz) = animated_size {
                 NodeSizing::fixed_size(sz)
@@ -208,7 +249,9 @@ impl CanvasView {
                 z_index: node.z_index,
                 selected,
                 hovered: presentation.hovered_node == Some(id),
-                resizable: !container_collapsed && can_resize,
+                resizable: !container_collapsed
+                    && can_resize
+                    && !(node.is_container && self.is_projected_view()),
                 resizing: resize.is_some() || group_rect.is_some(),
                 animating_size: animated_size.is_some(),
                 zoom_measurement_frozen: options.zoom_measurement_policy
@@ -242,7 +285,6 @@ impl CanvasView {
             plan.foreground_nodes
                 .sort_by_key(|item| presentation.dragging_nodes.contains(&item.id));
         }
-        plan
     }
 
     pub(super) fn fill_node_chrome<S: GraphSource + ?Sized>(
@@ -270,13 +312,21 @@ impl CanvasView {
                     );
                 }
             }
-            if plan.group_resize_handles.is_empty()
+            if plan.group_resize_bounds.is_none()
                 && item.lod == NodeLod::Full
                 && item.selected
                 && item.resizable
                 && shows_resize_handles(item.screen_rect(), options)
             {
-                push_resize_handles(&mut plan.resize_handles, item.id, item.screen_rect());
+                push_resize_handles(
+                    &mut plan.resize_handles,
+                    &mut plan.resize_bands,
+                    item.id,
+                    item.screen_rect(),
+                    item.is_container,
+                    false,
+                    options,
+                );
             }
         }
     }

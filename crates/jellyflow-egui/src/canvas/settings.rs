@@ -12,14 +12,25 @@ impl FlowCanvasState {
         self.mutate_engine(|state| {
             if state.engine.host_reduce_motion() != value {
                 let effects = state.engine.set_host_reduce_motion_with_effects(value);
+                state.queued_redraw = true;
                 state.queue_effects(effects);
             }
         });
     }
 
     #[must_use]
+    pub fn is_zooming(&self) -> bool {
+        self.engine.is_zooming()
+    }
+
+    #[must_use]
     pub fn is_camera_active(&self) -> bool {
         self.engine.is_camera_active()
+    }
+
+    #[must_use]
+    pub fn is_raster_frozen(&self) -> bool {
+        self.engine.is_raster_frozen()
     }
 
     #[must_use]
@@ -47,32 +58,90 @@ impl FlowCanvasState {
         self.engine.host_reduce_motion()
     }
 
+    #[must_use]
+    pub fn with_scene_settings(mut self, value: jellyflow::SceneSettings) -> Self {
+        self.set_scene_settings(value);
+        self
+    }
+
     pub fn set_scene_settings(&mut self, value: jellyflow::SceneSettings) {
-        self.mutate_engine(|state| state.engine.set_scene_settings(value))
+        self.mutate_engine(|state| {
+            let was_minimap_dragging = state.engine.is_minimap_dragging();
+            state.engine.set_scene_settings(value);
+            state.sync_scene_settings_if_known();
+            if was_minimap_dragging && !state.engine.is_minimap_dragging() {
+                state.input.reset_after_gesture_cancel();
+            }
+        });
+    }
+
+    #[must_use]
+    pub fn with_zoom_range(mut self, value: jellyflow::ZoomRange) -> Self {
+        self.set_zoom_range(value);
+        self
     }
 
     pub fn set_zoom_range(&mut self, value: jellyflow::ZoomRange) -> bool {
         self.mutate_engine(|state| state.engine.set_zoom_range(value))
     }
 
+    #[must_use]
+    pub fn with_camera_constraints(mut self, value: jellyflow::ViewportConstraints) -> Self {
+        self.set_camera_constraints(value);
+        self
+    }
+
     pub fn set_camera_constraints(&mut self, value: jellyflow::ViewportConstraints) -> bool {
         self.mutate_engine(|state| state.engine.set_camera_constraints(value))
+    }
+
+    #[must_use]
+    pub fn with_arrow_key_mode(mut self, value: jellyflow::ArrowKeyMode) -> Self {
+        self.set_arrow_key_mode(value);
+        self
     }
 
     pub fn set_arrow_key_mode(&mut self, value: jellyflow::ArrowKeyMode) -> bool {
         self.mutate_engine(|state| state.engine.set_arrow_key_mode(value))
     }
 
+    #[must_use]
+    pub fn with_tab_navigation_policy(mut self, value: jellyflow::TabNavigationPolicy) -> Self {
+        self.set_tab_navigation_policy(value);
+        self
+    }
+
     pub fn set_tab_navigation_policy(&mut self, value: jellyflow::TabNavigationPolicy) -> bool {
         self.mutate_engine(|state| state.engine.set_tab_navigation_policy(value))
+    }
+
+    #[must_use]
+    pub fn with_edge_crossing_policy(mut self, value: jellyflow::EdgeCrossingPolicy) -> Self {
+        self.set_edge_crossing_policy(value);
+        self
     }
 
     pub fn set_edge_crossing_policy(&mut self, value: jellyflow::EdgeCrossingPolicy) -> bool {
         self.mutate_engine(|state| state.engine.set_edge_crossing_policy(value))
     }
 
+    #[must_use]
+    pub fn with_side_anchor_fan_out(mut self, value: jellyflow::SideAnchorFanOutPolicy) -> Self {
+        self.set_side_anchor_fan_out(value);
+        self
+    }
+
     pub fn set_side_anchor_fan_out(&mut self, value: jellyflow::SideAnchorFanOutPolicy) -> bool {
         self.mutate_engine(|state| state.engine.set_side_anchor_fan_out(value))
+    }
+
+    #[must_use]
+    pub fn with_offscreen_indicator_policy(
+        mut self,
+        value: jellyflow::OffscreenIndicatorPolicy,
+    ) -> Self {
+        self.set_offscreen_indicator_policy(value);
+        self
     }
 
     pub fn set_offscreen_indicator_policy(
@@ -80,6 +149,12 @@ impl FlowCanvasState {
         value: jellyflow::OffscreenIndicatorPolicy,
     ) -> bool {
         self.mutate_engine(|state| state.engine.set_offscreen_indicator_policy(value))
+    }
+
+    #[must_use]
+    pub fn with_edge_lod_policy(mut self, value: jellyflow::EdgeLodPolicy) -> Self {
+        self.set_edge_lod_policy(value);
+        self
     }
 
     pub fn set_edge_lod_policy(&mut self, value: jellyflow::EdgeLodPolicy) -> bool {
@@ -219,5 +294,174 @@ impl FlowCanvasState {
             options,
             &SvgExportCallbacks::new().with_measure_text(&measure),
         )
+    }
+}
+
+impl FlowCanvasState {
+    /// Current repaint, continuous motion and independent settle timer demands.
+    pub fn wake_demand(&self) -> jellyflow::CanvasWake {
+        self.engine.wake_demand()
+    }
+    pub fn frame_protocol_counters(&self) -> jellyflow::FrameProtocolCounters {
+        self.engine.frame_protocol_counters()
+    }
+    pub fn frame_protocol_status(&self) -> jellyflow::FrameProtocolStatus {
+        self.engine.frame_protocol_status()
+    }
+    pub fn reset_frame_protocol_counters(&mut self) {
+        self.engine.reset_frame_protocol_counters()
+    }
+    pub fn set_keymap_overrides(&mut self, overrides: jellyflow::KeymapOverrides) {
+        self.mutate_engine(|s| s.engine.set_keymap_overrides(overrides));
+    }
+    #[must_use]
+    pub fn with_keymap_overrides(mut self, overrides: jellyflow::KeymapOverrides) -> Self {
+        self.set_keymap_overrides(overrides);
+        self
+    }
+    pub fn keymap_overrides(&self) -> &jellyflow::KeymapOverrides {
+        self.engine.keymap_overrides()
+    }
+    pub fn set_key_resolver(&mut self, resolver: Option<std::rc::Rc<KeyResolver>>) {
+        self.key_resolver = resolver;
+    }
+
+    #[must_use]
+    pub fn with_key_resolver(
+        mut self,
+        resolver: impl Fn(jellyflow::KeySample) -> jellyflow::KeyBindingOverride + 'static,
+    ) -> Self {
+        self.set_key_resolver(Some(std::rc::Rc::new(resolver)));
+        self
+    }
+
+    pub fn clear_key_resolver(&mut self) {
+        self.key_resolver = None;
+    }
+
+    #[must_use]
+    pub fn resolve_key_binding(
+        &self,
+        sample: jellyflow::KeySample,
+    ) -> Option<jellyflow::KeyBinding> {
+        if sample.composing {
+            return None;
+        }
+        let decision = self
+            .key_resolver
+            .as_ref()
+            .map_or(jellyflow::KeyBindingOverride::Inherit, |resolver| {
+                resolver(sample)
+            });
+        self.keymap_overrides()
+            .resolve_with(self.engine.profile().bindings, sample, decision)
+    }
+    /// Dispatch a host-resolved binding and forward ordered effects to the next response.
+    pub fn dispatch_key_binding<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        binding: jellyflow::KeyBinding,
+        context: jellyflow::InputContext,
+    ) -> bool {
+        self.mutate_engine(|s| {
+            let effects = s.engine.dispatch_key_binding(target, binding, context);
+            let consumed = effects.consumed;
+            s.queue_effects(effects);
+            consumed
+        })
+    }
+    pub fn dispatch_with_key_resolver<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        sample: jellyflow::KeySample,
+        context: jellyflow::InputContext,
+        resolver: impl FnMut(jellyflow::KeySample) -> jellyflow::KeyBindingOverride,
+    ) -> bool {
+        self.mutate_engine(|s| {
+            let effects = s.engine.dispatch_with_key_resolver(
+                target,
+                jellyflow::CanvasInput::Key(sample),
+                context,
+                resolver,
+            );
+            let consumed = effects.consumed;
+            s.queue_effects(effects);
+            consumed
+        })
+    }
+    #[must_use]
+    pub fn with_resize_handle_style(mut self, style: jellyflow::ResizeHandleStyle) -> Self {
+        self.set_resize_handle_style(style);
+        self
+    }
+    pub fn set_resize_handle_style(&mut self, style: jellyflow::ResizeHandleStyle) -> bool {
+        self.mutate_engine(|s| s.engine.set_resize_handle_style(style))
+    }
+    #[must_use]
+    pub fn with_connect_trigger_mode(mut self, mode: jellyflow::ConnectTriggerMode) -> Self {
+        self.set_connect_trigger_mode(mode);
+        self
+    }
+    pub fn set_connect_trigger_mode(&mut self, mode: jellyflow::ConnectTriggerMode) -> bool {
+        self.mutate_engine(|s| s.engine.set_connect_trigger_mode(mode))
+    }
+    #[must_use]
+    pub fn with_frame_budget_policy(mut self, policy: jellyflow::FrameBudgetPolicy) -> Self {
+        self.set_frame_budget_policy(policy);
+        self
+    }
+    pub fn set_frame_budget_policy(&mut self, policy: jellyflow::FrameBudgetPolicy) -> bool {
+        self.mutate_engine(|s| s.engine.set_frame_budget_policy(policy))
+    }
+    pub fn set_custom_drop_regions(&mut self, regions: &[jellyflow::CustomDropRegion]) -> bool {
+        self.mutate_engine(|s| s.engine.set_custom_drop_regions(regions))
+    }
+    #[must_use]
+    pub fn with_layout_coordinate_policy(
+        mut self,
+        policy: jellyflow::LayoutCoordinatePolicy,
+    ) -> Self {
+        self.set_layout_coordinate_policy(policy);
+        self
+    }
+    pub fn set_layout_coordinate_policy(
+        &mut self,
+        policy: jellyflow::LayoutCoordinatePolicy,
+    ) -> bool {
+        self.mutate_engine(|s| s.engine.set_layout_coordinate_policy(policy))
+    }
+    #[must_use]
+    pub fn with_offscreen_indicator_click_policy(
+        mut self,
+        policy: jellyflow::OffscreenIndicatorClickPolicy,
+    ) -> Self {
+        self.set_offscreen_indicator_click_policy(policy);
+        self
+    }
+    pub fn set_offscreen_indicator_click_policy(
+        &mut self,
+        policy: jellyflow::OffscreenIndicatorClickPolicy,
+    ) -> bool {
+        self.mutate_engine(|s| s.engine.set_offscreen_indicator_click_policy(policy))
+    }
+    #[must_use]
+    pub fn view_container_rect_overrides(&self) -> &FxHashMap<NodeId, CanvasRect> {
+        self.engine.view().view_container_rect_overrides()
+    }
+    pub fn set_view_container_rect_overrides(
+        &mut self,
+        rects: impl IntoIterator<Item = (NodeId, CanvasRect)>,
+    ) -> bool {
+        self.mutate_engine(|s| s.engine.set_view_container_rect_overrides(rects))
+    }
+    pub fn clear_view_container_rect_overrides(&mut self) -> bool {
+        self.set_view_container_rect_overrides([])
+    }
+    pub fn auto_fit_projected_containers<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        padding: f32,
+    ) -> bool {
+        self.mutate_engine(|s| s.engine.auto_fit_projected_containers(source, padding))
     }
 }

@@ -13,13 +13,16 @@ The `gpui-minimal` example opens a desktop window with `gpui_platform::applicati
 Use `nodrag` and `nowheel` to give embedded controls ownership of pointer and scroll input.
 Register inline editors with `begin_edit`/`end_edit` (or `set_editing_node`) and fence host editors via `set_external_text_editing(bool)`. Hosts can display a return-to-canvas action when `is_content_offscreen()` is true, anchor popovers inside safe insets with `place_popover_for_node`/`place_popover_at_point`/`clamp_overlay_pos`, inspect `frame_stats()`, translate keystrokes with `key_sample_from_keystroke`, or draw world paths with `CanvasPaintContext::paint_path_commands`.
 
-Use `with_drop_handler` to commit or reject a semantic drop, or `with_edge_splice_resolver` for built-in typed wire splicing. For a custom wire splice, append `GraphChange::SpliceNodeOntoEdge` to `request.default_batch` and apply it once so the move and splice share one undo entry. Applied commands emit `GraphMutated`, and rejected commands carry a `CommitError` in `MutationRejected`.
+Use `with_drop_handler(|target, view, request| ...)` to inspect live `&CanvasView` state and commit or reject a semantic drop (returning `DropCommitOutcome::Unhandled` only to allow fallback), or `with_edge_splice_resolver` / `commit_resolved_splice_drop` for atomic wire splicing. Applied commands emit `GraphMutated` and `DocumentCommitted`, and rejected commands carry a `CommitError` in `MutationRejected`.
 
 For applications built on GPUI Kit, use the `jellyflow-gpui-kit` package.
 
-## v0.17.0 split panes
+## v0.18.0 zero-alloc frames, `CachedRasterSlot` & tactile craft
 
-Share the document entity across canvases. Observe `FlowCanvasEvent::DocumentCommitted` for edits and `MeasurementDelta` for local sizing. Call `NodeViewCache::sync_document` on document changes. Use `bookmark_cloned` to keep a bookmark across mutations and `try_engine_mut` when a callback may already hold a borrow. The frame pump resumes when a hidden window returns.
+- **Zero-alloc pipeline & shared core primitives**: Reuses caller-owned `MountPlan`, `FramePlan`, measurement buffers, and `jellyflow::{paint, stroke, routing, grid}` primitives (`resolve_edge_ink`, `prepare_edge_stroke_into`, `EdgeLabelPass`, `InteractionOverlayScene`, `DropPreviewScene`), driven by orthogonal `CanvasWake`.
+- **Zoom-frozen media caching**: Pair `CachedRasterSlot::for_canvas(...)` (wrapping `jellyflow::RasterSlot`) with `is_raster_frozen()` to serve cached `RenderImage`s during zoom springs and refresh crisply on `ViewportSettled`.
+- **Tactile craft & customizable keymaps**: Defaults to `ResizeHandleStyle::CornersWithEdgeHit` and progressive connect handles (`ConnectTriggerMode::ClickEmitOrDrag`, universal occluder/minimap/LOD/small-card culling); configure `CanvasAppearance::with_comfortable_hit_targets()` / `with_min_hit_size`, `with_keymap_overrides`, and `with_key_resolver`.
+- **Split panes**: Share the document entity across canvases, observe `FlowCanvasEvent::DocumentCommitted` and `MeasurementDelta`, call `NodeViewCache::sync_document` on document reloads, and use `bookmark_cloned` / `try_engine_mut`. The frame pump resumes automatically when a hidden window returns.
 
 ## Accessibility, motion and diagnostics
 

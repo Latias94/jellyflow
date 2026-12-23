@@ -65,7 +65,7 @@ impl CanvasController {
         self.track_pointer(sample, view);
         CanvasEffects {
             events,
-            cursor: self.cursor_hint(),
+            cursor: Some(self.cursor_hint()),
             redraw: true,
             ..CanvasEffects::default()
         }
@@ -91,6 +91,9 @@ impl CanvasController {
         if !policy.node_resizable(&facts)
             || !view.is_node_effectively_visible(node)
             || view.is_container_collapsed(node)
+            || (facts.is_container
+                && self.profile.interaction.layout_coordinate_policy
+                    == crate::LayoutCoordinatePolicy::ProjectedView)
         {
             return self.idle_output();
         }
@@ -127,12 +130,13 @@ impl CanvasController {
                 current_sizing: facts.sizing,
                 guides: Vec::new(),
                 fitted_containers: Default::default(),
+                snap_candidates: Vec::new(),
             },
         };
         self.track_pointer(sample, view);
         CanvasEffects {
             events,
-            cursor: self.cursor_hint(),
+            cursor: Some(self.cursor_hint()),
             redraw: true,
             ..CanvasEffects::default()
         }

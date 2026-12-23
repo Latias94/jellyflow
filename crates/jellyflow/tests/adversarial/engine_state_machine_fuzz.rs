@@ -252,7 +252,7 @@ fn stateful_interleaved_sequence_fuzz_preserves_invariants_and_settles() {
                     }
                     assert!((0.0..=1.0).contains(&frame.drop_preview_opacity));
                     let mut hits = FrameHits::default();
-                    for item in &frame.edge_labels {
+                    for item in frame.edge_labels() {
                         hits.push_label(
                             item.edge,
                             item.label_index,

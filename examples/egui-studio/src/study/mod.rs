@@ -36,7 +36,7 @@ use jellyflow::{
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks,
     FlowCanvasResponse, FlowCanvasState, GridStyle, ImeState, MiniMapNodeStyle, MiniMapNodeTarget,
-    MiniMapPlacement, MiniMapStyle, NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
+    MiniMapPlacement, NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
 };
 use jellyflow_layout::{
     ContainerFitMode, ContainerFitOptions, GroupPadding, LayoutAlgorithm, LayoutApplyOptions,

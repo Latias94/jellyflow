@@ -13,10 +13,7 @@ impl FlowCanvasState {
         self.mutate_engine(|state| {
             let effects = command(&mut state.engine, target);
             let copied = effects.events.contains(&CanvasEvent::ClipboardCopied);
-            if copied && let Some(repaint) = &state.repaint_target {
-                input::mark_graph_copy(&repaint.ctx, target.document_key());
-            }
-            let changed = copied || matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
+            let changed = copied || effects.committed_receipts().next().is_some();
             state.queue_effects(effects);
             changed
         })

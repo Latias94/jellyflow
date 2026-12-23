@@ -42,9 +42,14 @@ pub(super) fn expanded_containers<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
     proposed: BTreeMap<NodeId, CanvasRect>,
-    containers: &BTreeMap<NodeId, Option<NodeId>>,
+    containers: &crate::FxHashMap<NodeId, Option<NodeId>>,
+    header: Option<f32>,
 ) -> BTreeMap<NodeId, CanvasRect> {
     let policy = source.policy();
+    let top = header
+        .filter(|h| h.is_finite())
+        .unwrap_or_default()
+        .max(16.);
     let rest_rect = |id| view.node_rect(source, id);
     let base_rect = |id| proposed.get(&id).copied().or_else(|| rest_rect(id));
     let mut parents = BTreeMap::new();
@@ -104,7 +109,7 @@ pub(super) fn expanded_containers<S: GraphSource + ?Sized>(
         if (expanding.contains(&id) || fitted.contains_key(&id))
             && let Some(member) = fitted.get(&id).copied().or_else(|| base_rect(id))
             && let Some(frame) = fitted.get(&parent).copied().or_else(|| base_rect(parent))
-            && let Some(next) = fit_container_rect(Some(frame), member, [16.0; 4])
+            && let Some(next) = fit_container_rect(Some(frame), member, [16., top, 16., 16.])
             && next != frame
         {
             fitted.insert(parent, next);

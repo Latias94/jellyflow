@@ -22,8 +22,8 @@ use jellyflow::{
     ViewInsets, ViewPoint, ViewRect, ViewSize,
 };
 use jellyflow_gpui::{
-    BackgroundVignette, CanvasBackground, CanvasChromeStyle, MiniMapNodeStyle, MiniMapStyle,
-    StrokeCap, edge_label_renderer, minimap_style_resolver,
+    CanvasBackground, CanvasChromeStyle, ConnectHandleGlyph, ConnectHandleVisualStyle,
+    MiniMapNodeStyle, MiniMapStyle, StrokeCap, edge_label_renderer, minimap_style_resolver,
 };
 
 fn graph() -> (Graph, NodeId, NodeId) {
@@ -52,7 +52,7 @@ fn minimap_custom_panel_paints_picks_and_freezes_in_window_coordinates(cx: &mut 
     let size = ViewSize::new(200.0, 128.0);
     let rim = hsla(0.1, 0.8, 0.7, 1.0);
     let accent = hsla(0.3, 0.8, 0.7, 1.0);
-    let style = MiniMapStyle::floating_light()
+    let style = CanvasTheme::floating_minimap_light()
         .with_insets(ViewInsets::new(23.0, 31.0, 47.0, 59.0))
         .with_size(size)
         .with_min_viewport(ViewSize::new(300.0, 200.0))
@@ -542,7 +542,7 @@ fn hud_occlusion_pauses_external_drag_and_safe_area_clamps_chrome(cx: &mut TestA
     let hud = ViewRect::new(ViewPoint::new(100.0, 110.0), ViewSize::new(200.0, 120.0));
     vcx.update(|_, cx| {
         canvas.update(cx, |c, cx| {
-            c.set_occluders(vec![hud], cx);
+            c.set_occluders(&[hud], cx);
             assert_eq!(c.occluders(), [hud]);
         })
     });
@@ -591,7 +591,7 @@ fn hud_occlusion_pauses_external_drag_and_safe_area_clamps_chrome(cx: &mut TestA
                 )
                 .is_none()
             );
-            c.set_occluders(vec![], cx);
+            c.set_occluders(&[], cx);
             c.update_appearance(|appearance| appearance.overlay_margin_px = 0., cx);
             c.set_safe_insets(ViewInsets::new(150.0, 0.0, 100.0, 170.0), cx);
             c.select_node(Some(a), cx);
@@ -667,10 +667,10 @@ fn tapered_wires_paint_custom_caps_halo_markers_and_label_geometry(cx: &mut Test
                     Some(edge_style_resolver(move |_, _, _| {
                         let mut next = style
                             .with_cap(cap)
-                            .with_dashed(10.0, 8.0)
+                            .with_dash(10.0, 8.0)
                             .without_halo()
                             .with_source_marker(EdgeMarkerKind::None);
-                        next.gradient_end_color = None;
+                        next.target_color = None;
                         next
                     })),
                     cx,
@@ -693,7 +693,7 @@ fn background_and_connect_handles_follow_world_and_hover_state(cx: &mut TestAppC
     let store = cx.new(|_| GraphStore::new(graph));
     let major = hsla(0.9, 0.6, 0.6, 1.0);
     let theme = CanvasTheme::dark().with_grid_major(major);
-    let vignette = BackgroundVignette::subtle_dark();
+    let vignette = CanvasTheme::subtle_vignette_dark();
     let appearance = CanvasAppearance::default()
         .with_theme(theme)
         .with_background(
@@ -703,7 +703,8 @@ fn background_and_connect_handles_follow_world_and_hover_state(cx: &mut TestAppC
         )
         .with_chrome(
             CanvasChromeStyle::default()
-                .with_connect_handle_show_plus(true)
+                .with_connect_handle_visual_style(ConnectHandleVisualStyle::Progressive)
+                .with_connect_handle_hover_glyph(ConnectHandleGlyph::Plus)
                 .with_handle_hover_scale(1.5),
         );
     let side = Rc::new(Cell::new(None));
@@ -769,13 +770,25 @@ fn background_and_connect_handles_follow_world_and_hover_state(cx: &mut TestAppC
     });
     let handle = point(px(296.0), px(180.0));
     vcx.simulate_mouse_move(handle, None, Modifiers::default());
+    for _ in 0..24 {
+        vcx.refresh().unwrap();
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        vcx.update(|w, cx| w.simulate_next_frame(cx));
+    }
     vcx.refresh().unwrap();
     assert_eq!(side.get(), Some(HandlePosition::Right));
     vcx.update(|w, _| {
         let quads = w.painted_quads();
+        let target = handle.scale(w.scale_factor());
+        // Odd device-pixel stroke widths (e.g. 1.5 logical px = 3 device px at 2x) snap by 0.5 device px.
         let centered: Vec<_> = quads
             .iter()
-            .filter(|q| q.bounds.center() == handle.scale(w.scale_factor()))
+            .filter(|q| {
+                let c = q.bounds.center();
+                (c.x.as_f32() - target.x.as_f32()).abs() <= 1.0
+                    && (c.y.as_f32() - target.y.as_f32()).abs() <= 1.0
+            })
             .collect();
         // A rounded quad can be split into multiple masked strips. Check both plus arms independently.
         for horizontal in [true, false] {
@@ -790,7 +803,7 @@ fn background_and_connect_handles_follow_world_and_hover_state(cx: &mut TestAppC
         assert!(
             centered
                 .iter()
-                .any(|q| q.bounds.size.width.as_f32() == 12.0 * w.scale_factor())
+                .any(|q| (q.bounds.size.width.as_f32() - 15.0 * w.scale_factor()).abs() < 0.1)
         );
     });
     vcx.simulate_mouse_down(handle, MouseButton::Left, Modifiers::default());

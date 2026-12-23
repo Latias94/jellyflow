@@ -3,7 +3,6 @@ use super::CanvasEngine;
 use crate::{
     CanvasView, ExitGhostPolicy, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem, FramePlan,
     GraphSource, NodeEmphasis, NodeId, NodeLayoutItem, OpticalMotionPolicy, ViewEdgeId,
-    exp_decay_factor,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
@@ -12,6 +11,7 @@ use std::collections::VecDeque;
 enum Channel {
     Hover(NodeId),
     Handles(NodeId),
+    Hot(NodeId, crate::HandlePosition),
     Lift(NodeId),
     Dim(NodeId),
     EdgeHover(ViewEdgeId),
@@ -22,7 +22,9 @@ enum Channel {
 impl Channel {
     fn tau(self, policy: OpticalMotionPolicy) -> f32 {
         match self {
-            Self::Hover(_) | Self::Handles(_) | Self::EdgeHover(_) => policy.hover_tau_secs,
+            Self::Hot(..) | Self::Hover(_) | Self::Handles(_) | Self::EdgeHover(_) => {
+                policy.hover_tau_secs
+            }
             Self::Dim(_) | Self::EdgeDim(_) => policy.emphasis_tau_secs,
             Self::Lift(_) => policy.drag_lift_tau_secs,
             Self::Drop => policy.drop_preview_tau_secs,
@@ -43,6 +45,7 @@ pub(super) struct OpticalTracker {
     hover: Option<NodeId>,
     edge: Option<ViewEdgeId>,
     handles: Option<NodeId>,
+    hot: Option<(NodeId, crate::HandlePosition)>,
     // The handle owner is resolved only once the next frame has been laid out.
     settle_handles: bool,
     settle_emphasis: bool,
@@ -82,6 +85,10 @@ impl OpticalTracker {
     }
 
     fn change(&mut self, key: Channel, target: bool) {
+        if !target && matches!(key, Channel::Handles(_) | Channel::Drop) {
+            self.channels.remove(&key);
+            return;
+        }
         let tau = key.tau(self.policy);
         let value = self
             .channels
@@ -119,17 +126,20 @@ impl OpticalTracker {
         }
         self.channels.retain(|key, fade| {
             let target = f32::from(fade.target);
-            fade.value += (target - fade.value) * exp_decay_factor(dt, key.tau(self.policy));
-            (target - fade.value).abs() > 0.001
+            fade.value += (target - fade.value)
+                * OpticalMotionPolicy::transition_factor(dt, key.tau(self.policy), fade.target);
+            (target - fade.value).abs() > 0.004
         });
         true
     }
 
     pub(super) fn prune<S: GraphSource + ?Sized>(&mut self, view: &CanvasView, source: &S) {
         self.channels.retain(|key, _| match *key {
-            Channel::Hover(id) | Channel::Handles(id) | Channel::Lift(id) | Channel::Dim(id) => {
-                view.is_node_effectively_visible(id)
-            }
+            Channel::Hot(id, _)
+            | Channel::Hover(id)
+            | Channel::Handles(id)
+            | Channel::Lift(id)
+            | Channel::Dim(id) => view.is_node_effectively_visible(id),
             Channel::EdgeHover(id) | Channel::EdgeDim(id) => edge_visible(view, source, id),
             Channel::Drop => true,
         });
@@ -138,6 +148,12 @@ impl OpticalTracker {
             .filter(|&id| view.is_node_effectively_visible(id));
     }
 
+    fn set_hot(&mut self, hot: Option<(NodeId, crate::HandlePosition)>) {
+        if !self.settle_handles {
+            self.switch(self.hot, hot, |(n, s)| Channel::Hot(n, s));
+        }
+        self.hot = hot;
+    }
     pub(super) fn set_handles(&mut self, handles: Option<NodeId>) {
         if !self.settle_handles {
             self.switch(self.handles, handles, Channel::Handles);
@@ -184,18 +200,45 @@ struct PaintedEdge {
     dimmed: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PaintedEdgeDescriptor {
+    view_edge: ViewEdgeId,
+    kind: crate::EdgeKind,
+    branch_depth: u16,
+    root_branch: Option<NodeId>,
+    path: crate::EdgePathRef,
+    route: Option<usize>,
+}
 /// Keep only the identities of mounted cards and route references from the last paint.
-/// Cached paths are copied only at a projection boundary, before the view invalidates them.
+/// Each retained Arc pins the exact version painted before any cache pruning.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ExitingScene {
     policy: ExitGhostPolicy,
     nodes: Vec<PaintedNode>,
-    edges: Vec<crate::EdgePaintItem>,
+    edges: Vec<PaintedEdgeDescriptor>,
+    routes: Vec<crate::view::RetainedRoute>,
+    generation: u64,
+    commands: Option<std::sync::Arc<Vec<crate::PathCommand>>>,
+    spare: Option<std::sync::Arc<Vec<crate::PathCommand>>>,
     emphasis_edges: Vec<PaintedEdge>,
     ghosts: VecDeque<Ghost>,
+    // Keep allocations after a fade. Frames held by the renderer pin their own paths.
+    ghost_commands: Vec<std::sync::Arc<crate::EdgePath>>,
 }
 
 impl ExitingScene {
+    pub(super) fn rotate(&mut self, plan: &mut crate::EdgePaintPlan) {
+        if self
+            .commands
+            .as_ref()
+            .is_some_and(|c| std::sync::Arc::ptr_eq(c, &plan.dynamic_commands))
+        {
+            let mut spare = self.spare.take().unwrap_or_default();
+            std::mem::swap(&mut spare, &mut plan.dynamic_commands);
+            self.spare = Some(spare);
+        }
+    }
+
     pub(super) fn clear_ghosts(&mut self) {
         self.ghosts.clear();
     }
@@ -206,9 +249,13 @@ impl ExitingScene {
 
     pub(super) fn configure(&mut self, policy: ExitGhostPolicy) {
         self.policy = policy;
+        self.ghost_commands.truncate(policy.max_ghosts);
         if !self.enabled() {
             self.ghosts.clear();
             self.edges.clear();
+            self.routes.clear();
+            self.commands = None;
+            self.spare = None;
         }
         while self.ghosts.len() > policy.max_ghosts {
             self.ghosts.pop_front();
@@ -232,7 +279,8 @@ impl ExitingScene {
             Ghost::Node(node) => {
                 node.opacity = (node.opacity - step).max(0.0);
                 if scale.is_finite() {
-                    node.scale = 1.0 - (1.0 - scale.clamp(0.0, 1.0)) * (1.0 - node.opacity);
+                    node.scale =
+                        1.0 - (1.0 - scale.clamp(0.0, 1.0)) * (1.0 - node.opacity * node.opacity);
                 }
                 node.opacity > 0.0
             }
@@ -251,20 +299,25 @@ impl ExitingScene {
                     if let Some(rect) = crate::scene::project_rect(frame.viewport, node.canvas_rect)
                     {
                         frame.exiting_nodes.push(ExitingNodeItem {
+                            opacity: node.opacity * node.opacity,
                             screen_top_left: rect.origin,
                             screen_size: rect.size,
                             ..*node
                         });
                     }
                 }
-                Ghost::Edge(edge) => frame.exiting_edges.push(edge.clone()),
+                Ghost::Edge(edge) => frame.exiting_edges.push(ExitingEdgeItem {
+                    opacity: edge.opacity * edge.opacity,
+                    path: edge.path.clone(),
+                    ..*edge
+                }),
             }
         }
     }
 }
 
 #[derive(Default)]
-pub(super) struct Snapshot(Vec<Ghost>);
+pub(super) struct Snapshot(Vec<Ghost>, Option<ExitGhostReason>);
 
 impl CanvasEngine {
     /// Finish camera, layout and paint motion without changing motion preferences.
@@ -279,13 +332,13 @@ impl CanvasEngine {
             effects = self.update_viewport(target, self.motion_origin);
         }
         if moving || self.pending_viewport_settle_wake().is_some() {
-            self.settle_generation = self.settle_generation.saturating_add(1);
+            self.bump_settle_generation();
             self.pending_settled = None;
             self.viewport_settle
                 .reset(self.viewport(), self.viewport_size);
-            effects.viewport_settle = crate::ViewportSettleAction::Settled(
+            effects.events.push(crate::CanvasEvent::ViewportSettled(
                 crate::ViewportSettled::new(self.viewport(), self.viewport_size, self.lod()),
-            );
+            ));
             effects.redraw = true;
         }
 
@@ -332,6 +385,10 @@ impl CanvasEngine {
         {
             tracker.set_handles(None);
         }
+        tracker.set_hot(match self.controller.hovered_part() {
+            Some(crate::CanvasPart::NodeConnectHandle { node, side }) => Some((node, side)),
+            _ => None,
+        });
         tracker.hover = node;
         tracker.edge = edge;
         let dropping = self.controller.active_drop().is_some();
@@ -365,11 +422,33 @@ impl CanvasEngine {
     pub(super) fn paint_visuals(&mut self, frame: &mut FramePlan) {
         let tracker = &mut self.optical;
         let handles = frame
-            .connect_handles
+            .connect_handles()
             .first()
             .or(frame.active_connect_handle.as_ref())
             .map(|h| h.node);
         tracker.set_handles(handles);
+        let hot = match frame.presentation.hovered_target {
+            crate::HitTarget::Connect(node, side) => Some((node, side)),
+            _ => None,
+        }
+        .filter(|&(node, side)| {
+            frame
+                .connect_handles()
+                .iter()
+                .any(|h| (h.node, h.side) == (node, side))
+        });
+        tracker.set_hot(hot);
+        tracker.channels.retain(|channel, _| match *channel {
+            Channel::Hot(n, s) => frame
+                .connect_handles()
+                .iter()
+                .any(|h| (h.node, h.side) == (n, s)),
+            _ => true,
+        });
+        for h in frame.hit_plan.connect_handles_mut() {
+            h.hover_progress =
+                tracker.value(Channel::Hot(h.node, h.side), hot == Some((h.node, h.side)));
+        }
         tracker.settle_handles = false;
         frame.drop_preview_opacity =
             tracker.value(Channel::Drop, frame.presentation.drop_preview.is_some());
@@ -391,6 +470,16 @@ impl CanvasEngine {
             }
         }
         self.exiting.edges.clear();
+        self.exiting.routes.clear();
+        self.exiting.commands = None;
+        self.exiting.generation = frame.edge_plan.generation;
+        for b in &mut frame.edge_plan.summary_brackets {
+            b.hover_progress = tracker.value(Channel::Hover(b.summary_node), b.hovered);
+            b.emphasis_dim = tracker.value(
+                Channel::Dim(b.summary_node),
+                b.emphasis == NodeEmphasis::Dimmed,
+            );
+        }
         self.exiting.emphasis_edges.clear();
         for edge in frame
             .edge_plan
@@ -413,7 +502,27 @@ impl CanvasEngine {
                 });
             }
             if keep_paths {
-                self.exiting.edges.push(edge.clone());
+                let route = match edge.path {
+                    crate::EdgePathRef::Dynamic(_) => {
+                        self.exiting
+                            .commands
+                            .get_or_insert_with(|| frame.edge_plan.dynamic_commands.clone());
+                        None
+                    }
+                    _ => self.view.retained_route(edge.view_edge).map(|r| {
+                        let i = self.exiting.routes.len();
+                        self.exiting.routes.push(r);
+                        i
+                    }),
+                };
+                self.exiting.edges.push(PaintedEdgeDescriptor {
+                    view_edge: edge.view_edge,
+                    kind: edge.kind,
+                    branch_depth: edge.branch_depth,
+                    root_branch: edge.root_branch,
+                    path: edge.path,
+                    route,
+                });
             }
         }
         self.exiting.project(frame);
@@ -481,19 +590,6 @@ impl CanvasEngine {
             return Snapshot::default();
         }
         let mut out = Vec::new();
-        for edge in &self.exiting.edges {
-            if let Some(path) = edge.path.path(&self.view) {
-                out.push(Ghost::Edge(ExitingEdgeItem {
-                    view_edge: edge.view_edge,
-                    reason,
-                    kind: edge.kind,
-                    path: path.clone(),
-                    opacity: 1.0,
-                    branch_depth: edge.branch_depth,
-                    root_branch: edge.root_branch,
-                }));
-            }
-        }
         for &PaintedNode {
             id, is_container, ..
         } in &self.exiting.nodes
@@ -514,7 +610,7 @@ impl CanvasEngine {
                 }));
             }
         }
-        Snapshot(out)
+        Snapshot(out, Some(reason))
     }
 
     pub(super) fn finish_projection<S: GraphSource + ?Sized>(
@@ -528,7 +624,7 @@ impl CanvasEngine {
     pub(super) fn finish_projection_with_animation<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
-        before: Snapshot,
+        mut before: Snapshot,
         animate: bool,
     ) {
         let view = &self.view;
@@ -538,6 +634,66 @@ impl CanvasEngine {
         self.exiting
             .emphasis_edges
             .retain(|edge| live_edge(edge.id));
+        if let Some(reason) = before.1
+            && self.exiting.enabled()
+        {
+            // Only the newest ghosts can survive the FIFO budget. Walk backwards
+            // once, then restore painter order before publishing the survivors.
+            let first_edge = before.0.len();
+            let mut cursor = 0;
+            for edge in self
+                .exiting
+                .edges
+                .iter()
+                .rev()
+                .filter(|e| !live_edge(e.view_edge))
+                .take(self.exiting.policy.max_ghosts)
+            {
+                let path = match edge.path {
+                    crate::EdgePathRef::Dynamic(p) => self
+                        .exiting
+                        .commands
+                        .as_ref()
+                        .and_then(|c| p.resolve(self.exiting.generation, c)),
+                    _ => edge
+                        .route
+                        .and_then(|i| self.exiting.routes.get(i))
+                        .map(|r| r.path().into()),
+                };
+                if let Some(path) = path {
+                    let pool = &mut self.exiting.ghost_commands;
+                    let path = if let Some((i, slot)) = pool[cursor..]
+                        .iter_mut()
+                        .enumerate()
+                        .find_map(|(i, p)| std::sync::Arc::get_mut(p).map(|slot| (i, slot)))
+                    {
+                        let i = cursor + i;
+                        cursor = i + 1;
+                        slot.commands.clear();
+                        slot.commands.extend_from_slice(path.commands);
+                        slot.label = path.label;
+                        pool[i].clone()
+                    } else {
+                        let owned = std::sync::Arc::new(path.to_owned());
+                        if pool.len() < self.exiting.policy.max_ghosts {
+                            pool.push(owned.clone());
+                        }
+                        cursor = pool.len();
+                        owned
+                    };
+                    before.0.push(Ghost::Edge(ExitingEdgeItem {
+                        view_edge: edge.view_edge,
+                        reason,
+                        kind: edge.kind,
+                        path,
+                        opacity: 1.,
+                        branch_depth: edge.branch_depth,
+                        root_branch: edge.root_branch,
+                    }));
+                }
+            }
+            before.0[first_edge..].reverse();
+        }
         self.exiting.edges.retain(|edge| live_edge(edge.view_edge));
         self.exiting.ghosts.retain(|ghost| match ghost {
             Ghost::Edge(edge) => !live_edge(edge.view_edge),
@@ -558,6 +714,7 @@ impl CanvasEngine {
                     self.layout_animator.animate_node(node.id, from, to);
                     self.layout_animator
                         .animate_size(node.id, node.canvas_rect.size, rect.size);
+                    self.layout_generation = self.layout_generation.wrapping_add(1);
                 }
                 false
             }
@@ -575,6 +732,29 @@ impl CanvasEngine {
             }
         }
     }
+}
+
+#[test]
+fn optical_enter_is_faster_and_absent_chrome_does_not_fade() {
+    let mut tracker = OpticalTracker::default();
+    tracker.configure(OpticalMotionPolicy::default());
+    let id = NodeId::from_u64(1);
+    for key in [Channel::Handles(id), Channel::Drop] {
+        tracker.change(key, true);
+        tracker.advance(0.01);
+        tracker.change(key, false);
+        assert!(!tracker.active());
+    }
+    let key = Channel::Hot(id, crate::HandlePosition::Right);
+    tracker.change(key, true);
+    tracker.advance(0.02);
+    let enter = tracker.value(key, true);
+    tracker.advance(1.);
+    tracker.change(key, false);
+    tracker.advance(0.02);
+    assert!(enter > 1. - tracker.value(key, false));
+    tracker.advance(1.);
+    assert!(!tracker.active());
 }
 
 #[test]

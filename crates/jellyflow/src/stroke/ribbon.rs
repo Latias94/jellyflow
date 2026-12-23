@@ -46,39 +46,55 @@ pub struct RibbonJoinGroup {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Vector {
+pub(crate) struct Vector {
     x: f32,
     y: f32,
 }
 
+impl std::ops::Neg for Vector {
+    type Output = Self;
+    fn neg(self) -> Self {
+        self.scaled(-1.)
+    }
+}
 impl Vector {
-    fn between(a: ViewPoint, b: ViewPoint) -> Self {
+    pub(crate) fn scaled(self, f: f32) -> Self {
+        Self {
+            x: self.x * f,
+            y: self.y * f,
+        }
+    }
+    pub(crate) fn clockwise(self) -> Self {
+        -self.normal()
+    }
+
+    pub(crate) fn between(a: ViewPoint, b: ViewPoint) -> Self {
         Self {
             x: b.x - a.x,
             y: b.y - a.y,
         }
     }
 
-    fn dot(self, other: Self) -> f32 {
+    pub(crate) fn dot(self, other: Self) -> f32 {
         self.x * other.x + self.y * other.y
     }
 
-    fn cross(self, other: Self) -> f32 {
+    pub(crate) fn cross(self, other: Self) -> f32 {
         self.x * other.y - self.y * other.x
     }
 
-    fn along(self, point: ViewPoint, amount: f32) -> ViewPoint {
+    pub(crate) fn along(self, point: ViewPoint, amount: f32) -> ViewPoint {
         ViewPoint::new(point.x + self.x * amount, point.y + self.y * amount)
     }
 
-    fn normal(self) -> Self {
+    pub(crate) fn normal(self) -> Self {
         Self {
             x: -self.y,
             y: self.x,
         }
     }
 
-    fn rotated(self, angle: f32) -> Self {
+    pub(crate) fn rotated(self, angle: f32) -> Self {
         let (sin, cos) = angle.sin_cos();
         Self {
             x: self.x * cos - self.y * sin,
@@ -105,13 +121,6 @@ impl Leg {
             len,
         })
     }
-}
-
-fn legs(points: &[ViewPoint]) -> Option<Vec<Leg>> {
-    points
-        .windows(2)
-        .map(|pair| Leg::new(pair[0], pair[1]))
-        .collect()
 }
 
 fn inner_joins(
@@ -198,12 +207,13 @@ fn inner_joins(
     // Decide supports after folding, since a later turn may consume an
     // earlier anchor. Use the fringe for both clearance and bridge length.
     for join in joins.iter_mut() {
-        let i = join.last;
-        if join.core == points[i] && legs[i - 1].dir.dot(legs[i].dir) > -0.2 {
-            let radius = radii[i] + fringe;
-            let support = |len: f32| (radius > 0.0 && len > 2.0 * radius).then(|| radius / len);
-            join.support_before = support(legs[i - 1].len);
-            join.support_after = support(legs[i].len);
+        let first = join.first;
+        let last = join.last;
+        if join.core == points[last] {
+            let support =
+                |radius: f32, len: f32| (radius > 0.0 && len > 2.0 * radius).then(|| radius / len);
+            join.support_before = support(radii[first] + fringe, legs[first - 1].len);
+            join.support_after = support(radii[last] + fringe, legs[last].len);
         }
     }
     for index in 1..joins.len() {
@@ -228,6 +238,21 @@ pub fn solve_ribbon_joins_with_fringe(
     radii: &[f32],
     fringe_px: f32,
 ) -> Vec<RibbonJoinGroup> {
+    let mut scratch = RibbonScratch::default();
+    solve_ribbon_joins_with_scratch(points, radii, fringe_px, &mut scratch);
+    scratch.joins
+}
+
+/// Borrow the groups until the scratch is reused.
+pub fn solve_ribbon_joins_with_scratch<'a>(
+    points: &[ViewPoint],
+    radii: &[f32],
+    fringe_px: f32,
+    scratch: &'a mut RibbonScratch,
+) -> &'a [RibbonJoinGroup] {
+    let RibbonScratch { legs, joins, .. } = scratch;
+    legs.clear();
+    joins.clear();
     if points.len() < 3
         || points.len() != radii.len()
         || !fringe_px.is_finite()
@@ -236,13 +261,15 @@ pub fn solve_ribbon_joins_with_fringe(
             .iter()
             .any(|&r| r < 0.0 || !(r + fringe_px).is_finite())
     {
-        return Vec::new();
+        return &[];
     }
-    let Some(legs) = legs(points) else {
-        return Vec::new();
-    };
-    let mut joins = Vec::new();
-    inner_joins(points, radii, &legs, fringe_px, &mut joins);
+    for pair in points.windows(2) {
+        let Some(leg) = Leg::new(pair[0], pair[1]) else {
+            return &[];
+        };
+        legs.push(leg);
+    }
+    inner_joins(points, radii, legs, fringe_px, joins);
     joins
 }
 
@@ -250,15 +277,27 @@ pub fn solve_ribbon_joins_with_fringe(
 /// for the right. Consecutive bends can share the same miter position.
 #[must_use]
 pub fn solve_ribbon_inner_joins(points: &[ViewPoint], radii: &[f32], side: f32) -> Vec<RibbonJoin> {
-    if !side.is_finite() || side == 0.0 {
-        return Vec::new();
+    let mut scratch = RibbonScratch::default();
+    solve_ribbon_inner_joins_with_scratch(points, radii, side, &mut scratch);
+    scratch.inner
+}
+
+pub fn solve_ribbon_inner_joins_with_scratch<'a>(
+    points: &[ViewPoint],
+    radii: &[f32],
+    side: f32,
+    scratch: &'a mut RibbonScratch,
+) -> &'a [RibbonJoin] {
+    scratch.inner.clear();
+    if !side.is_finite()
+        || side == 0.
+        || solve_ribbon_joins_with_scratch(points, radii, 0., scratch).is_empty()
+    {
+        return &[];
     }
-    let groups = solve_ribbon_joins_with_fringe(points, radii, 0.0);
-    if groups.is_empty() {
-        return Vec::new();
-    }
-    let mut result = vec![RibbonJoin::Straight; points.len() - 2];
-    for group in groups {
+    let result = &mut scratch.inner;
+    result.resize(points.len() - 2, RibbonJoin::Straight);
+    for group in &scratch.joins {
         if group.sign != side.signum() {
             continue;
         }
@@ -397,6 +436,7 @@ pub struct RibbonScratch {
     radii: Vec<f32>,
     legs: Vec<Leg>,
     joins: Vec<RibbonJoinGroup>,
+    inner: Vec<RibbonJoin>,
     sections: Vec<RibbonSection>,
     strip: Vec<StrokeSample>,
 }
@@ -405,6 +445,17 @@ pub struct RibbonScratch {
 pub fn solve_strip_with_scratch(
     run: &[StrokeSample],
     cap: StrokeCap,
+    radius_at: &impl Fn(f64) -> f32,
+    emit: &mut impl FnMut(&[RibbonSection]),
+    scratch: &mut RibbonScratch,
+) {
+    solve_strip_with_caps(run, [cap; 2], radius_at, emit, scratch);
+}
+
+/// Supply independent start and end caps, e.g. from [crate::StrokeCapPolicy::caps].
+pub fn solve_strip_with_caps(
+    run: &[StrokeSample],
+    caps: [StrokeCap; 2],
     radius_at: &impl Fn(f64) -> f32,
     emit: &mut impl FnMut(&[RibbonSection]),
     scratch: &mut RibbonScratch,
@@ -436,14 +487,14 @@ pub fn solve_strip_with_scratch(
         legs.push(leg);
     }
     let last = run.len() - 1;
-    sections.push(endpoint(run[0], legs[0].dir, radii[0], cap, -1.0));
+    sections.push(endpoint(run[0], legs[0].dir, radii[0], caps[0], -1.0));
     let mut bridge_end = false;
     inner_joins(points, radii, legs, 0.0, joins);
     for &join in joins.iter() {
         for i in join.first..=join.last {
             let prev = legs[i - 1].dir;
             let next = legs[i].dir;
-            if i == join.last
+            if i == join.first
                 && let Some(t) = join.support_before
             {
                 sections.extend(support_section(run[i], run[i - 1], prev, t, radius_at));
@@ -463,7 +514,7 @@ pub fn solve_strip_with_scratch(
         run[last],
         legs[last - 1].dir,
         radii[last],
-        cap,
+        caps[1],
         1.0,
     ));
     if finite_sections(sections) {
@@ -488,6 +539,17 @@ pub fn solve_ribbon_sections_with_scratch(
     run: &[StrokeSample],
     cap: StrokeCap,
     radius_at: impl Fn(f64) -> f32,
+    emit: impl FnMut(&[RibbonSection]),
+    scratch: &mut RibbonScratch,
+) {
+    solve_ribbon_sections_with_caps(run, [cap; 2], radius_at, emit, scratch);
+}
+
+/// Supply independent start and end caps, e.g. from [crate::StrokeCapPolicy::caps].
+pub fn solve_ribbon_sections_with_caps(
+    run: &[StrokeSample],
+    caps: [StrokeCap; 2],
+    radius_at: impl Fn(f64) -> f32,
     mut emit: impl FnMut(&[RibbonSection]),
     scratch: &mut RibbonScratch,
 ) {
@@ -502,8 +564,8 @@ pub fn solve_ribbon_sections_with_scratch(
             let radii = [radius_at(a.distance_px), radius_at(b.distance_px)];
             if valid_radii(&radii) {
                 let pair = [
-                    endpoint(a, leg.dir, radii[0], cap, -1.0),
-                    endpoint(b, leg.dir, radii[1], cap, 1.0),
+                    endpoint(a, leg.dir, radii[0], caps[0], -1.0),
+                    endpoint(b, leg.dir, radii[1], caps[1], 1.0),
                 ];
                 if finite_sections(&pair) {
                     emit(&pair);
@@ -516,7 +578,7 @@ pub fn solve_ribbon_sections_with_scratch(
     strip.clear();
     for &sample in run {
         if !sample.point.is_finite() || !sample.distance_px.is_finite() {
-            solve_strip_with_scratch(&strip, cap, &radius_at, &mut emit, scratch);
+            solve_strip_with_caps(&strip, caps, &radius_at, &mut emit, scratch);
             strip.clear();
             continue;
         }
@@ -526,7 +588,7 @@ pub fn solve_ribbon_sections_with_scratch(
                 continue;
             }
             if length <= 0.001 || !length.is_finite() || sample.distance_px <= last.distance_px {
-                solve_strip_with_scratch(&strip, cap, &radius_at, &mut emit, scratch);
+                solve_strip_with_caps(&strip, caps, &radius_at, &mut emit, scratch);
                 strip.clear();
             }
         }
@@ -548,19 +610,26 @@ pub fn solve_ribbon_sections_with_scratch(
         }
         strip.push(sample);
     }
-    solve_strip_with_scratch(&strip, cap, &radius_at, &mut emit, scratch);
+    solve_strip_with_caps(&strip, caps, &radius_at, &mut emit, scratch);
     scratch.strip = strip;
 }
 
 /// Closed, consistently wound outline, including the final edge back to the first vertex.
 #[must_use]
 pub fn ribbon_outline_polygon(sections: &[RibbonSection]) -> Vec<ViewPoint> {
+    let mut outline = Vec::new();
+    ribbon_outline_polygon_into(sections, &mut outline);
+    outline
+}
+
+pub fn ribbon_outline_polygon_into(sections: &[RibbonSection], outline: &mut Vec<ViewPoint>) {
+    outline.clear();
     if sections.len() < 2 {
-        return Vec::new();
+        return;
     }
     let first = &sections[0];
     let last = &sections[sections.len() - 1];
-    let mut outline = Vec::with_capacity(sections.len() * 2 + 15);
+    outline.reserve(sections.len() * 2 + 15);
     let tip = |section: &RibbonSection, start: ViewPoint, outline: &mut Vec<ViewPoint>| {
         if section.round_cap {
             let offset = Vector::between(section.center, start);
@@ -571,12 +640,11 @@ pub fn ribbon_outline_polygon(sections: &[RibbonSection]) -> Vec<ViewPoint> {
         }
     };
     outline.extend(sections.iter().map(|s| s.left));
-    tip(last, last.left, &mut outline);
+    tip(last, last.left, outline);
     outline.extend(sections.iter().rev().map(|s| s.right));
-    tip(first, first.right, &mut outline);
+    tip(first, first.right, outline);
     outline.push(first.left);
     outline.dedup();
-    outline
 }
 
 #[cfg(test)]
@@ -720,9 +788,22 @@ mod tests {
         }
         let points = [P::new(-80., 0.), P::default(), P::new(-40., 20.)];
         let strip = sections(&points, StrokeCap::Round, |_| 6.);
+        // Support sections keep both straight legs at full width up to one radius before the bend.
+        assert_eq!(strip[1].center, P::new(-6., 0.));
+        assert_eq!(strip[1].left, P::new(-6., 6.));
+        assert_eq!(strip[1].right, P::new(-6., -6.));
         assert!(
-            strip[1..strip.len() - 1]
-                .iter()
+            (strip[strip.len() - 2]
+                .left
+                .distance_to(strip[strip.len() - 2].right)
+                - 12.)
+                .abs()
+                < 1e-3
+        );
+        let fan: Vec<_> = strip.iter().filter(|s| s.center == points[1]).collect();
+        assert!(!fan.is_empty());
+        assert!(
+            fan.iter()
                 .all(|s| s.left == points[1] && !s.round_cap && s.distance_px == 80.)
         );
         assert_eq!(ribbon_outer_arc_steps(0., 0.), 1);
@@ -805,5 +886,42 @@ mod tests {
             |s| ranges.push(s[0].distance_px..s[1].distance_px),
         );
         assert_eq!(ranges, [0.0..10., 10.0..20.]);
+    }
+
+    #[test]
+    fn merged_folded_join_group_computes_and_emits_support_before_on_first_vertex() {
+        let points = [
+            P::new(0., 0.),
+            P::new(100., 0.),
+            P::new(101., 0.5),
+            P::new(101., 5.),
+            P::new(105., 5.),
+        ];
+        let radii = [6.; 5];
+        let joins = solve_ribbon_joins_with_fringe(&points, &radii, 0.65);
+        let merged = joins
+            .iter()
+            .find(|g| g.first < g.last)
+            .expect("expected merged join group with first < last");
+        assert_eq!((merged.first, merged.last), (1, 2));
+        let t = merged
+            .support_before
+            .expect("merged folded join group must compute support_before from legs[first - 1]");
+        assert!(
+            (t - 6.65 / 100.0).abs() < 1e-4,
+            "unexpected support_before ratio {t}"
+        );
+
+        let secs = sections(&points, StrokeCap::Butt, |_| 6.0);
+        // With fringe=0 in solve_strip_with_caps, support_before sits at x = 100 - 6 = 94.0 on leg 0.
+        assert!(
+            secs.iter().any(|s| {
+                (s.center.x - 94.0).abs() < 0.2
+                    && s.center.y.abs() < 0.1
+                    && (s.left.y.abs() - 6.0).abs() < 0.1
+                    && (s.right.y.abs() - 6.0).abs() < 0.1
+            }),
+            "expected support_before section at x≈94.0 on long incoming leg"
+        );
     }
 }

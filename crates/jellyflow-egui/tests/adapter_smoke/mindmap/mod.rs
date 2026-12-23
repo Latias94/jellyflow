@@ -60,7 +60,9 @@ fn external_release_has_only_one_commit_path() {
         let mut calls = 0;
         let mut response = None;
         run_frame(&ctx, raw_frame(0.1, vec![button(point, false)]), |ui| {
-            let mut handler = |store: &mut GraphStore, request: jellyflow::DropRequest| {
+            let mut handler = |store: &mut GraphStore,
+                               _: &jellyflow::CanvasView,
+                               request: jellyflow::DropRequest| {
                 calls += 1;
                 assert_eq!(request.external_payload_id.as_deref(), Some("clip"));
                 match case {
@@ -244,8 +246,8 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
     let (_, out) = draw(&mut canvas, &mut store, raw_frame(0., vec![]), &mut seen);
     assert_eq!(seen.len(), 2);
     let mut targets = Vec::new();
-    for &edge in &seen {
-        let EdgeStyleTarget::Edge {
+    for edge in &seen {
+        let &EdgeStyleTarget::Edge {
             view_edge,
             source,
             target,
@@ -333,7 +335,7 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
     ));
     let selection = canvas.engine.view().selection();
     assert!(selection.structural_branches.contains(&child) && selection.edges.is_empty());
-    let label = "Branch from topic to topic";
+    let label = "Branch from topic to topic, selected";
     let nodes = out.platform_output.accesskit_update.unwrap().nodes;
     assert!(
         nodes
@@ -493,7 +495,9 @@ fn external_handler_commits_press_and_release_in_one_frame() {
         &ctx,
         raw_frame(0.05, vec![button(point, true), button(point, false)]),
         |ui| {
-            let mut handler = |target: &mut GraphStore, request: jellyflow::DropRequest| {
+            let mut handler = |target: &mut GraphStore,
+                               _: &jellyflow::CanvasView,
+                               request: jellyflow::DropRequest| {
                 assert_eq!(request.external_payload_id.as_deref(), Some("clip"));
                 let mut batch = request.default_batch;
                 calls += 1;
@@ -692,7 +696,9 @@ fn exercise_splice(typed: bool, compatible: bool) {
                 commits += 1;
                 Some(anchors)
             };
-            let mut fallback = |_: &mut GraphStore, _| jellyflow::DropCommitOutcome::Unhandled;
+            let mut fallback = |_: &mut GraphStore, _: &jellyflow::CanvasView, _| {
+                jellyflow::DropCommitOutcome::Unhandled
+            };
             callbacks.on_drop_handler = Some(&mut fallback);
             callbacks.edge_splice = Some(&mut splice);
             let response = canvas.show(ui, &mut store, callbacks.on_drag_preview(&mut preview));

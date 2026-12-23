@@ -3,7 +3,7 @@ use crate::model::EdgeRoute;
 
 use super::anchors::{Axis, handle_dir};
 use super::parallel::offset_polyline;
-use super::path::{add_checked, push_distinct, rounded_path, translate_checked};
+use super::path::{add_checked, rounded_path, rounded_path_into, translate_checked};
 use super::{EdgeEndpointPosition, EdgePath, EdgePathLabel, PathCommand};
 
 #[must_use]
@@ -65,14 +65,41 @@ pub(super) struct OrthogonalRoute {
     label: EdgePathLabel,
 }
 
-pub(super) fn plan_orthogonal_route(
+pub(crate) fn refill_orthogonal_path(
     source: EdgeEndpointPosition,
     target: EdgeEndpointPosition,
     offset: f32,
     step_position: f32,
     center: Option<CanvasPoint>,
-    parallel_offset: f32,
-) -> Option<OrthogonalRoute> {
+    border_radius: Option<f32>,
+    path: &mut EdgePath,
+) -> Option<()> {
+    let (points, len, label_point) =
+        plan_orthogonal_points_stack(source, target, offset, step_position, center)?;
+    let slice = &points[..len];
+    if let Some(radius) = border_radius {
+        rounded_path_into(slice, radius, &mut path.commands)?;
+    } else {
+        path.commands.clear();
+        path.commands.push(PathCommand::MoveTo(*slice.first()?));
+        path.commands
+            .extend(slice.iter().skip(1).copied().map(PathCommand::LineTo));
+    }
+    path.label = EdgePathLabel {
+        point: label_point,
+        offset_x: (label_point.x - source.point.x).abs(),
+        offset_y: (label_point.y - source.point.y).abs(),
+    };
+    path.is_finite().then_some(())
+}
+
+fn plan_orthogonal_points_stack(
+    source: EdgeEndpointPosition,
+    target: EdgeEndpointPosition,
+    offset: f32,
+    step_position: f32,
+    center: Option<CanvasPoint>,
+) -> Option<([CanvasPoint; 7], usize, CanvasPoint)> {
     if !source.point.is_finite() || !target.point.is_finite() {
         return None;
     }
@@ -101,8 +128,9 @@ pub(super) fn plan_orthogonal_route(
 
     let mut source_gap_offset = CanvasPoint::default();
     let mut target_gap_offset = CanvasPoint::default();
-    let mut intermediate = Vec::with_capacity(2);
-    let mut label_point;
+    let mut intermediate = [CanvasPoint::default(); 3];
+    let inter_len;
+    let label_point;
 
     if coord(source_dir, axis) * coord(target_dir, axis) == -1.0 {
         let center_axis = center.map_or_else(
@@ -125,11 +153,14 @@ pub(super) fn plan_orthogonal_route(
             point_from_axes(axis, coord(source_gap, axis), center_cross),
             point_from_axes(axis, coord(target_gap, axis), center_cross),
         ];
-        intermediate.extend(if coord(source_dir, axis) == route_dir {
+        let pair = if coord(source_dir, axis) == route_dir {
             split_along
         } else {
             split_across
-        });
+        };
+        intermediate[0] = pair[0];
+        intermediate[1] = pair[1];
+        inter_len = 2;
     } else {
         let src_axis_tgt_cross = point_from_axes(
             axis,
@@ -192,33 +223,21 @@ pub(super) fn plan_orthogonal_route(
         if let Some(custom) = center {
             if source.position == target.position {
                 let along = coord(custom, axis);
-                intermediate.push(point_from_axes(
-                    axis,
-                    along,
-                    coord(adj_src, axis.opposite()),
-                ));
-                intermediate.push(point_from_axes(
-                    axis,
-                    along,
-                    coord(adj_tgt, axis.opposite()),
-                ));
+                intermediate[0] = point_from_axes(axis, along, coord(adj_src, axis.opposite()));
+                intermediate[1] = point_from_axes(axis, along, coord(adj_tgt, axis.opposite()));
+                inter_len = 2;
                 label_point = point_from_axes(
                     axis,
                     along,
                     0.5 * (coord(adj_src, axis.opposite()) + coord(adj_tgt, axis.opposite())),
                 );
             } else {
-                intermediate.push(point_from_axes(
-                    axis,
-                    coord(custom, axis),
-                    coord(adj_src, axis.opposite()),
-                ));
-                intermediate.push(custom);
-                intermediate.push(point_from_axes(
-                    axis,
-                    coord(adj_tgt, axis),
-                    coord(custom, axis.opposite()),
-                ));
+                intermediate[0] =
+                    point_from_axes(axis, coord(custom, axis), coord(adj_src, axis.opposite()));
+                intermediate[1] = custom;
+                intermediate[2] =
+                    point_from_axes(axis, coord(adj_tgt, axis), coord(custom, axis.opposite()));
+                inter_len = 3;
                 label_point = custom;
             }
         } else {
@@ -227,7 +246,8 @@ pub(super) fn plan_orthogonal_route(
             } else {
                 point_from_axes(axis, coord(adj_tgt, axis), coord(adj_src, axis.opposite()))
             };
-            intermediate.push(bend);
+            intermediate[0] = bend;
+            inter_len = 1;
 
             let axis_dist = (coord(adj_src, axis) - coord(bend, axis))
                 .abs()
@@ -253,19 +273,37 @@ pub(super) fn plan_orthogonal_route(
 
     let adj_src = add_checked(source_gap, source_gap_offset)?;
     let adj_tgt = add_checked(target_gap, target_gap_offset)?;
-    let mut points = Vec::with_capacity(intermediate.len() + 4);
-    push_distinct(&mut points, source.point);
-    if intermediate.first().is_some_and(|first| *first != adj_src) {
-        push_distinct(&mut points, adj_src);
+    let mut points = [CanvasPoint::default(); 7];
+    let mut len = 0usize;
+    let mut push = |p: CanvasPoint| {
+        if len == 0 || points[len - 1] != p {
+            points[len] = p;
+            len += 1;
+        }
+    };
+    push(source.point);
+    if inter_len > 0 && intermediate[0] != adj_src {
+        push(adj_src);
     }
-    for point in intermediate {
-        push_distinct(&mut points, point);
+    for &point in &intermediate[..inter_len] {
+        push(point);
     }
-    if points.last().is_some_and(|last| *last != adj_tgt) {
-        push_distinct(&mut points, adj_tgt);
-    }
-    push_distinct(&mut points, target.point);
+    push(adj_tgt);
+    push(target.point);
+    Some((points, len, label_point))
+}
 
+pub(super) fn plan_orthogonal_route(
+    source: EdgeEndpointPosition,
+    target: EdgeEndpointPosition,
+    offset: f32,
+    step_position: f32,
+    center: Option<CanvasPoint>,
+    parallel_offset: f32,
+) -> Option<OrthogonalRoute> {
+    let (raw, len, mut label_point) =
+        plan_orthogonal_points_stack(source, target, offset, step_position, center)?;
+    let mut points = raw[..len].to_vec();
     if parallel_offset != 0.0 {
         points = offset_polyline(points, parallel_offset, true, Some(&mut label_point))?;
     }

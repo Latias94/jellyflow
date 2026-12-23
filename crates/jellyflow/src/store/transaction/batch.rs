@@ -240,6 +240,7 @@ impl From<StoreError> for CommitError {
         match error {
             StoreError::ReadOnly => Self::ReadOnly,
             StoreError::NotDeletable(node) => Self::NotDeletable(node),
+            StoreError::EdgeNotDeletable(edge) => Self::EdgeNotDeletable(edge),
             StoreError::SpliceWouldReplaceEdge { existing_edge } => {
                 Self::SpliceWouldReplaceEdge { existing_edge }
             }

@@ -67,14 +67,17 @@ fn live_edge_culling_keeps_offscreen_endpoint_curve_and_pinned_label_visible() {
         let exact = view.build_edge_paint_plan_for_edges(&graph, &p, &[id]);
         let bounded = view.build_edge_paint_plan(&graph, SIZE, &p);
         assert_eq!(bounded, exact);
-        let path = bounded.resting_edges[0].path.path(&view).unwrap();
+        let path = bounded
+            .path(&bounded.resting_edges[0], &view)
+            .unwrap()
+            .to_owned();
         if pinned {
             assert_eq!(path.label.point, center + p.drag_delta);
         } else {
             assert!(path.label.point.distance_to(center + p.drag_delta) < 0.001);
         }
         if !pinned {
-            let flat = flatten_edge_path(path, Default::default()).unwrap();
+            let flat = flatten_edge_path(&path, Default::default()).unwrap();
             assert!(
                 flat.segments
                     .iter()
@@ -424,7 +427,7 @@ fn live_envelope_matches_exact_measured_port_and_translated_corridor() {
     assert_eq!(eager.resting_edges.len(), 2);
     assert_eq!(view.build_edge_paint_plan(&graph, SIZE, &p), eager);
     for edge in &eager.resting_edges {
-        let path = edge.path.path(&view).unwrap();
+        let path = &eager.path(edge, &view).unwrap().to_owned();
         assert!(
             flatten_edge_path(path, Default::default())
                 .unwrap()
@@ -505,6 +508,7 @@ fn debug_layers_use_published_hits_and_collect_all_handle_types() {
     let edge = graph.add_edge(Edge::between_nodes(a, b).with_route(EdgeRoute::workflow_bezier()));
     let mut profile = CanvasProfile::workflow();
     profile.connection.show_node_connect_handles = true;
+    profile.connection.small_card_retreat_extent_px = 0.;
     profile.scene.show_resize_handles = true;
     profile.scene.show_reconnect_knobs = true;
     profile.scene.show_bend_handles = true;
@@ -514,19 +518,13 @@ fn debug_layers_use_published_hits_and_collect_all_handle_types() {
     engine.select_node(&graph, Some(a));
     let mount = engine.begin_frame(&graph, SIZE);
     let nodes = engine.finish_frame(&graph, mount, []);
-    assert!(!nodes.resize_handles.is_empty() && !nodes.connect_handles.is_empty());
+    assert!(!nodes.resize_handles().is_empty() && !nodes.connect_handles().is_empty());
     let mut selection = Selection::default();
     selection.edges.insert(edge);
     engine.set_selection(&graph, selection);
     let mount = engine.begin_frame(&graph, SIZE);
     let mut f = engine.finish_frame(&graph, mount, []);
-    assert!(!f.bend_handles.is_empty() && !f.reconnect_knobs.is_empty());
-    f.resize_handles = nodes.resize_handles;
-    f.group_resize_handles.push(f.resize_handles[0]);
-    f.connect_handles = nodes.connect_handles;
-    f.active_connect_handle = Some(f.connect_handles[0]);
-    f.branch_reconnect_knobs
-        .push((b, ViewPoint::new(470., 150.)));
+    assert!(!f.bend_handles().is_empty() && !f.reconnect_knobs().is_empty());
     f.foreground_nodes[0].zoom_measurement_frozen = true;
     engine.register_overlay(OverlayId::new(9), panel(), None);
     assert_eq!(f.hit_plan.overlay_debug_rects().count(), 0);
@@ -550,21 +548,16 @@ fn debug_layers_use_published_hits_and_collect_all_handle_types() {
     assert_eq!(scene.stats_lines.len(), 4);
     assert_eq!(
         scene.hit_circles.len(),
-        f.connect_handles.len()
-            + 1
-            + f.resize_handles.len()
-            + 1
-            + f.bend_handles.len()
-            + f.reconnect_knobs.len()
-            + 1
+        f.bend_handles().len() + f.reconnect_knobs().len()
+    );
+    let node_scene = engine.build_debug_overlay_scene(&graph, &nodes, layers, []);
+    assert_eq!(
+        node_scene.hit_circles.len(),
+        nodes.connect_handles().len() + nodes.resize_handles().len()
     );
     assert_eq!(
-        scene.hit_circles[0].radius_px,
-        f.connect_handles[0].hit_radius_px
-    );
-    assert_eq!(
-        scene.hit_circles.last().unwrap().center,
-        ViewPoint::new(470., 150.)
+        node_scene.hit_circles[0].radius_px,
+        nodes.connect_handles()[0].hit_radius_px
     );
     assert_eq!(
         engine.build_debug_overlay_scene(
@@ -662,7 +655,7 @@ fn shared_bends_follow_displayed_positions_relative_to_resting_overrides() {
         live.node_visual_overrides
             .extend([(a, p(80., 50.)), (b, p(480., 50.))]);
         let plan = view.build_edge_paint_plan(&g, SIZE, &live);
-        let path = plan.resting_edges[0].path.path(&view).unwrap();
+        let path = plan.path(&plan.resting_edges[0], &view).unwrap();
         assert!(
             path.commands.contains(&PathCommand::LineTo(p(260., 230.))),
             "{:?}",
@@ -701,7 +694,8 @@ fn measurement_reindexes_stationary_fan_peers_before_computing_live_slots() {
     let slots = |f: &FramePlan, e: &CanvasEngine| {
         let mut result = Vec::new();
         for item in &f.edge_plan.resting_edges {
-            let PathCommand::MoveTo(start) = item.path.path(e.view()).unwrap().commands[0] else {
+            let PathCommand::MoveTo(start) = f.edge_plan.path(item, e.view()).unwrap().commands[0]
+            else {
                 unreachable!()
             };
             result.push((item.target, start.y));

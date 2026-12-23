@@ -1,86 +1,42 @@
-use super::{ScreenPoint, ScreenSegment, Wire, view_to_window};
+use super::{ScreenPoint, Wire, view_to_window};
 use crate::StrokeCap;
 use crate::backend::{Bounds, Hsla, PathBuilder, Window, fill, point, px, size};
-use jellyflow::{
-    EdgeMarkerKind, EdgePath, EdgeStrokeInterval, ViewPoint, resolve_marker_stroke_width,
-    sample_polyline_marker_pose_with_tangent,
-};
+use jellyflow::{EdgeMarkerKind, ViewPoint};
 
 use super::stroke::stroke_builder;
 
 impl Wire {
-    pub(super) fn paint_markers(
-        &self,
-        origin: ScreenPoint,
-        path: &EdgePath,
-        segments: &[ScreenSegment],
-        interval: &EdgeStrokeInterval,
-        window: &mut Window,
-    ) {
-        let start = interval.source_tip_px;
-        let end = interval.target_tip_px;
-        self.paint_marker_poses(
-            origin,
-            |source| {
-                let (distance, metrics, tangent) = if source {
-                    (start, interval.source_metrics, path.source_tangent())
-                } else {
-                    (end, interval.target_metrics, path.target_tangent())
-                };
-                sample_polyline_marker_pose_with_tangent(
-                    segments,
-                    start,
-                    end,
-                    distance,
-                    source,
-                    metrics,
-                    tangent.map(|t| ViewPoint::new(t.x, t.y)),
-                )
-            },
-            window,
-        );
-    }
-
     pub(super) fn paint_marker_poses(
         &self,
         origin: ScreenPoint,
-        pose: impl Fn(bool) -> Option<jellyflow::MarkerPose>,
+        poses: [Option<jellyflow::MarkerPose>; 2],
         window: &mut Window,
     ) {
-        let cap = self.style.cap;
-        if let Some(pose) = pose(true) {
+        let ink = &self.0;
+        if let Some(pose) = poses[0] {
             paint_marker(
                 origin,
                 pose,
                 MarkerPaint {
-                    kind: self.source_marker,
-                    color: self
-                        .style
-                        .source_marker_color
-                        .or(self.style.marker_color)
-                        .unwrap_or(self.color),
-                    bg_fill: self.bg_fill,
-                    stroke_width: self.width,
-                    cap,
+                    kind: ink.source_marker,
+                    color: ink.source_marker_color,
+                    bg_fill: ink.marker_fill,
+                    stroke_width: ink.width_px,
+                    cap: ink.cap,
                 },
                 window,
             );
         }
-        if let Some(pose) = pose(false) {
+        if let Some(pose) = poses[1] {
             paint_marker(
                 origin,
                 pose,
                 MarkerPaint {
-                    kind: self.target_marker,
-                    color: self
-                        .style
-                        .target_marker_color
-                        .or(self.style.marker_color)
-                        .or(self.target)
-                        .unwrap_or(self.color),
-                    bg_fill: self.bg_fill,
-                    stroke_width: self.end_width.unwrap_or(self.width),
-                    cap,
+                    kind: ink.target_marker,
+                    color: ink.target_marker_color,
+                    bg_fill: ink.marker_fill,
+                    stroke_width: ink.end_width_px,
+                    cap: ink.cap,
                 },
                 window,
             );
@@ -96,9 +52,10 @@ struct MarkerPaint {
     cap: StrokeCap,
 }
 
+#[cfg(test)]
 impl MarkerPaint {
     fn outline_width(&self, metrics: jellyflow::MarkerMetrics) -> f32 {
-        resolve_marker_stroke_width(self.kind, metrics, self.stroke_width)
+        jellyflow::resolve_marker_stroke_width(self.kind, metrics, self.stroke_width)
     }
 }
 
@@ -108,125 +65,68 @@ fn paint_marker(
     paint: MarkerPaint,
     window: &mut Window,
 ) {
-    let stroke_width = paint.outline_width(pose.metrics);
-    let MarkerPaint {
-        kind,
-        color,
-        bg_fill,
-        stroke_width: _,
-        cap,
-    } = paint;
-    let m = pose.metrics;
-    if !m.is_visible() {
+    use jellyflow::{MarkerFillMode as F, MarkerGeometry as G, MarkerShapeOptions};
+    let options = MarkerShapeOptions {
+        cap: paint.cap,
+        background_mask: true,
+    };
+    let Some(shape) =
+        jellyflow::resolve_marker_shape(paint.kind, pose, paint.stroke_width, options)
+    else {
         return;
-    }
-    let tip = view_to_window(origin, pose.tip);
-    let ux = pose.direction.x;
-    let uy = pose.direction.y;
-    let nx = -uy;
-    let ny = ux;
-    let inset = pose.inset_center();
-    let center = view_to_window(origin, inset);
-
-    match kind {
-        EdgeMarkerKind::Circle | EdgeMarkerKind::CircleOpen => {
-            let radius = m.radius_px;
-            let bounds = Bounds::new(
-                point(center.x - px(radius), center.y - px(radius)),
-                size(px(radius * 2.0), px(radius * 2.0)),
-            );
-            let circle = if kind == EdgeMarkerKind::CircleOpen {
-                fill(bounds, bg_fill)
-                    .border_widths(px(stroke_width))
-                    .border_color(color)
-            } else {
-                fill(bounds, color)
-            };
-            window.paint_quad(circle.corner_radii(px(radius)));
-        }
-        EdgeMarkerKind::Diamond | EdgeMarkerKind::DiamondOpen => {
-            let half_l = m.length_px * 0.5;
-            let half_w = m.wing_px;
-            let back = point(tip.x - px(ux * m.length_px), tip.y - px(uy * m.length_px));
-            let mid_x = tip.x - px(ux * half_l);
-            let mid_y = tip.y - px(uy * half_l);
-            let left = point(mid_x - px(nx * half_w), mid_y - px(ny * half_w));
-            let right = point(mid_x + px(nx * half_w), mid_y + px(ny * half_w));
-            let mut diamond = |mut builder: PathBuilder, fill: Hsla| {
-                builder.move_to(tip);
-                builder.line_to(left);
-                builder.line_to(back);
-                builder.line_to(right);
+    };
+    let width = shape.stroke_width_px;
+    let mut path = |vertices: &[ViewPoint], closed: bool| {
+        let mut draw = |mut builder: PathBuilder, color: Hsla| {
+            builder.move_to(view_to_window(origin, vertices[0]));
+            for &p in &vertices[1..] {
+                builder.line_to(view_to_window(origin, p));
+            }
+            if closed {
                 builder.close();
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, fill);
-                }
-            };
-            if kind == EdgeMarkerKind::DiamondOpen {
-                diamond(PathBuilder::fill(), bg_fill);
-                diamond(stroke_builder(stroke_width, cap), color);
+            }
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
+        };
+        if shape.fill_mode == F::BackgroundMask {
+            draw(PathBuilder::fill(), paint.bg_fill);
+        }
+        if shape.fill_mode == F::Fill {
+            draw(PathBuilder::fill(), paint.color);
+        } else {
+            draw(stroke_builder(width, shape.cap), paint.color);
+        }
+    };
+    match shape.geometry {
+        G::Bar(v) => path(&v, false),
+        G::Arrow(v) => path(&v, false),
+        G::Triangle(v) => path(&v, true),
+        G::Diamond(v) => path(&v, true),
+        G::CrowFoot(lines) => {
+            for v in lines {
+                path(&v, false);
+            }
+        }
+        G::Circle {
+            center,
+            outer_radius_px: r,
+            ..
+        } => {
+            let center = view_to_window(origin, center);
+            let bounds = Bounds::new(
+                point(center.x - px(r), center.y - px(r)),
+                size(px(2. * r), px(2. * r)),
+            );
+            let circle = if shape.fill_mode == F::Fill {
+                fill(bounds, paint.color)
             } else {
-                diamond(PathBuilder::fill(), color);
-            }
+                fill(bounds, paint.bg_fill)
+                    .border_widths(px(width))
+                    .border_color(paint.color)
+            };
+            window.paint_quad(circle.corner_radii(px(r)));
         }
-        EdgeMarkerKind::Bar => {
-            let half = m.wing_px;
-            let mut builder = stroke_builder(stroke_width, cap);
-            builder.move_to(point(center.x - px(nx * half), center.y - px(ny * half)));
-            builder.line_to(point(center.x + px(nx * half), center.y + px(ny * half)));
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
-            }
-        }
-        EdgeMarkerKind::CrowFoot => {
-            let back = point(tip.x - px(ux * m.length_px), tip.y - px(uy * m.length_px));
-            let left = point(center.x + px(nx * m.wing_px), center.y + px(ny * m.wing_px));
-            let right = point(center.x - px(nx * m.wing_px), center.y - px(ny * m.wing_px));
-            for end in [left, center, right] {
-                let mut builder = stroke_builder(stroke_width, cap);
-                builder.move_to(back);
-                builder.line_to(end);
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, color);
-                }
-            }
-        }
-        EdgeMarkerKind::Arrow => {
-            let left = point(
-                tip.x - px(ux * m.length_px - nx * m.wing_px),
-                tip.y - px(uy * m.length_px - ny * m.wing_px),
-            );
-            let right = point(
-                tip.x - px(ux * m.length_px + nx * m.wing_px),
-                tip.y - px(uy * m.length_px + ny * m.wing_px),
-            );
-            let mut builder = stroke_builder(stroke_width, cap);
-            builder.move_to(left);
-            builder.line_to(tip);
-            builder.line_to(right);
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
-            }
-        }
-        EdgeMarkerKind::ArrowClosed => {
-            let left = point(
-                tip.x - px(ux * m.length_px - nx * m.wing_px),
-                tip.y - px(uy * m.length_px - ny * m.wing_px),
-            );
-            let right = point(
-                tip.x - px(ux * m.length_px + nx * m.wing_px),
-                tip.y - px(uy * m.length_px + ny * m.wing_px),
-            );
-            let mut builder = PathBuilder::fill();
-            builder.move_to(tip);
-            builder.line_to(left);
-            builder.line_to(right);
-            builder.close();
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
-            }
-        }
-        _ => {}
     }
 }
 

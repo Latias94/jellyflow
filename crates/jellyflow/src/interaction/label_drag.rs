@@ -10,6 +10,8 @@ pub(super) struct LabelDragState {
     edge: EdgeId,
     label_index: usize,
     initial_label: crate::EdgeLabel,
+    offset: CanvasPoint,
+    centered: bool,
     pub preview: Option<EdgeLabelDragPreview>,
 }
 
@@ -21,6 +23,7 @@ impl CanvasController {
         edge: EdgeId,
         label_index: usize,
         sample: PointerSample,
+        visual_center: Option<CanvasPoint>,
     ) {
         if !self.profile.scene.draggable_edge_labels || !self.is_idle() {
             return;
@@ -35,7 +38,19 @@ impl CanvasController {
         let Some((text, placement)) = facts.label_at(label_index) else {
             return;
         };
+        let Some(start) = sample.view_pos.to_canvas_point(view.viewport()) else {
+            return;
+        };
+        let Some(center) = visual_center.filter(|p| p.is_finite()).or_else(|| {
+            view.edge_route(edge)
+                .and_then(|r| r.label_anchors.iter().nth(label_index))
+                .map(|a| a.point)
+        }) else {
+            return;
+        };
         let state = LabelDragState {
+            offset: center - start,
+            centered: false,
             initial_label: crate::EdgeLabel::new(text).with_placement(placement),
             edge,
             label_index,
@@ -80,16 +95,15 @@ impl LabelDragState {
         alt: bool,
         policy: &GraphPolicy,
     ) {
+        let canvas_pos = canvas_pos + self.offset;
         self.preview = self.label_facts(source, view, policy).and_then(|_| {
             let projection = view.project_point_on_edge(source, self.edge, canvas_pos)?;
             let normal = CanvasPoint::new(-projection.tangent.y, projection.tangent.x);
             let delta = canvas_pos - projection.point;
             let offset = delta.x * normal.x + delta.y * normal.y;
-            let normal_offset = if !alt && offset.abs() <= 10.0 / view.viewport().zoom {
-                0.0
-            } else {
-                offset
-            };
+            self.centered = !alt
+                && offset.abs() * view.viewport().zoom <= if self.centered { 15. } else { 10. };
+            let normal_offset = if self.centered { 0.0 } else { offset };
             let placement = EdgeLabelPlacement::AlongPath {
                 progress: projection.progress,
                 normal_offset,

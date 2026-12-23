@@ -1,6 +1,10 @@
 //! Screen-space stroke geometry. All distances use the original, untrimmed path.
 
+pub mod cubic;
 pub mod ribbon;
+mod scratch;
+pub use cubic::{MeasuredScreenCubic, ScreenCubic};
+pub use scratch::*;
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -12,15 +16,39 @@ use crate::{
     SummaryBracketPaintItem, ViewPoint, ViewRect, ViewSize,
 };
 pub use ribbon::{
-    RibbonJoin, RibbonJoinGroup, RibbonSection, ribbon_outer_arc_steps, ribbon_outline_polygon,
-    solve_ribbon_inner_joins, solve_ribbon_joins_with_fringe, solve_ribbon_sections,
+    RibbonJoin, RibbonJoinGroup, RibbonScratch, RibbonSection, ribbon_outer_arc_steps,
+    ribbon_outline_polygon, ribbon_outline_polygon_into, solve_ribbon_inner_joins,
+    solve_ribbon_inner_joins_with_scratch, solve_ribbon_joins_with_fringe,
+    solve_ribbon_joins_with_scratch, solve_ribbon_sections, solve_ribbon_sections_with_caps,
+    solve_ribbon_sections_with_scratch, solve_strip_with_caps, solve_strip_with_scratch,
 };
 
 pub const MAX_STROKE_WIDTH_PX: f32 = 256.0;
+/// Maximum halo width expressed as **total extra stroke diameter** in logical pixels
+/// (half is added to each side via [`halo_per_side_spread_px`]).
 pub const MAX_HALO_WIDTH_PX: f32 = 64.0;
 pub const MAX_VISIBLE_DASHES: usize = 8192;
 pub const DEFAULT_ANIMATED_DASH_PATTERN: (f32, f32) = (8.0, 6.0);
 pub const DEFAULT_AS_CHILD_STUB_PX: f32 = 28.0;
+
+/// Sanitizes a halo width (expressed as **total extra stroke diameter** in logical pixels,
+/// matching [`EdgeVisualSpec::halo_width_px`]) into `[0.0, MAX_HALO_WIDTH_PX]`.
+/// Non-finite or non-positive inputs resolve to `0.0`.
+#[must_use]
+pub fn halo_total_extra_width_px(width_px: f32) -> f32 {
+    if width_px.is_finite() && width_px > 0.0 {
+        width_px.min(MAX_HALO_WIDTH_PX)
+    } else {
+        0.0
+    }
+}
+
+/// Per-side radial halo spread (`halo_total_extra_width_px(width_px) * 0.5`) added to a stroke's
+/// half-width. Matches GPUI's tuned `2.75 px`/side visual look for the default `5.5 px` halo.
+#[must_use]
+pub fn halo_per_side_spread_px(width_px: f32) -> f32 {
+    halo_total_extra_width_px(width_px) * 0.5
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -217,6 +245,8 @@ pub struct EdgeVisualSpec {
     pub end_width_px: f32,
     /// Width before interaction feedback, for shared fork trunks.
     pub resting_width_px: f32,
+    /// Total extra stroke diameter in logical pixels (capped at [`MAX_HALO_WIDTH_PX`]).
+    /// Per-side radial spread is [`halo_per_side_spread_px`] (`2.75 px` per side for `5.5`).
     pub halo_width_px: f32,
     pub halo_alpha: f32,
     pub dash: Option<(f32, f32)>,
@@ -512,7 +542,8 @@ pub(crate) fn clip_axes(axes: [(f32, f32, f32, f32); 2]) -> Option<(f64, f64)> {
     Some((enter, exit))
 }
 
-/// Label clearance including the stroke, halo, projecting cap and one AA pixel.
+/// Label clearance including the stroke, per-side halo spread (from total extra diameter
+/// `halo_width_px`), projecting cap and one AA pixel.
 #[must_use]
 pub fn knockout_margin_px(
     padding_px: f32,
@@ -525,25 +556,34 @@ pub fn knockout_margin_px(
     } else {
         half_width_px
     };
-    let margin = padding_px + half_width_px + halo_width_px + allowance + 1.0;
+    let margin =
+        padding_px + half_width_px + halo_per_side_spread_px(halo_width_px) + allowance + 1.0;
     if margin.is_finite() { margin } else { 0.0 }
 }
 
 #[must_use]
 pub fn expand_knockout_rects(rects: &[ViewRect], margin_px: f32) -> Vec<ViewRect> {
+    let mut out = Vec::new();
+    expand_knockout_rects_into(rects, margin_px, &mut out);
+    out
+}
+
+pub fn expand_knockout_rects_into(rects: &[ViewRect], margin_px: f32, out: &mut Vec<ViewRect>) {
+    out.clear();
     let margin = margin_px.max(0.0);
-    rects
-        .iter()
-        .copied()
-        .filter(|r| r.is_positive_finite())
-        .map(|r| {
-            ViewRect::new(
-                ViewPoint::new(r.origin.x - margin, r.origin.y - margin),
-                ViewSize::new(r.size.width + 2.0 * margin, r.size.height + 2.0 * margin),
-            )
-        })
-        .filter(|r| r.is_positive_finite())
-        .collect()
+    out.extend(
+        rects
+            .iter()
+            .copied()
+            .filter(|r| r.is_positive_finite())
+            .map(|r| {
+                ViewRect::new(
+                    ViewPoint::new(r.origin.x - margin, r.origin.y - margin),
+                    ViewSize::new(r.size.width + 2.0 * margin, r.size.height + 2.0 * margin),
+                )
+            })
+            .filter(|r| r.is_positive_finite()),
+    );
 }
 
 #[must_use]
@@ -587,13 +627,14 @@ fn visit_intervals(
     clip: ViewRect,
     knockouts: &[ViewRect],
     gaps: &[Range<f64>],
+    intervals: &mut Vec<(f64, f64)>,
     mut visit: impl FnMut(Segment, f64, Range<f64>) -> bool,
 ) -> bool {
     if extent.is_empty() || !clip.is_positive_finite() {
         return false;
     }
     let mut distance = 0.0;
-    let mut intervals = Vec::new();
+
     for &segment @ (a, b, length) in segments {
         if distance >= extent.end {
             break;
@@ -637,8 +678,8 @@ fn visit_intervals(
             }
             continue;
         }
-        visible_segment_intervals_outside_rects_f64(a, b, knockouts, &mut intervals);
-        for &(from, to) in &intervals {
+        visible_segment_intervals_outside_rects_f64(a, b, knockouts, intervals);
+        for &(from, to) in intervals.iter() {
             let visible = start.max(from * length)..end.min(to * length);
             if !visible.is_empty() && visible_ink(visible) {
                 return true;
@@ -656,7 +697,14 @@ pub fn segments_intersect_rect(
     clip: ViewRect,
     knockouts: &[ViewRect],
 ) -> bool {
-    visit_intervals(segments, extent_px, clip, knockouts, &[], |_, _, _| true)
+    segments_intersect_rect_with_gaps_scratch(
+        segments,
+        extent_px,
+        clip,
+        knockouts,
+        &[],
+        &mut Vec::new(),
+    )
 }
 
 /// Walk already flattened `(from, to, length_px)` segments in order. Returns
@@ -697,25 +745,33 @@ pub fn resolve_crossing_arc_gaps(
     total_len_px: f64,
     gaps: &[crate::EdgeCrossingGap],
 ) -> Vec<Range<f64>> {
+    let mut ranges = Vec::new();
+    resolve_crossing_arc_gaps_into(total_len_px, gaps, &mut ranges);
+    ranges
+}
+
+pub fn resolve_crossing_arc_gaps_into(
+    total_len_px: f64,
+    gaps: &[crate::EdgeCrossingGap],
+    ranges: &mut Vec<Range<f64>>,
+) {
+    ranges.clear();
     if !total_len_px.is_finite() || total_len_px <= 0.0 {
-        return Vec::new();
+        return;
     }
-    let mut ranges: Vec<_> = gaps
-        .iter()
-        .filter_map(|g| {
-            if !(0.0..=1.0).contains(&g.arc_fraction)
-                || !g.width_px.is_finite()
-                || g.width_px <= 0.0
-                || !g.center_canvas.is_finite()
-            {
-                return None;
-            }
-            let center = f64::from(g.arc_fraction) * total_len_px;
-            let half = 0.5 * f64::from(g.width_px);
-            let range = (center - half).max(0.0)..(center + half).min(total_len_px);
-            (!range.is_empty()).then_some(range)
-        })
-        .collect();
+    ranges.extend(gaps.iter().filter_map(|g| {
+        if !(0.0..=1.0).contains(&g.arc_fraction)
+            || !g.width_px.is_finite()
+            || g.width_px <= 0.0
+            || !g.center_canvas.is_finite()
+        {
+            return None;
+        }
+        let center = f64::from(g.arc_fraction) * total_len_px;
+        let half = 0.5 * f64::from(g.width_px);
+        let range = (center - half).max(0.0)..(center + half).min(total_len_px);
+        (!range.is_empty()).then_some(range)
+    }));
     ranges.sort_unstable_by(|a, b| a.start.total_cmp(&b.start));
     ranges.dedup_by(|next, prev| {
         if next.start > prev.end {
@@ -724,7 +780,6 @@ pub fn resolve_crossing_arc_gaps(
         prev.end = prev.end.max(next.end);
         true
     });
-    ranges
 }
 
 /// Walk stroke runs with sorted, merged arc gaps from [`resolve_crossing_arc_gaps`].
@@ -739,8 +794,39 @@ pub fn walk_visible_stroke_runs_with_gaps(
     dash: Option<(f32, f32)>,
     phase_px: f64,
     max_dashes: usize,
+    emit: impl FnMut(&[StrokeSample]),
+) -> bool {
+    walk_visible_stroke_runs_with_scratch(
+        segments,
+        extent_px,
+        clip,
+        knockouts,
+        crossing_arc_gaps,
+        dash,
+        phase_px,
+        max_dashes,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        emit,
+    )
+}
+
+/// Like the gap-aware walker, borrowing disjoint fields of [StrokeWalkScratch].
+#[allow(clippy::too_many_arguments)]
+pub fn walk_visible_stroke_runs_with_scratch(
+    segments: &[Segment],
+    extent_px: Range<f64>,
+    clip: ViewRect,
+    knockouts: &[ViewRect],
+    crossing_arc_gaps: &[Range<f64>],
+    dash: Option<(f32, f32)>,
+    phase_px: f64,
+    max_dashes: usize,
+    intervals: &mut Vec<(f64, f64)>,
+    run: &mut Vec<StrokeSample>,
     mut emit: impl FnMut(&[StrokeSample]),
 ) -> bool {
+    run.clear();
     let pattern = dash.and_then(|(on, off)| {
         let (on, off) = (f64::from(on), f64::from(off));
         let period = on + off;
@@ -760,7 +846,7 @@ pub fn walk_visible_stroke_runs_with_gaps(
     let mut remaining = max_dashes;
     // Bound search across the entire path, independently of the output budget.
     let mut work = max_dashes.saturating_mul(8).saturating_add(256);
-    let mut run = Vec::new();
+
     let mut emitted = false;
     visit_intervals(
         segments,
@@ -768,6 +854,7 @@ pub fn walk_visible_stroke_runs_with_gaps(
         clip,
         knockouts,
         crossing_arc_gaps,
+        intervals,
         |segment, base, span| {
             let mut append = |from, to| {
                 let start = sample(segment, base, from);
@@ -778,7 +865,7 @@ pub fn walk_visible_stroke_runs_with_gaps(
                 // Both coordinates and absolute distance must match across a join.
                 if from != 0.0 || run.last() != Some(&start) {
                     if !run.is_empty() {
-                        emit(&run);
+                        emit(run);
                         emitted = true;
                         run.clear();
                     }
@@ -846,7 +933,7 @@ pub fn walk_visible_stroke_runs_with_gaps(
         },
     );
     if !run.is_empty() {
-        emit(&run);
+        emit(run);
         emitted = true;
     }
     emitted
@@ -871,6 +958,12 @@ impl<C> Default for ForkWingAccumulator<C> {
         Self {
             wings: FxHashMap::default(),
         }
+    }
+}
+
+impl<C> ForkWingAccumulator<C> {
+    pub fn clear(&mut self) {
+        self.wings.clear();
     }
 }
 
@@ -977,13 +1070,25 @@ mod tests {
 
     #[test]
     fn label_clearance_and_pattern_bounds() {
+        // `halo_width_px` is total extra stroke diameter (`2.0` -> `1.0` per-side spread):
+        // Round/Square = 2 (pad) + 3 (half_w) + 1 (halo/2) + 3 (cap) + 1 (AA) = 10.
+        // Butt = 2 (pad) + 3 (half_w) + 1 (halo/2) + 0 (cap) + 1 (AA) = 7.
         for (cap, margin) in [
-            (StrokeCap::Round, 11.),
-            (StrokeCap::Square, 11.),
-            (StrokeCap::Butt, 8.),
+            (StrokeCap::Round, 10.),
+            (StrokeCap::Square, 10.),
+            (StrokeCap::Butt, 7.),
         ] {
             assert_eq!(knockout_margin_px(2., 3., 2., cap), margin);
             assert_eq!(knockout_margin_px(0., f32::INFINITY, 2., cap), 0.);
+        }
+        // Canonical halo diameter clamping and per-side spread.
+        assert_eq!(halo_total_extra_width_px(5.5), 5.5);
+        assert_eq!(halo_per_side_spread_px(5.5), 2.75);
+        assert_eq!(halo_total_extra_width_px(1000.0), MAX_HALO_WIDTH_PX);
+        assert_eq!(halo_per_side_spread_px(1000.0), MAX_HALO_WIDTH_PX * 0.5);
+        for bad in [0.0, -3.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(halo_total_extra_width_px(bad), 0.0);
+            assert_eq!(halo_per_side_spread_px(bad), 0.0);
         }
         let rects = [rect(1., 3.), rect(0., 0.), rect(f32::NAN, 2.)];
         assert_eq!(expand_knockout_rects(&rects, -1.), [rects[0]]);
@@ -1193,7 +1298,9 @@ mod tests {
         let mut item = EdgePaintItem {
             hover_progress: 0.0,
             emphasis_dim: 0.0,
-            crossing_gaps: Vec::new(),
+            crossing_gaps: Default::default(),
+            paint: Default::default(),
+            generation: 0,
             has_fork_trunk: false,
             view_edge: crate::ViewEdgeId::Structural(child),
             source: NodeId::from_u64(3),

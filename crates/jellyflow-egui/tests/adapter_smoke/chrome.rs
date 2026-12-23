@@ -242,6 +242,8 @@ fn hidden_chrome_cannot_start_resize_bend_or_reconnect_on_the_toggle_frame() {
         let edge = graph.add_edge(Edge::between_nodes(source, target).with_route(route));
         let mut store = GraphStore::new(graph);
         let mut profile = jellyflow::CanvasProfile::default();
+        // This fixture tests reconnect in isolation. Connect handles take priority where they overlap.
+        profile.connection.show_node_connect_handles = false;
         profile.connection.empty_wire_drop = jellyflow::EmptyWireDropPolicy::Disconnect;
         let mut canvas = FlowCanvasState::new(profile);
         let mut selection = Selection::default();
@@ -426,12 +428,13 @@ fn chrome_scales_only_hovered_handles_and_exposes_wire_target() {
     let edge = graph.add_edge(Edge::between_nodes(left, right).with_route(EdgeRoute::orthogonal()));
     let mut store = GraphStore::new(graph);
     let ctx = egui::Context::default();
-    let chrome = CanvasChromeStyle::default()
+    let chrome = CanvasChromeStyle::egui_defaults()
         .with_handle_hover_scale(1.5)
         .with_resize_handle_radius(6.0)
         .with_bend_handle_radius(6.0)
         .with_reconnect_knob_radius(7.0)
-        .with_connect_handle_show_plus(false);
+        .with_connect_handle_visual_style(jellyflow_egui::ConnectHandleVisualStyle::DotOnly)
+        .with_connect_handle_hover_glyph(jellyflow_egui::ConnectHandleGlyph::None);
     let mut canvas =
         FlowCanvasState::default().with_appearance(CanvasAppearance::default().with_chrome(chrome));
     let mut selection = Selection::default();
@@ -457,12 +460,8 @@ fn chrome_scales_only_hovered_handles_and_exposes_wire_target() {
         assert!(
             out.shapes.iter().any(|entry| match &entry.shape {
                 Shape::Circle(knob) => {
-                    let rendered_radius = if center == bend {
-                        knob.radius + knob.stroke.width * 0.5
-                    } else {
-                        knob.radius
-                    };
-                    knob.center == center && rendered_radius == radius
+                    let rendered_radius = knob.radius + knob.stroke.width * 0.5;
+                    knob.center == center && (rendered_radius - radius).abs() < 1e-3
                 }
                 Shape::Rect(handle) =>
                     handle.rect.center() == center && handle.rect.width() == radius * 2.0,
@@ -497,7 +496,12 @@ fn chrome_scales_only_hovered_handles_and_exposes_wire_target() {
             canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut render));
         });
         if time == 0.5 {
-            assert!(out.shapes.iter().any(|entry|matches!(&entry.shape,Shape::Circle(handle) if handle.center==start && handle.radius==6.0)));
+            assert!(out.shapes.iter().any(|entry| matches!(
+                &entry.shape,
+                Shape::Circle(handle)
+                    if handle.center == start
+                        && (handle.radius + handle.stroke.width * 0.5 - 6.0).abs() < 1e-3
+            )));
         }
     }
     assert_eq!(hovered, Some((left, HandlePosition::Right)));
@@ -526,7 +530,7 @@ fn hud_blocks_hits_pauses_external_drag_and_clamps_overlays() {
     let mut canvas = FlowCanvasState::default().with_shader_graph_preset();
     canvas.set_safe_insets(ViewInsets::new(40.0, 20.0, 30.0, 90.0));
     let hud = ViewRect::new(ViewPoint::default(), ViewSize::new(90.0, 480.0));
-    canvas.set_occluders(vec![hud]);
+    canvas.set_occluders(&[hud]);
     assert_eq!(canvas.occluders(), &[hud]);
     let blocked = pos2(45.0, 50.0);
     step_canvas(

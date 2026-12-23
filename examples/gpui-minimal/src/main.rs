@@ -24,7 +24,7 @@ use jellyflow::{CanvasPoint, Edge, Graph, GraphStore, Node, NodeSizing};
     target_os = "linux",
     target_os = "freebsd"
 ))]
-use jellyflow_gpui::{CanvasAppearance, CanvasTheme, FlowCanvas, MiniMapStyle, node_renderer_mut};
+use jellyflow_gpui::{CanvasAppearance, CanvasTheme, FlowCanvas, node_renderer_mut};
 
 #[cfg(any(
     test,
@@ -69,9 +69,9 @@ fn main() {
                     let appearance_kind = window.appearance();
                     let theme = CanvasTheme::for_window_appearance(appearance_kind);
                     let minimap_style = if theme.background.l < 0.5 {
-                        MiniMapStyle::floating_dark()
+                        CanvasTheme::floating_minimap_dark()
                     } else {
-                        MiniMapStyle::floating_light()
+                        CanvasTheme::floating_minimap_light()
                     };
                     let store = cx.new(|_| example_graph());
                     let renderer = node_renderer_mut(

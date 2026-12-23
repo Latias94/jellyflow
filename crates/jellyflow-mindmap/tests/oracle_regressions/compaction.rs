@@ -173,7 +173,7 @@ fn rapid_toggles_and_reveals_match_sequential_resting_plans() {
             )],
         );
         assert_eq!(engine.view().node_size(id(3)), Some(measured));
-        engine.set_occluders(vec![ViewRect::new(
+        engine.set_occluders(&[ViewRect::new(
             ViewPoint::new(410., 0.),
             ViewSize::new(120., 320.),
         )]);
@@ -225,7 +225,22 @@ fn rapid_toggles_and_reveals_match_sequential_resting_plans() {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(plan, expected);
+        // `engine` runs `spawn_layout_from` during animated `toggle_fold_compacted` (which bumps
+        // its private `layout_generation` counter) while `reference` passes `animate = false` to
+        // `toggle_view_collapsed_with_animation`, so compare all semantic plan fields directly.
+        assert_eq!(plan.document_key(), expected.document_key());
+        assert_eq!(plan.start_viewport(), expected.start_viewport());
+        assert_eq!(plan.target_viewport, expected.target_viewport);
+        assert_eq!(plan.requested_delta_view, expected.requested_delta_view);
+        assert_eq!(plan.applied_delta_view, expected.applied_delta_view);
+        assert_eq!(plan.remaining_clip_px, expected.remaining_clip_px);
+        assert_eq!(plan.outcome, expected.outcome);
+        assert_eq!(plan.moved, expected.moved);
+        assert_eq!(plan.oversized, expected.oversized);
+        assert_eq!(plan.unfolded_ancestors, expected.unfolded_ancestors);
+        assert_eq!(plan.unfolded_containers, expected.unfolded_containers);
+        assert_eq!(plan.exit_focus_root, expected.exit_focus_root);
+        assert_eq!(plan.restore, expected.restore);
         assert_eq!(
             engine.viewport_destination(),
             reference.viewport_destination()

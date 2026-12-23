@@ -355,7 +355,7 @@ fn rejected_wire_stays_still_and_node_context_keeps_the_live_connection() {
             let mut resolver = |_: &GraphStore, target, role| {
                 assert_eq!(role, jellyflow::EdgeVisualRole::Default);
                 assert!(matches!(target, EdgeStyleTarget::ConnectionPreview { .. }));
-                EdgeStyle::default().with_animated(35.)
+                EdgeStyle::default().with_animated(true).with_speed(35.)
             };
             let mut cb =
                 FlowCanvasCallbacks::new(&mut draw).with_edge_visual_style_resolver(&mut resolver);

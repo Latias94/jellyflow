@@ -56,7 +56,7 @@ fn drag_onto_wire(store: &mut ShaderStore, node: NodeId, edge: EdgeId) -> Canvas
         store,
         CanvasInput::PointerUp(pointer(target, 1.2)),
         context,
-        |store, request| commit_splice_drop(store, request, compatible_shader_ports),
+        |store, _view, request| commit_splice_drop(store, request, compatible_shader_ports),
     )
 }
 
@@ -178,7 +178,7 @@ fn drop_on_edge_splice_prefers_free_slot_and_rejects_already_occupied_inputs() {
     let before = seed.store.revisions();
     let rejected = drag_onto_wire(&mut seed.store, mul_id, edge_id);
     assert!(matches!(
-        rejected.apply_outcome,
+        rejected.last_apply_outcome(),
         Some(ApplyOutcome::Rejected(CommitError::NoSplicePorts))
     ));
     assert!(
@@ -197,7 +197,7 @@ fn drop_on_edge_splice_prefers_free_slot_and_rejects_already_occupied_inputs() {
     assert!(seed.store.undo());
     assert!(!seed.store.graph().edges.contains_key(&wire_b));
     let applied = drag_onto_wire(&mut seed.store, mul_id, edge_id);
-    let Some(ApplyOutcome::Applied(receipt)) = &applied.apply_outcome else {
+    let Some(ApplyOutcome::Applied(receipt)) = applied.last_apply_outcome() else {
         panic!("splice must apply: {applied:?}");
     };
     assert!(applied.events.iter().any(|event| matches!(event,

@@ -2,8 +2,8 @@
 use super::{ResearchArchetype, StudioApp, StudioTab, study};
 use egui::{Button, Color32, Context, Frame, Key, Modifiers, Panel, RichText, Ui};
 use jellyflow::{
-    CanvasDiagnostics, DebugOverlayLayers, DebugOverlayOptions, EdgeCrossingPolicy, EdgeLodPolicy,
-    MotionPreset, MotionProfile, OffscreenIndicatorPolicy, SideAnchorFanOutPolicy,
+    CanvasDiagnostics, CanvasWake, DebugOverlayLayers, DebugOverlayOptions, EdgeCrossingPolicy,
+    EdgeLodPolicy, MotionPreset, MotionProfile, OffscreenIndicatorPolicy, SideAnchorFanOutPolicy,
     ZoomMeasurementPolicy,
 };
 use jellyflow_egui::{CanvasTheme, FlowCanvasState};
@@ -68,6 +68,7 @@ impl Lab {
         ui: &mut Ui,
         tab: StudioTab,
         diagnostics: CanvasDiagnostics,
+        wake: CanvasWake,
         zoom: f32,
     ) -> bool {
         let now = ui.input(|i| i.time);
@@ -81,7 +82,7 @@ impl Lab {
             .id_salt("lab-settings")
             .show(ui, |ui| {
                 settings.controls(ui);
-                readout(ui, diagnostics, zoom);
+                readout(ui, diagnostics, wake, zoom);
                 ui.add_space(4.);
                 ui.columns(2, |cols| {
                     let size = [cols[0].available_width(), 28.];
@@ -161,7 +162,7 @@ impl StudioApp {
         snippet(canvas, profile, dark)
     }
 
-    pub(super) fn show_lab(&mut self, ui: &mut Ui) -> Option<CanvasDiagnostics> {
+    pub(super) fn show_lab(&mut self, ui: &mut Ui) -> Option<(CanvasDiagnostics, CanvasWake)> {
         let mut displayed = None;
         let tab = self.active_tab;
         let shader = tab == StudioTab::Shader;
@@ -196,9 +197,10 @@ impl StudioApp {
                     if self.lab_open {
                         let canvas = self.active_canvas();
                         let diagnostics = canvas.diagnostics();
-                        displayed = Some(diagnostics);
+                        let wake = canvas.wake_demand();
+                        displayed = Some((diagnostics, wake));
                         let zoom = canvas.engine.viewport().zoom;
-                        copy = self.lab.drawer(ui, tab, diagnostics, zoom);
+                        copy = self.lab.drawer(ui, tab, diagnostics, wake, zoom);
                     } else if shader {
                         self.shader.ui_inspector(&ui.ctx().clone(), ui);
                     }
@@ -355,9 +357,27 @@ impl Settings {
     }
 }
 
-fn readout(ui: &mut Ui, d: CanvasDiagnostics, zoom: f32) {
+fn wake_summary(wake: CanvasWake) -> String {
+    if wake.is_idle() {
+        return "idle".into();
+    }
+    let mut channels = Vec::with_capacity(3);
+    if wake.redraw {
+        channels.push("redraw");
+    }
+    if wake.needs_tick() {
+        channels.push("tick");
+    } else if wake.needs_visual_frame() {
+        channels.push("visual");
+    }
+    if wake.settle.is_some() {
+        channels.push("settle");
+    }
+    channels.join(" · ")
+}
+
+fn readout(ui: &mut Ui, d: CanvasDiagnostics, wake: CanvasWake, zoom: f32) {
     let f = d.last_frame.unwrap_or_default();
-    let t = d.needs_tick;
     Frame::new()
         .inner_margin(7)
         .corner_radius(8)
@@ -389,11 +409,15 @@ fn readout(ui: &mut Ui, d: CanvasDiagnostics, zoom: f32) {
                     format!("{:?}", d.last_sync_kind),
                     "last_sync_kind",
                 ),
-                ("Needs tick", t.needs_tick().to_string(), "needs_tick"),
+                (
+                    "Wake",
+                    wake_summary(wake),
+                    "wake_demand(): redraw / motion / settle",
+                ),
                 (
                     "Visual frame",
-                    t.needs_visual_frame().to_string(),
-                    "needs_visual_frame",
+                    wake.needs_visual_frame().to_string(),
+                    "wake_demand().needs_visual_frame()",
                 ),
                 (
                     "Spatial cells",

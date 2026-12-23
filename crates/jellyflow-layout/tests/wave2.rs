@@ -1,6 +1,6 @@
 use jellyflow::{
-    CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, CommitError, DocumentStamp, Edge, EdgeRoute,
-    Graph, GraphChange, GraphSource, GraphStore, Node,
+    CanvasEngine, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, CommitError, DocumentStamp,
+    Edge, EdgeRoute, Graph, GraphChange, GraphSource, GraphStore, LayoutCoordinatePolicy, Node,
 };
 use jellyflow_layout::*;
 
@@ -50,6 +50,7 @@ fn stamped_solves_reject_other_loadings_and_stale_geometry_before_installing() {
         result,
         DocumentStamp::of(&store),
         solve.view_layout_generation,
+        solve.originating_pane,
     );
     assert_eq!(
         routes.try_into_batch(&store).unwrap().expected_instance_id,
@@ -98,7 +99,12 @@ fn unversioned_graph_rejects_stamped_layout_and_routes() {
         edge,
         vec![CanvasPoint::new(80., 30.), CanvasPoint::new(300., 30.)],
     ));
-    let routes = StampedEdgeRouteResult::new(result, solve.stamp, solve.view_layout_generation);
+    let routes = StampedEdgeRouteResult::new(
+        result,
+        solve.stamp,
+        solve.view_layout_generation,
+        solve.originating_pane,
+    );
 
     assert!(!solve.is_fresh_for(&graph, Some(&engine)));
     assert!(!routes.is_fresh_for(&graph, Some(&engine)));
@@ -160,7 +166,9 @@ fn compound_patch_preserves_measurements_and_fits_in_the_local_frame() {
     ));
     let a = graph.add_node(card(10., 10.).with_container(frame));
     let store = GraphStore::new(graph);
-    let mut engine = CanvasEngine::default();
+    let mut profile = CanvasProfile::default();
+    profile.interaction.layout_coordinate_policy = LayoutCoordinatePolicy::ProjectedView;
+    let mut engine = CanvasEngine::new(profile);
     engine.sync(&store);
     let before = engine.view().measured_node_sizes();
     let pos = CanvasPoint::new(600., 120.);
@@ -183,7 +191,13 @@ fn compound_patch_preserves_measurements_and_fits_in_the_local_frame() {
         .with_solved_containers([frame])
         .to_view_layout_patch(&store)
         .unwrap();
-    patch.apply_to(&mut engine, &store, false);
+    patch.apply_to(
+        &mut engine,
+        &store,
+        ViewLayoutScope { root: frame },
+        PatchMode::Merge,
+        false,
+    );
     assert_eq!(patch.container_rects[&frame].size, size);
     assert!(engine.view().container_hull(frame).is_some());
     assert_eq!(engine.view().measured_node_sizes(), before);

@@ -142,6 +142,8 @@ impl CameraSettings {
 pub enum ConnectTriggerMode {
     DragOnly,
     ClickOrDrag,
+    /// Emit a quick-create request for a node handle click, or drag a wire.
+    ClickEmitOrDrag,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +225,8 @@ pub struct ConnectionPolicy {
     pub node_connect_handle_offset_px: f32,
     pub node_connect_handle_radius_px: f32,
     pub node_connect_handle_hit_radius_px: f32,
+    pub small_card_retreat_extent_px: f32,
+    pub min_connect_handle_extent_px: f32,
 }
 
 impl ConnectionPolicy {
@@ -256,7 +260,13 @@ impl ConnectionPolicy {
         side: HandlePosition,
         kind: EdgeKind,
     ) -> crate::EdgeAnchor {
-        match self.node_connect_anchor_mode {
+        self.node_connect_anchor_mode.resolve(side, kind)
+    }
+}
+
+impl NodeConnectAnchorMode {
+    pub(crate) const fn resolve(self, side: HandlePosition, kind: EdgeKind) -> crate::EdgeAnchor {
+        match self {
             NodeConnectAnchorMode::AutoByKind if matches!(kind, EdgeKind::Reference) => {
                 crate::EdgeAnchor::Floating(crate::FloatingStrategy::NearestSide)
             }
@@ -322,6 +332,8 @@ impl Default for ConnectionPolicy {
             node_connect_handle_offset_px: 16.0,
             node_connect_handle_radius_px: 4.0,
             node_connect_handle_hit_radius_px: 8.0,
+            small_card_retreat_extent_px: 72.0,
+            min_connect_handle_extent_px: 24.0,
         }
     }
 }
@@ -372,6 +384,16 @@ impl CollapsedContainerSizing {
     }
 }
 
+/// Visible resize chrome and the edge targets available between corners.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ResizeHandleStyle {
+    EightHandles,
+    #[default]
+    CornersWithEdgeHit,
+    EdgeHitOnly,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(default)]
@@ -401,12 +423,20 @@ pub struct SceneSettings {
     pub include_unmeasured_offscreen: bool,
     pub include_unlabeled_edge_labels: bool,
     pub show_resize_handles: bool,
+    #[serde(default)]
+    pub resize_handle_style: ResizeHandleStyle,
+    #[serde(default = "default_resize_extent")]
+    pub min_resize_handle_extent_px: f32,
     pub show_bend_handles: bool,
     pub draggable_edge_labels: bool,
     pub show_reconnect_knobs: bool,
     pub side_anchor_fan_out: SideAnchorFanOutPolicy,
     pub edge_crossings: EdgeCrossingPolicy,
     pub offscreen_indicators: OffscreenIndicatorPolicy,
+}
+
+const fn default_resize_extent() -> f32 {
+    28.0
 }
 
 impl Default for SceneSettings {
@@ -435,6 +465,8 @@ impl Default for SceneSettings {
             include_unmeasured_offscreen: false,
             include_unlabeled_edge_labels: false,
             show_resize_handles: true,
+            resize_handle_style: ResizeHandleStyle::default(),
+            min_resize_handle_extent_px: default_resize_extent(),
             show_bend_handles: true,
             draggable_edge_labels: true,
             show_reconnect_knobs: true,
@@ -478,6 +510,8 @@ impl SceneSettings {
             include_unmeasured_offscreen: self.include_unmeasured_offscreen,
             include_unlabeled_edge_labels: self.include_unlabeled_edge_labels,
             show_resize_handles: self.show_resize_handles,
+            resize_handle_style: self.resize_handle_style,
+            min_resize_handle_extent_px: self.min_resize_handle_extent_px,
             show_bend_handles: self.show_bend_handles,
             show_reconnect_knobs: self.show_reconnect_knobs,
             edge_crossings: self.edge_crossings,
@@ -532,7 +566,39 @@ impl Default for PastePlacement {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
 pub struct InteractionSettings {
+    pub layout_coordinate_policy: LayoutCoordinatePolicy,
+    pub offscreen_indicator_click_policy: OffscreenIndicatorClickPolicy,
     pub paste_placement: PastePlacement,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutCoordinatePolicy {
+    #[default]
+    PersistentDocument,
+    ProjectedView,
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum OffscreenIndicatorClickPolicy {
+    Focus,
+    EmitEvent,
+    #[default]
+    FocusAndEmit,
+}
+/// Synchronous per-pane work limits, independent of persisted scene settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FrameBudgetPolicy {
+    /// None solves all visible dirty routes. Zero keeps straight previews until raised.
+    pub max_dirty_routes_per_frame: Option<usize>,
+    pub crossing_budget: CrossingBudgetPolicy,
+}
+
+/// When to compute fine crossing gaps for the current frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum CrossingBudgetPolicy {
+    #[default]
+    Always,
+    DeferDuringCameraMotion,
+    MinZoom(f32),
 }
 
 /// The complete input, camera, interaction, and scene policy for one canvas.
@@ -547,6 +613,7 @@ pub struct CanvasProfile {
     pub text: TextDragPolicy,
     pub interaction: InteractionSettings,
     pub scene: SceneSettings,
+    pub frame_budget: FrameBudgetPolicy,
     pub motion: MotionProfile,
 }
 
@@ -557,6 +624,7 @@ impl Default for CanvasProfile {
 }
 
 impl CanvasProfile {
+    /// Free placement with persistent document coordinates and device-aware scrolling.
     #[must_use]
     pub fn spatial_hypertext() -> Self {
         Self {
@@ -584,6 +652,7 @@ impl CanvasProfile {
             text: TextDragPolicy::DragCardUnlessEditing,
             interaction: InteractionSettings::default(),
             scene: SceneSettings::default(),
+            frame_budget: FrameBudgetPolicy::default(),
             motion: MotionProfile::snappy(),
         }
     }
@@ -593,12 +662,37 @@ impl CanvasProfile {
         Self::mindmap().with_derived_structural_connectors(crate::EdgeRoute::mindmap_branch())
     }
 
+    /// A pane-local mind map with derived branches and click-or-drag node handles.
+    /// Solve up to 64 dirty routes per frame and defer crossings while the camera moves.
+    #[must_use]
+    pub fn projected_mindmap() -> Self {
+        let mut profile = Self::mindmap_derived();
+        profile.interaction.layout_coordinate_policy = LayoutCoordinatePolicy::ProjectedView;
+        profile.scene.resize_handle_style = ResizeHandleStyle::CornersWithEdgeHit;
+        profile.connection.node_handle_trigger = ConnectTriggerMode::ClickEmitOrDrag;
+        profile.frame_budget = FrameBudgetPolicy {
+            max_dirty_routes_per_frame: Some(64),
+            crossing_budget: CrossingBudgetPolicy::DeferDuringCameraMotion,
+        };
+        profile
+    }
+
+    /// An indented, pane-local outline with invisible resize bands along row edges.
+    #[must_use]
+    pub fn projected_outline() -> Self {
+        let mut profile = Self::projected_mindmap();
+        profile.drop.orientation = crate::BranchLayoutMode::IndentOutline;
+        profile.scene.resize_handle_style = ResizeHandleStyle::EdgeHitOnly;
+        profile
+    }
+
     #[must_use]
     pub fn with_derived_structural_connectors(mut self, route: crate::EdgeRoute) -> Self {
         self.scene.structural_connectors = crate::StructuralConnectorMode::derived(route);
         self
     }
 
+    /// Bilateral branches with persistent coordinates, subtree dragging and sibling reordering.
     #[must_use]
     pub fn mindmap() -> Self {
         let mut profile = Self::spatial_hypertext();
@@ -610,8 +704,6 @@ impl CanvasProfile {
             NodeConnectHandleRolePolicy::AvoidBranchAxes;
         profile.connection.node_connect_handle_visibility =
             NodeConnectHandleVisibility::NearestSideOnHover;
-        profile.drop.merge_mode = DropMergeMode::Disabled;
-        profile.drop.orientation = crate::BranchLayoutMode::Bilateral;
         profile.drop.emit_blank_canvas_drop_request = true;
         profile.drop.child_zone = ChildDropZoneMode::BodyEdgeRatio(0.36);
         profile.drop.enable_sibling_reorder = true;

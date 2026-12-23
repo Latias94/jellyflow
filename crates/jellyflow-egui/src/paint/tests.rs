@@ -2,7 +2,7 @@
 mod mesh_runs;
 use super::*;
 
-use crate::StrokeCap;
+use crate::{EdgeHalo, EdgeStyle, StrokeCap};
 pub(super) fn untrimmed(length: f64) -> jellyflow::EdgeStrokeInterval {
     jellyflow::resolve_edge_stroke_interval(
         length,
@@ -99,6 +99,7 @@ fn resolver_receives_cut_and_splice_flags_and_extreme_tapers_stay_bounded() {
     let plan = view.build_edge_paint_plan_for_edges(&graph, &presentation, &[edge]);
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 500.));
     let mut painter = EdgePainter {
+        batch: &mut EdgeBatch::default(),
         projection: Projection {
             rect,
             viewport: ViewportTransform::default(),
@@ -124,7 +125,7 @@ fn resolver_receives_cut_and_splice_flags_and_extreme_tapers_stay_bounded() {
         &plan,
         &presentation,
         &mut callbacks,
-        &LabelBounds::default(),
+        &edges::LabelBounds::default(),
     );
     assert!(matches!(
         seen.as_slice(),
@@ -134,7 +135,7 @@ fn resolver_receives_cut_and_splice_flags_and_extreme_tapers_stay_bounded() {
             ..
         }]
     ));
-    let Some(Shape::Mesh(mesh)) = shapes.iter().rev().find(|s| matches!(s, Shape::Mesh(_))) else {
+    let Some(Shape::Mesh(mesh)) = shapes.iter().find(|s| matches!(s, Shape::Mesh(_))) else {
         panic!("missing edge mesh")
     };
     assert!(!mesh.vertices.is_empty());
@@ -171,18 +172,19 @@ fn nearly_collinear_tapered_bends_have_finite_vertices() {
         .windows(2)
         .map(|p| stroke_segment(p[0], p[1]))
         .collect();
-    let ink = Ink {
-        style: EdgeStyle::default().with_taper(20., 1.),
-        halo: None,
-        marker_fill: Color32::TRANSPARENT,
-        width: 20.,
-        end_width: 1.,
-        start: Color32::RED,
-        end: Color32::BLUE,
-        dash: None,
-        markers: [EdgeMarkerKind::None; 2],
-        target_backoff: 0.,
-    };
+    let palette = EdgeInkPalette::new(Color32::TRANSPARENT, Color32::RED);
+    let ink = resolve_color32_ink(
+        EdgeInkInput::new(
+            EdgeKind::Flow,
+            EdgeStyle::default()
+                .with_gradient(Color32::RED, Color32::BLUE)
+                .with_taper(20., 1.),
+            1.0,
+            20.0,
+        ),
+        &palette,
+    )
+    .unwrap();
     let mut shapes = Vec::new();
     let length = segments.iter().map(|s| s.2).sum();
     assert!(ribbon::paint(
@@ -194,12 +196,10 @@ fn nearly_collinear_tapered_bends_have_finite_vertices() {
         ribbon::RibbonPaintStyle {
             debug_knockouts: None,
             gaps: &[],
+            knockouts: &[],
             pixels_per_point: 1.,
             ink: &ink,
-            phase: 0.,
-            labels: &[],
             origin: Pos2::ZERO,
-            simplified: false
         }
     ));
     let [Shape::Mesh(mesh)] = shapes.as_slice() else {
@@ -215,18 +215,20 @@ fn nearly_collinear_tapered_bends_have_finite_vertices() {
 
 #[test]
 fn foldback_rounds_the_tip_at_the_same_gradient_and_taper_stop() {
-    let ink = Ink {
-        style: EdgeStyle::default().with_cap(StrokeCap::Butt),
-        halo: None,
-        marker_fill: Color32::TRANSPARENT,
-        width: 10.0,
-        end_width: 2.0,
-        start: Color32::RED,
-        end: Color32::BLUE,
-        dash: None,
-        markers: [EdgeMarkerKind::None; 2],
-        target_backoff: 0.0,
-    };
+    let palette = EdgeInkPalette::new(Color32::TRANSPARENT, Color32::RED);
+    let ink = resolve_color32_ink(
+        EdgeInkInput::new(
+            EdgeKind::Flow,
+            EdgeStyle::default()
+                .with_gradient(Color32::RED, Color32::BLUE)
+                .with_taper(10.0, 2.0)
+                .with_cap(StrokeCap::Butt),
+            1.0,
+            10.0,
+        ),
+        &palette,
+    )
+    .unwrap();
     let a = pos2(10.0, 20.0);
     let b = pos2(60.0, 20.0);
     let mut shapes = Vec::new();
@@ -239,18 +241,16 @@ fn foldback_rounds_the_tip_at_the_same_gradient_and_taper_stop() {
         ribbon::RibbonPaintStyle {
             debug_knockouts: None,
             gaps: &[],
+            knockouts: &[],
             pixels_per_point: 1.,
             ink: &ink,
-            phase: 0.,
-            labels: &[],
             origin: Pos2::ZERO,
-            simplified: false
         }
     ));
     let [Shape::Mesh(mesh)] = shapes.as_slice() else {
         panic!("missing ribbon")
     };
-    let joint = blend(ink.start, ink.end, 0.5);
+    let joint = blend(ink.start_color, ink.end_color, 0.5);
     let tip: Vec<_> = mesh
         .vertices
         .iter()
@@ -283,6 +283,7 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
     let joint = plan.fork_trunks[0].end;
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 300.));
     let mut painter = EdgePainter {
+        batch: &mut EdgeBatch::default(),
         projection: Projection {
             rect,
             viewport: ViewportTransform::default(),
@@ -318,8 +319,9 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
             EdgeStyle::default()
                 .with_width(if first { 6. } else { 8. })
                 .with_color(color)
-                .with_halo(EdgeHalo::new(blue, 3.))
-                .with_animated(15.)
+                .with_halo(EdgeHalo::new(blue).with_width(3.))
+                .with_animated(true)
+                .with_speed(15.)
         };
         callbacks.edge_style = Some(&mut resolve);
         let (shapes, animated) = painter.edges(
@@ -328,7 +330,7 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
             &plan,
             &presentation,
             &mut callbacks,
-            &LabelBounds::default(),
+            &edges::LabelBounds::default(),
         );
         assert_eq!(animated, !all_dim && opacity > 0.);
         if opacity == 0. {
@@ -389,7 +391,7 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
         &plan,
         &presentation,
         &mut callbacks,
-        &LabelBounds::default(),
+        &edges::LabelBounds::default(),
     );
     assert!(shapes.is_empty());
 }
@@ -455,7 +457,7 @@ fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
     };
     let mount = engine.begin_frame(&graph, projection.size());
     let frame = engine.finish_frame(&graph, mount, []);
-    assert_eq!(frame.offscreen_indicators.len(), 1);
+    assert_eq!(frame.offscreen_indicators().len(), 1);
     let ctx = egui::Context::default();
     let host = Rect::from_min_max(pos2(100., 10.), pos2(630., 440.));
     for safe in [
@@ -464,6 +466,8 @@ fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
     ] {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter_at(host);
+            let mut placed = Vec::new();
+            let mut obstacles = Vec::new();
             for indicator in indicators(
                 &painter,
                 projection,
@@ -471,6 +475,8 @@ fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
                 safe,
                 egui::TextStyle::Small.resolve(ui.style()),
                 &mut jellyflow::FrameHits::default(),
+                &mut placed,
+                &mut obstacles,
             ) {
                 indicator.paint(
                     ui,
@@ -478,6 +484,7 @@ fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
                     ui.unique_id(),
                     CanvasTheme::light(),
                     HitTarget::Background,
+                    &jellyflow::DefaultCanvasA11yFormatter,
                 );
             }
         });

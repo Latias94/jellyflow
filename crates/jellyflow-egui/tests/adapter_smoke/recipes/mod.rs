@@ -6,8 +6,8 @@ use jellyflow::{
     MiniMapPlacement, Node, NodeSizing, Port, PortDirection, ViewportTransition,
 };
 use jellyflow_egui::{
-    CanvasAppearance, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks, FlowCanvasState,
-    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapStyle, NodeRenderContext, ime_state,
+    CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks,
+    FlowCanvasState, MiniMapNodeStyle, MiniMapNodeTarget, NodeRenderContext, ime_state,
 };
 
 #[test]
@@ -52,7 +52,7 @@ fn best_practices_egui_integration_recipe_compiles_and_runs() {
     let appearance = CanvasAppearance::default()
         .with_comfortable_hit_targets()
         .with_minimap(MiniMapPlacement::BottomRight)
-        .with_minimap_style(MiniMapStyle::floating_light());
+        .with_minimap_style(CanvasTheme::floating_minimap_light());
 
     let mut canvas = FlowCanvasState::new(profile)
         .with_context_menu(true)

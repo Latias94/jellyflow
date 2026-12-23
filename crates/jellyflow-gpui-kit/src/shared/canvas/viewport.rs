@@ -1,8 +1,8 @@
 use jellyflow::{
     CanvasEffects, CanvasEngine, CanvasEvent, CanvasPoint, CanvasRect, ChangeOrigin,
-    DerivedEdgeRoute, GraphCommandTarget, GraphSource, NodeId, NodeLod, RevealOptions,
-    RevealOutcome, RevealPlan, RevealRestore, RevealTarget, ViewDelta, ViewInsets, ViewPoint,
-    ViewRect, ViewSize, ViewportBookmark, ViewportMetrics, ViewportTransform, ViewportTransition,
+    DerivedEdgeRoute, GraphCommandTarget, NodeId, NodeLod, RevealOptions, RevealOutcome,
+    RevealPlan, RevealRestore, RevealTarget, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize,
+    ViewportBookmark, ViewportMetrics, ViewportTransform, ViewportTransition,
 };
 use std::{cell::Ref, time::Duration};
 
@@ -374,19 +374,15 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     ) -> Option<ViewRect> {
         let engine = self.engine.borrow();
         let pick_source = self.pick_source.borrow();
-        if engine.document_key() != Some(pick_source.document_key())
-            || !engine.view().is_node_effectively_visible(node)
-        {
-            return None;
-        }
-        let presentation = engine.presentation(&*pick_source);
-        let anchor = engine
-            .view()
-            .effective_node_rect(node, &presentation)?
-            .to_view_rect(engine.viewport())?;
-        drop(pick_source);
-        drop(engine);
-        self.place_popover(anchor, size, placement, gap_px, margin_px)
+        engine.place_popover_for_node(
+            &*pick_source,
+            node,
+            self.viewport_size(),
+            size,
+            placement,
+            gap_px,
+            margin_px,
+        )
     }
 
     /// Places a popover around a canvas-local logical pixel point.
@@ -399,85 +395,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         gap_px: f32,
         margin_px: f32,
     ) -> Option<ViewRect> {
-        self.place_popover(
-            ViewRect::new(point, ViewSize::default()),
+        self.engine.borrow().place_popover_at_point(
+            self.viewport_size(),
+            point,
             size,
             placement,
             gap_px,
             margin_px,
         )
-    }
-
-    fn place_popover(
-        &self,
-        anchor: ViewRect,
-        size: ViewSize,
-        placement: jellyflow::PopoverPlacement,
-        gap_px: f32,
-        margin_px: f32,
-    ) -> Option<ViewRect> {
-        self.place_overlay(size, |area| {
-            jellyflow::place_popover_in_safe_area(anchor, size, area, placement, gap_px, margin_px)
-        })
-    }
-
-    pub(super) fn place_overlay(
-        &self,
-        size: ViewSize,
-        place: impl Fn(ViewRect) -> ViewRect,
-    ) -> Option<ViewRect> {
-        let safe = self.safe_insets().inset_rect(self.viewport_size())?;
-        let preferred = place(safe);
-        if !preferred.is_positive_finite() {
-            return None;
-        }
-        let Some(panel) = self
-            .minimap_bounds()
-            .and_then(|panel| panel.intersect(safe))
-            .filter(|panel| panel.intersects(preferred))
-        else {
-            return Some(preferred);
-        };
-        let strips = [
-            ViewRect::new(
-                safe.origin,
-                ViewSize::new(panel.left() - safe.left(), safe.size.height),
-            ),
-            ViewRect::new(
-                ViewPoint::new(panel.right(), safe.top()),
-                ViewSize::new(safe.right() - panel.right(), safe.size.height),
-            ),
-            ViewRect::new(
-                safe.origin,
-                ViewSize::new(safe.size.width, panel.top() - safe.top()),
-            ),
-            ViewRect::new(
-                ViewPoint::new(safe.left(), panel.bottom()),
-                ViewSize::new(safe.size.width, safe.bottom() - panel.bottom()),
-            ),
-        ];
-        strips
-            .into_iter()
-            .filter(|area| area.is_positive_finite())
-            .map(place)
-            .filter(|rect| {
-                rect.is_positive_finite()
-                    && !rect.intersects(panel)
-                    && rect.left() >= safe.left()
-                    && rect.top() >= safe.top()
-                    && rect.right() <= safe.right()
-                    && rect.bottom() <= safe.bottom()
-            })
-            .max_by(|left, right| {
-                let fit = |rect: &ViewRect| {
-                    (rect.size.width / size.width).min(rect.size.height / size.height)
-                };
-                fit(left).total_cmp(&fit(right)).then_with(|| {
-                    let distance = |rect: &ViewRect| rect.origin.distance_to(preferred.origin);
-                    distance(right).total_cmp(&distance(left))
-                })
-            })
-            .or(Some(preferred))
     }
 
     #[must_use]
@@ -515,7 +440,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     /// Replaces the host HUD hit regions in canvas-local logical pixels.
-    pub fn set_occluders(&mut self, rects: Vec<ViewRect>, cx: &mut Context<Self>) {
+    pub fn set_occluders(&mut self, rects: &[ViewRect], cx: &mut Context<Self>) {
         if self.engine().occluders() != rects {
             self.with_engine_mut(cx, |engine, _| engine.set_occluders(rects));
         }
@@ -666,12 +591,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let selected: Vec<_> = self.selection().nodes.into_iter().collect();
-        if selected.is_empty() {
-            self.fit_view_with_insets(insets, transition, window, cx)
-        } else {
-            self.fit_nodes_with_insets(&selected, insets, transition, window, cx)
-        }
+        self.move_camera(window, cx, |engine, source, size| {
+            engine.fit_selection_with_insets(source, size, insets, transition)
+        })
     }
 
     pub fn fit_view(
@@ -706,12 +628,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let selected: Vec<_> = self.selection().nodes.into_iter().collect();
-        if selected.is_empty() {
-            self.fit_view(padding_px, transition, window, cx);
-        } else {
-            self.fit_nodes(&selected, padding_px, transition, window, cx);
-        }
+        self.move_camera(window, cx, |engine, source, size| {
+            engine.fit_selection(source, size, padding_px, transition)
+        });
     }
 
     pub fn set_zoom(
@@ -1030,7 +949,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.update_branch_fold(node, window, cx, |engine, source| {
+        self.with_engine_mut_and_tick(window, cx, |engine, source| {
             engine.toggle_view_collapsed(source, node)
         });
     }
@@ -1044,33 +963,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.update_branch_fold(node, window, cx, |engine, source| {
+        self.with_engine_mut_and_tick(window, cx, |engine, source| {
             engine.set_view_collapsed_with_animation(source, node, collapsed, animate)
         })
-    }
-
-    fn update_branch_fold(
-        &mut self,
-        node: NodeId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        update: impl FnOnce(&mut CanvasEngine, &S) -> bool,
-    ) -> bool {
-        let (changed, fold) = self.with_engine_mut_and_tick(window, cx, |engine, source| {
-            engine.sync(source);
-            let before = engine.view().is_collapsed(node);
-            let changed = update(engine, source);
-            let after = engine.view().is_collapsed(node);
-            (changed, (before != after).then_some(after))
-        });
-        if let Some(collapsed) = fold {
-            cx.emit(FlowCanvasEvent::Engine(CanvasEvent::NodeFoldToggled {
-                node,
-                collapsed,
-                view_local: true,
-            }));
-        }
-        changed
     }
 
     /// Sets or clears a view-local container fold override.
@@ -1178,10 +1073,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         if changed {
             self.capture_focus = None;
             self.reset_input_streams();
-            cx.emit(FlowCanvasEvent::Engine(CanvasEvent::FocusRootChanged {
-                root,
-                origin: ChangeOrigin::Programmatic,
-            }));
             cx.notify();
         }
         if fit_after {
@@ -1265,7 +1156,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub(super) fn reconcile_viewport_settle(&mut self, cx: &mut Context<Self>) {
-        let wake = self.engine.borrow().pending_viewport_settle_wake();
+        let wake = self.engine.borrow().wake_demand().settle;
         let Some(wake) = wake else {
             self.viewport_settle_task = None;
             // Raw engine edits and bool-returning camera helpers can discard CanvasEffects.
@@ -1298,7 +1189,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             cx.background_executor().timer(delay).await;
             let _ = weak.update(cx, |canvas, cx| {
                 canvas.sync_document(cx);
-                if canvas.engine().pending_viewport_settle_wake() != Some(wake) {
+                if canvas.engine().wake_demand().settle != Some(wake) {
                     canvas.reconcile_viewport_settle(cx);
                     return;
                 }

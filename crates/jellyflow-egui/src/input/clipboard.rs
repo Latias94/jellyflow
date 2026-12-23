@@ -1,5 +1,7 @@
 use egui::{Context, Event, Id, Key};
-use jellyflow::{HostShortcut, InputBindings, KeyBinding};
+use jellyflow::{
+    CanvasEngine, ClipboardOwnershipTracker, HostShortcut, KeyBinding, NativeClipboardState,
+};
 
 use super::{CanvasOwner, key_sample_from_event};
 
@@ -15,6 +17,7 @@ pub(super) enum PasteAction {
 struct Gesture {
     owner: Option<CanvasOwner>,
     delivered: bool,
+    key: Option<Key>,
 }
 
 #[derive(Clone, Default)]
@@ -26,6 +29,35 @@ struct PasteScope {
     command_owner: Option<Option<CanvasOwner>>,
     orphaned_release: bool,
     cancelled_payload: bool,
+}
+
+pub(super) fn is_key_paste(
+    event: &Event,
+    engine: &CanvasEngine,
+    key_resolver: Option<&crate::KeyResolver>,
+) -> bool {
+    matches!(event, Event::Key { .. })
+        && key_sample_from_event(event).and_then(|sample| {
+            let pressed = sample.with_pressed(true).with_repeat(false);
+            let decision = key_resolver
+                .map_or(jellyflow::KeyBindingOverride::Inherit, |resolver| {
+                    resolver(pressed)
+                });
+            engine
+                .keymap_overrides()
+                .resolve_with(engine.profile().bindings, pressed, decision)
+        }) == Some(KeyBinding::Shortcut(HostShortcut::Paste))
+}
+
+fn is_os_paste_chord(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key {
+            key: Key::V,
+            modifiers,
+            ..
+        } if modifiers.command_only()
+    )
 }
 
 impl PasteScope {
@@ -48,7 +80,8 @@ impl PasteScope {
         &mut self,
         events: &[Event],
         eligible: Option<CanvasOwner>,
-        bindings: InputBindings,
+        engine: &CanvasEngine,
+        key_resolver: Option<&crate::KeyResolver>,
     ) -> Vec<Option<PasteAction>> {
         let stable_focus = eligible == self.focus;
         self.set_focus(eligible);
@@ -59,14 +92,10 @@ impl PasteScope {
         let mut pending = events.iter().filter(|event| is_payload(event)).count();
         let mut released = None;
         let mut delivered_here = false;
-        let mut actions = Vec::new();
+        let mut actions = Vec::with_capacity(events.len());
         for event in events {
-            let key_paste = || {
-                key_sample_from_event(event)
-                    .and_then(|sample| bindings.resolve(sample.with_pressed(true)))
-                    == Some(KeyBinding::Shortcut(HostShortcut::Paste))
-            };
-            let (owner, action) = match event {
+            let key_paste = is_key_paste(event, engine, key_resolver);
+            let matched = match event {
                 Event::ModifiersChanged(mods) => {
                     if mods.command {
                         if self.command_owner.is_none() {
@@ -81,14 +110,14 @@ impl PasteScope {
                     } else {
                         self.command_owner = None;
                     }
-                    continue;
+                    None
                 }
                 Event::Key {
                     key: Key::V,
                     pressed: true,
                     repeat,
                     ..
-                } => {
+                } if !key_paste || is_os_paste_chord(event) => {
                     if !repeat {
                         self.orphaned_release = false;
                         self.cancelled_payload = false;
@@ -98,12 +127,34 @@ impl PasteScope {
                                 && self.gesture.is_some_and(|g| g.delivered))
                         {
                             self.gesture = Some(Gesture {
-                                owner: eligible.filter(|_| key_paste()),
+                                owner: eligible.filter(|_| key_paste),
                                 delivered: false,
+                                key: Some(Key::V),
                             });
                         }
                     }
-                    (self.gesture.and_then(|g| g.owner), PasteAction::Echo)
+                    Some((self.gesture.and_then(|g| g.owner), PasteAction::Echo))
+                }
+                Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    ..
+                } if key_paste => {
+                    let action = if !repeat {
+                        self.orphaned_release = false;
+                        self.cancelled_payload = false;
+                        released = None;
+                        self.gesture = Some(Gesture {
+                            owner: eligible,
+                            delivered: true,
+                            key: Some(*key),
+                        });
+                        PasteAction::Press
+                    } else {
+                        PasteAction::Echo
+                    };
+                    Some((self.gesture.and_then(|g| g.owner), action))
                 }
                 Event::Key {
                     key: Key::V,
@@ -115,13 +166,22 @@ impl PasteScope {
                         .as_mut()
                         .map(|o| std::mem::replace(o, eligible));
                     let orphan = std::mem::take(&mut self.orphaned_release);
-                    // egui-winit omits V-down for an empty system clipboard.
-                    let gesture =
-                        self.gesture.take().unwrap_or_else(|| Gesture {
+                    // egui-winit omits V-down for an empty system clipboard; keep this
+                    // missing-keydown workaround strictly scoped to the OS Cmd+V chord.
+                    let gesture = self
+                        .gesture
+                        .take_if(|g| g.key.is_none() || g.key == Some(Key::V))
+                        .unwrap_or_else(|| Gesture {
                             owner: chord.unwrap_or(eligible.filter(|_| stable_focus)).filter(
-                                |_| cfg!(not(target_arch = "wasm32")) && !orphan && key_paste(),
+                                |_| {
+                                    cfg!(not(target_arch = "wasm32"))
+                                        && !orphan
+                                        && key_paste
+                                        && is_os_paste_chord(event)
+                                },
                             ),
                             delivered: false,
+                            key: Some(Key::V),
                         });
                     delivered_here = false;
                     released = Some(gesture.owner);
@@ -133,7 +193,25 @@ impl PasteScope {
                     } else {
                         PasteAction::Press
                     };
-                    (gesture.owner, action)
+                    Some((gesture.owner, action))
+                }
+                Event::Key {
+                    key,
+                    pressed: false,
+                    ..
+                } if key_paste || self.gesture.is_some_and(|g| g.key == Some(*key)) => {
+                    let gesture =
+                        self.gesture
+                            .take_if(|g| g.key == Some(*key))
+                            .unwrap_or(Gesture {
+                                owner: None,
+                                delivered: true,
+                                key: Some(*key),
+                            });
+                    delivered_here = false;
+                    released = Some(gesture.owner);
+                    self.cancelled_payload &= pending == 0;
+                    Some((gesture.owner, PasteAction::Echo))
                 }
                 Event::Paste(_) | Event::PasteImage(_) => {
                     pending -= 1;
@@ -158,6 +236,7 @@ impl PasteScope {
                         self.gesture = Some(Gesture {
                             owner,
                             delivered: true,
+                            key: None,
                         });
                         delivered_here = true;
                         owner
@@ -168,11 +247,13 @@ impl PasteScope {
                     } else {
                         PasteAction::Press
                     };
-                    (owner, action)
+                    Some((owner, action))
                 }
-                _ => continue,
+                _ => None,
             };
-            actions.push((owner.is_some() && owner == eligible).then_some(action));
+            actions.push(matched.and_then(|(owner, action)| {
+                (owner.is_some() && owner == eligible).then_some(action)
+            }));
         }
         actions
     }
@@ -182,19 +263,28 @@ fn is_payload(event: &Event) -> bool {
     matches!(event, Event::Paste(_) | Event::PasteImage(_))
 }
 
-fn is_paste_event(event: &Event) -> bool {
-    matches!(event, Event::Key { key: Key::V, .. }) || is_payload(event)
+pub(super) struct PasteCheck<'a> {
+    pub canvas: CanvasOwner,
+    pub engine: &'a CanvasEngine,
+    pub key_resolver: Option<&'a crate::KeyResolver>,
+    pub window_focused: bool,
+    pub keyboard_blocked: bool,
+    pub cancel_pending: bool,
 }
 
 pub(super) fn paste_actions(
     ctx: &Context,
-    canvas: CanvasOwner,
     events: &[Event],
-    bindings: InputBindings,
-    window_focused: bool,
-    keyboard_blocked: bool,
-    cancel_pending: bool,
+    check: PasteCheck<'_>,
 ) -> Vec<(usize, PasteAction)> {
+    let PasteCheck {
+        canvas,
+        engine,
+        key_resolver,
+        window_focused,
+        keyboard_blocked,
+        cancel_pending,
+    } = check;
     let id = Id::unique(("jellyflow-paste", ctx.viewport_id()));
     let pass = ctx.cumulative_pass_nr();
     let widget = ctx.memory(|m| m.focused());
@@ -235,18 +325,18 @@ pub(super) fn paste_actions(
         // Observe raw releases even if another widget consumed them.
         let raw = &input.raw.events;
         let eligible = widget.filter(|_| !keyboard_blocked).map(|_| canvas);
-        let actions = scope.observe(raw, eligible, bindings);
-        let mut available = events
-            .iter()
-            .enumerate()
-            .filter(|(_, event)| is_paste_event(event))
-            .peekable();
+        let actions = scope.observe(raw, eligible, engine, key_resolver);
+        let mut cursor = 0;
         raw.iter()
-            .filter(|event| is_paste_event(event))
             .zip(actions)
-            .filter_map(|(event, action)| {
-                let (index, _) = available.next_if(|(_, available)| *available == event)?;
-                Some((index, action?))
+            .filter_map(|(raw_event, action)| {
+                let action = action?;
+                let offset = events[cursor..]
+                    .iter()
+                    .position(|available| available == raw_event)?;
+                let index = cursor + offset;
+                cursor = index + 1;
+                Some((index, action))
             })
             .collect()
     });
@@ -256,19 +346,6 @@ pub(super) fn paste_actions(
 
 // Only a fingerprint of native content is retained. A local copy (including
 // an editor copy) or a changed native payload supersedes older graph copies.
-#[derive(Clone, Copy, Default)]
-struct NativeClipboard {
-    generation: u64,
-    content: Option<u64>,
-}
-
-impl NativeClipboard {
-    fn changed(&mut self, content: u64) {
-        self.generation = self.generation.wrapping_add(1);
-        self.content = Some(content);
-    }
-}
-
 #[derive(Default)]
 struct ClipboardObserver;
 
@@ -285,24 +362,18 @@ impl egui::Plugin for ClipboardObserver {
                 _ => continue,
             };
             ctx.data_mut(|data| {
-                data.get_temp_mut_or_default::<NativeClipboard>(Id::NULL)
-                    .changed(content)
+                data.get_temp_mut_or_default::<ClipboardOwnershipTracker>(Id::NULL)
+                    .native_changed(NativeClipboardState::Fingerprint(content))
             });
         }
     }
 }
 
-fn graph_key(document: jellyflow::DocumentKey) -> Id {
-    Id::unique(("jellyflow-graph-copy", document))
-}
-
 pub(crate) fn mark_graph_copy(ctx: &Context, document: jellyflow::DocumentKey) {
     ctx.plugin_or_default::<ClipboardObserver>();
     ctx.data_mut(|data| {
-        let generation = data
-            .get_temp_mut_or_default::<NativeClipboard>(Id::NULL)
-            .generation;
-        data.insert_temp(graph_key(document), generation);
+        data.get_temp_mut_or_default::<ClipboardOwnershipTracker>(Id::NULL)
+            .mark_graph_copy(document);
     });
 }
 
@@ -317,16 +388,10 @@ pub(super) fn owns_paste(ctx: &Context, document: jellyflow::DocumentKey, event:
         _ => None,
     };
     ctx.data_mut(|data| {
-        let owner = data.get_temp::<u64>(graph_key(document));
-        let native = data.get_temp_mut_or_default::<NativeClipboard>(Id::NULL);
+        let tracker = data.get_temp_mut_or_default::<ClipboardOwnershipTracker>(Id::NULL);
         if let Some(content) = content {
-            if native.content.is_some_and(|old| old != content) {
-                native.changed(content);
-            } else {
-                // The first observed payload can predate the graph copy.
-                native.content = Some(content);
-            }
+            tracker.observe_native(NativeClipboardState::Fingerprint(content));
         }
-        owner == Some(native.generation)
+        tracker.ownership(document).is_some()
     })
 }

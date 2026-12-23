@@ -169,14 +169,12 @@ fn live_drag_reorders_siblings_without_poisoning_resting_cache() {
     live.drag_delta = p(0., 220.);
     let plan = v.build_edge_paint_plan(&g, ViewSize::new(800., 600.), &live);
     for (id, y) in [(ea, 259.), (eb, 241.)] {
-        let path = plan
+        let item = plan
             .resting_edges
             .iter()
             .find(|item| item.authored_edge() == Some(id))
-            .unwrap()
-            .path
-            .path(&v)
             .unwrap();
+        let path = plan.path(item, &v).unwrap();
         let PathCommand::MoveTo(start) = path.commands[0] else {
             panic!("missing start")
         };
@@ -197,7 +195,7 @@ fn live_drag_reorders_siblings_without_poisoning_resting_cache() {
         .iter()
         .find(|edge| edge.authored_edge() == Some(eb))
         .unwrap();
-    let PathCommand::MoveTo(start) = sibling.path.path(&v).unwrap().commands[0] else {
+    let PathCommand::MoveTo(start) = plan.path(sibling, &v).unwrap().commands[0] else {
         panic!("missing start")
     };
     assert!((start.y - 241.).abs() < 0.001);
@@ -239,12 +237,11 @@ fn crossings_follow_paint_order_budget_and_lod() {
     let middle = g.add_edge(wire(c, d).with_id(EdgeId::from_u64(2)));
     g.add_edge(wire(e, f).with_id(EdgeId::from_u64(3)));
     let mut engine = CanvasEngine::default();
+    let plan = frame(&mut engine, &g).edge_plan;
     assert!(
-        frame(&mut engine, &g)
-            .edge_plan
-            .resting_edges
+        plan.resting_edges
             .iter()
-            .all(|i| i.crossing_gaps.capacity() == 0)
+            .all(|i| plan.crossing_gaps(i).is_empty())
     );
     let mut scene = SceneSettings::default();
     scene.edge_crossings = EdgeCrossingPolicy::Gap {
@@ -256,13 +253,13 @@ fn crossings_follow_paint_order_budget_and_lod() {
     let lower = &plan.resting_edges[0];
     assert_eq!(lower.authored_edge(), Some(bottom));
     assert_eq!(
-        lower.crossing_gaps,
+        plan.crossing_gaps(lower),
         [EdgeCrossingGap::new(p(500., 300.), 2. / 3., 10.)]
     );
     assert!(
         plan.resting_edges[1..]
             .iter()
-            .all(|i| i.crossing_gaps.is_empty())
+            .all(|i| plan.crossing_gaps(i).is_empty())
     );
     let mut sel = Selection::default();
     sel.edges.insert(bottom);
@@ -274,9 +271,10 @@ fn crossings_follow_paint_order_budget_and_lod() {
     assert!(
         plan.resting_edges
             .iter()
-            .all(|i| i.crossing_gaps.len() == 1 && i.crossing_gaps[0].arc_fraction == 0.5)
+            .all(|i| plan.crossing_gaps(i).len() == 1
+                && plan.crossing_gaps(i)[0].arc_fraction == 0.5)
     );
-    assert!(plan.elevated_edges[0].crossing_gaps.is_empty());
+    assert!(plan.crossing_gaps(&plan.elevated_edges[0]).is_empty());
     scene.edge_lod_policy = EdgeLodPolicy::adaptive();
     engine.set_scene_settings(scene);
     engine.set_viewport(ViewportTransform::new(p(0., 0.), 0.25).unwrap());
@@ -284,7 +282,7 @@ fn crossings_follow_paint_order_budget_and_lod() {
     assert!(
         plan.resting_edges
             .iter()
-            .all(|i| i.simplified_lod && i.crossing_gaps.is_empty())
+            .all(|i| i.simplified_lod && plan.crossing_gaps(i).is_empty())
     );
 }
 
@@ -307,7 +305,7 @@ fn shared_endpoints_and_structural_forks_never_cut_each_other() {
     assert!(
         plan.resting_edges
             .iter()
-            .all(|i| i.crossing_gaps.is_empty())
+            .all(|i| plan.crossing_gaps(i).is_empty())
     );
     for child in [a, b] {
         assert_eq!(
@@ -439,7 +437,7 @@ fn symmetric_beziers_and_waypoints_cross_once_but_grazing_does_not() {
         settings.edge_crossings = EdgeCrossingPolicy::subtle();
         e.set_scene_settings(settings);
         let plan = frame(&mut e, &g).edge_plan;
-        let gaps = &plan.resting_edges[0].crossing_gaps;
+        let gaps = plan.crossing_gaps(&plan.resting_edges[0]);
         if style == 2 {
             assert!(gaps.is_empty());
         } else {
@@ -466,7 +464,7 @@ fn offscreen_intersections_do_not_consume_the_visible_budget() {
     }
     let plan = frame(&mut crossing_engine(), &g).edge_plan;
     assert_eq!(plan.resting_edges.len(), 3);
-    let gaps = &plan.resting_edges[0].crossing_gaps;
+    let gaps = plan.crossing_gaps(&plan.resting_edges[0]);
     assert_eq!(gaps.len(), 1);
     assert!((gaps[0].arc_fraction - 800. / 1100.).abs() < 0.0001);
 }
@@ -501,8 +499,11 @@ fn bottom_underline_crossing_uses_the_full_painted_length() {
         .source
         .point
         .distance_to(route.endpoints.target.point);
-    assert_eq!(item.crossing_gaps.len(), 1);
-    assert!((item.crossing_gaps[0].arc_fraction - (length + 50.) / (length + 100.)).abs() < 0.0001);
+    assert_eq!(plan.crossing_gaps(item).len(), 1);
+    assert!(
+        (plan.crossing_gaps(item)[0].arc_fraction - (length + 50.) / (length + 100.)).abs()
+            < 0.0001
+    );
 }
 
 #[test]
@@ -599,7 +600,8 @@ fn indicator_representatives_keep_minimum_spacing_after_priority_changes() {
     e.set_scene_settings(scene);
     let [_, _, selected] = [200., 340., 270.].map(|y| g.add_node(node(1500., y)));
     e.select_node(&g, Some(selected));
-    let items = frame(&mut e, &g).offscreen_indicators;
+    let presented = frame(&mut e, &g);
+    let items = presented.offscreen_indicators();
     assert_eq!(items.iter().map(|item| item.count).sum::<usize>(), 3);
     assert_eq!(items[0].representative, selected);
     for (i, item) in items.iter().enumerate() {
@@ -643,7 +645,7 @@ fn formatter_covers_all_surfaces_and_exposes_independent_node_capabilities() {
     assert_eq!(fmt.selection_announcement(selection), "A selected");
     assert_eq!(
         fmt.minimap_label(MiniMapA11ySummary::new(1, 2, 1.25)),
-        "Canvas minimap, 2 nodes, 125% zoom"
+        "Canvas minimap, 2 nodes, 1 node displayed, 125% zoom"
     );
     assert_eq!(
         fmt.branch_label(BranchA11yContext::new(a, b, Some(" A "), None, false)),

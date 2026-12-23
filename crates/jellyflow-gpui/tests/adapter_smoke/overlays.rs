@@ -290,6 +290,7 @@ fn default_drop_chrome_rotates_sibling_caps_and_marks_detach(cx: &mut TestAppCon
             node_renderer(|_, _, _, _| div().size_full()),
             cx,
         )
+        .with_host_reduce_motion(true)
     });
     let color = vcx.read(|cx| canvas.read(cx).appearance().theme.drop_insert);
     for mode in [
@@ -358,14 +359,18 @@ fn default_drop_chrome_rotates_sibling_caps_and_marks_detach(cx: &mut TestAppCon
     );
     vcx.refresh().unwrap();
     vcx.update(|w, cx| {
+        let c = canvas.read(cx);
         assert!(matches!(
-            canvas.read(cx).drop_preview(cx).unwrap().intent,
+            c.drop_preview(cx).unwrap().intent,
             DropIntent::DetachBranch { .. }
         ));
-        assert!(
-            w.painted_quads()
-                .iter()
-                .any(|q| q.border_color == color && q.border_style == gpui::BorderStyle::Dashed)
-        );
+        let scale = w.scale_factor();
+        let pill_bg = c.appearance().theme.edge_label_bg;
+        assert!(w.painted_quads().iter().any(|q| {
+            q.border_color == color
+                && q.border_style == gpui::BorderStyle::Solid
+                && q.background.as_solid() == Some(pill_bg)
+                && q.bounds.size.width.as_f32() >= 66.0 * scale - 0.5
+        }));
     });
 }

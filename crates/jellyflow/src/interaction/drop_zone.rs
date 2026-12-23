@@ -206,11 +206,47 @@ impl DragSubject<'_> {
     }
 }
 
+/// Stable host-defined identifier scoped to one pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DropRegionId(pub u64);
+
+/// Higher priority, smaller area and lower ID win, in order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct CustomDropRegion {
+    pub id: DropRegionId,
+    pub rect: CanvasRect,
+    pub priority: i32,
+}
+impl CustomDropRegion {
+    #[must_use]
+    pub const fn new(id: DropRegionId, rect: CanvasRect) -> Self {
+        Self {
+            id,
+            rect,
+            priority: 0,
+        }
+    }
+    #[must_use]
+    pub const fn with_priority(mut self, priority: i32) -> Self {
+        self.priority = priority;
+        self
+    }
+    fn area(self) -> f64 {
+        f64::from(self.rect.size.width) * f64::from(self.rect.size.height)
+    }
+}
+
 /// Semantic drop target determined by [`evaluate_drop_zone`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DropIntent {
+    /// Host-owned placement at the canvas pointer.
+    CustomRegion {
+        region: DropRegionId,
+        anchor: CanvasPoint,
+    },
     /// Free canvas placement at `pos`.
     Canvas { pos: CanvasPoint },
     /// Release a branch as an independent root at this canvas point.
@@ -257,7 +293,10 @@ const fn default_half() -> f32 {
 
 impl DropIntent {
     pub(crate) fn is_host_only(self) -> bool {
-        matches!(self, Self::MergeInto { .. } | Self::AttachToEdge { .. })
+        matches!(
+            self,
+            Self::CustomRegion { .. } | Self::MergeInto { .. } | Self::AttachToEdge { .. }
+        )
     }
 }
 
@@ -311,6 +350,7 @@ impl DropPreview {
                     ..
                 },
             ) => (a, b, c, d) == (e, f, g, h),
+            (CustomRegion { region: a, .. }, CustomRegion { region: b, .. }) => a == b,
             (Canvas { .. }, Canvas { .. }) | (DetachBranch { .. }, DetachBranch { .. }) => true,
             (SpliceEdge { edge: a, .. }, SpliceEdge { edge: b, .. }) => a == b,
             (
@@ -799,347 +839,397 @@ fn probe_drop<S: GraphSource + ?Sized>(
     };
     // The supplied layout excludes pointer translation and speculative drag previews.
     let hulls = live.map(|geometry| &geometry.hulls);
-    let mut candidates = view.live_nodes_in_rect(probe, overrides, hulls);
-    view.sort_nodes_for_paint(&mut candidates);
+    view.drop_probe.with(|scratch| {
+        let DropProbeScratch {
+            candidates,
+            subject_set,
+            visited,
+            gap_candidates,
+            groups,
+            gaps,
+            sweep,
+        } = scratch;
+        view.live_nodes_in_rect_into(probe, overrides, hulls, candidates);
+        view.sort_nodes_for_paint(candidates);
 
-    let mut foreground_hit = None;
-    let mut container_hit = None;
-    let mut badge_hit = None;
-    let mut armed_hit = None;
-    let mut bridge_hit = None;
-    let mut gap_candidates = FxHashMap::<_, FxHashMap<NodeId, CanvasRect>>::default();
-    let explicit_container = subject
-        .nodes()
-        .first()
-        .and_then(|&node| source.node(node)?.container)
-        .filter(|&container| {
-            subject.nodes().iter().all(|&node| {
-                source
-                    .node(node)
-                    .is_some_and(|node| node.container == Some(container))
-            })
-        });
-    let subject_set: FxHashSet<_> = subject.nodes().iter().copied().collect();
-    let branch_excludes = |id| branch_excluded.contains(&id) || subject_set.contains(&id);
+        let mut foreground_hit = None;
+        let mut container_hit = None;
+        let mut badge_hit = None;
+        let mut armed_hit = None;
+        let mut bridge_hit = None;
+        gap_candidates.clear();
+        let explicit_container = subject
+            .nodes()
+            .first()
+            .and_then(|&node| source.node(node)?.container)
+            .filter(|&container| {
+                subject.nodes().iter().all(|&node| {
+                    source
+                        .node(node)
+                        .is_some_and(|node| node.container == Some(container))
+                })
+            });
+        subject_set.clear();
+        subject_set.extend(subject.nodes().iter().copied());
+        let branch_excludes = |id| branch_excluded.contains(&id) || subject_set.contains(&id);
 
-    for &id in candidates.iter().rev() {
-        let Some(facts) = source.node(id) else {
-            continue;
-        };
-        let rect = overrides
-            .and_then(|nodes| nodes.get(&id))
-            .copied()
-            .unwrap_or_else(|| view.node_rect(source, id));
-        let Some(rect) = rect.filter(|rect| rect.is_positive_finite()) else {
-            continue;
-        };
-        if facts.is_container || facts.z_index < 0 {
-            let hull = view.active_hull(id, hulls);
-            if config.enable_container_drop
-                && facts.is_container
-                && (container_hit.is_none() || explicit_container == Some(id))
-                && !container_excluded.contains(&id)
-                && !subject_set.contains(&id)
-                && hull.map_or_else(
-                    || rect.contains_point(canvas_pos),
-                    |h| h.contains_point(canvas_pos),
-                )
-                && container_drop_allowed(source, facts.container, container_excluded, &subject_set)
-            {
-                container_hit = Some((id, hull.map_or(rect, crate::RoundedHull::bounds)));
-            }
-        } else if !branch_excludes(id) {
-            let node_badges = badges(id, rect);
-            if armed_hit.is_none()
-                && badge.is_some_and(|badge| badge.safe.is_some())
-                && let Some(old) = held
-                && old.side_badges_iter().any(|old| old.parent == id)
-            {
-                armed_hit = node_badges
-                    .into_iter()
-                    .flatten()
-                    .find(|badge| {
-                        badge.rect.contains_point(canvas_pos)
-                            && old
-                                .side_badges_iter()
-                                .any(|old| old.parent == id && old.side == badge.side)
-                    })
-                    .map(|badge| (id, rect, badge));
-            }
-            if foreground_hit.is_some() {
+        for &id in candidates.iter().rev() {
+            let Some(facts) = source.node(id) else {
                 continue;
-            }
-            let parent = facts.branch_parent;
-            if rect.contains_point(canvas_pos) {
-                foreground_hit = Some((id, rect, parent));
-            } else {
-                if badge_hit.is_none() {
-                    badge_hit = node_badges
+            };
+            let rect = overrides
+                .and_then(|nodes| nodes.get(&id))
+                .copied()
+                .unwrap_or_else(|| view.node_rect(source, id));
+            let Some(rect) = rect.filter(|rect| rect.is_positive_finite()) else {
+                continue;
+            };
+            if facts.is_container || facts.z_index < 0 {
+                if config.enable_container_drop
+                    && facts.is_container
+                    && (container_hit.is_none() || explicit_container == Some(id))
+                    && !container_excluded.contains(&id)
+                    && !subject_set.contains(&id)
+                    && view.container_hit_contains(id, rect, hulls, canvas_pos, 0.0)
+                    && container_drop_allowed(
+                        source,
+                        facts.container,
+                        container_excluded,
+                        subject_set,
+                        visited,
+                    )
+                {
+                    container_hit = Some((id, view.active_bounds(id, hulls, rect)));
+                }
+            } else if !branch_excludes(id) {
+                let node_badges = badges(id, rect);
+                if armed_hit.is_none()
+                    && badge.is_some_and(|badge| badge.safe.is_some())
+                    && let Some(old) = held
+                    && old.side_badges_iter().any(|old| old.parent == id)
+                {
+                    armed_hit = node_badges
                         .into_iter()
                         .flatten()
-                        .find(|badge| badge.rect.contains_point(canvas_pos))
+                        .find(|badge| {
+                            badge.rect.contains_point(canvas_pos)
+                                && old
+                                    .side_badges_iter()
+                                    .any(|old| old.parent == id && old.side == badge.side)
+                        })
                         .map(|badge| (id, rect, badge));
                 }
-                if bridge_hit.is_none()
-                    && node_badges
-                        .into_iter()
-                        .flatten()
-                        .any(|badge| hits_badge_bridge(rect, badge, canvas_pos))
-                {
-                    bridge_hit = Some((id, rect));
+                if foreground_hit.is_some() {
+                    continue;
                 }
-                if expanded.is_some() && parent.is_none_or(|id| !branch_excludes(id)) {
-                    let rotate = horizontal(parent, id);
-                    let r = oriented_rect(rect, rotate);
-                    let p = oriented_point(canvas_pos, rotate);
-                    if p.x >= r.left() - margin && p.x <= r.right() + margin {
-                        gap_candidates
-                            .entry((parent, wing(parent, id), rotate))
-                            .or_default()
-                            .insert(id, r);
+                let parent = facts.branch_parent;
+                if rect.contains_point(canvas_pos) {
+                    foreground_hit = Some((id, rect, parent));
+                } else {
+                    if badge_hit.is_none() {
+                        badge_hit = node_badges
+                            .into_iter()
+                            .flatten()
+                            .find(|badge| badge.rect.contains_point(canvas_pos))
+                            .map(|badge| (id, rect, badge));
+                    }
+                    if bridge_hit.is_none()
+                        && node_badges
+                            .into_iter()
+                            .flatten()
+                            .any(|badge| hits_badge_bridge(rect, badge, canvas_pos))
+                    {
+                        bridge_hit = Some((id, rect));
+                    }
+                    if expanded.is_some() && parent.is_none_or(|id| !branch_excludes(id)) {
+                        let rotate = horizontal(parent, id);
+                        let r = oriented_rect(rect, rotate);
+                        let p = oriented_point(canvas_pos, rotate);
+                        if p.x >= r.left() - margin && p.x <= r.right() + margin {
+                            let next = gap_candidates.len();
+                            let slot = *gap_candidates
+                                .entry((parent, wing(parent, id), rotate))
+                                .or_insert_with(|| {
+                                    if groups.len() == next {
+                                        groups.push(Default::default())
+                                    } else {
+                                        groups[next].clear()
+                                    }
+                                    next
+                                });
+                            groups[slot].insert(id, r);
+                        }
                     }
                 }
             }
-        }
-        if foreground_hit.is_some()
-            && (held.is_none_or(|old| old.side_badges == [None, None]) || armed_hit.is_some())
-            && (!config.enable_container_drop
-                || container_hit
-                    .is_some_and(|(id, _)| explicit_container.is_none_or(|owner| owner == id)))
-        {
-            break;
-        }
-    }
-
-    let with_container = |preview| (preview, container_hit.map(|(id, _)| id));
-    if let Some((id, rect, _)) = foreground_hit
-        && merge
-        && config.merge_mode == DropMergeMode::AltOnly
-    {
-        return with_container(DropPreview::new(
-            DropIntent::MergeInto { target: id },
-            Some(id),
-            Some(rect),
-        ));
-    }
-    if let Some((parent, rect, active)) =
-        armed_hit.or(badge_hit.filter(|_| foreground_hit.is_none()))
-    {
-        let mut slots = badges(parent, rect);
-        for badge in slots.iter_mut().flatten() {
-            badge.active = badge.side == active.side;
-        }
-        return with_container(DropPreview {
-            badge_rect: Some(active.rect),
-            side_badges: slots,
-            ..DropPreview::new(
-                DropIntent::AsChild {
-                    parent,
-                    side: active.side,
-                },
-                Some(parent),
-                Some(rect),
-            )
-        });
-    }
-    let mut armed_side_badges = [None, None];
-    if let Some((target_id, rect, parent)) = foreground_hit {
-        armed_side_badges = badges(target_id, rect);
-
-        let u = ((canvas_pos.x - rect.origin.x) / rect.size.width).clamp(0.0, 1.0);
-        let v = ((canvas_pos.y - rect.origin.y) / rect.size.height).clamp(0.0, 1.0);
-        let sib_band = config.sibling_band_ratio.clamp(0.0, 0.45);
-        let siblings = view.branch_children(parent);
-
-        let rotate = horizontal(parent, target_id);
-        let ratio = if rotate { u } else { v };
-        let side = wing(parent, target_id);
-        let neighbor = |&id: &NodeId| {
-            !branch_excludes(id) && view.is_node_effectively_visible(id) && wing(parent, id) == side
-        };
-        if reorder
-            && (ratio <= sib_band || ratio >= 1.0 - sib_band)
-            && parent.is_none_or(|p| !branch_excludes(p))
-            && let Some(index) = view.branch_child_index(parent, target_id)
-        {
-            let r = oriented_rect(rect, rotate);
-            let (before, after, line) = if ratio <= sib_band {
-                (
-                    siblings[..index].iter().rev().copied().find(neighbor),
-                    Some(target_id),
-                    r.top() - 4.0,
-                )
-            } else {
-                (
-                    Some(target_id),
-                    siblings[index + 1..].iter().copied().find(neighbor),
-                    r.bottom() + 4.0,
-                )
-            };
-            return with_container(
-                sibling_preview(
-                    source,
-                    parent,
-                    before,
-                    after,
-                    side,
-                    [
-                        oriented_point(CanvasPoint::new(r.left(), line), rotate),
-                        oriented_point(CanvasPoint::new(r.right(), line), rotate),
-                    ],
-                    (target_id, rect),
-                )
-                .with_side_badges(armed_side_badges),
-            );
-        }
-        if let ChildDropZoneMode::BodyEdgeRatio(band) = child_zone {
-            let band = band.clamp(0.0, 0.45);
-            let mode = view.orientation_for(target_id, config.orientation);
-            let side = if u >= 0.5 {
-                BranchSide::Right
-            } else {
-                BranchSide::Left
-            };
-            let attach = match mode {
-                BranchLayoutMode::TopDown => (v >= 1.0 - band).then_some(BranchSide::Auto),
-                BranchLayoutMode::BottomUp => (v <= band).then_some(BranchSide::Auto),
-                _ if outward(target_id).is_some_and(|wing| wing != side) => None,
-                _ => (!merge || u <= band || u >= 1.0 - band).then_some(side),
-            };
-            if let Some(side) = attach {
-                return with_container(DropPreview::new(
-                    DropIntent::AsChild {
-                        parent: target_id,
-                        side,
-                    },
-                    Some(target_id),
-                    Some(rect),
-                ));
+            if foreground_hit.is_some()
+                && (held.is_none_or(|old| old.side_badges == [None, None]) || armed_hit.is_some())
+                && (!config.enable_container_drop
+                    || container_hit
+                        .is_some_and(|(id, _)| explicit_container.is_none_or(|owner| owner == id)))
+            {
+                break;
             }
         }
-        if merge {
-            return with_container(
-                DropPreview::new(
-                    DropIntent::MergeInto { target: target_id },
-                    Some(target_id),
+
+        let with_container = |preview| (preview, container_hit.map(|(id, _)| id));
+        if let Some((id, rect, _)) = foreground_hit
+            && merge
+            && config.merge_mode == DropMergeMode::AltOnly
+        {
+            return with_container(DropPreview::new(
+                DropIntent::MergeInto { target: id },
+                Some(id),
+                Some(rect),
+            ));
+        }
+        if let Some((parent, rect, active)) =
+            armed_hit.or(badge_hit.filter(|_| foreground_hit.is_none()))
+        {
+            let mut slots = badges(parent, rect);
+            for badge in slots.iter_mut().flatten() {
+                badge.active = badge.side == active.side;
+            }
+            return with_container(DropPreview {
+                badge_rect: Some(active.rect),
+                side_badges: slots,
+                ..DropPreview::new(
+                    DropIntent::AsChild {
+                        parent,
+                        side: active.side,
+                    },
+                    Some(parent),
                     Some(rect),
                 )
-                .with_side_badges(armed_side_badges),
-            );
+            });
         }
-    } else {
-        if let Some((parent, rect)) = bridge_hit {
-            armed_side_badges = badges(parent, rect);
-        }
-        let mut best = None;
-        for (&(parent, side, rotate), nearby) in &gap_candidates {
-            let pos = oriented_point(canvas_pos, rotate);
+        let mut armed_side_badges = [None, None];
+        if let Some((target_id, rect, parent)) = foreground_hit {
+            armed_side_badges = badges(target_id, rect);
+
+            let u = ((canvas_pos.x - rect.origin.x) / rect.size.width).clamp(0.0, 1.0);
+            let v = ((canvas_pos.y - rect.origin.y) / rect.size.height).clamp(0.0, 1.0);
+            let sib_band = config.sibling_band_ratio.clamp(0.0, 0.45);
             let siblings = view.branch_children(parent);
-            let miss = |r: CanvasRect| (r.left() - pos.x).max(pos.x - r.right()).max(0.0);
-            let mut gaps = Vec::new();
-            for (&above, &upper) in nearby {
-                if upper.bottom() >= pos.y {
-                    continue;
+
+            let rotate = horizontal(parent, target_id);
+            let ratio = if rotate { u } else { v };
+            let side = wing(parent, target_id);
+            let neighbor = |&id: &NodeId| {
+                !branch_excludes(id)
+                    && view.is_node_effectively_visible(id)
+                    && wing(parent, id) == side
+            };
+            if reorder
+                && (ratio <= sib_band || ratio >= 1.0 - sib_band)
+                && parent.is_none_or(|p| !branch_excludes(p))
+                && let Some(index) = view.branch_child_index(parent, target_id)
+            {
+                let r = oriented_rect(rect, rotate);
+                let (before, after, line) = if ratio <= sib_band {
+                    (
+                        siblings[..index].iter().rev().copied().find(neighbor),
+                        Some(target_id),
+                        r.top() - 4.0,
+                    )
+                } else {
+                    (
+                        Some(target_id),
+                        siblings[index + 1..].iter().copied().find(neighbor),
+                        r.bottom() + 4.0,
+                    )
+                };
+                return with_container(
+                    sibling_preview(
+                        source,
+                        parent,
+                        before,
+                        after,
+                        side,
+                        [
+                            oriented_point(CanvasPoint::new(r.left(), line), rotate),
+                            oriented_point(CanvasPoint::new(r.right(), line), rotate),
+                        ],
+                        (target_id, rect),
+                    )
+                    .with_side_badges(armed_side_badges),
+                );
+            }
+            if let ChildDropZoneMode::BodyEdgeRatio(band) = child_zone {
+                let band = band.clamp(0.0, 0.45);
+                let mode = view.orientation_for(target_id, config.orientation);
+                let side = if u >= 0.5 {
+                    BranchSide::Right
+                } else {
+                    BranchSide::Left
+                };
+                let attach = match mode {
+                    BranchLayoutMode::TopDown => (v >= 1.0 - band).then_some(BranchSide::Auto),
+                    BranchLayoutMode::BottomUp => (v <= band).then_some(BranchSide::Auto),
+                    _ if outward(target_id).is_some_and(|wing| wing != side) => None,
+                    _ => (!merge || u <= band || u >= 1.0 - band).then_some(side),
+                };
+                if let Some(side) = attach {
+                    return with_container(DropPreview::new(
+                        DropIntent::AsChild {
+                            parent: target_id,
+                            side,
+                        },
+                        Some(target_id),
+                        Some(rect),
+                    ));
                 }
-                let Some(index) = view.branch_child_index(parent, above) else {
-                    continue;
-                };
-                let Some(below) = siblings[index + 1..].iter().copied().find(|&id| {
-                    !branch_excludes(id)
-                        && view.is_node_effectively_visible(id)
-                        && wing(parent, id) == side
-                }) else {
-                    continue;
-                };
-                let Some(&lower) = nearby.get(&below) else {
-                    continue;
-                };
-                let gap = lower.top() - upper.bottom();
-                if lower.top() <= pos.y || gap > max_gap {
-                    continue;
+            }
+            if merge {
+                return with_container(
+                    DropPreview::new(
+                        DropIntent::MergeInto { target: target_id },
+                        Some(target_id),
+                        Some(rect),
+                    )
+                    .with_side_badges(armed_side_badges),
+                );
+            }
+        } else {
+            if let Some((parent, rect)) = bridge_hit {
+                armed_side_badges = badges(parent, rect);
+            }
+            let mut best = None;
+            for (&(parent, side, rotate), &index) in gap_candidates.iter() {
+                let nearby = &groups[index];
+                let pos = oriented_point(canvas_pos, rotate);
+                let siblings = view.branch_children(parent);
+                let miss = |r: CanvasRect| (r.left() - pos.x).max(pos.x - r.right()).max(0.0);
+                gaps.clear();
+                for (&above, &upper) in nearby {
+                    if upper.bottom() >= pos.y {
+                        continue;
+                    }
+                    let Some(index) = view.branch_child_index(parent, above) else {
+                        continue;
+                    };
+                    let Some(below) = siblings[index + 1..].iter().copied().find(|&id| {
+                        !branch_excludes(id)
+                            && view.is_node_effectively_visible(id)
+                            && wing(parent, id) == side
+                    }) else {
+                        continue;
+                    };
+                    let Some(&lower) = nearby.get(&below) else {
+                        continue;
+                    };
+                    let gap = lower.top() - upper.bottom();
+                    if lower.top() <= pos.y || gap > max_gap {
+                        continue;
+                    }
+                    let left = f32::midpoint(upper.left(), lower.left());
+                    let right = f32::midpoint(upper.right(), lower.right());
+                    gaps.push(SiblingGap {
+                        above,
+                        below,
+                        left,
+                        right,
+                        top: upper.bottom(),
+                        bottom: lower.top(),
+                    });
                 }
-                let left = f32::midpoint(upper.left(), lower.left());
-                let right = f32::midpoint(upper.right(), lower.right());
-                gaps.push(SiblingGap {
+                remove_occluded_gaps(gaps, nearby, pos.y, sweep);
+                for SiblingGap {
                     above,
                     below,
                     left,
                     right,
-                    top: upper.bottom(),
-                    bottom: lower.top(),
-                });
-            }
-            remove_occluded_gaps(&mut gaps, nearby, pos.y);
-            for SiblingGap {
-                above,
-                below,
-                left,
-                right,
-                top,
-                bottom,
-            } in gaps
-            {
-                let upper = nearby[&above];
-                let lower = nearby[&below];
-                let gap = bottom - top;
-                let score = (miss(upper) + miss(lower), gap, above, below);
-                if best.as_ref().is_none_or(|(best, _)| score < *best) {
-                    let mid = f32::midpoint(upper.bottom(), lower.top());
-                    let preview = sibling_preview(
-                        source,
-                        parent,
-                        Some(above),
-                        Some(below),
-                        side,
-                        [
-                            oriented_point(CanvasPoint::new(left, mid), rotate),
-                            oriented_point(CanvasPoint::new(right, mid), rotate),
-                        ],
-                        (below, oriented_rect(lower, rotate)),
-                    );
-                    best = Some((score, preview));
+                    top,
+                    bottom,
+                } in gaps.drain(..)
+                {
+                    let upper = nearby[&above];
+                    let lower = nearby[&below];
+                    let gap = bottom - top;
+                    let score = (miss(upper) + miss(lower), gap, above, below);
+                    if best.as_ref().is_none_or(|(best, _)| score < *best) {
+                        let mid = f32::midpoint(upper.bottom(), lower.top());
+                        let preview = sibling_preview(
+                            source,
+                            parent,
+                            Some(above),
+                            Some(below),
+                            side,
+                            [
+                                oriented_point(CanvasPoint::new(left, mid), rotate),
+                                oriented_point(CanvasPoint::new(right, mid), rotate),
+                            ],
+                            (below, oriented_rect(lower, rotate)),
+                        );
+                        best = Some((score, preview));
+                    }
                 }
             }
+            if let Some((_, preview)) = best {
+                return with_container(preview);
+            }
         }
-        if let Some((_, preview)) = best {
-            return with_container(preview);
-        }
-    }
 
-    if config.edge_drop_mode == EdgeDropMode::Splice
-        && single
-        && config.edge_splice_radius_px.is_finite()
-        && config.edge_splice_radius_px > 0.0
-        && let Some(edge) = view.pick_edge_excluding(
-            source,
-            canvas_pos,
-            config.edge_splice_radius_px,
-            branch_excluded,
-            subject.nodes(),
-            live.map(|geometry| &geometry.edges),
-        )
-    {
-        let intent = DropIntent::SpliceEdge { edge, canvas_pos };
-        return with_container(DropPreview::for_edge(intent, edge));
-    }
-
-    if let Some((container_id, rect)) = container_hit {
-        return with_container(
-            DropPreview::new(
-                DropIntent::InsideContainer {
-                    container: container_id,
-                },
-                Some(container_id),
-                Some(rect),
+        if config.edge_drop_mode == EdgeDropMode::Splice
+            && single
+            && config.edge_splice_radius_px.is_finite()
+            && config.edge_splice_radius_px > 0.0
+            && let Some(edge) = view.pick_edge_excluding(
+                source,
+                canvas_pos,
+                config.edge_splice_radius_px,
+                branch_excluded,
+                subject.nodes(),
+                live.map(|geometry| &geometry.edges),
             )
-            .with_side_badges(armed_side_badges),
-        );
-    }
+        {
+            let intent = DropIntent::SpliceEdge { edge, canvas_pos };
+            return with_container(DropPreview::for_edge(intent, edge));
+        }
 
-    (
-        DropPreview::canvas(canvas_pos).with_side_badges(armed_side_badges),
-        None,
-    )
+        if foreground_hit.is_none()
+            && let Some(region) = view
+                .custom_drop_regions
+                .iter()
+                .filter(|r| r.rect.is_positive_finite() && r.rect.contains_point(canvas_pos))
+                .min_by(|a, b| {
+                    b.priority
+                        .cmp(&a.priority)
+                        .then_with(|| a.area().total_cmp(&b.area()))
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+        {
+            return (
+                DropPreview::new(
+                    DropIntent::CustomRegion {
+                        region: region.id,
+                        anchor: canvas_pos,
+                    },
+                    None,
+                    Some(region.rect),
+                )
+                .with_side_badges(armed_side_badges),
+                None,
+            );
+        }
+        if let Some((container_id, rect)) = container_hit {
+            return with_container(
+                DropPreview::new(
+                    DropIntent::InsideContainer {
+                        container: container_id,
+                    },
+                    Some(container_id),
+                    Some(rect),
+                )
+                .with_side_badges(armed_side_badges),
+            );
+        }
+
+        (
+            DropPreview::canvas(canvas_pos).with_side_badges(armed_side_badges),
+            None,
+        )
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1298,6 +1388,23 @@ fn hits_badge_bridge(node: CanvasRect, badge: DropSideBadge, point: CanvasPoint)
             || (point.x >= rect.right() && point.x <= node.left()))
 }
 
+#[derive(Default, Debug)]
+pub(crate) struct DropProbeScratch {
+    candidates: Vec<NodeId>,
+    subject_set: FxHashSet<NodeId>,
+    visited: FxHashSet<NodeId>,
+    gap_candidates: FxHashMap<(Option<NodeId>, Option<BranchSide>, bool), usize>,
+    groups: Vec<FxHashMap<NodeId, CanvasRect>>,
+    gaps: Vec<SiblingGap>,
+    sweep: GapSweep,
+}
+#[derive(Default, Debug)]
+struct GapSweep {
+    rects: Vec<CanvasRect>,
+    rights: Vec<f32>,
+    blockers: Vec<(f32, f32)>,
+}
+#[derive(Debug)]
 struct SiblingGap {
     above: NodeId,
     below: NodeId,
@@ -1314,6 +1421,7 @@ fn remove_occluded_gaps(
     gaps: &mut Vec<SiblingGap>,
     nearby: &FxHashMap<NodeId, CanvasRect>,
     y: f32,
+    sweep: &mut GapSweep,
 ) {
     if gaps.len() <= 1 {
         gaps.retain(|g| {
@@ -1323,13 +1431,21 @@ fn remove_occluded_gaps(
         });
         return;
     }
-    let mut rects: Vec<_> = nearby.values().copied().collect();
+    let GapSweep {
+        rects,
+        rights,
+        blockers,
+    } = sweep;
+    rects.clear();
+    rects.extend(nearby.values().copied());
     rects.sort_unstable_by(|a, b| a.left().total_cmp(&b.left()));
     gaps.sort_unstable_by(|a, b| a.right.total_cmp(&b.right));
-    let mut rights: Vec<_> = rects.iter().map(|r| r.right()).collect();
+    rights.clear();
+    rights.extend(rects.iter().map(|r| r.right()));
     rights.sort_unstable_by(|a, b| b.total_cmp(a));
-    let mut blockers = vec![(f32::NEG_INFINITY, f32::INFINITY); rights.len() + 1];
-    let mut pending = rects.into_iter().peekable();
+    blockers.clear();
+    blockers.resize(rights.len() + 1, (f32::NEG_INFINITY, f32::INFINITY));
+    let mut pending = rects.iter().peekable();
     gaps.retain(|gap| {
         while let Some(rect) = pending.next_if(|r| r.left() < gap.right) {
             let mut index = 1 + rights.partition_point(|&x| x > rect.right());
@@ -1360,8 +1476,9 @@ fn container_drop_allowed<S: GraphSource + ?Sized>(
     mut ancestor: Option<NodeId>,
     excluded: &FxHashSet<NodeId>,
     subject: &FxHashSet<NodeId>,
+    visited: &mut FxHashSet<NodeId>,
 ) -> bool {
-    let mut visited = FxHashSet::default();
+    visited.clear();
     while let Some(id) = ancestor {
         if excluded.contains(&id) || subject.contains(&id) || !visited.insert(id) {
             return false;
@@ -1472,7 +1589,7 @@ mod tests {
             })
             .map(|g| g.above)
             .collect();
-        remove_occluded_gaps(&mut gaps, &nearby, 77.);
+        remove_occluded_gaps(&mut gaps, &nearby, 77., &mut Default::default());
         assert_eq!(gaps.iter().map(|g| g.above).collect::<Vec<_>>(), expected);
     }
 }

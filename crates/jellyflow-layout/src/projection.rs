@@ -32,6 +32,7 @@ pub(crate) struct PreparedNode {
     pub pos: CanvasPoint,
     pub current_center: Point64,
     pub pinned: bool,
+    pub projected_container: bool,
     #[cfg(feature = "force")]
     pub fixed_bounds: bool,
     #[cfg(feature = "force")]
@@ -344,6 +345,7 @@ impl PreparedRun {
                     rect,
                     origin,
                     expanded_size,
+                    projected_container,
                 } = resolve_node_rect(&node, sizes.get(&node.id).copied(), geometry)?;
                 let pos = geometry.position_of(&node);
                 let current_center = if expanded_size.is_some() {
@@ -359,6 +361,7 @@ impl PreparedRun {
                     pos,
                     current_center,
                     pinned,
+                    projected_container,
                     #[cfg(feature = "force")]
                     fixed_bounds: pinned && node.is_container && !collapsed,
                     #[cfg(feature = "force")]
@@ -620,6 +623,8 @@ impl PreparedRun {
         work.charge(nodes.len())?;
         let mut nodes_out = Vec::with_capacity(nodes.len());
         let mut collapsed_containers = BTreeMap::new();
+        let mut projected_containers = BTreeMap::new();
+        let mut resting_positions = FxHashMap::default();
         for (node, center, size) in nodes {
             let geometry_error = || LayoutError::InvalidNodeGeometry(node.id);
             // Preserve exact authored coordinates, including subpixel roots whose
@@ -645,6 +650,12 @@ impl PreparedRun {
                 })?;
             if node.expanded_size.is_some() {
                 collapsed_containers.insert(node.id, size);
+                if node.projected_container {
+                    resting_positions.insert(node.id, node.pos);
+                }
+            }
+            if node.projected_container {
+                projected_containers.insert(node.id, node.expanded_size);
             }
             if let Some(plan) = &mut placements.timeline {
                 plan.record_rect(rect);
@@ -714,6 +725,8 @@ impl PreparedRun {
             resolved_sides: placements.resolved_sides,
             solved_containers: placements.sizes.into_keys().collect(),
             collapsed_containers,
+            projected_containers,
+            resting_positions,
             pinned_nodes,
             anchor_node: self.input.anchor,
             ..LayoutResult::default()
@@ -1319,6 +1332,7 @@ pub(crate) struct ResolvedNodeRect {
     pub rect: CanvasRect,
     origin: (f32, f32),
     expanded_size: Option<CanvasSize>,
+    projected_container: bool,
 }
 
 pub(crate) fn resolve_node_rect(
@@ -1327,17 +1341,27 @@ pub(crate) fn resolve_node_rect(
     geometry: &LayoutGeometry,
 ) -> Result<ResolvedNodeRect, LayoutError> {
     let collapsed = geometry.is_container_collapsed(node);
-    let (expanded, origin) = expanded_rect(
-        node,
-        geometry.position_of(node),
-        measured,
-        geometry.default_node_size,
-    )?;
+    let (expanded, origin, projected_container) =
+        if let Some(&rect) = geometry.view_container_rects.get(&node.id) {
+            if !node.is_container || !rect.is_positive_finite() {
+                return Err(LayoutError::InvalidNodeGeometry(node.id));
+            }
+            (rect, normalized_origin(node.origin), true)
+        } else {
+            let (rect, origin) = expanded_rect(
+                node,
+                geometry.position_of(node),
+                measured,
+                geometry.default_node_size,
+            )?;
+            (rect, origin, false)
+        };
     if !collapsed {
         return Ok(ResolvedNodeRect {
             rect: expanded,
             origin,
             expanded_size: None,
+            projected_container,
         });
     }
     let size = geometry
@@ -1351,6 +1375,7 @@ pub(crate) fn resolve_node_rect(
         rect,
         origin,
         expanded_size: Some(expanded.size),
+        projected_container,
     })
 }
 

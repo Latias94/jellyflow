@@ -20,7 +20,7 @@ use jellyflow::{
     CanvasView, ChangeOrigin, CommitError, ContextMenuRequest, CursorHint, CustomPointerEvent,
     DocumentKey, DropCommitOutcome, DropIntent, DropPreview, DropRequest, EdgeId, EmphasisMode,
     GraphCommandTarget, HostPartId, InputBindings, InputPreset, InteractionPresentation,
-    ModifiersState, NodeId, NodeLod, RenderLayoutOptions, ToolMode, ViewPoint, ViewRect, ViewSize,
+    ModifiersState, NodeId, NodeLod, RenderLayoutOptions, ToolMode, ViewPoint, ViewSize,
     ViewportSettleWake, ViewportTransform, WireDrop,
 };
 use rustc_hash::FxHashMap;
@@ -67,7 +67,7 @@ pub trait TextSelectionHost: 'static {
 }
 
 /// Commits a validated drop synchronously. Only Unhandled permits fallback.
-pub type DropHandler<S> = dyn Fn(&mut S, DropRequest) -> DropCommitOutcome;
+pub type DropHandler<S> = dyn Fn(&mut S, &CanvasView, DropRequest) -> DropCommitOutcome;
 
 /// Checks domain compatibility between an output port and an input port during an atomic splice.
 pub type EdgeSpliceResolver<S> = dyn Fn(&S, jellyflow::PortId, jellyflow::PortId) -> bool;
@@ -75,6 +75,9 @@ pub type EdgeSpliceResolver<S> = dyn Fn(&S, jellyflow::PortId, jellyflow::PortId
 /// Computes a ghost slot from the dispatch's borrowed view, before speculative motion.
 pub type DragPreviewHandler<S> =
     dyn Fn(&S, &CanvasView, &DropPreview, &[NodeId]) -> Option<FxHashMap<NodeId, CanvasPoint>>;
+
+/// Override individual shortcuts before looking up the pane keymap.
+pub type KeyResolver = dyn Fn(jellyflow::KeySample) -> jellyflow::KeyBindingOverride;
 
 /// Return true to consume a key before canvas bindings run.
 pub type KeyInterceptor<S> =
@@ -244,6 +247,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     document_generation: u64,
     a11y_formatter: Rc<dyn jellyflow::CanvasA11yFormatter>,
     minimap_focus_handle: FocusHandle,
+    key_resolver: Option<Rc<KeyResolver>>,
     key_interceptor: Option<Rc<KeyInterceptor<S>>>,
     subscribed_window: Option<WindowId>,
     text_selection_host: Rc<dyn TextSelectionHost>,
@@ -253,12 +257,11 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     focus_before_press: Option<FocusHandle>,
     press_over_child: Rc<Cell<bool>>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
+    buffers: Rc<RefCell<element::FrameBuffers>>,
     frame_stats: Rc<Cell<jellyflow::FrameStats>>,
     pick_source: Rc<RefCell<picking::PickSource>>,
     tick_scheduled: NextFrameLatch,
-    edge_anim_scheduled: NextFrameLatch,
     edge_anim_phase: Rc<Cell<f32>>,
-    last_edge_anim_at: Rc<Cell<Option<Instant>>>,
     input_started_at: Instant,
     viewport_settle_task: Option<(ViewportSettleWake, Task<()>)>,
     viewport_settle_delay: Duration,
@@ -374,6 +377,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             document_generation: 0,
             a11y_formatter: Rc::new(jellyflow::DefaultCanvasA11yFormatter),
             minimap_focus_handle: cx.focus_handle(),
+            key_resolver: None,
             key_interceptor: None,
             subscribed_window: None,
             text_selection_host: Rc::new(BackendTextSelection::default()),
@@ -383,12 +387,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             focus_before_press: None,
             press_over_child: Rc::new(Cell::new(false)),
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
+            buffers: Default::default(),
             frame_stats: Rc::new(Cell::new(jellyflow::FrameStats::default())),
             pick_source: Rc::new(RefCell::new(picking::PickSource::new(last_document))),
             tick_scheduled: NextFrameLatch::default(),
-            edge_anim_scheduled: NextFrameLatch::default(),
             edge_anim_phase: Rc::new(Cell::new(0.0)),
-            last_edge_anim_at: Rc::new(Cell::new(None)),
             input_started_at: cx.background_executor().now(),
             viewport_settle_task: None,
             viewport_settle_delay: Self::settle_duration(
@@ -409,7 +412,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     #[must_use]
     pub fn with_profile(mut self, profile: CanvasProfile) -> Self {
-        self.cursor = self.engine.borrow_mut().set_profile(profile).cursor;
+        self.cursor = self
+            .engine
+            .borrow_mut()
+            .set_profile(profile)
+            .cursor
+            .unwrap_or(self.cursor);
         self
     }
 
@@ -454,6 +462,16 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     #[must_use]
     pub fn with_shader_graph_preset(self) -> Self {
         self.with_profile(CanvasProfile::shader_graph())
+    }
+
+    #[must_use]
+    pub fn with_projected_mindmap_preset(self) -> Self {
+        self.with_profile(CanvasProfile::projected_mindmap())
+    }
+
+    #[must_use]
+    pub fn with_projected_outline_preset(self) -> Self {
+        self.with_profile(CanvasProfile::projected_outline())
     }
 
     #[must_use]
@@ -652,16 +670,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         cx: &mut Context<Self>,
     ) {
         self.edge_style_resolver = resolver;
-        if self.edge_style_resolver.is_none() {
-            self.last_edge_anim_at.set(None);
-        }
         cx.notify();
     }
 
     /// Installs the sole commit callback for internal and external drops.
     pub fn on_drop_handler(
         &mut self,
-        handler: impl Fn(&mut S, DropRequest) -> DropCommitOutcome + 'static,
+        handler: impl Fn(&mut S, &CanvasView, DropRequest) -> DropCommitOutcome + 'static,
     ) {
         self.drop_handler = Some(Box::new(handler));
     }
@@ -669,7 +684,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     #[must_use]
     pub fn with_drop_handler(
         mut self,
-        handler: impl Fn(&mut S, DropRequest) -> DropCommitOutcome + 'static,
+        handler: impl Fn(&mut S, &CanvasView, DropRequest) -> DropCommitOutcome + 'static,
     ) -> Self {
         self.on_drop_handler(handler);
         self
@@ -762,26 +777,31 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             &mut Context<Self>,
         ) -> (R, Option<jellyflow::CanvasEffects>),
     ) -> R {
+        let was_minimap_dragging = self.engine.borrow().is_minimap_dragging();
         self.sync_document(cx);
         self.sync_reduce_motion(cx);
         let (result, effects) = update(self, &mut self.engine.borrow_mut(), cx);
-        self.publish_pending_events(cx);
-        match (window, effects) {
-            (Some(window), Some(effects)) => self.apply_effects(effects, window, cx),
-            (None, Some(effects)) => {
-                // A windowless change can start motion before the first native frame.
-                let mut effects = effects;
-                effects.redraw |=
-                    self.engine().needs_visual_frame() && !self.tick_scheduled.is_scheduled();
-                self.publish_effects(effects, cx);
-            }
-            (window, None) => {
-                self.reconcile_viewport_settle(cx);
-                if let Some(window) = window {
-                    self.ensure_tick_scheduled(window, cx);
-                }
-                cx.notify();
-            }
+        let minimap_drag_ended =
+            was_minimap_dragging && !self.engine.borrow().is_minimap_dragging();
+        if minimap_drag_ended {
+            self.sync_minimap();
+        }
+        let pending = self.engine.borrow_mut().take_pending_effects();
+        let mut effects = if let Some(mut effects) = effects {
+            effects.merge(pending);
+            effects
+        } else {
+            let mut effects = pending;
+            effects.redraw = true;
+            effects
+        };
+        effects.redraw |= minimap_drag_ended;
+        if let Some(window) = window {
+            self.apply_effects(effects, window, cx);
+        } else {
+            effects.redraw |= self.engine().wake_demand().needs_visual_frame()
+                && !self.tick_scheduled.is_scheduled();
+            self.publish_effects(effects, cx);
         }
         result
     }
@@ -899,10 +919,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     /// branch descendants and carried container members).
     #[must_use]
     pub fn drag_roots(&self, cx: &App) -> Vec<NodeId> {
-        self.current_presentation(cx)
+        let mut roots: Vec<_> = self
+            .current_presentation(cx)
             .drag_roots
             .into_iter()
-            .collect()
+            .collect();
+        roots.sort_unstable();
+        roots
     }
 
     /// Returns the identifier of the active external drag hovering this canvas, if any.
@@ -954,7 +977,12 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     #[must_use]
     pub fn with_tool_mode(mut self, mode: ToolMode) -> Self {
-        self.cursor = self.engine.borrow_mut().set_tool_mode(mode).cursor;
+        self.cursor = self
+            .engine
+            .borrow_mut()
+            .set_tool_mode(mode)
+            .cursor
+            .unwrap_or(self.cursor);
         self
     }
 
@@ -1021,7 +1049,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     #[must_use]
     pub fn is_viewport_moving(&self) -> bool {
         let engine = self.engine.borrow();
-        engine.is_viewport_moving() || engine.pending_viewport_settle_wake().is_some()
+        engine.is_viewport_moving() || engine.wake_demand().settle.is_some()
     }
 
     /// `true` while `LayoutAnimator` is interpolating node positions or container sizes.
@@ -1045,10 +1073,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     /// Clamps the top-left of a screen-space overlay inside the safe area around the minimap.
     #[must_use]
     pub fn clamp_overlay_pos(&self, pos: ViewPoint, size: ViewSize, margin_px: f32) -> ViewPoint {
-        self.place_overlay(size, |safe| {
-            safe.clamp_child(ViewRect::new(pos, size), margin_px)
-        })
-        .map_or(pos, |rect| rect.origin)
+        self.engine()
+            .clamp_overlay_pos(self.viewport_size(), pos, size, margin_px)
     }
 
     // A frame or command can sync the engine before the source observer runs.
@@ -1060,11 +1086,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             let _ = self.external_drag.sync_document(document);
             self.hovered_payload = None;
             self.capture_focus = None;
+            let was_minimap_dragging = self.engine.borrow().is_minimap_dragging();
             self.engine.borrow_mut().sync(self.source.read(cx));
+            if was_minimap_dragging && !self.engine.borrow().is_minimap_dragging() {
+                self.sync_minimap();
+            }
             self.document_generation = self.document_generation.wrapping_add(1);
             self.tick_scheduled.clear();
-            self.edge_anim_scheduled.clear();
-            self.last_edge_anim_at.set(None);
             self.viewport_settle_task = None;
             self.last_announced_viewport = self.viewport();
             self.last_announced_viewport_size = self.viewport_size();

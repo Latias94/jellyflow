@@ -615,7 +615,7 @@ impl Research {
                             _ => style,
                         };
                         if wire.is_some_and(|w| w.dashed) {
-                            style.with_dashed(7., 5.)
+                            style.with_dash(7., 5.)
                         } else {
                             style.with_solid()
                         }

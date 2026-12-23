@@ -461,21 +461,14 @@ impl FlowCanvasState {
         padding_px: f32,
         transition: Option<ViewportTransition>,
     ) -> bool {
-        let nodes: Vec<_> = self.mutate_document(source, |state| {
+        let Some(size) = self.camera_size() else {
+            return false;
+        };
+        self.mutate_document(source, |state| {
             state
                 .engine
-                .view()
-                .selection()
-                .nodes
-                .iter()
-                .copied()
-                .collect()
-        });
-        if nodes.is_empty() {
-            self.fit_view(source, padding_px, transition)
-        } else {
-            self.fit_nodes(source, &nodes, padding_px, transition)
-        }
+                .fit_selection(source, size, padding_px, transition)
+        })
     }
 
     pub fn fit_selection_with_insets<S: GraphSource + ?Sized>(
@@ -484,21 +477,14 @@ impl FlowCanvasState {
         insets: ViewInsets,
         transition: Option<ViewportTransition>,
     ) -> bool {
-        let nodes: Vec<_> = self.mutate_document(source, |state| {
+        let Some(size) = self.camera_size() else {
+            return false;
+        };
+        self.mutate_document(source, |state| {
             state
                 .engine
-                .view()
-                .selection()
-                .nodes
-                .iter()
-                .copied()
-                .collect()
-        });
-        if nodes.is_empty() {
-            self.fit_view_with_insets(source, insets, transition)
-        } else {
-            self.fit_nodes_with_insets(source, &nodes, insets, transition)
-        }
+                .fit_selection_with_insets(source, size, insets, transition)
+        })
     }
 
     /// Sets the zoom around the center of the safe area of the last shown canvas.
@@ -533,55 +519,28 @@ impl FlowCanvasState {
 
     pub(super) fn mutate_engine<R>(&mut self, update: impl FnOnce(&mut Self) -> R) -> R {
         self.drain_engine_events();
-        let document = self.engine.document_key();
-        let scene = self.engine.view().scene_rev();
-        let previous_wake = self.engine.pending_viewport_settle_wake();
-        let before = self.engine.viewport();
-        let was_ticking = self.engine.needs_tick();
-        let motion_disabled = self.engine.is_motion_disabled();
-        let was_visual = self.engine.needs_visual_frame();
-        let event_start = self.pending_motion_events.len();
+        self.queued_redraw = false;
+        let before = self.wake_demand();
+        let was_minimap_dragging = self.engine.is_minimap_dragging();
         self.sync_reduce_motion();
         let result = update(self);
-        self.drain_engine_events();
-        let after = self.engine.viewport();
-        let reported = |(_, event): &(_, CanvasEvent)| {
-            matches!(event,
-            CanvasEvent::ViewportChanged { viewport, .. } if *viewport == after)
-        };
-        if after != before
-            && !self.pending_motion_events[event_start..]
-                .iter()
-                .any(reported)
-        {
-            self.queue_events(vec![CanvasEvent::ViewportChanged {
-                viewport: after,
-                origin: jellyflow::ChangeOrigin::Programmatic,
-            }]);
+        let minimap_drag_ended = was_minimap_dragging && !self.engine.is_minimap_dragging();
+        if minimap_drag_ended {
+            self.sync_scene_settings_if_known();
         }
-        // A new physical transition also needs frame zero during an existing hover fade.
-        let started_tick = !was_ticking && self.engine.needs_tick();
-        if was_visual && started_tick && self.engine.captured_button().is_none() {
+        self.drain_engine_events();
+        let wake = self.wake_demand();
+        let redraw = std::mem::take(&mut self.queued_redraw) || minimap_drag_ended;
+        self.viewport_settle_deadline = self.viewport_settle_deadline.filter(|(generation, _)| {
+            wake.settle
+                .is_some_and(|timer| timer.generation == *generation)
+        });
+        if !before.needs_tick() && wake.needs_tick() && self.engine.captured_button().is_none() {
             self.input.clear_timebase();
         }
-        let switched = document != self.engine.document_key();
-        let wake = self.engine.pending_viewport_settle_wake();
-        self.viewport_settle_deadline = self.viewport_settle_deadline.filter(|(generation, _)| {
-            !switched && wake.is_some_and(|w| w.generation == *generation)
-        });
-        if self.engine.is_viewport_moving() {
-            self.queued_settle = None;
-        }
         self.wake_for_motion(
-            was_visual,
-            switched
-                || motion_disabled != self.engine.is_motion_disabled()
-                || previous_wake != wake
-                || started_tick
-                || scene != self.engine.view().scene_rev()
-                || before != after
-                || was_visual != self.engine.needs_visual_frame()
-                || self.pending_motion_events.len() != event_start,
+            before.needs_visual_frame(),
+            redraw || wake.redraw || wake != before,
         );
         result
     }
@@ -644,16 +603,11 @@ impl FlowCanvasState {
         &mut self,
         document: DocumentKey,
         now: f64,
-        immediate: Option<ViewportSettled>,
-    ) -> Option<ViewportSettled> {
-        // A newer wake or input supersedes any between-frame camera snap.
-        let queued = self
-            .queued_settle
-            .take()
-            .and_then(|(key, snapshot)| key.is_none_or(|key| key == document).then_some(snapshot));
+        events: &mut Vec<CanvasEvent>,
+    ) {
         if let Some(wake) = self
-            .engine
-            .pending_viewport_settle_wake()
+            .wake_demand()
+            .settle
             .filter(|wake| wake.document == Some(document))
         {
             let deadline = self
@@ -662,33 +616,34 @@ impl FlowCanvasState {
                 .map_or(now + f64::from(wake.delay_secs), |(_, deadline)| deadline);
             if now + 1e-7 < deadline {
                 self.viewport_settle_deadline = Some((wake.generation, deadline));
-                return None;
+                return;
             }
             self.viewport_settle_deadline = None;
             let effects = self
                 .engine
                 .on_viewport_settle_timer_elapsed_for(wake.generation);
-            return match effects.viewport_settle {
-                ViewportSettleAction::Settled(snapshot) => Some(snapshot),
-                _ => None,
-            };
+            events.extend(effects.events);
+        } else {
+            self.viewport_settle_deadline = None;
         }
-        self.viewport_settle_deadline = None;
-        immediate.or(queued).filter(|snapshot| {
-            !self.engine.is_viewport_moving()
-                && snapshot.viewport == self.engine.viewport()
-                && snapshot.viewport_size == self.engine.viewport_size()
-        })
     }
 
     pub(super) fn queue_effects(&mut self, effects: jellyflow::CanvasEffects) {
-        if let (Some(document), Some(jellyflow::ApplyOutcome::Applied(receipt))) =
-            (self.engine.document_key(), effects.apply_outcome)
-        {
-            self.pending_receipts.push((document, receipt));
+        if let Some(document) = self.engine.document_key() {
+            if effects.events.contains(&CanvasEvent::ClipboardCopied)
+                && let Some(repaint) = &self.repaint_target
+            {
+                input::mark_graph_copy(&repaint.ctx, document);
+            }
+            self.pending_receipts.extend(
+                effects
+                    .committed_receipts()
+                    .cloned()
+                    .map(|receipt| (document, receipt)),
+            );
         }
         if effects.redraw {
-            self.wake_focused_canvas();
+            self.queued_redraw = true;
         }
         if effects.capture == jellyflow::PointerCaptureEffect::Release
             || effects
@@ -697,9 +652,6 @@ impl FlowCanvasState {
                 .any(|event| matches!(event, CanvasEvent::FocusRootChanged { .. }))
         {
             self.input.reset_after_gesture_cancel();
-        }
-        if let ViewportSettleAction::Settled(snapshot) = effects.viewport_settle {
-            self.queued_settle = Some((self.engine.document_key(), snapshot));
         }
         self.queue_events(effects.events);
     }

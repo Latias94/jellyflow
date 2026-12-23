@@ -668,10 +668,11 @@ fn remote_sync_advances_drag_stamp_and_cancels_only_when_root_is_gone() {
             InputContext::default(),
         );
         if delete_root {
-            assert!(up.apply_outcome.is_none());
+            assert!(up.last_apply_outcome().cloned().is_none());
         } else {
             applied(
-                up.apply_outcome
+                up.last_apply_outcome()
+                    .cloned()
                     .expect("drag commits after remote geometry revision"),
             );
             assert_eq!(store.node(root).unwrap().pos, point(205., 134.));
@@ -707,7 +708,8 @@ fn an_older_remote_receipt_reconciles_the_latest_document() {
         InputContext::default(),
     );
     applied(
-        up.apply_outcome
+        up.last_apply_outcome()
+            .cloned()
             .expect("drag commits against the latest revision"),
     );
     assert_eq!(store.node(root).unwrap().pos, point(205., 134.));
@@ -840,7 +842,7 @@ fn remote_sync_prunes_deleted_group_resize_followers_and_keeps_the_resize() {
         CanvasInput::PointerUp(end),
         InputContext::default(),
     );
-    applied(effects.apply_outcome.unwrap());
+    applied(effects.last_apply_outcome().cloned().unwrap());
     assert!(store.node(follower).is_none());
     assert_eq!(
         store.node(b).unwrap().sizing.explicit_size(),
@@ -1349,7 +1351,7 @@ fn remote_label_replacement_cancels_click_and_active_drag() {
         let mount = engine.begin_frame(&store, VIEW);
         let mut plan = engine.finish_frame(&store, mount, []);
         let at = plan
-            .edge_labels
+            .edge_labels()
             .iter()
             .find(|label| label.label_index == 1)
             .unwrap()
@@ -1436,7 +1438,8 @@ fn remote_drag_expands_new_hidden_container_and_branch_members_atomically() {
         }
         applied(
             send(&mut engine, &mut store, CanvasInput::PointerUp(end))
-                .apply_outcome
+                .last_apply_outcome()
+                .cloned()
                 .unwrap(),
         );
         for id in [root, added, existing] {
@@ -1512,7 +1515,8 @@ fn remote_group_resize_rebases_members_and_followers_or_releases_on_permission_l
             );
             applied(
                 send(&mut engine, &mut store, CanvasInput::PointerUp(end))
-                    .apply_outcome
+                    .last_apply_outcome()
+                    .cloned()
                     .unwrap(),
             );
             assert_eq!(store.node(child).unwrap().pos, preview.nodes[&child].origin);
@@ -1580,7 +1584,8 @@ fn remote_drag_stays_under_the_pointer_when_the_grid_resnaps() {
     }
     applied(
         send(&mut engine, &mut store, CanvasInput::PointerUp(end))
-            .apply_outcome
+            .last_apply_outcome()
+            .cloned()
             .unwrap(),
     );
     assert_eq!(store.node(root).unwrap().pos, point(240., 160.));
@@ -1709,7 +1714,7 @@ fn remote_receipt_must_identify_the_loading_for_incremental_animation() {
     let stale = receipt.clone().with_instance_id(other.instance_id());
     let rejected = engine.sync_remote_receipt_animated(&store, &stale);
     assert_eq!(
-        rejected.apply_outcome,
+        rejected.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Rejected(CommitError::StaleInstance))
     );
     assert_eq!(engine.presented_pos(id), Some(point(0., 0.)));
@@ -2058,6 +2063,11 @@ fn direct_commands_bypass_text_and_shortcut_routing_but_preserve_receipts() {
             .events
             .contains(&CanvasEvent::ClipboardCopied)
     );
+    let blocked = engine.handle_paste(&mut host, None, false, |_, _| {
+        panic!("external text editing must block native paste")
+    });
+    assert!(!blocked.consumed && blocked.events.is_empty());
+    engine.set_external_text_editing(false);
     let native = engine.handle_paste(&mut host, None, false, |_, _| {
         panic!("shortcut must be emitted")
     });
@@ -2067,45 +2077,77 @@ fn direct_commands_bypass_text_and_shortcut_routing_but_preserve_receipts() {
                 .events
                 .contains(&CanvasEvent::ShortcutRequested(HostShortcut::Paste))
     );
+    engine.set_external_text_editing(true);
     assert_eq!(host.node_count(), 1);
     let paste = applied(
         engine
             .paste_graph_clipboard(&mut host)
-            .apply_outcome
+            .last_apply_outcome()
+            .cloned()
             .unwrap(),
     );
     assert!(!paste.full_resync);
     assert_eq!(paste.document_key(), host.document_key());
     let pasted = paste.delta.added_nodes[0];
     assert_eq!(host.node(pasted).unwrap().pos, point(8., 12.));
-    let duplicate = applied(engine.duplicate_selection(&mut host).apply_outcome.unwrap());
+    let duplicate = applied(
+        engine
+            .duplicate_selection(&mut host)
+            .last_apply_outcome()
+            .cloned()
+            .unwrap(),
+    );
     let copy = duplicate.delta.added_nodes[0];
     assert_eq!(
-        applied(engine.cut_selection(&mut host).apply_outcome.unwrap())
-            .delta
-            .removed_nodes,
+        applied(
+            engine
+                .cut_selection(&mut host)
+                .last_apply_outcome()
+                .cloned()
+                .unwrap()
+        )
+        .delta
+        .removed_nodes,
         [copy]
     );
-    let undo = applied(engine.undo(&mut host).apply_outcome.unwrap());
+    let undo = applied(
+        engine
+            .undo(&mut host)
+            .last_apply_outcome()
+            .cloned()
+            .unwrap(),
+    );
     assert_eq!(undo.delta.added_nodes, [copy]);
     assert!(!undo.full_resync);
     assert_eq!(
-        applied(engine.redo(&mut host).apply_outcome.unwrap())
-            .delta
-            .removed_nodes,
+        applied(
+            engine
+                .redo(&mut host)
+                .last_apply_outcome()
+                .cloned()
+                .unwrap()
+        )
+        .delta
+        .removed_nodes,
         [copy]
     );
     engine.select_node(&host, Some(pasted));
     assert_eq!(
-        applied(engine.delete_selection(&mut host).apply_outcome.unwrap())
-            .delta
-            .removed_nodes,
+        applied(
+            engine
+                .delete_selection(&mut host)
+                .last_apply_outcome()
+                .cloned()
+                .unwrap()
+        )
+        .delta
+        .removed_nodes,
         [pasted]
     );
     assert_eq!(host.node_count(), 1);
     host.0.set_policy(GraphPolicy::read_only());
     assert_eq!(
-        engine.undo(&mut host).apply_outcome,
+        engine.undo(&mut host).last_apply_outcome().cloned(),
         Some(ApplyOutcome::Rejected(CommitError::ReadOnly))
     );
 }
@@ -2125,7 +2167,7 @@ fn direct_history_reports_exhausted_conflicts() {
     );
     let effects = CanvasEngine::default().undo(&mut store);
     assert!(matches!(
-        effects.apply_outcome,
+        effects.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Rejected(_))
     ));
     assert!(
@@ -2158,16 +2200,22 @@ fn host_paste_returns_exact_transition_and_unhandled_uses_graph_placement() {
             edges: vec![],
         }
     });
-    assert_eq!(applied(pasted.apply_outcome.unwrap()), exact.unwrap());
+    assert_eq!(
+        applied(pasted.last_apply_outcome().cloned().unwrap()),
+        exact.unwrap()
+    );
     assert!(engine.view().selection().nodes.contains(&a));
     assert_eq!(engine.presented_pos(a), Some(point(15., 3.)));
     let native = engine.handle_paste(&mut store, Some("unrecognized".into()), false, |_, _| {
         PasteOutcome::Unhandled
     });
     assert!(!native.consumed);
-    assert_eq!(native.apply_outcome, Some(ApplyOutcome::Noop));
+    assert_eq!(
+        native.last_apply_outcome().cloned(),
+        Some(ApplyOutcome::Noop)
+    );
     let fallback = engine.handle_paste(&mut store, None, false, |_, _| PasteOutcome::Unhandled);
-    let receipt = applied(fallback.apply_outcome.unwrap());
+    let receipt = applied(fallback.last_apply_outcome().cloned().unwrap());
     assert!(!receipt.full_resync);
     assert_eq!(
         store.node(receipt.delta.added_nodes[0]).unwrap().pos,

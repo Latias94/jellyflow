@@ -6,12 +6,12 @@ use jellyflow::{
     LogicalKey, ModifiersState, NodeId, PasteOutcome, Selection,
 };
 
-use jellyflow::{CanvasEffects, CanvasEngine, DocumentKey, HostShortcutPolicy};
+use jellyflow::{CanvasEffects, CanvasEngine, HostShortcutPolicy, NativeClipboardState};
 use rustc_hash::FxHashMap;
 
 /// Native clipboard contents at the last successful copy for each loaded document.
 #[derive(Default)]
-struct DocumentClipboards(FxHashMap<DocumentKey, u64>);
+struct DocumentClipboards(jellyflow::ClipboardOwnershipTracker);
 impl Global for DocumentClipboards {}
 
 use super::input::convert_modifiers;
@@ -97,11 +97,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     pub(super) fn notify_commit(
         &self,
-        outcome: Option<&ApplyOutcome>,
+        effects: &CanvasEffects,
         origin: ChangeOrigin,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ApplyOutcome::Applied(receipt)) = outcome {
+        for receipt in effects.committed_receipts() {
             cx.emit(FlowCanvasEvent::DocumentCommitted {
                 document: self.source.read(cx).document_key(),
                 receipt: receipt.clone(),
@@ -125,8 +125,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             let mut effects = canvas
                 .source
                 .update(cx, |target, _| command(engine, target));
-            canvas.notify_commit(effects.apply_outcome.as_ref(), origin, cx);
-            let applied = matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
+            canvas.notify_commit(&effects, origin, cx);
+            let applied = effects.committed_receipts().next().is_some();
             effects.clear_text_selection |= applied;
             let copied = effects
                 .events
@@ -189,9 +189,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     pub(super) fn record_graph_copy(&self, cx: &mut App) {
         let fingerprint = clipboard_fingerprint(cx.read_from_clipboard().as_ref());
         let document = self.source.read(cx).document_key();
-        cx.default_global::<DocumentClipboards>()
-            .0
-            .insert(document, fingerprint);
+        let tracker = &mut cx.default_global::<DocumentClipboards>().0;
+        tracker.observe_native(NativeClipboardState::Fingerprint(fingerprint));
+        tracker.mark_graph_copy(document);
     }
 
     fn emit_shortcut(&self, shortcut: HostShortcut, cx: &mut Context<Self>) -> bool {
@@ -275,17 +275,26 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let clipboard = cx.read_from_clipboard();
         let document = self.sync_document(cx);
         let fingerprint = clipboard_fingerprint(clipboard.as_ref());
-        let copies = &mut cx.default_global::<DocumentClipboards>().0;
-        copies.retain(|_, value| *value == fingerprint);
-        if copies.contains_key(&document) {
-            return self
+        let pane = cx.entity().entity_id().as_u64();
+        let mut scope = jellyflow::PasteGestureScope::default();
+        scope.begin(document, pane);
+        let decision = cx.default_global::<DocumentClipboards>().0.decide_paste(
+            &mut scope,
+            document,
+            pane,
+            NativeClipboardState::Fingerprint(fingerprint),
+        );
+        if decision == jellyflow::ClipboardPasteDecision::TryGraph
+            && self
                 .run_command(
                     Some(window),
                     cx,
                     ChangeOrigin::User,
                     CanvasEngine::paste_graph_clipboard,
                 )
-                .1;
+                .1
+        {
+            return true;
         }
         let text = clipboard
             .as_ref()
@@ -331,7 +340,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                         .push(CanvasEvent::MutationRejected(error.clone()));
                 }
                 effects.redraw = matches!(outcome, ApplyOutcome::Applied(_));
-                effects.apply_outcome = Some(outcome);
+                effects.apply_outcomes.push(outcome);
                 effects
             },
         )
@@ -586,7 +595,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             let outcome = canvas
                 .source
                 .update(cx, |source, _| engine.command(source, changes));
-            canvas.notify_commit(Some(&outcome), ChangeOrigin::Programmatic, cx);
+
             let mut effects = CanvasEffects::default();
             match &outcome {
                 ApplyOutcome::Applied(_) => {
@@ -598,7 +607,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                     .push(CanvasEvent::MutationRejected(error.clone())),
                 _ => {}
             }
-            effects.apply_outcome = Some(outcome.clone());
+            effects.apply_outcomes.push(outcome.clone());
+            canvas.notify_commit(&effects, ChangeOrigin::Programmatic, cx);
             (Ok(outcome), Some(effects))
         })
     }
@@ -637,13 +647,23 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         }
     }
 
-    fn copy_owned_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn copy_owned_text_to_clipboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // An active native selection owns Copy even if its projection is empty.
         let text = self.text_selection_host.selected_text(window, cx);
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            cx.default_global::<DocumentClipboards>().0.clear();
+            cx.default_global::<DocumentClipboards>()
+                .0
+                .native_changed(NativeClipboardState::Unknown);
         }
+    }
+
+    fn copy_owned_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy_owned_text_to_clipboard(window, cx);
         cx.stop_propagation();
     }
 
@@ -713,6 +733,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             .with_composing(prefer_character_input);
         let mut context = jellyflow::InputContext::default();
         context.has_keyboard_focus = self.focus_handle.is_focused(window);
+        let mut decision = jellyflow::KeyBindingOverride::Inherit;
         if pressed {
             if !context.has_keyboard_focus
                 || sample.composing
@@ -724,16 +745,29 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 return;
             }
             context.has_text_selection = self.has_text_selection(window, cx);
-            match self.profile().bindings.resolve(sample) {
-                Some(KeyBinding::Shortcut(HostShortcut::Copy)) if context.has_text_selection => {
-                    self.copy_owned_text(window, cx);
+            decision = self
+                .key_resolver
+                .as_ref()
+                .map_or(jellyflow::KeyBindingOverride::Inherit, |resolver| {
+                    resolver(sample)
+                });
+            let binding =
+                self.keymap_overrides()
+                    .resolve_with(self.profile().bindings, sample, decision);
+            match jellyflow::resolve_clipboard_shortcut(
+                binding,
+                context.has_text_selection,
+                self.is_text_editing(),
+                self.tool_mode(),
+            ) {
+                // A read-only text range owns Copy/Cut and must never turn Cut into card deletion.
+                jellyflow::ClipboardShortcutAction::NativeTextSelection => {
+                    if binding == Some(KeyBinding::Shortcut(HostShortcut::Copy)) {
+                        self.copy_owned_text(window, cx);
+                    }
                     return;
                 }
-                // A read-only text range must never turn Cut into a card deletion.
-                Some(KeyBinding::Shortcut(HostShortcut::Cut)) if context.has_text_selection => {
-                    return;
-                }
-                Some(KeyBinding::Shortcut(HostShortcut::Paste)) => {
+                jellyflow::ClipboardShortcutAction::CanvasPaste => {
                     if self.paste_native(window, cx) {
                         cx.stop_propagation();
                     }
@@ -742,7 +776,16 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 _ => {}
             }
         }
-        if self.forward(CanvasInput::Key(sample), context, window, cx) {
+        let consumed = self.mutate_engine(Some(window), cx, |canvas, engine, cx| {
+            let effects = canvas.source.update(cx, |source, _| {
+                engine.dispatch_with_key_resolver(source, CanvasInput::Key(sample), context, |_| {
+                    decision
+                })
+            });
+            canvas.notify_commit(&effects, ChangeOrigin::User, cx);
+            (effects.consumed, Some(effects))
+        });
+        if consumed {
             cx.stop_propagation();
         }
         if logical == LogicalKey::Space
@@ -784,8 +827,8 @@ pub fn key_sample_from_keystroke(keystroke: &Keystroke) -> Option<KeySample> {
         "left" => Key::ArrowLeft,
         "right" => Key::ArrowRight,
         "space" => Key::Space,
-        "plus" => Key::Plus,
-        "minus" => Key::Minus,
+        "plus" | "+" | "=" => Key::Plus,
+        "minus" | "-" => Key::Minus,
         "0" => Key::Zero,
         other => {
             let mut chars = other.chars();

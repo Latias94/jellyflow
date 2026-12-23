@@ -604,6 +604,12 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
                 }
             }
             UndoOp::Connect { added, removed } => {
+                if undo && !self.graph.edges.contains_key(&added.id) {
+                    return removed.is_empty().then_some(());
+                }
+                if !undo && !self.removed_edges_unchanged(removed) {
+                    return None;
+                }
                 let added = std::slice::from_ref(added);
                 self.remove(&[], &[], desired(undo, added, removed))?;
                 self.insert(&[], &[], desired(undo, removed, added))?;
@@ -624,6 +630,9 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
                     return removed.is_empty().then_some(());
                 }
                 if !undo {
+                    if !self.removed_edges_unchanged(removed) {
+                        return None;
+                    }
                     self.remove(&[], &[], removed)?;
                 }
                 self.reconnect(
@@ -644,6 +653,24 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
             }
         }
         Some(())
+    }
+
+    fn removed_edges_unchanged(&self, removed: &[Edge<E>]) -> bool {
+        removed.iter().all(|expected| {
+            self.graph.edges.get(&expected.id).is_none_or(|live| {
+                (
+                    live.source,
+                    live.source_anchor,
+                    live.target,
+                    live.target_anchor,
+                ) == (
+                    expected.source,
+                    expected.source_anchor,
+                    expected.target,
+                    expected.target_anchor,
+                )
+            })
+        })
     }
 
     fn set_branch(&mut self, node: NodeId, parent: Option<NodeId>, order: i64, side: BranchSide) {

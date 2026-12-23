@@ -52,9 +52,9 @@ fn root_bounds(svg: &str) -> CanvasRect {
 
 fn edge_element(svg: &str, edge: EdgeId) -> &str {
     let (_, tail) = svg
-        .split_once(&format!("<path data-edge=\"{edge}\""))
+        .split_once(&format!("<g id=\"jf-edge-{edge}-ink\""))
         .unwrap();
-    tail.split_once("/>").unwrap().0
+    tail.split_once("</g>").unwrap().0
 }
 
 fn pill_rects(svg: &str) -> Vec<CanvasRect> {
@@ -343,7 +343,7 @@ fn gradient_stroke_dash_and_markers_use_the_resolved_route() {
     let callbacks = SvgExportCallbacks::new().with_edge_style(&style);
     let svg = export_svg_with(&store, &view, &SvgExportOptions::new(), &callbacks);
     let element = edge_element(&svg, edge);
-    assert_eq!(attribute(element, "d"), "M100 130L500 130");
+    assert_eq!(attribute(element, "d"), "M107.2 130L493.2 130");
     assert_eq!(
         attribute(element, "stroke"),
         format!("url(#jf-edge-{edge}-gradient)")
@@ -351,23 +351,19 @@ fn gradient_stroke_dash_and_markers_use_the_resolved_route() {
     assert_eq!(attribute(element, "stroke-width"), "4");
     assert_eq!(attribute(element, "opacity"), "0.4");
     assert_eq!(attribute(element, "stroke-dasharray"), "8 4 2");
-    assert_eq!(attribute(element, "stroke-dashoffset"), "3.25");
+    assert_eq!(attribute(element, "stroke-dashoffset"), "10.45");
     assert!(
         svg.contains(
             "gradientUnits=\"userSpaceOnUse\" x1=\"100\" y1=\"130\" x2=\"500\" y2=\"130\""
         )
     );
     assert!(svg.contains("stop-color=\"#f97316\"") && svg.contains("stop-color=\"#06b6d4\""));
-    assert_eq!(
-        attribute(element, "marker-start"),
-        format!("url(#jf-edge-{edge}-start-circle-open)")
-    );
-    assert_eq!(
-        attribute(element, "marker-end"),
-        format!("url(#jf-edge-{edge}-end-arrow-closed)")
-    );
-    assert!(svg.contains("<g stroke=\"#f97316\" fill=\"none\">"));
-    assert!(svg.contains("<g stroke=\"#06b6d4\" fill=\"#06b6d4\">"));
+    assert!(svg.contains("data-marker-start=\"circle-open\" stroke=\"#f97316\" fill=\"none\""));
+    assert!(svg.contains("data-marker-end=\"arrow-closed\" stroke=\"none\" fill=\"#06b6d4\""));
+    assert!(svg.contains("<circle cx=\"103.8\" cy=\"130\""));
+    assert!(svg.contains("M500 130L490.5 134.5L490.5 125.5Z"));
+    assert!(svg.contains(&format!("mask=\"url(#jf-edge-{edge}-open)\"")));
+    assert!(!svg.contains("markerUnits=\"strokeWidth\""));
     assert_eq!(
         svg,
         export_svg_with(&store, &view, &SvgExportOptions::new(), &callbacks)
@@ -386,13 +382,12 @@ fn crow_foot_markers_export_open_tines_at_both_ends_and_in_styled_colors() {
     let options = SvgExportOptions::new();
     let svg = export_svg(&store, &view, &options);
     let path = edge_element(&svg, edge);
-    assert_eq!(attribute(path, "marker-start"), "url(#jf-crow-foot)");
-    assert_eq!(attribute(path, "marker-end"), "url(#jf-crow-foot)");
-    let (_, definition) = svg.split_once("<marker id=\"jf-crow-foot\"").unwrap();
-    let definition = definition.split_once("</marker>").unwrap().0;
-    assert!(definition.contains("orient=\"auto-start-reverse\""));
-    assert!(definition.contains("fill=\"none\"><path d=\"M0 -4L-8 0L0 4M-8 0H0\"/>"));
-
+    assert_eq!(attribute(path, "data-marker-start"), "crow-foot");
+    assert_eq!(attribute(path, "d"), "M110.75 130L489.25 130");
+    for y in [126, 130, 134] {
+        assert!(svg.contains(&format!("M110 130L102 {y}")));
+        assert!(svg.contains(&format!("M490 130L498 {y}")));
+    }
     let style = |_: &EdgePaintItem| SvgEdgeStyle::new().with_gradient("navy", "teal");
     let svg = export_svg_with(
         &store,
@@ -400,21 +395,10 @@ fn crow_foot_markers_export_open_tines_at_both_ends_and_in_styled_colors() {
         &options,
         &SvgExportCallbacks::new().with_edge_style(&style),
     );
-    let path = edge_element(&svg, edge);
     for (end, color) in [("start", "navy"), ("end", "teal")] {
-        let id = format!("jf-edge-{edge}-{end}-crow-foot");
-        assert_eq!(
-            attribute(path, &format!("marker-{end}")),
-            format!("url(#{id})")
-        );
-        let (_, definition) = svg.split_once(&format!("<marker id=\"{id}\"")).unwrap();
-        assert!(
-            definition
-                .split_once("</marker>")
-                .unwrap()
-                .0
-                .contains(&format!("stroke=\"{color}\" fill=\"none\""))
-        );
+        assert!(svg.contains(&format!(
+            "data-marker-{end}=\"crow-foot\" stroke=\"{color}\" fill=\"none\""
+        )));
     }
 }
 
@@ -699,4 +683,80 @@ fn summary_brackets_and_selected_fork_segments_respect_scope_and_folds() {
     let svg = export_svg(&store, &view, &all);
     assert!(!svg.contains("data-summary=") && !svg.contains("data-trunk="));
     assert!(!svg.contains("data-structural="));
+}
+
+#[test]
+fn canonical_marker_geometry_is_camera_independent_for_every_kind() {
+    use EdgeMarkerKind::*;
+    let (mut store, mut view, _, edge) = fixture();
+    for (kind, name) in [
+        (Arrow, "arrow"),
+        (ArrowClosed, "arrow-closed"),
+        (Circle, "circle"),
+        (CircleOpen, "circle-open"),
+        (Diamond, "diamond"),
+        (DiamondOpen, "diamond-open"),
+        (CrowFoot, "crow-foot"),
+        (Bar, "bar"),
+    ] {
+        let mut graph = store.graph().clone();
+        let row = graph.edges.get_mut(&edge).unwrap();
+        row.source_marker = kind;
+        row.target_marker = kind;
+        store.replace_graph(graph).unwrap();
+        view.sync_graph(&store);
+        let options = SvgExportOptions::new().with_background(Some("ivory".into()));
+        let style = |_: &EdgePaintItem| {
+            SvgEdgeStyle::new()
+                .with_stroke_width(12.)
+                .with_dash_pattern([4., 2.])
+        };
+        let callbacks = SvgExportCallbacks::new().with_edge_style(&style);
+        view.set_viewport(ViewportTransform::default());
+        let svg = export_svg_with(&store, &view, &options, &callbacks);
+        view.set_viewport(ViewportTransform::new(point(-77., 190.), 4.).unwrap());
+        assert_eq!(svg, export_svg_with(&store, &view, &options, &callbacks));
+        let i = resolve_edge_stroke_interval_with_cap(
+            400.,
+            0.,
+            0.,
+            1.,
+            1.,
+            kind,
+            kind,
+            12.,
+            12.,
+            StrokeCap::Round,
+            0.,
+        )
+        .unwrap();
+        let element = edge_element(&svg, edge);
+        assert_eq!(
+            attribute(element, "d"),
+            format!(
+                "M{} 130L{} 130",
+                100. + i.shaft.start as f32,
+                100. + i.shaft.end as f32
+            )
+        );
+        assert_eq!(
+            attribute(element, "stroke-dashoffset")
+                .parse::<f32>()
+                .unwrap(),
+            i.shaft.start as f32
+        );
+        for side in ["start", "end"] {
+            let (_, tail) = svg
+                .split_once(&format!("data-marker-{side}=\"{name}\""))
+                .unwrap();
+            assert_eq!(
+                attribute(tail, "stroke-width").parse::<f32>().unwrap(),
+                resolve_marker_stroke_width(kind, i.source_metrics, 12.)
+            );
+            assert_eq!(
+                attribute(tail, "fill") == "ivory",
+                matches!(kind, CircleOpen | DiamondOpen)
+            );
+        }
+    }
 }

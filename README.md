@@ -8,20 +8,20 @@
 [![MSRV](https://img.shields.io/badge/rustc-1.95+-orange.svg?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial graph canvases, visual research workspaces, mindmaps, comparison matrices, swimlane timelines and node-graph editors**. One headless document model powers completely different visual paradigms—from extraction trees and knowledge graphs to compound DAGs, 2D synthesis matrices & quadrants, automatic swimlane timelines and typed-port shader editors—rendered natively with official GPUI `0.3`, `gpui-kit 1.0`, `egui 0.38` (desktop & WebAssembly), or your own UI.
+Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial graph canvases, visual research workspaces, mindmaps, comparison matrices, swimlane timelines and node-graph editors**. One headless document model powers completely different visual paradigms—from extraction trees and knowledge graphs to compound DAGs, 2D synthesis matrices & quadrants, automatic swimlane timelines and typed-port shader editors—rendered natively with official GPUI `0.3`, `gpui-kit 1.1`, `egui 0.38` (desktop & WebAssembly), or your own UI.
 
 [**Overview & Benchmarks**](https://frankorz.com/jellyflow/#benchmarks) · [**Live WASM Demo**](https://frankorz.com/jellyflow/demo/#research) ([Research](https://frankorz.com/jellyflow/demo/#research) · [Mindmap](https://frankorz.com/jellyflow/demo/#mindmap) · [Study](https://frankorz.com/jellyflow/demo/#study) · [Shader](https://frankorz.com/jellyflow/demo/#shader) · [5K Stress](https://frankorz.com/jellyflow/demo/#stress)) · [**Architecture**](ARCHITECTURE.md) · [**Best Practices**](docs/best-practices.md) · [**Changelog**](CHANGELOG.md)
 
 ![Jellyflow Multi-Paradigm Spatial Canvas Engine — Extraction Tree, Bidirectional Knowledge Graph, Academic Genealogy Timeline, and PBR Shader Graph](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/jellyflow-hero.png)
 
-## What's new in v0.17.0
+## What's new in v0.18.0
 
-- **Split editors** can share a document and graph clipboard while keeping selection, focus, folds and layout local to each pane. Delayed solves carry the document and view revisions they used.
-- **Controlled stores** can commit mindmap drops, cuts and pastes atomically, publish exact receipts and report skipped undo conflicts. Menus and toolbars can call editing commands directly.
-- **Narrow panes** can frame a branch, anchor a search result inside the safe area or follow a clickable offscreen indicator. Camera motion and resize settlement have separate signals.
-- **Multilingual canvases** can localize AccessKit labels, wrap CJK cards at a bounded width and export SVG with native font metrics. GPUI resumes animation when a hidden window returns.
+- **Zero-allocation frame loop & orthogonal wake demand**: Reuse caller-owned `MountPlan`, `FramePlan`, and `StrokeWalkScratch` buffers via `begin_frame_into` / `finish_frame_measurements_into` / `finish_frame_into` (gated at 0 steady-state allocations across 26 workloads), drive repaints and settle timers from orthogonal `engine.wake_demand() -> CanvasWake`, advance animations read-only via `engine.tick(&source, dt)`, and fold turns with `CanvasEffects::merge` / `take_pending_effects()`.
+- **Shared render primitives & SWR raster caching**: `jellyflow::{paint, stroke, routing, grid}` lift edge ink (`resolve_edge_ink`), stroke preparation (`prepare_edge_stroke_into`), cusp-safe cubics, exact two-curve crossing cuts, canonical markers, ribbons (with variable-width ink & `PointerSample::pressure`), 2-phase `EdgeLabelPass`, overlays, and generic style configs into core, paired with zoom-frozen `SwrRasterCache` / `RasterSlot` / GPUI `CachedRasterSlot` (`is_raster_frozen()`).
+- **Read-only projected views & atomic apply helpers**: `LayoutCoordinatePolicy::ProjectedView` (`CanvasProfile::projected_mindmap()` / `projected_outline()`) isolates projected trees and outlines with pane-local scope-layered container rects and hulls inside `CanvasView`, backed by `StampedLayoutResult::try_apply_view_patch`, `apply_stamped_layout_to_engine`, and `apply_mindmap_plan_to_engine`.
+- **Tactile handle craft & customizable keymaps**: `ResizeHandleStyle::CornersWithEdgeHit` (default) decouples corner resize dots and invisible `±4 px` edge bands from progressive cardinal connect handles (`ConnectTriggerMode::ClickEmitOrDrag`, universal occluder/minimap/LOD/small-card culling), while engine-owned `KeymapOverrides` (`KeyChord::secondary`), `WireDropPlan`, `CustomDropRegion`, and adapter `with_key_resolver` unify host ergonomics across `gpui 0.3`, `gpui-kit 1.1`, and `egui 0.38`.
 
-[Host recipes](docs/best-practices.md#v017-host-recipes) · [Migration notes](CHANGELOG.md#0170---2026-12-23) · [Architecture decisions](docs/adr/0008-v017-production-host-seams.md)
+[Host recipes](docs/best-practices.md#v018-host-recipes) · [Migration notes](CHANGELOG.md#0180---2026-12-23) · [Architecture decisions](docs/adr/0009-v018-zero-alloc-render-primitives-and-tactile-craft.md)
 
 ### [v0.16.0 release benchmarks](docs/adr/0007-v016-motion-perf-readability-remote-sync.md#measured-benchmark-impact)
 
@@ -132,11 +132,11 @@ Pan, zoom, and drag across eight clusters of cards. On a 5,000-node grid with 9,
 
 ## Architecture at a Glance
 
-`Graph<N, E, P>` owns persistent topology and payloads. `GraphStore` commits atomic delta transactions and tracks undo/redo history; hosts with their own domain store can implement `GraphSource` and `GraphCommandTarget` (with `delegate_graph_source!` / `delegate_graph_command_target!` macros to eliminate forwarding boilerplate, or `ReadOnly<S>` for read-only views). Each viewport maintains its own `CanvasView` for measurements, spatial indexes, routed paths, selection, hover, folding, focus, and LOD overrides.
+`Graph<N, E, P>` owns persistent topology and payloads. `GraphStore` commits atomic delta transactions and tracks undo/redo history; hosts with their own domain store can implement `GraphSource` and `GraphCommandTarget` (with `delegate_graph_source!` / `delegate_graph_command_target!` macros to eliminate forwarding boilerplate, or `ReadOnly<S>` for read-only views). Each viewport maintains its own `CanvasView` for measurements, spatial indexes, routed paths, scope-layered projected overrides, selection, hover, folding, focus, and LOD state.
 
-1. **`CanvasEngine::begin_frame`** returns a frame-tokenized `MountPlan` for the visible nodes.
-2. **Host native layout** lays out widgets and reports `NodeMeasurement` (sizes and measured ports). Only resting `NodeLod::Full` passes update canonical sizes.
-3. **`CanvasEngine::finish_frame`** produces the `FramePlan` (resolving only visible/active edge routes on demand) including its `HitPlan` from updated geometry; adapters publish measured edge-label, adornment, and host-part hit rects atomically via `FrameHits` (with optional `push_label_with_min_hit` expansion).
+1. **`CanvasEngine::begin_frame_into`** populates a reused, frame-tokenized `MountPlan` for the visible nodes (with `begin_frame` as an allocating convenience wrapper).
+2. **Host native layout** lays out widgets and reports `NodeMeasurement` (or zero-copy `NodeMeasurementRef`) sizes and measured ports. Only resting `NodeLod::Full` passes update canonical sizes.
+3. **`CanvasEngine::finish_frame_measurements_into` / `finish_frame_into`** builds a reused `FramePlan` and synchronized `HitPlan` with 0 steady-state allocations; adapters lay out labels with `jellyflow::paint::EdgeLabelPass`, publish hits atomically via `publish_frame_hits_reusing`, render strokes/overlays through shared `jellyflow::{paint, stroke, routing, grid}` primitives, and drive repaints/timers from orthogonal `engine.wake_demand() -> CanvasWake`.
 
 [Architecture overview](ARCHITECTURE.md) · [Architecture Decision Records](docs/adr/) · [**Integration & Best-Practices Guide**](docs/best-practices.md) (complete crate map, library-vs-host boundary, 8-paradigm recipes, `egui` & GPUI wiring, and anti-patterns)
 
@@ -150,14 +150,14 @@ The three headless crates enforce `#![forbid(unsafe_code)]`, carry zero UI depen
 | [`jellyflow-layout`](crates/jellyflow-layout) | `LayoutAlgorithm::Tree`, `Radial`, `Timeline` (`TimelineGeometry`), `Matrix` & 2×2 Quadrant (`MatrixGeometry`), `Shoal 0.13.1` compound DAG, `to_derived_edge_routes`, `to_view_positions`, container fit & routing | `shoal` by default. Optional `dagre` and `force`. |
 | [`jellyflow-mindmap`](crates/jellyflow-mindmap) | Forest editing, `WrapSelection`, `LocalSlackFirst` reflow, ghost slots, fold compaction, `RevealReturnStack`, `BranchSummary` & `MindmapTheme` | No default features. Optional `shoal`. |
 | [`jellyflow-gpui`](crates/jellyflow-gpui) | Official `gpui 0.3` adapter with `CanvasPaintLayer`, `AttachToEdge`, peek reveal, `with_min_hit_size` & custom `TextSelectionHost` | No default features. |
-| [`jellyflow-gpui-kit`](crates/jellyflow-gpui-kit) | `gpui-kit 1.0` adapter (mirrored canonically from `jellyflow-gpui/src/shared/`) with `SelectableText` and theme integration | `gpui-pre` by default (official `gpui 0.3`). Opt-in `gpui-fast` (`0.1.23`). |
+| [`jellyflow-gpui-kit`](crates/jellyflow-gpui-kit) | `gpui-kit 1.1` adapter (mirrored canonically from `jellyflow-gpui/src/shared/`) with `SelectableText` and theme integration | `gpui-pre` by default (official `gpui 0.3`). Opt-in `gpui-fast` (`0.1.24`). |
 | [`jellyflow-egui`](crates/jellyflow-egui) | `egui 0.38` adapter for native desktop & WASM with full `CanvasPaintLayer`, `AttachToEdge`, peek reveal, `with_comfortable_hit_targets` & AccessKit parity | No default features. |
 
 | Example | Host | Entry point |
 | --- | --- | --- |
 | [`gpui-minimal`](examples/gpui-minimal) | Official GPUI `0.3` | Minimal desktop canvas |
-| [`study-canvas`](examples/study-canvas) | `gpui-kit 1.0` • `gpui-pre` or `gpui-fast` | Spatial clusters + Types 1–5 research workspaces + 6 mindmap themes |
-| [`shader-graph`](examples/shader-graph) | `gpui-kit 1.0` • `gpui-pre` or `gpui-fast` | Typed-port material editor, live PBR preview & WGSL generation |
+| [`study-canvas`](examples/study-canvas) | `gpui-kit 1.1` • `gpui-pre` or `gpui-fast` | Spatial clusters + Types 1–5 research workspaces + 6 mindmap themes |
+| [`shader-graph`](examples/shader-graph) | `gpui-kit 1.1` • `gpui-pre` or `gpui-fast` | Typed-port material editor, live PBR preview & WGSL generation |
 | [`egui-studio`](examples/egui-studio) | `egui 0.38` • native binary or web `cdylib` | Research (5 archetypes), mindmap, study, shader & 5K stress scenes |
 
 ## Quickstarts

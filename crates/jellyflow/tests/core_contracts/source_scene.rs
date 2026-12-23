@@ -222,7 +222,7 @@ fn chrome_clears_only_its_own_overlapping_handles_and_clamps_to_safe_area() {
     frame.hovered_node_rect = Some((node, rect));
     let size = ViewSize::new(rect.size.width, 20.);
     let top = *frame
-        .connect_handles
+        .connect_handles()
         .iter()
         .find(|h| h.side == HandlePosition::Top)
         .unwrap();
@@ -243,10 +243,11 @@ fn chrome_clears_only_its_own_overlapping_handles_and_clamps_to_safe_area() {
         .unwrap()
         .2;
     assert_eq!(narrow.origin.y + 20., rect.origin.y - 4.);
-    frame
-        .connect_handles
-        .iter_mut()
-        .for_each(|handle| handle.node = child);
+    engine.select_node(&graph, Some(child));
+    let mount = engine.begin_frame(&graph, SIZE);
+    let mut frame = engine.finish_frame(&graph, mount, []);
+    frame.hovered_node_rect = Some((node, rect));
+    frame.selection_screen_bounds = Some(rect);
     assert_eq!(
         frame
             .place_node_hover_chrome(SAFE, size, 6.)

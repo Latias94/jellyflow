@@ -1,7 +1,303 @@
-use super::geometry::rect_at;
+use super::geometry::{MEASURE_GEOMETRY_EPSILON, rect_at, sizes_close};
 use super::{CanvasPoint, CanvasView, FxHashMap, FxHashSet, NodeId};
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct ProjectedScope {
+    pub(super) container_rects: FxHashMap<NodeId, crate::CanvasRect>,
+    pub(super) derived_routes: FxHashMap<crate::EdgeId, super::StampedDerivedRoute>,
+}
+
 impl CanvasView {
+    pub fn view_container_rect_overrides(&self) -> &FxHashMap<NodeId, crate::CanvasRect> {
+        &self.container_rect_overrides
+    }
+    pub(crate) fn projected_scope_container_ids(
+        &self,
+        scope_root: NodeId,
+    ) -> impl Iterator<Item = NodeId> + '_ {
+        self.projected_scopes
+            .get(&scope_root)
+            .into_iter()
+            .flat_map(|scope| scope.container_rects.keys().copied())
+    }
+    pub(crate) fn set_projected_view_active(
+        &mut self,
+        active: bool,
+    ) -> (Vec<(NodeId, CanvasPoint, CanvasPoint)>, bool) {
+        if self.projected_view_active == active {
+            return (Vec::new(), false);
+        }
+        self.projected_view_active = active;
+        let mut extras_changed = false;
+        // Suspend scope-owned routes before reverting container rects so endpoint changes
+        // caused by disabling projected frames do not prune suspended scope entries.
+        if !active {
+            extras_changed |= self.recompute_effective_derived_routes();
+        }
+        let changes = self.recompute_effective_container_rects();
+        if active {
+            extras_changed |= self.recompute_effective_derived_routes();
+            extras_changed |= self.recompute_projected_hulls_from_scopes();
+        }
+        extras_changed |= self.refresh_projected_hull_visibility();
+        (changes, extras_changed)
+    }
+    pub(super) fn projected_scope_node_rect(&self, id: NodeId) -> Option<crate::CanvasRect> {
+        let node = self.nodes.get(&id)?;
+        if node.is_container {
+            let mut expanded = self.manual_container_rect_overrides.get(&id).copied();
+            for scope in self.projected_scopes.values() {
+                if let Some(&rect) = scope.container_rects.get(&id)
+                    && rect.is_positive_finite()
+                {
+                    expanded = Some(rect);
+                }
+            }
+            if let Some(expanded) = expanded {
+                return Some(if self.collapsed_containers.contains(&id) {
+                    self.folded_rect(id, expanded)
+                } else {
+                    expanded
+                });
+            }
+        }
+        Some(node.rect)
+    }
+    pub fn set_view_container_rect_overrides(
+        &mut self,
+        rects: impl IntoIterator<Item = (NodeId, crate::CanvasRect)>,
+    ) -> bool {
+        let next: FxHashMap<_, _> = rects
+            .into_iter()
+            .filter(|(id, r)| {
+                self.nodes.get(id).is_some_and(|n| n.is_container) && r.is_positive_finite()
+            })
+            .collect();
+        let had_projected_rects = self
+            .projected_scopes
+            .values()
+            .any(|scope| !scope.container_rects.is_empty());
+        if self.manual_container_rect_overrides == next && !had_projected_rects {
+            return false;
+        }
+        for scope in self.projected_scopes.values_mut() {
+            scope.container_rects.clear();
+        }
+        self.projected_scopes
+            .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
+        self.manual_container_rect_overrides = next;
+        let rects_changed = !self.recompute_effective_container_rects().is_empty();
+        let hulls_changed = self.set_projected_hulls(FxHashMap::default());
+        rects_changed || hulls_changed
+    }
+    pub(super) fn recompute_effective_container_rects(
+        &mut self,
+    ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
+        let mut next = self.manual_container_rect_overrides.clone();
+        if self.projected_view_active {
+            for scope in self.projected_scopes.values() {
+                for (&id, &rect) in &scope.container_rects {
+                    if (!self.synced_indexes || self.nodes.get(&id).is_some_and(|n| n.is_container))
+                        && rect.is_positive_finite()
+                    {
+                        next.insert(id, rect);
+                    }
+                }
+            }
+        }
+        if self.container_rect_overrides == next {
+            return Vec::new();
+        }
+        let ids: FxHashSet<_> = self
+            .container_rect_overrides
+            .keys()
+            .chain(next.keys())
+            .copied()
+            .collect();
+        self.container_rect_overrides = next;
+        self.refresh_resting(ids)
+    }
+    pub(super) fn recompute_projected_hulls_from_scopes(&mut self) -> bool {
+        let mut frames = FxHashMap::default();
+        for scope in self.projected_scopes.values() {
+            frames.extend(scope.container_rects.iter().map(|(&id, &rect)| (id, rect)));
+        }
+        let mut next = FxHashMap::default();
+        for (&id, &rect) in &frames {
+            if !self.nodes.get(&id).is_some_and(|n| n.is_container) {
+                continue;
+            }
+            let member_rect = |child: NodeId, node: &super::InternalNode| {
+                if let Some(&projected) = frames.get(&child)
+                    && node.is_container
+                    && projected.is_positive_finite()
+                {
+                    if self.collapsed_containers.contains(&child) {
+                        self.folded_rect(child, projected)
+                    } else {
+                        projected
+                    }
+                } else {
+                    node.rect
+                }
+            };
+            let children = self.container_children(id);
+            let padding = if !children.is_empty() {
+                children
+                    .iter()
+                    .filter_map(|&child| {
+                        let node = self.nodes.get(&child)?;
+                        node.effectively_visible.then(|| member_rect(child, node))
+                    })
+                    .map(|member| {
+                        (member.left() - rect.left())
+                            .min(member.top() - rect.top())
+                            .min(rect.right() - member.right())
+                            .min(rect.bottom() - member.bottom())
+                    })
+                    .reduce(f32::min)
+            } else {
+                self.nodes
+                    .iter()
+                    .filter(|(_, n)| n.container == Some(id) && n.effectively_visible)
+                    .map(|(&child, n)| {
+                        let member = member_rect(child, n);
+                        (member.left() - rect.left())
+                            .min(member.top() - rect.top())
+                            .min(rect.right() - member.right())
+                            .min(rect.bottom() - member.bottom())
+                    })
+                    .reduce(f32::min)
+            }
+            .unwrap_or_default()
+            .max(0.0);
+            next.insert(id, crate::HullOptions::new(padding, padding));
+        }
+        self.set_projected_hulls(next)
+    }
+    pub(crate) fn apply_projected_scope_extras<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        scope_root: NodeId,
+        container_rects: impl IntoIterator<Item = (NodeId, crate::CanvasRect)>,
+        derived_routes: impl IntoIterator<Item = crate::DerivedEdgeRoute>,
+        replace_scope: bool,
+    ) -> (Vec<(NodeId, CanvasPoint, CanvasPoint)>, bool) {
+        if replace_scope {
+            self.projected_scopes.remove(&scope_root);
+        }
+        let new_rects: FxHashMap<_, _> = container_rects
+            .into_iter()
+            .filter(|(id, rect)| {
+                self.nodes.get(id).is_some_and(|n| n.is_container) && rect.is_positive_finite()
+            })
+            .collect();
+        if self.nodes.contains_key(&scope_root) && !new_rects.is_empty() {
+            self.projected_scopes
+                .entry(scope_root)
+                .or_default()
+                .container_rects
+                .extend(new_rects);
+        }
+        // Apply container rect changes BEFORE stamping derived routes so routes incident to
+        // projected containers are stamped against their updated resting bounds.
+        let rect_changes = self.recompute_effective_container_rects();
+        if self.nodes.contains_key(&scope_root) {
+            let stamped_routes: Vec<_> = derived_routes
+                .into_iter()
+                .filter_map(|route| self.stamp_derived_route(source, route, Some(scope_root)))
+                .collect();
+            if !stamped_routes.is_empty() {
+                let layer = self.projected_scopes.entry(scope_root).or_default();
+                for (edge, route) in stamped_routes {
+                    layer.derived_routes.insert(edge, route);
+                }
+            }
+        }
+        self.projected_scopes
+            .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
+        let mut extras_changed = self.recompute_projected_hulls_from_scopes();
+        extras_changed |= self.recompute_effective_derived_routes();
+        (rect_changes, extras_changed)
+    }
+    pub fn auto_fit_projected_containers<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        padding: f32,
+    ) -> bool {
+        self.fit_projected_with_header(source, padding, None)
+    }
+    pub(crate) fn fit_projected_with_header<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        padding: f32,
+        header: Option<f32>,
+    ) -> bool {
+        if !padding.is_finite() || padding < 0. {
+            return false;
+        }
+        self.sync_graph(source);
+        let mut result = FxHashMap::default();
+        let mut pending: Vec<_> = self
+            .container_children
+            .keys()
+            .copied()
+            .filter(|id| self.is_node_effectively_visible(*id) && !self.is_container_collapsed(*id))
+            .collect();
+        // Resolve nested frames bottom-up. Stop if malformed membership contains a cycle.
+        while !pending.is_empty() {
+            let old = pending.len();
+            let waiting: FxHashSet<_> = pending.iter().copied().collect();
+            pending.retain(|id| {
+                let children = &self.container_children[id];
+                if children.iter().any(|c| waiting.contains(c)) {
+                    return true;
+                }
+                let bounds = children
+                    .iter()
+                    .filter(|c| self.is_node_effectively_visible(**c))
+                    .filter_map(|c| {
+                        result
+                            .get(c)
+                            .copied()
+                            .or_else(|| self.node_rect(source, *c))
+                    })
+                    .reduce(|a, b| a.union(b).unwrap_or(a));
+                if let Some(rect) = bounds.and_then(|b| {
+                    crate::fit_container_rect(
+                        None,
+                        b,
+                        [
+                            padding,
+                            header
+                                .filter(|h| h.is_finite())
+                                .unwrap_or_default()
+                                .max(padding),
+                            padding,
+                            padding,
+                        ],
+                    )
+                }) {
+                    result.insert(*id, rect);
+                }
+                false
+            });
+            if pending.len() == old {
+                break;
+            }
+        }
+        // Folded frames and hidden descendants have no expanded content to fit this pass.
+        result.extend(
+            self.container_rect_overrides
+                .iter()
+                .filter_map(|(&id, &rect)| {
+                    (self.is_container_collapsed(id) || !self.is_node_effectively_visible(id))
+                        .then_some((id, rect))
+                }),
+        );
+        self.set_view_container_rect_overrides(result)
+    }
+
     #[must_use]
     pub fn doc_pos(&self, id: NodeId) -> Option<CanvasPoint> {
         self.nodes.get(&id).map(|node| node.doc_pos)
@@ -67,6 +363,20 @@ impl CanvasView {
     }
 
     pub(super) fn resting_override(&self, id: NodeId) -> Option<CanvasPoint> {
+        self.resting_override_at(id, self.nodes.get(&id)?.origin)
+    }
+
+    pub(super) fn resting_override_at(
+        &self,
+        id: NodeId,
+        origin: (f32, f32),
+    ) -> Option<CanvasPoint> {
+        if let Some(rect) = self.container_rect_overrides.get(&id) {
+            return Some(CanvasPoint::new(
+                rect.origin.x + rect.size.width * origin.0,
+                rect.origin.y + rect.size.height * origin.1,
+            ));
+        }
         // Overlapping roots retain the previous greatest-root precedence.
         self.resting_roots
             .get(&id)?
@@ -91,9 +401,18 @@ impl CanvasView {
     pub(crate) fn replace_resting(
         &mut self,
         root: Option<NodeId>,
-        mut map: FxHashMap<NodeId, CanvasPoint>,
+        map: FxHashMap<NodeId, CanvasPoint>,
     ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
+        self.replace_resting_with_flag(root, map).0
+    }
+
+    pub(crate) fn replace_resting_with_flag(
+        &mut self,
+        root: Option<NodeId>,
+        mut map: FxHashMap<NodeId, CanvasPoint>,
+    ) -> (Vec<(NodeId, CanvasPoint, CanvasPoint)>, bool) {
         let mut ids = FxHashSet::default();
+        let mut extra_changed = false;
         if let Some(root) = root {
             self.remove_resting_root(root, &mut ids);
             if self.index_resting(root, &mut map, &mut ids) {
@@ -102,8 +421,18 @@ impl CanvasView {
         } else {
             ids.extend(self.resting_roots.drain().map(|(id, _)| id));
             self.view_layout_overrides.clear();
+            ids.extend(
+                self.manual_container_rect_overrides
+                    .drain()
+                    .map(|(id, _)| id),
+            );
+            ids.extend(self.container_rect_overrides.drain().map(|(id, _)| id));
+            self.projected_scopes.clear();
+            extra_changed |= self.set_projected_hulls(FxHashMap::default());
+            extra_changed |= self.recompute_effective_derived_routes();
         }
-        self.refresh_resting(ids)
+        let changes = self.refresh_resting(ids);
+        (changes, extra_changed)
     }
 
     fn index_resting(
@@ -159,18 +488,42 @@ impl CanvasView {
                 continue;
             };
             let next = pos.unwrap_or(node.doc_pos);
-            if node.pos == next {
+            let expanded = self
+                .container_rect_overrides
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| {
+                    rect_at(
+                        next,
+                        node.origin,
+                        node.sizing.resolve(
+                            node.resolved_measurement(self.default_node_size),
+                            self.default_node_size,
+                        ),
+                    )
+                });
+            if node.pos == next && node.expanded_rect == expanded {
                 continue;
             }
+            let prev_size = node.rect.size;
             changed.push((id, node.pos, next));
             node.pos = next;
-            node.expanded_rect = rect_at(next, node.origin, node.expanded_rect.size);
-            let rect = crate::CanvasRect::new(node.expanded_rect.origin, node.rect.size);
+            node.expanded_rect = expanded;
+            let rect = if self.collapsed_containers.contains(&id) {
+                self.folded_rect(id, expanded)
+            } else {
+                expanded
+            };
+            let node = self.nodes.get_mut(&id).unwrap();
             node.rect = rect;
             if node.effectively_visible {
                 self.node_index.upsert(id, rect);
             }
-            self.reproject_node_ports(id, rect);
+            if !sizes_close(prev_size, rect.size, MEASURE_GEOMETRY_EPSILON) {
+                self.invalidate_node_ports(id);
+            } else {
+                self.reproject_node_ports(id, rect);
+            }
             self.dirty_edges.extend(
                 self.node_route_edges
                     .get(&id)
@@ -195,6 +548,58 @@ impl CanvasView {
         moved: &mut FxHashSet<NodeId>,
     ) {
         let mut affected = FxHashSet::default();
+        let mut scopes_changed = false;
+        if clear_all {
+            affected.extend(
+                self.manual_container_rect_overrides
+                    .drain()
+                    .map(|(id, _)| id),
+            );
+            affected.extend(self.container_rect_overrides.drain().map(|(id, _)| id));
+            if !self.projected_scopes.is_empty() {
+                self.projected_scopes.clear();
+                scopes_changed = true;
+            }
+            self.set_projected_hulls(FxHashMap::default());
+            self.rematerialize_effective_derived_routes_deferred();
+        } else {
+            for id in removed {
+                if self.manual_container_rect_overrides.remove(id).is_some() {
+                    affected.insert(*id);
+                }
+                if self.container_rect_overrides.remove(id).is_some() {
+                    affected.insert(*id);
+                }
+                if let Some(old) = self.projected_scopes.remove(id) {
+                    scopes_changed = true;
+                    affected.extend(old.container_rects.into_keys());
+                }
+                for scope in self.projected_scopes.values_mut() {
+                    if scope.container_rects.remove(id).is_some() {
+                        scopes_changed = true;
+                    }
+                }
+            }
+            if scopes_changed {
+                self.projected_scopes
+                    .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
+                let mut next = self.manual_container_rect_overrides.clone();
+                if self.projected_view_active {
+                    for scope in self.projected_scopes.values() {
+                        for (&id, &rect) in &scope.container_rects {
+                            if self.nodes.get(&id).is_some_and(|n| n.is_container)
+                                && rect.is_positive_finite()
+                            {
+                                next.insert(id, rect);
+                            }
+                        }
+                    }
+                }
+                affected.extend(self.container_rect_overrides.keys().copied());
+                affected.extend(next.keys().copied());
+                self.container_rect_overrides = next;
+            }
+        }
         if clear_all {
             self.resting_roots.clear();
             for map in std::mem::take(&mut self.view_layout_overrides).into_values() {
@@ -208,14 +613,22 @@ impl CanvasView {
                 for root in roots.into_keys() {
                     if let Some(map) = self.view_layout_overrides.get_mut(&root) {
                         map.remove(&id);
+                        if map.is_empty() {
+                            self.view_layout_overrides.remove(&root);
+                        }
                     }
                 }
             }
         }
-        moved.extend(
-            self.reposition_resting(affected)
-                .into_iter()
-                .map(|(id, _, _)| id),
-        );
+        let repositioned = self.reposition_resting(affected);
+        let geometry_changed = !repositioned.is_empty();
+        moved.extend(repositioned.into_iter().map(|(id, _, _)| id));
+        if !clear_all && (scopes_changed || (geometry_changed && !self.projected_scopes.is_empty()))
+        {
+            self.recompute_projected_hulls_from_scopes();
+        }
+        if !clear_all && scopes_changed {
+            self.rematerialize_effective_derived_routes_deferred();
+        }
     }
 }

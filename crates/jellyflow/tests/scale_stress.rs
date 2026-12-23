@@ -218,7 +218,7 @@ mod scale_stress {
             CanvasInput::PointerUp(pointer(ViewPoint::new(140.0, 100.0), viewport.size, 0.4)),
             context,
         );
-        let receipt = expect_applied(up.apply_outcome);
+        let receipt = expect_applied(up.last_apply_outcome().cloned());
         assert_eq!(receipt.delta.dirty_nodes, [nodes[0]]);
         assert!(!receipt.full_resync);
         assert_eq!(
@@ -399,7 +399,7 @@ mod scale_stress {
             CanvasInput::PointerUp(pointer(end, vp_size, 2.2)),
             context,
         );
-        let receipt = expect_applied(cut.apply_outcome);
+        let receipt = expect_applied(cut.last_apply_outcome().cloned());
         assert!(!receipt.delta.removed_edges.is_empty());
         assert_eq!(receipt.summary.removed_edges, receipt.delta.removed_edges);
         assert_eq!(
@@ -710,7 +710,9 @@ mod scale_stress {
                         sample.timestamp_secs = time + 0.2;
                         let up =
                             engine.dispatch(&mut store, CanvasInput::PointerUp(sample), context);
-                        if let Some(ApplyOutcome::Applied(receipt)) = up.apply_outcome {
+                        if let Some(ApplyOutcome::Applied(receipt)) =
+                            up.last_apply_outcome().cloned()
+                        {
                             applied_drags += 1;
                             assert_eq!(receipt.document, store.source_id());
                             assert_eq!(receipt.revisions, store.revisions());
@@ -921,12 +923,12 @@ mod scale_stress {
         );
         let canceled = engine.dispatch(&mut store, CanvasInput::PointerCancel, context);
         assert_eq!(canceled.capture, PointerCaptureEffect::Release);
-        assert!(canceled.apply_outcome.is_none());
+        assert!(canceled.last_apply_outcome().cloned().is_none());
         assert_eq!(store.graph().nodes[&a].pos, CanvasPoint::new(100.0, 100.0));
 
         let resting = frame(&mut engine, &store, vp_size);
         let corner = resting
-            .resize_handles
+            .resize_handles()
             .iter()
             .find(|handle| handle.node == a && handle.handle == ResizeHandle::BottomRight)
             .expect("card A has a bottom-right resize handle")
@@ -955,7 +957,7 @@ mod scale_stress {
         );
         let canceled = engine.dispatch(&mut store, CanvasInput::PointerCancel, context);
         assert_eq!(canceled.capture, PointerCaptureEffect::Release);
-        assert!(canceled.apply_outcome.is_none());
+        assert!(canceled.last_apply_outcome().cloned().is_none());
         assert_eq!(
             store.graph().nodes[&a].sizing,
             NodeSizing::fixed(200.0, 100.0)

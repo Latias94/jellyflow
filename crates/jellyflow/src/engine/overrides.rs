@@ -4,6 +4,34 @@ use crate::{AnimationSource, CanvasEffects, CanvasEvent, CanvasView, GraphSource
 type FoldUpdate = (NodeId, Option<bool>);
 
 impl CanvasEngine {
+    pub fn set_view_container_rect_overrides(
+        &mut self,
+        rects: impl IntoIterator<Item = (NodeId, crate::CanvasRect)>,
+    ) -> bool {
+        let changed = self.view.set_view_container_rect_overrides(rects);
+        if changed {
+            self.drop_probe_dirty = true;
+            self.invalidate_frame();
+        }
+        changed
+    }
+    pub fn auto_fit_projected_containers<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        padding: f32,
+    ) -> bool {
+        self.sync(source);
+        let changed = self.view.fit_projected_with_header(
+            source,
+            padding,
+            self.profile().gestures.container_drag_header_height,
+        );
+        if changed {
+            self.drop_probe_dirty = true;
+            self.invalidate_frame();
+        }
+        changed
+    }
     /// Open branches above the requested depth and close every branch at or below it.
     /// Visible roots, including a hoisted focus root, have depth zero.
     pub fn set_view_collapsed_to_depth<S: GraphSource + ?Sized>(
@@ -230,6 +258,7 @@ impl CanvasEngine {
             }
         }
         self.finish_projection_with_animation(source, previous, animate);
+        self.refresh_emphasis(source);
         self.prune_transients(source);
         self.drop_probe_dirty = true;
         self.invalidate_frame();
@@ -298,6 +327,7 @@ impl CanvasEngine {
         if changed {
             self.prune_transients(source);
             self.finish_projection(source, Default::default());
+            self.refresh_emphasis(source);
             self.drop_probe_dirty = true;
             self.invalidate_frame();
         }
@@ -333,6 +363,112 @@ impl CanvasEngine {
         self.on_derived_routes_changed(changed)
     }
 
+    /// Removes derived routes for the specified edges only, leaving all other derived routes intact.
+    pub fn remove_derived_edge_routes<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        edges: impl IntoIterator<Item = crate::EdgeId>,
+    ) -> bool {
+        self.sync(source);
+        let changed = self.view.remove_derived_edge_routes(edges);
+        self.on_derived_routes_changed(changed)
+    }
+
+    /// Applies one scope-layered projected view patch (positions, projected container frames,
+    /// transient hulls, and scope-owned derived edge routes) owned by `scope_root`.
+    ///
+    /// Greatest `scope_root` wins across overlapping scopes. External derived routes and
+    /// persisted host container hulls are preserved.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_projected_scope_patch<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        scope_root: NodeId,
+        positions: impl IntoIterator<Item = (NodeId, CanvasPoint)>,
+        container_rects: impl IntoIterator<Item = (NodeId, crate::CanvasRect)>,
+        derived_routes: impl IntoIterator<Item = crate::DerivedEdgeRoute>,
+        replace_scope: bool,
+        animate: bool,
+    ) -> CanvasEffects {
+        self.sync(source);
+        let projected = self.profile().interaction.layout_coordinate_policy
+            == crate::LayoutCoordinatePolicy::ProjectedView;
+        let (mut changes, mut extras_changed) = self.view.set_projected_view_active(projected);
+        let mut pos_map = if replace_scope {
+            FxHashMap::default()
+        } else {
+            self.view
+                .view_layout_overrides()
+                .get(&scope_root)
+                .cloned()
+                .unwrap_or_default()
+        };
+        pos_map.extend(positions);
+        let container_rects: Vec<_> = container_rects.into_iter().collect();
+        let mut cancelled = false;
+        if !animate {
+            if let Some(old) = self.view.view_layout_overrides().get(&scope_root) {
+                for &id in old.keys() {
+                    cancelled |= self.layout_animator.cancel_node(id);
+                }
+            }
+            for id in self.view.projected_scope_container_ids(scope_root) {
+                cancelled |= self.layout_animator.cancel_node(id);
+            }
+            if self.view.view_resting_pos(scope_root).is_some() {
+                for (&id, pos) in &pos_map {
+                    if pos.is_finite() {
+                        cancelled |= self.layout_animator.cancel_node(id);
+                    }
+                }
+                for &(id, rect) in &container_rects {
+                    if rect.is_positive_finite() && source.node(id).is_some_and(|n| n.is_container)
+                    {
+                        cancelled |= self.layout_animator.cancel_node(id);
+                    }
+                }
+            }
+        }
+        let (pos_changes, pos_extra) = self
+            .view
+            .replace_resting_with_flag(Some(scope_root), pos_map);
+        merge_resting_changes(&mut changes, pos_changes);
+        extras_changed |= pos_extra;
+        let (extra_changes, extras) = self.view.apply_projected_scope_extras(
+            source,
+            scope_root,
+            container_rects,
+            derived_routes,
+            replace_scope,
+        );
+        merge_resting_changes(&mut changes, extra_changes);
+        extras_changed |= extras;
+        let applied = self.apply_resting_changes(changes, animate);
+        if !applied && (extras_changed || cancelled) {
+            if cancelled {
+                self.layout_generation = self.layout_generation.wrapping_add(1);
+            }
+            self.drop_probe_dirty = true;
+            self.invalidate_frame();
+        }
+        let changed = applied || extras_changed || cancelled;
+        self.finish_effects(CanvasEffects {
+            redraw: changed,
+            ..Default::default()
+        })
+    }
+
+    /// Clears all projected positions, container rects, transient hulls, and derived routes
+    /// owned by `scope_root`, preserving sibling scopes, external routes, and host hulls.
+    pub fn clear_projected_scope<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        scope_root: NodeId,
+        animate: bool,
+    ) -> CanvasEffects {
+        self.apply_projected_scope_patch(source, scope_root, [], [], [], true, animate)
+    }
+
     #[must_use]
     pub fn has_active_derived_route(&self, edge: crate::EdgeId) -> bool {
         self.view.has_active_derived_route(edge)
@@ -355,7 +491,10 @@ impl CanvasEngine {
         {
             self.cancel_gesture();
             self.clear_view_layout_overrides(None, false);
-            self.layout_animator.clear();
+            if self.layout_animator.is_active() {
+                self.layout_animator.clear();
+                self.layout_generation = self.layout_generation.wrapping_add(1);
+            }
         } else if self.layout_animator.is_active() {
             let missing: Vec<_> = self
                 .view
@@ -390,8 +529,43 @@ impl CanvasEngine {
         map: FxHashMap<NodeId, CanvasPoint>,
         animate: bool,
     ) -> bool {
-        let changes = self.view.replace_resting(root, map);
-        self.apply_resting_changes(changes, animate)
+        let mut cancelled = false;
+        if !animate {
+            match root {
+                Some(r) => {
+                    if let Some(old) = self.view.view_layout_overrides().get(&r) {
+                        for &id in old.keys() {
+                            cancelled |= self.layout_animator.cancel_node(id);
+                        }
+                    }
+                    if self.view.view_resting_pos(r).is_some() {
+                        for (&id, pos) in &map {
+                            if pos.is_finite() {
+                                cancelled |= self.layout_animator.cancel_node(id);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for old in self.view.view_layout_overrides().values() {
+                        for &id in old.keys() {
+                            cancelled |= self.layout_animator.cancel_node(id);
+                        }
+                    }
+                }
+            }
+        }
+        let (changes, extra_changed) = self.view.replace_resting_with_flag(root, map);
+        let applied = self.apply_resting_changes(changes, animate);
+        if !applied && (extra_changed || cancelled) {
+            if cancelled {
+                self.layout_generation = self.layout_generation.wrapping_add(1);
+            }
+            self.drop_probe_dirty = true;
+            self.invalidate_frame();
+            return true;
+        }
+        applied
     }
 
     /// Replace the complete view-local layout in one pass. Nodes shared by
@@ -418,6 +592,7 @@ impl CanvasEngine {
         let changes = self.view.replace_all_resting(layouts);
         let applied = self.apply_resting_changes(changes, animate);
         if !applied && cancelled {
+            self.layout_generation = self.layout_generation.wrapping_add(1);
             self.drop_probe_dirty = true;
             self.invalidate_frame();
             return true;
@@ -425,7 +600,7 @@ impl CanvasEngine {
         applied
     }
 
-    fn apply_resting_changes(
+    pub(super) fn apply_resting_changes(
         &mut self,
         changes: Vec<(NodeId, CanvasPoint, CanvasPoint)>,
         animate: bool,
@@ -440,6 +615,7 @@ impl CanvasEngine {
                 self.layout_animator.cancel_node(id);
             }
         }
+        self.layout_generation = self.layout_generation.wrapping_add(1);
         self.drop_probe_dirty = true;
         self.invalidate_frame();
         true
@@ -514,5 +690,31 @@ impl CanvasEngine {
 
     pub fn clear_drag_preview_overrides(&mut self, animate: bool) -> bool {
         self.set_drag_preview_overrides(FxHashMap::default(), animate)
+    }
+}
+
+fn merge_resting_changes(
+    base: &mut Vec<(NodeId, CanvasPoint, CanvasPoint)>,
+    next: Vec<(NodeId, CanvasPoint, CanvasPoint)>,
+) {
+    if next.is_empty() {
+        return;
+    }
+    if base.is_empty() {
+        *base = next;
+        return;
+    }
+    let mut by_node: FxHashMap<NodeId, usize> = base
+        .iter()
+        .enumerate()
+        .map(|(idx, &(id, _, _))| (id, idx))
+        .collect();
+    for (id, from, to) in next {
+        if let Some(&idx) = by_node.get(&id) {
+            base[idx].2 = to;
+        } else {
+            by_node.insert(id, base.len());
+            base.push((id, from, to));
+        }
     }
 }
