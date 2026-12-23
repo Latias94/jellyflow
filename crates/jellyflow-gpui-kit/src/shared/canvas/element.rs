@@ -215,7 +215,7 @@ pub(super) struct FrameBuffers {
     pub(super) frame: FramePlan,
     hits: FrameHits,
     measurements: Vec<NodeMeasurement>,
-    labels: jellyflow::paint::EdgeLabelPass,
+    pub(super) labels: jellyflow::paint::EdgeLabelPass,
     label_scratch: jellyflow::paint::EdgeLabelPassScratch,
     minimap: jellyflow::MiniMapScene,
     strokes: crate::shared::paint::StrokeBuffers,
@@ -245,7 +245,6 @@ struct ViewportPrepaintState {
 struct ChromePrepaintContext {
     mask: ContentMask<Pixels>,
     safe: ViewRect,
-    preserve_edge_hover: bool,
 }
 
 impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
@@ -875,15 +874,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         let zoom = frame.viewport.zoom;
         let pass = &mut state.buffers.labels;
         let scratch = &mut state.buffers.label_scratch;
-        let _ = pass.prepare_candidates(
+        let (attach_target, candidates) = pass.prepare_candidates_with_attach(
             frame,
             self.source.read(cx),
             &self.appearance.chrome,
             scratch,
         );
         let mut measured_labels = Vec::with_capacity(frame.edge_labels().len());
-        for (index, item) in frame.edge_labels().iter().enumerate() {
-            let attach_target = pass.is_attach_target(index);
+        for (index, (item, candidate)) in frame
+            .edge_labels()
+            .iter()
+            .zip(candidates.iter_mut())
+            .enumerate()
+        {
+            let attach_target = attach_target == Some((item.edge, item.label_index));
             let label = self.source.read(cx).edge(item.edge).and_then(|edge| {
                 edge.label_at(item.label_index)
                     .map(|(text, _)| text.to_owned())
@@ -912,22 +916,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 window,
                 cx,
             );
-            measured_labels.push((
-                index,
-                ViewSize::new(measured.width.as_f32(), measured.height.as_f32()),
-                element,
-            ));
-        }
-        if !measured_labels.is_empty() {
-            let candidates = pass.prepare_candidates(
-                frame,
-                self.source.read(cx),
-                &self.appearance.chrome,
-                scratch,
-            );
-            for &(index, size, _) in &measured_labels {
-                candidates[index].size = size;
-            }
+            candidate.size = ViewSize::new(measured.width.as_f32(), measured.height.as_f32());
+            measured_labels.push((index, element));
         }
         pass.resolve_layout(frame, scratch);
         state.labels.reserve(measured_labels.len());
@@ -935,7 +925,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             mask.bounds.origin,
             window.content_mask().bounds.intersect(&mask.bounds),
         );
-        for (index, _, mut element) in measured_labels {
+        for (index, mut element) in measured_labels {
             let Some(label_rect) = pass.rect(index) else {
                 continue;
             };
@@ -1013,11 +1003,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<(AnyElement, ViewRect)> {
-        let ChromePrepaintContext {
-            mask,
-            safe,
-            preserve_edge_hover,
-        } = context;
+        let ChromePrepaintContext { mask, safe } = context;
         let host = self.text_selection_host.clone();
         let bounds = mask.bounds;
         let mut element = div()
@@ -1027,9 +1013,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 window.prevent_default();
                 host.suppress(window, cx);
-            })
-            .when(preserve_edge_hover, |el| {
-                el.on_mouse_move(|_, _, cx| cx.stop_propagation())
             })
             .child(content)
             .into_any_element();
@@ -1081,11 +1064,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             };
             if let Some((element, bounds)) = self.prepaint_chrome(
                 render(&self.source, &context, window, cx),
-                ChromePrepaintContext {
-                    mask,
-                    safe,
-                    preserve_edge_hover: false,
-                },
+                ChromePrepaintContext { mask, safe },
                 |size| frame.place_selection_overlay(safe, size, margin),
                 window,
                 cx,
@@ -1107,11 +1086,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             let context = NodeHoverChromeContext { item: *item, zoom };
             if let Some((element, bounds)) = self.prepaint_chrome(
                 render(&self.source, &context, window, cx),
-                ChromePrepaintContext {
-                    mask,
-                    safe,
-                    preserve_edge_hover: false,
-                },
+                ChromePrepaintContext { mask, safe },
                 |size| {
                     frame
                         .place_node_hover_chrome(safe, size, margin)
@@ -1138,11 +1113,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             };
             if let Some((element, bounds)) = self.prepaint_chrome(
                 render(&self.source, &context, window, cx),
-                ChromePrepaintContext {
-                    mask,
-                    safe,
-                    preserve_edge_hover: true,
-                },
+                ChromePrepaintContext { mask, safe },
                 |size| {
                     frame
                         .place_edge_hover_action(safe, size)
@@ -1153,7 +1124,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             ) {
                 self.engine
                     .borrow_mut()
-                    .register_overlay(OverlayId::new(1), bounds, None);
+                    .register_edge_overlay(OverlayId::new(1), bounds, edge);
                 elements.push(element);
             }
         }

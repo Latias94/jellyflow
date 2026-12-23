@@ -5,9 +5,22 @@ use crate::backend::{
 };
 use crate::{CanvasAppearance, MiniMapNodeStyle, MiniMapPaintContext};
 use jellyflow::{
-    MiniMapScene, NodeEmphasis, minimap_accent_bar_rect, minimap_node_display_rect,
+    MiniMapScene, NodeEmphasis, ViewRect, minimap_accent_bar_rect, minimap_node_display_rect,
     minimap_top_rim_rect,
 };
+
+pub(super) fn clamp_decoration(value: f32, rect: ViewRect) -> f32 {
+    if value.is_finite() {
+        let max = (rect.size.width.min(rect.size.height) * 0.5).max(0.0);
+        if max.is_finite() {
+            value.clamp(0.0, max)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    }
+}
 
 pub(in crate::shared) fn paint_minimap(
     bounds: Bounds<Pixels>,
@@ -24,10 +37,7 @@ pub(in crate::shared) fn paint_minimap(
     let dim = opacity(appearance.chrome.dimmed_minimap_opacity);
     let panel_rect = context.projection.panel_rect;
     let panel_bounds = context.panel_rect;
-    let radius = panel
-        .corner_radius
-        .max(0.0)
-        .min(panel_rect.size.width.min(panel_rect.size.height) * 0.5);
+    let radius = clamp_decoration(panel.corner_radius, panel_rect);
     let corners = Corners::all(px(radius));
     if let Some(shadow) = panel.shadow {
         window.paint_drop_shadows(
@@ -42,7 +52,7 @@ pub(in crate::shared) fn paint_minimap(
             }],
         );
     }
-    let border = panel.border_width.max(0.0);
+    let border = clamp_decoration(panel.border_width, panel_rect);
     window.paint_quad(PaintQuad {
         bounds: panel_bounds,
         corner_radii: corners,
@@ -87,10 +97,7 @@ pub(in crate::shared) fn paint_minimap(
             } else {
                 None
             });
-            let r = panel
-                .node_corner_radius
-                .max(0.0)
-                .min(display.size.width.min(display.size.height) * 0.5);
+            let r = clamp_decoration(panel.node_corner_radius, display);
             if let Some(color) = border {
                 window.paint_quad(PaintQuad {
                     bounds: b,
@@ -112,8 +119,9 @@ pub(in crate::shared) fn paint_minimap(
         for node in &scene.containers {
             paint_node(node, window);
         }
-        if !scene.edges.is_empty() && panel.edge_width.is_finite() && panel.edge_width > 0.0 {
-            let mut builder = PathBuilder::stroke(px(panel.edge_width));
+        let edge_width = clamp_decoration(panel.edge_width, panel_rect);
+        if !scene.edges.is_empty() && edge_width > 0.0 {
+            let mut builder = PathBuilder::stroke(px(edge_width));
             for &(a, b) in &scene.edges {
                 builder.move_to(view_to_window(origin, a));
                 builder.line_to(view_to_window(origin, b));
@@ -129,9 +137,12 @@ pub(in crate::shared) fn paint_minimap(
         if let Some(lens) = scene.clamped_lens_rect_inset(panel_rect, 2.0) {
             window.paint_quad(PaintQuad {
                 bounds: context.view_rect_to_window(lens),
-                corner_radii: Corners::all(px(panel.viewport_corner_radius.max(0.0))),
+                corner_radii: Corners::all(px(clamp_decoration(
+                    panel.viewport_corner_radius,
+                    lens,
+                ))),
                 background: theme.minimap_viewport_fill.into(),
-                border_widths: Edges::all(px(panel.viewport_border_width.max(0.0))),
+                border_widths: Edges::all(px(clamp_decoration(panel.viewport_border_width, lens))),
                 border_color: theme.minimap_viewport_stroke,
                 border_style: BorderStyle::Solid,
             });

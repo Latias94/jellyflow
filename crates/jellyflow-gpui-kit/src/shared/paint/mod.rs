@@ -8,6 +8,8 @@ use jellyflow::{CanvasPoint, EdgeMarkerKind, ViewPoint, ViewRect, ViewportTransf
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+pub(in crate::shared) use drop_preview::shape_badge_caption;
+#[cfg(test)]
 pub(super) use interaction::shell_rect;
 
 /// Converts a canvas-space point into window-space pixels using `viewport` and `origin`.
