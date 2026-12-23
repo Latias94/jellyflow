@@ -57,11 +57,11 @@ pub(super) fn apply_palette(appearance: &mut CanvasAppearance, palette: &ColorPa
     };
     appearance.theme = canvas_theme(palette);
     appearance.minimap_style = if surface.dark {
-        MiniMapStyle::floating_dark()
+        CanvasTheme::floating_minimap_dark()
     } else {
-        MiniMapStyle::floating_light()
+        CanvasTheme::floating_minimap_light()
     }
-    .with_size(vec2(160.0, 102.0));
+    .with_size(ViewSize::new(160.0, 102.0));
 }
 
 pub(crate) fn canvas_theme(palette: &ColorPalette) -> CanvasTheme {

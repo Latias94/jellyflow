@@ -613,7 +613,7 @@ impl Diagram {
             } else {
                 style.color.unwrap_or(SLATE)
             };
-            if style.label_knockout_padding_px.is_none() {
+            if style.label_knockout.is_none() {
                 p.rect_filled(ctx.rect, 40, color);
                 color = WHITE;
             } else if active {
@@ -711,7 +711,7 @@ pub(crate) fn label_extent(p: &Painter, text: &str, zoom: f32, style: EdgeStyle)
     let size = p
         .layout_no_wrap(text.into(), FontId::proportional(15. * zoom), WHITE)
         .size();
-    if style.label_knockout_padding_px.is_some() {
+    if style.label_knockout.is_some() {
         size
     } else {
         size + vec2(20., 9.) * zoom

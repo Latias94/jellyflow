@@ -15,7 +15,7 @@ gpui-pre = ["gpui-kit/gpui-pre", "jellyflow-gpui-kit/gpui-pre"]
 gpui-fast = ["gpui-kit/gpui-fast", "jellyflow-gpui-kit/gpui-fast"]
 
 [dependencies]
-gpui-kit = { version = "1.0.0", default-features = false, features = ["component", "assets"] }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["component", "assets"] }
 jellyflow = { path = "../../crates/jellyflow" }
 jellyflow-gpui-kit = { path = "../../crates/jellyflow-gpui-kit", default-features = false }
 jellyflow-layout = { path = "../../crates/jellyflow-layout" }
@@ -23,7 +23,7 @@ jellyflow-mindmap = { path = "../../crates/jellyflow-mindmap" }
 rustc-hash = "2"
 
 [dev-dependencies]
-gpui-kit = { version = "1.0.0", default-features = false, features = ["test-support"] }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["test-support"] }
 
 [profile.dev]
 opt-level = 0

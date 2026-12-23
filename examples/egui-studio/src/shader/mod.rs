@@ -16,7 +16,7 @@ use jellyflow::{
 use jellyflow_egui::{
     CanvasTheme, EdgeHoverActionContext, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks,
     FlowCanvasState, GridStyle, MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement,
-    MiniMapStyle, NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
+    NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
 };
 use jellyflow_layout::{
     ContainerFitGeometry, ContainerFitOptions, LayoutAlgorithm, LayoutApplyOptions, LayoutGeometry,
@@ -119,7 +119,9 @@ impl ShaderScene {
             .with_theme(CanvasTheme::dark())
             .with_grid(GridStyle::Dots)
             .with_minimap(MiniMapPlacement::BottomRight)
-            .with_minimap_style(MiniMapStyle::floating_dark().with_size(vec2(160.0, 96.0)));
+            .with_minimap_style(
+                CanvasTheme::floating_minimap_dark().with_size(ViewSize::new(160.0, 96.0)),
+            );
         let mut profile = CanvasProfile::shader_graph();
         profile.scene.compact_zoom = Some(0.48);
         profile.scene.overview_zoom = Some(0.24);

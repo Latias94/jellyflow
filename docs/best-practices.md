@@ -1,6 +1,6 @@
 # Jellyflow Integration & Best-Practices Guide
 
-Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial knowledge workspaces, mindmaps, swimlane timelines, compound DAGs, and typed-port node-graph editors**. One headless document and interaction engine powers native official `gpui 0.3`, `gpui-kit 1.0`, `egui 0.38` (desktop & WebAssembly), or custom renderers.
+Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial knowledge workspaces, mindmaps, swimlane timelines, compound DAGs, and typed-port node-graph editors**. One headless document and interaction engine powers native official `gpui 0.3`, `gpui-kit 1.1`, `egui 0.38` (desktop & WebAssembly), or custom renderers.
 
 Start with the [v0.18 host recipes](#v018-host-recipes) for zero-allocation custom renderers, `CanvasWake`, projected views, SWR raster caching, tactile handle craft, and customizable keymaps; see the [v0.17 host recipes](#v017-host-recipes) for controlled storage, split panes, camera controls, and localization. Read [ADR-0009](adr/0009-v018-zero-alloc-render-primitives-and-tactile-craft.md) and [ADR-0008](adr/0008-v017-production-host-seams.md) for the ownership decisions.
 
@@ -15,7 +15,7 @@ Start with the [v0.18 host recipes](#v018-host-recipes) for zero-allocation cust
 | `jellyflow-mindmap` | Ordered-forest editing (`MindmapCommand`), `WrapSelection`, `LocalSlackFirst` reflow, ghost drop slots, atomic fold/peek/snapshot compaction, `pop_reveal_return_compacted`, `BranchSummary`, `MindmapTheme` | `#![forbid(unsafe_code)]`, 0 UI deps, Native + `wasm32`. Optional `shoal`. |
 | `jellyflow-egui` | Immediate-mode `egui 0.38` adapter (`FlowCanvasState`, `ime_state`, `sync_host_mutations`, AccessKit, multi-touch, desktop + WASM) | Native + `wasm32`. |
 | `jellyflow-gpui` | Retained adapter for official `gpui 0.3` (zero `gpui-kit` dependencies; custom `TextSelectionHost`) | Native desktop. |
-| `jellyflow-gpui-kit` | Retained adapter for `gpui-kit 1.0` (`SelectableText`, `ThemeAppearance`, `Root` layer arbitration) | `gpui-pre` default (official `gpui 0.3`); opt-in `gpui-fast`. |
+| `jellyflow-gpui-kit` | Retained adapter for `gpui-kit 1.1` (`SelectableText`, `ThemeAppearance`, `Root` layer arbitration) | `gpui-pre` default (official `gpui 0.3`); opt-in `gpui-fast`. |
 
 ### What Belongs in the Library vs. Your Host App
 
@@ -197,7 +197,7 @@ Keep `profile.drop.orientation` synchronized with your active layout mode (call 
 - **Floating reference anchors (`ConnectionPolicy::node_connect_anchor_mode`):**
   The default `NodeConnectAnchorMode::AutoByKind` resolves node perimeter connect handles (`HitTarget::Connect`) to `EdgeAnchor::Floating(FloatingStrategy::NearestSide)` for `EdgeKind::Reference` (so dragging from any side handle or relocating mindmap/knowledge cards never creates a backward hairpin U-turn) and pins `EdgeAnchor::side(side)` for `EdgeKind::Flow` / `Structural`. Override with `FloatingNearestSide` or `PinHandleSide` on `profile.connection` if needed.
 - **Direct 1:1 curve shaping on `Bezier`, `Arc`, `Orthogonal`, and `SmoothStep`:**
-  All four routes carry `center: Option<CanvasPoint>` and expose `BendHandleItem` when selected (`profile.scene.show_bend_handles = true`). Dragging the midpoint dot bends the curve 1:1 through the cursor (quadratic midpoint elevation for `Arc`, shifted cubic controls with automatic fixed-port `C1` two-segment guard for `Bezier`), translates automatically when both endpoints drag together, clears cleanly when splicing a node onto the edge, and **double-clicking the bend handle resets `center` to `None`** in a single undo step. Both adapters delegate label placement to core's shared `jellyflow::resolve_edge_label_rect(...)`, automatically lifting colliding midpoint labels clear of `handle_hit_radius_px`, flipping below near the top viewport edge, and stacking multiple labels on the same edge without collision.
+  All four routes carry `center: Option<CanvasPoint>` and expose `BendHandleItem` when selected (`profile.scene.show_bend_handles = true`). Dragging the midpoint dot bends the curve 1:1 through the cursor (quadratic midpoint elevation for `Arc`, shifted cubic controls with automatic fixed-port `C1` two-segment guard for `Bezier`), translates automatically when both endpoints drag together, clears cleanly when splicing a node onto the edge, and **double-clicking the bend handle resets `center` to `None`** in a single undo step. Both adapters drive measured label layout through core's 2-phase `jellyflow::paint::EdgeLabelPass` (built on `resolve_edge_label_rects`, which SVG export also calls), automatically lifting colliding midpoint labels clear of `handle_hit_radius_px`, flipping below near the top viewport edge, and stacking multiple labels on the same edge without collision.
   - Prefer constructors `EdgeRoute::bezier_with_curvature(c)`, `EdgeRoute::arc(c)`, `EdgeRoute::reference_link()`, `EdgeRoute::shader_noodle()`, `EdgeRoute::shader_taut()`, `EdgeRoute::workflow_smooth_step()` over raw struct literals.
 
 ### Markers, Backoff & Arrival Angles
@@ -234,7 +234,7 @@ Keep `profile.drop.orientation` synchronized with your active layout mode (call 
 - **Role-aware & proximity node connect handles:**
   Configure `profile.connection.node_connect_handle_role_policy` (`AllNodes`, `AvoidBranchAxes`, `FreeNodesOnly`) and `node_connect_handle_visibility` (`HoveredOrSelected`, `SelectedOnly`, `NearestSideOnHover`), or override individual cards via `NodeFacts::connect_handle_sides`. `CanvasProfile::mindmap()` defaults to `AvoidBranchAxes + NearestSideOnHover` so mindmap branches never show redundant dots on their parent/growth sides while freeform cards expose all 4 sides cleanly.
 - **Cross-edge label de-overlap & interactive drag-to-reposition:**
-  Both adapters batch measured edge labels through `jellyflow::resolve_edge_label_rects(...)`, which staggers paired bidirectional `Auto` labels along canonical direction order, avoids card obstacles by choosing the closer vertical side, separates visual label bounds from expanded minimum hit boxes in `FrameHits`, and supports dragging any label directly along its edge (`EdgeLabelDragPreview` / `InteractionPresentation::dragging_edge_label` committing `EdgeLabelPlacement::AlongPath`). On bare-wire drops, read `DropIntent::AttachToEdge.progress` directly for exact arc-length curve placement.
+  Both adapters batch measured edge labels through `jellyflow::paint::EdgeLabelPass` (which wraps `resolve_edge_label_rects`), staggering paired bidirectional `Auto` labels along canonical direction order, avoiding card obstacles by choosing the closer vertical side, separating visual label bounds from expanded minimum hit boxes in `FrameHits`, and supporting dragging any label directly along its edge (`EdgeLabelDragPreview` / `InteractionPresentation::dragging_edge_label` committing `EdgeLabelPlacement::AlongPath`, anchored to the published obstacle-avoided visual center). On bare-wire drops, read `DropIntent::AttachToEdge.progress` directly for exact arc-length curve placement.
 
 ### Container Folding, World Overlays, Custom Tools, 2D Matrices & Multi-View Projection
 
@@ -350,7 +350,7 @@ canvas.sync_host_mutations(ui.ctx(), &store, "Sync host canvas mutations");
 ### B. `jellyflow-gpui` & `jellyflow-gpui-kit` (Native Desktop)
 
 - **Official `gpui 0.3`:** Depend on `jellyflow-gpui` (zero `gpui-kit` deps; theme via `CanvasTheme::for_window_appearance`).
-- **`gpui-kit 1.0`:** Depend on `jellyflow-gpui-kit` (`gpui-pre` default for official `gpui 0.3`, or `--no-default-features --features gpui-fast` for `gpui-fast 0.1.23`). Adds `NodeRenderContext::selectable_text`, `CanvasTheme::for_appearance(ThemeAppearance)`, and automatic text-selection arbitration with `Root`.
+- **`gpui-kit 1.1`:** Depend on `jellyflow-gpui-kit` (`gpui-pre` default for official `gpui 0.3`, or `--no-default-features --features gpui-fast` for `gpui-fast 0.1.24`). Adds `NodeRenderContext::selectable_text`, `CanvasTheme::for_appearance(ThemeAppearance)`, and automatic text-selection arbitration with `Root`.
 
 ```rust,ignore
 use jellyflow::{
@@ -363,7 +363,7 @@ use jellyflow_gpui_kit::FlowCanvas; // or `jellyflow_gpui::FlowCanvas`
 // (For typed-port graphs, supply compatible `EdgeAnchor::Port(in_port)` / `out_port`!)
 let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
     .with_workflow_preset() // or `.with_shader_graph_preset()`
-    .with_drop_handler(|target, request| {
+    .with_drop_handler(|target, _view, request| {
         if let (DropIntent::SpliceEdge { edge, .. }, [node]) =
             (request.preview.intent, request.drag_roots.as_slice())
         {
@@ -425,7 +425,7 @@ let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
 
 ## v0.18 host recipes
 
-The [executable v0.18 recipes](../crates/jellyflow/tests/core_contracts/best_practices_v018.rs), 17-workload [zero-alloc frame gate](../crates/jellyflow/tests/zero_alloc_frame.rs), [tactile craft suite](../crates/jellyflow/tests/core_contracts/handle_craft.rs), and v0.18 adapter suites ([layout](../crates/jellyflow-layout/tests/blackbox_v018.rs), [GPUI](../crates/jellyflow-gpui/src/shared/canvas/tests/v018.rs), [egui](../crates/jellyflow-egui/tests/adapter_smoke/v018.rs)) verify every contract below against the public crate boundary.
+The [executable v0.18 recipes](../crates/jellyflow/tests/core_contracts/best_practices_v018.rs), 18-workload [zero-alloc frame gate](../crates/jellyflow/tests/zero_alloc_frame.rs), [tactile craft suite](../crates/jellyflow/tests/core_contracts/handle_craft.rs), and v0.18 adapter suites ([layout](../crates/jellyflow-layout/tests/blackbox_v018.rs), [GPUI](../crates/jellyflow-gpui/src/shared/canvas/tests/v018.rs), [egui](../crates/jellyflow-egui/tests/adapter_smoke/v018.rs)) verify every contract below against the public crate boundary.
 
 ### Zero-allocation frame loop, `CanvasWake`, and shared `jellyflow::paint` primitives
 
@@ -499,7 +499,7 @@ impl HostFrameLoop {
 
 - **Orthogonal wake handling**: Repaint immediately when `wake.redraw || wake.motion.needs_visual_frame()`, and independently arm/update a single timer whenever `wake.settle` returns `Some(ViewportSettleWake { generation, delay_secs })`.
 - **Shared primitives**: Reuse `RibbonMeshBuilder` (with optional per-point half-width), `GradientBandBuilder`, `resolve_marker_shape`, `DropPreviewScene`, `InteractionOverlayScene`, `EdgeLabelPass` (2-phase measurement + de-overlap + `FrameHits` registration), `build_vignette_trapezoids`, and `walk_even_odd_scanlines` from `jellyflow::paint` so custom backends match GPUI, egui, and SVG export pixel-for-pixel.
-- **Deterministic frame budgets**: Configure `engine.set_frame_budget_policy(FrameBudgetPolicy::default())` and inspect `engine.diagnostics().protocol` (`FrameProtocolCounters`) on demand to catch stale mounts or budget hits during profiling.
+- **Deterministic frame budgets**: Configure `engine.set_frame_budget_policy(FrameBudgetPolicy::default())` and inspect `engine.diagnostics().frame_protocol` (`FrameProtocolCounters`) on demand to catch stale mounts or budget hits during profiling.
 
 ### Read-only projected views (`ProjectedView`) and stamped layout installation
 
@@ -531,15 +531,15 @@ fn refresh_projected_pane<S: GraphSource + ?Sized>(
 }
 ```
 
-- Start from `CanvasProfile::projected_mindmap()` or `CanvasProfile::projected_outline()` to bundle `LayoutCoordinatePolicy::ProjectedView`, derived branch routing, and sensible mindmap defaults. Call `ViewLayoutPatch::forget_pane(engine)` when permanently closing a projected pane.
+- Start from `CanvasProfile::projected_mindmap()` or `CanvasProfile::projected_outline()` to bundle `LayoutCoordinatePolicy::ProjectedView`, derived branch routing, and sensible mindmap defaults. Scope-layered projected container rects, routes, and transient hulls live inside `CanvasView`, so they reset on document switch, clone cleanly with the pane, and drop automatically with `CanvasEngine`.
 - For persistent layout edits, call `jellyflow_layout::apply_stamped_layout_to_engine(engine, target, stamped, animate)`. For mindmap edits, prefer `jellyflow_mindmap::apply_mindmap_plan_to_engine` to commit the `MindmapPlan`, apply view compaction, and drain returned `MindmapCommitReport` effects in one call.
 
-### SWR raster caching (`SwrRasterCache` / `CachedRasterSlot`) and ink-ready seams
+### SWR raster caching (`SwrRasterCache` / `RasterSlot` / `CachedRasterSlot`) and ink-ready seams
 
 Keep heavy rasterized node payloads (PDF snippets, math/diagram bitmaps, thumbnails) responsive across smooth zoom springs by freezing live re-rasterization while zooming and re-rendering at crisp DPI once `ViewportSettled` arrives:
 
-- **Headless / custom renderer / egui**: Store entries in `jellyflow::SwrRasterCache<K, V>`. Look up with `SwrLookup` to display the previous scale stretched while zooming, mark keys in-flight, and commit refreshed bitmaps after settle.
-- **GPUI / GPUI Kit**: Use `CachedRasterSlot` (`CachedRasterSlot::for_canvas(...)`) directly inside your `NodeRenderer`; it inspects `is_zooming()` / `settled_zoom()`, preserves stale textures on `cancel()`, rejects evicted jobs, and notifies on completion.
+- **Headless / custom renderer / egui**: Use `jellyflow::RasterSlot<K, V>` (built on `SwrRasterCache<K, V>`). It exposes read-only `peek` during camera/zoom freeze (never evicting warm entries), single-source `in_flight` deduplication, `cancel()` generation invalidation so late completions cannot clobber retries, and `complete()` commits.
+- **GPUI / GPUI Kit**: Use `CachedRasterSlot` (`CachedRasterSlot::for_canvas(...)`, a thin wrapper over `jellyflow::RasterSlot`) directly inside your `NodeRenderer`; it reads `canvas.viewport().zoom`, freezes requests while `canvas.is_zooming() || canvas.is_camera_active()`, preserves stale textures on `cancel()`, and returns a `RasterRequest` for your async task to complete and trigger `cx.notify()`.
 - **Ink / pen & minimap overlays**: Set `PointerSample::pressure` (`Some(p)`) when forwarding stylus input into `ToolMode::Custom` (`CustomPointerEvent::pressure`), triangulate variable-width strokes with `RibbonMeshBuilder`, expand camera/minimap bounds via `set_extra_content_bounds(Some(bounds))`, and paint world-space ink or timeline overlays into the minimap via `with_minimap_overlay_painter` (both GPUI and egui).
 
 ### Tactile handles, click-to-create wires, custom drop zones, and `KeymapOverrides`
@@ -1028,7 +1028,8 @@ Pass `DebugOverlayOptions::hud()` for counters, `DebugOverlayOptions::all()` for
 | Per-frame allocating `begin_frame` / `finish_frame` in tight host loops | Reuse caller-owned `MountPlan` + `FramePlan` via `begin_frame_into` / `finish_frame_into` (`FinishFrameStatus`) for 0 steady-state allocations |
 | Polling `needs_visual_frame()` + `needs_tick()` + `pending_viewport_settle_wake()` separately | Read orthogonal `engine.wake_demand() -> CanvasWake { redraw, motion, settle }` and advance with read-only `engine.tick(&source, dt)` |
 | Hand-rolled `CanvasEffects` field-by-field merging | Call `effects.merge(next)` and drain out-of-band engine transitions with `engine.take_pending_effects()` |
-| Direct owned slices/vecs on `EdgePaintItem` and cloned `FrameChrome` on `HitPlan` | Read flattened paths, gaps, and labels through `frame.edge_plan.edge_path(edge)` (`EdgePathView`), `crossing_gaps(edge)`, and single-owner `frame.chrome` |
+| Direct owned slices/vecs on `EdgePaintItem` and cloned `FrameChrome` on `HitPlan` | Read flattened paths and crossing gaps through `frame.edge_plan.path(item, view)` (`EdgePathView`) / `crossing_gaps(item)`, and read single-owner chrome via `frame.resize_handles()`, `connect_handles()`, `edge_labels()`, etc. |
+| Adapter-duplicated `EdgeStyle` (`with_dashed`), `MiniMapStyle::floating_dark/light()`, `CanvasChromeStyle`, `BackgroundPattern` | Adapters re-export core generic style types (`EdgeStyle<C>` with unified `with_dash`, `MiniMapStyle<C>`, `CanvasChromeStyle`, `BackgroundPattern`, `DropPreviewLabels`); obtain dark/light minimap & vignette palettes from `CanvasTheme::{floating_minimap_dark, floating_minimap_light, minimap_style, subtle_vignette_dark, subtle_vignette_light}` |
 | Adapter-local stroke flattening, crossing gaps, ribbons, markers, drop/overlay builders | Use `jellyflow::paint` & `jellyflow::stroke` (`flatten_edge_path_to_screen_into`, `for_each_shaft_segment`, `RibbonMeshBuilder`, `GradientBandBuilder`, `resolve_marker_shape`, `DropPreviewScene`, `InteractionOverlayScene`, `EdgeLabelPass`, `VignetteTrapezoid`, `walk_even_odd_scanlines`) |
 | 8 always-visible square resize handles colliding with cardinal connect dots | Defaults to `ResizeHandleStyle::CornersWithEdgeHit` (4 visible corners + invisible `±4 px` edge hit bands); select `EightHandles` or `EdgeHitOnly` via `set_resize_handle_style` |
 | Static `connect_handle_show_plus` styling | Configure two-stage progressive hover via `CanvasChromeStyle::{with_connect_handle_visual_style, with_connect_handle_hover_glyph}` and `ConnectTriggerMode::ClickEmitOrDrag` |

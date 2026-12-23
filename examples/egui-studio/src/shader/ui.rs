@@ -517,13 +517,13 @@ impl ShaderScene {
                         2.2
                     });
                     if animate_flow {
-                        st = st.with_dash(10.0, 6.0).with_animated(46.0);
+                        st = st.with_dash(10.0, 6.0).with_animated(true).with_speed(46.0);
                     }
                     st
                 }
-                EdgeStyleTarget::ConnectionPreview { from_port, .. } => {
+                EdgeStyleTarget::ConnectionPreview(preview) => {
                     let mut st = EdgeStyle::default().with_width(2.6);
-                    if let Some(pid) = from_port
+                    if let EdgeAnchor::Port(pid) = preview.from.anchor
                         && let Some(p) = g.ports.get(&pid)
                     {
                         st = st.with_color(p.data.ty.color());
