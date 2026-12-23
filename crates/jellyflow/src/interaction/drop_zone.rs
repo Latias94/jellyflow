@@ -206,11 +206,47 @@ impl DragSubject<'_> {
     }
 }
 
+/// Stable host-defined identifier scoped to one pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DropRegionId(pub u64);
+
+/// Higher priority, smaller area and lower ID win, in order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct CustomDropRegion {
+    pub id: DropRegionId,
+    pub rect: CanvasRect,
+    pub priority: i32,
+}
+impl CustomDropRegion {
+    #[must_use]
+    pub const fn new(id: DropRegionId, rect: CanvasRect) -> Self {
+        Self {
+            id,
+            rect,
+            priority: 0,
+        }
+    }
+    #[must_use]
+    pub const fn with_priority(mut self, priority: i32) -> Self {
+        self.priority = priority;
+        self
+    }
+    fn area(self) -> f64 {
+        f64::from(self.rect.size.width) * f64::from(self.rect.size.height)
+    }
+}
+
 /// Semantic drop target determined by [`evaluate_drop_zone`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DropIntent {
+    /// Host-owned placement at the canvas pointer.
+    CustomRegion {
+        region: DropRegionId,
+        anchor: CanvasPoint,
+    },
     /// Free canvas placement at `pos`.
     Canvas { pos: CanvasPoint },
     /// Release a branch as an independent root at this canvas point.
@@ -257,7 +293,10 @@ const fn default_half() -> f32 {
 
 impl DropIntent {
     pub(crate) fn is_host_only(self) -> bool {
-        matches!(self, Self::MergeInto { .. } | Self::AttachToEdge { .. })
+        matches!(
+            self,
+            Self::CustomRegion { .. } | Self::MergeInto { .. } | Self::AttachToEdge { .. }
+        )
     }
 }
 
@@ -311,6 +350,7 @@ impl DropPreview {
                     ..
                 },
             ) => (a, b, c, d) == (e, f, g, h),
+            (CustomRegion { region: a, .. }, CustomRegion { region: b, .. }) => a == b,
             (Canvas { .. }, Canvas { .. }) | (DetachBranch { .. }, DetachBranch { .. }) => true,
             (SpliceEdge { edge: a, .. }, SpliceEdge { edge: b, .. }) => a == b,
             (
@@ -1151,6 +1191,31 @@ fn probe_drop<S: GraphSource + ?Sized>(
             return with_container(DropPreview::for_edge(intent, edge));
         }
 
+        if foreground_hit.is_none()
+            && let Some(region) = view
+                .custom_drop_regions
+                .iter()
+                .filter(|r| r.rect.is_positive_finite() && r.rect.contains_point(canvas_pos))
+                .min_by(|a, b| {
+                    b.priority
+                        .cmp(&a.priority)
+                        .then_with(|| a.area().total_cmp(&b.area()))
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+        {
+            return (
+                DropPreview::new(
+                    DropIntent::CustomRegion {
+                        region: region.id,
+                        anchor: canvas_pos,
+                    },
+                    None,
+                    Some(region.rect),
+                )
+                .with_side_badges(armed_side_badges),
+                None,
+            );
+        }
         if let Some((container_id, rect)) = container_hit {
             return with_container(
                 DropPreview::new(

@@ -32,10 +32,10 @@ use crate::{CollapsedContainerSizing, NodeLod};
 
 pub(crate) use self::geometry::{has_visual_override, visual_node_ids, visual_position_size};
 pub(crate) use self::queries::flattened_touches_rect as branch_touches_rect;
-pub(crate) use self::routes::shared_edge_translation;
 #[cfg(test)]
 use self::routes::translated_waypoints;
 use self::routes::{DirtyEdges, ParallelPair};
+pub(crate) use self::routes::{FrameRouteBudget, RouteMode, shared_edge_translation};
 
 const DEFAULT_FALLBACK_NODE_SIZE: CanvasSize = CanvasSize::new(220.0, 120.0);
 
@@ -435,6 +435,7 @@ pub struct CanvasView {
     lineage: Option<selection::LineageCursor>,
     nodes: FxHashMap<NodeId, InternalNode>,
     resting_roots: FxHashMap<NodeId, BTreeMap<NodeId, CanvasPoint>>,
+    pub(crate) custom_drop_regions: Vec<crate::CustomDropRegion>,
     container_rect_overrides: FxHashMap<NodeId, CanvasRect>,
     view_layout_overrides: BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
     pub(crate) drag_preview_overrides: FxHashMap<NodeId, CanvasPoint>,
@@ -522,6 +523,7 @@ impl CanvasView {
             lineage: None,
             nodes: FxHashMap::default(),
             resting_roots: FxHashMap::default(),
+            custom_drop_regions: Vec::new(),
             container_rect_overrides: Default::default(),
             view_layout_overrides: BTreeMap::new(),
             drag_preview_overrides: FxHashMap::default(),
@@ -718,6 +720,7 @@ impl CanvasView {
         self.bookmarks = std::mem::take(&mut previous.bookmarks);
         self.emphasis_mode = std::mem::take(&mut previous.emphasis_mode);
         self.view_layout_overrides = std::mem::take(&mut previous.view_layout_overrides);
+        self.custom_drop_regions = std::mem::take(&mut previous.custom_drop_regions);
         self.container_rect_overrides = std::mem::take(&mut previous.container_rect_overrides);
         self.resting_roots = std::mem::take(&mut previous.resting_roots);
         self.hulls = std::mem::take(&mut previous.hulls);

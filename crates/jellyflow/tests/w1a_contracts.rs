@@ -524,3 +524,392 @@ fn measured_indicators_avoid_three_blocked_edges_and_publish_exact_hits() {
         "Send, disabled"
     );
 }
+fn projected_engine() -> CanvasEngine {
+    let mut profile = CanvasProfile::default();
+    profile.interaction.layout_coordinate_policy = LayoutCoordinatePolicy::ProjectedView;
+    CanvasEngine::new(profile)
+}
+fn drag_to(e: &mut CanvasEngine, s: &mut GraphStore, start: PointerSample, end: PointerSample) {
+    e.dispatch(s, CanvasInput::PointerDown(start), Default::default());
+    e.dispatch(s, CanvasInput::PointerMove(end), Default::default());
+}
+
+#[test]
+fn projected_blank_release_restores_the_rendered_position_with_and_without_motion() {
+    for (preset, reduced) in [
+        (MotionPreset::Snappy, false),
+        (MotionPreset::Instant, false),
+        (MotionPreset::Snappy, true),
+    ] {
+        let (mut s, a, _, _) = pair();
+        let mut e = projected_engine();
+        e.set_motion_profile(MotionProfile::for_preset(preset));
+        e.set_reduce_motion(reduced);
+        e.sync(&s);
+        let rest = CanvasPoint::new(190., 180.);
+        e.set_view_layout_overrides(a, [(a, rest)], false);
+        frame(&mut e, &s);
+        let stamp = DocumentStamp::of(&s);
+        let end = pointer(350., 380.);
+        drag_to(&mut e, &mut s, pointer(225., 205.), end);
+        let rendered = |f: FramePlan| f.foreground_nodes.iter().find(|n| n.id == a).unwrap().pos;
+        assert_ne!(rendered(frame(&mut e, &s)), rest);
+        e.dispatch(&mut s, CanvasInput::PointerUp(end), Default::default());
+        assert_eq!(
+            e.is_layout_animating(),
+            preset != MotionPreset::Instant && !reduced
+        );
+        for _ in 0..200 {
+            if !e.is_layout_animating() {
+                break;
+            }
+            e.tick(&s, 0.05);
+        }
+        assert!(!e.is_layout_animating());
+        let f = frame(&mut e, &s);
+        assert!(f.presentation.dragging_nodes.is_empty());
+        assert_eq!(rendered(f), rest);
+        assert_eq!(DocumentStamp::of(&s), stamp);
+    }
+}
+
+#[test]
+fn projected_container_keeps_expanded_bounds_and_never_commits_drag_geometry() {
+    for header in [false, true] {
+        let mut g: Graph = Graph::new();
+        let owner = g.add_node(
+            node(10.)
+                .with_is_container(true)
+                .with_z_index(-1)
+                .with_origin((0.5, 0.5)),
+        );
+        let child = g.add_node(node(180.).with_container(owner).with_expand_container(true));
+        let mut s = GraphStore::new(g);
+        let mut e = projected_engine();
+        e.set_reduce_motion(true);
+        e.sync(&s);
+        assert!(e.set_view_container_rect_overrides([(
+            owner,
+            CanvasRect::new(CanvasPoint::new(70., 30.), CanvasSize::new(500., 300.))
+        )]));
+        assert!(e.auto_fit_projected_containers(&s, 40.));
+        let expanded = e.view().node_rect(&s, owner).unwrap();
+        let folded = CanvasSize::new(96., 28.);
+        e.set_collapsed_container_size(&s, owner, Some(folded));
+        e.set_view_container_collapsed(&s, owner, Some(true));
+        e.auto_fit_projected_containers(&s, 40.);
+        assert_eq!(
+            e.view().node_rect(&s, owner),
+            Some(CanvasRect::new(expanded.origin, folded))
+        );
+        let f = frame(&mut e, &s);
+        assert_eq!(
+            f.backdrop_nodes
+                .iter()
+                .chain(&f.foreground_nodes)
+                .find(|n| n.id == owner)
+                .unwrap()
+                .known_size,
+            folded
+        );
+        e.set_view_container_collapsed(&s, owner, Some(false));
+        assert_eq!(e.view().node_rect(&s, owner), Some(expanded));
+        frame(&mut e, &s);
+        let before = [owner, child].map(|id| (s.node(id).unwrap().pos, s.node(id).unwrap().sizing));
+        let (target, start) = if header {
+            (owner, pointer(210., 75.))
+        } else {
+            (child, pointer(210., 125.))
+        };
+        let end = pointer(410., 300.);
+        drag_to(&mut e, &mut s, start, end);
+        assert!(
+            e.presentation(&s).dragging_nodes.contains(&target),
+            "header={header}"
+        );
+        e.dispatch_with_drop_handler(
+            &mut s,
+            CanvasInput::PointerUp(end),
+            Default::default(),
+            |_, _, r| {
+                assert!(!r.default_batch.changes.iter().any(|c| matches!(
+                    c,
+                    GraphChange::MoveNodes(_) | GraphChange::ResizeNode { .. }
+                )));
+                DropCommitOutcome::Unhandled
+            },
+        );
+        assert_eq!(
+            before,
+            [owner, child].map(|id| (s.node(id).unwrap().pos, s.node(id).unwrap().sizing))
+        );
+    }
+}
+
+#[test]
+fn remote_document_drag_never_displaces_the_projected_pane() {
+    let (mut s, a, _, _) = pair();
+    let mut writer = CanvasEngine::default();
+    let mut reader = projected_engine();
+    frame(&mut writer, &s);
+    reader.sync(&s);
+    let rest = CanvasPoint::new(220., 320.);
+    reader.set_view_layout_overrides(a, [(a, rest)], false);
+    frame(&mut reader, &s);
+    let end = pointer(320., 230.);
+    drag_to(&mut writer, &mut s, pointer(135., 125.), end);
+    let fx = writer.dispatch(&mut s, CanvasInput::PointerUp(end), Default::default());
+    let Some(ApplyOutcome::Applied(receipt)) = fx.last_apply_outcome() else {
+        panic!("missing move")
+    };
+    assert_ne!(s.node(a).unwrap().pos, CanvasPoint::new(100., 100.));
+    reader.sync_remote_receipt(&s, receipt);
+    assert_eq!(reader.view().doc_pos(a), Some(s.node(a).unwrap().pos));
+    assert_eq!(reader.view().view_resting_pos(a), Some(rest));
+    assert_eq!(
+        frame(&mut reader, &s)
+            .foreground_nodes
+            .iter()
+            .find(|n| n.id == a)
+            .unwrap()
+            .pos,
+        rest
+    );
+}
+
+#[test]
+fn custom_regions_use_stable_priority_and_host_only_commits() {
+    for mut e in [CanvasEngine::default(), projected_engine()] {
+        let (mut s, a, _, _) = pair();
+        let region = |id, width, priority| {
+            CustomDropRegion::new(
+                DropRegionId(id),
+                CanvasRect::new(CanvasPoint::new(250., 80.), CanvasSize::new(width, 300.)),
+            )
+            .with_priority(priority)
+        };
+        let regions = [
+            region(7, 300., 3),
+            region(9, 220., 3),
+            region(2, 220., 3),
+            region(1, 100., 2),
+        ];
+        assert!(e.set_custom_drop_regions(&regions));
+        assert!(!e.set_custom_drop_regions(&regions));
+        frame(&mut e, &s);
+        let probe = |x, y| {
+            evaluate_drop_zone(
+                &s,
+                e.view(),
+                CanvasPoint::new(x, y),
+                DragSubject::Node(a),
+                &Default::default(),
+                &Default::default(),
+                e.profile().drop,
+                Default::default(),
+                1.,
+            )
+        };
+        assert!(!matches!(
+            probe(455., 125.).intent,
+            DropIntent::CustomRegion { .. }
+        ));
+        let anchor = CanvasPoint::new(320., 300.);
+        let intent = DropIntent::CustomRegion {
+            region: DropRegionId(2),
+            anchor,
+        };
+        assert_eq!(probe(anchor.x, anchor.y).intent, intent);
+        let end = pointer(anchor.x, anchor.y);
+        let stamp = DocumentStamp::of(&s);
+        drag_to(&mut e, &mut s, pointer(135., 125.), end);
+        let f = frame(&mut e, &s);
+        let preview = f.presentation.drop_preview.unwrap();
+        assert_eq!(preview.intent, intent);
+        assert_eq!(preview.target_rect, Some(regions[2].rect));
+        let mut paint = paint::DropPreviewScene::default();
+        paint::build_drop_preview_primitives(&f, &Default::default(), &mut paint);
+        assert!(paint.primitives.iter().any(|p| matches!(
+            p,
+            paint::DropPreviewPrimitive::RingRect { .. }
+                | paint::DropPreviewPrimitive::DashedRect { .. }
+        )));
+        let mut calls = 0;
+        e.dispatch_with_drop_handler(
+            &mut s,
+            CanvasInput::PointerUp(end),
+            Default::default(),
+            |_, _, r| {
+                calls += 1;
+                assert_eq!(r.preview.intent, intent);
+                assert!(r.default_batch.is_empty());
+                DropCommitOutcome::Unhandled
+            },
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(DocumentStamp::of(&s), stamp);
+    }
+}
+
+#[test]
+fn wire_creation_follows_port_direction_origin_and_zoom_and_avoids_cards() {
+    for (direction, x, side) in [
+        (PortDirection::Out, 360., HandlePosition::Left),
+        (PortDirection::In, 80., HandlePosition::Right),
+    ] {
+        let mut g: Graph = Graph::new();
+        let id = g.add_node(node(180.));
+        let port = g.add_port(Port::new(id, "p", direction));
+        let blocker = g.add_node(node(if direction == PortDirection::Out {
+            380.
+        } else {
+            -40.
+        }));
+        let mut s = GraphStore::new(g);
+        let mut profile = CanvasProfile::workflow();
+        profile.connection.empty_wire_drop = EmptyWireDropPolicy::EmitWireDrop;
+        let mut e = CanvasEngine::new(profile);
+        e.set_viewport(ViewportTransform::new(CanvasPoint::default(), 2.).unwrap());
+        frame(&mut e, &s);
+        let p = e.view().port_anchor(&s, port).unwrap().point;
+        let end = pointer(x * 2., 260.);
+        drag_to(&mut e, &mut s, pointer(p.x * 2., p.y * 2.), end);
+        let fx = e.dispatch(&mut s, CanvasInput::PointerUp(end), Default::default());
+        let drop = fx
+            .events
+            .iter()
+            .find_map(|ev| {
+                if let CanvasEvent::WireDropped(d) = ev {
+                    Some(d)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let mut opt = WireDropPlanOptions {
+            node_size: CanvasSize::new(80., 40.),
+            origin: (0.5, 0.5),
+            clearance_px: 20.,
+            avoid_overlap: false,
+        };
+        let plan = plan_wire_drop_creation(&s, e.view(), drop, opt).unwrap();
+        assert_eq!(plan.existing_is_source, direction == PortDirection::Out);
+        assert_eq!(plan.existing_node, id);
+        assert_eq!(plan.existing_port, Some(port));
+        assert_eq!(plan.anchor_on_existing, EdgeAnchor::Port(port));
+        assert_eq!(plan.anchor_on_new, EdgeAnchor::side(side));
+        assert_eq!(
+            plan.position,
+            CanvasPoint::new(
+                if direction == PortDirection::Out {
+                    x + 50.
+                } else {
+                    x - 50.
+                },
+                130.
+            )
+        );
+        opt.avoid_overlap = true;
+        let nudged = plan_wire_drop_creation(&s, e.view(), drop, opt).unwrap();
+        let rect = CanvasRect::new(nudged.position - CanvasPoint::new(40., 20.), nudged.size);
+        assert!(!rect.intersects(e.view().node_rect(&s, blocker).unwrap()));
+        opt.node_size.width = f32::NAN;
+        assert!(plan_wire_drop_creation(&s, e.view(), drop, opt).is_none());
+    }
+}
+
+#[test]
+fn route_budget_is_shared_across_measurement_and_converges_without_camera_ticks() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(Node::new("measured", CanvasPoint::new(50., 100.), ()));
+    let mut edges = Vec::new();
+    for i in 0..5 {
+        let b = g.add_node(
+            Node::new("target", CanvasPoint::new(500., 50. + i as f32 * 95.), ())
+                .with_fixed_size(CanvasSize::new(80., 40.)),
+        );
+        edges.push(g.add_edge(Edge::between_nodes(a, b)));
+    }
+    let remote = g.add_node(node(100000.));
+    let far = g.add_node(node(100300.));
+    let unseen = g.add_edge(Edge::between_nodes(remote, far));
+    let s = GraphStore::new(g);
+    let mut e = CanvasEngine::default();
+    let policy = FrameBudgetPolicy {
+        max_dirty_routes_per_frame: Some(2),
+        ..Default::default()
+    };
+    assert!(e.set_frame_budget_policy(policy));
+    assert!(!e.set_frame_budget_policy(policy));
+    for step in 0..5 {
+        let m = e.begin_frame(&s, SIZE);
+        let f = e.finish_frame(
+            &s,
+            m,
+            [NodeMeasurement::new(
+                a,
+                CanvasSize::new(90., 45.),
+                PortMeasurement::Empty,
+            )],
+        );
+        assert!(f.stats.dirty_edges_resolved <= 2);
+        assert_eq!(f.edge_plan.resting_edges.len(), 5);
+        let waiting = edges
+            .iter()
+            .filter(|&&id| e.view().edge_route(id).is_none())
+            .count();
+        assert_eq!(e.tick_breakdown().deferred_routes, waiting > 0);
+        assert_eq!(e.wake_demand().needs_visual_frame(), waiting > 0);
+        assert!(!e.needs_tick());
+        for item in &f.edge_plan.resting_edges {
+            if e.view().edge_route(item.authored_edge().unwrap()).is_none() {
+                let path = f.edge_plan.path(item, e.view()).unwrap();
+                assert!(matches!(
+                    path.commands[..],
+                    [PathCommand::MoveTo(_), PathCommand::LineTo(_)]
+                ));
+            }
+        }
+        if step == 0 {
+            assert!(waiting >= 3);
+        }
+        if waiting == 0 {
+            break;
+        }
+    }
+    assert!(edges.iter().all(|&id| e.view().edge_route(id).is_some()));
+    assert!(e.view().edge_route(unseen).is_none());
+    assert!(!e.wake_demand().needs_visual_frame());
+}
+
+#[test]
+fn frame_warnings_only_count_unpublished_accepted_frames_and_rejected_mounts() {
+    let (s, a, _, _) = pair();
+    let mut e = CanvasEngine::default();
+    let mut first = frame(&mut e, &s);
+    let mut hits = FrameHits::default();
+    hits.push_adornment(a, 1, first.foreground_nodes[0].screen_rect());
+    assert!(e.publish_frame_hits(&mut first, hits));
+    frame(&mut e, &s);
+    assert!(e.frame_protocol_status().awaiting_hit_publish);
+    assert_eq!(e.frame_protocol_counters(), Default::default());
+    let mut old = e.begin_frame(&s, SIZE);
+    let mut current = e.begin_frame(&s, SIZE);
+    let mut out = FramePlan::default();
+    assert_eq!(
+        e.finish_frame_into(&s, &mut old, &[], &mut out),
+        FinishFrameStatus::Superseded
+    );
+    let (other, _, _, _) = pair();
+    assert_eq!(
+        e.finish_frame_into(&other, &mut current, &[], &mut out),
+        FinishFrameStatus::StaleSource
+    );
+    let c = e.frame_protocol_counters();
+    assert_eq!(c.unpublished_hit_frames, 1);
+    assert_eq!(c.missed_drop_label_publishes, 0);
+    assert_eq!(c.stale_mounts_discarded, 2);
+    assert_eq!(e.diagnostics().frame_protocol, c);
+    e.reset_frame_protocol_counters();
+    assert_eq!(e.frame_protocol_counters(), Default::default());
+}

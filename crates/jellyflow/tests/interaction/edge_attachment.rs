@@ -608,6 +608,29 @@ fn release_during_native_publication_gap_cannot_splice() {
 }
 
 #[test]
+fn missing_drop_label_publication_counts_once_per_accepted_frame() {
+    let (mut engine, mut store, _, _) = scene(EdgeDropMode::AttachOnLabelSpliceOnWire);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::ExternalDrag(ExternalDragInput::Enter {
+            payload_id: "x".into(),
+            sample: pointer(LABELS[0], 1.),
+        }),
+        Default::default(),
+    );
+    let m = engine.begin_frame(&store, SIZE);
+    engine.finish_frame(&store, m, []);
+    assert!(engine.frame_protocol_status().awaiting_drop_label_publish);
+    let m = engine.begin_frame(&store, SIZE);
+    let mut f = engine.finish_frame(&store, m, []);
+    assert!(engine.publish_frame_hits(&mut f, FrameHits::default()));
+    engine.begin_frame(&store, SIZE);
+    let counters = engine.frame_protocol_counters();
+    assert_eq!(counters.unpublished_hit_frames, 1);
+    assert_eq!(counters.missed_drop_label_publishes, 1);
+}
+
+#[test]
 fn moves_during_publication_wait_for_labels_before_reprobing_or_releasing() {
     for external in [false, true] {
         for publish in [false, true] {

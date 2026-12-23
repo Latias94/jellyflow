@@ -32,13 +32,31 @@ impl CanvasEngine {
         viewport_size: ViewSize,
         mount: &mut MountPlan,
     ) {
+        if std::mem::take(&mut self.awaiting_hit_publish) {
+            self.protocol.unpublished_hit_frames =
+                self.protocol.unpublished_hit_frames.saturating_add(1);
+            if self.awaiting_drop_label_publish {
+                self.protocol.missed_drop_label_publishes =
+                    self.protocol.missed_drop_label_publishes.saturating_add(1);
+            }
+        }
         mount.clear_geometry();
         self.sync(source);
         self.set_viewport_size(viewport_size);
         self.frame_rev = self.frame_rev.wrapping_add(1);
         self.last_frame_rev = None;
         self.refresh_emphasis(source);
-        let options = self.layout_options(viewport_size);
+        let mut options = self.layout_options(viewport_size);
+        let budget = self.profile().frame_budget;
+        mount.route_budget.remaining = budget.max_dirty_routes_per_frame;
+        let defer = match budget.crossing_budget {
+            crate::CrossingBudgetPolicy::Always => false,
+            crate::CrossingBudgetPolicy::DeferDuringCameraMotion => self.is_camera_active(),
+            crate::CrossingBudgetPolicy::MinZoom(min) => self.viewport().zoom < min,
+        };
+        if defer {
+            options.edge_crossings = crate::EdgeCrossingPolicy::Off;
+        }
         self.populate_presentation_into(source, &mut mount.presentation);
         self.view
             .mount_plan(source, &source.policy(), options, self.frame_rev, mount);
@@ -122,6 +140,11 @@ impl CanvasEngine {
     ) -> FinishFrameStatus {
         self.finish_core(source, mount, measurements.iter().copied(), out)
     }
+    fn reject_mount(&mut self, status: FinishFrameStatus) -> FinishFrameStatus {
+        self.protocol.stale_mounts_discarded =
+            self.protocol.stale_mounts_discarded.saturating_add(1);
+        status
+    }
     fn finish_core<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -131,22 +154,31 @@ impl CanvasEngine {
     ) -> FinishFrameStatus {
         frame.mount_accepted = false;
         if self.pending_frame.0 != Some(mount.token) {
-            return FinishFrameStatus::Superseded;
+            return self.reject_mount(FinishFrameStatus::Superseded);
         }
         if mount.document != source.document_key()
             || self.document != Some(mount.document)
             || mount.revisions() != source.revisions()
         {
-            return FinishFrameStatus::StaleSource;
+            return self.reject_mount(FinishFrameStatus::StaleSource);
         }
         self.sync(source);
         if self.pending_frame.0 != Some(mount.token)
             || mount.document != source.document_key()
             || mount.revisions() != source.revisions()
         {
-            return FinishFrameStatus::InvalidatedDuringSync;
+            return self.reject_mount(FinishFrameStatus::InvalidatedDuringSync);
         }
         self.pending_frame.0 = None;
+        // Native adornments are host-owned. A previous publication is the only
+        // evidence that the pane actually supplies them.
+        let had_adornments = self
+            .hit_plan
+            .as_ref()
+            .map_or(&self.saved_hits, |p| &p.hits)
+            .adornment_debug_rects()
+            .next()
+            .is_some();
         if let Some(old) = self.hit_plan.take() {
             if !Arc::ptr_eq(&old.geometry, &frame.hit_plan.geometry)
                 && self.buffers.geometry.len() < 2
@@ -202,6 +234,16 @@ impl CanvasEngine {
 
         self.view.clear_drop_labels();
         self.awaiting_drop_label_publish = self.awaiting_drop_label(source);
+        self.deferred_routes = mount.route_budget.deferred;
+        self.awaiting_hit_publish = self.awaiting_drop_label_publish
+            || !frame.edge_labels().is_empty()
+            || !frame.offscreen_indicators().is_empty()
+            || (had_adornments
+                && frame
+                    .foreground_nodes
+                    .iter()
+                    .chain(&frame.backdrop_nodes)
+                    .any(|n| n.accepts_adornments()));
         if self.awaiting_drop_label_publish {
             // Clearing the previous hits must not invalidate this frame on the
             // next input. Publication advances the generation again.
@@ -551,6 +593,7 @@ impl CanvasEngine {
             self.synced_revisions,
             self.profile().scene.include_unlabeled_edge_labels,
         );
+        self.awaiting_hit_publish = false;
         self.awaiting_drop_label_publish = false;
         if lost_hover {
             self.mark_redraw();

@@ -940,6 +940,24 @@ impl CanvasView {
         })
     }
 
+    /// A card spanning several grid cells may be visited repeatedly.
+    pub(crate) fn visit_overlapping_cards(
+        &self,
+        rect: CanvasRect,
+        mut visit: impl FnMut(CanvasRect),
+    ) {
+        let _ = self.node_index.any_in_rect(rect, |id| {
+            if let Some(node) = self.nodes.get(&id)
+                && node.effectively_visible
+                && !node.is_container
+                && node.rect.intersects(rect)
+            {
+                visit(node.rect);
+            }
+            false
+        });
+    }
+
     /// Returns all effectively visible nodes whose bounding box intersects `rect`.
     #[must_use]
     pub fn nodes_in_rect<S: GraphSource + ?Sized>(

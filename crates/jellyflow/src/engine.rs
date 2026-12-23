@@ -243,6 +243,8 @@ impl DebugOverlayOptions {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct NeedsTickBreakdown {
+    /// Visible routes still using temporary endpoint segments.
+    pub deferred_routes: bool,
     pub animated_edges: bool,
     pub viewport_animation: bool,
     pub layout_animation: bool,
@@ -255,6 +257,7 @@ impl NeedsTickBreakdown {
     #[must_use]
     pub const fn needs_visual_frame(self) -> bool {
         self.needs_tick()
+            || self.deferred_routes
             || self.animated_edges
             || self.optical_animation
             || self.exit_ghost_animation
@@ -305,10 +308,29 @@ pub enum ViewportTimerAction {
     Cancel,
     Schedule(crate::ViewportSettleWake),
 }
+/// Cumulative host protocol warnings for one pane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FrameProtocolCounters {
+    pub unpublished_hit_frames: u64,
+    pub missed_drop_label_publishes: u64,
+    pub stale_mounts_discarded: u64,
+}
+
+/// Publication obligations and warnings at the time of inspection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FrameProtocolStatus {
+    pub counters: FrameProtocolCounters,
+    pub awaiting_hit_publish: bool,
+    pub awaiting_drop_label_publish: bool,
+}
+
 /// On-demand snapshot. Frame counts refer to the last completed frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CanvasDiagnostics {
+    pub frame_protocol: FrameProtocolCounters,
     pub geometry_reuse_hits: u64,
     pub geometry_pool_misses: u64,
     pub retained_snapshot_fallbacks: u64,
@@ -366,6 +388,9 @@ pub(crate) struct MiniMapCache {
 /// returned effects; only this engine decides gesture ownership and when to submit a command.
 #[derive(Debug, Clone)]
 pub struct CanvasEngine {
+    protocol: FrameProtocolCounters,
+    awaiting_hit_publish: bool,
+    deferred_routes: bool,
     buffers: FrameBuffers,
     dirty_redraw: u64,
     presented_redraw: u64,
@@ -462,6 +487,9 @@ impl CanvasEngine {
         let mut viewport_settle = crate::ViewportSettleTracker::default();
         viewport_settle.reset(view.viewport(), ViewSize::default());
         let mut engine = Self {
+            protocol: Default::default(),
+            awaiting_hit_publish: false,
+            deferred_routes: false,
             buffers: Default::default(),
             dirty_redraw: 1,
             presented_redraw: 0,
@@ -612,6 +640,28 @@ impl CanvasEngine {
         self.set_input_bindings(bindings)
     }
 
+    /// Replace pane-local drop surfaces. Pass an empty slice to clear them.
+    pub fn set_custom_drop_regions(&mut self, regions: &[crate::CustomDropRegion]) -> bool {
+        if self.view.custom_drop_regions == regions {
+            return false;
+        }
+        self.view.custom_drop_regions.clear();
+        self.view.custom_drop_regions.extend_from_slice(regions);
+        self.drop_probe_dirty = true;
+        self.invalidate_frame();
+        true
+    }
+
+    /// Change synchronous work limits without resetting camera or input state.
+    pub fn set_frame_budget_policy(&mut self, policy: crate::FrameBudgetPolicy) -> bool {
+        if self.profile().frame_budget == policy {
+            return false;
+        }
+        self.controller.profile.frame_budget = policy;
+        self.invalidate_frame();
+        true
+    }
+
     pub fn set_edge_crossing_policy(&mut self, value: crate::EdgeCrossingPolicy) -> bool {
         let mut scene = self.profile().scene;
         if scene.edge_crossings == value {
@@ -738,6 +788,7 @@ impl CanvasEngine {
         self.cancel_gesture();
         self.change_editing_node(None, crate::EditEndReason::Host);
         let mut fresh = Self::new(profile);
+        fresh.protocol = self.protocol;
         fresh.pending_frame.1 = self.pending_frame.1;
         fresh.reported_timer = self.reported_timer;
         fresh.document = self.document;
@@ -882,8 +933,24 @@ impl CanvasEngine {
     pub fn pane_id(&self) -> PaneId {
         self.pending_frame.1.pane
     }
+    pub fn frame_protocol_counters(&self) -> FrameProtocolCounters {
+        self.protocol
+    }
+    pub fn frame_protocol_status(&self) -> FrameProtocolStatus {
+        FrameProtocolStatus {
+            counters: self.protocol,
+            awaiting_hit_publish: self.awaiting_hit_publish,
+            awaiting_drop_label_publish: self.awaiting_drop_label_publish,
+        }
+    }
+    /// Pending publication obligations survive a counter reset.
+    pub fn reset_frame_protocol_counters(&mut self) {
+        self.protocol = Default::default();
+    }
+
     pub fn diagnostics(&self) -> CanvasDiagnostics {
         let mut snapshot = CanvasDiagnostics {
+            frame_protocol: self.protocol,
             last_frame: self.last_stats,
             geometry_reuse_hits: self.buffers.geometry_reuse_hits,
             geometry_pool_misses: self.buffers.geometry_pool_misses,
@@ -912,6 +979,7 @@ impl CanvasEngine {
     }
     pub fn tick_breakdown(&self) -> NeedsTickBreakdown {
         NeedsTickBreakdown {
+            deferred_routes: self.deferred_routes,
             animated_edges: self.animated_edges_visible && !self.is_motion_disabled(),
             viewport_animation: self.animator.is_active(),
             optical_animation: self.optical.active(),

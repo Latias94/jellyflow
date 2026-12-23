@@ -360,6 +360,8 @@ impl CanvasController {
                         EmptyWireDropPolicy::Cancel => {}
                         EmptyWireDropPolicy::EmitWireDrop if source.node(from.node).is_some() => {
                             effects.events.push(CanvasEvent::WireDropped(WireDrop {
+                                existing_is_source: !reverse_preview,
+                                new_anchor_mode: self.profile.connection.node_connect_anchor_mode,
                                 from,
                                 from_direction,
                                 kind,
@@ -466,7 +468,9 @@ fn finish_drag<S: GraphSource + ?Sized>(
             .into_iter()
             .map(|(&node, &container)| GraphChange::SetContainer { node, container }),
     );
-    changes.extend(expanded_container_changes(source, view, &fitted_containers));
+    if !projected {
+        changes.extend(expanded_container_changes(source, view, &fitted_containers));
+    }
     if let Some(preview) = drop_preview {
         let requested = match preview.intent {
             DropIntent::AsChild { parent, side } => {
@@ -497,7 +501,8 @@ fn finish_drag<S: GraphSource + ?Sized>(
                 ));
                 !primary_nodes.is_empty()
             }
-            DropIntent::InsideContainer { .. }
+            DropIntent::CustomRegion { .. }
+            | DropIntent::InsideContainer { .. }
             | DropIntent::MergeInto { .. }
             | DropIntent::AttachToEdge { .. }
             | DropIntent::SpliceEdge { .. } => true,

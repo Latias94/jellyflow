@@ -44,7 +44,30 @@ fn check(y: [f32; 4], expected: &[f32]) {
         let mut mount = MountPlan::default();
         let mut frame = FramePlan::default();
         let mut stroke = StrokeWalkScratch::default();
-        for step in 0..12 {
+        for step in 0..20 {
+            if step == 12 {
+                engine.set_frame_budget_policy(FrameBudgetPolicy {
+                    crossing_budget: CrossingBudgetPolicy::MinZoom(5.),
+                    ..Default::default()
+                });
+            }
+            if step == 15 {
+                engine.animate_viewport_to(
+                    ViewportTransform::new(CanvasPoint::new(28., 24.), 4.).unwrap(),
+                    ViewportTransition::millis(120),
+                );
+                engine.set_frame_budget_policy(FrameBudgetPolicy {
+                    crossing_budget: CrossingBudgetPolicy::DeferDuringCameraMotion,
+                    ..Default::default()
+                });
+                assert!(engine.is_camera_active());
+            }
+            if step == 18 {
+                for _ in 0..10 {
+                    engine.tick(&store, 0.05);
+                }
+                assert!(!engine.is_camera_active());
+            }
             let n = allocations(|| {
                 engine.begin_frame_into(&store, ViewSize::new(720., 400.), &mut mount);
                 assert_eq!(
@@ -74,6 +97,10 @@ fn check(y: [f32; 4], expected: &[f32]) {
                 ]
             );
             let gaps = plan.crossing_gaps(lower);
+            if (12..18).contains(&step) {
+                assert!(gaps.is_empty());
+                continue;
+            }
             assert_eq!(gaps.len(), expected.len());
             let projection = allocations(|| {
                 let len = frame.project_edge_stroke_into(lower, &mut stroke).unwrap();

@@ -34,9 +34,9 @@ use self::connect::CycleReachCache;
 pub use self::container_fit::fit_container_rect;
 use self::container_fit::position_in_rect;
 pub use self::drop_zone::{
-    ChildDropZoneMode, DragSubject, DropIntent, DropMergeMode, DropPolicy, DropPreview,
-    DropSideBadge, EdgeDropMode, SideBadgeOverflowPolicy, evaluate_drop_zone,
-    evaluate_drop_zone_in_viewport,
+    ChildDropZoneMode, CustomDropRegion, DragSubject, DropIntent, DropMergeMode, DropPolicy,
+    DropPreview, DropRegionId, DropSideBadge, EdgeDropMode, SideBadgeOverflowPolicy,
+    evaluate_drop_zone, evaluate_drop_zone_in_viewport,
 };
 pub use self::external_drag::ExternalDragSession;
 pub(crate) use self::group_resize::group_resize_selection;

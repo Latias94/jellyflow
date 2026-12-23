@@ -171,7 +171,15 @@ fn moving_card_and_camera_reuse_effects_and_snap_queries() {
         Default::default(),
         &mut fx,
     );
-    for i in 0..24 {
+    let regions = [CustomDropRegion::new(
+        DropRegionId(23),
+        CanvasRect::new(CanvasPoint::new(200., 230.), CanvasSize::new(160., 120.)),
+    )];
+    let mut scene = paint::DropPreviewScene::default();
+    for i in 0..48 {
+        if i == 24 {
+            assert!(engine.set_custom_drop_regions(&regions));
+        }
         let p = pointer(210. + i as f32, 240.);
         let input = allocations(|| {
             engine.dispatch_into(
@@ -190,6 +198,19 @@ fn moving_card_and_camera_reuse_effects_and_snap_queries() {
             )
         });
         assert_eq!(frame.presentation.dragging_nodes.len(), 1);
+        if i >= 24 {
+            let n = allocations(|| {
+                assert!(!engine.set_custom_drop_regions(&regions));
+                paint::build_drop_preview_primitives(&frame, &Default::default(), &mut scene);
+                assert!(matches!(
+                    scene.intent,
+                    Some(DropIntent::CustomRegion { .. })
+                ));
+            });
+            if i > 24 {
+                assert_eq!(n, 0);
+            }
+        }
         if i > 6 {
             assert_eq!(
                 [input, tick, begin, finish],
@@ -260,3 +281,117 @@ mod crossings;
 mod paint_workload;
 #[path = "zero_alloc_frame/scenes.rs"]
 mod scenes;
+#[test]
+fn deferred_waypoint_routes_keep_hits_labels_and_protocol_checks_allocation_free() {
+    let mut g: Graph = Graph::new();
+    let mut node = |x| g.add_node(node_at(x, 100.).with_fixed_size(CanvasSize::new(100., 60.)));
+    let a = node(100.);
+    let b = node(500.);
+    let id = g.add_edge(
+        Edge::between_nodes(a, b)
+            .with_waypoints(vec![CanvasPoint::new(350., 300.)])
+            .with_label("edge")
+            .with_label_progress(0.25),
+    );
+    let s = GraphStore::new(g);
+    let mut e = CanvasEngine::default();
+    let policy = FrameBudgetPolicy {
+        max_dirty_routes_per_frame: Some(0),
+        ..Default::default()
+    };
+    e.set_frame_budget_policy(policy);
+    let mut mount = MountPlan::default();
+    let mut f = FramePlan::default();
+    for i in 0..16 {
+        let n = allocations(|| {
+            assert!(!e.set_frame_budget_policy(policy));
+            e.begin_frame_into(&s, ViewSize::new(800., 600.), &mut mount);
+            assert_eq!(
+                e.finish_frame_into(&s, &mut mount, &[], &mut f),
+                FinishFrameStatus::Accepted
+            );
+            assert!(e.wake_demand().motion.deferred_routes);
+            assert_eq!(e.frame_protocol_counters().unpublished_hit_frames, i);
+            assert_eq!(f.stats.dirty_edges_resolved, 0);
+            assert_eq!(f.edge_labels().len(), 1);
+            assert_eq!(
+                f.hit_plan.pick(e.view(), &s, ViewPoint::new(350., 130.)),
+                HitTarget::Edge(id)
+            );
+        });
+        if i > 5 {
+            assert_eq!(n, 0);
+        }
+    }
+    e.set_frame_budget_policy(FrameBudgetPolicy::default());
+    e.begin_frame_into(&s, ViewSize::new(800., 600.), &mut mount);
+    e.finish_frame_into(&s, &mut mount, &[], &mut f);
+    assert!(e.view().edge_route(id).is_some());
+    assert!(!e.tick_breakdown().deferred_routes);
+}
+#[test]
+fn handle_wire_creation_preserves_pinned_and_floating_policy_without_allocations() {
+    for mode in [
+        NodeConnectAnchorMode::PinHandleSide,
+        NodeConnectAnchorMode::FloatingNearestSide,
+    ] {
+        let mut g: Graph = Graph::new();
+        let id = g.add_node(node_at(180., 100.).with_fixed_size(CanvasSize::new(100., 60.)));
+        let mut s = GraphStore::new(g);
+        let mut profile = CanvasProfile::default();
+        profile.connection.node_connect_anchor_mode = mode;
+        profile.connection.empty_wire_drop = EmptyWireDropPolicy::EmitWireDrop;
+        let mut e = CanvasEngine::new(profile);
+        e.select_node(&s, Some(id));
+        let size = ViewSize::new(800., 600.);
+        let m = e.begin_frame(&s, size);
+        let f = e.finish_frame(&s, m, []);
+        let handle = f
+            .connect_handles()
+            .iter()
+            .find(|h| h.side == HandlePosition::Bottom)
+            .unwrap();
+        let sample =
+            |p| PointerSample::new(p, PointerButton::Left, Default::default(), size, 1., 1);
+        let end = sample(ViewPoint::new(230., 380.));
+        e.dispatch(
+            &mut s,
+            CanvasInput::PointerDown(sample(handle.screen_pos)),
+            Default::default(),
+        );
+        e.dispatch(&mut s, CanvasInput::PointerMove(end), Default::default());
+        let fx = e.dispatch(&mut s, CanvasInput::PointerUp(end), Default::default());
+        let drop = fx
+            .events
+            .iter()
+            .find_map(|ev| {
+                if let CanvasEvent::WireDropped(d) = ev {
+                    Some(d)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            allocations(|| {
+                let p = plan_wire_drop_creation(&s, e.view(), drop, Default::default()).unwrap();
+                assert_eq!(p.existing_node, id);
+                assert!(p.existing_is_source && p.existing_port.is_none());
+                assert_eq!(
+                    p.anchor_on_existing,
+                    profile
+                        .connection
+                        .resolve_node_handle_anchor(HandlePosition::Bottom, p.edge_kind)
+                );
+                assert_eq!(
+                    p.anchor_on_new,
+                    profile
+                        .connection
+                        .resolve_node_handle_anchor(HandlePosition::Top, p.edge_kind)
+                );
+                assert!(p.position.y > drop.canvas_pos.y);
+            }),
+            0
+        );
+    }
+}

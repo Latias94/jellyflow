@@ -855,6 +855,9 @@ impl GroupResizePreview {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct WireDrop {
+    /// Preserves strict input reversal and the fixed end of a reconnect gesture.
+    pub existing_is_source: bool,
+    pub(crate) new_anchor_mode: crate::NodeConnectAnchorMode,
     pub from: ConnectionEndpoint,
     pub from_direction: Option<PortDirection>,
     pub kind: EdgeKind,
@@ -964,6 +967,7 @@ impl super::DropIntent {
     #[must_use]
     pub const fn canvas_position(self, fallback: CanvasPoint) -> CanvasPoint {
         match self {
+            Self::CustomRegion { anchor, .. } => anchor,
             Self::Canvas { pos } | Self::DetachBranch { pos } => pos,
             Self::SpliceEdge { canvas_pos, .. } => canvas_pos,
             Self::AttachToEdge { position, .. } => position,

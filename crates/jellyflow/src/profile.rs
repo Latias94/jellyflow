@@ -256,7 +256,13 @@ impl ConnectionPolicy {
         side: HandlePosition,
         kind: EdgeKind,
     ) -> crate::EdgeAnchor {
-        match self.node_connect_anchor_mode {
+        self.node_connect_anchor_mode.resolve(side, kind)
+    }
+}
+
+impl NodeConnectAnchorMode {
+    pub(crate) const fn resolve(self, side: HandlePosition, kind: EdgeKind) -> crate::EdgeAnchor {
+        match self {
             NodeConnectAnchorMode::AutoByKind if matches!(kind, EdgeKind::Reference) => {
                 crate::EdgeAnchor::Floating(crate::FloatingStrategy::NearestSide)
             }
@@ -550,6 +556,23 @@ pub enum OffscreenIndicatorClickPolicy {
     #[default]
     FocusAndEmit,
 }
+/// Synchronous per-pane work limits, independent of persisted scene settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FrameBudgetPolicy {
+    /// None solves all visible dirty routes. Zero keeps straight previews until raised.
+    pub max_dirty_routes_per_frame: Option<usize>,
+    pub crossing_budget: CrossingBudgetPolicy,
+}
+
+/// When to compute fine crossing gaps for the current frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum CrossingBudgetPolicy {
+    #[default]
+    Always,
+    DeferDuringCameraMotion,
+    MinZoom(f32),
+}
+
 /// The complete input, camera, interaction, and scene policy for one canvas.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -562,6 +585,7 @@ pub struct CanvasProfile {
     pub text: TextDragPolicy,
     pub interaction: InteractionSettings,
     pub scene: SceneSettings,
+    pub frame_budget: FrameBudgetPolicy,
     pub motion: MotionProfile,
 }
 
@@ -599,6 +623,7 @@ impl CanvasProfile {
             text: TextDragPolicy::DragCardUnlessEditing,
             interaction: InteractionSettings::default(),
             scene: SceneSettings::default(),
+            frame_budget: FrameBudgetPolicy::default(),
             motion: MotionProfile::snappy(),
         }
     }

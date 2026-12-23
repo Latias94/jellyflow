@@ -259,7 +259,7 @@ pub fn build_drop_preview_primitives(
                 }
             }
         }
-        DropIntent::InsideContainer { .. } => {
+        DropIntent::CustomRegion { .. } | DropIntent::InsideContainer { .. } => {
             if let Some(rect) = target {
                 let rect = expanded(rect, options.ring_padding);
                 let radius = chrome.drop_container_corner_radius;

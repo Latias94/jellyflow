@@ -561,8 +561,10 @@ impl CanvasView {
             include_empty,
             Default::default(),
             &mut FxHashSet::default(),
+            &mut Default::default(),
         )
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn scene_edges_reusing<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -571,26 +573,37 @@ impl CanvasView {
         include_empty: bool,
         buffers: (Vec<EdgeId>, Vec<EdgeId>, LiveGeometry),
         active: &mut FxHashSet<EdgeId>,
+        budget: &mut crate::view::FrameRouteBudget,
     ) -> (Vec<EdgeId>, Vec<EdgeId>, LiveGeometry) {
         let (mut visible, mut extra, mut live) = buffers;
         let bounds = viewport.to_canvas_rect(self.viewport);
         let labels =
             super::chrome::edge_label_view_rect(viewport.size).to_canvas_rect(self.viewport);
         self.index_dirty_edges();
-        self.refill_live(source, presentation, labels, &mut live, active);
+        budget.deferred = false;
         let Some(bounds) = bounds.filter(|_| viewport.is_positive_finite()) else {
+            self.refill_live(
+                source,
+                presentation,
+                labels,
+                &mut live,
+                active,
+                &mut Default::default(),
+            );
             visible.clear();
             extra.clear();
             return (visible, extra, live);
         };
+        self.refill_live(source, presentation, labels, &mut live, active, budget);
         let line = bounds.expand(32.0 / self.viewport.zoom).unwrap_or(bounds);
         let (visible, extra) = self.frame_edge_query(
             source,
             line,
             labels.unwrap_or(line),
             include_empty,
-            &live.edges,
+            &mut live.edges,
             (visible, extra),
+            budget,
         );
         (visible, extra, live)
     }
@@ -687,6 +700,7 @@ impl CanvasView {
             query,
             &mut live,
             &mut FxHashSet::default(),
+            &mut Default::default(),
         );
         live
     }
@@ -697,6 +711,7 @@ impl CanvasView {
         query: Option<CanvasRect>,
         live: &mut LiveGeometry,
         active_edges: &mut FxHashSet<EdgeId>,
+        budget: &mut crate::view::FrameRouteBudget,
     ) {
         let nodes = &mut live.nodes;
         nodes.clear();
@@ -711,11 +726,25 @@ impl CanvasView {
         self.with_live_fan(active_edges, presentation, |active_edges, fan| {
             active_edges.extend(presentation.bending_edge.map(|bend| bend.edge));
             let edges = &mut live.edges;
-            edges.ready.retain(|id, _| active_edges.contains(id));
+            edges.ready.retain(|id, route| {
+                if active_edges.contains(id) {
+                    return true;
+                }
+                if budget.remaining.is_some()
+                    && let Some(old) = route.take()
+                {
+                    budget.spare.push(old);
+                }
+                false
+            });
             edges.culled.clear();
             edges.deferred = None;
             for id in active_edges.drain() {
-                let old = edges.ready.remove(&id).flatten();
+                let old = edges
+                    .ready
+                    .remove(&id)
+                    .flatten()
+                    .or_else(|| budget.spare.pop());
                 if let Some(query) = query
                     && presentation.bending_edge.is_none_or(|bend| bend.edge != id)
                     && presentation
@@ -728,6 +757,19 @@ impl CanvasView {
                         .is_some_and(|bounds| !bounds.intersects(query))
                 {
                     LiveRoute::CulledOffscreen.record(edges, id);
+                    continue;
+                }
+                if budget.remaining.is_some() && self.route_is_dirty(id) && !budget.claim_live(id) {
+                    let route = source.edge(id).and_then(|facts| {
+                        self.straight_preview(
+                            source,
+                            &facts,
+                            |nid| self.effective_node_rect(nid, presentation),
+                            fan.get(&id).copied(),
+                            old,
+                        )
+                    });
+                    edges.ready.insert(id, route);
                     continue;
                 }
                 source
@@ -795,7 +837,11 @@ impl CanvasView {
             source,
             edge,
             bend.map(|b| b.route),
-            bend.is_none(),
+            if bend.is_none() {
+                crate::view::RouteMode::AllowDerived
+            } else {
+                crate::view::RouteMode::Authored
+            },
             |nid| self.effective_node_rect(nid, presentation),
             translation,
             fan.unwrap_or_else(|| self.fan_ratios(edge.id)),

@@ -34,6 +34,8 @@ pub mod stroke;
 pub mod swr_cache;
 pub mod view;
 pub mod viewport;
+mod wire_drop;
+pub use wire_drop::{WireDropPlan, WireDropPlanOptions, plan_wire_drop_creation};
 
 pub use animation::{
     AnimationSource, LayoutAnimator, LayoutMotionCurve, LayoutPositionSource, LayoutSnapshot,
@@ -41,8 +43,8 @@ pub use animation::{
 pub use edit_session::{EditPhase, EditReconcile, EditSession};
 pub use engine::{
     CanvasDiagnostics, CanvasEngine, CanvasWake, DebugOverlayLayers, DebugOverlayOptions,
-    FinishFrameStatus, NeedsTickBreakdown, PaneId, PublishHitsOutcome, ViewStateMismatch,
-    ViewportTimerAction,
+    FinishFrameStatus, FrameProtocolCounters, FrameProtocolStatus, NeedsTickBreakdown, PaneId,
+    PublishHitsOutcome, ViewStateMismatch, ViewportTimerAction,
 };
 pub use export::{
     SvgEdgeStyle, SvgExportCallbacks, SvgExportOptions, SvgExportScope, SvgNodeOverride,
@@ -75,11 +77,11 @@ pub use input_helpers::{
 pub use interaction::ExternalDragSession;
 pub use interaction::{
     AlignmentAxis, AlignmentGuide, CanvasEvent, CanvasKeyAction, ChangeOrigin, ChildDropZoneMode,
-    ConnectionPreview, CursorHint, CustomPointerEvent, CustomPointerPhase, DragSubject,
-    DropCommitOutcome, DropIntent, DropMergeMode, DropPolicy, DropPreview, DropRequest,
-    DropSideBadge, EdgeBendPreview, EdgeDropMode, EdgeLabelDragPreview, ExternalDragPayload,
-    GroupResizePreview, InteractionPresentation, NodeResizePreview, ResizeHandle,
-    SideBadgeOverflowPolicy, SpacingGuide, ToolMode, WireDrop, evaluate_drop_zone,
+    ConnectionPreview, CursorHint, CustomDropRegion, CustomPointerEvent, CustomPointerPhase,
+    DragSubject, DropCommitOutcome, DropIntent, DropMergeMode, DropPolicy, DropPreview,
+    DropRegionId, DropRequest, DropSideBadge, EdgeBendPreview, EdgeDropMode, EdgeLabelDragPreview,
+    ExternalDragPayload, GroupResizePreview, InteractionPresentation, NodeResizePreview,
+    ResizeHandle, SideBadgeOverflowPolicy, SpacingGuide, ToolMode, WireDrop, evaluate_drop_zone,
     evaluate_drop_zone_in_viewport, fit_container_rect,
 };
 pub use knockout::{
@@ -110,10 +112,11 @@ pub use policy::{
 };
 pub use profile::{
     CameraSettings, CanvasProfile, CollapsedContainerSizing, ConnectTriggerMode, ConnectionPolicy,
-    EdgeCrossingPolicy, EdgeLodPolicy, EmptyWireDropPolicy, GestureSettings, InteractionSettings,
-    LayoutCoordinatePolicy, NodeConnectAnchorMode, NodeConnectHandleRolePolicy,
-    NodeConnectHandleVisibility, OffscreenIndicatorClickPolicy, OffscreenIndicatorPolicy,
-    PastePlacement, SceneSettings, SideAnchorFanOutPolicy, SideMask, TextDragPolicy,
+    CrossingBudgetPolicy, EdgeCrossingPolicy, EdgeLodPolicy, EmptyWireDropPolicy,
+    FrameBudgetPolicy, GestureSettings, InteractionSettings, LayoutCoordinatePolicy,
+    NodeConnectAnchorMode, NodeConnectHandleRolePolicy, NodeConnectHandleVisibility,
+    OffscreenIndicatorClickPolicy, OffscreenIndicatorPolicy, PastePlacement, SceneSettings,
+    SideAnchorFanOutPolicy, SideMask, TextDragPolicy,
 };
 pub use routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,

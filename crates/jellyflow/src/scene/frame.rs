@@ -114,6 +114,7 @@ pub struct MountPlan {
     scene_rev: u64,
     pub(crate) presentation_rev: u64,
     pub(crate) pointer_sample: Option<crate::PointerSample>,
+    pub(crate) route_budget: crate::view::FrameRouteBudget,
     dirty_before: u64,
     offscreen_labels: Vec<EdgeId>,
     live: crate::view::LiveGeometry,
@@ -138,6 +139,7 @@ impl Default for MountPlan {
             scene_rev: Default::default(),
             presentation_rev: Default::default(),
             pointer_sample: Default::default(),
+            route_budget: Default::default(),
             dirty_before: Default::default(),
             offscreen_labels: Default::default(),
             live: Default::default(),
@@ -494,6 +496,7 @@ impl CanvasView {
                 std::mem::take(&mut out.live),
             ),
             &mut out.active,
+            &mut out.route_budget,
         );
     }
     pub(crate) fn flush_measurements<S: GraphSource + ?Sized>(
@@ -638,6 +641,7 @@ impl CanvasView {
                     std::mem::take(&mut mount.live),
                 ),
                 &mut mount.active,
+                &mut mount.route_budget,
             );
             layout.visible_edges = edges;
             (layout, labels, live)

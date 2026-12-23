@@ -72,6 +72,15 @@ impl CanvasView {
                 break;
             }
         }
+        // Folded frames and hidden descendants have no expanded content to fit this pass.
+        result.extend(
+            self.container_rect_overrides
+                .iter()
+                .filter_map(|(&id, &rect)| {
+                    (self.is_container_collapsed(id) || !self.is_node_effectively_visible(id))
+                        .then_some((id, rect))
+                }),
+        );
         self.set_view_container_rect_overrides(result)
     }
 
