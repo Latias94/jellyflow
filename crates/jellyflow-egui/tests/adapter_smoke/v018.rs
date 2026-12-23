@@ -1082,3 +1082,230 @@ fn projected_presets_api_parity_and_folded_popover_visibility() {
         CanvasTheme::subtle_vignette_light()
     );
 }
+
+#[test]
+fn deferred_minimap_override_flushes_immediately_on_pointer_up_and_cancel_active_gesture() {
+    use jellyflow_egui::MiniMapStyle;
+
+    let mut graph: Graph = Graph::new();
+    graph.add_node(
+        Node::new("a", CanvasPoint::new(120.0, 120.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default().with_host_reduce_motion(true);
+    canvas.appearance.minimap = MiniMapPlacement::BottomRight;
+
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+    let initial_panel = canvas.engine.minimap_panel_rect().unwrap();
+    let initial_center = canvas.minimap_screen_rect().unwrap().center();
+
+    // Start minimap drag at BottomRight.
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.05,
+        vec![
+            Event::PointerMoved(initial_center),
+            button(initial_center, true),
+        ],
+    );
+    assert!(canvas.engine.is_minimap_dragging());
+
+    // Change placement + size while dragging: override remains deferred during drag.
+    canvas.appearance.minimap = MiniMapPlacement::TopLeft;
+    canvas.appearance.minimap_style =
+        MiniMapStyle::egui_defaults().with_size(ViewSize::new(150.0, 100.0));
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.10,
+        vec![Event::PointerMoved(initial_center + vec2(4.0, 4.0))],
+    );
+    assert!(canvas.engine.is_minimap_dragging());
+    assert_eq!(canvas.engine.minimap_panel_rect(), Some(initial_panel));
+
+    // Releasing the pointer flushes the deferred override on that same frame.
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.15,
+        vec![button(initial_center + vec2(4.0, 4.0), false)],
+    );
+    assert!(!canvas.engine.is_minimap_dragging());
+    let after_up = canvas.engine.minimap_panel_rect().unwrap();
+    assert_ne!(after_up, initial_panel);
+    assert!(
+        after_up.origin.x < 100.0 && after_up.origin.y < 100.0,
+        "expected TopLeft flush on pointer-up, got {after_up:?}"
+    );
+    assert_eq!(after_up.size, ViewSize::new(150.0, 100.0));
+    assert_eq!(canvas.minimap_bounds(), Some(after_up));
+
+    // Start a second drag at TopLeft, defer a switch back to BottomRight, then call
+    // cancel_active_gesture() without running another frame: override flushes immediately.
+    let tl_center = canvas.minimap_screen_rect().unwrap().center();
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.20,
+        vec![Event::PointerMoved(tl_center), button(tl_center, true)],
+    );
+    assert!(canvas.engine.is_minimap_dragging());
+    canvas.appearance.minimap = MiniMapPlacement::BottomRight;
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.25,
+        vec![Event::PointerMoved(tl_center + vec2(3.0, 3.0))],
+    );
+    assert!(canvas.engine.is_minimap_dragging());
+    assert_eq!(canvas.engine.minimap_panel_rect(), Some(after_up));
+
+    canvas.cancel_active_gesture();
+    assert!(!canvas.engine.is_minimap_dragging());
+    let after_cancel = canvas.engine.minimap_panel_rect().unwrap();
+    assert_ne!(after_cancel, after_up);
+    assert!(
+        after_cancel.origin.x > 400.0 && after_cancel.origin.y > 300.0,
+        "expected immediate BottomRight flush on cancel_active_gesture, got {after_cancel:?}"
+    );
+    assert!(
+        ctx.has_requested_repaint(),
+        "flushing deferred minimap override on cancel_active_gesture should request repaint"
+    );
+}
+
+#[test]
+fn badge_slot_caption_fits_or_falls_back_to_plus_and_empty_detach_skips_text() {
+    use jellyflow::{ChildDropZoneMode, DropPreviewLabels};
+    use jellyflow_egui::ExternalDragPayload;
+
+    let mut graph: Graph = Graph::new();
+    let _target = graph.add_node(
+        Node::new("target", CanvasPoint::new(140.0, 190.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let mut store = GraphStore::new(graph);
+
+    let mut inspect_texts = |width_px: f32, height_px: f32, child: &'static str| -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut profile = CanvasProfile::mindmap();
+        profile.drop.child_zone = ChildDropZoneMode::ExternalSideBadge {
+            width_px,
+            height_px,
+            gap_px: 10.0,
+        };
+        profile.drop.external_child_zone = Some(profile.drop.child_zone);
+        let mut canvas = FlowCanvasState::new(profile).with_host_reduce_motion(true);
+        canvas.appearance = canvas
+            .appearance
+            .with_drop_preview_labels(DropPreviewLabels::new(child, ""));
+        step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+        canvas.begin_external_drag(ExternalDragPayload::new("topic", "Topic"));
+        let hover = pos2(180.0, 210.0);
+        step_canvas(
+            &ctx,
+            &mut canvas,
+            &mut store,
+            0.05,
+            vec![button(pos2(10.0, 10.0), true), Event::PointerMoved(hover)],
+        );
+        let out = run_frame(
+            &ctx,
+            raw_frame(0.10, vec![Event::PointerMoved(hover)]),
+            |ui| {
+                canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+            },
+        );
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Wide & tall badge fits localized caption.
+    let wide = inspect_texts(96.0, 32.0, "+ Subtopic");
+    assert!(wide.iter().any(|t| t == "+ Subtopic"), "got {wide:?}");
+    assert!(!wide.iter().any(|t| t == "+"), "got {wide:?}");
+
+    // Narrow badge falls back to "+".
+    let narrow = inspect_texts(22.0, 22.0, "+ Subtopic");
+    assert!(narrow.iter().any(|t| t == "+"), "got {narrow:?}");
+    assert!(!narrow.iter().any(|t| t == "+ Subtopic"), "got {narrow:?}");
+
+    // Wide but vertically cramped badge falls back to "+".
+    let short = inspect_texts(96.0, 10.0, "+ Subtopic");
+    assert!(short.iter().any(|t| t == "+"), "got {short:?}");
+    assert!(!short.iter().any(|t| t == "+ Subtopic"), "got {short:?}");
+
+    // Empty child caption falls back to "+".
+    let empty = inspect_texts(96.0, 32.0, "");
+    assert!(empty.iter().any(|t| t == "+"), "got {empty:?}");
+
+    // Empty detach label paints no text shape in PillAnchor when detaching a branch.
+    let ctx = egui::Context::default();
+    let mut detach_graph: Graph = Graph::new();
+    let root = detach_graph.add_node(
+        Node::new("root", CanvasPoint::new(80.0, 180.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let _child = detach_graph.add_node(
+        Node::new("child", CanvasPoint::new(260.0, 180.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0))
+            .with_branch_parent(root, 0),
+    );
+    let mut detach_store = GraphStore::new(detach_graph);
+    let mut detach_profile = CanvasProfile::mindmap();
+    detach_profile.drop.enable_detach_zone = true;
+    let mut detach_canvas = FlowCanvasState::new(detach_profile).with_host_reduce_motion(true);
+    detach_canvas.appearance = detach_canvas
+        .appearance
+        .with_drop_preview_labels(DropPreviewLabels::new("+", ""));
+    step_canvas(&ctx, &mut detach_canvas, &mut detach_store, 0.0, vec![]);
+    let start = pos2(310.0, 210.0);
+    let far = pos2(580.0, 420.0);
+    step_canvas(
+        &ctx,
+        &mut detach_canvas,
+        &mut detach_store,
+        0.05,
+        vec![Event::PointerMoved(start), button(start, true)],
+    );
+    let out = run_frame(
+        &ctx,
+        raw_frame(0.10, vec![Event::PointerMoved(far)]),
+        |ui| {
+            detach_canvas.show(
+                ui,
+                &mut detach_store,
+                &mut FlowCanvasCallbacks::new(&mut card),
+            );
+        },
+    );
+    assert!(matches!(
+        detach_canvas
+            .engine
+            .presentation(&detach_store)
+            .drop_preview
+            .map(|p| p.intent),
+        Some(jellyflow::DropIntent::DetachBranch { .. })
+    ));
+    let empty_text = out
+        .shapes
+        .iter()
+        .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().is_empty()));
+    assert!(
+        !empty_text,
+        "empty detach label must not emit empty text shape"
+    );
+}

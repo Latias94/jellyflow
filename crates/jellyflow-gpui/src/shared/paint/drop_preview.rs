@@ -112,6 +112,9 @@ pub(in crate::shared) fn shape_badge_caption(
         return None;
     }
     let line_height = 16.0 * scale;
+    if line_height > rect.size.height {
+        return None;
+    }
     let shaped = super::debug::shape(caption.to_owned(), 11.5 * scale, color, window);
     let padding_x = 8.0 * scale;
     (shaped.width.as_f32() + padding_x <= rect.size.width).then_some((shaped, line_height))

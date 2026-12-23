@@ -751,13 +751,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 .map_or(jellyflow::KeyBindingOverride::Inherit, |resolver| {
                     resolver(sample)
                 });
-            let binding = match decision {
-                jellyflow::KeyBindingOverride::Inherit => self
-                    .keymap_overrides()
-                    .resolve(self.profile().bindings, sample),
-                jellyflow::KeyBindingOverride::Bind(binding) if !repeat => Some(binding),
-                _ => None,
-            };
+            let binding =
+                self.keymap_overrides()
+                    .resolve_with(self.profile().bindings, sample, decision);
             match jellyflow::resolve_clipboard_shortcut(
                 binding,
                 context.has_text_selection,
@@ -831,8 +827,8 @@ pub fn key_sample_from_keystroke(keystroke: &Keystroke) -> Option<KeySample> {
         "left" => Key::ArrowLeft,
         "right" => Key::ArrowRight,
         "space" => Key::Space,
-        "plus" => Key::Plus,
-        "minus" => Key::Minus,
+        "plus" | "+" | "=" => Key::Plus,
+        "minus" | "-" => Key::Minus,
         "0" => Key::Zero,
         other => {
             let mut chars = other.chars();

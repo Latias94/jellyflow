@@ -378,20 +378,8 @@ impl<S: jellyflow::GraphCommandTarget + 'static> super::FlowCanvas<S> {
             .map_or(jellyflow::KeyBindingOverride::Inherit, |resolver| {
                 resolver(sample)
             });
-        match decision {
-            jellyflow::KeyBindingOverride::Inherit => self
-                .keymap_overrides()
-                .resolve(self.profile().bindings, sample),
-            jellyflow::KeyBindingOverride::Bind(jellyflow::KeyBinding::SpacePan(_))
-                if !sample.pressed =>
-            {
-                Some(jellyflow::KeyBinding::SpacePan(false))
-            }
-            jellyflow::KeyBindingOverride::Bind(binding) if sample.pressed && !sample.repeat => {
-                Some(binding)
-            }
-            _ => None,
-        }
+        self.keymap_overrides()
+            .resolve_with(self.profile().bindings, sample, decision)
     }
 
     pub fn dispatch_key_binding(

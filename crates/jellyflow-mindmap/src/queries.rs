@@ -16,6 +16,7 @@ use jellyflow_layout::{
     LayoutResult, LayoutScope, LayoutScratch, RadialOptions, TreeForestPolicy, TreeMode,
     TreeOptions, layout_with_scratch,
 };
+use rustc_hash::FxHashSet;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn solve<S: GraphSource + ?Sized>(
@@ -521,22 +522,104 @@ fn compact_projected<S: GraphSource + ?Sized>(
         BilateralBalancePolicy::KeepExistingSide,
         scratch,
     )?;
-    if local.container_fit.is_none() {
-        return Ok(result.try_to_view_positions(source)?.into_iter().collect());
-    }
-    let mut positions: FxHashMap<_, _> = result
-        .nodes
-        .iter()
-        .filter_map(|p| source.node(p.node).map(|n| (p.node, n.pos)))
-        .collect();
-    for change in
-        result.try_into_changes(source, &jellyflow_layout::LayoutApplyOptions::geometry())?
-    {
-        if let jellyflow::GraphChange::MoveNodes(moves) = change {
-            positions.extend(moves);
+    let mut positions: FxHashMap<_, _> = if local.container_fit.is_none() {
+        result.try_to_view_positions(source)?.into_iter().collect()
+    } else {
+        let mut positions: FxHashMap<_, _> = result
+            .nodes
+            .iter()
+            .filter_map(|p| source.node(p.node).map(|n| (p.node, n.pos)))
+            .collect();
+        for change in
+            result.try_into_changes(source, &jellyflow_layout::LayoutApplyOptions::geometry())?
+        {
+            if let jellyflow::GraphChange::MoveNodes(moves) = change {
+                positions.extend(moves);
+            }
         }
+        positions
+    };
+    if view.focus_root() == view.base.focus_root() {
+        preserve_pinned_collapsed_members(source, view, &geometry, &mut positions);
     }
     Ok(positions)
+}
+
+fn preserve_pinned_collapsed_members<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &SpeculativeView<'_>,
+    geometry: &LayoutGeometry,
+    positions: &mut FxHashMap<NodeId, CanvasPoint>,
+) {
+    if geometry.view_container_rects.is_empty() {
+        return;
+    }
+    let mut pending: Vec<NodeId> = geometry
+        .view_container_rects
+        .keys()
+        .copied()
+        .filter(|&id| {
+            view.is_container_collapsed(id)
+                && (positions.contains_key(&id) || has_container_ancestor_in(source, id, positions))
+        })
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    let indexed = source.index_capabilities().container_children;
+    let mut children = FxHashMap::<NodeId, Vec<NodeId>>::default();
+    if !indexed {
+        source.for_each_node(&mut |node| {
+            if let Some(parent) = node.container {
+                children.entry(parent).or_default().push(node.id);
+            }
+        });
+    }
+    let mut visited = FxHashSet::default();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        if indexed {
+            source.for_each_container_child(id, &mut |child| pending.push(child));
+        } else if let Some(members) = children.get(&id) {
+            pending.extend(members.iter().copied());
+        }
+        if view.is_node_effectively_visible(id) {
+            continue;
+        }
+        let Some(node) = source.node(id) else {
+            continue;
+        };
+        if geometry.view_container_rects.contains_key(&id) {
+            positions.remove(&id);
+        } else if let Some(prev) = view.base.view_resting_pos(id)
+            && prev.is_finite()
+            && prev != node.pos
+        {
+            positions.insert(id, prev);
+        } else {
+            positions.remove(&id);
+        }
+    }
+}
+
+fn has_container_ancestor_in<S: GraphSource + ?Sized>(
+    source: &S,
+    mut id: NodeId,
+    positions: &FxHashMap<NodeId, CanvasPoint>,
+) -> bool {
+    let mut seen = FxHashSet::from_iter([id]);
+    while let Some(parent) = source.node(id).and_then(|node| node.container) {
+        if !seen.insert(parent) {
+            break;
+        }
+        if positions.contains_key(&parent) {
+            return true;
+        }
+        id = parent;
+    }
+    false
 }
 
 fn visible_geometry<S: GraphSource + ?Sized>(

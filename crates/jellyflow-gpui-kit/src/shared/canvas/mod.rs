@@ -777,9 +777,15 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             &mut Context<Self>,
         ) -> (R, Option<jellyflow::CanvasEffects>),
     ) -> R {
+        let was_minimap_dragging = self.engine.borrow().is_minimap_dragging();
         self.sync_document(cx);
         self.sync_reduce_motion(cx);
         let (result, effects) = update(self, &mut self.engine.borrow_mut(), cx);
+        let minimap_drag_ended =
+            was_minimap_dragging && !self.engine.borrow().is_minimap_dragging();
+        if minimap_drag_ended {
+            self.sync_minimap();
+        }
         let pending = self.engine.borrow_mut().take_pending_effects();
         let mut effects = if let Some(mut effects) = effects {
             effects.merge(pending);
@@ -789,6 +795,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             effects.redraw = true;
             effects
         };
+        effects.redraw |= minimap_drag_ended;
         if let Some(window) = window {
             self.apply_effects(effects, window, cx);
         } else {
@@ -1079,7 +1086,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             let _ = self.external_drag.sync_document(document);
             self.hovered_payload = None;
             self.capture_focus = None;
+            let was_minimap_dragging = self.engine.borrow().is_minimap_dragging();
             self.engine.borrow_mut().sync(self.source.read(cx));
+            if was_minimap_dragging && !self.engine.borrow().is_minimap_dragging() {
+                self.sync_minimap();
+            }
             self.document_generation = self.document_generation.wrapping_add(1);
             self.tick_scheduled.clear();
             self.viewport_settle_task = None;

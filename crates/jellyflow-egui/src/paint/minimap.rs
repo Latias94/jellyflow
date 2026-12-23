@@ -14,7 +14,12 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
     let panel = appearance.minimap_style;
     let corner = clamp_decoration(panel.corner_radius, rect);
     let border = clamp_decoration(panel.border_width, rect);
-    if let Some(shadow) = panel.shadow {
+    if let Some(shadow) = panel.shadow
+        && shadow.offset_x.is_finite()
+        && shadow.offset_y.is_finite()
+        && shadow.blur_radius.is_finite()
+        && shadow.spread_radius.is_finite()
+    {
         let shadow = egui::epaint::Shadow {
             offset: [shadow.offset_x.round() as i8, shadow.offset_y.round() as i8],
             spread: shadow.spread_radius.round() as u8,

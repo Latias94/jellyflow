@@ -812,3 +812,217 @@ fn resize_burst_keeps_only_the_latest_settle_wake() {
     assert_eq!(*events.borrow(), [jellyflow::ViewSize::new(980., 640.)]);
     assert!(!ui.read(|cx| canvas.read(cx).is_viewport_moving()));
 }
+
+#[test]
+fn deferred_minimap_override_flushes_immediately_on_pointer_up_and_cancel_active_gesture() {
+    use crate::{CanvasAppearance, MiniMapPlacement, MiniMapStyle};
+
+    let mut graph = Graph::new();
+    graph.add_node(card(140., 120.));
+    let (_, mut ui, canvas) = mount(graph);
+    let mods = Modifiers::default();
+
+    let bottom_right = ui.read(|cx| canvas.read(cx).minimap_bounds().unwrap());
+    let br_center = ui.read(|cx| {
+        canvas
+            .read(cx)
+            .view_to_window(bottom_right.center().unwrap())
+    });
+
+    // 1. Update placement + style during a minimap drag: stays deferred until pointer-up,
+    // then flushes IMMEDIATELY on pointer-up without waiting for another frame/event.
+    ui.simulate_mouse_down(br_center, MouseButton::Left, mods);
+    assert!(ui.read(|cx| canvas.read(cx).is_minimap_dragging()));
+    ui.update(|_, cx| {
+        canvas.update(cx, |c, cx| {
+            c.set_appearance(
+                CanvasAppearance::default()
+                    .with_minimap(MiniMapPlacement::TopLeft)
+                    .with_minimap_style(
+                        MiniMapStyle::gpui_defaults()
+                            .with_size(jellyflow::ViewSize::new(150., 100.)),
+                    ),
+                cx,
+            );
+        });
+    });
+    assert!(ui.read(|cx| canvas.read(cx).is_minimap_dragging()));
+    assert_eq!(
+        ui.read(|cx| canvas.read(cx).minimap_bounds()),
+        Some(bottom_right)
+    );
+
+    ui.simulate_mouse_up(br_center, MouseButton::Left, mods);
+    let after_up = ui.read(|cx| {
+        let c = canvas.read(cx);
+        assert!(!c.is_minimap_dragging());
+        c.minimap_bounds().unwrap()
+    });
+    assert_ne!(after_up, bottom_right);
+    assert!(
+        after_up.origin.x < 100. && after_up.origin.y < 100.,
+        "expected immediate TopLeft flush on pointer-up, got {after_up:?}"
+    );
+    assert_eq!(after_up.size, jellyflow::ViewSize::new(150., 100.));
+
+    // 2. Refresh so the painted hit plan matches TopLeft, start another minimap drag,
+    // defer a move back to BottomRight, then cancel_active_gesture() and assert immediate flush.
+    ui.refresh().unwrap();
+    let tl_center = ui.read(|cx| canvas.read(cx).view_to_window(after_up.center().unwrap()));
+    ui.simulate_mouse_down(tl_center, MouseButton::Left, mods);
+    assert!(ui.read(|cx| canvas.read(cx).is_minimap_dragging()));
+    ui.update(|_, cx| {
+        canvas.update(cx, |c, cx| {
+            c.set_minimap_placement(MiniMapPlacement::BottomRight, cx);
+        });
+    });
+    assert!(ui.read(|cx| canvas.read(cx).is_minimap_dragging()));
+    assert_eq!(
+        ui.read(|cx| canvas.read(cx).minimap_bounds()),
+        Some(after_up)
+    );
+
+    ui.update(|window, cx| {
+        canvas.update(cx, |c, cx| c.cancel_active_gesture(window, cx));
+    });
+    let after_cancel = ui.read(|cx| {
+        let c = canvas.read(cx);
+        assert!(!c.is_minimap_dragging());
+        c.minimap_bounds().unwrap()
+    });
+    assert_ne!(after_cancel, after_up);
+    assert!(
+        after_cancel.origin.x > 500. && after_cancel.origin.y > 400.,
+        "expected immediate BottomRight flush on cancel_active_gesture, got {after_cancel:?}"
+    );
+}
+
+#[test]
+fn key_sample_from_keystroke_maps_plus_equals_minus_and_triggers_keymap_overrides() {
+    use jellyflow::{
+        HostShortcut, KeyBinding, KeyChord, KeymapOverrides, LogicalKey, ModifiersState,
+    };
+
+    for (raw, expected) in [
+        ("plus", LogicalKey::Plus),
+        ("+", LogicalKey::Plus),
+        ("=", LogicalKey::Plus),
+        ("minus", LogicalKey::Minus),
+        ("-", LogicalKey::Minus),
+    ] {
+        let mut ks = Keystroke::parse("a").unwrap();
+        ks.key = raw.into();
+        let sample = crate::key_sample_from_keystroke(&ks).unwrap();
+        assert_eq!(sample.key, expected, "raw keystroke {raw:?}");
+    }
+    for (parsed, expected) in [
+        ("+", LogicalKey::Plus),
+        ("=", LogicalKey::Plus),
+        ("-", LogicalKey::Minus),
+    ] {
+        let sample = crate::key_sample_from_keystroke(&Keystroke::parse(parsed).unwrap()).unwrap();
+        assert_eq!(sample.key, expected, "parsed keystroke {parsed:?}");
+    }
+
+    let (handle, mut ui, canvas) = mount(Graph::new());
+    ui.update(|_, cx| {
+        canvas.update(cx, |c, cx| {
+            c.set_host_reduce_motion(true, cx);
+            let mut overrides = KeymapOverrides::default();
+            overrides.bind(
+                KeyChord::new(LogicalKey::Plus, ModifiersState::default()),
+                KeyBinding::Shortcut(HostShortcut::ZoomIn),
+            );
+            overrides.bind(
+                KeyChord::new(LogicalKey::Minus, ModifiersState::default()),
+                KeyBinding::Shortcut(HostShortcut::ZoomOut),
+            );
+            c.set_keymap_overrides(overrides, cx);
+        });
+    });
+
+    let zoom = |ui: &mut VisualTestContext| ui.read(|cx| canvas.read(cx).viewport().zoom);
+    let mut prev = zoom(&mut ui);
+    for key in ["+", "="] {
+        ui.dispatch_keystroke(handle, Keystroke::parse(key).unwrap());
+        let next = zoom(&mut ui);
+        assert!(
+            next > prev,
+            "parsed {key:?} must trigger LogicalKey::Plus ZoomIn ({prev} -> {next})"
+        );
+        prev = next;
+    }
+
+    ui.dispatch_keystroke(handle, Keystroke::parse("-").unwrap());
+    let after_minus = zoom(&mut ui);
+    assert!(
+        after_minus < prev,
+        "parsed \"-\" must trigger LogicalKey::Minus ZoomOut ({prev} -> {after_minus})"
+    );
+    prev = after_minus;
+
+    for (raw, expect_zoom_in) in [("plus", true), ("minus", false)] {
+        let mut ks = Keystroke::parse("a").unwrap();
+        ks.key = raw.into();
+        ui.update(|window, cx| {
+            canvas.update(cx, |c, cx| {
+                c.handle_key_down(
+                    &KeyDownEvent {
+                        keystroke: ks.clone(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        let next = zoom(&mut ui);
+        if expect_zoom_in {
+            assert!(next > prev, "raw {raw:?} must zoom in ({prev} -> {next})");
+        } else {
+            assert!(next < prev, "raw {raw:?} must zoom out ({prev} -> {next})");
+        }
+        prev = next;
+    }
+}
+
+#[test]
+fn resolve_key_binding_delegates_repeatable_key_resolver_bindings() {
+    use jellyflow::{
+        CanvasKeyAction, HostShortcut, KeyBinding, KeyBindingOverride, KeySample, LogicalKey,
+        ModifiersState,
+    };
+
+    let (_, mut ui, canvas) = mount(Graph::new());
+    ui.update(|_, cx| {
+        canvas.update(cx, |c, _| {
+            c.set_key_resolver(Some(Rc::new(|sample: KeySample| match sample.key {
+                LogicalKey::Char('z') => {
+                    KeyBindingOverride::Bind(KeyBinding::Shortcut(HostShortcut::ZoomIn))
+                }
+                LogicalKey::Char('t') => {
+                    KeyBindingOverride::Bind(KeyBinding::Action(CanvasKeyAction::ToggleCollapse))
+                }
+                _ => KeyBindingOverride::Inherit,
+            })));
+        });
+    });
+
+    ui.read(|cx| {
+        let c = canvas.read(cx);
+        let z = KeySample::new(LogicalKey::Char('z'), ModifiersState::default());
+        assert_eq!(
+            c.resolve_key_binding(z.with_repeat(true)),
+            Some(KeyBinding::Shortcut(HostShortcut::ZoomIn))
+        );
+        assert_eq!(c.resolve_key_binding(z.with_composing(true)), None);
+
+        let t = KeySample::new(LogicalKey::Char('t'), ModifiersState::default());
+        assert_eq!(
+            c.resolve_key_binding(t.with_repeat(false)),
+            Some(KeyBinding::Action(CanvasKeyAction::ToggleCollapse))
+        );
+        assert_eq!(c.resolve_key_binding(t.with_repeat(true)), None);
+    });
+}

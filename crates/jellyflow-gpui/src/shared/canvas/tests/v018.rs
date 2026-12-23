@@ -630,6 +630,10 @@ fn badge_slot_paints_localized_child_label_when_wide_and_falls_back_to_plus_when
     configure(&mut ui, 22.0, 22.0, "+ Subtopic");
     assert_eq!(inspect_badge(&mut ui), (false, 2));
 
+    // Wide but vertically cramped badge falls back to `+`.
+    configure(&mut ui, 96.0, 12.0, "+ Subtopic");
+    assert_eq!(inspect_badge(&mut ui), (false, 2));
+
     ui.update(|window, cx| {
         canvas.update(cx, |c, cx| {
             c.cancel_external_drag(window, cx);
@@ -654,7 +658,14 @@ fn minimap_paint_clamps_nonfinite_and_oversized_decorations() {
             .with_node_corner_radius(f32::INFINITY)
             .with_edge_width(f32::INFINITY)
             .with_viewport_corner_radius(f32::INFINITY)
-            .with_viewport_border_width(f32::NAN),
+            .with_viewport_border_width(f32::NAN)
+            .with_shadow(jellyflow::paint::MiniMapShadow::new(
+                f32::NAN,
+                f32::INFINITY,
+                f32::NAN,
+                f32::NEG_INFINITY,
+                crate::backend::Hsla::black(),
+            )),
         MiniMapStyle::default()
             .with_corner_radius(500.0)
             .with_border_width(500.0)

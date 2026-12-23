@@ -497,7 +497,7 @@ impl HostFrameLoop {
 }
 ```
 
-- **Orthogonal wake handling**: Repaint immediately when `wake.redraw || wake.motion.needs_visual_frame()`, and independently arm/update a single timer whenever `wake.settle` returns `Some(ViewportSettleWake { generation, delay_secs })`.
+- **Orthogonal wake handling**: Repaint immediately when `wake.redraw || wake.motion.needs_visual_frame()`, and independently arm/update a single timer whenever `wake.settle` returns `Some(ViewportSettleWake { generation, delay_secs, .. })`.
 - **Shared primitives**: Reuse `RibbonMeshBuilder` (with optional per-point half-width), `GradientBandBuilder`, `resolve_marker_shape`, `DropPreviewScene`, `InteractionOverlayScene`, `EdgeLabelPass` (2-phase measurement + de-overlap + `FrameHits` registration), `build_vignette_trapezoids`, and `walk_even_odd_scanlines` from `jellyflow::paint` so custom backends match GPUI, egui, and SVG export pixel-for-pixel.
 - **Deterministic frame budgets**: Configure `engine.set_frame_budget_policy(FrameBudgetPolicy::default())` and inspect `engine.diagnostics().frame_protocol` (`FrameProtocolCounters`) on demand to catch stale mounts or budget hits during profiling.
 
@@ -673,10 +673,10 @@ Use `CanvasEngine::undo`, `cut_selection`, `paste_graph_clipboard` and `duplicat
 For a local solve, synchronize the pane before capturing geometry. Keep a separate job ID per pane when requests can overtake one another. A document stamp alone cannot distinguish two panes or two solver configurations.
 
 ```rust
-use jellyflow::{CanvasEngine, GraphSource};
+use jellyflow::{CanvasEngine, GraphSource, NodeId};
 use jellyflow_layout::{
-    LayoutError, LayoutGeometry, LayoutRequest, StampedLayoutResult, ViewLayoutPatch,
-    layout_stamped,
+    LayoutError, LayoutGeometry, LayoutRequest, PatchMode, StampedLayoutResult, ViewLayoutPatch,
+    ViewLayoutScope, layout_stamped,
 };
 
 fn solve<S: GraphSource + ?Sized>(
@@ -813,7 +813,7 @@ Keep constraints, zoom range, fit padding and safe insets on `CameraSettings`. C
 
 1. After dispatch, honor `redraw` even on the last frame. Request another animation callback while `needs_visual_frame()` is true. `needs_tick()` covers camera, layout, preview and drag auto-pan only. Hover and exit fades can still need time after it goes false.
 2. On a callback, advance once using elapsed seconds, apply the effects, then mount, measure and finish the frame. Positive finite steps are capped at 50 ms. The sample uses the default input context for headless ticks.
-3. Call `set_viewport_size` before checking `pending_viewport_settle_wake()`. The first positive finite size establishes the baseline. Later positive-to-positive resizes share the camera debounce, even with unchanged pan and zoom. Deliver zero-delay wakes immediately. For a positive delay, arm one timer for `wake.delay_secs`, replace it when the generation changes and cancel it on `None`. Preserve the original deadline across unrelated paints. Deliver the captured wake even if animation is idle. Handle `ViewportSettleAction::Settled` and repaint when requested so frozen measurements can resume.
+3. Call `set_viewport_size` before checking `pending_viewport_settle_wake()`. The first positive finite size establishes the baseline. Later positive-to-positive resizes share the camera debounce, even with unchanged pan and zoom. Deliver zero-delay wakes immediately. For a positive delay, arm one timer for `wake.delay_secs`, replace it when the generation changes and cancel it on `None`. Preserve the original deadline across unrelated paints. Deliver the captured wake even if animation is idle. Handle `CanvasEvent::ViewportSettled` returned by `on_viewport_settle_timer_elapsed_for` and repaint when requested so frozen measurements can resume.
 
 ```rust
 use jellyflow::*;

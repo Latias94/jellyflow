@@ -39,7 +39,7 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
         options.chrome = appearance.chrome;
         options.attach_label_rect = label_rect.map(|r| projection.local_rect(r));
         let font = FontId::proportional(12.);
-        if matches!(drop.intent, DropIntent::DetachBranch { .. }) {
+        if matches!(drop.intent, DropIntent::DetachBranch { .. }) && !labels.detach.is_empty() {
             let size = painter
                 .layout_no_wrap(labels.detach.to_owned(), font.clone(), theme.text)
                 .size();
@@ -146,13 +146,25 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                         Stroke::new(width, color),
                         StrokeKind::Inside,
                     );
-                    painter.text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        labels.child,
-                        font.clone(),
-                        color,
-                    );
+                    let galley = (!labels.child.is_empty())
+                        .then(|| {
+                            painter.layout_no_wrap(labels.child.to_owned(), font.clone(), color)
+                        })
+                        .filter(|galley| {
+                            galley.size().x + 8.0 <= rect.width()
+                                && galley.size().y <= rect.height()
+                        });
+                    if let Some(galley) = galley {
+                        painter.galley(rect.center() - galley.size() * 0.5, galley, color);
+                    } else {
+                        painter.text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            "+",
+                            font.clone(),
+                            color,
+                        );
+                    }
                 }
                 PillAnchor { rect, radius } => {
                     let rect = projection.screen_rect(rect);
@@ -163,13 +175,15 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                         Stroke::new(1.5, theme.accent),
                         StrokeKind::Inside,
                     );
-                    painter.text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        labels.detach,
-                        font.clone(),
-                        theme.text,
-                    );
+                    if !labels.detach.is_empty() {
+                        painter.text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            labels.detach,
+                            font.clone(),
+                            theme.text,
+                        );
+                    }
                 }
                 _ => {}
             }

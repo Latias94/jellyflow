@@ -39,7 +39,12 @@ pub(in crate::shared) fn paint_minimap(
     let panel_bounds = context.panel_rect;
     let radius = clamp_decoration(panel.corner_radius, panel_rect);
     let corners = Corners::all(px(radius));
-    if let Some(shadow) = panel.shadow {
+    if let Some(shadow) = panel.shadow
+        && shadow.offset_x.is_finite()
+        && shadow.offset_y.is_finite()
+        && shadow.blur_radius.is_finite()
+        && shadow.spread_radius.is_finite()
+    {
         window.paint_drop_shadows(
             panel_bounds,
             corners,

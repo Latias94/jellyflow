@@ -634,3 +634,121 @@ fn apply_mindmap_plan_populates_wake_on_rejected_and_noop_without_draining_pendi
         idle_wake.needs_visual_frame()
     );
 }
+
+#[test]
+fn fold_compaction_does_not_teleport_hidden_members_of_pinned_collapsed_container() {
+    let mut rows: Graph = Graph::new();
+    let root = rows.add_node(card(0., 0.));
+    let frame_rect = CanvasRect::new(CanvasPoint::new(2000., 1000.), CanvasSize::new(220., 140.));
+    let frame = rows.add_node(
+        Node::container_frame(
+            "frame",
+            CanvasRect::new(CanvasPoint::new(200., 0.), CanvasSize::new(220., 140.)),
+            (),
+        )
+        .with_branch_parent(root, 0)
+        .with_branch_side(BranchSide::Right)
+        .with_container_collapsed(true),
+    );
+    let member_pos = CanvasPoint::new(2020., 1030.);
+    let member = rows.add_node(
+        Node::new("member", member_pos, ())
+            .with_sizing(NodeSizing::fixed(60., 40.))
+            .with_container(frame),
+    );
+    let projected_member = rows.add_node(
+        Node::new("projected-member", CanvasPoint::new(220., 30.), ())
+            .with_sizing(NodeSizing::fixed(60., 40.))
+            .with_container(frame),
+    );
+    let projected_member_pos = CanvasPoint::new(2040., 1060.);
+    let inner_frame_pos = CanvasPoint::new(2080., 1040.);
+    let inner_frame = rows.add_node(
+        Node::container_frame(
+            "inner",
+            CanvasRect::new(inner_frame_pos, CanvasSize::new(100., 70.)),
+            (),
+        )
+        .with_container(frame),
+    );
+    let deep_member_pos = CanvasPoint::new(2095., 1055.);
+    let deep_member = rows.add_node(
+        Node::new("deep", deep_member_pos, ())
+            .with_sizing(NodeSizing::fixed(40., 30.))
+            .with_container(inner_frame),
+    );
+    let folded_sibling = rows.add_node(
+        card(200., 260.)
+            .with_branch_parent(root, 1)
+            .with_branch_side(BranchSide::Right)
+            .with_collapsed(true),
+    );
+    let _hidden_leaf = rows.add_node(
+        card(420., 260.)
+            .with_branch_parent(folded_sibling, 0)
+            .with_branch_side(BranchSide::Right),
+    );
+    let visible_sibling = rows.add_node(
+        card(200., 520.)
+            .with_branch_parent(root, 2)
+            .with_branch_side(BranchSide::Right),
+    );
+
+    let store = GraphStore::new(rows);
+    let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+    engine.sync(&store);
+    assert!(engine.set_view_container_rect_overrides([(frame, frame_rect)]));
+    assert!(engine.set_view_layout_overrides(
+        root,
+        [(projected_member, projected_member_pos)],
+        false,
+    ));
+    assert_eq!(
+        engine.view().view_resting_pos(frame),
+        Some(frame_rect.origin)
+    );
+    assert_eq!(
+        engine.view().view_resting_pos(projected_member),
+        Some(projected_member_pos)
+    );
+
+    let mut policy = MindmapPolicy::default();
+    policy.layout = MindmapLayout::Right;
+    let mut scratch = LayoutScratch::default();
+    sync_fold_compaction(&store, &mut engine, &policy, &mut scratch, false).unwrap();
+
+    // The collapsed container remains pinned at its view_container_rect_override while visible
+    // siblings still compact cleanly.
+    assert_eq!(
+        engine.view().view_resting_pos(frame),
+        Some(frame_rect.origin)
+    );
+    assert!(
+        engine.view().view_resting_pos(visible_sibling).unwrap().y < 520.,
+        "visible sibling should still compact upward"
+    );
+
+    // Unfolding the pinned container reveals all direct, projected, and nested members right
+    // where they belong inside `frame_rect`, never teleported by `placed_pos - overridden_pos`.
+    assert!(engine.set_view_container_collapsed(&store, frame, Some(false)));
+    assert_eq!(engine.view().view_resting_pos(member), Some(member_pos));
+    assert_eq!(
+        engine.view().view_resting_pos(projected_member),
+        Some(projected_member_pos)
+    );
+    assert_eq!(
+        engine.view().view_resting_pos(inner_frame),
+        Some(inner_frame_pos)
+    );
+    assert_eq!(
+        engine.view().view_resting_pos(deep_member),
+        Some(deep_member_pos)
+    );
+    for id in [member, projected_member, inner_frame, deep_member] {
+        let pos = engine.view().view_resting_pos(id).unwrap();
+        assert!(
+            frame_rect.contains_point(pos),
+            "unfolded member {id:?} at {pos:?} must remain inside pinned frame {frame_rect:?}"
+        );
+    }
+}
