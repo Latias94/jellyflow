@@ -286,7 +286,7 @@ fn minimap_style_overrides_scene_and_invalid_panels_release_capture() {
             canvas.minimap_bounds().unwrap().size,
             profile.scene.minimap_size
         );
-        canvas.appearance.minimap_style.size = Some(vec2(120., 80.));
+        canvas.appearance.minimap_style.size = Some(ViewSize::new(120., 80.));
         step_canvas(&ctx, &mut canvas, &mut store, 0.2, vec![]);
         let panel = canvas.minimap_screen_rect().unwrap();
         assert_eq!(panel.size(), vec2(120., 80.));
@@ -302,7 +302,7 @@ fn minimap_style_overrides_scene_and_invalid_panels_release_capture() {
         let mut input = raw_frame(0.4, vec![Event::PointerMoved(pos + vec2(20., 20.))]);
         match case {
             0 => canvas.appearance.minimap = MiniMapPlacement::Hidden,
-            1 => canvas.appearance.minimap_style.size = Some(Vec2::ZERO),
+            1 => canvas.appearance.minimap_style.size = Some(ViewSize::default()),
             _ => input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 200.))),
         }
         let before = canvas.engine.viewport();
@@ -761,7 +761,8 @@ fn reduced_motion_and_highlight_resolve_dash_and_halo_independently() {
         let out = run_frame(&ctx, raw_frame(i as f64, vec![]), |ui| {
             let mut resolve = |_: &GraphStore, _| {
                 EdgeStyle::default()
-                    .with_animated(12.)
+                    .with_animated(true)
+                    .with_speed(12.)
                     .with_width(4.)
                     .with_target_marker(jellyflow::EdgeMarkerKind::None)
                     .with_cap(jellyflow::StrokeCap::Butt)

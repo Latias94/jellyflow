@@ -246,8 +246,8 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
     let (_, out) = draw(&mut canvas, &mut store, raw_frame(0., vec![]), &mut seen);
     assert_eq!(seen.len(), 2);
     let mut targets = Vec::new();
-    for &edge in &seen {
-        let EdgeStyleTarget::Edge {
+    for edge in &seen {
+        let &EdgeStyleTarget::Edge {
             view_edge,
             source,
             target,

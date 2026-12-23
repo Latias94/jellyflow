@@ -126,8 +126,17 @@ fn in_place_settings_keep_the_camera_spring() {
     assert!(canvas.set_alignment_snap(Some(4.)));
     let show_bends = !canvas.engine.profile().scene.show_bend_handles;
     assert!(canvas.set_show_bend_handles(show_bends));
+    assert!(canvas.set_resize_handle_style(jellyflow::ResizeHandleStyle::EightHandles));
+    assert!(canvas.set_connect_trigger_mode(jellyflow::ConnectTriggerMode::ClickEmitOrDrag));
+    assert!(canvas.set_layout_coordinate_policy(jellyflow::LayoutCoordinatePolicy::ProjectedView));
+    assert!(
+        canvas.set_offscreen_indicator_click_policy(
+            jellyflow::OffscreenIndicatorClickPolicy::EmitEvent,
+        )
+    );
     canvas.set_safe_insets(ViewInsets::all(25.));
 
+    assert!(canvas.is_camera_active());
     assert!(canvas.engine.needs_tick());
     assert_eq!(canvas.engine.viewport(), before);
     assert_eq!(canvas.engine.viewport_destination(), target);

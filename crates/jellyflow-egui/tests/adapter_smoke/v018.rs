@@ -35,7 +35,7 @@ fn resize_handle_style_paints_four_corners_and_resizes_from_invisible_edge_bands
             .iter()
             .filter(|entry| match &entry.shape {
                 Shape::Rect(rect) => {
-                    rect.stroke.color == accent
+                    (rect.stroke.color == accent || rect.fill == accent)
                         && (6.5..=9.5).contains(&rect.rect.width())
                         && (6.5..=9.5).contains(&rect.rect.height())
                 }
@@ -138,7 +138,9 @@ fn progressive_connect_handles_click_emit_or_drag_and_glyphs() {
     let surface = canvas.appearance.theme.surface;
     let handle_radius = |out: &egui::FullOutput| {
         out.shapes.iter().find_map(|entry| match &entry.shape {
-            Shape::Circle(c) if c.center.distance(right_handle) < 0.5 => Some(c.radius),
+            Shape::Circle(c) if c.center.distance(right_handle) < 0.5 => {
+                Some(c.radius + c.stroke.width * 0.5)
+            }
             _ => None,
         })
     };
@@ -186,7 +188,7 @@ fn progressive_connect_handles_click_emit_or_drag_and_glyphs() {
     assert_eq!(glyph_lines(&hovered_out), 2);
 
     // Switching the hover glyph to DirectionalArrow paints 3 arrow strokes.
-    canvas.appearance.chrome = CanvasChromeStyle::default()
+    canvas.appearance.chrome = CanvasChromeStyle::egui_defaults()
         .with_connect_handle_hover_glyph(ConnectHandleGlyph::DirectionalArrow);
     let arrow_out = run_frame(&ctx, raw_frame(0.40, vec![]), |ui| {
         canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
@@ -799,4 +801,284 @@ fn custom_pointer_forwards_touch_pressure_and_none_for_mouse() {
     let up = touch_up.custom_pointer_events().next().unwrap();
     assert_eq!(up.phase, CustomPointerPhase::Up);
     assert_eq!(up.pressure, Some(0.0));
+}
+
+#[test]
+fn keymap_overrides_rebind_paste_and_dispatch_copy_tracks_ownership() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("a", CanvasPoint::new(80.0, 80.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+
+    let mut overrides = KeymapOverrides::default();
+    let cmd_v = KeyChord::new(
+        LogicalKey::Char('v'),
+        ModifiersState::new(false, false, false, false, true),
+    );
+    let cmd_shift_y = KeyChord::new(
+        LogicalKey::Char('y'),
+        ModifiersState::new(true, false, false, false, true),
+    );
+    let cmd_shift_v = KeyChord::new(
+        LogicalKey::Char('v'),
+        ModifiersState::new(true, false, false, false, true),
+    );
+    overrides.unbind(cmd_v);
+    overrides.bind(cmd_shift_y, KeyBinding::Shortcut(HostShortcut::Paste));
+    overrides.bind(cmd_shift_v, KeyBinding::Shortcut(HostShortcut::Paste));
+
+    let mut canvas = FlowCanvasState::default()
+        .with_keymap_overrides(overrides)
+        .with_host_reduce_motion(true);
+    canvas.select_node(&store, Some(a));
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+    canvas.request_focus(&ctx);
+
+    let mut context = InputContext::default();
+    context.has_keyboard_focus = true;
+
+    // C-P1-6b: dispatch_key_binding Copy marks graph clipboard ownership via queue_effects
+    // so a subsequent native Event::Paste with unchanged system text still pastes the graph copy.
+    assert!(canvas.dispatch_key_binding(
+        &mut store,
+        KeyBinding::Shortcut(HostShortcut::Copy),
+        context,
+    ));
+    let copied = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.05,
+        vec![Event::Paste("stale native clipboard".into())],
+    );
+    assert!(copied.paste_request.is_none());
+    assert_eq!(store.graph().nodes.len(), 2);
+
+    // dispatch_with_key_resolver Copy also marks graph ownership after a new native paste text.
+    let copied_id = store
+        .graph()
+        .nodes
+        .keys()
+        .copied()
+        .find(|&id| id != a)
+        .expect("pasted node should exist");
+    canvas.select_node(&store, Some(copied_id));
+    assert!(canvas.dispatch_with_key_resolver(
+        &mut store,
+        KeySample::new(LogicalKey::Char('k'), ModifiersState::default()),
+        context,
+        |_| KeyBindingOverride::Bind(KeyBinding::Shortcut(HostShortcut::Copy)),
+    ));
+    let second = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.10,
+        vec![Event::Paste("stale native clipboard".into())],
+    );
+    assert!(second.paste_request.is_none());
+    assert_eq!(store.graph().nodes.len(), 3);
+
+    // C-P1-6a: Unbound Cmd+V must NOT trigger paste on press or release.
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.15,
+        vec![
+            key(Key::V, Modifiers::COMMAND, true),
+            key(Key::V, Modifiers::COMMAND, false),
+        ],
+    );
+    assert_eq!(store.graph().nodes.len(), 3);
+
+    // Rebound Cmd+Shift+Y pastes once on press; repeat and release must not double-paste.
+    let repeat_y = Event::Key {
+        key: Key::Y,
+        physical_key: None,
+        pressed: true,
+        repeat: true,
+        modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+    };
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.20,
+        vec![
+            key(Key::Y, Modifiers::COMMAND | Modifiers::SHIFT, true),
+            repeat_y,
+            key(Key::Y, Modifiers::COMMAND | Modifiers::SHIFT, false),
+        ],
+    );
+    assert_eq!(store.graph().nodes.len(), 4);
+
+    // Orphaned release of rebound chord must NOT invoke the Cmd+V missing-keydown workaround.
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.25,
+        vec![key(Key::Y, Modifiers::COMMAND | Modifiers::SHIFT, false)],
+    );
+    assert_eq!(store.graph().nodes.len(), 4);
+
+    // Rebound Cmd+Shift+V (same Key::V, different modifiers) pastes immediately on press,
+    // does not double-paste on release, and ignores orphaned releases.
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.30,
+        vec![key(Key::V, Modifiers::COMMAND | Modifiers::SHIFT, true)],
+    );
+    assert_eq!(store.graph().nodes.len(), 5);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.35,
+        vec![key(Key::V, Modifiers::COMMAND | Modifiers::SHIFT, false)],
+    );
+    assert_eq!(store.graph().nodes.len(), 5);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.40,
+        vec![key(Key::V, Modifiers::COMMAND | Modifiers::SHIFT, false)],
+    );
+    assert_eq!(store.graph().nodes.len(), 5);
+}
+
+#[test]
+fn projected_presets_api_parity_and_folded_popover_visibility() {
+    use jellyflow::{FrameBudgetPolicy, OffscreenIndicatorClickPolicy, PopoverPlacement};
+    use jellyflow_egui::CanvasTheme;
+
+    let projected_mm = FlowCanvasState::default().with_projected_mindmap_preset();
+    assert_eq!(
+        projected_mm
+            .engine
+            .profile()
+            .interaction
+            .layout_coordinate_policy,
+        LayoutCoordinatePolicy::ProjectedView
+    );
+    let projected_outline = FlowCanvasState::default().with_projected_outline_preset();
+    assert_eq!(
+        projected_outline
+            .engine
+            .profile()
+            .interaction
+            .layout_coordinate_policy,
+        LayoutCoordinatePolicy::ProjectedView
+    );
+
+    let mut graph: Graph = Graph::new();
+    let frame_node = graph.add_node(Node::container_frame(
+        "frame",
+        CanvasRect::new(CanvasPoint::new(40.0, 40.0), CanvasSize::new(200.0, 120.0)),
+        (),
+    ));
+    let root = graph.add_node(
+        Node::new("root", CanvasPoint::new(80.0, 220.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 50.0)),
+    );
+    let child = graph.add_node(
+        Node::new("child", CanvasPoint::new(260.0, 220.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 50.0))
+            .with_branch_parent(root, 0),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+
+    let mut canvas = FlowCanvasState::default()
+        .with_resize_handle_style(ResizeHandleStyle::EightHandles)
+        .with_connect_trigger_mode(ConnectTriggerMode::ClickEmitOrDrag)
+        .with_layout_coordinate_policy(LayoutCoordinatePolicy::ProjectedView)
+        .with_offscreen_indicator_click_policy(OffscreenIndicatorClickPolicy::EmitEvent)
+        .with_frame_budget_policy(FrameBudgetPolicy::default());
+    assert_eq!(
+        canvas.engine.profile().scene.resize_handle_style,
+        ResizeHandleStyle::EightHandles
+    );
+    assert_eq!(
+        canvas.engine.profile().connection.node_handle_trigger,
+        ConnectTriggerMode::ClickEmitOrDrag
+    );
+    assert_eq!(
+        canvas.engine.profile().interaction.layout_coordinate_policy,
+        LayoutCoordinatePolicy::ProjectedView
+    );
+    assert_eq!(
+        canvas
+            .engine
+            .profile()
+            .interaction
+            .offscreen_indicator_click_policy,
+        OffscreenIndicatorClickPolicy::EmitEvent
+    );
+
+    assert!(!canvas.is_zooming());
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+
+    let override_rect =
+        CanvasRect::new(CanvasPoint::new(10.0, 10.0), CanvasSize::new(300.0, 200.0));
+    assert!(canvas.set_view_container_rect_overrides([(frame_node, override_rect)]));
+    assert_eq!(
+        canvas.view_container_rect_overrides().get(&frame_node),
+        Some(&override_rect)
+    );
+    assert!(canvas.clear_view_container_rect_overrides());
+    assert!(canvas.view_container_rect_overrides().is_empty());
+
+    // Delegated place_popover_for_node honors folded visibility (returns None when hidden).
+    assert!(
+        canvas
+            .place_popover_for_node(
+                &store,
+                child,
+                ViewSize::new(120.0, 60.0),
+                PopoverPlacement::Bottom,
+                8.0,
+                8.0,
+            )
+            .is_some()
+    );
+    assert!(canvas.set_view_collapsed(&store, root, Some(true)));
+    step_canvas(&ctx, &mut canvas, &mut store, 0.05, vec![]);
+    assert!(
+        canvas
+            .place_popover_for_node(
+                &store,
+                child,
+                ViewSize::new(120.0, 60.0),
+                PopoverPlacement::Bottom,
+                8.0,
+                8.0,
+            )
+            .is_none()
+    );
+
+    // CanvasTheme dark/light minimap & vignette presets mirror GPUI.
+    assert_eq!(
+        CanvasTheme::dark().minimap_style(),
+        CanvasTheme::floating_minimap_dark()
+    );
+    assert_eq!(
+        CanvasTheme::light().minimap_style(),
+        CanvasTheme::floating_minimap_light()
+    );
+    assert_eq!(
+        CanvasTheme::dark().subtle_vignette(),
+        CanvasTheme::subtle_vignette_dark()
+    );
+    assert_eq!(
+        CanvasTheme::light().subtle_vignette(),
+        CanvasTheme::subtle_vignette_light()
+    );
 }

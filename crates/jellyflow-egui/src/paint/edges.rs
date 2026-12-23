@@ -3,8 +3,8 @@ use super::*;
 use super::markers::marker;
 use jellyflow::{
     EdgeStrokeInterval, EdgeVisualOptions, EdgeVisualRole, EdgeVisualSpec,
-    resolve_edge_stroke_interval_with_cap, resolve_edge_visual_spec, resolve_edge_visual_state,
-    resolve_summary_bracket_visual_state, sample_polyline_marker_pose_with_tangent,
+    halo_total_extra_width_px, resolve_edge_marker_poses, resolve_edge_stroke_interval_with_cap,
+    resolve_edge_visual_spec, resolve_edge_visual_state, resolve_summary_bracket_visual_state,
 };
 
 pub(crate) type LabelBounds = jellyflow::paint::EdgeLabelPassScratch;
@@ -53,23 +53,8 @@ impl EdgePainter<'_> {
                     continue;
                 };
                 let role = resolve_edge_visual_state(item, presentation);
-                let splice = presentation.is_edge_splice_target(item.view_edge);
-                let target = EdgeStyleTarget::Edge {
-                    view_edge: item.view_edge,
-                    source: item.source,
-                    target: item.target,
-                    effective_source: item.effective_source,
-                    effective_target: item.effective_target,
-                    branch_depth: item.branch_depth,
-                    root_branch: item.root_branch,
-                    kind: item.kind,
-                    proxied: item.proxied,
-                    marked_for_cut: role == EdgeVisualRole::KnifeCut,
-                    splice_target: splice,
-                    selected: item.selected,
-                    hovered: item.hovered,
-                    emphasis: item.emphasis,
-                };
+                let target = EdgeStyleTarget::from_edge_item(item, presentation);
+                let authored_edge = target.authored_edge();
                 let default = if item.proxied {
                     theme.proxied
                 } else {
@@ -92,7 +77,7 @@ impl EdgePainter<'_> {
                 let Some(spec) = self.visual_spec(style, options) else {
                     continue;
                 };
-                let opacity = finite_opacity(style.opacity, 1.0) * item.lod_opacity;
+                let opacity = finite_opacity(style.opacity.unwrap_or(1.0), 1.0) * item.lod_opacity;
                 let resting_color = style.color.unwrap_or(default).gamma_multiply(opacity);
                 self.batch
                     .wings
@@ -109,9 +94,7 @@ impl EdgePainter<'_> {
                 ink.apply_opacity(
                     opacity * egui::lerp(1.0..=dimmed_opacity(&self.appearance), dim),
                 );
-                let bounds = target
-                    .authored_edge()
-                    .map_or(&[][..], |id| labels.knockouts_for_edge(id));
+                let bounds = authored_edge.map_or(&[][..], |id| labels.knockouts_for_edge(id));
                 animated |= self.path(
                     path.commands,
                     &ink,
@@ -125,15 +108,7 @@ impl EdgePainter<'_> {
                 if item.is_elevated() != elevated {
                     continue;
                 }
-                let target = EdgeStyleTarget::SummaryBracket {
-                    summary_node: item.summary_node,
-                    parent: item.parent,
-                    branch_depth: item.branch_depth,
-                    root_branch: item.root_branch,
-                    selected: item.selected,
-                    hovered: item.hovered,
-                    emphasis: item.emphasis,
-                };
+                let target = EdgeStyleTarget::from_summary_bracket(item);
                 let role = resolve_summary_bracket_visual_state(item);
                 let style = callbacks.resolve_edge_style(source, target, role);
                 let options = EdgeVisualOptions::new(
@@ -147,7 +122,7 @@ impl EdgePainter<'_> {
                 if let Some(spec) = self.visual_spec(style, options) {
                     let mut ink = self.ink(style, spec, role, theme.structural);
                     ink.apply_opacity(
-                        finite_opacity(style.opacity, 1.0)
+                        finite_opacity(style.opacity.unwrap_or(1.0), 1.0)
                             * egui::lerp(
                                 1.0..=dimmed_opacity(&self.appearance),
                                 finite_opacity(item.emphasis_dim, 0.),
@@ -253,14 +228,7 @@ impl EdgePainter<'_> {
             return false;
         };
         let theme = self.appearance.theme;
-        let target = EdgeStyleTarget::ConnectionPreview {
-            from_port: wire.from.anchor.port_id(),
-            target_port: wire
-                .target
-                .as_ref()
-                .and_then(|(end, _)| end.anchor.port_id()),
-            kind: wire.kind,
-        };
+        let target = EdgeStyleTarget::ConnectionPreview(wire.clone());
         let role = EdgeVisualRole::Default;
         let mut style = callbacks.resolve_edge_style(source, target, role);
         let valid = wire
@@ -270,7 +238,9 @@ impl EdgePainter<'_> {
         if let Some(valid) = valid {
             style.color = Some(if valid { theme.valid } else { theme.invalid });
             style.target_color = None;
-            style.animated &= valid;
+            if !valid {
+                style.animated = Some(false);
+            }
         }
         let options = EdgeVisualOptions::new(
             wire.kind,
@@ -282,7 +252,7 @@ impl EdgePainter<'_> {
             return false;
         };
         let mut ink = self.ink(style, spec, role, theme.accent);
-        ink.apply_opacity(finite_opacity(style.opacity, 1.0));
+        ink.apply_opacity(finite_opacity(style.opacity.unwrap_or(1.0), 1.0));
         let animated = self.path(&path.commands, &ink, &[], spec.phase_px, false, &[]);
         painter.extend(self.batch.shapes.drain(..));
         animated
@@ -294,9 +264,11 @@ impl EdgePainter<'_> {
         mut options: EdgeVisualOptions,
     ) -> Option<EdgeVisualSpec> {
         options.dash = style.dash.or(options.dash);
-        options.animated = style.animated;
+        options.animated = style.animated.unwrap_or(options.animated);
         options.end_width_px = style.end_width;
-        options.speed_px_per_sec = style.speed;
+        if let Some(speed) = style.speed {
+            options.speed_px_per_sec = speed;
+        }
         options.elapsed_secs = self.time;
         resolve_edge_visual_spec(options.with_reduce_motion(self.reduce_motion))
     }
@@ -326,7 +298,7 @@ impl EdgePainter<'_> {
             style.source_marker_color = None;
             style.target_marker_color = None;
         }
-        style.animated = spec.moving;
+        style.animated = Some(spec.moving);
         Ink {
             style,
             start,
@@ -336,7 +308,9 @@ impl EdgePainter<'_> {
             dash: spec.dash,
             halo: style.halo.unwrap_or_else(|| {
                 (spec.halo_alpha > 0.0).then(|| {
-                    EdgeHalo::new(start.gamma_multiply(spec.halo_alpha), spec.halo_width_px)
+                    EdgeHalo::new(start)
+                        .with_width(spec.halo_width_px)
+                        .with_opacity(spec.halo_alpha)
                 })
             }),
             marker_fill: theme.background,
@@ -380,10 +354,6 @@ impl EdgePainter<'_> {
         ) else {
             return false;
         };
-        let start = interval.source_tip_px;
-        let end = interval.target_tip_px;
-        let source_metrics = interval.source_metrics;
-        let target_metrics = interval.target_metrics;
         let has_visible_geometry = !interval.shaft.is_empty()
             && ribbon::paint(
                 shapes,
@@ -402,70 +372,68 @@ impl EdgePainter<'_> {
                     simplified,
                 },
             );
-        let animated = ink.style.animated
+        let animated = ink.style.animated.unwrap_or(false)
             && has_visible_geometry
             && (ink.start.a() > 0
                 || ink.end.a() > 0
-                || ink
-                    .halo
-                    .is_some_and(|h| h.color.a() > 0 && h.width_px.is_finite() && h.width_px > 0.));
-        if !source_metrics.is_visible() && !target_metrics.is_visible() {
+                || ink.halo.is_some_and(|h| {
+                    h.color.gamma_multiply(finite_opacity(h.opacity, 1.0)).a() > 0
+                        && halo_total_extra_width_px(h.width_px) > 0.
+                }));
+        if !interval.source_metrics.is_visible() && !interval.target_metrics.is_visible() {
             return animated;
         }
-        for (from_start, tip_dist, color, kind, metrics, width) in [
+        let target_backoff = if target_kind == EdgeMarkerKind::None {
+            0.0
+        } else {
+            ink.target_backoff.max(0.0)
+        };
+        let poses = resolve_edge_marker_poses(
+            commands,
+            segments,
+            &interval,
+            None,
+            self.projection.viewport.zoom,
             (
-                true,
-                start,
+                ink.style.source_backoff_px.max(0.0),
+                ink.style.target_backoff_px.max(0.0) + target_backoff,
+            ),
+        );
+        let cap = ink.style.cap.unwrap_or_default();
+        for (pose, color, kind, width) in [
+            (
+                poses[0],
                 ink.style
                     .source_marker_color
                     .or(ink.style.marker_color)
                     .unwrap_or(ink.start),
                 source_kind,
-                source_metrics,
                 ink.width,
             ),
             (
-                false,
-                end,
+                poses[1],
                 ink.style
                     .target_marker_color
                     .or(ink.style.marker_color)
                     .unwrap_or(ink.end),
                 target_kind,
-                target_metrics,
                 ink.end_width,
             ),
         ] {
-            if !metrics.is_visible() {
-                continue;
-            }
-            // Keep analytical cubic endpoint directions. The sampler handles degenerate controls.
-            let tangent = match (from_start, commands) {
-                (
-                    true,
-                    [
-                        PathCommand::MoveTo(p),
-                        PathCommand::CubicTo { control1: q, .. },
-                        ..,
-                    ],
-                )
-                | (
-                    false,
-                    [
-                        ..,
-                        PathCommand::CubicTo {
-                            control2: p, to: q, ..
-                        },
-                    ],
-                ) => Some(ViewPoint::new(q.x - p.x, q.y - p.y)),
-                _ => None,
-            };
-            if let Some(mut pose) = sample_polyline_marker_pose_with_tangent(
-                segments, start, end, tip_dist, from_start, metrics, tangent,
-            ) {
+            if let Some(mut pose) = pose {
                 pose.tip.x += self.projection.rect.min.x;
                 pose.tip.y += self.projection.rect.min.y;
-                shapes.extend(marker(self.clip, kind, pose, color, ink.marker_fill, width));
+                shapes.extend(marker(
+                    self.clip,
+                    kind,
+                    pose,
+                    color,
+                    ink.marker_fill,
+                    width,
+                    cap,
+                    self.pixels_per_point,
+                    scratch,
+                ));
             }
         }
         animated
@@ -481,7 +449,7 @@ fn base_width(width: Option<f32>, fallback: f32) -> f32 {
 fn dimmed_opacity(appearance: &CanvasAppearance) -> f32 {
     finite_opacity(
         appearance.chrome.dimmed_edge_opacity,
-        crate::CanvasChromeStyle::default().dimmed_edge_opacity,
+        crate::CanvasChromeStyle::egui_defaults().dimmed_edge_opacity,
     )
 }
 
@@ -525,5 +493,112 @@ impl Ink {
         {
             *color = color.gamma_multiply(opacity);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StrokeCap;
+
+    #[test]
+    fn backed_off_bar_marker_aligns_with_curved_bezier_tangent() {
+        let commands = [
+            PathCommand::MoveTo(CanvasPoint::new(0.0, 0.0)),
+            PathCommand::CubicTo {
+                control1: CanvasPoint::new(20.0, 120.0),
+                control2: CanvasPoint::new(60.0, 120.0),
+                to: CanvasPoint::new(100.0, 0.0),
+            },
+        ];
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+        let mut batch = EdgeBatch::default();
+        let mut painter = EdgePainter {
+            batch: &mut batch,
+            projection: Projection {
+                rect,
+                viewport: ViewportTransform::default(),
+            },
+            clip: rect,
+            debug_knockouts: None,
+            pixels_per_point: 1.0,
+            appearance: CanvasAppearance::default(),
+            time: 0.0,
+            reduce_motion: false,
+        };
+        let mut style = EdgeStyle::default()
+            .with_target_marker(EdgeMarkerKind::Bar)
+            .with_cap(StrokeCap::Butt);
+        style.target_backoff_px = 28.0;
+        let ink = Ink {
+            style,
+            halo: None,
+            marker_fill: Color32::TRANSPARENT,
+            width: 2.0,
+            end_width: 2.0,
+            start: Color32::RED,
+            end: Color32::RED,
+            dash: None,
+            markers: [EdgeMarkerKind::None, EdgeMarkerKind::Bar],
+            target_backoff: 0.0,
+        };
+        painter.path(&commands, &ink, &[], 0.0, false, &[]);
+        // The shaft mesh is shapes[0], and the backed-off Bar marker is shapes[1].
+        assert_eq!(painter.batch.shapes.len(), 2);
+        let Shape::Mesh(bar_mesh) = &painter.batch.shapes[1] else {
+            panic!("expected Bar marker mesh");
+        };
+        let mut walk = jellyflow::StrokeWalkScratch::default();
+        let total = jellyflow::stroke::flatten_edge_path_to_screen_into(
+            &commands,
+            painter.projection.viewport,
+            0.1,
+            &mut walk,
+        )
+        .unwrap();
+        let interval = ink
+            .stroke_interval(total, 1.0, EdgeMarkerKind::None, EdgeMarkerKind::Bar)
+            .unwrap();
+        let expected_pose = resolve_edge_marker_poses(
+            &commands,
+            &walk.screen_segments,
+            &interval,
+            None,
+            1.0,
+            (0.0, 28.0),
+        )[1]
+        .unwrap();
+        let bar_center = bar_mesh.calc_bounds().center();
+        let expected_center = pos2(expected_pose.tip.x, expected_pose.tip.y);
+        assert!(
+            bar_center.distance(expected_center) <= 3.0,
+            "bar center {bar_center:?} should sit near backed-off pose {expected_center:?}"
+        );
+        // The bar's principal axis (farthest pair of core vertices) must be perpendicular to
+        // expected_pose.direction (the backed-off curve tangent, not the unbacked endpoint tangent).
+        let core: Vec<Pos2> = bar_mesh
+            .vertices
+            .iter()
+            .filter(|v| v.color.a() > 0)
+            .map(|v| v.pos)
+            .collect();
+        let mut max_d2 = 0.0_f32;
+        let mut axis = Vec2::ZERO;
+        for i in 0..core.len() {
+            for j in (i + 1)..core.len() {
+                let d = core[j] - core[i];
+                let d2 = d.length_sq();
+                if d2 > max_d2 {
+                    max_d2 = d2;
+                    axis = d;
+                }
+            }
+        }
+        let axis = axis.normalized();
+        let dir = vec2(expected_pose.direction.x, expected_pose.direction.y).normalized();
+        assert!(
+            axis.dot(dir).abs() < 0.25,
+            "bar axis {axis:?} should be perpendicular to backed-off tangent {dir:?}"
+        );
     }
 }

@@ -310,7 +310,7 @@ fn summary_bracket_resolves_once_and_follows_summary_node_state() {
                     style
                 } else {
                     style
-                        .with_halo(EdgeHalo::new(Color32::GREEN, 2.))
+                        .with_halo(EdgeHalo::new(Color32::GREEN).with_width(2.))
                         .with_dash(9., 6.)
                 }
             });
@@ -355,7 +355,10 @@ fn summary_bracket_resolves_once_and_follows_summary_node_state() {
                 );
                 assert_eq!(stroke.vertices[0].color, Color32::GOLD);
                 let apex = pos2(340., 140.) * zoom;
-                for (mesh, fringe) in [(stroke, 0.65), (halo, spec.halo_width_px)] {
+                for (mesh, fringe) in [
+                    (stroke, 0.65),
+                    (halo, jellyflow::halo_per_side_spread_px(spec.halo_width_px)),
+                ] {
                     let right = mesh.calc_bounds().right();
                     let expected = apex.x + width * 0.5 + fringe;
                     assert!((expected - 0.1..=expected + 0.001).contains(&right));

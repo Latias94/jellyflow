@@ -17,6 +17,7 @@ pub(super) enum PasteAction {
 struct Gesture {
     owner: Option<CanvasOwner>,
     delivered: bool,
+    key: Option<Key>,
 }
 
 #[derive(Clone, Default)]
@@ -28,6 +29,26 @@ struct PasteScope {
     command_owner: Option<Option<CanvasOwner>>,
     orphaned_release: bool,
     cancelled_payload: bool,
+}
+
+pub(super) fn is_key_paste(event: &Event, engine: &CanvasEngine) -> bool {
+    matches!(event, Event::Key { .. })
+        && key_sample_from_event(event).and_then(|sample| {
+            engine
+                .keymap_overrides()
+                .resolve(engine.profile().bindings, sample.with_pressed(true))
+        }) == Some(KeyBinding::Shortcut(HostShortcut::Paste))
+}
+
+fn is_os_paste_chord(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key {
+            key: Key::V,
+            modifiers,
+            ..
+        } if modifiers.command_only()
+    )
 }
 
 impl PasteScope {
@@ -61,16 +82,10 @@ impl PasteScope {
         let mut pending = events.iter().filter(|event| is_payload(event)).count();
         let mut released = None;
         let mut delivered_here = false;
-        let mut actions = Vec::new();
+        let mut actions = Vec::with_capacity(events.len());
         for event in events {
-            let key_paste = || {
-                key_sample_from_event(event).and_then(|sample| {
-                    engine
-                        .keymap_overrides()
-                        .resolve(engine.profile().bindings, sample.with_pressed(true))
-                }) == Some(KeyBinding::Shortcut(HostShortcut::Paste))
-            };
-            let (owner, action) = match event {
+            let key_paste = is_key_paste(event, engine);
+            let matched = match event {
                 Event::ModifiersChanged(mods) => {
                     if mods.command {
                         if self.command_owner.is_none() {
@@ -85,14 +100,14 @@ impl PasteScope {
                     } else {
                         self.command_owner = None;
                     }
-                    continue;
+                    None
                 }
                 Event::Key {
                     key: Key::V,
                     pressed: true,
                     repeat,
                     ..
-                } => {
+                } if !key_paste || is_os_paste_chord(event) => {
                     if !repeat {
                         self.orphaned_release = false;
                         self.cancelled_payload = false;
@@ -102,12 +117,34 @@ impl PasteScope {
                                 && self.gesture.is_some_and(|g| g.delivered))
                         {
                             self.gesture = Some(Gesture {
-                                owner: eligible.filter(|_| key_paste()),
+                                owner: eligible.filter(|_| key_paste),
                                 delivered: false,
+                                key: Some(Key::V),
                             });
                         }
                     }
-                    (self.gesture.and_then(|g| g.owner), PasteAction::Echo)
+                    Some((self.gesture.and_then(|g| g.owner), PasteAction::Echo))
+                }
+                Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    ..
+                } if key_paste => {
+                    let action = if !repeat {
+                        self.orphaned_release = false;
+                        self.cancelled_payload = false;
+                        released = None;
+                        self.gesture = Some(Gesture {
+                            owner: eligible,
+                            delivered: true,
+                            key: Some(*key),
+                        });
+                        PasteAction::Press
+                    } else {
+                        PasteAction::Echo
+                    };
+                    Some((self.gesture.and_then(|g| g.owner), action))
                 }
                 Event::Key {
                     key: Key::V,
@@ -119,13 +156,22 @@ impl PasteScope {
                         .as_mut()
                         .map(|o| std::mem::replace(o, eligible));
                     let orphan = std::mem::take(&mut self.orphaned_release);
-                    // egui-winit omits V-down for an empty system clipboard.
-                    let gesture =
-                        self.gesture.take().unwrap_or_else(|| Gesture {
+                    // egui-winit omits V-down for an empty system clipboard; keep this
+                    // missing-keydown workaround strictly scoped to the OS Cmd+V chord.
+                    let gesture = self
+                        .gesture
+                        .take_if(|g| g.key.is_none() || g.key == Some(Key::V))
+                        .unwrap_or_else(|| Gesture {
                             owner: chord.unwrap_or(eligible.filter(|_| stable_focus)).filter(
-                                |_| cfg!(not(target_arch = "wasm32")) && !orphan && key_paste(),
+                                |_| {
+                                    cfg!(not(target_arch = "wasm32"))
+                                        && !orphan
+                                        && key_paste
+                                        && is_os_paste_chord(event)
+                                },
                             ),
                             delivered: false,
+                            key: Some(Key::V),
                         });
                     delivered_here = false;
                     released = Some(gesture.owner);
@@ -137,7 +183,25 @@ impl PasteScope {
                     } else {
                         PasteAction::Press
                     };
-                    (gesture.owner, action)
+                    Some((gesture.owner, action))
+                }
+                Event::Key {
+                    key,
+                    pressed: false,
+                    ..
+                } if key_paste || self.gesture.is_some_and(|g| g.key == Some(*key)) => {
+                    let gesture =
+                        self.gesture
+                            .take_if(|g| g.key == Some(*key))
+                            .unwrap_or(Gesture {
+                                owner: None,
+                                delivered: true,
+                                key: Some(*key),
+                            });
+                    delivered_here = false;
+                    released = Some(gesture.owner);
+                    self.cancelled_payload &= pending == 0;
+                    Some((gesture.owner, PasteAction::Echo))
                 }
                 Event::Paste(_) | Event::PasteImage(_) => {
                     pending -= 1;
@@ -162,6 +226,7 @@ impl PasteScope {
                         self.gesture = Some(Gesture {
                             owner,
                             delivered: true,
+                            key: None,
                         });
                         delivered_here = true;
                         owner
@@ -172,11 +237,13 @@ impl PasteScope {
                     } else {
                         PasteAction::Press
                     };
-                    (owner, action)
+                    Some((owner, action))
                 }
-                _ => continue,
+                _ => None,
             };
-            actions.push((owner.is_some() && owner == eligible).then_some(action));
+            actions.push(matched.and_then(|(owner, action)| {
+                (owner.is_some() && owner == eligible).then_some(action)
+            }));
         }
         actions
     }
@@ -184,10 +251,6 @@ impl PasteScope {
 
 fn is_payload(event: &Event) -> bool {
     matches!(event, Event::Paste(_) | Event::PasteImage(_))
-}
-
-fn is_paste_event(event: &Event) -> bool {
-    matches!(event, Event::Key { key: Key::V, .. }) || is_payload(event)
 }
 
 pub(super) fn paste_actions(
@@ -240,17 +303,17 @@ pub(super) fn paste_actions(
         let raw = &input.raw.events;
         let eligible = widget.filter(|_| !keyboard_blocked).map(|_| canvas);
         let actions = scope.observe(raw, eligible, engine);
-        let mut available = events
-            .iter()
-            .enumerate()
-            .filter(|(_, event)| is_paste_event(event))
-            .peekable();
+        let mut cursor = 0;
         raw.iter()
-            .filter(|event| is_paste_event(event))
             .zip(actions)
-            .filter_map(|(event, action)| {
-                let (index, _) = available.next_if(|(_, available)| *available == event)?;
-                Some((index, action?))
+            .filter_map(|(raw_event, action)| {
+                let action = action?;
+                let offset = events[cursor..]
+                    .iter()
+                    .position(|available| available == raw_event)?;
+                let index = cursor + offset;
+                cursor = index + 1;
+                Some((index, action))
             })
             .collect()
     });

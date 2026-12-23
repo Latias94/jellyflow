@@ -32,7 +32,10 @@ fn zero_idle_repaint_contract_and_animated_edge_toggle() {
     let mut run_once = |canvas: &mut FlowCanvasState, time: f64, anim: bool| {
         let mut edge_style = |_: &GraphStore, _| {
             if anim {
-                EdgeStyle::default().with_dash(8.0, 5.0).with_animated(42.0)
+                EdgeStyle::default()
+                    .with_dash(8.0, 5.0)
+                    .with_animated(true)
+                    .with_speed(42.0)
             } else {
                 EdgeStyle::default()
             }
@@ -105,14 +108,14 @@ fn grid_lines_keep_world_phase_after_extreme_pan() {
 
 #[test]
 fn grid_tiers_follow_world_pan_and_fade_with_vignette() {
-    use jellyflow_egui::{BackgroundPattern, BackgroundVignette, CanvasBackground};
+    use jellyflow_egui::{BackgroundPattern, CanvasBackground, CanvasTheme};
     let ctx = egui::Context::default();
     let mut store = GraphStore::new(Graph::new());
     let mut canvas = FlowCanvasState::default();
     let theme = canvas.appearance.theme;
     let mut draw = |time, pattern, zoom| {
         canvas.appearance.background =
-            Some(CanvasBackground::new(pattern).with_vignette(BackgroundVignette::subtle_dark()));
+            Some(CanvasBackground::new(pattern).with_vignette(CanvasTheme::subtle_vignette_dark()));
         canvas.engine.set_viewport(ViewportTransform {
             pan: CanvasPoint::new(-30.0, -30.0),
             zoom,
@@ -233,7 +236,7 @@ fn ribbon_taper_gradient_halo_markers_and_backoff_share_endpoints() {
         0.0,
         style
             .with_gradient(Color32::RED, Color32::BLUE)
-            .with_halo(EdgeHalo::new(Color32::GREEN, 5.0))
+            .with_halo(EdgeHalo::new(Color32::GREEN).with_width(5.0))
             .with_source_marker(EdgeMarkerKind::Circle)
             .with_target_marker(EdgeMarkerKind::ArrowClosed)
             .with_marker_scale(2.0)
@@ -266,7 +269,12 @@ fn ribbon_taper_gradient_halo_markers_and_backoff_share_endpoints() {
     )
     .unwrap();
     let radius = |d| 6. - 4. * interval.progress(d) as f32;
-    assert!((glow.calc_bounds().height() - (radius(interval.shaft.start) + 5.) * 2.).abs() < 0.001);
+    assert!(
+        (glow.calc_bounds().height()
+            - (radius(interval.shaft.start) + jellyflow::halo_per_side_spread_px(5.0)) * 2.)
+            .abs()
+            < 0.001
+    );
     for d in [interval.shaft.start, interval.shaft.end] {
         let t = interval.progress(d) as f32;
         let color: Color32 = (egui::Rgba::from(Color32::RED) * (1. - t)
@@ -372,16 +380,17 @@ fn animated_edges_survive_dash_gaps_but_idle_when_static_or_clipped() {
     let style = EdgeStyle::default()
         .with_target_marker(jellyflow::EdgeMarkerKind::None)
         .with_dash(4.0, 16.0)
-        .with_animated(10.0);
+        .with_animated(true)
+        .with_speed(10.0);
     assert_eq!(draw(0.0, style, false, false), (true, true));
     assert_eq!(draw(0.5, style, false, false), (true, false));
     assert_eq!(draw(0.6, style, true, false), (false, true));
     assert!(!draw(0.7, style, false, true).0);
     for idle in [
-        style.with_animated(0.0),
-        style.with_animated(f32::NAN),
-        style.with_animated(f32::INFINITY),
-        style.with_solid().with_animated(36.0),
+        style.with_speed(0.0),
+        style.with_speed(f32::NAN),
+        style.with_speed(f32::INFINITY),
+        style.with_solid().with_animated(true).with_speed(36.0),
         style.with_dash(0.0, 5.0),
     ] {
         assert_eq!(draw(1.0, idle, false, false), (false, true));
@@ -424,7 +433,8 @@ fn wire_preview_advances_and_schedules_repaint_unless_motion_is_reduced() {
                 EdgeStyle::default()
                     .with_color(Color32::MAGENTA)
                     .with_dash(8.0, 6.0)
-                    .with_animated(10.0)
+                    .with_animated(true)
+                    .with_speed(10.0)
             };
             let mut render = card;
             let mut cb = FlowCanvasCallbacks::new(&mut render);

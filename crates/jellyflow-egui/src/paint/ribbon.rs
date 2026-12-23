@@ -1,10 +1,12 @@
 //! Screen-space stroke tessellation. Measure before clipping so panning does
 //! not change dash phase, taper, or gradient stops.
 use super::{Ink, blend, screen_clip, view_point};
+use crate::theme::finite_opacity;
 use egui::{Color32, Mesh, Pos2, Rect, Shape, Stroke};
 use jellyflow::{
-    MAX_HALO_WIDTH_PX, MAX_VISIBLE_DASHES, StrokeCap, StrokeCapPolicy, StrokeSample, ViewPoint,
-    ViewRect, expand_knockout_rects_into, knockout_margin_px,
+    MAX_VISIBLE_DASHES, StrokeCap, StrokeCapPolicy, StrokeSample, ViewPoint, ViewRect,
+    expand_knockout_rects_into, halo_per_side_spread_px, halo_total_extra_width_px,
+    knockout_margin_px,
     paint::{RibbonMeshBuilder, RibbonMeshOptions, RibbonVertex},
     stroke::{segments_intersect_rect_with_gaps_scratch, walk_visible_stroke_runs_with_scratch},
 };
@@ -89,11 +91,13 @@ pub(super) fn paint(
         pixels_per_point,
     } = style;
     let cap = ink.style.cap.unwrap_or_default();
-    let halo = ink
-        .halo
-        .filter(|h| h.width_px.is_finite() && h.width_px > 0.0)
-        .map(|h| h.with_width(h.width_px.min(MAX_HALO_WIDTH_PX)));
-    let clip = clip.expand(ink.width.max(ink.end_width) + halo.map_or(AA, |h| h.width_px.max(AA)));
+    let halo = ink.halo.and_then(|h| {
+        let extra_width = halo_total_extra_width_px(h.width_px);
+        let spread = halo_per_side_spread_px(h.width_px);
+        let color = h.color.gamma_multiply(finite_opacity(h.opacity, 1.0));
+        (extra_width > 0.0 && color.a() > 0).then_some((color, extra_width, spread))
+    });
+    let clip = clip.expand(ink.width.max(ink.end_width) + halo.map_or(AA, |(_, _, s)| s.max(AA)));
 
     let Scratch {
         builder,
@@ -108,13 +112,13 @@ pub(super) fn paint(
     holes.clear();
     if let Some(pad) = ink
         .style
-        .label_knockout_padding_px
+        .label_knockout
         .filter(|p| p.is_finite() && *p >= 0.)
     {
         let margin = knockout_margin_px(
             pad,
             ink.width.max(ink.end_width) * 0.5,
-            halo.map_or(0., |h| h.width_px),
+            halo.map_or(0., |(_, extra_width, _)| extra_width),
             cap,
         );
         expand_knockout_rects_into(labels, margin, holes);
@@ -146,10 +150,10 @@ pub(super) fn paint(
                     .map(|s| origin + egui::vec2(s.point.x, s.point.y))
                     .collect();
                 let width = (ink.width + ink.end_width) * 0.5;
-                if let Some(halo) = halo {
+                if let Some((halo_color, halo_extra_width, _)) = halo {
                     shapes.push(Shape::line(
                         points.clone(),
-                        Stroke::new(width + 2. * halo.width_px, halo.color),
+                        Stroke::new(width + halo_extra_width, halo_color),
                     ));
                 }
                 shapes.push(Shape::line(
@@ -158,20 +162,22 @@ pub(super) fn paint(
                 ));
                 return;
             }
-            let mut draw = |mesh: &mut Mesh, colors, fringe_px: f32, endpoint_cap| {
+            let mut draw = |mesh: &mut Mesh, colors, fringe_px: f32, is_glow: bool| {
                 let policy = StrokeCapPolicy {
-                    endpoint_cap,
+                    endpoint_cap: cap,
                     ..Default::default()
                 };
+                let caps = policy.caps(
+                    first.distance_px..last.distance_px,
+                    interval.shaft.clone(),
+                    gaps,
+                );
                 let options = RibbonMeshOptions {
                     pixels_per_point,
-                    caps: policy.caps(
-                        first.distance_px..last.distance_px,
-                        interval.shaft.clone(),
-                        gaps,
-                    ),
+                    caps,
                     half_widths: [ink.width, ink.end_width].map(|w| w * 0.5),
                     fringe_px,
+                    cap_fringe_px: (is_glow && caps.contains(&StrokeCap::Butt)).then_some(0.0),
                     ..Default::default()
                 };
                 vertices.clear();
@@ -180,16 +186,16 @@ pub(super) fn paint(
                     submit(mesh, vertices, indices, origin, colors);
                 }
             };
-            if let Some(halo) = halo {
-                draw(glow, [halo.color; 2], halo.width_px, StrokeCap::Round);
+            if let Some((halo_color, _, spread)) = halo {
+                draw(glow, [halo_color; 2], spread, true);
             }
-            draw(stroke, [ink.start, ink.end], AA, cap);
+            draw(stroke, [ink.start, ink.end], AA, false);
         },
     );
     append_mesh(shapes, glow);
     append_mesh(shapes, stroke);
     emitted
-        || (ink.style.animated
+        || (ink.style.animated.unwrap_or(false)
             && ink.dash.is_some()
             && segments_intersect_rect_with_gaps_scratch(
                 segments,
@@ -202,6 +208,66 @@ pub(super) fn paint(
 }
 
 const AA: f32 = 0.65;
+
+/// Tessellates one or more open marker polylines into a single indexed mesh with round joins
+/// and explicit endpoint caps, keeping `Bar` AA clearance inside card borders.
+pub(super) fn marker_mesh(
+    polylines: &[&[ViewPoint]],
+    half_width: f32,
+    caps: [StrokeCap; 2],
+    color: Color32,
+    pixels_per_point: f32,
+    scratch: &mut Scratch,
+) -> Option<Shape> {
+    if !half_width.is_finite() || half_width <= 0.0 || !pixels_per_point.is_finite() {
+        return None;
+    }
+    let Scratch {
+        builder,
+        vertices,
+        indices,
+        run,
+        ..
+    } = scratch;
+    let mut mesh = Mesh::default();
+    let fringe_px = (0.45 / pixels_per_point.max(1.0)).min(0.45);
+    let cap_fringe_px = caps.contains(&StrokeCap::Butt).then_some(0.0);
+    for &points in polylines {
+        if points.len() < 2 {
+            continue;
+        }
+        run.clear();
+        let mut dist = 0.0_f64;
+        for (i, &point) in points.iter().enumerate() {
+            if i > 0 {
+                let prev = points[i - 1];
+                dist += (f64::from(point.x) - f64::from(prev.x))
+                    .hypot(f64::from(point.y) - f64::from(prev.y));
+            }
+            run.push(StrokeSample {
+                point,
+                distance_px: dist,
+            });
+        }
+        if dist <= 0.0 {
+            continue;
+        }
+        vertices.clear();
+        indices.clear();
+        let options = RibbonMeshOptions {
+            pixels_per_point,
+            fringe_px,
+            cap_fringe_px,
+            caps,
+            half_widths: [half_width; 2],
+            per_point_half_width: None,
+        };
+        if builder.append(run, 0.0..dist, options, vertices, indices) {
+            submit(&mut mesh, vertices, indices, Pos2::ZERO, [color; 2]);
+        }
+    }
+    (!mesh.is_empty()).then(|| Shape::mesh(mesh))
+}
 
 pub(super) fn trunk(
     a: Pos2,
@@ -297,7 +363,7 @@ impl Fork {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::EdgeStyle;
+    use crate::{EdgeHalo, EdgeStyle};
     use egui::{Vec2, pos2, vec2};
     use jellyflow::EdgeMarkerKind;
 
@@ -383,6 +449,16 @@ mod tests {
     }
 
     fn draw(points: &[Pos2], clip: Rect, ink: &Ink) -> Vec<Shape> {
+        draw_with(points, clip, ink, &[], false)
+    }
+
+    fn draw_with(
+        points: &[Pos2],
+        clip: Rect,
+        ink: &Ink,
+        gaps: &[std::ops::Range<f64>],
+        simplified: bool,
+    ) -> Vec<Shape> {
         let segments: Vec<_> = points
             .windows(2)
             .map(|p| super::super::stroke_segment(p[0], p[1]))
@@ -397,23 +473,97 @@ mod tests {
             &mut Scratch::default(),
             RibbonPaintStyle {
                 debug_knockouts: None,
-                gaps: &[],
+                gaps,
                 pixels_per_point: 1.,
                 ink,
                 phase: 0.,
                 labels: &[],
                 origin: Pos2::ZERO,
-                simplified: false,
+                simplified,
             },
         );
         shapes
     }
 
     #[test]
+    fn halo_matches_core_total_diameter_honors_cap_and_never_protrudes_into_crossing_gaps() {
+        // 1. Transverse width = stroke width + halo_total_extra_width_px(halo.width_px)
+        //    in BOTH ribbon mesh and simplified line paths, and Butt cap never protrudes longitudinally.
+        let mut butt_ink = ink();
+        butt_ink.width = 4.0;
+        butt_ink.end_width = 4.0;
+        butt_ink.halo = Some(EdgeHalo::new(Color32::GOLD).with_width(10.0));
+        let pts = [pos2(0.0, 50.0), pos2(100.0, 50.0)];
+
+        let ribbon_shapes = draw(&pts, Rect::EVERYTHING, &butt_ink);
+        let [Shape::Mesh(batch)] = ribbon_shapes.as_slice() else {
+            panic!("expected batched halo + shaft mesh")
+        };
+        let split = batch
+            .vertices
+            .iter()
+            .position(|v| v.color == Color32::BLUE)
+            .unwrap();
+        let glow = &batch.vertices[..split];
+        let min_x = glow.iter().map(|v| v.pos.x).fold(f32::INFINITY, f32::min);
+        let max_x = glow
+            .iter()
+            .map(|v| v.pos.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_dy = glow
+            .iter()
+            .map(|v| (v.pos.y - 50.0).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            min_x >= -1e-4 && max_x <= 100.0001,
+            "butt halo protruded longitudinally: [{min_x}, {max_x}]"
+        );
+        assert!(
+            (max_dy - (2.0 + halo_per_side_spread_px(10.0))).abs() < 1e-3,
+            "expected half-width 2 + 5 = 7, got {max_dy}"
+        );
+
+        let simplified_shapes = draw_with(&pts, Rect::EVERYTHING, &butt_ink, &[], true);
+        let [Shape::Path(halo_line), Shape::Path(shaft_line)] = simplified_shapes.as_slice() else {
+            panic!("expected simplified halo + shaft paths")
+        };
+        assert_eq!(
+            halo_line.stroke.width,
+            4.0 + halo_total_extra_width_px(10.0)
+        );
+        assert_eq!(shaft_line.stroke.width, 4.0);
+
+        // 2. Round cap with a wide halo (24px extra diameter => 12px/side) must NEVER protrude
+        //    longitudinally into an interior Butt crossing gap (45..55).
+        let mut round_ink = butt_ink;
+        round_ink.style = EdgeStyle::default().with_cap(StrokeCap::Round);
+        round_ink.halo = Some(EdgeHalo::new(Color32::GOLD).with_width(24.0));
+        let cut_shapes = draw_with(&pts, Rect::EVERYTHING, &round_ink, &[45.0..55.0], false);
+        let [Shape::Mesh(cut_batch)] = cut_shapes.as_slice() else {
+            panic!("expected cut batch")
+        };
+        let cut_split = cut_batch
+            .vertices
+            .iter()
+            .position(|v| v.color == Color32::BLUE)
+            .unwrap();
+        let cut_glow = &cut_batch.vertices[..cut_split];
+        assert!(
+            cut_glow
+                .iter()
+                .all(|v| v.pos.x <= 45.0001 || v.pos.x >= 54.9999),
+            "wide halo protruded longitudinally into crossing gap (45..55)"
+        );
+        // Real outer round endpoints still extend radially past 0 and 100.
+        assert!(cut_glow.iter().any(|v| v.pos.x < -10.0));
+        assert!(cut_glow.iter().any(|v| v.pos.x > 110.0));
+    }
+
+    #[test]
     fn forward_dash_phase_starts_at_the_path_origin_and_keeps_gaps_animated() {
         let mut ink = ink();
         ink.dash = Some(jellyflow::DEFAULT_ANIMATED_DASH_PATTERN);
-        ink.style = ink.style.with_animated(1.);
+        ink.style = ink.style.with_animated(true).with_speed(1.);
         let segments = [super::super::stroke_segment(Pos2::ZERO, pos2(40., 0.))];
         let render = |start, end| {
             let mut shapes = Vec::new();
@@ -514,7 +664,7 @@ mod tests {
         for width in [1_000_000., f32::MAX] {
             let mut ink = ink();
             ink.dash = Some((1., 1.));
-            ink.halo = Some(crate::EdgeHalo::new(Color32::GOLD, width));
+            ink.halo = Some(EdgeHalo::new(Color32::GOLD).with_width(width));
             let shapes = draw(&points, clip, &ink);
             let [Shape::Mesh(stroke)] = shapes.as_slice() else {
                 panic!()

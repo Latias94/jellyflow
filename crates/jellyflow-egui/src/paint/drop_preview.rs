@@ -36,7 +36,7 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
         }
         let labels = appearance.drop_preview_labels;
         let mut options = DropPreviewOptions::egui_defaults();
-        options.chrome = appearance.chrome.core();
+        options.chrome = appearance.chrome;
         options.attach_label_rect = label_rect.map(|r| projection.local_rect(r));
         let font = FontId::proportional(12.);
         if matches!(drop.intent, DropIntent::DetachBranch { .. }) {

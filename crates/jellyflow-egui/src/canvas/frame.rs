@@ -119,7 +119,6 @@ impl FlowCanvasState {
         let previous = self.last_rendered.map(|frame| frame.document);
         if previous.is_some_and(|last| last != document) {
             self.input.edit_owner = None;
-            self.edge_action = None;
             self.input.reset_document(&response);
         }
         self.sync_reduce_motion();
@@ -167,7 +166,8 @@ impl FlowCanvasState {
             interaction,
             drop_preview,
             crossings,
-            indicators: indicator_scratch,
+            indicator_items,
+            indicator_obstacles,
         } = &mut *buffers;
         hits.get_mut().clear();
         self.engine
@@ -384,7 +384,7 @@ impl FlowCanvasState {
         painter.extend(backdrop);
         jellyflow::paint::build_interaction_overlay_primitives(
             frame,
-            &self.appearance.chrome.core(),
+            &self.appearance.chrome,
             interaction,
         );
         paint::interaction(
@@ -403,9 +403,8 @@ impl FlowCanvasState {
             canvas_id,
             projection,
             engine: &mut self.engine,
-            edge_action: &mut self.edge_action,
+            chrome: self.appearance.chrome,
             label_min_hit_size: self.appearance.edge_label_min_hit_size,
-            bend_handle_radius: self.appearance.chrome.bend_handle_radius,
             overlay_margin_px: self.appearance.overlay_margin_px,
             widgets: &mut widgets,
         };
@@ -428,10 +427,10 @@ impl FlowCanvasState {
             projection,
             frame,
             projection.screen_rect(overlays.engine.safe_viewport_rect(frame.viewport_size)),
-            overlays.engine.occluders(),
             egui::TextStyle::Small.resolve(overlays.ui.style()),
             &mut hits.borrow_mut(),
-            indicator_scratch,
+            indicator_items,
+            indicator_obstacles,
         );
         if overlays
             .engine
@@ -456,7 +455,6 @@ impl FlowCanvasState {
         }
         painter.set(edge_slot, Shape::Vec(edge_shapes));
 
-        overlays.retain_edge_action(frame, input.hover_pos);
         let pick_hover = |engine: &CanvasEngine| {
             input.hover_pos.map(|pos| {
                 engine

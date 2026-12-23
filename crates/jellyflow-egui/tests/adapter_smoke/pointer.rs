@@ -273,7 +273,8 @@ fn double_click_defers_to_release_cancels_on_drag_and_minimap_hides_in_narrow_vi
             .with_grid(GridStyle::None)
             .with_minimap(MiniMapPlacement::BottomRight)
             .with_minimap_style(
-                jellyflow_egui::MiniMapStyle::default().with_min_viewport(vec2(560.0, 300.0)),
+                jellyflow_egui::MiniMapStyle::egui_defaults()
+                    .with_min_viewport(jellyflow::ViewSize::new(560.0, 300.0)),
             ),
     );
     let egui = egui::Context::default();

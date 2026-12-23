@@ -57,7 +57,8 @@ fn edge_lod_simplifies_fades_and_hides_markers_independently() {
                     .with_target_marker(EdgeMarkerKind::Circle)
                     .with_opacity(0.7)
                     .with_dash(5., 5.)
-                    .with_animated(24.)
+                    .with_animated(true)
+                    .with_speed(24.)
             };
             let mut callbacks =
                 FlowCanvasCallbacks::new(&mut node).with_edge_visual_style_resolver(&mut style);
@@ -226,8 +227,8 @@ fn minimap_overlay_projects_extra_bounds_between_the_scene_and_safe_lens() {
             .with_grid(GridStyle::None)
             .with_minimap(MiniMapPlacement::BottomRight)
             .with_minimap_style(
-                MiniMapStyle::default()
-                    .with_min_viewport(Vec2::ZERO)
+                MiniMapStyle::egui_defaults()
+                    .with_min_viewport(ViewSize::default())
                     .with_edge_width(2.5),
             ),
     );
