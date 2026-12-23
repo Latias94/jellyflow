@@ -8,8 +8,9 @@ use gpui_kit::{
     TestAppContext, VisualTestContext, Window, px, size,
 };
 use jellyflow::{
-    CanvasEvent, CanvasInput, CanvasPoint, CanvasProfile, EdgeRoute, GraphSource as _,
-    InputContext, ModifiersState, PointerButton, PointerSample, ViewPoint, ViewSize, WireDrop,
+    AlignAxis, CanvasEvent, CanvasInput, CanvasPoint, CanvasProfile, DistributeAxis, EdgeRoute,
+    EditPhase, GraphSource as _, InputContext, ModifiersState, PointerButton, PointerSample,
+    ViewPoint, ViewSize, WireDrop,
 };
 
 fn with_workspace(
@@ -52,7 +53,10 @@ fn dissolve_prunes_selection_drafts_search_and_preview(cx: &mut TestAppContext) 
         app.rename_input
             .update(cx, |input, cx| input.set_value("Draft", window, cx));
         app.toggle_search(window, cx);
-        assert!(app.rename_drafts.contains_key(&id));
+        assert_eq!(
+            app.rename.as_ref().map(|s| (s.target(), s.phase())),
+            Some((id, EditPhase::Suspended))
+        );
         app.search_input
             .update(cx, |input, cx| input.set_value("Color Ramp", window, cx));
         app.refresh_search(cx);
@@ -62,7 +66,7 @@ fn dissolve_prunes_selection_drafts_search_and_preview(cx: &mut TestAppContext) 
         assert!(!app.store.read(cx).graph().nodes.contains_key(&id));
         assert!(app.canvas.read(cx).selection().nodes.is_empty());
         assert_eq!(app.inspector_node(cx), None);
-        assert!(app.rename_drafts.is_empty());
+        assert!(app.rename.is_none());
         assert!(app.search.as_ref().unwrap().hits.is_empty());
         assert_ne!(app.cached_sphere, preview);
         assert!(!app.cached_wgsl.contains("irid_ramp("));
@@ -176,9 +180,9 @@ fn rename_draft_survives_shortcuts_search_and_reentry(cx: &mut TestAppContext) {
             window,
             cx,
         );
-        assert_eq!(app.rename_target, Some(node));
+        assert_eq!(app.active_rename_target(), Some(node));
         app.handle_workspace_key(&key("escape"), window, cx);
-        assert!(app.rename_target.is_none());
+        assert!(app.rename.is_none());
         app.begin_rename(node, window, cx);
         assert_ne!(app.rename_input.read(cx).value().as_ref(), "Pearl");
     });
@@ -201,7 +205,7 @@ fn composing_inputs_own_search_escape_and_enter(cx: &mut TestAppContext) {
                 app.handle_workspace_key(&key(shortcut), window, cx);
                 assert!(input.read(cx).is_composing());
                 assert_eq!(app.search.is_some(), search);
-                assert_eq!(app.rename_target.is_some(), !search);
+                assert_eq!(app.active_rename_target().is_some(), !search);
             }
             input.update(cx, |input, cx| input.unmark_text(window, cx));
         }
@@ -471,7 +475,12 @@ fn detached_editor_preserves_the_draft_without_blocking_canvas_shortcuts(cx: &mu
         app.focus_canvas(window, cx);
         app.handle_workspace_key(&key("ctrl-f"), window, cx);
         assert!(app.search.is_some());
-        assert_eq!(app.rename_drafts[&id], "Detached");
+        assert_eq!(
+            app.rename
+                .as_ref()
+                .map(|s| (s.target(), s.phase(), s.draft().as_str())),
+            Some((id, EditPhase::Suspended, "Detached"))
+        );
         app.begin_rename(id, window, cx);
         assert_eq!(app.rename_input.read(cx).value().as_ref(), "Detached");
     });
@@ -508,7 +517,7 @@ fn rename_blur_suspends_the_draft_with_the_same_node_selected(cx: &mut TestAppCo
     vcx.run_until_parked();
     window
         .update(&mut vcx, |app, window, cx| {
-            assert_eq!(app.rename_target, None);
+            assert_eq!(app.active_rename_target(), None);
             assert_eq!(app.canvas.read(cx).editing_node(), None);
             assert!(
                 app.canvas
@@ -521,4 +530,63 @@ fn rename_blur_suspends_the_draft_with_the_same_node_selected(cx: &mut TestAppCo
             assert_eq!(app.rename_input.read(cx).value().as_ref(), "Pearl");
         })
         .unwrap();
+}
+
+#[gpui_kit::test]
+fn core_align_distribute_and_stamped_shoal_layout_undo_cleanly(cx: &mut TestAppContext) {
+    with_workspace(cx, ShaderDemoState::Default, |app, window, cx| {
+        let positions = |store: &ShaderStore| -> std::collections::BTreeMap<_, _> {
+            store
+                .graph()
+                .nodes
+                .iter()
+                .map(|(&id, node)| (id, node.pos))
+                .collect()
+        };
+        let mut targets: Vec<_> = app
+            .store
+            .read(cx)
+            .graph()
+            .nodes
+            .values()
+            .filter(|n| {
+                !n.data.is_comment_group() && !matches!(n.data.kind, ShaderNodeKind::Reroute(_))
+            })
+            .map(|n| (n.pos.x as i32, n.id))
+            .collect();
+        targets.sort_unstable();
+        targets.dedup_by_key(|(x, _)| *x);
+        let targets: Vec<_> = targets.into_iter().take(3).map(|(_, id)| id).collect();
+        assert_eq!(targets.len(), 3);
+        let original = positions(app.store.read(cx));
+        app.canvas
+            .update(cx, |c, cx| c.select_nodes(targets.iter().copied(), cx));
+        app.run_alignment(AlignAxis::Left, window, cx);
+        let rect_left = |id, cx: &Context<ShaderGraphWorkspace>| {
+            app.canvas
+                .read(cx)
+                .engine()
+                .view()
+                .node_rect(app.store.read(cx), id)
+                .unwrap()
+                .left()
+        };
+        let left_x = rect_left(targets[0], cx);
+        for &id in &targets[1..] {
+            assert!((rect_left(id, cx) - left_x).abs() < 0.01);
+        }
+        assert!(app.canvas.update(cx, |c, cx| c.undo(window, cx)));
+        assert_eq!(positions(app.store.read(cx)), original);
+
+        app.run_distribute(DistributeAxis::Horizontal, window, cx);
+        assert!(app.canvas.update(cx, |c, cx| c.undo(window, cx)));
+        assert_eq!(positions(app.store.read(cx)), original);
+
+        app.run_shoal_dag_layout(window, cx);
+        assert_ne!(positions(app.store.read(cx)), original);
+        assert!(app.canvas.update(cx, |c, cx| c.undo(window, cx)));
+        assert_eq!(positions(app.store.read(cx)), original);
+        assert!(app.canvas.update(cx, |c, cx| c.redo(window, cx)));
+        assert_ne!(positions(app.store.read(cx)), original);
+    });
 }

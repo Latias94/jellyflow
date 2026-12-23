@@ -68,11 +68,6 @@ fn main() {
                     window.set_window_title("Jellyflow GPUI Canvas");
                     let appearance_kind = window.appearance();
                     let theme = CanvasTheme::for_window_appearance(appearance_kind);
-                    let minimap_style = if theme.background.l < 0.5 {
-                        CanvasTheme::floating_minimap_dark()
-                    } else {
-                        CanvasTheme::floating_minimap_light()
-                    };
                     let store = cx.new(|_| example_graph());
                     let renderer = node_renderer_mut(
                         move |store: &Entity<GraphStore<&'static str, (), ()>>, context, _, cx| {
@@ -126,8 +121,9 @@ fn main() {
                             )
                             .with_appearance(
                                 CanvasAppearance::default()
+                                    .with_comfortable_hit_targets()
                                     .with_theme(theme)
-                                    .with_minimap_style(minimap_style),
+                                    .with_minimap_style(theme.minimap_style()),
                             )
                     })
                 },

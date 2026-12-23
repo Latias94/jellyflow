@@ -249,16 +249,12 @@ impl StudyCanvasWorkspace {
             let (title, note) = self.edit.changes(&values);
             let result = self.store.update(cx, |store, cx| {
                 let layout = self.layout.borrow();
-                let style = layout
-                    .preset
-                    .theme
-                    .resolve_node_style_in_layout(
-                        store,
-                        &mut store.palette.borrow_mut(),
-                        node,
-                        Some(layout.mode.orientation()),
-                    )
-                    .0;
+                let style = node_style(
+                    store,
+                    &layout.preset.theme,
+                    node,
+                    Some(layout.mode.orientation()),
+                );
                 let result = edit_card(store, node, title, note, &layout, |n| {
                     self.card_measurer.measure(n, style)
                 });

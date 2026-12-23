@@ -1,7 +1,7 @@
 //! Opt-in deterministic 24 fps showcase GIF recorder for `egui-studio`.
 //!
 //! Skipped during normal `cargo test`; set `JELLYFLOW_RECORD_GIFS_DIR` to record
-//! four 1080×640 showcase GIFs (`mindmap-studio.gif`, `shader-graph.gif`,
+//! four 1140×640 showcase GIFs (`mindmap-studio.gif`, `shader-graph.gif`,
 //! `research-studio.gif`, `stress-5k.gif`) plus 5 inspection keyframes per GIF.
 
 use std::collections::HashMap;
@@ -861,7 +861,7 @@ fn record_research_gif(out_dir: &Path, temp_dir: &Path) {
     let outline_row = rec.find_text_contains("Hippocampal", right_panel);
     rec.glide_to(outline_row, 10, |ctx, ui, r| render(&mut scene, ctx, ui, r));
     rec.hold(18, |ctx, ui, r| render(&mut scene, ctx, ui, r));
-    // Leave Outline back to canvas center -> smooth PeekReveal return!
+    // Leave Outline back to canvas center -> smooth peek reveal return!
     rec.glide_to(pos2(W as f32 * 0.4, H as f32 * 0.5), 10, |ctx, ui, r| {
         render(&mut scene, ctx, ui, r)
     });

@@ -6,7 +6,10 @@ use gpui_kit::{
     Context, Entity, Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px,
 };
-use jellyflow::{EmphasisMode, LogicalKey, NodeId, ViewportTransition};
+use jellyflow::{
+    EditPhase, EditReconcile, EditSession, EmphasisMode, GraphSource as _, LogicalKey, NodeId,
+    ViewportTransition,
+};
 use jellyflow_gpui_kit::key_sample_from_keystroke;
 
 pub(super) enum RenameExit {
@@ -16,6 +19,13 @@ pub(super) enum RenameExit {
 }
 
 impl ShaderGraphWorkspace {
+    pub(super) fn active_rename_target(&self) -> Option<NodeId> {
+        self.rename
+            .as_ref()
+            .filter(|session| session.phase() == EditPhase::Active)
+            .map(EditSession::target)
+    }
+
     pub(super) fn handle_workspace_key(
         &mut self,
         event: &KeyDownEvent,
@@ -23,7 +33,7 @@ impl ShaderGraphWorkspace {
         cx: &mut Context<Self>,
     ) {
         // A canvas pointer press can unmount the editor without changing selection.
-        if self.rename_target.is_some() && self.canvas.read(cx).editing_node().is_none() {
+        if self.active_rename_target().is_some() && self.canvas.read(cx).editing_node().is_none() {
             self.finish_rename(RenameExit::Suspend, window, cx);
         }
         let rename = self.rename_input.read(cx);
@@ -34,7 +44,7 @@ impl ShaderGraphWorkspace {
         {
             return;
         }
-        let editing = self.rename_target.is_some()
+        let editing = self.active_rename_target().is_some()
             || self.canvas.read(cx).editing_node().is_some()
             || rename.focus_handle(cx).is_focused(window);
         let Some(sample) = key_sample_from_keystroke(&event.keystroke) else {
@@ -145,21 +155,20 @@ impl ShaderGraphWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.rename_target == Some(node) && self.canvas.read(cx).editing_node() == Some(node) {
+        if self.active_rename_target() == Some(node)
+            && self.canvas.read(cx).editing_node() == Some(node)
+        {
             self.rename_input
                 .update(cx, |input, cx| input.focus(window, cx));
             return;
         }
         self.finish_rename(RenameExit::Suspend, window, cx);
-        let Some(title) = self
-            .store
-            .read(cx)
-            .graph()
-            .nodes
-            .get(&node)
-            .map(|n| n.data.title.clone())
-        else {
-            return;
+        let (document, title) = {
+            let store = self.store.read(cx);
+            let Some(title) = store.graph().nodes.get(&node).map(|n| n.data.title.clone()) else {
+                return;
+            };
+            (store.document_key(), title)
         };
         self.canvas.update(cx, |canvas, cx| {
             if canvas.viewport().zoom < 0.50 {
@@ -170,8 +179,25 @@ impl ShaderGraphWorkspace {
             canvas.begin_edit(node, cx);
         });
         if self.canvas.read(cx).editing_node() == Some(node) {
-            self.rename_target = Some(node);
-            let draft = self.rename_drafts.remove(&node).unwrap_or(title);
+            let draft = match &mut self.rename {
+                Some(session) if session.target() == node => {
+                    if matches!(
+                        session.reconcile(document, Some(&title)),
+                        EditReconcile::Missing | EditReconcile::WrongDocument
+                    ) {
+                        *session = EditSession::new_active(document, node, title);
+                    } else {
+                        session.promote_active();
+                    }
+                    session.draft().clone()
+                }
+                slot => {
+                    let session = EditSession::new_active(document, node, title);
+                    let draft = session.draft().clone();
+                    *slot = Some(session);
+                    draft
+                }
+            };
             self.rename_input.update(cx, |input, cx| {
                 input.set_value(draft, window, cx);
                 input.select_all(window, cx);
@@ -187,40 +213,65 @@ impl ShaderGraphWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(node) = self.rename_target else {
+        let Some(node) = self.active_rename_target() else {
             return;
         };
-        let value = self.rename_input.read(cx).value();
-        if matches!(exit, RenameExit::Suspend)
-            && self
-                .store
-                .read(cx)
-                .graph()
-                .nodes
-                .get(&node)
-                .is_some_and(|n| n.data.title != value.as_ref())
-        {
-            self.rename_drafts.insert(node, value.to_string());
-        }
-        if matches!(exit, RenameExit::Commit) {
-            let updated = self.store.update(cx, |store, cx| {
-                let result = rename_shader_node(store, node, value.as_ref());
-                if matches!(result, Ok(true)) {
-                    cx.notify();
+        let value = self.rename_input.read(cx).value().to_string();
+        match exit {
+            RenameExit::Suspend => {
+                if let Some(session) = &mut self.rename {
+                    *session.draft_mut() = value;
+                    let store = self.store.read(cx);
+                    let live = store.graph().nodes.get(&node).map(|n| &n.data.title);
+                    match session.reconcile(store.document_key(), live) {
+                        EditReconcile::Dirty | EditReconcile::Conflicted => session.suspend(),
+                        _ => self.rename = None,
+                    }
                 }
-                result
-            });
-            match updated {
-                Ok(true) => self.reconcile_document(cx),
-                Err(error) => {
-                    self.status_banner = format!("Cannot rename node: {error}");
-                    cx.notify();
+            }
+            RenameExit::Commit => {
+                let Some(mut session) = self.rename.take() else {
                     return;
+                };
+                *session.draft_mut() = value;
+                let (document, live) = {
+                    let store = self.store.read(cx);
+                    (
+                        store.document_key(),
+                        store.graph().nodes.get(&node).map(|n| n.data.title.clone()),
+                    )
+                };
+                match session.reconcile(document, live.as_ref()) {
+                    EditReconcile::Dirty => {
+                        let draft = session.draft().to_owned();
+                        let updated = self.store.update(cx, |store, cx| {
+                            let result = rename_shader_node(store, node, &draft);
+                            if matches!(result, Ok(true)) {
+                                cx.notify();
+                            }
+                            result
+                        });
+                        match updated {
+                            Ok(true) => self.reconcile_document(cx),
+                            Err(error) => {
+                                self.rename = Some(session);
+                                self.status_banner = format!("Cannot rename node: {error}");
+                                cx.notify();
+                                return;
+                            }
+                            Ok(false) => {}
+                        }
+                    }
+                    EditReconcile::Clean => {}
+                    _ => {
+                        self.status_banner = "Node changed during rename. Rename canceled.".into();
+                    }
                 }
-                Ok(false) => {}
+            }
+            RenameExit::Cancel => {
+                self.rename = None;
             }
         }
-        self.rename_target = None;
         let restore_focus = !matches!(exit, RenameExit::Suspend)
             || self
                 .rename_input

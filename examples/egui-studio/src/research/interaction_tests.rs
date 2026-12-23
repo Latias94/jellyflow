@@ -331,11 +331,11 @@ fn timeline_scrubs_with_drag_and_keys_then_rests() {
     assert!(right.pan.x < left.pan.x);
     for _ in 0..30 {
         f.step(vec![]);
-        if !f.diagram().canvas.engine.needs_tick() {
+        if !f.diagram().canvas.engine.wake_demand().needs_tick() {
             break;
         }
     }
-    assert!(!f.diagram().canvas.engine.needs_tick());
+    assert!(!f.diagram().canvas.engine.wake_demand().needs_tick());
     assert_eq!(f.diagram().canvas.engine.viewport(), right);
     assert!(
         f.step(vec![]).viewport_output[&egui::ViewportId::ROOT]
@@ -505,7 +505,7 @@ fn edited_report_expands_and_reflows_the_next_branch() {
     assert_eq!(expanded.size.width, old.size.width);
     assert!(expanded.size.height > old.size.height + 60.);
     assert!(rect(d, next).top() - expanded.bottom() >= first_gap - 2.);
-    assert!(d.fit.is_none() && !d.canvas.engine.needs_tick());
+    assert!(d.fit.is_none() && !d.canvas.engine.wake_demand().needs_tick());
     assert!(!f.ctx.has_requested_repaint());
     assert!(d.store.graph().nodes[&report].data.detail.contains(&extra));
     f.step(vec![shortcut(Key::Z, Modifiers::COMMAND)]);
@@ -532,7 +532,7 @@ fn edited_report_expands_and_reflows_the_next_branch() {
     assert!(d.store.graph().nodes[&report].data.detail.contains(&extra));
     assert!((rect(d, report).size.height - expanded.size.height).abs() < 2.);
     assert!(rect(d, next).top() - rect(d, report).bottom() >= first_gap - 2.);
-    assert!(!d.canvas.engine.needs_tick() && !f.ctx.has_requested_repaint());
+    assert!(!d.canvas.engine.wake_demand().needs_tick() && !f.ctx.has_requested_repaint());
 
     let d = &mut f.scene.diagrams[ExtractionTree as usize];
     d.canvas.select_node(&d.store, Some(next));

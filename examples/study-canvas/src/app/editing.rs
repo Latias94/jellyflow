@@ -1,8 +1,7 @@
 use gpui_kit::{Focusable as _, Keystroke};
 use jellyflow_gpui_kit::key_sample_from_keystroke;
 use jellyflow_mindmap::{
-    FocusScope, MindmapKeyIntent as Intent, apply_mindmap_command, navigate_branch,
-    resolve_mindmap_key,
+    FocusScope, MindmapKeyIntent as Intent, navigate_branch, resolve_mindmap_key,
 };
 
 use super::*;
@@ -109,11 +108,32 @@ impl StudyCanvasWorkspace {
                 self.cancel_peek(cx);
             }
             let canvas = self.canvas.read(cx);
-            let scope = if self.outline_focus.is_focused(window) {
-                FocusScope::OutlineRow
-            } else if canvas.focus_handle(cx).is_focused(window)
-                && self.canvas_mode == CanvasMode::Mindmap
+            let canvas_focused = canvas.focus_handle(cx).is_focused(window);
+            let outline_focused = self.outline_focus.is_focused(window);
+            // Intercept bare `F` before the canvas default binding so keyboard fold uses the
+            // same single-step atomic compaction helper as badge, toolbar, and outline controls.
+            if key.key == "f"
+                && mods == Default::default()
+                && (outline_focused
+                    || (canvas_focused && canvas.profile().bindings.branch_shortcuts))
             {
+                let selection = canvas.selection();
+                let target = if outline_focused {
+                    outline_target(self.active_node, &selection)
+                } else {
+                    selection.nodes.first().copied()
+                };
+                if let Some(node) = target {
+                    self.toggle_fold(node, true, window, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+            }
+            let scope = if outline_focused {
+                FocusScope::OutlineRow
+            } else if canvas_focused && self.canvas_mode == CanvasMode::Mindmap {
                 FocusScope::CanvasNode
             } else {
                 return;
@@ -192,13 +212,18 @@ impl StudyCanvasWorkspace {
                 }
                 Intent::Edit => self.begin_title_edit(node, window, cx),
                 Intent::Outdent => {
-                    self.run_command(MindmapCommand::Outdent { nodes }, None, cx);
+                    self.run_command(MindmapCommand::Outdent { nodes }, None, window, cx);
                 }
                 Intent::Indent => {
-                    self.run_command(MindmapCommand::Indent { nodes }, None, cx);
+                    self.run_command(MindmapCommand::Indent { nodes }, None, window, cx);
                 }
                 Intent::MoveSibling(direction) => {
-                    self.run_command(MindmapCommand::MoveSibling { node, direction }, None, cx);
+                    self.run_command(
+                        MindmapCommand::MoveSibling { node, direction },
+                        None,
+                        window,
+                        cx,
+                    );
                 }
                 Intent::Delete if scope == FocusScope::OutlineRow => {
                     self.canvas
@@ -234,7 +259,7 @@ impl StudyCanvasWorkspace {
                 side: None,
             },
         };
-        if self.run_command(command, Some(node), cx) {
+        if self.run_command(command, Some(node), window, cx) {
             self.canvas.update(cx, |canvas, cx| {
                 if position.is_some() && canvas.engine().view().focus_root() == Some(anchor) {
                     canvas.set_focus_root(None, false, window, cx);
@@ -290,15 +315,13 @@ impl StudyCanvasWorkspace {
             )
         });
         if let Some(command) = command {
-            if !self.run_command(command, Some(node), cx) {
+            if !self.run_command(command, Some(node), window, cx) {
                 return;
             }
-            if let Some(parent) = self.store.read(cx).graph().nodes[&id].hierarchy_parent() {
-                self.canvas.update(cx, |canvas, cx| {
-                    if canvas.engine().view().is_collapsed(parent) {
-                        canvas.toggle_view_collapsed(parent, window, cx);
-                    }
-                });
+            if let Some(parent) = self.store.read(cx).graph().nodes[&id].hierarchy_parent()
+                && self.canvas.read(cx).engine().view().is_collapsed(parent)
+            {
+                self.toggle_fold(parent, true, window, cx);
             }
             if let Some(cursor) = &mut collector {
                 cursor.after_sibling = Some(id);
@@ -339,43 +362,65 @@ impl StudyCanvasWorkspace {
     pub(super) fn run_command(
         &mut self,
         command: MindmapCommand,
-        mut node: Option<Node<StudyCard>>,
+        node: Option<Node<StudyCard>>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let policy = self.layout.borrow().mode.policy();
-        let canvas = self.canvas.read(cx);
         let geometry = self.layout.borrow().geometry();
-        let before = canvas.capture_layout_snapshot(cx);
-        let result = self.store.update(cx, |store, cx| {
-            let result = apply_mindmap_command(
-                store.document_mut(),
+        let mut plan = {
+            let store = self.store.read(cx);
+            match plan_mindmap_command(
+                store,
                 &policy,
                 &geometry,
                 &mut LayoutScratch::default(),
                 &command,
-                |_| {
-                    node.take()
-                        .unwrap_or_else(|| super::chrome::new_topic(CanvasPoint::default()))
-                },
-            );
-            if matches!(result, Ok(ApplyOutcome::Applied(_))) {
-                cx.notify();
-            }
-            result
-        });
-        match result {
-            Ok(ApplyOutcome::Applied(_)) => {
-                self.canvas.update(cx, |canvas, cx| {
-                    canvas.sync_now(cx);
+            ) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    self.status_banner = format!("Could not edit branch. {error}");
                     cx.notify();
+                    return false;
+                }
+            }
+        };
+        // Inline editing is opened explicitly through `CardEditor::begin_title_edit` when desired.
+        plan.edit_target = None;
+        let report = self.canvas.update(cx, |canvas, canvas_cx| {
+            canvas.sync_now(canvas_cx);
+            let store_entity = canvas.source().clone();
+            let report = store_entity.update(canvas_cx, |store, store_cx| {
+                if let Some(node) = node {
+                    store.stage_mindmap_node(node);
+                }
+                let mut engine = canvas.engine_mut();
+                let report = apply_mindmap_plan_to_engine(&mut engine, store, &plan, true);
+                store.clear_staged_mindmap_nodes();
+                if matches!(report.apply_outcome, ApplyOutcome::Applied(_)) {
+                    store_cx.notify();
+                }
+                report
+            });
+            canvas.with_engine_mut_and_tick(window, canvas_cx, |_, _| ());
+            report
+        });
+        match report.apply_outcome {
+            ApplyOutcome::Applied(_) => {
+                self.active_node = report.next_selection.or_else(|| {
+                    self.canvas
+                        .read(cx)
+                        .selection()
+                        .nodes
+                        .iter()
+                        .next()
+                        .copied()
                 });
-                self.animate_canvas_from_snapshot(&before, cx);
                 return true;
             }
-            Ok(ApplyOutcome::Rejected(error)) => {
-                self.status_banner = format!("Could not edit branch. {error}")
+            ApplyOutcome::Rejected(error) => {
+                self.status_banner = format!("Could not edit branch. {error}");
             }
-            Err(error) => self.status_banner = format!("Could not edit branch. {error}"),
             _ => return false,
         }
         cx.notify();

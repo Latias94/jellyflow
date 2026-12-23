@@ -693,7 +693,16 @@ fn supporting_lane_precedes_risks_with_distinct_relation_slots() {
 }
 #[test]
 fn six_synthesis_cells_form_two_vertical_dot_chains() {
-    let g = matrix::build().graph;
+    let scene = matrix::build();
+    let g = scene.graph;
+    let matrix = scene
+        .matrix
+        .expect("matrix workspace must expose MatrixGeometry");
+    assert_eq!(matrix.rows.len(), 3);
+    assert_eq!(matrix.cols.len(), 2);
+    assert_eq!(matrix.row_dividers.len(), 2);
+    assert_eq!(matrix.col_dividers.len(), 1);
+    assert!(matrix.cols.iter().all(|col| col.header_rect.is_some()));
     let mut sockets = Vec::new();
     for edge in g.edges.values() {
         for endpoint in [
@@ -719,6 +728,12 @@ fn six_synthesis_cells_form_two_vertical_dot_chains() {
         .collect();
     cells.sort_by_key(|n| (n.pos.x as i32, n.pos.y as i32));
     assert_eq!(cells.len(), 6);
+    for (col_idx, column) in cells.as_chunks::<3>().0.iter().enumerate() {
+        for (row_idx, cell) in column.iter().enumerate() {
+            let center = bounds(cell).center().unwrap();
+            assert_eq!(matrix.cell_at_point(center), Some((row_idx, col_idx)));
+        }
+    }
     for i in 0..3 {
         assert_eq!(cells[i].pos.y, cells[i + 3].pos.y);
         assert!(cells[i].pos.x < cells[i + 3].pos.x);
@@ -732,6 +747,31 @@ fn six_synthesis_cells_form_two_vertical_dot_chains() {
                 && e.target_marker == EdgeMarkerKind::Circle));
         }
     }
+}
+
+#[test]
+fn argument_stage_chevrons_register_extra_content_bounds_and_fit_cleanly() {
+    let scene = argument::build(measure);
+    let g = scene.graph;
+    let extra = scene
+        .extra_bounds
+        .expect("argument workspace must provide live extra_bounds")(&g)
+    .expect("argument stage chevrons must have finite bounds");
+    let mut engine = CanvasEngine::new(ArgumentFlow.profile());
+    engine.sync(&g);
+    let plain_bounds = engine.view().content_bounds(&g, false).unwrap();
+    assert!(extra.top() < plain_bounds.top());
+    assert!(engine.set_extra_content_bounds(Some(extra)));
+    let expanded = engine.view().content_bounds(&g, false).unwrap();
+    assert!(expanded.contains_rect(extra));
+    assert!(expanded.contains_rect(plain_bounds));
+    assert!(engine.fit_view(&g, SCREEN, 16., None));
+    let safe = engine
+        .safe_viewport_rect(SCREEN)
+        .to_canvas_rect(engine.viewport())
+        .unwrap();
+    assert!(safe.contains_rect(extra));
+    assert!(engine.viewport().zoom > ArgumentFlow.profile().scene.compact_zoom.unwrap() + 0.04);
 }
 #[test]
 fn scrubber_steps_pan_to_era_and_stop_ticking() {

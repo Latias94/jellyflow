@@ -108,7 +108,7 @@ impl StudyCanvasWorkspace {
                 };
                 match command {
                     Some(command) => {
-                        if self.run_command(command, Some(card), cx) {
+                        if self.run_command(command, Some(card), window, cx) {
                             self.status_banner = if wrap {
                                 "Wrapped selection. Double-click the parent to rename."
                             } else {
@@ -137,7 +137,7 @@ impl StudyCanvasWorkspace {
                 let preset = self.layout.borrow().preset.clone();
                 match self.store.read(cx).connector_command(nodes, &preset.theme) {
                     Ok(command) => {
-                        if self.run_command(command, None, cx) {
+                        if self.run_command(command, None, window, cx) {
                             let route = self.store.read(cx).graph().nodes[&nodes[0]]
                                 .branch_connector
                                 .and_then(|style| style.route);
@@ -168,11 +168,9 @@ impl StudyCanvasWorkspace {
                         engine.view().has_branch_children(node) || engine.view().is_collapsed(node)
                     })
                     .collect();
-                self.canvas.update(cx, |canvas, cx| {
-                    for branch in branches {
-                        canvas.toggle_view_collapsed(branch, window, cx);
-                    }
-                });
+                for branch in branches {
+                    self.toggle_fold(branch, true, window, cx);
+                }
             }
             StudyAction::Focus => self.focus_branch(node, window, cx),
             StudyAction::Mute(mute) => self.set_flags(nodes, mute, true, cx),
@@ -191,6 +189,7 @@ impl StudyCanvasWorkspace {
                 self.run_command(
                     MindmapCommand::DetachToRoot { nodes: vec![child] },
                     None,
+                    window,
                     cx,
                 );
             }

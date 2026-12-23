@@ -4,8 +4,7 @@ use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, hsla, prelude::FluentBuilder as _, px,
 };
-use jellyflow::{ToolMode, ViewportTransition};
-use jellyflow_layout::{DistributeAxis, NodeAlignment};
+use jellyflow::{AlignAxis, DistributeAxis, ToolMode, ViewportTransition};
 
 impl ShaderGraphWorkspace {
     pub(super) fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -147,12 +146,12 @@ impl ShaderGraphWorkspace {
                     ))
                     .child(btn("align-left", "Align L", false).on_click(cx.listener(
                         |this, _, window, cx| {
-                            this.run_alignment(NodeAlignment::Left, window, cx);
+                            this.run_alignment(AlignAxis::Left, window, cx);
                         },
                     )))
                     .child(btn("align-top", "Align T", false).on_click(cx.listener(
                         |this, _, window, cx| {
-                            this.run_alignment(NodeAlignment::Top, window, cx);
+                            this.run_alignment(AlignAxis::Top, window, cx);
                         },
                     )))
                     .child(btn("dist-h", "Dist H", false).on_click(cx.listener(

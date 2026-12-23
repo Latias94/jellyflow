@@ -286,7 +286,7 @@ fn animated_fold_requests_repaint_and_shoal_clears_tree_overrides() {
         .unwrap()
         .id;
     studio.scene.toggle_fold(branch);
-    assert!(studio.scene.canvas.engine.needs_tick());
+    assert!(studio.scene.canvas.engine.wake_demand().needs_tick());
     studio.step(vec![]);
     assert!(studio.ctx.has_requested_repaint());
     studio.scene.apply_layout(StudyLayoutMode::Shoal);

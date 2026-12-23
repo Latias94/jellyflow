@@ -10,8 +10,8 @@ use jellyflow::{
     Edge, EdgeAnchor, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute, EditPhase, EditReconcile,
     EditSession, EmphasisMode, ExternalDragPayload, Graph, GraphChange, GraphPolicy, GraphSource,
     GraphStore, HandlePosition, HitTarget, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing, Port,
-    PortCapacity, PortDirection, PortId, RevealOptions, RevealZoomPolicy, ToolMode, ViewSize,
-    ViewportTransition,
+    PortDirection, PortId, RevealOptions, RevealZoomPolicy, SpliceAnchorPolicy, ToolMode, ViewSize,
+    ViewportTransition, commit_resolved_splice_drop,
 };
 use jellyflow_egui::{
     CanvasTheme, EdgeHoverActionContext, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks,
@@ -20,7 +20,8 @@ use jellyflow_egui::{
 };
 use jellyflow_layout::{
     ContainerFitGeometry, ContainerFitOptions, LayoutAlgorithm, LayoutApplyOptions, LayoutGeometry,
-    LayoutRequest, LayoutSpacing, ShoalOptions, fit_containers, layout,
+    LayoutRequest, LayoutScratch, LayoutSpacing, ShoalOptions, apply_stamped_layout_to_engine,
+    fit_containers, layout_stamped_with_scratch,
 };
 
 mod eval;
@@ -60,37 +61,14 @@ fn validate_shader_connection(
     Ok(())
 }
 
-fn resolve_shader_splice(
-    store: &ShaderStore,
-    edge: EdgeId,
-    node: NodeId,
-) -> Option<(EdgeAnchor, EdgeAnchor)> {
-    let graph = store.graph();
-    let edge = graph.edges.get(&edge)?;
-    let source = graph.ports.get(&edge.source_anchor.port_id()?)?.data.ty;
-    let target = graph.ports.get(&edge.target_anchor.port_id()?)?.data.ty;
-    let choose = |direction, compatible: &dyn Fn(PortType) -> bool| {
-        graph
-            .ports
-            .values()
-            .filter(|port| {
-                port.node == node && port.direction == direction && compatible(port.data.ty)
-            })
-            .filter_map(|port| {
-                let occupied = store.is_port_connected(port.id);
-                (!occupied || port.capacity == PortCapacity::Multi).then_some((
-                    occupied,
-                    port.data.slot,
-                    port.id,
-                ))
-            })
-            .min()
-            .map(|(_, _, id)| EdgeAnchor::Port(id))
+fn shader_ports_compatible(store: &ShaderStore, output: PortId, input: PortId) -> bool {
+    let ports = &store.graph().ports;
+    let (Some(src), Some(dst)) = (ports.get(&output), ports.get(&input)) else {
+        return false;
     };
-    Some((
-        choose(PortDirection::In, &|ty| PortType::can_connect(source, ty))?,
-        choose(PortDirection::Out, &|ty| PortType::can_connect(ty, target))?,
-    ))
+    src.direction == PortDirection::Out
+        && dst.direction == PortDirection::In
+        && PortType::can_connect(src.data.ty, dst.data.ty)
 }
 
 pub struct ShaderScene {
@@ -108,6 +86,7 @@ pub struct ShaderScene {
     sphere_texture: Option<TextureHandle>,
     rename: Option<EditSession<String>>,
     context_menu: Option<crate::CanvasMenu>,
+    layout_scratch: LayoutScratch,
     settle_pass: u8,
     spawn_counter: u32,
 }
@@ -146,6 +125,7 @@ impl ShaderScene {
             sphere_texture: None,
             rename: None,
             context_menu: None,
+            layout_scratch: LayoutScratch::default(),
             settle_pass: 0,
             spawn_counter: 0,
         }
@@ -203,7 +183,7 @@ impl ShaderScene {
     }
 
     pub(crate) fn run_shoal_layout(&mut self, animate: bool) -> bool {
-        let before = self.canvas.capture_layout_rect_snapshot(&self.store);
+        self.canvas.engine.sync(&self.store);
         let geometry = LayoutGeometry::from_view(&self.store, self.canvas.engine.view());
         let mut shoal = ShoalOptions::default();
         shoal.spacing = LayoutSpacing {
@@ -211,16 +191,23 @@ impl ShaderScene {
             ranksep: 56.0,
             edgesep: 18.0,
         };
-        let request = LayoutRequest::new(LayoutAlgorithm::Shoal(shoal)).with_geometry(geometry);
-        let Ok(result) = layout(&self.store, &request) else {
+        let request = LayoutRequest::new(LayoutAlgorithm::Shoal(shoal))
+            .with_geometry(geometry)
+            .with_edge_routes(false);
+        let Ok(stamped) = layout_stamped_with_scratch(
+            &self.store,
+            &request,
+            Some(&self.canvas.engine),
+            &mut self.layout_scratch,
+        ) else {
             return false;
         };
-        let changes = result.into_changes(
-            &self.store,
-            &LayoutApplyOptions::fitted(&request.geometry, ContainerFitOptions::default())
-                .with_position_epsilon(LAYOUT_EPSILON),
-        );
-        let has_meaningful_delta = changes.iter().any(|chg| match chg {
+        let options = LayoutApplyOptions::fitted(&request.geometry, ContainerFitOptions::default())
+            .with_position_epsilon(LAYOUT_EPSILON);
+        let Ok(prepared) = stamped.prepare_apply(&self.canvas.engine, &self.store, &options) else {
+            return false;
+        };
+        let has_meaningful_delta = prepared.batch().changes.iter().any(|chg| match chg {
             GraphChange::ResizeNode { node, sizing } => self
                 .store
                 .graph()
@@ -238,13 +225,20 @@ impl ShaderScene {
             return false;
         }
 
-        let applied = matches!(
-            self.canvas.engine.command(&mut self.store, changes),
-            ApplyOutcome::Applied(_)
-        );
+        let _ = self
+            .canvas
+            .engine
+            .set_reduce_motion_with_effects(self.canvas.reduce_motion);
+        let Ok(report) = apply_stamped_layout_to_engine(
+            &mut self.canvas.engine,
+            &mut self.store,
+            prepared,
+            animate,
+        ) else {
+            return false;
+        };
+        let applied = matches!(report.apply_outcome, ApplyOutcome::Applied(_));
         if applied && animate {
-            self.canvas
-                .animate_layout_from_rect_snapshot(&before, &self.store);
             let _ = self
                 .canvas
                 .fit_view(&self.store, 44.0, Some(ViewportTransition::millis(220)));
@@ -360,8 +354,7 @@ impl ShaderScene {
 
     fn handle_drop(store: &mut ShaderStore, request: DropRequest) -> DropCommitOutcome {
         let intent = request.preview.intent;
-        let mut batch = request.default_batch;
-        let result = if let Some(payload) = request.external_payload_id {
+        if let Some(payload) = request.external_payload_id {
             let (kind, title) = match payload.as_str() {
                 "inv" => (ShaderKind::Invert, "One Minus"),
                 "mul" => (ShaderKind::Multiply, "Multiply"),
@@ -380,7 +373,7 @@ impl ShaderScene {
             };
             let pos = at - CanvasPoint::new(75.0, 36.0);
             let (node, ports) = Self::make_math_node(kind, title, pos, container);
-            store.try_transaction_receipt::<CommitError>(|tx| {
+            let result = store.try_transaction_receipt::<CommitError>(|tx| {
                 if let DropIntent::SpliceEdge { edge, .. } = intent {
                     let [input, output] = ports.each_ref().map(|port| EdgeAnchor::Port(port.id));
                     tx.insert_node_onto_edge(edge, node, ports, input, output)?;
@@ -388,36 +381,28 @@ impl ShaderScene {
                     tx.add_node_with_ports(node, ports)?;
                 }
                 Ok(())
-            })
-        } else {
-            let DropIntent::SpliceEdge { edge, .. } = intent else {
-                return DropCommitOutcome::Unhandled;
-            };
-            let [node] = request.drag_roots.as_slice() else {
-                return DropCommitOutcome::Unhandled;
-            };
-            let Some((in_anchor, out_anchor)) = resolve_shader_splice(store, edge, *node) else {
-                return DropCommitOutcome::Rejected(CommitError::Validation(
-                    "No compatible ports available for this splice.".into(),
-                ));
-            };
-            batch.changes.push(GraphChange::SpliceNodeOntoEdge {
-                edge,
-                node: *node,
-                in_anchor,
-                out_anchor,
-                allow_replace_existing: false,
             });
-            Ok(store.apply_change_batch(&batch))
-        };
-        match result {
-            Ok(ApplyOutcome::Applied(receipt)) => DropCommitOutcome::Committed {
-                receipt,
-                semantic_completed: true,
-            },
-            Err(error) | Ok(ApplyOutcome::Rejected(error)) => DropCommitOutcome::Rejected(error),
-            _ => DropCommitOutcome::Noop,
+            return match result {
+                Ok(ApplyOutcome::Applied(receipt)) => DropCommitOutcome::Committed {
+                    receipt,
+                    semantic_completed: true,
+                },
+                Err(error) | Ok(ApplyOutcome::Rejected(error)) => {
+                    DropCommitOutcome::Rejected(error)
+                }
+                _ => DropCommitOutcome::Noop,
+            };
         }
+
+        if request.drag_roots.len() != 1 {
+            return DropCommitOutcome::Unhandled;
+        }
+        commit_resolved_splice_drop(
+            store,
+            request,
+            SpliceAnchorPolicy::AutoCompatible,
+            shader_ports_compatible,
+        )
     }
 
     fn insert_reroute_on_edge(&mut self, edge_id: EdgeId) {

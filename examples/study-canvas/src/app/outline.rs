@@ -191,14 +191,23 @@ impl StudyCanvasWorkspace {
                                 let node = store.graph().nodes.get(&node_id)?;
                                 let is_cluster = node.is_container;
                                 let card_title = node.data.title.clone();
-                                let theme = &self.layout.borrow().preset.theme;
+                                let layout = self.layout.borrow();
+                                let theme = &layout.preset.theme;
                                 let accent = if is_cluster
                                     || theme.skeleton.branch.color_mode
                                         == jellyflow_mindmap::BranchColorMode::ByDepth
                                 {
                                     node.data.accent.stripe(dark)
                                 } else {
-                                    color(node_style(store, theme, node_id).accent)
+                                    color(
+                                        node_style(
+                                            store,
+                                            theme,
+                                            node_id,
+                                            Some(layout.mode.orientation()),
+                                        )
+                                        .accent,
+                                    )
                                 };
                                 let is_selected = selected_nodes.contains(&node_id);
                                 let revealed = !is_selected && self.revealed.get() == Some(node_id);
@@ -249,11 +258,9 @@ impl StudyCanvasWorkspace {
                                                         move |this, _, window, cx| {
                                                             cx.stop_propagation();
                                                             this.cancel_peek(cx);
-                                                            this.canvas.update(cx, |c, cx| {
-                                                                c.toggle_view_collapsed(
-                                                                    node_id, window, cx,
-                                                                );
-                                                            });
+                                                            this.toggle_fold(
+                                                                node_id, true, window, cx,
+                                                            );
                                                             cx.notify();
                                                         },
                                                     ))

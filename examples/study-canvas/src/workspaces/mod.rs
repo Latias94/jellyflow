@@ -116,7 +116,7 @@ impl WorkspaceKind {
         p.scene.keep_selected_full_lod = true;
         p = p.with_motion_preset(jellyflow::MotionPreset::Snappy);
         let (top, bottom) = match self {
-            ArgumentFlow => (56., 78.),
+            ArgumentFlow => (12., 78.),
             GenealogyTimeline => (54., 68.),
             KnowledgeGraph => (14., 54.),
             _ => (0., 0.),
@@ -232,6 +232,8 @@ struct Scene {
     filters: Vec<(&'static str, Vec<NodeId>)>,
     legend: &'static str,
     timeline: Option<timeline::Axis>,
+    matrix: Option<jellyflow_layout::MatrixGeometry>,
+    extra_bounds: Option<fn(&Document) -> Option<CanvasRect>>,
     paint: fn(&Document, &mut Painter<'_>),
 }
 impl Scene {
@@ -242,6 +244,8 @@ impl Scene {
             legend,
             filters: vec![],
             timeline: None,
+            matrix: None,
+            extra_bounds: None,
             paint: |_, _| {},
         }
     }
@@ -485,6 +489,7 @@ pub(crate) struct Research {
     editor: Option<tree::Editor>,
     report: Option<NodeId>,
     timeline: Option<timeline::Axis>,
+    extra_bounds: Option<fn(&Document) -> Option<CanvasRect>>,
     last_viewport_size: ViewSize,
     sizes: std::collections::BTreeMap<NodeId, CanvasSize>,
 }
@@ -497,7 +502,12 @@ impl Research {
             legend,
             paint,
             timeline,
+            matrix,
+            extra_bounds,
         } = kind.build(|text| label_size(window, text));
+        let initial_extra_bounds = extra_bounds
+            .and_then(|compute| compute(&graph))
+            .or_else(|| matrix.as_ref().map(|m| m.bounds));
         let report = graph
             .nodes
             .values()
@@ -512,10 +522,10 @@ impl Research {
             store
         });
         let guides = timeline.clone();
+        let matrix_grid = matrix.clone();
         let labels = cx.weak_entity();
         let canvas = cx.new(|cx| {
-            let mut appearance =
-                CanvasAppearance::default().with_min_hit_size(ViewSize::new(28., 28.));
+            let mut appearance = CanvasAppearance::default().with_comfortable_hit_targets();
             appearance.minimap = MiniMapPlacement::Hidden;
             appearance.theme.background = rgb(match kind {
                 ExtractionTree | SynthesisMatrix => 0xf9f8f4,
@@ -564,6 +574,9 @@ impl Research {
                         };
                         if let Some(axis) = &guides {
                             axis.paint(&mut painter);
+                        }
+                        if let Some(grid) = &matrix_grid {
+                            matrix::paint_grid(grid, &mut painter);
                         }
                         paint(store.read(cx).graph(), &mut painter);
                         for (line, b) in painter.labels {
@@ -697,6 +710,9 @@ impl Research {
             if !derived_routes.is_empty() {
                 canvas.set_derived_edge_routes(derived_routes, cx);
             }
+            if initial_extra_bounds.is_some() {
+                canvas.set_extra_content_bounds(initial_extra_bounds, cx);
+            }
             if let Some(id) = graph::cluster_c(store.read(cx).graph()) {
                 canvas.set_container_hull(id, Some(jellyflow::HullOptions::new(26., 20.)), cx);
             }
@@ -732,7 +748,15 @@ impl Research {
             FlowCanvasEvent::Engine(
                 CanvasEvent::NodeFoldToggled { .. } | CanvasEvent::FocusRootChanged { .. },
             ) if this.kind == ExtractionTree => tree::reflow(this, cx),
-            FlowCanvasEvent::GraphMutated => cx.notify(),
+            FlowCanvasEvent::GraphMutated => {
+                if let Some(compute) = this.extra_bounds {
+                    let bounds = compute(this.store.read(cx).graph());
+                    this.canvas.update(cx, |canvas, cx| {
+                        canvas.set_extra_content_bounds(bounds, cx);
+                    });
+                }
+                cx.notify();
+            }
             FlowCanvasEvent::Engine(CanvasEvent::ViewportChanged { .. }) => cx.notify(),
             _ => {}
         })
@@ -748,6 +772,7 @@ impl Research {
             review: None,
             peek: None,
             timeline,
+            extra_bounds,
             last_viewport_size: ViewSize::default(),
             editor: None,
             report,

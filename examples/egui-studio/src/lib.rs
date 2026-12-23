@@ -414,6 +414,7 @@ impl StudioApp {
                 || previous.spatial_cells != current.spatial_cells
                 || previous.dirty_edges != current.dirty_edges
                 || previous.cached_routes != current.cached_routes
+                || previous.frame_protocol != current.frame_protocol
             {
                 ctx.request_repaint();
             }

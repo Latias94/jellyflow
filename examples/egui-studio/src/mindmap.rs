@@ -612,14 +612,14 @@ mod tests {
             BranchSide::Left
         );
         press(&mut scene, &ctx, Key::ArrowDown, Modifiers::ALT);
-        assert!(scene.editor.canvas.engine.needs_tick());
+        assert!(scene.editor.canvas.engine.wake_demand().needs_tick());
         for _ in 0..150 {
             step(&mut scene, &ctx, vec![]);
-            if !scene.editor.canvas.engine.needs_tick() {
+            if !scene.editor.canvas.engine.wake_demand().needs_tick() {
                 break;
             }
         }
-        assert!(!scene.editor.canvas.engine.needs_tick());
+        assert!(!scene.editor.canvas.engine.wake_demand().needs_tick());
         step(&mut scene, &ctx, vec![]);
         step(&mut scene, &ctx, vec![]);
         assert!(!ctx.has_requested_repaint());

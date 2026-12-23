@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jellyflow::{
     ApplyOutcome, CanvasPoint, CanvasSize, CommitError, DropCommitOutcome, DropIntent, DropRequest,
@@ -7,18 +7,21 @@ use jellyflow::{
 };
 use jellyflow_layout::LayoutScratch;
 use jellyflow_mindmap::{
-    BranchPaletteCache, MindmapCommand, MindmapError, MindmapTheme, handle_mindmap_drop,
-    plan_mindmap_command, root_drop_position,
+    BranchPaletteCache, MindmapCommand, MindmapCommitTarget, MindmapError, MindmapPlan,
+    MindmapTheme, handle_mindmap_drop, plan_mindmap_command, root_drop_position,
 };
 use std::cell::RefCell;
 
-use super::{EdgeAttachment, PendingExcerpt, StudyCard, StudyEdgeData, StudyGraph, StudyLayout};
+use super::{
+    AccentColor, EdgeAttachment, PendingExcerpt, StudyCard, StudyEdgeData, StudyGraph, StudyLayout,
+};
 
 /// The typed Study document, participating in the same command and undo path as the canvas.
 pub struct StudyStore {
     document: GraphStore<StudyCard, StudyEdgeData, ()>,
     root: Option<NodeId>,
     pub(crate) palette: RefCell<BranchPaletteCache>,
+    staged_nodes: BTreeMap<NodeId, Node<StudyCard>>,
 }
 
 impl StudyStore {
@@ -37,9 +40,18 @@ impl StudyStore {
             root,
             document: GraphStore::new(graph)
                 .with_edge_defaults(EdgeRoute::reference_link(), EdgeMarkerKind::ArrowClosed),
+            staged_nodes: BTreeMap::new(),
         };
         store.sync_edge_default();
         store
+    }
+
+    pub fn stage_mindmap_node(&mut self, node: Node<StudyCard>) {
+        self.staged_nodes.insert(node.id, node);
+    }
+
+    pub fn clear_staged_mindmap_nodes(&mut self) {
+        self.staged_nodes.clear();
     }
 
     pub fn presentation(&self) -> Option<&super::StudyPresentation> {
@@ -440,6 +452,56 @@ jellyflow::delegate_graph_command_target!(
         }
     }
 );
+
+impl MindmapCommitTarget for StudyStore {
+    fn commit_mindmap_plan(&mut self, plan: &MindmapPlan) -> ApplyOutcome {
+        if let Err(error) = plan.into_stamped_batch().validate(self) {
+            return ApplyOutcome::Rejected(error);
+        }
+        let staged = &self.staged_nodes;
+        let outcome = self.document.try_transaction_receipt::<MindmapError>(|tx| {
+            for placement in &plan.create_nodes {
+                let node = if let Some(template) = staged.get(&placement.spec.id) {
+                    let mut node = placement.into_node(template.data.clone());
+                    node.kind.clone_from(&template.kind);
+                    node.deletable = template.deletable;
+                    node.draggable = template.draggable;
+                    node.selectable = template.selectable;
+                    node.resizable = template.resizable;
+                    node.z_index = template.z_index;
+                    node
+                } else {
+                    let title = if placement.branch_summary.is_some() {
+                        "Summary"
+                    } else {
+                        "New topic"
+                    };
+                    let mut node =
+                        placement.into_node(StudyCard::topic(title, "", AccentColor::Indigo));
+                    node.kind = "study.card".into();
+                    node
+                };
+                tx.add_node_with_ports(node, [])?;
+            }
+            tx.apply_changes(&plan.changes)?;
+            Ok(())
+        });
+        for placement in &plan.create_nodes {
+            self.staged_nodes.remove(&placement.spec.id);
+        }
+        match outcome {
+            Ok(outcome) => {
+                self.sync_edge_default();
+                outcome
+            }
+            Err(error) => ApplyOutcome::Rejected(match error {
+                MindmapError::Commit(error) => error,
+                MindmapError::Store(error) => error.into(),
+                other => CommitError::Validation(other.to_string()),
+            }),
+        }
+    }
+}
 
 pub fn study_card(graph: &StudyGraph, id: NodeId) -> Result<&Node<StudyCard>, CommitError> {
     graph

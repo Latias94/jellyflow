@@ -400,6 +400,17 @@ impl StudyScene {
                         self.canvas.select_node(&self.store, Some(target));
                     }
                 }
+                CanvasEvent::ConnectHandleClicked { node, side, .. } => {
+                    let title = self
+                        .store
+                        .graph()
+                        .nodes
+                        .get(node)
+                        .map_or("card", |n| n.data.title.as_str());
+                    self.status = format!(
+                        "Connect handle clicked ({side:?}) on \"{title}\" — drag to wire, or bind quick-create."
+                    );
+                }
                 CanvasEvent::MutationRejected(error) => self.status = error.to_string(),
                 _ => {}
             }

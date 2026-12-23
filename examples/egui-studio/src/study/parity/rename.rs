@@ -19,7 +19,7 @@ fn rename_from_overview_zooms_to_full_and_reflows_a_wrapped_title_in_one_undo() 
     studio.scene.canvas.zoom_by(0.1, None);
     assert_eq!(studio.scene.lod(), NodeLod::Overview);
     studio.scene.start_rename(RIGHT);
-    assert!(studio.scene.canvas.engine.needs_tick());
+    assert!(studio.scene.canvas.engine.wake_demand().needs_tick());
     assert_eq!(studio.scene.canvas.editing_node(), None);
     for _ in 0..12 {
         studio.step(vec![]);
