@@ -18,6 +18,9 @@ pub struct LayoutGeometry {
     /// Resting anchors that differ from the document, excluding drag previews and animation.
     #[serde(skip_serializing_if = "FxHashMap::is_empty")]
     pub view_positions: FxHashMap<NodeId, CanvasPoint>,
+    /// Expanded pane-local frames. Fixed authored sizes remain unchanged.
+    #[serde(skip_serializing_if = "FxHashMap::is_empty")]
+    pub view_container_rects: FxHashMap<NodeId, CanvasRect>,
     /// Measured canvas sizes for labels that Shoal should reserve space for.
     pub edge_label_sizes: HashMap<EdgeId, CanvasSize>,
     /// Exact measured canvas contacts and outward sides.
@@ -87,6 +90,7 @@ impl Default for LayoutGeometry {
             default_node_size: CanvasSize::new(220.0, 120.0),
             node_sizes: BTreeMap::new(),
             view_positions: FxHashMap::default(),
+            view_container_rects: FxHashMap::default(),
             edge_label_sizes: HashMap::new(),
             port_anchors: HashMap::new(),
             port_ratios: HashMap::new(),
@@ -147,9 +151,16 @@ impl LayoutGeometry {
 
     pub(crate) fn from_view_nodes<S: GraphSource + ?Sized>(source: &S, view: &CanvasView) -> Self {
         let mut geometry = Self::sizes_from_view(view);
+        let overrides = view.view_container_rect_overrides();
         let mut visible = BTreeSet::new();
         source.for_each_node(&mut |node| {
             let id = node.id;
+            if node.is_container
+                && let Some(&rect) = overrides.get(&id)
+                && rect.is_positive_finite()
+            {
+                geometry.view_container_rects.insert(id, rect);
+            }
             if let Some(pos) = view.view_resting_pos(id).filter(|&p| p != node.pos) {
                 geometry.view_positions.insert(id, pos);
             }
@@ -168,11 +179,38 @@ impl LayoutGeometry {
         geometry
     }
 
+    pub(crate) fn matches_view<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view: &CanvasView,
+    ) -> bool {
+        let mut actual = Self::from_view(source, view);
+        // Label measurements belong to the host. The engine owns node and port measurements.
+        if self
+            .edge_label_sizes
+            .values()
+            .any(|size| !size.is_positive_finite())
+        {
+            return false;
+        }
+        actual.edge_label_sizes.clone_from(&self.edge_label_sizes);
+        if self.visible_nodes.is_none()
+            && actual
+                .visible_nodes
+                .as_ref()
+                .is_some_and(|ids| ids.len() == source.node_count())
+        {
+            actual.visible_nodes = None;
+        }
+        *self == actual
+    }
+
     pub(crate) fn nodes_only(&self) -> Self {
         Self {
             default_node_size: self.default_node_size,
             node_sizes: self.node_sizes.clone(),
             view_positions: self.view_positions.clone(),
+            view_container_rects: self.view_container_rects.clone(),
             visible_nodes: self.visible_nodes.clone(),
             collapsed_containers: self.collapsed_containers.clone(),
             endpoint_proxies: self.endpoint_proxies.clone(),
@@ -181,6 +219,19 @@ impl LayoutGeometry {
     }
 
     pub(crate) fn position_of(&self, node: &NodeFacts<'_>) -> CanvasPoint {
+        if node.is_container
+            && let Some(&rect) = self.view_container_rects.get(&node.id)
+            && rect.is_positive_finite()
+        {
+            let origin = jellyflow::model::normalized_origin(node.origin);
+            let pos = CanvasPoint::new(
+                rect.origin.x + rect.size.width * origin.0,
+                rect.origin.y + rect.size.height * origin.1,
+            );
+            if pos.is_finite() {
+                return pos;
+            }
+        }
         self.view_positions
             .get(&node.id)
             .copied()
@@ -328,15 +379,20 @@ mod tests {
     fn nodes_only_preserves_fold_and_proxy_tables() {
         let frame = NodeId::from_u64(1);
         let member = NodeId::from_u64(2);
-        let geometry = LayoutGeometry::default()
+        let mut geometry = LayoutGeometry::default()
             .with_collapsed_containers([(frame, CanvasSize::new(100.0, 44.0))])
             .with_endpoint_proxies([(member, frame)])
             .with_visible_nodes([frame])
             .with_edge_label_sizes([(EdgeId::from_u64(1), CanvasSize::new(20.0, 10.0))]);
+        geometry.view_container_rects.insert(
+            frame,
+            CanvasRect::new(CanvasPoint::new(12.0, 34.0), CanvasSize::new(140.0, 120.0)),
+        );
         let nodes = geometry.nodes_only();
         assert_eq!(nodes.collapsed_containers, geometry.collapsed_containers);
         assert_eq!(nodes.endpoint_proxies, geometry.endpoint_proxies);
         assert_eq!(nodes.visible_nodes, geometry.visible_nodes);
+        assert_eq!(nodes.view_container_rects, geometry.view_container_rects);
         assert!(nodes.edge_label_sizes.is_empty());
     }
 }

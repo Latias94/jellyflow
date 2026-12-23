@@ -163,55 +163,6 @@ pub struct ViewLayoutPatch {
     pub derived_routes: Vec<DerivedEdgeRoute>,
 }
 
-impl ViewLayoutPatch {
-    /// Merge the supplied anchors into this pane. The engine derives convex hulls from members.
-    /// Hosts drawing rectangular frames should use container_rects for their exact dimensions.
-    pub fn apply_to<S: GraphSource + ?Sized>(
-        &self,
-        engine: &mut jellyflow::CanvasEngine,
-        source: &S,
-        animate: bool,
-    ) {
-        engine.sync(source);
-        if let Some(&root) = self.positions.keys().min() {
-            let mut layouts = engine.view().view_layout_overrides().clone();
-            for map in layouts.values_mut() {
-                map.retain(|id, _| !self.positions.contains_key(id));
-            }
-            layouts
-                .entry(root)
-                .or_default()
-                .extend(self.positions.iter().map(|(&id, &pos)| (id, pos)));
-            engine.replace_all_resting_overrides(layouts, animate);
-        }
-        for (&id, &rect) in &self.container_rects {
-            let padding = engine
-                .view()
-                .container_children(id)
-                .iter()
-                .filter_map(|&child| {
-                    if !engine.view().is_node_effectively_visible(child) {
-                        return None;
-                    }
-                    let member = engine.view().node_rect(source, child)?;
-                    Some(
-                        (member.left() - rect.left())
-                            .min(member.top() - rect.top())
-                            .min(rect.right() - member.right())
-                            .min(rect.bottom() - member.bottom()),
-                    )
-                })
-                .reduce(f32::min)
-                .unwrap_or_default()
-                .max(0.0);
-            engine.set_container_hull(id, Some(jellyflow::HullOptions::new(padding, 0.0)));
-        }
-        if !self.derived_routes.is_empty() {
-            engine.set_derived_edge_routes(source, self.derived_routes.iter().cloned());
-        }
-    }
-}
-
 /// Output of one layout pass.
 #[derive(Debug, Default, Clone, PartialEq)]
 #[non_exhaustive]
@@ -229,6 +180,7 @@ pub struct LayoutResult {
     pub solved_containers: BTreeSet<NodeId>,
     /// Collapsed container header sizes captured for placement and fitting.
     pub collapsed_containers: BTreeMap<NodeId, CanvasSize>,
+    pub(crate) projected_containers: BTreeSet<NodeId>,
     pub(crate) resting_positions: jellyflow::FxHashMap<NodeId, CanvasPoint>,
     pub(crate) visible_nodes: Option<BTreeSet<NodeId>>,
     pub(crate) pinned_nodes: BTreeSet<NodeId>,
@@ -283,18 +235,57 @@ impl LayoutResult {
         derived_edge_routes(&self.edge_routes, border_radius)
     }
 
+    pub(crate) fn validate_placements<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+    ) -> Result<(), LayoutError> {
+        if self.container_fit.as_ref().is_some_and(|(geometry, fit)| {
+            !fit.padding.is_valid() || !geometry.default_node_size.is_positive_finite()
+        }) {
+            return Err(LayoutError::InvalidGeometry);
+        }
+        let mut pending = self.solved_containers.clone();
+        for placed in &self.nodes {
+            pending.remove(&placed.node);
+            if !placed.center.is_finite()
+                || !placed.size.is_positive_finite()
+                || !placed.pos.is_finite()
+                || source.node(placed.node).is_none()
+            {
+                return Err(LayoutError::InvalidNodeGeometry(placed.node));
+            }
+        }
+        if let Some(&missing) = pending.first() {
+            return Err(LayoutError::MissingNodePosition(missing));
+        }
+        for &id in &self.solved_containers {
+            if !source.node(id).is_some_and(|node| node.is_container) {
+                return Err(LayoutError::InvalidNodeGeometry(id));
+            }
+        }
+        for (&id, size) in &self.collapsed_containers {
+            if !size.is_positive_finite() || !source.node(id).is_some_and(|node| node.is_container)
+            {
+                return Err(LayoutError::InvalidNodeGeometry(id));
+            }
+        }
+        Ok(())
+    }
+
     /// Extract solved and fitted geometry without editing document sizes or measurements.
     pub fn to_view_layout_patch<S: GraphSource + ?Sized>(
         &self,
         source: &S,
     ) -> Result<ViewLayoutPatch, LayoutError> {
+        self.validate_placements(source)?;
         let mut patch = ViewLayoutPatch {
             positions: self.try_to_view_positions(source)?.into_iter().collect(),
-            derived_routes: self.to_derived_edge_routes(0.0),
+            derived_routes: strict_routes(source, &self.edge_routes, 0.0)?,
             ..Default::default()
         };
         for node in &self.nodes {
-            if self.solved_containers.contains(&node.node)
+            if (self.solved_containers.contains(&node.node)
+                || self.projected_containers.contains(&node.node))
                 && !self.collapsed_containers.contains_key(&node.node)
                 && let Some(frame) = source.node(node.node).filter(|n| n.is_container)
             {
@@ -317,6 +308,31 @@ impl LayoutResult {
                 let frame = fitted.ok_or(LayoutError::InvalidGeometry)?;
                 patch.positions.insert(id, frame.pos);
                 patch.container_rects.insert(id, frame.rect);
+            }
+            if !geometry.view_container_rects.is_empty() {
+                for &id in proposed.keys() {
+                    let mut cursor = source.node(id).and_then(|node| node.container);
+                    let mut visited = jellyflow::FxHashSet::default();
+                    while let Some(frame_id) = cursor.filter(|cid| visited.insert(*cid)) {
+                        let Some(frame) = source.node(frame_id) else {
+                            break;
+                        };
+                        if frame.is_container
+                            && geometry.is_visible(&frame)
+                            && !geometry.is_container_collapsed(&frame)
+                            && !self.collapsed_containers.contains_key(&frame_id)
+                            && (self.pinned_nodes.contains(&frame_id)
+                                || options.pinned_containers.contains(&frame_id))
+                            && let Some(&rect) = geometry.view_container_rects.get(&frame_id)
+                        {
+                            if !rect.is_positive_finite() {
+                                return Err(LayoutError::InvalidGeometry);
+                            }
+                            patch.container_rects.entry(frame_id).or_insert(rect);
+                        }
+                        cursor = frame.container;
+                    }
+                }
             }
         }
         Ok(patch)
@@ -399,6 +415,23 @@ impl LayoutResult {
         source: &S,
         options: &LayoutApplyOptions<'_>,
     ) -> Result<Vec<GraphChange>, LayoutError> {
+        self.convert_changes(source, options, false)
+    }
+
+    pub(crate) fn try_into_changes_strict<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        options: &LayoutApplyOptions<'_>,
+    ) -> Result<Vec<GraphChange>, LayoutError> {
+        self.convert_changes(source, options, true)
+    }
+
+    fn convert_changes<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        options: &LayoutApplyOptions<'_>,
+        strict: bool,
+    ) -> Result<Vec<GraphChange>, LayoutError> {
         let epsilon = options.position_epsilon;
         let within_epsilon = |pos: CanvasPoint, current: CanvasPoint| {
             epsilon.is_finite() && epsilon > 0.0 && (pos - current).length() <= epsilon
@@ -461,6 +494,9 @@ impl LayoutResult {
             )
         });
 
+        if strict && fitted.values().any(Option::is_none) {
+            return Err(LayoutError::InvalidGeometry);
+        }
         let placements = proposed.iter().filter_map(|(&id, placed)| {
             let node = source.node(id)?;
             if fitted.contains_key(&id) || self.pinned_nodes.contains(&id) {
@@ -613,6 +649,11 @@ fn validate_node_placement<S: GraphSource + ?Sized>(
     }
     let fallback = geometry.map_or(CanvasSize::new(1.0, 1.0), |g| g.default_node_size);
     let resolved = size_override.unwrap_or_else(|| {
+        if node.is_container
+            && let Some(&rect) = geometry.and_then(|g| g.view_container_rects.get(&id))
+        {
+            return rect.size;
+        }
         node.sizing.resolve(
             geometry.and_then(|g| g.node_sizes.get(&id).copied()),
             fallback,
@@ -721,6 +762,36 @@ fn polyline_route(radius: f32) -> EdgeRoute {
     } else {
         EdgeRoute::polyline()
     }
+}
+
+pub(crate) fn strict_routes<S: GraphSource + ?Sized>(
+    source: &S,
+    routes: &[LayoutEdgeRoute],
+    radius: f32,
+) -> Result<Vec<DerivedEdgeRoute>, LayoutError> {
+    if !radius.is_finite() || radius < 0.0 {
+        return Err(LayoutError::InvalidOptions("invalid route border radius"));
+    }
+    let mut unique = BTreeMap::new();
+    for route in routes {
+        let edge = route.edge;
+        source
+            .edge(edge)
+            .ok_or(RouteChangeError::MissingEdge(edge))?;
+        let points = route
+            .waypoints()
+            .ok_or(RouteChangeError::InvalidPolyline(edge))?;
+        if route.label_center.is_some_and(|center| !center.is_finite()) {
+            return Err(RouteChangeError::InvalidLabelCenter(edge).into());
+        }
+        unique.insert(
+            edge,
+            DerivedEdgeRoute::new(edge, points.to_vec())
+                .with_border_radius(radius)
+                .with_label_center(route.label_center),
+        );
+    }
+    Ok(unique.into_values().collect())
 }
 
 pub(crate) fn derived_edge_routes(

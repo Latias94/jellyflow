@@ -290,15 +290,7 @@ pub fn toggle_fold_compacted_with_effects<S: GraphSource + ?Sized>(
 ) -> Result<CanvasEffects, MindmapError> {
     let selection = engine.view().selection().clone();
     let changed = toggle_fold_compacted(source, engine, policy, scratch, node, options)?;
-    let mut effects = fold_effects(engine, changed, &selection);
-    if changed {
-        effects.events.push(CanvasEvent::NodeFoldToggled {
-            node,
-            collapsed: engine.view().is_collapsed(node),
-            view_local: true,
-        });
-    }
-    Ok(effects)
+    Ok(fold_effects(engine, changed, &selection))
 }
 
 fn fold_effects(
@@ -307,7 +299,6 @@ fn fold_effects(
     before: &jellyflow::Selection,
 ) -> CanvasEffects {
     let mut effects = layout_effects(engine, changed);
-    effects.events = engine.drain_pending_events();
     if before != engine.view().selection() {
         effects.events.push(CanvasEvent::SelectionChanged {
             selection: engine.view().selection().clone(),
@@ -318,11 +309,9 @@ fn fold_effects(
     effects
 }
 
-pub(crate) fn layout_effects(engine: &CanvasEngine, changed: bool) -> CanvasEffects {
-    let mut effects = CanvasEffects::default();
-    effects.redraw = changed;
-    effects.needs_tick = engine.needs_tick();
-    effects.needs_visual_frame = engine.needs_visual_frame();
+pub(crate) fn layout_effects(engine: &mut CanvasEngine, changed: bool) -> CanvasEffects {
+    let mut effects = engine.take_pending_effects();
+    effects.redraw |= changed;
     effects
 }
 

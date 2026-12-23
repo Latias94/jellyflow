@@ -107,11 +107,47 @@ where
     FMerge: FnOnce(&mut GraphTransaction<'_, N, E, P>, &DropRequest) -> Result<(), MindmapError>,
     FExternal: FnOnce(&DropRequest) -> Option<Node<N>>,
 {
+    commit_drop(store, policy, geometry, scratch, request, merge, external).0
+}
+
+/// Use inside the core drop callback. Return the first value to the engine and retain the
+/// committed plan to call [crate::MindmapCommitReport::after_drop] once dispatch releases the pane.
+pub fn handle_mindmap_drop_detailed<N: Clone, E: Clone + Default, P: Clone, FMerge, FExternal>(
+    store: &mut GraphStore<N, E, P>,
+    policy: &MindmapPolicy,
+    view: &CanvasView,
+    scratch: &mut LayoutScratch,
+    request: DropRequest,
+    merge: FMerge,
+    external: FExternal,
+) -> (DropCommitOutcome, Option<MindmapPlan>)
+where
+    FMerge: FnOnce(&mut GraphTransaction<'_, N, E, P>, &DropRequest) -> Result<(), MindmapError>,
+    FExternal: FnOnce(&DropRequest) -> Option<Node<N>>,
+{
+    let geometry = LayoutGeometry::from_view(store, view);
+    commit_drop(store, policy, &geometry, scratch, request, merge, external)
+}
+
+fn commit_drop<N: Clone, E: Clone + Default, P: Clone, FMerge, FExternal>(
+    store: &mut GraphStore<N, E, P>,
+    policy: &MindmapPolicy,
+    geometry: &LayoutGeometry,
+    scratch: &mut LayoutScratch,
+    request: DropRequest,
+    merge: FMerge,
+    external: FExternal,
+) -> (DropCommitOutcome, Option<MindmapPlan>)
+where
+    FMerge: FnOnce(&mut GraphTransaction<'_, N, E, P>, &DropRequest) -> Result<(), MindmapError>,
+    FExternal: FnOnce(&DropRequest) -> Option<Node<N>>,
+{
     match accepts_drop(store, &request) {
         Ok(true) => {}
-        Ok(false) => return DropCommitOutcome::Unhandled,
-        Err(error) => return DropCommitOutcome::Rejected(error),
+        Ok(false) => return (DropCommitOutcome::Unhandled, None),
+        Err(error) => return (DropCommitOutcome::Rejected(error), None),
     }
+    let mut committed_plan = None;
     let outcome = if let DropIntent::MergeInto { target } = request.preview.intent {
         store.try_transaction_receipt(|tx| {
             let mut changed_nodes = vec![target];
@@ -128,12 +164,13 @@ where
             };
             let plan = plan_mindmap_command(&tx.as_source(), policy, geometry, scratch, &command)?;
             tx.apply_changes(&plan.changes)?;
+            committed_plan = Some(plan);
             Ok::<_, MindmapError>(())
         })
     } else {
         let node = if request.external_payload_id.is_some() {
             let Some(node) = external(&request) else {
-                return DropCommitOutcome::Unhandled;
+                return (DropCommitOutcome::Unhandled, None);
             };
             Some(node)
         } else {
@@ -156,20 +193,28 @@ where
             (spec, node.pos)
         });
         match plan_drop(store, policy, geometry, scratch, &request, pending) {
-            Ok(Some(plan)) => commit_nodes(store, &plan, node),
-            Ok(None) => return DropCommitOutcome::Unhandled,
+            Ok(Some(plan)) => {
+                let outcome = commit_nodes(store, &plan, node);
+                committed_plan = Some(plan);
+                outcome
+            }
+            Ok(None) => return (DropCommitOutcome::Unhandled, None),
             Err(error) => Err(error),
         }
     };
-    match outcome {
-        Ok(ApplyOutcome::Applied(receipt)) => DropCommitOutcome::Committed {
+    let outcome = outcome.unwrap_or_else(|e| ApplyOutcome::Rejected(commit_error(e)));
+    if !matches!(outcome, ApplyOutcome::Applied(_)) {
+        committed_plan = None;
+    }
+    let drop = match outcome {
+        ApplyOutcome::Applied(receipt) => DropCommitOutcome::Committed {
             receipt,
             semantic_completed: true,
         },
-        Ok(ApplyOutcome::Rejected(e)) => DropCommitOutcome::Rejected(e),
-        Err(e) => DropCommitOutcome::Rejected(commit_error(e)),
+        ApplyOutcome::Rejected(e) => DropCommitOutcome::Rejected(e),
         _ => DropCommitOutcome::Noop,
-    }
+    };
+    (drop, committed_plan)
 }
 
 /// A drop uses the same atomic creation and edit protocol as a keyboard command.

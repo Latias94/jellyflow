@@ -173,7 +173,7 @@ fn rapid_toggles_and_reveals_match_sequential_resting_plans() {
             )],
         );
         assert_eq!(engine.view().node_size(id(3)), Some(measured));
-        engine.set_occluders(vec![ViewRect::new(
+        engine.set_occluders(&[ViewRect::new(
             ViewPoint::new(410., 0.),
             ViewSize::new(120., 320.),
         )]);

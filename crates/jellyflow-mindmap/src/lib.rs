@@ -3,6 +3,7 @@
 
 mod collector;
 mod command;
+mod commit;
 mod draft;
 mod execute;
 mod keymap;
@@ -17,6 +18,7 @@ mod theme;
 
 pub use collector::*;
 pub use command::*;
+pub use commit::{MindmapCommitReport, apply_mindmap_plan_to_engine};
 pub use execute::*;
 pub use jellyflow::RevealReturnStack;
 pub use keymap::*;

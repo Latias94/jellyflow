@@ -549,7 +549,7 @@ pub(crate) fn route_edges<S: GraphSource + ?Sized>(
                     LayoutError::AlgorithmFailed(format!("invalid endpoint for edge {id}"))
                 })?;
             let side = shoal_side(attachment.position);
-            Ok(Terminal {
+            Ok::<_, LayoutError>(Terminal {
                 rect: shoal_rect(rect),
                 point: kernel::RoutePoint::new(
                     f64::from(attachment.point.x),

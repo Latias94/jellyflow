@@ -1625,9 +1625,10 @@ fn obstacle_edits_draw_orthogonal_leads_from_measured_ports_and_ignore_folded_ca
         .iter()
         .find(|item| item.authored_edge() == Some(edge))
         .unwrap();
-    let path = item.path.path(&view).unwrap();
+    let path = paint.path(item, &view).unwrap();
     let flattened =
-        jellyflow::flatten_edge_path(path, jellyflow::EdgeFlattenOptions::default()).unwrap();
+        jellyflow::flatten_commands(path.commands, jellyflow::EdgeFlattenOptions::default())
+            .unwrap();
     assert_eq!(flattened.segments.first().unwrap().from, anchors[0].point);
     assert_eq!(flattened.segments.last().unwrap().to, anchors[1].point);
     assert_eq!(flattened.segments.first().unwrap().to.y, anchors[0].point.y);

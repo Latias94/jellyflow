@@ -48,6 +48,7 @@ fn each_concurrent_write_invalidates_both_worker_products_before_installation() 
         result,
         DocumentStamp::of(&doc),
         solved.view_layout_generation,
+        solved.originating_pane,
     );
     let commands = [
         solved.try_into_batch(&doc).unwrap(),
@@ -115,7 +116,13 @@ fn independent_patches_supply_pane_geometry_without_persisting_positions() {
             .with_nodes(positions)
             .to_view_layout_patch(&doc)
             .unwrap();
-        patch.apply_to(pane, &doc, false);
+        patch.apply_to(
+            pane,
+            &doc,
+            ViewLayoutScope { root: a },
+            PatchMode::Merge,
+            false,
+        );
     }
     for (pane, y) in panes.iter_mut().zip([150., 410.]) {
         let geometry = LayoutGeometry::from_view(&doc, pane.view());

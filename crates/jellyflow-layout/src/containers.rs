@@ -318,9 +318,15 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
             || layout_anchor == Some(node.id)
             || (node.is_container && options.anchor_node == Some(node.id));
         let current = if visible && node.sizing.is_valid() && valid_origin(node.origin) {
-            resolved_rect(&node, &base.node_sizes, base.default_node_size)
-                .ok()
-                .map(|(rect, _)| rect)
+            if node.is_container
+                && let Some(&rect) = base.view_container_rects.get(&node.id)
+            {
+                rect.is_positive_finite().then_some(rect)
+            } else {
+                resolved_rect(&node, &base.node_sizes, base.default_node_size)
+                    .ok()
+                    .map(|(rect, _)| rect)
+            }
         } else {
             None
         };

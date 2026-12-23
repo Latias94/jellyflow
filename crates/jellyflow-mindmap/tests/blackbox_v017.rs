@@ -275,12 +275,19 @@ fn two_phase_compact_reveal_and_return_preserve_frame_and_settle_signals() {
     assert!(engine.view().is_node_effectively_visible(target));
     assert!(reveal.redraw && reveal.needs_visual_frame);
     assert_eq!(reveal.needs_visual_frame, engine.needs_visual_frame());
-    assert_eq!(reveal.viewport_settle, ViewportSettleAction::None);
+    assert!(
+        !reveal
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::ViewportSettled(_)))
+    );
     let settled = engine.settle_animations();
-    assert!(matches!(
-        settled.viewport_settle,
-        ViewportSettleAction::Settled(_)
-    ));
+    assert!(
+        settled
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::ViewportSettled(_)))
+    );
     assert_eq!(engine.viewport(), plan.target_viewport);
     stack.push(plan.restore, root);
     engine.select_node(&doc, Some(target));
@@ -298,13 +305,21 @@ fn two_phase_compact_reveal_and_return_preserve_frame_and_settle_signals() {
     .unwrap();
     assert_eq!(payload, root);
     assert!(stack.is_empty() && back.needs_visual_frame && back.redraw);
-    assert_eq!(back.viewport_settle, ViewportSettleAction::None);
+    assert!(
+        !back
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::ViewportSettled(_)))
+    );
     assert!(engine.view().is_collapsed(branch));
     assert!(engine.view().selection().nodes.contains(&root));
-    assert!(matches!(
-        engine.settle_animations().viewport_settle,
-        ViewportSettleAction::Settled(_)
-    ));
+    assert!(
+        engine
+            .settle_animations()
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::ViewportSettled(_)))
+    );
     assert_eq!(engine.viewport(), initial);
     let effects = toggle_fold_compacted_with_effects(
         &doc,
@@ -315,11 +330,20 @@ fn two_phase_compact_reveal_and_return_preserve_frame_and_settle_signals() {
         animated,
     )
     .unwrap();
-    assert!(effects.events.contains(&CanvasEvent::NodeFoldToggled {
-        node: branch,
-        collapsed: false,
-        view_local: true
-    }));
+    assert_eq!(
+        effects
+            .events
+            .iter()
+            .filter(|event| **event
+                == CanvasEvent::NodeFoldToggled {
+                    node: branch,
+                    collapsed: false,
+                    view_local: true
+                })
+            .count(),
+        1
+    );
+    assert_eq!(effects.wake, Some(engine.wake_demand()));
     assert_eq!(effects.needs_visual_frame, engine.needs_visual_frame());
     assert!(doc.node(branch).unwrap().collapsed);
 }
@@ -352,7 +376,7 @@ fn immediate_compaction_reports_the_final_camera_in_both_directions() {
     assert_ne!(first.target_viewport, plan.target_viewport);
     assert_eq!(engine.viewport(), plan.target_viewport);
     assert!(
-        matches!(reveal.viewport_settle, ViewportSettleAction::Settled(s) if s.viewport == plan.target_viewport)
+        matches!(reveal.events.iter().rev().find(|e| matches!(e, CanvasEvent::ViewportSettled(_))), Some(CanvasEvent::ViewportSettled(s)) if s.viewport == plan.target_viewport)
     );
     let mut stack = RevealReturnStack::default();
     stack.push(plan.restore, ());
@@ -369,7 +393,99 @@ fn immediate_compaction_reports_the_final_camera_in_both_directions() {
     .unwrap();
     assert_eq!(engine.viewport(), start);
     assert!(
-        matches!(back.viewport_settle, ViewportSettleAction::Settled(s) if s.viewport == start)
+        matches!(back.events.iter().rev().find(|e| matches!(e, CanvasEvent::ViewportSettled(_))), Some(CanvasEvent::ViewportSettled(s)) if s.viewport == start)
     );
     assert_eq!(back.needs_visual_frame, engine.needs_visual_frame());
+}
+
+#[test]
+fn controlled_plan_creates_moves_and_keeps_the_displayed_anchor_stable() {
+    let mut rows = Graph::new();
+    let root = rows.add_node(card(100.));
+    let mut doc = ControlledMindmapDoc::new(rows);
+    let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+    engine.sync(&doc);
+    let child = NodeId::new();
+    let mut plan = plan_mindmap_command(
+        &doc,
+        &MindmapPolicy::default(),
+        &LayoutGeometry::from_view(&doc, engine.view()),
+        &mut LayoutScratch::default(),
+        &MindmapCommand::InsertChild {
+            parent: root,
+            new_node: pending(child),
+            side: Some(BranchSide::Right),
+        },
+    )
+    .unwrap();
+    let initial = engine.presented_pos(root).unwrap();
+    let delta = CanvasPoint::new(25., 40.);
+    plan.anchor_node = Some(root);
+    plan.anchor_world_delta = delta;
+    plan.changes
+        .push(GraphChange::MoveNodes(vec![(root, initial + delta)]));
+    let camera = engine.viewport();
+    let report = apply_mindmap_plan_to_engine(&mut engine, &mut doc, &plan, true);
+    let ApplyOutcome::Applied(receipt) = &report.apply_outcome else {
+        panic!("{report:?}");
+    };
+    assert_eq!(receipt.delta.added_nodes, [child]);
+    assert_eq!(doc.rev.topology, 1);
+    assert_eq!(doc.node(child).unwrap().branch_parent, Some(root));
+    assert_eq!(doc.node(root).unwrap().pos, initial + delta);
+    assert_eq!(engine.presented_pos(root), Some(initial + delta));
+    assert_eq!(engine.viewport().pan, camera.pan - delta);
+    assert_eq!(report.anchor_world_delta, delta);
+    assert_eq!(report.next_selection, Some(child));
+    assert_eq!(report.edit_target, Some(child));
+    assert!(engine.view().selection().nodes.contains(&child));
+    assert_eq!(engine.editing_node(), Some(child));
+    assert!(engine.is_layout_animating());
+    assert_eq!(report.effects.wake, Some(engine.wake_demand()));
+    assert_eq!(report.effects.apply_outcomes, [report.apply_outcome]);
+    let stale = apply_mindmap_plan_to_engine(&mut engine, &mut doc, &plan, true);
+    assert_eq!(stale.effects.rejections().count(), 1);
+    assert_eq!(stale.effects.cursor, None);
+    assert_eq!(stale.effects.wake, None);
+    assert_eq!(doc.rev.topology, 1);
+    assert_eq!(engine.viewport().pan, camera.pan - delta);
+}
+
+#[test]
+fn store_commit_preserves_multi_selection_and_compensates_only_displayed_movement() {
+    let mut rows: Graph = Graph::new();
+    let root = rows.add_node(card(0.));
+    let mut store = GraphStore::new(rows);
+    let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+    engine.sync(&store);
+    engine.set_view_layout_overrides(root, [(root, CanvasPoint::new(150., 20.))], false);
+    let child = NodeId::new();
+    let mut plan = plan_mindmap_command(
+        &store,
+        &MindmapPolicy::default(),
+        &LayoutGeometry::default(),
+        &mut LayoutScratch::default(),
+        &MindmapCommand::InsertChild {
+            parent: root,
+            new_node: pending(child),
+            side: None,
+        },
+    )
+    .unwrap();
+    plan.next_selection = Some(vec![child, root]);
+    plan.anchor_node = Some(root);
+    plan.anchor_world_delta = CanvasPoint::new(100., 0.);
+    plan.changes.push(GraphChange::MoveNodes(vec![(
+        root,
+        CanvasPoint::new(100., 100.),
+    )]));
+    let camera = engine.viewport();
+    let report = apply_mindmap_plan_to_engine(&mut engine, &mut store, &plan, false);
+    assert_eq!(report.effects.committed_receipts().count(), 1);
+    assert_eq!(engine.viewport(), camera);
+    assert_eq!(engine.view().selection().nodes.len(), 2);
+    assert!(store.undo());
+    assert!(store.node(child).is_none());
+    assert_eq!(store.node(root).unwrap().pos.x, 0.);
+    assert!(!store.can_undo());
 }

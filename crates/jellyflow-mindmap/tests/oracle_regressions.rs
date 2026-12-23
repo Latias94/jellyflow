@@ -620,7 +620,7 @@ fn stationary_ghost_escape_and_release_are_exact() {
                     callbacks.push(positions.clone());
                     Some(positions)
                 },
-                drop_commit,
+                |_, _, _| unreachable!("preview never commits"),
             );
             assert_eq!(engine.drop_probe_pos(id(2)), Some(g.nodes[&id(2)].pos));
         }
@@ -638,12 +638,39 @@ fn stationary_ghost_escape_and_release_are_exact() {
             assert!(!s.can_undo());
             assert!(engine.view().drag_preview_overrides().is_empty());
         } else {
+            let before = engine.capture_layout_rect_snapshot(&s);
+            let mut committed = None;
             let effects = engine.dispatch_with_drop_handler(
                 &mut s,
                 CanvasInput::PointerUp(end),
                 context(),
-                drop_commit,
+                |store, view, request| {
+                    assert_eq!(view.view_resting_pos(id(3)), Some(pos(store, 3)));
+                    let (outcome, plan) = jellyflow_mindmap::handle_mindmap_drop_detailed(
+                        store,
+                        &MindmapPolicy::default(),
+                        view,
+                        &mut LayoutScratch::default(),
+                        request,
+                        |_, _| unreachable!(),
+                        |_| None,
+                    );
+                    committed = plan;
+                    outcome
+                },
             );
+            let report = jellyflow_mindmap::MindmapCommitReport::after_drop(
+                &mut engine,
+                &s,
+                &committed.unwrap(),
+                effects,
+                Some(before),
+            )
+            .unwrap();
+            assert_eq!(report.next_selection, Some(id(3)));
+            assert_eq!(report.effects.committed_receipts().count(), 1);
+            assert_eq!(report.effects.wake, Some(engine.wake_demand()));
+            let effects = report.effects;
             assert!(
                 effects
                     .events

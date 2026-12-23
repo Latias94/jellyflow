@@ -18,7 +18,7 @@ pub(crate) fn camera_at(
     let mut camera = Box::new(CanvasEngine::new(*engine.profile()));
     camera.set_viewport_size(engine.viewport_size());
     camera.set_viewport(viewport);
-    camera.set_occluders(engine.occluders().to_vec());
+    camera.set_occluders(engine.occluders());
     camera.set_minimap_override(Some(engine.minimap_panel_rect()), None);
     camera
 }

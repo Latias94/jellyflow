@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 mod align;
+mod apply;
 mod containers;
 #[cfg(feature = "dagre")]
 mod dugong;
@@ -31,6 +32,7 @@ mod freeform;
 mod geometry;
 mod matrix;
 mod mind_map;
+mod patch;
 mod projection;
 mod request;
 mod result;
@@ -45,6 +47,11 @@ pub use align::{
     DistributeAxis, GroupPadding, NodeAlignment, align_nodes, align_nodes_in_view,
     distribute_nodes, distribute_nodes_in_view, group_bounds_for_nodes, group_bounds_in_view,
 };
+pub use apply::{
+    LayoutApplyInput, LayoutApplyReport, PreparedLayoutApply, RouteInstallationStatus,
+    apply_stamped_layout_to_engine,
+};
+pub use patch::{PatchMode, ViewLayoutScope};
 /// Axis shared by alignment and distribution policies.
 pub type AlignmentAxis = DistributeAxis;
 pub use containers::{
@@ -71,7 +78,8 @@ pub use result::{
 };
 pub use routing::{EdgeRouteRequest, EdgeRouteResult, route_edges};
 pub use stamped::{
-    LayoutEngine, StampedEdgeRouteResult, StampedLayoutResult, layout_stamped, route_edges_stamped,
+    LayoutEngine, StampedEdgeRouteResult, StampedLayoutResult, layout_stamped,
+    layout_stamped_with_scratch, route_edges_stamped,
 };
 pub use timeline::{
     TimelineBand, TimelineGeometry, TimelineLane, TimelineLaneBand, TimelineTickSpan,
@@ -95,6 +103,12 @@ pub struct LayoutScratch {
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum LayoutError {
+    #[error(transparent)]
+    Commit(#[from] jellyflow::CommitError),
+    #[error(transparent)]
+    Route(#[from] RouteChangeError),
+    #[error("layout inputs do not match the synchronized pane")]
+    StaleView,
     #[error("layout backend requires the `{0}` Cargo feature")]
     BackendUnavailable(&'static str),
     #[error("the selected layout algorithm does not support pinning node {0}")]
@@ -224,6 +238,7 @@ fn solve_layout<S: GraphSource + ?Sized>(
         let geometry = &request.geometry;
         work.charge(geometry.node_sizes.len())?;
         work.charge(geometry.view_positions.len())?;
+        work.charge(geometry.view_container_rects.len())?;
         work.charge(
             geometry
                 .visible_nodes
