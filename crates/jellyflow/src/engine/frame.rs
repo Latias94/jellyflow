@@ -1,7 +1,7 @@
 use crate::{
-    CanvasPart, EdgeId, FrameHits, FramePlan, GraphSource, HitPlan, InputContext,
-    MiniMapProjection, MountPlan, NodeId, NodeMeasurement, OverlayId, ViewPoint, ViewRect,
-    ViewSize,
+    CanvasPart, EdgeId, FrameHits, FramePlan, GraphSource, HitPlan, InputContext, MiniMapPlacement,
+    MiniMapProjection, MountPlan, NodeId, NodeMeasurement, OverlayId, OverlayOwner, ViewPoint,
+    ViewRect, ViewSize,
 };
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use super::{CanvasEngine, FinishFrameStatus, HeldPointer, PublishHitsOutcome};
 pub(super) struct OverlayRegistration {
     id: OverlayId,
     pub(super) bounds: ViewRect,
-    owner: Option<(NodeId, ViewRect)>,
+    owner: OverlayOwner,
 }
 
 impl CanvasEngine {
@@ -434,6 +434,40 @@ impl CanvasEngine {
         self.refresh_occlusion();
     }
 
+    /// Resolves and applies the minimap panel override for `viewport`, `placement`, and `style`.
+    ///
+    /// Unset size, minimum viewport, and insets fall back to [`crate::SceneSettings`]. Replacing
+    /// the override cancels a captured minimap projection, so visible-to-visible panel changes are
+    /// deferred while a minimap drag is in progress, while hiding or collapsing the panel is always
+    /// honored immediately.
+    pub fn sync_minimap_override<C>(
+        &mut self,
+        viewport: ViewSize,
+        placement: MiniMapPlacement,
+        style: &crate::paint::MiniMapStyle<C>,
+    ) {
+        let scene = self.profile().scene;
+        let insets = style.insets.or(scene.minimap_insets).or_else(|| {
+            scene
+                .minimap_margin_px
+                .is_finite()
+                .then(|| crate::ViewInsets::all(scene.minimap_margin_px))
+        });
+        let panel = insets.and_then(|insets| {
+            crate::resolve_minimap_panel_rect(
+                viewport,
+                placement,
+                style.size.unwrap_or(scene.minimap_size),
+                style.min_viewport.unwrap_or(scene.minimap_min_viewport),
+                insets,
+            )
+        });
+        if panel.is_some() && self.minimap_panel_rect().is_some() && self.is_minimap_dragging() {
+            return;
+        }
+        self.set_minimap_override(Some(panel), Some(style.inner_padding_px));
+    }
+
     #[must_use]
     pub fn minimap_panel_rect(&self) -> Option<ViewRect> {
         self.resolve_minimap_panel(self.viewport_size, None)
@@ -478,13 +512,29 @@ impl CanvasEngine {
         bounds: ViewRect,
         owner: Option<(NodeId, ViewRect)>,
     ) {
+        self.register_overlay_with_owner(id, bounds, OverlayOwner::from(owner));
+    }
+
+    /// Registers a native overlay owned by an authored edge until the next completed frame,
+    /// retaining `hovered_edge` and `hovered_edge_midpoint` while the pointer hovers the overlay.
+    pub fn register_edge_overlay(&mut self, id: OverlayId, bounds: ViewRect, edge: EdgeId) {
+        self.register_overlay_with_owner(id, bounds, OverlayOwner::Edge(edge));
+    }
+
+    /// Registers a native overlay with an explicit [`OverlayOwner`] until the next completed frame.
+    pub fn register_overlay_with_owner(
+        &mut self,
+        id: OverlayId,
+        bounds: ViewRect,
+        owner: OverlayOwner,
+    ) {
         self.overlays.retain(|overlay| overlay.id != id);
         if bounds.is_positive_finite() {
             self.overlays
                 .push(OverlayRegistration { id, bounds, owner });
         }
         if let Some(plan) = &mut self.hit_plan {
-            plan.register_overlay(id, bounds, owner);
+            plan.register_overlay_with_owner(id, bounds, owner);
         }
         if self.controller.has_drop_preview()
             || self.controller.hovered_structural_branch().is_some()
@@ -716,11 +766,13 @@ impl CanvasEngine {
                 self.hit_stamp = None;
             }
             for overlay in &self.overlays {
-                let owner = overlay
-                    .owner
-                    .filter(|(node, _)| self.view.is_node_effectively_visible(*node));
-                if overlay.owner.is_none() || owner.is_some() {
-                    plan.register_overlay(overlay.id, overlay.bounds, owner);
+                let valid = match overlay.owner {
+                    OverlayOwner::None => true,
+                    OverlayOwner::Node(node, _) => self.view.is_node_effectively_visible(node),
+                    OverlayOwner::Edge(edge) => source.edge(edge).is_some(),
+                };
+                if valid {
+                    plan.register_overlay_with_owner(overlay.id, overlay.bounds, overlay.owner);
                 }
             }
             self.hit_plan = Some(plan);
@@ -732,10 +784,10 @@ impl CanvasEngine {
         source: &S,
         pos: ViewPoint,
         ctx: InputContext,
-    ) -> (CanvasPart, Option<NodeId>) {
+    ) -> (CanvasPart, Option<NodeId>, Option<EdgeId>) {
         self.ensure_hit_plan(source);
         let Some(plan) = &self.hit_plan else {
-            return (CanvasPart::Canvas, None);
+            return (CanvasPart::Canvas, None, None);
         };
         let minimap = self.resolve_minimap_panel(self.viewport_size, ctx.minimap_rect);
         let part = if ctx.over_occluder || self.occluded(pos) {
@@ -750,7 +802,12 @@ impl CanvasEngine {
         } else {
             plan.pick_with_minimap(&self.view, source, pos, false).part
         };
-        (part, plan.hover_owner(source, pos, part.target()))
+        let target = part.target();
+        (
+            part,
+            plan.hover_owner(source, pos, target),
+            plan.hover_edge_owner(source, pos, target),
+        )
     }
 
     fn frozen_minimap(&self) -> Option<MiniMapProjection> {

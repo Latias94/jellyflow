@@ -24,10 +24,31 @@ pub use ribbon::{
 };
 
 pub const MAX_STROKE_WIDTH_PX: f32 = 256.0;
+/// Maximum halo width expressed as **total extra stroke diameter** in logical pixels
+/// (half is added to each side via [`halo_per_side_spread_px`]).
 pub const MAX_HALO_WIDTH_PX: f32 = 64.0;
 pub const MAX_VISIBLE_DASHES: usize = 8192;
 pub const DEFAULT_ANIMATED_DASH_PATTERN: (f32, f32) = (8.0, 6.0);
 pub const DEFAULT_AS_CHILD_STUB_PX: f32 = 28.0;
+
+/// Sanitizes a halo width (expressed as **total extra stroke diameter** in logical pixels,
+/// matching [`EdgeVisualSpec::halo_width_px`]) into `[0.0, MAX_HALO_WIDTH_PX]`.
+/// Non-finite or non-positive inputs resolve to `0.0`.
+#[must_use]
+pub fn halo_total_extra_width_px(width_px: f32) -> f32 {
+    if width_px.is_finite() && width_px > 0.0 {
+        width_px.min(MAX_HALO_WIDTH_PX)
+    } else {
+        0.0
+    }
+}
+
+/// Per-side radial halo spread (`halo_total_extra_width_px(width_px) * 0.5`) added to a stroke's
+/// half-width. Matches GPUI's tuned `2.75 px`/side visual look for the default `5.5 px` halo.
+#[must_use]
+pub fn halo_per_side_spread_px(width_px: f32) -> f32 {
+    halo_total_extra_width_px(width_px) * 0.5
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -224,6 +245,8 @@ pub struct EdgeVisualSpec {
     pub end_width_px: f32,
     /// Width before interaction feedback, for shared fork trunks.
     pub resting_width_px: f32,
+    /// Total extra stroke diameter in logical pixels (capped at [`MAX_HALO_WIDTH_PX`]).
+    /// Per-side radial spread is [`halo_per_side_spread_px`] (`2.75 px` per side for `5.5`).
     pub halo_width_px: f32,
     pub halo_alpha: f32,
     pub dash: Option<(f32, f32)>,
@@ -519,7 +542,8 @@ pub(crate) fn clip_axes(axes: [(f32, f32, f32, f32); 2]) -> Option<(f64, f64)> {
     Some((enter, exit))
 }
 
-/// Label clearance including the stroke, halo, projecting cap and one AA pixel.
+/// Label clearance including the stroke, per-side halo spread (from total extra diameter
+/// `halo_width_px`), projecting cap and one AA pixel.
 #[must_use]
 pub fn knockout_margin_px(
     padding_px: f32,
@@ -532,7 +556,8 @@ pub fn knockout_margin_px(
     } else {
         half_width_px
     };
-    let margin = padding_px + half_width_px + halo_width_px + allowance + 1.0;
+    let margin =
+        padding_px + half_width_px + halo_per_side_spread_px(halo_width_px) + allowance + 1.0;
     if margin.is_finite() { margin } else { 0.0 }
 }
 
@@ -1045,13 +1070,25 @@ mod tests {
 
     #[test]
     fn label_clearance_and_pattern_bounds() {
+        // `halo_width_px` is total extra stroke diameter (`2.0` -> `1.0` per-side spread):
+        // Round/Square = 2 (pad) + 3 (half_w) + 1 (halo/2) + 3 (cap) + 1 (AA) = 10.
+        // Butt = 2 (pad) + 3 (half_w) + 1 (halo/2) + 0 (cap) + 1 (AA) = 7.
         for (cap, margin) in [
-            (StrokeCap::Round, 11.),
-            (StrokeCap::Square, 11.),
-            (StrokeCap::Butt, 8.),
+            (StrokeCap::Round, 10.),
+            (StrokeCap::Square, 10.),
+            (StrokeCap::Butt, 7.),
         ] {
             assert_eq!(knockout_margin_px(2., 3., 2., cap), margin);
             assert_eq!(knockout_margin_px(0., f32::INFINITY, 2., cap), 0.);
+        }
+        // Canonical halo diameter clamping and per-side spread.
+        assert_eq!(halo_total_extra_width_px(5.5), 5.5);
+        assert_eq!(halo_per_side_spread_px(5.5), 2.75);
+        assert_eq!(halo_total_extra_width_px(1000.0), MAX_HALO_WIDTH_PX);
+        assert_eq!(halo_per_side_spread_px(1000.0), MAX_HALO_WIDTH_PX * 0.5);
+        for bad in [0.0, -3.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(halo_total_extra_width_px(bad), 0.0);
+            assert_eq!(halo_per_side_spread_px(bad), 0.0);
         }
         let rects = [rect(1., 3.), rect(0., 0.), rect(f32::NAN, 2.)];
         assert_eq!(expand_knockout_rects(&rects, -1.), [rects[0]]);

@@ -5,8 +5,6 @@
 use std::borrow::Cow;
 use std::fmt::Write;
 
-use rustc_hash::{FxHashMap, FxHashSet};
-
 use crate::geometry::include_canvas_rect;
 use crate::{
     CanvasPoint, CanvasRect, CanvasSize, CanvasView, EdgeFlattenOptions, EdgeId,
@@ -963,66 +961,19 @@ fn selection_trunks(
     edges: &[&EdgePaintItem],
     plan: &crate::EdgePaintPlan,
 ) -> Vec<ForkTrunkPaintItem> {
-    let mut stems = FxHashSet::default();
-    let mut spines = FxHashMap::default();
-    let mut trunks = Vec::<ForkTrunkPaintItem>::new();
-    // Match the paint plan's tolerance while rebuilding the union from selected legs.
-    let key = |point: CanvasPoint| {
-        (
-            (f64::from(point.x) * 1024.0).round() as i64,
-            (f64::from(point.y) * 1024.0).round() as i64,
-        )
-    };
-    for edge in edges {
+    crate::scene::collect_fork_trunks(edges.iter().map(|edge| {
         let segment = match edge.view_edge {
             ViewEdgeId::Authored(id) => view.edge_route(id).and_then(|route| route.trunk_segment),
             ViewEdgeId::Structural(id) => view
                 .structural_route(id)
                 .and_then(|route| route.trunk_segment),
         };
-        let Some((start, junction)) = segment else {
-            continue;
+        let leg_start = match plan.path(edge, view).and_then(|path| path.commands.first()) {
+            Some(&PathCommand::MoveTo(leg)) => Some(leg),
+            _ => None,
         };
-        let parent = edge.effective_source;
-        let side = edge.source_side;
-        if start != junction && stems.insert((parent, side, key(start), key(junction))) {
-            trunks.push(ForkTrunkPaintItem {
-                parent,
-                side,
-                start,
-                end: junction,
-            });
-        }
-        let Some(&PathCommand::MoveTo(leg)) =
-            plan.path(edge, view).and_then(|path| path.commands.first())
-        else {
-            continue;
-        };
-        if leg == junction {
-            continue;
-        }
-        let ray = (
-            parent,
-            side,
-            key(junction),
-            leg.x.total_cmp(&junction.x),
-            leg.y.total_cmp(&junction.y),
-        );
-        let slot = *spines.entry(ray).or_insert_with(|| {
-            trunks.push(ForkTrunkPaintItem {
-                parent,
-                side,
-                start: junction,
-                end: leg,
-            });
-            trunks.len() - 1
-        });
-        let trunk = &mut trunks[slot];
-        if junction.distance_to(leg) > junction.distance_to(trunk.end) {
-            trunk.end = leg;
-        }
-    }
-    trunks
+        (edge.effective_source, edge.source_side, segment, leg_start)
+    }))
 }
 
 fn empty_bounds() -> CanvasRect {
@@ -1590,11 +1541,11 @@ fn world_ink(
     }
     let identity = ViewportTransform::default();
     let mut scratch = crate::StrokeWalkScratch::default();
-    let Some(poly_len) =
-        crate::flatten_edge_path_to_screen_into(&path.commands, identity, 0.1, &mut scratch)
-    else {
+    if crate::flatten_edge_path_to_screen_into(&path.commands, identity, 0.1, &mut scratch)
+        .is_none()
+    {
         return plain();
-    };
+    }
     let pieces: Vec<_> = path
         .commands
         .windows(2)
@@ -1629,33 +1580,26 @@ fn world_ink(
     ) else {
         return plain();
     };
-    let markers = [(kinds[0], true), (kinds[1], false)].map(|(kind, source)| {
-        let pose = if let [(_, _, Some(curve), _)] = pieces.as_slice() {
-            curve.marker_pose(&interval, source)?
-        } else {
-            let (tip, metrics, tangent) = if source {
-                (0., interval.source_metrics, path.source_tangent())
-            } else {
-                (
-                    (poly_len - (total - interval.target_tip_px)).max(0.),
-                    interval.target_metrics,
-                    (target_backoff == 0.)
-                        .then(|| path.target_tangent())
-                        .flatten(),
-                )
-            };
-            crate::sample_polyline_marker_pose_with_tangent(
-                &scratch.screen_segments,
-                0.,
-                poly_len,
-                tip,
-                source,
-                metrics,
-                tangent.map(|p| ViewPoint::new(p.x, p.y)),
-            )?
-        };
-        crate::resolve_marker_shape(kind, pose, width, Default::default())
-    });
+    let single_cubic = match pieces.as_slice() {
+        [(_, _, Some(curve), _)] => Some(curve),
+        _ => None,
+    };
+    let poses = crate::resolve_edge_marker_poses(
+        &path.commands,
+        &scratch.screen_segments,
+        &interval,
+        single_cubic,
+        1.0,
+        (0.0, target_backoff),
+    );
+    let markers = [
+        poses[0].and_then(|pose| {
+            crate::resolve_marker_shape(kinds[0], pose, width, Default::default())
+        }),
+        poses[1].and_then(|pose| {
+            crate::resolve_marker_shape(kinds[1], pose, width, Default::default())
+        }),
+    ];
     let mut shaft = String::new();
     let mut base = 0.;
     let mut previous = None;

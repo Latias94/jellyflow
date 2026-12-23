@@ -113,34 +113,19 @@ impl EdgePath {
 
     #[must_use]
     pub fn conservative_bounds(&self) -> Option<CanvasRect> {
-        let mut bounds = PathBounds::default();
-        for command in &self.commands {
-            match *command {
-                PathCommand::MoveTo(p) | PathCommand::LineTo(p) => bounds.include(p).ok()?,
-                PathCommand::CubicTo {
-                    control1,
-                    control2,
-                    to,
-                } => {
-                    bounds.include(control1).ok()?;
-                    bounds.include(control2).ok()?;
-                    bounds.include(to).ok()?;
-                }
-            }
-        }
-        bounds.finish().ok().flatten()
+        commands_conservative_bounds(&self.commands)
     }
 
     /// Analytic unit source-to-target tangent at the path's start endpoint.
     #[must_use]
     pub fn source_tangent(&self) -> Option<CanvasPoint> {
-        source_tangent(self)
+        commands_source_tangent(&self.commands)
     }
 
     /// Analytic unit source-to-target tangent at the path's end endpoint.
     #[must_use]
     pub fn target_tangent(&self) -> Option<CanvasPoint> {
-        target_tangent(self)
+        commands_target_tangent(&self.commands)
     }
 
     /// Samples a point and unit source-to-target tangent at a semantic arc-length anchor.
@@ -637,16 +622,35 @@ impl PathBounds {
     }
 }
 
-fn command_endpoint(command: &PathCommand) -> CanvasPoint {
+pub(crate) fn command_endpoint(command: &PathCommand) -> CanvasPoint {
     match *command {
         PathCommand::MoveTo(p) | PathCommand::LineTo(p) => p,
         PathCommand::CubicTo { to, .. } => to,
     }
 }
 
-fn source_tangent(path: &EdgePath) -> Option<CanvasPoint> {
+pub(crate) fn commands_conservative_bounds(commands: &[PathCommand]) -> Option<CanvasRect> {
+    let mut bounds = PathBounds::default();
+    for command in commands {
+        match *command {
+            PathCommand::MoveTo(p) | PathCommand::LineTo(p) => bounds.include(p).ok()?,
+            PathCommand::CubicTo {
+                control1,
+                control2,
+                to,
+            } => {
+                bounds.include(control1).ok()?;
+                bounds.include(control2).ok()?;
+                bounds.include(to).ok()?;
+            }
+        }
+    }
+    bounds.finish().ok().flatten()
+}
+
+pub(crate) fn commands_source_tangent(commands: &[PathCommand]) -> Option<CanvasPoint> {
     let mut current = None;
-    for command in &path.commands {
+    for command in commands {
         match *command {
             PathCommand::MoveTo(p) => current = Some(p),
             PathCommand::LineTo(to) => {
@@ -675,10 +679,10 @@ fn source_tangent(path: &EdgePath) -> Option<CanvasPoint> {
     None
 }
 
-fn target_tangent(path: &EdgePath) -> Option<CanvasPoint> {
+pub(crate) fn commands_target_tangent(commands: &[PathCommand]) -> Option<CanvasPoint> {
     let mut current = None;
     let mut tangent = None;
-    for command in &path.commands {
+    for command in commands {
         match *command {
             PathCommand::MoveTo(p) => current = Some(p),
             PathCommand::LineTo(to) => {
@@ -701,6 +705,14 @@ fn target_tangent(path: &EdgePath) -> Option<CanvasPoint> {
         }
     }
     tangent
+}
+
+fn source_tangent(path: &EdgePath) -> Option<CanvasPoint> {
+    commands_source_tangent(&path.commands)
+}
+
+fn target_tangent(path: &EdgePath) -> Option<CanvasPoint> {
+    commands_target_tangent(&path.commands)
 }
 
 fn segment_length(seg: EdgePathSegment) -> f64 {

@@ -126,6 +126,72 @@ impl NodeLayoutItem {
             && !self.moving
             && !self.container_collapsed
     }
+
+    /// Scales a canvas-space length into logical screen pixels at `zoom`.
+    /// Non-finite inputs or non-positive zoom return `0.0`.
+    #[must_use]
+    pub fn scale_px(&self, canvas_px: f32, zoom: f32) -> f32 {
+        if !canvas_px.is_finite() || !zoom.is_finite() || zoom <= 0.0 {
+            return 0.0;
+        }
+        let scaled = canvas_px * zoom;
+        if scaled.is_finite() { scaled } else { 0.0 }
+    }
+
+    /// Scales a canvas-space length into logical screen pixels at `zoom`, clamped to
+    /// `[min_px, max_px]`. Non-finite bounds fall back safely (`min_px -> 0.0`,
+    /// `max_px -> f32::MAX`), and `max_px < min_px` clamps to `min_px`.
+    #[must_use]
+    pub fn scale_clamped(&self, canvas_px: f32, zoom: f32, min_px: f32, max_px: f32) -> f32 {
+        let minimum = if min_px.is_finite() {
+            min_px.max(0.0)
+        } else {
+            0.0
+        };
+        let maximum = if max_px.is_finite() {
+            max_px.max(minimum)
+        } else {
+            f32::MAX
+        };
+        self.scale_px(canvas_px, zoom).clamp(minimum, maximum)
+    }
+
+    /// Scales a logical font size into screen pixels clamped to `[min_px, max_px]`.
+    #[must_use]
+    pub fn font_px(&self, base_px: f32, zoom: f32, min_px: f32, max_px: f32) -> f32 {
+        self.scale_clamped(base_px, zoom, min_px, max_px)
+    }
+
+    /// Rounds `zoom` to the nearest positive multiple of `step` (at least `step`).
+    /// Invalid `step` leaves `zoom` unchanged; invalid `zoom` falls back to `1.0`.
+    #[must_use]
+    pub fn quantized_zoom(&self, zoom: f32, step: f32) -> f32 {
+        if !zoom.is_finite() || zoom <= 0.0 {
+            return 1.0;
+        }
+        if !step.is_finite() || step <= 0.0 {
+            return zoom;
+        }
+        let quantized =
+            ((f64::from(zoom) / f64::from(step)).round().max(1.0) * f64::from(step)) as f32;
+        if quantized.is_finite() && quantized > 0.0 {
+            quantized
+        } else {
+            zoom
+        }
+    }
+
+    /// Returns whether the card's current screen bounds are at least `(min_w, min_h)` logical
+    /// pixels. Non-finite dimensions return `false`.
+    #[must_use]
+    pub fn fits_screen_px(&self, min_w: f32, min_h: f32) -> bool {
+        min_w.is_finite()
+            && min_h.is_finite()
+            && self.screen_size.width.is_finite()
+            && self.screen_size.height.is_finite()
+            && self.screen_size.width >= min_w
+            && self.screen_size.height >= min_h
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -243,6 +309,24 @@ impl EdgePathView<'_> {
             commands: self.commands.to_vec(),
             label: self.label,
         }
+    }
+
+    /// Analytic unit source-to-target tangent at the path's start endpoint without cloning.
+    #[must_use]
+    pub fn source_tangent(&self) -> Option<CanvasPoint> {
+        crate::routing::commands_source_tangent(self.commands)
+    }
+
+    /// Analytic unit source-to-target tangent at the path's end endpoint without cloning.
+    #[must_use]
+    pub fn target_tangent(&self) -> Option<CanvasPoint> {
+        crate::routing::commands_target_tangent(self.commands)
+    }
+
+    /// Conservative canvas-space bounding box of all command control points without cloning.
+    #[must_use]
+    pub fn conservative_bounds(&self) -> Option<crate::CanvasRect> {
+        crate::routing::commands_conservative_bounds(self.commands)
     }
 }
 impl<'a> From<&'a EdgePath> for EdgePathView<'a> {

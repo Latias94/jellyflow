@@ -1215,6 +1215,101 @@ impl CanvasEngine {
             .unwrap_or(ViewRect::new(ViewPoint::default(), viewport_size))
     }
 
+    /// Clamps the top-left of a screen-space overlay inside the safe area while avoiding any
+    /// active minimap panel. Returns `pos` unchanged if the viewport or safe area is invalid.
+    #[must_use]
+    pub fn clamp_overlay_pos(
+        &self,
+        viewport_size: ViewSize,
+        pos: ViewPoint,
+        size: ViewSize,
+        margin_px: f32,
+    ) -> ViewPoint {
+        self.place_overlay(viewport_size, size, |safe| {
+            safe.clamp_child(ViewRect::new(pos, size), margin_px)
+        })
+        .map_or(pos, |rect| rect.origin)
+    }
+
+    /// Places a popover beside a visible node's live screen rectangle inside the unobstructed
+    /// safe area, avoiding any active minimap panel. Returns `None` if the document mismatches
+    /// or the node is not effectively visible.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_popover_for_node<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        node: NodeId,
+        viewport_size: ViewSize,
+        size: ViewSize,
+        placement: crate::PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+    ) -> Option<ViewRect> {
+        if self.document != Some(source.document_key())
+            || !self.view.is_node_effectively_visible(node)
+        {
+            return None;
+        }
+        let presentation = self.presentation(source);
+        let anchor = self
+            .view
+            .effective_node_rect(node, &presentation)?
+            .to_view_rect(self.viewport())?;
+        self.place_popover(viewport_size, anchor, size, placement, gap_px, margin_px)
+    }
+
+    /// Places a popover around a canvas-local logical pixel point inside the unobstructed safe
+    /// area, flipping sides if needed and avoiding any active minimap panel.
+    #[must_use]
+    pub fn place_popover_at_point(
+        &self,
+        viewport_size: ViewSize,
+        point: ViewPoint,
+        size: ViewSize,
+        placement: crate::PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+    ) -> Option<ViewRect> {
+        self.place_popover(
+            viewport_size,
+            ViewRect::new(point, ViewSize::default()),
+            size,
+            placement,
+            gap_px,
+            margin_px,
+        )
+    }
+
+    fn place_popover(
+        &self,
+        viewport_size: ViewSize,
+        anchor: ViewRect,
+        size: ViewSize,
+        placement: crate::PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+    ) -> Option<ViewRect> {
+        self.place_overlay(viewport_size, size, |area| {
+            crate::place_popover_in_safe_area(anchor, size, area, placement, gap_px, margin_px)
+        })
+    }
+
+    fn place_overlay(
+        &self,
+        viewport_size: ViewSize,
+        size: ViewSize,
+        place: impl Fn(ViewRect) -> ViewRect,
+    ) -> Option<ViewRect> {
+        let safe = self
+            .profile()
+            .camera
+            .safe_insets
+            .inset_rect(viewport_size)?;
+        let panel = self.resolve_minimap_panel(viewport_size, None);
+        crate::place_overlay_avoiding_panel(safe, size, panel, 0.0, |area| Some(place(area)))
+    }
+
     pub(super) fn padded_insets(&self, padding_px: f32) -> Option<ViewInsets> {
         (padding_px.is_finite() && padding_px >= 0.0)
             .then(|| self.profile().camera.safe_insets.expanded(padding_px))
@@ -1350,6 +1445,38 @@ impl CanvasEngine {
         bounds.is_some_and(|bounds| {
             self.fit_bounds_with_insets(bounds, viewport_size, insets, transition)
         })
+    }
+
+    /// Frames the currently selected nodes, or falls back to the full view when no nodes are
+    /// selected.
+    pub fn fit_selection<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        viewport_size: ViewSize,
+        padding_px: f32,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        self.padded_insets(padding_px).is_some_and(|insets| {
+            self.fit_selection_with_insets(source, viewport_size, insets, transition)
+        })
+    }
+
+    /// Frames the currently selected nodes using explicit insets, or falls back to the full view
+    /// when no nodes are selected.
+    pub fn fit_selection_with_insets<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        viewport_size: ViewSize,
+        insets: ViewInsets,
+        transition: Option<ViewportTransition>,
+    ) -> bool {
+        self.sync(source);
+        if self.view.selection().nodes.is_empty() {
+            self.fit_view_with_insets(source, viewport_size, insets, transition)
+        } else {
+            let selected: Vec<_> = self.view.selection().nodes.iter().copied().collect();
+            self.fit_nodes_with_insets(source, &selected, viewport_size, insets, transition)
+        }
     }
 
     /// Expand collapsed hierarchy parents, nearest first. The cached ancestor

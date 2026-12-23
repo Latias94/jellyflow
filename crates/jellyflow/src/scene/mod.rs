@@ -18,6 +18,7 @@ mod node_layout;
 use crate::{InteractionPresentation, ViewPoint, ViewRect, ViewSize};
 
 use chrome::{push_resize_handles, shows_resize_handles};
+pub(crate) use edge_paint::collect_fork_trunks;
 use edge_paint::reconnecting_edge;
 
 pub use frame::{
@@ -27,7 +28,7 @@ pub use frame::{
 pub(crate) use frame::{Measurement, minimap_panel};
 pub use hit::{
     AdornmentPlacement, CanvasPart, FrameHits, HitDetail, HitPlan, HitTarget, HostPartId,
-    NodeConnectHandleItem, OverlayId, clip_hit_rect,
+    NodeConnectHandleItem, OverlayId, OverlayOwner, clip_hit_rect,
 };
 pub(crate) use hit::{HandleClip, connect_handles, nearest_connect_handle_side, project_rect};
 pub use items::{
@@ -40,7 +41,8 @@ pub use labels::{EdgeLabelCandidate, resolve_edge_label_rect, resolve_edge_label
 pub use lod::{NodeLod, RenderLayoutOptions, ZoomMeasurementPolicy};
 pub use minimap::{
     MiniMapNodeRect, MiniMapOptions, MiniMapPlacement, MiniMapProjection, MiniMapScene,
-    build_minimap_scene, build_minimap_scene_into,
+    build_minimap_scene, build_minimap_scene_into, minimap_accent_bar_rect,
+    minimap_node_display_rect, minimap_top_rim_rect,
 };
 
 /// Read interaction fields such as `hovered_part` directly from the frame's presentation.

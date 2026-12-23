@@ -285,6 +285,39 @@ impl FramePlan {
             .chain(self.hit_plan.occluders.iter().copied())
     }
 
+    /// Obstacles that offscreen indicator pills should avoid inside `safe`:
+    /// non-container or collapsed foreground nodes intersecting `safe`, the minimap panel, and
+    /// registered HUD occluders.
+    pub fn indicator_obstacles(&self, safe: ViewRect) -> impl Iterator<Item = ViewRect> + '_ {
+        self.foreground_nodes
+            .iter()
+            .filter(|n| !n.is_container || n.container_collapsed)
+            .map(NodeLayoutItem::screen_rect)
+            .filter(move |rect| safe.intersects(*rect))
+            .chain(self.minimap_projection.map(|p| p.panel_rect))
+            .chain(self.hit_plan.occluders.iter().copied())
+    }
+
+    /// Copies this frame's offscreen indicators into `out`, collects canonical obstacles into
+    /// `obstacles`, and places measured pills inside `safe` without steady-state allocations.
+    pub fn place_offscreen_indicators_into(
+        &self,
+        safe: ViewRect,
+        measured: &[ViewSize],
+        out: &mut Vec<super::OffscreenIndicatorItem>,
+        obstacles: &mut Vec<ViewRect>,
+    ) {
+        out.clear();
+        obstacles.clear();
+        let items = self.offscreen_indicators();
+        if items.is_empty() || !safe.is_positive_finite() {
+            return;
+        }
+        out.extend_from_slice(items);
+        obstacles.extend(self.indicator_obstacles(safe));
+        place_offscreen_indicators(safe, out, measured, obstacles);
+    }
+
     pub fn clear(&mut self) {
         self.safe_insets = Default::default();
         self.mount_accepted = false;

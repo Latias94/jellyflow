@@ -55,8 +55,8 @@ pub use geometry::{
     ViewRect, ViewSize, place_overlay_avoiding_panel, place_popover_in_safe_area,
 };
 pub use grid::{
-    BackgroundPattern, BackgroundVignette, GridAxisTicks, GridOctave, GridStyle, GridTick,
-    MAX_GRID_TICKS, compute_grid_octaves, grid_axis_ticks,
+    BackgroundPattern, BackgroundVignette, CanvasBackground, GridAxisTicks, GridOctave, GridStyle,
+    GridTick, MAX_GRID_TICKS, compute_grid_octaves, grid_axis_ticks,
 };
 pub use hull::{
     HullOptions, HullScratch, RoundedHull, compute_rounded_hull, compute_rounded_hull_with_scratch,
@@ -71,8 +71,9 @@ pub use input::{
     TabNavigationPolicy, WheelAction, WheelMode, WheelSample, WheelSource,
 };
 pub use input_helpers::{
-    ClipboardOwnershipTracker, ClipboardPasteDecision, GraphClipboardOwnership, ImeState,
-    NativeClipboardObservation, NativeClipboardState, PasteGestureScope,
+    ClipboardOwnershipTracker, ClipboardPasteDecision, ClipboardShortcutAction,
+    GraphClipboardOwnership, ImeState, NativeClipboardObservation, NativeClipboardState,
+    PasteGestureScope, resolve_clipboard_shortcut,
 };
 pub use interaction::ExternalDragSession;
 pub use interaction::{
@@ -100,12 +101,13 @@ pub use motion::{
     exp_decay_factor,
 };
 pub use paint::{
-    CanvasChromeStyle, ConnectHandleGlyph, ConnectHandleVisualStyle, DropPreviewOptions,
-    DropPreviewPrimitive, DropPreviewScene, EdgeLabelFeedback, EdgeLabelPass, EdgeLabelPassScratch,
-    GradientBand, GradientBandBuilder, InteractionOverlayScene, OverlayLayer, OverlayPrimitive,
-    RibbonMeshBuilder, RibbonMeshOptions, RibbonVertex, VignetteTrapezoid,
-    build_drop_preview_primitives, build_interaction_overlay_primitives, build_vignette_trapezoids,
-    walk_even_odd_scanlines,
+    CanvasChromeStyle, ConnectHandleGlyph, ConnectHandleVisualStyle, DropPreviewLabels,
+    DropPreviewOptions, DropPreviewPrimitive, DropPreviewScene, EdgeHalo, EdgeLabelFeedback,
+    EdgeLabelPass, EdgeLabelPassScratch, EdgeStyle, EdgeStyleTarget, GradientBand,
+    GradientBandBuilder, InteractionOverlayScene, MiniMapNodeStyle, MiniMapShadow, MiniMapStyle,
+    OverlayLayer, OverlayPrimitive, OverlayRenderHints, RibbonMeshBuilder, RibbonMeshOptions,
+    RibbonVertex, VignetteTrapezoid, build_drop_preview_primitives,
+    build_interaction_overlay_primitives, build_vignette_trapezoids, walk_even_odd_scanlines,
 };
 pub use policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionRejection,
@@ -128,8 +130,8 @@ pub use routing::{
     bezier_edge_path, edge_path_contains_point, edge_path_distance, flatten_commands,
     flatten_commands_into, flatten_edge_path, flattened_edge_distance, fork_spine_edge_path,
     fork_spine_segments, handle_anchor_position, marker_metrics, mindmap_branch_edge_path,
-    orthogonal_edge_path, polyline_edge_path, resolve_anchor_position, resolve_edge_path,
-    resolve_edge_path_ex, resolve_floating_anchor, resolve_marker_shape,
+    orthogonal_edge_path, polyline_edge_path, resolve_anchor_position, resolve_edge_marker_poses,
+    resolve_edge_path, resolve_edge_path_ex, resolve_floating_anchor, resolve_marker_shape,
     rounded_polyline_edge_path, sample_polyline_marker_pose,
     sample_polyline_marker_pose_with_tangent, smoothstep_edge_path, straight_edge_path,
 };
@@ -143,13 +145,14 @@ pub use scene::{
     HitDetail, HitPlan, HitTarget, HostPartId, MeasurementDelta, MiniMapA11ySummary,
     MiniMapNodeRect, MiniMapOptions, MiniMapPlacement, MiniMapProjection, MiniMapScene, MountPlan,
     NodeA11yContext, NodeConnectHandleItem, NodeLayer, NodeLayoutItem, NodeLod, NodeMeasurement,
-    NodeMeasurementRef, OffscreenIndicatorItem, OverlayId, PortA11yContext, PortMeasurement,
-    PortMeasurementRef, ReconnectKnobItem, RenderLayoutOptions, RenderLayoutPlan, ResizeHandleItem,
-    SelectionA11yContext, SummaryBracketPaintItem, ZoomMeasurementPolicy, build_minimap_scene,
-    build_minimap_scene_into, clip_hit_rect, format_canvas_a11y_label, format_node_a11y_label,
-    format_node_item_a11y_label, format_selection_announcement, format_selection_announcement_for,
-    place_offscreen_indicators, resolve_edge_label_rect, resolve_edge_label_rects,
-    resolve_minimap_panel_rect,
+    NodeMeasurementRef, OffscreenIndicatorItem, OverlayId, OverlayOwner, PortA11yContext,
+    PortMeasurement, PortMeasurementRef, ReconnectKnobItem, RenderLayoutOptions, RenderLayoutPlan,
+    ResizeHandleItem, SelectionA11yContext, SummaryBracketPaintItem, ZoomMeasurementPolicy,
+    build_minimap_scene, build_minimap_scene_into, clip_hit_rect, format_canvas_a11y_label,
+    format_node_a11y_label, format_node_item_a11y_label, format_selection_announcement,
+    format_selection_announcement_for, minimap_accent_bar_rect, minimap_node_display_rect,
+    minimap_top_rim_rect, place_offscreen_indicators, resolve_edge_label_rect,
+    resolve_edge_label_rects, resolve_minimap_panel_rect,
 };
 pub use spatial::{HierarchicalSpatialIndex, LabelLayoutScratch, SpatialQueryScratch};
 pub use store::{
@@ -174,20 +177,21 @@ pub use stroke::{
     MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, MeasuredScreenCubic, RibbonJoin, RibbonJoinGroup,
     RibbonSection, ScreenCubic, StrokeCap, StrokeCapPolicy, StrokeSample, StrokeWalkScratch,
     clip_segment_to_rect_f64, expand_knockout_rects, expand_knockout_rects_into,
-    flatten_edge_path_to_screen_into, for_each_shaft_segment, knockout_margin_px,
-    marker_stroke_width_cap, resolve_crossing_arc_gaps, resolve_crossing_arc_gaps_into,
-    resolve_edge_stroke_interval, resolve_edge_stroke_interval_with_cap, resolve_edge_visual_spec,
-    resolve_edge_visual_state, resolve_marker_stroke_width, resolve_summary_bracket_visual_state,
-    ribbon_outer_arc_steps, ribbon_outline_polygon, ribbon_outline_polygon_into,
-    sanitize_dash_pattern, sanitize_dash_pattern_min, segments_intersect_rect,
-    segments_intersect_rect_with_gaps_scratch, solve_ribbon_inner_joins,
-    solve_ribbon_inner_joins_with_scratch, solve_ribbon_joins_with_fringe,
-    solve_ribbon_joins_with_scratch, solve_ribbon_sections, solve_ribbon_sections_with_caps,
-    solve_ribbon_sections_with_scratch, solve_strip_with_caps, solve_strip_with_scratch,
-    visible_segment_intervals_outside_rects_f64, walk_visible_stroke_runs,
-    walk_visible_stroke_runs_with_gaps, walk_visible_stroke_runs_with_scratch,
+    flatten_edge_path_to_screen_into, for_each_shaft_segment, halo_per_side_spread_px,
+    halo_total_extra_width_px, knockout_margin_px, marker_stroke_width_cap,
+    resolve_crossing_arc_gaps, resolve_crossing_arc_gaps_into, resolve_edge_stroke_interval,
+    resolve_edge_stroke_interval_with_cap, resolve_edge_visual_spec, resolve_edge_visual_state,
+    resolve_marker_stroke_width, resolve_summary_bracket_visual_state, ribbon_outer_arc_steps,
+    ribbon_outline_polygon, ribbon_outline_polygon_into, sanitize_dash_pattern,
+    sanitize_dash_pattern_min, segments_intersect_rect, segments_intersect_rect_with_gaps_scratch,
+    solve_ribbon_inner_joins, solve_ribbon_inner_joins_with_scratch,
+    solve_ribbon_joins_with_fringe, solve_ribbon_joins_with_scratch, solve_ribbon_sections,
+    solve_ribbon_sections_with_caps, solve_ribbon_sections_with_scratch, solve_strip_with_caps,
+    solve_strip_with_scratch, visible_segment_intervals_outside_rects_f64,
+    walk_visible_stroke_runs, walk_visible_stroke_runs_with_gaps,
+    walk_visible_stroke_runs_with_scratch,
 };
-pub use swr_cache::{SwrLookup, SwrRasterCache, SwrRequest};
+pub use swr_cache::{RasterRequest, RasterSlot, SwrLookup, SwrRasterCache, SwrRequest};
 pub use view::{
     CachedEdgeRoute, CachedStructuralRoute, CanvasView, DerivedEdgeRoute, EmphasisMode,
     MeasuredPort, MeasurementKind, NodeEmphasis, OutlineOptions, OutlineRow, PortGeometry,

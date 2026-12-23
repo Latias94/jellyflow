@@ -119,7 +119,7 @@ impl CanvasEngine {
             return CanvasEffects::default();
         }
         self.set_viewport_size(sample.viewport_size);
-        let (part, hover_owner) = self.input_hit(target, sample.view_pos, ctx);
+        let (part, hover_owner, _) = self.input_hit(target, sample.view_pos, ctx);
         let hit = part.target();
         // Closing an inline editor can immediately invalidate native hit regions.
         let adornment = match hit {
@@ -624,7 +624,7 @@ impl CanvasEngine {
             self.animator.cancel();
         }
         if self.controller.is_idle() {
-            let (part, bridge) = self.input_hit(target, sample.view_pos, ctx);
+            let (part, bridge, hover_edge) = self.input_hit(target, sample.view_pos, ctx);
             self.record_text_surface(part.target(), sample, ctx);
             return self.controller.on_hover(
                 target,
@@ -632,6 +632,7 @@ impl CanvasEngine {
                 part,
                 sample.view_pos,
                 bridge,
+                hover_edge,
                 self.hit_plan.as_ref(),
             );
         }
@@ -700,7 +701,7 @@ impl CanvasEngine {
             return effects;
         }
         self.clicks.moved(sample);
-        let (part, bridge) = if self.clicks.is_pressed()
+        let (part, bridge, hover_edge) = if self.clicks.is_pressed()
             || ctx.over_selectable_text
             || matches!(
                 pointer,
@@ -708,7 +709,7 @@ impl CanvasEngine {
             ) {
             self.input_hit(target, sample.view_pos, ctx)
         } else {
-            (CanvasPart::Canvas, None)
+            (CanvasPart::Canvas, None, None)
         };
         let hit = part.target();
         self.record_text_surface(hit, sample, ctx);
@@ -758,6 +759,7 @@ impl CanvasEngine {
                     part,
                     sample.view_pos,
                     bridge,
+                    hover_edge,
                     self.hit_plan.as_ref(),
                 );
                 if self.view.structural_route(child).is_some() {

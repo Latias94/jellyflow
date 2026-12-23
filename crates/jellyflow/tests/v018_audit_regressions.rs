@@ -135,8 +135,9 @@ fn projected_scope_patch_isolation_hulls_routes_clone_and_document_switch() {
     let proj_c = g.add_node(container(300.0, 100.0, 260.0, 200.0));
     let pc = g.add_node(card(340.0, 180.0, 80.0, 40.0).with_container(proj_c));
 
-    let scope_a = g.add_node(card(0.0, 400.0, 60.0, 40.0));
-    let scope_b = g.add_node(card(100.0, 400.0, 60.0, 40.0));
+    let s1 = g.add_node(card(0.0, 400.0, 60.0, 40.0));
+    let s2 = g.add_node(card(100.0, 400.0, 60.0, 40.0));
+    let (scope_a, scope_b) = if s1 < s2 { (s1, s2) } else { (s2, s1) };
     let target_b = g.add_node(card(220.0, 400.0, 60.0, 40.0));
     assert!(scope_a < scope_b);
 
@@ -1090,7 +1091,11 @@ fn tick_preserves_drag_preview_overrides_and_tick_with_handlers_updates_them() {
     let _a = g.add_node(card(100.0, 100.0, 100.0, 60.0));
     let b = g.add_node(card(300.0, 350.0, 100.0, 60.0));
     let c1 = g.add_node(container(700.0, 40.0, 700.0, 260.0));
-    let _c2 = g.add_node(container(940.0, 80.0, 300.0, 160.0).with_container(c1));
+    let _c2 = g.add_node(
+        container(940.0, 80.0, 300.0, 160.0)
+            .with_container(c1)
+            .with_z_index(1),
+    );
     let mut store = GraphStore::new(g);
     let mut engine = CanvasEngine::default();
     frame(&mut engine, &store);

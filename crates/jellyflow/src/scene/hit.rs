@@ -221,12 +221,90 @@ impl HitTarget {
     }
 }
 
+/// Optional graph entity that owns a host overlay, allowing hover state to stay anchored
+/// while the pointer interacts with the overlay.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub enum OverlayOwner {
+    /// Unowned overlay; hovering it clears card and edge hover.
+    #[default]
+    None,
+    /// Node-owned overlay, carrying the owning node's current screen bounds to bridge the gap.
+    Node(NodeId, ViewRect),
+    /// Authored-edge-owned overlay; hovering it retains `hovered_edge` and `hovered_edge_midpoint`.
+    Edge(EdgeId),
+}
+
+impl From<Option<(NodeId, ViewRect)>> for OverlayOwner {
+    fn from(owner: Option<(NodeId, ViewRect)>) -> Self {
+        match owner {
+            Some((node, bounds)) => Self::Node(node, bounds),
+            None => Self::None,
+        }
+    }
+}
+
+impl From<(NodeId, ViewRect)> for OverlayOwner {
+    fn from((node, bounds): (NodeId, ViewRect)) -> Self {
+        Self::Node(node, bounds)
+    }
+}
+
+impl From<EdgeId> for OverlayOwner {
+    fn from(edge: EdgeId) -> Self {
+        Self::Edge(edge)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayHitOwner {
+    None,
+    Node(NodeId),
+    Edge(EdgeId),
+}
+
+impl OverlayHitOwner {
+    const fn node(self) -> Option<NodeId> {
+        match self {
+            Self::Node(node) => Some(node),
+            Self::None | Self::Edge(_) => None,
+        }
+    }
+
+    const fn edge(self) -> Option<EdgeId> {
+        match self {
+            Self::Edge(edge) => Some(edge),
+            Self::None | Self::Node(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct OverlayHit {
     id: OverlayId,
     bounds: ViewRect,
-    owner: Option<NodeId>,
+    owner: OverlayHitOwner,
     bridge: Option<ViewRect>,
+}
+
+impl OverlayHit {
+    fn new(id: OverlayId, bounds: ViewRect, owner: OverlayOwner) -> Self {
+        let (owner, bridge) = match owner {
+            OverlayOwner::None => (OverlayHitOwner::None, None),
+            OverlayOwner::Node(node, rect) => (
+                OverlayHitOwner::Node(node),
+                rect.is_positive_finite()
+                    .then(|| bridge_between(rect, bounds)),
+            ),
+            OverlayOwner::Edge(edge) => (OverlayHitOwner::Edge(edge), None),
+        };
+        Self {
+            id,
+            bounds,
+            owner,
+            bridge,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -368,17 +446,25 @@ impl FrameHits {
         bounds: ViewRect,
         owner: Option<(NodeId, ViewRect)>,
     ) {
+        self.push_overlay_with_owner(id, bounds, OverlayOwner::from(owner));
+    }
+
+    /// Registers a frame-local overlay owned by an authored edge, keeping `hovered_edge` and
+    /// `hovered_edge_midpoint` anchored while the pointer moves onto the overlay.
+    pub fn push_edge_overlay(&mut self, id: OverlayId, bounds: ViewRect, edge: EdgeId) {
+        self.push_overlay_with_owner(id, bounds, OverlayOwner::Edge(edge));
+    }
+
+    /// Registers a frame-local overlay with an explicit [`OverlayOwner`].
+    pub fn push_overlay_with_owner(
+        &mut self,
+        id: OverlayId,
+        bounds: ViewRect,
+        owner: OverlayOwner,
+    ) {
         self.overlays.retain(|overlay| overlay.id != id);
         if bounds.is_positive_finite() {
-            self.overlays.push(OverlayHit {
-                id,
-                bounds,
-                owner: owner.map(|(node, _)| node),
-                bridge: owner
-                    .map(|(_, rect)| rect)
-                    .filter(|rect| rect.is_positive_finite())
-                    .map(|rect| bridge_between(rect, bounds)),
-            });
+            self.overlays.push(OverlayHit::new(id, bounds, owner));
         }
     }
 
@@ -590,8 +676,16 @@ impl FrameHits {
                 .filter(|item| item.accepts_adornments())
                 .map(|item| item.id),
         );
-        self.overlays
-            .retain(|o| o.owner.is_none_or(|n| eligible.contains(&n)));
+        self.overlays.retain(|o| match o.owner {
+            OverlayHitOwner::None => true,
+            OverlayHitOwner::Node(node) => eligible.contains(&node),
+            OverlayHitOwner::Edge(edge) => frame
+                .edge_plan
+                .resting_edges
+                .iter()
+                .chain(&frame.edge_plan.elevated_edges)
+                .any(|item| item.authored_edge() == Some(edge)),
+        });
         self.adornments
             .retain(|(node, _), _| eligible.contains(node));
         eligible.clear();
@@ -986,17 +1080,25 @@ impl HitPlan {
         bounds: ViewRect,
         owner: Option<(NodeId, ViewRect)>,
     ) {
+        self.register_overlay_with_owner(id, bounds, OverlayOwner::from(owner));
+    }
+
+    /// Adds or replaces an overlay owned by an authored edge, keeping `hovered_edge` and
+    /// `hovered_edge_midpoint` anchored while the pointer moves onto the overlay.
+    pub fn register_edge_overlay(&mut self, id: OverlayId, bounds: ViewRect, edge: EdgeId) {
+        self.register_overlay_with_owner(id, bounds, OverlayOwner::Edge(edge));
+    }
+
+    /// Adds or replaces an overlay's hit rectangle with an explicit [`OverlayOwner`].
+    pub fn register_overlay_with_owner(
+        &mut self,
+        id: OverlayId,
+        bounds: ViewRect,
+        owner: OverlayOwner,
+    ) {
         self.overlays.retain(|overlay| overlay.id != id);
         if bounds.is_positive_finite() {
-            self.overlays.push(OverlayHit {
-                id,
-                bounds,
-                owner: owner.map(|(node, _)| node),
-                bridge: owner
-                    .map(|(_, rect)| rect)
-                    .filter(|rect| rect.is_positive_finite())
-                    .map(|rect| bridge_between(rect, bounds)),
-            });
+            self.overlays.push(OverlayHit::new(id, bounds, owner));
         }
     }
 
@@ -1487,7 +1589,7 @@ impl HitPlan {
                     overlay
                         .bridge
                         .filter(|&bridge| bridge.contains_point(point))
-                        .and(overlay.owner)
+                        .and_then(|_| overlay.owner.node())
                 })
                 .or_else(|| {
                     self.geometry
@@ -1502,8 +1604,9 @@ impl HitPlan {
                 .overlays
                 .iter()
                 .chain(&self.hits.overlays)
+                .rev()
                 .find(|overlay| overlay.id == id)
-                .and_then(|overlay| overlay.owner),
+                .and_then(|overlay| overlay.owner.node()),
             HitTarget::Node(node)
                 if source
                     .node(node)
@@ -1523,6 +1626,39 @@ impl HitPlan {
             | HitTarget::EdgeLabel(..)
             | HitTarget::Background => bridged_card(),
             HitTarget::Bend(_) | HitTarget::Reconnect(_, _) | HitTarget::GroupResize(_) => None,
+        }
+    }
+
+    /// Identifies the owning authored edge for an edge-owned overlay hit.
+    #[must_use]
+    pub fn hover_edge_owner<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        point: ViewPoint,
+        hit: HitTarget,
+    ) -> Option<EdgeId> {
+        if !self.matches_source(source) {
+            return None;
+        }
+        if !viewport_rect(self.geometry.options.viewport_size).contains_point(point)
+            || self
+                .occluders
+                .iter()
+                .chain(&self.geometry.minimap)
+                .any(|r| r.contains_point(point))
+        {
+            return None;
+        }
+        match hit {
+            HitTarget::Overlay(id) => self
+                .overlays
+                .iter()
+                .chain(&self.hits.overlays)
+                .rev()
+                .find(|overlay| overlay.id == id)
+                .and_then(|overlay| overlay.owner.edge())
+                .filter(|&edge| source.edge(edge).is_some()),
+            _ => None,
         }
     }
 }

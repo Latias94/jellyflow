@@ -713,6 +713,68 @@ impl CanvasEngine {
         true
     }
 
+    /// Updates the visible resize chrome and edge-hit band style in place without cancelling
+    /// active animations or gestures.
+    pub fn set_resize_handle_style(&mut self, style: crate::ResizeHandleStyle) -> bool {
+        let mut scene = self.profile().scene;
+        if scene.resize_handle_style == style {
+            return false;
+        }
+        scene.resize_handle_style = style;
+        self.set_scene_settings(scene);
+        true
+    }
+
+    /// Updates how perimeter node connect handles respond to pointer clicks and drags in place
+    /// without cancelling active animations or gestures.
+    pub fn set_connect_trigger_mode(&mut self, mode: crate::ConnectTriggerMode) -> bool {
+        if self.controller.profile.connection.node_handle_trigger == mode {
+            return false;
+        }
+        self.controller.profile.connection.node_handle_trigger = mode;
+        true
+    }
+
+    /// Switches between persistent document coordinates and pane-local projected views in place
+    /// without cancelling active animations or gestures, refreshing projected container frames
+    /// and hulls when toggling `ProjectedView`.
+    pub fn set_layout_coordinate_policy(&mut self, policy: crate::LayoutCoordinatePolicy) -> bool {
+        if self.controller.profile.interaction.layout_coordinate_policy == policy {
+            return false;
+        }
+        self.controller.profile.interaction.layout_coordinate_policy = policy;
+        self.view
+            .set_projected_view_active(policy == crate::LayoutCoordinatePolicy::ProjectedView);
+        self.view.advance_scene_rev();
+        self.view.clear_drop_labels();
+        self.drop_probe_dirty = true;
+        self.hit_stamp = None;
+        self.invalidate_frame();
+        true
+    }
+
+    /// Updates how clicking an offscreen indicator pill behaves in place without cancelling
+    /// active animations or gestures.
+    pub fn set_offscreen_indicator_click_policy(
+        &mut self,
+        policy: crate::OffscreenIndicatorClickPolicy,
+    ) -> bool {
+        if self
+            .controller
+            .profile
+            .interaction
+            .offscreen_indicator_click_policy
+            == policy
+        {
+            return false;
+        }
+        self.controller
+            .profile
+            .interaction
+            .offscreen_indicator_click_policy = policy;
+        true
+    }
+
     fn reconstrain_camera(&mut self) {
         let camera = self.camera_settings(self.viewport_size);
         let before = self.viewport();

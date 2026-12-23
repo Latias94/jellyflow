@@ -125,6 +125,11 @@ impl EdgeLabelPass {
     pub fn rect(&self, index: usize) -> Option<ViewRect> {
         self.resolved.get(index).copied().flatten()
     }
+    /// Returns the active drag-attach `(edge, label_index)` target resolved for this pass, if any.
+    #[must_use]
+    pub const fn attach_target(&self) -> Option<(EdgeId, usize)> {
+        self.target
+    }
     /// Reports whether the candidate at `index` is the active drag-attach label target.
     #[must_use]
     pub fn is_attach_target(&self, index: usize) -> bool {

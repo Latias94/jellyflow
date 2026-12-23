@@ -29,7 +29,7 @@ pub(crate) use fork::interactive_fork;
 pub use fork::{ForkSpineSegments, fork_spine_edge_path, fork_spine_segments};
 pub use markers::{
     MarkerFillMode, MarkerGeometry, MarkerMetrics, MarkerPose, MarkerShape, MarkerShapeOptions,
-    marker_metrics, resolve_marker_shape, sample_polyline_marker_pose,
+    marker_metrics, resolve_edge_marker_poses, resolve_marker_shape, sample_polyline_marker_pose,
     sample_polyline_marker_pose_with_tangent,
 };
 pub use orthogonal::{orthogonal_edge_path, smoothstep_edge_path};
@@ -37,7 +37,10 @@ pub use path::{
     EdgePath, EdgePathAnchor, EdgePathLabel, EdgePathSample, EdgePathSampleError, PathCommand,
     polyline_edge_path, rounded_polyline_edge_path,
 };
-pub(crate) use path::{PathLengths, label_tangent, summary_brace, unit_tangent};
+pub(crate) use path::{
+    PathLengths, command_endpoint, commands_conservative_bounds, commands_source_tangent,
+    commands_target_tangent, label_tangent, summary_brace, unit_tangent,
+};
 
 pub const DEFAULT_EDGE_INTERACTION_WIDTH: f32 = 18.0;
 pub const DEFAULT_EDGE_FLATTEN_ERROR: f32 = 0.75;

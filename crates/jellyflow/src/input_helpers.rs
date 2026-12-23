@@ -171,6 +171,55 @@ impl ClipboardOwnershipTracker {
     }
 }
 
+/// Result of arbitrating a clipboard shortcut between native read-only text selection,
+/// canvas graph clipboard commands, and normal key/event pass-through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClipboardShortcutAction {
+    /// Active read-only text selection owns Copy/Cut so Cut never deletes selected cards.
+    NativeTextSelection,
+    /// Dispatch canvas graph copy.
+    CanvasCopy,
+    /// Dispatch canvas graph cut.
+    CanvasCut,
+    /// Dispatch canvas/native paste routing.
+    CanvasPaste,
+    /// Not a canvas-owned clipboard shortcut (inline editing, passthrough tool, or other key).
+    PassThrough,
+}
+
+/// Arbitrates a resolved key binding between native text selection and canvas clipboard actions.
+#[must_use]
+pub const fn resolve_clipboard_shortcut(
+    binding: Option<crate::KeyBinding>,
+    has_text_selection: bool,
+    text_editing: bool,
+    tool_mode: crate::ToolMode,
+) -> ClipboardShortcutAction {
+    use crate::{HostShortcut, KeyBinding, ToolMode};
+    if text_editing || matches!(tool_mode, ToolMode::Passthrough) {
+        return ClipboardShortcutAction::PassThrough;
+    }
+    match binding {
+        Some(KeyBinding::Shortcut(HostShortcut::Copy)) => {
+            if has_text_selection {
+                ClipboardShortcutAction::NativeTextSelection
+            } else {
+                ClipboardShortcutAction::CanvasCopy
+            }
+        }
+        Some(KeyBinding::Shortcut(HostShortcut::Cut)) => {
+            if has_text_selection {
+                ClipboardShortcutAction::NativeTextSelection
+            } else {
+                ClipboardShortcutAction::CanvasCut
+            }
+        }
+        Some(KeyBinding::Shortcut(HostShortcut::Paste)) => ClipboardShortcutAction::CanvasPaste,
+        _ => ClipboardShortcutAction::PassThrough,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

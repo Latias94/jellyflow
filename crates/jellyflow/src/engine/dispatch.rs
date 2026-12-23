@@ -537,7 +537,7 @@ impl CanvasEngine {
         }
         let mut context = InputContext::default();
         context.minimap_rect = minimap_rect;
-        let (part, bridge) = self.input_hit(source, sample.view_pos, context);
+        let (part, bridge, hover_edge) = self.input_hit(source, sample.view_pos, context);
         self.controller
             .on_hover(
                 source,
@@ -545,6 +545,7 @@ impl CanvasEngine {
                 part,
                 sample.view_pos,
                 bridge,
+                hover_edge,
                 self.hit_plan.as_ref(),
             )
             .redraw

@@ -452,6 +452,7 @@ impl CanvasController {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_hover<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -459,6 +460,7 @@ impl CanvasController {
         part: crate::CanvasPart,
         pos: ViewPoint,
         hover_bridge: Option<NodeId>,
+        hover_edge: Option<EdgeId>,
         plan: Option<&crate::HitPlan>,
     ) -> CanvasEffects {
         if !self.is_idle() {
@@ -526,7 +528,8 @@ impl CanvasController {
             HitTarget::Bend(edge) => (None, Some(edge), None, Some(CursorHint::Grab)),
             HitTarget::Reconnect(edge, _) => (None, Some(edge), None, Some(CursorHint::Crosshair)),
             HitTarget::Connect(node, _) => (Some(node), None, None, Some(CursorHint::Crosshair)),
-            HitTarget::Overlay(_) | HitTarget::Background => (hover_bridge, None, None, None),
+            HitTarget::Overlay(_) => (hover_bridge, hover_edge, None, None),
+            HitTarget::Background => (hover_bridge, None, None, None),
             HitTarget::OffscreenIndicator(_) => (None, None, None, Some(CursorHint::Pointer)),
             HitTarget::MiniMap | HitTarget::Occluder => (None, None, None, None),
         };

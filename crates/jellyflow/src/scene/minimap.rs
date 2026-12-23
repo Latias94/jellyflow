@@ -116,6 +116,20 @@ impl MiniMapProjection {
         )
     }
 
+    /// Projects a positive world rectangle at the minimap scale without applying the 2 px
+    /// minimum card size clamp.
+    #[must_use]
+    pub fn canvas_rect_to_minimap_unclamped(&self, rect: CanvasRect) -> Option<ViewRect> {
+        if !rect.is_positive_finite() {
+            return None;
+        }
+        let view = ViewRect::new(
+            self.canvas_to_minimap(rect.origin),
+            rect.size.to_view_size(self.scale)?,
+        );
+        view.is_positive_finite().then_some(view)
+    }
+
     #[must_use]
     pub fn minimap_to_canvas(&self, point: ViewPoint) -> CanvasPoint {
         CanvasPoint::new(
@@ -230,9 +244,129 @@ pub struct MiniMapScene {
 }
 
 impl MiniMapScene {
+    #[must_use]
     pub fn clamped_lens_rect(&self, panel: ViewRect) -> Option<ViewRect> {
         self.viewport_rect.intersect(panel)
     }
+
+    /// Intersects the viewport lens with `panel` shrunk inward by `inset_px` on each side.
+    #[must_use]
+    pub fn clamped_lens_rect_inset(&self, panel: ViewRect, inset_px: f32) -> Option<ViewRect> {
+        let inner = if inset_px == 0.0 {
+            panel.is_positive_finite().then_some(panel)?
+        } else {
+            panel.shrink(inset_px)?
+        };
+        self.clamped_lens_rect(inner)
+    }
+
+    /// Resolves the screen-space display rectangle for a minimap card or container marker,
+    /// enforcing canonical minimum legibility bounds (`2 × 2 px` for containers, `3 × 2.5 px`
+    /// for foreground cards).
+    #[must_use]
+    pub fn minimap_node_display_rect(node: &MiniMapNodeRect) -> ViewRect {
+        minimap_node_display_rect(node)
+    }
+
+    /// Resolves the top accent strip rectangle inside a painted minimap card rectangle.
+    /// Returns `None` when the card is shorter than `4 px` or invalid.
+    #[must_use]
+    pub fn minimap_accent_bar_rect(
+        rect: ViewRect,
+        corner_radius: f32,
+        has_border: bool,
+    ) -> Option<ViewRect> {
+        minimap_accent_bar_rect(rect, corner_radius, has_border)
+    }
+
+    /// Resolves the 1 px top-rim highlight strip inset from a minimap panel's rounded corners
+    /// and border width.
+    #[must_use]
+    pub fn minimap_top_rim_rect(
+        panel_rect: ViewRect,
+        corner_radius: f32,
+        border_width: f32,
+    ) -> Option<ViewRect> {
+        minimap_top_rim_rect(panel_rect, corner_radius, border_width)
+    }
+}
+
+/// Resolves the screen-space display rectangle for a minimap card or container marker,
+/// enforcing canonical minimum legibility bounds (`2 × 2 px` for containers, `3 × 2.5 px`
+/// for foreground cards).
+#[must_use]
+pub fn minimap_node_display_rect(node: &MiniMapNodeRect) -> ViewRect {
+    let min_w = if node.is_container { 2.0 } else { 3.0 };
+    let min_h = if node.is_container { 2.0 } else { 2.5 };
+    ViewRect::new(
+        node.rect.origin,
+        ViewSize::new(
+            node.rect.size.width.max(min_w),
+            node.rect.size.height.max(min_h),
+        ),
+    )
+}
+
+/// Resolves the top accent strip rectangle inside a painted minimap card rectangle.
+/// Returns `None` when the card is shorter than `4 px` or invalid.
+#[must_use]
+pub fn minimap_accent_bar_rect(
+    rect: ViewRect,
+    corner_radius: f32,
+    has_border: bool,
+) -> Option<ViewRect> {
+    if !rect.is_positive_finite() || rect.size.height < 4.0 {
+        return None;
+    }
+    let radius = if corner_radius.is_finite() {
+        corner_radius
+            .max(0.0)
+            .min(rect.size.width.min(rect.size.height) * 0.5)
+    } else {
+        0.0
+    };
+    let inset = radius.min(rect.size.width * 0.25);
+    let top = if has_border { 1.0 } else { 0.0 };
+    let width = rect.size.width - 2.0 * inset;
+    let height = (rect.size.height * 0.25).clamp(1.5, 2.0);
+    let strip = ViewRect::new(
+        ViewPoint::new(rect.origin.x + inset, rect.origin.y + top),
+        ViewSize::new(width, height),
+    );
+    strip.is_positive_finite().then_some(strip)
+}
+
+/// Resolves the 1 px top-rim highlight strip inset from a minimap panel's rounded corners and
+/// border width.
+#[must_use]
+pub fn minimap_top_rim_rect(
+    panel_rect: ViewRect,
+    corner_radius: f32,
+    border_width: f32,
+) -> Option<ViewRect> {
+    if !panel_rect.is_positive_finite() {
+        return None;
+    }
+    let min_dim = panel_rect.size.width.min(panel_rect.size.height);
+    let radius = if corner_radius.is_finite() {
+        corner_radius.max(0.0).min(min_dim * 0.5)
+    } else {
+        0.0
+    };
+    let border = if border_width.is_finite() {
+        border_width.max(0.0)
+    } else {
+        0.0
+    };
+    let inset = radius.min(panel_rect.size.width * 0.25).max(border);
+    if panel_rect.size.width <= inset * 2.0 || panel_rect.size.height <= border * 2.0 + 1.0 {
+        return None;
+    }
+    let rim = ViewRect::new(
+        ViewPoint::new(panel_rect.origin.x + inset, panel_rect.origin.y + border),
+        ViewSize::new(panel_rect.size.width - inset * 2.0, 1.0),
+    );
+    rim.is_positive_finite().then_some(rim)
 }
 /// Projects post-flush node bounds, edge endpoints, and the viewport into a minimap panel.
 #[must_use]

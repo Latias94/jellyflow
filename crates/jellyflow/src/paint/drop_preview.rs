@@ -4,6 +4,41 @@ use crate::{
     BranchSide, DEFAULT_AS_CHILD_STUB_PX, DropIntent, FramePlan, ViewPoint, ViewRect, ViewSize,
 };
 
+/// Localized captions for the built-in drop preview badges and detach pills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DropPreviewLabels {
+    pub child: &'static str,
+    pub detach: &'static str,
+}
+
+impl Default for DropPreviewLabels {
+    fn default() -> Self {
+        Self {
+            child: "+ Child",
+            detach: "Detach",
+        }
+    }
+}
+
+impl DropPreviewLabels {
+    #[must_use]
+    pub const fn new(child: &'static str, detach: &'static str) -> Self {
+        Self { child, detach }
+    }
+
+    #[must_use]
+    pub const fn with_child(mut self, child: &'static str) -> Self {
+        self.child = child;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_detach(mut self, detach: &'static str) -> Self {
+        self.detach = detach;
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DropPreviewOptions {
     pub chrome: CanvasChromeStyle,

@@ -490,6 +490,29 @@ pub fn sample_polyline_marker_pose_with_tangent(
     metrics: MarkerMetrics,
     endpoint_tangent: Option<ViewPoint>,
 ) -> Option<MarkerPose> {
+    sample_polyline_marker_pose_inner(
+        segments,
+        span_start,
+        span_end,
+        tip_dist,
+        from_start,
+        metrics,
+        endpoint_tangent,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_polyline_marker_pose_inner(
+    segments: &[(ViewPoint, ViewPoint, f64)],
+    span_start: f64,
+    span_end: f64,
+    tip_dist: f64,
+    from_start: bool,
+    metrics: MarkerMetrics,
+    analytic_tangent: Option<ViewPoint>,
+    exact_at_tip: bool,
+) -> Option<MarkerPose> {
     if !metrics.is_visible()
         || !span_start.is_finite()
         || !span_end.is_finite()
@@ -508,7 +531,7 @@ pub fn sample_polyline_marker_pose_with_tangent(
     } else {
         normalize_view_dir(f64::from(seg_tan.x), f64::from(seg_tan.y))
     };
-    let analytic = endpoint_tangent.filter(|t| t.is_finite()).and_then(|t| {
+    let analytic = analytic_tangent.filter(|t| t.is_finite()).and_then(|t| {
         if from_start {
             normalize_view_dir(-f64::from(t.x), -f64::from(t.y))
         } else {
@@ -529,7 +552,11 @@ pub fn sample_polyline_marker_pose_with_tangent(
         tip_dist >= total_len - f64::from(metrics.center_inset_px) - 2.5
     };
     let direction = if effective_chord > 1e-3 {
-        let tip_dir = seg_dir?;
+        let tip_dir = if exact_at_tip {
+            analytic.or(seg_dir)?
+        } else {
+            seg_dir?
+        };
         walk_corner_safe_chord_back(segments, tip_idx, tip, tip_dir, effective_chord, from_start)
             .and_then(|back| {
                 normalize_view_dir(
@@ -538,7 +565,7 @@ pub fn sample_polyline_marker_pose_with_tangent(
                 )
             })
             .unwrap_or(tip_dir)
-    } else if near_endpoint {
+    } else if exact_at_tip || near_endpoint {
         analytic.or(seg_dir)?
     } else {
         seg_dir?
@@ -548,6 +575,155 @@ pub fn sample_polyline_marker_pose_with_tangent(
         direction,
         metrics,
     })
+}
+
+fn commands_tangent_at_screen_distance(
+    commands: &[crate::PathCommand],
+    zoom: f32,
+    distance_px: f64,
+    from_start: bool,
+) -> Option<ViewPoint> {
+    if !zoom.is_finite() || zoom <= 0.0 || !distance_px.is_finite() || distance_px < 0.0 {
+        return None;
+    }
+    let viewport = crate::ViewportTransform::new(crate::CanvasPoint::default(), zoom)?;
+    let mut remaining = distance_px;
+    let mut eval_segment = |from: crate::CanvasPoint,
+                            cmd: crate::PathCommand|
+     -> Option<ViewPoint> {
+        match cmd {
+            crate::PathCommand::MoveTo(_) => None,
+            crate::PathCommand::LineTo(to) => {
+                let len = (f64::from(to.x) - f64::from(from.x))
+                    .hypot(f64::from(to.y) - f64::from(from.y))
+                    * f64::from(zoom);
+                if !len.is_finite() || len <= 0.0 {
+                    return None;
+                }
+                if remaining <= len {
+                    let t = super::unit_tangent(from, to)?;
+                    Some(ViewPoint::new(t.x, t.y))
+                } else {
+                    remaining -= len;
+                    None
+                }
+            }
+            crate::PathCommand::CubicTo { .. } => {
+                let measured =
+                    crate::ScreenCubic::project(viewport, &[crate::PathCommand::MoveTo(from), cmd])
+                        .and_then(crate::ScreenCubic::measure)?;
+                let len = measured.length();
+                if remaining <= len {
+                    let local_d = if from_start {
+                        remaining
+                    } else {
+                        (len - remaining).max(0.0)
+                    };
+                    measured.unit_tangent_at_distance(local_d)
+                } else {
+                    remaining -= len;
+                    None
+                }
+            }
+        }
+    };
+    if from_start {
+        for pair in commands.windows(2) {
+            let from = super::command_endpoint(&pair[0]);
+            if let Some(t) = eval_segment(from, pair[1]) {
+                return Some(t);
+            }
+        }
+    } else {
+        for pair in commands.windows(2).rev() {
+            let from = super::command_endpoint(&pair[0]);
+            if let Some(t) = eval_segment(from, pair[1]) {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves source and target screen-space (or world-space at `zoom = 1.0`) marker poses for
+/// both native single-cubic and flattened polyline paths.
+///
+/// When `cubic` is supplied, uses exact de Casteljau arc-length inversion and chord alignment.
+/// Otherwise samples `segments` while computing the exact analytic curve tangent at each
+/// backed-off tip distance (`endpoint_backoffs_px = (source_backoff_px, target_backoff_px)`)
+/// instead of blindly reusing raw `t = 0.0` / `t = 1.0` endpoint tangents.
+#[must_use]
+pub fn resolve_edge_marker_poses(
+    commands: &[crate::PathCommand],
+    segments: &[(ViewPoint, ViewPoint, f64)],
+    interval: &crate::EdgeStrokeInterval,
+    cubic: Option<&crate::MeasuredScreenCubic>,
+    zoom: f32,
+    endpoint_backoffs_px: (f32, f32),
+) -> [Option<MarkerPose>; 2] {
+    if let Some(curve) = cubic {
+        return [
+            curve.marker_pose(interval, true),
+            curve.marker_pose(interval, false),
+        ];
+    }
+    if !interval.source_metrics.is_visible() && !interval.target_metrics.is_visible() {
+        return [None, None];
+    }
+    let poly_len: f64 = segments.iter().map(|(_, _, len)| *len).sum();
+    if !poly_len.is_finite() || poly_len <= 0.0 {
+        return [None, None];
+    }
+    let src_from_start = interval.source_tip_px.max(0.0);
+    let dst_from_end = (interval.path.end - interval.target_tip_px).max(0.0);
+    let span_start = src_from_start.clamp(0.0, poly_len);
+    let span_end = (poly_len - dst_from_end).clamp(span_start, poly_len);
+    if span_start >= span_end {
+        return [None, None];
+    }
+    let (src_backoff_arg, dst_backoff_arg) = endpoint_backoffs_px;
+    let resolve_end = |from_start: bool,
+                       tip_dist: f64,
+                       metrics: MarkerMetrics,
+                       dist_from_end: f64,
+                       backoff_arg: f32|
+     -> Option<MarkerPose> {
+        if !metrics.is_visible() {
+            return None;
+        }
+        let explicit_backoff = if backoff_arg.is_finite() && backoff_arg > 0.0 {
+            f64::from(backoff_arg)
+        } else {
+            0.0
+        };
+        let effective_backoff = dist_from_end.max(explicit_backoff);
+        let tangent = if effective_backoff > 1e-6 {
+            commands_tangent_at_screen_distance(commands, zoom, effective_backoff, from_start)
+        } else if from_start {
+            super::commands_source_tangent(commands).map(|t| ViewPoint::new(t.x, t.y))
+        } else {
+            super::commands_target_tangent(commands).map(|t| ViewPoint::new(t.x, t.y))
+        };
+        sample_polyline_marker_pose_inner(
+            segments, span_start, span_end, tip_dist, from_start, metrics, tangent, true,
+        )
+    };
+    [
+        resolve_end(
+            true,
+            span_start,
+            interval.source_metrics,
+            src_from_start,
+            src_backoff_arg,
+        ),
+        resolve_end(
+            false,
+            span_end,
+            interval.target_metrics,
+            dst_from_end,
+            dst_backoff_arg,
+        ),
+    ]
 }
 
 #[cfg(test)]

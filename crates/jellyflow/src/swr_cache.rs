@@ -318,6 +318,204 @@ impl<K: Eq + Hash, V> SwrRasterCache<K, V> {
     }
 }
 
+/// One asynchronous rasterization job minted by [`RasterSlot::request`].
+/// Keep this ticket with the background job and rasterize at [`Self::scale`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RasterRequest<K> {
+    key: K,
+    content_rev: u64,
+    generation: u64,
+    bucket: u32,
+    scale: f32,
+}
+
+impl<K> RasterRequest<K> {
+    #[must_use]
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+
+    #[must_use]
+    pub const fn content_rev(&self) -> u64 {
+        self.content_rev
+    }
+
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[must_use]
+    pub const fn bucket(&self) -> u32 {
+        self.bucket
+    }
+
+    #[must_use]
+    pub const fn scale(&self) -> f32 {
+        self.scale
+    }
+}
+
+/// Host-neutral stale-while-revalidate raster slot backed directly by [`SwrRasterCache`]
+/// with single-source in-flight tracking (no secondary pending map).
+///
+/// While `frozen` is `true` (active zoom or camera motion), [`Self::request`] performs a
+/// read-only [`SwrRasterCache::peek`] that never evicts warm entries or inserts empty slots.
+#[derive(Debug)]
+pub struct RasterSlot<K, V> {
+    cache: SwrRasterCache<K, V>,
+}
+
+impl<K: Eq + Hash + Clone, V> RasterSlot<K, V> {
+    /// Quantizes scales to `1/64` increments by default.
+    #[must_use]
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self::with_quantization(max_entries, max_bytes, 64)
+    }
+
+    #[must_use]
+    pub fn with_quantization(max_entries: usize, max_bytes: usize, buckets_per_unit: u32) -> Self {
+        Self {
+            cache: SwrRasterCache::with_quantization(max_entries, max_bytes, buckets_per_unit),
+        }
+    }
+
+    /// Read-only lookup at `zoom * scale_factor`. Never evicts or mutates in-flight state.
+    #[must_use]
+    pub fn peek(&self, key: &K, content_rev: u64, zoom: f32, scale_factor: f32) -> Option<&V> {
+        let scale = valid_raster_scale(zoom, scale_factor)?;
+        match self.cache.peek(key, content_rev, scale) {
+            SwrLookup::Exact(value) | SwrLookup::StaleFallback { cached: value, .. } => Some(value),
+            SwrLookup::Empty { .. } => None,
+        }
+    }
+
+    /// Looks up the best available raster for `(key, content_rev)` at `zoom * scale_factor`.
+    /// When `frozen` is `true`, performs a read-only peek without evicting warm entries or
+    /// scheduling work. When settled (`frozen == false`), invokes `render` at most once per
+    /// missing or stale quantized bucket.
+    pub fn request(
+        &mut self,
+        key: K,
+        content_rev: u64,
+        zoom: f32,
+        scale_factor: f32,
+        frozen: bool,
+        render: impl FnOnce(RasterRequest<K>),
+    ) -> Option<&V> {
+        let scale = valid_raster_scale(zoom, scale_factor)?;
+        if frozen {
+            return match self.cache.peek(&key, content_rev, scale) {
+                SwrLookup::Exact(value) | SwrLookup::StaleFallback { cached: value, .. } => {
+                    Some(value)
+                }
+                SwrLookup::Empty { .. } => None,
+            };
+        }
+        let buckets_per_unit = self.cache.buckets_per_unit;
+        let req = self
+            .cache
+            .lookup_or_schedule(key.clone(), content_rev, scale, true);
+        let (cached, ticket) = match req.lookup {
+            SwrLookup::Exact(value) => (Some(value), None),
+            SwrLookup::StaleFallback {
+                cached,
+                request_bucket,
+                generation,
+                ..
+            } => (
+                Some(cached),
+                (req.should_schedule && generation != 0).then_some((request_bucket, generation)),
+            ),
+            SwrLookup::Empty {
+                request_bucket,
+                generation,
+            } => (
+                None,
+                (req.should_schedule && generation != 0).then_some((request_bucket, generation)),
+            ),
+        };
+        if let Some((bucket, generation)) = ticket {
+            let quantized_scale = bucket as f32 / buckets_per_unit as f32;
+            render(RasterRequest {
+                key,
+                content_rev,
+                generation,
+                bucket,
+                scale: quantized_scale,
+            });
+        }
+        cached
+    }
+
+    /// Commits a completed raster, rejecting stale revisions, buckets, canceled generations,
+    /// or oversized payloads.
+    pub fn complete(&mut self, request: RasterRequest<K>, value: V, byte_size: usize) -> bool {
+        self.cache.commit(
+            request.key,
+            request.content_rev,
+            request.bucket,
+            request.generation,
+            value,
+            byte_size,
+        )
+    }
+
+    /// Cancels an in-flight request while retaining any previously cached raster and invalidating
+    /// its generation so late completions cannot clobber subsequent retries.
+    pub fn cancel(&mut self, request: RasterRequest<K>) -> bool {
+        self.cache.cancel(&request.key, request.generation)
+    }
+
+    /// Returns the `(bucket, generation)` currently in flight for `key`, if any.
+    #[must_use]
+    pub fn in_flight(&self, key: &K) -> Option<(u32, u64)> {
+        self.cache.in_flight(key)
+    }
+
+    pub fn invalidate(&mut self, key: &K) -> bool {
+        self.cache.invalidate(key)
+    }
+
+    pub fn invalidate_where(&mut self, matches: impl FnMut(&K) -> bool) {
+        self.cache.invalidate_where(matches);
+    }
+
+    pub fn invalidate_prefix(&mut self, prefix: &str)
+    where
+        K: AsRef<str>,
+    {
+        self.cache.invalidate_prefix(prefix);
+    }
+
+    pub fn clear(&mut self) {
+        self.cache.clear();
+    }
+
+    #[must_use]
+    pub fn byte_size(&self) -> usize {
+        self.cache.byte_size()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.cache.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cache.is_empty()
+    }
+}
+
+fn valid_raster_scale(zoom: f32, scale_factor: f32) -> Option<f32> {
+    if !zoom.is_finite() || zoom <= 0.0 || !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return None;
+    }
+    let scale = zoom * scale_factor;
+    (scale.is_finite() && scale > 0.0).then_some(scale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

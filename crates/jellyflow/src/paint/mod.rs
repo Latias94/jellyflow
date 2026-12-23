@@ -8,11 +8,14 @@ pub mod ribbon_mesh;
 pub mod style;
 pub mod vignette;
 
-pub use crate::swr_cache::{SwrLookup, SwrRasterCache};
-pub use crate::{BackgroundPattern, BackgroundVignette, place_overlay_avoiding_panel};
+pub use crate::swr_cache::{RasterRequest, RasterSlot, SwrLookup, SwrRasterCache, SwrRequest};
+pub use crate::{
+    BackgroundPattern, BackgroundVignette, CanvasBackground, place_overlay_avoiding_panel,
+};
 use crate::{ViewPoint, ViewRect, ViewSize};
 pub use drop_preview::{
-    DropPreviewOptions, DropPreviewPrimitive, DropPreviewScene, build_drop_preview_primitives,
+    DropPreviewLabels, DropPreviewOptions, DropPreviewPrimitive, DropPreviewScene,
+    build_drop_preview_primitives,
 };
 pub use edge_label_pass::{EdgeLabelFeedback, EdgeLabelPass, EdgeLabelPassScratch};
 pub use gradient_bands::{GradientBand, GradientBandBuilder};
@@ -21,7 +24,10 @@ pub use interaction_overlay::{
 };
 pub use lasso::{MAX_SCANLINES, walk_even_odd_scanlines};
 pub use ribbon_mesh::{RibbonMeshBuilder, RibbonMeshOptions, RibbonVertex};
-pub use style::{CanvasChromeStyle, ConnectHandleGlyph, ConnectHandleVisualStyle};
+pub use style::{
+    CanvasChromeStyle, ConnectHandleGlyph, ConnectHandleVisualStyle, EdgeHalo, EdgeStyle,
+    EdgeStyleTarget, MiniMapNodeStyle, MiniMapShadow, MiniMapStyle, OverlayRenderHints,
+};
 pub use vignette::{VignetteTrapezoid, build_vignette_trapezoids};
 
 fn centered(p: ViewPoint, size: ViewSize) -> ViewRect {

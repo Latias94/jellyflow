@@ -243,6 +243,7 @@ pub enum BackgroundPattern {
     },
 }
 impl BackgroundPattern {
+    #[must_use]
     pub const fn dots(spacing: f32) -> Self {
         Self::Dots {
             spacing,
@@ -251,6 +252,8 @@ impl BackgroundPattern {
             major_radius: 1.5,
         }
     }
+
+    #[must_use]
     pub const fn lines(spacing: f32) -> Self {
         Self::Lines {
             spacing,
@@ -259,6 +262,8 @@ impl BackgroundPattern {
             major_width: 1.5,
         }
     }
+
+    #[must_use]
     pub const fn cross(spacing: f32) -> Self {
         Self::Cross {
             spacing,
@@ -267,8 +272,72 @@ impl BackgroundPattern {
             major_every: 5,
         }
     }
+
+    /// Returns the world-space spacing and optional non-zero major interval (`None` for
+    /// [`BackgroundPattern::None`]).
+    #[must_use]
+    pub const fn spacing_and_major(&self) -> Option<(f32, Option<u32>)> {
+        match *self {
+            Self::None => None,
+            Self::Dots {
+                spacing,
+                major_every,
+                ..
+            }
+            | Self::Lines {
+                spacing,
+                major_every,
+                ..
+            }
+            | Self::Cross {
+                spacing,
+                major_every,
+                ..
+            } => Some((
+                spacing,
+                if major_every > 0 {
+                    Some(major_every)
+                } else {
+                    None
+                },
+            )),
+        }
+    }
+
+    /// Translates legacy [`GridStyle`] + spacing settings into a [`BackgroundPattern`], scaling
+    /// dot radius with `zoom` while disabling the major tier.
+    #[must_use]
+    pub fn from_legacy(style: GridStyle, spacing: f32, zoom: f32) -> Self {
+        let dot_radius = if zoom.is_finite() {
+            (zoom * 0.8).clamp(0.6, 1.3)
+        } else {
+            1.0
+        };
+        match style {
+            GridStyle::None => Self::None,
+            GridStyle::Dots => Self::Dots {
+                spacing,
+                radius: dot_radius,
+                major_every: 0,
+                major_radius: dot_radius * 1.5,
+            },
+            GridStyle::Lines => Self::Lines {
+                spacing,
+                width: 1.0,
+                major_every: 0,
+                major_width: 1.5,
+            },
+            GridStyle::Cross => Self::Cross {
+                spacing,
+                arm_length: 2.0,
+                width: 1.0,
+                major_every: 0,
+            },
+        }
+    }
 }
 
+/// Soft edge shading. Extent is a fraction of the corresponding viewport dimension.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct BackgroundVignette<C = [u8; 4]> {
@@ -276,12 +345,141 @@ pub struct BackgroundVignette<C = [u8; 4]> {
     pub strength: f32,
     pub extent_ratio: f32,
 }
+
 impl<C> BackgroundVignette<C> {
+    #[must_use]
     pub const fn new(color: C, strength: f32, extent_ratio: f32) -> Self {
         Self {
             color,
             strength,
             extent_ratio,
+        }
+    }
+
+    #[must_use]
+    pub fn with_color(mut self, color: C) -> Self {
+        self.color = color;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_strength(mut self, strength: f32) -> Self {
+        self.strength = strength;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_extent_ratio(mut self, extent_ratio: f32) -> Self {
+        self.extent_ratio = extent_ratio;
+        self
+    }
+
+    #[must_use]
+    pub fn map_color<D>(self, f: impl FnOnce(C) -> D) -> BackgroundVignette<D> {
+        BackgroundVignette {
+            color: f(self.color),
+            strength: self.strength,
+            extent_ratio: self.extent_ratio,
+        }
+    }
+}
+
+/// Background layers painted above the theme fill and below the graph.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct CanvasBackground<C = [u8; 4]> {
+    pub pattern: BackgroundPattern,
+    pub fade_at_low_zoom: bool,
+    pub vignette: Option<BackgroundVignette<C>>,
+}
+
+impl<C> Default for CanvasBackground<C> {
+    fn default() -> Self {
+        Self::new(BackgroundPattern::dots(28.0))
+    }
+}
+
+impl<C> CanvasBackground<C> {
+    #[must_use]
+    pub const fn new(pattern: BackgroundPattern) -> Self {
+        Self {
+            pattern,
+            fade_at_low_zoom: true,
+            vignette: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn none() -> Self {
+        Self::new(BackgroundPattern::None)
+    }
+
+    #[must_use]
+    pub const fn dots(spacing: f32, radius: f32) -> Self {
+        Self::new(BackgroundPattern::Dots {
+            spacing,
+            radius,
+            major_every: 0,
+            major_radius: radius * 1.5,
+        })
+    }
+
+    #[must_use]
+    pub const fn lines(spacing: f32, width: f32) -> Self {
+        Self::new(BackgroundPattern::Lines {
+            spacing,
+            width,
+            major_every: 0,
+            major_width: width * 1.5,
+        })
+    }
+
+    #[must_use]
+    pub const fn cross(spacing: f32, arm_length: f32, width: f32) -> Self {
+        Self::new(BackgroundPattern::Cross {
+            spacing,
+            arm_length,
+            width,
+            major_every: 0,
+        })
+    }
+
+    #[must_use]
+    pub const fn with_pattern(mut self, pattern: BackgroundPattern) -> Self {
+        self.pattern = pattern;
+        self
+    }
+
+    #[must_use]
+    pub fn with_major_every(mut self, every: impl Into<Option<u32>>) -> Self {
+        let every = every.into().unwrap_or(0);
+        match &mut self.pattern {
+            BackgroundPattern::None => {}
+            BackgroundPattern::Dots { major_every, .. }
+            | BackgroundPattern::Lines { major_every, .. }
+            | BackgroundPattern::Cross { major_every, .. } => *major_every = every,
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn with_fade_at_low_zoom(mut self, fade: bool) -> Self {
+        self.fade_at_low_zoom = fade;
+        self
+    }
+
+    #[must_use]
+    pub fn with_vignette(mut self, vignette: impl Into<Option<BackgroundVignette<C>>>) -> Self {
+        self.vignette = vignette.into();
+        self
+    }
+
+    #[must_use]
+    pub fn map_color<D>(self, f: impl FnOnce(C) -> D) -> CanvasBackground<D> {
+        CanvasBackground {
+            pattern: self.pattern,
+            fade_at_low_zoom: self.fade_at_low_zoom,
+            vignette: self.vignette.map(|v| v.map_color(f)),
         }
     }
 }

@@ -21,6 +21,89 @@ type Ray = (
     std::cmp::Ordering,
     std::cmp::Ordering,
 );
+pub(crate) fn collect_fork_trunks_into(
+    stems: &mut FxHashSet<Stem>,
+    spines: &mut rustc_hash::FxHashMap<Ray, usize>,
+    trunks: &mut Vec<ForkTrunkPaintItem>,
+    parent: crate::NodeId,
+    side: HandlePosition,
+    segment: Option<(CanvasPoint, CanvasPoint)>,
+    leg_start: Option<CanvasPoint>,
+) {
+    let Some((start, end)) = segment else {
+        return;
+    };
+    // Quantize subpixel noise without conflating distinct ports or offsets on a wing.
+    let key = |p: CanvasPoint| {
+        (
+            (f64::from(p.x) * 1024.).round() as i64,
+            (f64::from(p.y) * 1024.).round() as i64,
+        )
+    };
+    if start != end && stems.insert((parent, side, key(start), key(end))) {
+        trunks.push(ForkTrunkPaintItem {
+            parent,
+            side,
+            start,
+            end,
+        });
+    }
+    let Some(leg) = leg_start else {
+        return;
+    };
+    if leg == end {
+        return;
+    }
+    // Collinear runs on the same ray overlap. Paint their union only once.
+    let ray = (
+        parent,
+        side,
+        key(end),
+        leg.x.total_cmp(&end.x),
+        leg.y.total_cmp(&end.y),
+    );
+    let index = *spines.entry(ray).or_insert_with(|| {
+        trunks.push(ForkTrunkPaintItem {
+            parent,
+            side,
+            start: end,
+            end: leg,
+        });
+        trunks.len() - 1
+    });
+    let spine = &mut trunks[index];
+    if end.distance_to(leg) > end.distance_to(spine.end) {
+        spine.end = leg;
+    }
+}
+
+pub(crate) fn collect_fork_trunks(
+    entries: impl IntoIterator<
+        Item = (
+            crate::NodeId,
+            HandlePosition,
+            Option<(CanvasPoint, CanvasPoint)>,
+            Option<CanvasPoint>,
+        ),
+    >,
+) -> Vec<ForkTrunkPaintItem> {
+    let mut stems = FxHashSet::default();
+    let mut spines = rustc_hash::FxHashMap::default();
+    let mut trunks = Vec::new();
+    for (parent, side, segment, leg_start) in entries {
+        collect_fork_trunks_into(
+            &mut stems,
+            &mut spines,
+            &mut trunks,
+            parent,
+            side,
+            segment,
+            leg_start,
+        );
+    }
+    trunks
+}
+
 #[derive(Debug, Default, Clone)]
 pub(super) struct EdgePaintScratch {
     stems: FxHashSet<Stem>,
@@ -149,55 +232,17 @@ impl CanvasView {
         stems.clear();
         spines.clear();
         ids.clear();
-        // Quantize subpixel noise without conflating distinct ports or offsets on a wing.
-        let key = |p: CanvasPoint| {
-            (
-                (f64::from(p.x) * 1024.).round() as i64,
-                (f64::from(p.y) * 1024.).round() as i64,
-            )
-        };
         let mut trunks = std::mem::take(&mut plan.fork_trunks);
-        let mut trunk =
-            |parent, side, segment: Option<(CanvasPoint, CanvasPoint)>, path: &EdgePath| {
-                let Some((start, end)) = segment else {
-                    return;
-                };
-                if start != end && stems.insert((parent, side, key(start), key(end))) {
-                    trunks.push(ForkTrunkPaintItem {
-                        parent,
-                        side,
-                        start,
-                        end,
-                    });
-                }
-                let Some(&crate::PathCommand::MoveTo(leg)) = path.commands.first() else {
-                    return;
-                };
-                if leg == end {
-                    return;
-                }
-                // Collinear runs on the same ray overlap. Paint their union only once.
-                let ray = (
-                    parent,
-                    side,
-                    key(end),
-                    leg.x.total_cmp(&end.x),
-                    leg.y.total_cmp(&end.y),
-                );
-                let index = *spines.entry(ray).or_insert_with(|| {
-                    trunks.push(ForkTrunkPaintItem {
-                        parent,
-                        side,
-                        start: end,
-                        end: leg,
-                    });
-                    trunks.len() - 1
-                });
-                let spine = &mut trunks[index];
-                if end.distance_to(leg) > end.distance_to(spine.end) {
-                    spine.end = leg;
-                }
+        let mut trunk = |parent,
+                         side,
+                         segment: Option<(CanvasPoint, CanvasPoint)>,
+                         path: &EdgePath| {
+            let leg_start = match path.commands.first() {
+                Some(&crate::PathCommand::MoveTo(leg)) => Some(leg),
+                _ => None,
             };
+            collect_fork_trunks_into(stems, spines, &mut trunks, parent, side, segment, leg_start);
+        };
         for &edge in edges {
             let Some(facts) = source.edge(edge) else {
                 continue;

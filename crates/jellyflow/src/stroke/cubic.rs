@@ -244,6 +244,60 @@ impl MeasuredScreenCubic {
             }
         });
     }
+    /// Splits the cubic along `shaft` around sorted, merged `gaps`, resolving endpoint vs.
+    /// interior crossing-cut caps directly from each emitted arc-length span so tiny dropped
+    /// subcurves never desync subsequent caps.
+    pub fn split_outside_gaps_with_caps(
+        &self,
+        shaft: Range<f64>,
+        gaps: &[Range<f64>],
+        policy: super::StrokeCapPolicy,
+        mut emit: impl FnMut(ScreenCubic, super::StrokeCap, super::StrokeCap),
+    ) {
+        let shaft_start = shaft.start;
+        let shaft_end = shaft.end;
+        for_each_shaft_segment(shaft, gaps, |span| {
+            if let Some(curve) = self.trim(span.clone()) {
+                let start_cap = if span.start == shaft_start {
+                    policy.endpoint_cap
+                } else {
+                    policy.crossing_cut_cap
+                };
+                let end_cap = if span.end == shaft_end {
+                    policy.endpoint_cap
+                } else {
+                    policy.crossing_cut_cap
+                };
+                emit(curve, start_cap, end_cap);
+            }
+        });
+    }
+    /// Unit source-to-target analytic tangent at clamped arc-length `distance` along the curve.
+    pub(crate) fn unit_tangent_at_distance(self, distance: f64) -> Option<ViewPoint> {
+        if !distance.is_finite() {
+            return None;
+        }
+        let len = self.length();
+        let d = distance.clamp(0.0, len);
+        let t = self.parameter(d);
+        let curve = self.curve.precise();
+        let mut v = curve.tangent(t);
+        if v.norm() <= len * 1e-12 {
+            let step = if d <= len * 0.5 { 1e-6 } else { -1e-6 };
+            let local = (t + step).clamp(0.0, 1.0);
+            v = curve.tangent(if local == t {
+                (t - step).clamp(0.0, 1.0)
+            } else {
+                local
+            });
+        }
+        let norm = v.norm();
+        if norm == 0.0 || !norm.is_finite() {
+            return None;
+        }
+        let dir = ViewPoint::new((v.0 / norm) as f32, (v.1 / norm) as f32);
+        dir.is_finite().then_some(dir)
+    }
     /// Outward marker pose at the inset tip, using `metrics.chord_length_px` inward along the
     /// curve (with a sharp-turn guard) and falling back to the analytic tangent when zero or collapsed.
     pub fn marker_pose(self, interval: &EdgeStrokeInterval, source: bool) -> Option<MarkerPose> {
