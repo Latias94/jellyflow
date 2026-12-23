@@ -7,10 +7,10 @@ use egui::{
     text_selection::LabelSelectionState,
 };
 use jellyflow::{
-    ApplyOutcome, CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint, CommitError, CursorHint,
+    CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint, CommitError, CursorHint,
     CustomPointerPhase, DocumentKey, DropCommitOutcome, DropIntent, ExternalDragInput,
-    ExternalDragSession, FocusEffect, GesturePhase, GraphChange, GraphCommandTarget, HostShortcut,
-    InputContext, KeyBinding, KeySample, LogicalKey, ModifiersState, PinchSample, PointerButton,
+    ExternalDragSession, FocusEffect, GesturePhase, GraphCommandTarget, HostShortcut, InputContext,
+    KeyBinding, KeySample, LogicalKey, ModifiersState, PinchSample, PointerButton,
     PointerCaptureEffect, PointerSample, ToolMode, ViewDelta, ViewportTransform, WheelSample,
     WheelSource,
 };
@@ -150,6 +150,17 @@ fn consume(ctx: &Context, event: &Event) {
             input.events.remove(index);
         }
     });
+}
+
+fn touch_pressure(events: &[Event], pos: Pos2) -> Option<f32> {
+    events.iter().rev().find_map(|event| match *event {
+        Event::Touch {
+            pos: touch_pos,
+            force: Some(force),
+            ..
+        } if force.is_finite() && touch_pos.distance_sq(pos) <= 1.0 => Some(force),
+        _ => None,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -411,7 +422,6 @@ pub(crate) struct FrameInputEffects {
     pub events: Vec<CanvasEvent>,
     pub committed_receipts: Vec<jellyflow::ChangeReceipt>,
     pub drop_handled: bool,
-    pub viewport_settled: Option<jellyflow::ViewportSettled>,
     pub cursor: Option<CursorHint>,
     pub external_release: Option<(ExternalDragPayload, CanvasPoint)>,
     pub hover_pos: Option<Pos2>,
@@ -575,7 +585,7 @@ impl NativeInput {
             projection,
             effects: FrameInputEffects::default(),
         };
-        let was_visual = frame.engine.needs_visual_frame();
+        let was_visual = frame.engine.wake_demand().needs_visual_frame();
         let (now, events, focused, hover_pos, pointer, mods, scroll, zoom, touch, any_touches) =
             ctx.input(|i| {
                 (
@@ -624,7 +634,7 @@ impl NativeInput {
             ctx,
             canvas,
             &events,
-            frame.engine.profile().bindings,
+            frame.engine,
             frame.effects.focused,
             keyboard_blocked,
             cancel_pending_paste,
@@ -827,8 +837,25 @@ impl NativeInput {
             ctx.memory_mut(|mem| mem.set_focus_lock_filter(response.id, filter));
         }
         // Elapsed idle time predates any motion started by this batch of events.
-        if was_visual && frame.engine.needs_visual_frame() && dt > 0.0 {
-            frame.send(CanvasInput::Tick { dt_secs: dt }, InputContext::default());
+        if was_visual && frame.engine.wake_demand().needs_visual_frame() && dt > 0.0 {
+            let effects = if let Some(handler) = frame.callbacks.on_drag_preview.as_mut() {
+                let mut positions = None;
+                let effects = frame.engine.tick_with_handlers(
+                    frame.target,
+                    dt,
+                    None,
+                    |source, view, preview, roots| {
+                        positions = handler(source, view, preview, roots);
+                    },
+                );
+                if let Some(map) = positions {
+                    frame.engine.set_drag_preview_overrides(map, true);
+                }
+                effects
+            } else {
+                frame.engine.tick(frame.target, dt)
+            };
+            frame.collect_effects(effects);
         }
         frame.effects.suppress_text |= self.suppress_text;
         if frame.engine.captured_button().is_none() {
@@ -937,8 +964,9 @@ impl NativeInput {
         let has_key = |shortcut| {
             events.iter().any(|event| {
                 matches!(event, Event::Key { .. })
-                    && key_sample_from_event(event).and_then(|sample| bindings.resolve(sample))
-                        == Some(KeyBinding::Shortcut(shortcut))
+                    && key_sample_from_event(event).and_then(|sample| {
+                        frame.engine.keymap_overrides().resolve(bindings, sample)
+                    }) == Some(KeyBinding::Shortcut(shortcut))
             })
         };
         let has_copy_key = has_key(HostShortcut::Copy);
@@ -985,7 +1013,12 @@ impl NativeInput {
                         frame.response.surrender_focus();
                         self.lose_focus(frame);
                     }
-                    let sample = frame.sample(pos, button, modifiers(mods));
+                    let sample = frame.sample_with_pressure(
+                        pos,
+                        button,
+                        modifiers(mods),
+                        touch_pressure(events, pos),
+                    );
                     let context = self.context(frame, pos);
                     if pressed
                         && frame.engine.captured_button().is_none()
@@ -1031,7 +1064,7 @@ impl NativeInput {
                     }
                 }
                 Event::PointerMoved(pos) => {
-                    self.pointer_motion(frame, pos, mods);
+                    self.pointer_motion(frame, pos, mods, touch_pressure(events, pos));
                     processed_hover = true;
                 }
                 Event::PointerGone => {
@@ -1043,11 +1076,13 @@ impl NativeInput {
                 // Cancelled and unowned payloads must never fall through to
                 // the core's key-only graph paste shortcut.
                 Event::Paste(_) | Event::PasteImage(_) => {}
-                Event::Key {
-                    key: Key::V,
-                    modifiers,
-                    ..
-                } if modifiers.command => {}
+                Event::Key { key: Key::V, .. }
+                    if key_sample_from_event(event).and_then(|sample| {
+                        frame
+                            .engine
+                            .keymap_overrides()
+                            .resolve(bindings, sample.with_pressed(true))
+                    }) == Some(KeyBinding::Shortcut(HostShortcut::Paste)) => {}
                 _ if frame.response.has_focus() => {
                     let duplicate = match event {
                         Event::Copy => has_copy_key || self.copy_key,
@@ -1062,7 +1097,7 @@ impl NativeInput {
         if let Some(pos) =
             pointer.filter(|_| frame.engine.captured_button().is_some() || !processed_hover)
         {
-            self.pointer_motion(frame, pos, mods);
+            self.pointer_motion(frame, pos, mods, touch_pressure(events, pos));
         }
     }
 
@@ -1091,10 +1126,15 @@ impl NativeInput {
         let copy = Some(KeyBinding::Shortcut(HostShortcut::Copy));
         let cut = Some(KeyBinding::Shortcut(HostShortcut::Cut));
         if !sample.pressed {
-            match sample.key {
-                LogicalKey::Char('c') => self.copy_key = false,
-                LogicalKey::Char('x') => self.cut_key = false,
-                _ => {}
+            let pressed_binding = frame
+                .engine
+                .keymap_overrides()
+                .resolve(bindings, sample.with_pressed(true));
+            if pressed_binding == copy || sample.key == LogicalKey::Char('c') {
+                self.copy_key = false;
+            }
+            if pressed_binding == cut || sample.key == LogicalKey::Char('x') {
+                self.cut_key = false;
             }
         }
         if !frame.owns_keyboard() {
@@ -1104,7 +1144,7 @@ impl NativeInput {
             }
             return;
         }
-        let binding = bindings.resolve(sample);
+        let binding = frame.engine.keymap_overrides().resolve(bindings, sample);
         let context = self.context_at_focus(frame);
         let ctx = &frame.response.ctx;
         if context.has_text_selection && (binding == copy || binding == cut) {
@@ -1147,18 +1187,21 @@ impl NativeInput {
         frame: &mut Dispatch<'_, '_, T>,
         pos: Pos2,
         mods: ModifiersState,
+        pressure: Option<f32>,
     ) {
         let button = frame.engine.captured_button();
         if button.is_none() && !frame.contains(pos) {
             frame.send(CanvasInput::PointerLeave, InputContext::default());
             return;
         }
-        let sample = frame.sample(pos, button.unwrap_or(PointerButton::Left), mods);
+        let sample =
+            frame.sample_with_pressure(pos, button.unwrap_or(PointerButton::Left), mods, pressure);
         if button.is_some()
             && self.last_capture.is_some_and(|(last, viewport)| {
                 last.view_pos == sample.view_pos
                     && last.modifiers == sample.modifiers
                     && last.viewport_size == sample.viewport_size
+                    && last.pressure == sample.pressure
                     && viewport == frame.engine.viewport()
             })
         {
@@ -1380,14 +1423,26 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
     }
 
     fn sample(&self, pos: Pos2, button: PointerButton, mods: ModifiersState) -> PointerSample {
-        PointerSample::new(
+        self.sample_with_pressure(pos, button, mods, None)
+    }
+
+    fn sample_with_pressure(
+        &self,
+        pos: Pos2,
+        button: PointerButton,
+        mods: ModifiersState,
+        pressure: Option<f32>,
+    ) -> PointerSample {
+        let mut sample = PointerSample::new(
             self.projection.local(pos),
             button,
             mods,
             self.projection.size(),
             self.effects.now,
             0,
-        )
+        );
+        sample.pressure = pressure;
+        sample
     }
 
     // The gesture has already been resolved against the keyboard bindings and
@@ -1403,8 +1458,8 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
         };
         let owned = self.engine.profile().bindings.host_shortcut_policy
             != jellyflow::HostShortcutPolicy::EmitEvent
-            && clipboard::owns_paste(&self.response.ctx, self.target.document_key(), event)
-            && self.target.has_graph_clipboard();
+            && clipboard::owns_paste(&self.response.ctx, self.target.document_key(), event);
+        let native_text = text;
         let text = text.filter(|_| !owned).cloned();
         let mut external = None;
         let mut effects =
@@ -1415,8 +1470,23 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
                     }
                     jellyflow::PasteOutcome::Unhandled
                 });
+        if owned
+            && !effects.consumed
+            && effects.committed_receipts().next().is_none()
+            && (image || native_text.is_some())
+        {
+            effects.merge(self.engine.handle_paste(
+                self.target,
+                native_text.cloned(),
+                image,
+                |_, request| {
+                    external = Some(request);
+                    jellyflow::PasteOutcome::Unhandled
+                },
+            ));
+        }
         effects.clear_text_selection |=
-            has_selection && matches!(effects.apply_outcome, Some(ApplyOutcome::Applied(_)));
+            has_selection && effects.committed_receipts().next().is_some();
         if effects.consumed || external.is_some() {
             consume(&self.response.ctx, event);
         }
@@ -1438,13 +1508,17 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
                 let handler = self.callbacks.on_drag_preview.as_mut()?;
                 handler(source, view, preview, roots)
             },
-            |target, request| {
+            |target, view, request| {
                 if let Some(handler) = self.callbacks.on_drop_handler.as_mut() {
-                    if self.callbacks.edge_splice.is_none() || !matches!(request.preview.intent, DropIntent::SpliceEdge { .. }) {
-                        return handler(target, request);
+                    if self.callbacks.edge_splice.is_none()
+                        || !matches!(request.preview.intent, DropIntent::SpliceEdge { .. })
+                    {
+                        return handler(target, view, request);
                     }
-                    let outcome = handler(target, request.clone());
-                    if !matches!(outcome, DropCommitOutcome::Unhandled) { return outcome; }
+                    let outcome = handler(target, view, request.clone());
+                    if !matches!(outcome, DropCommitOutcome::Unhandled) {
+                        return outcome;
+                    }
                 }
                 let (Some(resolve), DropIntent::SpliceEdge { edge, .. }, [node], None) = (
                     self.callbacks.edge_splice.as_mut(),
@@ -1459,36 +1533,17 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
                         "No available ports for this splice".into(),
                     ));
                 };
-                if let (Some(input), Some(output), Some(original)) =
-                    (in_anchor.port_id(), out_anchor.port_id(), target.edge(edge))
-                    && let (Some(from), Some(to)) = (
-                        original.source_anchor.port_id(),
-                        original.target_anchor.port_id(),
-                    )
-                {
-                    return jellyflow::commit_splice_drop(
-                        target,
-                        request,
-                        |_, source, destination| {
-                            (source, destination) == (from, input)
-                                || (source, destination) == (output, to)
-                        },
-                    );
-                }
-                // Node-anchored edges can also be spliced when the graph permits those anchors.
-                let mut batch = request.default_batch;
-                batch.changes.push(GraphChange::SpliceNodeOntoEdge {
-                    edge,
-                    node: *node,
-                    in_anchor,
-                    out_anchor,
-                    allow_replace_existing: false,
-                });
-                let expected = jellyflow::SpliceExpectation::from_batch(target, &batch, edge);
-                let outcome = target.apply_change_batch(&batch);
-                let completed = matches!((&outcome, expected), (ApplyOutcome::Applied(receipt), Some(expected))
-                    if jellyflow::verify_splice_commit(target, receipt, &expected));
-                DropCommitOutcome::from_apply(outcome, completed)
+                // commit_resolved_splice_drop calls resolve_splice_anchors against both outer
+                // anchors after validating the stamp, then verifies the single atomic write.
+                jellyflow::commit_resolved_splice_drop(
+                    target,
+                    request,
+                    jellyflow::SpliceAnchorPolicy::ExplicitAnchors {
+                        in_anchor,
+                        out_anchor,
+                    },
+                    |_, _, _| true,
+                )
             },
         );
         let consumed = effects.consumed;
@@ -1515,14 +1570,11 @@ impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
             let key = selection_key(ctx);
             ctx.data_mut(|data| data.remove::<Id>(key));
         }
-        if let jellyflow::ViewportSettleAction::Settled(snapshot) = effects.viewport_settle {
-            self.effects.viewport_settled = Some(snapshot);
-        }
         self.effects.suppress_text |= effects.suppress_text_selection;
-        self.effects.cursor = Some(effects.cursor);
-        if let Some(ApplyOutcome::Applied(receipt)) = effects.apply_outcome {
-            self.effects.committed_receipts.push(receipt);
-        }
+        self.effects.cursor = effects.cursor.or(self.effects.cursor);
+        self.effects
+            .committed_receipts
+            .extend(effects.committed_receipts().cloned());
         self.effects.drop_handled |= effects.drop_handled;
         self.effects.events.extend(effects.events);
     }

@@ -242,6 +242,8 @@ fn hidden_chrome_cannot_start_resize_bend_or_reconnect_on_the_toggle_frame() {
         let edge = graph.add_edge(Edge::between_nodes(source, target).with_route(route));
         let mut store = GraphStore::new(graph);
         let mut profile = jellyflow::CanvasProfile::default();
+        // This fixture tests reconnect in isolation. Connect handles take priority where they overlap.
+        profile.connection.show_node_connect_handles = false;
         profile.connection.empty_wire_drop = jellyflow::EmptyWireDropPolicy::Disconnect;
         let mut canvas = FlowCanvasState::new(profile);
         let mut selection = Selection::default();
@@ -431,6 +433,7 @@ fn chrome_scales_only_hovered_handles_and_exposes_wire_target() {
         .with_resize_handle_radius(6.0)
         .with_bend_handle_radius(6.0)
         .with_reconnect_knob_radius(7.0)
+        .with_connect_handle_visual_style(jellyflow::paint::ConnectHandleVisualStyle::DotOnly)
         .with_connect_handle_show_plus(false);
     let mut canvas =
         FlowCanvasState::default().with_appearance(CanvasAppearance::default().with_chrome(chrome));
@@ -526,7 +529,7 @@ fn hud_blocks_hits_pauses_external_drag_and_clamps_overlays() {
     let mut canvas = FlowCanvasState::default().with_shader_graph_preset();
     canvas.set_safe_insets(ViewInsets::new(40.0, 20.0, 30.0, 90.0));
     let hud = ViewRect::new(ViewPoint::default(), ViewSize::new(90.0, 480.0));
-    canvas.set_occluders(vec![hud]);
+    canvas.set_occluders(&[hud]);
     assert_eq!(canvas.occluders(), &[hud]);
     let blocked = pos2(45.0, 50.0);
     step_canvas(

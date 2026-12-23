@@ -64,25 +64,47 @@ impl Accessibility<'_> {
             }
         }
         let plan = &frame.edge_plan;
+        for item in &plan.summary_brackets {
+            if let Some(path) = plan.bracket_path(item)
+                && let Some(center) = projection.canvas(path.label.point)
+            {
+                let response = ui.interact(
+                    Rect::from_center_size(center, Vec2::splat(12.)),
+                    canvas_id.with(("summary", item.summary_node)),
+                    Sense::hover(),
+                );
+                response.widget_info(|| {
+                    WidgetInfo::labeled(
+                        Role::Group,
+                        true,
+                        self.formatter.summary_bracket_label(item),
+                    )
+                });
+                ui.ctx()
+                    .accesskit_node_builder(response.id, |node| node.set_selected(item.selected));
+            }
+        }
         for item in plan.resting_edges.iter().chain(&plan.elevated_edges) {
-            if item.is_derived_structural()
-                && let Some(path) = item.path.path(view)
+            if let Some(path) = plan.path(item, view)
                 && let Some(center) = projection.canvas(path.label.point)
             {
                 let bounds = Rect::from_center_size(center, Vec2::splat(12.0));
                 let branch = ui.interact(bounds, canvas_id.with(item.view_edge), Sense::hover());
                 branch.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Group,
-                        true,
-                        self.formatter.branch_label(BranchA11yContext::new(
+                    WidgetInfo::labeled(Role::Group, true, {
+                        let context = BranchA11yContext::new(
                             item.source,
                             item.target,
                             title(&item.source).or(Some("Untitled node")),
                             title(&item.target).or(Some("Untitled node")),
                             item.selected,
-                        )),
-                    )
+                        );
+                        if item.is_derived_structural() {
+                            self.formatter.branch_label(context)
+                        } else {
+                            self.formatter.edge_label(context)
+                        }
+                    })
                 });
                 ui.ctx()
                     .accesskit_node_builder(branch.id, |node| node.set_selected(item.selected));

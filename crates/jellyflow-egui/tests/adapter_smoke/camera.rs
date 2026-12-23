@@ -289,7 +289,7 @@ fn viewport_settled_and_moving_signals_cover_pan_wheel_resize_and_zero_idle_repa
         "resting idle frame must not request repaint, got {delay:?}"
     );
 
-    // 2. Zero-pixel middle-mouse press+release does not emit ViewportSettled.
+    // 2. Core reports the end of a pan gesture even when its displacement is zero.
     let pan_start = pos2(420.0, 300.0);
     let (settled, _, _) = run_sized(
         &mut canvas,
@@ -311,7 +311,7 @@ fn viewport_settled_and_moving_signals_cover_pan_wheel_resize_and_zero_idle_repa
             },
         ],
     );
-    assert_eq!(settled, None);
+    assert_eq!(settled.unwrap().viewport, canvas.engine.viewport());
 
     // 3. Real pan drag marks moving during drag and settles at 0ms on release.
     let (settled, card_moving, _) = run_sized(

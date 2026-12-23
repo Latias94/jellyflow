@@ -8,51 +8,44 @@ pub(super) fn marker(
     bg_fill: Color32,
     stroke_width: f32,
 ) -> Option<Shape> {
-    let m = pose.metrics;
-    let tip = pos2(pose.tip.x, pose.tip.y);
-    if kind == EdgeMarkerKind::None || !m.is_visible() || !clip.expand(17.0 * m.scale).contains(tip)
-    {
+    use jellyflow::{MarkerFillMode as F, MarkerGeometry as G};
+    let shape = jellyflow::resolve_marker_shape(kind, pose, stroke_width, Default::default())?;
+    if !shape.cull_bounds.intersects(screen_clip(clip)) {
         return None;
     }
-    let dir = vec2(pose.direction.x, pose.direction.y);
-    let perp = vec2(-dir.y, dir.x);
-    let back = tip - dir * m.length_px;
-    let wing = perp * m.wing_px;
-    let inset_center = pose.inset_center();
-    let center = pos2(inset_center.x, inset_center.y);
-    let stroke_w = jellyflow::resolve_marker_stroke_width(kind, m, stroke_width);
-    let stroke = Stroke::new(stroke_w, color);
-    let shape = match kind {
-        EdgeMarkerKind::Arrow => Shape::line(vec![back + wing, tip, back - wing], stroke),
-        EdgeMarkerKind::ArrowClosed => {
-            Shape::convex_polygon(vec![tip, back + wing, back - wing], color, Stroke::NONE)
-        }
-        EdgeMarkerKind::Circle => Shape::circle_filled(center, m.radius_px, color),
-        EdgeMarkerKind::CircleOpen => Shape::Circle(egui::epaint::CircleShape {
-            center,
-            radius: (m.radius_px - stroke_w * 0.5).max(0.5),
-            fill: bg_fill,
-            stroke,
-        }),
-        EdgeMarkerKind::Diamond | EdgeMarkerKind::DiamondOpen => {
-            let mid = tip - dir * (m.length_px * 0.5);
-            let (fill, stroke) = if kind == EdgeMarkerKind::DiamondOpen {
-                (bg_fill, stroke)
-            } else {
-                (color, Stroke::NONE)
-            };
-            Shape::convex_polygon(vec![tip, mid + wing, back, mid - wing], fill, stroke)
-        }
-        EdgeMarkerKind::Bar => Shape::line_segment([center + wing, center - wing], stroke),
-        EdgeMarkerKind::CrowFoot => Shape::Vec(
-            [center + wing, center, center - wing]
+    let screen = |p: ViewPoint| pos2(p.x, p.y);
+    let stroke = Stroke::new(shape.stroke_width_px, color);
+    let (fill, stroke) = match shape.fill_mode {
+        F::Fill => (color, Stroke::NONE),
+        F::Stroke => (Color32::TRANSPARENT, stroke),
+        F::BackgroundMask => (bg_fill, stroke),
+    };
+    Some(match shape.geometry {
+        G::Bar(p) => Shape::line_segment(p.map(screen), stroke),
+        G::Arrow(p) => Shape::line(p.map(screen).to_vec(), stroke),
+        G::Triangle(p) => Shape::convex_polygon(p.map(screen).to_vec(), fill, stroke),
+        G::Diamond(p) => Shape::convex_polygon(p.map(screen).to_vec(), fill, stroke),
+        G::CrowFoot(lines) => Shape::Vec(
+            lines
                 .into_iter()
-                .map(|end| Shape::line_segment([back, end], stroke))
+                .map(|p| Shape::line_segment(p.map(screen), stroke))
                 .collect(),
         ),
-        _ => return None,
-    };
-    Some(shape)
+        G::Circle {
+            center,
+            outer_radius_px,
+            stroke_radius_px,
+        } => Shape::Circle(egui::epaint::CircleShape {
+            center: screen(center),
+            radius: if shape.fill_mode == F::Fill {
+                outer_radius_px
+            } else {
+                stroke_radius_px
+            },
+            fill,
+            stroke,
+        }),
+    })
 }
 
 #[test]

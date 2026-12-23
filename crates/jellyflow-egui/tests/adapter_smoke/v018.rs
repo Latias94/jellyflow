@@ -1,0 +1,802 @@
+use egui::{
+    Color32, CursorIcon, Event, Key, Modifiers, Rect, Sense, Shape, TouchDeviceId, TouchId,
+    TouchPhase, pos2, vec2,
+};
+use jellyflow::{
+    BranchSummary, CanvasEvent, CanvasPart, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize,
+    ConnectHandleGlyph, ConnectTriggerMode, CustomPointerPhase, EdgeRoute, Graph, GraphSource,
+    GraphStore, HandlePosition, HostShortcut, InputContext, KeyBinding, KeyBindingOverride,
+    KeyChord, KeySample, KeymapOverrides, LayoutCoordinatePolicy, LogicalKey, MiniMapPlacement,
+    ModifiersState, MotionProfile, Node, Port, PortDirection, ResizeHandleStyle, ToolMode,
+    ViewPoint, ViewRect, ViewSize, ViewportTransform,
+};
+use jellyflow_egui::{
+    CanvasAppearance, CanvasChromeStyle, FlowCanvasCallbacks, FlowCanvasState, NodeRenderContext,
+};
+
+use super::support::{button, card, hit, key, raw_frame, run_frame, step_canvas};
+
+#[test]
+fn resize_handle_style_paints_four_corners_and_resizes_from_invisible_edge_bands() {
+    let mut graph: Graph = Graph::new();
+    let id = graph.add_node(
+        Node::new("card", CanvasPoint::new(100.0, 100.0), ())
+            .with_fixed_size(CanvasSize::new(160.0, 100.0))
+            .with_resizable(true),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default();
+    canvas.set_motion_profile(MotionProfile::instant());
+    canvas.select_node(&store, Some(id));
+
+    let count_resize_rects = |out: &egui::FullOutput, accent: Color32| {
+        out.shapes
+            .iter()
+            .filter(|entry| match &entry.shape {
+                Shape::Rect(rect) => {
+                    rect.stroke.color == accent
+                        && (6.5..=9.5).contains(&rect.rect.width())
+                        && (6.5..=9.5).contains(&rect.rect.height())
+                }
+                _ => false,
+            })
+            .count()
+    };
+
+    let out = run_frame(&ctx, raw_frame(0.0, vec![]), |ui| {
+        canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+    });
+    assert_eq!(count_resize_rects(&out, canvas.appearance.theme.accent), 4);
+
+    // Invisible edge hit bands show directional resize cursors without painting mid-edge boxes.
+    let top_edge = pos2(180.0, 99.0);
+    let out_top = run_frame(
+        &ctx,
+        raw_frame(0.05, vec![Event::PointerMoved(top_edge)]),
+        |ui| {
+            canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+        },
+    );
+    assert_eq!(
+        out_top.platform_output.cursor_icon,
+        CursorIcon::ResizeVertical
+    );
+
+    let right_edge = pos2(261.0, 150.0);
+    let out_right = run_frame(
+        &ctx,
+        raw_frame(0.10, vec![Event::PointerMoved(right_edge)]),
+        |ui| {
+            canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+        },
+    );
+    assert_eq!(
+        out_right.platform_output.cursor_icon,
+        CursorIcon::ResizeHorizontal
+    );
+
+    // Dragging the invisible right edge band resizes the node cleanly.
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.12,
+        vec![button(right_edge, true)],
+    );
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.14,
+        vec![Event::PointerMoved(pos2(301.0, 150.0))],
+    );
+    let released = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.16,
+        vec![button(pos2(301.0, 150.0), false)],
+    );
+    assert!(released.changed);
+    let resized = store.node(id).unwrap().sizing.width.fixed_value().unwrap();
+    assert!((resized - 200.0).abs() < 2.0, "got {resized:?}");
+
+    canvas.set_resize_handle_style(ResizeHandleStyle::EightHandles);
+    let eight = run_frame(&ctx, raw_frame(0.20, vec![]), |ui| {
+        canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+    });
+    assert_eq!(
+        count_resize_rects(&eight, canvas.appearance.theme.accent),
+        8
+    );
+
+    canvas.set_resize_handle_style(ResizeHandleStyle::EdgeHitOnly);
+    let none = run_frame(&ctx, raw_frame(0.25, vec![]), |ui| {
+        canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+    });
+    assert_eq!(count_resize_rects(&none, canvas.appearance.theme.accent), 0);
+}
+
+#[test]
+fn progressive_connect_handles_click_emit_or_drag_and_glyphs() {
+    let mut graph: Graph = Graph::new();
+    let id = graph.add_node(
+        Node::new("card", CanvasPoint::new(160.0, 140.0), ())
+            .with_fixed_size(CanvasSize::new(160.0, 100.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default().with_spatial_preset();
+    canvas.set_connect_trigger_mode(ConnectTriggerMode::ClickEmitOrDrag);
+    canvas.select_node(&store, Some(id));
+
+    let right_handle = pos2(336.0, 190.0);
+    let resting = run_frame(&ctx, raw_frame(0.0, vec![]), |ui| {
+        canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+    });
+    let surface = canvas.appearance.theme.surface;
+    let handle_radius = |out: &egui::FullOutput| {
+        out.shapes.iter().find_map(|entry| match &entry.shape {
+            Shape::Circle(c) if c.center.distance(right_handle) < 0.5 => Some(c.radius),
+            _ => None,
+        })
+    };
+    let glyph_lines = |out: &egui::FullOutput| {
+        out.shapes
+            .iter()
+            .filter(|entry| match &entry.shape {
+                Shape::LineSegment { points, stroke } => {
+                    stroke.color.r() == surface.r()
+                        && stroke.color.g() == surface.g()
+                        && stroke.color.b() == surface.b()
+                        && stroke.color.a() > 0
+                        && points[0].distance(right_handle) < 12.0
+                        && points[1].distance(right_handle) < 12.0
+                }
+                _ => false,
+            })
+            .count()
+    };
+
+    // Stage 1: subtle resting dot without a `+` glyph.
+    assert_eq!(handle_radius(&resting), Some(3.5));
+    assert_eq!(glyph_lines(&resting), 0);
+
+    // Stage 2: hovering expands the handle and reveals the `+` glyph (2 orthogonal lines).
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.02,
+        vec![Event::PointerMoved(right_handle)],
+    );
+    let mut hovered_out = None;
+    for step in 1..=15 {
+        hovered_out = Some(run_frame(
+            &ctx,
+            raw_frame(0.02 + step as f64 * 0.02, vec![]),
+            |ui| {
+                canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+            },
+        ));
+    }
+    let hovered_out = hovered_out.unwrap();
+    assert!(handle_radius(&hovered_out).unwrap() > 6.0);
+    assert_eq!(glyph_lines(&hovered_out), 2);
+
+    // Switching the hover glyph to DirectionalArrow paints 3 arrow strokes.
+    canvas.appearance.chrome = CanvasChromeStyle::default()
+        .with_connect_handle_hover_glyph(ConnectHandleGlyph::DirectionalArrow);
+    let arrow_out = run_frame(&ctx, raw_frame(0.40, vec![]), |ui| {
+        canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+    });
+    assert_eq!(glyph_lines(&arrow_out), 3);
+
+    // Click emits ConnectHandleClicked without starting a sticky wire.
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.45,
+        vec![button(right_handle, true)],
+    );
+    let clicked = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.47,
+        vec![button(right_handle, false)],
+    );
+    assert!(clicked.events.iter().any(|event| matches!(
+        event,
+        CanvasEvent::ConnectHandleClicked {
+            node,
+            side: HandlePosition::Right,
+            ..
+        } if *node == id
+    )));
+    assert!(
+        canvas
+            .engine
+            .presentation(&store)
+            .connection_preview
+            .is_none()
+    );
+
+    // Dragging beyond threshold starts a wire and emits WireDropped when configured.
+    let mut profile = *canvas.engine.profile();
+    profile.connection.empty_wire_drop = jellyflow::EmptyWireDropPolicy::EmitWireDrop;
+    canvas.set_profile(profile);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.55,
+        vec![
+            Event::PointerMoved(right_handle),
+            button(right_handle, true),
+        ],
+    );
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.57,
+        vec![Event::PointerMoved(pos2(480.0, 190.0))],
+    );
+    let dropped = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.59,
+        vec![button(pos2(480.0, 190.0), false)],
+    );
+    assert!(dropped.dropped_wire().is_some());
+    assert!(
+        !dropped
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::ConnectHandleClicked { .. }))
+    );
+}
+
+#[test]
+fn hud_occluders_protect_cursors_minimap_grabs_and_rejected_wire_shows_not_allowed() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("a", CanvasPoint::new(140.0, 100.0), ())
+            .with_fixed_size(CanvasSize::new(120.0, 80.0)),
+    );
+    let b = graph.add_node(
+        Node::new("b", CanvasPoint::new(340.0, 100.0), ())
+            .with_fixed_size(CanvasSize::new(120.0, 80.0)),
+    );
+    let out_a = graph.add_port(Port::new(a, "out_a", PortDirection::Out));
+    let out_b = graph.add_port(Port::new(b, "out_b", PortDirection::Out));
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default()
+        .with_shader_graph_preset()
+        .with_appearance(CanvasAppearance::default().with_minimap(MiniMapPlacement::BottomRight));
+    let hud = ViewRect::new(ViewPoint::default(), ViewSize::new(100.0, 480.0));
+    canvas.set_occluders(&[hud]);
+
+    let mut render_ports = |ui: &mut egui::Ui, _: &GraphStore, node: &mut NodeRenderContext<'_>| {
+        ui.allocate_exact_size(vec2(120.0, 80.0) * node.zoom, Sense::hover());
+        let port = if node.id() == a { out_a } else { out_b };
+        let socket = Rect::from_center_size(
+            pos2(node.rect.right(), node.rect.center().y),
+            vec2(14.0, 14.0),
+        );
+        node.track_port(ui, port, HandlePosition::Right, socket);
+    };
+
+    // Prime frame & check Hand tool cursor over open canvas vs HUD occluder.
+    canvas.set_tool_mode(ToolMode::Hand);
+    run_frame(&ctx, raw_frame(0.0, vec![]), |ui| {
+        canvas.show(
+            ui,
+            &mut store,
+            &mut FlowCanvasCallbacks::new(&mut render_ports),
+        );
+    });
+    let over_canvas = run_frame(
+        &ctx,
+        raw_frame(0.05, vec![Event::PointerMoved(pos2(300.0, 260.0))]),
+        |ui| {
+            canvas.show(
+                ui,
+                &mut store,
+                &mut FlowCanvasCallbacks::new(&mut render_ports),
+            );
+        },
+    );
+    assert_eq!(over_canvas.platform_output.cursor_icon, CursorIcon::Grab);
+
+    let mut hud_part = None;
+    let over_hud = run_frame(
+        &ctx,
+        raw_frame(0.10, vec![Event::PointerMoved(pos2(50.0, 100.0))]),
+        |ui| {
+            // Simulate a HUD button setting PointingHand before canvas paints.
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            let resp = canvas.show(
+                ui,
+                &mut store,
+                &mut FlowCanvasCallbacks::new(&mut render_ports),
+            );
+            hud_part = resp.hovered_part();
+        },
+    );
+    assert_eq!(hud_part, Some(CanvasPart::Occluder));
+    assert_eq!(
+        over_hud.platform_output.cursor_icon,
+        CursorIcon::PointingHand
+    );
+
+    // Minimap shows Grab on hover and Grabbing while dragging in Select mode.
+    canvas.set_tool_mode(ToolMode::Select);
+    let map_center = canvas.minimap_screen_rect().unwrap().center();
+    let over_map = run_frame(
+        &ctx,
+        raw_frame(0.15, vec![Event::PointerMoved(map_center)]),
+        |ui| {
+            canvas.show(
+                ui,
+                &mut store,
+                &mut FlowCanvasCallbacks::new(&mut render_ports),
+            );
+        },
+    );
+    assert_eq!(over_map.platform_output.cursor_icon, CursorIcon::Grab);
+    let drag_map = run_frame(
+        &ctx,
+        raw_frame(0.20, vec![button(map_center, true)]),
+        |ui| {
+            canvas.show(
+                ui,
+                &mut store,
+                &mut FlowCanvasCallbacks::new(&mut render_ports),
+            );
+        },
+    );
+    assert_eq!(drag_map.platform_output.cursor_icon, CursorIcon::Grabbing);
+    run_frame(
+        &ctx,
+        raw_frame(0.25, vec![button(map_center, false)]),
+        |ui| {
+            canvas.show(
+                ui,
+                &mut store,
+                &mut FlowCanvasCallbacks::new(&mut render_ports),
+            );
+        },
+    );
+
+    // Dragging an output port onto another output port shows NotAllowed.
+    let from = pos2(260.0, 140.0);
+    let to = pos2(460.0, 140.0);
+    run_frame(
+        &ctx,
+        raw_frame(0.30, vec![Event::PointerMoved(from), button(from, true)]),
+        |ui| {
+            canvas.show(
+                ui,
+                &mut store,
+                &mut FlowCanvasCallbacks::new(&mut render_ports),
+            );
+        },
+    );
+    let rejected = run_frame(&ctx, raw_frame(0.35, vec![Event::PointerMoved(to)]), |ui| {
+        canvas.show(
+            ui,
+            &mut store,
+            &mut FlowCanvasCallbacks::new(&mut render_ports),
+        );
+    });
+    assert_eq!(rejected.platform_output.cursor_icon, CursorIcon::NotAllowed);
+}
+
+#[test]
+fn keymap_overrides_rebind_command_v_and_dispatch_bindings() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("a", CanvasPoint::new(80.0, 80.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let b = graph.add_node(
+        Node::new("b", CanvasPoint::new(260.0, 80.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+
+    let mut overrides = KeymapOverrides::default();
+    let cmd_v = KeyChord::new(
+        LogicalKey::Char('v'),
+        ModifiersState::new(false, false, false, false, true),
+    );
+    overrides.bind(cmd_v, KeyBinding::Shortcut(HostShortcut::ZoomIn));
+    let mut canvas = FlowCanvasState::default()
+        .with_keymap_overrides(overrides)
+        .with_host_reduce_motion(true);
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+    canvas.request_focus(&ctx);
+
+    let zoom_before = canvas.engine.viewport().zoom;
+    assert_eq!(
+        canvas.resolve_key_binding(KeySample::new(
+            LogicalKey::Char('v'),
+            ModifiersState::new(false, false, false, false, true),
+        )),
+        Some(KeyBinding::Shortcut(HostShortcut::ZoomIn))
+    );
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.1,
+        vec![
+            key(Key::V, Modifiers::COMMAND, true),
+            key(Key::V, Modifiers::COMMAND, false),
+        ],
+    );
+    assert!(
+        canvas.engine.viewport().zoom > zoom_before,
+        "rebound Cmd+V must reach canvas key handling"
+    );
+
+    // Host-resolved dispatch_key_binding and dispatch_with_key_resolver forward events cleanly.
+    let mut context = InputContext::default();
+    context.has_keyboard_focus = true;
+    assert!(canvas.dispatch_key_binding(
+        &mut store,
+        KeyBinding::Shortcut(jellyflow::HostShortcut::SelectAll),
+        context,
+    ));
+    let resp = step_canvas(&ctx, &mut canvas, &mut store, 0.2, vec![]);
+    assert!(canvas.engine.view().selection().nodes.contains(&a));
+    assert!(canvas.engine.view().selection().nodes.contains(&b));
+    assert!(
+        resp.events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::SelectionChanged { .. }))
+    );
+
+    assert!(canvas.dispatch_with_key_resolver(
+        &mut store,
+        KeySample::new(LogicalKey::Char('r'), ModifiersState::default()),
+        context,
+        |_| KeyBindingOverride::Bind(KeyBinding::Shortcut(HostShortcut::ResetZoom)),
+    ));
+    assert!((canvas.engine.viewport().zoom - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn wake_demand_and_no_duplicate_fold_focus_or_settle_events() {
+    let mut graph: Graph = Graph::new();
+    let root = graph.add_node(
+        Node::new("root", CanvasPoint::new(40.0, 120.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 50.0)),
+    );
+    let _child = graph.add_node(
+        Node::new("child", CanvasPoint::new(220.0, 120.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 50.0))
+            .with_branch_parent(root, 0),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default()
+        .with_mindmap_preset()
+        .with_host_reduce_motion(true);
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+
+    assert!(canvas.set_view_collapsed(&store, root, Some(true)));
+    let folded = step_canvas(&ctx, &mut canvas, &mut store, 0.1, vec![]);
+    let fold_events = folded
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                CanvasEvent::NodeFoldToggled {
+                    node,
+                    collapsed: true,
+                    ..
+                } if *node == root
+            )
+        })
+        .count();
+    assert_eq!(fold_events, 1);
+
+    assert!(canvas.set_focus_root(&store, Some(root)));
+    let focused = step_canvas(&ctx, &mut canvas, &mut store, 0.2, vec![]);
+    let focus_events = focused
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                CanvasEvent::FocusRootChanged {
+                    root: Some(id),
+                    ..
+                } if *id == root
+            )
+        })
+        .count();
+    assert_eq!(focus_events, 1);
+
+    canvas.navigate_to(
+        ViewportTransform::new(CanvasPoint::new(30.0, 15.0), 1.0).unwrap(),
+        None,
+    );
+    let moved = step_canvas(&ctx, &mut canvas, &mut store, 0.3, vec![]);
+    let settle_events = moved
+        .events
+        .iter()
+        .filter(|e| matches!(e, CanvasEvent::ViewportSettled(_)))
+        .count();
+    assert_eq!(settle_events, 1);
+    assert!(moved.viewport_settled().is_some());
+
+    let idle = step_canvas(&ctx, &mut canvas, &mut store, 0.4, vec![]);
+    assert!(idle.viewport_settled().is_none());
+    assert!(canvas.wake_demand().is_idle());
+}
+
+#[test]
+fn projected_view_never_writes_doc_pos_on_blank_drop_and_auto_fits_containers() {
+    let mut graph: Graph = Graph::new();
+    let frame_node = graph.add_node(Node::container_frame(
+        "frame",
+        CanvasRect::new(CanvasPoint::new(20.0, 20.0), CanvasSize::new(200.0, 120.0)),
+        (),
+    ));
+    let member = graph.add_node(
+        Node::new("item", CanvasPoint::new(60.0, 50.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 50.0))
+            .with_container(frame_node),
+    );
+    let free = graph.add_node(
+        Node::new("free", CanvasPoint::new(320.0, 60.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 50.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::new(CanvasProfile::projected_mindmap());
+    assert_eq!(
+        canvas.engine.profile().interaction.layout_coordinate_policy,
+        LayoutCoordinatePolicy::ProjectedView
+    );
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+
+    // Dragging a free node onto blank canvas in ProjectedView must not commit MoveNodes.
+    let start = pos2(370.0, 85.0);
+    let end = pos2(480.0, 240.0);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.05,
+        vec![Event::PointerMoved(start), button(start, true)],
+    );
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.10,
+        vec![Event::PointerMoved(end)],
+    );
+    let released = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.15,
+        vec![button(end, false)],
+    );
+    assert!(!released.changed);
+    assert_eq!(store.node(free).unwrap().pos, CanvasPoint::new(320.0, 60.0));
+
+    // Projected view layout override + auto_fit_projected_containers wraps member in view space
+    // without mutating persistent NodeExtent.
+    assert!(canvas.set_view_layout_overrides(
+        frame_node,
+        [(member, CanvasPoint::new(300.0, 180.0))],
+        false,
+    ));
+    assert!(canvas.auto_fit_projected_containers(&store, 16.0));
+    step_canvas(&ctx, &mut canvas, &mut store, 0.25, vec![]);
+    let screen = canvas.node_screen_bounds(&store, frame_node).unwrap();
+    assert!(
+        screen.contains(pos2(350.0, 205.0)),
+        "frame did not wrap projected member: {screen:?}"
+    );
+    let frame_sizing = store.node(frame_node).unwrap().sizing;
+    assert_eq!(
+        (
+            frame_sizing.width.fixed_value(),
+            frame_sizing.height.fixed_value()
+        ),
+        (Some(200.0), Some(120.0))
+    );
+}
+
+#[test]
+fn summary_bracket_click_selects_and_optical_hover_ramps_smoothly() {
+    let mut graph: Graph = Graph::new();
+    let parent = graph.add_node(
+        Node::new("root", CanvasPoint::new(20.0, 120.0), ())
+            .with_fixed_size(CanvasSize::new(80.0, 40.0)),
+    );
+    let first = graph.add_node(
+        Node::new("a", CanvasPoint::new(180.0, 40.0), ())
+            .with_fixed_size(CanvasSize::new(80.0, 40.0))
+            .with_branch_parent(parent, 0),
+    );
+    let last = graph.add_node(
+        Node::new("b", CanvasPoint::new(180.0, 200.0), ())
+            .with_fixed_size(CanvasSize::new(80.0, 40.0))
+            .with_branch_parent(parent, 1),
+    );
+    let summary = graph.add_node(
+        Node::new("sum", CanvasPoint::new(340.0, 120.0), ())
+            .with_fixed_size(CanvasSize::new(80.0, 40.0))
+            .with_branch_summary(BranchSummary::new(parent, [first, last])),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::new(
+        CanvasProfile::mindmap().with_derived_structural_connectors(EdgeRoute::fork_spine()),
+    );
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+
+    // Clicking the bracket apex selects the summary node without triggering rename/drag.
+    let apex = pos2(338.0, 140.0);
+    assert_eq!(
+        hit(&canvas, &store, apex),
+        jellyflow::HitTarget::SummaryBracket(summary)
+    );
+    let clicked = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.05,
+        vec![
+            Event::PointerMoved(apex),
+            button(apex, true),
+            button(apex, false),
+        ],
+    );
+    assert!(canvas.engine.view().selection().nodes.contains(&summary));
+    assert!(
+        !clicked
+            .events
+            .iter()
+            .any(|e| matches!(e, CanvasEvent::EditRequested(_)))
+    );
+
+    // Clear selection and verify optical hover ramps smoothly until idle.
+    canvas.clear_selection(&store);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.2,
+        vec![Event::PointerMoved(pos2(10.0, 10.0))],
+    );
+    for i in 1..=20 {
+        step_canvas(&ctx, &mut canvas, &mut store, 0.2 + i as f64 * 0.02, vec![]);
+    }
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.7,
+        vec![Event::PointerMoved(pos2(380.0, 140.0))],
+    );
+    assert!(canvas.diagnostics().needs_tick.optical_animation);
+    for i in 1..=25 {
+        step_canvas(&ctx, &mut canvas, &mut store, 0.7 + i as f64 * 0.02, vec![]);
+    }
+    assert!(!canvas.diagnostics().needs_tick.optical_animation);
+    assert!(canvas.wake_demand().is_idle());
+}
+
+#[test]
+fn custom_pointer_forwards_touch_pressure_and_none_for_mouse() {
+    let mut store = GraphStore::default();
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default().with_tool_mode(ToolMode::Custom);
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+
+    let start = pos2(120.0, 120.0);
+    let moved = pos2(180.0, 150.0);
+    let mouse_down = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.1,
+        vec![Event::PointerMoved(start), button(start, true)],
+    );
+    let down_events: Vec<_> = mouse_down.custom_pointer_events().collect();
+    assert_eq!(down_events.len(), 1);
+    assert_eq!(down_events[0].phase, CustomPointerPhase::Down);
+    assert_eq!(down_events[0].pressure, None);
+    let mouse_up = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.15,
+        vec![Event::PointerMoved(moved), button(moved, false)],
+    );
+    assert!(
+        mouse_up
+            .custom_pointer_events()
+            .all(|ev| ev.pressure.is_none())
+    );
+
+    // Touch/stylus batches carrying Event::Touch { force: Some(..) } forward pressure cleanly.
+    let device = TouchDeviceId(1);
+    let touch_id = TouchId(7);
+    let touch_down = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.25,
+        vec![
+            Event::Touch {
+                device_id: device,
+                id: touch_id,
+                phase: TouchPhase::Start,
+                pos: start,
+                force: Some(0.65),
+            },
+            Event::PointerMoved(start),
+            button(start, true),
+        ],
+    );
+    let down = touch_down.custom_pointer_events().next().unwrap();
+    assert_eq!(down.phase, CustomPointerPhase::Down);
+    assert_eq!(down.pressure, Some(0.65));
+
+    let touch_move = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.30,
+        vec![
+            Event::Touch {
+                device_id: device,
+                id: touch_id,
+                phase: TouchPhase::Move,
+                pos: moved,
+                force: Some(0.90),
+            },
+            Event::PointerMoved(moved),
+        ],
+    );
+    let mv = touch_move.custom_pointer_events().next().unwrap();
+    assert_eq!(mv.phase, CustomPointerPhase::Move);
+    assert_eq!(mv.pressure, Some(0.90));
+
+    let touch_up = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.35,
+        vec![
+            Event::Touch {
+                device_id: device,
+                id: touch_id,
+                phase: TouchPhase::End,
+                pos: moved,
+                force: Some(0.0),
+            },
+            button(moved, false),
+        ],
+    );
+    let up = touch_up.custom_pointer_events().next().unwrap();
+    assert_eq!(up.phase, CustomPointerPhase::Up);
+    assert_eq!(up.pressure, Some(0.0));
+}

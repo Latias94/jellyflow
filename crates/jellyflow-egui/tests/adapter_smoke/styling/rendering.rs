@@ -257,7 +257,7 @@ fn minimap_overlay_projects_extra_bounds_between_the_scene_and_safe_lens() {
                     Color32::BLUE
                 })
             };
-            let mut callbacks = FlowCanvasCallbacks::new(&mut render).with_minimap_overlay_painter(
+            let mut callbacks = FlowCanvasCallbacks::new(&mut render).on_paint_minimap_overlay(
                 |painter: &egui::Painter, _: &GraphStore, map: &MiniMapPaintContext| {
                     assert_eq!(
                         map.view_rect_to_screen(map.projection.panel_rect),

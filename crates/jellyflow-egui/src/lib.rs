@@ -13,11 +13,14 @@ pub use canvas::{ExternalDrop, FlowCanvasResponse, FlowCanvasState};
 pub use ime::{ImeState, ime_state};
 pub use input::key_sample_from_event;
 pub use jellyflow::{
-    self, AxisInputPolicy, CanvasPaintLayer, CanvasPart, CanvasProfile,
+    self, AxisInputPolicy, CanvasPaintLayer, CanvasPart, CanvasProfile, CanvasWake,
+    ConnectHandleGlyph, ConnectHandleVisualStyle, ConnectTriggerMode,
     DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, DropCommitOutcome, DropRequest, EdgeVisualRole,
-    EmphasisMode, ExternalDragPayload, GesturePhase, GridStyle, HitDetail, HostPartId, InputPreset,
-    MiniMapPlacement, PopoverPlacement, RevealOptions, RevealOutcome, RevealPlan, RevealRestore,
-    RevealTarget, RevealZoomPolicy, StrokeCap, ToolMode, ViewEdgeId, ViewportSettled, WheelSource,
+    EmphasisMode, ExternalDragPayload, FrameBudgetPolicy, GesturePhase, GridStyle, HitDetail,
+    HostPartId, InputPreset, KeyBinding, KeyBindingOverride, KeyChord, KeymapMode, KeymapOverrides,
+    LayoutCoordinatePolicy, MiniMapPlacement, OffscreenIndicatorClickPolicy, PopoverPlacement,
+    ResizeHandleStyle, RevealOptions, RevealOutcome, RevealPlan, RevealRestore, RevealTarget,
+    RevealZoomPolicy, StrokeCap, ToolMode, ViewEdgeId, ViewportSettled, WheelSource,
 };
 pub use node::{
     CanvasCallbacks, CanvasLayerPainter, CanvasPaintContext, DragPreviewHandler, DropHandler,

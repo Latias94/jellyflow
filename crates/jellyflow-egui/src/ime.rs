@@ -26,11 +26,11 @@ pub fn ime_state(ctx: &Context) -> ImeState {
     if let Some(&(cached_pass, state)) = tracker.viewports.get(&ctx.viewport_id())
         && cached_pass == pass
     {
-        return state;
+        return state.into();
     }
     // The tracker can be installed after egui has already begun this pass.
     let repeat = ctx.current_pass_index() > 0;
-    ctx.input(|input| tracker.record(&input.raw, pass, repeat))
+    ctx.input(|input| tracker.record(&input.raw, pass, repeat).into())
 }
 
 pub(crate) fn reset_ime(ctx: &Context) {
@@ -39,13 +39,13 @@ pub(crate) fn reset_ime(ctx: &Context) {
         .viewports
         .insert(
             ctx.viewport_id(),
-            (ctx.cumulative_pass_nr(), ImeState::default()),
+            (ctx.cumulative_pass_nr(), jellyflow::ImeState::default()),
         );
 }
 
 #[derive(Default)]
 struct ImeTracker {
-    viewports: ViewportIdMap<(u64, ImeState)>,
+    viewports: ViewportIdMap<(u64, jellyflow::ImeState)>,
 }
 
 impl egui::Plugin for ImeTracker {
@@ -61,54 +61,48 @@ impl egui::Plugin for ImeTracker {
 }
 
 impl ImeTracker {
-    fn record(&mut self, input: &RawInput, pass: u64, repeat: bool) -> ImeState {
-        let previous = self
+    fn record(&mut self, input: &RawInput, pass: u64, repeat: bool) -> jellyflow::ImeState {
+        let entry = self
             .viewports
-            .get(&input.viewport_id)
-            .filter(|(previous_pass, _)| *previous_pass < pass)
-            .map(|&(_, state)| state);
-        let state = match previous {
-            Some(state) if repeat => state,
-            _ => read_ime_events(input, previous.is_some_and(|state| state.active)),
-        };
-        self.viewports.insert(input.viewport_id, (pass, state));
-        state
+            .entry(input.viewport_id)
+            .or_insert_with(|| (pass, jellyflow::ImeState::default()));
+        if repeat && entry.0 < pass {
+            entry.0 = pass;
+            return entry.1;
+        }
+        entry.0 = pass;
+        let state = &mut entry.1;
+        state.begin_input_batch();
+        for event in &input.events {
+            #[allow(
+                deprecated,
+                reason = "Accept legacy IME events from native integrations"
+            )]
+            match event {
+                Event::Ime(ImeEvent::Enabled) => state.observe_enabled(),
+                Event::Ime(ImeEvent::Preedit { text, .. }) => state.observe_preedit(text),
+                Event::Ime(ImeEvent::Commit(text)) => state.observe_commit(text),
+                Event::Ime(ImeEvent::Disabled) => state.observe_disabled(),
+                Event::Ime(ImeEvent::DeleteSurrounding { .. }) => state.block_current_batch(),
+                _ => {}
+            }
+        }
+        if !window_focused(input) {
+            state.focus_lost();
+        }
+        *state
     }
 }
 
-fn read_ime_events(input: &RawInput, active: bool) -> ImeState {
-    let mut state = ImeState {
-        active,
-        blocked: active,
-        ..ImeState::default()
-    };
-    for event in &input.events {
-        #[allow(
-            deprecated,
-            reason = "Accept legacy IME events from native integrations"
-        )]
-        match event {
-            Event::Ime(ImeEvent::Enabled) => state.active = true,
-            Event::Ime(ImeEvent::Preedit { text, .. }) => {
-                state.active = !text.is_empty();
-                state.preedit_after_commit = state.committed && state.active;
-            }
-            Event::Ime(ImeEvent::Commit(_)) => {
-                state.committed = true;
-                state.preedit_after_commit = false;
-                state.active = false;
-            }
-            Event::Ime(ImeEvent::Disabled) => state.active = false,
-            Event::Ime(ImeEvent::DeleteSurrounding { .. }) => (),
-            _ => continue,
+impl From<jellyflow::ImeState> for ImeState {
+    fn from(state: jellyflow::ImeState) -> Self {
+        Self {
+            active: state.is_composing(),
+            blocked: state.blocks_canvas_shortcuts(),
+            committed: state.committed_this_batch(),
+            preedit_after_commit: state.preedit_after_commit(),
         }
-        state.blocked = true;
     }
-    if !window_focused(input) {
-        state.active = false;
-        state.blocked = true;
-    }
-    state
 }
 
 #[test]

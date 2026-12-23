@@ -794,7 +794,8 @@ pub type MiniMapStyleResolver<'a, S> = dyn FnMut(&S, MiniMapNodeTarget) -> MiniM
 pub type MiniMapOverlayPainter<'a, S> = dyn FnMut(&egui::Painter, &S, &MiniMapPaintContext) + 'a;
 pub type EdgeSpliceResolver<'a, S> =
     dyn FnMut(&S, EdgeId, NodeId) -> Option<(EdgeAnchor, EdgeAnchor)> + 'a;
-pub type DropHandler<'a, S> = dyn FnMut(&mut S, DropRequest) -> DropCommitOutcome + 'a;
+pub type DropHandler<'a, S> =
+    dyn FnMut(&mut S, &jellyflow::CanvasView, DropRequest) -> DropCommitOutcome + 'a;
 pub type DragPreviewHandler<'a, S> = dyn FnMut(&S, &CanvasView, &DropPreview, &[NodeId]) -> Option<FxHashMap<NodeId, CanvasPoint>>
     + 'a;
 type OverlayRenderer<'a, S, T> = dyn FnMut(&mut Ui, &S, T) + 'a;
@@ -1029,6 +1030,14 @@ impl<'a, S: ?Sized> FlowCanvasCallbacks<'a, S> {
             node_hover_chrome: None,
             edge_hover_action: None,
         }
+    }
+
+    /// Paint world-space content through the panel-clipped painter below the lens.
+    pub fn on_paint_minimap_overlay(
+        self,
+        painter: impl FnMut(&egui::Painter, &S, &MiniMapPaintContext) + 'a,
+    ) -> FlowCanvasCallbacksWithMinimap<'a, S> {
+        self.with_minimap_overlay_painter(painter)
     }
 
     /// Paints custom world content after the minimap scene and before its viewport lens.

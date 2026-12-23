@@ -1,5 +1,7 @@
 use egui::{Context, Event, Id, Key};
-use jellyflow::{HostShortcut, InputBindings, KeyBinding};
+use jellyflow::{
+    CanvasEngine, ClipboardOwnershipTracker, HostShortcut, KeyBinding, NativeClipboardState,
+};
 
 use super::{CanvasOwner, key_sample_from_event};
 
@@ -48,7 +50,7 @@ impl PasteScope {
         &mut self,
         events: &[Event],
         eligible: Option<CanvasOwner>,
-        bindings: InputBindings,
+        engine: &CanvasEngine,
     ) -> Vec<Option<PasteAction>> {
         let stable_focus = eligible == self.focus;
         self.set_focus(eligible);
@@ -62,9 +64,11 @@ impl PasteScope {
         let mut actions = Vec::new();
         for event in events {
             let key_paste = || {
-                key_sample_from_event(event)
-                    .and_then(|sample| bindings.resolve(sample.with_pressed(true)))
-                    == Some(KeyBinding::Shortcut(HostShortcut::Paste))
+                key_sample_from_event(event).and_then(|sample| {
+                    engine
+                        .keymap_overrides()
+                        .resolve(engine.profile().bindings, sample.with_pressed(true))
+                }) == Some(KeyBinding::Shortcut(HostShortcut::Paste))
             };
             let (owner, action) = match event {
                 Event::ModifiersChanged(mods) => {
@@ -190,7 +194,7 @@ pub(super) fn paste_actions(
     ctx: &Context,
     canvas: CanvasOwner,
     events: &[Event],
-    bindings: InputBindings,
+    engine: &CanvasEngine,
     window_focused: bool,
     keyboard_blocked: bool,
     cancel_pending: bool,
@@ -235,7 +239,7 @@ pub(super) fn paste_actions(
         // Observe raw releases even if another widget consumed them.
         let raw = &input.raw.events;
         let eligible = widget.filter(|_| !keyboard_blocked).map(|_| canvas);
-        let actions = scope.observe(raw, eligible, bindings);
+        let actions = scope.observe(raw, eligible, engine);
         let mut available = events
             .iter()
             .enumerate()
@@ -256,19 +260,6 @@ pub(super) fn paste_actions(
 
 // Only a fingerprint of native content is retained. A local copy (including
 // an editor copy) or a changed native payload supersedes older graph copies.
-#[derive(Clone, Copy, Default)]
-struct NativeClipboard {
-    generation: u64,
-    content: Option<u64>,
-}
-
-impl NativeClipboard {
-    fn changed(&mut self, content: u64) {
-        self.generation = self.generation.wrapping_add(1);
-        self.content = Some(content);
-    }
-}
-
 #[derive(Default)]
 struct ClipboardObserver;
 
@@ -285,24 +276,18 @@ impl egui::Plugin for ClipboardObserver {
                 _ => continue,
             };
             ctx.data_mut(|data| {
-                data.get_temp_mut_or_default::<NativeClipboard>(Id::NULL)
-                    .changed(content)
+                data.get_temp_mut_or_default::<ClipboardOwnershipTracker>(Id::NULL)
+                    .native_changed(NativeClipboardState::Fingerprint(content))
             });
         }
     }
 }
 
-fn graph_key(document: jellyflow::DocumentKey) -> Id {
-    Id::unique(("jellyflow-graph-copy", document))
-}
-
 pub(crate) fn mark_graph_copy(ctx: &Context, document: jellyflow::DocumentKey) {
     ctx.plugin_or_default::<ClipboardObserver>();
     ctx.data_mut(|data| {
-        let generation = data
-            .get_temp_mut_or_default::<NativeClipboard>(Id::NULL)
-            .generation;
-        data.insert_temp(graph_key(document), generation);
+        data.get_temp_mut_or_default::<ClipboardOwnershipTracker>(Id::NULL)
+            .mark_graph_copy(document);
     });
 }
 
@@ -317,16 +302,10 @@ pub(super) fn owns_paste(ctx: &Context, document: jellyflow::DocumentKey, event:
         _ => None,
     };
     ctx.data_mut(|data| {
-        let owner = data.get_temp::<u64>(graph_key(document));
-        let native = data.get_temp_mut_or_default::<NativeClipboard>(Id::NULL);
+        let tracker = data.get_temp_mut_or_default::<ClipboardOwnershipTracker>(Id::NULL);
         if let Some(content) = content {
-            if native.content.is_some_and(|old| old != content) {
-                native.changed(content);
-            } else {
-                // The first observed payload can predate the graph copy.
-                native.content = Some(content);
-            }
+            tracker.observe_native(NativeClipboardState::Fingerprint(content));
         }
-        owner == Some(native.generation)
+        tracker.ownership(document).is_some()
     })
 }
