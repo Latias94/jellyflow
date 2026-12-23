@@ -390,6 +390,7 @@ fn with_view_carry<S: GraphSource + ?Sized>(
         |id| view.is_container_collapsed(id),
         |node| view.view_resting_pos(node.id).unwrap_or(node.pos),
         |node| !view.is_node_effectively_visible(node.id),
+        |_, pos, previous| pos != previous,
     )?;
     Some(GraphChange::MoveNodes(moves))
 }

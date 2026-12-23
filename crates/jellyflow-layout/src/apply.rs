@@ -2,8 +2,9 @@ use std::borrow::Borrow;
 
 use jellyflow::{
     ApplyOutcome, CanvasEffects, CanvasEngine, CanvasEvent, CanvasPoint, CanvasRect, CanvasSize,
-    ChangeBatch, DerivedEdgeRoute, DocumentStamp, EdgeAnchor, EdgeId, FxHashMap, GraphChange,
-    GraphCommandTarget, GraphSource, HandlePosition, NodeId, NodeSizing, PaneId, PortId,
+    ChangeBatch, DerivedEdgeRoute, DocumentStamp, EdgeAnchor, EdgeId, EdgeKind, EdgeRoute,
+    FxHashMap, GraphChange, GraphCommandTarget, GraphSource, HandlePosition, NodeId, NodeSizing,
+    PaneId, PortId, StructuralConnectorMode,
 };
 
 use crate::{
@@ -196,8 +197,10 @@ impl StampedLayoutResult {
         } else {
             let mut expected =
                 ExpectedGeometry::capture(engine, source, &routes).ok_or(LayoutError::StaleView)?;
-            // An epsilon, pin or moves-only policy can omit part of the solved geometry.
-            // Those routes must still match the actual resting scene before publication.
+            expected.after_changes(&changes)?;
+            // An epsilon, pin, moves-only, or post-solve container-fit policy can diverge from
+            // the solved geometry. Those routes must still match the actual resting scene before
+            // publication.
             for placed in &self.result.nodes {
                 let node = expected
                     .nodes
@@ -206,7 +209,6 @@ impl StampedLayoutResult {
                 node.resting = placed.pos;
                 node.size = placed.size;
             }
-            expected.after_changes(&changes)?;
             Some(expected)
         };
         Ok(PreparedLayoutApply {
@@ -264,13 +266,41 @@ impl PreparedLayoutApply {
         }
         let mut skipped = false;
         let mut eligible = Vec::new();
-        for route in self.routes {
-            let Some(edge) = source.edge(route.edge) else {
-                return Status::InvalidRoute;
-            };
-            if !edge.waypoints.is_empty() || edge.route.center().is_some() {
-                skipped = true;
-            } else {
+        {
+            let view = engine.view();
+            let suppress_structural = !matches!(
+                view.structural_connectors(),
+                StructuralConnectorMode::ExplicitEdges
+            );
+            for route in self.routes {
+                let Some(edge) = source.edge(route.edge) else {
+                    return Status::InvalidRoute;
+                };
+                if !edge.waypoints.is_empty() || edge.route.center().is_some() {
+                    skipped = true;
+                    continue;
+                }
+                if edge.hidden
+                    || (edge.kind == EdgeKind::Structural && suppress_structural)
+                    || !EdgeRoute::polyline_rounded(route.border_radius).is_valid()
+                    || route.points.iter().any(|pt| !pt.is_finite())
+                    || route.label_center.is_some_and(|pt| !pt.is_finite())
+                {
+                    return Status::InvalidRoute;
+                }
+                let (Some(eff_src), Some(eff_dst)) = (
+                    view.visible_endpoint_or_proxy(edge.source),
+                    view.visible_endpoint_or_proxy(edge.target),
+                ) else {
+                    return Status::InvalidRoute;
+                };
+                let proxied = eff_src != edge.source || eff_dst != edge.target;
+                if (proxied && eff_src == eff_dst)
+                    || view.node_rect(source, eff_src).is_none()
+                    || view.node_rect(source, eff_dst).is_none()
+                {
+                    return Status::InvalidRoute;
+                }
                 eligible.push(route);
             }
         }
@@ -356,10 +386,14 @@ pub fn apply_stamped_layout_to_engine<T: GraphCommandTarget + ?Sized>(
     let scene = engine.view().scene_rev();
     let route_installation = prepared.install(engine, target, &apply_outcome);
     let mut effects = if let ApplyOutcome::Rejected(error) = &apply_outcome {
+        let wake = engine.wake_demand();
         let mut effects = CanvasEffects::default();
         effects
             .events
             .push(CanvasEvent::MutationRejected(error.clone()));
+        effects.wake = Some(wake);
+        effects.needs_tick = wake.needs_tick();
+        effects.needs_visual_frame = wake.needs_visual_frame();
         effects
     } else {
         engine.take_pending_effects()

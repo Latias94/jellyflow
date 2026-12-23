@@ -213,9 +213,9 @@ fn solve_layout<S: GraphSource + ?Sized>(
     );
     if !result.collapsed_containers.is_empty() {
         work.charge(request.geometry.view_positions.len())?;
-        result
-            .resting_positions
-            .clone_from(&request.geometry.view_positions);
+        for (&id, &pos) in &request.geometry.view_positions {
+            result.resting_positions.entry(id).or_insert(pos);
+        }
         work.charge(
             request
                 .geometry

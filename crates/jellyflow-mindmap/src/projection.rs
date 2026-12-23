@@ -291,15 +291,28 @@ impl<'a> SpeculativeView<'a> {
             return None;
         }
         let node = source.node(id)?;
-        // replace_all_resting_overrides gives the greatest overlapping root precedence.
-        let pos = layouts
-            .values()
-            .rev()
-            .find_map(|map| map.get(&id))
-            .copied()
-            .unwrap_or(node.pos);
-        let expanded =
-            node_bounds_checked(pos, self.base.expanded_node_rect(id)?.size, node.origin)?;
+        let expanded = if node.is_container
+            && self.focus_root() == self.base.focus_root()
+            && let Some(&rect) = self.base.view_container_rect_overrides().get(&id)
+            && rect.is_positive_finite()
+        {
+            rect
+        } else {
+            // replace_all_resting_overrides gives the greatest overlapping root precedence.
+            let pos = layouts
+                .values()
+                .rev()
+                .find_map(|map| map.get(&id))
+                .copied()
+                .unwrap_or(node.pos);
+            let size = if node.is_container && self.focus_root() != self.base.focus_root() {
+                node.sizing
+                    .resolve(self.base.node_size(id), self.base.default_node_size())
+            } else {
+                self.base.expanded_node_rect(id)?.size
+            };
+            node_bounds_checked(pos, size, node.origin)?
+        };
         if let RevealTarget::NodeSubRect { local_rect, .. } = target {
             return local_rect.translated(expanded.origin);
         }

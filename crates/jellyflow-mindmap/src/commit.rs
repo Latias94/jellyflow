@@ -38,8 +38,13 @@ pub fn apply_mindmap_plan_to_engine<T: MindmapCommitTarget + ?Sized>(
     let mut effects = CanvasEffects::default();
     effects.apply_outcomes.push(outcome.clone());
     if let ApplyOutcome::Applied(receipt) = &outcome {
-        effects.merge(engine.sync_remote_receipt(target, receipt));
-        finish_commit(engine, target, plan, before, anchor, &mut effects);
+        effects.merge(engine.sync_local_receipt_selecting(
+            target,
+            receipt,
+            ChangeOrigin::Programmatic,
+            plan.next_selection.as_deref(),
+        ));
+        finish_commit(engine, target, plan, before, anchor, false, &mut effects);
     } else if let ApplyOutcome::Rejected(error) = &outcome {
         effects
             .events
@@ -77,7 +82,7 @@ impl MindmapCommitReport {
         };
         if receipt.document_key() != source.document_key()
             || source.revisions() != Some(receipt.revisions)
-            || engine.document_key() != Some(source.document_key())
+            || !engine.is_spatially_synced_with(source)
             || !effects
                 .events
                 .iter()
@@ -86,10 +91,15 @@ impl MindmapCommitReport {
             return Err(Box::new(effects));
         }
         let outcome = ApplyOutcome::Applied(receipt.clone());
+        let before = before.filter(|snapshot| {
+            snapshot
+                .document_key()
+                .is_none_or(|key| key == source.document_key())
+        });
         let anchor = plan
             .anchor_node
             .and_then(|id| before.as_ref()?.positions.get(&id).copied());
-        finish_commit(engine, source, plan, before, anchor, &mut effects);
+        finish_commit(engine, source, plan, before, anchor, true, &mut effects);
         Ok(Self::new(plan, outcome, effects))
     }
 }
@@ -100,6 +110,7 @@ fn finish_commit<S: GraphSource + ?Sized>(
     plan: &MindmapPlan,
     before: Option<LayoutSnapshot>,
     anchor: Option<CanvasPoint>,
+    apply_selection: bool,
     effects: &mut CanvasEffects,
 ) {
     let delta = match (
@@ -126,7 +137,7 @@ fn finish_commit<S: GraphSource + ?Sized>(
         }
         engine.animate_layout_from_rect_snapshot(&before, source);
     }
-    if let Some(ids) = &plan.next_selection {
+    if apply_selection && let Some(ids) = &plan.next_selection {
         let policy = source.policy();
         let selection = Selection {
             nodes: ids

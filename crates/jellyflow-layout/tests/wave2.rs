@@ -1,6 +1,6 @@
 use jellyflow::{
-    CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, CommitError, DocumentStamp, Edge, EdgeRoute,
-    Graph, GraphChange, GraphSource, GraphStore, Node,
+    CanvasEngine, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize, CommitError, DocumentStamp,
+    Edge, EdgeRoute, Graph, GraphChange, GraphSource, GraphStore, LayoutCoordinatePolicy, Node,
 };
 use jellyflow_layout::*;
 
@@ -166,7 +166,9 @@ fn compound_patch_preserves_measurements_and_fits_in_the_local_frame() {
     ));
     let a = graph.add_node(card(10., 10.).with_container(frame));
     let store = GraphStore::new(graph);
-    let mut engine = CanvasEngine::default();
+    let mut profile = CanvasProfile::default();
+    profile.interaction.layout_coordinate_policy = LayoutCoordinatePolicy::ProjectedView;
+    let mut engine = CanvasEngine::new(profile);
     engine.sync(&store);
     let before = engine.view().measured_node_sizes();
     let pos = CanvasPoint::new(600., 120.);

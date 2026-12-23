@@ -546,6 +546,13 @@ fn visible_geometry<S: GraphSource + ?Sized>(
 ) -> LayoutGeometry {
     let mut geometry = LayoutGeometry::default();
     let mut visible = BTreeSet::new();
+    if view.focus_root() == view.base.focus_root() {
+        for (&id, &rect) in view.base.view_container_rect_overrides() {
+            if rect.is_positive_finite() && source.node(id).is_some_and(|node| node.is_container) {
+                geometry.view_container_rects.insert(id, rect);
+            }
+        }
+    }
     for id in descendants(source, roots) {
         if view.is_node_effectively_visible(id) {
             visible.insert(id);

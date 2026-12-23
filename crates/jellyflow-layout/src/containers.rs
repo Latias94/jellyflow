@@ -317,10 +317,12 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
         let anchored = !include_moves
             || layout_anchor == Some(node.id)
             || (node.is_container && options.anchor_node == Some(node.id));
+        let mut from_view_rect = false;
         let current = if visible && node.sizing.is_valid() && valid_origin(node.origin) {
             if node.is_container
                 && let Some(&rect) = base.view_container_rects.get(&node.id)
             {
+                from_view_rect = true;
                 rect.is_positive_finite().then_some(rect)
             } else {
                 resolved_rect(&node, &base.node_sizes, base.default_node_size)
@@ -367,6 +369,7 @@ pub(crate) fn fit_frames<S: GraphSource + ?Sized>(
                 proposed: rect.and_then(contribution),
                 pos: node.pos,
                 sizing: node.sizing,
+                from_view_rect,
                 origin: node.origin,
                 visible,
                 collapsed,
@@ -442,6 +445,7 @@ struct Frame {
     proposed: Option<CanvasRect>,
     pos: CanvasPoint,
     sizing: NodeSizing,
+    from_view_rect: bool,
     origin: (f32, f32),
     visible: bool,
     collapsed: bool,
@@ -463,7 +467,11 @@ impl Frame {
                     FittedFrame {
                         rect: current,
                         pos: self.pos,
-                        sizing: self.sizing,
+                        sizing: if self.from_view_rect {
+                            NodeSizing::fixed_size(current.size)
+                        } else {
+                            self.sizing
+                        },
                     },
                     current,
                 ));
@@ -528,6 +536,7 @@ pub(crate) fn carry_collapsed_members<S: GraphSource + ?Sized>(
     collapsed: impl Fn(NodeId) -> bool,
     position: impl Fn(&NodeFacts<'_>) -> CanvasPoint,
     hidden: impl Fn(&NodeFacts<'_>) -> bool,
+    retain: impl Fn(&NodeFacts<'_>, CanvasPoint, CanvasPoint) -> bool,
 ) -> Option<()> {
     let owners: BTreeMap<_, _> = moves
         .iter()
@@ -581,7 +590,7 @@ pub(crate) fn carry_collapsed_members<S: GraphSource + ?Sized>(
             {
                 let old = position(&node);
                 let pos = checked_point(f64::from(old.x) + delta_x, f64::from(old.y) + delta_y)?;
-                carried.insert(child, (pos, old));
+                carried.insert(child, (pos, retain(&node, pos, old)));
             }
         }
     }
@@ -589,7 +598,7 @@ pub(crate) fn carry_collapsed_members<S: GraphSource + ?Sized>(
     moves.extend(
         carried
             .into_iter()
-            .filter_map(|(id, (pos, previous))| (pos != previous).then_some((id, pos))),
+            .filter_map(|(id, (pos, keep))| keep.then_some((id, pos))),
     );
     Some(())
 }

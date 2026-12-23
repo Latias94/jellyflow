@@ -180,7 +180,7 @@ pub struct LayoutResult {
     pub solved_containers: BTreeSet<NodeId>,
     /// Collapsed container header sizes captured for placement and fitting.
     pub collapsed_containers: BTreeMap<NodeId, CanvasSize>,
-    pub(crate) projected_containers: BTreeSet<NodeId>,
+    pub(crate) projected_containers: BTreeMap<NodeId, Option<CanvasSize>>,
     pub(crate) resting_positions: jellyflow::FxHashMap<NodeId, CanvasPoint>,
     pub(crate) visible_nodes: Option<BTreeSet<NodeId>>,
     pub(crate) pinned_nodes: BTreeSet<NodeId>,
@@ -269,6 +269,13 @@ impl LayoutResult {
                 return Err(LayoutError::InvalidNodeGeometry(id));
             }
         }
+        for (&id, expanded) in &self.projected_containers {
+            if expanded.is_some_and(|size| !size.is_positive_finite())
+                || !source.node(id).is_some_and(|node| node.is_container)
+            {
+                return Err(LayoutError::InvalidNodeGeometry(id));
+            }
+        }
         Ok(())
     }
 
@@ -284,12 +291,24 @@ impl LayoutResult {
             ..Default::default()
         };
         for node in &self.nodes {
-            if (self.solved_containers.contains(&node.node)
-                || self.projected_containers.contains(&node.node))
+            let Some(frame) = source.node(node.node).filter(|n| n.is_container) else {
+                continue;
+            };
+            let rect_size = if let Some(&expanded) = self.projected_containers.get(&node.node) {
+                if self.collapsed_containers.contains_key(&node.node) {
+                    expanded
+                } else {
+                    Some(node.size)
+                }
+            } else if self.solved_containers.contains(&node.node)
                 && !self.collapsed_containers.contains_key(&node.node)
-                && let Some(frame) = source.node(node.node).filter(|n| n.is_container)
             {
-                let rect = jellyflow::node_bounds_checked(node.pos, node.size, frame.origin)
+                Some(node.size)
+            } else {
+                None
+            };
+            if let Some(size) = rect_size {
+                let rect = jellyflow::node_bounds_checked(node.pos, size, frame.origin)
                     .ok_or(LayoutError::InvalidGeometry)?;
                 patch.container_rects.insert(node.node, rect);
             }
@@ -371,12 +390,18 @@ impl LayoutResult {
                 moves.push((id, placed.pos));
             }
         }
-        self.carry_members(source, &mut moves, geometry, |node| {
-            self.resting_positions
-                .get(&node.id)
-                .copied()
-                .unwrap_or(node.pos)
-        })?;
+        self.carry_members(
+            source,
+            &mut moves,
+            geometry,
+            |node| {
+                self.resting_positions
+                    .get(&node.id)
+                    .copied()
+                    .unwrap_or(node.pos)
+            },
+            |node, pos, previous| pos != previous || pos != node.pos,
+        )?;
         validate_moves(source, &moves, &proposed, geometry)?;
         let mut positions: BTreeMap<NodeId, CanvasPoint> = proposed
             .into_iter()
@@ -545,7 +570,13 @@ impl LayoutResult {
             }
         }
         if !moves.is_empty() {
-            self.carry_members(source, &mut moves, fit_geometry, |node| node.pos)?;
+            self.carry_members(
+                source,
+                &mut moves,
+                fit_geometry,
+                |node| node.pos,
+                |_, pos, previous| pos != previous,
+            )?;
             validate_moves(source, &moves, &proposed, fit_geometry)?;
             changes.insert(0, GraphChange::MoveNodes(moves));
         }
@@ -578,6 +609,7 @@ impl LayoutResult {
         moves: &mut Vec<(NodeId, CanvasPoint)>,
         geometry: Option<&LayoutGeometry>,
         position: impl Fn(&NodeFacts<'_>) -> CanvasPoint,
+        retain: impl Fn(&NodeFacts<'_>, CanvasPoint, CanvasPoint) -> bool,
     ) -> Result<(), LayoutError> {
         carry_collapsed_members(
             source,
@@ -592,6 +624,7 @@ impl LayoutResult {
             },
             position,
             |node| self.is_hidden_member(node, geometry),
+            retain,
         )
         .ok_or(LayoutError::InvalidGeometry)
     }

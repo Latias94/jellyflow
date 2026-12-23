@@ -623,7 +623,8 @@ impl PreparedRun {
         work.charge(nodes.len())?;
         let mut nodes_out = Vec::with_capacity(nodes.len());
         let mut collapsed_containers = BTreeMap::new();
-        let mut projected_containers = BTreeSet::new();
+        let mut projected_containers = BTreeMap::new();
+        let mut resting_positions = FxHashMap::default();
         for (node, center, size) in nodes {
             let geometry_error = || LayoutError::InvalidNodeGeometry(node.id);
             // Preserve exact authored coordinates, including subpixel roots whose
@@ -649,8 +650,12 @@ impl PreparedRun {
                 })?;
             if node.expanded_size.is_some() {
                 collapsed_containers.insert(node.id, size);
-            } else if node.projected_container {
-                projected_containers.insert(node.id);
+                if node.projected_container {
+                    resting_positions.insert(node.id, node.pos);
+                }
+            }
+            if node.projected_container {
+                projected_containers.insert(node.id, node.expanded_size);
             }
             if let Some(plan) = &mut placements.timeline {
                 plan.record_rect(rect);
@@ -721,6 +726,7 @@ impl PreparedRun {
             solved_containers: placements.sizes.into_keys().collect(),
             collapsed_containers,
             projected_containers,
+            resting_positions,
             pinned_nodes,
             anchor_node: self.input.anchor,
             ..LayoutResult::default()
