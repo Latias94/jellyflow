@@ -10,15 +10,7 @@ pub fn visible_segment_intervals_outside_rects(
     knockouts: &[ViewRect],
     out: &mut Vec<(f32, f32)>,
 ) {
-    let mut precise = Vec::new();
-    visible_segment_intervals_outside_rects_f64(a, b, knockouts, &mut precise);
-    out.clear();
-    out.extend(
-        precise
-            .into_iter()
-            .map(|(lo, hi)| (lo as f32, hi as f32))
-            .filter(|(lo, hi)| lo < hi),
-    );
+    visible_intervals(a, b, knockouts, out, |x| x as f32);
 }
 
 /// Like [`visible_segment_intervals_outside_rects`], retaining subpixel gaps
@@ -29,18 +21,30 @@ pub fn visible_segment_intervals_outside_rects_f64(
     knockouts: &[ViewRect],
     out: &mut Vec<(f64, f64)>,
 ) {
+    visible_intervals(a, b, knockouts, out, |x| x);
+}
+
+fn visible_intervals<T: PartialOrd + Copy>(
+    a: ViewPoint,
+    b: ViewPoint,
+    knockouts: &[ViewRect],
+    out: &mut Vec<(T, T)>,
+    cast: impl Fn(f64) -> T,
+) {
     out.clear();
     if !a.is_finite() || !b.is_finite() {
         return;
     }
     for &rect in knockouts {
-        if let Some(interval) = clip_segment_to_rect_f64(a, b, rect) {
-            out.push(interval);
+        if let Some((lo, hi)) = clip_segment_to_rect_f64(a, b, rect)
+            && lo < hi
+        {
+            out.push((cast(lo), cast(hi)));
         }
     }
-    out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    out.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     // Write the complement over the processed prefix, reusing the caller's buffer.
-    let mut cursor = 0.0_f64;
+    let mut cursor = cast(0.0);
     let mut count = 0;
     for i in 0..out.len() {
         let (start, end) = out[i];
@@ -48,11 +52,13 @@ pub fn visible_segment_intervals_outside_rects_f64(
             out[count] = (cursor, start);
             count += 1;
         }
-        cursor = cursor.max(end);
+        if end > cursor {
+            cursor = end;
+        }
     }
     out.truncate(count);
-    if cursor < 1.0 {
-        out.push((cursor, 1.0));
+    if cursor < cast(1.0) {
+        out.push((cursor, cast(1.0)));
     }
 }
 
@@ -85,24 +91,46 @@ pub fn knockout_polyline_spans_f64(
     knockouts: &[ViewRect],
 ) -> Vec<Vec<crate::StrokeSample>> {
     let mut spans = Vec::new();
+    walk_knockout_polyline_spans_with_scratch(
+        points,
+        distances,
+        knockouts,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        |strip| spans.push(strip.to_vec()),
+    );
+    spans
+}
+
+/// Visit each continuous strip with absolute distances. Both buffers retain capacity.
+pub fn walk_knockout_polyline_spans_with_scratch(
+    points: &[ViewPoint],
+    distances: &[f64],
+    knockouts: &[ViewRect],
+    intervals: &mut Vec<(f64, f64)>,
+    strip: &mut Vec<crate::StrokeSample>,
+    mut emit: impl FnMut(&[crate::StrokeSample]),
+) {
+    intervals.clear();
+    strip.clear();
     if points.len() != distances.len()
         || points.iter().any(|p| !p.is_finite())
         || distances.iter().any(|d| !d.is_finite())
         || distances.windows(2).any(|d| d[1] < d[0])
     {
-        return spans;
+        return;
     }
-    let mut intervals = Vec::new();
-    let mut strip = Vec::new();
+
     for (pair, lengths) in points.windows(2).zip(distances.windows(2)) {
         let (a, b) = (pair[0], pair[1]);
         if a == b {
             if lengths[0] != lengths[1] && !strip.is_empty() {
-                spans.push(std::mem::take(&mut strip));
+                emit(strip);
+                strip.clear();
             }
             continue;
         }
-        visible_segment_intervals_outside_rects_f64(a, b, knockouts, &mut intervals);
+        visible_segment_intervals_outside_rects_f64(a, b, knockouts, intervals);
         let append = |strip: &mut Vec<crate::StrokeSample>, t: f64| {
             let lerp = |a: f32, b: f32| ((1.0 - t) * f64::from(a) + t * f64::from(b)) as f32;
             strip.push(crate::StrokeSample {
@@ -111,20 +139,21 @@ pub fn knockout_polyline_spans_f64(
             });
         };
         if intervals.first().is_none_or(|&(start, _)| start > 0.0) && !strip.is_empty() {
-            spans.push(std::mem::take(&mut strip));
+            emit(strip);
+            strip.clear();
         }
-        for &(start, end) in &intervals {
+        for &(start, end) in intervals.iter() {
             if strip.is_empty() {
-                append(&mut strip, start);
+                append(strip, start);
             }
-            append(&mut strip, end);
+            append(strip, end);
             if end < 1.0 {
-                spans.push(std::mem::take(&mut strip));
+                emit(strip);
+                strip.clear();
             }
         }
     }
     if !strip.is_empty() {
-        spans.push(strip);
+        emit(strip);
     }
-    spans
 }

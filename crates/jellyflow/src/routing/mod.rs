@@ -22,13 +22,14 @@ pub use dispatch::{
 pub use flatten::{
     EdgeFlattenOptions, EdgeHitTestOptions, EdgePathFlattenError, EdgePathProjection,
     EdgePathSegment, FlattenedEdgePath, edge_path_contains_point, edge_path_distance,
-    flatten_edge_path, flattened_edge_distance,
+    flatten_commands, flatten_commands_into, flatten_edge_path, flattened_edge_distance,
 };
-pub(crate) use flatten::{QueryCurves, flatten_commands, flatten_for_queries};
+pub(crate) use flatten::{QueryCurves, flatten_for_queries};
 pub(crate) use fork::interactive_fork;
 pub use fork::{ForkSpineSegments, fork_spine_edge_path, fork_spine_segments};
 pub use markers::{
-    MarkerMetrics, MarkerPose, marker_metrics, sample_polyline_marker_pose,
+    MarkerFillMode, MarkerGeometry, MarkerMetrics, MarkerPose, MarkerShape, MarkerShapeOptions,
+    marker_metrics, resolve_marker_shape, sample_polyline_marker_pose,
     sample_polyline_marker_pose_with_tangent,
 };
 pub use orthogonal::{orthogonal_edge_path, smoothstep_edge_path};

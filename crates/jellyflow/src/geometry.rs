@@ -438,6 +438,15 @@ pub struct ViewPoint {
 }
 
 impl ViewPoint {
+    /// Convert physical coordinates, including positions outside the pane.
+    pub fn from_physical(x: f32, y: f32, scale_factor: f32) -> Option<Self> {
+        if !scale_factor.is_finite() || scale_factor <= 0. {
+            return None;
+        }
+        let point = Self::new(x / scale_factor, y / scale_factor);
+        point.is_finite().then_some(point)
+    }
+
     #[must_use]
     pub const fn new(x: f32, y: f32) -> Self {
         Self { x, y }
@@ -508,6 +517,12 @@ pub struct ViewSize {
 }
 
 impl ViewSize {
+    pub fn from_physical(w: f32, h: f32, scale_factor: f32) -> Option<Self> {
+        let point = ViewPoint::from_physical(w, h, scale_factor)?;
+        let size = Self::new(point.x, point.y);
+        size.is_positive_finite().then_some(size)
+    }
+
     #[must_use]
     pub const fn new(width: f32, height: f32) -> Self {
         Self { width, height }
@@ -900,4 +915,77 @@ pub fn place_popover_in_safe_area(
 fn representable_f32(value: f64) -> Option<f32> {
     (value.is_finite() && value >= f64::from(f32::MIN) && value <= f64::from(f32::MAX))
         .then_some(value as f32)
+}
+
+/// Maximize fit, then minimize displacement among the four strips around a panel.
+/// Margin reserves extra clearance around the panel. Fall back to the preferred placement.
+pub fn place_overlay_avoiding_panel(
+    safe: ViewRect,
+    size: ViewSize,
+    panel: Option<ViewRect>,
+    margin: f32,
+    place: impl Fn(ViewRect) -> Option<ViewRect>,
+) -> Option<ViewRect> {
+    if !safe.is_positive_finite()
+        || !size.is_positive_finite()
+        || !margin.is_finite()
+        || margin < 0.
+    {
+        return None;
+    }
+    let preferred = place(safe).filter(|r| r.is_positive_finite())?;
+    let Some(panel) = panel.and_then(|r| r.intersect(safe)) else {
+        return Some(preferred);
+    };
+    let panel = ViewRect::new(
+        ViewPoint::new(panel.left() - margin, panel.top() - margin),
+        ViewSize::new(
+            panel.size.width + margin * 2.,
+            panel.size.height + margin * 2.,
+        ),
+    )
+    .intersect(safe)?;
+    if !panel.intersects(preferred) {
+        return Some(preferred);
+    }
+    let strips = [
+        ViewRect::new(
+            safe.origin,
+            ViewSize::new(panel.left() - safe.left(), safe.size.height),
+        ),
+        ViewRect::new(
+            ViewPoint::new(panel.right(), safe.top()),
+            ViewSize::new(safe.right() - panel.right(), safe.size.height),
+        ),
+        ViewRect::new(
+            safe.origin,
+            ViewSize::new(safe.size.width, panel.top() - safe.top()),
+        ),
+        ViewRect::new(
+            ViewPoint::new(safe.left(), panel.bottom()),
+            ViewSize::new(safe.size.width, safe.bottom() - panel.bottom()),
+        ),
+    ];
+    strips
+        .into_iter()
+        .filter(|area| area.is_positive_finite())
+        .filter_map(place)
+        .filter(|rect| {
+            rect.is_positive_finite()
+                && !rect.intersects(panel)
+                && rect.left() >= safe.left()
+                && rect.top() >= safe.top()
+                && rect.right() <= safe.right()
+                && rect.bottom() <= safe.bottom()
+        })
+        .max_by(|left, right| {
+            let fit = |rect: &ViewRect| {
+                (rect.size.width / size.width).min(rect.size.height / size.height)
+            };
+            fit(left).total_cmp(&fit(right)).then_with(|| {
+                let distance = |rect: &ViewRect| rect.origin.distance_to(preferred.origin);
+                distance(right).total_cmp(&distance(left))
+            })
+        })
+        .or(Some(preferred))
 }

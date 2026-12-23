@@ -178,6 +178,137 @@ pub fn marker_metrics(kind: EdgeMarkerKind, zoom: f32, marker_scale: f32) -> Mar
     }
 }
 
+/// Paint operations for a canonical marker. A background mask is followed by a foreground outline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerFillMode {
+    Fill,
+    Stroke,
+    BackgroundMask,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MarkerShapeOptions {
+    /// Fill open circles and diamonds with the canvas background before stroking.
+    pub background_mask: bool,
+    pub cap: crate::StrokeCap,
+}
+impl Default for MarkerShapeOptions {
+    fn default() -> Self {
+        Self {
+            background_mask: true,
+            cap: crate::StrokeCap::Round,
+        }
+    }
+}
+
+/// Ordered path vertices, independent tine segments, or a circle with an inset outline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MarkerGeometry {
+    Bar([ViewPoint; 2]),
+    Arrow([ViewPoint; 3]),
+    Triangle([ViewPoint; 3]),
+    Diamond([ViewPoint; 4]),
+    CrowFoot([[ViewPoint; 2]; 3]),
+    /// The outer radius includes all of the outline. Centered-stroke backends use
+    /// stroke_radius_px = outer_radius_px - stroke_width_px / 2.
+    Circle {
+        center: ViewPoint,
+        outer_radius_px: f32,
+        stroke_radius_px: f32,
+    },
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MarkerShape {
+    pub geometry: MarkerGeometry,
+    pub fill_mode: MarkerFillMode,
+    pub stroke_width_px: f32,
+    pub cap: crate::StrokeCap,
+    pub cull_bounds: crate::ViewRect,
+}
+
+/// Resolve one marker with round joins. Culling includes square cap extensions.
+pub fn resolve_marker_shape(
+    kind: EdgeMarkerKind,
+    pose: MarkerPose,
+    stroke_width_px: f32,
+    options: MarkerShapeOptions,
+) -> Option<MarkerShape> {
+    use EdgeMarkerKind as K;
+    use MarkerFillMode as F;
+    use MarkerGeometry as G;
+    let m = pose.metrics;
+    if !m.is_visible() || !pose.tip.is_finite() {
+        return None;
+    }
+    let u = normalize_view_dir(pose.direction.x.into(), pose.direction.y.into())?;
+    let tip = pose.tip;
+    let at = |d: f32, w: f32| ViewPoint::new(tip.x - u.x * d - u.y * w, tip.y - u.y * d + u.x * w);
+    let w = m.wing_px;
+    let d = m.length_px;
+    let inset = m.center_inset_px;
+    let center = at(inset, 0.);
+    let back = at(d, 0.);
+    let stroke = crate::resolve_marker_stroke_width(kind, m, stroke_width_px);
+    let fill_mode = match kind {
+        K::None => return None,
+        K::ArrowClosed | K::Circle | K::Diamond => F::Fill,
+        K::CircleOpen | K::DiamondOpen if options.background_mask => F::BackgroundMask,
+        _ => F::Stroke,
+    };
+    let geometry = match kind {
+        K::None => return None,
+        K::Arrow => G::Arrow([at(d, w), tip, at(d, -w)]),
+        K::ArrowClosed => G::Triangle([tip, at(d, w), at(d, -w)]),
+        K::Circle | K::CircleOpen => {
+            if m.radius_px <= stroke * 0.5 {
+                return None;
+            }
+            G::Circle {
+                center,
+                outer_radius_px: m.radius_px,
+                stroke_radius_px: m.radius_px - stroke * 0.5,
+            }
+        }
+        K::Diamond | K::DiamondOpen => G::Diamond([tip, at(d * 0.5, w), back, at(d * 0.5, -w)]),
+        K::Bar => G::Bar([at(inset, w), at(inset, -w)]),
+        K::CrowFoot => G::CrowFoot([at(inset, w), center, at(inset, -w)].map(|end| [back, end])),
+    };
+    let (points, pad): (&[ViewPoint], f32) = match &geometry {
+        G::Bar(p) => (p, stroke),
+        G::Arrow(p) | G::Triangle(p) => (p, stroke),
+        G::Diamond(p) => (p, stroke),
+        G::CrowFoot(p) => (p.as_flattened(), stroke),
+        G::Circle {
+            center,
+            outer_radius_px,
+            ..
+        } => (std::slice::from_ref(center), *outer_radius_px),
+    };
+    let mut min = points[0];
+    let mut max = min;
+    for p in points {
+        if !p.is_finite() {
+            return None;
+        }
+        min.x = min.x.min(p.x);
+        min.y = min.y.min(p.y);
+        max.x = max.x.max(p.x);
+        max.y = max.y.max(p.y);
+    }
+    let origin = ViewPoint::new(min.x - pad, min.y - pad);
+    let cull_bounds = crate::ViewRect::new(
+        origin,
+        crate::ViewSize::new(max.x + pad - origin.x, max.y + pad - origin.y),
+    );
+    cull_bounds.is_positive_finite().then_some(MarkerShape {
+        geometry,
+        fill_mode,
+        stroke_width_px: stroke,
+        cap: options.cap,
+        cull_bounds,
+    })
+}
+
 #[cfg(test)]
 fn polyline_point_and_tangent_at(
     segments: &[(ViewPoint, ViewPoint, f64)],

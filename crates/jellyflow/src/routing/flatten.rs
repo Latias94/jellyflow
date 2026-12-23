@@ -141,7 +141,8 @@ impl EdgePathProjection {
 }
 
 impl FlattenedEdgePath {
-    pub(crate) fn project_point(&self, point: CanvasPoint) -> Option<EdgePathProjection> {
+    #[must_use]
+    pub fn project_point(&self, point: CanvasPoint) -> Option<EdgePathProjection> {
         if !point.is_finite() {
             return None;
         }
@@ -230,11 +231,26 @@ pub fn flatten_edge_path(
     flatten_commands(&path.commands, options)
 }
 
-pub(crate) fn flatten_commands(
+pub fn flatten_commands(
     commands: &[PathCommand],
     options: EdgeFlattenOptions,
 ) -> Result<FlattenedEdgePath, EdgePathFlattenError> {
-    Ok(flatten_for_queries(commands, options)?.0)
+    let mut segments = Vec::new();
+    let conservative_bounds = flatten_commands_into(commands, options, &mut segments)?;
+    Ok(FlattenedEdgePath {
+        segments,
+        conservative_bounds,
+    })
+}
+
+/// Replace the segments and return conservative canvas bounds. Errors leave the buffer empty.
+pub fn flatten_commands_into(
+    commands: &[PathCommand],
+    options: EdgeFlattenOptions,
+    out: &mut Vec<EdgePathSegment>,
+) -> Result<Option<CanvasRect>, EdgePathFlattenError> {
+    out.clear();
+    flatten_into(commands, options, out, None).inspect_err(|_| out.clear())
 }
 
 pub(crate) fn flatten_for_queries(
@@ -242,8 +258,24 @@ pub(crate) fn flatten_for_queries(
     options: EdgeFlattenOptions,
 ) -> Result<(FlattenedEdgePath, QueryCurves), EdgePathFlattenError> {
     let mut curves = QueryCurves::default();
-    let mut current = None;
     let mut segments = Vec::new();
+    let conservative_bounds = flatten_into(commands, options, &mut segments, Some(&mut curves))?;
+    Ok((
+        FlattenedEdgePath {
+            segments,
+            conservative_bounds,
+        },
+        curves,
+    ))
+}
+
+fn flatten_into(
+    commands: &[PathCommand],
+    options: EdgeFlattenOptions,
+    segments: &mut Vec<EdgePathSegment>,
+    mut curves: Option<&mut QueryCurves>,
+) -> Result<Option<CanvasRect>, EdgePathFlattenError> {
+    let mut current = None;
     let mut bounds = PathBounds::default();
 
     let mut options = options;
@@ -284,7 +316,7 @@ pub(crate) fn flatten_for_queries(
                     .saturating_sub(remaining_curves)
                     .max(1);
                 flatten_cubic(
-                    &mut segments,
+                    segments,
                     &mut curves,
                     Cubic {
                         start: from,
@@ -301,13 +333,7 @@ pub(crate) fn flatten_for_queries(
         }
     }
 
-    Ok((
-        FlattenedEdgePath {
-            segments,
-            conservative_bounds: bounds.finish()?,
-        },
-        curves,
-    ))
+    bounds.finish()
 }
 
 fn push_segment(
@@ -333,7 +359,7 @@ struct Cubic {
 
 fn flatten_cubic(
     segments: &mut Vec<EdgePathSegment>,
-    curves: &mut QueryCurves,
+    curves: &mut Option<&mut QueryCurves>,
     curve: Cubic,
     depth: u8,
     budget: usize,
@@ -342,7 +368,9 @@ fn flatten_cubic(
     let flatness = distance_to_segment(curve.control1, curve.start, curve.end)?
         .max(distance_to_segment(curve.control2, curve.start, curve.end)?);
     if flatness <= options.max_error || depth >= options.max_depth || budget <= 1 {
-        if flatness > options.max_error {
+        if flatness > options.max_error
+            && let Some(curves) = curves
+        {
             curves.0.push((segments.len(), curve, flatness.next_up()));
         }
         return push_segment(segments, curve.start, curve.end, options.max_segments);

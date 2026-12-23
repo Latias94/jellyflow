@@ -216,6 +216,76 @@ fn ticks_at_step(
     }
 }
 
+/// Spacing is in canvas units. Stroke sizes are in screen points.
+/// Set major_every to zero to disable the major tier.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub enum BackgroundPattern {
+    #[default]
+    None,
+    Dots {
+        spacing: f32,
+        radius: f32,
+        major_every: u32,
+        major_radius: f32,
+    },
+    Lines {
+        spacing: f32,
+        width: f32,
+        major_every: u32,
+        major_width: f32,
+    },
+    Cross {
+        spacing: f32,
+        arm_length: f32,
+        width: f32,
+        major_every: u32,
+    },
+}
+impl BackgroundPattern {
+    pub const fn dots(spacing: f32) -> Self {
+        Self::Dots {
+            spacing,
+            radius: 1.0,
+            major_every: 5,
+            major_radius: 1.5,
+        }
+    }
+    pub const fn lines(spacing: f32) -> Self {
+        Self::Lines {
+            spacing,
+            width: 1.0,
+            major_every: 5,
+            major_width: 1.5,
+        }
+    }
+    pub const fn cross(spacing: f32) -> Self {
+        Self::Cross {
+            spacing,
+            arm_length: 2.0,
+            width: 1.0,
+            major_every: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct BackgroundVignette<C = [u8; 4]> {
+    pub color: C,
+    pub strength: f32,
+    pub extent_ratio: f32,
+}
+impl<C> BackgroundVignette<C> {
+    pub const fn new(color: C, strength: f32, extent_ratio: f32) -> Self {
+        Self {
+            color,
+            strength,
+            extent_ratio,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

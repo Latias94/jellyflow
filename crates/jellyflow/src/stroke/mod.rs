@@ -1,6 +1,10 @@
 //! Screen-space stroke geometry. All distances use the original, untrimmed path.
 
+pub mod cubic;
 pub mod ribbon;
+mod scratch;
+pub use cubic::{MeasuredScreenCubic, ScreenCubic};
+pub use scratch::*;
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -12,8 +16,11 @@ use crate::{
     SummaryBracketPaintItem, ViewPoint, ViewRect, ViewSize,
 };
 pub use ribbon::{
-    RibbonJoin, RibbonJoinGroup, RibbonSection, ribbon_outer_arc_steps, ribbon_outline_polygon,
-    solve_ribbon_inner_joins, solve_ribbon_joins_with_fringe, solve_ribbon_sections,
+    RibbonJoin, RibbonJoinGroup, RibbonScratch, RibbonSection, ribbon_outer_arc_steps,
+    ribbon_outline_polygon, ribbon_outline_polygon_into, solve_ribbon_inner_joins,
+    solve_ribbon_inner_joins_with_scratch, solve_ribbon_joins_with_fringe,
+    solve_ribbon_joins_with_scratch, solve_ribbon_sections, solve_ribbon_sections_with_caps,
+    solve_ribbon_sections_with_scratch, solve_strip_with_caps, solve_strip_with_scratch,
 };
 
 pub const MAX_STROKE_WIDTH_PX: f32 = 256.0;
@@ -531,19 +538,27 @@ pub fn knockout_margin_px(
 
 #[must_use]
 pub fn expand_knockout_rects(rects: &[ViewRect], margin_px: f32) -> Vec<ViewRect> {
+    let mut out = Vec::new();
+    expand_knockout_rects_into(rects, margin_px, &mut out);
+    out
+}
+
+pub fn expand_knockout_rects_into(rects: &[ViewRect], margin_px: f32, out: &mut Vec<ViewRect>) {
+    out.clear();
     let margin = margin_px.max(0.0);
-    rects
-        .iter()
-        .copied()
-        .filter(|r| r.is_positive_finite())
-        .map(|r| {
-            ViewRect::new(
-                ViewPoint::new(r.origin.x - margin, r.origin.y - margin),
-                ViewSize::new(r.size.width + 2.0 * margin, r.size.height + 2.0 * margin),
-            )
-        })
-        .filter(|r| r.is_positive_finite())
-        .collect()
+    out.extend(
+        rects
+            .iter()
+            .copied()
+            .filter(|r| r.is_positive_finite())
+            .map(|r| {
+                ViewRect::new(
+                    ViewPoint::new(r.origin.x - margin, r.origin.y - margin),
+                    ViewSize::new(r.size.width + 2.0 * margin, r.size.height + 2.0 * margin),
+                )
+            })
+            .filter(|r| r.is_positive_finite()),
+    );
 }
 
 #[must_use]
@@ -587,13 +602,14 @@ fn visit_intervals(
     clip: ViewRect,
     knockouts: &[ViewRect],
     gaps: &[Range<f64>],
+    intervals: &mut Vec<(f64, f64)>,
     mut visit: impl FnMut(Segment, f64, Range<f64>) -> bool,
 ) -> bool {
     if extent.is_empty() || !clip.is_positive_finite() {
         return false;
     }
     let mut distance = 0.0;
-    let mut intervals = Vec::new();
+
     for &segment @ (a, b, length) in segments {
         if distance >= extent.end {
             break;
@@ -637,8 +653,8 @@ fn visit_intervals(
             }
             continue;
         }
-        visible_segment_intervals_outside_rects_f64(a, b, knockouts, &mut intervals);
-        for &(from, to) in &intervals {
+        visible_segment_intervals_outside_rects_f64(a, b, knockouts, intervals);
+        for &(from, to) in intervals.iter() {
             let visible = start.max(from * length)..end.min(to * length);
             if !visible.is_empty() && visible_ink(visible) {
                 return true;
@@ -656,7 +672,14 @@ pub fn segments_intersect_rect(
     clip: ViewRect,
     knockouts: &[ViewRect],
 ) -> bool {
-    visit_intervals(segments, extent_px, clip, knockouts, &[], |_, _, _| true)
+    segments_intersect_rect_with_gaps_scratch(
+        segments,
+        extent_px,
+        clip,
+        knockouts,
+        &[],
+        &mut Vec::new(),
+    )
 }
 
 /// Walk already flattened `(from, to, length_px)` segments in order. Returns
@@ -697,25 +720,33 @@ pub fn resolve_crossing_arc_gaps(
     total_len_px: f64,
     gaps: &[crate::EdgeCrossingGap],
 ) -> Vec<Range<f64>> {
+    let mut ranges = Vec::new();
+    resolve_crossing_arc_gaps_into(total_len_px, gaps, &mut ranges);
+    ranges
+}
+
+pub fn resolve_crossing_arc_gaps_into(
+    total_len_px: f64,
+    gaps: &[crate::EdgeCrossingGap],
+    ranges: &mut Vec<Range<f64>>,
+) {
+    ranges.clear();
     if !total_len_px.is_finite() || total_len_px <= 0.0 {
-        return Vec::new();
+        return;
     }
-    let mut ranges: Vec<_> = gaps
-        .iter()
-        .filter_map(|g| {
-            if !(0.0..=1.0).contains(&g.arc_fraction)
-                || !g.width_px.is_finite()
-                || g.width_px <= 0.0
-                || !g.center_canvas.is_finite()
-            {
-                return None;
-            }
-            let center = f64::from(g.arc_fraction) * total_len_px;
-            let half = 0.5 * f64::from(g.width_px);
-            let range = (center - half).max(0.0)..(center + half).min(total_len_px);
-            (!range.is_empty()).then_some(range)
-        })
-        .collect();
+    ranges.extend(gaps.iter().filter_map(|g| {
+        if !(0.0..=1.0).contains(&g.arc_fraction)
+            || !g.width_px.is_finite()
+            || g.width_px <= 0.0
+            || !g.center_canvas.is_finite()
+        {
+            return None;
+        }
+        let center = f64::from(g.arc_fraction) * total_len_px;
+        let half = 0.5 * f64::from(g.width_px);
+        let range = (center - half).max(0.0)..(center + half).min(total_len_px);
+        (!range.is_empty()).then_some(range)
+    }));
     ranges.sort_unstable_by(|a, b| a.start.total_cmp(&b.start));
     ranges.dedup_by(|next, prev| {
         if next.start > prev.end {
@@ -724,7 +755,6 @@ pub fn resolve_crossing_arc_gaps(
         prev.end = prev.end.max(next.end);
         true
     });
-    ranges
 }
 
 /// Walk stroke runs with sorted, merged arc gaps from [`resolve_crossing_arc_gaps`].
@@ -739,8 +769,39 @@ pub fn walk_visible_stroke_runs_with_gaps(
     dash: Option<(f32, f32)>,
     phase_px: f64,
     max_dashes: usize,
+    emit: impl FnMut(&[StrokeSample]),
+) -> bool {
+    walk_visible_stroke_runs_with_scratch(
+        segments,
+        extent_px,
+        clip,
+        knockouts,
+        crossing_arc_gaps,
+        dash,
+        phase_px,
+        max_dashes,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        emit,
+    )
+}
+
+/// Like the gap-aware walker, borrowing disjoint fields of [StrokeWalkScratch].
+#[allow(clippy::too_many_arguments)]
+pub fn walk_visible_stroke_runs_with_scratch(
+    segments: &[Segment],
+    extent_px: Range<f64>,
+    clip: ViewRect,
+    knockouts: &[ViewRect],
+    crossing_arc_gaps: &[Range<f64>],
+    dash: Option<(f32, f32)>,
+    phase_px: f64,
+    max_dashes: usize,
+    intervals: &mut Vec<(f64, f64)>,
+    run: &mut Vec<StrokeSample>,
     mut emit: impl FnMut(&[StrokeSample]),
 ) -> bool {
+    run.clear();
     let pattern = dash.and_then(|(on, off)| {
         let (on, off) = (f64::from(on), f64::from(off));
         let period = on + off;
@@ -760,7 +821,7 @@ pub fn walk_visible_stroke_runs_with_gaps(
     let mut remaining = max_dashes;
     // Bound search across the entire path, independently of the output budget.
     let mut work = max_dashes.saturating_mul(8).saturating_add(256);
-    let mut run = Vec::new();
+
     let mut emitted = false;
     visit_intervals(
         segments,
@@ -768,6 +829,7 @@ pub fn walk_visible_stroke_runs_with_gaps(
         clip,
         knockouts,
         crossing_arc_gaps,
+        intervals,
         |segment, base, span| {
             let mut append = |from, to| {
                 let start = sample(segment, base, from);
@@ -778,7 +840,7 @@ pub fn walk_visible_stroke_runs_with_gaps(
                 // Both coordinates and absolute distance must match across a join.
                 if from != 0.0 || run.last() != Some(&start) {
                     if !run.is_empty() {
-                        emit(&run);
+                        emit(run);
                         emitted = true;
                         run.clear();
                     }
@@ -846,7 +908,7 @@ pub fn walk_visible_stroke_runs_with_gaps(
         },
     );
     if !run.is_empty() {
-        emit(&run);
+        emit(run);
         emitted = true;
     }
     emitted
@@ -871,6 +933,12 @@ impl<C> Default for ForkWingAccumulator<C> {
         Self {
             wings: FxHashMap::default(),
         }
+    }
+}
+
+impl<C> ForkWingAccumulator<C> {
+    pub fn clear(&mut self) {
+        self.wings.clear();
     }
 }
 

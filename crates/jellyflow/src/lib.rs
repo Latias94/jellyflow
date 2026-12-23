@@ -180,3 +180,34 @@ pub use scene::{
 };
 pub use scene::{EdgeCrossingGap, OffscreenIndicatorItem};
 pub use stroke::{resolve_crossing_arc_gaps, walk_visible_stroke_runs_with_gaps};
+
+// Shared geometry and backend-neutral paint primitives.
+pub mod input_helpers;
+pub mod paint;
+pub mod swr_cache;
+pub use geometry::place_overlay_avoiding_panel;
+pub use grid::{BackgroundPattern, BackgroundVignette};
+pub use hull::{HullScratch, compute_rounded_hull_with_scratch};
+pub use input_helpers::{
+    ClipboardOwnershipTracker, ClipboardPasteDecision, GraphClipboardOwnership, ImeState,
+    NativeClipboardObservation, NativeClipboardState, PasteGestureScope,
+};
+pub use knockout::walk_knockout_polyline_spans_with_scratch;
+pub use paint::{
+    CanvasChromeStyle, GradientBand, GradientBandBuilder, RibbonMeshBuilder, RibbonMeshOptions,
+    RibbonVertex, VignetteTrapezoid, build_vignette_trapezoids, walk_even_odd_scanlines,
+};
+pub use routing::{
+    MarkerFillMode, MarkerGeometry, MarkerShape, MarkerShapeOptions, flatten_commands,
+    flatten_commands_into, resolve_marker_shape,
+};
+pub use stroke::{
+    MeasuredScreenCubic, ScreenCubic, StrokeCapPolicy, StrokeWalkScratch,
+    expand_knockout_rects_into, flatten_edge_path_to_screen_into, for_each_shaft_segment,
+    resolve_crossing_arc_gaps_into, ribbon_outline_polygon_into,
+    segments_intersect_rect_with_gaps_scratch, solve_ribbon_inner_joins_with_scratch,
+    solve_ribbon_joins_with_scratch, solve_ribbon_sections_with_caps,
+    solve_ribbon_sections_with_scratch, solve_strip_with_caps, solve_strip_with_scratch,
+    walk_visible_stroke_runs_with_scratch,
+};
+pub use swr_cache::{SwrLookup, SwrRasterCache};
