@@ -15,10 +15,10 @@
     <a id="return-link" href="./">Continue to Jellyflow</a>
   </main>
   <script>
-    const { origin, hostname, pathname, search, hash } = window.location;
-    const isProject = hostname === "latias94.github.io" && pathname.split("/")[1] === "jellyflow";
+    const { origin, pathname, search, hash } = window.location;
+    const isProject = pathname.split("/")[1] === "jellyflow";
     const mount = isProject ? "/jellyflow/" : "/";
-    const route = pathname === `${mount}demo` ? "./demo/" : "./";
+    const route = pathname === `${mount}demo` || pathname.startsWith(`${mount}demo/`) ? "./demo/" : "./";
     const destination = new URL(route, `${origin}${mount}`);
     destination.search = search;
     destination.hash = hash;

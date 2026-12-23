@@ -2,27 +2,48 @@ use super::commands::is_shader_node;
 use super::{COMMENT_PADDING, ShaderGraphWorkspace};
 use crate::model::{ShaderNode, ShaderNodeKind, ShaderStore};
 use gpui_kit::{Context, Window};
-use jellyflow::{CanvasSize, CanvasView, EdgeId, GraphChange, Node, NodeId, NodeSizing};
+use jellyflow::{
+    AlignAxis, ApplyOutcome, CanvasEffects, CanvasEngine, DistributeAxis, EdgeId, GraphChange,
+    Node, NodeId, plan_align_nodes, plan_distribute_nodes,
+};
 use jellyflow_layout::{
-    ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, DistributeAxis, EdgeRouteRequest,
-    EdgeRouteResult, LayoutAlgorithm, LayoutApplyOptions, LayoutConstraints, LayoutError,
-    LayoutGeometry, LayoutRequest, LayoutSpacing, NodeAlignment, align_nodes, distribute_nodes,
-    fit_containers, group_bounds_in_view, layout, route_edges,
+    ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, EdgeRouteRequest, EdgeRouteResult,
+    LayoutAlgorithm, LayoutApplyOptions, LayoutConstraints, LayoutError, LayoutGeometry,
+    LayoutRequest, LayoutScratch, LayoutSpacing, StampedLayoutResult,
+    apply_stamped_layout_to_engine, fit_containers, layout_stamped_with_scratch, route_edges,
 };
 
 impl ShaderGraphWorkspace {
     pub(super) fn run_shoal_dag_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = self.canvas.update(cx, |c, cx| {
-            c.apply_layout_animated(window, cx, shoal_layout_changes)
+        let scratch = &mut self.layout_scratch;
+        let result = self.canvas.update(cx, |canvas, canvas_cx| {
+            canvas.with_engine_and_source_mut(window, canvas_cx, |engine, store| {
+                let outcome = (|| -> Result<_, LayoutError> {
+                    let (stamped, geometry) = solve_shoal_layout_stamped(store, engine, scratch)?;
+                    let prepared = stamped.prepare_apply(
+                        engine,
+                        store,
+                        LayoutApplyOptions::fitted(&geometry, comment_fit_options()),
+                    )?;
+                    apply_stamped_layout_to_engine(engine, store, prepared, true)
+                })();
+                match outcome {
+                    Ok(report) => (Ok(report.apply_outcome), report.effects),
+                    Err(error) => (Err(error), CanvasEffects::default()),
+                }
+            })
         });
         match result {
-            Ok(true) => {
+            Ok(ApplyOutcome::Applied(_)) => {
                 self.status_banner =
                     "Applied animated port-aware Shoal compound DAG auto-layout.".into();
                 self.reconcile_document(cx);
             }
+            Ok(ApplyOutcome::Rejected(error)) => {
+                self.status_banner = format!("Cannot compute Shoal layout: {error}");
+            }
             Err(error) => self.status_banner = format!("Cannot compute Shoal layout: {error}"),
-            _ => return,
+            Ok(_) => return,
         }
         cx.notify();
     }
@@ -44,7 +65,7 @@ impl ShaderGraphWorkspace {
 
     pub(super) fn run_alignment(
         &mut self,
-        alignment: NodeAlignment,
+        alignment: AlignAxis,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -56,21 +77,19 @@ impl ShaderGraphWorkspace {
         }
         let applied = self.canvas.update(cx, |c, cx| {
             c.apply_layout_animated(window, cx, |src, view| {
-                let sizes = view.measured_node_sizes();
-                let mut changes: Vec<GraphChange> = align_nodes(
-                    src,
-                    targets.iter().copied(),
-                    alignment,
-                    &sizes,
-                    CanvasSize::new(190.0, 96.0),
-                )
-                .into_iter()
-                .collect();
-                if let Some(GraphChange::MoveNodes(moves)) = changes.first() {
+                let Some(batch) = plan_align_nodes(src, view, &src.policy(), &targets, alignment)
+                else {
+                    return Ok::<_, ()>(Vec::new());
+                };
+                let mut changes = batch.changes;
+                if let Some(GraphChange::MoveNodes(moves)) = changes
+                    .iter()
+                    .find(|change| matches!(change, GraphChange::MoveNodes(_)))
+                {
                     let geometry = ContainerFitGeometry::after_moves(src, view, moves);
                     changes.extend(fit_containers(src, &geometry, &comment_fit_options()));
                 }
-                Ok::<_, ()>(changes)
+                Ok(changes)
             })
         });
         if let Ok(true) = applied {
@@ -94,21 +113,19 @@ impl ShaderGraphWorkspace {
         }
         let applied = self.canvas.update(cx, |c, cx| {
             c.apply_layout_animated(window, cx, |src, view| {
-                let sizes = view.measured_node_sizes();
-                let mut changes: Vec<GraphChange> = distribute_nodes(
-                    src,
-                    targets.iter().copied(),
-                    axis,
-                    &sizes,
-                    CanvasSize::new(190.0, 96.0),
-                )
-                .into_iter()
-                .collect();
-                if let Some(GraphChange::MoveNodes(moves)) = changes.first() {
+                let Some(batch) = plan_distribute_nodes(src, view, &src.policy(), &targets, axis)
+                else {
+                    return Ok::<_, ()>(Vec::new());
+                };
+                let mut changes = batch.changes;
+                if let Some(GraphChange::MoveNodes(moves)) = changes
+                    .iter()
+                    .find(|change| matches!(change, GraphChange::MoveNodes(_)))
+                {
                     let geometry = ContainerFitGeometry::after_moves(src, view, moves);
                     changes.extend(fit_containers(src, &geometry, &comment_fit_options()));
                 }
-                Ok::<_, ()>(changes)
+                Ok(changes)
             })
         });
         if let Ok(true) = applied {
@@ -125,52 +142,37 @@ impl ShaderGraphWorkspace {
             cx.notify();
             return;
         }
-        let bounds = {
-            let c = self.canvas.read(cx);
-            let src = self.store.read(cx);
-            group_bounds_in_view(
-                src,
-                c.engine().view(),
-                selected.iter().copied(),
-                COMMENT_PADDING,
-            )
-        };
-        let Some(rect) = bounds else {
-            return;
-        };
-        let mut group = Node::new(
-            "comment_group",
-            rect.origin,
-            ShaderNode {
-                title: "Custom Shader Group".into(),
-                subtitle: String::new(),
-                kind: ShaderNodeKind::CommentGroup,
-                param_a: 0.0,
-                param_a_label: "",
-                param_a_range: (0.0, 1.0, 0.1),
-                param_b: 0.0,
-                param_b_label: "",
-                param_b_range: (0.0, 1.0, 0.1),
-            },
-        )
-        .with_sizing(NodeSizing::fixed(rect.size.width, rect.size.height));
-        group.z_index = -10;
-        group.is_container = true;
-        let gid = group.id;
-        let res = self.store.update(cx, |s, src_cx| {
-            let r = s.transaction(|tx| {
-                tx.add_node_with_ports(group, std::iter::empty())?;
-                for &nid in &selected {
-                    tx.set_container(nid, Some(gid))?;
+        let padding = COMMENT_PADDING.into();
+        let res = self.canvas.update(cx, |canvas, canvas_cx| {
+            canvas.sync_now(canvas_cx);
+            let store_entity = canvas.source().clone();
+            let engine = canvas.engine();
+            store_entity.update(canvas_cx, |store, store_cx| {
+                let result =
+                    store.group_into_container(engine.view(), &selected, padding, |plan| {
+                        Node::new(
+                            "comment_group",
+                            plan.bounds.origin,
+                            ShaderNode {
+                                title: "Custom Shader Group".into(),
+                                subtitle: String::new(),
+                                kind: ShaderNodeKind::CommentGroup,
+                                param_a: 0.0,
+                                param_a_label: "",
+                                param_a_range: (0.0, 1.0, 0.1),
+                                param_b: 0.0,
+                                param_b_label: "",
+                                param_b_range: (0.0, 1.0, 0.1),
+                            },
+                        )
+                    });
+                if matches!(result, Ok(Some(_))) {
+                    store_cx.notify();
                 }
-                Ok(())
-            });
-            if r.is_ok() {
-                src_cx.notify();
-            }
-            r
+                result
+            })
         });
-        if res.is_ok() {
+        if matches!(res, Ok(Some(_))) {
             self.status_banner = format!(
                 "Grouped {} shader node(s) into a Comment Frame (1 atomic Undo).",
                 selected.len()
@@ -195,12 +197,14 @@ pub(super) fn comment_fit_options() -> ContainerFitOptions {
     ContainerFitOptions::new(ContainerFitMode::Tight, COMMENT_PADDING)
 }
 
-pub(super) fn shoal_layout_changes(
+pub(super) fn solve_shoal_layout_stamped(
     store: &ShaderStore,
-    view: &CanvasView,
-) -> Result<Vec<GraphChange>, LayoutError> {
+    engine: &CanvasEngine,
+    scratch: &mut LayoutScratch,
+) -> Result<(StampedLayoutResult, LayoutGeometry), LayoutError> {
+    let geometry = LayoutGeometry::from_view(store, engine.view());
     let mut request = LayoutRequest::shoal()
-        .with_geometry(LayoutGeometry::from_view(store, view))
+        .with_geometry(geometry.clone())
         .with_constraints(LayoutConstraints::default().with_group_padding(COMMENT_PADDING));
     if let LayoutAlgorithm::Shoal(options) = &mut request.algorithm {
         options.spacing = LayoutSpacing {
@@ -209,7 +213,6 @@ pub(super) fn shoal_layout_changes(
             edgesep: 20.0,
         };
     }
-    let result = layout(store, &request)?;
-    let apply = LayoutApplyOptions::fitted(&request.geometry, comment_fit_options());
-    Ok(result.into_changes(store, &apply))
+    let stamped = layout_stamped_with_scratch(store, &request, Some(engine), scratch)?;
+    Ok((stamped, geometry))
 }

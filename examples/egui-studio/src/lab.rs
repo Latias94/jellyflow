@@ -2,13 +2,67 @@
 use super::{ResearchArchetype, StudioApp, StudioTab, study};
 use egui::{Button, Color32, Context, Frame, Key, Modifiers, Panel, RichText, Ui};
 use jellyflow::{
-    CanvasDiagnostics, CanvasWake, DebugOverlayLayers, DebugOverlayOptions, EdgeCrossingPolicy,
-    EdgeLodPolicy, MotionPreset, MotionProfile, OffscreenIndicatorPolicy, SideAnchorFanOutPolicy,
-    ZoomMeasurementPolicy,
+    CanvasChromeStyle, CanvasDiagnostics, CanvasWake, ConnectHandleGlyph, ConnectHandleVisualStyle,
+    ConnectTriggerMode, CrossingBudgetPolicy, DebugOverlayLayers, DebugOverlayOptions,
+    EdgeCrossingPolicy, EdgeLodPolicy, FrameBudgetPolicy, MotionPreset, MotionProfile,
+    NodeBodyConnectModifier, NodeConnectHandleVisibility, OffscreenIndicatorPolicy,
+    ResizeHandleStyle, SideAnchorFanOutPolicy, ZoomMeasurementPolicy,
 };
 use jellyflow_egui::{CanvasTheme, FlowCanvasState};
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LabSection {
+    #[default]
+    Scene,
+    HandlesAndBudget,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ConnectHandlesPreset {
+    #[default]
+    Nearest,
+    AllFour,
+    Selected,
+    Hidden,
+}
+
+impl ConnectHandlesPreset {
+    const fn defaults(tab: StudioTab) -> Self {
+        match tab {
+            StudioTab::Study | StudioTab::Mindmap => Self::Nearest,
+            StudioTab::Research | StudioTab::Shader | StudioTab::Stress => Self::Hidden,
+        }
+    }
+
+    const fn show_and_visibility(self) -> (bool, NodeConnectHandleVisibility) {
+        match self {
+            Self::Nearest => (true, NodeConnectHandleVisibility::NearestSideOnHover),
+            Self::AllFour => (true, NodeConnectHandleVisibility::HoveredOrSelected),
+            Self::Selected => (true, NodeConnectHandleVisibility::SelectedOnly),
+            Self::Hidden => (false, NodeConnectHandleVisibility::NearestSideOnHover),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FrameBudgetPreset {
+    #[default]
+    Unbounded,
+    Balanced,
+    Strict,
+}
+
+impl FrameBudgetPreset {
+    const fn policy(self) -> FrameBudgetPolicy {
+        match self {
+            Self::Unbounded => FrameBudgetPolicy::unbounded(),
+            Self::Balanced => FrameBudgetPolicy::balanced(),
+            Self::Strict => FrameBudgetPolicy::strict(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct Settings {
     motion: MotionPreset,
     measurement: ZoomMeasurementPolicy,
@@ -16,6 +70,13 @@ struct Settings {
     crossings: EdgeCrossingPolicy,
     lod: EdgeLodPolicy,
     indicators: OffscreenIndicatorPolicy,
+    resize_handles: ResizeHandleStyle,
+    connect_handles: ConnectHandlesPreset,
+    body_connect: NodeBodyConnectModifier,
+    connect_trigger: ConnectTriggerMode,
+    connect_style: ConnectHandleVisualStyle,
+    connect_glyph: ConnectHandleGlyph,
+    frame_budget: FrameBudgetPreset,
     contrast: bool,
     overlay: DebugOverlayOptions,
 }
@@ -26,9 +87,26 @@ impl Settings {
             StudioTab::Mindmap | StudioTab::Study => MotionPreset::Fluid,
             _ => MotionPreset::Snappy,
         };
+        let body_connect = match tab {
+            StudioTab::Mindmap | StudioTab::Study => NodeBodyConnectModifier::AltShift,
+            _ => NodeBodyConnectModifier::Disabled,
+        };
         Self {
             motion,
-            ..Self::default()
+            measurement: ZoomMeasurementPolicy::default(),
+            fan_out: SideAnchorFanOutPolicy::default(),
+            crossings: EdgeCrossingPolicy::default(),
+            lod: EdgeLodPolicy::default(),
+            indicators: OffscreenIndicatorPolicy::default(),
+            resize_handles: ResizeHandleStyle::default(),
+            connect_handles: ConnectHandlesPreset::defaults(tab),
+            body_connect,
+            connect_trigger: ConnectTriggerMode::DragOnly,
+            connect_style: ConnectHandleVisualStyle::default(),
+            connect_glyph: ConnectHandleGlyph::default(),
+            frame_budget: FrameBudgetPreset::default(),
+            contrast: false,
+            overlay: DebugOverlayOptions::default(),
         }
     }
 
@@ -40,6 +118,15 @@ impl Settings {
         scene.edge_lod_policy = self.lod;
         scene.offscreen_indicators = self.indicators;
         canvas.engine.set_scene_settings(scene);
+        canvas.set_resize_handle_style(self.resize_handles);
+        let (show_handles, visibility) = self.connect_handles.show_and_visibility();
+        canvas.set_show_node_connect_handles(show_handles);
+        if show_handles {
+            canvas.set_node_connect_handle_visibility(visibility);
+        }
+        canvas.set_node_body_connect_modifier(self.body_connect);
+        canvas.set_connect_trigger_mode(self.connect_trigger);
+        canvas.set_frame_budget_policy(self.frame_budget.policy());
         if canvas.engine.profile().motion.preset != self.motion {
             canvas.set_motion_profile(MotionProfile::for_preset(self.motion));
         }
@@ -49,12 +136,15 @@ impl Settings {
             (true, true) => CanvasTheme::high_contrast_dark(),
             (true, false) => CanvasTheme::high_contrast_light(),
         };
+        canvas.appearance.chrome.connect_handle_visual_style = self.connect_style;
+        canvas.appearance.chrome.connect_handle_hover_glyph = self.connect_glyph;
     }
 }
 
 #[derive(Default)]
 pub(super) struct Lab {
     tabs: [Option<Settings>; 5],
+    section: LabSection,
     copied: Option<(StudioTab, f64)>,
 }
 
@@ -75,17 +165,31 @@ impl Lab {
         let copied = self
             .copied
             .is_some_and(|(t, until)| t == tab && now < until);
+        let section = &mut self.section;
+        segments(
+            ui,
+            section,
+            [
+                ("Scene", LabSection::Scene),
+                ("Interaction", LabSection::HandlesAndBudget),
+            ],
+        );
+        ui.add_space(2.);
+        let active_section = *section;
         let settings = self.settings(tab);
         let before = *settings;
         let mut copy = false;
         egui::ScrollArea::vertical()
             .id_salt("lab-settings")
             .show(ui, |ui| {
-                settings.controls(ui);
+                match active_section {
+                    LabSection::Scene => settings.scene_controls(ui),
+                    LabSection::HandlesAndBudget => settings.tactile_controls(ui),
+                }
                 readout(ui, diagnostics, wake, zoom);
-                ui.add_space(4.);
+                ui.add_space(3.);
                 ui.columns(2, |cols| {
-                    let size = [cols[0].available_width(), 28.];
+                    let size = [cols[0].available_width(), 26.];
                     if cols[0]
                         .add_sized(size, Button::new("Reset Defaults"))
                         .clicked()
@@ -172,7 +276,9 @@ impl StudioApp {
                 .resizable(true)
                 .default_size(276.)
                 .min_size(240.)
-                .frame(Frame::side_top_panel(ui.style()).inner_margin(12))
+                .frame(
+                    Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(12, 8)),
+                )
                 .show(ui, |ui| {
                     if shader {
                         segments(
@@ -193,7 +299,7 @@ impl StudioApp {
                             );
                         });
                     }
-                    ui.add_space(3.);
+                    ui.add_space(2.);
                     if self.lab_open {
                         let canvas = self.active_canvas();
                         let diagnostics = canvas.diagnostics();
@@ -254,7 +360,7 @@ fn segments<T: Copy + PartialEq, const N: usize>(
                     } else {
                         button = button.frame_when_inactive(false);
                     }
-                    if ui.add_sized([width, 23.], button).clicked() {
+                    if ui.add_sized([width, 21.], button).clicked() {
                         *value = choice;
                     }
                 }
@@ -263,9 +369,9 @@ fn segments<T: Copy + PartialEq, const N: usize>(
 }
 
 impl Settings {
-    fn controls(&mut self, ui: &mut Ui) {
-        ui.spacing_mut().item_spacing.y = 2.;
-        ui.spacing_mut().interact_size.y = 18.;
+    fn scene_controls(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.y = 1.5;
+        ui.spacing_mut().interact_size.y = 16.;
         ui.strong("Motion preset");
         segments(
             ui,
@@ -355,6 +461,98 @@ impl Settings {
             DebugOverlayOptions::Active(layers)
         };
     }
+
+    fn tactile_controls(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.y = 3.;
+        ui.spacing_mut().interact_size.y = 18.;
+        ui.strong("Resize handles")
+            .on_hover_text("SceneSettings::resize_handle_style via set_resize_handle_style");
+        segments(
+            ui,
+            &mut self.resize_handles,
+            [
+                ("Corners", ResizeHandleStyle::CornersWithEdgeHit),
+                ("Edge only", ResizeHandleStyle::EdgeHitOnly),
+                ("8-handle", ResizeHandleStyle::EightHandles),
+            ],
+        );
+        ui.strong("Connect handles").on_hover_text(
+            "ConnectionPolicy::show_node_connect_handles & node_connect_handle_visibility",
+        );
+        segments(
+            ui,
+            &mut self.connect_handles,
+            [
+                ("Nearest", ConnectHandlesPreset::Nearest),
+                ("All 4", ConnectHandlesPreset::AllFour),
+                ("Selected", ConnectHandlesPreset::Selected),
+                ("Hidden", ConnectHandlesPreset::Hidden),
+            ],
+        );
+        ui.strong("Body drag-connect")
+            .on_hover_text("ConnectionPolicy::node_body_connect_modifier — drag from any card body with zero handles");
+        segments(
+            ui,
+            &mut self.body_connect,
+            [
+                ("Off", NodeBodyConnectModifier::Disabled),
+                ("Alt+Shift", NodeBodyConnectModifier::AltShift),
+                ("Alt", NodeBodyConnectModifier::Alt),
+            ],
+        );
+        ui.strong("Connect trigger")
+            .on_hover_text("ConnectionPolicy::node_handle_trigger via set_connect_trigger_mode");
+        segments(
+            ui,
+            &mut self.connect_trigger,
+            [
+                ("Drag only", ConnectTriggerMode::DragOnly),
+                ("Click or drag", ConnectTriggerMode::ClickEmitOrDrag),
+            ],
+        );
+        if self.connect_trigger == ConnectTriggerMode::ClickEmitOrDrag {
+            ui.label(
+                RichText::new("Short clicks emit ConnectHandleClicked; drags wire normally.")
+                    .small()
+                    .weak(),
+            );
+        }
+        ui.strong("Connect visuals")
+            .on_hover_text("CanvasChromeStyle::connect_handle_visual_style");
+        segments(
+            ui,
+            &mut self.connect_style,
+            [
+                ("Progressive", ConnectHandleVisualStyle::Progressive),
+                ("Always +", ConnectHandleVisualStyle::AlwaysPlus),
+                ("Dot only", ConnectHandleVisualStyle::DotOnly),
+            ],
+        );
+        ui.strong("Connect glyph")
+            .on_hover_text("CanvasChromeStyle::connect_handle_hover_glyph");
+        segments(
+            ui,
+            &mut self.connect_glyph,
+            [
+                ("Plus", ConnectHandleGlyph::Plus),
+                ("Arrow", ConnectHandleGlyph::DirectionalArrow),
+                ("No glyph", ConnectHandleGlyph::None),
+            ],
+        );
+        ui.separator();
+        ui.strong("Frame budget")
+            .on_hover_text("FrameBudgetPolicy via set_frame_budget_policy");
+        segments(
+            ui,
+            &mut self.frame_budget,
+            [
+                ("Unbounded", FrameBudgetPreset::Unbounded),
+                ("64 / defer", FrameBudgetPreset::Balanced),
+                ("Strict (16)", FrameBudgetPreset::Strict),
+            ],
+        );
+        ui.add_space(4.);
+    }
 }
 
 fn wake_summary(wake: CanvasWake) -> String {
@@ -379,13 +577,13 @@ fn wake_summary(wake: CanvasWake) -> String {
 fn readout(ui: &mut Ui, d: CanvasDiagnostics, wake: CanvasWake, zoom: f32) {
     let f = d.last_frame.unwrap_or_default();
     Frame::new()
-        .inner_margin(7)
+        .inner_margin(6)
         .corner_radius(8)
         .fill(ui.visuals().faint_bg_color)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.;
-            ui.spacing_mut().interact_size.y = 15.;
+            ui.spacing_mut().interact_size.y = 14.;
             for (label, value, help) in [
                 (
                     "Nodes",
@@ -423,6 +621,16 @@ fn readout(ui: &mut Ui, d: CanvasDiagnostics, wake: CanvasWake, zoom: f32) {
                     "Spatial cells",
                     d.spatial_cells.to_string(),
                     "spatial_cells",
+                ),
+                (
+                    "Protocol",
+                    format!(
+                        "{} / {} / {}",
+                        d.frame_protocol.unpublished_hit_frames,
+                        d.frame_protocol.missed_drop_label_publishes,
+                        d.frame_protocol.stale_mounts_discarded,
+                    ),
+                    "FrameProtocolCounters: unpublished hits / missed drop labels / stale mounts",
                 ),
             ] {
                 ui.horizontal(|ui| {
@@ -470,6 +678,106 @@ fn snippet(canvas: &FlowCanvasState, base: &str, dark: bool) -> String {
         }
     }
     let mutable = if overrides.is_empty() { "" } else { "mut " };
+    let resize_line = if s.resize_handle_style == ResizeHandleStyle::default() {
+        String::new()
+    } else {
+        format!(
+            "    scene.resize_handle_style = ResizeHandleStyle::{:?};\n",
+            s.resize_handle_style
+        )
+    };
+    let mut connect_lines = String::new();
+    let base_profile = match base {
+        "mindmap" => jellyflow::CanvasProfile::mindmap(),
+        "mindmap_derived" => jellyflow::CanvasProfile::mindmap_derived(),
+        "shader_graph" => jellyflow::CanvasProfile::shader_graph(),
+        "workflow" => jellyflow::CanvasProfile::workflow(),
+        _ => jellyflow::CanvasProfile::spatial_hypertext(),
+    };
+    if profile.connection.show_node_connect_handles
+        != base_profile.connection.show_node_connect_handles
+    {
+        connect_lines.push_str(&format!(
+            "    profile.connection.show_node_connect_handles = {};\n",
+            profile.connection.show_node_connect_handles
+        ));
+    }
+    if profile.connection.show_node_connect_handles
+        && profile.connection.node_connect_handle_visibility
+            != base_profile.connection.node_connect_handle_visibility
+    {
+        connect_lines.push_str(&format!(
+            "    profile.connection.node_connect_handle_visibility = NodeConnectHandleVisibility::{:?};\n",
+            profile.connection.node_connect_handle_visibility
+        ));
+    }
+    if profile.connection.node_body_connect_modifier
+        != base_profile.connection.node_body_connect_modifier
+    {
+        connect_lines.push_str(&format!(
+            "    profile.connection.node_body_connect_modifier = NodeBodyConnectModifier::{:?};\n",
+            profile.connection.node_body_connect_modifier
+        ));
+    }
+    if profile.connection.node_handle_trigger != base_profile.connection.node_handle_trigger {
+        connect_lines.push_str(&format!(
+            "    profile.connection.node_handle_trigger = ConnectTriggerMode::{:?};\n",
+            profile.connection.node_handle_trigger
+        ));
+    }
+    let budget_block = if profile.frame_budget == FrameBudgetPolicy::unbounded() {
+        String::new()
+    } else if profile.frame_budget == FrameBudgetPolicy::balanced() {
+        "    profile.frame_budget = FrameBudgetPolicy::balanced();\n".to_owned()
+    } else if profile.frame_budget == FrameBudgetPolicy::strict() {
+        "    profile.frame_budget = FrameBudgetPolicy::strict();\n".to_owned()
+    } else {
+        let crossing = match profile.frame_budget.crossing_budget {
+            CrossingBudgetPolicy::Always => "CrossingBudgetPolicy::Always".to_owned(),
+            CrossingBudgetPolicy::DeferDuringCameraMotion => {
+                "CrossingBudgetPolicy::DeferDuringCameraMotion".to_owned()
+            }
+            CrossingBudgetPolicy::MinZoom(z) => format!("CrossingBudgetPolicy::MinZoom({z:?})"),
+        };
+        format!(
+            "    profile.frame_budget = FrameBudgetPolicy {{\n        max_dirty_routes_per_frame: {:?},\n        crossing_budget: {crossing},\n    }};\n",
+            profile.frame_budget.max_dirty_routes_per_frame
+        )
+    };
+    let default_chrome = CanvasChromeStyle::egui_defaults();
+    let chrome = canvas.appearance.chrome;
+    let custom_chrome = chrome.connect_handle_visual_style
+        != default_chrome.connect_handle_visual_style
+        || chrome.connect_handle_hover_glyph != default_chrome.connect_handle_hover_glyph;
+    let mut chrome_block = String::new();
+    if custom_chrome {
+        chrome_block.push_str("    let chrome = CanvasChromeStyle::egui_defaults()");
+        if chrome.connect_handle_visual_style != default_chrome.connect_handle_visual_style {
+            chrome_block.push_str(&format!(
+                "\n        .with_connect_handle_visual_style(ConnectHandleVisualStyle::{:?})",
+                chrome.connect_handle_visual_style
+            ));
+        }
+        if chrome.connect_handle_hover_glyph != default_chrome.connect_handle_hover_glyph {
+            chrome_block.push_str(&format!(
+                "\n        .with_connect_handle_hover_glyph(ConnectHandleGlyph::{:?})",
+                chrome.connect_handle_hover_glyph
+            ));
+        }
+        chrome_block.push_str(";\n");
+    }
+    let comfortable = canvas.appearance.adornment_min_hit_size == egui::Vec2::splat(28.0)
+        && canvas.appearance.edge_label_min_hit_size == egui::Vec2::splat(28.0)
+        && canvas.appearance.host_part_min_hit_size == egui::Vec2::splat(28.0);
+    let mut appearance_chain = String::from("    let appearance = CanvasAppearance::default()");
+    if comfortable {
+        appearance_chain.push_str("\n        .with_comfortable_hit_targets()");
+    }
+    appearance_chain.push_str("\n        .with_theme(theme)");
+    if custom_chrome {
+        appearance_chain.push_str("\n        .with_chrome(chrome)");
+    }
+    appearance_chain.push_str(";\n");
     let overlay = match canvas.debug_overlay() {
         value if value == DebugOverlayOptions::hud() => "DebugOverlayOptions::hud()".to_owned(),
         value if value == DebugOverlayOptions::all() => "DebugOverlayOptions::all()".to_owned(),
@@ -495,7 +803,7 @@ fn snippet(canvas: &FlowCanvasState, base: &str, dark: bool) -> String {
     format!(
         r#"{{
     use jellyflow::*;
-    use jellyflow_egui::{{CanvasTheme, FlowCanvasState}};
+    use jellyflow_egui::{{CanvasAppearance, CanvasTheme, FlowCanvasState}};
 
     let mut profile = CanvasProfile::{base}();
     profile.motion = MotionProfile::for_preset(MotionPreset::{motion:?});
@@ -505,11 +813,10 @@ fn snippet(canvas: &FlowCanvasState, base: &str, dark: bool) -> String {
     scene.edge_crossings = EdgeCrossingPolicy::{gaps};
     scene.edge_lod_policy = EdgeLodPolicy::{lod};
     scene.offscreen_indicators = OffscreenIndicatorPolicy::{indicators};
-    profile.scene = scene;
-
+{resize_line}    profile.scene = scene;
+{connect_lines}{budget_block}
     let {mutable}theme = CanvasTheme::{constructor}();
-{overrides}    let mut canvas = FlowCanvasState::new(profile);
-    canvas.appearance.theme = theme;
+{overrides}{chrome_block}{appearance_chain}    let mut canvas = FlowCanvasState::new(profile).with_appearance(appearance);
     canvas.set_debug_overlay({overlay});
     canvas
 }}"#,

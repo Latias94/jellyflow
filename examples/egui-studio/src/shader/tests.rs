@@ -1,4 +1,4 @@
-use jellyflow::CommitError;
+use jellyflow::{CommitError, ResolvedSpliceAnchors, resolve_splice_anchors};
 
 use super::*;
 
@@ -67,8 +67,17 @@ fn splice_prefers_free_ports_and_rejects_replacing_an_unrelated_wire() {
     assert!(!store.undo());
 
     assert_eq!(
-        resolve_shader_splice(&store, original, insert),
-        Some((EdgeAnchor::Port(free), EdgeAnchor::Port(output)))
+        resolve_splice_anchors(
+            &store,
+            original,
+            insert,
+            SpliceAnchorPolicy::AutoCompatible,
+            |out, inp| shader_ports_compatible(&store, out, inp),
+        ),
+        Some(ResolvedSpliceAnchors {
+            in_anchor: EdgeAnchor::Port(free),
+            out_anchor: EdgeAnchor::Port(output),
+        })
     );
     let request = |roots, payload| {
         DropRequest::new(

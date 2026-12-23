@@ -1,8 +1,7 @@
 use super::{ShaderGraphWorkspace, StudioAction};
 use crate::model::{NodeTemplate, ShaderGraph, ShaderStore};
 use gpui_kit::{Context, Window};
-use jellyflow::{CanvasPoint, EdgeId, NodeId, ViewportTransition};
-use jellyflow_layout::NodeAlignment;
+use jellyflow::{AlignAxis, CanvasPoint, EdgeId, NodeId, ViewportTransition};
 
 impl ShaderGraphWorkspace {
     pub(super) fn dissolve_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -77,7 +76,7 @@ impl ShaderGraphWorkspace {
             }
             StudioAction::RouteWire(edge) => self.route_wire(*edge, window, cx),
             StudioAction::AddNode(template, pos) => self.spawn_node(*template, *pos, cx),
-            StudioAction::Align => self.run_alignment(NodeAlignment::Left, window, cx),
+            StudioAction::Align => self.run_alignment(AlignAxis::Left, window, cx),
             StudioAction::Group => self.wrap_selection_in_group(cx),
             StudioAction::Layout => self.run_shoal_dag_layout(window, cx),
             StudioAction::Fit => self.canvas.update(cx, |canvas, cx| {

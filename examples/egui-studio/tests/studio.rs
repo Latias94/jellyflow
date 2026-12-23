@@ -3,8 +3,10 @@
 use egui::{Event, Key, Modifiers, Shape};
 use egui_studio::{StudioApp, StudioTab};
 use jellyflow::{
-    CanvasPoint, DebugOverlayOptions, EdgeCrossingPolicy, EdgeLodPolicy, MotionPreset,
-    MotionProfile, OffscreenIndicatorPolicy, SideAnchorFanOutPolicy, ZoomMeasurementPolicy,
+    CanvasPoint, ConnectHandleGlyph, ConnectHandleVisualStyle, ConnectTriggerMode,
+    DebugOverlayOptions, EdgeCrossingPolicy, EdgeLodPolicy, FrameBudgetPolicy, MotionPreset,
+    MotionProfile, OffscreenIndicatorPolicy, ResizeHandleStyle, SideAnchorFanOutPolicy,
+    ZoomMeasurementPolicy,
 };
 use jellyflow_egui::CanvasTheme;
 
@@ -243,6 +245,12 @@ fn lab_controls_apply_live_copy_and_reset_without_leaking_across_tabs() {
         "Standard",
         "High contrast (AAA)",
         "HUD",
+        "Interaction",
+        "Edge only",
+        "Click or drag",
+        "Always +",
+        "Arrow",
+        "Strict (16)",
     ] {
         s.click(label);
     }
@@ -259,6 +267,20 @@ fn lab_controls_apply_live_copy_and_reset_without_leaking_across_tabs() {
     assert_eq!(
         p.scene.offscreen_indicators,
         OffscreenIndicatorPolicy::standard()
+    );
+    assert_eq!(p.scene.resize_handle_style, ResizeHandleStyle::EdgeHitOnly);
+    assert_eq!(
+        p.connection.node_handle_trigger,
+        ConnectTriggerMode::ClickEmitOrDrag
+    );
+    assert_eq!(p.frame_budget, FrameBudgetPolicy::strict());
+    assert_eq!(
+        canvas.appearance.chrome.connect_handle_visual_style,
+        ConnectHandleVisualStyle::AlwaysPlus
+    );
+    assert_eq!(
+        canvas.appearance.chrome.connect_handle_hover_glyph,
+        ConnectHandleGlyph::DirectionalArrow
     );
     assert_eq!(canvas.appearance.theme, CanvasTheme::high_contrast_light());
     assert_eq!(canvas.debug_overlay(), DebugOverlayOptions::hud());
@@ -281,9 +303,56 @@ fn lab_controls_apply_live_copy_and_reset_without_leaking_across_tabs() {
         s.app.study.canvas.appearance.theme
     );
     assert_eq!(
+        compiled.appearance.chrome.connect_handle_visual_style,
+        s.app
+            .study
+            .canvas
+            .appearance
+            .chrome
+            .connect_handle_visual_style
+    );
+    assert_eq!(
+        compiled.appearance.chrome.connect_handle_hover_glyph,
+        s.app
+            .study
+            .canvas
+            .appearance
+            .chrome
+            .connect_handle_hover_glyph
+    );
+    assert_eq!(
+        compiled.appearance.adornment_min_hit_size,
+        egui::Vec2::splat(28.0)
+    );
+    assert_eq!(
         compiled.engine.profile().motion,
         s.app.study.canvas.engine.profile().motion
     );
+    assert_eq!(
+        compiled.engine.profile().scene.resize_handle_style,
+        s.app
+            .study
+            .canvas
+            .engine
+            .profile()
+            .scene
+            .resize_handle_style
+    );
+    assert_eq!(
+        compiled.engine.profile().connection.node_handle_trigger,
+        s.app
+            .study
+            .canvas
+            .engine
+            .profile()
+            .connection
+            .node_handle_trigger
+    );
+    assert_eq!(
+        compiled.engine.profile().frame_budget,
+        s.app.study.canvas.engine.profile().frame_budget
+    );
+    s.click("Scene");
     s.click("All");
     assert_eq!(
         s.app.study.canvas.debug_overlay(),
@@ -323,9 +392,27 @@ fn lab_controls_apply_live_copy_and_reset_without_leaking_across_tabs() {
     }
     s.app.active_tab = StudioTab::Research;
     s.frame(vec![]);
+    let research = s.app.active_canvas();
+    assert_eq!(research.debug_overlay(), DebugOverlayOptions::Off);
     assert_eq!(
-        s.app.active_canvas().debug_overlay(),
-        DebugOverlayOptions::Off
+        research.engine.profile().scene.resize_handle_style,
+        ResizeHandleStyle::CornersWithEdgeHit
+    );
+    assert_eq!(
+        research.engine.profile().connection.node_handle_trigger,
+        ConnectTriggerMode::DragOnly
+    );
+    assert_eq!(
+        research.engine.profile().frame_budget,
+        FrameBudgetPolicy::default()
+    );
+    assert_eq!(
+        research.appearance.chrome.connect_handle_visual_style,
+        ConnectHandleVisualStyle::Progressive
+    );
+    assert_eq!(
+        research.appearance.chrome.connect_handle_hover_glyph,
+        ConnectHandleGlyph::Plus
     );
     s.app.active_tab = StudioTab::Study;
     s.click("High contrast (AAA)");
@@ -334,6 +421,38 @@ fn lab_controls_apply_live_copy_and_reset_without_leaking_across_tabs() {
     assert_eq!(s.app.study.canvas.debug_overlay(), DebugOverlayOptions::Off);
     assert_eq!(s.app.study.canvas.engine.profile().motion, before.motion);
     assert_eq!(s.app.study.canvas.engine.profile().scene, before.scene);
+    assert_eq!(
+        s.app
+            .study
+            .canvas
+            .engine
+            .profile()
+            .connection
+            .node_handle_trigger,
+        before.connection.node_handle_trigger
+    );
+    assert_eq!(
+        s.app.study.canvas.engine.profile().frame_budget,
+        before.frame_budget
+    );
+    assert_eq!(
+        s.app
+            .study
+            .canvas
+            .appearance
+            .chrome
+            .connect_handle_visual_style,
+        ConnectHandleVisualStyle::Progressive
+    );
+    assert_eq!(
+        s.app
+            .study
+            .canvas
+            .appearance
+            .chrome
+            .connect_handle_hover_glyph,
+        ConnectHandleGlyph::Plus
+    );
 }
 
 #[test]
@@ -446,6 +565,8 @@ fn idle_lab_reports_the_settled_canvas_without_polling() {
         "23 / 0 / 23",
         "idle",
         "Spatial cells",
+        "Protocol",
+        "0 / 0 / 0",
         "Copy Rust",
         "Reset Defaults",
     ] {
@@ -464,4 +585,245 @@ fn idle_lab_reports_the_settled_canvas_without_polling() {
             "clipped {text} at {rect:?} within {clip:?}"
         );
     }
+}
+
+#[test]
+fn lab_v018_tactile_and_budget_variants_apply_per_tab_and_emit_snippets() {
+    let mut s = Studio::new(StudioTab::Mindmap);
+    s.click("Lab");
+    s.click("Interaction");
+
+    s.click("8-handle");
+    s.click("Dot only");
+    s.click("No glyph");
+    s.click("64 / defer");
+
+    let mindmap = s.app.active_canvas();
+    assert_eq!(
+        mindmap.engine.profile().scene.resize_handle_style,
+        ResizeHandleStyle::EightHandles
+    );
+    assert_eq!(
+        mindmap.appearance.chrome.connect_handle_visual_style,
+        ConnectHandleVisualStyle::DotOnly
+    );
+    assert_eq!(
+        mindmap.appearance.chrome.connect_handle_hover_glyph,
+        ConnectHandleGlyph::None
+    );
+    assert_eq!(
+        mindmap.engine.profile().frame_budget,
+        FrameBudgetPolicy::balanced()
+    );
+
+    let snippet = s.app.lab_snippet();
+    assert!(snippet.contains("ResizeHandleStyle::EightHandles"));
+    assert!(snippet.contains("ConnectHandleVisualStyle::DotOnly"));
+    assert!(snippet.contains("ConnectHandleGlyph::None"));
+    assert!(snippet.contains("profile.frame_budget = FrameBudgetPolicy::balanced();"));
+    assert!(snippet.contains(".with_comfortable_hit_targets()"));
+
+    // Must not leak into Stress tab.
+    s.app.active_tab = StudioTab::Stress;
+    s.frame(vec![]);
+    let stress = &s.app.stress.canvas;
+    assert_eq!(
+        stress.engine.profile().scene.resize_handle_style,
+        ResizeHandleStyle::CornersWithEdgeHit
+    );
+    assert_eq!(
+        stress.engine.profile().frame_budget,
+        FrameBudgetPolicy::default()
+    );
+    let default_snippet = s.app.lab_snippet();
+    assert!(!default_snippet.contains("resize_handle_style"));
+    assert!(!default_snippet.contains("frame_budget"));
+    assert!(!default_snippet.contains("node_handle_trigger"));
+    assert!(!default_snippet.contains("with_chrome"));
+    assert!(default_snippet.contains(".with_comfortable_hit_targets()"));
+
+    // Switching back to Mindmap restores Mindmap settings; Reset Defaults clears them.
+    s.app.active_tab = StudioTab::Mindmap;
+    s.frame(vec![]);
+    assert_eq!(
+        s.app
+            .active_canvas()
+            .engine
+            .profile()
+            .scene
+            .resize_handle_style,
+        ResizeHandleStyle::EightHandles
+    );
+    s.click("Reset Defaults");
+    let mindmap = s.app.active_canvas();
+    assert_eq!(
+        mindmap.engine.profile().scene.resize_handle_style,
+        ResizeHandleStyle::CornersWithEdgeHit
+    );
+    assert_eq!(
+        mindmap.engine.profile().frame_budget,
+        FrameBudgetPolicy::default()
+    );
+    assert_eq!(
+        mindmap.appearance.chrome.connect_handle_visual_style,
+        ConnectHandleVisualStyle::Progressive
+    );
+    assert_eq!(
+        mindmap.appearance.chrome.connect_handle_hover_glyph,
+        ConnectHandleGlyph::Plus
+    );
+}
+
+#[test]
+fn stress_card_grid_reflow_uses_stamped_layout_atomically() {
+    let mut s = Studio::new(StudioTab::Stress);
+    s.app.stress.rebuild(200);
+    s.frame(vec![]);
+    let before: Vec<_> = s
+        .app
+        .stress
+        .store
+        .graph()
+        .nodes
+        .iter()
+        .map(|(&id, n)| (id, n.pos))
+        .collect();
+    assert!(s.app.stress.reflow_card_grid());
+    let after: Vec<_> = s
+        .app
+        .stress
+        .store
+        .graph()
+        .nodes
+        .iter()
+        .map(|(&id, n)| (id, n.pos))
+        .collect();
+    assert_ne!(before, after);
+    assert!(s.app.stress.store.undo());
+    let undone: Vec<_> = s
+        .app
+        .stress
+        .store
+        .graph()
+        .nodes
+        .iter()
+        .map(|(&id, n)| (id, n.pos))
+        .collect();
+    assert_eq!(before, undone);
+}
+
+#[test]
+fn lab_connect_handles_and_body_drag_connect_controls_isolate_per_tab_and_emit_snippets() {
+    use jellyflow::{NodeBodyConnectModifier, NodeConnectHandleVisibility};
+
+    let mut s = Studio::new(StudioTab::Study);
+    s.app.lab_open = true;
+    s.frame(vec![]);
+    s.click("Interaction");
+
+    // Defaults: Study has Nearest + AltShift; Shader has Hidden + Disabled.
+    assert!(
+        s.app
+            .study
+            .canvas
+            .engine
+            .profile()
+            .connection
+            .show_node_connect_handles
+    );
+    assert_eq!(
+        s.app
+            .study
+            .canvas
+            .engine
+            .profile()
+            .connection
+            .node_connect_handle_visibility,
+        NodeConnectHandleVisibility::NearestSideOnHover
+    );
+    assert_eq!(
+        s.app
+            .study
+            .canvas
+            .engine
+            .profile()
+            .connection
+            .node_body_connect_modifier,
+        NodeBodyConnectModifier::AltShift
+    );
+
+    // Toggle Study to All 4 + Alt body drag-connect and verify live state + Copy Rust snippet.
+    s.click("All 4");
+    s.click("Alt");
+    let conn = s.app.study.canvas.engine.profile().connection;
+    assert!(conn.show_node_connect_handles);
+    assert_eq!(
+        conn.node_connect_handle_visibility,
+        NodeConnectHandleVisibility::HoveredOrSelected
+    );
+    assert_eq!(
+        conn.node_body_connect_modifier,
+        NodeBodyConnectModifier::Alt
+    );
+    let snippet_all = s.app.lab_snippet();
+    assert!(snippet_all.contains("NodeConnectHandleVisibility::HoveredOrSelected"));
+    assert!(snippet_all.contains("NodeBodyConnectModifier::Alt"));
+
+    // Toggle Study to Hidden + Off and verify live state + snippet.
+    s.click("Hidden");
+    s.click("Off");
+    let conn = s.app.study.canvas.engine.profile().connection;
+    assert!(!conn.show_node_connect_handles);
+    assert_eq!(
+        conn.node_body_connect_modifier,
+        NodeBodyConnectModifier::Disabled
+    );
+    let snippet_hidden = s.app.lab_snippet();
+    assert!(snippet_hidden.contains("show_node_connect_handles = false"));
+    assert!(!snippet_hidden.contains("node_body_connect_modifier"));
+
+    // Switching to Research / Shader must not leak Study's handle or modifier choices.
+    s.app.active_tab = StudioTab::Research;
+    s.frame(vec![]);
+    assert!(
+        !s.app
+            .active_canvas()
+            .engine
+            .profile()
+            .connection
+            .show_node_connect_handles
+    );
+    assert_eq!(
+        s.app
+            .active_canvas()
+            .engine
+            .profile()
+            .connection
+            .node_body_connect_modifier,
+        NodeBodyConnectModifier::Disabled
+    );
+
+    // Switching back to Study preserves Hidden + Off until Reset Defaults restores Nearest + AltShift.
+    s.app.active_tab = StudioTab::Study;
+    s.frame(vec![]);
+    assert!(
+        !s.app
+            .study
+            .canvas
+            .engine
+            .profile()
+            .connection
+            .show_node_connect_handles
+    );
+    s.click("Reset Defaults");
+    let restored = s.app.study.canvas.engine.profile().connection;
+    assert!(restored.show_node_connect_handles);
+    assert_eq!(
+        restored.node_connect_handle_visibility,
+        NodeConnectHandleVisibility::NearestSideOnHover
+    );
+    assert_eq!(
+        restored.node_body_connect_modifier,
+        NodeBodyConnectModifier::AltShift
+    );
 }

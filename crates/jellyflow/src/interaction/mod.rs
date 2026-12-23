@@ -627,6 +627,22 @@ impl CanvasController {
         side_cleared || hover_cleared
     }
 
+    pub(crate) fn clear_connect_handle_hover(&mut self) -> bool {
+        self.hovered_pointer_pos = None;
+        let side_cleared = self.hovered_connect_side.take().is_some();
+        self.connect_side_changed = false;
+        let handle_cleared = if matches!(self.hovered_target, HitTarget::Connect(..))
+            || matches!(
+                self.hovered_part,
+                Some(crate::CanvasPart::NodeConnectHandle { .. })
+            ) {
+            self.set_hover(HitTarget::Background, None, None, None) || true
+        } else {
+            false
+        };
+        side_cleared || handle_cleared
+    }
+
     fn clear_connect_hover(&mut self) -> bool {
         self.hovered_pointer_pos = None;
         let side_cleared = self.hovered_connect_side.take().is_some();
@@ -1183,6 +1199,19 @@ impl CanvasController {
                 },
                 ..
             }
+        ) || matches!(
+            self.mode,
+            InteractionMode::Connecting {
+                origin_handle_side: None,
+                reconnecting: None,
+                from,
+                phase: ConnectPhase::Pressed {
+                    trigger: ConnectTriggerMode::DragOnly,
+                    dragged: false,
+                    ..
+                },
+                ..
+            } if from.anchor.port_id().is_none()
         );
         let target_ep = snapped_target.as_ref().map(|(ep, _)| *ep);
         let cursor_rect = CanvasRect::new(*current_canvas, CanvasSize::new(1.0, 1.0));

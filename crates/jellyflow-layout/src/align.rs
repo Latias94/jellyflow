@@ -57,7 +57,7 @@ impl From<jellyflow::ContainerPadding> for GroupPadding {
 
 impl From<GroupPadding> for jellyflow::ContainerPadding {
     fn from(padding: GroupPadding) -> Self {
-        jellyflow::container_padding_ltrb(padding.left, padding.top, padding.right, padding.bottom)
+        padding.into_container_padding()
     }
 }
 
@@ -76,6 +76,12 @@ impl GroupPadding {
             bottom,
             left,
         }
+    }
+
+    /// Converts top, right, bottom, left padding into core [`jellyflow::ContainerPadding`] (LTRB).
+    #[must_use]
+    pub const fn into_container_padding(self) -> jellyflow::ContainerPadding {
+        jellyflow::container_padding_trbl(self.top, self.right, self.bottom, self.left)
     }
 
     #[must_use]
@@ -393,4 +399,22 @@ fn with_view_carry<S: GraphSource + ?Sized>(
         |_, pos, previous| pos != previous,
     )?;
     Some(GraphChange::MoveNodes(moves))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_padding_converts_to_and_from_container_padding() {
+        const PADDING: GroupPadding = GroupPadding::new(44.0, 24.0, 18.0, 12.0);
+        const CORE: jellyflow::ContainerPadding = PADDING.into_container_padding();
+        assert_eq!(
+            CORE,
+            jellyflow::container_padding_trbl(44.0, 24.0, 18.0, 12.0)
+        );
+        assert_eq!(CORE, [12.0, 44.0, 24.0, 18.0]);
+        assert_eq!(jellyflow::ContainerPadding::from(PADDING), CORE);
+        assert_eq!(GroupPadding::from(CORE), PADDING);
+    }
 }

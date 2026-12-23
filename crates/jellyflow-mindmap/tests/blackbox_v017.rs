@@ -165,6 +165,7 @@ fn branch_edits_commit_placement_and_reparenting_once() {
         )
         .unwrap();
         let base = doc.rev;
+        assert!(plan.validate_for(&doc).is_ok());
         assert_eq!(
             plan.into_stamped_batch().expected_geometry_rev,
             Some(base.geometry)
@@ -178,6 +179,10 @@ fn branch_edits_commit_placement_and_reparenting_once() {
         // Wrapping creates a new root for the selection, even for former siblings.
         let expected_parent = (id != wrap).then_some(root);
         assert_eq!(doc.node(id).unwrap().branch_parent, expected_parent);
+        assert!(matches!(
+            plan.validate_for(&doc),
+            Err(CommitError::StaleRevision { .. })
+        ));
         assert!(matches!(
             apply_mindmap_plan_to(&mut doc, &plan),
             ApplyOutcome::Rejected(CommitError::StaleRevision { .. })

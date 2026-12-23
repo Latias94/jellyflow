@@ -325,10 +325,7 @@ fn projected_presets_keep_derived_connectors_and_use_pane_local_geometry() {
     expected.interaction.layout_coordinate_policy = LayoutCoordinatePolicy::ProjectedView;
     expected.scene.resize_handle_style = ResizeHandleStyle::CornersWithEdgeHit;
     expected.connection.node_handle_trigger = ConnectTriggerMode::ClickEmitOrDrag;
-    expected.frame_budget = FrameBudgetPolicy {
-        max_dirty_routes_per_frame: Some(64),
-        crossing_budget: CrossingBudgetPolicy::DeferDuringCameraMotion,
-    };
+    expected.frame_budget = FrameBudgetPolicy::balanced();
     assert_eq!(CanvasProfile::projected_mindmap(), expected);
     let mut outline = expected;
     outline.drop.orientation = BranchLayoutMode::IndentOutline;
@@ -340,6 +337,32 @@ fn projected_presets_keep_derived_connectors_and_use_pane_local_geometry() {
             profile.interaction.layout_coordinate_policy,
             LayoutCoordinatePolicy::PersistentDocument
         );
-        assert_eq!(profile.frame_budget, FrameBudgetPolicy::default());
+        assert_eq!(profile.frame_budget, FrameBudgetPolicy::unbounded());
     }
+}
+
+#[test]
+fn frame_budget_policy_presets_match_documented_budgets() {
+    assert_eq!(FrameBudgetPolicy::unbounded(), FrameBudgetPolicy::default());
+    assert_eq!(
+        FrameBudgetPolicy::unbounded(),
+        FrameBudgetPolicy {
+            max_dirty_routes_per_frame: None,
+            crossing_budget: CrossingBudgetPolicy::Always,
+        }
+    );
+    assert_eq!(
+        FrameBudgetPolicy::balanced(),
+        FrameBudgetPolicy {
+            max_dirty_routes_per_frame: Some(64),
+            crossing_budget: CrossingBudgetPolicy::DeferDuringCameraMotion,
+        }
+    );
+    assert_eq!(
+        FrameBudgetPolicy::strict(),
+        FrameBudgetPolicy {
+            max_dirty_routes_per_frame: Some(16),
+            crossing_budget: CrossingBudgetPolicy::MinZoom(0.65),
+        }
+    );
 }

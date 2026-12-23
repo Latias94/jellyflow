@@ -209,6 +209,8 @@ fn chrome_clears_only_its_own_overlapping_handles_and_clamps_to_safe_area() {
     let (graph, node, child, _, edge) = fixture();
     let mut profile = CanvasProfile::default();
     profile.connection.node_connect_handle_sides = SideMask::ALL;
+    profile.connection.node_connect_handle_visibility =
+        jellyflow::NodeConnectHandleVisibility::HoveredOrSelected;
     let mut engine = CanvasEngine::new(profile);
     engine.select_node(&graph, Some(node));
     let mount = engine.begin_frame(&graph, SIZE);

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#0d0e17">
-  <meta name="description" content="Build spatial knowledge graphs, research workspaces, swimlane timelines, compound DAGs, mindmaps and node-graph editors in Rust with Jellyflow, GPUI and egui.">
+  <meta name="description" content="Build spatial knowledge graphs, research workspaces, swimlane timelines, 2D matrices, compound DAGs, mindmaps and node-graph editors in Rust with zero-allocation frames across GPUI and egui.">
   <title>Jellyflow — Spatial Graph &amp; Canvas Engine in Rust</title>
   <link rel="icon" href="./assets/jellyflow.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./styles.css">
@@ -34,12 +34,20 @@
     <section class="hero" id="overview" aria-labelledby="hero-title">
       <div class="shell hero-inner">
         <div class="hero-content">
+          <a class="release-pill" href="https://github.com/Latias94/jellyflow/blob/main/CHANGELOG.md#0180---2026-12-23">
+            <span class="dot mint" aria-hidden="true"></span>
+            <span class="release-version">v0.18.0</span>
+            <span class="release-sep" aria-hidden="true">·</span>
+            <span>Zero-alloc frames, shared render primitives &amp; tactile craft</span>
+            <span class="release-arrow" aria-hidden="true">→</span>
+          </a>
           <h1 id="hero-title">One canvas engine,<br><span>every graph paradigm</span></h1>
-          <p class="hero-description">Build knowledge graphs, compound argumentation DAGs, synthesis matrices, automatic swimlane timelines, mindmaps and shader editors in Rust with GPUI and egui.</p>
+          <p class="hero-description">Build spatial knowledge graphs, compound argumentation DAGs, comparison matrices, automatic swimlane timelines, mindmaps and shader editors in Rust with zero-allocation frames across GPUI and egui.</p>
           <ul class="badges" aria-label="Engine capabilities">
             <li><code>#![forbid(unsafe_code)]</code></li>
             <li><code>wasm32</code></li>
-            <li>GPUI 0.3 + gpui-kit + egui</li>
+            <li>0-alloc frames</li>
+            <li>GPUI 0.3 · gpui-kit 1.1 · egui 0.38</li>
             <li>MIT / Apache-2.0</li>
           </ul>
           <div class="hero-actions">
@@ -51,7 +59,7 @@
             <a href="./demo/#mindmap"><span class="dot violet" aria-hidden="true"></span>Mindmap Studio</a>
             <a href="./demo/#study"><span class="dot mint" aria-hidden="true"></span>Study Clusters</a>
             <a href="./demo/#shader"><span class="dot amber" aria-hidden="true"></span>Shader Graph</a>
-            <a href="./demo/#stress"><span class="dot mint" aria-hidden="true"></span>5K Stress</a>
+            <a href="./demo/#stress"><span class="dot mint" aria-hidden="true"></span>Stress (2K–5K)</a>
           </div>
         </div>
         <div class="hero-preview">
@@ -67,7 +75,7 @@
             <img src="./assets/jellyflow-hero.png" alt="Four distinct spatial paradigms on one Jellyflow engine: Extraction Tree, Bidirectional Knowledge Graph, Genealogy Timeline, and PBR Shader Graph" width="1286" height="834" fetchpriority="high">
           </div>
           <div class="capture" id="preview-primitives" role="tabpanel" aria-labelledby="preview-tab-primitives" tabindex="0" hidden>
-            <img src="./assets/interaction-primitives.png" alt="Spatial interaction and layout primitives: Timeline swimlane solver, AttachToEdge WGPU highlight, unlabeled edge notes, and WrapSelection with LocalSlackFirst reflow" width="1520" height="1020" decoding="async">
+            <img src="./assets/interaction-primitives.png" alt="Spatial interaction and layout primitives: Timeline swimlane solver, AttachToEdge highlight, unlabeled edge notes, and WrapSelection with LocalSlackFirst reflow" width="1520" height="1020" decoding="async">
           </div>
           <div class="capture" id="preview-research" role="tabpanel" aria-labelledby="preview-tab-research" tabindex="0" hidden>
             <img src="./assets/research-workspaces.png" alt="Research workspaces: Bidirectional Knowledge Graph, Argumentation Flow DAG, Literature Synthesis Matrix, and Academic Genealogy Timeline" width="1988" height="1272" decoding="async">
@@ -85,19 +93,47 @@
       </div>
     </section>
 
+    <section class="capabilities-strip" aria-label="v0.18 highlights">
+      <div class="shell">
+        <div class="pillar-grid">
+          <div class="pillar">
+            <div class="pillar-kicker"><span class="dot mint" aria-hidden="true"></span>01 · Frame Loop</div>
+            <h3>0-Alloc Frame Pipeline</h3>
+            <p>Reuse <code>MountPlan</code>, <code>FramePlan</code> and <code>StrokeWalkScratch</code> via <code>begin_frame_into</code> → <code>finish_frame_measurements_into</code> with orthogonal <code>CanvasWake</code>.</p>
+          </div>
+          <div class="pillar">
+            <div class="pillar-kicker"><span class="dot cyan" aria-hidden="true"></span>02 · Single Source</div>
+            <h3>Shared Core Renderers</h3>
+            <p>Unify <code>paint</code>, <code>stroke</code>, <code>routing</code>, <code>grid</code> and SWR <code>RasterSlot</code> primitives across GPUI, <code>gpui-kit 1.1</code>, <code>egui</code> and headless SVG export.</p>
+          </div>
+          <div class="pillar">
+            <div class="pillar-kicker"><span class="dot violet" aria-hidden="true"></span>03 · Split Panes</div>
+            <h3>Read-Only Projected Views</h3>
+            <p>Keep tree and outline panes isolated from persisted freeform coordinates, containers and derived routes via <code>LayoutCoordinatePolicy::ProjectedView</code>.</p>
+          </div>
+          <div class="pillar">
+            <div class="pillar-kicker"><span class="dot amber" aria-hidden="true"></span>04 · Ergonomics</div>
+            <h3>Tactile Craft &amp; Keymaps</h3>
+            <p>Decouple <code>CornersWithEdgeHit</code> resize bands from progressive <code>ClickEmitOrDrag</code> connect handles, cull against <code>occluders</code> and bind <code>KeymapOverrides</code>.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section class="site-section" id="showcases" aria-labelledby="showcases-title">
       <div class="shell">
         <div class="section-heading">
           <h2 id="showcases-title">Flagship showcases</h2>
+          <p>Five production-grade paradigms built on the exact same headless document, layout, and rendering primitives.</p>
         </div>
         <div class="showcase-grid">
           <article class="showcase-card showcase-featured">
             <div class="capture">
-              <img src="./assets/interaction-primitives.png" alt="Spatial interaction and layout primitives: Timeline swimlane solver, AttachToEdge WGPU highlight, unlabeled edge notes, and WrapSelection with LocalSlackFirst reflow" width="1520" height="1020" loading="lazy" decoding="async">
+              <img src="./assets/interaction-primitives.png" alt="Spatial interaction and layout primitives: Timeline swimlane solver, AttachToEdge highlight, unlabeled edge notes, and WrapSelection with LocalSlackFirst reflow" width="1520" height="1020" loading="lazy" decoding="async">
             </div>
             <div class="showcase-body">
               <h3><span class="dot cyan" aria-hidden="true"></span>Spatial Interaction &amp; Layout Primitives</h3>
-              <p>Solve automatic collision-free swimlane timelines with first-class <code>LayoutAlgorithm::Timeline</code> (sub-tracks, undated buckets and shared <code>timeline_bands()</code>), attach excerpts directly to authored edges or label slots via <code>EdgeDropMode</code> + <code>AttachToEdge</code>, wrap freeform selections into trees with <code>0.0 px</code> unselected drift via <code>WrapSelection</code>, absorb edits locally with <code>LocalSlackFirst</code>, and preview search hits transiently with <code>PeekReveal</code> + accessible <code>with_min_hit_size</code> targets.</p>
+              <p>Solve collision-free swimlanes with <code>LayoutAlgorithm::Timeline</code> (shared <code>timeline_bands()</code>) and 2D comparisons with <code>LayoutAlgorithm::Matrix</code> + <code>MatrixGeometry</code>, attach excerpts onto edges via <code>EdgeDropMode</code> + <code>AttachToEdge</code>, wrap selections with <code>0.0 px</code> unselected drift via <code>WrapSelection</code>, absorb edits locally with <code>LocalSlackFirst</code>, preview hits transiently with <code>begin_peek_reveal_compacted</code>, and inspect live budgets in the <code>Lab</code> drawer (<code>Alt+L</code> / <code>F12</code>).</p>
               <a class="text-link" href="./demo/#research/timeline">Try the Timeline &amp; Studio demos live <span aria-hidden="true">→</span></a>
             </div>
           </article>
@@ -107,7 +143,7 @@
             </div>
             <div class="showcase-body">
               <h3><span class="dot cyan" aria-hidden="true"></span>Research &amp; Analytical Workspaces</h3>
-              <p>Go far beyond tree mindmaps: paint dashed cluster hulls, stage chevrons, matrix alignment hairlines and swimlane dividers via world-space <code>CanvasPaintLayer</code> hooks, separate parallel arcs with <code>parallel_edge_spacing</code> + <code>with_label_knockout</code>, place labels with Shoal 0.13.1 clearance, and filter networks live with <code>EmphasisMode::Custom</code>.</p>
+              <p>Go far beyond tree mindmaps: paint dashed cluster hulls, stage chevrons, <code>LayoutAlgorithm::Matrix</code> + <code>MatrixGeometry</code> alignment hairlines and swimlane bands via world-space <code>CanvasPaintLayer</code> hooks, install view-owned Shoal 0.13.1 <code>DerivedEdgeRoute</code> corridors, fan parallel arcs with <code>parallel_edge_spacing</code> + <code>with_label_knockout</code>, and filter networks live with <code>EmphasisMode::Custom</code>.</p>
               <a class="text-link" href="./demo/#research">Explore all 5 research paradigms <span aria-hidden="true">→</span></a>
             </div>
           </article>
@@ -117,7 +153,7 @@
             </div>
             <div class="showcase-body">
               <h3><span class="dot amber" aria-hidden="true"></span>PBR Shader Graph Studio</h3>
-              <p>Connect typed sockets and see casts as two-tone gradients. Splice live wires, add Reroute knots, mute nodes with type-aware bypass or use Knife Cut. Run Shoal DAG layout and inspect the live PBR sphere alongside graph-driven WGSL.</p>
+              <p>Connect typed sockets and see casts as two-tone gradients. Splice live wires via <code>commit_resolved_splice_drop</code>, add Reroute knots, mute nodes with type-aware bypass or use Knife Cut. Run Shoal DAG layout with <code>DerivedEdgeRoute</code> corridors, inspect the live PBR sphere alongside graph-driven WGSL, and open the <code>Lab</code> drawer (<code>Alt+L</code> / <code>F12</code>) for frame telemetry.</p>
               <a class="text-link" href="./demo/#shader">Open the shader graph <span aria-hidden="true">→</span></a>
             </div>
           </article>
@@ -127,7 +163,7 @@
             </div>
             <div class="showcase-body">
               <h3><span class="dot violet" aria-hidden="true"></span>Mindmap Styles &amp; Vector Craft</h3>
-              <p>Follow the tapered branches of Organic Underline, mix Balanced Rainbow with fork-spine subtrees, or spread ideas across 360° with Radial Bloom. Wrap freeform cards into branches or group siblings under curly <code>BranchSummary</code> brackets with smooth anti-aliased vector tessellation.</p>
+              <p>Follow the tapered branches of Organic Underline, mix Balanced Rainbow with fork-spine subtrees, or spread ideas across 360° with Radial Bloom. Wrap freeform cards into branches, commit plans atomically with <code>apply_mindmap_plan_to_engine</code>, and group siblings under curly <code>BranchSummary</code> brackets rendered with shared <code>RibbonMeshBuilder</code> tessellation.</p>
               <a class="text-link" href="./demo/#mindmap">Explore mindmap styles <span aria-hidden="true">→</span></a>
             </div>
           </article>
@@ -137,7 +173,7 @@
             </div>
             <div class="showcase-body">
               <h3><span class="dot mint" aria-hidden="true"></span>Study &amp; Reading Studio</h3>
-              <p>Drag highlighted excerpts from the paper reader into pastel spatial clusters or attach notes directly onto reference edges. Includes <code>EditSession</code> draft protection, <code>WrapSelection</code>, decoupled collector targets, many-to-many citations, <code>PeekReveal</code> navigation and synchronized outlines.</p>
+              <p>Drag highlighted excerpts from the paper reader into pastel spatial clusters or attach notes directly onto reference edges. Includes <code>EditSession</code> draft protection, <code>WrapSelection</code>, decoupled collector targets, many-to-many citations, transient peek reveal (<code>begin_peek_reveal_compacted</code>), comfortable 28×28 hit targets, and synchronized outlines.</p>
               <a class="text-link" href="./demo/#study">Open the study workspace <span aria-hidden="true">→</span></a>
             </div>
           </article>
@@ -149,56 +185,65 @@
       <div class="shell">
         <div class="section-heading">
           <h2 id="architecture-title">Architecture &amp; crates</h2>
-          <p>The headless core handles document state, lazy routing and interaction. Native hosts measure, style and paint the canvas.</p>
+          <p>The headless core owns document state, zero-allocation frame plans, shared render geometry and interaction. Thin native adapters measure, style and paint.</p>
         </div>
         <div class="architecture-grid">
           <div class="architecture-stack" role="group" aria-label="Core, layout, and host layers">
             <div class="layer layer-core">
-              <div class="layer-title"><h3><code>jellyflow</code></h3><span>Core</span></div>
-              <p>Tri-axis graph, atomic transactions, lazy routing, <code>CanvasEngine</code>, <code>PeekReveal</code>, <code>EditSession</code> and <code>f64</code> springs</p>
+              <div class="layer-title"><h3><code>jellyflow</code></h3><span>Headless Core · wasm32</span></div>
+              <p>Tri-axis graph, zero-alloc frame pipeline (<code>begin_frame_into</code> / <code>finish_frame_measurements_into</code>), <code>CanvasWake</code>, shared <code>paint</code>/<code>stroke</code>/<code>routing</code>/<code>grid</code> primitives, <code>RasterSlot</code>, <code>ProjectedView</code>, <code>KeymapOverrides</code> and <code>export_svg</code></p>
             </div>
             <div class="layer-connector" aria-hidden="true"></div>
             <div class="layer-mid">
               <div class="layer layer-layout">
-                <h3><code>jellyflow-layout</code></h3>
-                <p>O(N) FlexTree, Radial, first-class <code>Timeline</code> swimlanes, Shoal 0.13.1 DAGs, container fitting and obstacle routing</p>
+                <div class="layer-title"><h3><code>jellyflow-layout</code></h3><span>Solvers</span></div>
+                <p>O(N) FlexTree, Radial, <code>Timeline</code> swimlanes, 2D <code>Matrix</code> &amp; 2×2 Quadrant (<code>MatrixGeometry</code>), Shoal 0.13.1 compound DAGs and <code>apply_stamped_layout_to_engine</code></p>
               </div>
               <div class="layer layer-layout">
-                <h3><code>jellyflow-mindmap</code></h3>
-                <p>Forest editing, <code>WrapSelection</code>, <code>LocalSlackFirst</code> reflow, ghost slots, themes, summaries and fold compaction</p>
+                <div class="layer-title"><h3><code>jellyflow-mindmap</code></h3><span>Forest Editing</span></div>
+                <p>Forest editing, <code>WrapSelection</code>, <code>LocalSlackFirst</code>, <code>apply_mindmap_plan_to_engine</code>, ghost slots, themes, summaries and fold compaction</p>
               </div>
             </div>
             <div class="layer-connector" aria-hidden="true"></div>
             <div class="layer-hosts">
-              <div class="layer"><h3><code>jellyflow-gpui</code></h3><p>Official Zed <code>gpui 0.3</code></p></div>
-              <div class="layer"><h3><code>jellyflow-gpui-kit</code></h3><p><code>gpui-kit 1.0</code></p></div>
-              <div class="layer"><h3><code>jellyflow-egui</code></h3><p><code>egui 0.38</code> on native and WASM</p></div>
+              <div class="layer">
+                <div class="layer-title"><h3><code>jellyflow-gpui</code></h3><span>Desktop</span></div>
+                <p>Official Zed <code>gpui 0.3</code></p>
+              </div>
+              <div class="layer">
+                <div class="layer-title"><h3><code>jellyflow-gpui-kit</code></h3><span>Desktop</span></div>
+                <p><code>gpui-kit 1.1</code> (<code>gpui-pre</code> / <code>gpui-fast</code>)</p>
+              </div>
+              <div class="layer">
+                <div class="layer-title"><h3><code>jellyflow-egui</code></h3><span>Desktop &amp; Web</span></div>
+                <p><code>egui 0.38</code> on native and WASM</p>
+              </div>
             </div>
           </div>
           <dl class="feature-grid">
             <div>
-              <dt>Tri-axis topology &amp; summaries</dt>
-              <dd>Ordered branches, spatial frames and reference cross-links stay independent. Wrap freeform cards with <code>WrapSelection</code> or group siblings with curly <code>BranchSummary</code> ranges.</dd>
+              <dt>Zero-alloc two-phase loop &amp; <code>CanvasWake</code></dt>
+              <dd>Reuse <code>MountPlan</code>, <code>FramePlan</code> and <code>StrokeWalkScratch</code> via <code>begin_frame_into</code> → <code>finish_frame_measurements_into</code>, schedule cleanly from orthogonal <code>CanvasWake</code>, and bound dense frames with <code>FrameBudgetPolicy</code>.</dd>
             </div>
             <div>
-              <dt>Two-phase zero-lag &amp; lazy routing</dt>
-              <dd>Flush resting <code>NodeLod::Full</code> measurements and ports before resolving only visible or active edges on demand, then publish exact <code>FrameHits</code> with optional <code>with_min_hit_size</code>.</dd>
+              <dt>Shared <code>paint</code>/<code>stroke</code> &amp; SWR <code>RasterSlot</code></dt>
+              <dd>Share <code>resolve_edge_ink</code>, cusp-safe <code>ScreenCubic</code>, exact crossing gaps, 2-phase <code>EdgeLabelPass</code>, <code>RibbonMeshBuilder</code>, markers and zoom-frozen <code>RasterSlot</code> / <code>CachedRasterSlot</code> across every backend.</dd>
             </div>
             <div>
-              <dt>World-space layers &amp; styling freedom</dt>
-              <dd>Paint organic <code>RoundedHull</code> clusters, stage chevrons, matrix hairlines and swimlane bands via <code>CanvasPaintLayer</code>, fan <code>EdgeRoute::Arc</code> with <code>with_label_knockout</code>, and share single-source <code>EdgeVisualRole</code>, <code>EdgeStrokeInterval</code> and <code>MarkerPose</code> math.</dd>
+              <dt>Tri-axis, container folding &amp; <code>ProjectedView</code></dt>
+              <dd>Keep ordered branches, foldable containers and reference cross-links independent; isolate read-only tree/outline panes from persisted freeform coordinates via <code>LayoutCoordinatePolicy::ProjectedView</code>.</dd>
             </div>
             <div>
-              <dt>Calm desktop interaction primitives</dt>
-              <dd>Attach notes to edges with <code>EdgeDropMode</code> + <code>AttachToEdge</code>, preview targets transiently via <code>PeekReveal</code> and truthful <code>RevealOutcome</code>, disambiguate clicks with <code>CanvasPart</code> + <code>HitDetail</code>, and keep inline edits steady via <code>LocalSlackFirst</code> and <code>compensate_world_shift</code>.</dd>
+              <dt>Tactile craft &amp; customizable keymaps</dt>
+              <dd>Pair <code>CornersWithEdgeHit</code> resize bands with progressive <code>ClickEmitOrDrag</code> connect handles, cull chrome against <code>occluders</code> and small cards, and bind portable chords via <code>KeymapOverrides</code>.</dd>
             </div>
             <div>
-              <dt>Three-tier semantic LOD &amp; emphasis</dt>
-              <dd>Zoom between Full, Compact and Overview while preserving canonical sizes. <code>EmphasisMode</code> highlights search hits, claims and lineage without mutating the document.</dd>
+              <dt>First-class solvers: FlexTree, Timeline, Matrix &amp; Shoal</dt>
+              <dd>Solve O(N) bilateral and radial trees, collision-free <code>Timeline</code> swimlanes, 2D <code>Matrix</code> / 2×2 quadrants (<code>MatrixGeometry</code>), and Shoal 0.13.1 compound DAGs with <code>apply_stamped_layout_to_engine</code>.</dd>
             </div>
             <div>
-              <dt>Spring physics &amp; zero idle ticks</dt>
-              <dd>Navigate with atomic Wheel/Pinch gesture ownership and <code>ViewportHistory</code>. The engine ticks strictly during active <code>f64</code> spring motion or drag auto-pan.</dd>
+              <dt>Lazy routing, <code>export_svg</code> &amp; zero idle ticks</dt>
+              <dd>Route only visible or active edges on demand, emit headless <code>export_svg</code> with shared marker geometry, and advance <code>f64</code> springs strictly during motion with <code>0</code> idle ticks at rest.</dd>
             </div>
           </dl>
         </div>
@@ -209,18 +254,23 @@
       <div class="shell">
         <div class="section-heading section-heading-split">
           <div>
-            <h2 id="benchmarks-title">5,000-node release benchmarks</h2>
-            <p>Native release baseline on a 9,850-edge graph — two-stage lazy edge routing cuts cold first-frame solves from <strong>9,850 → 119 routes (-98.8%, ~1.12 ms)</strong>. <a href="https://github.com/Latias94/jellyflow/blob/main/crates/jellyflow/benches/engine_bench.rs">Benchmark harness</a></p>
+            <h2 id="benchmarks-title">v0.18 release benchmarks</h2>
+            <p>Native release baseline on a 5,000-node / 9,850-edge graph — two-stage lazy edge routing cuts cold first-frame solves from <strong>9,850 → 119 routes (-98.8%, ~1.12 ms)</strong> with <strong>0 idle ticks</strong> when settled. <a href="https://github.com/Latias94/jellyflow/blob/main/crates/jellyflow/benches/engine_bench.rs">Benchmark harness</a> · <a href="https://github.com/Latias94/jellyflow/blob/main/crates/jellyflow/tests/zero_alloc_frame.rs">Zero-alloc gate</a></p>
           </div>
-          <a class="button button-accent" href="./demo/#stress">Try 5,000 Nodes Live <span aria-hidden="true">→</span></a>
+          <a class="button button-accent" href="./demo/#stress">Try 2K–5K Stress Live <span aria-hidden="true">→</span></a>
         </div>
         <dl class="metric-grid">
-          <div class="metric"><dt>Content typing sync</dt><dd>0.30 <small>µs</small></dd></div>
-          <div class="metric"><dt>Viewport cull</dt><dd>6.50 <small>µs</small></dd></div>
-          <div class="metric"><dt>Node pick</dt><dd>0.60 <small>µs</small></dd></div>
-          <div class="metric"><dt>Edge pick</dt><dd>1.40 <small>µs</small></dd></div>
-          <div class="metric"><dt>Drag frame</dt><dd>10.2 <small>µs</small></dd></div>
-          <div class="metric"><dt>Idle ticks</dt><dd>0</dd></div>
+          <div class="metric metric-highlight">
+            <dt>Steady-state frame · <a href="https://github.com/Latias94/jellyflow/blob/main/crates/jellyflow/tests/zero_alloc_frame.rs">27 workloads ↗</a></dt>
+            <dd>0 <small>allocs</small></dd>
+          </div>
+          <div class="metric"><dt>Content typing sync</dt><dd>0.10 <small>µs</small></dd></div>
+          <div class="metric"><dt>Viewport cull (5K nodes)</dt><dd>3.30 <small>µs</small></dd></div>
+          <div class="metric"><dt>Node pick (5K nodes)</dt><dd>0.20 <small>µs</small></dd></div>
+          <div class="metric"><dt>Edge pick (5K nodes)</dt><dd>0.80 <small>µs</small></dd></div>
+          <div class="metric"><dt>Drag frame w/ snap &amp; drop</dt><dd>7.80 <small>µs</small></dd></div>
+          <div class="metric"><dt>Folded reveal (1,001 nodes)</dt><dd>1.7 <small>µs</small></dd></div>
+          <div class="metric"><dt>Cached minimap pan/zoom</dt><dd>0.12 <small>µs</small></dd></div>
         </dl>
       </div>
     </section>
@@ -229,27 +279,29 @@
       <div class="shell quickstart-grid">
         <div class="section-heading">
           <h2 id="quickstart-title">Quickstart</h2>
-          <p>Start headlessly with mindmaps, trees, or swimlane timelines, or plug into GPUI and egui in minutes.</p>
+          <p>Start headlessly with mindmaps, zero-allocation custom loops, projected views or layout solvers, or mount into GPUI and egui in minutes.</p>
           <a class="text-link" href="https://github.com/Latias94/jellyflow/blob/main/docs/best-practices.md">Integration guide <span aria-hidden="true">↗</span></a>
         </div>
         <div class="code-shell">
           <div class="code-toolbar">
             <div class="code-tabs" role="tablist" aria-label="Quickstart examples">
               <button type="button" role="tab" id="code-tab-mindmap" aria-controls="code-mindmap" aria-selected="true">Mindmap Engine</button>
-              <button type="button" role="tab" id="code-tab-timeline" aria-controls="code-timeline" aria-selected="false" tabindex="-1">Timeline Layout</button>
-              <button type="button" role="tab" id="code-tab-layout" aria-controls="code-layout" aria-selected="false" tabindex="-1">Tree Layout</button>
+              <button type="button" role="tab" id="code-tab-zero-alloc" aria-controls="code-zero-alloc" aria-selected="false" tabindex="-1">Zero-Alloc Loop</button>
+              <button type="button" role="tab" id="code-tab-projected" aria-controls="code-projected" aria-selected="false" tabindex="-1">Projected Tree</button>
+              <button type="button" role="tab" id="code-tab-timeline" aria-controls="code-timeline" aria-selected="false" tabindex="-1">Timeline &amp; Matrix</button>
               <button type="button" role="tab" id="code-tab-gpui" aria-controls="code-gpui" aria-selected="false" tabindex="-1">GPUI Adapter</button>
               <button type="button" role="tab" id="code-tab-egui" aria-controls="code-egui" aria-selected="false" tabindex="-1">egui &amp; WASM</button>
             </div>
             <button class="copy-button" id="copy-code" type="button" aria-label="Copy Rust code">Copy</button>
           </div>
           <p id="copy-status" class="sr-only" role="status"></p>
+
           <div id="code-mindmap" role="tabpanel" aria-labelledby="code-tab-mindmap">
-            <p class="code-note">Add <code>jellyflow</code>, <code>jellyflow-layout</code> and <code>jellyflow-mindmap</code>. Insert a child with zero-drift <code>LocalSlackFirst</code> reflow, derive connectors from the theme and undo atomically.</p>
+            <p class="code-note">Add <code>jellyflow</code>, <code>jellyflow-layout</code> and <code>jellyflow-mindmap</code>. Insert a child with zero-drift <code>ReflowPolicy::LocalSlackFirst</code>, derive connectors from <code>MindmapTheme</code> and undo atomically.</p>
             <pre tabindex="0"><code><span class="syntax-key">use</span> jellyflow::{CanvasEngine, CanvasPoint, CanvasProfile, Graph, GraphStore, Node, NodeId};
 <span class="syntax-key">use</span> jellyflow_layout::{LayoutGeometry, LayoutScratch};
 <span class="syntax-key">use</span> jellyflow_mindmap::{
-    MindmapCommand, MindmapPolicy, MindmapTheme, PendingNodeSpec, ReflowAnchorPolicy,
+    MindmapCommand, MindmapPolicy, MindmapTheme, PendingNodeSpec, ReflowPolicy,
     apply_mindmap_command,
 };
 
@@ -257,8 +309,7 @@
     <span class="syntax-key">let</span> <span class="syntax-key">mut</span> graph = Graph::&lt;&amp;str&gt;::new();
     <span class="syntax-key">let</span> root = graph.add_node(Node::new(<span class="syntax-str">"topic"</span>, CanvasPoint::default(), <span class="syntax-str">"Research"</span>));
     <span class="syntax-key">let</span> <span class="syntax-key">mut</span> store = GraphStore::new(graph);
-    <span class="syntax-key">let</span> policy = MindmapPolicy::default()
-        .with_reflow_anchor(ReflowAnchorPolicy::LocalSlackFirst);
+    <span class="syntax-key">let</span> policy = MindmapPolicy::default().with_reflow(ReflowPolicy::LocalSlackFirst);
     <span class="syntax-key">let</span> command = MindmapCommand::InsertChild {
         parent: root,
         new_node: PendingNodeSpec::new(NodeId::new(), policy.default_card_size),
@@ -280,12 +331,107 @@
     Ok(())
 }</code></pre>
           </div>
-          <div id="code-timeline" role="tabpanel" aria-labelledby="code-tab-timeline" hidden>
-            <p class="code-note">Solve collision-free swimlane timelines with zero optional features using <code>LayoutRequest::timeline</code> and borrow lane backdrop bands via <code>result.timeline_bands()</code>.</p>
-            <pre tabindex="0"><code><span class="syntax-key">use</span> jellyflow::{CanvasPoint, CanvasView, Graph, GraphStore, Node};
+
+          <div id="code-zero-alloc" role="tabpanel" aria-labelledby="code-tab-zero-alloc" hidden>
+            <p class="code-note">Drive custom renderers with zero steady-state allocations using reused <code>MountPlan</code> / <code>FramePlan</code> / <code>StrokeWalkScratch</code> buffers, orthogonal <code>wake_demand()</code> and shared <code>resolve_edge_ink</code>.</p>
+            <pre tabindex="0"><code><span class="syntax-key">use</span> jellyflow::{
+    CanvasEffects, CanvasEngine, CanvasSize, CanvasWake, EdgeInkInput, EdgeInkPalette,
+    EdgeMarkerKind, EdgeStyle, FinishFrameStatus, FramePlan, GraphSource, MountPlan,
+    NodeMeasurement, PortMeasurement, StrokeWalkScratch, ViewSize, resolve_edge_ink,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+<span class="syntax-key">struct</span> Rgba(f32, f32, f32, f32);
+
+#[derive(Default)]
+<span class="syntax-key">struct</span> HostLoop {
+    mount: MountPlan,
+    frame: FramePlan,
+    stroke: StrokeWalkScratch,
+    measured: Vec&lt;NodeMeasurement&gt;,
+}
+
+<span class="syntax-key">impl</span> HostLoop {
+    <span class="syntax-key">fn</span> <span class="syntax-fn">step</span>&lt;S: GraphSource + ?Sized&gt;(
+        &amp;<span class="syntax-key">mut</span> self,
+        engine: &amp;<span class="syntax-key">mut</span> CanvasEngine,
+        source: &amp;S,
+        viewport: ViewSize,
+        dt: f32,
+    ) -&gt; (CanvasEffects, CanvasWake, FinishFrameStatus) {
+        <span class="syntax-key">let</span> <span class="syntax-key">mut</span> fx = engine.take_pending_effects();
+        <span class="syntax-key">if</span> engine.wake_demand().motion.needs_visual_frame() &amp;&amp; dt &gt; 0.0 {
+            fx.merge(engine.tick(source, dt));
+        }
+        engine.begin_frame_into(source, viewport, &amp;<span class="syntax-key">mut</span> self.mount);
+        self.measured.clear();
+        <span class="syntax-key">for</span> n <span class="syntax-key">in</span> self.mount.foreground_nodes.iter().chain(&amp;self.mount.backdrop_nodes) {
+            self.measured.push(NodeMeasurement::new(
+                n.id, CanvasSize::new(160.0, 68.0), PortMeasurement::Unreported,
+            ));
+        }
+        <span class="syntax-key">let</span> status = engine.finish_frame_measurements_into(
+            source, &amp;<span class="syntax-key">mut</span> self.mount, &amp;self.measured, &amp;<span class="syntax-key">mut</span> self.frame,
+        );
+        <span class="syntax-key">let</span> <span class="syntax-key">mut</span> hits = engine.take_frame_hits_scratch();
+        <span class="syntax-key">let</span> _ = engine.publish_frame_hits_reusing(&amp;<span class="syntax-key">mut</span> self.frame, &amp;<span class="syntax-key">mut</span> hits);
+
+        <span class="syntax-key">let</span> palette = EdgeInkPalette::new(Rgba(0.1, 0.1, 0.1, 1.0), Rgba(0.6, 0.6, 0.6, 1.0));
+        <span class="syntax-key">let</span> style = EdgeStyle::new().with_markers(EdgeMarkerKind::None, EdgeMarkerKind::ArrowClosed);
+        <span class="syntax-key">for</span> edge <span class="syntax-key">in</span> self.frame.edge_plan.resting_edges.iter().chain(&amp;self.frame.edge_plan.elevated_edges) {
+            <span class="syntax-key">let</span> input = EdgeInkInput::from_edge_item(
+                edge, &amp;self.frame.presentation, style, self.frame.viewport.zoom, 2.0,
+            );
+            <span class="syntax-key">if</span> <span class="syntax-key">let</span> Some(ink) = resolve_edge_ink(
+                input, &amp;palette, |c, a| Rgba(c.0, c.1, c.2, c.3 * a), |c| c.3 &gt; 0.0,
+            ) {
+                <span class="syntax-key">let</span> _ = self.frame.prepare_edge_stroke_into(
+                    edge, engine.view(), &amp;[], ink.stroke_prepare_options(), &amp;<span class="syntax-key">mut</span> self.stroke,
+                );
+            }
+        }
+        (fx, engine.wake_demand(), status)
+    }
+}</code></pre>
+          </div>
+
+          <div id="code-projected" role="tabpanel" aria-labelledby="code-tab-projected" hidden>
+            <p class="code-note">Project a bilateral tree into one pane using <code>CanvasProfile::projected_mindmap()</code>, <code>layout_stamped</code> and <code>try_apply_view_patch</code> without mutating persisted freeform coordinates.</p>
+            <pre tabindex="0"><code><span class="syntax-key">use</span> jellyflow::{CanvasEngine, CanvasPoint, CanvasProfile, Graph, GraphStore, Node};
 <span class="syntax-key">use</span> jellyflow_layout::{
-    LayoutApplyOptions, LayoutGeometry, LayoutRequest, LayoutScope, TimelineAxis,
-    TimelineItemSpec, TimelineOptions, TimelinePosition, TimelineScale, layout,
+    LayoutGeometry, LayoutRequest, LayoutScope, PatchMode, TreeMode, ViewLayoutScope,
+    layout_stamped,
+};
+
+<span class="syntax-key">fn</span> <span class="syntax-fn">main</span>() -&gt; Result&lt;(), Box&lt;<span class="syntax-key">dyn</span> std::error::Error&gt;&gt; {
+    <span class="syntax-key">let</span> <span class="syntax-key">mut</span> graph = Graph::&lt;&amp;str&gt;::new();
+    <span class="syntax-key">let</span> topic = |title| Node::new(<span class="syntax-str">"topic"</span>, CanvasPoint::default(), title);
+    <span class="syntax-key">let</span> root = graph.add_node(topic(<span class="syntax-str">"Research"</span>));
+    graph.add_node(topic(<span class="syntax-str">"Evidence"</span>).with_branch_parent(root, 10));
+    graph.add_node(topic(<span class="syntax-str">"Questions"</span>).with_branch_parent(root, 20));
+
+    <span class="syntax-key">let</span> store = GraphStore::new(graph);
+    <span class="syntax-key">let</span> <span class="syntax-key">mut</span> engine = CanvasEngine::new(CanvasProfile::projected_mindmap());
+    engine.sync(&amp;store);
+
+    <span class="syntax-key">let</span> request = LayoutRequest::tree(TreeMode::Bilateral)
+        .with_scope(LayoutScope::Branches(vec![root]))
+        .with_geometry(LayoutGeometry::from_view(&amp;store, engine.view()));
+    <span class="syntax-key">let</span> stamped = layout_stamped(&amp;store, &amp;request, Some(&amp;engine))?;
+    stamped.try_apply_view_patch(
+        &amp;<span class="syntax-key">mut</span> engine, &amp;store, ViewLayoutScope { root }, PatchMode::ReplaceScope, true,
+    )?;
+    Ok(())
+}</code></pre>
+          </div>
+
+          <div id="code-timeline" role="tabpanel" aria-labelledby="code-tab-timeline" hidden>
+            <p class="code-note">Solve collision-free swimlanes via <code>LayoutRequest::timeline</code> + <code>apply_stamped_layout_to_engine</code>, or lay out 2D matrices with <code>MatrixOptions</code> and fallible <code>try_into_changes</code>.</p>
+            <pre tabindex="0"><code><span class="syntax-key">use</span> jellyflow::{CanvasEngine, CanvasPoint, CanvasProfile, Graph, GraphStore, Node};
+<span class="syntax-key">use</span> jellyflow_layout::{
+    LayoutApplyOptions, LayoutGeometry, LayoutRequest, LayoutScope, MatrixOptions, TimelineAxis,
+    TimelineItemSpec, TimelineOptions, TimelinePosition, TimelineScale,
+    apply_stamped_layout_to_engine, layout, layout_stamped,
 };
 
 <span class="syntax-key">fn</span> <span class="syntax-fn">main</span>() -&gt; Result&lt;(), Box&lt;<span class="syntax-key">dyn</span> std::error::Error&gt;&gt; {
@@ -295,8 +441,8 @@
     <span class="syntax-key">let</span> c = graph.add_node(Node::new(<span class="syntax-str">"paper"</span>, CanvasPoint::default(), <span class="syntax-str">"BERT (2018)"</span>));
 
     <span class="syntax-key">let</span> <span class="syntax-key">mut</span> store = GraphStore::new(graph);
-    <span class="syntax-key">let</span> <span class="syntax-key">mut</span> view = CanvasView::new();
-    view.sync_graph(&amp;store);
+    <span class="syntax-key">let</span> <span class="syntax-key">mut</span> engine = CanvasEngine::new(CanvasProfile::workflow());
+    engine.sync(&amp;store);
 
     <span class="syntax-key">let</span> <span class="syntax-key">mut</span> timeline = TimelineOptions::default();
     timeline.axis = TimelineAxis::Horizontal;
@@ -308,67 +454,63 @@
         TimelineItemSpec::new(c, 2, TimelinePosition::Point(2018.0)),
     ];
 
-    <span class="syntax-key">let</span> request = LayoutRequest::timeline(timeline)
+    <span class="syntax-key">let</span> req = LayoutRequest::timeline(timeline)
         .with_scope(LayoutScope::Nodes(vec![a, b, c]))
-        .with_geometry(LayoutGeometry::from_view(&amp;store, &amp;view));
-    <span class="syntax-key">let</span> result = layout(&amp;store, &amp;request)?;
-    <span class="syntax-key">let</span> _bands = result.timeline_bands();
-    store.apply_changes(&amp;result.into_changes(&amp;store, &amp;LayoutApplyOptions::moves_only()))?;
-    Ok(())
-}</code></pre>
-          </div>
-          <div id="code-layout" role="tabpanel" aria-labelledby="code-tab-layout" hidden>
-            <p class="code-note">Use <code>jellyflow</code> and <code>jellyflow-layout</code> to arrange a bilateral tree from view geometry.</p>
-            <pre tabindex="0"><code><span class="syntax-key">use</span> jellyflow::{CanvasPoint, CanvasView, Graph, GraphStore, Node};
-<span class="syntax-key">use</span> jellyflow_layout::{
-    LayoutApplyOptions, LayoutGeometry, LayoutRequest, LayoutScope, TreeMode, layout,
-};
+        .with_geometry(LayoutGeometry::from_view(&amp;store, engine.view()));
+    <span class="syntax-key">let</span> stamped = layout_stamped(&amp;store, &amp;req, Some(&amp;engine))?;
+    <span class="syntax-key">let</span> _bands = stamped.result.timeline_bands().unwrap_or_default();
+    apply_stamped_layout_to_engine(&amp;<span class="syntax-key">mut</span> engine, &amp;<span class="syntax-key">mut</span> store, stamped, true)?;
 
-<span class="syntax-key">fn</span> <span class="syntax-fn">main</span>() -&gt; Result&lt;(), Box&lt;<span class="syntax-key">dyn</span> std::error::Error&gt;&gt; {
-    <span class="syntax-key">let</span> <span class="syntax-key">mut</span> graph = Graph::&lt;&amp;str&gt;::new();
-    <span class="syntax-key">let</span> topic = |title| Node::new(<span class="syntax-str">"topic"</span>, CanvasPoint::default(), title);
-    <span class="syntax-key">let</span> root = graph.add_node(topic(<span class="syntax-str">"Research"</span>));
-    graph.add_node(topic(<span class="syntax-str">"Evidence"</span>).with_branch_parent(root, 10));
-    graph.add_node(topic(<span class="syntax-str">"Questions"</span>).with_branch_parent(root, 20));
-
-    <span class="syntax-key">let</span> <span class="syntax-key">mut</span> store = GraphStore::new(graph);
-    <span class="syntax-key">let</span> <span class="syntax-key">mut</span> view = CanvasView::new();
-    view.sync_graph(&amp;store);
-    <span class="syntax-key">let</span> request = LayoutRequest::tree(TreeMode::Bilateral)
-        .with_scope(LayoutScope::Branches(vec![root]))
-        .with_geometry(LayoutGeometry::from_view(&amp;store, &amp;view));
-    <span class="syntax-key">let</span> result = layout(&amp;store, &amp;request)?;
-    <span class="syntax-key">let</span> changes = result.into_changes(&amp;store, &amp;LayoutApplyOptions::moves_only());
+    <span class="syntax-comment">// Or solve a 2D comparison matrix / 2x2 quadrant with MatrixGeometry:</span>
+    <span class="syntax-key">let</span> matrix = MatrixOptions::comparison(2, 2).with_item(a, 0, 0).with_item(b, 0, 1).with_item(c, 1, 1);
+    <span class="syntax-key">let</span> result = layout(&amp;store, &amp;LayoutRequest::matrix(matrix))?;
+    <span class="syntax-key">let</span> _grid = result.matrix_geometry();
+    <span class="syntax-key">let</span> changes = result.try_into_changes(&amp;store, &amp;LayoutApplyOptions::moves_only())?;
     store.apply_changes(&amp;changes)?;
     Ok(())
 }</code></pre>
           </div>
+
           <div id="code-gpui" role="tabpanel" aria-labelledby="code-tab-gpui" hidden>
-            <p class="code-note">Return this canvas from a window builder using <code>jellyflow</code>, <code>jellyflow-gpui</code> and official Zed <code>gpui 0.3</code>. See <a href="https://github.com/Latias94/jellyflow/tree/main/examples/gpui-minimal">gpui-minimal</a>.</p>
+            <p class="code-note">Return this canvas from a window builder using <code>jellyflow</code>, <code>jellyflow-gpui</code> and official Zed <code>gpui 0.3</code> (or <code>jellyflow-gpui-kit</code> on <code>gpui-kit 1.1</code>). See <a href="https://github.com/Latias94/jellyflow/tree/main/examples/gpui-minimal">gpui-minimal</a>.</p>
             <pre tabindex="0"><code><span class="syntax-key">use</span> gpui::{App, AppContext <span class="syntax-key">as</span> _, Entity, ParentElement <span class="syntax-key">as</span> _, Styled <span class="syntax-key">as</span> _, div, px};
-<span class="syntax-key">use</span> jellyflow::{Graph, GraphStore};
-<span class="syntax-key">use</span> jellyflow_gpui::{FlowCanvas, node_renderer};
+<span class="syntax-key">use</span> jellyflow::{
+    CanvasKeyAction, Graph, GraphStore, KeyBinding, KeyChord, KeymapOverrides, LogicalKey,
+};
+<span class="syntax-key">use</span> jellyflow_gpui::{CanvasAppearance, FlowCanvas, node_renderer_mut};
 
 <span class="syntax-key">pub</span> <span class="syntax-key">fn</span> <span class="syntax-fn">mount</span>(graph: Graph&lt;String&gt;, cx: &amp;<span class="syntax-key">mut</span> App) -&gt; Entity&lt;FlowCanvas&lt;GraphStore&lt;String&gt;&gt;&gt; {
     <span class="syntax-key">let</span> store = cx.new(|_| GraphStore::new(graph));
-    <span class="syntax-key">let</span> renderer = node_renderer(|store: &amp;Entity&lt;GraphStore&lt;String&gt;&gt;, node, _, cx| {
+    <span class="syntax-key">let</span> renderer = node_renderer_mut(|store: &amp;Entity&lt;GraphStore&lt;String&gt;&gt;, node, _, cx| {
         <span class="syntax-key">let</span> title = store.read(cx).graph().nodes[&amp;node.id()].data.clone();
+        node.set_accessible_label(title.as_str());
         div().p(px(12.0)).child(title)
     });
+    <span class="syntax-key">let</span> keymap = KeymapOverrides::new().with_bind(
+        KeyChord::secondary(LogicalKey::Char(<span class="syntax-str">'k'</span>)),
+        KeyBinding::Action(CanvasKeyAction::ToggleCollapse),
+    );
     cx.new(|cx| {
-        FlowCanvas::new(<span class="syntax-str">"study"</span>, store, renderer, cx).with_mindmap_preset()
+        FlowCanvas::new(<span class="syntax-str">"study"</span>, store, renderer, cx)
+            .with_mindmap_preset()
+            .with_appearance(CanvasAppearance::default().with_comfortable_hit_targets())
+            .with_keymap_overrides(keymap)
     })
 }</code></pre>
           </div>
+
           <div id="code-egui" role="tabpanel" aria-labelledby="code-tab-egui" hidden>
-            <p class="code-note">Use <code>jellyflow</code>, <code>jellyflow-egui</code> and <code>egui 0.38</code>. Keep the canvas in app state and call <code>draw</code> each frame.</p>
+            <p class="code-note">Use <code>jellyflow</code>, <code>jellyflow-egui</code> and <code>egui 0.38</code>. Configure comfortable hit targets once and close each frame with <code>sync_host_mutations</code>.</p>
             <pre tabindex="0"><code><span class="syntax-key">use</span> jellyflow::{CanvasProfile, GraphStore, TextDragPolicy};
-<span class="syntax-key">use</span> jellyflow_egui::{FlowCanvasCallbacks, FlowCanvasState, NodeRenderContext};
+<span class="syntax-key">use</span> jellyflow_egui::{
+    CanvasAppearance, FlowCanvasCallbacks, FlowCanvasState, NodeRenderContext,
+};
 
 <span class="syntax-key">pub</span> <span class="syntax-key">fn</span> <span class="syntax-fn">new_canvas</span>() -&gt; FlowCanvasState {
     <span class="syntax-key">let</span> <span class="syntax-key">mut</span> profile = CanvasProfile::mindmap();
     profile.text = TextDragPolicy::SelectWhenSelected;
     FlowCanvasState::new(profile)
+        .with_appearance(CanvasAppearance::default().with_comfortable_hit_targets())
 }
 
 <span class="syntax-key">pub</span> <span class="syntax-key">fn</span> <span class="syntax-fn">draw</span>(ui: &amp;<span class="syntax-key">mut</span> egui::Ui, canvas: &amp;<span class="syntax-key">mut</span> FlowCanvasState, store: &amp;<span class="syntax-key">mut</span> GraphStore&lt;String&gt;) {
@@ -379,6 +521,7 @@
     };
     <span class="syntax-key">let</span> <span class="syntax-key">mut</span> callbacks = FlowCanvasCallbacks::new(&amp;<span class="syntax-key">mut</span> card);
     canvas.show(ui, store, &amp;<span class="syntax-key">mut</span> callbacks);
+    canvas.sync_host_mutations(ui.ctx(), &amp;*store, <span class="syntax-str">"Sync host canvas mutations"</span>);
 }</code></pre>
             <p class="code-note">Build the web studio from the repository root, then serve <code>site/</code> over HTTP.</p>
             <pre tabindex="0"><code>wasm-pack build examples/egui-studio --release --target web --out-dir ../../site/demo/pkg --out-name egui_studio</code></pre>

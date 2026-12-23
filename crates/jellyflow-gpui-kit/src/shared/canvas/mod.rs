@@ -840,6 +840,28 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         })
     }
 
+    /// Runs `update` with mutable access to both the core `CanvasEngine` and the shared
+    /// `GraphCommandTarget`, publishing any committed receipts, selection/focus events,
+    /// minimap reconciliation, and animation ticks automatically.
+    pub fn with_engine_and_source_mut<R>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut jellyflow::CanvasEngine, &mut S) -> (R, jellyflow::CanvasEffects),
+    ) -> R {
+        self.mutate_engine(Some(window), cx, |canvas, engine, cx| {
+            let (result, mut effects) = canvas.source.update(cx, |source, _| {
+                engine.sync(source);
+                update(engine, source)
+            });
+            effects.merge(engine.take_pending_effects());
+            let applied = effects.committed_receipts().next().is_some();
+            effects.clear_text_selection |= applied;
+            canvas.notify_commit(&effects, ChangeOrigin::Programmatic, cx);
+            (result, Some(effects))
+        })
+    }
+
     pub fn set_motion_profile(&mut self, motion: jellyflow::MotionProfile, cx: &mut Context<Self>) {
         self.update_effects(None, cx, |engine, _| {
             engine.set_motion_profile_with_effects(motion)

@@ -308,6 +308,8 @@ impl StudyScene {
         styles::apply_palette(&mut appearance, &theme.palette);
 
         let mut profile = CanvasProfile::mindmap();
+        profile.connection.node_body_connect_modifier =
+            jellyflow::NodeBodyConnectModifier::AltShift;
         profile.text = TextDragPolicy::SelectWhenSelected;
         profile.scene.structural_connectors = theme.structural_connector_mode();
         profile.drop.orientation = theme.layout().branch_layout_mode();

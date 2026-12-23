@@ -833,7 +833,10 @@ fn outside_connect_handles_and_overlays_bridge_hover_without_picking_the_gap() {
             .with_fixed_size(CanvasSize::new(160.0, 100.0)),
     );
     let mut store = GraphStore::new(graph);
-    let mut engine = CanvasEngine::default();
+    let mut profile = jellyflow::CanvasProfile::default();
+    profile.connection.node_connect_handle_visibility =
+        jellyflow::NodeConnectHandleVisibility::HoveredOrSelected;
+    let mut engine = CanvasEngine::new(profile);
     engine.dispatch(
         &mut store,
         CanvasInput::PointerMove(pointer(ViewPoint::new(330.0, 230.0), 1.0)),
@@ -912,7 +915,10 @@ fn hover_keeps_card_chrome_across_gaps_inside_a_frame() {
             .with_container(backdrop),
     );
     let mut store = GraphStore::new(graph);
-    let mut engine = CanvasEngine::default();
+    let mut profile = jellyflow::CanvasProfile::default();
+    profile.connection.node_connect_handle_visibility =
+        jellyflow::NodeConnectHandleVisibility::HoveredOrSelected;
+    let mut engine = CanvasEngine::new(profile);
     let center = ViewPoint::new(330.0, 250.0);
     let mut time = 1.0;
     for (side, gap) in [
@@ -989,7 +995,10 @@ fn outside_handle_click_cancels_and_drag_uses_a_node_side_and_the_validator() {
             Ok(())
         }
     });
-    let mut engine = CanvasEngine::default();
+    let mut profile = jellyflow::CanvasProfile::default();
+    profile.connection.node_connect_handle_visibility =
+        jellyflow::NodeConnectHandleVisibility::HoveredOrSelected;
+    let mut engine = CanvasEngine::new(profile);
     engine.select_node(&store, Some(from));
     let mount = engine.begin_frame(&store, VIEWPORT);
     let frame = engine.finish_frame(&store, mount, []);

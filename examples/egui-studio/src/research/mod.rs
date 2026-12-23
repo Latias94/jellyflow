@@ -933,7 +933,7 @@ mod tests {
             let graph = d.store.graph();
             graph.validate().unwrap();
             assert!(graph.nodes.len() >= 10);
-            assert!(d.fit.is_none() && !d.canvas.engine.needs_tick());
+            assert!(d.fit.is_none() && !d.canvas.engine.wake_demand().needs_tick());
             assert!(d.canvas.engine.hit_plan().is_some());
             for n in graph.nodes.values() {
                 if let Some(parent) = n.container {

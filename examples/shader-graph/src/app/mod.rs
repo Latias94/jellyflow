@@ -8,13 +8,12 @@ use editing::RenameExit;
 use gpui_kit::base::input::InputState;
 use gpui_kit::{Context, Entity, FocusHandle, Focusable as _, Hsla, Window};
 use jellyflow::{
-    CanvasEvent, CanvasPoint, ContextMenuRequest, DocumentStamp, DropIntent, EdgeId, NodeId,
-    ViewPoint,
+    CanvasEvent, CanvasPoint, ContextMenuRequest, DocumentStamp, DropIntent, EdgeId, EditReconcile,
+    EditSession, NodeId, ViewPoint,
 };
 use jellyflow_gpui_kit::{FlowCanvas, FlowCanvasEvent};
-use jellyflow_layout::GroupPadding;
+use jellyflow_layout::{GroupPadding, LayoutScratch};
 use quick_add::QuickAddMenu;
-use rustc_hash::FxHashMap;
 use wires::WireStylePreset;
 
 mod commands;
@@ -81,8 +80,8 @@ pub struct ShaderGraphWorkspace {
     animate_flow: AnimateFlowCell,
     wire_preset: WireStylePreset,
     initial_preview: Option<NodeId>,
-    rename_target: Option<NodeId>,
-    rename_drafts: FxHashMap<NodeId, String>,
+    rename: Option<EditSession<String>>,
+    layout_scratch: LayoutScratch,
     initial_document: DocumentStamp,
     initial_history_epoch: u64,
     last_param_step: Option<std::time::Instant>,
@@ -144,15 +143,18 @@ impl ShaderGraphWorkspace {
             {
                 self.initial_preview = None;
             }
-            if replaced
-                || self
-                    .rename_target
-                    .is_some_and(|id| !graph.nodes.contains_key(&id))
-            {
-                self.rename_target = None;
+            if let Some(session) = &mut self.rename {
+                let live = graph
+                    .nodes
+                    .get(&session.target())
+                    .map(|node| &node.data.title);
+                if matches!(
+                    session.reconcile(version.key, live),
+                    EditReconcile::Missing | EditReconcile::WrongDocument
+                ) {
+                    self.rename = None;
+                }
             }
-            self.rename_drafts
-                .retain(|id, _| !replaced && graph.nodes.contains_key(id));
             self.canvas.update(cx, |canvas, cx| canvas.sync_now(cx));
         }
         if delta.topology_or_geometry_changed() {
@@ -226,7 +228,7 @@ impl ShaderGraphWorkspace {
                 CanvasEvent::SelectionChanged { selection, .. } => {
                     self.dismiss_quick_add(window, cx);
                     if self
-                        .rename_target
+                        .active_rename_target()
                         .is_some_and(|id| !selection.nodes.contains(&id))
                     {
                         self.finish_rename(RenameExit::Suspend, window, cx);

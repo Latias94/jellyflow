@@ -189,6 +189,8 @@ fn v018_keymap_and_tactile_handles_recipe() {
     let mut profile = CanvasProfile::spatial_hypertext();
     profile.scene.resize_handle_style = ResizeHandleStyle::CornersWithEdgeHit;
     profile.connection.node_handle_trigger = ConnectTriggerMode::ClickEmitOrDrag;
+    profile.connection.node_connect_handle_visibility =
+        jellyflow::NodeConnectHandleVisibility::HoveredOrSelected;
     profile.connection.small_card_retreat_extent_px = 0.0;
 
     let mut engine = CanvasEngine::new(profile);

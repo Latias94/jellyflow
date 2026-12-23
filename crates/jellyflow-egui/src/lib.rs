@@ -19,9 +19,10 @@ pub use jellyflow::{
     EdgeStyleTarget, EdgeVisualRole, EmphasisMode, ExternalDragPayload, FrameBudgetPolicy,
     GesturePhase, GridStyle, HitDetail, HostPartId, InputPreset, KeyBinding, KeyBindingOverride,
     KeyChord, KeySample, KeymapMode, KeymapOverrides, LayoutCoordinatePolicy, LogicalKey,
-    MiniMapPlacement, ModifiersState, OffscreenIndicatorClickPolicy, OverlayOwner,
-    PopoverPlacement, RasterRequest, RasterSlot, ResizeHandleStyle, RevealOptions, RevealOutcome,
-    RevealPlan, RevealRestore, RevealTarget, RevealZoomPolicy, StrokeCap, SwrLookup,
+    MiniMapPlacement, ModifiersState, NodeBodyConnectModifier, NodeConnectAnchorMode,
+    NodeConnectHandleRolePolicy, NodeConnectHandleVisibility, OffscreenIndicatorClickPolicy,
+    OverlayOwner, PopoverPlacement, RasterRequest, RasterSlot, ResizeHandleStyle, RevealOptions,
+    RevealOutcome, RevealPlan, RevealRestore, RevealTarget, RevealZoomPolicy, StrokeCap, SwrLookup,
     SwrRasterCache, SwrRequest, ToolMode, ViewEdgeId, ViewportSettled, WheelSource,
 };
 pub use node::{

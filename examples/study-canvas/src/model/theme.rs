@@ -1,7 +1,7 @@
 use std::sync::LazyLock;
 
 use gpui_kit::{Hsla, rgba};
-use jellyflow::NodeId;
+use jellyflow::{BranchLayoutMode, NodeId};
 use jellyflow_gpui_kit::{CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, GridStyle};
 use jellyflow_mindmap::{MindmapTheme, ResolvedNodeTheme, ThemeColor, ThemeGridKind};
 
@@ -64,8 +64,7 @@ impl StudyPreset {
     pub fn appearance(&self) -> CanvasAppearance {
         let palette = &self.theme.palette;
         let surface = palette.surface;
-        let mut appearance =
-            CanvasAppearance::default().with_min_hit_size(jellyflow::ViewSize::new(28., 28.));
+        let mut appearance = CanvasAppearance::default().with_comfortable_hit_targets();
         appearance.theme = if surface.dark {
             CanvasTheme::dark()
         } else {
@@ -89,9 +88,14 @@ pub fn color(value: ThemeColor) -> Hsla {
     rgba(u32::from_be_bytes([value.r, value.g, value.b, value.a])).into()
 }
 
-pub fn node_style(store: &StudyStore, theme: &MindmapTheme, id: NodeId) -> ResolvedNodeTheme {
+pub fn node_style(
+    store: &StudyStore,
+    theme: &MindmapTheme,
+    id: NodeId,
+    layout: Option<BranchLayoutMode>,
+) -> ResolvedNodeTheme {
     theme
-        .resolve_node_style_for_node(store, &mut store.palette.borrow_mut(), id)
+        .resolve_node_style_in_layout(store, &mut store.palette.borrow_mut(), id, layout)
         .0
 }
 

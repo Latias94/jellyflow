@@ -883,7 +883,8 @@ fn presets_drive_layout_surface_and_document_ordered_styles() {
             (3, 1, Some(1)),
             (6, 2, Some(1)),
         ] {
-            let style = model::node_style(&store, active, id(node));
+            let style =
+                model::node_style(&store, active, id(node), Some(layout.mode.orientation()));
             assert_eq!(style, theme.resolve_node_style(depth, index));
             if matches!(style.shape, NodeShape::Underline | NodeShape::Borderless) {
                 assert_eq!(
@@ -938,7 +939,10 @@ fn presets_drive_layout_surface_and_document_ordered_styles() {
         assert_eq!(style.color, Some(model::color(expected.stroke_color)));
         assert_eq!(style.width, Some(expected.stroke_width_px));
         assert_eq!(style.end_width, None);
-        assert_eq!(model::node_style(&store, active, id(7)), expected.node);
+        assert_eq!(
+            model::node_style(&store, active, id(7), Some(layout.mode.orientation())),
+            expected.node
+        );
         let (_, underline) =
             active.resolve_node_style_for_node(&store, &mut BranchPaletteCache::default(), id(7));
         assert_eq!(
@@ -1067,7 +1071,7 @@ fn subtree_connector_override_inherits_and_undo_restores_each_step() {
                 rect.bottom()
             )))
         );
-        let style = model::node_style(&store, theme, node);
+        let style = model::node_style(&store, theme, node, Some(layout.mode.orientation()));
         assert_eq!(style.shape, NodeShape::Underline);
         assert_eq!(style.fill.a, 0);
     }

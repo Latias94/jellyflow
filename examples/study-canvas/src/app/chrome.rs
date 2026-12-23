@@ -31,6 +31,7 @@ const TOPIC_WIDTH: f32 = 192.0;
 pub(super) enum StudyAction {
     CopyText,
     AddChild,
+    Connect,
     AddSummary,
     WrapSelection,
     ChangeConnector,
@@ -93,6 +94,20 @@ impl StudyCanvasWorkspace {
                     self.add_branch(parent, None, window, cx);
                 }
             }
+            StudyAction::Connect => {
+                if let Some(node) = node {
+                    self.finish_title_edit(EditExitMode::Suspend, window, cx);
+                    self.cancel_peek(cx);
+                    let armed = self.canvas.update(cx, |canvas, cx| {
+                        canvas.begin_connect_from_node(node, None, window, cx)
+                    });
+                    if armed {
+                        self.status_banner =
+                            "Connecting: click any target card to link, or press Esc to cancel."
+                                .into();
+                    }
+                }
+            }
             StudyAction::AddSummary | StudyAction::WrapSelection => {
                 let wrap = matches!(action, StudyAction::WrapSelection);
                 let mut card = new_topic(CanvasPoint::default());
@@ -108,7 +123,7 @@ impl StudyCanvasWorkspace {
                 };
                 match command {
                     Some(command) => {
-                        if self.run_command(command, Some(card), cx) {
+                        if self.run_command(command, Some(card), window, cx) {
                             self.status_banner = if wrap {
                                 "Wrapped selection. Double-click the parent to rename."
                             } else {
@@ -137,7 +152,7 @@ impl StudyCanvasWorkspace {
                 let preset = self.layout.borrow().preset.clone();
                 match self.store.read(cx).connector_command(nodes, &preset.theme) {
                     Ok(command) => {
-                        if self.run_command(command, None, cx) {
+                        if self.run_command(command, None, window, cx) {
                             let route = self.store.read(cx).graph().nodes[&nodes[0]]
                                 .branch_connector
                                 .and_then(|style| style.route);
@@ -168,11 +183,9 @@ impl StudyCanvasWorkspace {
                         engine.view().has_branch_children(node) || engine.view().is_collapsed(node)
                     })
                     .collect();
-                self.canvas.update(cx, |canvas, cx| {
-                    for branch in branches {
-                        canvas.toggle_view_collapsed(branch, window, cx);
-                    }
-                });
+                for branch in branches {
+                    self.toggle_fold(branch, true, window, cx);
+                }
             }
             StudyAction::Focus => self.focus_branch(node, window, cx),
             StudyAction::Mute(mute) => self.set_flags(nodes, mute, true, cx),
@@ -191,6 +204,7 @@ impl StudyCanvasWorkspace {
                 self.run_command(
                     MindmapCommand::DetachToRoot { nodes: vec![child] },
                     None,
+                    window,
                     cx,
                 );
             }
@@ -463,6 +477,7 @@ impl StudyCanvasWorkspace {
                     vec![
                         ("Copy Text", StudyAction::CopyText, true),
                         ("Add Child", StudyAction::AddChild, !card.is_container),
+                        ("Connect   L", StudyAction::Connect, !card.is_container),
                         ("Rename   F2", StudyAction::Rename, true),
                         (
                             if engine.view().is_collapsed(node) {
@@ -710,6 +725,11 @@ pub(super) fn selection_bar(
             .shadow_md()
             .children(
                 [
+                    (
+                        "Connect",
+                        StudyAction::Connect,
+                        nodes.len() == 1 && !selected[0].is_container,
+                    ),
                     ("Rename", StudyAction::Rename, nodes.len() == 1),
                     ("Fold", StudyAction::Fold, has_branch),
                     (

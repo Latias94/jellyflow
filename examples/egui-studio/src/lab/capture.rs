@@ -11,6 +11,7 @@ fn capture_studio_pngs() {
     assert!(dir.is_absolute());
     fs::create_dir_all(&dir).unwrap();
     for (tab, name) in [
+        (StudioTab::Study, "studio-study-interaction-lab"),
         (StudioTab::Research, "studio-lab-research-fanout-crossings"),
         (StudioTab::Shader, "studio-shader-lab-shared-slot"),
         (StudioTab::Mindmap, "studio-mindmap-clean-default"),
@@ -19,7 +20,13 @@ fn capture_studio_pngs() {
         let ctx = Context::default();
         let mut app = StudioApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
         app.switch_tab(&ctx, tab, false);
-        app.lab_open = matches!(tab, StudioTab::Research | StudioTab::Shader);
+        app.lab_open = matches!(
+            tab,
+            StudioTab::Study | StudioTab::Research | StudioTab::Shader
+        );
+        if tab == StudioTab::Study {
+            app.lab.section = LabSection::HandlesAndBudget;
+        }
         let settings = app.lab.settings(tab);
         if tab == StudioTab::Research {
             app.research.follow_hash("#research/graph");
@@ -34,6 +41,32 @@ fn capture_studio_pngs() {
         let mut raster = FrameRasterizer::<1280, 800>::new();
         for frame in 0..12 {
             let mut events = Vec::new();
+            if tab == StudioTab::Study && frame == 6 {
+                let first_card = app
+                    .study
+                    .store
+                    .graph()
+                    .nodes
+                    .values()
+                    .find(|n| !n.is_container && !n.data.is_frame && n.branch_parent.is_some())
+                    .map(|n| n.id);
+                if let Some(id) = first_card {
+                    app.study.canvas.select_node(&app.study.store, Some(id));
+                    if let Some(rect) = app
+                        .study
+                        .canvas
+                        .engine
+                        .view()
+                        .node_rect(&app.study.store, id)
+                        .and_then(|r| app.study.canvas.canvas_rect_to_screen(r))
+                    {
+                        events.push(Event::PointerMoved(egui::pos2(
+                            rect.right() - 4.0,
+                            rect.center().y,
+                        )));
+                    }
+                }
+            }
             if tab == StudioTab::Stress && frame == 3 {
                 let scene = &mut app.stress;
                 let node = scene

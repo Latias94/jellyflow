@@ -207,6 +207,50 @@ pub enum NodeConnectHandleVisibility {
     NearestSideOnHover,
 }
 
+/// Optional keyboard modifier that lets a pointer drag from any node body start an elastic
+/// connection wire directly, even when external perimeter connect handles are hidden.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum NodeBodyConnectModifier {
+    /// Never hijack normal node body clicks or drags.
+    #[default]
+    Disabled,
+    /// `Alt` / `Option` + drag from a node body starts a wire.
+    Alt,
+    /// `Alt` + `Shift` + drag from a node body starts a wire without colliding with `Alt`
+    /// free-snap/merge or `Shift` multi-select.
+    AltShift,
+    /// `Ctrl` / `Cmd` (`Secondary`) + drag from a node body starts a wire.
+    Secondary,
+}
+
+impl NodeBodyConnectModifier {
+    #[must_use]
+    pub const fn matches(self, modifiers: crate::ModifiersState) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::Alt => {
+                modifiers.alt
+                    && !modifiers.shift
+                    && !modifiers.control
+                    && !modifiers.meta
+                    && !modifiers.secondary
+            }
+            Self::AltShift => {
+                modifiers.alt
+                    && modifiers.shift
+                    && !modifiers.control
+                    && !modifiers.meta
+                    && !modifiers.secondary
+            }
+            Self::Secondary => modifiers.only_secondary(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct ConnectionPolicy {
@@ -222,6 +266,7 @@ pub struct ConnectionPolicy {
     pub node_connect_handle_sides: SideMask,
     pub node_connect_handle_role_policy: NodeConnectHandleRolePolicy,
     pub node_connect_handle_visibility: NodeConnectHandleVisibility,
+    pub node_body_connect_modifier: NodeBodyConnectModifier,
     pub node_connect_handle_offset_px: f32,
     pub node_connect_handle_radius_px: f32,
     pub node_connect_handle_hit_radius_px: f32,
@@ -251,6 +296,15 @@ impl ConnectionPolicy {
         visibility: NodeConnectHandleVisibility,
     ) -> Self {
         self.node_connect_handle_visibility = visibility;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_node_body_connect_modifier(
+        mut self,
+        modifier: NodeBodyConnectModifier,
+    ) -> Self {
+        self.node_body_connect_modifier = modifier;
         self
     }
 
@@ -329,6 +383,7 @@ impl Default for ConnectionPolicy {
             node_connect_handle_sides: SideMask::ALL,
             node_connect_handle_role_policy: NodeConnectHandleRolePolicy::AllNodes,
             node_connect_handle_visibility: NodeConnectHandleVisibility::HoveredOrSelected,
+            node_body_connect_modifier: NodeBodyConnectModifier::Disabled,
             node_connect_handle_offset_px: 16.0,
             node_connect_handle_radius_px: 4.0,
             node_connect_handle_hit_radius_px: 8.0,
@@ -592,6 +647,35 @@ pub struct FrameBudgetPolicy {
     pub crossing_budget: CrossingBudgetPolicy,
 }
 
+impl FrameBudgetPolicy {
+    /// Solves all visible dirty routes and computes crossings on every frame.
+    #[must_use]
+    pub const fn unbounded() -> Self {
+        Self {
+            max_dirty_routes_per_frame: None,
+            crossing_budget: CrossingBudgetPolicy::Always,
+        }
+    }
+
+    /// Solves up to 64 dirty routes per frame and defers crossing gaps while the camera moves.
+    #[must_use]
+    pub const fn balanced() -> Self {
+        Self {
+            max_dirty_routes_per_frame: Some(64),
+            crossing_budget: CrossingBudgetPolicy::DeferDuringCameraMotion,
+        }
+    }
+
+    /// Solves up to 16 dirty routes per frame and computes crossings only at zoom `>= 0.65`.
+    #[must_use]
+    pub const fn strict() -> Self {
+        Self {
+            max_dirty_routes_per_frame: Some(16),
+            crossing_budget: CrossingBudgetPolicy::MinZoom(0.65),
+        }
+    }
+}
+
 /// When to compute fine crossing gaps for the current frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum CrossingBudgetPolicy {
@@ -633,6 +717,7 @@ impl CanvasProfile {
             camera: CameraSettings::default(),
             connection: ConnectionPolicy {
                 show_node_connect_handles: true,
+                node_connect_handle_visibility: NodeConnectHandleVisibility::NearestSideOnHover,
                 empty_wire_drop: EmptyWireDropPolicy::Cancel,
                 ..ConnectionPolicy::default()
             },
@@ -670,10 +755,7 @@ impl CanvasProfile {
         profile.interaction.layout_coordinate_policy = LayoutCoordinatePolicy::ProjectedView;
         profile.scene.resize_handle_style = ResizeHandleStyle::CornersWithEdgeHit;
         profile.connection.node_handle_trigger = ConnectTriggerMode::ClickEmitOrDrag;
-        profile.frame_budget = FrameBudgetPolicy {
-            max_dirty_routes_per_frame: Some(64),
-            crossing_budget: CrossingBudgetPolicy::DeferDuringCameraMotion,
-        };
+        profile.frame_budget = FrameBudgetPolicy::balanced();
         profile
     }
 

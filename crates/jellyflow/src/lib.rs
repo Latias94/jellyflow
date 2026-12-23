@@ -118,9 +118,10 @@ pub use profile::{
     CameraSettings, CanvasProfile, CollapsedContainerSizing, ConnectTriggerMode, ConnectionPolicy,
     CrossingBudgetPolicy, EdgeCrossingPolicy, EdgeLodPolicy, EmptyWireDropPolicy,
     FrameBudgetPolicy, GestureSettings, InteractionSettings, LayoutCoordinatePolicy,
-    NodeConnectAnchorMode, NodeConnectHandleRolePolicy, NodeConnectHandleVisibility,
-    OffscreenIndicatorClickPolicy, OffscreenIndicatorPolicy, PastePlacement, ResizeHandleStyle,
-    SceneSettings, SideAnchorFanOutPolicy, SideMask, TextDragPolicy,
+    NodeBodyConnectModifier, NodeConnectAnchorMode, NodeConnectHandleRolePolicy,
+    NodeConnectHandleVisibility, OffscreenIndicatorClickPolicy, OffscreenIndicatorPolicy,
+    PastePlacement, ResizeHandleStyle, SceneSettings, SideAnchorFanOutPolicy, SideMask,
+    TextDragPolicy,
 };
 pub use routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,

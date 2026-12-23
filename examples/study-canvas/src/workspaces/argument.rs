@@ -176,36 +176,55 @@ pub(super) fn build(measure: impl Fn(&str) -> CanvasSize) -> Scene {
     let mut scene = Scene::new(apply_layout(g, result, false), legend);
     scene.derived_routes = derived;
     scene.paint = header;
+    scene.extra_bounds = Some(header_bounds);
     scene
 }
+
+const STAGES: [(&str, &str, u32); 4] = [
+    ("premise", "BACKGROUND & PREMISES", BLUE),
+    ("thesis", "CORE THESIS", GOLD),
+    ("evidence", "ARGUMENT BRANCHES & EVIDENCE", TEAL),
+    ("synthesis", "SYNTHESIS & CONCLUSIONS", PURPLE),
+];
+
+fn stage_rects(graph: &Document) -> Vec<(CanvasRect, &'static str, u32)> {
+    let min_y = graph
+        .nodes
+        .values()
+        .map(|n| n.pos.y)
+        .fold(f32::INFINITY, f32::min);
+    if !min_y.is_finite() {
+        return Vec::new();
+    }
+    let y = min_y - 62.;
+    STAGES
+        .into_iter()
+        .filter_map(|(key, label, color)| {
+            let (left, right) = graph
+                .nodes
+                .values()
+                .filter(|n| n.kind == key)
+                .map(bounds)
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(l, r), b| {
+                    (l.min(b.left()), r.max(b.right()))
+                });
+            (left < right).then(|| (rect(left - 8., y, right - left + 16., 40.), label, color))
+        })
+        .collect()
+}
+
+pub(super) fn header_bounds(graph: &Document) -> Option<CanvasRect> {
+    stage_rects(graph)
+        .into_iter()
+        .map(|(r, _, _)| r)
+        .reduce(|acc, r| acc.union(r).unwrap_or(acc))
+}
+
 fn header(graph: &Document, p: &mut Painter<'_>) {
     if p.frame.layer != CanvasPaintLayer::BehindBackdrop {
         return;
     }
-    let y = graph
-        .nodes
-        .values()
-        .map(|n| n.pos.y)
-        .fold(f32::INFINITY, f32::min)
-        - 62.;
-    for (key, label, color) in [
-        ("premise", "BACKGROUND & PREMISES", BLUE),
-        ("thesis", "CORE THESIS", GOLD),
-        ("evidence", "ARGUMENT BRANCHES & EVIDENCE", TEAL),
-        ("synthesis", "SYNTHESIS & CONCLUSIONS", PURPLE),
-    ] {
-        let (left, right) = graph
-            .nodes
-            .values()
-            .filter(|n| n.kind == key)
-            .map(bounds)
-            .fold((f32::INFINITY, f32::NEG_INFINITY), |(l, r), b| {
-                (l.min(b.left()), r.max(b.right()))
-            });
-        if left >= right {
-            continue;
-        }
-        let r = rect(left - 8., y, right - left + 16., 40.);
+    for (r, label, color) in stage_rects(graph) {
         p.chevron(r, color);
         p.text(label, r, 12., color);
     }

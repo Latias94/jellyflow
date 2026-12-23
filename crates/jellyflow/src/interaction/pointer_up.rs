@@ -3,18 +3,18 @@ use rustc_hash::FxHashSet;
 use crate::geometry::CanvasPoint;
 use crate::input::{CanvasEffects, PointerSample};
 use crate::policy::{ConnectionValidator, GraphPolicy};
-use crate::profile::{ConnectTriggerMode, EmptyWireDropPolicy};
+use crate::profile::ConnectTriggerMode;
 use crate::scene::HitTarget;
 use crate::store::{ChangeBatch, GraphChange, GraphSource};
 use crate::view::{CanvasView, SelectionMode};
 
-use super::connect::finish_connection;
+use super::connect::{finish_connection, finish_empty_wire_drop};
 use super::container_fit::expanded_container_changes;
 use super::drag::{branch_drop_changes, shifted_bent_edge_changes};
 use super::pointer_move::selection_changed;
 use super::{
     CanvasController, CanvasEvent, ConnectPhase, DropIntent, GestureHits, InteractionMode,
-    NodeDrag, WireDrop, edge_effectively_visible,
+    NodeDrag, edge_effectively_visible,
 };
 
 impl CanvasController {
@@ -366,46 +366,21 @@ impl CanvasController {
                         false,
                     );
                 } else {
-                    match self.profile.connection.empty_wire_drop {
-                        EmptyWireDropPolicy::Cancel => {}
-                        EmptyWireDropPolicy::EmitWireDrop if source.node(from.node).is_some() => {
-                            effects.events.push(CanvasEvent::WireDropped(WireDrop {
-                                existing_is_source: !reverse_preview,
-                                new_anchor_mode: self.profile.connection.node_connect_anchor_mode,
-                                from,
-                                from_direction,
-                                kind,
-                                canvas_pos: current_canvas,
-                                view_pos: pos,
-                            }));
-                        }
-                        EmptyWireDropPolicy::Disconnect => {
-                            if let Some((edge, _)) = reconnecting
-                                && source
-                                    .edge(edge)
-                                    .is_some_and(|edge| policy.edge_deletable(&edge))
-                            {
-                                self.output.batch =
-                                    ChangeBatch::new(vec![GraphChange::Disconnect(edge)]);
-                                if let Some(child) =
-                                    source.edge(edge).and_then(|e| view.explicit_branch(&e))
-                                {
-                                    self.output.batch.changes.extend(branch_drop_changes(
-                                        source,
-                                        view,
-                                        &mut vec![child],
-                                        None,
-                                        [None, None],
-                                        Some(crate::BranchSide::Auto),
-                                    ));
-                                    effects
-                                        .events
-                                        .push(CanvasEvent::BranchesDetached { nodes: vec![child] });
-                                }
-                            }
-                        }
-                        EmptyWireDropPolicy::EmitWireDrop => {}
-                    }
+                    finish_empty_wire_drop(
+                        self.profile.connection,
+                        source,
+                        view,
+                        policy,
+                        from,
+                        from_direction,
+                        kind,
+                        reverse_preview,
+                        reconnecting,
+                        current_canvas,
+                        pos,
+                        &mut self.output.batch,
+                        &mut effects,
+                    );
                 }
                 false
             }

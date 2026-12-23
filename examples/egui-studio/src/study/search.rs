@@ -187,6 +187,7 @@ impl StudyScene {
             self.refresh_emphasis();
         }
         if !blocked
+            && !self.canvas.engine.has_active_gesture()
             && self.peek.is_some()
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
         {

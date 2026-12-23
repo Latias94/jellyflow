@@ -127,7 +127,11 @@ fn progressive_connect_handles_click_emit_or_drag_and_glyphs() {
     );
     let mut store = GraphStore::new(graph);
     let ctx = egui::Context::default();
-    let mut canvas = FlowCanvasState::default().with_spatial_preset();
+    let mut canvas = FlowCanvasState::default()
+        .with_spatial_preset()
+        .with_node_connect_handle_visibility(
+            jellyflow::NodeConnectHandleVisibility::HoveredOrSelected,
+        );
     canvas.set_connect_trigger_mode(ConnectTriggerMode::ClickEmitOrDrag);
     canvas.select_node(&store, Some(id));
 
@@ -1916,4 +1920,219 @@ fn parity_hit_targets_raster_frozen_fluent_builders_and_minimap_callback_chainin
         }
     }
     assert!(!canvas.is_raster_frozen());
+}
+
+#[test]
+fn with_engine_mut_and_with_engine_effects_reconcile_state_and_publish_receipts() {
+    use jellyflow::{
+        ApplyOutcome, CanvasEffects, ChangeBatch, ChangeOrigin, FrameBudgetPolicy, GraphChange,
+    };
+
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("a", CanvasPoint::new(100.0, 100.0), ())
+            .with_fixed_size(CanvasSize::new(120.0, 64.0)),
+    );
+    let b = graph.add_node(
+        Node::new("b", CanvasPoint::new(320.0, 100.0), ())
+            .with_fixed_size(CanvasSize::new(120.0, 64.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default();
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+
+    // `with_engine_mut` applies direct engine mutations and returns the closure value.
+    let changed = canvas.with_engine_mut(&store, |engine, _| {
+        engine.set_frame_budget_policy(FrameBudgetPolicy::strict())
+    });
+    assert!(changed);
+    assert_eq!(
+        canvas.engine.profile().frame_budget,
+        FrameBudgetPolicy::strict()
+    );
+
+    // `with_engine_effects` queues returned CanvasEffects (receipts, selection, redraw, animation).
+    let outcome = canvas.with_engine_effects(|engine| {
+        let before = engine.capture_layout_rect_snapshot(&store);
+        let batch = ChangeBatch::new(vec![GraphChange::MoveNodes(vec![(
+            a,
+            CanvasPoint::new(240.0, 190.0),
+        )])]);
+        let outcome = store.apply_change_batch(&batch);
+        let mut effects = match &outcome {
+            ApplyOutcome::Applied(receipt) => {
+                let mut effects = engine.sync_local_receipt_selecting(
+                    &store,
+                    receipt,
+                    ChangeOrigin::Programmatic,
+                    Some(&[b]),
+                );
+                engine.animate_layout_from_rect_snapshot(&before, &store);
+                effects.redraw = true;
+                effects
+            }
+            _ => CanvasEffects::default(),
+        };
+        effects.apply_outcomes.push(outcome.clone());
+        (outcome, effects)
+    });
+    assert!(matches!(outcome, ApplyOutcome::Applied(_)));
+    assert!(canvas.is_layout_animating());
+    assert!(canvas.wake_demand().needs_visual_frame());
+
+    let response = step_canvas(&ctx, &mut canvas, &mut store, 0.016, vec![]);
+    assert_eq!(response.committed_receipts.len(), 1);
+    assert!(response.events.iter().any(|event| matches!(
+        event,
+        CanvasEvent::SelectionChanged { selection, .. } if selection.nodes.contains(&b)
+    )));
+    assert_eq!(store.graph().nodes[&a].pos, CanvasPoint::new(240.0, 190.0));
+}
+
+#[test]
+fn zero_handle_programmatic_connect_and_body_modifier_work_in_egui() {
+    use jellyflow_egui::{NodeBodyConnectModifier, NodeConnectHandleVisibility};
+
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("a", CanvasPoint::new(100.0, 140.0), ())
+            .with_fixed_size(CanvasSize::new(140.0, 80.0)),
+    );
+    let b = graph.add_node(
+        Node::new("b", CanvasPoint::new(380.0, 140.0), ())
+            .with_fixed_size(CanvasSize::new(140.0, 80.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default()
+        .with_spatial_preset()
+        .with_show_node_connect_handles(false)
+        .with_node_body_connect_modifier(NodeBodyConnectModifier::AltShift);
+    assert_eq!(
+        canvas
+            .engine
+            .profile()
+            .connection
+            .node_connect_handle_visibility,
+        NodeConnectHandleVisibility::NearestSideOnHover
+    );
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+
+    // 1. Programmatic connect arms wire without handles and Escape cancels cleanly.
+    assert!(canvas.begin_connect_from_node(&store, a, None));
+    assert!(canvas.is_connecting());
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.05,
+        vec![
+            key(Key::Escape, Modifiers::NONE, true),
+            key(Key::Escape, Modifiers::NONE, false),
+        ],
+    );
+    assert!(!canvas.is_connecting());
+
+    // 2. Programmatic connect -> hover target -> click target commits edge.
+    assert!(canvas.begin_connect_from_node(&store, a, None));
+    let target = pos2(450.0, 180.0);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.10,
+        vec![Event::PointerMoved(target)],
+    );
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.15,
+        vec![button(target, true), button(target, false)],
+    );
+    assert!(!canvas.is_connecting());
+    assert_eq!(store.graph().edges.len(), 1);
+    let edge = store.graph().edges.values().next().unwrap();
+    assert_eq!((edge.source, edge.target), (a, b));
+
+    // 3. Alt+Shift drag from card b body back to a works even with SelectWhenSelected over
+    //    selectable card text (P1-1 + P2-1 regression).
+    let mut profile = *canvas.engine.profile();
+    profile.text = jellyflow::TextDragPolicy::SelectWhenSelected;
+    canvas.set_profile(profile);
+    canvas.select_node(&store, Some(b));
+    let step_text =
+        |canvas: &mut FlowCanvasState, store: &mut GraphStore, time: f64, events: Vec<Event>| {
+            let mut render_text =
+                |ui: &mut egui::Ui, _: &GraphStore, ctx: &mut NodeRenderContext<'_>| {
+                    ui.allocate_ui(ctx.rect.size(), |ui| {
+                        ui.add(egui::Label::new("Selectable text").selectable(true));
+                    });
+                };
+            run_frame(&ctx, raw_frame(time, events), |ui| {
+                canvas.show(ui, store, &mut FlowCanvasCallbacks::new(&mut render_text));
+            })
+        };
+    step_text(&mut canvas, &mut store, 0.20, vec![]);
+    let start_b = pos2(420.0, 165.0);
+    let end_a = pos2(170.0, 180.0);
+    let alt_shift = Modifiers {
+        alt: true,
+        shift: true,
+        ..Modifiers::NONE
+    };
+    step_text(
+        &mut canvas,
+        &mut store,
+        0.25,
+        vec![
+            Event::PointerMoved(start_b),
+            Event::PointerButton {
+                pos: start_b,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: alt_shift,
+            },
+        ],
+    );
+    assert!(canvas.is_connecting());
+    step_text(
+        &mut canvas,
+        &mut store,
+        0.30,
+        vec![Event::PointerMoved(end_a)],
+    );
+    step_text(
+        &mut canvas,
+        &mut store,
+        0.35,
+        vec![Event::PointerButton {
+            pos: end_a,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: alt_shift,
+        }],
+    );
+    assert!(!canvas.is_connecting());
+    assert_eq!(store.graph().edges.len(), 2);
+
+    // 4. Interrupting an active inline edit with begin_connect_from_node clears edit state
+    //    cleanly so Escape immediately cancels the armed wire (P1-2 regression).
+    canvas.begin_edit(a);
+    assert_eq!(canvas.editing_node(), Some(a));
+    assert!(canvas.begin_connect_from_node(&store, a, None));
+    assert_eq!(canvas.editing_node(), None);
+    assert!(canvas.is_connecting());
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.40,
+        vec![
+            key(Key::Escape, Modifiers::NONE, true),
+            key(Key::Escape, Modifiers::NONE, false),
+        ],
+    );
+    assert!(!canvas.is_connecting());
 }

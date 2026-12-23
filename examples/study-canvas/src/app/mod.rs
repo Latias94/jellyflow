@@ -46,8 +46,9 @@ use jellyflow_gpui_kit::{
 use jellyflow_layout::{EdgeRouteRequest, LayoutGeometry, LayoutScratch, route_edges};
 use jellyflow_mindmap::{
     CollectorTarget, CompactionOptions, MindmapCommand, PendingNodeSpec, SiblingPosition,
-    plan_ghost_slot, plan_mindmap_command, pop_reveal_return_compacted,
-    reveal_node_compacted_with_options, sync_and_animate_from_snapshot, sync_fold_compaction,
+    apply_mindmap_plan_to_engine, plan_ghost_slot, plan_mindmap_command,
+    pop_reveal_return_compacted, reveal_node_compacted_with_options,
+    sync_and_animate_from_snapshot, sync_fold_compaction, toggle_fold_compacted,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -112,6 +113,10 @@ pub struct StudyCanvasWorkspace {
     canvas_mode: CanvasMode,
     layout: Rc<RefCell<StudyLayout>>,
     card_measurer: Rc<StudyCardMeasurer>,
+    layout_mount_scratch: jellyflow::MountPlan,
+    layout_frame_scratch: jellyflow::FramePlan,
+    layout_measurements_scratch: Vec<jellyflow::NodeMeasurement>,
+    atomic_fold_events: Vec<(NodeId, bool)>,
     status_banner: String,
     initial_layout_pending: bool,
     demo_state: DemoState,
@@ -160,12 +165,11 @@ impl StudyCanvasWorkspace {
                 let weak = weak_self.clone();
                 move |node_id, window, cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        this.canvas.update(cx, |c, cx| {
-                            c.toggle_view_collapsed(node_id, window, cx);
-                        });
-                        this.status_banner =
-                            "Toggled branch collapse from card badge — cross-links proxy onto ancestor."
-                                .into();
+                        if this.toggle_fold(node_id, true, window, cx) {
+                            this.status_banner =
+                                "Toggled branch collapse from card badge — cross-links proxy onto ancestor."
+                                    .into();
+                        }
                         cx.notify();
                     });
                 }
@@ -192,7 +196,8 @@ impl StudyCanvasWorkspace {
         let mm_layout = layout.clone();
         let minimap_resolver =
             minimap_style_resolver(move |src: &Entity<StudyStore>, target, cx| {
-                let theme = &mm_layout.borrow().preset.theme;
+                let layout = mm_layout.borrow();
+                let theme = &layout.preset.theme;
                 let dark = theme.palette.surface.dark;
                 let Some(node) = src.read(cx).graph().nodes.get(&target.node) else {
                     return MiniMapNodeStyle::default();
@@ -203,7 +208,15 @@ impl StudyCanvasWorkspace {
                 {
                     node.data.accent.stripe(dark)
                 } else {
-                    color(node_style(src.read(cx), theme, target.node).accent)
+                    color(
+                        node_style(
+                            src.read(cx),
+                            theme,
+                            target.node,
+                            Some(layout.mode.orientation()),
+                        )
+                        .accent,
+                    )
                 };
                 if target.is_container {
                     MiniMapNodeStyle::default()
@@ -304,7 +317,9 @@ impl StudyCanvasWorkspace {
                 let layout = drop_layout.borrow();
                 let theme = &layout.preset.theme;
                 let style = match request.preview.intent {
-                    DropIntent::MergeInto { target } => node_style(store, theme, target),
+                    DropIntent::MergeInto { target } => {
+                        node_style(store, theme, target, Some(layout.mode.orientation()))
+                    }
                     _ => theme.resolve_node_style(1, None),
                 };
                 store.handle_drop(request, &layout, drop_drag.borrow_mut().take(), |node| {
@@ -458,6 +473,10 @@ impl StudyCanvasWorkspace {
             canvas_mode,
             layout,
             card_measurer,
+            layout_mount_scratch: jellyflow::MountPlan::default(),
+            layout_frame_scratch: jellyflow::FramePlan::default(),
+            layout_measurements_scratch: Vec::new(),
+            atomic_fold_events: Vec::new(),
             status_banner:
                 "Drag a passage onto the canvas · Alt-drop on a card to merge · Double-click to edit."
                     .into(),
@@ -554,6 +573,11 @@ impl Render for StudyCanvasWorkspace {
         // A drag released outside the canvas never reaches the drop handler.
         if !cx.has_active_drag() {
             self.pending_drag.borrow_mut().take();
+        }
+        if self.status_banner.starts_with("Connecting:") && !self.canvas.read(cx).is_connecting() {
+            self.status_banner =
+                "Drag a passage onto the canvas · Alt-drop on a card to merge · Double-click to edit."
+                    .into();
         }
         let shell = div()
             .size_full()

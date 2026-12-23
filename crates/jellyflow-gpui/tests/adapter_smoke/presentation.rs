@@ -728,6 +728,9 @@ fn background_and_connect_handles_follow_world_and_hover_state(cx: &mut TestAppC
                 cx,
             )
             .with_spatial_preset()
+            .with_node_connect_handle_visibility(
+                jellyflow::NodeConnectHandleVisibility::HoveredOrSelected,
+            )
             .with_appearance(appearance);
             c.select_node(Some(a), cx);
             c

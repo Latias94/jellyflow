@@ -406,6 +406,110 @@ impl FlowCanvasState {
         self.mutate_engine(|s| s.engine.set_connect_trigger_mode(mode))
     }
     #[must_use]
+    pub fn with_show_node_connect_handles(mut self, show: bool) -> Self {
+        self.set_show_node_connect_handles(show);
+        self
+    }
+    pub fn set_show_node_connect_handles(&mut self, show: bool) -> bool {
+        self.mutate_engine(|s| s.engine.set_show_node_connect_handles(show))
+    }
+    #[must_use]
+    pub fn with_node_connect_handle_visibility(
+        mut self,
+        visibility: jellyflow::NodeConnectHandleVisibility,
+    ) -> Self {
+        self.set_node_connect_handle_visibility(visibility);
+        self
+    }
+    pub fn set_node_connect_handle_visibility(
+        &mut self,
+        visibility: jellyflow::NodeConnectHandleVisibility,
+    ) -> bool {
+        self.mutate_engine(|s| s.engine.set_node_connect_handle_visibility(visibility))
+    }
+    #[must_use]
+    pub fn with_node_body_connect_modifier(
+        mut self,
+        modifier: jellyflow::NodeBodyConnectModifier,
+    ) -> Self {
+        self.set_node_body_connect_modifier(modifier);
+        self
+    }
+    pub fn set_node_body_connect_modifier(
+        &mut self,
+        modifier: jellyflow::NodeBodyConnectModifier,
+    ) -> bool {
+        self.mutate_engine(|s| s.engine.set_node_body_connect_modifier(modifier))
+    }
+    #[must_use]
+    pub fn is_connecting(&self) -> bool {
+        self.engine.is_connecting()
+    }
+    /// Starts an interactive click-connect wire from `node`, optionally anchored to `side`.
+    ///
+    /// Restores canvas keyboard focus when armed so `Escape` cancels immediately, and works
+    /// even when `show_node_connect_handles` is `false`.
+    pub fn begin_connect_from_node<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        node: NodeId,
+        side: Option<jellyflow::HandlePosition>,
+    ) -> bool {
+        self.mutate_document(source, |state| {
+            let was_editing = state.engine.editing_node().is_some();
+            let owned_editor = was_editing
+                && state
+                    .repaint_target
+                    .as_ref()
+                    .is_some_and(|target| state.input.owns_editor_focus(&target.ctx));
+            let effects = state.engine.begin_connect_from_node(source, node, side);
+            let armed = state.engine.is_connecting();
+            if was_editing && state.engine.editing_node().is_none() {
+                if let Some(target) = &state.repaint_target {
+                    state.input.end_edit(&target.ctx, owned_editor);
+                } else {
+                    state.input.edit_owner = None;
+                    state.input.cancel_pending_paste();
+                }
+            }
+            if armed && let Some(target) = &state.repaint_target {
+                state.request_focus(&target.ctx);
+            }
+            state.queue_effects(effects);
+            armed
+        })
+    }
+    /// Starts an interactive click-connect wire from `port`.
+    pub fn begin_connect_from_port<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        port: jellyflow::PortId,
+    ) -> bool {
+        self.mutate_document(source, |state| {
+            let was_editing = state.engine.editing_node().is_some();
+            let owned_editor = was_editing
+                && state
+                    .repaint_target
+                    .as_ref()
+                    .is_some_and(|target| state.input.owns_editor_focus(&target.ctx));
+            let effects = state.engine.begin_connect_from_port(source, port);
+            let armed = state.engine.is_connecting();
+            if was_editing && state.engine.editing_node().is_none() {
+                if let Some(target) = &state.repaint_target {
+                    state.input.end_edit(&target.ctx, owned_editor);
+                } else {
+                    state.input.edit_owner = None;
+                    state.input.cancel_pending_paste();
+                }
+            }
+            if armed && let Some(target) = &state.repaint_target {
+                state.request_focus(&target.ctx);
+            }
+            state.queue_effects(effects);
+            armed
+        })
+    }
+    #[must_use]
     pub fn with_frame_budget_policy(mut self, policy: jellyflow::FrameBudgetPolicy) -> Self {
         self.set_frame_budget_policy(policy);
         self

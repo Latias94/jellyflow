@@ -32,6 +32,9 @@ fn anchored_auto_card_paints_with_post_flush_chrome_and_hit_geometry() {
     );
     let mut store = GraphStore::new(graph);
     let mut canvas = FlowCanvasState::default()
+        .with_node_connect_handle_visibility(
+            jellyflow::NodeConnectHandleVisibility::HoveredOrSelected,
+        )
         .with_appearance(CanvasAppearance::default().with_grid(GridStyle::None));
     let mut selection = Selection::default();
     selection.select_node(left, SelectionMode::Replace);
@@ -93,11 +96,12 @@ fn anchored_auto_card_paints_with_post_flush_chrome_and_hit_geometry() {
                 .connection
                 .node_connect_handle_offset_px,
         );
+    let rest_opacity = 0.48 * 0.65;
     assert!(rendered.shapes.iter().any(
         |s| matches!(&s.shape, Shape::Circle(c) if c.center == connect
             && (c.radius + c.stroke.width * 0.5 - 3.5).abs() < 1e-3
-            && c.fill == canvas.appearance.theme.accent.gamma_multiply(0.65)
-            && c.stroke.color == canvas.appearance.theme.surface.gamma_multiply(0.65))
+            && c.fill == canvas.appearance.theme.surface.gamma_multiply(rest_opacity)
+            && c.stroke.color == canvas.appearance.theme.accent.gamma_multiply(rest_opacity))
     ));
     assert_eq!(
         hit(&canvas, &store, connect),
@@ -220,6 +224,9 @@ fn measured_ports_and_paint_order_are_current_on_the_first_frame() {
         .add_edge(Edge::between_ports(left, output, right, input).with_route(EdgeRoute::Straight));
     let mut store = GraphStore::new(graph);
     let mut canvas = FlowCanvasState::default()
+        .with_node_connect_handle_visibility(
+            jellyflow::NodeConnectHandleVisibility::HoveredOrSelected,
+        )
         .with_appearance(CanvasAppearance::default().with_grid(GridStyle::None));
     let mut profile = *canvas.engine.profile();
     profile.scene.compact_zoom = Some(0.8);

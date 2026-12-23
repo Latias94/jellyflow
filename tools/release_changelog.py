@@ -174,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--version",
         required=True,
-        help="Target release version (e.g. 0.9.0 or v0.9.0).",
+        help="Target release version (e.g. 0.18.0 or v0.18.0).",
     )
     parser.add_argument(
         "--changelog",

@@ -13,6 +13,62 @@ impl StudyCanvasWorkspace {
         });
     }
 
+    pub(super) fn toggle_fold(
+        &mut self,
+        node: NodeId,
+        animate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mode = self.layout.borrow().mode;
+        if mode == ActiveLayout::ShoalDag {
+            let changed = self.canvas.update(cx, |canvas, cx| {
+                canvas.sync_now(cx);
+                let before = canvas.engine().view().is_collapsed(node);
+                if !before && !canvas.engine().view().has_branch_children(node) {
+                    return None;
+                }
+                canvas.toggle_view_collapsed(node, window, cx);
+                let after = canvas.engine().view().is_collapsed(node);
+                (after != before).then_some(after)
+            });
+            if let Some(collapsed) = changed {
+                self.atomic_fold_events.push((node, collapsed));
+                return true;
+            }
+            return false;
+        }
+        let policy = mode.policy();
+        let result = self.canvas.update(cx, |canvas, cx| {
+            canvas.with_engine_mut_and_tick(window, cx, |engine, store| {
+                engine.sync(store);
+                let options = CompactionOptions::new(animate && !engine.is_motion_disabled());
+                let changed = toggle_fold_compacted(
+                    store,
+                    engine,
+                    &policy,
+                    &mut LayoutScratch::default(),
+                    node,
+                    options,
+                )?;
+                Ok::<_, jellyflow_mindmap::MindmapError>(
+                    changed.then(|| engine.view().is_collapsed(node)),
+                )
+            })
+        });
+        match result {
+            Ok(Some(collapsed)) => {
+                self.atomic_fold_events.push((node, collapsed));
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                self.status_banner = format!("Could not compact folded branch. {error}");
+                false
+            }
+        }
+    }
+
     pub(super) fn refresh_fold_layout(&self, cx: &mut Context<Self>) {
         self.canvas.update(cx, |canvas, cx| {
             canvas.sync_now(cx);
@@ -139,6 +195,18 @@ impl StudyCanvasWorkspace {
         self.clear_reveals();
         let preset = &layout.preset;
         if self.layout.borrow().preset.theme.skeleton != preset.theme.skeleton {
+            self.layout_measurements_scratch.clear();
+            self.layout_measurements_scratch
+                .extend(layout.sizes.iter().map(|(&id, &size)| {
+                    jellyflow::NodeMeasurement::new(
+                        id,
+                        size,
+                        jellyflow::PortMeasurement::Unreported,
+                    )
+                }));
+            let mount = &mut self.layout_mount_scratch;
+            let frame = &mut self.layout_frame_scratch;
+            let measurements = &self.layout_measurements_scratch;
             self.canvas.update(cx, |canvas, cx| {
                 canvas.set_appearance(preset.appearance(), cx);
                 let profile = self.canvas_mode.measurement_profile(&preset.theme);
@@ -146,16 +214,8 @@ impl StudyCanvasWorkspace {
                 let store = self.store.read(cx);
                 let size = canvas.viewport_size();
                 let mut engine = canvas.engine_mut();
-                let mount = engine.begin_frame(store, size);
-
-                let measured = layout.sizes.iter().map(|(&id, &size)| {
-                    jellyflow::NodeMeasurement::new(
-                        id,
-                        size,
-                        jellyflow::PortMeasurement::Unreported,
-                    )
-                });
-                engine.finish_frame(store, mount, measured);
+                engine.begin_frame_into(store, size, mount);
+                let _ = engine.finish_frame_measurements_into(store, mount, measurements, frame);
             });
         }
         let mut profile = self.canvas_mode.profile(&preset.theme);
@@ -335,9 +395,9 @@ impl StudyCanvasWorkspace {
             .values()
             .filter(|node| !node.is_container)
         {
-            let (style, _) = preset.theme.resolve_node_style_in_layout(
+            let style = node_style(
                 store,
-                &mut store.palette.borrow_mut(),
+                &preset.theme,
                 node.id,
                 Some(layout.mode.orientation()),
             );

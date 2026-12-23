@@ -959,3 +959,49 @@ fn search_arrows_preview_and_close_restores_without_committing(cx: &mut TestAppC
         }
     });
 }
+
+#[gpui_kit::test]
+fn atomic_fold_helper_and_f_shortcut_compact_in_one_step(cx: &mut TestAppContext) {
+    with_workspace(cx, |app, window, cx| {
+        let root = app.root_id;
+        app.apply_mindmap_layout(ActiveLayout::Right, false, window, cx);
+        let branch = app.store.update(cx, |store, _| {
+            let doc = store.document_mut();
+            let branch = doc
+                .add_node(chrome::new_topic(CanvasPoint::default()).with_branch_parent(root, 100))
+                .unwrap();
+            let _sibling = doc
+                .add_node(chrome::new_topic(CanvasPoint::default()).with_branch_parent(root, 101))
+                .unwrap();
+            for i in 0..4 {
+                doc.add_node(
+                    chrome::new_topic(CanvasPoint::default()).with_branch_parent(branch, i),
+                )
+                .unwrap();
+            }
+            branch
+        });
+        app.apply_mindmap_layout(ActiveLayout::Right, false, window, cx);
+        app.canvas.update(cx, |canvas, cx| {
+            canvas.select_node(Some(branch), cx);
+        });
+        window.focus(&app.canvas.read(cx).focus_handle(cx), cx);
+
+        // Pressing `F` must fold and populate compacted resting overrides atomically in one step.
+        app.on_shortcut(&Keystroke::parse("f").unwrap(), window, cx);
+        {
+            let engine = app.canvas.read(cx).engine();
+            assert!(engine.view().is_collapsed(branch));
+            assert!(!engine.view().view_layout_overrides().is_empty());
+        }
+        assert!(app.atomic_fold_events.contains(&(branch, true)));
+
+        // Calling `toggle_fold` directly unfolds and clears overrides in one step.
+        assert!(app.toggle_fold(branch, false, window, cx));
+        {
+            let engine = app.canvas.read(cx).engine();
+            assert!(!engine.view().is_collapsed(branch));
+            assert!(engine.view().view_layout_overrides().is_empty());
+        }
+    });
+}

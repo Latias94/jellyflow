@@ -459,6 +459,9 @@ fn border_adornments_leave_body_size_and_handle_priority_intact(cx: &mut TestApp
             cx,
         )
         .with_spatial_preset()
+        .with_node_connect_handle_visibility(
+            jellyflow::NodeConnectHandleVisibility::HoveredOrSelected,
+        )
         .with_node_adornment_renderer(node_adornment_renderer(move |_, ctx, _, _| {
             assert_ne!(ctx.item.layer, NodeLayer::MeasureOnly);
             assert_eq!(ctx.item.screen_rect().size.width, 160.);

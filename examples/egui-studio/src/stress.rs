@@ -2,15 +2,17 @@ use std::collections::BTreeSet;
 
 use egui::{Align2, Color32, FontId, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use jellyflow::{
-    CanvasPoint, CanvasProfile, CanvasSize, Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph,
-    GraphStore, Node, NodeEmphasis, NodeLod, ViewSize, ViewportTransition, ZoomRange,
+    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, Edge,
+    EdgeKind, EdgeRoute, EmphasisMode, Graph, GraphStore, Node, NodeEmphasis, NodeLod, ViewSize,
+    ViewportTransition, ZoomRange,
 };
 use jellyflow_egui::{
     CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks, FlowCanvasState, GridStyle,
     MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement, NodeRenderContext,
 };
 use jellyflow_layout::{
-    GridOptions, LayoutAlgorithm, LayoutApplyOptions, LayoutRequest, LayoutSpacing, layout,
+    GridOptions, LayoutAlgorithm, LayoutGeometry, LayoutRequest, LayoutScratch, LayoutSpacing,
+    apply_stamped_layout_to_engine, layout_stamped_with_scratch,
 };
 
 #[derive(Debug, Clone)]
@@ -43,6 +45,7 @@ pub struct StressScene {
     pub status: String,
     last_visible_nodes: usize,
     initial_fit_done: bool,
+    layout_scratch: LayoutScratch,
 }
 
 impl StressScene {
@@ -69,6 +72,53 @@ impl StressScene {
             status: format!("Loaded {count} nodes with spatial culling + 3-tier Semantic LOD."),
             last_visible_nodes: 0,
             initial_fit_done: false,
+            layout_scratch: LayoutScratch::default(),
+        }
+    }
+
+    pub fn reflow_card_grid(&mut self) -> bool {
+        let store = &mut self.store;
+        let scratch = &mut self.layout_scratch;
+        let result = self.canvas.with_engine_effects(|engine| {
+            engine.sync(store);
+            let geometry = LayoutGeometry::from_view(store, engine.view());
+            let mut grid = GridOptions::default();
+            grid.spacing = LayoutSpacing {
+                nodesep: 26.0,
+                ranksep: 32.0,
+                edgesep: 16.0,
+            };
+            let request = LayoutRequest::new(LayoutAlgorithm::Grid(grid))
+                .with_geometry(geometry)
+                .with_edge_routes(false);
+            match layout_stamped_with_scratch(store, &request, Some(engine), scratch)
+                .and_then(|stamped| apply_stamped_layout_to_engine(engine, store, &stamped, false))
+            {
+                Ok(report) => (Ok(report.apply_outcome), report.effects),
+                Err(error) => (Err(error), CanvasEffects::default()),
+            }
+        });
+        match result {
+            Ok(ApplyOutcome::Applied(_)) => {
+                let _ =
+                    self.canvas
+                        .fit_view(&self.store, 36.0, Some(ViewportTransition::millis(220)));
+                self.status = format!("CardGrid reflowed {} nodes.", self.count);
+                true
+            }
+            Ok(ApplyOutcome::Noop) => {
+                self.status = format!("CardGrid already packed ({} nodes).", self.count);
+                false
+            }
+            Ok(ApplyOutcome::Rejected(error)) => {
+                self.status = error.to_string();
+                false
+            }
+            Ok(_) => false,
+            Err(error) => {
+                self.status = error.to_string();
+                false
+            }
         }
     }
 
@@ -178,23 +228,7 @@ impl StressScene {
                 }
             }
             if ui.button("CardGrid Reflow").clicked() {
-                let mut grid = GridOptions::default();
-                grid.spacing = LayoutSpacing {
-                    nodesep: 26.0,
-                    ranksep: 32.0,
-                    edgesep: 16.0,
-                };
-                let request = LayoutRequest::new(LayoutAlgorithm::Grid(grid));
-                if let Ok(result) = layout(&self.store, &request) {
-                    let changes = result.into_changes(&self.store, &LayoutApplyOptions::geometry());
-                    self.canvas.engine.command(&mut self.store, changes);
-                    let _ = self.canvas.fit_view(
-                        &self.store,
-                        36.0,
-                        Some(ViewportTransition::millis(220)),
-                    );
-                    self.status = format!("CardGrid reflowed {} nodes.", self.count);
-                }
+                self.reflow_card_grid();
             }
             ui.separator();
             let zoom = self.canvas.engine.viewport().zoom;
@@ -355,15 +389,30 @@ impl StressScene {
         callbacks.minimap_style = Some(&mut minimap_style);
 
         let response = self.canvas.show(ui, &mut self.store, &mut callbacks);
+        for event in &response.events {
+            if let CanvasEvent::ConnectHandleClicked { node, side, .. } = event {
+                let title = self
+                    .store
+                    .graph()
+                    .nodes
+                    .get(node)
+                    .map_or("node", |n| n.data.title.as_str());
+                self.status = format!(
+                    "Connect handle clicked ({side:?}) on \"{title}\" — drag to wire, or bind quick-create."
+                );
+            }
+        }
         let prev_vis = self.last_visible_nodes;
         self.last_visible_nodes = response.stats.mounted_nodes;
 
         if !self.initial_fit_done {
             self.initial_fit_done = self.canvas.fit_view(&self.store, 36.0, None);
-            if self.initial_fit_done {
-                ui.ctx().request_repaint();
-            }
-        } else if prev_vis != self.last_visible_nodes {
+        }
+        if !self
+            .canvas
+            .sync_host_mutations(ui.ctx(), &self.store, "Update stress canvas")
+            && prev_vis != self.last_visible_nodes
+        {
             ui.ctx().request_repaint();
         }
     }

@@ -68,8 +68,28 @@ impl StudyCanvasWorkspace {
                 self.passage = None;
                 cx.notify();
             }
+            FlowCanvasEvent::Engine(CanvasEvent::NodeFoldToggled {
+                node,
+                collapsed,
+                view_local: true,
+            }) => {
+                // Skip redundant second-pass compaction when already handled atomically by `toggle_fold`.
+                if let Some(ix) = self
+                    .atomic_fold_events
+                    .iter()
+                    .position(|&entry| entry == (*node, *collapsed))
+                {
+                    self.atomic_fold_events.swap_remove(ix);
+                } else {
+                    self.refresh_fold_layout(cx);
+                }
+                cx.notify();
+            }
             FlowCanvasEvent::Engine(
-                CanvasEvent::NodeFoldToggled { .. } | CanvasEvent::FocusRootChanged { .. },
+                CanvasEvent::NodeFoldToggled {
+                    view_local: false, ..
+                }
+                | CanvasEvent::FocusRootChanged { .. },
             ) => {
                 self.refresh_fold_layout(cx);
                 cx.notify();
@@ -121,18 +141,8 @@ impl StudyCanvasWorkspace {
             }
             DemoState::Folded => {
                 let branch = self.root_id;
-                let changed = self.canvas.update(cx, |c, cx| {
-                    if !c.engine().view().has_branch_children(branch)
-                        || c.engine().view().is_collapsed(branch)
-                    {
-                        return false;
-                    }
-                    c.toggle_view_collapsed(branch, window, cx);
-                    c.engine().view().is_collapsed(branch)
-                });
-                if changed {
-                    self.refresh_fold_layout(cx);
-                }
+                let already_collapsed = self.canvas.read(cx).engine().view().is_collapsed(branch);
+                let changed = !already_collapsed && self.toggle_fold(branch, false, window, cx);
                 self.fit_layout(24., None, window, cx);
                 if changed {
                     self.status_banner =

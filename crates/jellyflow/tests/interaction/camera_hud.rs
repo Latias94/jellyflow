@@ -376,6 +376,8 @@ fn handles_report_exact_hover_and_labels_follow_the_route() {
     let (mut store, a, edge) = scene();
     let mut profile = CanvasProfile::default();
     profile.connection.node_connect_handle_sides = SideMask::HORIZONTAL;
+    profile.connection.node_connect_handle_visibility =
+        jellyflow::NodeConnectHandleVisibility::HoveredOrSelected;
     let mut engine = CanvasEngine::new(profile);
     engine.select_node(&store, Some(a));
     let plan = frame(&mut engine, &store);

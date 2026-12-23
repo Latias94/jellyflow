@@ -1,6 +1,6 @@
 use super::commands::{is_shader_node, node_state_actions};
 use super::editing::RenameExit;
-use super::layout::{comment_fit_options, shoal_layout_changes};
+use super::layout::{comment_fit_options, solve_shoal_layout_stamped};
 use super::render::{chrome_button, studio_panel};
 use super::wires::WireStylePreset;
 use super::{SPHERE_GRID_SIZE, ShaderDemoState, ShaderGraphWorkspace, StudioAction};
@@ -15,16 +15,18 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, hsla, px,
 };
 use jellyflow::{
-    ApplyOutcome, CanvasInput, CanvasPoint, CanvasProfile, CanvasView, ChangeBatch, DocumentStamp,
-    EdgePathAnchor, InputContext, ModifiersState, PointerButton, PointerSample, ToolMode,
-    ViewPoint, ViewSize,
+    ApplyOutcome, CanvasEngine, CanvasInput, CanvasPoint, CanvasProfile, ChangeBatch,
+    DocumentStamp, EdgePathAnchor, InputContext, ModifiersState, PointerButton, PointerSample,
+    ToolMode, ViewPoint, ViewSize,
 };
 use jellyflow_gpui_kit::{
     CanvasAppearance, CanvasTheme, FlowCanvas, MiniMapNodeStyle, edge_hover_action_renderer,
     minimap_style_resolver, selection_overlay_renderer,
 };
-use jellyflow_layout::{ContainerFitGeometry, fit_containers};
-use rustc_hash::FxHashMap;
+use jellyflow_layout::{
+    ContainerFitGeometry, LayoutApplyOptions, LayoutScratch, apply_stamped_layout_to_engine,
+    fit_containers,
+};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -122,12 +124,14 @@ impl ShaderGraphWorkspace {
         profile.scene.minimap_size = ViewSize::new(196.0, 132.0);
         profile.scene.minimap_margin_px = 16.0;
         let appearance = CanvasAppearance::default()
+            .with_comfortable_hit_targets()
             .with_lock_simplified_lod_size(true)
             .with_theme(
                 CanvasTheme::dark()
                     .with_background(hsla(0.62, 0.24, 0.085, 1.0))
                     .with_grid(hsla(0.62, 0.18, 0.24, 0.45)),
             )
+            .with_minimap_style(CanvasTheme::floating_minimap_dark())
             .with_grid_spacing(24.0)
             .with_edge_stroke_width(2.3);
         let canvas = cx.new(|cx| {
@@ -190,8 +194,8 @@ impl ShaderGraphWorkspace {
             initial_preview: Some(seed.color_ramp_node),
             initial_document,
             initial_history_epoch,
-            rename_target: None,
-            rename_drafts: FxHashMap::default(),
+            rename: None,
+            layout_scratch: LayoutScratch::default(),
             last_param_step: None,
             quick_add: None,
             quick_add_focus,
@@ -217,21 +221,30 @@ impl ShaderGraphWorkspace {
 
     pub(super) fn settle_initial_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shoal = self.demo_state == ShaderDemoState::Shoal;
-        let result = self.store.update(cx, |store, store_cx| {
-            if !self.can_settle_initial_state(store) {
-                return None;
-            }
-            // Keep the exclusive borrow through both writes and cleanup. No user command
-            // can enter the initially empty history until after the final notification.
-            let result = {
-                let canvas = self.canvas.read(store_cx);
-                apply_startup_layout(store, canvas.engine().view(), shoal)
-            };
-            if store.revisions() != self.initial_document.revisions {
-                store.clear_history();
-                store_cx.notify();
-            }
-            Some(result)
+        let initial_document = self.initial_document;
+        let initial_history_epoch = self.initial_history_epoch;
+        let scratch = &mut self.layout_scratch;
+        let result = self.canvas.update(cx, |canvas, canvas_cx| {
+            canvas.sync_now(canvas_cx);
+            let store_entity = canvas.source().clone();
+            store_entity.update(canvas_cx, |store, store_cx| {
+                if initial_document != DocumentStamp::of(store)
+                    || initial_history_epoch != store.history_epoch()
+                {
+                    return None;
+                }
+                // Keep the exclusive borrow through both writes and cleanup. No user command
+                // can enter the initially empty history until after the final notification.
+                let result = {
+                    let mut engine = canvas.engine_mut();
+                    apply_startup_layout(store, &mut engine, scratch, shoal)
+                };
+                if store.revisions() != initial_document.revisions {
+                    store.clear_history();
+                    store_cx.notify();
+                }
+                Some(result)
+            })
         });
         let Some(result) = result else {
             return;
@@ -387,21 +400,32 @@ fn studio_input(
 
 fn apply_startup_layout(
     store: &mut ShaderStore,
-    view: &CanvasView,
+    engine: &mut CanvasEngine,
+    scratch: &mut LayoutScratch,
     shoal: bool,
 ) -> Result<(), String> {
-    let geometry = ContainerFitGeometry::from_view(store, view);
+    engine.sync(store);
+    let geometry = ContainerFitGeometry::from_view(store, engine.view());
     let fit = fit_containers(store, &geometry, &comment_fit_options());
-    if !fit.is_empty()
-        && let ApplyOutcome::Rejected(error) = store.apply_change_batch(&ChangeBatch::new(fit))
-    {
-        return Err(format!("Cannot fit containers: {error}"));
+    if !fit.is_empty() {
+        if let ApplyOutcome::Rejected(error) = store.apply_change_batch(&ChangeBatch::new(fit)) {
+            return Err(format!("Cannot fit containers: {error}"));
+        }
+        engine.sync(store);
     }
     if shoal {
-        let changes = shoal_layout_changes(store, view)
+        let (stamped, geometry) = solve_shoal_layout_stamped(store, engine, scratch)
             .map_err(|error| format!("Cannot compute Shoal layout: {error}"))?;
-        if let ApplyOutcome::Rejected(error) = store.apply_change_batch(&ChangeBatch::new(changes))
-        {
+        let prepared = stamped
+            .prepare_apply(
+                engine,
+                store,
+                LayoutApplyOptions::fitted(&geometry, comment_fit_options()),
+            )
+            .map_err(|error| format!("Cannot prepare Shoal layout: {error}"))?;
+        let report = apply_stamped_layout_to_engine(engine, store, prepared, false)
+            .map_err(|error| format!("Cannot apply Shoal layout: {error}"))?;
+        if let ApplyOutcome::Rejected(error) = report.apply_outcome {
             return Err(format!("Cannot apply Shoal layout: {error}"));
         }
     }

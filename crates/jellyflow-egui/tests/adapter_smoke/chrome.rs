@@ -319,7 +319,11 @@ fn four_outside_card_handles_start_reference_wires_and_cancel_on_empty_canvas() 
             .with_fixed_size(CanvasSize::new(140.0, 90.0)),
     );
     let mut store = GraphStore::new(graph);
-    let mut canvas = FlowCanvasState::default().with_spatial_preset();
+    let mut canvas = FlowCanvasState::default()
+        .with_spatial_preset()
+        .with_node_connect_handle_visibility(
+            jellyflow::NodeConnectHandleVisibility::HoveredOrSelected,
+        );
     let egui = egui::Context::default();
     canvas.select_node(&store, Some(a));
     step_canvas(&egui, &mut canvas, &mut store, 0.0, Vec::new());
@@ -471,7 +475,11 @@ fn chrome_scales_only_hovered_handles_and_exposes_wire_target() {
             hit(&canvas, &store, center)
         );
     }
-    canvas = canvas.with_spatial_preset();
+    canvas = canvas
+        .with_spatial_preset()
+        .with_node_connect_handle_visibility(
+            jellyflow::NodeConnectHandleVisibility::HoveredOrSelected,
+        );
     canvas.select_node(&store, Some(left));
     step_canvas(&ctx, &mut canvas, &mut store, 0.4, vec![]);
     let start = pos2(276.0, 200.0);

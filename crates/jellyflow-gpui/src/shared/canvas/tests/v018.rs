@@ -978,3 +978,79 @@ fn appearance_comfortable_hit_targets_raster_frozen_and_reexports_parity() {
     settle(&mut ui, &canvas);
     assert!(!ui.read(|cx| canvas.read(cx).is_raster_frozen()));
 }
+
+#[test]
+fn with_engine_and_source_mut_publishes_commits_events_and_schedules_ticks() {
+    use jellyflow::{ApplyOutcome, CanvasEffects, ChangeBatch, ChangeOrigin, GraphChange};
+    use std::cell::Cell;
+
+    let mut graph = Graph::new();
+    let a = graph.add_node(card(100., 120.));
+    let b = graph.add_node(card(360., 120.));
+    let (_, mut ui, canvas) = mount(graph);
+
+    let committed = Rc::new(RefCell::new(Vec::new()));
+    let mutated = Rc::new(Cell::new(0usize));
+    let selected = Rc::new(RefCell::new(Vec::new()));
+
+    ui.update(|window, cx| {
+        let committed_ref = committed.clone();
+        let mutated_ref = mutated.clone();
+        let selected_ref = selected.clone();
+        cx.subscribe(&canvas, move |_, event, _| match event {
+            FlowCanvasEvent::DocumentCommitted { origin, .. } => {
+                committed_ref.borrow_mut().push(*origin);
+            }
+            FlowCanvasEvent::GraphMutated => {
+                mutated_ref.set(mutated_ref.get() + 1);
+            }
+            FlowCanvasEvent::Engine(CanvasEvent::SelectionChanged { selection, .. }) => {
+                selected_ref.borrow_mut().push(selection.nodes.clone());
+            }
+            _ => {}
+        })
+        .detach();
+
+        let outcome = canvas.update(cx, |canvas, cx| {
+            canvas.with_engine_and_source_mut(window, cx, |engine, store| {
+                let before = engine.capture_layout_rect_snapshot(store);
+                let batch = ChangeBatch::new(vec![GraphChange::MoveNodes(vec![(
+                    a,
+                    CanvasPoint::new(220., 210.),
+                )])]);
+                let outcome = store.apply_change_batch(&batch);
+                let mut effects = match &outcome {
+                    ApplyOutcome::Applied(receipt) => {
+                        let mut effects = engine.sync_local_receipt_selecting(
+                            store,
+                            receipt,
+                            ChangeOrigin::Programmatic,
+                            Some(&[b]),
+                        );
+                        engine.animate_layout_from_rect_snapshot(&before, store);
+                        effects.redraw = true;
+                        effects
+                    }
+                    _ => CanvasEffects::default(),
+                };
+                effects.apply_outcomes.push(outcome.clone());
+                (outcome, effects)
+            })
+        });
+
+        assert!(matches!(outcome, ApplyOutcome::Applied(_)));
+        let c = canvas.read(cx);
+        assert_eq!(
+            c.source().read(cx).graph().nodes[&a].pos,
+            CanvasPoint::new(220., 210.)
+        );
+        assert!(c.selection().nodes.contains(&b));
+        assert!(c.is_layout_animating());
+        assert!(c.tick_scheduled.is_scheduled());
+    });
+
+    ui.refresh().unwrap();
+    assert_eq!(*committed.borrow(), vec![ChangeOrigin::Programmatic]);
+    assert_eq!(mutated.get(), 1);
+    assert!(selected.borrow().iter().any(|nodes| nodes.contains(&b)));
+}

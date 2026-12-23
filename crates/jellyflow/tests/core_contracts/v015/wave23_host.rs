@@ -348,6 +348,8 @@ fn active_source_handle_uses_the_same_core_offset_as_the_resting_handle() {
         let mut store = GraphStore::new(graph);
         let mut profile = CanvasProfile::default();
         profile.connection.show_node_connect_handles = true;
+        profile.connection.node_connect_handle_visibility =
+            jellyflow::NodeConnectHandleVisibility::HoveredOrSelected;
         profile.connection.small_card_retreat_extent_px = 0.;
         profile.connection.node_connect_anchor_mode = NodeConnectAnchorMode::PinHandleSide;
         profile.connection.node_connect_handle_offset_px = 1.0;
@@ -397,6 +399,8 @@ fn active_source_handle_follows_a_floating_wire_anchor() {
     let mut store = GraphStore::new(graph);
     let mut profile = CanvasProfile::default();
     profile.connection.show_node_connect_handles = true;
+    profile.connection.node_connect_handle_visibility =
+        jellyflow::NodeConnectHandleVisibility::HoveredOrSelected;
     profile.connection.small_card_retreat_extent_px = 0.;
     profile.connection.node_connect_anchor_mode = NodeConnectAnchorMode::FloatingNearestSide;
     let mut engine = CanvasEngine::new(profile);

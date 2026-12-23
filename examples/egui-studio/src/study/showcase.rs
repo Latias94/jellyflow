@@ -623,7 +623,7 @@ fn studio_canvases_settle_and_capture() {
         }
         assert!(idle_repaint_delay.as_secs_f32() > 1., "{slug}");
         if slug == "study" {
-            assert!(!study.canvas.engine.needs_tick());
+            assert!(!study.canvas.engine.wake_demand().needs_tick());
             let panel = study
                 .canvas
                 .minimap_bounds()

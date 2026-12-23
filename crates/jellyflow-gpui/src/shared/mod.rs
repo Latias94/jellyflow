@@ -34,7 +34,8 @@ pub use jellyflow::{
     DropCommitOutcome, DropRequest, EdgeVisualRole, EmphasisMode, FrameBudgetPolicy, GesturePhase,
     HitDetail, HostPartId, InputPreset, KeyBinding, KeyBindingOverride, KeyChord, KeySample,
     KeymapMode, KeymapOverrides, LayoutCoordinatePolicy, LogicalKey, ModifiersState,
-    OffscreenIndicatorClickPolicy, OverlayOwner, PopoverPlacement, RasterRequest, RasterSlot,
-    ResizeHandleStyle, RevealOutcome, SwrLookup, SwrRasterCache, SwrRequest, ToolMode, ViewEdgeId,
-    ViewportSettled, WheelSource,
+    NodeBodyConnectModifier, NodeConnectAnchorMode, NodeConnectHandleRolePolicy,
+    NodeConnectHandleVisibility, OffscreenIndicatorClickPolicy, OverlayOwner, PopoverPlacement,
+    RasterRequest, RasterSlot, ResizeHandleStyle, RevealOutcome, SwrLookup, SwrRasterCache,
+    SwrRequest, ToolMode, ViewEdgeId, ViewportSettled, WheelSource,
 };

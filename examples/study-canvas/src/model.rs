@@ -55,6 +55,8 @@ impl CanvasMode {
         profile.text = jellyflow::TextDragPolicy::SelectWhenSelected;
         profile.bindings.context_menu = true;
         profile.connection.default_port_edge_kind = EdgeKind::Reference;
+        profile.connection.node_body_connect_modifier =
+            jellyflow::NodeBodyConnectModifier::AltShift;
         profile.scene.structural_connectors = theme.structural_connector_mode();
         profile.scene.lod_hysteresis = 0.04;
         profile.scene.keep_selected_full_lod = true;
