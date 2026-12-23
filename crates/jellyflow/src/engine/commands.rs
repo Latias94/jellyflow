@@ -717,15 +717,17 @@ impl CanvasEngine {
         has_image: bool,
         handler: impl FnOnce(&mut T, crate::PasteRequest) -> PasteOutcome,
     ) -> CanvasEffects {
-        if self.external_text_editing && matches!(input, crate::CanvasInput::Key(_)) {
-            return self.finish_effects(CanvasEffects::default());
-        }
-        if let crate::CanvasInput::Key(sample) = &input
-            && context.has_keyboard_focus
+        if context.has_keyboard_focus
+            && !self.external_text_editing
             && self.profile().bindings.host_shortcut_policy
                 == crate::HostShortcutPolicy::HandleInEngine
-            && self.profile().bindings.resolve(*sample)
-                == Some(crate::KeyBinding::Shortcut(crate::HostShortcut::Paste))
+            && match &input {
+                crate::CanvasInput::Key(sample) => {
+                    self.keymap.resolve(self.profile().bindings, *sample)
+                }
+                crate::CanvasInput::KeyBinding(binding) => Some(*binding),
+                _ => None,
+            } == Some(crate::KeyBinding::Shortcut(crate::HostShortcut::Paste))
         {
             let mut effects = self.handle_paste(target, text, has_image, handler);
             effects.clear_text_selection = context.has_text_selection

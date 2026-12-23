@@ -1,5 +1,8 @@
 //! Renderer-neutral input samples, bindings, and dispatch effects.
 
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
 use crate::{
     ApplyOutcome, CanvasEvent, CanvasKeyAction, CanvasPoint, CursorHint, HitTarget, OverlayId,
     SelectionMode, ViewDelta, ViewPoint, ViewRect, ViewSize,
@@ -13,7 +16,9 @@ pub enum PointerButton {
     Right,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[non_exhaustive]
 pub struct ModifiersState {
     pub shift: bool,
@@ -216,6 +221,8 @@ pub enum CanvasInput {
     PointerCancel,
     PointerLeave,
     Key(KeySample),
+    /// A semantic command already resolved by the host, subject to canvas focus and edit ownership.
+    KeyBinding(KeyBinding),
     /// Keyboard modifiers changed without pointer movement (refreshes active gestures in place).
     ModifiersChanged(ModifiersState),
     Wheel(WheelSample),
@@ -320,7 +327,7 @@ impl InputContext {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum LogicalKey {
     Escape,
@@ -379,7 +386,7 @@ impl KeySample {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum HostShortcut {
     Undo,
@@ -406,12 +413,189 @@ pub enum HostShortcutPolicy {
     EmitEvent,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum KeyBinding {
     Action(CanvasKeyAction),
     Shortcut(HostShortcut),
     SpacePan(bool),
+}
+
+impl KeyBinding {
+    fn accepts_repeat(self) -> bool {
+        !matches!(
+            self,
+            Self::Shortcut(
+                HostShortcut::Paste
+                    | HostShortcut::Duplicate
+                    | HostShortcut::Copy
+                    | HostShortcut::Cut
+            ) | Self::Action(CanvasKeyAction::EditSelection | CanvasKeyAction::ToggleCollapse)
+        )
+    }
+}
+
+/// A logical key and its exact modifier state. Shift remains explicit even for letters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct KeyChord {
+    pub key: LogicalKey,
+    pub modifiers: ModifiersState,
+}
+
+impl KeyChord {
+    #[must_use]
+    pub const fn new(key: LogicalKey, modifiers: ModifiersState) -> Self {
+        let key = match key {
+            LogicalKey::Char(c) => LogicalKey::Char(c.to_ascii_lowercase()),
+            other => other,
+        };
+        Self { key, modifiers }
+    }
+
+    fn normalized(self) -> Self {
+        Self::new(self.key, self.modifiers)
+    }
+}
+
+/// A per-event answer or a persistent override for a single chord.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum KeyBindingOverride {
+    /// Consult the next layer of bindings.
+    #[default]
+    Inherit,
+    /// Leave the event available to the host without consulting lower layers.
+    Unbound,
+    Bind(KeyBinding),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum KeymapMode {
+    /// Fall back to the profile's input bindings.
+    #[default]
+    Default,
+    /// Only explicit bindings are active.
+    HostOnly,
+}
+
+/// Pane-local shortcuts. The empty map needs no heap storage.
+/// Overrides serialize as ordered records so JSON and TOML never need compound map keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeymapOverrides {
+    mode: KeymapMode,
+    #[serde(with = "keymap_entries")]
+    overrides: BTreeMap<KeyChord, KeyBindingOverride>,
+}
+
+mod keymap_entries {
+    use super::{BTreeMap, KeyBindingOverride, KeyChord};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Entry {
+        chord: KeyChord,
+        binding: KeyBindingOverride,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        entries: &BTreeMap<KeyChord, KeyBindingOverride>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            entries
+                .iter()
+                .map(|(&chord, &binding)| Entry { chord, binding }),
+        )
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<KeyChord, KeyBindingOverride>, D::Error> {
+        Ok(Vec::<Entry>::deserialize(deserializer)?
+            .into_iter()
+            .map(|entry| (entry.chord.normalized(), entry.binding))
+            .collect())
+    }
+}
+
+impl KeymapOverrides {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn host_only() -> Self {
+        Self::new().with_mode(KeymapMode::HostOnly)
+    }
+
+    #[must_use]
+    pub fn with_mode(mut self, mode: KeymapMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    pub fn bind(&mut self, chord: KeyChord, binding: KeyBinding) {
+        self.overrides
+            .insert(chord.normalized(), KeyBindingOverride::Bind(binding));
+    }
+
+    pub fn unbind(&mut self, chord: KeyChord) {
+        self.overrides
+            .insert(chord.normalized(), KeyBindingOverride::Unbound);
+    }
+
+    /// Restores the mode's fallback for this chord.
+    pub fn clear(&mut self, chord: KeyChord) {
+        self.overrides.remove(&chord.normalized());
+    }
+
+    /// Removes all overrides, preserving the current mode.
+    pub fn clear_all(&mut self) {
+        self.overrides.clear();
+    }
+
+    #[must_use]
+    pub fn mode(&self) -> KeymapMode {
+        self.mode
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &BTreeMap<KeyChord, KeyBindingOverride> {
+        &self.overrides
+    }
+
+    #[must_use]
+    pub fn resolve(&self, base: InputBindings, sample: KeySample) -> Option<KeyBinding> {
+        self.resolve_with(base, sample, KeyBindingOverride::Inherit)
+    }
+
+    pub(crate) fn resolve_with(
+        &self,
+        base: InputBindings,
+        sample: KeySample,
+        mut decision: KeyBindingOverride,
+    ) -> Option<KeyBinding> {
+        if sample.composing {
+            return None;
+        }
+        if decision == KeyBindingOverride::Inherit && !self.overrides.is_empty() {
+            let chord = KeyChord::new(sample.key, sample.modifiers);
+            decision = self.overrides.get(&chord).copied().unwrap_or_default();
+        }
+        match decision {
+            KeyBindingOverride::Inherit if self.mode == KeymapMode::Default => base.resolve(sample),
+            KeyBindingOverride::Inherit | KeyBindingOverride::Unbound => None,
+            KeyBindingOverride::Bind(KeyBinding::SpacePan(_)) if !sample.pressed => {
+                Some(KeyBinding::SpacePan(false))
+            }
+            KeyBindingOverride::Bind(binding) => {
+                (sample.pressed && (!sample.repeat || binding.accepts_repeat())).then_some(binding)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -631,6 +815,11 @@ impl InputBindings {
     /// Resolves a logical key after the host has translated its native event.
     #[must_use]
     pub fn resolve(self, sample: KeySample) -> Option<KeyBinding> {
+        self.resolve_builtin(sample)
+            .filter(|binding| !sample.repeat || binding.accepts_repeat())
+    }
+
+    fn resolve_builtin(self, sample: KeySample) -> Option<KeyBinding> {
         use CanvasKeyAction as Action;
         use HostShortcut as Shortcut;
         use LogicalKey as Key;
@@ -638,11 +827,7 @@ impl InputBindings {
         if sample.composing {
             return None;
         }
-        let modifiers = sample.modifiers;
-        let key = match sample.key {
-            Key::Char(value) => Key::Char(value.to_ascii_lowercase()),
-            key => key,
-        };
+        let KeyChord { key, modifiers } = KeyChord::new(sample.key, sample.modifiers);
         if key == Key::Space && self.space_left_pan && (!sample.pressed || !modifiers.any()) {
             return Some(KeyBinding::SpacePan(sample.pressed));
         }
@@ -667,14 +852,6 @@ impl InputBindings {
                 (Key::Zero | Key::Char('0'), true) => Shortcut::FitView,
                 _ => return None,
             };
-            if sample.repeat
-                && matches!(
-                    shortcut,
-                    Shortcut::Paste | Shortcut::Duplicate | Shortcut::Copy | Shortcut::Cut
-                )
-            {
-                return None;
-            }
             return Some(KeyBinding::Shortcut(shortcut));
         }
         if modifiers.secondary || modifiers.control || modifiers.meta {
@@ -739,9 +916,6 @@ impl InputBindings {
             Key::Zero | Key::Char('0') => return Some(KeyBinding::Shortcut(Shortcut::ResetZoom)),
             _ => return None,
         };
-        if sample.repeat && matches!(action, Action::EditSelection | Action::ToggleCollapse) {
-            return None;
-        }
         Some(KeyBinding::Action(action))
     }
 }

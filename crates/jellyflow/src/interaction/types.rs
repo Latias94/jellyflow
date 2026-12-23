@@ -759,7 +759,7 @@ pub enum CanvasPressAction {
 
 /// Keymap-agnostic semantic keyboard action forwarded by the UI adapter when no text editor owns
 /// focus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum CanvasKeyAction {
     Escape,

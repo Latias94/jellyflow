@@ -37,6 +37,54 @@ fn allocations(f: impl FnOnce()) -> usize {
 fn node_at(x: f32, y: f32) -> Node {
     Node::new("n", CanvasPoint::new(x, y), ())
 }
+
+#[test]
+fn default_keymap_and_idle_key_dispatch_are_allocation_free() {
+    let mut engine = CanvasEngine::default();
+    let graph: Graph = Graph::new();
+    let mut store = GraphStore::new(graph);
+    let mut ctx = InputContext::default();
+    ctx.has_keyboard_focus = true;
+    let mut effects = CanvasEffects::default();
+    let base = engine.profile().bindings;
+    let space = KeySample::new(LogicalKey::Space, Default::default());
+    engine.dispatch_into(
+        &mut store,
+        CanvasInput::Key(space.with_pressed(false)),
+        ctx,
+        &mut effects,
+    );
+    assert_eq!(
+        allocations(|| {
+            let map = std::hint::black_box(KeymapOverrides::default());
+            for sample in [
+                KeySample::new(LogicalKey::Char('F'), Default::default()),
+                KeySample::new(
+                    LogicalKey::Char('v'),
+                    ModifiersState::new(false, false, true, false, true),
+                ),
+                KeySample::new(LogicalKey::Char('?'), Default::default()),
+                space,
+                space.with_pressed(false),
+                space.with_composing(true),
+            ] {
+                assert_eq!(map.resolve(base, sample), base.resolve(sample));
+            }
+            engine.set_keymap_overrides(map);
+            for pressed in [true, false] {
+                engine.dispatch_into(
+                    &mut store,
+                    CanvasInput::Key(space.with_pressed(pressed)),
+                    ctx,
+                    &mut effects,
+                );
+                assert!(effects.consumed);
+            }
+        }),
+        0
+    );
+}
+
 #[test]
 fn warmed_frames_native_hits_and_input() {
     let mut graph: Graph = Graph::new();

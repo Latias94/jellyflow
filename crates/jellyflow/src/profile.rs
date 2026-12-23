@@ -624,6 +624,7 @@ impl Default for CanvasProfile {
 }
 
 impl CanvasProfile {
+    /// Free placement with persistent document coordinates and device-aware scrolling.
     #[must_use]
     pub fn spatial_hypertext() -> Self {
         Self {
@@ -661,12 +662,37 @@ impl CanvasProfile {
         Self::mindmap().with_derived_structural_connectors(crate::EdgeRoute::mindmap_branch())
     }
 
+    /// A pane-local mind map with derived branches and click-or-drag node handles.
+    /// Solve up to 64 dirty routes per frame and defer crossings while the camera moves.
+    #[must_use]
+    pub fn projected_mindmap() -> Self {
+        let mut profile = Self::mindmap_derived();
+        profile.interaction.layout_coordinate_policy = LayoutCoordinatePolicy::ProjectedView;
+        profile.scene.resize_handle_style = ResizeHandleStyle::CornersWithEdgeHit;
+        profile.connection.node_handle_trigger = ConnectTriggerMode::ClickEmitOrDrag;
+        profile.frame_budget = FrameBudgetPolicy {
+            max_dirty_routes_per_frame: Some(64),
+            crossing_budget: CrossingBudgetPolicy::DeferDuringCameraMotion,
+        };
+        profile
+    }
+
+    /// An indented, pane-local outline with invisible resize bands along row edges.
+    #[must_use]
+    pub fn projected_outline() -> Self {
+        let mut profile = Self::projected_mindmap();
+        profile.drop.orientation = crate::BranchLayoutMode::IndentOutline;
+        profile.scene.resize_handle_style = ResizeHandleStyle::EdgeHitOnly;
+        profile
+    }
+
     #[must_use]
     pub fn with_derived_structural_connectors(mut self, route: crate::EdgeRoute) -> Self {
         self.scene.structural_connectors = crate::StructuralConnectorMode::derived(route);
         self
     }
 
+    /// Bilateral branches with persistent coordinates, subtree dragging and sibling reordering.
     #[must_use]
     pub fn mindmap() -> Self {
         let mut profile = Self::spatial_hypertext();
@@ -678,8 +704,6 @@ impl CanvasProfile {
             NodeConnectHandleRolePolicy::AvoidBranchAxes;
         profile.connection.node_connect_handle_visibility =
             NodeConnectHandleVisibility::NearestSideOnHover;
-        profile.drop.merge_mode = DropMergeMode::Disabled;
-        profile.drop.orientation = crate::BranchLayoutMode::Bilateral;
         profile.drop.emit_blank_canvas_drop_request = true;
         profile.drop.child_zone = ChildDropZoneMode::BodyEdgeRatio(0.36);
         profile.drop.enable_sibling_reorder = true;

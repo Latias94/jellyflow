@@ -2,8 +2,8 @@ use crate::interaction::GestureHits;
 use crate::{
     ApplyOutcome, CanvasEffects, CanvasEvent, CanvasInput, CanvasKeyAction, ChangeOrigin,
     CommitError, CustomPointerEvent, CustomPointerPhase, ExternalDragInput, GraphCommandTarget,
-    HostShortcut, InputContext, KeyBinding, KeySample, LogicalKey, ModifiersState,
-    PointerCaptureEffect, ToolMode,
+    HostShortcut, InputContext, KeyBinding, KeyBindingOverride, KeySample, LogicalKey,
+    ModifiersState, PointerCaptureEffect, ToolMode,
 };
 use crate::{CanvasPoint, CanvasView, DropCommitOutcome, DropPreview, DropRequest, NodeId};
 use rustc_hash::FxHashMap;
@@ -26,6 +26,37 @@ impl CanvasEngine {
         self.dispatch_with_drop_handler(target, input, context, |_, _, _| {
             DropCommitOutcome::Unhandled
         })
+    }
+
+    /// Dispatches a host-resolved command through the normal focus, editing and effect path.
+    /// The host owns composition and repeat filtering for semantic commands.
+    pub fn dispatch_key_binding<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        binding: KeyBinding,
+        ctx: InputContext,
+    ) -> CanvasEffects {
+        self.dispatch(target, CanvasInput::KeyBinding(binding), ctx)
+    }
+
+    /// Resolves a native key before consulting the pane's keymap and profile.
+    /// Return [KeyBindingOverride::Inherit] for normal lookup. Composition, semantic
+    /// commands and non-key inputs bypass the callback.
+    pub fn dispatch_with_key_resolver<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        input: CanvasInput,
+        ctx: InputContext,
+        resolver: impl FnMut(KeySample) -> KeyBindingOverride,
+    ) -> CanvasEffects {
+        self.dispatch_core(
+            target,
+            input,
+            ctx,
+            resolver,
+            (|_, _, _, _| None, |_, _, _| DropCommitOutcome::Unhandled),
+            CanvasEffects::default(),
+        )
     }
 
     /// Handles a validated spatial drop once, synchronously, with exclusive access to the target.
@@ -66,8 +97,8 @@ impl CanvasEngine {
             target,
             input,
             context,
-            on_preview,
-            on_drop,
+            |_| KeyBindingOverride::Inherit,
+            (on_preview, on_drop),
             CanvasEffects::default(),
         )
     }
@@ -76,8 +107,8 @@ impl CanvasEngine {
         target: &mut T,
         input: CanvasInput,
         context: InputContext,
-        mut on_preview: P,
-        mut on_drop: F,
+        resolver: impl FnMut(KeySample) -> KeyBindingOverride,
+        (mut on_preview, mut on_drop): (P, F),
         mut effects: CanvasEffects,
     ) -> CanvasEffects
     where
@@ -99,10 +130,6 @@ impl CanvasEngine {
         let entering = matches!(
             input,
             CanvasInput::ExternalDrag(ExternalDragInput::Enter { .. })
-        );
-        let refresh = matches!(
-            input,
-            CanvasInput::Tick { .. } | CanvasInput::Wheel(_) | CanvasInput::Pinch(_)
         );
         let camera_input = matches!(input, CanvasInput::Wheel(_) | CanvasInput::Pinch(_));
         let dropping = self.controller.has_drop_preview();
@@ -154,16 +181,14 @@ impl CanvasEngine {
         ) {
             self.keyboard_focus_visible = false;
         }
-        let keyboard = matches!(input, CanvasInput::Key(_));
-        let selection_before = matches!(
-            input,
-            CanvasInput::PointerUp(_)
-                | CanvasInput::Key(_)
-                | CanvasInput::ExternalDrag(ExternalDragInput::Drop(_))
-        )
+        let keyboard = matches!(input, CanvasInput::Key(_) | CanvasInput::KeyBinding(_));
+        let selection_before = (keyboard
+            || matches!(
+                input,
+                CanvasInput::PointerUp(_) | CanvasInput::ExternalDrag(ExternalDragInput::Drop(_))
+            ))
         .then(|| self.view.selection.clone());
         let viewport_before = self.viewport();
-        let visual_tick = matches!(input, CanvasInput::Tick { .. });
         let hover = matches!(input, CanvasInput::PointerMove(_))
             && self.pointer.is_none()
             && self.controller.is_idle();
@@ -211,7 +236,8 @@ impl CanvasEngine {
                 }
                 effects
             }
-            CanvasInput::Key(sample) => self.key(target, sample, context),
+            CanvasInput::Key(sample) => self.key(target, sample, context, resolver),
+            CanvasInput::KeyBinding(binding) => self.key_binding(target, binding, context),
             CanvasInput::ModifiersChanged(modifiers) => self.modifiers_changed(target, modifiers),
             CanvasInput::Wheel(sample)
                 if self.owns_camera_gesture(
@@ -249,7 +275,7 @@ impl CanvasEngine {
             effects.merge(action)
         }
         effects.redraw |= focus_before != self.keyboard_focus_visible;
-        if refresh && self.controller.has_drop_preview() {
+        if camera_input && self.controller.has_drop_preview() {
             self.refresh_drop_preview(target);
         }
         effects.redraw |=
@@ -343,7 +369,7 @@ impl CanvasEngine {
             effects,
             old_capture,
             hover,
-            visual_tick,
+            false,
             viewport_before,
             camera_input,
             queued_before,
@@ -689,8 +715,8 @@ impl CanvasEngine {
             target,
             input,
             context,
-            |_, _, _, _| None,
-            |_, _, _| DropCommitOutcome::Unhandled,
+            |_| KeyBindingOverride::Inherit,
+            (|_, _, _, _| None, |_, _, _| DropCommitOutcome::Unhandled),
             std::mem::take(out),
         )
     }
@@ -1031,35 +1057,55 @@ impl CanvasEngine {
         target: &mut T,
         sample: KeySample,
         ctx: InputContext,
+        mut resolver: impl FnMut(KeySample) -> KeyBindingOverride,
     ) -> CanvasEffects {
-        if self.external_text_editing {
-            return CanvasEffects::default();
-        }
-        if let Some(surface) = &mut self.text_surface {
+        if !self.external_text_editing
+            && let Some(surface) = &mut self.text_surface
+        {
             surface.modifiers = sample.modifiers;
         }
+        // A held pan must end even if focus, modifiers or bindings changed since key-down.
         if sample.key == LogicalKey::Space && !sample.pressed {
+            return self.key_binding(target, KeyBinding::SpacePan(false), ctx);
+        }
+        if self.external_text_editing || sample.composing {
+            return CanvasEffects::default();
+        }
+        let Some(binding) =
+            self.keymap
+                .resolve_with(self.profile().bindings, sample, resolver(sample))
+        else {
+            return CanvasEffects::default();
+        };
+        self.key_binding(target, binding, ctx)
+    }
+
+    fn key_binding<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        target: &mut T,
+        binding: KeyBinding,
+        ctx: InputContext,
+    ) -> CanvasEffects {
+        if binding == KeyBinding::SpacePan(false) {
             return CanvasEffects {
                 consumed: std::mem::take(&mut self.space_held),
                 ..CanvasEffects::default()
             };
         }
-        if sample.composing
-            || (self.tool_mode() == ToolMode::Passthrough && sample.key != LogicalKey::Space)
+        if self.external_text_editing
+            || (self.tool_mode() == ToolMode::Passthrough && binding != KeyBinding::SpacePan(true))
         {
             return CanvasEffects::default();
         }
-        if sample.pressed
-            && sample.key == LogicalKey::Escape
-            && matches!(self.pointer, Some(HeldPointer::CustomPrimary { .. }))
-        {
+        let escape = binding == KeyBinding::Action(CanvasKeyAction::Escape);
+        if escape && matches!(self.pointer, Some(HeldPointer::CustomPrimary { .. })) {
             return self.key_action(target, CanvasKeyAction::Escape);
         }
         if !ctx.has_keyboard_focus {
             return CanvasEffects::default();
         }
         if self.edit.is_some() {
-            if sample.pressed && sample.key == LogicalKey::Escape {
+            if escape {
                 self.change_editing_node(None, crate::EditEndReason::Cancelled);
                 let mut effects = self.cancel_gesture();
                 effects.redraw = true;
@@ -1068,9 +1114,6 @@ impl CanvasEngine {
             }
             return CanvasEffects::default();
         }
-        let Some(binding) = self.profile().bindings.resolve(sample) else {
-            return CanvasEffects::default();
-        };
         if let KeyBinding::Action(CanvasKeyAction::FocusNext { reverse }) = binding
             && self.profile().bindings.tab_navigation == crate::TabNavigationPolicy::ExitAtBoundary
             && self

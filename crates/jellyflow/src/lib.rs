@@ -65,10 +65,10 @@ pub use ids::{DocumentKey, EdgeId, GraphId, NodeId, PortId, ViewEdgeId};
 pub use input::{
     ArrowKeyMode, AxisInputPolicy, CanvasEffects, CanvasInput, ContextMenuRequest, EditEndReason,
     EndEditFocusPolicy, ExternalDragInput, FocusEffect, GesturePhase, HostShortcut,
-    HostShortcutPolicy, InputBindings, InputContext, InputPreset, KeyBinding, KeySample,
-    LogicalKey, ModifiersState, PanButtons, PasteRequest, PinchSample, PointerButton,
-    PointerCaptureEffect, PointerSample, TabNavigationPolicy, WheelAction, WheelMode, WheelSample,
-    WheelSource,
+    HostShortcutPolicy, InputBindings, InputContext, InputPreset, KeyBinding, KeyBindingOverride,
+    KeyChord, KeySample, KeymapMode, KeymapOverrides, LogicalKey, ModifiersState, PanButtons,
+    PasteRequest, PinchSample, PointerButton, PointerCaptureEffect, PointerSample,
+    TabNavigationPolicy, WheelAction, WheelMode, WheelSample, WheelSource,
 };
 pub use input_helpers::{
     ClipboardOwnershipTracker, ClipboardPasteDecision, GraphClipboardOwnership, ImeState,

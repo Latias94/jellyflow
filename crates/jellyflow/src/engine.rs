@@ -412,6 +412,7 @@ pub struct CanvasEngine {
     last_sample: Option<(PointerSample, Option<ViewRect>)>,
     release_pending: bool,
     pending_events: Vec<crate::CanvasEvent>,
+    keymap: crate::KeymapOverrides,
     space_held: bool,
     external_text_editing: bool,
     observed_editor: Option<NodeId>,
@@ -510,6 +511,7 @@ impl CanvasEngine {
             last_sample: None,
             release_pending: false,
             pending_events: Vec::new(),
+            keymap: crate::KeymapOverrides::default(),
             space_held: false,
             external_text_editing: false,
             observed_editor: None,
@@ -730,6 +732,20 @@ impl CanvasEngine {
         self.drop_probe_dirty = true;
         self.invalidate_frame();
         true
+    }
+
+    /// Replaces this pane's shortcuts without changing the profile or active gestures.
+    pub fn set_keymap_overrides(&mut self, overrides: crate::KeymapOverrides) {
+        self.keymap = overrides;
+    }
+
+    #[must_use]
+    pub fn keymap_overrides(&self) -> &crate::KeymapOverrides {
+        &self.keymap
+    }
+
+    pub fn keymap_overrides_mut(&mut self) -> &mut crate::KeymapOverrides {
+        &mut self.keymap
     }
 
     /// Updates input bindings in place without cancelling active animations or pointer gestures.
