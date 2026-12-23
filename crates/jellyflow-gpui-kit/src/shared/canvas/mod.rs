@@ -20,7 +20,7 @@ use jellyflow::{
     CanvasView, ChangeOrigin, CommitError, ContextMenuRequest, CursorHint, CustomPointerEvent,
     DocumentKey, DropCommitOutcome, DropIntent, DropPreview, DropRequest, EdgeId, EmphasisMode,
     GraphCommandTarget, HostPartId, InputBindings, InputPreset, InteractionPresentation,
-    ModifiersState, NodeId, NodeLod, RenderLayoutOptions, ToolMode, ViewPoint, ViewRect, ViewSize,
+    ModifiersState, NodeId, NodeLod, RenderLayoutOptions, ToolMode, ViewPoint, ViewSize,
     ViewportSettleWake, ViewportTransform, WireDrop,
 };
 use rustc_hash::FxHashMap;
@@ -1066,10 +1066,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     /// Clamps the top-left of a screen-space overlay inside the safe area around the minimap.
     #[must_use]
     pub fn clamp_overlay_pos(&self, pos: ViewPoint, size: ViewSize, margin_px: f32) -> ViewPoint {
-        self.place_overlay(size, |safe| {
-            safe.clamp_child(ViewRect::new(pos, size), margin_px)
-        })
-        .map_or(pos, |rect| rect.origin)
+        self.engine()
+            .clamp_overlay_pos(self.viewport_size(), pos, size, margin_px)
     }
 
     // A frame or command can sync the engine before the source observer runs.

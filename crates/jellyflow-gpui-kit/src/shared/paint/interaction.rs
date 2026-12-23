@@ -4,17 +4,42 @@ use crate::backend::{
     App, BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder, Pixels, Point, Window,
     fill, point, px,
 };
-use crate::{CanvasAppearance, EdgeHalo, EdgeStyle};
+use crate::{CanvasAppearance, CanvasTheme, EdgeHalo, EdgeStyle};
 use jellyflow::{
-    EdgeMarkerKind, FramePlan, HitTarget, MAX_STROKE_WIDTH_PX, ViewRect, ViewSize,
+    EdgeMarkerKind, EdgeVisualOptions, EdgeVisualRole, FramePlan, HitTarget, MAX_STROKE_WIDTH_PX,
+    ViewRect, ViewSize,
     paint::{InteractionOverlayScene, OverlayLayer as L, OverlayPrimitive as P},
+    resolve_edge_visual_spec,
 };
+
+pub(super) fn overlay_line_color(theme: &CanvasTheme, layer: L, opacity: f32) -> Hsla {
+    let base = if layer == L::Handles {
+        theme.handle_fill
+    } else {
+        theme.guide
+    };
+    faded(base, opacity)
+}
+
+pub(super) fn overlay_plus_color(
+    theme: &CanvasTheme,
+    filled: bool,
+    hot: bool,
+    opacity: f32,
+) -> Hsla {
+    let base = if filled || hot {
+        theme.handle_fill
+    } else {
+        theme.handle_stroke
+    };
+    faded(base, opacity)
+}
 
 fn paint_layer(
     origin: ScreenPoint,
     scene: &InteractionOverlayScene,
     layer: L,
-    theme: &crate::CanvasTheme,
+    theme: &CanvasTheme,
     window: &mut Window,
 ) {
     for &primitive in scene.layer(layer) {
@@ -48,15 +73,16 @@ fn paint_layer(
                         .border_color(faded(color, opacity)),
                 );
             }
-            P::Line { start, end, width } => line(
+            P::Line {
+                start,
+                end,
+                width,
+                opacity,
+            } => line(
                 view_to_window(origin, start),
                 view_to_window(origin, end),
                 width,
-                if layer == L::Handles {
-                    theme.handle_fill
-                } else {
-                    theme.guide
-                },
+                overlay_line_color(theme, layer, opacity),
                 window,
             ),
             P::Marquee {
@@ -149,18 +175,20 @@ fn paint_layer(
                 center,
                 arm,
                 opacity,
-                ..
+                hot,
+                filled,
             } => plus(
                 view_to_window(origin, center),
                 arm,
                 1.5,
-                faded(theme.handle_fill, opacity),
+                overlay_plus_color(theme, filled, hot, opacity),
                 window,
             ),
             _ => {}
         }
     }
 }
+
 pub(in crate::shared) fn paint_backdrop_dim(
     bounds: Bounds<Pixels>,
     scene: &InteractionOverlayScene,
@@ -175,6 +203,7 @@ pub(in crate::shared) fn paint_backdrop_dim(
         window,
     );
 }
+
 pub(in crate::shared) struct OverlayPaintContext<'a> {
     pub bounds: Bounds<Pixels>,
     pub frame: &'a FramePlan,
@@ -191,6 +220,7 @@ pub(in crate::shared) struct OverlayPaintContext<'a> {
 pub(in crate::shared) fn paint_overlays(
     context: OverlayPaintContext<'_>,
     window: &mut Window,
+    cx: &mut App,
 ) -> bool {
     let OverlayPaintContext {
         bounds,
@@ -216,7 +246,7 @@ pub(in crate::shared) fn paint_overlays(
         paint_layer(origin, scene, layer, theme, window);
     }
     if show_drop_preview {
-        paint_drop_preview(origin, drop_scene, appearance, window);
+        paint_drop_preview(origin, drop_scene, appearance, window, cx);
     }
     // 3. Active connection wire preview (honoring custom colors, gradients, dashes, and animation).
     if let Some(conn) = &presentation.connection_preview
@@ -235,7 +265,7 @@ pub(in crate::shared) fn paint_overlays(
         let target_color = if valid == Some(false) {
             None
         } else {
-            custom_style.gradient_end_color
+            custom_style.target_color
         };
         let stroke_width = positive(custom_style.width)
             .unwrap_or(2.6)
@@ -245,6 +275,18 @@ pub(in crate::shared) fn paint_overlays(
         } else {
             Some((6.0, 4.0))
         };
+        let mut options = EdgeVisualOptions::default();
+        options.role = if valid == Some(false) {
+            EdgeVisualRole::Dimmed
+        } else {
+            EdgeVisualRole::Default
+        };
+        options.animated = custom_style.animated.unwrap_or(false);
+        options.speed_px_per_sec = custom_style.speed.unwrap_or(36.0);
+        options.elapsed_secs = f64::from(edge_anim_phase);
+        options.reduce_motion = reduce_motion;
+        options.dash = custom_style.dash.or_else(|| default_dash.map(Some));
+        let spec = resolve_edge_visual_spec(options).expect("valid unit zoom");
         let wire = Wire {
             style: custom_style,
             bg_fill: theme.background,
@@ -259,7 +301,7 @@ pub(in crate::shared) fn paint_overlays(
                 })
                 .with_width(5.0),
             ),
-            dash: default_dash,
+            dash: spec.dash,
             phase: 0.,
             source_marker: EdgeMarkerKind::None,
             target_marker: EdgeMarkerKind::None,
@@ -267,7 +309,7 @@ pub(in crate::shared) fn paint_overlays(
             hide_markers: false,
             simplified: false,
         };
-        let (wire, animated) = wire.resolve(valid != Some(false), reduce_motion, edge_anim_phase);
+        let (wire, animated) = wire.finalize_ink(spec.moving, spec.phase_px);
         preview_animated =
             wire.paint(bounds, viewport, path.into(), (&[], &[]), strokes, window) && animated;
     }
@@ -287,7 +329,7 @@ pub(in crate::shared) fn shell_rect(item: &jellyflow::ExitingNodeItem) -> ViewRe
 pub(in crate::shared) fn paint_exiting_nodes(
     bounds: Bounds<Pixels>,
     frame: &FramePlan,
-    theme: &crate::CanvasTheme,
+    theme: &CanvasTheme,
     window: &mut Window,
 ) {
     for item in &frame.exiting_nodes {
@@ -323,37 +365,24 @@ pub(in crate::shared) struct IndicatorBuffers {
     measured: Vec<ViewSize>,
     obstacles: Vec<ViewRect>,
 }
+
 impl IndicatorBuffers {
     pub fn prepare(&mut self, frame: &FramePlan, safe: ViewRect, scale: f32) {
-        self.items.clear();
         self.measured.clear();
-        self.obstacles.clear();
-        self.items.extend_from_slice(frame.offscreen_indicators());
-        if self.items.is_empty() {
-            return;
-        }
-        self.measured.extend(self.items.iter().map(|item| {
-            let size = item.screen_rect.size;
-            ViewSize::new(size.width * scale, size.height * scale)
-        }));
-        self.obstacles.extend(
-            frame
-                .foreground_nodes
-                .iter()
-                .map(|n| n.screen_rect())
-                .filter(|r| safe.intersects(*r)),
-        );
-        if let Some(map) = frame.minimap_projection {
-            self.obstacles.push(map.panel_rect);
-        }
-        jellyflow::place_offscreen_indicators(
+        self.measured
+            .extend(frame.offscreen_indicators().iter().map(|item| {
+                let size = item.screen_rect.size;
+                ViewSize::new(size.width * scale, size.height * scale)
+            }));
+        frame.place_offscreen_indicators_into(
             safe,
-            &mut self.items,
             &self.measured,
-            &self.obstacles,
+            &mut self.items,
+            &mut self.obstacles,
         );
     }
 }
+
 pub(in crate::shared) fn paint_indicators(
     origin: Point<Pixels>,
     frame: &FramePlan,

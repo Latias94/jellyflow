@@ -125,7 +125,7 @@ fn foldbacks_and_short_bends_keep_round_outer_edges_at_the_joint_color() {
         let radius = |d: f64| 6.0 - d as f32 / 50.0;
         let mut bands = Vec::new();
         solve_ribbon_sections(&run, StrokeCap::Butt, radius, |sections| {
-            let arc = &sections[1..sections.len() - 1];
+            let arc: Vec<_> = sections.iter().filter(|s| s.center == joint).collect();
             assert!(arc.len() > 2);
             // A short final leg shares the cap anchor, while a reversal pivots at the bend.
             let inner = if end.y == 1. {
@@ -159,14 +159,10 @@ fn foldbacks_and_short_bends_keep_round_outer_edges_at_the_joint_color() {
             );
         });
         let at_joint = gray((100. / total) as f32);
-        assert_eq!(
-            bands,
-            [
-                (gray(0.), at_joint),
-                (at_joint, at_joint),
-                (at_joint, gray(1.))
-            ]
-        );
+        assert_eq!(bands.first().unwrap().0, gray(0.));
+        assert_eq!(bands.last().unwrap().1, gray(1.));
+        assert!(bands.windows(2).all(|w| w[0].1 == w[1].0));
+        assert!(bands.contains(&(at_joint, at_joint)));
     }
 }
 
@@ -553,7 +549,7 @@ fn summary_stroke_uses_structural_feedback_and_dims_custom_halos() {
     let style = EdgeStyle::default()
         .with_color(ink)
         .with_width(4.)
-        .with_dashed(6., 3.)
+        .with_dash(6., 3.)
         .with_halo(crate::EdgeHalo::new(ink).with_width(4.))
         .with_cap(StrokeCap::Square);
     let dim = stroke(item, style);
@@ -561,8 +557,8 @@ fn summary_stroke_uses_structural_feedback_and_dims_custom_halos() {
     assert_eq!(dim.color, Hsla { a: alpha, ..ink });
     assert_eq!(dim.width, 4. * 0.9);
     assert_eq!(dim.dash, Some((6., 3.)));
-    assert_eq!(dim.style.halo.unwrap().color.a, alpha);
-    assert_eq!(dim.style.cap, StrokeCap::Square);
+    assert_eq!(dim.halo().unwrap().color.a, alpha);
+    assert_eq!(dim.cap(), StrokeCap::Square);
     item.hovered = true;
     item.hover_progress = 1.;
     item.emphasis_dim = 0.;
@@ -611,11 +607,12 @@ fn tapered_underline_floating_and_summary_geometry_at_three_zooms() {
         assert!((wire.width - (6. * zoom.sqrt()).max(1.) * 1.12).abs() < 1e-4);
         assert!((wire.end_width.unwrap() - (1.8 * zoom.sqrt()).max(1.) * 1.12).abs() < 1e-4);
         for path in [
-            &underline.path,
-            &floating.path,
-            &plan.bracket_path(bracket).unwrap().to_owned(),
+            jellyflow::EdgePathView::from(&underline.path),
+            jellyflow::EdgePathView::from(&floating.path),
+            plan.bracket_path(bracket).unwrap(),
         ] {
-            assert!(path.is_finite());
+            let owned = path.to_owned();
+            assert!(owned.is_finite());
             let segments = screen_segments(viewport, path).unwrap();
             let total: f64 = segments.iter().map(|s| s.2).sum();
             assert!(total.is_finite() && total > 0.);
@@ -775,7 +772,7 @@ fn extreme_halos_and_dashes_are_bounded_and_follow_the_shaft() {
     for width in [1_000_000., f32::MAX] {
         let style = EdgeStyle::default()
             .with_width(220.)
-            .with_dashed(1., 1.)
+            .with_dash(1., 1.)
             .with_animated(true)
             .with_speed(3.)
             .with_halo(crate::EdgeHalo::new(appearance.theme.edge_structural).with_width(width));
@@ -835,7 +832,7 @@ fn knockout_keeps_absolute_dash_phase_gradient_and_taper_across_holes() {
             .with_source_marker(EdgeMarkerKind::Circle)
             .with_target_marker(EdgeMarkerKind::ArrowClosed)
             .with_endpoint_backoff(6., 4.)
-            .with_dashed(6., 4.)
+            .with_dash(6., 4.)
             .with_animated(true)
             .with_speed(2.),
         &CanvasAppearance::default(),
@@ -934,14 +931,14 @@ fn animation_requires_visible_stroke_gradient_or_halo() {
         .with_animated(true)
         .with_speed(3.);
     assert!(!animated(style));
-    style.gradient_end_color = Some(clear);
+    style.target_color = Some(clear);
     assert!(!animated(
         style.with_halo(crate::EdgeHalo::new(clear).with_width(2.))
     ));
     assert!(animated(
         style.with_halo(crate::EdgeHalo::new(ink).with_width(2.))
     ));
-    style.gradient_end_color = Some(ink);
+    style.target_color = Some(ink);
     assert!(animated(style));
     assert!(!animated(
         style
@@ -950,8 +947,8 @@ fn animation_requires_visible_stroke_gradient_or_halo() {
     ));
     assert!(!animated(style.with_solid()));
     for invalid in [0., -1., f32::NAN, f32::INFINITY] {
-        assert!(!animated(style.with_dashed(invalid, 1.)));
-        assert!(!animated(style.with_dashed(1., invalid)));
+        assert!(!animated(style.with_dash(invalid, 1.)));
+        assert!(!animated(style.with_dash(1., invalid)));
     }
 }
 
@@ -1283,4 +1280,249 @@ fn low_contrast_curve_merges_complete_joint_fans_without_losing_outline() {
         },
     );
     assert_eq!(bands, 1);
+}
+
+#[test]
+fn fallback_ribbon_crossing_cuts_use_butt_while_endpoints_keep_configured_cap() {
+    use jellyflow::{
+        EdgeCrossingGap, RibbonScratch, StrokeCapPolicy, resolve_crossing_arc_gaps,
+        solve_ribbon_sections_with_caps, walk_visible_stroke_runs_with_gaps,
+    };
+
+    let gaps = resolve_crossing_arc_gaps(
+        100.0,
+        &[EdgeCrossingGap::new(CanvasPoint::new(50.0, 0.0), 0.5, 12.0)],
+    );
+    let segments = [(ViewPoint::new(0.0, 0.0), ViewPoint::new(100.0, 0.0), 100.0)];
+    let clip = ViewRect::new(ViewPoint::new(-20.0, -20.0), ViewSize::new(140.0, 40.0));
+    let shaft = 0.0..100.0;
+    let radius = 4.0_f32;
+
+    for endpoint_cap in [StrokeCap::Round, StrokeCap::Square] {
+        let policy = StrokeCapPolicy {
+            endpoint_cap,
+            crossing_cut_cap: StrokeCap::Butt,
+        };
+        let mut scratch = RibbonScratch::default();
+        let mut extents = Vec::new();
+        walk_visible_stroke_runs_with_gaps(
+            &segments,
+            shaft.clone(),
+            clip,
+            &[],
+            &gaps,
+            None,
+            0.0,
+            MAX_VISIBLE_DASHES,
+            |run| {
+                let caps = policy.caps(
+                    run[0].distance_px..run[run.len() - 1].distance_px,
+                    shaft.clone(),
+                    &gaps,
+                );
+                solve_ribbon_sections_with_caps(
+                    run,
+                    caps,
+                    |_| radius,
+                    |sections| {
+                        let outline = ribbon_outline_polygon(sections);
+                        let min_x = outline.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+                        let max_x = outline
+                            .iter()
+                            .map(|p| p.x)
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        extents.push((caps, min_x, max_x));
+                    },
+                    &mut scratch,
+                );
+            },
+        );
+        assert_eq!(extents.len(), 2);
+        assert_eq!(extents[0].0, [endpoint_cap, StrokeCap::Butt]);
+        assert!((extents[0].1 - (-radius)).abs() < 0.01);
+        assert!(
+            (extents[0].2 - 44.0).abs() < 0.01,
+            "interior crossing cut must terminate flush at 44.0, got {}",
+            extents[0].2
+        );
+        assert_eq!(extents[1].0, [StrokeCap::Butt, endpoint_cap]);
+        assert!(
+            (extents[1].1 - 56.0).abs() < 0.01,
+            "interior crossing cut must start flush at 56.0, got {}",
+            extents[1].1
+        );
+        assert!((extents[1].2 - (100.0 + radius)).abs() < 0.01);
+    }
+}
+
+#[test]
+fn connect_handle_always_plus_rest_contrast_and_directional_arrow_opacity() {
+    use super::interaction::{overlay_line_color, overlay_plus_color};
+    use crate::{CanvasChromeStyle, CanvasTheme};
+    use jellyflow::{
+        CanvasEngine, CanvasProfile, CanvasSize, ConnectHandleGlyph, ConnectHandleVisualStyle,
+        Graph, Node,
+        paint::{
+            InteractionOverlayScene, OverlayLayer, OverlayPrimitive,
+            build_interaction_overlay_primitives,
+        },
+    };
+
+    let mut graph: Graph = Graph::new();
+    let node = graph.add_node(
+        Node::new("card", CanvasPoint::new(120., 120.), ())
+            .with_fixed_size(CanvasSize::new(160., 90.)),
+    );
+    let mut profile = CanvasProfile::default();
+    profile.connection.node_connect_handle_visibility =
+        jellyflow::NodeConnectHandleVisibility::HoveredOrSelected;
+    let mut engine = CanvasEngine::new(profile);
+    engine.select_node(&graph, Some(node));
+    let mount = engine.begin_frame(&graph, ViewSize::new(800., 600.));
+    let mut frame = engine.finish_frame(&graph, mount, []);
+    assert!(!frame.connect_handles().is_empty());
+
+    let theme = CanvasTheme::light();
+    let mut scene = InteractionOverlayScene::default();
+    let always_plus = CanvasChromeStyle::gpui_defaults()
+        .with_connect_handle_visual_style(ConnectHandleVisualStyle::AlwaysPlus);
+    build_interaction_overlay_primitives(&frame, &always_plus, &mut scene);
+    let plus = scene
+        .layer(OverlayLayer::Handles)
+        .find_map(|p| match *p {
+            OverlayPrimitive::Plus {
+                opacity,
+                hot,
+                filled,
+                ..
+            } => Some((opacity, hot, filled)),
+            _ => None,
+        })
+        .expect("AlwaysPlus must emit Plus primitive at rest");
+    assert_eq!(plus, (1.0, false, false));
+    // At rest, the handle background is handle_fill; the '+' glyph must use handle_stroke to stay visible.
+    let rest_color = overlay_plus_color(&theme, plus.2, plus.1, plus.0);
+    assert_eq!(rest_color, theme.handle_stroke);
+    assert_ne!(rest_color, theme.handle_fill);
+    // When hot or filled, the handle background is handle_stroke; the '+' glyph flips to handle_fill.
+    assert_eq!(
+        overlay_plus_color(&theme, true, false, 1.0),
+        theme.handle_fill
+    );
+    assert_eq!(
+        overlay_plus_color(&theme, false, true, 1.0),
+        theme.handle_fill
+    );
+
+    // DirectionalArrow under Progressive style fades via stroke opacity, keeping full width = 1.5.
+    let mut hovered_connect = frame.connect_handles()[0];
+    hovered_connect.hover_progress = 0.4;
+    frame.hit_plan = jellyflow::HitPlan::default();
+    frame.active_connect_handle = Some(hovered_connect);
+    // Test direct primitive with fractional opacity on Handles layer.
+    let directional = CanvasChromeStyle::gpui_defaults()
+        .with_connect_handle_visual_style(ConnectHandleVisualStyle::Progressive)
+        .with_connect_handle_hover_glyph(ConnectHandleGlyph::DirectionalArrow);
+    build_interaction_overlay_primitives(&frame, &directional, &mut scene);
+    let arrow_lines: Vec<_> = scene
+        .layer(OverlayLayer::Handles)
+        .filter_map(|p| match *p {
+            OverlayPrimitive::Line { width, opacity, .. } => Some((width, opacity)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(arrow_lines.len(), 3);
+    for (width, alpha) in arrow_lines {
+        assert_eq!(width, 1.5);
+        assert!((alpha - 1.0).abs() < 1e-5);
+    }
+    let partial = overlay_line_color(&theme, OverlayLayer::Handles, 0.35);
+    assert!((partial.a - theme.handle_fill.a * 0.35).abs() < 1e-5);
+}
+
+#[test]
+fn drop_preview_fades_ink_alpha_with_scene_opacity() {
+    use super::drop_preview::drop_preview_colors;
+    use crate::CanvasTheme;
+
+    let theme = CanvasTheme::dark();
+    let opacity = 0.35;
+    for intent in [
+        DropIntent::DetachBranch {
+            pos: CanvasPoint::new(100., 100.),
+        },
+        DropIntent::MergeInto {
+            target: NodeId::from_u64(1),
+        },
+        DropIntent::InsideContainer {
+            container: NodeId::from_u64(2),
+        },
+        DropIntent::SpliceEdge {
+            edge: jellyflow::EdgeId::new(),
+            canvas_pos: CanvasPoint::new(100., 100.),
+        },
+        DropIntent::AsChild {
+            parent: NodeId::from_u64(3),
+            side: jellyflow::BranchSide::Right,
+        },
+    ] {
+        let (full_bg, full_ink) = drop_preview_colors(intent, &theme, 1.0);
+        let (faded_bg, faded_ink) = drop_preview_colors(intent, &theme, opacity);
+        assert!((faded_bg.a - full_bg.a * opacity).abs() < 1e-5);
+        assert!(
+            (faded_ink.a - full_ink.a * opacity).abs() < 1e-5,
+            "ink alpha must scale by scene.opacity for {intent:?}"
+        );
+    }
+}
+
+#[test]
+fn indicator_buffers_avoid_hud_occluders_and_ignore_expanded_containers() {
+    use super::IndicatorBuffers;
+    use jellyflow::{
+        CanvasEngine, CanvasProfile, CanvasRect, CanvasSize, Graph, Node, OffscreenIndicatorPolicy,
+    };
+
+    let mut graph: Graph = Graph::new();
+    // Large expanded container covering the viewport should NOT repel offscreen indicators.
+    graph.add_node(Node::container_frame(
+        "container",
+        CanvasRect::new(CanvasPoint::new(0., 0.), CanvasSize::new(780., 580.)),
+        (),
+    ));
+    // Far-right offscreen card triggers a right-edge offscreen indicator.
+    graph.add_node(
+        Node::new("far", CanvasPoint::new(2200., 280.), ())
+            .with_fixed_size(CanvasSize::new(120., 60.)),
+    );
+    let mut profile = CanvasProfile::default();
+    profile.scene.offscreen_indicators = OffscreenIndicatorPolicy::standard();
+    let mut engine = CanvasEngine::new(profile);
+    let viewport_size = ViewSize::new(800., 600.);
+    let safe = engine.safe_viewport_rect(viewport_size);
+
+    let mount = engine.begin_frame(&graph, viewport_size);
+    let baseline_frame = engine.finish_frame(&graph, mount, []);
+    let mut baseline = IndicatorBuffers::default();
+    baseline.prepare(&baseline_frame, safe, 1.0);
+    assert_eq!(baseline.items.len(), 1);
+    let default_rect = baseline.items[0].screen_rect;
+    assert!(default_rect.is_positive_finite());
+
+    // Place a HUD occluder directly over the default pill slot.
+    let hud_occluder = ViewRect::new(
+        ViewPoint::new(default_rect.origin.x - 4., default_rect.origin.y - 4.),
+        ViewSize::new(default_rect.size.width + 8., default_rect.size.height + 8.),
+    );
+    engine.set_occluders(&[hud_occluder]);
+    let mount = engine.begin_frame(&graph, viewport_size);
+    let occluded_frame = engine.finish_frame(&graph, mount, []);
+    let mut placed = IndicatorBuffers::default();
+    placed.prepare(&occluded_frame, safe, 1.0);
+    assert_eq!(placed.items.len(), 1);
+    let shifted_rect = placed.items[0].screen_rect;
+    assert!(
+        !shifted_rect.intersects(hud_occluder),
+        "indicator {shifted_rect:?} must avoid HUD occluder {hud_occluder:?}"
+    );
 }

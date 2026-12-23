@@ -3,7 +3,8 @@ mod node;
 mod paint;
 mod raster_slot;
 mod source;
-pub use raster_slot::{CachedRasterSlot, RasterRequest};
+
+pub use raster_slot::CachedRasterSlot;
 
 pub use canvas::{
     DragPreviewHandler, DropHandler, EdgeSpliceResolver, FlowCanvas, FlowCanvasEvent,
@@ -24,10 +25,11 @@ pub use node::{
 };
 pub use source::{
     BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasBackground, CanvasChromeStyle,
-    CanvasTheme, GridStyle, MiniMapPlacement, MiniMapShadow, MiniMapStyle,
+    CanvasTheme, DropPreviewLabels, GridStyle, MiniMapPlacement, MiniMapShadow, MiniMapStyle,
 };
 
 pub use jellyflow::{
     AxisInputPolicy, CanvasPaintLayer, CanvasPart, DEFAULT_VIEWPORT_SETTLE_DELAY_SECS,
-    GesturePhase, HitDetail, HostPartId, RevealOutcome, ViewportSettled, WheelSource,
+    GesturePhase, HitDetail, HostPartId, OverlayOwner, RasterRequest, RasterSlot, RevealOutcome,
+    SwrLookup, SwrRasterCache, SwrRequest, ViewportSettled, WheelSource,
 };

@@ -1,8 +1,8 @@
 use jellyflow::{
     CanvasEffects, CanvasEngine, CanvasEvent, CanvasPoint, CanvasRect, ChangeOrigin,
-    DerivedEdgeRoute, GraphCommandTarget, GraphSource, NodeId, NodeLod, RevealOptions,
-    RevealOutcome, RevealPlan, RevealRestore, RevealTarget, ViewDelta, ViewInsets, ViewPoint,
-    ViewRect, ViewSize, ViewportBookmark, ViewportMetrics, ViewportTransform, ViewportTransition,
+    DerivedEdgeRoute, GraphCommandTarget, NodeId, NodeLod, RevealOptions, RevealOutcome,
+    RevealPlan, RevealRestore, RevealTarget, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize,
+    ViewportBookmark, ViewportMetrics, ViewportTransform, ViewportTransition,
 };
 use std::{cell::Ref, time::Duration};
 
@@ -374,19 +374,15 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     ) -> Option<ViewRect> {
         let engine = self.engine.borrow();
         let pick_source = self.pick_source.borrow();
-        if engine.document_key() != Some(pick_source.document_key())
-            || !engine.view().is_node_effectively_visible(node)
-        {
-            return None;
-        }
-        let presentation = engine.presentation(&*pick_source);
-        let anchor = engine
-            .view()
-            .effective_node_rect(node, &presentation)?
-            .to_view_rect(engine.viewport())?;
-        drop(pick_source);
-        drop(engine);
-        self.place_popover(anchor, size, placement, gap_px, margin_px)
+        engine.place_popover_for_node(
+            &*pick_source,
+            node,
+            self.viewport_size(),
+            size,
+            placement,
+            gap_px,
+            margin_px,
+        )
     }
 
     /// Places a popover around a canvas-local logical pixel point.
@@ -399,37 +395,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         gap_px: f32,
         margin_px: f32,
     ) -> Option<ViewRect> {
-        self.place_popover(
-            ViewRect::new(point, ViewSize::default()),
+        self.engine.borrow().place_popover_at_point(
+            self.viewport_size(),
+            point,
             size,
             placement,
             gap_px,
             margin_px,
         )
-    }
-
-    fn place_popover(
-        &self,
-        anchor: ViewRect,
-        size: ViewSize,
-        placement: jellyflow::PopoverPlacement,
-        gap_px: f32,
-        margin_px: f32,
-    ) -> Option<ViewRect> {
-        self.place_overlay(size, |area| {
-            jellyflow::place_popover_in_safe_area(anchor, size, area, placement, gap_px, margin_px)
-        })
-    }
-
-    pub(super) fn place_overlay(
-        &self,
-        size: ViewSize,
-        place: impl Fn(ViewRect) -> ViewRect,
-    ) -> Option<ViewRect> {
-        let safe = self.safe_insets().inset_rect(self.viewport_size())?;
-        jellyflow::place_overlay_avoiding_panel(safe, size, self.minimap_bounds(), 0., |area| {
-            Some(place(area))
-        })
     }
 
     #[must_use]
@@ -618,12 +591,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let selected: Vec<_> = self.selection().nodes.into_iter().collect();
-        if selected.is_empty() {
-            self.fit_view_with_insets(insets, transition, window, cx)
-        } else {
-            self.fit_nodes_with_insets(&selected, insets, transition, window, cx)
-        }
+        self.move_camera(window, cx, |engine, source, size| {
+            engine.fit_selection_with_insets(source, size, insets, transition)
+        })
     }
 
     pub fn fit_view(
@@ -658,12 +628,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let selected: Vec<_> = self.selection().nodes.into_iter().collect();
-        if selected.is_empty() {
-            self.fit_view(padding_px, transition, window, cx);
-        } else {
-            self.fit_nodes(&selected, padding_px, transition, window, cx);
-        }
+        self.move_camera(window, cx, |engine, source, size| {
+            engine.fit_selection(source, size, padding_px, transition)
+        });
     }
 
     pub fn set_zoom(

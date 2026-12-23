@@ -1,10 +1,13 @@
 use super::{opacity, view_to_window};
 use crate::backend::{
     BorderStyle, Bounds, BoxShadow, ContentMask, Corners, Edges, Hsla, PaintQuad, PathBuilder,
-    Pixels, Window, fill, point, px, size,
+    Pixels, Window, fill, point, px,
 };
 use crate::{CanvasAppearance, MiniMapNodeStyle, MiniMapPaintContext};
-use jellyflow::{MiniMapScene, NodeEmphasis};
+use jellyflow::{
+    MiniMapScene, NodeEmphasis, minimap_accent_bar_rect, minimap_node_display_rect,
+    minimap_top_rim_rect,
+};
 
 pub(in crate::shared) fn paint_minimap(
     bounds: Bounds<Pixels>,
@@ -48,17 +51,10 @@ pub(in crate::shared) fn paint_minimap(
         border_color: theme.minimap_border,
         border_style: BorderStyle::Solid,
     });
-    if let Some(color) = panel.top_rim {
-        let inset = radius.min(panel_rect.size.width * 0.25).max(border);
-        if panel_rect.size.width > inset * 2.0 && panel_rect.size.height > border * 2.0 + 1.0 {
-            window.paint_quad(fill(
-                Bounds::new(
-                    panel_bounds.origin + point(px(inset), px(border)),
-                    size(panel_bounds.size.width - px(inset * 2.0), px(1.0)),
-                ),
-                color,
-            ));
-        }
+    if let Some(color) = panel.top_rim
+        && let Some(rim) = minimap_top_rim_rect(panel_rect, radius, border)
+    {
+        window.paint_quad(fill(context.view_rect_to_window(rim), color));
     }
     let mask = ContentMask {
         bounds: panel_bounds.intersect(&bounds),
@@ -67,12 +63,8 @@ pub(in crate::shared) fn paint_minimap(
         let paint_node = |node: &jellyflow::MiniMapNodeRect, window: &mut Window| {
             let style = resolve(node);
             let container = node.is_container;
-            let width = node.rect.size.width.max(if container { 2.0 } else { 3.0 });
-            let height = node.rect.size.height.max(if container { 2.0 } else { 2.5 });
-            let b = Bounds::new(
-                view_to_window(origin, node.rect.origin),
-                size(px(width), px(height)),
-            );
+            let display = minimap_node_display_rect(node);
+            let b = context.view_rect_to_window(display);
             let tint = |mut c: Hsla| {
                 if node.emphasis == NodeEmphasis::Dimmed && !node.selected {
                     c.a *= dim;
@@ -98,7 +90,7 @@ pub(in crate::shared) fn paint_minimap(
             let r = panel
                 .node_corner_radius
                 .max(0.0)
-                .min(width.min(height) * 0.5);
+                .min(display.size.width.min(display.size.height) * 0.5);
             if let Some(color) = border {
                 window.paint_quad(PaintQuad {
                     bounds: b,
@@ -112,17 +104,9 @@ pub(in crate::shared) fn paint_minimap(
                 window.paint_quad(fill(b, tint(bg)).corner_radii(px(r)));
             }
             if let Some(color) = style.accent_bar
-                && height >= 4.0
+                && let Some(strip) = minimap_accent_bar_rect(display, r, border.is_some())
             {
-                let inset = r.min(width * 0.25);
-                let top = if border.is_some() { 1.0 } else { 0.0 };
-                window.paint_quad(fill(
-                    Bounds::new(
-                        b.origin + point(px(inset), px(top)),
-                        size(px(width - 2.0 * inset), px((height * 0.25).clamp(1.5, 2.0))),
-                    ),
-                    tint(color),
-                ));
+                window.paint_quad(fill(context.view_rect_to_window(strip), tint(color)));
             }
         };
         for node in &scene.containers {
@@ -142,7 +126,7 @@ pub(in crate::shared) fn paint_minimap(
             paint_node(node, window);
         }
         overlay(context, window);
-        if let Some(lens) = scene.clamped_lens_rect(panel_rect) {
+        if let Some(lens) = scene.clamped_lens_rect_inset(panel_rect, 2.0) {
             window.paint_quad(PaintQuad {
                 bounds: context.view_rect_to_window(lens),
                 corner_radii: Corners::all(px(panel.viewport_corner_radius.max(0.0))),

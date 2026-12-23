@@ -354,9 +354,7 @@ fn measured_labels_and_knockout_share_the_final_frame(cx: &mut TestAppContext) {
     use jellyflow::{EdgeLabel, EdgeLabelPlacement, ViewPoint};
     for bad in [-1., f32::NAN, f32::INFINITY] {
         assert_eq!(
-            EdgeStyle::default()
-                .with_label_knockout(bad)
-                .label_knockout_padding_px,
+            EdgeStyle::default().with_label_knockout(bad).label_knockout,
             None
         );
     }
@@ -406,7 +404,7 @@ fn measured_labels_and_knockout_share_the_final_frame(cx: &mut TestAppContext) {
                 .with_taper(10., 2.)
                 .with_gradient(hsla(0., 1., 0.5, 1.), hsla(0.6, 1., 0.5, 1.))
                 .with_halo(jellyflow_gpui::EdgeHalo::new(hsla(0.2, 1., 0.5, 0.4)).with_width(5.))
-                .with_dashed(12., 4.)
+                .with_dash(12., 4.)
                 .with_animated(true)
                 .with_speed(36.)
         }))

@@ -83,6 +83,7 @@ pub(super) use interaction::IndicatorBuffers;
 pub(super) use stroke::StrokeBuffers;
 
 pub(super) use debug::{DebugPaint, paint_debug};
+pub(super) use drop_preview::measure_detach_pill;
 pub(super) use edges::{EdgePaintContext, ResolvedEdgeStyles, paint_edges};
 pub(super) use grid::paint_background_and_grid;
 pub(super) use interaction::{

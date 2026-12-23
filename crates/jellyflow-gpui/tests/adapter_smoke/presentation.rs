@@ -22,8 +22,8 @@ use jellyflow::{
     ViewInsets, ViewPoint, ViewRect, ViewSize,
 };
 use jellyflow_gpui::{
-    BackgroundVignette, CanvasBackground, CanvasChromeStyle, MiniMapNodeStyle, MiniMapStyle,
-    StrokeCap, edge_label_renderer, minimap_style_resolver,
+    CanvasBackground, CanvasChromeStyle, MiniMapNodeStyle, MiniMapStyle, StrokeCap,
+    edge_label_renderer, minimap_style_resolver,
 };
 
 fn graph() -> (Graph, NodeId, NodeId) {
@@ -52,7 +52,7 @@ fn minimap_custom_panel_paints_picks_and_freezes_in_window_coordinates(cx: &mut 
     let size = ViewSize::new(200.0, 128.0);
     let rim = hsla(0.1, 0.8, 0.7, 1.0);
     let accent = hsla(0.3, 0.8, 0.7, 1.0);
-    let style = MiniMapStyle::floating_light()
+    let style = CanvasTheme::floating_minimap_light()
         .with_insets(ViewInsets::new(23.0, 31.0, 47.0, 59.0))
         .with_size(size)
         .with_min_viewport(ViewSize::new(300.0, 200.0))
@@ -667,10 +667,10 @@ fn tapered_wires_paint_custom_caps_halo_markers_and_label_geometry(cx: &mut Test
                     Some(edge_style_resolver(move |_, _, _| {
                         let mut next = style
                             .with_cap(cap)
-                            .with_dashed(10.0, 8.0)
+                            .with_dash(10.0, 8.0)
                             .without_halo()
                             .with_source_marker(EdgeMarkerKind::None);
-                        next.gradient_end_color = None;
+                        next.target_color = None;
                         next
                     })),
                     cx,
@@ -693,7 +693,7 @@ fn background_and_connect_handles_follow_world_and_hover_state(cx: &mut TestAppC
     let store = cx.new(|_| GraphStore::new(graph));
     let major = hsla(0.9, 0.6, 0.6, 1.0);
     let theme = CanvasTheme::dark().with_grid_major(major);
-    let vignette = BackgroundVignette::subtle_dark();
+    let vignette = CanvasTheme::subtle_vignette_dark();
     let appearance = CanvasAppearance::default()
         .with_theme(theme)
         .with_background(
