@@ -289,7 +289,7 @@ impl CanvasEngine {
         source: &S,
         receipt: &ChangeReceipt,
     ) -> CanvasEffects {
-        self.sync_remote(source, receipt, false)
+        self.sync_receipt_effects(source, receipt, false, ChangeOrigin::Remote, None)
     }
 
     /// Synchronizes a remote edit and animates moved nodes outside the active gesture.
@@ -298,33 +298,68 @@ impl CanvasEngine {
         source: &S,
         receipt: &ChangeReceipt,
     ) -> CanvasEffects {
-        self.sync_remote(source, receipt, true)
+        self.sync_receipt_effects(source, receipt, true, ChangeOrigin::Remote, None)
     }
 
-    fn sync_remote<S: GraphSource + ?Sized>(
+    /// Synchronizes a locally committed receipt (such as an external mindmap transaction)
+    /// using the supplied `origin` instead of `ChangeOrigin::Remote`.
+    pub fn sync_local_receipt<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        receipt: &ChangeReceipt,
+        origin: ChangeOrigin,
+    ) -> CanvasEffects {
+        self.sync_receipt_effects(source, receipt, false, origin, None)
+    }
+
+    /// Synchronizes a locally committed receipt and optionally updates selection to the
+    /// visible, selectable subset of `next_nodes`, emitting at most one `SelectionChanged`.
+    pub fn sync_local_receipt_selecting<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        receipt: &ChangeReceipt,
+        origin: ChangeOrigin,
+        next_nodes: Option<&[NodeId]>,
+    ) -> CanvasEffects {
+        self.sync_receipt_effects(source, receipt, false, origin, next_nodes)
+    }
+
+    fn sync_receipt_effects<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         receipt: &ChangeReceipt,
         animate: bool,
+        origin: ChangeOrigin,
+        next_nodes: Option<&[NodeId]>,
     ) -> CanvasEffects {
         let current = DocumentStamp::of(source);
+        if receipt.document != current.key.source_id() {
+            return self.finalize_rejection(crate::CommitError::StaleDocument {
+                expected: current.key.source_id(),
+                actual: receipt.document,
+            });
+        }
         if let (Some(received), Some(loaded)) = (receipt.instance_id, current.key.instance_id())
             && received != loaded
-            && receipt.document == current.key.source_id()
         {
-            let mut effects = CanvasEffects::default();
-            self.report_outcome(
-                &mut effects,
-                ApplyOutcome::Rejected(crate::CommitError::StaleInstance),
-            );
-            return effects;
+            return self.finalize_rejection(crate::CommitError::StaleInstance);
         }
         if self.document != Some(current.key) {
             self.sync(source);
-            return self.finish_effects(CanvasEffects {
+            let mut effects = CanvasEffects {
                 redraw: true,
                 ..CanvasEffects::default()
-            });
+            };
+            if let Some(ids) = next_nodes {
+                let next = self.selectable_nodes(source, ids.iter().copied());
+                if self.replace_selection(source, next) {
+                    effects.events.push(CanvasEvent::SelectionChanged {
+                        selection: self.view.selection().clone(),
+                        origin,
+                    });
+                }
+            }
+            return self.finish_effects(effects);
         }
         let selection = self.view.selection().clone();
         let focus = self.view.focus_root();
@@ -405,22 +440,37 @@ impl CanvasEngine {
                 self.layout_animator.animate_node(id, from, to);
             }
         }
+        if let Some(ids) = next_nodes {
+            let next = self.selectable_nodes(source, ids.iter().copied());
+            self.replace_selection(source, next);
+        }
         self.invalidate_frame();
         self.prune_transients(source);
         self.refresh_emphasis(source);
         if focus != self.view.focus_root() {
             effects.events.push(CanvasEvent::FocusRootChanged {
                 root: self.view.focus_root(),
-                origin: ChangeOrigin::Remote,
+                origin,
             });
         }
         if self.view.selection() != &selection {
             effects.events.push(CanvasEvent::SelectionChanged {
                 selection: self.view.selection().clone(),
-                origin: ChangeOrigin::Remote,
+                origin,
             });
         }
         self.finish_effects(effects)
+    }
+
+    fn finalize_rejection(&self, error: crate::CommitError) -> CanvasEffects {
+        let mut effects = CanvasEffects::default();
+        self.report_outcome(&mut effects, ApplyOutcome::Rejected(error));
+        let wake = self.wake_demand();
+        effects.cursor = Some(self.resolved_cursor());
+        effects.wake = Some(wake);
+        effects.needs_tick = wake.needs_tick();
+        effects.needs_visual_frame = wake.needs_visual_frame();
+        effects
     }
 
     fn reconcile_active_gesture_after_sync<S: GraphSource + ?Sized>(
@@ -585,6 +635,7 @@ impl CanvasEngine {
     ) -> CanvasEffects {
         self.sync(target);
         let before = self.view.selection.clone();
+        let focus_before = self.view.focus_root();
         if write && target.policy().is_read_only() {
             let mut effects = self.cancel_gesture();
             self.report_outcome(
@@ -594,10 +645,30 @@ impl CanvasEngine {
             return self.finish_effects(effects);
         }
         let mut effects = action(self, target);
+        if self
+            .view
+            .focus_root()
+            .is_some_and(|root| !self.view.is_node_effectively_visible(root))
+        {
+            self.view.set_focus_root(target, None);
+            self.prune_transients(target);
+        }
         effects.consumed |= matches!(
             effects.last_apply_outcome(),
             Some(ApplyOutcome::Applied(_) | ApplyOutcome::Rejected(_))
         );
+        if focus_before != self.view.focus_root()
+            && !effects
+                .events
+                .iter()
+                .any(|event| matches!(event, CanvasEvent::FocusRootChanged { .. }))
+        {
+            effects.redraw = true;
+            effects.events.push(CanvasEvent::FocusRootChanged {
+                root: self.view.focus_root(),
+                origin: ChangeOrigin::User,
+            });
+        }
         if before != self.view.selection {
             self.refresh_emphasis(target);
             effects.redraw = true;
@@ -682,7 +753,7 @@ impl CanvasEngine {
         self.direct_command(target, true, Self::cut_selected_nodes)
     }
 
-    fn cut_selected_nodes<T: GraphCommandTarget + ?Sized>(
+    pub(super) fn cut_selected_nodes<T: GraphCommandTarget + ?Sized>(
         &mut self,
         target: &mut T,
     ) -> CanvasEffects {
@@ -776,19 +847,19 @@ impl CanvasEngine {
         has_image: bool,
         handler: impl FnOnce(&mut T, crate::PasteRequest) -> PasteOutcome,
     ) -> CanvasEffects {
-        if self.profile().bindings.host_shortcut_policy == crate::HostShortcutPolicy::EmitEvent {
-            return self.finish_effects(CanvasEffects {
-                consumed: true,
-                events: vec![CanvasEvent::ShortcutRequested(crate::HostShortcut::Paste)],
-                ..Default::default()
-            });
-        }
         if self.external_text_editing {
             return self.finish_effects(CanvasEffects::default());
         }
         self.sync(target);
         if self.is_text_editing() || self.tool_mode() == crate::ToolMode::Passthrough {
             return self.finish_effects(CanvasEffects::default());
+        }
+        if self.profile().bindings.host_shortcut_policy == crate::HostShortcutPolicy::EmitEvent {
+            return self.finish_effects(CanvasEffects {
+                consumed: true,
+                events: vec![CanvasEvent::ShortcutRequested(crate::HostShortcut::Paste)],
+                ..Default::default()
+            });
         }
         let before = self.view.selection.clone();
         let view_pos = self.paste_view_pos();

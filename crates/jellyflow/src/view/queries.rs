@@ -895,7 +895,7 @@ impl CanvasView {
     }
 
     pub(crate) fn has_container_hulls(&self) -> bool {
-        !self.hulls.options.is_empty()
+        self.hulls.has_any(self.projected_view_active)
     }
 
     pub(crate) fn hull_crosses_region(
@@ -932,7 +932,7 @@ impl CanvasView {
         let _ = self.node_index.any_in_rect(rect, |id| {
             if let Some(node) = self.nodes.get(&id)
                 && node.effectively_visible
-                && !node.is_container
+                && (!node.is_container || self.is_container_collapsed(id))
                 && node.rect.intersects(rect)
             {
                 visit(node.rect);
@@ -988,7 +988,10 @@ impl CanvasView {
             live.is_some_and(|live| live.intersects(rect)).then_some(id)
         }));
         if self.has_container_hulls() {
-            out.retain(|&id| self.active_hull(id, hulls).is_none());
+            out.retain(|&id| {
+                self.active_hull(id, hulls).is_none()
+                    || self.hulls.is_projected_only(id, self.projected_view_active)
+            });
             self.visit_hull_candidates(rect, hulls, |id| {
                 if self
                     .active_hull(id, hulls)
@@ -999,6 +1002,7 @@ impl CanvasView {
             });
         }
         out.sort_unstable();
+        out.dedup();
     }
 
     /// Returns all effectively visible edges whose route bounds intersect `rect` (or whose curve

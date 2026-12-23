@@ -36,6 +36,39 @@ impl ResizeMember {
     }
 }
 
+pub(crate) fn group_resize_bounds_and_anchor<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    presentation: &InteractionPresentation,
+    viewport: ViewRect,
+    policy: &GraphPolicy,
+) -> Option<(CanvasRect, NodeId)> {
+    if view.selection().nodes.len() < 2 || policy.is_read_only() || view.is_projected_view() {
+        return None;
+    }
+    let visible = viewport.to_canvas_rect(view.viewport())?;
+    let mut bounds: Option<CanvasRect> = None;
+    let mut resizable_count = 0;
+    let mut anchor = None;
+    for &node in &view.selection().nodes {
+        let Some(rect) = view.effective_node_rect(node, presentation) else {
+            continue;
+        };
+        let Some(facts) = source.node(node) else {
+            continue;
+        };
+        let resizable = !view.is_container_collapsed(node) && policy.node_resizable(&facts);
+        if resizable {
+            anchor.get_or_insert(node);
+            if rect.intersection(visible).is_some() {
+                resizable_count += 1;
+            }
+        }
+        bounds = Some(bounds.map_or(Some(rect), |bounds| bounds.union(rect))?);
+    }
+    (resizable_count >= 2).then_some((bounds?, anchor?))
+}
+
 pub(crate) fn group_resize_selection<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
@@ -43,7 +76,7 @@ pub(crate) fn group_resize_selection<S: GraphSource + ?Sized>(
     viewport: ViewRect,
     policy: &GraphPolicy,
 ) -> Option<(CanvasRect, Vec<ResizeMember>)> {
-    if view.selection().nodes.len() < 2 || policy.is_read_only() {
+    if view.selection().nodes.len() < 2 || policy.is_read_only() || view.is_projected_view() {
         return None;
     }
     let visible = viewport.to_canvas_rect(view.viewport())?;
@@ -92,7 +125,10 @@ impl CanvasController {
         sample: PointerSample,
         policy: &GraphPolicy,
     ) -> CanvasEffects {
-        if !self.profile.scene.show_resize_handles {
+        if !self.profile.scene.show_resize_handles
+            || self.profile.interaction.layout_coordinate_policy
+                == crate::LayoutCoordinatePolicy::ProjectedView
+        {
             return self.idle_output();
         }
         let viewport = ViewRect::new(Default::default(), sample.viewport_size);

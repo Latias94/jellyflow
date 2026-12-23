@@ -338,15 +338,21 @@ fn disconnect_respects_edge_deletability_and_splice_preserves_it() {
     assert_eq!(store.graph(), &graph);
     assert!(!store.can_undo());
 
-    let receipt = applied(store.apply_change_batch(&ChangeBatch::new(vec![
-        GraphChange::SpliceNodeOntoEdge {
-            edge,
-            node: middle,
-            in_anchor: EdgeAnchor::default(),
-            out_anchor: EdgeAnchor::default(),
-            allow_replace_existing: false,
-        },
-    ])));
+    let splice = vec![GraphChange::SpliceNodeOntoEdge {
+        edge,
+        node: middle,
+        in_anchor: EdgeAnchor::default(),
+        out_anchor: EdgeAnchor::default(),
+        allow_replace_existing: false,
+    }];
+    assert_eq!(
+        store.apply_change_batch(&ChangeBatch::new(splice.clone())),
+        ApplyOutcome::Rejected(CommitError::EdgeNotDeletable(edge))
+    );
+    assert_eq!(store.graph(), &graph);
+    assert!(!store.can_undo());
+
+    let receipt = applied(store.apply_remote_changes(&splice).unwrap());
     assert_eq!(receipt.delta.removed_edges, [edge]);
     assert_eq!(receipt.delta.added_edges.len(), 2);
     assert!(
@@ -356,8 +362,7 @@ fn disconnect_respects_edge_deletability_and_splice_preserves_it() {
             .values()
             .all(|edge| edge.deletable == Some(false))
     );
-    assert!(store.undo());
-    assert_eq!(store.graph(), &graph);
+    assert!(!store.can_undo());
 }
 
 #[test]
@@ -796,7 +801,7 @@ fn splice_dissolve_round_trip_preserves_the_complete_edge() {
     edge.selectable = Some(false);
     edge.deletable = Some(true);
     edge.reconnectable = Some(EdgeReconnectable::None);
-    edge.hidden = true;
+    edge.hidden = false;
     edge.z_index = Some(42);
     let original = graph.add_edge(edge);
     let mut store = GraphStore::new(graph.clone());
@@ -817,6 +822,34 @@ fn splice_dissolve_round_trip_preserves_the_complete_edge() {
         assert!(store.redo());
         assert_eq!(store.graph(), state);
     }
+
+    // Hidden edges reject local interactive splice, while trusted remote splice preserves `hidden`.
+    let mut hidden_graph = graph;
+    hidden_graph.edges.get_mut(&original).unwrap().hidden = true;
+    let mut remote_store = GraphStore::new(hidden_graph.clone());
+    assert_eq!(
+        remote_store.splice_node_onto_edge(
+            original,
+            m,
+            EdgeAnchor::default(),
+            EdgeAnchor::default()
+        ),
+        Err(StoreError::EdgeNotDeletable(original))
+    );
+    let ((e1, e2), _) = remote_store
+        .remote_transaction(|tx| {
+            tx.splice_node_onto_edge(original, m, EdgeAnchor::default(), EdgeAnchor::default())
+        })
+        .unwrap();
+    assert!(remote_store.graph().edges[&e1].hidden);
+    assert!(remote_store.graph().edges[&e2].hidden);
+    let (bridges, _) = remote_store
+        .remote_transaction(|tx| tx.dissolve_node(m))
+        .unwrap();
+    let bridge = bridges[0];
+    let mut expected_hidden = hidden_graph.edges[&original].clone();
+    expected_hidden.id = bridge;
+    assert_eq!(remote_store.graph().edges[&bridge], expected_hidden);
 }
 
 #[test]

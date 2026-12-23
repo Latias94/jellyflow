@@ -56,6 +56,54 @@ impl CanvasView {
         }
     }
 
+    /// Copy view-local layout overrides, projected container frames, and container hulls
+    /// into a freshly synced projection view without duplicating route caches.
+    pub(crate) fn copy_projection_overrides<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        previous: &Self,
+    ) {
+        self.replace_all_resting(previous.view_layout_overrides.clone());
+        self.manual_container_rect_overrides = previous
+            .manual_container_rect_overrides
+            .iter()
+            .filter(|(id, rect)| {
+                self.nodes.get(id).is_some_and(|n| n.is_container) && rect.is_positive_finite()
+            })
+            .map(|(&id, &rect)| (id, rect))
+            .collect();
+        self.projected_scopes = previous
+            .projected_scopes
+            .iter()
+            .filter_map(|(&root, scope)| {
+                if !self.nodes.contains_key(&root) {
+                    return None;
+                }
+                let container_rects: FxHashMap<_, _> = scope
+                    .container_rects
+                    .iter()
+                    .filter(|(id, rect)| {
+                        self.nodes.get(id).is_some_and(|n| n.is_container)
+                            && rect.is_positive_finite()
+                    })
+                    .map(|(&id, &rect)| (id, rect))
+                    .collect();
+                (!container_rects.is_empty()).then_some((
+                    root,
+                    super::overrides::ProjectedScope {
+                        container_rects,
+                        derived_routes: FxHashMap::default(),
+                    },
+                ))
+            })
+            .collect();
+        self.recompute_effective_container_rects();
+        for (&id, &options) in &previous.hulls.options {
+            self.set_container_hull(id, Some(options));
+        }
+        self.recompute_projected_hulls_from_scopes(source);
+    }
+
     /// True only for a known, synchronized document and spatial revision pair.
     #[must_use]
     pub fn is_spatially_synced_with<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
@@ -291,7 +339,9 @@ impl CanvasView {
                 .view_layout_overrides
                 .keys()
                 .chain(self.resting_roots.keys())
+                .chain(self.manual_container_rect_overrides.keys())
                 .chain(self.container_rect_overrides.keys())
+                .chain(self.projected_scopes.keys())
                 .filter(|id| !live_nodes.contains(id))
                 .copied()
                 .collect();
@@ -300,12 +350,17 @@ impl CanvasView {
                 .hulls
                 .options
                 .keys()
+                .chain(self.hulls.projected_options.keys())
                 .filter(|id| !self.nodes.get(id).is_some_and(|n| n.is_container))
                 .copied()
                 .collect();
             for id in stale_hulls {
                 self.hulls.remove(id);
             }
+            for (id, _, _) in self.recompute_effective_container_rects() {
+                moved_or_changed_nodes.insert(id);
+            }
+            self.refresh_projected_hull_visibility();
         }
         self.fold_overrides.retain(|id, _| live_nodes.contains(id));
         self.container_fold_overrides
@@ -473,6 +528,7 @@ impl CanvasView {
     // Cold profile resets preserve overrides before the node cache is populated.
     fn synced_position(&mut self, node: &NodeFacts<'_>) -> crate::CanvasPoint {
         if !node.is_container {
+            self.manual_container_rect_overrides.remove(&node.id);
             self.container_rect_overrides.remove(&node.id);
         }
         self.resting_override_at(node.id, normalized_origin(node.origin))
@@ -1005,7 +1061,9 @@ impl CanvasView {
         self.nodes.clear();
         self.resting_roots.clear();
         self.view_layout_overrides.clear();
+        self.manual_container_rect_overrides.clear();
         self.container_rect_overrides.clear();
+        self.projected_scopes.clear();
         self.drag_preview_overrides.clear();
         self.structural_routes.clear();
         self.structural_index.clear();

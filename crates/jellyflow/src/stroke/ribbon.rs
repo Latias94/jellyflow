@@ -208,7 +208,7 @@ fn inner_joins(
     // earlier anchor. Use the fringe for both clearance and bridge length.
     for join in joins.iter_mut() {
         let i = join.last;
-        if join.core == points[i] && legs[i - 1].dir.dot(legs[i].dir) > -0.2 {
+        if join.core == points[i] {
             let radius = radii[i] + fringe;
             let support = |len: f32| (radius > 0.0 && len > 2.0 * radius).then(|| radius / len);
             join.support_before = support(legs[i - 1].len);
@@ -787,9 +787,22 @@ mod tests {
         }
         let points = [P::new(-80., 0.), P::default(), P::new(-40., 20.)];
         let strip = sections(&points, StrokeCap::Round, |_| 6.);
+        // Support sections keep both straight legs at full width up to one radius before the bend.
+        assert_eq!(strip[1].center, P::new(-6., 0.));
+        assert_eq!(strip[1].left, P::new(-6., 6.));
+        assert_eq!(strip[1].right, P::new(-6., -6.));
         assert!(
-            strip[1..strip.len() - 1]
-                .iter()
+            (strip[strip.len() - 2]
+                .left
+                .distance_to(strip[strip.len() - 2].right)
+                - 12.)
+                .abs()
+                < 1e-3
+        );
+        let fan: Vec<_> = strip.iter().filter(|s| s.center == points[1]).collect();
+        assert!(!fan.is_empty());
+        assert!(
+            fan.iter()
                 .all(|s| s.left == points[1] && !s.round_cap && s.distance_px == 80.)
         );
         assert_eq!(ribbon_outer_arc_steps(0., 0.), 1);

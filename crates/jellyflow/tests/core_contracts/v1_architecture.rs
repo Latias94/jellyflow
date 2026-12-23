@@ -1168,7 +1168,7 @@ fn splice_rollback_preserves_outer_tx_rejects_same_single_port_and_splits_waypoi
     let mut edge = Edge::between_nodes(a, b);
     edge.route = EdgeRoute::polyline();
     edge.waypoints = vec![CanvasPoint::new(120.0, 60.0), CanvasPoint::new(280.0, 60.0)];
-    edge.deletable = Some(false);
+    edge.deletable = Some(true);
     edge.interaction_width = Some(28.0);
     let edge_id = graph.add_edge(edge);
 
@@ -1224,10 +1224,41 @@ fn splice_rollback_preserves_outer_tx_rejects_same_single_port_and_splits_waypoi
         store.graph().edges[&e2].waypoints,
         vec![CanvasPoint::new(280.0, 60.0)]
     );
-    assert_eq!(store.graph().edges[&e1].deletable, Some(false));
-    assert_eq!(store.graph().edges[&e2].deletable, Some(false));
+    assert_eq!(store.graph().edges[&e1].deletable, Some(true));
+    assert_eq!(store.graph().edges[&e2].deletable, Some(true));
     assert_eq!(store.graph().edges[&e1].interaction_width, Some(28.0));
     assert_eq!(store.graph().edges[&e2].interaction_width, Some(28.0));
+
+    // 4. Non-deletable edges reject local splice but allow remote splice preserving `deletable`.
+    store.undo();
+    let protected_id = store
+        .transaction(|tx| {
+            let mut protected = Edge::between_nodes(a, b);
+            protected.deletable = Some(false);
+            tx.add_edge(protected)
+        })
+        .unwrap();
+    assert_eq!(
+        store.splice_node_onto_edge(
+            protected_id,
+            mid,
+            EdgeAnchor::default(),
+            EdgeAnchor::default()
+        ),
+        Err(jellyflow::StoreError::EdgeNotDeletable(protected_id))
+    );
+    let ((r1, r2), _) = store
+        .remote_transaction(|tx| {
+            tx.splice_node_onto_edge(
+                protected_id,
+                mid,
+                EdgeAnchor::default(),
+                EdgeAnchor::default(),
+            )
+        })
+        .expect("remote splice bypasses interactive deletability");
+    assert_eq!(store.graph().edges[&r1].deletable, Some(false));
+    assert_eq!(store.graph().edges[&r2].deletable, Some(false));
 }
 
 #[test]

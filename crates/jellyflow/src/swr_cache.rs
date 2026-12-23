@@ -17,6 +17,14 @@ pub enum SwrLookup<'a, V> {
     },
 }
 
+/// Outcome of [`SwrRasterCache::lookup_or_schedule`], pairing the display lookup with whether
+/// this call minted a new in-flight generation that the caller should dispatch.
+#[derive(Debug, PartialEq)]
+pub struct SwrRequest<'a, V> {
+    pub lookup: SwrLookup<'a, V>,
+    pub should_schedule: bool,
+}
+
 #[derive(Debug)]
 struct Slot<V> {
     content_rev: u64,
@@ -89,6 +97,52 @@ impl<K: Eq + Hash, V> SwrRasterCache<K, V> {
             false
         });
     }
+    /// Read-only lookup for frozen frames (e.g. active zoom or camera motion). Never evicts
+    /// warm entries, never inserts empty slots, and never mutates in-flight generations.
+    #[must_use]
+    pub fn peek(&self, key: &K, content_rev: u64, scale: f32) -> SwrLookup<'_, V> {
+        let request_bucket = self.bucket(scale);
+        if request_bucket == 0 || self.max_entries == 0 {
+            return SwrLookup::Empty {
+                request_bucket,
+                generation: 0,
+            };
+        }
+        let Some(s) = self.slots.get(key) else {
+            return SwrLookup::Empty {
+                request_bucket,
+                generation: 0,
+            };
+        };
+        if s.content_rev != content_rev {
+            return SwrLookup::Empty {
+                request_bucket,
+                generation: 0,
+            };
+        }
+        if let Some((bucket, ref value)) = s.cached {
+            if bucket == request_bucket {
+                return SwrLookup::Exact(value);
+            }
+            return SwrLookup::StaleFallback {
+                cached: value,
+                cached_scale: self.scale_for_bucket(bucket),
+                request_bucket,
+                generation: 0,
+            };
+        }
+        SwrLookup::Empty {
+            request_bucket,
+            generation: 0,
+        }
+    }
+
+    /// Returns the `(bucket, generation)` currently in flight for `key`, if any.
+    #[must_use]
+    pub fn in_flight(&self, key: &K) -> Option<(u32, u64)> {
+        self.slots.get(key)?.in_flight
+    }
+
     /// During zoom freeze a previous scale of the same content can remain visible.
     /// A repeated request shares its token. Hosts may defer scheduling until zoom settles.
     /// Generation zero indicates a disabled cache or invalid scale and cannot commit.
@@ -99,11 +153,27 @@ impl<K: Eq + Hash, V> SwrRasterCache<K, V> {
         scale: f32,
         zoom_freeze: bool,
     ) -> SwrLookup<'_, V> {
+        self.lookup_or_schedule(key, content_rev, scale, zoom_freeze)
+            .lookup
+    }
+
+    /// Looks up `key` and marks an in-flight generation when missing or stale, returning
+    /// `should_schedule = true` only when a fresh generation was minted by this call.
+    pub fn lookup_or_schedule(
+        &mut self,
+        key: K,
+        content_rev: u64,
+        scale: f32,
+        allow_stale: bool,
+    ) -> SwrRequest<'_, V> {
         let request_bucket = self.bucket(scale);
         if request_bucket == 0 || self.max_entries == 0 {
-            return SwrLookup::Empty {
-                request_bucket,
-                generation: 0,
+            return SwrRequest {
+                lookup: SwrLookup::Empty {
+                    request_bucket,
+                    generation: 0,
+                },
+                should_schedule: false,
             };
         }
         if self.slots.len() >= self.max_entries && !self.slots.contains_key(&key) {
@@ -129,26 +199,53 @@ impl<K: Eq + Hash, V> SwrRasterCache<K, V> {
             && bucket == request_bucket
         {
             s.in_flight = None;
-            return SwrLookup::Exact(value);
-        }
-        let generation = match s.in_flight {
-            Some((bucket, id)) if bucket == request_bucket => id,
-            _ => used,
-        };
-        s.in_flight = Some((request_bucket, generation));
-        if zoom_freeze && let Some((bucket, ref cached)) = s.cached {
-            return SwrLookup::StaleFallback {
-                cached,
-                cached_scale: bucket as f32 / self.buckets_per_unit as f32,
-                request_bucket,
-                generation,
+            return SwrRequest {
+                lookup: SwrLookup::Exact(value),
+                should_schedule: false,
             };
         }
-        SwrLookup::Empty {
-            request_bucket,
-            generation,
+        let (generation, should_schedule) = match s.in_flight {
+            Some((bucket, id)) if bucket == request_bucket => (id, false),
+            _ => (used, true),
+        };
+        s.in_flight = Some((request_bucket, generation));
+        if allow_stale && let Some((bucket, ref cached)) = s.cached {
+            return SwrRequest {
+                lookup: SwrLookup::StaleFallback {
+                    cached,
+                    cached_scale: bucket as f32 / self.buckets_per_unit as f32,
+                    request_bucket,
+                    generation,
+                },
+                should_schedule,
+            };
+        }
+        SwrRequest {
+            lookup: SwrLookup::Empty {
+                request_bucket,
+                generation,
+            },
+            should_schedule,
         }
     }
+
+    /// Cancels a matching in-flight generation while retaining any previously cached raster.
+    /// A subsequent retry mints a fresh generation so late canceled completions are rejected.
+    pub fn cancel(&mut self, key: &K, generation: u64) -> bool {
+        let Some(s) = self.slots.get_mut(key) else {
+            return false;
+        };
+        if s.in_flight.is_some_and(|(_, g)| g == generation) {
+            s.in_flight = None;
+            if s.cached.is_none() {
+                self.slots.remove(key);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     /// Accept exactly one completion matching the most recent request. Oversized
     /// results leave the previous raster available and release the request token.
     pub fn commit(
@@ -170,18 +267,33 @@ impl<K: Eq + Hash, V> SwrRasterCache<K, V> {
         if byte_size > self.max_bytes {
             return false;
         }
-        self.bytes -= s.bytes;
-        s.bytes = byte_size;
-        s.cached = Some((bucket, value));
+        let old_bytes = s.bytes;
+        s.bytes = 0;
+        self.bytes -= old_bytes;
         self.sequence = self.sequence.wrapping_add(1).max(1);
         s.used = self.sequence;
-        // The newly committed slot is MRU and fits alone. Subtract before adding
-        // to avoid overflowing usize even with an unbounded byte budget.
+        // Evict other slots before assigning `s.bytes` so byte accounting can never underflow
+        // even if `sequence` wraps around `u64::MAX`.
         while self.bytes > self.max_bytes - byte_size {
-            self.evict_oldest();
+            let Some(oldest) = self
+                .slots
+                .iter()
+                .filter(|(k, _)| *k != &key)
+                .map(|(_, slot)| slot.used)
+                .min()
+            else {
+                break;
+            };
+            self.remove_matching(|k, slot| k != &key && slot.used == oldest);
         }
-        self.bytes += byte_size;
-        true
+        if let Some(s) = self.slots.get_mut(&key) {
+            s.bytes = byte_size;
+            s.cached = Some((bucket, value));
+            self.bytes += byte_size;
+            true
+        } else {
+            false
+        }
     }
     pub fn invalidate(&mut self, key: &K) -> bool {
         if let Some(slot) = self.slots.remove(key) {
@@ -203,5 +315,133 @@ impl<K: Eq + Hash, V> SwrRasterCache<K, V> {
     pub fn clear(&mut self) {
         self.slots.clear();
         self.bytes = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peek_does_not_evict_or_insert_empty_slots_when_frozen() {
+        let mut cache: SwrRasterCache<u32, String> = SwrRasterCache::new(2, 1024);
+        for k in [1u32, 2u32] {
+            let req = cache.lookup_or_schedule(k, 1, 1.0, true);
+            assert!(req.should_schedule);
+            let SwrLookup::Empty {
+                request_bucket,
+                generation,
+            } = req.lookup
+            else {
+                panic!("expected empty");
+            };
+            assert!(cache.commit(k, 1, request_bucket, generation, format!("v{k}"), 100));
+        }
+        assert_eq!(cache.len(), 2);
+
+        // Peeking a missing key during freeze neither evicts warm keys nor inserts an empty slot.
+        assert_eq!(
+            cache.peek(&99, 1, 1.0),
+            SwrLookup::Empty {
+                request_bucket: cache.bucket(1.0),
+                generation: 0,
+            }
+        );
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.peek(&1, 1, 1.0), SwrLookup::Exact(&"v1".to_string()));
+        assert_eq!(cache.peek(&2, 1, 1.0), SwrLookup::Exact(&"v2".to_string()));
+
+        // Peeking a different scale returns StaleFallback with generation 0 and leaves in_flight None.
+        assert!(matches!(
+            cache.peek(&1, 1, 2.0),
+            SwrLookup::StaleFallback {
+                cached,
+                generation: 0,
+                ..
+            } if cached == "v1"
+        ));
+        assert_eq!(cache.in_flight(&1), None);
+        // Content revision mismatch returns Empty without mutating the warm slot.
+        assert!(matches!(
+            cache.peek(&1, 2, 1.0),
+            SwrLookup::Empty { generation: 0, .. }
+        ));
+        assert_eq!(cache.peek(&1, 1, 1.0), SwrLookup::Exact(&"v1".to_string()));
+    }
+
+    #[test]
+    fn cancel_clears_in_flight_retains_cached_and_rejects_late_completion() {
+        let mut cache: SwrRasterCache<u32, &'static str> = SwrRasterCache::new(4, 1024);
+        let init = cache.lookup_or_schedule(1, 1, 1.0, true);
+        let SwrLookup::Empty {
+            request_bucket: b1,
+            generation: g0,
+        } = init.lookup
+        else {
+            panic!("expected empty");
+        };
+        assert!(cache.commit(1, 1, b1, g0, "scale1", 64));
+
+        // Request scale 2.0 -> should_schedule = true, repeated lookup -> should_schedule = false.
+        let r1 = cache.lookup_or_schedule(1, 1, 2.0, true);
+        assert!(r1.should_schedule);
+        let SwrLookup::StaleFallback {
+            cached: &"scale1",
+            request_bucket: b2,
+            generation: g1,
+            ..
+        } = r1.lookup
+        else {
+            panic!("expected stale fallback");
+        };
+        let r1_dup = cache.lookup_or_schedule(1, 1, 2.0, true);
+        assert!(!r1_dup.should_schedule);
+        assert_eq!(cache.in_flight(&1), Some((b2, g1)));
+
+        // Cancel clears in_flight while keeping the scale 1.0 raster intact.
+        assert!(!cache.cancel(&1, g1 + 99));
+        assert!(cache.cancel(&1, g1));
+        assert_eq!(cache.in_flight(&1), None);
+        assert_eq!(cache.peek(&1, 1, 1.0), SwrLookup::Exact(&"scale1"));
+
+        // Retry mints a fresh generation; late canceled completion cannot clobber the retry.
+        let r2 = cache.lookup_or_schedule(1, 1, 2.0, true);
+        assert!(r2.should_schedule);
+        let SwrLookup::StaleFallback { generation: g2, .. } = r2.lookup else {
+            panic!("expected stale fallback");
+        };
+        assert_ne!(g2, g1);
+        assert!(!cache.commit(1, 1, b2, g1, "stale_late", 64));
+        assert!(cache.commit(1, 1, b2, g2, "scale2", 64));
+        assert_eq!(cache.peek(&1, 1, 2.0), SwrLookup::Exact(&"scale2"));
+
+        // Canceling an empty slot drops it from the table.
+        let empty = cache.lookup_or_schedule(2, 1, 1.0, false);
+        let SwrLookup::Empty { generation: ge, .. } = empty.lookup else {
+            panic!("expected empty");
+        };
+        assert_eq!(cache.len(), 2);
+        assert!(cache.cancel(&2, ge));
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn commit_eviction_is_wrap_safe_at_u64_max() {
+        let mut cache: SwrRasterCache<u32, u8> = SwrRasterCache::new(4, 150);
+        cache.sequence = u64::MAX - 1;
+        for (k, bytes) in [(1u32, 80usize), (2, 80), (3, 80)] {
+            let req = cache.lookup_or_schedule(k, 1, 1.0, false);
+            let SwrLookup::Empty {
+                request_bucket,
+                generation,
+            } = req.lookup
+            else {
+                panic!("expected empty");
+            };
+            assert!(cache.commit(k, 1, request_bucket, generation, k as u8, bytes));
+            assert!(cache.byte_size() <= 150);
+        }
+        assert_eq!(cache.byte_size(), 80);
+        assert_eq!(cache.peek(&3, 1, 1.0), SwrLookup::Exact(&3));
     }
 }

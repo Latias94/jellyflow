@@ -171,6 +171,9 @@ impl MountPlan {
         self.offscreen_labels.clear();
         self.canonical.clear();
         self.handles = Default::default();
+        self.route_budget.spare.clear();
+        self.route_budget.clear_pending();
+        self.route_budget.deferred = false;
         self.frame_rev = 0;
         self.revisions = None;
     }
@@ -608,7 +611,9 @@ impl CanvasView {
                         item.muted = node.muted;
                         item.can_resize = policy.node_resizable(&node);
                         item.can_drag = policy.node_draggable(&node);
-                        item.resizable = !item.container_collapsed && item.can_resize;
+                        item.resizable = !item.container_collapsed
+                            && item.can_resize
+                            && !(item.is_container && self.is_projected_view());
                         item.locked = node.locked;
                     }
                 }

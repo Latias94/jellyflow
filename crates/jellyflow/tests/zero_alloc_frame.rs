@@ -444,3 +444,41 @@ fn handle_wire_creation_preserves_pinned_and_floating_policy_without_allocations
         );
     }
 }
+
+#[test]
+fn multi_selected_group_resize_chrome_is_allocation_free() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(node_at(80., 80.).with_fixed_size(CanvasSize::new(100., 60.)));
+    let b = g.add_node(node_at(260., 140.).with_fixed_size(CanvasSize::new(120., 70.)));
+    let c = g.add_node(node_at(160., 280.).with_fixed_size(CanvasSize::new(90., 50.)));
+    let store = GraphStore::new(g).with_policy(GraphPolicy::default().with_resizable(true));
+    let mut engine = CanvasEngine::default();
+    engine.set_selection(
+        &store,
+        Selection {
+            nodes: [a, b, c].into_iter().collect(),
+            ..Selection::default()
+        },
+    );
+    let size = ViewSize::new(800., 600.);
+    let mut mount = MountPlan::default();
+    let mut frame = FramePlan::default();
+    for i in 0..16 {
+        let begin = allocations(|| engine.begin_frame_into(&store, size, &mut mount));
+        let finish = allocations(|| {
+            assert_eq!(
+                engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+                FinishFrameStatus::Accepted
+            )
+        });
+        assert!(frame.group_resize_bounds.is_some());
+        assert!(!frame.group_resize_handles().is_empty());
+        if i >= 6 {
+            assert_eq!(
+                [begin, finish],
+                [0, 0],
+                "multi-selected group resize chrome allocated on frame {i}"
+            );
+        }
+    }
+}

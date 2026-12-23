@@ -175,7 +175,24 @@ fn effects_form_an_ordered_monoid() {
             let ab = merged(a, b);
             assert_eq!(ab.events.len(), 2);
             assert_eq!(ab.cursor, b.cursor.or(a.cursor));
-            assert_eq!(ab.wake, b.wake.or(a.wake));
+            if let Some(wake) = ab.wake {
+                assert_eq!(wake.redraw, ab.redraw);
+                assert_eq!(wake.needs_tick(), ab.needs_tick);
+                assert_eq!(wake.needs_visual_frame(), ab.needs_visual_frame);
+                let expected = b.wake.or(a.wake).unwrap();
+                assert_eq!(
+                    (wake.motion, wake.settle),
+                    (expected.motion, expected.settle)
+                );
+            } else {
+                assert!(b.wake.is_none());
+                if let Some(aw) = a.wake {
+                    assert!(
+                        (ab.needs_tick && !aw.needs_tick())
+                            || (ab.needs_visual_frame && !aw.needs_visual_frame())
+                    );
+                }
+            }
             for c in &cases {
                 assert_eq!(merged(&ab, c), merged(a, &merged(b, c)))
             }
@@ -226,7 +243,7 @@ fn pending_timer_is_independent_of_visual_ticks() {
         e.on_viewport_settle_timer_elapsed_for(timer.generation),
         CanvasEffects::default()
     );
-    let _ = e.tick_with_handlers(&s, 0.016, None, |_, _, _, _| {});
+    let _ = e.tick_with_handlers(&s, 0.016, None, |_, _, _, _| None);
 }
 #[test]
 fn port_and_node_splice_matrix() {

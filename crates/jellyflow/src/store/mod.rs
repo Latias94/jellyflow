@@ -509,6 +509,8 @@ pub enum CommitError {
     ReadOnly,
     #[error("node {0} cannot be deleted under the current policy")]
     NotDeletable(NodeId),
+    #[error("edge {0} cannot be deleted under the current policy")]
+    EdgeNotDeletable(EdgeId),
     #[error("splice would replace existing edge {existing_edge}")]
     SpliceWouldReplaceEdge { existing_edge: EdgeId },
     #[error(transparent)]
@@ -783,6 +785,8 @@ pub enum StoreError {
     ReadOnly,
     #[error("node {0} cannot be deleted under the current policy")]
     NotDeletable(NodeId),
+    #[error("edge {0} cannot be deleted under the current policy")]
+    EdgeNotDeletable(EdgeId),
     #[error("splice would replace existing edge {existing_edge}")]
     SpliceWouldReplaceEdge { existing_edge: EdgeId },
     #[error(transparent)]

@@ -64,6 +64,9 @@ pub(crate) struct FrameRouteBudget {
     pending: Vec<EdgeId>,
 }
 impl FrameRouteBudget {
+    pub(crate) fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
     fn claim(&mut self) -> bool {
         if let Some(left) = &mut self.remaining {
             if *left == 0 {
@@ -1123,6 +1126,15 @@ impl CanvasView {
             self.unbounded_dirty_edges.remove(&id);
             self.cache_exact_route(source, id);
         }
+        let (mut visible, mut extra) = buffers;
+        visible.clear();
+        extra.clear();
+        // Keep live animating/dragging routes resolved by refill_live untouched.
+        visible.extend(
+            live.ready
+                .iter()
+                .filter_map(|(&id, r)| r.is_some().then_some(id)),
+        );
         // Unbounded routes have no index cells until their first exact solve.
         if budget.remaining.is_none() {
             self.resolve_dirty_edge_ids(source, std::iter::empty());
@@ -1133,6 +1145,16 @@ impl CanvasView {
             while let Some(id) = budget.pending.pop() {
                 if !live.contains_key(&id) {
                     self.resolve_frame_route(source, id, live, budget);
+                    if let Some(Some(route)) = live.ready.get(&id) {
+                        if route.bounds.intersects(line) {
+                            visible.push(id);
+                        } else if (self.has_label_slot(id, 0, include_empty)
+                            || self.has_label_slot(id, 1, false))
+                            && route.bounds.intersects(labels)
+                        {
+                            extra.push(id);
+                        }
+                    }
                 }
             }
         }
@@ -1140,14 +1162,6 @@ impl CanvasView {
         let ids = self
             .edge_index
             .query_rect_into_with_scratch(labels, &mut scratch);
-        let (mut visible, mut extra) = buffers;
-        visible.clear();
-        extra.clear();
-        visible.extend(
-            live.ready
-                .iter()
-                .filter_map(|(&id, r)| r.is_some().then_some(id)),
-        );
         for &id in ids {
             if live.contains_key(&id) {
                 continue;

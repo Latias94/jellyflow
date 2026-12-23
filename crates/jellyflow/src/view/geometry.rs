@@ -648,8 +648,14 @@ impl CanvasView {
         hulls: Option<&super::FrameHulls>,
         fallback: CanvasRect,
     ) -> CanvasRect {
-        self.active_hull(id, hulls)
-            .map_or(fallback, crate::RoundedHull::bounds)
+        let Some(hull) = self.active_hull(id, hulls) else {
+            return fallback;
+        };
+        if self.hulls.is_projected_only(id, self.projected_view_active) {
+            fallback.union(hull.bounds()).unwrap_or(fallback)
+        } else {
+            hull.bounds()
+        }
     }
 
     fn all_node_bounds(&self) -> Option<CanvasRect> {

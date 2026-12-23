@@ -1114,20 +1114,33 @@ impl CanvasEffects {
     pub fn merge(&mut self, other: Self) {
         self.redraw |= other.redraw;
         self.consumed |= other.consumed;
-        // A later wake supersedes the two compatibility mirrors as one snapshot.
-        if other.wake.is_some() {
-            self.needs_tick = other.needs_tick;
-            self.needs_visual_frame = other.needs_visual_frame;
-        } else {
-            self.needs_tick |= other.needs_tick;
-            self.needs_visual_frame |= other.needs_visual_frame;
-        }
         self.drop_handled |= other.drop_handled;
         self.suppress_text_selection |= other.suppress_text_selection;
         self.clear_text_selection |= other.clear_text_selection;
         self.events.extend(other.events);
         self.cursor = other.cursor.or(self.cursor);
-        self.wake = other.wake.or(self.wake);
+        // Reconcile wake and its mirror flags so they never contradict each other.
+        if let Some(mut wake) = other.wake {
+            self.redraw |= wake.redraw;
+            wake.redraw = self.redraw;
+            self.needs_tick = wake.needs_tick();
+            self.needs_visual_frame = wake.needs_visual_frame();
+            self.wake = Some(wake);
+        } else {
+            self.needs_tick |= other.needs_tick;
+            self.needs_visual_frame |= other.needs_visual_frame;
+            if let Some(mut wake) = self.wake {
+                self.redraw |= wake.redraw;
+                wake.redraw = self.redraw;
+                if (self.needs_tick && !wake.needs_tick())
+                    || (self.needs_visual_frame && !wake.needs_visual_frame())
+                {
+                    self.wake = None;
+                } else {
+                    self.wake = Some(wake);
+                }
+            }
+        }
         if other.viewport_timer != crate::ViewportTimerAction::NoChange {
             self.viewport_timer = other.viewport_timer;
         }

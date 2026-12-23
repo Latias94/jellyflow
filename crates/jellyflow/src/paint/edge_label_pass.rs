@@ -125,6 +125,11 @@ impl EdgeLabelPass {
     pub fn rect(&self, index: usize) -> Option<ViewRect> {
         self.resolved.get(index).copied().flatten()
     }
+    /// Reports whether the candidate at `index` is the active drag-attach label target.
+    #[must_use]
+    pub fn is_attach_target(&self, index: usize) -> bool {
+        self.target.is_some() && self.slots.get(index).copied() == self.target
+    }
     /// Use the candidate index, independent of the label index within its edge.
     /// Omitted, invalid or unplaced rectangles cannot become hit targets.
     pub fn report_feedback(&mut self, index: usize, feedback: EdgeLabelFeedback) {

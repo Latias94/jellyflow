@@ -249,7 +249,9 @@ impl CanvasView {
                 z_index: node.z_index,
                 selected,
                 hovered: presentation.hovered_node == Some(id),
-                resizable: !container_collapsed && can_resize,
+                resizable: !container_collapsed
+                    && can_resize
+                    && !(node.is_container && self.is_projected_view()),
                 resizing: resize.is_some() || group_rect.is_some(),
                 animating_size: animated_size.is_some(),
                 zoom_measurement_frozen: options.zoom_measurement_policy

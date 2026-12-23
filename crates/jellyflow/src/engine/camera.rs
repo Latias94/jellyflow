@@ -609,10 +609,12 @@ impl CanvasEngine {
             return (RevealOutcome::Stale, CanvasEffects::default());
         }
         self.sync(source);
+        let mut fold_events = Vec::new();
         let changed = self.set_reveal_folds(
             source,
             plan.unfolded_ancestors.iter().map(|&id| (id, Some(false))),
             plan.unfolded_containers.iter().map(|&id| (id, Some(false))),
+            &mut fold_events,
         );
         let focus_changed = plan.exit_focus_root && self.project_focus_root(source, None);
         let mut effects = if plan.moved {
@@ -620,6 +622,7 @@ impl CanvasEngine {
         } else {
             CanvasEffects::default()
         };
+        effects.events.extend(fold_events);
         if focus_changed {
             effects.events.push(CanvasEvent::FocusRootChanged {
                 root: self.view.focus_root(),
@@ -753,6 +756,7 @@ impl CanvasEngine {
             .rev()
             .copied()
             .collect();
+        let mut fold_events = Vec::new();
         let mut changed = self.set_reveal_folds(
             source,
             folds,
@@ -760,6 +764,7 @@ impl CanvasEngine {
                 .unfolded_containers
                 .iter()
                 .map(|&id| (id, prior.get(&id).copied().flatten())),
+            &mut fold_events,
         );
         let focus_changed = if let Some(Some(previous)) = restore.previous_focus_root
             && self.view.focus_root().is_none()
@@ -777,6 +782,7 @@ impl CanvasEngine {
         }
         let mut effects =
             self.move_viewport(restore.viewport, transition, ChangeOrigin::Programmatic);
+        effects.events.extend(fold_events);
         if focus_changed {
             effects.events.push(CanvasEvent::FocusRootChanged {
                 root: self.view.focus_root(),
@@ -806,7 +812,12 @@ impl CanvasEngine {
         source: &S,
         ancestors: impl IntoIterator<Item = (NodeId, Option<bool>)>,
         containers: impl IntoIterator<Item = (NodeId, Option<bool>)>,
+        events: &mut Vec<CanvasEvent>,
     ) -> bool {
+        let ancestors: Vec<_> = ancestors
+            .into_iter()
+            .map(|(id, value)| (id, value, self.view.is_collapsed(id)))
+            .collect();
         let containers: Vec<_> = containers
             .into_iter()
             .map(|(id, value)| {
@@ -820,20 +831,41 @@ impl CanvasEngine {
             .collect();
         let changed = self.view.set_combined_fold_overrides(
             source,
-            ancestors,
+            ancestors.iter().map(|&(id, value, _)| (id, value)),
             containers.iter().map(|&(id, value, ..)| (id, value)),
         );
         if changed {
+            let mut seen_branches = FxHashSet::default();
+            for (id, _, before) in ancestors {
+                if seen_branches.insert(id) {
+                    let after = self.view.is_collapsed(id);
+                    if before != after {
+                        events.push(CanvasEvent::NodeFoldToggled {
+                            node: id,
+                            collapsed: after,
+                            view_local: true,
+                        });
+                    }
+                }
+            }
+            let mut seen_containers = FxHashSet::default();
             for (id, _, before, display) in containers {
-                if before != self.view.is_container_collapsed(id)
-                    && let (Some(from), Some(to)) = (display, self.view.node_rect(source, id))
-                {
-                    self.layout_animator.animate_fold_size(
-                        id,
-                        from.size,
-                        to.size,
-                        self.effective_motion().container_fold,
-                    );
+                if seen_containers.insert(id) {
+                    let after = self.view.is_container_collapsed(id);
+                    if before != after {
+                        events.push(CanvasEvent::ContainerFoldChanged {
+                            node: id,
+                            collapsed: after,
+                        });
+                        if let (Some(from), Some(to)) = (display, self.view.node_rect(source, id)) {
+                            self.layout_animator.animate_fold_size(
+                                id,
+                                from.size,
+                                to.size,
+                                self.effective_motion().container_fold,
+                            );
+                        }
+                    }
                 }
             }
             self.finish_projection(source, Default::default());
@@ -1154,7 +1186,7 @@ impl CanvasEngine {
             return CanvasEffects::default();
         }
         let changed = self.project_focus_root(source, bookmark.focus_root);
-        let mut effects = self.navigate_to(bookmark.viewport, transition);
+        let mut effects = self.navigate(bookmark.viewport, transition, ChangeOrigin::Programmatic);
         if changed {
             effects.redraw = true;
             effects.events.push(CanvasEvent::FocusRootChanged {
@@ -1162,7 +1194,7 @@ impl CanvasEngine {
                 origin: ChangeOrigin::Programmatic,
             });
         }
-        effects
+        self.finish_effects(effects)
     }
 
     /// Returns the current transform and safe-area geometry for the supplied viewport size.
@@ -1338,7 +1370,14 @@ impl CanvasEngine {
     ) -> Vec<NodeId> {
         ancestors.retain(|&id| self.view.is_collapsed(id));
         if !ancestors.is_empty() {
-            self.set_reveal_folds(source, ancestors.iter().map(|&id| (id, Some(false))), []);
+            let mut events = Vec::new();
+            self.set_reveal_folds(
+                source,
+                ancestors.iter().map(|&id| (id, Some(false))),
+                [],
+                &mut events,
+            );
+            self.pending_events.extend(events);
             self.invalidate_frame();
         }
         ancestors
@@ -1378,7 +1417,7 @@ impl CanvasEngine {
                 origin: ChangeOrigin::Programmatic,
             });
         }
-        if self.set_reveal_folds(
+        let folds_changed = self.set_reveal_folds(
             source,
             restore
                 .unfolded_ancestors
@@ -1388,26 +1427,9 @@ impl CanvasEngine {
                 .unfolded_containers
                 .iter()
                 .map(|&id| (id, Some(false))),
-        ) {
-            effects
-                .events
-                .extend(restore.unfolded_ancestors.into_iter().map(|node| {
-                    CanvasEvent::NodeFoldToggled {
-                        node,
-                        collapsed: false,
-                        view_local: true,
-                    }
-                }));
-            effects
-                .events
-                .extend(restore.unfolded_containers.into_iter().map(|node| {
-                    CanvasEvent::ContainerFoldChanged {
-                        node,
-                        collapsed: false,
-                    }
-                }));
-        }
-        effects.redraw = !effects.events.is_empty();
+            &mut effects.events,
+        );
+        effects.redraw = folds_changed || !effects.events.is_empty();
         Some((rect, effects))
     }
 

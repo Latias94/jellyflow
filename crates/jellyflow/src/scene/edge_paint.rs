@@ -1019,25 +1019,29 @@ fn transverse_crossing(
     let cross = |(x, y): (f64, f64), (u, v): (f64, f64)| x * v - y * u;
     let r = diff(a.to, a.from);
     let s = diff(b.to, b.from);
-    let d = diff(b.from, a.from);
     let determinant = cross(r, s);
     if determinant == 0.0 {
         return None;
     }
-    let t = cross(d, s) / determinant;
-    let u = cross(d, r) / determinant;
-    // Each segment owns its end vertex. A true path endpoint has no
-    // continuation. At a bend the four incident rays must alternate around
-    // the intersection, otherwise this is a shared tangent or a graze.
-    let owns = |v: f64| v > 0.0 && v <= 1.0;
-    if !owns(t) || !owns(u) {
+    // Direct orientation cross-products avoid division rounding near segment endpoints:
+    // each segment strictly excludes its start (t == 0 / u == 0) and owns its end (t == 1 / u == 1).
+    let o_a0 = cross(s, diff(a.from, b.from));
+    let o_a1 = cross(s, diff(a.to, b.from));
+    let o_b0 = cross(r, diff(b.from, a.from));
+    let o_b1 = cross(r, diff(b.to, a.from));
+    if o_a0 == 0.0 || o_b0 == 0.0 {
         return None;
     }
-    if t == 1.0 || u == 1.0 {
+    let at_a_end = o_a1 == 0.0;
+    let at_b_end = o_b1 == 0.0;
+    if (!at_a_end && (o_a0 > 0.0) == (o_a1 > 0.0)) || (!at_b_end && (o_b0 > 0.0) == (o_b1 > 0.0)) {
+        return None;
+    }
+    if at_a_end || at_b_end {
         let incoming = (-r.0, -r.1);
-        let outgoing = if t == 1.0 { diff(next_a()?, a.to) } else { r };
+        let outgoing = if at_a_end { diff(next_a()?, a.to) } else { r };
         let before = (-s.0, -s.1);
-        let after = if u == 1.0 { diff(next_b()?, b.to) } else { s };
+        let after = if at_b_end { diff(next_b()?, b.to) } else { s };
         let turn = cross(incoming, outgoing);
         if turn == 0.0 && incoming.0 * outgoing.0 + incoming.1 * outgoing.1 >= 0.0 {
             return None;
@@ -1058,13 +1062,19 @@ fn transverse_crossing(
             return None;
         }
     }
-    Some((
+    if at_a_end {
+        return Some((a.to, 1.0));
+    }
+    let t = (o_a0 / (o_a0 - o_a1)).clamp(0.0, 1.0);
+    let point = if at_b_end {
+        b.to
+    } else {
         CanvasPoint::new(
             (f64::from(a.from.x) + t * r.0) as f32,
             (f64::from(a.from.y) + t * r.1) as f32,
-        ),
-        t,
-    ))
+        )
+    };
+    Some((point, t))
 }
 
 impl crate::EdgePaintItem {
@@ -1072,5 +1082,75 @@ impl crate::EdgePaintItem {
         if self.selected || self.hovered || presentation.is_edge_marked_for_cut(self.view_edge) {
             self.emphasis_dim = 0.0;
         }
+    }
+}
+
+#[cfg(test)]
+mod crossing_tests {
+    use super::{Segment, transverse_crossing};
+    use crate::CanvasPoint;
+
+    #[test]
+    fn transverse_crossing_handles_exact_vertex_and_rejects_endpoint_graze() {
+        // Exact shared vertex crossing: polyline A=(0,0)->(1,1)->(2,2) vs B=(0,2)->(1,1)->(2,0).
+        let a1 = Segment {
+            from: CanvasPoint::new(0.0, 0.0),
+            to: CanvasPoint::new(1.0, 1.0),
+        };
+        let b1 = Segment {
+            from: CanvasPoint::new(0.0, 2.0),
+            to: CanvasPoint::new(1.0, 1.0),
+        };
+        let hit = transverse_crossing(
+            &a1,
+            &b1,
+            || Some(CanvasPoint::new(2.0, 2.0)),
+            || Some(CanvasPoint::new(2.0, 0.0)),
+        );
+        assert_eq!(hit, Some((CanvasPoint::new(1.0, 1.0), 1.0)));
+
+        // Non-power-of-two exact vertex on A crossing the interior of vertical segment B (x == 0.3 exact).
+        let p = CanvasPoint::new(0.3, 0.7);
+        let a_exact = Segment {
+            from: CanvasPoint::new(-0.7, -0.3),
+            to: p,
+        };
+        let b_mid = Segment {
+            from: CanvasPoint::new(0.3, -1.0),
+            to: CanvasPoint::new(0.3, 2.0),
+        };
+        let exact_hit = transverse_crossing(
+            &a_exact,
+            &b_mid,
+            || Some(CanvasPoint::new(1.3, 1.7)),
+            || None,
+        );
+        assert_eq!(exact_hit, Some((p, 1.0)));
+
+        // Endpoint graze / V-bounce: A touches B at (1, 1) and bounces back to the same side.
+        let bounce = transverse_crossing(
+            &a1,
+            &Segment {
+                from: CanvasPoint::new(0.0, 1.0),
+                to: CanvasPoint::new(2.0, 1.0),
+            },
+            || Some(CanvasPoint::new(2.0, 0.0)),
+            || None,
+        );
+        assert_eq!(bounce, None);
+
+        // Near-graze where B stops strictly before reaching A (no false positive from division rounding).
+        let a_horiz = Segment {
+            from: CanvasPoint::new(0.0, 0.0),
+            to: CanvasPoint::new(1000.0, 0.0),
+        };
+        let b_short = Segment {
+            from: CanvasPoint::new(500.0, 100.0),
+            to: CanvasPoint::new(500.0, f32::from_bits(1)),
+        };
+        assert_eq!(
+            transverse_crossing(&a_horiz, &b_short, || None, || None),
+            None
+        );
     }
 }

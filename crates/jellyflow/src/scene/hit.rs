@@ -244,6 +244,7 @@ pub(crate) struct HitGeometry {
     hulls: crate::view::FrameHulls,
     node_overrides: LiveNodeRects,
     dragging_nodes: FxHashSet<NodeId>,
+    resizing_nodes: FxHashSet<NodeId>,
     edge_overrides: LiveEdgeRoutes,
     structural: crate::view::LiveStructuralRoutes,
     pub(super) handle_radius: f32,
@@ -437,7 +438,9 @@ impl FrameHits {
         } else {
             self.suppressed.remove(&key);
         }
-        let Some((visual_rect, hit_rect)) = visual.filter(|r| r.is_positive_finite()).zip(hit)
+        let Some((visual_rect, hit_rect)) = visual
+            .filter(|r| r.is_positive_finite())
+            .zip(hit.filter(|r| r.is_positive_finite()))
         else {
             if let Some((slot, _)) = self.index.remove(&key) {
                 self.entries.swap_remove(slot);
@@ -677,6 +680,7 @@ impl Default for HitGeometry {
             hulls: Default::default(),
             node_overrides: Default::default(),
             dragging_nodes: Default::default(),
+            resizing_nodes: Default::default(),
             edge_overrides: Default::default(),
             structural: Default::default(),
             handle_radius: Default::default(),
@@ -698,6 +702,7 @@ impl HitPlan {
         }
         if let Some(g) = Arc::get_mut(&mut self.geometry) {
             g.brackets.clear();
+            g.resizing_nodes.clear();
             g.chrome.resize.clear();
             g.chrome.resize_bands.clear();
             g.chrome.group_resize.clear();
@@ -867,6 +872,13 @@ impl HitPlan {
         std::mem::swap(&mut geometry.node_overrides, &mut live.nodes);
         geometry.dragging_nodes.clear();
         geometry.dragging_nodes.extend(&presentation.dragging_nodes);
+        geometry.resizing_nodes.clear();
+        if let Some(resize) = presentation.resizing_node {
+            geometry.resizing_nodes.insert(resize.node);
+        }
+        if let Some(group) = &presentation.group_resize {
+            geometry.resizing_nodes.extend(group.nodes.keys().copied());
+        }
         std::mem::swap(&mut geometry.edge_overrides, &mut live.edges);
         std::mem::swap(&mut geometry.structural, &mut live.structural);
         chrome.resize_bands = std::mem::take(&mut layout.resize_bands);
@@ -1394,9 +1406,10 @@ impl HitPlan {
                     .and_then(|rect| project_rect(geometry.viewport, rect))
                     && rect.intersects(query)
                     && shows_resize_handles(rect, options)
-                    && source
-                        .node(node)
-                        .is_some_and(|facts| chrome.policy.node_resizable(&facts))
+                    && source.node(node).is_some_and(|facts| {
+                        chrome.policy.node_resizable(&facts)
+                            && !(facts.is_container && view.is_projected_view())
+                    })
                 {
                     push_resize_handles(
                         &mut plan.resize_handles,
@@ -1747,7 +1760,51 @@ impl<'a> HandleClip<'a> {
         layout
             .reconnect_knobs
             .retain(|h| self.visible(h.screen_pos, radius));
+        for panel in self.occluders.iter().copied().chain(self.minimap) {
+            let mut i = 0;
+            while i < layout.resize_bands.len() {
+                let (part, band) = layout.resize_bands[i];
+                if !band.intersects(panel) {
+                    i += 1;
+                    continue;
+                }
+                let mut written = false;
+                for strip in subtract_view_rect(band, panel) {
+                    if strip.is_positive_finite() {
+                        if !written {
+                            layout.resize_bands[i] = (part, strip);
+                            written = true;
+                        } else {
+                            layout.resize_bands.push((part, strip));
+                        }
+                    }
+                }
+                if written {
+                    i += 1;
+                } else {
+                    layout.resize_bands.swap_remove(i);
+                }
+            }
+        }
     }
+}
+
+/// Disjoint partition of `area \ panel` into up to 4 positive-area rectangles.
+fn subtract_view_rect(area: ViewRect, panel: ViewRect) -> [ViewRect; 4] {
+    let al = area.left();
+    let ar = area.right();
+    let at = area.top();
+    let ab = area.bottom();
+    let pl = panel.left().clamp(al, ar);
+    let pr = panel.right().clamp(al, ar);
+    let pt = panel.top().clamp(at, ab);
+    let pb = panel.bottom().clamp(at, ab);
+    [
+        ViewRect::new(ViewPoint::new(al, at), ViewSize::new(pl - al, ab - at)),
+        ViewRect::new(ViewPoint::new(pr, at), ViewSize::new(ar - pr, ab - at)),
+        ViewRect::new(ViewPoint::new(pl, at), ViewSize::new(pr - pl, pt - at)),
+        ViewRect::new(ViewPoint::new(pl, pb), ViewSize::new(pr - pl, ab - pb)),
+    ]
 }
 
 pub(crate) fn nearest_connect_handle_side<S: GraphSource + ?Sized>(
@@ -2101,9 +2158,13 @@ impl HitGeometry {
         }
     }
 
+    fn is_resizing(&self, id: NodeId) -> bool {
+        self.resizing_nodes.contains(&id)
+    }
+
     fn adornment_owner(&self, view: &CanvasView, id: NodeId) -> bool {
         view.is_node_effectively_visible(id)
-            && !self.node_overrides.contains_key(&id)
+            && !self.is_resizing(id)
             && self.options.item_lod(
                 view,
                 id,

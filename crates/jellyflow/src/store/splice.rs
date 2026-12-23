@@ -1,7 +1,10 @@
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::interaction::{DropCommitOutcome, DropIntent, DropRequest};
-use crate::model::{EdgeAnchor, PortDirection};
-use crate::policy::{ConnectionDecision, ConnectionEndpoint, ConnectionMode, evaluate_connection};
+use crate::model::{EdgeAnchor, PortCapacity, PortDirection};
+use crate::policy::{
+    ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionValidator,
+    evaluate_connection,
+};
 
 use super::{ApplyOutcome, CommitError, GraphChange, GraphCommandTarget, GraphSource};
 
@@ -28,16 +31,28 @@ pub fn resolve_splice_anchors<S: GraphSource + ?Sized>(
     mode: SpliceAnchorPolicy,
     compatible: impl Fn(PortId, PortId) -> bool,
 ) -> Option<ResolvedSpliceAnchors> {
+    resolve_splice_anchors_with_validator(source, edge, node, mode, None, compatible)
+}
+
+fn resolve_splice_anchors_with_validator<S: GraphSource + ?Sized>(
+    source: &S,
+    edge: EdgeId,
+    node: NodeId,
+    mode: SpliceAnchorPolicy,
+    validator: Option<ConnectionValidator<'_>>,
+    compatible: impl Fn(PortId, PortId) -> bool,
+) -> Option<ResolvedSpliceAnchors> {
     let original = source.edge(edge)?;
     if original.source == node || original.target == node {
         return None;
     }
     source.node(node)?;
-    let policy = source
-        .policy()
-        .with_connection_mode(ConnectionMode::Strict)
-        .with_replace_on_single_capacity(false);
-    let resolve = |input: bool| {
+    let policy = source.policy().with_replace_on_single_capacity(false);
+    if !policy.edge_deletable(&original) {
+        return None;
+    }
+    let strict = policy.connection_mode == ConnectionMode::Strict;
+    let resolve = |input: bool, blocked_single_port: Option<PortId>| {
         let (outer, direction) = if input {
             (
                 ConnectionEndpoint::new(original.source, original.source_anchor),
@@ -49,12 +64,13 @@ pub fn resolve_splice_anchors<S: GraphSource + ?Sized>(
                 PortDirection::Out,
             )
         };
-        let valid = |anchor: EdgeAnchor| {
+        let valid = |anchor: EdgeAnchor, custom: Option<ConnectionValidator<'_>>| {
             if !anchor.is_valid()
                 || anchor.port_id().is_some_and(|p| {
-                    source
-                        .port(p)
-                        .is_none_or(|f| f.node != node || f.direction != direction)
+                    blocked_single_port == Some(p)
+                        || source
+                            .port(p)
+                            .is_none_or(|f| f.node != node || (strict && f.direction != direction))
                 })
             {
                 return false;
@@ -66,7 +82,7 @@ pub fn resolve_splice_anchors<S: GraphSource + ?Sized>(
                 (inner, outer)
             };
             matches!(
-                evaluate_connection(source, &policy, a, b, original.kind, Some(edge), None),
+                evaluate_connection(source, &policy, a, b, original.kind, Some(edge), custom),
                 ConnectionDecision::Allowed { source, target, .. } if source == a && target == b
             ) && a
                 .anchor
@@ -80,28 +96,67 @@ pub fn resolve_splice_anchors<S: GraphSource + ?Sized>(
                 out_anchor,
             } => {
                 let anchor = if input { in_anchor } else { out_anchor };
-                valid(anchor).then_some(anchor)
+                valid(anchor, None).then_some(anchor)
             }
             SpliceAnchorPolicy::AutoCompatible if outer.anchor.port_id().is_none() => {
-                valid(EdgeAnchor::default()).then(EdgeAnchor::default)
+                valid(EdgeAnchor::default(), None).then(EdgeAnchor::default)
             }
             SpliceAnchorPolicy::AutoCompatible => {
-                let mut best = None;
+                let mut best_dir = None;
+                let mut best_any = None;
+                let mut candidates = 0usize;
                 source.visit_node_ports(node, &mut |p| {
-                    if p.direction == direction
-                        && best.is_none_or(|id| p.id < id)
-                        && valid(EdgeAnchor::port(p.id))
+                    if (p.direction == direction || !strict) && valid(EdgeAnchor::port(p.id), None)
                     {
-                        best = Some(p.id)
+                        candidates += 1;
+                        if p.direction == direction {
+                            if best_dir.is_none_or(|id| p.id < id) {
+                                best_dir = Some(p.id);
+                            }
+                        } else if best_any.is_none_or(|id| p.id < id) {
+                            best_any = Some(p.id);
+                        }
                     }
                 });
-                best.map(EdgeAnchor::port)
+                let fallback = best_dir.or(best_any)?;
+                // Only invoke the custom validator pre-commit to disambiguate multiple
+                // structurally valid candidate ports; single-candidate splices defer custom
+                // validation to the atomic transaction so validators see post-move / post-half
+                // topology and surface the exact ConnectionRejection::Custom error.
+                if candidates > 1 && validator.is_some() {
+                    let mut validated_dir = None;
+                    let mut validated_any = None;
+                    source.visit_node_ports(node, &mut |p| {
+                        if (p.direction == direction || !strict)
+                            && valid(EdgeAnchor::port(p.id), validator)
+                        {
+                            if p.direction == direction {
+                                if validated_dir.is_none_or(|id| p.id < id) {
+                                    validated_dir = Some(p.id);
+                                }
+                            } else if validated_any.is_none_or(|id| p.id < id) {
+                                validated_any = Some(p.id);
+                            }
+                        }
+                    });
+                    return Some(EdgeAnchor::port(
+                        validated_dir.or(validated_any).unwrap_or(fallback),
+                    ));
+                }
+                Some(EdgeAnchor::port(fallback))
             }
         }
     };
+    let in_anchor = resolve(true, None)?;
+    let blocked_single = in_anchor.port_id().filter(|&p| {
+        source
+            .port(p)
+            .is_some_and(|facts| facts.capacity == PortCapacity::Single)
+    });
+    let out_anchor = resolve(false, blocked_single)?;
     Some(ResolvedSpliceAnchors {
-        in_anchor: resolve(true)?,
-        out_anchor: resolve(false)?,
+        in_anchor,
+        out_anchor,
     })
 }
 /// Resolves input and output ports for splicing a node into a typed port-to-port edge.
@@ -195,12 +250,21 @@ pub fn commit_resolved_splice_drop<T: GraphCommandTarget + ?Sized>(
     let Some(original) = target.edge(edge) else {
         return DropCommitOutcome::Rejected(CommitError::MissingEdge(edge));
     };
+    if !target.policy().edge_deletable(&original) {
+        return DropCommitOutcome::Rejected(CommitError::EdgeNotDeletable(edge));
+    }
+    let validator = |from, to, kind| target.validate_custom_connection(from, to, kind);
     let Some(ResolvedSpliceAnchors {
         in_anchor,
         out_anchor,
-    }) = resolve_splice_anchors(target, edge, node, mode, |output, input| {
-        compatible(target, output, input)
-    })
+    }) = resolve_splice_anchors_with_validator(
+        target,
+        edge,
+        node,
+        mode,
+        Some(&validator),
+        |output, input| compatible(target, output, input),
+    )
     else {
         return DropCommitOutcome::Rejected(CommitError::NoSplicePorts);
     };

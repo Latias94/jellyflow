@@ -130,6 +130,15 @@ impl CanvasEngine {
                 .map(|rect| HeldPointer::Adornment { node, slot, rect }),
             _ => None,
         };
+        let label_visual_center = match part.precise_target() {
+            HitTarget::EdgeLabel(edge, label_index) => self
+                .hit_plan
+                .as_ref()
+                .and_then(|plan| plan.hits.visual_rect(edge, label_index))
+                .and_then(ViewRect::center)
+                .and_then(|p| p.to_canvas_point(self.view.viewport())),
+            _ => None,
+        };
         let primary = sample.button == PointerButton::Left;
         let editing_here = self.editing_node().is_some_and(|node| {
             hit_node(target, hit) == Some(node)
@@ -280,7 +289,7 @@ impl CanvasEngine {
             self.pointer = Some(press);
             CanvasEffects::default()
         } else if primary {
-            self.primary_press(target, sample, part, editing_here)
+            self.primary_press(target, sample, part, editing_here, label_visual_center)
         } else {
             self.clicks.clear();
             CanvasEffects::default()
@@ -311,6 +320,7 @@ impl CanvasEngine {
         sample: PointerSample,
         part: CanvasPart,
         editing_here: bool,
+        label_visual_center: Option<crate::CanvasPoint>,
     ) -> CanvasEffects {
         let hit = part.target();
         let profile = *self.profile();
@@ -421,19 +431,13 @@ impl CanvasEngine {
                         || matches!(hit, HitTarget::Edge(id) if target.edge(id).is_some_and(|facts| policy.edge_selectable(&facts)))) =>
             {
                 if let HitTarget::EdgeLabel(edge, label_index) = part.precise_target() {
-                    let visual_center = self
-                        .hit_plan
-                        .as_ref()
-                        .and_then(|plan| plan.hits.visual_rect(edge, label_index))
-                        .and_then(crate::ViewRect::center)
-                        .and_then(|p| p.to_canvas_point(self.view.viewport()));
                     self.controller.arm_edge_label_drag(
                         target,
                         &self.view,
                         edge,
                         label_index,
                         sample,
-                        visual_center,
+                        label_visual_center,
                     );
                 }
                 self.pointer = Some(HeldPointer::Click {

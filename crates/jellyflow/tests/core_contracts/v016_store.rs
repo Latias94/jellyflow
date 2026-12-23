@@ -2063,6 +2063,11 @@ fn direct_commands_bypass_text_and_shortcut_routing_but_preserve_receipts() {
             .events
             .contains(&CanvasEvent::ClipboardCopied)
     );
+    let blocked = engine.handle_paste(&mut host, None, false, |_, _| {
+        panic!("external text editing must block native paste")
+    });
+    assert!(!blocked.consumed && blocked.events.is_empty());
+    engine.set_external_text_editing(false);
     let native = engine.handle_paste(&mut host, None, false, |_, _| {
         panic!("shortcut must be emitted")
     });
@@ -2072,6 +2077,7 @@ fn direct_commands_bypass_text_and_shortcut_routing_but_preserve_receipts() {
                 .events
                 .contains(&CanvasEvent::ShortcutRequested(HostShortcut::Paste))
     );
+    engine.set_external_text_editing(true);
     assert_eq!(host.node_count(), 1);
     let paste = applied(
         engine

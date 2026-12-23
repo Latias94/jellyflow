@@ -10,7 +10,7 @@ use super::{CanvasEngine, FinishFrameStatus, HeldPointer, PublishHitsOutcome};
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OverlayRegistration {
     id: OverlayId,
-    bounds: ViewRect,
+    pub(super) bounds: ViewRect,
     owner: Option<(NodeId, ViewRect)>,
 }
 
@@ -116,12 +116,6 @@ impl CanvasEngine {
             let mut detached = self.spatial_projection(source);
             if self.document == Some(source.document_key()) {
                 detached.set_selection(source, self.view.selection.clone());
-                detached.set_view_container_rect_overrides(
-                    self.view
-                        .view_container_rect_overrides()
-                        .iter()
-                        .map(|(&id, &rect)| (id, rect)),
-                );
             }
             detached.set_viewport(self.viewport());
             detached.frame_rev = self.frame_rev.wrapping_sub(1);
@@ -239,7 +233,7 @@ impl CanvasEngine {
         self.hit_stamp = Some(self.frame_hit_stamp());
 
         self.view.clear_drop_labels();
-        self.awaiting_drop_label_publish = self.awaiting_drop_label(source);
+        self.awaiting_drop_label_publish = self.has_label_attach_drop();
         self.deferred_routes = mount.route_budget.deferred;
         self.awaiting_hit_publish = self.awaiting_drop_label_publish
             || !frame.edge_labels().is_empty()
@@ -305,18 +299,21 @@ impl CanvasEngine {
             .set_brackets(&mut self.view, &frame.edge_plan);
     }
 
+    fn has_label_attach_drop(&self) -> bool {
+        self.controller.active_drop().is_some_and(|(p, _)| {
+            matches!(
+                p.intent,
+                crate::DropIntent::AttachToEdge {
+                    label_slot: Some(_),
+                    ..
+                }
+            )
+        })
+    }
+
     pub(super) fn awaiting_drop_label<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
         self.awaiting_drop_label_publish
-            || self.view.drop_label_hits(source).is_none()
-                && self.controller.active_drop().is_some_and(|(p, _)| {
-                    matches!(
-                        p.intent,
-                        crate::DropIntent::AttachToEdge {
-                            label_slot: Some(_),
-                            ..
-                        }
-                    )
-                })
+            || (self.view.drop_label_hits(source).is_none() && self.has_label_attach_drop())
     }
 
     pub(super) fn refresh_drop_preview<S: GraphSource + ?Sized>(&mut self, source: &S) {
@@ -385,6 +382,7 @@ impl CanvasEngine {
         if self.last_sample.is_some_and(|(sample, panel)| {
             self.pointer_occluded(sample.view_pos, sample.viewport_size, panel)
         }) {
+            self.awaiting_drop_label_publish = false;
             self.controller.on_pointer_leave();
             self.controller.clear_occluded_targets();
             self.preview_slot = None;

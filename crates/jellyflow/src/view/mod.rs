@@ -436,7 +436,10 @@ pub struct CanvasView {
     nodes: FxHashMap<NodeId, InternalNode>,
     resting_roots: FxHashMap<NodeId, BTreeMap<NodeId, CanvasPoint>>,
     pub(crate) custom_drop_regions: Vec<crate::CustomDropRegion>,
+    projected_view_active: bool,
+    manual_container_rect_overrides: FxHashMap<NodeId, CanvasRect>,
     container_rect_overrides: FxHashMap<NodeId, CanvasRect>,
+    projected_scopes: BTreeMap<NodeId, overrides::ProjectedScope>,
     view_layout_overrides: BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
     pub(crate) drag_preview_overrides: FxHashMap<NodeId, CanvasPoint>,
     pub(crate) detach_structural_edges: bool,
@@ -524,7 +527,10 @@ impl CanvasView {
             nodes: FxHashMap::default(),
             resting_roots: FxHashMap::default(),
             custom_drop_regions: Vec::new(),
+            projected_view_active: false,
+            manual_container_rect_overrides: Default::default(),
             container_rect_overrides: Default::default(),
+            projected_scopes: BTreeMap::new(),
             view_layout_overrides: BTreeMap::new(),
             drag_preview_overrides: FxHashMap::default(),
             detach_structural_edges: false,
@@ -721,10 +727,17 @@ impl CanvasView {
         self.emphasis_mode = std::mem::take(&mut previous.emphasis_mode);
         self.view_layout_overrides = std::mem::take(&mut previous.view_layout_overrides);
         self.custom_drop_regions = std::mem::take(&mut previous.custom_drop_regions);
+        self.manual_container_rect_overrides =
+            std::mem::take(&mut previous.manual_container_rect_overrides);
         self.container_rect_overrides = std::mem::take(&mut previous.container_rect_overrides);
+        self.projected_scopes = std::mem::take(&mut previous.projected_scopes);
         self.resting_roots = std::mem::take(&mut previous.resting_roots);
         self.hulls = std::mem::take(&mut previous.hulls);
         self.node_lod_overrides = std::mem::take(&mut previous.node_lod_overrides);
+    }
+
+    pub(crate) const fn is_projected_view(&self) -> bool {
+        self.projected_view_active
     }
 
     /// Exports sanitized persistent view state.
@@ -820,10 +833,11 @@ impl CanvasView {
                 })
             })
             .collect();
-        self.hulls = Default::default();
+        self.hulls.clear_host();
         for (id, options) in state.container_hulls {
             self.set_container_hull(id, Some(options));
         }
+        self.refresh_hulls([]);
         self.bookmarks = state
             .bookmarks
             .into_iter()

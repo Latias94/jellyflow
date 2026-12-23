@@ -15,6 +15,10 @@ pub struct RibbonMeshOptions<'a> {
     pub pixels_per_point: f32,
     /// Logical fringe width, zero for backends supplying their own AA.
     pub fringe_px: f32,
+    /// Optional longitudinal fringe override for `Butt` / `Square` caps (e.g. `Some(0.0)` for
+    /// crossing cuts). When `None`, `Butt` caps clamp longitudinal extrusion so wide halos never
+    /// protrude into crossing gaps.
+    pub cap_fringe_px: Option<f32>,
     pub caps: [StrokeCap; 2],
     /// Start and end radii over the original path, overridden by per-sample radii.
     pub half_widths: [f32; 2],
@@ -25,6 +29,7 @@ impl Default for RibbonMeshOptions<'_> {
         Self {
             pixels_per_point: 1.,
             fringe_px: 0.65,
+            cap_fringe_px: None,
             caps: [StrokeCap::Round; 2],
             half_widths: [1.; 2],
             per_point_half_width: None,
@@ -37,6 +42,7 @@ impl RibbonMeshOptions<'_> {
             && self.pixels_per_point > 0.
             && self.fringe_px.is_finite()
             && self.fringe_px >= 0.
+            && self.cap_fringe_px.is_none_or(|f| f.is_finite() && f >= 0.)
     }
 }
 
@@ -115,7 +121,14 @@ impl RibbonMeshBuilder {
             return false;
         }
         append_mesh(vertices, indices, |mesh| {
-            try_strip(mesh, &self.run, options.caps, options.fringe_px, joins)
+            try_strip(
+                mesh,
+                &self.run,
+                options.caps,
+                options.fringe_px,
+                options.cap_fringe_px,
+                joins,
+            )
         })
     }
     /// Tile a perpendicular T junction once, avoiding dark overlap on translucent forks.
@@ -215,11 +228,12 @@ impl Stop {
     }
 }
 fn feather(mesh: &mut Mesh<'_>, a: Edge, b: Edge) {
-    if a.core == a.fade && b.core == b.fade {
-        return;
+    if a.core != a.fade {
+        mesh.add_triangle(a.core, a.fade, b.core);
     }
-    mesh.add_triangle(a.core, a.fade, b.core);
-    mesh.add_triangle(b.core, a.fade, b.fade);
+    if b.core != b.fade {
+        mesh.add_triangle(b.core, a.fade, b.fade);
+    }
 }
 
 fn segment(mesh: &mut Mesh<'_>, [a, b]: [Edge; 2], [c, d]: [Edge; 2]) {
@@ -255,14 +269,14 @@ fn arc(
     stop: Stop,
     fringe: f32,
     anchor: u32,
+    direction: Vector,
     ends: [Edge; 2],
     angle: f32,
 ) -> Option<()> {
     let [start, end] = ends;
-    if stop.radius == 0. {
+    if stop.radius == 0. && fringe == 0. {
         return Some(());
     }
-    let direction = unit(stop.pos, mesh.vertices[start.core as usize].pos)?;
     let steps = arc_steps(angle, stop.radius + fringe, fringe, stop.pixels_per_point);
     let mut prev = start;
     for i in 1..=steps {
@@ -280,8 +294,12 @@ fn arc(
         } else {
             (next, prev)
         };
-        mesh.add_triangle(anchor, a.core, b.core);
-        feather(mesh, a, b);
+        if stop.radius > 0. {
+            mesh.add_triangle(anchor, a.core, b.core);
+            feather(mesh, a, b);
+        } else {
+            mesh.add_triangle(b.core, a.fade, b.fade);
+        }
         prev = next;
     }
     Some(())
@@ -293,30 +311,47 @@ fn endpoint(
     outward: Vector,
     cap: StrokeCap,
     fringe: f32,
+    cap_fringe_px: Option<f32>,
 ) -> Option<[Edge; 2]> {
     if cap == StrokeCap::Square {
         stop.pos = outward.along(stop.pos, stop.radius);
     }
+    let start_dir = outward.clockwise();
     let sides = [
-        stop.edge(mesh, outward.clockwise(), fringe)?,
-        stop.edge(mesh, -outward.clockwise(), fringe)?,
+        stop.edge(mesh, start_dir, fringe)?,
+        stop.edge(mesh, -start_dir, fringe)?,
     ];
     if cap == StrokeCap::Round {
         let center = vertex(mesh, stop.pos, stop.progress, 1.)?;
-        arc(mesh, stop, fringe, center, sides, std::f32::consts::PI)?;
-    } else if fringe > 0. {
-        let mut fringe_edge = |side: Edge| {
-            let p = outward.along(mesh.vertices[side.core as usize].pos, fringe);
-            Some(Edge {
-                core: side.core,
-                fade: vertex(mesh, p, stop.progress, 0.)?,
-            })
+        arc(
+            mesh,
+            stop,
+            fringe,
+            center,
+            start_dir,
+            sides,
+            std::f32::consts::PI,
+        )?;
+    } else {
+        let end_fringe = match (cap, cap_fringe_px) {
+            (_, Some(cf)) => cf,
+            (StrokeCap::Butt, None) => fringe.min(0.65_f32.max(1.0 / stop.pixels_per_point)),
+            (StrokeCap::Square | StrokeCap::Round, None) => fringe,
         };
-        let a = fringe_edge(sides[0])?;
-        let b = fringe_edge(sides[1])?;
-        feather(mesh, a, b);
-        mesh.add_triangle(a.core, sides[0].fade, a.fade);
-        mesh.add_triangle(b.core, b.fade, sides[1].fade);
+        if end_fringe > 0. {
+            let mut fringe_edge = |side: Edge| {
+                let p = outward.along(mesh.vertices[side.core as usize].pos, end_fringe);
+                Some(Edge {
+                    core: side.core,
+                    fade: vertex(mesh, p, stop.progress, 0.)?,
+                })
+            };
+            let a = fringe_edge(sides[0])?;
+            let b = fringe_edge(sides[1])?;
+            feather(mesh, a, b);
+            mesh.add_triangle(a.core, sides[0].fade, a.fade);
+            mesh.add_triangle(b.core, b.fade, sides[1].fade);
+        }
     }
     Some(sides)
 }
@@ -347,10 +382,11 @@ fn try_strip(
     run: &[Stop],
     caps: [StrokeCap; 2],
     fringe: f32,
+    cap_fringe_px: Option<f32>,
     groups: &[crate::RibbonJoinGroup],
 ) -> Option<()> {
     let mut tangent = unit(run[0].pos, run[1].pos)?;
-    let [b, a] = endpoint(mesh, run[0], -tangent, caps[0], fringe)?;
+    let [b, a] = endpoint(mesh, run[0], -tangent, caps[0], fringe, cap_fringe_px)?;
     let mut start = [a, b];
     let mut joins = groups.iter();
     while let Some(join) = joins.next() {
@@ -383,9 +419,11 @@ fn try_strip(
         }
         let progress = run[join.first].progress;
         let core = vertex(mesh, join.core, progress, 1.)?;
+        // A folded inner corner shares its solid vertex with the adjacent feather strip so
+        // coverage stays continuous (1.0) along the shared edge instead of dropping 1 -> 0.
         let anchor = Edge {
             core,
-            fade: if fringe == 0. {
+            fade: if fringe == 0. || join.fade == join.core {
                 core
             } else {
                 vertex(mesh, join.fade, progress, 0.)?
@@ -418,6 +456,7 @@ fn try_strip(
                     stop,
                     fringe,
                     anchor.core,
+                    from,
                     [end[outer], start[outer]],
                     (turn + 0.0).atan2(dot),
                 )?;
@@ -432,7 +471,14 @@ fn try_strip(
             tangent = next;
         }
     }
-    let end = endpoint(mesh, run[run.len() - 1], tangent, caps[1], fringe)?;
+    let end = endpoint(
+        mesh,
+        run[run.len() - 1],
+        tangent,
+        caps[1],
+        fringe,
+        cap_fringe_px,
+    )?;
     segment(mesh, start, end);
     Some(())
 }
@@ -481,8 +527,155 @@ fn tee(
         (a, normal, [back, left]),
         (b, -normal, [right, back]),
     ] {
-        let end = endpoint(mesh, Stop { pos, ..joint }, dir, StrokeCap::Round, fringe)?;
+        let end = endpoint(
+            mesh,
+            Stop { pos, ..joint },
+            dir,
+            StrokeCap::Round,
+            fringe,
+            None,
+        )?;
         segment(mesh, start, end);
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StrokeCap;
+
+    fn samples_for(pts: &[ViewPoint]) -> (Vec<StrokeSample>, f64) {
+        let mut out = Vec::with_capacity(pts.len());
+        let mut dist = 0.0_f64;
+        for (i, &point) in pts.iter().enumerate() {
+            if i > 0 {
+                dist += f64::from(pts[i - 1].distance_to(point));
+            }
+            out.push(StrokeSample {
+                point,
+                distance_px: dist,
+            });
+        }
+        (out, dist)
+    }
+
+    #[test]
+    fn butt_cap_clamps_longitudinal_halo_and_honors_cap_fringe_override() {
+        let (samples, len) = samples_for(&[ViewPoint::new(0.0, 0.0), ViewPoint::new(100.0, 0.0)]);
+        let mut builder = RibbonMeshBuilder::default();
+
+        // Wide halo (12 px transverse) must not protrude 12 px longitudinally past Butt cuts.
+        let mut opts = RibbonMeshOptions {
+            half_widths: [2.0, 2.0],
+            fringe_px: 12.0,
+            pixels_per_point: 1.0,
+            caps: [StrokeCap::Butt, StrokeCap::Butt],
+            ..Default::default()
+        };
+        let (mut verts, mut idx) = (Vec::new(), Vec::new());
+        assert!(builder.append(&samples, 0.0..len, opts, &mut verts, &mut idx));
+        let min_x = verts.iter().map(|v| v.pos.x).fold(f32::INFINITY, f32::min);
+        let max_x = verts
+            .iter()
+            .map(|v| v.pos.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_y = verts.iter().map(|v| v.pos.y.abs()).fold(0.0_f32, f32::max);
+        assert!(
+            min_x >= -1.01 && max_x <= 101.01,
+            "butt cap protruded: [{min_x}, {max_x}]"
+        );
+        assert!(
+            max_y >= 13.5,
+            "transverse halo should remain full width, got {max_y}"
+        );
+
+        // Explicit cap_fringe_px = Some(0.0) gives zero longitudinal extrusion.
+        opts.cap_fringe_px = Some(0.0);
+        verts.clear();
+        idx.clear();
+        assert!(builder.append(&samples, 0.0..len, opts, &mut verts, &mut idx));
+        assert!(
+            verts
+                .iter()
+                .all(|v| v.pos.x >= -1e-4 && v.pos.x <= 100.0001)
+        );
+    }
+
+    #[test]
+    fn tapered_zero_radius_tip_keeps_round_cap_aa_fringe() {
+        let (samples, len) = samples_for(&[ViewPoint::new(0.0, 0.0), ViewPoint::new(80.0, 0.0)]);
+        let mut builder = RibbonMeshBuilder::default();
+        let (mut verts, mut idx) = (Vec::new(), Vec::new());
+        assert!(builder.append(
+            &samples,
+            0.0..len,
+            RibbonMeshOptions {
+                half_widths: [4.0, 0.0],
+                fringe_px: 1.5,
+                caps: [StrokeCap::Round, StrokeCap::Round],
+                ..Default::default()
+            },
+            &mut verts,
+            &mut idx,
+        ));
+        assert!(!idx.is_empty());
+        let tip_fringe = verts
+            .iter()
+            .filter(|v| v.pos.x > 80.5 && v.coverage == 0.0)
+            .count();
+        assert!(
+            tip_fringe >= 2,
+            "zero-radius tapered round tip should emit AA fringe vertices past x=80"
+        );
+    }
+
+    #[test]
+    fn acute_bend_keeps_straight_legs_unpinched_and_inner_feather_seamless() {
+        let (samples, len) = samples_for(&[
+            ViewPoint::new(0.0, 0.0),
+            ViewPoint::new(100.0, 0.0),
+            ViewPoint::new(10.0, 20.0),
+        ]);
+        let mut builder = RibbonMeshBuilder::default();
+        let (mut verts, mut idx) = (Vec::new(), Vec::new());
+        assert!(builder.append(
+            &samples,
+            0.0..len,
+            RibbonMeshOptions {
+                half_widths: [6.0, 6.0],
+                fringe_px: 1.5,
+                caps: [StrokeCap::Butt, StrokeCap::Butt],
+                ..Default::default()
+            },
+            &mut verts,
+            &mut idx,
+        ));
+        assert!(!idx.is_empty());
+        // Mid-leg support section on the first straight leg keeps full core width.
+        let mid_core_max_y = verts
+            .iter()
+            .filter(|v| v.coverage == 1.0 && v.pos.x > 20.0 && v.pos.x < 95.0)
+            .map(|v| v.pos.y.abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            mid_core_max_y >= 5.9,
+            "straight leg core was pinched at mid-leg: max |y| = {mid_core_max_y}"
+        );
+        for tri in idx.as_chunks::<3>().0 {
+            let [a, b, c] = [
+                verts[tri[0] as usize],
+                verts[tri[1] as usize],
+                verts[tri[2] as usize],
+            ];
+            assert!(
+                a.pos.x.is_finite()
+                    && a.pos.y.is_finite()
+                    && b.pos.x.is_finite()
+                    && b.pos.y.is_finite()
+                    && c.pos.x.is_finite()
+                    && c.pos.y.is_finite()
+            );
+        }
+    }
 }

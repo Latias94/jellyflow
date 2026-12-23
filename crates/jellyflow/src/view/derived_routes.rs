@@ -185,6 +185,7 @@ pub(super) fn relative_port_offset(
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct StampedDerivedRoute {
     source_id: GraphId,
+    pub(super) owner: Option<NodeId>,
     endpoints: RouteEndpoints,
     pub(super) waypoints: Vec<CanvasPoint>,
     pub(super) border_radius: f32,
@@ -216,6 +217,33 @@ impl CanvasView {
         self.update_derived_edge_routes(source, routes, true)
     }
 
+    fn stamp_derived_route<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        route: DerivedEdgeRoute,
+        owner: Option<NodeId>,
+    ) -> Option<(EdgeId, StampedDerivedRoute)> {
+        let edge = self.edge_fingerprints.get(&route.edge)?;
+        let endpoints = self.resting_route_endpoints(edge)?;
+        if !EdgeRoute::polyline_rounded(route.border_radius).is_valid()
+            || route.points.iter().any(|pt| !pt.is_finite())
+            || route.label_center.is_some_and(|pt| !pt.is_finite())
+        {
+            return None;
+        }
+        Some((
+            route.edge,
+            StampedDerivedRoute {
+                source_id: source.source_id(),
+                owner,
+                endpoints,
+                waypoints: route.points,
+                border_radius: route.border_radius,
+                label_center: route.label_center,
+            },
+        ))
+    }
+
     fn update_derived_edge_routes<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -225,26 +253,7 @@ impl CanvasView {
         self.sync_graph(source);
         let next: FxHashMap<_, _> = routes
             .into_iter()
-            .filter_map(|route| {
-                let edge = self.edge_fingerprints.get(&route.edge)?;
-                let endpoints = self.resting_route_endpoints(edge)?;
-                if !EdgeRoute::polyline_rounded(route.border_radius).is_valid()
-                    || route.points.iter().any(|pt| !pt.is_finite())
-                    || route.label_center.is_some_and(|pt| !pt.is_finite())
-                {
-                    return None;
-                }
-                Some((
-                    route.edge,
-                    StampedDerivedRoute {
-                        source_id: source.source_id(),
-                        endpoints,
-                        waypoints: route.points,
-                        border_radius: route.border_radius,
-                        label_center: route.label_center,
-                    },
-                ))
-            })
+            .filter_map(|route| self.stamp_derived_route(source, route, None))
             .collect();
         let mut changed = FxHashSet::default();
         if replace {
@@ -255,6 +264,11 @@ impl CanvasView {
                 }
                 keep
             });
+            for scope in self.projected_scopes.values_mut() {
+                scope.derived_routes.clear();
+            }
+            self.projected_scopes
+                .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
         }
         for (edge, route) in next {
             if self.derived_routes.get(&edge) != Some(&route) {
@@ -271,12 +285,144 @@ impl CanvasView {
         true
     }
 
+    /// Removes derived routes for the specified edges only, leaving all other derived routes intact.
+    pub fn remove_derived_edge_routes(&mut self, edges: impl IntoIterator<Item = EdgeId>) -> bool {
+        let mut changed = FxHashSet::default();
+        for edge in edges {
+            if self.derived_routes.remove(&edge).is_some() {
+                changed.insert(edge);
+            }
+            for scope in self.projected_scopes.values_mut() {
+                scope.derived_routes.remove(&edge);
+            }
+        }
+        self.projected_scopes
+            .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
+        if changed.is_empty() {
+            return false;
+        }
+        self.dirty_edges.extend(changed);
+        self.index_dirty_edges();
+        self.touch_scene();
+        true
+    }
+
     pub fn clear_derived_edge_routes(&mut self) -> bool {
+        for scope in self.projected_scopes.values_mut() {
+            scope.derived_routes.clear();
+        }
+        self.projected_scopes
+            .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
         if self.derived_routes.is_empty() {
             return false;
         }
         self.dirty_edges
             .extend(self.derived_routes.drain().map(|(id, _)| id));
+        self.index_dirty_edges();
+        self.touch_scene();
+        true
+    }
+
+    pub(super) fn apply_scope_derived_routes<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        scope_root: NodeId,
+        old_edges: impl IntoIterator<Item = EdgeId>,
+        new_edges: &FxHashSet<EdgeId>,
+    ) -> bool {
+        let mut affected: FxHashSet<EdgeId> = old_edges.into_iter().collect();
+        affected.extend(new_edges.iter().copied());
+        if affected.is_empty() {
+            return false;
+        }
+        let mut changed = FxHashSet::default();
+        for edge in affected {
+            let best = self
+                .projected_scopes
+                .iter()
+                .rev()
+                .find_map(|(&root, scope)| {
+                    scope
+                        .derived_routes
+                        .get(&edge)
+                        .map(|route| (root, route.clone()))
+                });
+            if new_edges.contains(&edge) {
+                let stamped = best.and_then(|(owner_root, route)| {
+                    self.stamp_derived_route(source, route, Some(owner_root))
+                });
+                match stamped {
+                    Some((_, route)) => {
+                        if self.derived_routes.get(&edge) != Some(&route) {
+                            self.derived_routes.insert(edge, route);
+                            changed.insert(edge);
+                        }
+                    }
+                    None => {
+                        if self
+                            .derived_routes
+                            .get(&edge)
+                            .is_some_and(|cur| cur.owner == Some(scope_root))
+                        {
+                            self.derived_routes.remove(&edge);
+                            changed.insert(edge);
+                        }
+                    }
+                }
+            } else {
+                // Edge was removed from `scope_root`. Never wipe an external route (`owner: None`)
+                // or a route owned by a higher-precedence scope.
+                let current_owner = self.derived_routes.get(&edge).map(|cur| cur.owner);
+                if matches!(current_owner, Some(None)) {
+                    continue;
+                }
+                if let Some(Some(other)) = current_owner
+                    && other != scope_root
+                {
+                    continue;
+                }
+                match best.and_then(|(owner_root, route)| {
+                    self.stamp_derived_route(source, route, Some(owner_root))
+                }) {
+                    Some((_, route)) => {
+                        if self.derived_routes.get(&edge) != Some(&route) {
+                            self.derived_routes.insert(edge, route);
+                            changed.insert(edge);
+                        }
+                    }
+                    None => {
+                        if self.derived_routes.remove(&edge).is_some() {
+                            changed.insert(edge);
+                        }
+                    }
+                }
+            }
+        }
+        if changed.is_empty() {
+            return false;
+        }
+        self.dirty_edges.extend(changed);
+        self.index_dirty_edges();
+        self.touch_scene();
+        true
+    }
+
+    pub(super) fn remove_scope_owned_derived_routes(&mut self, scope_root: Option<NodeId>) -> bool {
+        let mut changed = FxHashSet::default();
+        self.derived_routes.retain(|&edge, route| {
+            let remove = match scope_root {
+                Some(root) => route.owner == Some(root),
+                None => route.owner.is_some(),
+            };
+            if remove {
+                changed.insert(edge);
+            }
+            !remove
+        });
+        if changed.is_empty() {
+            return false;
+        }
+        self.dirty_edges.extend(changed);
         self.index_dirty_edges();
         self.touch_scene();
         true

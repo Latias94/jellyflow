@@ -332,7 +332,7 @@ impl CanvasEngine {
             effects = self.update_viewport(target, self.motion_origin);
         }
         if moving || self.pending_viewport_settle_wake().is_some() {
-            self.settle_generation = self.settle_generation.saturating_add(1);
+            self.bump_settle_generation();
             self.pending_settled = None;
             self.viewport_settle
                 .reset(self.viewport(), self.viewport_size);

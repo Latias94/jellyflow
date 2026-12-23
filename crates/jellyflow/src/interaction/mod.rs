@@ -39,7 +39,7 @@ pub use self::drop_zone::{
     evaluate_drop_zone, evaluate_drop_zone_in_viewport,
 };
 pub use self::external_drag::ExternalDragSession;
-pub(crate) use self::group_resize::group_resize_selection;
+pub(crate) use self::group_resize::group_resize_bounds_and_anchor;
 use self::snap::{AlignmentSnapLocks, auto_pan_velocity};
 pub use self::types::{
     AlignmentAxis, AlignmentGuide, CanvasEvent, CanvasKeyAction, CanvasPressAction, ChangeOrigin,
@@ -549,9 +549,13 @@ impl CanvasController {
         let next_connect_side = if self.profile.connection.show_node_connect_handles {
             let selected = &view.selection().nodes;
             let single_selected = selected.first().copied().filter(|_| selected.len() == 1);
-            let candidate = node
-                .filter(|&id| source.node(id).is_some_and(|facts| facts.z_index >= 0))
-                .or(single_selected);
+            let candidate = match self.profile.connection.node_connect_handle_visibility {
+                crate::NodeConnectHandleVisibility::SelectedOnly => single_selected,
+                crate::NodeConnectHandleVisibility::HoveredOrSelected
+                | crate::NodeConnectHandleVisibility::NearestSideOnHover => node
+                    .filter(|&id| source.node(id).is_some_and(|facts| facts.z_index >= 0))
+                    .or(single_selected),
+            };
             candidate.and_then(|cid| {
                 crate::scene::nearest_connect_handle_side(
                     view,

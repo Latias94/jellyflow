@@ -36,26 +36,55 @@ type HullMap = FxHashMap<NodeId, Arc<RoundedHull>>;
 #[derive(Debug, Default, Clone)]
 pub(super) struct HullCache {
     pub(super) options: FxHashMap<NodeId, HullOptions>,
+    pub(super) projected_options: FxHashMap<NodeId, HullOptions>,
     pub(super) index: HierarchicalSpatialIndex<NodeId>,
     resting: Arc<HullMap>,
     dirty: FxHashSet<NodeId>,
 }
 
 impl HullCache {
+    pub(super) fn has_any(&self, projected_active: bool) -> bool {
+        !self.options.is_empty() || (projected_active && !self.projected_options.is_empty())
+    }
+
+    pub(super) fn effective_options(
+        &self,
+        id: NodeId,
+        projected_active: bool,
+    ) -> Option<HullOptions> {
+        self.options.get(&id).copied().or_else(|| {
+            projected_active
+                .then(|| self.projected_options.get(&id).copied())
+                .flatten()
+        })
+    }
+
+    pub(super) fn is_projected_only(&self, id: NodeId, projected_active: bool) -> bool {
+        projected_active
+            && !self.options.contains_key(&id)
+            && self.projected_options.contains_key(&id)
+    }
+
     pub(super) fn mark(&mut self, owner: Option<NodeId>) {
         if let Some(id) = owner
-            && self.options.contains_key(&id)
+            && (self.options.contains_key(&id) || self.projected_options.contains_key(&id))
         {
             self.dirty.insert(id);
         }
     }
 
     pub(super) fn remove(&mut self, id: NodeId) {
-        if self.options.remove(&id).is_some() {
+        let removed_host = self.options.remove(&id).is_some();
+        let removed_projected = self.projected_options.remove(&id).is_some();
+        if removed_host || removed_projected {
             self.index.remove(id);
             Arc::make_mut(&mut self.resting).remove(&id);
             self.dirty.remove(&id);
         }
+    }
+
+    pub(super) fn clear_host(&mut self) {
+        self.dirty.extend(self.options.drain().map(|(id, _)| id));
     }
 }
 
@@ -91,13 +120,72 @@ impl CanvasView {
             self.hulls.mark(Some(container));
             self.refresh_hulls([]);
         } else {
-            if !self.hulls.options.contains_key(&container) {
+            if self.hulls.options.remove(&container).is_none() {
                 return false;
             }
-            self.hulls.remove(container);
+            self.hulls.dirty.insert(container);
+            self.refresh_hulls([]);
         }
         self.touch_scene();
         true
+    }
+
+    pub(super) fn set_projected_hulls(&mut self, next: FxHashMap<NodeId, HullOptions>) -> bool {
+        let next: FxHashMap<_, _> = next
+            .into_iter()
+            .filter_map(|(id, options)| {
+                let options = options.clamped()?;
+                self.nodes
+                    .get(&id)
+                    .is_some_and(|n| n.is_container)
+                    .then_some((id, options))
+            })
+            .collect();
+        if self.hulls.projected_options == next {
+            return false;
+        }
+        let mut affected = FxHashSet::default();
+        for (&id, &old) in &self.hulls.projected_options {
+            if next.get(&id) != Some(&old) {
+                affected.insert(id);
+            }
+        }
+        for (&id, &opt) in &next {
+            if self.hulls.projected_options.get(&id) != Some(&opt) {
+                affected.insert(id);
+            }
+        }
+        self.hulls.projected_options = next;
+        if !self.projected_view_active {
+            return false;
+        }
+        let mut changed = false;
+        for id in affected {
+            if !self.hulls.options.contains_key(&id) {
+                self.hulls.dirty.insert(id);
+                changed = true;
+            }
+        }
+        if changed {
+            self.refresh_hulls([]);
+            self.touch_scene();
+        }
+        changed
+    }
+
+    pub(super) fn refresh_projected_hull_visibility(&mut self) -> bool {
+        let mut changed = false;
+        for &id in self.hulls.projected_options.keys() {
+            if !self.hulls.options.contains_key(&id) {
+                self.hulls.dirty.insert(id);
+                changed = true;
+            }
+        }
+        if changed {
+            self.refresh_hulls([]);
+            self.touch_scene();
+        }
+        changed
     }
 
     /// Resting geometry for detachment and membership probes.
@@ -107,7 +195,9 @@ impl CanvasView {
     }
 
     fn derive_hull(&self, id: NodeId, live: Option<&LiveNodeRects>) -> Option<RoundedHull> {
-        let options = self.hulls.options.get(&id)?;
+        let options = self
+            .hulls
+            .effective_options(id, self.projected_view_active)?;
         if !self.is_node_effectively_visible(id) || self.is_container_collapsed(id) {
             return None;
         }
@@ -134,7 +224,7 @@ impl CanvasView {
     }
 
     pub(crate) fn refresh_hulls(&mut self, changed: impl IntoIterator<Item = NodeId>) {
-        if self.hulls.options.is_empty() {
+        if !self.hulls.has_any(self.projected_view_active) && self.hulls.dirty.is_empty() {
             return;
         }
         for id in changed {
@@ -168,10 +258,13 @@ impl CanvasView {
                     .extend(hulls.moving.drain().filter_map(|(_, hull)| hull));
             });
         }
-        if !self.hulls.options.is_empty() {
+        if self.hulls.has_any(self.projected_view_active) {
             for member in nodes.keys() {
                 if let Some(owner) = self.nodes.get(member).and_then(|node| node.container)
-                    && self.hulls.options.contains_key(&owner)
+                    && self
+                        .hulls
+                        .effective_options(owner, self.projected_view_active)
+                        .is_some()
                 {
                     hulls
                         .moving
@@ -197,7 +290,7 @@ impl CanvasView {
         live: Option<&FrameHulls>,
         mut visit: impl FnMut(NodeId),
     ) {
-        if self.hulls.options.is_empty() {
+        if !self.hulls.has_any(self.projected_view_active) {
             return;
         }
         self.node_query.with(|scratch| {

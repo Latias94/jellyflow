@@ -414,6 +414,7 @@ pub struct CanvasEngine {
     pending_events: Vec<crate::CanvasEvent>,
     keymap: crate::KeymapOverrides,
     space_held: bool,
+    space_pan_key: Option<crate::LogicalKey>,
     external_text_editing: bool,
     observed_editor: Option<NodeId>,
     edit: Option<EditState>,
@@ -485,6 +486,10 @@ impl CanvasEngine {
         view.set_min_node_hit_size(profile.scene.min_node_hit_size_px);
         view.set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
         view.set_collapsed_container_sizing(profile.scene.collapsed_container_sizing);
+        view.set_projected_view_active(
+            profile.interaction.layout_coordinate_policy
+                == crate::LayoutCoordinatePolicy::ProjectedView,
+        );
         let mut viewport_settle = crate::ViewportSettleTracker::default();
         viewport_settle.reset(view.viewport(), ViewSize::default());
         let mut engine = Self {
@@ -513,6 +518,7 @@ impl CanvasEngine {
             pending_events: Vec::new(),
             keymap: crate::KeymapOverrides::default(),
             space_held: false,
+            space_pan_key: None,
             external_text_editing: false,
             observed_editor: None,
             edit: None,
@@ -755,6 +761,9 @@ impl CanvasEngine {
         }
         self.controller.profile.bindings = bindings;
         self.space_held &= bindings.space_left_pan;
+        if !self.space_held {
+            self.space_pan_key = None;
+        }
         true
     }
 
@@ -808,7 +817,7 @@ impl CanvasEngine {
         fresh.pending_frame.1 = self.pending_frame.1;
         fresh.reported_timer = self.reported_timer;
         fresh.document = self.document;
-        fresh.settle_generation = self.settle_generation.saturating_add(1);
+        fresh.settle_generation = self.settle_generation.wrapping_add(1);
         fresh.system_reduce_motion = self.system_reduce_motion;
         fresh.host_reduce_motion = self.host_reduce_motion;
         fresh.configure_motion();
@@ -820,6 +829,10 @@ impl CanvasEngine {
         fresh.release_pending = self.release_pending;
         fresh.pending_events = std::mem::take(&mut self.pending_events);
         fresh.view.inherit_state(&mut self.view);
+        fresh.view.set_projected_view_active(
+            fresh.profile().interaction.layout_coordinate_policy
+                == crate::LayoutCoordinatePolicy::ProjectedView,
+        );
         fresh.view.viewport = fresh
             .camera_settings(fresh.viewport_size)
             .constrain(self.viewport())
@@ -835,7 +848,7 @@ impl CanvasEngine {
             return self.finish_effects(CanvasEffects::default());
         }
         let mut effects = self.cancel_gesture();
-        self.space_held = false;
+        self.clear_space_pan();
         self.hit_stamp = None;
         self.controller.profile = profile;
         self.configure_motion();
@@ -855,6 +868,10 @@ impl CanvasEngine {
             .set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
         self.view
             .set_collapsed_container_sizing(profile.scene.collapsed_container_sizing);
+        self.view.set_projected_view_active(
+            profile.interaction.layout_coordinate_policy
+                == crate::LayoutCoordinatePolicy::ProjectedView,
+        );
         self.animator.cancel();
         effects.events.extend(
             self.update_viewport(self.viewport(), crate::ChangeOrigin::Programmatic)
@@ -902,7 +919,7 @@ impl CanvasEngine {
         self.external_text_editing = active;
         let mut effects = CanvasEffects::default();
         if active {
-            effects.redraw = std::mem::take(&mut self.space_held);
+            effects.redraw = self.clear_space_pan();
             if matches!(self.pointer, Some(HeldPointer::CustomPrimary { .. })) {
                 let redraw = effects.redraw;
                 effects = self.cancel_gesture();
@@ -993,7 +1010,19 @@ impl CanvasEngine {
         }
     }
     pub fn set_animated_edges_visible(&mut self, active: bool) {
-        self.animated_edges_visible = active;
+        if self.animated_edges_visible != active {
+            self.animated_edges_visible = active;
+            if active && !self.is_motion_disabled() {
+                self.mark_redraw();
+            }
+        }
+    }
+    pub(super) fn bump_settle_generation(&mut self) {
+        self.settle_generation = self.settle_generation.wrapping_add(1);
+    }
+    pub(super) fn clear_space_pan(&mut self) -> bool {
+        self.space_pan_key = None;
+        std::mem::take(&mut self.space_held)
     }
     fn mark_redraw(&mut self) {
         self.dirty_redraw = self.dirty_redraw.wrapping_add(1)
@@ -1108,7 +1137,7 @@ impl CanvasEngine {
             if self.viewport_settle.delay_secs() == 0.0 {
                 self.reconcile_without_effects(CanvasEffects::default());
             } else {
-                self.settle_generation = self.settle_generation.saturating_add(1);
+                self.bump_settle_generation();
             }
         }
     }
@@ -1158,7 +1187,7 @@ impl CanvasEngine {
     }
     fn deliver_settle_into(&mut self, effects: &mut CanvasEffects) {
         if self.pending_viewport_settle_wake().is_some() {
-            self.settle_generation = self.settle_generation.saturating_add(1);
+            self.bump_settle_generation();
         }
         let active = self.camera_active();
         let settled = self
@@ -1349,7 +1378,7 @@ impl CanvasEngine {
         if same && projection.view.focus_root() == self.view.focus_root() {
             projection
                 .view
-                .replace_all_resting(self.view.view_layout_overrides().clone());
+                .copy_projection_overrides(source, &self.view);
         }
         projection
     }
@@ -1373,7 +1402,7 @@ impl CanvasEngine {
             self.cancel_gesture();
             self.controller.on_pointer_leave();
             self.animator.cancel();
-            self.settle_generation = self.settle_generation.saturating_add(1);
+            self.bump_settle_generation();
             self.pending_settled = None;
             self.optical = Default::default();
             self.exiting = Default::default();
@@ -1389,7 +1418,7 @@ impl CanvasEngine {
             if self.document.is_some() {
                 self.external_text_editing = false;
             }
-            self.space_held = false;
+            self.clear_space_pan();
             self.overlays.clear();
             self.hit_stamp = None;
             self.text_surface = None;
@@ -1976,7 +2005,7 @@ impl CanvasEngine {
         let mut effects = self.cancel_gesture();
         self.change_editing_node(None, crate::EditEndReason::ViewRestored);
         self.preview_animator.clear();
-        self.space_held = false;
+        self.clear_space_pan();
         self.animator.cancel();
         self.layout_animator.clear();
         self.viewport_history.clear();
@@ -2410,4 +2439,14 @@ fn sequence_exhaustion_retires_the_pane() {
     assert_eq!(new.seq, 1);
     assert_ne!(new, MountToken::default());
     assert!(p.clone().0.is_none());
+}
+
+#[test]
+fn bump_settle_generation_wraps_without_overflow() {
+    let mut engine = CanvasEngine {
+        settle_generation: u64::MAX,
+        ..Default::default()
+    };
+    engine.bump_settle_generation();
+    assert_eq!(engine.settle_generation, 0);
 }

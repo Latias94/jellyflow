@@ -270,7 +270,11 @@ pub(super) fn fill_group_resize_chrome<S: GraphSource + ?Sized>(
     options: RenderLayoutOptions,
     plan: &mut RenderLayoutPlan,
 ) {
-    if !options.show_resize_handles || plan.overview_mode || policy.is_read_only() {
+    if !options.show_resize_handles
+        || plan.overview_mode
+        || policy.is_read_only()
+        || view.is_projected_view()
+    {
         return;
     }
     let group = if let Some(resize) = &presentation.group_resize {
@@ -291,16 +295,13 @@ pub(super) fn fill_group_resize_chrome<S: GraphSource + ?Sized>(
             Some(crate::HitTarget::GroupResize(_))
         )
     {
-        crate::interaction::group_resize_selection(
+        crate::interaction::group_resize_bounds_and_anchor(
             source,
             view,
             presentation,
             viewport_rect(options.viewport_size),
             policy,
         )
-        .and_then(|(bounds, members)| {
-            Some((bounds, members.into_iter().find(|m| m.resizable)?.node))
-        })
     } else {
         None
     };

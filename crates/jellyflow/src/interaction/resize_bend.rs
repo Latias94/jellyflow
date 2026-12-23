@@ -91,6 +91,9 @@ impl CanvasController {
         if !policy.node_resizable(&facts)
             || !view.is_node_effectively_visible(node)
             || view.is_container_collapsed(node)
+            || (facts.is_container
+                && self.profile.interaction.layout_coordinate_policy
+                    == crate::LayoutCoordinatePolicy::ProjectedView)
         {
             return self.idle_output();
         }

@@ -363,6 +363,77 @@ impl CanvasEngine {
         self.on_derived_routes_changed(changed)
     }
 
+    /// Removes derived routes for the specified edges only, leaving all other derived routes intact.
+    pub fn remove_derived_edge_routes<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        edges: impl IntoIterator<Item = crate::EdgeId>,
+    ) -> bool {
+        self.sync(source);
+        let changed = self.view.remove_derived_edge_routes(edges);
+        self.on_derived_routes_changed(changed)
+    }
+
+    /// Applies one scope-layered projected view patch (positions, projected container frames,
+    /// transient hulls, and scope-owned derived edge routes) owned by `scope_root`.
+    ///
+    /// Greatest `scope_root` wins across overlapping scopes. External derived routes and
+    /// persisted host container hulls are preserved.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_projected_scope_patch<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        scope_root: NodeId,
+        positions: impl IntoIterator<Item = (NodeId, CanvasPoint)>,
+        container_rects: impl IntoIterator<Item = (NodeId, crate::CanvasRect)>,
+        derived_routes: impl IntoIterator<Item = crate::DerivedEdgeRoute>,
+        replace_scope: bool,
+        animate: bool,
+    ) -> CanvasEffects {
+        self.sync(source);
+        let projected = self.profile().interaction.layout_coordinate_policy
+            == crate::LayoutCoordinatePolicy::ProjectedView;
+        let mut changed = self.view.set_projected_view_active(projected);
+        let mut pos_map = if replace_scope {
+            FxHashMap::default()
+        } else {
+            self.view
+                .view_layout_overrides()
+                .get(&scope_root)
+                .cloned()
+                .unwrap_or_default()
+        };
+        pos_map.extend(positions);
+        changed |= self.update_resting(Some(scope_root), pos_map, animate);
+        let extras = self.view.apply_projected_scope_extras(
+            source,
+            scope_root,
+            container_rects,
+            derived_routes,
+            replace_scope,
+        );
+        if extras {
+            self.drop_probe_dirty = true;
+            self.invalidate_frame();
+        }
+        changed |= extras;
+        self.finish_effects(CanvasEffects {
+            redraw: changed,
+            ..Default::default()
+        })
+    }
+
+    /// Clears all projected positions, container rects, transient hulls, and derived routes
+    /// owned by `scope_root`, preserving sibling scopes, external routes, and host hulls.
+    pub fn clear_projected_scope<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        scope_root: NodeId,
+        animate: bool,
+    ) -> CanvasEffects {
+        self.apply_projected_scope_patch(source, scope_root, [], [], [], true, animate)
+    }
+
     #[must_use]
     pub fn has_active_derived_route(&self, edge: crate::EdgeId) -> bool {
         self.view.has_active_derived_route(edge)
@@ -420,8 +491,14 @@ impl CanvasEngine {
         map: FxHashMap<NodeId, CanvasPoint>,
         animate: bool,
     ) -> bool {
-        let changes = self.view.replace_resting(root, map);
-        self.apply_resting_changes(changes, animate)
+        let (changes, extra_changed) = self.view.replace_resting_with_flag(root, map);
+        let applied = self.apply_resting_changes(changes, animate);
+        if !applied && extra_changed {
+            self.drop_probe_dirty = true;
+            self.invalidate_frame();
+            return true;
+        }
+        applied
     }
 
     /// Replace the complete view-local layout in one pass. Nodes shared by

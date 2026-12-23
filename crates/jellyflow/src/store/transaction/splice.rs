@@ -2,7 +2,7 @@ use crate::geometry::CanvasPoint;
 use crate::ids::{EdgeId, NodeId};
 use crate::model::{Edge, EdgeAnchor, EdgeLabelPlacement, Node, Port, PortCapacity};
 use crate::policy::{ConnectionEndpoint, ConnectionRejection};
-use crate::store::{GraphStore, GraphTransaction, StoreError};
+use crate::store::{GraphSource, GraphStore, GraphTransaction, StoreError};
 
 impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
     /// Atomically splices an existing node `node_id` onto `edge_id` (`A -> B` becomes
@@ -57,6 +57,12 @@ impl<N: Clone, E: Clone, P: Clone> GraphTransaction<'_, N, E, P> {
     ) -> Result<(EdgeId, EdgeId), StoreError> {
         if !self.remote && self.store.policy.is_read_only() {
             return Err(StoreError::ReadOnly);
+        }
+        if !self.remote
+            && let Some(facts) = self.store.edge(edge_id)
+            && !self.store.policy.edge_deletable(&facts)
+        {
+            return Err(StoreError::EdgeNotDeletable(edge_id));
         }
         let original = self
             .store

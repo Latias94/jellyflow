@@ -37,6 +37,7 @@ pub enum OverlayPrimitive {
         start: ViewPoint,
         end: ViewPoint,
         width: f32,
+        opacity: f32,
     },
     Marquee {
         rect: ViewRect,
@@ -79,6 +80,7 @@ pub enum OverlayPrimitive {
         arm: f32,
         opacity: f32,
         hot: bool,
+        filled: bool,
     },
 }
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -179,6 +181,7 @@ pub fn build_interaction_overlay_primitives(
                 start,
                 end,
                 width: 1.,
+                opacity: 1.,
             },
         ))
     };
@@ -336,6 +339,7 @@ pub fn build_interaction_overlay_primitives(
             }
             _ => (radius, chrome.reconnect_border_width),
         };
+        let handle_filled = filled || progressive || (connect && hot) || active == Some(target);
         v.push((
             L::Handles,
             Handle {
@@ -345,7 +349,7 @@ pub fn build_interaction_overlay_primitives(
                 corner_radius: corner_radius.clamp(0., radius),
                 width: width.max(0.).min(radius),
                 hot,
-                filled: filled || progressive || (connect && hot) || active == Some(target),
+                filled: handle_filled,
                 opacity,
             },
         ));
@@ -382,7 +386,8 @@ pub fn build_interaction_overlay_primitives(
                         Line {
                             start,
                             end: point(1., 0.),
-                            width: 1.5 * alpha,
+                            width: 1.5,
+                            opacity: opacity * alpha,
                         },
                     ));
                 }
@@ -394,6 +399,7 @@ pub fn build_interaction_overlay_primitives(
                         arm,
                         opacity: opacity * alpha,
                         hot,
+                        filled: handle_filled,
                     },
                 ));
             }

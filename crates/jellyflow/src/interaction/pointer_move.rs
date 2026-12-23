@@ -813,6 +813,7 @@ impl NodeDrag {
         }
         self.drop_preview = Some(preview);
         if host_only
+            || view.is_projected_view()
             || !self
                 .origins
                 .iter()
@@ -916,7 +917,7 @@ impl ResizeState {
         };
         self.current_sizing = compute_resized_sizing(self.initial_sizing, self.initial_rect, rect);
         self.guides = guides;
-        self.fitted_containers = if rect == self.initial_rect {
+        self.fitted_containers = if rect == self.initial_rect || view.is_projected_view() {
             BTreeMap::new()
         } else {
             expanded_containers(

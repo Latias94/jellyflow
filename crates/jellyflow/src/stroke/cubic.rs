@@ -27,6 +27,9 @@ impl Point {
     fn norm(self) -> f64 {
         self.0.hypot(self.1)
     }
+    fn dot(self, other: Self) -> f64 {
+        self.0 * other.0 + self.1 * other.1
+    }
     fn mix(self, b: Self, t: f64) -> Self {
         Self((1. - t) * self.0 + t * b.0, (1. - t) * self.1 + t * b.1)
     }
@@ -34,6 +37,9 @@ impl Point {
 #[derive(Clone, Copy)]
 struct Curve([Point; 4]);
 impl Curve {
+    fn point(self, t: f64) -> Point {
+        self.split(t).0.0[3]
+    }
     fn split(self, t: f64) -> (Self, Self) {
         let [a, b, c, d] = self.0;
         let (ab, bc, cd) = (a.mix(b, t), b.mix(c, t), c.mix(d, t));
@@ -238,20 +244,30 @@ impl MeasuredScreenCubic {
             }
         });
     }
-    /// Outward tangent at the actual inset tip, including zero-chord bars.
+    /// Outward marker pose at the inset tip, using `metrics.chord_length_px` inward along the
+    /// curve (with a sharp-turn guard) and falling back to the analytic tangent when zero or collapsed.
     pub fn marker_pose(self, interval: &EdgeStrokeInterval, source: bool) -> Option<MarkerPose> {
         let (distance, metrics) = if source {
             (interval.source_tip_px, interval.source_metrics)
         } else {
             (interval.target_tip_px, interval.target_metrics)
         };
-        if !metrics.is_visible() || !distance.is_finite() {
+        if !metrics.is_visible()
+            || !distance.is_finite()
+            || !interval.source_tip_px.is_finite()
+            || !interval.target_tip_px.is_finite()
+        {
             return None;
         }
-        let t = self.parameter(distance);
+        let span_start = interval.source_tip_px.clamp(0., self.length());
+        let span_end = interval.target_tip_px.clamp(0., self.length());
+        if span_start > span_end {
+            return None;
+        }
+        let tip_dist = distance.clamp(span_start, span_end);
+        let t = self.parameter(tip_dist);
         let curve = self.curve.precise();
-        let (prefix, _) = curve.split(t);
-        let tip = prefix.0[3];
+        let tip = curve.point(t);
         let sign = if source { -1. } else { 1. };
         let mut v = curve.tangent(t);
         if v.norm() <= self.length() * 1e-12 {
@@ -264,14 +280,61 @@ impl MeasuredScreenCubic {
             });
         }
         let norm = v.norm();
-        if norm == 0. {
+        if norm == 0. || !norm.is_finite() {
             return None;
         }
-        Some(MarkerPose::new(
-            tip.view(),
-            Point(sign * v.0 / norm, sign * v.1 / norm).view(),
-            metrics,
-        ))
+        let tip_dir = Point(sign * v.0 / norm, sign * v.1 / norm);
+        let chord = f64::from(metrics.chord_length_px.max(0.0));
+        let avail = if source {
+            (span_end - tip_dist).max(0.0)
+        } else {
+            (tip_dist - span_start).max(0.0)
+        };
+        let effective_chord = chord.min(avail);
+        let mut direction = tip_dir;
+        if effective_chord > 1e-3 {
+            let raw_back_dist = if source {
+                tip_dist + effective_chord
+            } else {
+                tip_dist - effective_chord
+            };
+            let raw_back = curve.point(self.parameter(raw_back_dist));
+            // When the clamped chord collapses (e.g. a short closed cubic), keep the analytic tangent.
+            if tip.delta(raw_back).norm() > 1e-3 {
+                const STEPS: usize = 16;
+                let init_back = Point(-tip_dir.0, -tip_dir.1);
+                let mut prev_back = init_back;
+                let mut safe_pt = tip;
+                let mut moved = 0.0_f64;
+                for step in 1..=STEPS {
+                    let sample_dist =
+                        tip_dist + (raw_back_dist - tip_dist) * (step as f64 / STEPS as f64);
+                    let sample_pt = curve.point(self.parameter(sample_dist));
+                    let seg = sample_pt.delta(safe_pt);
+                    let seg_len = seg.norm();
+                    if seg_len <= 1e-6 || !seg_len.is_finite() {
+                        continue;
+                    }
+                    let seg_dir = Point(seg.0 / seg_len, seg.1 / seg_len);
+                    if moved > 1e-3
+                        && (prev_back.dot(seg_dir) < 0.75 || init_back.dot(seg_dir) < 0.707)
+                    {
+                        break;
+                    }
+                    safe_pt = sample_pt;
+                    moved += seg_len;
+                    prev_back = seg_dir;
+                }
+                if moved > 1e-3 {
+                    let chord_vec = tip.delta(safe_pt);
+                    let chord_norm = chord_vec.norm();
+                    if chord_norm > 1e-6 && chord_norm.is_finite() {
+                        direction = Point(chord_vec.0 / chord_norm, chord_vec.1 / chord_norm);
+                    }
+                }
+            }
+        }
+        Some(MarkerPose::new(tip.view(), direction.view(), metrics))
     }
 }
 
@@ -293,4 +356,110 @@ fn gl5_cannot_skip_the_first_reversal() {
     let pose = measured.marker_pose(&interval, true).unwrap();
     assert_eq!(pose.tip, ViewPoint::new(-1.2, 0.));
     assert_eq!(pose.direction, ViewPoint::new(-1., 0.));
+}
+
+#[test]
+fn marker_pose_matches_polyline_chord_on_s_curve_and_preserves_closed_cubic_collapse() {
+    use crate::{EdgeMarkerKind, sample_polyline_marker_pose_with_tangent};
+
+    // Curved S-curve where the 14 px chord diverges visibly from the bare endpoint tangent.
+    let curve = ScreenCubic([
+        ViewPoint::new(0.0, 0.0),
+        ViewPoint::new(0.0, 48.0),
+        ViewPoint::new(60.0, -48.0),
+        ViewPoint::new(60.0, 0.0),
+    ]);
+    let measured = curve.measure().unwrap();
+    let interval = crate::resolve_edge_stroke_interval(
+        measured.length(),
+        0.0,
+        0.0,
+        2.0,
+        1.0,
+        EdgeMarkerKind::ArrowClosed,
+        EdgeMarkerKind::ArrowClosed,
+    )
+    .unwrap();
+    assert!(interval.target_metrics.chord_length_px > 5.0);
+
+    // Build a dense polyline approximation of the same cubic to compare against polyline pose.
+    let pts: Vec<ViewPoint> = (0..=256)
+        .map(|i| {
+            let d = measured.length() * (i as f64 / 256.0);
+            let t = measured.parameter(d);
+            let p = curve.precise().point(t);
+            ViewPoint::new(p.0 as f32, p.1 as f32)
+        })
+        .collect();
+    let segments: Vec<(ViewPoint, ViewPoint, f64)> = pts
+        .windows(2)
+        .map(|w| (w[0], w[1], f64::from(w[0].distance_to(w[1]))))
+        .collect();
+    for source in [true, false] {
+        let cubic_pose = measured.marker_pose(&interval, source).unwrap();
+        let distance = if source {
+            interval.source_tip_px
+        } else {
+            interval.target_tip_px
+        };
+        let metrics = if source {
+            interval.source_metrics
+        } else {
+            interval.target_metrics
+        };
+        let poly_pose = sample_polyline_marker_pose_with_tangent(
+            &segments,
+            interval.source_tip_px,
+            interval.target_tip_px,
+            distance,
+            source,
+            metrics,
+            None,
+        )
+        .unwrap();
+        let dot = cubic_pose.direction.x * poly_pose.direction.x
+            + cubic_pose.direction.y * poly_pose.direction.y;
+        assert!(
+            dot > 0.999,
+            "source={source} cubic={:?} vs poly={:?} dot={dot}",
+            cubic_pose.direction,
+            poly_pose.direction
+        );
+        // Bare analytic tangent at t=0 is (0, -1) / at t=1 is (0, 1); chord has strong x component.
+        assert!(
+            cubic_pose.direction.x.abs() > 0.1,
+            "expected chord tilt rather than bare vertical endpoint tangent: {:?}",
+            cubic_pose.direction
+        );
+    }
+
+    // Closed cubic shorter than marker chord falls back to analytic endpoint directions.
+    let origin = ViewPoint::new(20.0, 30.0);
+    let x = ViewPoint::new(23.0, 30.0);
+    let y = ViewPoint::new(20.0, 33.0);
+    for (pts, src_dir, dst_dir) in [
+        ([origin, x, y, origin], (-1.0, 0.0), (0.0, -1.0)),
+        ([origin, origin, y, origin], (0.0, -1.0), (0.0, -1.0)),
+        ([origin, x, origin, origin], (-1.0, 0.0), (-1.0, 0.0)),
+    ] {
+        let c = ScreenCubic(pts).measure().unwrap();
+        let iv = crate::resolve_edge_stroke_interval(
+            c.length(),
+            0.0,
+            0.0,
+            2.0,
+            1.0,
+            EdgeMarkerKind::ArrowClosed,
+            EdgeMarkerKind::ArrowClosed,
+        )
+        .unwrap();
+        let sp = c.marker_pose(&iv, true).unwrap();
+        let dp = c.marker_pose(&iv, false).unwrap();
+        assert!(
+            (sp.direction.x - src_dir.0).abs() < 1e-3 && (sp.direction.y - src_dir.1).abs() < 1e-3
+        );
+        assert!(
+            (dp.direction.x - dst_dir.0).abs() < 1e-3 && (dp.direction.y - dst_dir.1).abs() < 1e-3
+        );
+    }
 }

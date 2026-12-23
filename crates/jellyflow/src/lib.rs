@@ -187,7 +187,7 @@ pub use stroke::{
     visible_segment_intervals_outside_rects_f64, walk_visible_stroke_runs,
     walk_visible_stroke_runs_with_gaps, walk_visible_stroke_runs_with_scratch,
 };
-pub use swr_cache::{SwrLookup, SwrRasterCache};
+pub use swr_cache::{SwrLookup, SwrRasterCache, SwrRequest};
 pub use view::{
     CachedEdgeRoute, CachedStructuralRoute, CanvasView, DerivedEdgeRoute, EmphasisMode,
     MeasuredPort, MeasurementKind, NodeEmphasis, OutlineOptions, OutlineRow, PortGeometry,
