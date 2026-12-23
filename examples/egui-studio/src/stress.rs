@@ -2,9 +2,9 @@ use std::collections::BTreeSet;
 
 use egui::{Align2, Color32, FontId, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use jellyflow::{
-    ApplyOutcome, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, Edge, EdgeKind, EdgeRoute,
-    EmphasisMode, Graph, GraphStore, Node, NodeEmphasis, NodeLod, ViewSize, ViewportTransition,
-    ZoomRange,
+    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, Edge,
+    EdgeKind, EdgeRoute, EmphasisMode, Graph, GraphStore, Node, NodeEmphasis, NodeLod, ViewSize,
+    ViewportTransition, ZoomRange,
 };
 use jellyflow_egui::{
     CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks, FlowCanvasState, GridStyle,
@@ -77,51 +77,44 @@ impl StressScene {
     }
 
     pub fn reflow_card_grid(&mut self) -> bool {
-        self.canvas.engine.sync(&self.store);
-        let geometry = LayoutGeometry::from_view(&self.store, self.canvas.engine.view());
-        let mut grid = GridOptions::default();
-        grid.spacing = LayoutSpacing {
-            nodesep: 26.0,
-            ranksep: 32.0,
-            edgesep: 16.0,
-        };
-        let request = LayoutRequest::new(LayoutAlgorithm::Grid(grid))
-            .with_geometry(geometry)
-            .with_edge_routes(false);
-        match layout_stamped_with_scratch(
-            &self.store,
-            &request,
-            Some(&self.canvas.engine),
-            &mut self.layout_scratch,
-        )
-        .and_then(|stamped| {
-            apply_stamped_layout_to_engine(
-                &mut self.canvas.engine,
-                &mut self.store,
-                &stamped,
-                false,
-            )
-        }) {
-            Ok(report) => match report.apply_outcome {
-                ApplyOutcome::Applied(_) => {
-                    let _ = self.canvas.fit_view(
-                        &self.store,
-                        36.0,
-                        Some(ViewportTransition::millis(220)),
-                    );
-                    self.status = format!("CardGrid reflowed {} nodes.", self.count);
-                    true
-                }
-                ApplyOutcome::Noop => {
-                    self.status = format!("CardGrid already packed ({} nodes).", self.count);
-                    false
-                }
-                ApplyOutcome::Rejected(error) => {
-                    self.status = error.to_string();
-                    false
-                }
-                _ => false,
-            },
+        let store = &mut self.store;
+        let scratch = &mut self.layout_scratch;
+        let result = self.canvas.with_engine_effects(|engine| {
+            engine.sync(store);
+            let geometry = LayoutGeometry::from_view(store, engine.view());
+            let mut grid = GridOptions::default();
+            grid.spacing = LayoutSpacing {
+                nodesep: 26.0,
+                ranksep: 32.0,
+                edgesep: 16.0,
+            };
+            let request = LayoutRequest::new(LayoutAlgorithm::Grid(grid))
+                .with_geometry(geometry)
+                .with_edge_routes(false);
+            match layout_stamped_with_scratch(store, &request, Some(engine), scratch)
+                .and_then(|stamped| apply_stamped_layout_to_engine(engine, store, &stamped, false))
+            {
+                Ok(report) => (Ok(report.apply_outcome), report.effects),
+                Err(error) => (Err(error), CanvasEffects::default()),
+            }
+        });
+        match result {
+            Ok(ApplyOutcome::Applied(_)) => {
+                let _ =
+                    self.canvas
+                        .fit_view(&self.store, 36.0, Some(ViewportTransition::millis(220)));
+                self.status = format!("CardGrid reflowed {} nodes.", self.count);
+                true
+            }
+            Ok(ApplyOutcome::Noop) => {
+                self.status = format!("CardGrid already packed ({} nodes).", self.count);
+                false
+            }
+            Ok(ApplyOutcome::Rejected(error)) => {
+                self.status = error.to_string();
+                false
+            }
+            Ok(_) => false,
             Err(error) => {
                 self.status = error.to_string();
                 false

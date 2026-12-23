@@ -27,18 +27,9 @@ enum FrameBudgetPreset {
 impl FrameBudgetPreset {
     const fn policy(self) -> FrameBudgetPolicy {
         match self {
-            Self::Unbounded => FrameBudgetPolicy {
-                max_dirty_routes_per_frame: None,
-                crossing_budget: CrossingBudgetPolicy::Always,
-            },
-            Self::Balanced => FrameBudgetPolicy {
-                max_dirty_routes_per_frame: Some(64),
-                crossing_budget: CrossingBudgetPolicy::DeferDuringCameraMotion,
-            },
-            Self::Strict => FrameBudgetPolicy {
-                max_dirty_routes_per_frame: Some(16),
-                crossing_budget: CrossingBudgetPolicy::MinZoom(0.65),
-            },
+            Self::Unbounded => FrameBudgetPolicy::unbounded(),
+            Self::Balanced => FrameBudgetPolicy::balanced(),
+            Self::Strict => FrameBudgetPolicy::strict(),
         }
     }
 }
@@ -637,8 +628,12 @@ fn snippet(canvas: &FlowCanvasState, base: &str, dark: bool) -> String {
             profile.connection.node_handle_trigger
         )
     };
-    let budget_block = if profile.frame_budget == FrameBudgetPolicy::default() {
+    let budget_block = if profile.frame_budget == FrameBudgetPolicy::unbounded() {
         String::new()
+    } else if profile.frame_budget == FrameBudgetPolicy::balanced() {
+        "    profile.frame_budget = FrameBudgetPolicy::balanced();\n".to_owned()
+    } else if profile.frame_budget == FrameBudgetPolicy::strict() {
+        "    profile.frame_budget = FrameBudgetPolicy::strict();\n".to_owned()
     } else {
         let crossing = match profile.frame_budget.crossing_budget {
             CrossingBudgetPolicy::Always => "CrossingBudgetPolicy::Always".to_owned(),

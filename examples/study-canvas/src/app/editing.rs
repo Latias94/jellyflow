@@ -388,22 +388,15 @@ impl StudyCanvasWorkspace {
         // Inline editing is opened explicitly through `CardEditor::begin_title_edit` when desired.
         plan.edit_target = None;
         let report = self.canvas.update(cx, |canvas, canvas_cx| {
-            canvas.sync_now(canvas_cx);
-            let store_entity = canvas.source().clone();
-            let report = store_entity.update(canvas_cx, |store, store_cx| {
+            canvas.with_engine_and_source_mut(window, canvas_cx, |engine, store| {
                 if let Some(node) = node {
                     store.stage_mindmap_node(node);
                 }
-                let mut engine = canvas.engine_mut();
-                let report = apply_mindmap_plan_to_engine(&mut engine, store, &plan, true);
+                let mut report = apply_mindmap_plan_to_engine(engine, store, &plan, true);
                 store.clear_staged_mindmap_nodes();
-                if matches!(report.apply_outcome, ApplyOutcome::Applied(_)) {
-                    store_cx.notify();
-                }
-                report
-            });
-            canvas.with_engine_mut_and_tick(window, canvas_cx, |_, _| ());
-            report
+                let effects = std::mem::take(&mut report.effects);
+                (report, effects)
+            })
         });
         match report.apply_outcome {
             ApplyOutcome::Applied(_) => {

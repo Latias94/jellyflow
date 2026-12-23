@@ -3,8 +3,8 @@ use super::{COMMENT_PADDING, ShaderGraphWorkspace};
 use crate::model::{ShaderNode, ShaderNodeKind, ShaderStore};
 use gpui_kit::{Context, Window};
 use jellyflow::{
-    AlignAxis, ApplyOutcome, CanvasEngine, DistributeAxis, EdgeId, GraphChange, Node, NodeId,
-    container_padding_trbl, plan_align_nodes, plan_distribute_nodes,
+    AlignAxis, ApplyOutcome, CanvasEffects, CanvasEngine, DistributeAxis, EdgeId, GraphChange,
+    Node, NodeId, plan_align_nodes, plan_distribute_nodes,
 };
 use jellyflow_layout::{
     ContainerFitGeometry, ContainerFitMode, ContainerFitOptions, EdgeRouteRequest, EdgeRouteResult,
@@ -17,24 +17,21 @@ impl ShaderGraphWorkspace {
     pub(super) fn run_shoal_dag_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let scratch = &mut self.layout_scratch;
         let result = self.canvas.update(cx, |canvas, canvas_cx| {
-            canvas.sync_now(canvas_cx);
-            let store_entity = canvas.source().clone();
-            let result = store_entity.update(canvas_cx, |store, store_cx| {
-                let mut engine = canvas.engine_mut();
-                let (stamped, geometry) = solve_shoal_layout_stamped(store, &engine, scratch)?;
-                let prepared = stamped.prepare_apply(
-                    &engine,
-                    store,
-                    LayoutApplyOptions::fitted(&geometry, comment_fit_options()),
-                )?;
-                let report = apply_stamped_layout_to_engine(&mut engine, store, prepared, true)?;
-                if matches!(report.apply_outcome, ApplyOutcome::Applied(_)) {
-                    store_cx.notify();
+            canvas.with_engine_and_source_mut(window, canvas_cx, |engine, store| {
+                let outcome = (|| -> Result<_, LayoutError> {
+                    let (stamped, geometry) = solve_shoal_layout_stamped(store, engine, scratch)?;
+                    let prepared = stamped.prepare_apply(
+                        engine,
+                        store,
+                        LayoutApplyOptions::fitted(&geometry, comment_fit_options()),
+                    )?;
+                    apply_stamped_layout_to_engine(engine, store, prepared, true)
+                })();
+                match outcome {
+                    Ok(report) => (Ok(report.apply_outcome), report.effects),
+                    Err(error) => (Err(error), CanvasEffects::default()),
                 }
-                Ok::<_, LayoutError>(report.apply_outcome)
-            });
-            canvas.with_engine_mut_and_tick(window, canvas_cx, |_, _| ());
-            result
+            })
         });
         match result {
             Ok(ApplyOutcome::Applied(_)) => {
@@ -145,12 +142,7 @@ impl ShaderGraphWorkspace {
             cx.notify();
             return;
         }
-        let padding = container_padding_trbl(
-            COMMENT_PADDING.top,
-            COMMENT_PADDING.right,
-            COMMENT_PADDING.bottom,
-            COMMENT_PADDING.left,
-        );
+        let padding = COMMENT_PADDING.into();
         let res = self.canvas.update(cx, |canvas, canvas_cx| {
             canvas.sync_now(canvas_cx);
             let store_entity = canvas.source().clone();

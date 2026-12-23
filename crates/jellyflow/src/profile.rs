@@ -592,6 +592,35 @@ pub struct FrameBudgetPolicy {
     pub crossing_budget: CrossingBudgetPolicy,
 }
 
+impl FrameBudgetPolicy {
+    /// Solves all visible dirty routes and computes crossings on every frame.
+    #[must_use]
+    pub const fn unbounded() -> Self {
+        Self {
+            max_dirty_routes_per_frame: None,
+            crossing_budget: CrossingBudgetPolicy::Always,
+        }
+    }
+
+    /// Solves up to 64 dirty routes per frame and defers crossing gaps while the camera moves.
+    #[must_use]
+    pub const fn balanced() -> Self {
+        Self {
+            max_dirty_routes_per_frame: Some(64),
+            crossing_budget: CrossingBudgetPolicy::DeferDuringCameraMotion,
+        }
+    }
+
+    /// Solves up to 16 dirty routes per frame and computes crossings only at zoom `>= 0.65`.
+    #[must_use]
+    pub const fn strict() -> Self {
+        Self {
+            max_dirty_routes_per_frame: Some(16),
+            crossing_budget: CrossingBudgetPolicy::MinZoom(0.65),
+        }
+    }
+}
+
 /// When to compute fine crossing gaps for the current frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum CrossingBudgetPolicy {
@@ -670,10 +699,7 @@ impl CanvasProfile {
         profile.interaction.layout_coordinate_policy = LayoutCoordinatePolicy::ProjectedView;
         profile.scene.resize_handle_style = ResizeHandleStyle::CornersWithEdgeHit;
         profile.connection.node_handle_trigger = ConnectTriggerMode::ClickEmitOrDrag;
-        profile.frame_budget = FrameBudgetPolicy {
-            max_dirty_routes_per_frame: Some(64),
-            crossing_budget: CrossingBudgetPolicy::DeferDuringCameraMotion,
-        };
+        profile.frame_budget = FrameBudgetPolicy::balanced();
         profile
     }
 

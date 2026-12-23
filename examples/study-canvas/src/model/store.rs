@@ -455,7 +455,7 @@ jellyflow::delegate_graph_command_target!(
 
 impl MindmapCommitTarget for StudyStore {
     fn commit_mindmap_plan(&mut self, plan: &MindmapPlan) -> ApplyOutcome {
-        if let Err(error) = plan.into_stamped_batch().validate(self) {
+        if let Err(error) = plan.validate_for(self) {
             return ApplyOutcome::Rejected(error);
         }
         let staged = &self.staged_nodes;

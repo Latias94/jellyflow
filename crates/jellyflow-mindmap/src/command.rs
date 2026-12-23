@@ -452,10 +452,9 @@ impl MindmapPlan {
         self.stamp_batch(ChangeBatch::new(self.changes.clone()))
     }
 
-    pub(crate) fn validate_for<S: GraphSource + ?Sized>(
-        &self,
-        source: &S,
-    ) -> Result<(), CommitError> {
+    /// Validates this plan's document stamp and expected revisions against `source`
+    /// without cloning `self.changes`.
+    pub fn validate_for<S: GraphSource + ?Sized>(&self, source: &S) -> Result<(), CommitError> {
         self.stamp_batch(ChangeBatch::default()).validate(source)
     }
 

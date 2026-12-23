@@ -13,10 +13,7 @@
     scene.resize_handle_style = ResizeHandleStyle::EdgeHitOnly;
     profile.scene = scene;
     profile.connection.node_handle_trigger = ConnectTriggerMode::ClickEmitOrDrag;
-    profile.frame_budget = FrameBudgetPolicy {
-        max_dirty_routes_per_frame: Some(16),
-        crossing_budget: CrossingBudgetPolicy::MinZoom(0.65),
-    };
+    profile.frame_budget = FrameBudgetPolicy::strict();
 
     let theme = CanvasTheme::high_contrast_light();
     let chrome = CanvasChromeStyle::egui_defaults()

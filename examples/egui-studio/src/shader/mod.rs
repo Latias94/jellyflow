@@ -5,13 +5,13 @@ use egui::{
     Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 use jellyflow::{
-    ApplyOutcome, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, CanvasView, ChangeBatch,
-    CommitError, ConnectionEndpoint, DocumentStamp, DropCommitOutcome, DropIntent, DropRequest,
-    Edge, EdgeAnchor, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute, EditPhase, EditReconcile,
-    EditSession, EmphasisMode, ExternalDragPayload, Graph, GraphChange, GraphPolicy, GraphSource,
-    GraphStore, HandlePosition, HitTarget, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing, Port,
-    PortDirection, PortId, RevealOptions, RevealZoomPolicy, SpliceAnchorPolicy, ToolMode, ViewSize,
-    ViewportTransition, commit_resolved_splice_drop,
+    ApplyOutcome, CanvasEffects, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, CanvasView,
+    ChangeBatch, CommitError, ConnectionEndpoint, DocumentStamp, DropCommitOutcome, DropIntent,
+    DropRequest, Edge, EdgeAnchor, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute, EditPhase,
+    EditReconcile, EditSession, EmphasisMode, ExternalDragPayload, Graph, GraphChange, GraphPolicy,
+    GraphSource, GraphStore, HandlePosition, HitTarget, Node, NodeEmphasis, NodeId, NodeLod,
+    NodeSizing, Port, PortDirection, PortId, RevealOptions, RevealZoomPolicy, SpliceAnchorPolicy,
+    ToolMode, ViewSize, ViewportTransition, commit_resolved_splice_drop,
 };
 use jellyflow_egui::{
     CanvasTheme, EdgeHoverActionContext, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks,
@@ -225,19 +225,17 @@ impl ShaderScene {
             return false;
         }
 
-        let _ = self
-            .canvas
-            .engine
-            .set_reduce_motion_with_effects(self.canvas.reduce_motion);
-        let Ok(report) = apply_stamped_layout_to_engine(
-            &mut self.canvas.engine,
-            &mut self.store,
-            prepared,
-            animate,
-        ) else {
-            return false;
-        };
-        let applied = matches!(report.apply_outcome, ApplyOutcome::Applied(_));
+        let store = &mut self.store;
+        let applied =
+            self.canvas.with_engine_effects(|engine| {
+                match apply_stamped_layout_to_engine(engine, store, prepared, animate) {
+                    Ok(report) => (
+                        matches!(report.apply_outcome, ApplyOutcome::Applied(_)),
+                        report.effects,
+                    ),
+                    Err(_) => (false, CanvasEffects::default()),
+                }
+            });
         if applied && animate {
             let _ = self
                 .canvas

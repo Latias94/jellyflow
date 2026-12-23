@@ -950,6 +950,19 @@ impl FlowCanvasState {
         self.mutate_document(source, |state| update(&mut state.engine, source))
     }
 
+    /// Mutates the core `CanvasEngine` and queues the returned `CanvasEffects` so
+    /// committed receipts, events, minimap reconciliation, and repaint wakes publish cleanly.
+    pub fn with_engine_effects<R>(
+        &mut self,
+        update: impl FnOnce(&mut CanvasEngine) -> (R, jellyflow::CanvasEffects),
+    ) -> R {
+        self.mutate_engine(|state| {
+            let (result, effects) = update(&mut state.engine);
+            state.queue_effects(effects);
+            result
+        })
+    }
+
     /// Runs a host layout edit and animates from the live pre-edit rectangles.
     pub fn apply_layout_animated<T: GraphCommandTarget + ?Sized, R>(
         &mut self,

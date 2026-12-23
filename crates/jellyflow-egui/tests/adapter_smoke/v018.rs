@@ -1917,3 +1917,71 @@ fn parity_hit_targets_raster_frozen_fluent_builders_and_minimap_callback_chainin
     }
     assert!(!canvas.is_raster_frozen());
 }
+
+#[test]
+fn with_engine_mut_and_with_engine_effects_reconcile_state_and_publish_receipts() {
+    use jellyflow::{
+        ApplyOutcome, CanvasEffects, ChangeBatch, ChangeOrigin, FrameBudgetPolicy, GraphChange,
+    };
+
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("a", CanvasPoint::new(100.0, 100.0), ())
+            .with_fixed_size(CanvasSize::new(120.0, 64.0)),
+    );
+    let b = graph.add_node(
+        Node::new("b", CanvasPoint::new(320.0, 100.0), ())
+            .with_fixed_size(CanvasSize::new(120.0, 64.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+    let mut canvas = FlowCanvasState::default();
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+
+    // `with_engine_mut` applies direct engine mutations and returns the closure value.
+    let changed = canvas.with_engine_mut(&store, |engine, _| {
+        engine.set_frame_budget_policy(FrameBudgetPolicy::strict())
+    });
+    assert!(changed);
+    assert_eq!(
+        canvas.engine.profile().frame_budget,
+        FrameBudgetPolicy::strict()
+    );
+
+    // `with_engine_effects` queues returned CanvasEffects (receipts, selection, redraw, animation).
+    let outcome = canvas.with_engine_effects(|engine| {
+        let before = engine.capture_layout_rect_snapshot(&store);
+        let batch = ChangeBatch::new(vec![GraphChange::MoveNodes(vec![(
+            a,
+            CanvasPoint::new(240.0, 190.0),
+        )])]);
+        let outcome = store.apply_change_batch(&batch);
+        let mut effects = match &outcome {
+            ApplyOutcome::Applied(receipt) => {
+                let mut effects = engine.sync_local_receipt_selecting(
+                    &store,
+                    receipt,
+                    ChangeOrigin::Programmatic,
+                    Some(&[b]),
+                );
+                engine.animate_layout_from_rect_snapshot(&before, &store);
+                effects.redraw = true;
+                effects
+            }
+            _ => CanvasEffects::default(),
+        };
+        effects.apply_outcomes.push(outcome.clone());
+        (outcome, effects)
+    });
+    assert!(matches!(outcome, ApplyOutcome::Applied(_)));
+    assert!(canvas.is_layout_animating());
+    assert!(canvas.wake_demand().needs_visual_frame());
+
+    let response = step_canvas(&ctx, &mut canvas, &mut store, 0.016, vec![]);
+    assert_eq!(response.committed_receipts.len(), 1);
+    assert!(response.events.iter().any(|event| matches!(
+        event,
+        CanvasEvent::SelectionChanged { selection, .. } if selection.nodes.contains(&b)
+    )));
+    assert_eq!(store.graph().nodes[&a].pos, CanvasPoint::new(240.0, 190.0));
+}

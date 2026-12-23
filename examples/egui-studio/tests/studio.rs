@@ -4,9 +4,9 @@ use egui::{Event, Key, Modifiers, Shape};
 use egui_studio::{StudioApp, StudioTab};
 use jellyflow::{
     CanvasPoint, ConnectHandleGlyph, ConnectHandleVisualStyle, ConnectTriggerMode,
-    CrossingBudgetPolicy, DebugOverlayOptions, EdgeCrossingPolicy, EdgeLodPolicy,
-    FrameBudgetPolicy, MotionPreset, MotionProfile, OffscreenIndicatorPolicy, ResizeHandleStyle,
-    SideAnchorFanOutPolicy, ZoomMeasurementPolicy,
+    DebugOverlayOptions, EdgeCrossingPolicy, EdgeLodPolicy, FrameBudgetPolicy, MotionPreset,
+    MotionProfile, OffscreenIndicatorPolicy, ResizeHandleStyle, SideAnchorFanOutPolicy,
+    ZoomMeasurementPolicy,
 };
 use jellyflow_egui::CanvasTheme;
 
@@ -273,13 +273,7 @@ fn lab_controls_apply_live_copy_and_reset_without_leaking_across_tabs() {
         p.connection.node_handle_trigger,
         ConnectTriggerMode::ClickEmitOrDrag
     );
-    assert_eq!(
-        p.frame_budget,
-        FrameBudgetPolicy {
-            max_dirty_routes_per_frame: Some(16),
-            crossing_budget: CrossingBudgetPolicy::MinZoom(0.65),
-        }
-    );
+    assert_eq!(p.frame_budget, FrameBudgetPolicy::strict());
     assert_eq!(
         canvas.appearance.chrome.connect_handle_visual_style,
         ConnectHandleVisualStyle::AlwaysPlus
@@ -619,18 +613,14 @@ fn lab_v018_tactile_and_budget_variants_apply_per_tab_and_emit_snippets() {
     );
     assert_eq!(
         mindmap.engine.profile().frame_budget,
-        FrameBudgetPolicy {
-            max_dirty_routes_per_frame: Some(64),
-            crossing_budget: CrossingBudgetPolicy::DeferDuringCameraMotion,
-        }
+        FrameBudgetPolicy::balanced()
     );
 
     let snippet = s.app.lab_snippet();
     assert!(snippet.contains("ResizeHandleStyle::EightHandles"));
     assert!(snippet.contains("ConnectHandleVisualStyle::DotOnly"));
     assert!(snippet.contains("ConnectHandleGlyph::None"));
-    assert!(snippet.contains("max_dirty_routes_per_frame: Some(64)"));
-    assert!(snippet.contains("CrossingBudgetPolicy::DeferDuringCameraMotion"));
+    assert!(snippet.contains("profile.frame_budget = FrameBudgetPolicy::balanced();"));
     assert!(snippet.contains(".with_comfortable_hit_targets()"));
 
     // Must not leak into Stress tab.
