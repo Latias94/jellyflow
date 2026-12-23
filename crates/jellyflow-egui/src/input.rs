@@ -1024,6 +1024,17 @@ impl NativeInput {
                         // additive card selection in SelectWhenSelected mode.
                         if button == PointerButton::Left
                             && mods.shift
+                            && !mods.alt
+                            && !mods.command
+                            && !mods.ctrl
+                            && !mods.mac_cmd
+                            && !frame.engine.has_active_gesture()
+                            && !frame
+                                .engine
+                                .profile()
+                                .connection
+                                .node_body_connect_modifier
+                                .matches(sample.modifiers)
                             && context.has_text_selection
                             && context.over_selectable_text
                             && !context.over_interactive_child

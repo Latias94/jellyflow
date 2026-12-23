@@ -232,9 +232,21 @@ impl NodeBodyConnectModifier {
     pub const fn matches(self, modifiers: crate::ModifiersState) -> bool {
         match self {
             Self::Disabled => false,
-            Self::Alt => modifiers.alt && !modifiers.shift && !modifiers.secondary,
-            Self::AltShift => modifiers.alt && modifiers.shift && !modifiers.secondary,
-            Self::Secondary => modifiers.secondary && !modifiers.alt && !modifiers.shift,
+            Self::Alt => {
+                modifiers.alt
+                    && !modifiers.shift
+                    && !modifiers.control
+                    && !modifiers.meta
+                    && !modifiers.secondary
+            }
+            Self::AltShift => {
+                modifiers.alt
+                    && modifiers.shift
+                    && !modifiers.control
+                    && !modifiers.meta
+                    && !modifiers.secondary
+            }
+            Self::Secondary => modifiers.only_secondary(),
         }
     }
 }

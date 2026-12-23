@@ -96,6 +96,8 @@ impl StudyCanvasWorkspace {
             }
             StudyAction::Connect => {
                 if let Some(node) = node {
+                    self.finish_title_edit(EditExitMode::Suspend, window, cx);
+                    self.cancel_peek(cx);
                     let armed = self.canvas.update(cx, |canvas, cx| {
                         canvas.begin_connect_from_node(node, None, window, cx)
                     });

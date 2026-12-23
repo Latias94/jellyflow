@@ -110,11 +110,10 @@ impl StudyCanvasWorkspace {
             let canvas = self.canvas.read(cx);
             let canvas_focused = canvas.focus_handle(cx).is_focused(window);
             let outline_focused = self.outline_focus.is_focused(window);
-            if key.key == "l"
-                && mods == Default::default()
-                && canvas_focused
-                && !canvas.has_active_gesture()
-            {
+            if canvas_focused && canvas.has_active_gesture() {
+                return;
+            }
+            if key.key == "l" && mods == Default::default() && canvas_focused {
                 let selection = canvas.selection();
                 if selection.nodes.len() == 1
                     && let Some(&node) = selection.nodes.first()

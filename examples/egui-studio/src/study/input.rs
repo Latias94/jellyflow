@@ -93,7 +93,7 @@ impl StudyScene {
             return batch;
         }
         let blocked = composing
-            || self.canvas.engine.captured_button().is_some()
+            || self.canvas.engine.has_active_gesture()
             || self.canvas.active_external_drag().is_some()
             || self
                 .rename
@@ -267,6 +267,8 @@ impl StudyScene {
                     }
                 }
                 Action::Connect(node) => {
+                    self.context_menu = None;
+                    self.cancel_peek();
                     if self.canvas.begin_connect_from_node(&self.store, node, None) {
                         self.status =
                             "Connecting: click a target card to link, or press Esc to cancel."

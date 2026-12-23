@@ -398,7 +398,7 @@ impl CanvasController {
             self.mode = InteractionMode::Idle;
             self.last_sample = None;
             if from.node == node
-                && (from.anchor == anchor
+                && ((from.anchor.port_id().is_some() && from.anchor == anchor)
                     || (!policy.allow_self_loops
                         && from.anchor.port_id().is_none()
                         && anchor.port_id().is_none()))

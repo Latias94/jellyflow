@@ -66,6 +66,7 @@ impl StudyScene {
                                 };
                                 let editable = !card.is_container && !card.data.is_frame;
                                 if editable && ui.button("Connect (L)").clicked() {
+                                    self.cancel_peek();
                                     if self.canvas.begin_connect_from_node(&self.store, nid, None) {
                                         self.status = "Connecting: click a target card to link, or press Esc to cancel.".into();
                                     }

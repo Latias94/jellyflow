@@ -121,7 +121,11 @@ pub fn build_interaction_overlay_primitives(
     ] {
         for n in nodes {
             if owner == Some(n.id) {
-                progress = n.hover_handle_progress;
+                progress = if n.hover_handle_progress.is_finite() {
+                    n.hover_handle_progress.clamp(0., 1.)
+                } else {
+                    0.
+                };
             }
             if n.emphasis_dim > 0. {
                 v.push((
@@ -278,11 +282,16 @@ pub fn build_interaction_overlay_primitives(
             if forced {
                 1.0
             } else {
-                frame
+                let raw = frame
                     .connect_handles()
                     .iter()
                     .find(|h| (h.node, h.side) == (node, side))
-                    .map_or(0., |h| h.hover_progress)
+                    .map_or(0., |h| h.hover_progress);
+                if raw.is_finite() {
+                    raw.clamp(0., 1.)
+                } else {
+                    0.
+                }
             }
         } else {
             0.

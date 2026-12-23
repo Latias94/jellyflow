@@ -711,3 +711,119 @@ fn stress_card_grid_reflow_uses_stamped_layout_atomically() {
         .collect();
     assert_eq!(before, undone);
 }
+
+#[test]
+fn lab_connect_handles_and_body_drag_connect_controls_isolate_per_tab_and_emit_snippets() {
+    use jellyflow::{NodeBodyConnectModifier, NodeConnectHandleVisibility};
+
+    let mut s = Studio::new(StudioTab::Study);
+    s.app.lab_open = true;
+    s.frame(vec![]);
+    s.click("Interaction");
+
+    // Defaults: Study has Nearest + AltShift; Shader has Hidden + Disabled.
+    assert!(
+        s.app
+            .study
+            .canvas
+            .engine
+            .profile()
+            .connection
+            .show_node_connect_handles
+    );
+    assert_eq!(
+        s.app
+            .study
+            .canvas
+            .engine
+            .profile()
+            .connection
+            .node_connect_handle_visibility,
+        NodeConnectHandleVisibility::NearestSideOnHover
+    );
+    assert_eq!(
+        s.app
+            .study
+            .canvas
+            .engine
+            .profile()
+            .connection
+            .node_body_connect_modifier,
+        NodeBodyConnectModifier::AltShift
+    );
+
+    // Toggle Study to All 4 + Alt body drag-connect and verify live state + Copy Rust snippet.
+    s.click("All 4");
+    s.click("Alt");
+    let conn = s.app.study.canvas.engine.profile().connection;
+    assert!(conn.show_node_connect_handles);
+    assert_eq!(
+        conn.node_connect_handle_visibility,
+        NodeConnectHandleVisibility::HoveredOrSelected
+    );
+    assert_eq!(
+        conn.node_body_connect_modifier,
+        NodeBodyConnectModifier::Alt
+    );
+    let snippet_all = s.app.lab_snippet();
+    assert!(snippet_all.contains("NodeConnectHandleVisibility::HoveredOrSelected"));
+    assert!(snippet_all.contains("NodeBodyConnectModifier::Alt"));
+
+    // Toggle Study to Hidden + Off and verify live state + snippet.
+    s.click("Hidden");
+    s.click("Off");
+    let conn = s.app.study.canvas.engine.profile().connection;
+    assert!(!conn.show_node_connect_handles);
+    assert_eq!(
+        conn.node_body_connect_modifier,
+        NodeBodyConnectModifier::Disabled
+    );
+    let snippet_hidden = s.app.lab_snippet();
+    assert!(snippet_hidden.contains("show_node_connect_handles = false"));
+    assert!(!snippet_hidden.contains("node_body_connect_modifier"));
+
+    // Switching to Research / Shader must not leak Study's handle or modifier choices.
+    s.app.active_tab = StudioTab::Research;
+    s.frame(vec![]);
+    assert!(
+        !s.app
+            .active_canvas()
+            .engine
+            .profile()
+            .connection
+            .show_node_connect_handles
+    );
+    assert_eq!(
+        s.app
+            .active_canvas()
+            .engine
+            .profile()
+            .connection
+            .node_body_connect_modifier,
+        NodeBodyConnectModifier::Disabled
+    );
+
+    // Switching back to Study preserves Hidden + Off until Reset Defaults restores Nearest + AltShift.
+    s.app.active_tab = StudioTab::Study;
+    s.frame(vec![]);
+    assert!(
+        !s.app
+            .study
+            .canvas
+            .engine
+            .profile()
+            .connection
+            .show_node_connect_handles
+    );
+    s.click("Reset Defaults");
+    let restored = s.app.study.canvas.engine.profile().connection;
+    assert!(restored.show_node_connect_handles);
+    assert_eq!(
+        restored.node_connect_handle_visibility,
+        NodeConnectHandleVisibility::NearestSideOnHover
+    );
+    assert_eq!(
+        restored.node_body_connect_modifier,
+        NodeBodyConnectModifier::AltShift
+    );
+}

@@ -574,6 +574,11 @@ impl Render for StudyCanvasWorkspace {
         if !cx.has_active_drag() {
             self.pending_drag.borrow_mut().take();
         }
+        if self.status_banner.starts_with("Connecting:") && !self.canvas.read(cx).is_connecting() {
+            self.status_banner =
+                "Drag a passage onto the canvas · Alt-drop on a card to merge · Double-click to edit."
+                    .into();
+        }
         let shell = div()
             .size_full()
             .flex()

@@ -23,7 +23,11 @@ impl CanvasEngine {
         hit: HitTarget,
         modifiers: crate::ModifiersState,
         ctx: InputContext,
+        container_interior: bool,
     ) -> PressOwner {
+        if self.has_active_gesture() {
+            return PressOwner::Canvas;
+        }
         if self.tool_mode() == ToolMode::Custom {
             if ctx.child_owns_press() {
                 return PressOwner::Child;
@@ -33,8 +37,7 @@ impl CanvasEngine {
             }
             return PressOwner::Canvas;
         }
-        if self.has_active_gesture()
-            || self.tool_mode() == ToolMode::Passthrough
+        if self.tool_mode() == ToolMode::Passthrough
             || !matches!(
                 hit,
                 HitTarget::Node(_) | HitTarget::Background | HitTarget::Edge(_)
@@ -57,6 +60,7 @@ impl CanvasEngine {
             return PressOwner::Editor;
         }
         if matches!(hit, HitTarget::Node(_))
+            && !container_interior
             && self
                 .profile()
                 .connection
@@ -83,16 +87,20 @@ impl CanvasEngine {
         }
     }
 
-    fn record_text_surface(
+    fn record_text_surface<S: GraphSource + ?Sized>(
         &mut self,
+        source: &S,
         hit: HitTarget,
         sample: PointerSample,
         context: InputContext,
     ) {
+        let container_interior =
+            matches!(hit, HitTarget::Node(node) if self.container_interior(source, node, sample));
         self.text_surface = Some(super::TextSurface {
             hit,
             modifiers: sample.modifiers,
             context,
+            container_interior,
             scene: self.view.scene_rev(),
             viewport: self.viewport(),
         });
@@ -101,7 +109,12 @@ impl CanvasEngine {
     pub(super) fn text_cursor(&self) -> bool {
         self.text_surface.is_some_and(|surface| {
             matches!(
-                self.primary_owner(surface.hit, surface.modifiers, surface.context),
+                self.primary_owner(
+                    surface.hit,
+                    surface.modifiers,
+                    surface.context,
+                    surface.container_interior,
+                ),
                 PressOwner::Text | PressOwner::Editor
             )
         })
@@ -139,7 +152,7 @@ impl CanvasEngine {
         stamp: DocumentStamp,
     ) -> CanvasEffects {
         if ctx.over_occluder || self.occluded(sample.view_pos) {
-            self.record_text_surface(HitTarget::Occluder, sample, ctx);
+            self.record_text_surface(target, HitTarget::Occluder, sample, ctx);
             return CanvasEffects::default();
         }
         if !ctx.allow_drag
@@ -190,22 +203,16 @@ impl CanvasEngine {
         } else {
             profile.bindings.pan_button.contains(sample.button)
         };
-        if sample.button == PointerButton::Right && !is_pan && self.controller.is_connecting() {
-            let mut effects = self.cancel_gesture();
-            if !profile.bindings.context_menu {
-                effects.consumed = true;
-                effects.redraw = true;
-                return effects;
-            }
-        }
         let right_cut = sample.button == PointerButton::Right
             && sample.modifiers.control
             && profile.bindings.right_ctrl_cut
             && self.tool_mode() != ToolMode::Custom;
         let tool = self.tool_mode();
-        self.record_text_surface(hit, sample, ctx);
+        let container_interior =
+            matches!(hit, HitTarget::Node(node) if self.container_interior(target, node, sample));
+        self.record_text_surface(target, hit, sample, ctx);
         let owner = if primary {
-            self.primary_owner(hit, sample.modifiers, ctx)
+            self.primary_owner(hit, sample.modifiers, ctx, container_interior)
         } else if ctx.child_owns_press() && (!is_pan || tool == ToolMode::Custom) {
             PressOwner::Child
         } else {
@@ -214,7 +221,7 @@ impl CanvasEngine {
 
         if matches!(hit, HitTarget::Overlay(_) | HitTarget::Occluder)
             || owner != PressOwner::Canvas
-            || (tool == ToolMode::Custom && editing_here)
+            || (tool == ToolMode::Custom && editing_here && !self.controller.is_connecting())
         {
             self.clicks.clear();
             return CanvasEffects {
@@ -226,14 +233,29 @@ impl CanvasEngine {
                 ..CanvasEffects::default()
             };
         }
+        if sample.button == PointerButton::Right
+            && !is_pan
+            && !profile.bindings.context_menu
+            && self.controller.is_connecting()
+        {
+            let mut effects = self.cancel_gesture();
+            effects.consumed = true;
+            effects.redraw = true;
+            return effects;
+        }
         if primary
             && tool == ToolMode::Custom
             && self.external_text_editing
             && !is_pan
+            && !self.controller.is_connecting()
             && !matches!(hit, HitTarget::MiniMap | HitTarget::OffscreenIndicator(_))
         {
             return CanvasEffects::default();
         }
+        let active_click_connect = primary
+            && self.controller.is_connecting()
+            && !self.space_held
+            && !profile.bindings.pan_button.contains(sample.button);
         self.animator.cancel();
         let edit_ended = self.editing_node().is_some() && !editing_here;
         if edit_ended {
@@ -252,6 +274,17 @@ impl CanvasEngine {
                 fallback: self.arm_pointer_fallback(edit_ended, part_rect),
             });
             CanvasEffects::default()
+        } else if active_click_connect {
+            self.primary_press(
+                target,
+                sample,
+                ctx,
+                part,
+                edit_ended,
+                part_rect,
+                editing_here,
+                label_visual_center,
+            )
         } else if right_cut || (primary && tool == ToolMode::Cut && !is_pan) {
             self.cancel_gesture();
             self.controller.on_canvas_pointer_down(
@@ -264,7 +297,7 @@ impl CanvasEngine {
                 hit,
             )
         } else if sample.button == PointerButton::Right && profile.bindings.context_menu {
-            self.cancel_gesture();
+            let canceled = self.cancel_gesture();
             if is_pan {
                 self.pointer = Some(HeldPointer::RightClickOrPan {
                     start: sample,
@@ -277,7 +310,9 @@ impl CanvasEngine {
                     ..CanvasEffects::default()
                 }
             } else {
-                self.context_menu(target, part, sample.view_pos)
+                let mut effects = self.context_menu(target, part, sample.view_pos);
+                effects.redraw |= canceled.redraw;
+                effects
             }
         } else if is_pan || (primary && tool == ToolMode::Lasso) {
             self.cancel_gesture();
@@ -296,6 +331,7 @@ impl CanvasEngine {
                 hit,
             )
         } else if primary && tool == ToolMode::Custom {
+            let _ = self.cancel_gesture();
             self.clicks.clear();
             let Some(canvas_pos) = sample.view_pos.to_canvas_point(self.viewport()) else {
                 return CanvasEffects::default();
@@ -410,7 +446,12 @@ impl CanvasEngine {
                 &policy,
                 Some(&validator),
             ),
-            HitTarget::Node(node) if connect_tool || connection_active => {
+            HitTarget::Node(node)
+            | HitTarget::NodeAdornment(node, _)
+            | HitTarget::Resize(node, _)
+            | HitTarget::DropBadge(node, _)
+                if connection_active || (connect_tool && matches!(hit, HitTarget::Node(_))) =>
+            {
                 let anchor = self.controller.resolve_click_connect_node_anchor(
                     target,
                     &self.view,
@@ -744,7 +785,7 @@ impl CanvasEngine {
         }
         if self.controller.is_idle() {
             let (part, bridge, hover_edge) = self.input_hit(target, sample.view_pos, ctx);
-            self.record_text_surface(part.target(), sample, ctx);
+            self.record_text_surface(target, part.target(), sample, ctx);
             return self.controller.on_hover(
                 target,
                 &self.view,
@@ -833,7 +874,7 @@ impl CanvasEngine {
         let hit = part.target();
         let mut release_part = part;
         let mut release_hit = hit;
-        self.record_text_surface(hit, sample, ctx);
+        self.record_text_surface(target, hit, sample, ctx);
         let (mut effects, confirmed) = match pointer {
             HeldPointer::Adornment {
                 node,

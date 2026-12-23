@@ -302,7 +302,17 @@ impl StudyScene {
                 .set_viewport(jellyflow::ViewportTransform::default());
             viewport
         });
+        let was_connecting = self.canvas.is_connecting();
         let mut resp = self.canvas.show(ui, &mut self.store, &mut callbacks);
+        if was_connecting && !self.canvas.is_connecting() && self.status.starts_with("Connecting:")
+        {
+            self.status = if resp.changed {
+                "Connected cards."
+            } else {
+                "Connection cancelled."
+            }
+            .to_owned();
+        }
         self.finish_keys(keys, &mut resp);
         if self.topics && resized && size.is_positive_finite() && self.rename.is_none() {
             self.fit_topics(None);
@@ -370,6 +380,8 @@ impl StudyScene {
                         .set_nodes_locked(&mut self.store, nodes, locked);
                 }
                 StudyOverlayAction::Connect(node) => {
+                    self.context_menu = None;
+                    self.cancel_peek();
                     if self.canvas.begin_connect_from_node(&self.store, node, None) {
                         self.status =
                             "Connecting: click a target card to link, or press Esc to cancel."

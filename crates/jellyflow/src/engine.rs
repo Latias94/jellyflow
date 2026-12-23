@@ -141,6 +141,7 @@ struct TextSurface {
     hit: crate::HitTarget,
     modifiers: crate::ModifiersState,
     context: crate::InputContext,
+    container_interior: bool,
     scene: u64,
     viewport: crate::ViewportTransform,
 }
@@ -767,7 +768,8 @@ impl CanvasEngine {
             return false;
         }
         self.controller.profile.connection.show_node_connect_handles = show;
-        self.controller.clear_connect_hover();
+        self.controller.clear_connect_handle_hover();
+        self.refresh_optical();
         self.view.advance_scene_rev();
         self.hit_stamp = None;
         self.invalidate_frame();
@@ -793,7 +795,8 @@ impl CanvasEngine {
             .profile
             .connection
             .node_connect_handle_visibility = visibility;
-        self.controller.clear_connect_hover();
+        self.controller.clear_connect_handle_hover();
+        self.refresh_optical();
         self.view.advance_scene_rev();
         self.hit_stamp = None;
         self.invalidate_frame();
@@ -819,7 +822,6 @@ impl CanvasEngine {
             .profile
             .connection
             .node_body_connect_modifier = modifier;
-        self.text_surface = None;
         true
     }
 
@@ -856,6 +858,9 @@ impl CanvasEngine {
         side: Option<crate::HandlePosition>,
     ) -> CanvasEffects {
         self.sync(source);
+        if self.tool_mode() == ToolMode::Passthrough {
+            return self.finish_effects(CanvasEffects::default());
+        }
         let policy = source.policy();
         if policy.is_read_only() {
             let mut effects = self.cancel_gesture();
@@ -879,6 +884,7 @@ impl CanvasEngine {
             .unwrap_or(rect.origin);
         let initial_canvas = self.programmatic_connect_initial_canvas(fallback_canvas);
         let preserved_sample = self.last_sample;
+        let preserved_occlusion = (self.over_overlay, self.over_occluder);
         let mut effects = self.cancel_gesture();
         if self.editing_node().is_some() {
             effects.redraw |= self.change_editing_node(None, crate::EditEndReason::Host);
@@ -895,7 +901,9 @@ impl CanvasEngine {
         if self.controller.is_connecting() {
             self.gesture_stamp = Some(DocumentStamp::of(source));
             self.last_sample = preserved_sample;
+            (self.over_overlay, self.over_occluder) = preserved_occlusion;
         }
+        let _ = self.controller.take_connect_side_changed();
         self.finish_effects(effects)
     }
 
@@ -909,6 +917,9 @@ impl CanvasEngine {
         port: PortId,
     ) -> CanvasEffects {
         self.sync(source);
+        if self.tool_mode() == ToolMode::Passthrough {
+            return self.finish_effects(CanvasEffects::default());
+        }
         let policy = source.policy();
         if policy.is_read_only() {
             let mut effects = self.cancel_gesture();
@@ -937,6 +948,7 @@ impl CanvasEngine {
             .unwrap_or_default();
         let initial_canvas = self.programmatic_connect_initial_canvas(fallback_canvas);
         let preserved_sample = self.last_sample;
+        let preserved_occlusion = (self.over_overlay, self.over_occluder);
         let mut effects = self.cancel_gesture();
         if self.editing_node().is_some() {
             effects.redraw |= self.change_editing_node(None, crate::EditEndReason::Host);
@@ -952,7 +964,9 @@ impl CanvasEngine {
         if self.controller.is_connecting() {
             self.gesture_stamp = Some(DocumentStamp::of(source));
             self.last_sample = preserved_sample;
+            (self.over_overlay, self.over_occluder) = preserved_occlusion;
         }
+        let _ = self.controller.take_connect_side_changed();
         self.finish_effects(effects)
     }
 

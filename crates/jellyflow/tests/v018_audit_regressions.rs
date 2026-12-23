@@ -5660,3 +5660,124 @@ fn v018_calm_connection_ux_spatial_default_programmatic_connect_and_body_modifie
     let bedge = bstore.graph().edges.values().next().unwrap();
     assert_eq!((bedge.source, bedge.target), (ba, bb));
 }
+
+#[test]
+fn v018_connection_ux_audit_p1_regressions() {
+    use jellyflow::{NodeBodyConnectModifier, ToolMode};
+
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(120.0, 160.0, 140.0, 80.0));
+    let _b = g.add_node(card(420.0, 160.0, 140.0, 80.0));
+    let mut store = GraphStore::new(g);
+
+    // P1-1: Right-click cancelling ClickArmed with context_menu == true preserves redraw=true.
+    let mut p_menu = CanvasProfile::spatial_hypertext();
+    p_menu.bindings.context_menu = true;
+    let mut engine = CanvasEngine::new(p_menu);
+    let _ = frame(&mut engine, &store);
+    engine.begin_connect_from_node(&store, a, None);
+    let mut right = pointer(300.0, 300.0);
+    right.button = PointerButton::Right;
+    let menu_fx = engine.dispatch(&mut store, CanvasInput::PointerDown(right), focused_ctx());
+    assert!(!engine.is_connecting());
+    assert!(
+        menu_fx.redraw,
+        "cancelling ClickArmed via right-click must keep redraw=true"
+    );
+    assert!(
+        menu_fx
+            .events
+            .iter()
+            .any(|e| matches!(e, CanvasEvent::ContextMenuRequested(_)))
+    );
+
+    // P1-2: Hiding connect handles while hovering one clears HitTarget::Connect & Crosshair cursor.
+    let mut p_all = CanvasProfile::spatial_hypertext();
+    p_all.connection.node_connect_handle_visibility =
+        NodeConnectHandleVisibility::HoveredOrSelected;
+    let mut h_engine = CanvasEngine::new(p_all);
+    h_engine.select_node(&store, Some(a));
+    let f0 = frame(&mut h_engine, &store);
+    let h = f0.connect_handles()[0];
+    let hover_fx = h_engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(h.screen_pos.x, h.screen_pos.y)),
+        focused_ctx(),
+    );
+    assert_eq!(hover_fx.cursor, Some(CursorHint::Crosshair));
+    assert!(h_engine.set_show_node_connect_handles(false));
+    let f_hidden = frame(&mut h_engine, &store);
+    assert_eq!(f_hidden.presentation.hovered_target, HitTarget::Background);
+    assert_ne!(f_hidden.presentation.cursor, CursorHint::Crosshair);
+
+    // P1-3: allow_self_loops == true lets ClickArmed self-click commit a -> a.
+    store.set_policy(GraphPolicy::default().with_self_loops(true));
+    let mut s_engine = CanvasEngine::new(CanvasProfile::spatial_hypertext());
+    let _ = frame(&mut s_engine, &store);
+    s_engine.begin_connect_from_node(&store, a, None);
+    let self_fx = s_engine.dispatch(
+        &mut store,
+        CanvasInput::PointerDown(pointer(190.0, 200.0)),
+        focused_ctx(),
+    );
+    assert!(!s_engine.is_connecting());
+    assert!(matches!(
+        self_fx.last_apply_outcome(),
+        Some(ApplyOutcome::Applied(_))
+    ));
+    assert_eq!(store.graph().edges.len(), 1);
+    let sl = store.graph().edges.values().next().unwrap();
+    assert_eq!((sl.source, sl.target), (a, a));
+    store.set_policy(GraphPolicy::default());
+
+    // P1-4: Arming connect while pointer is occluded near viewport edge must NOT trigger auto-pan.
+    let mut o_engine = CanvasEngine::new(CanvasProfile::spatial_hypertext());
+    let _ = frame(&mut o_engine, &store);
+    let mut occ_ctx = focused_ctx();
+    occ_ctx.over_occluder = true;
+    o_engine.dispatch(
+        &mut store,
+        CanvasInput::PointerMove(pointer(4.0, 4.0)),
+        occ_ctx,
+    );
+    let armed_occ = o_engine.begin_connect_from_node(&store, a, None);
+    assert!(o_engine.is_connecting());
+    assert!(
+        !armed_occ.needs_tick,
+        "occluded toolbar click near viewport edge must not start edge auto-pan"
+    );
+
+    // P1-5: ToolMode::Passthrough refuses programmatic connect; ToolMode::Custom/Hand complete
+    // ClickArmed cleanly on target click without creating dual gestures.
+    o_engine.cancel_active_gesture();
+    o_engine.set_tool_mode(ToolMode::Passthrough);
+    let _ = o_engine.begin_connect_from_node(&store, a, None);
+    assert!(!o_engine.is_connecting());
+
+    for tool in [ToolMode::Custom, ToolMode::Hand] {
+        o_engine.set_tool_mode(tool);
+        o_engine.begin_connect_from_node(&store, a, None);
+        assert!(o_engine.is_connecting());
+        let done = o_engine.dispatch(
+            &mut store,
+            CanvasInput::PointerDown(pointer(490.0, 200.0)),
+            focused_ctx(),
+        );
+        assert!(!o_engine.is_connecting());
+        assert_eq!(o_engine.captured_button(), None);
+        assert!(matches!(
+            done.last_apply_outcome(),
+            Some(ApplyOutcome::Applied(_))
+        ));
+    }
+
+    // P2-2: NodeBodyConnectModifier::Alt/AltShift reject control/meta; Secondary uses only_secondary.
+    let ctrl_alt = ModifiersState::ALT.with_control(true);
+    let meta_alt_shift = ModifiersState::ALT.with_shift(true).with_meta(true);
+    assert!(!NodeBodyConnectModifier::Alt.matches(ctrl_alt));
+    assert!(!NodeBodyConnectModifier::AltShift.matches(meta_alt_shift));
+    assert!(
+        !NodeBodyConnectModifier::Secondary
+            .matches(ModifiersState::SECONDARY.with_control(true).with_meta(true))
+    );
+}
