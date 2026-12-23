@@ -5,7 +5,7 @@ use crate::{
 };
 use std::sync::Arc;
 
-use super::{CanvasEngine, HeldPointer};
+use super::{CanvasEngine, FinishFrameStatus, HeldPointer, PublishHitsOutcome};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OverlayRegistration {
@@ -21,12 +21,31 @@ impl CanvasEngine {
         source: &S,
         viewport_size: ViewSize,
     ) -> MountPlan {
+        let mut out = MountPlan::default();
+        self.begin_frame_into(source, viewport_size, &mut out);
+        out
+    }
+    /// Refill a mount buffer. Only the newest token issued by this pane is valid.
+    pub fn begin_frame_into<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        viewport_size: ViewSize,
+        mount: &mut MountPlan,
+    ) {
+        mount.clear_geometry();
         self.sync(source);
         self.set_viewport_size(viewport_size);
         self.frame_rev = self.frame_rev.wrapping_add(1);
         self.last_frame_rev = None;
         self.refresh_emphasis(source);
-        let mut mount = self.mount(source, viewport_size);
+        let options = self.layout_options(viewport_size);
+        self.populate_presentation_into(source, &mut mount.presentation);
+        self.view
+            .mount_plan(source, &source.policy(), options, self.frame_rev, mount);
+        mount.presentation_rev = self.presentation_rev;
+        mount.pointer_sample = self.last_sample.map(|(sample, _)| sample);
+        mount.redraw = self.dirty_redraw;
+        self.last_lod = Some(mount.lod);
         // Phase A needs the same handle owner as Phase B, even when only the
         // nearest side changed. No layout vectors are needed for this query.
         if mount.presentation.hovered_node.is_some() || self.view.selection.nodes.len() == 1 {
@@ -44,7 +63,8 @@ impl CanvasEngine {
                 &layout,
                 &mount.presentation,
             );
-            self.optical.set_handles(handles.first().map(|h| h.node));
+            mount.handles = handles;
+            self.optical.set_handles(handles[0].map(|h| h.node));
         } else if mount.presentation.connection_preview.is_none() {
             self.optical.set_handles(None);
         }
@@ -55,79 +75,131 @@ impl CanvasEngine {
         {
             self.optical.paint_node(node);
         }
-        self.pending_frame.0 = Some(mount.token.clone());
-        mount
+        mount.token = self.pending_frame.begin();
     }
-
-    fn mount<S: GraphSource + ?Sized>(&mut self, source: &S, viewport_size: ViewSize) -> MountPlan {
-        let options = self.layout_options(viewport_size);
-        let presentation = self.presentation(source);
-        let mut plan = self.view.mount_plan(
-            source,
-            &source.policy(),
-            options,
-            self.frame_rev,
-            presentation,
-        );
-        plan.presentation_rev = self.presentation_rev;
-        plan.pointer_sample = self.last_sample.map(|(sample, _)| sample);
-        self.last_lod = Some(plan.lod);
-        plan
-    }
-
     /// Completes the scene after the host has measured the mount plan. Measurements from a
     /// superseded mount are discarded, and the returned plan reflects the current view.
     pub fn finish_frame<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
-        mount: MountPlan,
+        mut mount: MountPlan,
         measurements: impl IntoIterator<Item = NodeMeasurement>,
     ) -> FramePlan {
-        // A late completion must not sync an older source into the published scene.
-        if !self
-            .pending_frame
-            .0
-            .as_ref()
-            .is_some_and(|token| Arc::ptr_eq(token, &mount.token))
-            || mount.document != source.document_key()
+        let mut out = FramePlan::default();
+        let status = self.finish_core(source, &mut mount, measurements, &mut out);
+        if status != FinishFrameStatus::Accepted {
+            // Rebuild independently, even when a late completion names an older document.
+            let mut detached = self.spatial_projection(source);
+            if self.document == Some(source.document_key()) {
+                detached.set_selection(source, self.view.selection.clone());
+                detached.set_view_container_rect_overrides(
+                    self.view
+                        .view_container_rect_overrides()
+                        .iter()
+                        .map(|(&id, &rect)| (id, rect)),
+                );
+            }
+            detached.set_viewport(self.viewport());
+            detached.frame_rev = self.frame_rev.wrapping_sub(1);
+            detached.set_viewport_size(self.viewport_size);
+            detached.begin_frame_into(source, self.viewport_size, &mut mount);
+            detached.finish_frame_into(source, &mut mount, &[], &mut out);
+            out.frame_rev = self.frame_rev;
+            out.mount_accepted = false;
+            detached.exiting = Default::default();
+            out.edge_plan.detach(detached.view());
+        }
+        out
+    }
+    /// Consume a current mount and refill the frame. On rejection the output is
+    /// marked unaccepted and its previous buffers remain available for reuse.
+    pub fn finish_frame_into<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        mount: &mut MountPlan,
+        measurements: &[crate::NodeMeasurementRef<'_>],
+        out: &mut FramePlan,
+    ) -> FinishFrameStatus {
+        self.finish_core(source, mount, measurements.iter().copied(), out)
+    }
+    fn finish_core<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        mount: &mut MountPlan,
+        measurements: impl IntoIterator<Item = impl crate::scene::Measurement>,
+        frame: &mut FramePlan,
+    ) -> FinishFrameStatus {
+        frame.mount_accepted = false;
+        if self.pending_frame.0 != Some(mount.token) {
+            return FinishFrameStatus::Superseded;
+        }
+        if mount.document != source.document_key()
             || self.document != Some(mount.document)
             || mount.revisions() != source.revisions()
         {
-            let mut detached = self.clone();
-            detached.sync(source);
-            let mount = detached.mount(source, detached.viewport_size);
-            return detached.assemble_frame(source, mount);
+            return FinishFrameStatus::StaleSource;
         }
         self.sync(source);
-        let current = self.pending_frame.0.is_some();
-        let mut geometry_measured = false;
-        let mut measurement_delta = crate::MeasurementDelta::default();
-        let mount = if current {
-            self.pending_frame.0 = None;
-            (geometry_measured, measurement_delta) =
-                self.view.flush_measurements(source, &mount, measurements);
-            if geometry_measured {
-                self.text_surface = None;
-                self.refresh_drop_preview(source);
+        if self.pending_frame.0 != Some(mount.token)
+            || mount.document != source.document_key()
+            || mount.revisions() != source.revisions()
+        {
+            return FinishFrameStatus::InvalidatedDuringSync;
+        }
+        self.pending_frame.0 = None;
+        if let Some(old) = self.hit_plan.take() {
+            if !Arc::ptr_eq(&old.geometry, &frame.hit_plan.geometry)
+                && self.buffers.geometry.len() < 2
+            {
+                self.buffers.geometry.push(old.geometry)
             }
-            mount
+            if !Arc::ptr_eq(&old.hits, &frame.hit_plan.hits) {
+                self.recycle_hits(old.hits)
+            }
+        }
+        let geometry = &mut frame.hit_plan.geometry;
+        self.buffers.geometry.retain(|g| !Arc::ptr_eq(g, geometry));
+        if Arc::get_mut(geometry).is_none() {
+            self.buffers.retained_snapshot_fallbacks += 1;
+            let pool = &mut self.buffers.geometry;
+            let next = if let Some(i) = pool.iter_mut().position(|g| Arc::get_mut(g).is_some()) {
+                pool.swap_remove(i)
+            } else {
+                self.buffers.geometry_pool_misses += 1;
+                Arc::default()
+            };
+            let old = std::mem::replace(geometry, next);
+            if pool.len() < 2 {
+                pool.push(old)
+            }
         } else {
-            self.mount(source, self.viewport_size)
-        };
-        if geometry_measured || !measurement_delta.is_empty() {
-            self.presentation_rev = self.presentation_rev.wrapping_add(1);
+            self.buffers.geometry_reuse_hits += 1
         }
-        let mut frame = self.assemble_frame(source, mount);
-        frame.measurement_delta = measurement_delta;
-        frame.geometry_measured = geometry_measured;
-        if !current {
-            return frame;
+        let old = std::mem::replace(&mut frame.hit_plan.hits, self.buffers.empty.clone());
+        self.recycle_hits(old);
+        let saved = std::mem::replace(&mut self.saved_hits, self.buffers.empty.clone());
+        self.recycle_hits(saved);
+        frame.measurement_delta.nodes.clear();
+        frame.measurement_delta.ports.clear();
+        frame.geometry_measured =
+            self.view
+                .flush_measurements(source, mount, measurements, &mut frame.measurement_delta);
+        if frame.geometry_measured {
+            self.text_surface = None;
+            self.refresh_drop_preview(source)
         }
-        self.paint_visuals(&mut frame);
+        if frame.geometry_measured || !frame.measurement_delta.is_empty() {
+            self.presentation_rev = self.presentation_rev.wrapping_add(1)
+        }
+        self.exiting.rotate(&mut frame.edge_plan);
+        let before = frame.edge_plan.arena_capacity();
+        self.assemble_frame(source, mount, frame);
+        self.buffers.arena_growths += u64::from(frame.edge_plan.arena_capacity() > before);
+        self.paint_visuals(frame);
         self.overlays.clear();
         self.last_frame_rev = Some(frame.frame_rev);
         self.hit_stamp = Some(self.frame_hit_stamp());
-        self.saved_hits = Arc::default();
+
         self.view.clear_drop_labels();
         self.awaiting_drop_label_publish = self.awaiting_drop_label(source);
         if self.awaiting_drop_label_publish {
@@ -148,34 +220,41 @@ impl CanvasEngine {
             self.last_stats = Some(frame.stats);
             self.hit_plan = Some(frame.hit_plan.clone());
         }
-        frame
+        frame.mount_accepted = true;
+        self.presented_redraw = mount.redraw;
+        FinishFrameStatus::Accepted
     }
-
     fn assemble_frame<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
-        mut mount: MountPlan,
-    ) -> FramePlan {
+        mount: &mut MountPlan,
+        frame: &mut FramePlan,
+    ) {
         let reuse = mount.presentation_rev == self.presentation_rev
             && mount.scene_rev() == self.view.scene_rev()
             && mount.presentation.hovered_part == self.hovered_part()
             && mount.pointer_sample == self.last_sample.map(|(sample, _)| sample)
             && (mount.revisions.is_some() || (self.controller.is_idle() && self.pointer.is_none()));
         if !reuse {
-            mount.presentation = self.presentation(source);
+            self.populate_presentation_into(source, &mut mount.presentation);
         }
         let profile = *self.profile();
         let minimap = self.minimap_projection(source, &mount.presentation, None);
-        let mut frame =
-            self.view
-                .complete_frame(source, &source.policy(), &profile, mount, reuse, minimap);
+        self.view.complete_frame(
+            source,
+            &source.policy(),
+            &profile,
+            mount,
+            frame,
+            reuse,
+            minimap,
+        );
         frame.keyboard_focus_visible = self.keyboard_focus_visible;
         frame.hit_plan.frame_rev = frame.frame_rev;
         frame
             .hit_plan
-            .set_brackets(&mut self.view, &frame.edge_plan.summary_brackets);
+            .set_brackets(&mut self.view, &frame.edge_plan);
         frame.hit_plan.occluders.clone_from(&self.occluders);
-        frame
     }
 
     pub(super) fn awaiting_drop_label<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
@@ -238,19 +317,21 @@ impl CanvasEngine {
     }
 
     /// Replaces persistent host HUD bounds, which survive frame and document changes.
-    pub fn set_occluders(&mut self, rects: Vec<ViewRect>) {
-        if self.occluders == rects {
-            return;
+    pub fn set_occluders(&mut self, rects: &[ViewRect]) -> bool {
+        if self.occluders.as_ref() == rects {
+            return false;
         }
         self.occluder_rev = self.occluder_rev.wrapping_add(1);
-        self.occluders = rects;
+        self.occluders = rects.into();
         if let Some(plan) = &mut self.hit_plan {
-            plan.occluders.clone_from(&self.occluders);
+            plan.occluders.clone_from(&self.occluders)
         }
         self.refresh_occlusion();
+        true
     }
 
     pub(super) fn refresh_occlusion(&mut self) {
+        self.mark_redraw();
         self.presentation_rev = self.presentation_rev.wrapping_add(1);
         if self.last_sample.is_some_and(|(sample, panel)| {
             self.pointer_occluded(sample.view_pos, sample.viewport_size, panel)
@@ -367,6 +448,7 @@ impl CanvasEngine {
 
     fn frame_hit_stamp(&self) -> super::FrameHitStamp {
         super::FrameHitStamp {
+            pane: self.pane_id(),
             document: self.document,
             revisions: self.synced_revisions,
             scene: self.view.scene_rev(),
@@ -392,6 +474,41 @@ impl CanvasEngine {
 
     /// Atomically replace the native hit regions of the most recent completed frame.
     pub fn publish_frame_hits(&mut self, frame: &mut FramePlan, mut hits: FrameHits) -> bool {
+        self.publish_frame_hits_reusing(frame, &mut hits) == PublishHitsOutcome::Published
+    }
+    fn recycle_hits(&mut self, hits: Arc<FrameHits>) {
+        if !Arc::ptr_eq(&hits, &self.buffers.empty)
+            && !self.buffers.native.iter().any(|h| Arc::ptr_eq(h, &hits))
+        {
+            let pool = &mut self.buffers.native;
+            if pool.len() < 2 {
+                pool.push(hits)
+            } else if let Some(pinned) = pool.iter_mut().find(|h| Arc::strong_count(h) > 1) {
+                *pinned = hits;
+            }
+        }
+    }
+    pub fn take_frame_hits_scratch(&mut self) -> FrameHits {
+        let mut scratch = FrameHits::default();
+        if let Some(h) = self.buffers.native.iter_mut().find_map(Arc::get_mut) {
+            std::mem::swap(h, &mut scratch)
+        }
+        scratch.clear();
+        scratch
+    }
+    /// Publish native regions and return an empty reusable buffer through `hits`.
+    /// Rejection never consumes the caller’s buffers.
+    pub fn publish_frame_hits_reusing(
+        &mut self,
+        frame: &mut FramePlan,
+        hits: &mut FrameHits,
+    ) -> PublishHitsOutcome {
+        if !frame.mount_accepted || self.last_frame_rev != Some(frame.frame_rev) {
+            return PublishHitsOutcome::RejectedSuperseded;
+        }
+        if self.publication_plan(frame).is_none() {
+            return PublishHitsOutcome::RejectedStaleFrame;
+        }
         hits.validate_owners(frame);
         let lost_press = match self.pointer {
             Some(HeldPointer::Adornment { node, slot, .. }) => !hits.has_adornment(node, slot),
@@ -407,17 +524,28 @@ impl CanvasEngine {
                 .is_some_and(|part| !hits.retains_part(part, sample.view_pos))
         });
         if lost_press {
-            if self.publication_plan(frame).is_none() {
-                return false;
-            }
-            // Cancelling a preview can invalidate the frame. Recheck before publishing.
             self.cancel_gesture();
+            self.mark_redraw();
         }
-        let Some(plan) = self.publication_plan(frame) else {
-            return false;
+        if self.publication_plan(frame).is_none() {
+            return PublishHitsOutcome::RejectedSuperseded;
+        }
+        let pool = &mut self.buffers.native;
+        let mut next = if let Some(i) = pool.iter_mut().position(|v| Arc::get_mut(v).is_some()) {
+            pool.swap_remove(i)
+        } else {
+            self.buffers.native_hits_pool_misses += 1;
+            Arc::default()
         };
-        plan.hits = Arc::new(hits);
-        frame.hit_plan = plan.clone();
+        let Some(slot) = Arc::get_mut(&mut next) else {
+            return PublishHitsOutcome::BuffersBusy;
+        };
+        std::mem::swap(slot, hits);
+        hits.clear();
+        let plan = self.hit_plan.as_mut().expect("checked publication");
+        let old = std::mem::replace(&mut plan.hits, next);
+        frame.hit_plan.clone_from(plan);
+        self.recycle_hits(old);
         self.view.set_drop_labels(
             &frame.hit_plan.hits,
             self.synced_revisions,
@@ -425,6 +553,7 @@ impl CanvasEngine {
         );
         self.awaiting_drop_label_publish = false;
         if lost_hover {
+            self.mark_redraw();
             self.controller.on_pointer_leave();
             self.refresh_optical();
             frame.presentation.hovered_part = None;
@@ -435,9 +564,8 @@ impl CanvasEngine {
             frame.hovered_node_rect = None;
             frame.hovered_edge_midpoint = None;
         }
-        true
+        PublishHitsOutcome::Published
     }
-
     pub fn register_edge_label_bounds(&mut self, edge: EdgeId, bounds: ViewRect) {
         self.register_edge_label_bounds_at(edge, 0, bounds);
     }
@@ -522,15 +650,16 @@ impl CanvasEngine {
             if let Some(nodes) = plan.live_node_overrides(source.document_key()) {
                 let area = ViewRect::new(ViewPoint::default(), self.viewport_size)
                     .to_canvas_rect(self.viewport());
-                let brackets = self.view.summary_brackets(nodes, area);
+                let mut brackets = crate::EdgePaintPlan::default();
+                self.view.summary_brackets(nodes, area, &mut brackets);
                 plan.set_brackets(&mut self.view, &brackets);
             }
             plan.occluders.clone_from(&self.occluders);
             if self.hit_stamp == Some(self.frame_hit_stamp()) {
-                plan.hits = std::mem::take(&mut self.saved_hits);
+                plan.hits = std::mem::replace(&mut self.saved_hits, self.buffers.empty.clone());
                 plan.revalidate_adornments(&self.view);
             } else {
-                self.saved_hits = Arc::default();
+                self.saved_hits = self.buffers.empty.clone();
                 self.hit_stamp = None;
             }
             for overlay in &self.overlays {

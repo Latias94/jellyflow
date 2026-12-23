@@ -37,8 +37,9 @@ pub use animation::{
 };
 pub use edit_session::{EditPhase, EditReconcile, EditSession};
 pub use engine::{
-    CanvasDiagnostics, CanvasEngine, DebugOverlayLayers, DebugOverlayOptions, NeedsTickBreakdown,
-    ViewStateMismatch,
+    CanvasDiagnostics, CanvasEngine, CanvasWake, DebugOverlayLayers, DebugOverlayOptions,
+    FinishFrameStatus, NeedsTickBreakdown, PaneId, PublishHitsOutcome, ViewStateMismatch,
+    ViewportTimerAction,
 };
 pub use export::{
     SvgEdgeStyle, SvgExportCallbacks, SvgExportOptions, SvgExportScope, SvgNodeOverride,
@@ -92,8 +93,9 @@ pub use policy::{
 pub use profile::{
     CameraSettings, CanvasProfile, CollapsedContainerSizing, ConnectTriggerMode, ConnectionPolicy,
     EdgeLodPolicy, EmptyWireDropPolicy, GestureSettings, InteractionSettings,
-    NodeConnectAnchorMode, NodeConnectHandleRolePolicy, NodeConnectHandleVisibility,
-    PastePlacement, SceneSettings, SideMask, TextDragPolicy,
+    LayoutCoordinatePolicy, NodeConnectAnchorMode, NodeConnectHandleRolePolicy,
+    NodeConnectHandleVisibility, OffscreenIndicatorClickPolicy, PastePlacement, SceneSettings,
+    SideMask, TextDragPolicy,
 };
 pub use routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,
@@ -110,12 +112,14 @@ pub use routing::{
 pub use rustc_hash::{FxHashMap, FxHashSet};
 pub use scene::{
     AdornmentPlacement, BendHandleItem, CanvasHitTarget, CanvasPart, EdgeLabelItem, EdgePaintItem,
-    EdgePaintPlan, EdgePathRef, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem,
+    EdgePaintPlan, EdgePathRef, EdgePathView, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem,
     ForkTrunkPaintItem, FrameHits, FramePlan, FrameStats, HitDetail, HitPlan, HitTarget,
     HostPartId, MeasurementDelta, MiniMapNodeRect, MiniMapOptions, MiniMapProjection, MiniMapScene,
     MountPlan, NodeConnectHandleItem, NodeLayer, NodeLayoutItem, NodeLod, NodeMeasurement,
-    OverlayId, PortMeasurement, ReconnectKnobItem, RenderLayoutOptions, RenderLayoutPlan,
-    ResizeHandleItem, SummaryBracketPaintItem, ZoomMeasurementPolicy, build_minimap_scene,
+    NodeMeasurementRef, OverlayId, PortMeasurement, PortMeasurementRef, ReconnectKnobItem,
+    RenderLayoutOptions, RenderLayoutPlan, ResizeHandleItem, SummaryBracketPaintItem,
+    ZoomMeasurementPolicy, build_minimap_scene, build_minimap_scene_into,
+    place_offscreen_indicators,
 };
 pub use scene::{
     CanvasPaintLayer, EdgeLabelCandidate, MiniMapPlacement, clip_hit_rect, resolve_edge_label_rect,
@@ -128,13 +132,14 @@ pub use store::{
     GraphClipboard, GraphCommandTarget, GraphDelta, GraphFragment, GraphIndexCapabilities,
     GraphRevisions, GraphSource, GraphStore, GraphTransaction, GroupContainerPlan, MatchSizeAxis,
     MatchSizeTarget, MergeSelfLoopPolicy, MergeTopologyOptions, MergeTopologyReport, NodeFacts,
-    PasteOutcome, PasteReceipt, PortFacts, ReadOnly, RevisionDelta, SpliceExpectation, StoreError,
-    TransactionSource, UndoOutcome, UngroupContainerPlan, bring_nodes_to_front_changes,
-    build_splice_changes, commit_splice_drop, container_padding_all, container_padding_ltrb,
+    PasteOutcome, PasteReceipt, PortFacts, ReadOnly, ResolvedSpliceAnchors, RevisionDelta,
+    SpliceAnchorPolicy, SpliceExpectation, StoreError, TransactionSource, UndoOutcome,
+    UngroupContainerPlan, bring_nodes_to_front_changes, build_splice_changes,
+    commit_resolved_splice_drop, commit_splice_drop, container_padding_all, container_padding_ltrb,
     container_padding_trbl, plan_align_nodes, plan_distribute_nodes, plan_group_into_container,
     plan_match_size, plan_ungroup_container, plan_ungroup_container_details,
-    resolve_edge_route_update, resolve_splice_ports, send_nodes_to_back_changes,
-    verify_splice_commit,
+    resolve_edge_route_update, resolve_splice_anchors, resolve_splice_ports,
+    send_nodes_to_back_changes, verify_splice_commit,
 };
 pub use stroke::ribbon::RibbonScratch;
 pub use stroke::{

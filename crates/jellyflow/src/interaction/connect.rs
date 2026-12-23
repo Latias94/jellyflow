@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use rustc_hash::FxHashSet;
 
 use crate::ids::{EdgeId, NodeId, PortId};
@@ -118,7 +116,7 @@ impl CanvasController {
             self.last_sample = None;
             if from.node == node && from.anchor == anchor {
                 return CanvasEffects {
-                    cursor: self.cursor_hint(),
+                    cursor: Some(self.cursor_hint()),
                     redraw: true,
                     ..CanvasEffects::default()
                 };
@@ -133,6 +131,7 @@ impl CanvasController {
                 active_kind,
                 reconnecting,
                 self.cursor_hint(),
+                &mut self.output.batch,
             );
         }
 
@@ -155,7 +154,7 @@ impl CanvasController {
         };
         self.track_pointer(sample, view);
         CanvasEffects {
-            cursor: self.cursor_hint(),
+            cursor: Some(self.cursor_hint()),
             redraw: true,
             ..CanvasEffects::default()
         }
@@ -218,7 +217,7 @@ impl CanvasController {
         };
         self.track_pointer(sample, view);
         CanvasEffects {
-            cursor: self.cursor_hint(),
+            cursor: Some(self.cursor_hint()),
             redraw: true,
             ..CanvasEffects::default()
         }
@@ -264,7 +263,7 @@ impl CanvasController {
             self.last_sample = None;
             if from.anchor == EdgeAnchor::Port(port_id) {
                 return CanvasEffects {
-                    cursor: self.cursor_hint(),
+                    cursor: Some(self.cursor_hint()),
                     redraw: true,
                     ..CanvasEffects::default()
                 };
@@ -279,6 +278,7 @@ impl CanvasController {
                 kind,
                 reconnecting,
                 self.cursor_hint(),
+                &mut self.output.batch,
             );
         }
 
@@ -360,7 +360,7 @@ impl CanvasController {
         self.track_pointer(sample, view);
 
         CanvasEffects {
-            cursor: self.cursor_hint(),
+            cursor: Some(self.cursor_hint()),
             redraw: true,
             ..CanvasEffects::default()
         }
@@ -510,6 +510,7 @@ pub(super) fn finish_connection<S: GraphSource + ?Sized>(
     kind: EdgeKind,
     reconnecting: Option<(EdgeId, EdgeEndpoint)>,
     cursor: CursorHint,
+    batch: &mut ChangeBatch,
 ) -> CanvasEffects {
     match evaluate_connection_for_gesture(
         source,
@@ -557,9 +558,9 @@ pub(super) fn finish_connection<S: GraphSource + ?Sized>(
                     Some(crate::BranchSide::Auto),
                 ));
             }
+            *batch = ChangeBatch::new(changes);
             CanvasEffects {
-                batch: ChangeBatch::new(changes),
-                cursor,
+                cursor: Some(cursor),
                 redraw: true,
                 ..CanvasEffects::default()
             }
@@ -571,9 +572,9 @@ pub(super) fn finish_connection<S: GraphSource + ?Sized>(
                 CommitError::ConnectionRejected(reason)
             };
             CanvasEffects {
-                cursor,
+                cursor: Some(cursor),
                 redraw: true,
-                apply_outcome: Some(ApplyOutcome::Rejected(error.clone())),
+                apply_outcomes: vec![ApplyOutcome::Rejected(error.clone())],
                 events: vec![CanvasEvent::MutationRejected(error)],
                 ..CanvasEffects::default()
             }
@@ -669,21 +670,13 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
 
     // 2. Try typed ports near pointer first.
     let from_port = from.anchor.port_id();
-    let candidates = if let Some(overrides) = live {
-        view.live_ports_near(source, pointer, acquire, overrides, |p| {
-            Some(p.id) != from_port && shows_ports(p.node)
-        })
-    } else {
-        view.ports_near(source, pointer, acquire, |p| {
-            Some(p.id) != from_port && shows_ports(p.node)
-        })
-    };
-    let mut first_rejected = None;
-    for (pid, _) in candidates {
-        let Some(port) = source.port(pid) else {
-            continue;
-        };
-        let ep = ConnectionEndpoint::port(port.node, pid);
+    let mut nearest = None;
+    let mut allowed = None;
+    view.nearest_port_by_distance(source, pointer, acquire, live, |p, distance| {
+        if Some(p.id) == from_port || !shows_ports(p.node) {
+            return false;
+        }
+        let ep = ConnectionEndpoint::port(p.node, p.id);
         let decision = evaluate_connection_for_gesture(
             source,
             view,
@@ -696,13 +689,22 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
             validator,
         );
         if decision.is_allowed() {
-            return Some((ep, decision));
+            allowed = Some((ep, decision));
+            true
+        } else {
+            if nearest
+                .as_ref()
+                .is_none_or(|(d, id, _)| distance.total_cmp(d).then(p.id.cmp(id)).is_lt())
+            {
+                nearest = Some((distance, p.id, (ep, decision)))
+            }
+            false
         }
-        if first_rejected.is_none() {
-            first_rejected = Some((ep, decision));
-        }
+    });
+    if allowed.is_some() {
+        return allowed;
     }
-
+    let mut first_rejected = nearest.map(|(_, _, pair)| pair);
     // 3. If connecting node-anchored (no source port), also allow snapping directly onto any
     //    visible target node card under pointer!
     let node_hit = || {
@@ -711,7 +713,7 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
                 pointer,
                 profile.scene.min_node_hit_size_px,
                 overrides,
-                &BTreeSet::new(),
+                &Default::default(),
                 &view.frame_hulls(overrides),
                 None,
             )

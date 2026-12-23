@@ -285,8 +285,11 @@ fn paint_plan_uses_post_measurement_cached_paths_and_hides_reconnects() {
     let item = &plan.resting_edges[0];
     assert_eq!(item.path, EdgePathRef::Cached(edge));
     assert_eq!(item.target_marker_backoff_px, 13.5);
-    let path = item.path.path(&view).unwrap();
-    assert!(std::ptr::eq(path, &view.edge_route(edge).unwrap().path));
+    let path = plan.path(item, &view).unwrap();
+    assert!(std::ptr::eq(
+        path.commands,
+        view.edge_route(edge).unwrap().path.commands.as_slice()
+    ));
     assert_ne!(path.label.point, old_label);
     assert!(plan.elevated_edges.is_empty());
 
@@ -306,7 +309,7 @@ fn paint_plan_uses_post_measurement_cached_paths_and_hides_reconnects() {
     select_edge(&mut engine, &store, edge);
     let plan = frame(&mut engine, &store);
     let knob = plan
-        .reconnect_knobs
+        .reconnect_knobs()
         .iter()
         .find(|item| item.endpoint == EdgeEndpoint::Source)
         .unwrap()

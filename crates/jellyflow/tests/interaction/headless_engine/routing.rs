@@ -158,12 +158,15 @@ fn edge_bend_preview_tracks_same_side_geometry_with_a_displaced_label() {
     let mut engine = CanvasEngine::default();
     select_edge(&mut engine, &store, edge);
     let plan = frame(&mut engine, &store);
-    assert_eq!(plan.bend_handles[0].screen_pos, ViewPoint::new(600.0, 70.0));
+    assert_eq!(
+        plan.bend_handles()[0].screen_pos,
+        ViewPoint::new(600.0, 70.0)
+    );
     let pressed = (602.0, 72.0);
     pointer(&mut engine, &mut store, CanvasInput::PointerDown, pressed);
     assert!(engine.presentation(&store).bending_edge.is_none());
     let click = pointer(&mut engine, &mut store, CanvasInput::PointerUp, pressed);
-    assert!(click.apply_outcome.is_none());
+    assert!(click.last_apply_outcome().cloned().is_none());
 
     // Dragging the bend handle must also keep `handle_pos` pinned to the resolved
     // same-side midpoint instead of jumping to the raw cursor Y coordinate.
@@ -176,7 +179,7 @@ fn edge_bend_preview_tracks_same_side_geometry_with_a_displaced_label() {
     assert_eq!(moved.route.center(), expected);
     let committed = pointer(&mut engine, &mut store, CanvasInput::PointerUp, end);
     assert!(matches!(
-        committed.apply_outcome,
+        committed.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Applied(_))
     ));
     assert_eq!(store.graph().edges[&edge].route.center(), expected);
@@ -213,7 +216,7 @@ fn edge_bend_handle_drag_grid_snap_single_undo_and_fit_nodes() {
     profile.gestures.grid_snap = Some(CanvasSize::new(20.0, 20.0));
     let mut engine = CanvasEngine::new(profile);
     select_edge(&mut engine, &store, edge_id);
-    let handle = frame(&mut engine, &store).bend_handles[0].screen_pos;
+    let handle = frame(&mut engine, &store).bend_handles()[0].screen_pos;
     pointer(
         &mut engine,
         &mut store,
@@ -247,7 +250,10 @@ fn edge_bend_handle_drag_grid_snap_single_undo_and_fit_nodes() {
         CanvasInput::PointerUp,
         (337.0, 143.0),
     );
-    assert!(matches!(up.apply_outcome, Some(ApplyOutcome::Applied(_))));
+    assert!(matches!(
+        up.last_apply_outcome().cloned(),
+        Some(ApplyOutcome::Applied(_))
+    ));
     assert_eq!(
         store.graph().edges[&edge_id].route.center(),
         Some(CanvasPoint::new(340.0, 140.0))
@@ -331,7 +337,12 @@ fn wave7_bent_edge_drag_nudge_paste_orthogonal_same_side_and_zoom_flatten() {
     let facts = jellyflow::GraphSource::edge(&store, edge_id).unwrap();
     let live = engine
         .view()
-        .resolve_edge_if_moved(&store, &facts, &pres.dragging_nodes, pres.drag_delta)
+        .resolve_edge_if_moved(
+            &store,
+            &facts,
+            &pres.dragging_nodes.iter().copied().collect(),
+            pres.drag_delta,
+        )
         .expect("live shifted route");
     assert!((live.path.label.point.x - (bent_center.x + 50.0)).abs() < 1.0);
 
@@ -342,7 +353,7 @@ fn wave7_bent_edge_drag_nudge_paste_orthogonal_same_side_and_zoom_flatten() {
         (60.0, 40.0),
     );
     assert!(matches!(
-        released.apply_outcome,
+        released.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Applied(_))
     ));
     assert_eq!(store.graph().nodes[&n1].pos, CanvasPoint::new(90.0, 110.0));
@@ -353,7 +364,7 @@ fn wave7_bent_edge_drag_nudge_paste_orthogonal_same_side_and_zoom_flatten() {
 
     let nudged = key(&mut engine, &mut store, LogicalKey::ArrowRight);
     assert!(matches!(
-        nudged.apply_outcome,
+        nudged.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Applied(_))
     ));
     assert_eq!(store.graph().nodes[&n1].pos, CanvasPoint::new(100.0, 110.0));

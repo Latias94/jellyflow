@@ -69,7 +69,7 @@ fn active_proxy_recovers_without_a_valid_resting_path() {
     assert!(engine.animate_layout_from_rect_snapshot(&before, &graph));
     let paint = frame(&mut engine, &graph, VIEWPORT).edge_plan;
     assert!(matches!(paint.resting_edges.as_slice(), [item]
-        if item.authored_edge() == Some(edge) && item.proxied && matches!(&item.path, EdgePathRef::Dynamic(path) if path.is_finite())));
+        if item.authored_edge() == Some(edge) && item.proxied && matches!(&item.path, EdgePathRef::Dynamic(_) if paint.path(item,engine.view()).unwrap().to_owned().is_finite())));
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn canvas_label_drag_commits_only_when_both_endpoints_move() {
             .resolve_edge_if_moved(
                 &store,
                 &store.edge(edge).unwrap(),
-                &live.dragging_nodes,
+                &live.dragging_nodes.iter().copied().collect(),
                 live.drag_delta,
             )
             .unwrap();
@@ -116,7 +116,8 @@ fn canvas_label_drag_commits_only_when_both_endpoints_move() {
         assert_eq!(preview.path.label.point, expected);
         let receipt = applied(
             release(&mut engine, &mut store, destination)
-                .apply_outcome
+                .last_apply_outcome()
+                .cloned()
                 .unwrap(),
         );
         assert_eq!(receipt.delta.dirty_edges.contains(&edge), both);
@@ -173,7 +174,8 @@ fn live_proxy_bends_move_only_when_both_document_endpoints_move() {
             .find(|item| item.authored_edge() == Some(edge))
             .unwrap();
         assert!(item.proxied);
-        let EdgePathRef::Dynamic(preview) = &item.path else {
+        let preview = plan.edge_plan.path(item, engine.view()).unwrap().to_owned();
+        let EdgePathRef::Dynamic(_) = &item.path else {
             panic!("Proxy anchors must move with their displayed nodes");
         };
         assert_eq!(
@@ -182,12 +184,13 @@ fn live_proxy_bends_move_only_when_both_document_endpoints_move() {
         );
         let receipt = applied(
             release(&mut engine, &mut store, destination)
-                .apply_outcome
+                .last_apply_outcome()
+                .cloned()
                 .unwrap(),
         );
         assert_eq!(receipt.delta.dirty_edges.contains(&edge), carry_descendant);
         frame(&mut engine, &store, VIEWPORT);
-        assert_eq!(preview, &engine.view().edge_route(edge).unwrap().path);
+        assert_eq!(preview, engine.view().edge_route(edge).unwrap().path);
         let actual_bend = if carry_descendant {
             bend + presentation.drag_delta
         } else {
@@ -224,7 +227,8 @@ fn canvas_label_follows_hidden_document_endpoints_without_moving_proxy_nodes() {
     let plan = view.build_edge_paint_plan(&graph, VIEWPORT, &presentation);
     let item = &plan.resting_edges[0];
     assert!(item.proxied);
-    let EdgePathRef::Dynamic(path) = &item.path else {
+    let path = plan.path(item, &view).unwrap().to_owned();
+    let EdgePathRef::Dynamic(_) = &item.path else {
         panic!("Expected a translated canvas label");
     };
     assert_eq!(path.label.point, center + presentation.drag_delta);
@@ -263,7 +267,8 @@ fn phase_b_includes_a_live_bend_when_only_the_hidden_document_endpoints_move() {
     let item = &plan.resting_edges[0];
     assert_eq!(item.authored_edge(), Some(edge));
     assert!(item.proxied);
-    let EdgePathRef::Dynamic(path) = &item.path else {
+    let path = plan.path(item, &view).unwrap().to_owned();
+    let EdgePathRef::Dynamic(_) = &item.path else {
         panic!("The moving document endpoints must update the bend");
     };
     assert_eq!(
@@ -296,7 +301,7 @@ fn assert_painted_proxies(
             .unwrap();
         assert!(item.proxied);
         assert_eq!(matches!(item.path, EdgePathRef::Dynamic(_)), dynamic);
-        let path = item.path.path(view).unwrap();
+        let path = frame.edge_plan.path(item, view).unwrap().to_owned();
         assert_eq!(path.sample(endpoint).unwrap().point, expected_anchor);
     }
 }
@@ -411,7 +416,8 @@ fn restored_folded_ancestor_keeps_proxy_edges_live_through_drag_resize_and_anima
 
     let receipt = applied(
         release(&mut engine, &mut target, destination)
-            .apply_outcome
+            .last_apply_outcome()
+            .cloned()
             .unwrap(),
     );
     assert_eq!(
@@ -488,7 +494,7 @@ fn restored_folded_ancestor_keeps_proxy_edges_live_through_drag_resize_and_anima
         ModifiersState::default(),
     );
     assert_eq!(cancel.capture, PointerCaptureEffect::Release);
-    assert!(cancel.apply_outcome.is_none());
+    assert!(cancel.last_apply_outcome().cloned().is_none());
     assert_eq!(
         engine.view().node_rect(&target, folded).unwrap().size.width,
         140.0

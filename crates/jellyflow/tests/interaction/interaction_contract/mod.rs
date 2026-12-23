@@ -91,7 +91,7 @@ fn geometry_conflict_rejects_a_drag_based_on_old_coordinates() {
     );
     assert_eq!(released.capture, PointerCaptureEffect::Release);
     assert_eq!(
-        released.apply_outcome,
+        released.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Rejected(CommitError::StaleRevision {
             expected_topology: Some(old.topology),
             actual_topology: new.topology,
@@ -127,7 +127,7 @@ fn geometry_conflict_rejects_a_cut_based_on_old_coordinates() {
         .unwrap();
     let release = dispatch(&mut engine, &mut store, CanvasInput::PointerUp(end));
     assert!(
-        matches!(release.apply_outcome, Some(ApplyOutcome::Rejected(CommitError::StaleRevision { expected_geometry: Some(rev), .. })) if rev == expected)
+        matches!(release.last_apply_outcome().cloned(), Some(ApplyOutcome::Rejected(CommitError::StaleRevision { expected_geometry: Some(rev), .. })) if rev == expected)
     );
     assert!(
         release
@@ -165,23 +165,23 @@ fn read_only_blocks_graph_gestures_and_history_but_keeps_selection_and_camera() 
     selection.edges.insert(edge);
     engine.set_selection(&store, selection);
     let editable = frame(&mut engine, &store);
-    let bend = editable.bend_handles[0].screen_pos;
+    let bend = editable.bend_handles()[0].screen_pos;
     let resize = editable
-        .resize_handles
+        .resize_handles()
         .iter()
         .find(|handle| handle.handle == ResizeHandle::BottomRight)
         .unwrap()
         .screen_pos;
-    let reconnect = editable.reconnect_knobs[0].screen_pos;
+    let reconnect = editable.reconnect_knobs()[0].screen_pos;
 
     store.set_policy(GraphPolicy::read_only());
     let snapshot = store.graph().clone();
     let revision = store.revisions();
     let frozen = frame(&mut engine, &store);
     assert!(
-        frozen.bend_handles.is_empty()
-            && frozen.resize_handles.is_empty()
-            && frozen.reconnect_knobs.is_empty()
+        frozen.bend_handles().is_empty()
+            && frozen.resize_handles().is_empty()
+            && frozen.reconnect_knobs().is_empty()
     );
     for (from, to) in [
         (CARD_POINT, ViewPoint::new(170.0, 240.0)),
@@ -206,7 +206,7 @@ fn read_only_blocks_graph_gestures_and_history_but_keeps_selection_and_camera() 
             CanvasInput::PointerUp(sample(to, 0.2)),
         );
         assert!(!matches!(
-            released.apply_outcome,
+            released.last_apply_outcome().cloned(),
             Some(ApplyOutcome::Applied(_))
         ));
         assert_eq!(store.graph(), &snapshot);
@@ -242,7 +242,9 @@ fn read_only_blocks_graph_gestures_and_history_but_keeps_selection_and_camera() 
         (LogicalKey::Char('y'), ctrl),
     ] {
         assert_eq!(
-            key(&mut engine, &mut store, logical, mods).apply_outcome,
+            key(&mut engine, &mut store, logical, mods)
+                .last_apply_outcome()
+                .cloned(),
             Some(ApplyOutcome::Rejected(CommitError::ReadOnly))
         );
     }
@@ -253,7 +255,7 @@ fn read_only_blocks_graph_gestures_and_history_but_keeps_selection_and_camera() 
         CanvasInput::PointerDown(sample(CARD_POINT, 2.0)),
     );
     assert_eq!(
-        denied.apply_outcome,
+        denied.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Rejected(CommitError::ReadOnly))
     );
     engine.set_tool_mode(ToolMode::Select);
@@ -314,7 +316,7 @@ fn reference_cycle_preview_and_commit_share_the_same_policy() {
         CanvasInput::PointerUp(sample(CARD_POINT, 0.2)),
     );
     assert_eq!(
-        released.apply_outcome,
+        released.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Rejected(CommitError::ConnectionRejected(
             ConnectionRejection::CycleDetected
         )))
@@ -371,7 +373,7 @@ fn modifiers_and_resized_viewport_survive_auto_pan_and_release() {
     moving.view_pos.x += 1.0;
     let released = dispatch(&mut engine, &mut store, CanvasInput::PointerUp(moving));
     assert!(matches!(
-        released.apply_outcome,
+        released.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Applied(_))
     ));
     let result = store.graph().nodes[&node].pos;
@@ -392,7 +394,7 @@ fn pointer_cancel_and_focus_loss_do_not_finish_a_reconnect() {
     let mut engine = CanvasEngine::new(profile);
     select_edge(&mut engine, &store, edge);
     for cancel in [CanvasInput::PointerCancel, CanvasInput::FocusLost] {
-        let knob = frame(&mut engine, &store).reconnect_knobs[0].screen_pos;
+        let knob = frame(&mut engine, &store).reconnect_knobs()[0].screen_pos;
         let outside = sample(ViewPoint::new(350.0, 300.0), 0.1);
         dispatch(
             &mut engine,
@@ -410,10 +412,10 @@ fn pointer_cancel_and_focus_loss_do_not_finish_a_reconnect() {
         );
         let canceled = dispatch(&mut engine, &mut store, cancel);
         assert_eq!(canceled.capture, PointerCaptureEffect::Release);
-        assert!(canceled.apply_outcome.is_none());
+        assert!(canceled.last_apply_outcome().cloned().is_none());
         let stale_up = dispatch(&mut engine, &mut store, CanvasInput::PointerUp(outside));
         assert_eq!(stale_up.capture, PointerCaptureEffect::NoChange);
-        assert!(stale_up.apply_outcome.is_none());
+        assert!(stale_up.last_apply_outcome().cloned().is_none());
         assert!(store.graph().edges.contains_key(&edge) && !store.can_undo());
     }
 }
@@ -430,8 +432,8 @@ fn pending_resize_and_bend_do_not_commit_until_the_threshold_or_double_release()
     let mut engine = CanvasEngine::new(CanvasProfile::workflow());
     engine.select_node(&store, Some(auto));
     let resize = frame(&mut engine, &store)
-        .resize_handles
-        .into_iter()
+        .resize_handles()
+        .iter()
         .find(|handle| handle.handle == ResizeHandle::BottomRight)
         .unwrap()
         .screen_pos;
@@ -455,7 +457,7 @@ fn pending_resize_and_bend_do_not_commit_until_the_threshold_or_double_release()
     assert!(!store.can_undo());
 
     select_edge(&mut engine, &store, edge);
-    let bend = frame(&mut engine, &store).bend_handles[0].screen_pos;
+    let bend = frame(&mut engine, &store).bend_handles()[0].screen_pos;
     dispatch(
         &mut engine,
         &mut store,
@@ -472,13 +474,13 @@ fn pending_resize_and_bend_do_not_commit_until_the_threshold_or_double_release()
         &mut store,
         CanvasInput::PointerUp(sample(bend, 1.1)),
     );
-    assert!(first.apply_outcome.is_none());
+    assert!(first.last_apply_outcome().cloned().is_none());
     let second_press = dispatch(
         &mut engine,
         &mut store,
         CanvasInput::PointerDown(sample(bend, 1.2)),
     );
-    assert!(second_press.apply_outcome.is_none());
+    assert!(second_press.last_apply_outcome().cloned().is_none());
     assert_eq!(store.graph().edges[&edge].route, route);
     let mut overlay = InputContext::default();
     overlay.over_overlay = Some(OverlayId::new(1));
@@ -487,7 +489,7 @@ fn pending_resize_and_bend_do_not_commit_until_the_threshold_or_double_release()
         CanvasInput::PointerUp(sample(bend, 1.3)),
         overlay,
     );
-    assert!(intercepted.apply_outcome.is_none());
+    assert!(intercepted.last_apply_outcome().cloned().is_none());
     assert_eq!(store.graph().edges[&edge].route, route);
     for (time, pressed) in [(1.4, true), (1.45, false), (1.5, true)] {
         let sample = sample(bend, time);
@@ -498,7 +500,8 @@ fn pending_resize_and_bend_do_not_commit_until_the_threshold_or_double_release()
         };
         assert!(
             dispatch(&mut engine, &mut store, input)
-                .apply_outcome
+                .last_apply_outcome()
+                .cloned()
                 .is_none()
         );
     }
@@ -508,7 +511,7 @@ fn pending_resize_and_bend_do_not_commit_until_the_threshold_or_double_release()
         CanvasInput::PointerUp(sample(bend, 1.55)),
     );
     assert!(matches!(
-        second_release.apply_outcome,
+        second_release.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Applied(_))
     ));
     assert_eq!(store.graph().edges[&edge].route.center(), None);
@@ -614,7 +617,8 @@ fn edit_request_allows_shortcuts_until_mount_and_exits_when_the_node_leaves_scop
             LogicalKey::ArrowRight,
             ModifiersState::new(true, false, false, false, false)
         )
-        .apply_outcome,
+        .last_apply_outcome()
+        .cloned(),
         Some(ApplyOutcome::Applied(_))
     ));
     assert!(store.undo());
@@ -655,7 +659,8 @@ fn edit_request_allows_shortcuts_until_mount_and_exits_when_the_node_leaves_scop
     engine.select_node(&store, Some(node));
     assert!(
         key(&mut engine, &mut store, LogicalKey::Delete, none)
-            .apply_outcome
+            .last_apply_outcome()
+            .cloned()
             .is_none()
     );
     assert!(store.graph().nodes.contains_key(&node));
@@ -796,7 +801,7 @@ fn switching_documents_clears_editor_external_drag_and_both_animations() {
         &mut second,
         CanvasInput::ExternalDrag(ExternalDragInput::Drop(external)),
     );
-    assert!(effects.events.is_empty() && effects.apply_outcome.is_none());
+    assert!(effects.events.is_empty() && effects.last_apply_outcome().cloned().is_none());
     assert!(!second.can_undo());
 }
 
@@ -820,7 +825,7 @@ fn a_domain_drop_handler_commits_with_reparenting_and_undoes_in_one_step() {
     let preview = engine.presentation(&store);
     assert!(!preview.dragging_nodes.contains(&branch_descendant));
     assert!(preview.drop_preview.unwrap().badge_rect.is_some());
-    let effects = engine.dispatch_with_drop_handler(&mut store, CanvasInput::PointerUp(badge), InputContext::default(), |source, request| {
+    let effects = engine.dispatch_with_drop_handler(&mut store, CanvasInput::PointerUp(badge), InputContext::default(), |source, _, request| {
         assert!(matches!(request.preview.intent, jellyflow::DropIntent::AsChild { parent: id, .. } if id == parent));
         let mut batch = request.default_batch;
         assert_eq!(batch.source_id, Some(document));
@@ -840,7 +845,7 @@ fn a_domain_drop_handler_commits_with_reparenting_and_undoes_in_one_step() {
             .count(),
         1
     );
-    let Some(ApplyOutcome::Applied(receipt)) = effects.apply_outcome else {
+    let Some(ApplyOutcome::Applied(receipt)) = effects.last_apply_outcome().cloned() else {
         panic!("missing receipt");
     };
     assert_eq!(receipt.delta.added_edges.len(), 1);
@@ -868,10 +873,12 @@ fn a_domain_drop_handler_commits_with_reparenting_and_undoes_in_one_step() {
         &mut store,
         CanvasInput::PointerUp(badge),
         InputContext::default(),
-        |_, _| DropCommitOutcome::Rejected(CommitError::Validation("domain rejected drop".into())),
+        |_, _, _| {
+            DropCommitOutcome::Rejected(CommitError::Validation("domain rejected drop".into()))
+        },
     );
     assert!(matches!(
-        rejected.apply_outcome,
+        rejected.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Rejected(CommitError::Validation(_)))
     ));
     assert!(
@@ -897,7 +904,10 @@ fn empty_paste_preserves_selection_revisions_and_redraw_state() {
         LogicalKey::Char('v'),
         ModifiersState::new(false, false, true, false, true),
     );
-    assert_eq!(pasted.apply_outcome, Some(ApplyOutcome::Noop));
+    assert_eq!(
+        pasted.last_apply_outcome().cloned(),
+        Some(ApplyOutcome::Noop)
+    );
     assert!(pasted.events.is_empty() && !pasted.redraw && !pasted.needs_tick);
     assert!(engine.view().selection().nodes.contains(&id));
     assert_eq!(store.revisions(), revisions);
@@ -914,6 +924,9 @@ fn keyboard_commands_report_clipboard_results_and_one_final_visible_selection() 
     let mut store = GraphStore::new(graph);
     let mut engine = CanvasEngine::default();
     assert!(engine.set_focus_root(&store, Some(root)));
+    assert!(
+        matches!(engine.take_pending_effects().events.as_slice(),[CanvasEvent::FocusRootChanged {root:Some(id),origin:jellyflow::ChangeOrigin::Programmatic}] if *id==root)
+    );
     let mut selection = Selection::default();
     selection.nodes.extend([child, grandchild]);
     engine.set_selection(&store, selection.clone());
@@ -1045,7 +1058,7 @@ fn becoming_read_only_cancels_active_drag_at_frame_boundary() {
     assert!(!frame(&mut engine, &store).presentation.has_active_gesture());
     let effects = dispatch(&mut engine, &mut store, CanvasInput::PointerUp(to));
     assert_eq!(effects.capture, PointerCaptureEffect::Release);
-    assert!(effects.apply_outcome.is_none());
+    assert!(effects.last_apply_outcome().cloned().is_none());
     assert_eq!(
         store.graph().nodes[&node].pos,
         CanvasPoint::new(100.0, 100.0)

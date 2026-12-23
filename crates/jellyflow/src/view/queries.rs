@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use rustc_hash::FxHashSet;
 
 use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewPoint, ViewRect};
@@ -89,26 +87,37 @@ impl CanvasView {
         viewport: ViewRect,
         overscan_px: f32,
     ) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        self.visible_nodes_into(viewport, overscan_px, &mut out);
+        out
+    }
+    pub(crate) fn visible_nodes_into(
+        &self,
+        viewport: ViewRect,
+        overscan_px: f32,
+        out: &mut Vec<NodeId>,
+    ) {
+        out.clear();
         let Some(canvas_rect) = viewport.to_canvas_rect(self.viewport) else {
-            return Vec::new();
+            return;
         };
         let query_rect = canvas_rect
             .expand((overscan_px.max(0.0)) / self.viewport.zoom)
             .unwrap_or(canvas_rect);
-        let mut out: Vec<NodeId> = self.node_query.with(|scratch| {
-            self.node_index
-                .query_rect_into_with_scratch(query_rect, scratch)
-                .iter()
-                .copied()
-                .filter(|&node_id| {
-                    self.nodes
-                        .get(&node_id)
-                        .is_some_and(|n| n.effectively_visible && n.rect.intersects(query_rect))
-                })
-                .collect()
+        self.node_query.with(|scratch| {
+            out.extend(
+                self.node_index
+                    .query_rect_into_with_scratch(query_rect, scratch)
+                    .iter()
+                    .copied()
+                    .filter(|&node_id| {
+                        self.nodes
+                            .get(&node_id)
+                            .is_some_and(|n| n.effectively_visible && n.rect.intersects(query_rect))
+                    }),
+            )
         });
-        self.sort_nodes_for_paint(&mut out);
-        out
+        self.sort_nodes_for_paint(out);
     }
 
     /// Returns all effectively visible nodes owned by `container` (via `Node::container`) plus
@@ -268,7 +277,7 @@ impl CanvasView {
     ) -> Vec<&CachedEdgeRoute> {
         let ids = self.visible_edge_ids(source, viewport, None);
         ids.into_iter()
-            .filter_map(|id| self.routes.get(&id))
+            .filter_map(|id| self.routes.get(&id).map(AsRef::as_ref))
             .collect()
     }
 
@@ -346,7 +355,7 @@ impl CanvasView {
         view_point: ViewPoint,
         min_size_px: Option<f32>,
         overrides: &LiveNodeRects,
-        dragging: &BTreeSet<NodeId>,
+        dragging: &FxHashSet<NodeId>,
         hulls: &super::FrameHulls,
         foreground: Option<bool>,
     ) -> Option<NodeId> {
@@ -391,11 +400,11 @@ impl CanvasView {
                 consider(id, node, rect);
             }
         }
-        for id in self.hull_candidates(query, Some(hulls)) {
+        self.visit_hull_candidates(query, Some(hulls), |id| {
             if let Some(node) = self.nodes.get(&id) {
                 consider(id, node, node.rect);
             }
-        }
+        });
         best.map(|(_, _, _, _, id)| id)
     }
 
@@ -421,10 +430,7 @@ impl CanvasView {
         edge_radius_px: f32,
         filter: impl FnMut(&PortFacts<'_>) -> bool,
     ) -> CanvasHitTarget {
-        if let Some(&(port, _)) = self
-            .ports_near(source, point, port_radius_px, filter)
-            .first()
-        {
+        if let Some(port) = self.nearest_port(source, point, port_radius_px, filter) {
             CanvasHitTarget::Port(port)
         } else if let Some(node) = self.pick_foreground_node(source, point) {
             CanvasHitTarget::ForegroundNode(node)
@@ -463,22 +469,42 @@ impl CanvasView {
         hits
     }
 
-    pub(crate) fn live_ports_near<S: GraphSource + ?Sized>(
+    pub fn nearest_port<S: GraphSource + ?Sized>(
         &self,
         source: &S,
         point: ViewPoint,
-        radius_px: f32,
-        overrides: &LiveNodeRects,
+        radius: f32,
+        filter: impl FnMut(&PortFacts<'_>) -> bool,
+    ) -> Option<PortId> {
+        self.nearest_compatible_port(source, point, radius, None, filter)
+    }
+    pub fn nearest_compatible_port<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        point: ViewPoint,
+        radius: f32,
+        overrides: Option<&LiveNodeRects>,
         mut filter: impl FnMut(&PortFacts<'_>) -> bool,
-    ) -> Vec<(PortId, f32)> {
-        let mut hits = Vec::new();
-        self.visit_nearby_ports(source, point, radius_px, Some(overrides), |port, dist| {
-            if filter(&port) {
-                hits.push((port.id, dist));
+    ) -> Option<PortId> {
+        self.nearest_port_by_distance(source, point, radius, overrides, |p, _| filter(p))
+    }
+    pub(crate) fn nearest_port_by_distance<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        point: ViewPoint,
+        radius: f32,
+        overrides: Option<&LiveNodeRects>,
+        mut filter: impl FnMut(&PortFacts<'_>, f32) -> bool,
+    ) -> Option<PortId> {
+        let mut best = None;
+        self.visit_nearby_ports(source, point, radius, overrides, |port, dist| {
+            if best.is_none_or(|(d, id)| dist.total_cmp(&d).then(port.id.cmp(&id)).is_lt())
+                && filter(&port, dist)
+            {
+                best = Some((dist, port.id))
             }
         });
-        hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        hits
+        best.map(|(_, id)| id)
     }
 
     pub(crate) fn live_port_hit(
@@ -610,9 +636,7 @@ impl CanvasView {
         radius_px: f32,
         filter: impl FnMut(&PortFacts<'_>) -> bool,
     ) -> Option<PortId> {
-        self.ports_near(source, view_point, radius_px, filter)
-            .first()
-            .map(|&(id, _)| id)
+        self.nearest_port(source, view_point, radius_px, filter)
     }
 
     /// Returns the closest visible edge within `radius_px` screen pixels of `view_point`.
@@ -664,7 +688,7 @@ impl CanvasView {
             point - CanvasPoint::new(pad, pad),
             CanvasSize::new(2.0 * pad, 2.0 * pad),
         );
-        for id in self.structural_candidates(rect, branches) {
+        self.visit_structural_candidates(rect, branches, |id| {
             if let Some(route) = branches
                 .and_then(|b| b.get(&id))
                 .map_or_else(|| self.structural_route(id), Option::as_ref)
@@ -679,10 +703,9 @@ impl CanvasView {
             {
                 best = Some((crate::ViewEdgeId::Structural(id), distance));
             }
-        }
+        });
         best.map(|(id, _)| id)
     }
-
     pub(crate) fn branches_crossing(
         &self,
         a: CanvasPoint,
@@ -871,9 +894,9 @@ impl CanvasView {
                         &deferred.presentation,
                         candidate.fan,
                     )
-                    .map(|route| Box::new(route.into_owned()))
+                    .map(|route| route.into_owned())
                 });
-                if let Some(route) = route.as_deref().filter(|r| r.bounds.intersects(query)) {
+                if let Some(route) = route.as_ref().filter(|r| r.bounds.intersects(query)) {
                     visit(edge, route);
                 }
             }
@@ -933,32 +956,48 @@ impl CanvasView {
         overrides: Option<&LiveNodeRects>,
         hulls: Option<&super::FrameHulls>,
     ) -> Vec<NodeId> {
-        let mut out: Vec<NodeId> = self.node_query.with(|scratch| {
-            self.node_index
-                .query_rect_into_with_scratch(rect, scratch)
-                .iter()
-                .copied()
-                .filter(|&id| {
-                    overrides.is_none_or(|nodes| !nodes.contains_key(&id))
-                        && self
-                            .nodes
-                            .get(&id)
-                            .is_some_and(|n| n.effectively_visible && n.rect.intersects(rect))
-                })
-                .collect()
+        let mut out = Vec::new();
+        self.live_nodes_in_rect_into(rect, overrides, hulls, &mut out);
+        out
+    }
+    pub(crate) fn live_nodes_in_rect_into(
+        &self,
+        rect: CanvasRect,
+        overrides: Option<&LiveNodeRects>,
+        hulls: Option<&super::FrameHulls>,
+        out: &mut Vec<NodeId>,
+    ) {
+        out.clear();
+        self.node_query.with(|scratch| {
+            out.extend(
+                self.node_index
+                    .query_rect_into_with_scratch(rect, scratch)
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        overrides.is_none_or(|nodes| !nodes.contains_key(&id))
+                            && self
+                                .nodes
+                                .get(&id)
+                                .is_some_and(|n| n.effectively_visible && n.rect.intersects(rect))
+                    }),
+            )
         });
         out.extend(overrides.into_iter().flatten().filter_map(|(&id, live)| {
             live.is_some_and(|live| live.intersects(rect)).then_some(id)
         }));
         if self.has_container_hulls() {
             out.retain(|&id| self.active_hull(id, hulls).is_none());
-            out.extend(self.hull_candidates(rect, hulls).into_iter().filter(|&id| {
-                self.active_hull(id, hulls)
+            self.visit_hull_candidates(rect, hulls, |id| {
+                if self
+                    .active_hull(id, hulls)
                     .is_some_and(|h| h.bounds().intersects(rect))
-            }));
+                {
+                    out.push(id)
+                }
+            });
         }
-        out.sort();
-        out
+        out.sort_unstable();
     }
 
     /// Returns all effectively visible edges whose route bounds intersect `rect` (or whose curve

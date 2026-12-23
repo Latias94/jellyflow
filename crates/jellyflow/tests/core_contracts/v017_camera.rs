@@ -216,7 +216,7 @@ fn subtree_reveal_projects_visibility_depth_and_occluders_without_mutation() {
         ViewPoint::new(176., 300.),
     );
     frame(&mut e, &store);
-    e.set_occluders(vec![ViewRect::new(
+    e.set_occluders(&[ViewRect::new(
         ViewPoint::default(),
         ViewSize::new(100., 600.),
     )]);
@@ -316,7 +316,8 @@ fn indicators_exclude_expanded_backdrops_and_keep_collapsed_summaries() {
     let store = GraphStore::new(g);
     let mut e = CanvasEngine::default();
     e.set_offscreen_indicator_policy(legacy);
-    let items = frame(&mut e, &store).offscreen_indicators;
+    let presented = frame(&mut e, &store);
+    let items = presented.offscreen_indicators();
     assert_eq!(items.len(), 2);
     assert!(
         items
@@ -329,15 +330,16 @@ fn indicators_exclude_expanded_backdrops_and_keep_collapsed_summaries() {
         selected_only: false,
         include_containers: true,
     });
-    let items = frame(&mut e, &store).offscreen_indicators;
+    let presented = frame(&mut e, &store);
+    let items = presented.offscreen_indicators();
     assert_eq!(items.iter().map(|i| i.count).sum::<usize>(), 4);
     assert!(items.iter().any(|i| i.representative == empty));
     e.set_offscreen_indicator_policy(OffscreenIndicatorPolicy::selected_only());
     e.select_node(&store, Some(populated));
-    assert!(frame(&mut e, &store).offscreen_indicators.is_empty());
+    assert!(frame(&mut e, &store).offscreen_indicators().is_empty());
     e.select_node(&store, Some(closed));
     assert_eq!(
-        frame(&mut e, &store).offscreen_indicators[0].representative,
+        frame(&mut e, &store).offscreen_indicators()[0].representative,
         closed
     );
 }
@@ -359,7 +361,8 @@ fn pills_avoid_clipped_cards_and_other_pills_along_the_same_edge() {
         selected_only: false,
         include_containers: false,
     });
-    let items = frame(&mut e, &store).offscreen_indicators;
+    let presented = frame(&mut e, &store);
+    let items = presented.offscreen_indicators();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].count, 12);
     assert_eq!(items[0].screen_rect.size, ViewSize::new(45., 22.));
@@ -384,7 +387,7 @@ fn indicator_hits_override_cards_support_scaled_bounds_and_focus_only_on_click()
     e.set_offscreen_indicator_policy(OffscreenIndicatorPolicy::standard());
     e.select_node(&store, Some(behind));
     let mut plan = frame(&mut e, &store);
-    let item = plan.offscreen_indicators[0];
+    let item = plan.offscreen_indicators()[0];
     let hit = HitTarget::OffscreenIndicator(rep);
     let pos = item.screen_pos;
     assert_eq!(plan.hit_plan.pick(e.view(), &store, pos), hit);
@@ -403,7 +406,7 @@ fn indicator_hits_override_cards_support_scaled_bounds_and_focus_only_on_click()
     assert!(e.publish_frame_hits(&mut plan, hits));
     assert_eq!(
         plan.hit_plan.pick(e.view(), &store, pos),
-        HitTarget::Node(behind)
+        HitTarget::Background
     );
     let scaled_pos = scaled.center().unwrap();
     assert_eq!(plan.hit_plan.pick(e.view(), &store, scaled_pos), hit);
@@ -413,6 +416,7 @@ fn indicator_hits_override_cards_support_scaled_bounds_and_focus_only_on_click()
         plan.hit_plan.pick(e.view(), &store, scaled_pos),
         HitTarget::Overlay(id)
     );
+    let pos = ViewPoint::new(740., 110.);
     let before = e.view().node_rect(&store, behind);
     send(&mut e, &mut store, CanvasInput::PointerMove(pointer(pos)));
     assert_eq!(e.presentation(&store).hovered_node, Some(behind));
@@ -421,7 +425,7 @@ fn indicator_hits_override_cards_support_scaled_bounds_and_focus_only_on_click()
         &mut store,
         CanvasInput::PointerMove(pointer(scaled_pos)),
     );
-    assert_eq!(hover.cursor, CursorHint::Pointer);
+    assert_eq!(hover.cursor, Some(CursorHint::Pointer));
     assert_eq!(e.presentation(&store).hovered_node, None);
     assert_eq!(e.presentation(&store).hovered_edge, None);
     assert!(
@@ -584,8 +588,14 @@ fn settlement_snaps_all_channels_once_and_preserves_the_motion_profile() {
     assert_eq!(e.zoom_scale_ratio(), 1.);
     assert_eq!(e.viewport_motion_kind(), ViewportMotionKind::Idle);
     assert_eq!(
-        fx.viewport_settle,
-        ViewportSettleAction::Settled(ViewportSettled::new(goal, SIZE, e.lod()))
+        fx.events
+            .iter()
+            .find_map(|event| if let CanvasEvent::ViewportSettled(value) = event {
+                Some(*value)
+            } else {
+                None
+            }),
+        Some(ViewportSettled::new(goal, SIZE, e.lod()))
     );
     assert!(fx.events.contains(&CanvasEvent::ViewportChanged {
         viewport: goal,
@@ -616,7 +626,16 @@ fn settlement_snaps_all_channels_once_and_preserves_the_motion_profile() {
     assert!(!e.needs_visual_frame());
     let idle = e.settle_animations();
     assert!(!idle.redraw && idle.events.is_empty());
-    assert_eq!(idle.viewport_settle, ViewportSettleAction::None);
+    assert_eq!(
+        idle.events
+            .iter()
+            .find_map(|event| if let CanvasEvent::ViewportSettled(value) = event {
+                Some(*value)
+            } else {
+                None
+            }),
+        None
+    );
     assert_eq!(e.effective_motion(), motion);
     e.set_emphasis_mode(EmphasisMode::Custom {
         nodes: [a].into_iter().collect(),
@@ -659,13 +678,19 @@ fn settlement_retires_pending_wakes_and_stops_a_coast_in_place() {
         let old = e.pending_viewport_settle_wake().unwrap();
         let fx = e.settle_animations();
         assert!(
-            matches!(fx.viewport_settle, ViewportSettleAction::Settled(s) if s.viewport_size == size)
+            matches!(fx.events.iter().find_map(|event|if let CanvasEvent::ViewportSettled(value)=event{Some(*value)}else{None}), Some(s) if s.viewport_size == size)
         );
         assert!(fx.redraw && e.pending_viewport_settle_wake().is_none());
         assert_eq!(
             e.on_viewport_settle_timer_elapsed_for(old.generation)
-                .viewport_settle,
-            ViewportSettleAction::None
+                .events
+                .iter()
+                .find_map(|event| if let CanvasEvent::ViewportSettled(value) = event {
+                    Some(*value)
+                } else {
+                    None
+                }),
+            None
         );
     }
     let pan = |x, t| {
@@ -689,7 +714,9 @@ fn settlement_retires_pending_wakes_and_stops_a_coast_in_place() {
     let last = e.viewport();
     let fx = e.settle_animations();
     assert_eq!(e.viewport(), last);
-    assert!(matches!(fx.viewport_settle, ViewportSettleAction::Settled(s) if s.viewport == last));
+    assert!(
+        matches!(fx.events.iter().find_map(|event|if let CanvasEvent::ViewportSettled(value)=event{Some(*value)}else{None}), Some(s) if s.viewport == last)
+    );
     assert!(
         !fx.events
             .iter()
@@ -915,7 +942,7 @@ fn cancel_active_gesture_releases_capture_and_discards_live_geometry() {
     let plan = frame(&mut e, &store);
     let original = e.presented_rect(&store, id).unwrap();
     let handle = plan
-        .resize_handles
+        .resize_handles()
         .iter()
         .find(|h| h.handle == ResizeHandle::BottomRight)
         .unwrap()

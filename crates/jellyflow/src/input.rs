@@ -1,8 +1,8 @@
 //! Renderer-neutral input samples, bindings, and dispatch effects.
 
 use crate::{
-    ApplyOutcome, CanvasEvent, CanvasKeyAction, CanvasPoint, ChangeBatch, CursorHint, HitTarget,
-    OverlayId, SelectionMode, ViewDelta, ViewPoint, ViewRect, ViewSize,
+    ApplyOutcome, CanvasEvent, CanvasKeyAction, CanvasPoint, CursorHint, HitTarget, OverlayId,
+    SelectionMode, ViewDelta, ViewPoint, ViewRect, ViewSize,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,6 +50,7 @@ impl ModifiersState {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct PointerSample {
+    pub pressure: Option<f32>,
     pub view_pos: ViewPoint,
     /// The event button, or the held button for motion (Left for unbuttoned hover).
     pub button: PointerButton,
@@ -78,6 +79,7 @@ impl PointerSample {
             viewport_size,
             timestamp_secs,
             click_count,
+            pressure: None,
         }
     }
 }
@@ -759,6 +761,7 @@ pub enum FocusEffect {
     #[default]
     NoChange,
     RequestCanvas,
+    CancelRequest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -849,13 +852,12 @@ impl ContextMenuRequest {
 #[derive(Debug, Default, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct CanvasEffects {
-    /// Schedule a host timer when wheel or pinch motion awaits debounced settlement.
-    /// Deliver only the latest timer via [`crate::CanvasEngine::on_viewport_settle_timer_elapsed`].
-    pub viewport_settle: crate::ViewportSettleAction,
+    pub wake: Option<crate::CanvasWake>,
+    pub viewport_timer: crate::ViewportTimerAction,
     /// Suppress host external-drop fallback when the engine or handler consumed this drop.
     pub drop_handled: bool,
     pub capture: PointerCaptureEffect,
-    pub cursor: CursorHint,
+    pub cursor: Option<CursorHint>,
     pub focus: FocusEffect,
     pub events: Vec<CanvasEvent>,
     pub redraw: bool,
@@ -863,12 +865,10 @@ pub struct CanvasEffects {
     /// Includes physical motion, optical transitions and paint-only exit snapshots.
     pub needs_visual_frame: bool,
     pub consumed: bool,
-    pub apply_outcome: Option<ApplyOutcome>,
+    pub apply_outcomes: Vec<ApplyOutcome>,
     /// The canvas owns this primary press. Suppress native text selection for the press.
     pub suppress_text_selection: bool,
     pub clear_text_selection: bool,
-    pub(crate) batch: ChangeBatch,
-    pub(crate) released_positions: rustc_hash::FxHashMap<crate::NodeId, crate::CanvasPoint>,
 }
 
 /// Host clipboard contents at the pointer or the center of the current viewport.
@@ -905,19 +905,57 @@ impl PasteRequest {
 }
 
 impl CanvasEffects {
+    pub fn clear(&mut self) {
+        self.events.clear();
+        self.apply_outcomes.clear();
+        *self = Self {
+            events: std::mem::take(&mut self.events),
+            apply_outcomes: std::mem::take(&mut self.apply_outcomes),
+            ..Default::default()
+        }
+    }
+    pub fn last_apply_outcome(&self) -> Option<&ApplyOutcome> {
+        self.apply_outcomes.last()
+    }
+    pub fn committed_receipts(&self) -> impl Iterator<Item = &crate::ChangeReceipt> {
+        self.apply_outcomes.iter().filter_map(|o| {
+            if let ApplyOutcome::Applied(r) = o {
+                Some(r)
+            } else {
+                None
+            }
+        })
+    }
+    pub fn rejections(&self) -> impl Iterator<Item = &crate::CommitError> {
+        self.apply_outcomes.iter().filter_map(|o| {
+            if let ApplyOutcome::Rejected(e) = o {
+                Some(e)
+            } else {
+                None
+            }
+        })
+    }
+
     /// Append events in dispatch order. Later explicit host directives take precedence.
     pub fn merge(&mut self, other: Self) {
         self.redraw |= other.redraw;
         self.consumed |= other.consumed;
-        self.needs_tick |= other.needs_tick;
-        self.needs_visual_frame |= other.needs_visual_frame;
+        // A later wake supersedes the two compatibility mirrors as one snapshot.
+        if other.wake.is_some() {
+            self.needs_tick = other.needs_tick;
+            self.needs_visual_frame = other.needs_visual_frame;
+        } else {
+            self.needs_tick |= other.needs_tick;
+            self.needs_visual_frame |= other.needs_visual_frame;
+        }
         self.drop_handled |= other.drop_handled;
         self.suppress_text_selection |= other.suppress_text_selection;
         self.clear_text_selection |= other.clear_text_selection;
         self.events.extend(other.events);
-        self.cursor = other.cursor;
-        if other.viewport_settle != crate::ViewportSettleAction::None {
-            self.viewport_settle = other.viewport_settle;
+        self.cursor = other.cursor.or(self.cursor);
+        self.wake = other.wake.or(self.wake);
+        if other.viewport_timer != crate::ViewportTimerAction::NoChange {
+            self.viewport_timer = other.viewport_timer;
         }
         if other.capture != PointerCaptureEffect::NoChange {
             self.capture = other.capture;
@@ -925,12 +963,6 @@ impl CanvasEffects {
         if other.focus != FocusEffect::NoChange {
             self.focus = other.focus;
         }
-        if other.apply_outcome.is_some() {
-            self.apply_outcome = other.apply_outcome;
-        }
-        self.released_positions.extend(other.released_positions);
-        if !other.batch.is_empty() {
-            self.batch = other.batch;
-        }
+        self.apply_outcomes.extend(other.apply_outcomes);
     }
 }

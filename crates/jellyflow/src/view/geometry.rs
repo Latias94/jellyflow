@@ -56,7 +56,10 @@ impl CanvasView {
         ports: Option<&[MeasuredPort]>,
         kind: MeasurementKind,
     ) -> GeometryUpdate {
-        if kind == MeasurementKind::PresentationOnly || !bounds.is_positive_finite() {
+        if self.container_rect_overrides.contains_key(&node)
+            || kind == MeasurementKind::PresentationOnly
+            || !bounds.is_positive_finite()
+        {
             return GeometryUpdate::default();
         }
         let Some(facts) = source.node(node) else {
@@ -349,11 +352,20 @@ impl CanvasView {
             } else {
                 node.resolved_measurement(fallback)
             };
-            let size = node.sizing.resolve(measured, fallback);
-            if !invalidate && node.expanded_rect.size == size {
+            let expanded = self
+                .container_rect_overrides
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| {
+                    rect_at(
+                        node.pos,
+                        node.origin,
+                        node.sizing.resolve(measured, fallback),
+                    )
+                });
+            if !invalidate && node.expanded_rect == expanded {
                 continue;
             }
-            let expanded = rect_at(node.pos, node.origin, size);
             let rect = if self.is_container_collapsed(id) {
                 self.folded_rect(id, expanded)
             } else {

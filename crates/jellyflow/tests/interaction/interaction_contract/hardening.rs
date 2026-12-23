@@ -341,7 +341,9 @@ fn atomic_cut_and_host_paste_do_not_replay_stale_nodes() {
     engine.select_node(&store, Some(a));
     store.set_policy(GraphPolicy::read_only());
     assert_eq!(
-        key(&mut engine, &mut store, LogicalKey::Char('x'), command()).apply_outcome,
+        key(&mut engine, &mut store, LogicalKey::Char('x'), command())
+            .last_apply_outcome()
+            .cloned(),
         Some(ApplyOutcome::Rejected(CommitError::ReadOnly))
     );
     assert!(!store.has_clipboard());
@@ -371,7 +373,9 @@ fn atomic_cut_and_host_paste_do_not_replay_stale_nodes() {
     }
     let pasted = engine.handle_paste(&mut store, None, false, |_, _| PasteOutcome::Unhandled);
     assert!(pasted.consumed);
-    assert!(matches!(pasted.apply_outcome,Some(ApplyOutcome::Applied(r)) if r.delta.ports_changed));
+    assert!(
+        matches!(pasted.last_apply_outcome().cloned(),Some(ApplyOutcome::Applied(r)) if r.delta.ports_changed)
+    );
     assert_eq!(
         pasted
             .events
@@ -532,7 +536,9 @@ fn content_history_preserves_cached_structural_geometry() {
             CanvasInput::Key(KeySample::new(LogicalKey::Char(k), command())),
             ctx,
         );
-        assert!(matches!(effects.apply_outcome,Some(ApplyOutcome::Applied(r)) if !r.full_resync));
+        assert!(
+            matches!(effects.last_apply_outcome().cloned(),Some(ApplyOutcome::Applied(r)) if !r.full_resync)
+        );
         assert_eq!(store.graph().nodes[&a].data, value);
         assert_eq!(segments(&engine), cached);
     }
@@ -569,13 +575,13 @@ fn newly_visible_midpoint_confirms_edge_double_click_and_waypoints_hide_it() {
                 .any(|event| matches!(event, CanvasEvent::EdgeDoubleClicked{edge,..} if *edge==e)),
             i == 1
         );
-        assert_eq!(frame(&mut engine, &store).bend_handles.len(), 1);
+        assert_eq!(frame(&mut engine, &store).bend_handles().len(), 1);
     }
     assert_eq!(store.graph().edges[&e].route, route);
     store
         .mutate(|g| g.edges.get_mut(&e).unwrap().waypoints.push(mid))
         .unwrap();
-    assert!(frame(&mut engine, &store).bend_handles.is_empty());
+    assert!(frame(&mut engine, &store).bend_handles().is_empty());
 }
 
 #[test]

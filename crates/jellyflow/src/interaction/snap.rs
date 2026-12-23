@@ -135,13 +135,22 @@ impl AxisLimits {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Default, Clone)]
+pub(super) struct DragSnapScratch {
+    pub origins: Vec<(NodeId, CanvasPoint)>,
+    pub guides: Vec<AlignmentGuide>,
+    pub spacing: Vec<SpacingGuide>,
+    moving_set: FxHashSet<NodeId>,
+    ids: Vec<NodeId>,
+    neighbors: Vec<(NodeId, CanvasRect)>,
+    ranges: Vec<(f32, f32)>,
+}
 pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
     config: GestureSettings,
     source: &S,
     view: &CanvasView,
     viewport_size: ViewSize,
-    origins: &[(NodeId, CanvasPoint)],
+    scratch: &mut DragSnapScratch,
     raw_delta: CanvasPoint,
     locks: AlignmentSnapLocks,
 ) -> (
@@ -151,11 +160,20 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
     AlignmentSnapLocks,
 ) {
     let mut delta = raw_delta;
-    let mut guides = Vec::with_capacity(2);
+    let DragSnapScratch {
+        origins,
+        guides,
+        spacing: spacing_guides,
+        moving_set,
+        ids,
+        neighbors,
+        ranges,
+    } = scratch;
+    guides.clear();
+    spacing_guides.clear();
     let mut x_aligned = false;
     let mut y_aligned = false;
     let mut next_locks = AlignmentSnapLocks::default();
-    let mut spacing_guides = Vec::new();
 
     if let Some(tol_px) = config
         .alignment_snap_px
@@ -163,12 +181,13 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
     {
         let acquire = tol_px / view.viewport.zoom;
         let release = (tol_px * 1.5) / view.viewport.zoom;
-        let moving_set: FxHashSet<NodeId> = origins.iter().map(|(id, _)| *id).collect();
+        moving_set.clear();
+        moving_set.extend(origins.iter().map(|(id, _)| *id));
         let moving: Option<NodeFeatures> = if origins.len() == 1 {
             node_features(source, view, origins[0].0, raw_delta)
         } else {
             let mut union: Option<CanvasRect> = None;
-            for &(id, _) in origins {
+            for &(id, _) in origins.iter() {
                 if let Some(rect) = view.node_rect(source, id) {
                     union = Some(match union {
                         Some(acc) => acc.union(rect).unwrap_or(acc),
@@ -193,12 +212,15 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
             let x_locked = x_snap.is_some();
             let y_locked = y_snap.is_some();
 
-            let mut neighbors = visible_alignment_candidates(source, view, viewport_size)
-                .into_iter()
-                .filter(|id| !moving_set.contains(id))
-                .filter_map(|id| Some((id, view.node_rect(source, id)?)))
-                .collect::<Vec<_>>();
-            for &(candidate_id, bounds) in &neighbors {
+            visible_alignment_candidates_into(source, view, viewport_size, ids);
+            neighbors.clear();
+            neighbors.extend(
+                ids.iter()
+                    .copied()
+                    .filter(|id| !moving_set.contains(id))
+                    .filter_map(|id| Some((id, view.node_rect(source, id)?))),
+            );
+            for &(candidate_id, bounds) in neighbors.iter() {
                 let cx = axis_features(bounds.origin.x, bounds.size.width);
                 let cy = axis_features(bounds.origin.y, bounds.size.height);
                 if !x_locked {
@@ -237,7 +259,7 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
                 let origin = CanvasPoint::new(moving.x[0], moving.y[0]) + (delta - raw_delta);
                 let bounds = CanvasRect::new(origin, size);
                 if let Some((adjustment, guide)) =
-                    spacing_snap(bounds, &mut neighbors, horizontal, acquire)
+                    spacing_snap_into(bounds, neighbors, horizontal, acquire, ranges)
                 {
                     if horizontal {
                         delta.x += adjustment;
@@ -266,14 +288,29 @@ pub(super) fn snap_drag_delta_with_config<S: GraphSource + ?Sized>(
         }
     }
 
-    (delta, guides, spacing_guides, next_locks)
+    (
+        delta,
+        std::mem::take(guides),
+        std::mem::take(spacing_guides),
+        next_locks,
+    )
 }
 
+#[cfg(test)]
 fn spacing_snap(
     moving: CanvasRect,
     neighbors: &mut [(NodeId, CanvasRect)],
     horizontal: bool,
     tolerance: f32,
+) -> Option<(f32, SpacingGuide)> {
+    spacing_snap_into(moving, neighbors, horizontal, tolerance, &mut Vec::new())
+}
+fn spacing_snap_into(
+    moving: CanvasRect,
+    neighbors: &mut [(NodeId, CanvasRect)],
+    horizontal: bool,
+    tolerance: f32,
+    ranges: &mut Vec<(f32, f32)>,
 ) -> Option<(f32, SpacingGuide)> {
     let coordinates = |rect: CanvasRect| {
         if horizontal {
@@ -296,7 +333,7 @@ fn spacing_snap(
             (CanvasPoint::new(cross, start), CanvasPoint::new(cross, end))
         }
     };
-    neighbors.sort_by(|a, b| {
+    neighbors.sort_unstable_by(|a, b| {
         coordinates(a.1)
             .0
             .total_cmp(&coordinates(b.1).0)
@@ -335,7 +372,7 @@ fn spacing_snap(
             gap,
         );
     }
-    let mut ranges: Vec<(f32, f32)> = Vec::new();
+    ranges.clear();
     for (start, end) in overlapping {
         if let Some(last) = ranges.last_mut()
             && start <= last.1
@@ -597,20 +634,29 @@ fn visible_alignment_candidates<S: GraphSource + ?Sized>(
     view: &CanvasView,
     viewport_size: ViewSize,
 ) -> Vec<NodeId> {
+    let mut all = Vec::new();
+    visible_alignment_candidates_into(source, view, viewport_size, &mut all);
+    all
+}
+fn visible_alignment_candidates_into<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    viewport_size: ViewSize,
+    all: &mut Vec<NodeId>,
+) {
+    all.clear();
     if viewport_size.is_positive_finite() {
-        view.visible_nodes(
-            source,
+        view.visible_nodes_into(
             ViewRect::new(ViewPoint::default(), viewport_size),
-            200.0,
+            200.,
+            all,
         )
     } else {
-        let mut all = Vec::new();
         source.for_each_node(&mut |n| {
             if view.is_node_effectively_visible(n.id) {
                 all.push(n.id);
             }
         });
-        all
     }
 }
 

@@ -37,7 +37,7 @@ impl CanvasController {
         else {
             self.mode = InteractionMode::Idle;
             return CanvasEffects {
-                cursor: self.cursor_hint(),
+                cursor: Some(self.cursor_hint()),
                 redraw: was_active,
                 ..CanvasEffects::default()
             };
@@ -98,7 +98,7 @@ impl CanvasController {
 
         CanvasEffects {
             events,
-            cursor: self.cursor_hint(),
+            cursor: Some(self.cursor_hint()),
             redraw: needs_redraw,
             ..CanvasEffects::default()
         }

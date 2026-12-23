@@ -290,7 +290,7 @@ fn exercise(source: &mut impl GraphCommandTarget) -> ImmediateCanvas {
     let edge = &first.plan.edge_plan.resting_edges[0];
     assert_eq!(edge.path, EdgePathRef::Cached(EDGE));
     assert_eq!(edge.target_marker_backoff_px, 13.5);
-    let path = edge.path.path(ui.engine.view()).unwrap();
+    let path = first.plan.edge_plan.path(edge, ui.engine.view()).unwrap();
     let commands = [
         PathCommand::MoveTo(OUT_ANCHOR),
         PathCommand::LineTo(IN_ANCHOR),
@@ -353,15 +353,23 @@ fn exercise(source: &mut impl GraphCommandTarget) -> ImmediateCanvas {
     assert_eq!(card.canonical_pos, START);
     assert_eq!(card.screen_top_left, screen(SNAPPED));
     assert!(card.selected);
-    let EdgePathRef::Dynamic(path) = &moving.plan.edge_plan.resting_edges[0].path else {
+    let path = moving
+        .plan
+        .edge_plan
+        .path(&moving.plan.edge_plan.resting_edges[0], ui.engine.view())
+        .unwrap();
+    let EdgePathRef::Dynamic(_) = &moving.plan.edge_plan.resting_edges[0].path else {
         panic!("the moving edge must use its live path");
     };
     assert_eq!(path.commands[0], PathCommand::MoveTo(MOVED_ANCHOR));
     assert_eq!(source.node(SENDER).unwrap().pos, START);
     let moved = ui.event(source, Up(Left, drag));
     assert_eq!(moved.capture, Release);
-    let Some(ApplyOutcome::Applied(_)) = moved.apply_outcome else {
-        panic!("move was not committed: {:?}", moved.apply_outcome);
+    let Some(ApplyOutcome::Applied(_)) = moved.last_apply_outcome().cloned() else {
+        panic!(
+            "move was not committed: {:?}",
+            moved.last_apply_outcome().cloned()
+        );
     };
     assert_eq!(source.node(SENDER).unwrap().pos, SNAPPED);
     ui.frame(source);
@@ -401,7 +409,10 @@ fn exercise(source: &mut impl GraphCommandTarget) -> ImmediateCanvas {
                 .any(|event| matches!(event, CanvasEvent::WireDropped(_)))
         );
         assert_eq!(
-            matches!(wire.apply_outcome, Some(ApplyOutcome::Applied(_))),
+            matches!(
+                wire.last_apply_outcome().cloned(),
+                Some(ApplyOutcome::Applied(_))
+            ),
             allowed
         );
         assert_eq!(source.is_port_connected(FREE), allowed);
@@ -579,7 +590,7 @@ fn legacy_clipboard_paste_is_incremental_without_per_node_port_probes() {
     let base = target.revisions;
     let effects = paste(&mut engine, &mut target);
     assert!(effects.consumed);
-    let Some(ApplyOutcome::Applied(receipt)) = effects.apply_outcome else {
+    let Some(ApplyOutcome::Applied(receipt)) = effects.last_apply_outcome().cloned() else {
         panic!()
     };
     assert_eq!(receipt.base_revisions, base);

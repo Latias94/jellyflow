@@ -280,6 +280,14 @@ fn extreme_zooms_markers_and_radial_overlapping_summary_stay_finite() {
     let frame = engine.finish_frame(&store, mount, []);
     assert!(frame.viewport.is_valid());
     for brace in &frame.edge_plan.summary_brackets {
-        assert!(brace.path.label.point.is_finite());
+        assert!(
+            frame
+                .edge_plan
+                .bracket_path(brace)
+                .unwrap()
+                .label
+                .point
+                .is_finite()
+        );
     }
 }

@@ -61,7 +61,7 @@ impl HullCache {
 /// A frame shares resting hulls and replaces only groups with moving members.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct FrameHulls {
-    resting: Arc<HullMap>,
+    resting: Option<Arc<HullMap>>,
     moving: FxHashMap<NodeId, Option<RoundedHull>>,
 }
 
@@ -69,7 +69,7 @@ impl FrameHulls {
     pub(crate) fn get(&self, id: NodeId) -> Option<&RoundedHull> {
         match self.moving.get(&id) {
             Some(hull) => hull.as_ref(),
-            None => self.resting.get(&id).map(Arc::as_ref),
+            None => self.resting.as_ref()?.get(&id).map(Arc::as_ref),
         }
     }
 }
@@ -110,17 +110,17 @@ impl CanvasView {
         if !self.is_node_effectively_visible(id) || self.is_container_collapsed(id) {
             return None;
         }
-        let rects: Vec<_> = self
-            .container_children(id)
-            .iter()
-            .filter_map(|member| {
+        self.live_scratch.with(|scratch| {
+            let rects = &mut scratch.hull_rects;
+            rects.clear();
+            rects.extend(self.container_children(id).iter().filter_map(|member| {
                 let node = self.nodes.get(member).filter(|n| n.effectively_visible)?;
                 live.and_then(|nodes| nodes.get(member))
                     .copied()
                     .unwrap_or(Some(node.rect))
-            })
-            .collect();
-        compute_rounded_hull(&rects, options.padding, options.corner_radius)
+            }));
+            compute_rounded_hull(rects, options.padding, options.corner_radius)
+        })
     }
 
     pub(crate) fn refresh_hulls(&mut self, changed: impl IntoIterator<Item = NodeId>) {
@@ -145,10 +145,13 @@ impl CanvasView {
     }
 
     pub(crate) fn frame_hulls(&self, nodes: &LiveNodeRects) -> FrameHulls {
-        let mut hulls = FrameHulls {
-            resting: self.hulls.resting.clone(),
-            moving: FxHashMap::default(),
-        };
+        let mut hulls = FrameHulls::default();
+        self.frame_hulls_into(nodes, &mut hulls);
+        hulls
+    }
+    pub(crate) fn frame_hulls_into(&self, nodes: &LiveNodeRects, hulls: &mut FrameHulls) {
+        hulls.resting = Some(self.hulls.resting.clone());
+        hulls.moving.clear();
         if !self.hulls.options.is_empty() {
             for member in nodes.keys() {
                 if let Some(owner) = self.nodes.get(member).and_then(|node| node.container)
@@ -161,7 +164,6 @@ impl CanvasView {
                 }
             }
         }
-        hulls
     }
 
     pub(crate) fn hull_candidates(
@@ -169,20 +171,43 @@ impl CanvasView {
         query: CanvasRect,
         live: Option<&FrameHulls>,
     ) -> Vec<NodeId> {
-        let mut ids = self.hulls.index.query_rect(query);
-        ids.retain(|id| {
-            live.is_none_or(|live| !live.moving.contains_key(id))
-                && self
-                    .container_hull(*id)
-                    .is_some_and(|h| h.bounds().intersects(query))
+        let mut out = Vec::new();
+        self.visit_hull_candidates(query, live, |id| out.push(id));
+        out
+    }
+    pub(crate) fn visit_hull_candidates(
+        &self,
+        query: CanvasRect,
+        live: Option<&FrameHulls>,
+        mut visit: impl FnMut(NodeId),
+    ) {
+        if self.hulls.options.is_empty() {
+            return;
+        }
+        self.node_query.with(|scratch| {
+            for id in self
+                .hulls
+                .index
+                .query_rect_into_with_scratch(query, scratch)
+            {
+                if live.is_none_or(|live| !live.moving.contains_key(id))
+                    && self
+                        .container_hull(*id)
+                        .is_some_and(|h| h.bounds().intersects(query))
+                {
+                    visit(*id)
+                }
+            }
         });
         if let Some(live) = live {
-            ids.extend(live.moving.iter().filter_map(|(&id, hull)| {
-                hull.as_ref()
-                    .filter(|h| h.bounds().intersects(query))
-                    .map(|_| id)
-            }));
+            live.moving
+                .iter()
+                .filter_map(|(&id, hull)| {
+                    hull.as_ref()
+                        .filter(|h| h.bounds().intersects(query))
+                        .map(|_| id)
+                })
+                .for_each(visit);
         }
-        ids
     }
 }

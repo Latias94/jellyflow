@@ -1261,7 +1261,9 @@ mod tests {
         let mut item = EdgePaintItem {
             hover_progress: 0.0,
             emphasis_dim: 0.0,
-            crossing_gaps: Vec::new(),
+            crossing_gaps: Default::default(),
+            paint: Default::default(),
+            generation: 0,
             has_fork_trunk: false,
             view_edge: crate::ViewEdgeId::Structural(child),
             source: NodeId::from_u64(3),

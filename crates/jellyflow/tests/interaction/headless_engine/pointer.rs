@@ -42,7 +42,7 @@ fn node_resize_handles_clamping_top_left_origin_and_single_undo() {
         (40.0, 20.0),
     );
     assert!(matches!(
-        up_out.apply_outcome,
+        up_out.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Applied(_))
     ));
     assert_eq!(store.graph().nodes[&n1].pos, CanvasPoint::new(40.0, 20.0));
@@ -180,7 +180,7 @@ fn group_frame_z_index_layering_spatial_drag_alt_detach_and_set_edge_route() {
         (70.0, 42.0),
     );
     assert!(matches!(
-        released.apply_outcome,
+        released.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Applied(_))
     ));
     assert_eq!(
@@ -275,7 +275,7 @@ fn nan_snap_tolerance_never_produces_spurious_snap() {
         (40.0, 78.0),
     );
     assert!(matches!(
-        released.apply_outcome,
+        released.last_apply_outcome().cloned(),
         Some(ApplyOutcome::Applied(_))
     ));
     assert_eq!(store.graph().nodes[&n1].pos, CanvasPoint::new(0.0, 38.0));
@@ -487,7 +487,7 @@ fn engine_capture_remains_consistent_across_adversarial_event_sequences() {
             }
             if must_cancel {
                 assert_eq!(after, None);
-                assert!(effects.apply_outcome.is_none());
+                assert!(effects.last_apply_outcome().cloned().is_none());
                 assert!(!engine.presentation(&store).has_active_gesture());
             }
             assert_eq!(effects.needs_tick, engine.needs_tick());

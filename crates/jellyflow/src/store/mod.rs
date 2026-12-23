@@ -21,7 +21,8 @@ pub use arrange::{
 pub use clipboard::{GraphFragment, PasteReceipt};
 pub use history::UndoOutcome;
 pub use splice::{
-    SpliceExpectation, build_splice_changes, commit_splice_drop, resolve_splice_ports,
+    ResolvedSpliceAnchors, SpliceAnchorPolicy, SpliceExpectation, build_splice_changes,
+    commit_resolved_splice_drop, commit_splice_drop, resolve_splice_anchors, resolve_splice_ports,
     verify_splice_commit,
 };
 pub use stamp::{DocumentStamp, RevisionDelta};

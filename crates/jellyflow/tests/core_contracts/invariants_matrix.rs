@@ -199,7 +199,7 @@ fn reveal_outcome_truth_table_and_strip_selection() {
         .with_zoom_policy(RevealZoomPolicy::Preserve);
 
     // 1. Oversized card in narrow split pane: first reveal pans -> Partial.
-    engine.set_occluders(vec![ViewRect::new(
+    engine.set_occluders(&[ViewRect::new(
         ViewPoint::new(360.0, 0.0),
         ViewSize::new(640.0, 700.0),
     )]);
@@ -224,7 +224,7 @@ fn reveal_outcome_truth_table_and_strip_selection() {
     // 3. Two strips: narrow 60px sliver on right (closer) vs wide 360px main strip on left.
     // Must prefer wide strip (less clip) over closer sliver!
     engine.set_viewport(Default::default());
-    engine.set_occluders(vec![ViewRect::new(
+    engine.set_occluders(&[ViewRect::new(
         ViewPoint::new(360.0, 0.0),
         ViewSize::new(580.0, 700.0),
     )]);
@@ -248,7 +248,7 @@ fn reveal_outcome_truth_table_and_strip_selection() {
     let mut locked = CanvasEngine::new(profile);
     locked.sync(&store);
     locked.set_minimap_override(Some(None), None);
-    locked.set_occluders(vec![ViewRect::new(
+    locked.set_occluders(&[ViewRect::new(
         ViewPoint::new(700.0, 0.0),
         ViewSize::new(300.0, 700.0),
     )]);

@@ -34,8 +34,8 @@ fn pan_zoom_and_settle_are_distinct_without_idle_ticks() {
     .with_source(WheelSource::MouseWheel);
     let wheel = send(&mut engine, &mut store, CanvasInput::Wheel(wheel));
     assert_eq!(
-        wheel.viewport_settle,
-        ViewportSettleAction::ScheduleAfterSecs(DEFAULT_VIEWPORT_SETTLE_DELAY_SECS)
+        wheel.wake.unwrap().settle.unwrap().delay_secs,
+        DEFAULT_VIEWPORT_SETTLE_DELAY_SECS
     );
     assert!(engine.is_zooming());
     assert_eq!(engine.settled_zoom(), 1.0);
@@ -47,8 +47,8 @@ fn pan_zoom_and_settle_are_distinct_without_idle_ticks() {
         CanvasInput::Pinch(PinchSample::new(anchor, 1.2, SIZE)),
     );
     assert!(matches!(
-        next.viewport_settle,
-        ViewportSettleAction::ScheduleAfterSecs(_)
+        next.viewport_timer,
+        ViewportTimerAction::Schedule(_)
     ));
     let pan_only = PinchSample::new(anchor, 1.0, SIZE).with_pan_delta(ViewDelta::new(10.0, 15.0));
     send(&mut engine, &mut store, CanvasInput::Pinch(pan_only));
@@ -63,18 +63,28 @@ fn pan_zoom_and_settle_are_distinct_without_idle_ticks() {
     close(engine.zoom_scale_ratio(), presentation.zoom_scale_ratio());
     assert_eq!(presentation.settled_zoom(), 1.0);
     let effects = engine.on_viewport_settle_timer_elapsed();
-    assert!(matches!(
-        effects.viewport_settle,
-        ViewportSettleAction::Settled(_)
-    ));
+    assert!(
+        effects
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::ViewportSettled(_)))
+    );
     assert!(effects.redraw);
     assert!(!effects.needs_tick);
     assert_eq!(engine.viewport_motion_kind(), ViewportMotionKind::Idle);
     assert_eq!(engine.settled_zoom(), engine.viewport().zoom);
     assert_eq!(engine.zoom_scale_ratio(), 1.0);
     assert_eq!(
-        engine.on_viewport_settle_timer_elapsed().viewport_settle,
-        ViewportSettleAction::None
+        engine
+            .on_viewport_settle_timer_elapsed()
+            .events
+            .iter()
+            .find_map(|event| if let CanvasEvent::ViewportSettled(value) = event {
+                Some(*value)
+            } else {
+                None
+            }),
+        None
     );
 
     send(&mut engine, &mut store, CanvasInput::Pinch(pan_only));
@@ -120,7 +130,10 @@ fn camera_flights_freeze_zoom_until_the_final_frame_and_instant_moves_settle() {
                 break;
             }
             let effects = send(&mut engine, &mut store, CanvasInput::Tick { dt_secs: 0.04 });
-            settled |= matches!(effects.viewport_settle, ViewportSettleAction::Settled(_));
+            settled |= effects
+                .events
+                .iter()
+                .any(|event| matches!(event, CanvasEvent::ViewportSettled(_)));
         }
         assert!(settled, "{operation}");
         assert_eq!(engine.viewport_motion_kind(), ViewportMotionKind::Idle);

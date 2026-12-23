@@ -26,7 +26,7 @@ fn edit_selection_requests_the_only_visible_selected_node() {
     select_nodes(&mut engine, &store, [hidden, a]);
     let effects = edit(&mut engine, &mut store);
     assert_eq!(effects.events, [CanvasEvent::EditRequested(a)]);
-    assert!(effects.apply_outcome.is_none() && !effects.needs_tick);
+    assert!(effects.last_apply_outcome().cloned().is_none() && !effects.needs_tick);
     assert_eq!(engine.editing_node(), None);
     select_nodes(&mut engine, &store, [hidden, a, b]);
     assert!(edit(&mut engine, &mut store).events.is_empty());
@@ -82,7 +82,7 @@ fn drag_roots_separates_carried_subtree_and_collapses_selected_descendants() {
             1,
         )),
         input_context(),
-        |source, request| {
+        |source, _, request| {
             assert_eq!(request.preview.intent, DropIntent::MergeInto { target });
             assert_eq!(request.drag_roots, [root]);
             assert_eq!(request.dragging_nodes, [root, child, leaf]);
@@ -265,7 +265,7 @@ fn stationary_modifiers_changed_refreshes_drag_resize_bend_and_external_drag() {
     let mount = engine.begin_frame(&store, VIEWPORT);
     let frame = engine.finish_frame(&store, mount, []);
     let br = frame
-        .resize_handles
+        .resize_handles()
         .iter()
         .find(|h| h.node == a && h.handle == ResizeHandle::BottomRight)
         .unwrap()
@@ -295,7 +295,7 @@ fn stationary_modifiers_changed_refreshes_drag_resize_bend_and_external_drag() {
     let mount = engine.begin_frame(&store, VIEWPORT);
     let frame = engine.finish_frame(&store, mount, []);
     let bend_pos = frame
-        .bend_handles
+        .bend_handles()
         .iter()
         .find(|h| h.edge == edge)
         .unwrap()

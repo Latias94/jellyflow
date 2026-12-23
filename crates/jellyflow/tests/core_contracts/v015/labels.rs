@@ -43,7 +43,7 @@ fn auto_label_stagger_uses_the_same_direction_for_opposite_edges() {
     let mut engine = CanvasEngine::new(profile);
     let plan = frame(&mut engine, &store);
     let pos = |edge| {
-        plan.edge_labels
+        plan.edge_labels()
             .iter()
             .find(|l| l.edge == edge && l.label_index == 0)
             .unwrap()
@@ -60,7 +60,7 @@ fn auto_label_stagger_uses_the_same_direction_for_opposite_edges() {
     );
     let plan = frame(&mut engine, &store);
     assert_eq!(
-        plan.edge_labels
+        plan.edge_labels()
             .iter()
             .find(|l| l.edge == reverse)
             .unwrap()
@@ -106,7 +106,7 @@ fn wide_labels_are_available_for_measurement_even_when_the_wire_is_outside_the_v
     let mut engine = CanvasEngine::default();
     let plan = frame(&mut engine, &store);
     let item = plan
-        .edge_labels
+        .edge_labels()
         .iter()
         .find(|label| label.edge == edge)
         .unwrap();
@@ -161,7 +161,7 @@ fn edge_label_drag_projects_snaps_and_commits_primary_and_extra_slots() {
         let mut engine = CanvasEngine::default();
         let mut plan = frame(&mut engine, &store);
         let at = plan
-            .edge_labels
+            .edge_labels()
             .iter()
             .find(|label| label.label_index == slot)
             .unwrap()
@@ -189,7 +189,7 @@ fn edge_label_drag_projects_snaps_and_commits_primary_and_extra_slots() {
         assert_eq!(preview.canvas_pos, point(500.0, 230.0 + offset));
         let live = frame(&mut engine, &store);
         assert_eq!(
-            live.edge_labels
+            live.edge_labels()
                 .iter()
                 .find(|label| label.label_index == slot)
                 .unwrap()
@@ -199,7 +199,7 @@ fn edge_label_drag_projects_snaps_and_commits_primary_and_extra_slots() {
         assert_eq!(store.graph(), &before);
         let effects = send(&mut engine, &mut store, CanvasInput::PointerUp(up));
         assert!(matches!(
-            effects.apply_outcome,
+            effects.last_apply_outcome().cloned(),
             Some(ApplyOutcome::Applied(_))
         ));
         assert!(

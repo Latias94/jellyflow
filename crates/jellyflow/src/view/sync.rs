@@ -107,14 +107,20 @@ impl CanvasView {
                     && old.origin == normalized_origin(node.origin)
                     && old.pos == self.resting_override(node.id).unwrap_or(node.pos)
                     && old.expanded_rect
-                        == super::geometry::rect_at(
-                            old.pos,
-                            old.origin,
-                            node.sizing.resolve(
-                                old.resolved_measurement(self.default_node_size),
-                                self.default_node_size,
-                            ),
-                        )
+                        == self
+                            .container_rect_overrides
+                            .get(&node.id)
+                            .copied()
+                            .unwrap_or_else(|| {
+                                super::geometry::rect_at(
+                                    old.pos,
+                                    old.origin,
+                                    node.sizing.resolve(
+                                        old.resolved_measurement(self.default_node_size),
+                                        self.default_node_size,
+                                    ),
+                                )
+                            })
             });
         });
         if !current
@@ -285,6 +291,7 @@ impl CanvasView {
                 .view_layout_overrides
                 .keys()
                 .chain(self.resting_roots.keys())
+                .chain(self.container_rect_overrides.keys())
                 .filter(|id| !live_nodes.contains(id))
                 .copied()
                 .collect();
@@ -412,9 +419,14 @@ impl CanvasView {
 
     fn insert_synced_node(&mut self, node: &NodeFacts<'_>) {
         let expected_size = node.sizing.resolve(None, self.default_node_size);
-        let pos = self.resting_override(node.id).unwrap_or(node.pos);
-        let expanded_rect =
-            super::geometry::rect_at(pos, normalized_origin(node.origin), expected_size);
+        let pos = self.synced_position(node);
+        let expanded_rect = self
+            .container_rect_overrides
+            .get(&node.id)
+            .copied()
+            .unwrap_or_else(|| {
+                super::geometry::rect_at(pos, normalized_origin(node.origin), expected_size)
+            });
         let rect = if self
             .container_fold_override(node.id)
             .unwrap_or(node.container_collapsed)
@@ -458,8 +470,17 @@ impl CanvasView {
         );
     }
 
+    // Cold profile resets preserve overrides before the node cache is populated.
+    fn synced_position(&mut self, node: &NodeFacts<'_>) -> crate::CanvasPoint {
+        if !node.is_container {
+            self.container_rect_overrides.remove(&node.id);
+        }
+        self.resting_override_at(node.id, normalized_origin(node.origin))
+            .unwrap_or(node.pos)
+    }
+
     fn update_synced_node(&mut self, node: &NodeFacts<'_>) -> bool {
-        let pos = self.resting_override(node.id).unwrap_or(node.pos);
+        let pos = self.synced_position(node);
         let folded = self
             .container_fold_override(node.id)
             .unwrap_or(node.container_collapsed);
@@ -490,6 +511,9 @@ impl CanvasView {
                 normalized_origin(node.origin),
                 node.sizing.resolve(None, self.default_node_size),
             );
+        }
+        if let Some(&projected) = self.container_rect_overrides.get(&node.id) {
+            rect = projected;
         }
         let prev_rect = existing.rect;
         let layout_changed = existing.sizing != node.sizing
@@ -981,6 +1005,7 @@ impl CanvasView {
         self.nodes.clear();
         self.resting_roots.clear();
         self.view_layout_overrides.clear();
+        self.container_rect_overrides.clear();
         self.drag_preview_overrides.clear();
         self.structural_routes.clear();
         self.structural_index.clear();

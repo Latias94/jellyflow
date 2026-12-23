@@ -64,7 +64,7 @@ impl CanvasView {
             let route = match live {
                 Some(map) => map
                     .get(&edge)
-                    .map_or_else(|| self.edge_route(edge), Option::as_deref)
+                    .map_or_else(|| self.edge_route(edge), Option::as_ref)
                     .map(Cow::Borrowed),
                 None => self.scene_edge_route(source, &facts, presentation),
             };

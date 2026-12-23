@@ -52,7 +52,7 @@ fn reveal_avoids_edge_panels_and_keeps_a_safe_area_under_total_occlusion() {
     let mount = engine.begin_frame(&store, SIZE);
     engine.finish_frame(&store, mount, []);
     assert!(engine.minimap_panel_rect().is_some());
-    engine.set_occluders(vec![ViewRect::new(
+    engine.set_occluders(&[ViewRect::new(
         ViewPoint::default(),
         ViewSize::new(120., 700.),
     )]);
@@ -66,7 +66,7 @@ fn reveal_avoids_edge_panels_and_keeps_a_safe_area_under_total_occlusion() {
             .unwrap()
             .moved
     );
-    engine.set_occluders(vec![ViewRect::new(ViewPoint::default(), SIZE)]);
+    engine.set_occluders(&[ViewRect::new(ViewPoint::default(), SIZE)]);
     engine.set_minimap_override(Some(None), None);
     let target = rect(5., 10., 20., 20.);
     assert_eq!(
@@ -225,10 +225,13 @@ fn world_shift_cancels_the_flight_and_pins_the_rendered_pixel() {
     let effects = engine.compensate_world_shift(shift);
     assert!(matches!(
         effects.events.as_slice(),
-        [CanvasEvent::ViewportChanged {
-            origin: ChangeOrigin::Programmatic,
-            ..
-        }]
+        [
+            CanvasEvent::ViewportChanged {
+                origin: ChangeOrigin::Programmatic,
+                ..
+            },
+            CanvasEvent::ViewportSettled(_)
+        ]
     ));
     assert_eq!(
         before.screen_point_for_canvas(card),
@@ -254,7 +257,7 @@ fn measured_label_replaces_radius_picking_until_the_next_completed_frame() {
     let mut engine = CanvasEngine::new(profile);
     let mount = engine.begin_frame(&store, SIZE);
     let mut frame = engine.finish_frame(&store, mount, []);
-    let center = frame.edge_labels[0].screen_pos;
+    let center = frame.edge_labels()[0].screen_pos;
     let pill = ViewRect::new(
         ViewPoint::new(center.x - 70., center.y - 13.),
         ViewSize::new(140., 26.),
@@ -499,10 +502,7 @@ fn reveal_uses_nearest_clear_area_and_leaves_clear_targets_alone() {
     let mut engine = CanvasEngine::default();
     let panel = |x, y, w, h| ViewRect::new(ViewPoint::new(x, y), ViewSize::new(w, h));
     engine.set_minimap_override(Some(Some(panel(800., 500., 200., 200.))), None);
-    engine.set_occluders(vec![
-        panel(400., 200., 200., 300.),
-        panel(330., 200., 60., 300.),
-    ]);
+    engine.set_occluders(&[panel(400., 200., 200., 300.), panel(330., 200., 60., 300.)]);
     let options = RevealOptions::default().with_margin_px(0.);
     for (target, expected) in [
         (rect(720., 590., 60., 40.), ViewPoint::default()),
@@ -670,17 +670,20 @@ fn measured_labels_yield_to_handles_and_keep_their_wings() {
     move_pointer(&mut engine, &mut store, ViewPoint::new(400., 270.));
     let mount = engine.begin_frame(&store, SIZE);
     let mut frame = engine.finish_frame(&store, mount, []);
-    let bend = frame.bend_handles[0];
-    assert_eq!(frame.edge_labels[0].screen_pos, ViewPoint::new(420., 120.));
+    let bend = frame.bend_handles()[0];
+    assert_eq!(
+        frame.edge_labels()[0].screen_pos,
+        ViewPoint::new(420., 120.)
+    );
     assert_eq!(bend.screen_pos, ViewPoint::new(440., 270.));
     assert_eq!(frame.hovered_edge_midpoint, Some((edge, bend.screen_pos)));
-    let resize = frame.resize_handles[0];
+    let resize = frame.resize_handles()[0];
     let knob = frame
-        .reconnect_knobs
+        .reconnect_knobs()
         .iter()
         .find(|k| k.endpoint == EdgeEndpoint::Target)
         .unwrap();
-    let connect = frame.connect_handles[0];
+    let connect = frame.connect_handles()[0];
     for (point, expected) in [
         (bend.screen_pos, HitTarget::Bend(edge)),
         (resize.screen_pos, HitTarget::Resize(a, resize.handle)),
@@ -727,7 +730,7 @@ fn offscreen_routes_keep_visible_labels_without_adding_wire_hits_or_cuts() {
         let mut engine = CanvasEngine::default();
         let mount = engine.begin_frame(&store, SIZE);
         let frame = engine.finish_frame(&store, mount, []);
-        let label = frame.edge_labels[0];
+        let label = frame.edge_labels()[0];
         assert_eq!(label.edge, edge);
         assert!(label.screen_pos.y > 0.);
         assert_eq!(
@@ -770,7 +773,7 @@ fn deferred_hits_keep_mount_lod_but_discard_stale_label_bounds() {
     engine.set_viewport(ViewportTransform::new(CanvasPoint::default(), 0.75).unwrap());
     let mount = engine.begin_frame(&store, SIZE);
     let frame = engine.finish_frame(&store, mount, []);
-    let handle = frame.resize_handles[0];
+    let handle = frame.resize_handles()[0];
     engine.set_minimap_override(Some(None), None);
     move_pointer(&mut engine, &mut store, handle.screen_pos);
     assert_eq!(

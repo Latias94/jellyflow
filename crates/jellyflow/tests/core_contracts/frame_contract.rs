@@ -70,10 +70,10 @@ fn semantic_merge_rejects_a_moved_target_before_the_handler() {
         &mut store,
         CanvasInput::PointerUp(sample(540.0, 1.2)),
         context,
-        |_, _| panic!("geometry must be validated before the drop handler"),
+        |_, _, _| panic!("geometry must be validated before the drop handler"),
     );
     assert!(
-        matches!(effects.apply_outcome, Some(ApplyOutcome::Rejected(CommitError::StaleRevision { expected_geometry: Some(expected), .. })) if expected == revision)
+        matches!(effects.last_apply_outcome().cloned(), Some(ApplyOutcome::Rejected(CommitError::StaleRevision { expected_geometry: Some(expected), .. })) if expected == revision)
     );
     assert!(
         effects
@@ -145,7 +145,7 @@ fn post_measurement_drag_recomputes_badge_at_the_same_pointer_sample() {
         &mut store,
         CanvasInput::PointerUp(pointer(end, 1.2)),
         context,
-        |source, request| {
+        |source, _, request| {
             assert_eq!(request.preview.intent, DropIntent::MergeInto { target: b });
             let mut batch = request.default_batch;
             assert_eq!(batch.expected_geometry_rev, Some(expected_geometry));
@@ -158,7 +158,7 @@ fn post_measurement_drag_recomputes_badge_at_the_same_pointer_sample() {
         },
     );
     assert!(
-        matches!(effects.apply_outcome, Some(ApplyOutcome::Rejected(CommitError::StaleRevision { expected_geometry: Some(revision), .. })) if revision == expected_geometry + 1)
+        matches!(effects.last_apply_outcome().cloned(), Some(ApplyOutcome::Rejected(CommitError::StaleRevision { expected_geometry: Some(revision), .. })) if revision == expected_geometry + 1)
     );
     assert!(store.graph().nodes.contains_key(&a));
     assert!(!store.can_undo());
@@ -399,12 +399,14 @@ fn post_measurement_frame_shares_card_bounds_chrome_routes_and_hits() {
         .viewport
         .screen_point_for_canvas(route.path.label.point)
         .unwrap();
-    assert_eq!(frame.edge_labels[0].screen_pos, label_pos);
-    assert_eq!(frame.bend_handles[0].screen_pos, label_pos);
-    assert_eq!(frame.reconnect_knobs.len(), 2);
+    assert_eq!(frame.edge_labels()[0].screen_pos, label_pos);
+    assert_eq!(frame.bend_handles()[0].screen_pos, label_pos);
+    assert_eq!(frame.reconnect_knobs().len(), 2);
     assert_eq!(
-        frame.edge_plan.elevated_edges[0].path.path(engine.view()),
-        Some(&route.path)
+        frame
+            .edge_plan
+            .path(&frame.edge_plan.elevated_edges[0], engine.view()),
+        Some((&route.path).into())
     );
     let bottom_right = ViewPoint::new(380.0, 330.0);
     assert_eq!(
@@ -416,8 +418,8 @@ fn post_measurement_frame_shares_card_bounds_chrome_routes_and_hits() {
         HitTarget::Bend(edge)
     );
 
-    let resize_pos = frame.resize_handles[0].screen_pos;
-    let knob = frame.reconnect_knobs[0];
+    let resize_pos = frame.resize_handles()[0].screen_pos;
+    let knob = frame.reconnect_knobs()[0];
     let mut settings = engine.profile().scene;
     settings.show_resize_handles = false;
     settings.show_bend_handles = false;
@@ -427,7 +429,7 @@ fn post_measurement_frame_shares_card_bounds_chrome_routes_and_hits() {
     let controls = [
         (
             resize_pos,
-            HitTarget::Resize(node, frame.resize_handles[0].handle),
+            HitTarget::Resize(node, frame.resize_handles()[0].handle),
         ),
         (label_pos, HitTarget::Bend(edge)),
         (knob.screen_pos, HitTarget::Reconnect(edge, knob.endpoint)),
@@ -462,10 +464,10 @@ fn post_measurement_frame_shares_card_bounds_chrome_routes_and_hits() {
     engine.set_selection(&store, selection);
     let mount = engine.begin_frame(&store, VIEWPORT);
     let frame = engine.finish_frame(&store, mount, []);
-    assert!(frame.resize_handles.is_empty());
-    assert!(frame.bend_handles.is_empty());
-    assert!(frame.reconnect_knobs.is_empty());
-    assert!(!frame.edge_labels[0].has_bend_handle);
+    assert!(frame.resize_handles().is_empty());
+    assert!(frame.bend_handles().is_empty());
+    assert!(frame.reconnect_knobs().is_empty());
+    assert!(!frame.edge_labels()[0].has_bend_handle);
     for (pos, hidden) in controls {
         assert_ne!(frame.hit_plan.pick(engine.view(), &store, pos), hidden);
     }
@@ -727,7 +729,7 @@ fn live_resize_measurements_use_preview_bounds_and_keep_resting_geometry() {
     let resting = engine.finish_frame(&store, mount, [size_and_right_port(node, size, port)]);
     let anchor = engine.view().port_geometry(port).unwrap();
     let handle = resting
-        .resize_handles
+        .resize_handles()
         .iter()
         .find(|handle| handle.handle == ResizeHandle::BottomRight)
         .unwrap();
@@ -840,14 +842,14 @@ fn outside_connect_handles_and_overlays_bridge_hover_without_picking_the_gap() {
     let mount = engine.begin_frame(&store, VIEWPORT);
     let frame = engine.finish_frame(&store, mount, []);
     let (_, card) = frame.hovered_node_rect.unwrap();
-    assert_eq!(frame.connect_handles.len(), 4);
+    assert_eq!(frame.connect_handles().len(), 4);
     let sides = [
         HandlePosition::Top,
         HandlePosition::Right,
         HandlePosition::Bottom,
         HandlePosition::Left,
     ];
-    for (handle, side) in frame.connect_handles.iter().zip(sides) {
+    for (handle, side) in frame.connect_handles().iter().zip(sides) {
         assert_eq!(handle.side, side);
         assert_eq!(handle.node, node);
         assert_eq!(
@@ -859,7 +861,7 @@ fn outside_connect_handles_and_overlays_bridge_hover_without_picking_the_gap() {
     }
     let offset = engine.profile().connection.node_connect_handle_offset_px;
     assert_eq!(
-        frame.connect_handles[0].screen_pos,
+        frame.connect_handles()[0].screen_pos,
         ViewPoint::new(330.0, card.origin.y - offset)
     );
     let gap = ViewPoint::new(330.0, card.origin.y - 4.0);
@@ -927,7 +929,7 @@ fn hover_keeps_card_chrome_across_gaps_inside_a_frame() {
         let mount = engine.begin_frame(&store, VIEWPORT);
         let frame = engine.finish_frame(&store, mount, []);
         let handle = frame
-            .connect_handles
+            .connect_handles()
             .iter()
             .find(|handle| handle.side == side)
             .unwrap();
@@ -992,7 +994,7 @@ fn outside_handle_click_cancels_and_drag_uses_a_node_side_and_the_validator() {
     let mount = engine.begin_frame(&store, VIEWPORT);
     let frame = engine.finish_frame(&store, mount, []);
     let handle = frame
-        .connect_handles
+        .connect_handles()
         .iter()
         .find(|handle| handle.side == HandlePosition::Right)
         .unwrap()
@@ -1034,7 +1036,7 @@ fn outside_handle_click_cancels_and_drag_uses_a_node_side_and_the_validator() {
         assert_eq!(engine.captured_button(), None);
         if end == valid_target {
             assert!(matches!(
-                effects.apply_outcome,
+                effects.last_apply_outcome().cloned(),
                 Some(ApplyOutcome::Applied(_))
             ));
             let edge = store.graph().edges.values().next().unwrap();
@@ -1059,7 +1061,7 @@ fn outside_handle_click_cancels_and_drag_uses_a_node_side_and_the_validator() {
         } else {
             if end == invalid_target {
                 assert!(matches!(
-                    effects.apply_outcome,
+                    effects.last_apply_outcome().cloned(),
                     Some(ApplyOutcome::Rejected(CommitError::ConnectionRejected(_)))
                 ));
                 assert!(matches!(
@@ -1069,7 +1071,7 @@ fn outside_handle_click_cancels_and_drag_uses_a_node_side_and_the_validator() {
                     )]
                 ));
             } else {
-                assert!(effects.apply_outcome.is_none());
+                assert!(effects.last_apply_outcome().cloned().is_none());
                 assert!(effects.events.is_empty());
             }
             assert!(store.graph().edges.is_empty());

@@ -229,6 +229,11 @@ pub struct MiniMapScene {
     pub viewport_rect: ViewRect,
 }
 
+impl MiniMapScene {
+    pub fn clamped_lens_rect(&self, panel: ViewRect) -> Option<ViewRect> {
+        self.viewport_rect.intersect(panel)
+    }
+}
 /// Projects post-flush node bounds, edge endpoints, and the viewport into a minimap panel.
 #[must_use]
 pub fn build_minimap_scene<S: GraphSource + ?Sized>(
@@ -239,15 +244,36 @@ pub fn build_minimap_scene<S: GraphSource + ?Sized>(
     projection: MiniMapProjection,
     options: MiniMapOptions,
 ) -> MiniMapScene {
-    let mut scene = MiniMapScene {
-        viewport_rect: lens(
-            view.viewport,
-            canvas_viewport_size,
-            projection,
-            options.safe_insets,
-        ),
-        ..Default::default()
-    };
+    let mut out = MiniMapScene::default();
+    build_minimap_scene_into(
+        source,
+        view,
+        presentation,
+        canvas_viewport_size,
+        projection,
+        options,
+        &mut out,
+    );
+    out
+}
+pub fn build_minimap_scene_into<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    presentation: &InteractionPresentation,
+    canvas_viewport_size: ViewSize,
+    projection: MiniMapProjection,
+    options: MiniMapOptions,
+    scene: &mut MiniMapScene,
+) {
+    scene.containers.clear();
+    scene.nodes.clear();
+    scene.edges.clear();
+    scene.viewport_rect = lens(
+        view.viewport,
+        canvas_viewport_size,
+        projection,
+        options.safe_insets,
+    );
     visit_world(
         source,
         view,
@@ -268,7 +294,6 @@ pub fn build_minimap_scene<S: GraphSource + ?Sized>(
             ))
         },
     );
-    scene
 }
 
 fn lens(
@@ -405,6 +430,7 @@ impl crate::CanvasEngine {
         options: MiniMapOptions,
     ) -> &MiniMapScene {
         use crate::engine::{MiniMapCache, MiniMapKey, MiniMapWorld};
+        let mut cache = self.minimap_cache.take();
         let view = self.view();
         let revisions = view.revisions();
         let key = MiniMapKey {
@@ -418,13 +444,32 @@ impl crate::CanvasEngine {
             detached_branch: presentation.branch_reconnect.map(|p| p.0),
         };
         let viewport = view.viewport();
-        let motion = view.live_node_overrides(presentation);
-        if self
-            .minimap_cache
-            .as_ref()
-            .is_none_or(|c| c.key != key || c.motion != motion)
-        {
-            let mut world = MiniMapWorld::default();
+        let mut changed = cache.is_none();
+        let c = cache.get_or_insert_with(|| {
+            Box::new(MiniMapCache {
+                key,
+                motion: Default::default(),
+                world: MiniMapWorld::default(),
+                projection,
+                scene: Default::default(),
+            })
+        });
+        changed |= c.key != key;
+        let mut count = 0;
+        for id in visual_node_ids(presentation) {
+            count += 1;
+            changed |= c.motion.get(&id) != Some(&view.effective_node_rect(id, presentation));
+        }
+        if changed || count != c.motion.len() {
+            c.key = key;
+            c.motion.clear();
+            c.motion.extend(
+                visual_node_ids(presentation)
+                    .map(|id| (id, view.effective_node_rect(id, presentation))),
+            );
+            let world = &mut c.world;
+            world.cards.clear();
+            world.edges.clear();
             visit_world(
                 source,
                 view,
@@ -435,16 +480,9 @@ impl crate::CanvasEngine {
                 },
                 |a, b| world.edges.push((a, b)),
             );
-            let mut cache = Box::new(MiniMapCache {
-                key,
-                motion,
-                world,
-                projection,
-                scene: MiniMapScene::default(),
-            });
-            cache.project(projection);
-            self.minimap_cache = Some(cache);
+            c.project(projection);
         }
+        self.minimap_cache = cache;
         let cache = self.minimap_cache.as_mut().expect("initialized above");
         if cache.projection != projection {
             cache.project(projection);

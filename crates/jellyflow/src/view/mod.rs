@@ -3,6 +3,7 @@ mod derived_routes;
 mod geometry;
 mod hierarchy;
 mod hulls;
+pub(crate) mod live_path;
 pub(crate) use hulls::FrameHulls;
 mod overrides;
 mod queries;
@@ -49,7 +50,7 @@ pub(crate) type LiveNodeRects = FxHashMap<NodeId, Option<CanvasRect>>;
 /// available for the drop's subsequent projection onto the very same shaft.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct LiveEdgeRoutes {
-    pub ready: FxHashMap<EdgeId, Option<Box<CachedEdgeRoute>>>,
+    pub ready: FxHashMap<EdgeId, Option<CachedEdgeRoute>>,
     pub culled: FxHashSet<EdgeId>,
     pub deferred: Option<Box<DeferredEdges>>,
 }
@@ -64,7 +65,7 @@ pub(crate) struct DeferredEdges {
 pub(crate) struct DeferredEdge {
     pub fan: Option<[f32; 2]>,
     pub bounds: CanvasRect,
-    pub route: std::sync::OnceLock<Option<Box<CachedEdgeRoute>>>,
+    pub route: std::sync::OnceLock<Option<CachedEdgeRoute>>,
 }
 
 impl LiveEdgeRoutes {
@@ -76,7 +77,7 @@ impl LiveEdgeRoutes {
                 .as_ref()
                 .is_some_and(|d| d.candidates.contains_key(id))
     }
-    pub(crate) fn get(&self, id: &EdgeId) -> Option<&Option<Box<CachedEdgeRoute>>> {
+    pub(crate) fn get(&self, id: &EdgeId) -> Option<&Option<CachedEdgeRoute>> {
         if self.culled.contains(id) {
             return Some(&None);
         }
@@ -123,7 +124,7 @@ impl LiveStructuralRoutes {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct LiveGeometry {
     pub hulls: FrameHulls,
     pub structural: LiveStructuralRoutes,
@@ -300,7 +301,7 @@ pub struct CachedEdgeRoute {
     /// Bend and hover anchor before applying any label placement.
     pub geometry_midpoint: CanvasPoint,
     /// Primary anchor followed by all extra slots, independent of label text.
-    pub label_anchors: Vec<crate::EdgePathSample>,
+    pub label_anchors: LabelAnchors,
     pub edge: EdgeId,
     /// Effective source node (differs from `edge.source` when redirected to a collapsed ancestor).
     pub effective_source: NodeId,
@@ -434,12 +435,13 @@ pub struct CanvasView {
     lineage: Option<selection::LineageCursor>,
     nodes: FxHashMap<NodeId, InternalNode>,
     resting_roots: FxHashMap<NodeId, BTreeMap<NodeId, CanvasPoint>>,
+    container_rect_overrides: FxHashMap<NodeId, CanvasRect>,
     view_layout_overrides: BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
     pub(crate) drag_preview_overrides: FxHashMap<NodeId, CanvasPoint>,
     pub(crate) detach_structural_edges: bool,
     pub(crate) structural_connectors: crate::StructuralConnectorMode,
     orientation: crate::BranchLayoutMode,
-    structural_routes: FxHashMap<NodeId, CachedStructuralRoute>,
+    structural_routes: FxHashMap<NodeId, std::sync::Arc<CachedStructuralRoute>>,
     structural_index: HierarchicalSpatialIndex<NodeId>,
     node_document_edges: FxHashMap<NodeId, FxHashSet<EdgeId>>,
     effectively_visible_nodes: usize,
@@ -463,7 +465,7 @@ pub struct CanvasView {
     port_geometry: FxHashMap<PortId, CachedPortGeometry>,
     min_measured_port_hit_size: Option<f32>,
     min_node_hit_size: Option<f32>,
-    routes: FxHashMap<EdgeId, CachedEdgeRoute>,
+    routes: FxHashMap<EdgeId, std::sync::Arc<CachedEdgeRoute>>,
     edge_fingerprints: FxHashMap<EdgeId, EdgeRouteFingerprint>,
     edge_pairs: FxHashMap<ParallelPair, FxHashSet<EdgeId>>,
     parallel_ranks: FxHashMap<EdgeId, f64>,
@@ -486,6 +488,9 @@ pub struct CanvasView {
     last_sync_kind: SyncKind,
     dirty_resolutions: u64,
     edge_scratch: crate::spatial::SpatialQueryScratch<EdgeId>,
+    fan_scratch: crate::spatial::SharedScratch<routes::FanScratch>,
+    live_scratch: crate::spatial::SharedScratch<LiveGeometryScratch>,
+    pub(crate) drop_probe: crate::spatial::SharedScratch<crate::interaction::DropProbeScratch>,
     node_query: crate::spatial::SharedQuery<NodeId>,
     edge_query: crate::spatial::SharedQuery<EdgeId>,
     port_query: crate::spatial::SharedQuery<PortId>,
@@ -517,6 +522,7 @@ impl CanvasView {
             lineage: None,
             nodes: FxHashMap::default(),
             resting_roots: FxHashMap::default(),
+            container_rect_overrides: Default::default(),
             view_layout_overrides: BTreeMap::new(),
             drag_preview_overrides: FxHashMap::default(),
             detach_structural_edges: false,
@@ -569,6 +575,9 @@ impl CanvasView {
             last_sync_kind: SyncKind::Noop,
             dirty_resolutions: 0,
             edge_scratch: Default::default(),
+            fan_scratch: Default::default(),
+            live_scratch: Default::default(),
+            drop_probe: Default::default(),
             node_query: Default::default(),
             edge_query: Default::default(),
             port_query: Default::default(),
@@ -709,6 +718,7 @@ impl CanvasView {
         self.bookmarks = std::mem::take(&mut previous.bookmarks);
         self.emphasis_mode = std::mem::take(&mut previous.emphasis_mode);
         self.view_layout_overrides = std::mem::take(&mut previous.view_layout_overrides);
+        self.container_rect_overrides = std::mem::take(&mut previous.container_rect_overrides);
         self.resting_roots = std::mem::take(&mut previous.resting_roots);
         self.hulls = std::mem::take(&mut previous.hulls);
         self.node_lod_overrides = std::mem::take(&mut previous.node_lod_overrides);
@@ -1329,4 +1339,67 @@ mod tests {
         assert!(geom_view.dirty_edges.pending.contains(&edge));
         assert_eq!(geom_view.node_size(a), Some(CanvasSize::new(140.0, 72.0)));
     }
+}
+
+/// Inline primary anchor and optional extra slots in authored order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LabelAnchors {
+    primary: crate::EdgePathSample,
+    extra: Vec<crate::EdgePathSample>,
+}
+impl LabelAnchors {
+    pub fn iter(&self) -> impl Iterator<Item = &crate::EdgePathSample> {
+        std::iter::once(&self.primary).chain(&self.extra)
+    }
+    pub fn len(&self) -> usize {
+        1 + self.extra.len()
+    }
+    pub const fn is_empty(&self) -> bool {
+        false
+    }
+}
+impl std::ops::Index<usize> for LabelAnchors {
+    type Output = crate::EdgePathSample;
+    fn index(&self, i: usize) -> &Self::Output {
+        if i == 0 {
+            &self.primary
+        } else {
+            &self.extra[i - 1]
+        }
+    }
+}
+impl CanvasView {
+    pub(crate) fn retained_route(&self, id: crate::ViewEdgeId) -> Option<RetainedRoute> {
+        match id {
+            crate::ViewEdgeId::Authored(e) => {
+                self.routes.get(&e).cloned().map(RetainedRoute::Authored)
+            }
+            crate::ViewEdgeId::Structural(n) => self
+                .structural_routes
+                .get(&n)
+                .cloned()
+                .map(RetainedRoute::Structural),
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub(crate) enum RetainedRoute {
+    Authored(std::sync::Arc<CachedEdgeRoute>),
+    Structural(std::sync::Arc<CachedStructuralRoute>),
+}
+impl RetainedRoute {
+    pub(crate) fn path(&self) -> &crate::EdgePath {
+        match self {
+            Self::Authored(r) => &r.path,
+            Self::Structural(r) => &r.path,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct LiveGeometryScratch {
+    affected: rustc_hash::FxHashSet<NodeId>,
+    wings: Vec<NodeId>,
+    visited: rustc_hash::FxHashSet<NodeId>,
+    hull_rects: Vec<CanvasRect>,
 }

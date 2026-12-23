@@ -197,16 +197,15 @@ fn summaries_follow_visibility_focus_and_live_geometry() {
         [root, first, last, owner, leaf, outside]
     );
     let mut presentation = InteractionPresentation::default();
-    let initial = view
-        .build_edge_paint_plan_for_edges(&graph, &presentation, &[])
-        .summary_brackets;
-    assert_eq!(initial.len(), 1);
+    let initial = view.build_edge_paint_plan_for_edges(&graph, &presentation, &[]);
+    assert_eq!(initial.summary_brackets.len(), 1);
     presentation.dragging_nodes.insert(last);
     presentation.drag_delta = CanvasPoint::new(15., 100.);
-    let live = view
-        .build_edge_paint_plan_for_edges(&graph, &presentation, &[])
-        .summary_brackets;
-    assert_ne!(initial[0].path, live[0].path);
+    let live = view.build_edge_paint_plan_for_edges(&graph, &presentation, &[]);
+    assert_ne!(
+        initial.bracket_path(&initial.summary_brackets[0]),
+        live.bracket_path(&live.summary_brackets[0])
+    );
     view.set_view_collapsed(&graph, root, Some(true));
     assert_eq!(view.collapsed_descendant_count(root), 4);
     assert_eq!(view.visible_endpoint_or_proxy(leaf), Some(root));

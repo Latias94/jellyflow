@@ -532,9 +532,24 @@ impl Default for PastePlacement {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
 pub struct InteractionSettings {
+    pub layout_coordinate_policy: LayoutCoordinatePolicy,
+    pub offscreen_indicator_click_policy: OffscreenIndicatorClickPolicy,
     pub paste_placement: PastePlacement,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutCoordinatePolicy {
+    #[default]
+    PersistentDocument,
+    ProjectedView,
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum OffscreenIndicatorClickPolicy {
+    Focus,
+    EmitEvent,
+    #[default]
+    FocusAndEmit,
+}
 /// The complete input, camera, interaction, and scene policy for one canvas.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]

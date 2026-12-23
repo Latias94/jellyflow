@@ -593,6 +593,18 @@ impl CanvasEngine {
         plan: &RevealPlan,
         transition: Option<ViewportTransition>,
     ) -> (RevealOutcome, CanvasEffects) {
+        let (result, effects) = self.apply_reveal_checked_inner(source, plan, transition);
+        if result == RevealOutcome::Stale {
+            return (result, effects);
+        }
+        (result, self.finish_effects(effects))
+    }
+    pub(super) fn apply_reveal_checked_inner<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        plan: &RevealPlan,
+        transition: Option<ViewportTransition>,
+    ) -> (RevealOutcome, CanvasEffects) {
         if plan.outcome == RevealOutcome::Stale || !self.is_reveal_plan_fresh(source, plan) {
             return (RevealOutcome::Stale, CanvasEffects::default());
         }
@@ -615,7 +627,7 @@ impl CanvasEngine {
             });
         }
         effects.redraw |= changed || focus_changed || plan.moved;
-        (plan.outcome, self.finish_effects(effects))
+        (plan.outcome, effects)
     }
 
     /// Temporarily reveal a target without recording camera history. Chained peeks share
@@ -654,11 +666,19 @@ impl CanvasEngine {
         source: &S,
         transition: Option<ViewportTransition>,
     ) -> Option<CanvasEffects> {
+        self.end_peek_reveal_inner(source, transition)
+            .map(|e| self.finish_effects(e))
+    }
+    pub(super) fn end_peek_reveal_inner<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        transition: Option<ViewportTransition>,
+    ) -> Option<CanvasEffects> {
         if self.peek_restore.as_ref()?.document_key() != source.document_key() {
             return None;
         }
         let restore = self.peek_restore.take()?;
-        Some(self.restore_reveal(source, &restore, transition))
+        Some(self.restore_reveal_inner(source, &restore, transition))
     }
 
     /// Stay at the peek destination and hand the return point to the host's reveal stack.
@@ -693,6 +713,15 @@ impl CanvasEngine {
 
     /// Restore the camera and the precise fold and focus changes recorded by a reveal.
     pub fn restore_reveal<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        restore: &RevealRestore,
+        transition: Option<ViewportTransition>,
+    ) -> CanvasEffects {
+        let effects = self.restore_reveal_inner(source, restore, transition);
+        self.finish_effects(effects)
+    }
+    pub(super) fn restore_reveal_inner<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         restore: &RevealRestore,
@@ -769,7 +798,7 @@ impl CanvasEngine {
             });
         }
         effects.redraw |= changed || focus_changed;
-        self.finish_effects(effects)
+        effects
     }
 
     fn set_reveal_folds<S: GraphSource + ?Sized>(
@@ -829,8 +858,12 @@ impl CanvasEngine {
         if self.is_camera_preview_active() || self.is_peek_reveal_active() {
             return false;
         }
-        self.animator.cancel();
+        let redraw = self.animator.cancel();
         self.camera_preview_start = Some(self.viewport());
+        self.reconcile_without_effects(CanvasEffects {
+            redraw,
+            ..Default::default()
+        });
         true
     }
 
@@ -875,11 +908,17 @@ impl CanvasEngine {
         &mut self,
         transition: Option<ViewportTransition>,
     ) -> CanvasEffects {
+        let effects = self.cancel_camera_preview_inner(transition);
+        self.finish_effects(effects)
+    }
+    pub(super) fn cancel_camera_preview_inner(
+        &mut self,
+        transition: Option<ViewportTransition>,
+    ) -> CanvasEffects {
         let Some(start) = self.camera_preview_start.take() else {
             return CanvasEffects::default();
         };
-        let effects = self.move_viewport(start, transition, ChangeOrigin::Programmatic);
-        self.finish_effects(effects)
+        self.move_viewport(start, transition, ChangeOrigin::Programmatic)
     }
 
     pub fn set_viewport(&mut self, target: ViewportTransform) -> CanvasEffects {
@@ -947,25 +986,32 @@ impl CanvasEngine {
         target: ViewportTransform,
         origin: ChangeOrigin,
     ) -> CanvasEffects {
+        let mut out = CanvasEffects::default();
+        self.update_viewport_into(target, origin, &mut out);
+        out
+    }
+    pub(super) fn update_viewport_into(
+        &mut self,
+        target: ViewportTransform,
+        origin: ChangeOrigin,
+        out: &mut CanvasEffects,
+    ) {
         let Some(target) = self.camera_settings(self.viewport_size).constrain(target) else {
-            return CanvasEffects::default();
+            return;
         };
         if target == self.view.viewport {
-            return CanvasEffects::default();
+            return;
         }
         self.text_surface = None;
         self.view.viewport = target;
         self.view.advance_camera();
         self.drop_probe_dirty = true;
         self.invalidate_frame();
-        CanvasEffects {
-            events: vec![CanvasEvent::ViewportChanged {
-                viewport: target,
-                origin,
-            }],
-            redraw: true,
-            ..CanvasEffects::default()
-        }
+        out.events.push(CanvasEvent::ViewportChanged {
+            viewport: target,
+            origin,
+        });
+        out.redraw = true;
     }
 
     #[must_use]
@@ -1353,6 +1399,15 @@ impl CanvasEngine {
         node: NodeId,
         options: FocusOptions,
     ) -> CanvasEffects {
+        let effects = self.focus_node_with_inner(source, node, options);
+        self.finish_effects(effects)
+    }
+    pub(super) fn focus_node_with_inner<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        node: NodeId,
+        options: FocusOptions,
+    ) -> CanvasEffects {
         let reveal = RevealOptions::default()
             .with_allow_unfold(options.allow_unfold)
             .with_allow_exit_focus_root(options.allow_exit_focus_root);
@@ -1394,7 +1449,7 @@ impl CanvasEngine {
                 self.report_programmatic_selection(&mut effects);
             }
         }
-        self.finish_effects(effects)
+        effects
     }
 
     /// Fit the visible branch subtree inside the padded safe area, opening the path to its root.
