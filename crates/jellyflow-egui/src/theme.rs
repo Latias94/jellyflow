@@ -570,6 +570,8 @@ pub struct CanvasChromeStyle {
     pub reconnect_knob_radius: f32,
     pub connect_handle_border_width: f32,
     pub connect_handle_show_plus: bool,
+    pub connect_handle_visual_style: jellyflow::paint::ConnectHandleVisualStyle,
+    pub connect_handle_hover_glyph: jellyflow::paint::ConnectHandleGlyph,
     pub handle_hover_scale: f32,
     pub marquee_corner_radius: f32,
     pub marquee_border_width: f32,
@@ -584,29 +586,70 @@ pub struct CanvasChromeStyle {
 
 impl Default for CanvasChromeStyle {
     fn default() -> Self {
+        let style = jellyflow::paint::CanvasChromeStyle::egui_defaults();
         Self {
-            resize_handle_radius: 3.5,
-            resize_handle_corner_radius: 2.0,
-            resize_handle_border_width: 1.0,
-            bend_handle_radius: 4.5,
-            reconnect_knob_radius: 5.0,
-            connect_handle_border_width: 1.25,
-            connect_handle_show_plus: true,
-            handle_hover_scale: 1.22,
-            marquee_corner_radius: 3.0,
-            marquee_border_width: 1.25,
-            drop_ring_corner_radius: 8.0,
-            drop_ring_border_width: 2.0,
-            drop_merge_corner_radius: 10.0,
-            drop_container_corner_radius: 12.0,
-            drop_side_badge_corner_radius: 8.0,
-            dimmed_edge_opacity: 0.24,
-            dimmed_minimap_opacity: 0.28,
+            resize_handle_radius: style.resize_handle_radius,
+            resize_handle_corner_radius: style.resize_handle_corner_radius,
+            resize_handle_border_width: style.resize_handle_border_width,
+            bend_handle_radius: style.bend_handle_radius,
+            reconnect_knob_radius: style.reconnect_knob_radius,
+            connect_handle_border_width: style.connect_handle_border_width,
+            connect_handle_show_plus: style.connect_handle_show_plus,
+            handle_hover_scale: style.handle_hover_scale,
+            marquee_corner_radius: style.marquee_corner_radius,
+            marquee_border_width: style.marquee_border_width,
+            drop_ring_corner_radius: style.drop_ring_corner_radius,
+            drop_ring_border_width: style.drop_ring_border_width,
+            drop_merge_corner_radius: style.drop_merge_corner_radius,
+            drop_container_corner_radius: style.drop_container_corner_radius,
+            drop_side_badge_corner_radius: style.drop_side_badge_corner_radius,
+            dimmed_edge_opacity: style.dimmed_edge_opacity,
+            dimmed_minimap_opacity: style.dimmed_minimap_opacity,
+            connect_handle_visual_style: style.connect_handle_visual_style,
+            connect_handle_hover_glyph: style.connect_handle_hover_glyph,
         }
     }
 }
 
 impl CanvasChromeStyle {
+    pub(crate) fn core(self) -> jellyflow::paint::CanvasChromeStyle {
+        let mut style = jellyflow::paint::CanvasChromeStyle::egui_defaults();
+        style.resize_handle_radius = self.resize_handle_radius;
+        style.resize_handle_corner_radius = self.resize_handle_corner_radius;
+        style.resize_handle_border_width = self.resize_handle_border_width;
+        style.bend_handle_radius = self.bend_handle_radius;
+        style.reconnect_knob_radius = self.reconnect_knob_radius;
+        style.connect_handle_border_width = self.connect_handle_border_width;
+        style.connect_handle_show_plus = self.connect_handle_show_plus;
+        style.handle_hover_scale = self.handle_hover_scale;
+        style.marquee_corner_radius = self.marquee_corner_radius;
+        style.marquee_border_width = self.marquee_border_width;
+        style.drop_ring_corner_radius = self.drop_ring_corner_radius;
+        style.drop_ring_border_width = self.drop_ring_border_width;
+        style.drop_merge_corner_radius = self.drop_merge_corner_radius;
+        style.drop_container_corner_radius = self.drop_container_corner_radius;
+        style.drop_side_badge_corner_radius = self.drop_side_badge_corner_radius;
+        style.dimmed_edge_opacity = self.dimmed_edge_opacity;
+        style.dimmed_minimap_opacity = self.dimmed_minimap_opacity;
+        style.connect_handle_visual_style = self.connect_handle_visual_style;
+        style.connect_handle_hover_glyph = self.connect_handle_hover_glyph;
+        style
+    }
+    pub const fn with_connect_handle_visual_style(
+        mut self,
+        style: jellyflow::paint::ConnectHandleVisualStyle,
+    ) -> Self {
+        self.connect_handle_visual_style = style;
+        self
+    }
+    pub const fn with_connect_handle_hover_glyph(
+        mut self,
+        glyph: jellyflow::paint::ConnectHandleGlyph,
+    ) -> Self {
+        self.connect_handle_hover_glyph = glyph;
+        self
+    }
+
     pub const fn with_resize_handle_radius(mut self, value: f32) -> Self {
         self.resize_handle_radius = value;
         self

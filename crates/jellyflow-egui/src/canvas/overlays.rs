@@ -1,9 +1,7 @@
 use super::*;
 use crate::{MiniMapOverlayPainter, MiniMapPaintContext};
 use egui::pos2;
-use jellyflow::{
-    EdgeLabelCandidate, PopoverPlacement, place_popover_in_safe_area, resolve_edge_label_rects,
-};
+use jellyflow::{PopoverPlacement, place_popover_in_safe_area};
 
 impl FlowCanvasState {
     /// Clamps a canvas-local overlay origin to the safe area around the minimap.
@@ -73,59 +71,9 @@ impl FlowCanvasState {
         place: impl Fn(ViewRect) -> ViewRect,
     ) -> Option<ViewRect> {
         let safe = self.safe_insets().inset_rect(self.camera_size()?)?;
-        let preferred = place(safe);
-        if !preferred.is_positive_finite() {
-            return None;
-        }
-        let Some(panel) = self
-            .minimap_bounds()
-            .and_then(|panel| safe.intersect(panel))
-            .filter(|panel| preferred.intersects(*panel))
-        else {
-            return Some(preferred);
-        };
-
-        // These strips cover every axis-aligned placement that avoids the panel.
-        [
-            ViewRect::new(
-                safe.origin,
-                ViewSize::new(panel.left() - safe.left(), safe.size.height),
-            ),
-            ViewRect::new(
-                ViewPoint::new(panel.right(), safe.top()),
-                ViewSize::new(safe.right() - panel.right(), safe.size.height),
-            ),
-            ViewRect::new(
-                safe.origin,
-                ViewSize::new(safe.size.width, panel.top() - safe.top()),
-            ),
-            ViewRect::new(
-                ViewPoint::new(safe.left(), panel.bottom()),
-                ViewSize::new(safe.size.width, safe.bottom() - panel.bottom()),
-            ),
-        ]
-        .into_iter()
-        .filter(|area| area.is_positive_finite())
-        .map(place)
-        .filter(|rect| {
-            rect.is_positive_finite()
-                && !rect.intersects(panel)
-                && rect.left() >= safe.left()
-                && rect.top() >= safe.top()
-                && rect.right() <= safe.right()
-                && rect.bottom() <= safe.bottom()
+        jellyflow::place_overlay_avoiding_panel(safe, size, self.minimap_bounds(), 0., |area| {
+            Some(place(area))
         })
-        .max_by(|a, b| {
-            let fit = |rect: &ViewRect| {
-                (rect.size.width / size.width).min(rect.size.height / size.height)
-            };
-            fit(a).total_cmp(&fit(b)).then_with(|| {
-                b.origin
-                    .distance_to(preferred.origin)
-                    .total_cmp(&a.origin.distance_to(preferred.origin))
-            })
-        })
-        .or(Some(preferred))
     }
 
     pub(super) fn sync_scene_settings(&mut self, viewport: ViewSize) {
@@ -180,19 +128,21 @@ impl FlowCanvasState {
                 options.show_edges = show;
             }
             let frozen = self.input.captured_minimap && self.engine.captured_button().is_some();
-            let scene = self.engine.build_minimap_scene_cached(
+            jellyflow::build_minimap_scene_into(
                 target,
+                self.engine.view(),
                 &frame.presentation,
                 frame.viewport_size,
                 map,
                 options,
+                &mut self.minimap_scene,
             );
             let context = MiniMapPaintContext::new(map, projection.rect.min, frozen);
             paint::minimap(
                 painter,
                 target,
                 context,
-                scene,
+                &self.minimap_scene,
                 self.appearance,
                 callbacks,
                 overlay,
@@ -208,25 +158,19 @@ impl OverlayPainter<'_> {
         frame: &FramePlan,
         callbacks: &mut FlowCanvasCallbacks<'_, T>,
         hits: &mut jellyflow::FrameHits,
-    ) -> (paint::LabelBounds, Option<Rect>) {
-        let mut bounds = paint::LabelBounds::default();
+        pass: &mut jellyflow::paint::EdgeLabelPass,
+        scratch: &mut jellyflow::paint::EdgeLabelPassScratch,
+    ) -> Option<Rect> {
+        let mut chrome = jellyflow::paint::CanvasChromeStyle::egui_defaults();
+        chrome.bend_handle_radius = self.bend_handle_radius;
+        let candidates = pass.prepare_candidates(frame, source, &chrome, scratch);
         let Some(overlay) = callbacks.edge_label.as_mut() else {
-            for item in &frame.edge_labels {
-                hits.push_label(item.edge, item.label_index, None);
-            }
-            return (bounds, None);
+            pass.finalize(scratch, hits);
+            return None;
         };
         let projection = self.projection;
         let zoom = frame.viewport.zoom;
-        let viewport = ViewRect::new(ViewPoint::default(), frame.viewport_size);
         let clip = projection.rect.intersect(self.ui.clip_rect());
-        let clearance = (self.bend_handle_radius + 6.0)
-            .max(self.engine.profile().scene.handle_hit_radius_px + 1.0);
-        let bend_handles: FxHashMap<_, _> = frame
-            .bend_handles
-            .iter()
-            .map(|handle| (handle.edge, (handle.screen_pos, clearance)))
-            .collect();
         // Resolve once per targeted wire, never by indexing a compacted list of visible pills.
         let target = frame
             .presentation
@@ -244,15 +188,13 @@ impl OverlayPainter<'_> {
                     jellyflow::resolve_edge_visual_state(item, &frame.presentation),
                 ))
             });
-        let mut contexts = Vec::with_capacity(frame.edge_labels.len());
-        let mut candidates = Vec::with_capacity(frame.edge_labels.len());
-        for &item in &frame.edge_labels {
+        let mut contexts = Vec::with_capacity(candidates.len());
+        for (index, (&item, candidate)) in frame.edge_labels().iter().zip(candidates).enumerate() {
             let edge = source.edge(item.edge);
-            let Some((text, placement)) = edge.as_ref().and_then(|edge| {
+            let Some((text, _)) = edge.as_ref().and_then(|edge| {
                 edge.label_at(item.label_index)
                     .or_else(|| (item.label_index == 0).then_some(("", edge.label_placement)))
             }) else {
-                hits.push_label(item.edge, item.label_index, None);
                 continue;
             };
             let center = projection.screen(item.screen_pos);
@@ -267,34 +209,13 @@ impl OverlayPainter<'_> {
                 text: text.to_owned(),
             };
             let size = overlay.measure(self.ui.painter(), source, &context);
-            let dragging = frame
-                .presentation
-                .dragging_edge_label
-                .is_some_and(|drag| drag.edge == item.edge && drag.label_index == item.label_index);
-            candidates.push(
-                EdgeLabelCandidate::new(item.screen_pos, ViewSize::new(size.x, size.y))
-                    .with_bend_handle(bend_handles.get(&item.edge).copied())
-                    .with_pinned(dragging || !placement.is_auto()),
-            );
-            contexts.push(context);
+            candidate.size = ViewSize::new(size.x, size.y);
+            contexts.push((index, context));
         }
-        if candidates.is_empty() {
-            return (bounds, None);
-        }
-
-        let obstacles: Vec<_> = frame
-            .backdrop_nodes
-            .iter()
-            .chain(&frame.foreground_nodes)
-            .filter(|item| !item.is_container || item.container_collapsed)
-            .map(NodeLayoutItem::screen_rect)
-            .collect();
-        let solved = resolve_edge_label_rects(viewport, &candidates, &obstacles);
-        let mut attach_rect = None;
-        for (mut context, label_rect) in contexts.into_iter().zip(solved) {
+        pass.resolve_layout(frame, scratch);
+        for (index, mut context) in contexts {
             let item = context.item;
-            let Some(label_rect) = label_rect else {
-                hits.push_label(item.edge, item.label_index, None);
+            let Some(label_rect) = pass.rect(index) else {
                 continue;
             };
             let rect = projection.screen_rect(label_rect);
@@ -303,11 +224,9 @@ impl OverlayPainter<'_> {
                 .canvas_id
                 .with(("edge-label", item.edge, item.label_index));
             let Some(mut child) = self.overlay_ui(id, rect) else {
-                hits.push_label(item.edge, item.label_index, None);
                 continue;
             };
             let visible = child.clip_rect();
-            let attach_target = context.attach_target;
             // An observer alone must not claim the overlay rectangle.
             let layer = child.layer_id();
             child.style_mut().interaction.selectable_labels = false;
@@ -326,7 +245,6 @@ impl OverlayPainter<'_> {
             });
             let interactive = self.track_label_widgets(&child);
             if !painted && !interactive {
-                hits.push_label(item.edge, item.label_index, None);
                 continue;
             }
             let visual = if visible == rect {
@@ -339,18 +257,14 @@ impl OverlayPainter<'_> {
                 projection.local_rect(clip),
                 ViewSize::new(self.label_min_hit_size.x, self.label_min_hit_size.y),
             );
-            hits.push_label_with_hit(
-                item.edge,
-                item.label_index,
-                Some(visual),
-                hit.is_positive_finite().then_some(hit),
+            pass.report_feedback(
+                index,
+                jellyflow::paint::EdgeLabelFeedback::Visible { visual, hit },
             );
-            if attach_target {
-                attach_rect = Some(visible);
-            }
-            bounds.entry(item.edge).or_default().push(visual);
         }
-        (bounds, attach_rect)
+        pass.finalize(scratch, hits);
+        pass.attach_label_rect
+            .map(|rect| projection.screen_rect(rect))
     }
 
     // Passive space selects the edge. Only interactive widgets added by the label own clicks.
@@ -392,10 +306,10 @@ impl OverlayPainter<'_> {
                 .chain(&frame.edge_plan.elevated_edges)
                 .find(|item| item.authored_edge() == Some(edge) && !item.proxied)
             && let Some(point) = match &item.path {
-                jellyflow::EdgePathRef::Dynamic(path) => path
-                    .sample(jellyflow::EdgePathAnchor::Center)
-                    .ok()
-                    .map(|sample| sample.point),
+                jellyflow::EdgePathRef::Dynamic(_) => frame
+                    .edge_plan
+                    .path(item, self.engine.view())
+                    .map(|path| path.label.point),
                 jellyflow::EdgePathRef::Cached(id) => self
                     .engine
                     .view()

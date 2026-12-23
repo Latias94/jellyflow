@@ -84,7 +84,7 @@ impl Lab {
     }
 
     fn panel(&mut self) {
-        self.canvas.set_occluders(vec![ViewRect::new(
+        self.canvas.set_occluders(&[ViewRect::new(
             ViewPoint::new(240., 0.),
             ViewSize::new(240., 330.),
         )]);

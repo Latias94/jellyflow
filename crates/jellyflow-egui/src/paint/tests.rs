@@ -99,6 +99,7 @@ fn resolver_receives_cut_and_splice_flags_and_extreme_tapers_stay_bounded() {
     let plan = view.build_edge_paint_plan_for_edges(&graph, &presentation, &[edge]);
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 500.));
     let mut painter = EdgePainter {
+        batch: &mut EdgeBatch::default(),
         projection: Projection {
             rect,
             viewport: ViewportTransform::default(),
@@ -124,7 +125,7 @@ fn resolver_receives_cut_and_splice_flags_and_extreme_tapers_stay_bounded() {
         &plan,
         &presentation,
         &mut callbacks,
-        &LabelBounds::default(),
+        &edges::LabelBounds::default(),
     );
     assert!(matches!(
         seen.as_slice(),
@@ -283,6 +284,7 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
     let joint = plan.fork_trunks[0].end;
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 300.));
     let mut painter = EdgePainter {
+        batch: &mut EdgeBatch::default(),
         projection: Projection {
             rect,
             viewport: ViewportTransform::default(),
@@ -328,7 +330,7 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
             &plan,
             &presentation,
             &mut callbacks,
-            &LabelBounds::default(),
+            &edges::LabelBounds::default(),
         );
         assert_eq!(animated, !all_dim && opacity > 0.);
         if opacity == 0. {
@@ -389,7 +391,7 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
         &plan,
         &presentation,
         &mut callbacks,
-        &LabelBounds::default(),
+        &edges::LabelBounds::default(),
     );
     assert!(shapes.is_empty());
 }
@@ -455,7 +457,7 @@ fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
     };
     let mount = engine.begin_frame(&graph, projection.size());
     let frame = engine.finish_frame(&graph, mount, []);
-    assert_eq!(frame.offscreen_indicators.len(), 1);
+    assert_eq!(frame.offscreen_indicators().len(), 1);
     let ctx = egui::Context::default();
     let host = Rect::from_min_max(pos2(100., 10.), pos2(630., 440.));
     for safe in [
@@ -469,8 +471,10 @@ fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
                 projection,
                 &frame,
                 safe,
+                &[],
                 egui::TextStyle::Small.resolve(ui.style()),
                 &mut jellyflow::FrameHits::default(),
+                &mut IndicatorScratch::default(),
             ) {
                 indicator.paint(
                     ui,
@@ -478,6 +482,7 @@ fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
                     ui.unique_id(),
                     CanvasTheme::light(),
                     HitTarget::Background,
+                    &jellyflow::DefaultCanvasA11yFormatter,
                 );
             }
         });

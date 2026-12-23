@@ -280,6 +280,7 @@ fn summary_bracket_resolves_once_and_follows_summary_node_state() {
             (false, false, NodeEmphasis::Dimmed, EdgeVisualRole::Dimmed),
         ] {
             let mut canvas = canvas();
+            canvas.set_motion_profile(jellyflow::MotionProfile::instant());
             let mut events = Vec::new();
             if selected {
                 let mut selection = Selection::default();

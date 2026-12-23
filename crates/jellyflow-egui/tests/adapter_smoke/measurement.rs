@@ -95,7 +95,7 @@ fn anchored_auto_card_paints_with_post_flush_chrome_and_hit_geometry() {
         );
     assert!(
         rendered.shapes.iter().any(
-            |s| matches!(&s.shape, Shape::Circle(c) if c.center == connect && c.radius == 4.0)
+            |s| matches!(&s.shape, Shape::Circle(c) if c.center == connect && c.radius == 3.5)
         )
     );
     assert_eq!(
@@ -449,7 +449,7 @@ fn read_only_source_renders_directly_with_a_disabled_port() {
             .unwrap()
             .nodes
             .iter()
-            .any(|(_, n)| n.label() == Some("left port") && n.is_disabled())
+            .any(|(_, n)| n.label() == Some("left port, disabled") && n.is_disabled())
     );
 }
 
@@ -525,7 +525,13 @@ fn overview_ports_are_disabled_for_scene_and_override() {
                 .unwrap()
                 .nodes
                 .iter()
-                .any(|(_, n)| n.label() == Some("left port") && n.is_disabled() == disabled)
+                .any(|(_, n)| n.label()
+                    == Some(if disabled {
+                        "left port, disabled"
+                    } else {
+                        "left port"
+                    })
+                    && n.is_disabled() == disabled)
         );
     };
     run(&mut canvas, 0., false);

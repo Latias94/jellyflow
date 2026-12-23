@@ -502,7 +502,9 @@ fn unhandled_drop_falls_back_to_one_verified_splice_transaction() {
         run_frame(&ctx, raw_frame(time, vec![event]), |ui| {
             let mut draw = render;
             let mut callbacks = FlowCanvasCallbacks::new(&mut draw);
-            let mut fallback = |_: &mut ControlledHostDoc, _| DropCommitOutcome::Unhandled;
+            let mut fallback = |_: &mut ControlledHostDoc, _: &jellyflow::CanvasView, _| {
+                DropCommitOutcome::Unhandled
+            };
             let mut splice = |_: &ControlledHostDoc, id, node| {
                 calls.push((id, node));
                 Some((EdgeAnchor::default(), EdgeAnchor::default()))

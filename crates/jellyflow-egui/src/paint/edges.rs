@@ -7,9 +7,10 @@ use jellyflow::{
     resolve_summary_bracket_visual_state, sample_polyline_marker_pose_with_tangent,
 };
 
-pub(crate) type LabelBounds = FxHashMap<jellyflow::EdgeId, Vec<ViewRect>>;
+pub(crate) type LabelBounds = jellyflow::paint::EdgeLabelPassScratch;
 
-pub(crate) struct EdgePainter {
+pub(crate) struct EdgePainter<'a> {
+    pub batch: &'a mut EdgeBatch,
     pub projection: Projection,
     pub clip: Rect,
     pub appearance: CanvasAppearance,
@@ -20,13 +21,14 @@ pub(crate) struct EdgePainter {
 }
 
 #[derive(Default)]
-struct EdgeBatch {
+pub(crate) struct EdgeBatch {
     shapes: Vec<Shape>,
-    segments: Vec<(ViewPoint, ViewPoint, f64)>,
+    walk: jellyflow::StrokeWalkScratch,
+    wings: ForkWingAccumulator<Color32>,
     scratch: ribbon::Scratch,
 }
 
-impl EdgePainter {
+impl EdgePainter<'_> {
     pub fn edges<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -36,17 +38,18 @@ impl EdgePainter {
         callbacks: &mut FlowCanvasCallbacks<'_, S>,
         labels: &LabelBounds,
     ) -> (Vec<Shape>, bool) {
-        let mut batch = EdgeBatch::default();
         let mut animated = false;
         let theme = self.appearance.theme;
         let zoom = self.projection.viewport.zoom;
         let default_width = base_width(Some(self.appearance.edge_width), 2.0);
         // Reserve the back layer so even stateful resolvers run only once per branch.
-        batch.shapes.resize(plan.fork_trunks.len(), Shape::Noop);
-        let mut wings = ForkWingAccumulator::new();
+        self.batch
+            .shapes
+            .resize(plan.fork_trunks.len(), Shape::Noop);
+        self.batch.wings.clear();
         for (elevated, edges) in [(false, &plan.resting_edges), (true, &plan.elevated_edges)] {
             for item in edges {
-                let Some(path) = item.path.path(view) else {
+                let Some(path) = plan.path(item, view) else {
                     continue;
                 };
                 let role = resolve_edge_visual_state(item, presentation);
@@ -91,7 +94,9 @@ impl EdgePainter {
                 };
                 let opacity = finite_opacity(style.opacity, 1.0) * item.lod_opacity;
                 let resting_color = style.color.unwrap_or(default).gamma_multiply(opacity);
-                wings.record_edge_item(item, resting_color, spec.resting_width_px);
+                self.batch
+                    .wings
+                    .record_edge_item(item, resting_color, spec.resting_width_px);
                 let mut ink = self.ink(style, spec, role, default);
                 if item.hide_markers {
                     ink.style.source_marker = None;
@@ -106,9 +111,15 @@ impl EdgePainter {
                 );
                 let bounds = target
                     .authored_edge()
-                    .and_then(|id| labels.get(&id))
-                    .map_or(&[][..], Vec::as_slice);
-                animated |= self.path(&mut batch, path, &ink, bounds, spec.phase_px, Some(item));
+                    .map_or(&[][..], |id| labels.knockouts_for_edge(id));
+                animated |= self.path(
+                    path.commands,
+                    &ink,
+                    bounds,
+                    spec.phase_px,
+                    item.simplified_lod,
+                    plan.crossing_gaps(item),
+                );
             }
             for item in &plan.summary_brackets {
                 if item.is_elevated() != elevated {
@@ -130,15 +141,25 @@ impl EdgePainter {
                     zoom,
                     base_width(style.width, default_width),
                 )
-                .with_role(role);
+                .with_role(role)
+                .with_hover_progress(item.hover_progress)
+                .with_emphasis_dim(item.emphasis_dim);
                 if let Some(spec) = self.visual_spec(style, options) {
                     let mut ink = self.ink(style, spec, role, theme.structural);
-                    ink.apply_opacity(finite_opacity(style.opacity, 1.0) * self.role_opacity(role));
-                    animated |= self.path(&mut batch, &item.path, &ink, &[], spec.phase_px, None);
+                    ink.apply_opacity(
+                        finite_opacity(style.opacity, 1.0)
+                            * egui::lerp(
+                                1.0..=dimmed_opacity(&self.appearance),
+                                finite_opacity(item.emphasis_dim, 0.),
+                            ),
+                    );
+                    if let Some(path) = plan.bracket_path(item) {
+                        animated |= self.path(path.commands, &ink, &[], spec.phase_px, false, &[]);
+                    }
                 }
             }
         }
-        let mut shapes = batch.shapes;
+        let mut shapes = std::mem::take(&mut self.batch.shapes);
         let mut junctions = FxHashMap::default();
         let trunk_width = resolve_edge_visual_spec(EdgeVisualOptions::new(
             EdgeKind::Structural,
@@ -149,7 +170,9 @@ impl EdgePainter {
         for (slot, trunk) in plan.fork_trunks.iter().enumerate() {
             let key = (trunk.parent, trunk.side);
             let (mut color, width, dimmed) =
-                wings.resolve(trunk.parent, trunk.side, theme.structural, trunk_width);
+                self.batch
+                    .wings
+                    .resolve(trunk.parent, trunk.side, theme.structural, trunk_width);
             if dimmed {
                 color = color.gamma_multiply(dimmed_opacity(&self.appearance));
             }
@@ -186,11 +209,17 @@ impl EdgePainter {
                     fork.arms.push(to);
                 }
             } else {
-                shapes[slot] = ribbon::trunk(from, to, stroke, self.pixels_per_point);
+                shapes[slot] = ribbon::trunk(
+                    from,
+                    to,
+                    stroke,
+                    self.pixels_per_point,
+                    &mut self.batch.scratch,
+                );
             }
         }
         for (slot, fork) in junctions.into_values() {
-            shapes[slot] = fork.shape(self.pixels_per_point);
+            shapes[slot] = fork.shape(self.pixels_per_point, &mut self.batch.scratch);
         }
         // Deferred fork slots now have their final colors. Merge the back
         // layer with the first ribbon only if nothing separates them.
@@ -254,9 +283,8 @@ impl EdgePainter {
         };
         let mut ink = self.ink(style, spec, role, theme.accent);
         ink.apply_opacity(finite_opacity(style.opacity, 1.0));
-        let mut batch = EdgeBatch::default();
-        let animated = self.path(&mut batch, path, &ink, &[], spec.phase_px, None);
-        painter.extend(batch.shapes);
+        let animated = self.path(&path.commands, &ink, &[], spec.phase_px, false, &[]);
+        painter.extend(self.batch.shapes.drain(..));
         animated
     }
 
@@ -317,48 +345,31 @@ impl EdgePainter {
         }
     }
 
-    fn role_opacity(&self, role: EdgeVisualRole) -> f32 {
-        if role == EdgeVisualRole::Dimmed {
-            dimmed_opacity(&self.appearance)
-        } else {
-            1.0
-        }
-    }
-
-    /// Paints the stroke and markers, returning whether the visible shaft needs another frame.
     fn path(
         &mut self,
-        batch: &mut EdgeBatch,
-        path: &EdgePath,
+        commands: &[PathCommand],
         ink: &Ink,
         labels: &[ViewRect],
         phase: f64,
-        item: Option<&jellyflow::EdgePaintItem>,
+        simplified: bool,
+        crossings: &[jellyflow::EdgeCrossingGap],
     ) -> bool {
-        let simplified = item.is_some_and(|i| i.simplified_lod);
-        let crossings = item.map_or(&[][..], |i| i.crossing_gaps.as_slice());
-        let error_px = if simplified { 2.0 } else { 0.1 };
-        let Some(options) =
-            EdgeFlattenOptions::new(error_px).for_zoom(self.projection.viewport.zoom)
-        else {
-            return false;
-        };
-        let Ok(flat) = flatten_edge_path(path, options) else {
-            return false;
-        };
         let EdgeBatch {
             shapes,
-            segments,
+            walk,
             scratch,
-        } = batch;
-        segments.clear();
-        segments.extend(flat.segments.iter().filter_map(|segment| {
-            let from = self.projection.canvas(segment.from)?;
-            let to = self.projection.canvas(segment.to)?;
-            let segment = stroke_segment(from, to);
-            (segment.2 > 0.001 && segment.2.is_finite()).then_some(segment)
-        }));
-        let total: f64 = segments.iter().map(|segment| segment.2).sum();
+            ..
+        } = self.batch;
+        let Some(total) = jellyflow::stroke::flatten_edge_path_to_screen_into(
+            commands,
+            self.projection.viewport,
+            if simplified { 2. } else { 0.1 },
+            walk,
+        ) else {
+            return false;
+        };
+        jellyflow::resolve_crossing_arc_gaps_into(total, crossings, &mut walk.gaps);
+        let segments = &walk.screen_segments;
         let source_kind = ink.style.source_marker.unwrap_or(ink.markers[0]);
         let target_kind = ink.style.target_marker.unwrap_or(ink.markers[1]);
         let Some(interval) = ink.stroke_interval(
@@ -382,7 +393,7 @@ impl EdgePainter {
                 scratch,
                 ribbon::RibbonPaintStyle {
                     debug_knockouts: self.debug_knockouts.as_mut(),
-                    gaps: &jellyflow::resolve_crossing_arc_gaps(total, crossings),
+                    gaps: &walk.gaps,
                     pixels_per_point: self.pixels_per_point,
                     ink,
                     phase,
@@ -428,20 +439,32 @@ impl EdgePainter {
             if !metrics.is_visible() {
                 continue;
             }
-            let tangent = if from_start {
-                path.source_tangent()
-            } else {
-                path.target_tangent()
+            // Keep analytical cubic endpoint directions. The sampler handles degenerate controls.
+            let tangent = match (from_start, commands) {
+                (
+                    true,
+                    [
+                        PathCommand::MoveTo(p),
+                        PathCommand::CubicTo { control1: q, .. },
+                        ..,
+                    ],
+                )
+                | (
+                    false,
+                    [
+                        ..,
+                        PathCommand::CubicTo {
+                            control2: p, to: q, ..
+                        },
+                    ],
+                ) => Some(ViewPoint::new(q.x - p.x, q.y - p.y)),
+                _ => None,
             };
-            if let Some(pose) = sample_polyline_marker_pose_with_tangent(
-                segments,
-                start,
-                end,
-                tip_dist,
-                from_start,
-                metrics,
-                tangent.map(|t| ViewPoint::new(t.x, t.y)),
+            if let Some(mut pose) = sample_polyline_marker_pose_with_tangent(
+                segments, start, end, tip_dist, from_start, metrics, tangent,
             ) {
+                pose.tip.x += self.projection.rect.min.x;
+                pose.tip.y += self.projection.rect.min.y;
                 shapes.extend(marker(self.clip, kind, pose, color, ink.marker_fill, width));
             }
         }

@@ -155,17 +155,17 @@ fn paint_vignette(painter: &Painter, rect: Rect, vignette: BackgroundVignette) {
     if !extent.is_finite() || extent == 0.0 || strength == 0.0 {
         return;
     }
-    let inner = rect.shrink2(rect.size() * extent);
+    let Some(traps) = jellyflow::paint::build_vignette_trapezoids(screen_clip(rect), extent) else {
+        return;
+    };
     let mut mesh = egui::Mesh::default();
-    let edge = vignette.color.gamma_multiply(strength);
-    for (r, color) in [(rect, edge), (inner, Color32::TRANSPARENT)] {
-        for corner in [
-            r.left_top(),
-            r.right_top(),
-            r.right_bottom(),
-            r.left_bottom(),
-        ] {
-            mesh.colored_vertex(corner, color);
+    for (index, color) in [
+        (0, vignette.color.gamma_multiply(strength)),
+        (3, Color32::TRANSPARENT),
+    ] {
+        for trap in traps {
+            let p = trap.vertices[index];
+            mesh.colored_vertex(pos2(p.x, p.y), color);
         }
     }
     for i in 0..4 {

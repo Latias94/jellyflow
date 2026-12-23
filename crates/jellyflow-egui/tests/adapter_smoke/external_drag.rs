@@ -248,7 +248,7 @@ fn paused_external_drag_termination_allows_the_next_pointer_capture() {
             if minimap {
                 canvas.appearance.minimap = MiniMapPlacement::TopLeft;
             } else {
-                canvas.set_occluders(vec![ViewRect::new(
+                canvas.set_occluders(&[ViewRect::new(
                     ViewPoint::default(),
                     ViewSize::new(100.0, 100.0),
                 )]);

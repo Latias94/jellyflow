@@ -144,10 +144,16 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
     if let Some(overlay) = overlay {
         overlay(&painter, source, &context);
     }
-    let lens = context
-        .view_rect_to_screen(scene.viewport_rect)
-        .intersect(rect.shrink(2.0));
-    if lens.width() > 2.0 && lens.height() > 2.0 {
+    if let Some(lens) = context
+        .projection
+        .panel_rect
+        .shrink(2.)
+        .and_then(|panel| scene.clamped_lens_rect(panel))
+    {
+        let lens = context.view_rect_to_screen(lens);
+        if lens.width() <= 2. || lens.height() <= 2. {
+            return;
+        }
         painter.rect(
             lens,
             clamp_decoration(panel.viewport_corner_radius, lens),

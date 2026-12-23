@@ -32,8 +32,9 @@ impl FlowCanvasState {
         });
         if discard {
             discard_or_repaint(ctx, discard_reason);
+        } else {
+            self.request_repaint_if_needed(ctx);
         }
-        self.request_repaint_if_needed(ctx);
         discard
     }
 
@@ -57,10 +58,8 @@ impl FlowCanvasState {
 
     /// Request a repaint while the focused window's canvas has active motion.
     pub fn request_repaint_if_needed(&self, ctx: &egui::Context) -> bool {
-        let animated = self
-            .last_rendered
-            .is_some_and(|frame| frame.animated && frame.viewport_id == ctx.viewport_id());
-        let should_repaint = (self.engine.needs_visual_frame() || animated)
+        let wake = self.wake_demand();
+        let should_repaint = (wake.redraw || wake.needs_visual_frame())
             && ctx.input(|i| i.focused && input::window_focused(&i.raw));
         if should_repaint {
             ctx.request_repaint();
@@ -132,7 +131,6 @@ impl FlowCanvasState {
             self.viewport_settle_deadline = None;
         }
         self.sync_scene_settings(projection.size());
-        let was_moving = self.engine.is_viewport_moving();
         let mut input =
             self.input
                 .handle(&response, projection, &mut self.engine, target, callbacks);
@@ -146,13 +144,7 @@ impl FlowCanvasState {
             .drain(..)
             .filter_map(|(key, event)| key.is_none_or(|key| key == document).then_some(event));
         input.events.splice(..0, pending);
-        let viewport_settled = self.reconcile_viewport_settle(
-            document,
-            input.now,
-            input
-                .viewport_settled
-                .filter(|snapshot| was_moving || snapshot.viewport != projection.viewport),
-        );
+        self.reconcile_viewport_settle(document, input.now, &mut input.events);
         let viewport_moving = self.is_viewport_moving();
         let motion_kind = self.engine.viewport_motion_kind();
         let settled_zoom = self.engine.settled_zoom();
@@ -163,7 +155,41 @@ impl FlowCanvasState {
             titles: RefCell::default(),
         };
         let editor = std::cell::Cell::new(None);
-        let mut mount = self.engine.begin_frame(target, projection.size());
+        let mut buffers = self.frame_buffers.take().unwrap_or_default();
+        let FrameBuffers {
+            mount,
+            frame,
+            measurements,
+            hits,
+            labels,
+            label_scratch,
+            edges,
+            interaction,
+            drop_preview,
+            crossings,
+            indicators: indicator_scratch,
+        } = &mut *buffers;
+        hits.get_mut().clear();
+        self.engine
+            .begin_frame_into(target, projection.size(), mount);
+        let mut measurement_delta = jellyflow::MeasurementDelta::default();
+        macro_rules! finish_mount {
+            () => {
+                if !finish_measured(&mut self.engine, target, mount, measurements, frame) {
+                    self.frame_buffers = Some(buffers);
+                    self.hovered_part = None;
+                    discard_or_repaint(ui.ctx(), "canvas mount superseded");
+                    return self.complete_response(
+                        response,
+                        document,
+                        input,
+                        Default::default(),
+                        measurement_delta,
+                        false,
+                    );
+                }
+            };
+        }
         let projection = Projection {
             rect,
             viewport: mount.viewport,
@@ -192,26 +218,31 @@ impl FlowCanvasState {
                     && item.origin != (0.0, 0.0)
                     && item.explicit_size.is_none()
             });
-        let mut preliminary: Vec<_> = anchored_cards
-            .filter_map(|item| {
-                let measurement = card_painter.render(ui, target, item, callbacks, None)?;
-                let size = item.sizing.resolve(Some(measurement.size), item.known_size);
-                (size != item.known_size).then_some(measurement)
-            })
-            .collect();
-        preliminary.extend(
+        measurements.clear();
+        measurements.extend(anchored_cards.filter_map(|item| {
+            let measurement = card_painter.render(ui, target, item, callbacks, None)?;
+            let size = item.sizing.resolve(Some(measurement.size), item.known_size);
+            (size != item.known_size).then_some(measurement)
+        }));
+        measurements.extend(
             mount
                 .measure_only_nodes
                 .iter()
                 .filter_map(|item| card_painter.render(ui, target, item, callbacks, None)),
         );
-        let mut measurement_delta = jellyflow::MeasurementDelta::default();
-        if !preliminary.is_empty() {
-            measurement_delta = self
+        if !measurements.is_empty() {
+            finish_mount!();
+            measurement_delta = std::mem::take(&mut frame.measurement_delta);
+            // This sizing-only pass deliberately mounted no native label or widget hits.
+            if self
                 .engine
-                .finish_frame(target, mount, preliminary)
-                .measurement_delta;
-            mount = self.engine.begin_frame(target, projection.size());
+                .publish_frame_hits_reusing(frame, hits.get_mut())
+                != jellyflow::PublishHitsOutcome::Published
+            {
+                discard_or_repaint(ui.ctx(), "canvas sizing hits superseded");
+            }
+            self.engine
+                .begin_frame_into(target, projection.size(), mount);
         }
         let card_painter = CardRenderer {
             lock_simplified: self.appearance.lock_simplified_lod_size,
@@ -227,10 +258,9 @@ impl FlowCanvasState {
             canvas_id,
         };
         let mut widgets = WidgetRegions::default();
-        let mut measurements = Vec::new();
+        measurements.clear();
         let painter = ui.painter_at(rect);
         let lod = mount.lod;
-        let hits = RefCell::new(jellyflow::FrameHits::default());
         let paint_layer = |callbacks: &mut FlowCanvasCallbacks<'_, T>,
                            layer,
                            projection: Projection,
@@ -242,7 +272,7 @@ impl FlowCanvasState {
                     &CanvasPaintContext {
                         layer,
                         frame,
-                        hits: &hits,
+                        hits,
                         host_part_min_hit_size: self.appearance.host_part_min_hit_size,
                         clip: painter.clip_rect(),
                         rect,
@@ -284,7 +314,7 @@ impl FlowCanvasState {
         } else if let Some(id) = editor.get() {
             self.input.edit_owner = Some((ui.ctx().viewport_id(), id));
         }
-        let mut frame = self.engine.finish_frame(target, mount, measurements);
+        finish_mount!();
         merge_ids(
             &mut measurement_delta.nodes,
             std::mem::take(&mut frame.measurement_delta.nodes),
@@ -299,12 +329,14 @@ impl FlowCanvasState {
             rect,
             viewport: frame.viewport,
         };
-        self.visible_node_ids = frame
-            .backdrop_nodes
-            .iter()
-            .chain(&frame.foreground_nodes)
-            .map(|item| item.id)
-            .collect();
+        self.visible_node_ids.clear();
+        self.visible_node_ids.extend(
+            frame
+                .backdrop_nodes
+                .iter()
+                .chain(&frame.foreground_nodes)
+                .map(|item| item.id),
+        );
         let first_behind = painter
             .ctx()
             .graphics_mut(|graphics| graphics.entry(painter.layer_id()).next_idx());
@@ -312,7 +344,7 @@ impl FlowCanvasState {
             callbacks,
             CanvasPaintLayer::BehindBackdrop,
             projection,
-            &frame,
+            frame,
         );
         insert_backdrop_art(&painter, behind_backdrop_slot, first_behind);
         let debug_layers = match self.debug_overlay {
@@ -320,6 +352,7 @@ impl FlowCanvasState {
             _ => None,
         };
         let mut edge_painter = EdgePainter {
+            batch: edges,
             debug_knockouts: debug_layers
                 .filter(|layers| layers.label_obstacles)
                 .map(|_| Vec::new()),
@@ -337,11 +370,11 @@ impl FlowCanvasState {
             callbacks,
             CanvasPaintLayer::AboveBackdrop,
             projection,
-            &frame,
+            frame,
         );
         let (backdrop, foreground) = cards::adornments(
             target,
-            &frame,
+            frame,
             projection,
             callbacks,
             &mut hits.borrow_mut(),
@@ -349,11 +382,19 @@ impl FlowCanvasState {
             self.appearance.adornment_min_hit_size,
         );
         painter.extend(backdrop);
-        paint::emphasis_wash(
+        jellyflow::paint::build_interaction_overlay_primitives(
+            frame,
+            &self.appearance.chrome.core(),
+            interaction,
+        );
+        paint::interaction(
             &painter,
             projection,
             self.appearance.theme,
-            &frame.backdrop_nodes,
+            interaction,
+            crossings,
+            true,
+            || {},
         );
         insert_backdrop_art(&painter, backdrop_art_slot, first_art);
         painter.extend(foreground);
@@ -368,43 +409,54 @@ impl FlowCanvasState {
             overlay_margin_px: self.appearance.overlay_margin_px,
             widgets: &mut widgets,
         };
-        let (label_bounds, attach_rect) =
-            overlays.paint_edge_labels(target, &frame, callbacks, &mut hits.borrow_mut());
+        let attach_rect = overlays.paint_edge_labels(
+            target,
+            frame,
+            callbacks,
+            &mut hits.borrow_mut(),
+            labels,
+            label_scratch,
+        );
         paint_layer(
             callbacks,
             CanvasPaintLayer::AboveForeground,
             projection,
-            &frame,
+            frame,
         );
         let indicators = paint::indicators(
             &painter,
             projection,
-            &frame,
+            frame,
             projection.screen_rect(overlays.engine.safe_viewport_rect(frame.viewport_size)),
+            overlays.engine.occluders(),
             egui::TextStyle::Small.resolve(overlays.ui.style()),
             &mut hits.borrow_mut(),
+            indicator_scratch,
         );
-        let published = overlays
+        if overlays
             .engine
-            .publish_frame_hits(&mut frame, hits.into_inner());
-        debug_assert!(published);
+            .publish_frame_hits_reusing(frame, hits.get_mut())
+            != jellyflow::PublishHitsOutcome::Published
+        {
+            discard_or_repaint(overlays.ui.ctx(), "canvas hits superseded");
+        }
         let (edge_shapes, mut animated) = edge_painter.edges(
             target,
             overlays.engine.view(),
             &frame.edge_plan,
             &frame.presentation,
             callbacks,
-            &label_bounds,
+            label_scratch,
         );
         if !frame.exiting_nodes.is_empty() || !frame.exiting_edges.is_empty() {
             painter.set(
                 exit_slot,
-                paint::exiting(projection, self.appearance, &frame),
+                paint::exiting(projection, self.appearance, frame),
             );
         }
         painter.set(edge_slot, Shape::Vec(edge_shapes));
 
-        overlays.retain_edge_action(&mut frame, input.hover_pos);
+        overlays.retain_edge_action(frame, input.hover_pos);
         let pick_hover = |engine: &CanvasEngine| {
             input.hover_pos.map(|pos| {
                 engine
@@ -422,17 +474,19 @@ impl FlowCanvasState {
         paint::interaction(
             &painter,
             projection,
-            self.appearance,
-            &frame,
-            hovered,
+            self.appearance.theme,
+            interaction,
+            crossings,
+            false,
             || {
                 paint::drop_preview(
                     &painter,
                     projection,
                     self.appearance,
-                    &frame,
+                    frame,
                     target,
                     attach_rect,
+                    drop_preview,
                     callbacks,
                 )
             },
@@ -444,9 +498,10 @@ impl FlowCanvasState {
                 canvas_id,
                 self.appearance.theme,
                 hovered,
+                formatter.as_ref(),
             );
         }
-        overlays.paint_chrome(target, &frame, callbacks);
+        overlays.paint_chrome(target, frame, callbacks);
         // Native chrome registers its overlays after interaction paint.
         if callbacks.selection_overlay.is_some()
             || callbacks.node_hover_chrome.is_some()
@@ -459,7 +514,7 @@ impl FlowCanvasState {
         self.paint_minimap(
             &painter,
             target,
-            &frame,
+            frame,
             projection,
             callbacks,
             minimap_overlay,
@@ -479,10 +534,14 @@ impl FlowCanvasState {
                 projection,
                 &self.engine,
                 target,
-                &frame,
-                label_bounds
-                    .values()
-                    .flatten()
+                frame,
+                frame
+                    .edge_labels()
+                    .iter()
+                    .map(|item| item.edge)
+                    .collect::<rustc_hash::FxHashSet<_>>()
+                    .into_iter()
+                    .flat_map(|id| label_scratch.knockouts_for_edge(id))
                     .chain(edge_painter.debug_knockouts.iter().flatten())
                     .copied(),
                 layers,
@@ -492,20 +551,34 @@ impl FlowCanvasState {
             ui,
             &response,
             canvas_id,
-            &frame,
+            frame,
             projection,
             self.engine.view(),
         );
         let cursor = input.cursor.unwrap_or(frame.presentation.cursor);
+        let over_hud = matches!(
+            self.hovered_part,
+            Some(CanvasPart::Occluder | CanvasPart::Overlay(_))
+        );
         if self.engine.captured_button().is_some()
-            || self.active_external_drag().is_some()
+            || (self.active_external_drag().is_some() && !over_hud)
             || (response.contains_pointer()
+                && input.hover_pos.is_some()
+                && !over_hud
                 && !input.yields_cursor
                 && ui.ctx().dragged_id().is_none())
         {
             ui.ctx().set_cursor_icon(input::cursor_icon(cursor));
         }
-        if input.focused && (self.engine.needs_visual_frame() || animated) {
+        self.engine.set_animated_edges_visible(animated);
+        let pending = self.engine.take_pending_effects();
+        input
+            .committed_receipts
+            .extend(pending.committed_receipts().cloned());
+        input.events.extend(pending.events);
+        self.reconcile_viewport_settle(document, input.now, &mut input.events);
+        let wake = self.wake_demand();
+        if input.focused && (wake.redraw || wake.needs_visual_frame()) {
             ui.ctx().request_repaint();
         }
         if input.focused
@@ -517,13 +590,38 @@ impl FlowCanvasState {
             );
         }
         self.last_rendered = Some(RenderedFrame {
-            animated,
             frame_nr: ui.ctx().cumulative_frame_nr(),
             pass_nr: ui.ctx().cumulative_pass_nr(),
             viewport_id: ui.ctx().viewport_id(),
             document: target.document_key(),
             revisions: target.revisions(),
             scene_rev: self.engine.view().scene_rev(),
+        });
+        let stats = frame.stats;
+        let measurement_delta = std::mem::take(&mut frame.measurement_delta);
+        self.frame_buffers = Some(buffers);
+        self.complete_response(
+            response,
+            document,
+            input,
+            stats,
+            measurement_delta,
+            animated,
+        )
+    }
+
+    fn complete_response(
+        &mut self,
+        response: Response,
+        document: DocumentKey,
+        mut input: input::FrameInputEffects,
+        stats: jellyflow::FrameStats,
+        measurement_delta: jellyflow::MeasurementDelta,
+        animated: bool,
+    ) -> FlowCanvasResponse {
+        let viewport_settled = input.events.iter().rev().find_map(|event| match event {
+            CanvasEvent::ViewportSettled(snapshot) => Some(*snapshot),
+            _ => None,
         });
         let mut paste_requests = input.paste_requests.into_iter();
         input.committed_receipts.splice(
@@ -533,12 +631,12 @@ impl FlowCanvasState {
                 .filter_map(|(key, receipt)| (key == document).then_some(receipt)),
         );
         FlowCanvasResponse {
-            stats: frame.stats,
+            stats,
             response,
             events: input.events,
             changed: !input.committed_receipts.is_empty(),
             committed_receipts: input.committed_receipts,
-            measurement_delta: frame.measurement_delta,
+            measurement_delta,
             paste_request: paste_requests.next(),
             paste_images: input.paste_images,
             additional_paste_requests: paste_requests.collect(),
@@ -548,6 +646,35 @@ impl FlowCanvasState {
             viewport_settled,
             external_release: input.external_release,
         }
+    }
+}
+
+fn finish_measured<S: GraphSource + ?Sized>(
+    engine: &mut CanvasEngine,
+    source: &S,
+    mount: &mut jellyflow::MountPlan,
+    measurements: &[NodeMeasurement],
+    frame: &mut FramePlan,
+) -> bool {
+    let finish = |engine: &mut CanvasEngine,
+                  mount: &mut jellyflow::MountPlan,
+                  frame: &mut FramePlan,
+                  refs: &[jellyflow::NodeMeasurementRef<'_>]| {
+        engine.finish_frame_into(source, mount, refs, frame)
+            == jellyflow::FinishFrameStatus::Accepted
+    };
+    let Some(first) = measurements.first() else {
+        return finish(engine, mount, frame, &[]);
+    };
+    let mut inline = [first.as_ref(); 128];
+    if let Some(slots) = inline.get_mut(..measurements.len()) {
+        for (slot, measurement) in slots.iter_mut().zip(measurements) {
+            *slot = measurement.as_ref();
+        }
+        finish(engine, mount, frame, slots)
+    } else {
+        let refs: Vec<_> = measurements.iter().map(NodeMeasurement::as_ref).collect();
+        finish(engine, mount, frame, &refs)
     }
 }
 
