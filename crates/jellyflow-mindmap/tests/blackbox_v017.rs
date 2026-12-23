@@ -444,9 +444,12 @@ fn controlled_plan_creates_moves_and_keeps_the_displayed_anchor_stable() {
     assert_eq!(report.effects.wake, Some(engine.wake_demand()));
     assert_eq!(report.effects.apply_outcomes, [report.apply_outcome]);
     let stale = apply_mindmap_plan_to_engine(&mut engine, &mut doc, &plan, true);
+    let wake = engine.wake_demand();
     assert_eq!(stale.effects.rejections().count(), 1);
     assert_eq!(stale.effects.cursor, None);
-    assert_eq!(stale.effects.wake, None);
+    assert_eq!(stale.effects.wake, Some(wake));
+    assert_eq!(stale.effects.needs_tick, wake.needs_tick());
+    assert_eq!(stale.effects.needs_visual_frame, wake.needs_visual_frame());
     assert_eq!(doc.rev.topology, 1);
     assert_eq!(engine.viewport().pan, camera.pan - delta);
 }

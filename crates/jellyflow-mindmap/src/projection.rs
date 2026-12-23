@@ -1,10 +1,11 @@
 //! A read-only projection of visibility and candidate resting geometry.
 use crate::queries::RestingLayouts;
 use jellyflow::{
-    CanvasEngine, CanvasRect, CanvasSize, CanvasView, GraphSource, NodeFacts, NodeId, RevealPlan,
-    RevealRestore, RevealTarget, node_bounds_checked,
+    CanvasEngine, CanvasRect, CanvasSize, CanvasView, CollapsedContainerSizing, GraphSource,
+    NodeFacts, NodeId, RevealPlan, RevealRestore, RevealTarget, node_bounds_checked,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeMap;
 
 #[cfg(test)]
 mod tests;
@@ -127,6 +128,8 @@ pub(crate) struct SpeculativeView<'a> {
     pub base: &'a CanvasView,
     overrides: Overrides,
     visibility: FxHashMap<NodeId, Visibility>,
+    collapsed_container_sizes: BTreeMap<NodeId, CanvasSize>,
+    collapsed_container_sizing: Option<CollapsedContainerSizing>,
 }
 
 impl<'a> SpeculativeView<'a> {
@@ -135,7 +138,14 @@ impl<'a> SpeculativeView<'a> {
             base,
             overrides: Overrides::default(),
             visibility: FxHashMap::default(),
+            collapsed_container_sizes: BTreeMap::new(),
+            collapsed_container_sizing: None,
         }
+    }
+
+    pub fn with_collapsed_container_sizing(mut self, sizing: CollapsedContainerSizing) -> Self {
+        self.collapsed_container_sizing = Some(sizing);
+        self
     }
 
     pub fn project<S: GraphSource + ?Sized>(
@@ -208,6 +218,11 @@ impl<'a> SpeculativeView<'a> {
             },
         );
         view.visibility = visibility;
+        if view.focus_root() != base.focus_root()
+            && !base.view_container_rect_overrides().is_empty()
+        {
+            view.collapsed_container_sizes = base.save_state().collapsed_container_sizes;
+        }
         view
     }
 
@@ -262,6 +277,11 @@ impl<'a> SpeculativeView<'a> {
         None
     }
 
+    fn clears_container_rect_override(&self, id: NodeId) -> bool {
+        self.focus_root() != self.base.focus_root()
+            && self.base.view_container_rect_overrides().contains_key(&id)
+    }
+
     pub fn header_size<S: GraphSource + ?Sized>(
         &self,
         source: &S,
@@ -269,6 +289,45 @@ impl<'a> SpeculativeView<'a> {
     ) -> Option<CanvasSize> {
         if !self.is_container_collapsed(id) {
             return None;
+        }
+        if self.clears_container_rect_override(id) {
+            if let Some(&size) = self.collapsed_container_sizes.get(&id) {
+                return Some(size);
+            }
+            let node = source.node(id)?;
+            let expanded = node
+                .sizing
+                .resolve(self.base.node_size(id), self.base.default_node_size());
+            let base_header = || {
+                if self.base.is_container_collapsed(id) {
+                    self.base.node_rect(source, id).map(|rect| rect.size)
+                } else {
+                    self.base.collapsed_container_rect(id).map(|rect| rect.size)
+                }
+            };
+            let resolved = match self.collapsed_container_sizing {
+                Some(CollapsedContainerSizing::HeaderHeight { height }) => {
+                    CanvasSize::new(expanded.width, collapsed_dimension(height))
+                }
+                Some(CollapsedContainerSizing::Fixed { width, height }) => {
+                    CanvasSize::new(collapsed_dimension(width), collapsed_dimension(height))
+                }
+                Some(_) => base_header()?,
+                None => {
+                    let header = base_header()?;
+                    let overridden = self.base.view_container_rect_overrides().get(&id)?;
+                    if header.width == overridden.size.width {
+                        CanvasSize::new(expanded.width, header.height)
+                    } else {
+                        header
+                    }
+                }
+            };
+            return Some(if resolved.is_positive_finite() {
+                resolved
+            } else {
+                expanded
+            });
         }
         if self.base.is_container_collapsed(id) {
             return Some(self.base.node_rect(source, id)?.size);
@@ -305,7 +364,7 @@ impl<'a> SpeculativeView<'a> {
                 .find_map(|map| map.get(&id))
                 .copied()
                 .unwrap_or(node.pos);
-            let size = if node.is_container && self.focus_root() != self.base.focus_root() {
+            let size = if node.is_container && self.clears_container_rect_override(id) {
                 node.sizing
                     .resolve(self.base.node_size(id), self.base.default_node_size())
             } else {
@@ -316,10 +375,22 @@ impl<'a> SpeculativeView<'a> {
         if let RevealTarget::NodeSubRect { local_rect, .. } = target {
             return local_rect.translated(expanded.origin);
         }
+        let header = self
+            .header_size(source, id)
+            .filter(|&size| CanvasRect::new(expanded.origin, size).is_positive_finite());
         Some(CanvasRect::new(
             expanded.origin,
-            self.header_size(source, id).unwrap_or(expanded.size),
+            header.unwrap_or(expanded.size),
         ))
+    }
+}
+
+fn collapsed_dimension(value: f32) -> f32 {
+    const FALLBACK: f32 = 44.0;
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        FALLBACK
     }
 }
 

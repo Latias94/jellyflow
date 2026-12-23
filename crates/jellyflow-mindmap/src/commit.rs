@@ -45,10 +45,16 @@ pub fn apply_mindmap_plan_to_engine<T: MindmapCommitTarget + ?Sized>(
             plan.next_selection.as_deref(),
         ));
         finish_commit(engine, target, plan, before, anchor, false, &mut effects);
-    } else if let ApplyOutcome::Rejected(error) = &outcome {
-        effects
-            .events
-            .push(CanvasEvent::MutationRejected(error.clone()));
+    } else {
+        if let ApplyOutcome::Rejected(error) = &outcome {
+            effects
+                .events
+                .push(CanvasEvent::MutationRejected(error.clone()));
+        }
+        let wake = engine.wake_demand();
+        effects.wake = Some(wake);
+        effects.needs_tick = wake.needs_tick();
+        effects.needs_visual_frame = wake.needs_visual_frame();
     }
     MindmapCommitReport::new(plan, outcome, effects)
 }

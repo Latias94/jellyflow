@@ -374,3 +374,263 @@ fn compaction_and_reveal_respect_view_container_rect_overrides() {
         "projected container center {screen_center:?} must lie inside viewport {size:?}"
     );
 }
+
+#[test]
+fn reveal_exiting_focus_root_uses_unoverridden_collapsed_container_header_size() {
+    let build_scene = |sizing: CollapsedContainerSizing, per_container: Option<CanvasSize>| {
+        let mut rows: Graph = Graph::new();
+        let root = rows.add_node(card(0., 0.));
+        let focus_branch = rows.add_node(
+            card(220., 0.)
+                .with_branch_parent(root, 0)
+                .with_branch_side(BranchSide::Right),
+        );
+        let _focus_leaf = rows.add_node(
+            card(440., 0.)
+                .with_branch_parent(focus_branch, 0)
+                .with_branch_side(BranchSide::Right),
+        );
+        let target_frame = rows.add_node(
+            Node::container_frame(
+                "target",
+                CanvasRect::new(CanvasPoint::new(220., 200.), CanvasSize::new(600., 240.)),
+                (),
+            )
+            .with_branch_parent(root, 1)
+            .with_branch_side(BranchSide::Right)
+            .with_container_collapsed(true),
+        );
+        let trailing_child = rows.add_node(
+            card(920., 200.)
+                .with_branch_parent(target_frame, 0)
+                .with_branch_side(BranchSide::Right),
+        );
+        // Keep a folded sibling branch so fold compaction always runs on focus exit.
+        let folded_branch = rows.add_node(
+            card(220., 500.)
+                .with_branch_parent(root, 2)
+                .with_branch_side(BranchSide::Right)
+                .with_collapsed(true),
+        );
+        let _hidden_leaf = rows.add_node(
+            card(440., 500.)
+                .with_branch_parent(folded_branch, 0)
+                .with_branch_side(BranchSide::Right),
+        );
+
+        let store = GraphStore::new(rows);
+        let mut profile = CanvasProfile::mindmap();
+        profile.interaction.layout_coordinate_policy = LayoutCoordinatePolicy::ProjectedView;
+        profile.scene.collapsed_container_sizing = sizing;
+        let mut engine = CanvasEngine::new(profile);
+        let viewport = ViewSize::new(360., 240.);
+        let mount = engine.begin_frame(&store, viewport);
+        engine.finish_frame(&store, mount, []);
+
+        assert!(engine.set_focus_root(&store, Some(focus_branch)));
+        if let Some(custom) = per_container {
+            assert!(engine.set_collapsed_container_size(&store, target_frame, Some(custom)));
+        }
+        // Apply a narrow 120x80 view container override while hoisted in focus_branch.
+        assert!(engine.set_view_container_rect_overrides([(
+            target_frame,
+            CanvasRect::new(CanvasPoint::new(220., 200.), CanvasSize::new(120., 80.)),
+        )]));
+        (store, engine, viewport, target_frame, trailing_child)
+    };
+
+    let mut policy = MindmapPolicy::default();
+    policy.layout = MindmapLayout::Right;
+    let options = RevealOptions::default().with_allow_exit_focus_root(true);
+
+    for (label, sizing, per_container, expected_size) in [
+        (
+            "default_header_height",
+            CollapsedContainerSizing::HeaderHeight { height: 44. },
+            None,
+            CanvasSize::new(600., 44.),
+        ),
+        (
+            "custom_header_height",
+            CollapsedContainerSizing::HeaderHeight { height: 30. },
+            None,
+            CanvasSize::new(600., 30.),
+        ),
+        (
+            "per_container_override_wins",
+            CollapsedContainerSizing::HeaderHeight { height: 44. },
+            Some(CanvasSize::new(150., 28.)),
+            CanvasSize::new(150., 28.),
+        ),
+        (
+            "fixed_scene_sizing_matching_overridden_width",
+            CollapsedContainerSizing::Fixed {
+                width: 120.,
+                height: 32.,
+            },
+            None,
+            CanvasSize::new(120., 32.),
+        ),
+    ] {
+        let (store, mut engine, viewport, target_frame, trailing_child) =
+            build_scene(sizing, per_container);
+        let mut scratch = LayoutScratch::default();
+        let (plan, _effects) = reveal_node_compacted(
+            &store,
+            &mut engine,
+            &policy,
+            &mut scratch,
+            target_frame,
+            options,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(engine.view().focus_root(), None, "{label}");
+        assert!(
+            engine.view().view_container_rect_overrides().is_empty(),
+            "{label}"
+        );
+        let actual = engine.view().node_rect(&store, target_frame).unwrap();
+        assert_eq!(actual.size, expected_size, "{label}");
+
+        // Compaction must have laid out trailing_child clear of the un-overridden header width.
+        let child_rect = engine.view().node_rect(&store, trailing_child).unwrap();
+        assert!(
+            child_rect.left() >= actual.right(),
+            "{label}: trailing child {child_rect:?} overlaps actual header {actual:?}"
+        );
+
+        // The two-phase reveal camera must already frame the actual post-focus-exit header rect.
+        let recheck = engine
+            .plan_reveal(&store, RevealTarget::CanvasRect(actual), viewport, options)
+            .unwrap();
+        assert!(
+            !recheck.moved,
+            "{label}: viewport should already frame actual header {actual:?}; plan={:?}, actual_vp={:?}",
+            plan.target_viewport,
+            engine.viewport()
+        );
+    }
+}
+
+#[test]
+fn apply_mindmap_plan_populates_wake_on_rejected_and_noop_without_draining_pending_effects() {
+    let mut rows: Graph = Graph::new();
+    let root = rows.add_node(card(0., 0.));
+    let child = rows.add_node(
+        card(220., 0.)
+            .with_branch_parent(root, 0)
+            .with_branch_side(BranchSide::Right),
+    );
+    let mut store = GraphStore::new(rows);
+    let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+    let viewport = ViewSize::new(800., 600.);
+    let mount = engine.begin_frame(&store, viewport);
+    engine.finish_frame(&store, mount, []);
+    let _ = engine.take_pending_effects();
+
+    // Build a valid plan, then mutate store so the plan becomes stale (Rejected).
+    let stale_plan = plan_mindmap_command(
+        &store,
+        &MindmapPolicy::default(),
+        &LayoutGeometry::from_view(&store, engine.view()),
+        &mut LayoutScratch::default(),
+        &MindmapCommand::ToggleFold { node: root },
+    )
+    .unwrap();
+    store
+        .apply_changes(&[GraphChange::MoveNodes(vec![(
+            child,
+            CanvasPoint::new(260., 0.),
+        )])])
+        .unwrap();
+    engine.sync(&store);
+
+    // Queue an active viewport animation wake first (which drains prior pending effects), then
+    // queue an undrained FocusRootChanged pending effect on the engine.
+    let target_vp = ViewportTransform::new(CanvasPoint::new(120., 80.), 1.25).unwrap();
+    let _ = engine.animate_viewport_to(target_vp, ViewportTransition::spring(0.25, 1.0));
+    assert!(engine.set_focus_root(&store, Some(root)));
+    let active_wake = engine.wake_demand();
+    assert!(active_wake.needs_tick());
+    assert!(active_wake.needs_visual_frame());
+
+    // 1. Rejected plan populates wake + mirror flags without draining engine pending effects.
+    let rejected = apply_mindmap_plan_to_engine(&mut engine, &mut store, &stale_plan, true);
+    assert!(matches!(rejected.apply_outcome, ApplyOutcome::Rejected(_)));
+    assert_eq!(rejected.effects.rejections().count(), 1);
+    assert_eq!(rejected.effects.wake, Some(active_wake));
+    assert_eq!(rejected.effects.needs_tick, active_wake.needs_tick());
+    assert_eq!(
+        rejected.effects.needs_visual_frame,
+        active_wake.needs_visual_frame()
+    );
+    assert!(
+        !rejected
+            .effects
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::FocusRootChanged { .. })),
+        "Rejected commit must not drain unrelated pending effects: {:?}",
+        rejected.effects.events
+    );
+
+    // 2. Noop plan populates wake + mirror flags without draining engine pending effects.
+    let mut noop_plan = plan_mindmap_command(
+        &store,
+        &MindmapPolicy::default(),
+        &LayoutGeometry::from_view(&store, engine.view()),
+        &mut LayoutScratch::default(),
+        &MindmapCommand::ToggleFold { node: root },
+    )
+    .unwrap();
+    noop_plan.create_nodes.clear();
+    noop_plan.changes.clear();
+    let noop = apply_mindmap_plan_to_engine(&mut engine, &mut store, &noop_plan, true);
+    assert_eq!(noop.apply_outcome, ApplyOutcome::Noop);
+    assert!(noop.effects.events.is_empty());
+    assert_eq!(noop.effects.wake, Some(active_wake));
+    assert_eq!(noop.effects.needs_tick, active_wake.needs_tick());
+    assert_eq!(
+        noop.effects.needs_visual_frame,
+        active_wake.needs_visual_frame()
+    );
+
+    // The earlier pending FocusRootChanged event must still be intact in the engine.
+    let drained = engine.take_pending_effects();
+    assert!(
+        drained
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::FocusRootChanged { root: Some(id), .. } if *id == root)),
+        "pending FocusRootChanged should survive Rejected and Noop commits: {:?}",
+        drained.events
+    );
+
+    // 3. Even when idle (no motion/redraw), Rejected and Noop still report Some(idle_wake).
+    let _ = engine.settle_animations();
+    let _ = engine.take_pending_effects();
+    let idle_wake = engine.wake_demand();
+    assert!(!idle_wake.needs_tick());
+    let idle_rejected = apply_mindmap_plan_to_engine(&mut engine, &mut store, &stale_plan, false);
+    assert!(matches!(
+        idle_rejected.apply_outcome,
+        ApplyOutcome::Rejected(_)
+    ));
+    assert_eq!(idle_rejected.effects.wake, Some(idle_wake));
+    assert_eq!(idle_rejected.effects.needs_tick, idle_wake.needs_tick());
+    assert_eq!(
+        idle_rejected.effects.needs_visual_frame,
+        idle_wake.needs_visual_frame()
+    );
+    let idle_noop = apply_mindmap_plan_to_engine(&mut engine, &mut store, &noop_plan, false);
+    assert_eq!(idle_noop.apply_outcome, ApplyOutcome::Noop);
+    assert_eq!(idle_noop.effects.wake, Some(idle_wake));
+    assert_eq!(idle_noop.effects.needs_tick, idle_wake.needs_tick());
+    assert_eq!(
+        idle_noop.effects.needs_visual_frame,
+        idle_wake.needs_visual_frame()
+    );
+}
