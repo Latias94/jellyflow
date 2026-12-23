@@ -32,8 +32,8 @@ pub use hit::{
 };
 pub(crate) use hit::{HandleClip, connect_handles, nearest_connect_handle_side, project_rect};
 pub use items::{
-    BendHandleItem, CanvasHitTarget, CanvasPaintLayer, EdgeLabelItem, EdgePaintItem, EdgePaintPlan,
-    EdgePathRef, EdgePathView, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem,
+    BendHandleItem, CanvasHitTarget, CanvasPaintLayer, DynamicPath, EdgeLabelItem, EdgePaintItem,
+    EdgePaintPlan, EdgePathRef, EdgePathView, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem,
     ForkTrunkPaintItem, NodeLayer, NodeLayoutItem, ReconnectKnobItem, RenderLayoutPlan,
     ResizeHandleItem, SummaryBracketPaintItem,
 };

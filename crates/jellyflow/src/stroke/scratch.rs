@@ -135,29 +135,15 @@ pub struct PreparedEdgeStroke {
     pub marker_poses: [Option<crate::MarkerPose>; 2],
 }
 
-/// Flattens `commands` into screen space, resolves crossing arc gaps, expands label knockouts,
-/// solves the trimmed stroke interval, and computes endpoint marker poses inside `scratch`.
-///
-/// Rejects non-finite endpoint backoffs, invalid viewports, or degenerate paths, clearing
-/// `scratch` outputs before returning `None`.
-#[must_use]
-pub fn prepare_edge_stroke_into(
+fn finalize_prepared_edge_stroke(
     commands: &[PathCommand],
     viewport: ViewportTransform,
+    total_length_px: f64,
     crossing_gaps: &[crate::EdgeCrossingGap],
     label_rects: &[ViewRect],
     options: EdgeStrokePrepareOptions,
     scratch: &mut StrokeWalkScratch,
 ) -> Option<PreparedEdgeStroke> {
-    scratch.screen_segments.clear();
-    scratch.flatten_segments.clear();
-    scratch.gaps.clear();
-    scratch.knockouts.clear();
-    if !options.source_backoff_px.is_finite() || !options.target_backoff_px.is_finite() {
-        return None;
-    }
-    let tol_px = if options.simplified_lod { 2.0 } else { 0.1 };
-    let total_length_px = flatten_edge_path_to_screen_into(commands, viewport, tol_px, scratch)?;
     let Some(interval) = super::resolve_edge_stroke_interval_with_cap(
         total_length_px,
         f64::from(options.source_backoff_px),
@@ -173,6 +159,8 @@ pub fn prepare_edge_stroke_into(
     ) else {
         scratch.screen_segments.clear();
         scratch.flatten_segments.clear();
+        scratch.gaps.clear();
+        scratch.knockouts.clear();
         return None;
     };
     super::resolve_crossing_arc_gaps_into(total_length_px, crossing_gaps, &mut scratch.gaps);
@@ -215,6 +203,40 @@ pub fn prepare_edge_stroke_into(
         interval,
         marker_poses,
     })
+}
+
+/// Flattens `commands` into screen space, resolves crossing arc gaps, expands label knockouts,
+/// solves the trimmed stroke interval, and computes endpoint marker poses inside `scratch`.
+///
+/// Rejects non-finite endpoint backoffs, invalid viewports, or degenerate paths, clearing
+/// `scratch` outputs before returning `None`.
+#[must_use]
+pub fn prepare_edge_stroke_into(
+    commands: &[PathCommand],
+    viewport: ViewportTransform,
+    crossing_gaps: &[crate::EdgeCrossingGap],
+    label_rects: &[ViewRect],
+    options: EdgeStrokePrepareOptions,
+    scratch: &mut StrokeWalkScratch,
+) -> Option<PreparedEdgeStroke> {
+    scratch.screen_segments.clear();
+    scratch.flatten_segments.clear();
+    scratch.gaps.clear();
+    scratch.knockouts.clear();
+    if !options.source_backoff_px.is_finite() || !options.target_backoff_px.is_finite() {
+        return None;
+    }
+    let tol_px = if options.simplified_lod { 2.0 } else { 0.1 };
+    let total_length_px = flatten_edge_path_to_screen_into(commands, viewport, tol_px, scratch)?;
+    finalize_prepared_edge_stroke(
+        commands,
+        viewport,
+        total_length_px,
+        crossing_gaps,
+        label_rects,
+        options,
+        scratch,
+    )
 }
 
 /// Replace both segment buffers. Empty paths have zero length, invalid paths return None.
@@ -284,6 +306,50 @@ impl crate::FramePlan {
             &mut scratch.gaps,
         );
         Some(total)
+    }
+
+    /// Projects the already-refined paint polyline (falling back to flattening `commands`
+    /// only when no paint span is cached), resolves crossing arc gaps, computes the trimmed
+    /// stroke interval, expands label knockouts, and solves endpoint marker poses into `scratch`
+    /// with zero steady-state allocations.
+    #[must_use]
+    pub fn prepare_edge_stroke_into(
+        &self,
+        item: &crate::EdgePaintItem,
+        view: &crate::CanvasView,
+        label_rects: &[ViewRect],
+        options: EdgeStrokePrepareOptions,
+        scratch: &mut StrokeWalkScratch,
+    ) -> Option<PreparedEdgeStroke> {
+        scratch.screen_segments.clear();
+        scratch.flatten_segments.clear();
+        scratch.gaps.clear();
+        scratch.knockouts.clear();
+        if !options.source_backoff_px.is_finite() || !options.target_backoff_px.is_finite() {
+            return None;
+        }
+        let commands = self
+            .edge_plan
+            .path(item, view)
+            .map_or(&[][..], |p| p.commands);
+        let total_length_px =
+            if let Some(segments) = self.edge_plan.paint_span(item).filter(|s| !s.is_empty()) {
+                project_segments(segments, self.viewport, &mut scratch.screen_segments)?
+            } else if !commands.is_empty() {
+                let tol_px = if options.simplified_lod { 2.0 } else { 0.1 };
+                flatten_edge_path_to_screen_into(commands, self.viewport, tol_px, scratch)?
+            } else {
+                return None;
+            };
+        finalize_prepared_edge_stroke(
+            commands,
+            self.viewport,
+            total_length_px,
+            self.edge_plan.crossing_gaps(item),
+            label_rects,
+            options,
+            scratch,
+        )
     }
 }
 
@@ -439,6 +505,97 @@ mod tests {
         assert!(bad.is_none());
         assert!(scratch.screen_segments.is_empty());
         assert!(scratch.flatten_segments.is_empty());
+        assert!(scratch.gaps.is_empty());
+        assert!(scratch.knockouts.is_empty());
+    }
+
+    #[test]
+    fn frame_plan_prepare_edge_stroke_into_reuses_paint_span_and_rejects_stale_items() {
+        let mut graph: crate::Graph = crate::Graph::new();
+        let a = graph.add_node(
+            crate::Node::new("A", CanvasPoint::new(40.0, 120.0), ())
+                .with_fixed_size(crate::CanvasSize::new(100.0, 60.0)),
+        );
+        let b = graph.add_node(
+            crate::Node::new("B", CanvasPoint::new(360.0, 120.0), ())
+                .with_fixed_size(crate::CanvasSize::new(100.0, 60.0)),
+        );
+        let c = graph.add_node(
+            crate::Node::new("C", CanvasPoint::new(200.0, 20.0), ())
+                .with_fixed_size(crate::CanvasSize::new(100.0, 60.0)),
+        );
+        let d = graph.add_node(
+            crate::Node::new("D", CanvasPoint::new(200.0, 220.0), ())
+                .with_fixed_size(crate::CanvasSize::new(100.0, 60.0)),
+        );
+        graph.add_edge(crate::Edge::between_nodes(a, b));
+        graph.add_edge(crate::Edge::between_nodes(c, d));
+        let store = crate::GraphStore::new(graph);
+        let mut profile = crate::CanvasProfile::default();
+        profile.scene.edge_crossings = crate::EdgeCrossingPolicy::Gap {
+            width_px: 12.0,
+            max_crossings: 8,
+        };
+        let mut engine = crate::CanvasEngine::new(profile);
+        let viewport = ViewSize::new(800.0, 500.0);
+        let mount = engine.begin_frame(&store, viewport);
+        let frame = engine.finish_frame(&store, mount, []);
+
+        let lower = frame
+            .edge_plan
+            .resting_edges
+            .iter()
+            .find(|item| !frame.edge_plan.crossing_gaps(item).is_empty())
+            .copied()
+            .expect("crossing edge item");
+        let labels = [ViewRect::new(
+            ViewPoint::new(220.0, 138.0),
+            ViewSize::new(44.0, 20.0),
+        )];
+        let options = EdgeStrokePrepareOptions::new(2.5)
+            .with_label_knockout_px(Some(3.0))
+            .with_markers(EdgeMarkerKind::Bar, EdgeMarkerKind::ArrowClosed);
+
+        let mut scratch = StrokeWalkScratch::default();
+        let prepared = frame
+            .prepare_edge_stroke_into(&lower, engine.view(), &labels, options, &mut scratch)
+            .expect("frame-plan prepared edge stroke");
+        assert!(prepared.total_length_px > 100.0);
+        assert!(!scratch.screen_segments.is_empty());
+        assert!(
+            scratch.flatten_segments.is_empty(),
+            "cached paint_span must avoid re-flattening commands"
+        );
+        assert_eq!(scratch.gaps.len(), 1);
+        assert_eq!(scratch.knockouts.len(), 1);
+        assert!(prepared.marker_poses[0].is_some());
+        assert!(prepared.marker_poses[1].is_some());
+
+        // Non-finite backoff clears scratch and returns None.
+        assert!(
+            frame
+                .prepare_edge_stroke_into(
+                    &lower,
+                    engine.view(),
+                    &labels,
+                    options.with_endpoint_backoff(f32::INFINITY, 0.0),
+                    &mut scratch,
+                )
+                .is_none()
+        );
+        assert!(scratch.screen_segments.is_empty());
+        assert!(scratch.gaps.is_empty());
+        assert!(scratch.knockouts.is_empty());
+
+        // Stale item from an older generation clears scratch and returns None.
+        let mut stale = lower;
+        stale.generation = stale.generation.wrapping_add(1);
+        assert!(
+            frame
+                .prepare_edge_stroke_into(&stale, engine.view(), &labels, options, &mut scratch)
+                .is_none()
+        );
+        assert!(scratch.screen_segments.is_empty());
         assert!(scratch.gaps.is_empty());
         assert!(scratch.knockouts.is_empty());
     }

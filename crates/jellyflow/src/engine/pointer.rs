@@ -110,13 +110,17 @@ impl CanvasEngine {
             .map(|rect| PointerFallback {
                 rect,
                 stamp: self.frame_hit_stamp(),
+                occluder_rev: self.occluder_rev,
             })
     }
 
     fn pointer_fallback_matches(&self, fallback: Option<PointerFallback>, pos: ViewPoint) -> bool {
         self.hit_stamp.is_none()
-            && fallback
-                .is_some_and(|fb| fb.stamp == self.frame_hit_stamp() && fb.rect.contains_point(pos))
+            && fallback.is_some_and(|fb| {
+                fb.stamp == self.frame_hit_stamp()
+                    && fb.occluder_rev == self.occluder_rev
+                    && fb.rect.contains_point(pos)
+            })
     }
 
     pub(super) fn pointer_down<T: GraphCommandTarget + ?Sized>(

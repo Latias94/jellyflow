@@ -143,17 +143,23 @@ impl<K: Eq + Hash, V> SwrRasterCache<K, V> {
         self.slots.get(key)?.in_flight
     }
 
-    /// During zoom freeze a previous scale of the same content can remain visible.
-    /// A repeated request shares its token. Hosts may defer scheduling until zoom settles.
+    /// Looks up `key` and marks an in-flight generation when missing or stale, returning a
+    /// [`SwrLookup::StaleFallback`] from a previous scale of the same content when `allow_stale`
+    /// is `true`.
+    ///
+    /// Unlike [`Self::peek`], this method still updates LRU state and schedules missing or stale
+    /// buckets (sharing the existing token on repeated requests). Zoom-frozen callers should use
+    /// [`Self::peek`] or [`RasterSlot::request`] with [`crate::CanvasEngine::is_raster_frozen`]
+    /// so warm entries are not evicted and no new jobs are minted while frozen.
     /// Generation zero indicates a disabled cache or invalid scale and cannot commit.
     pub fn lookup(
         &mut self,
         key: K,
         content_rev: u64,
         scale: f32,
-        zoom_freeze: bool,
+        allow_stale: bool,
     ) -> SwrLookup<'_, V> {
-        self.lookup_or_schedule(key, content_rev, scale, zoom_freeze)
+        self.lookup_or_schedule(key, content_rev, scale, allow_stale)
             .lookup
     }
 

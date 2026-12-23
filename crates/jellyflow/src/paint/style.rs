@@ -19,6 +19,8 @@ pub enum ConnectHandleGlyph {
     #[default]
     Plus,
     DirectionalArrow,
+    /// Suppresses the interior glyph so handles expand cleanly without a symbol.
+    None,
 }
 
 /// Backend-specific interaction overlay paint hints separated from user-configurable chrome
@@ -94,7 +96,6 @@ pub struct CanvasChromeStyle {
     pub connect_handle_border_width: f32,
     pub connect_handle_visual_style: ConnectHandleVisualStyle,
     pub connect_handle_hover_glyph: ConnectHandleGlyph,
-    pub connect_handle_show_plus: bool,
     pub handle_hover_scale: f32,
     pub marquee_corner_radius: f32,
     pub marquee_border_width: f32,
@@ -137,7 +138,6 @@ impl CanvasChromeStyle {
             connect_handle_border_width: 1.5,
             connect_handle_visual_style: ConnectHandleVisualStyle::Progressive,
             connect_handle_hover_glyph: ConnectHandleGlyph::Plus,
-            connect_handle_show_plus: true,
             handle_hover_scale: 1.22,
             marquee_corner_radius: 3.0,
             marquee_border_width: 1.5,
@@ -173,7 +173,6 @@ impl CanvasChromeStyle {
             bend_handle_radius: 4.5,
             reconnect_knob_radius: 5.0,
             connect_handle_border_width: 1.25,
-            connect_handle_show_plus: true,
             handle_hover_scale: 1.22,
             marquee_corner_radius: 3.0,
             marquee_border_width: 1.25,
@@ -311,12 +310,6 @@ impl CanvasChromeStyle {
     #[must_use]
     pub const fn with_connect_handle_hover_glyph(mut self, value: ConnectHandleGlyph) -> Self {
         self.connect_handle_hover_glyph = value;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_connect_handle_show_plus(mut self, value: bool) -> Self {
-        self.connect_handle_show_plus = value;
         self
     }
 

@@ -11,6 +11,15 @@ impl CanvasView {
     pub fn view_container_rect_overrides(&self) -> &FxHashMap<NodeId, crate::CanvasRect> {
         &self.container_rect_overrides
     }
+    pub(crate) fn projected_scope_container_ids(
+        &self,
+        scope_root: NodeId,
+    ) -> impl Iterator<Item = NodeId> + '_ {
+        self.projected_scopes
+            .get(&scope_root)
+            .into_iter()
+            .flat_map(|scope| scope.container_rects.keys().copied())
+    }
     pub(crate) fn set_projected_view_active(
         &mut self,
         active: bool,

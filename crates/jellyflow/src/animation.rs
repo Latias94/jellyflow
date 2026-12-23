@@ -288,6 +288,18 @@ impl LayoutAnimator {
         self.active.contains_key(&node) || self.active_sizes.contains_key(&node)
     }
 
+    /// Tests whether a node has an active position override.
+    #[must_use]
+    pub(crate) fn has_pos_override(&self, node: NodeId) -> bool {
+        self.active.contains_key(&node)
+    }
+
+    /// Tests whether a node has an active size override.
+    #[must_use]
+    pub(crate) fn has_size_override(&self, node: NodeId) -> bool {
+        self.active_sizes.contains_key(&node)
+    }
+
     #[must_use]
     pub fn active_count(&self) -> usize {
         if self.active_sizes.is_empty() {

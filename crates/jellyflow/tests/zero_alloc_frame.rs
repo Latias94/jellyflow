@@ -1162,3 +1162,137 @@ fn resolve_edge_ink_and_prepare_edge_stroke_into_are_allocation_free() {
         }
     }
 }
+
+#[test]
+fn finish_frame_measurements_into_and_frame_prepare_edge_stroke_are_allocation_free() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Rgba(f32, f32, f32, f32);
+
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(node_at(60.0, 140.0));
+    let b = graph.add_node(node_at(420.0, 140.0));
+    let c = graph.add_node(node_at(240.0, 30.0));
+    let d = graph.add_node(node_at(240.0, 260.0));
+    let a_out = graph.add_port(Port::new(a, "out", PortDirection::Out));
+    let b_in = graph.add_port(Port::new(b, "in", PortDirection::In));
+    graph.add_edge(Edge::with_anchors(
+        a,
+        EdgeAnchor::port(a_out),
+        b,
+        EdgeAnchor::port(b_in),
+        (),
+    ));
+    graph.add_edge(Edge::between_nodes(c, d));
+
+    let store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::default();
+    profile.scene.edge_crossings = EdgeCrossingPolicy::Gap {
+        width_px: 10.0,
+        max_crossings: 8,
+    };
+    let mut engine = CanvasEngine::new(profile);
+    let viewport = ViewSize::new(900.0, 600.0);
+
+    let measurements = vec![
+        NodeMeasurement::new(
+            a,
+            CanvasSize::new(120.0, 64.0),
+            PortMeasurement::Measured(vec![MeasuredPort {
+                id: a_out,
+                rect_in_node: CanvasRect::new(
+                    CanvasPoint::new(112.0, 26.0),
+                    CanvasSize::new(8.0, 12.0),
+                ),
+                side: HandlePosition::Right,
+            }]),
+        ),
+        NodeMeasurement::new(
+            b,
+            CanvasSize::new(120.0, 64.0),
+            PortMeasurement::Measured(vec![MeasuredPort {
+                id: b_in,
+                rect_in_node: CanvasRect::new(
+                    CanvasPoint::new(0.0, 26.0),
+                    CanvasSize::new(8.0, 12.0),
+                ),
+                side: HandlePosition::Left,
+            }]),
+        ),
+        NodeMeasurement::new(c, CanvasSize::new(110.0, 56.0), PortMeasurement::Empty),
+        NodeMeasurement::new(d, CanvasSize::new(110.0, 56.0), PortMeasurement::Empty),
+    ];
+
+    let palette = EdgeInkPalette::new(Rgba(0.05, 0.05, 0.05, 1.0), Rgba(0.6, 0.6, 0.6, 1.0))
+        .with_flow(Rgba(0.2, 0.5, 0.9, 1.0));
+    let style = EdgeStyle::new()
+        .with_markers(EdgeMarkerKind::Bar, EdgeMarkerKind::ArrowClosed)
+        .with_label_knockout(4.0);
+    let label_rects = [ViewRect::new(
+        ViewPoint::new(250.0, 156.0),
+        ViewSize::new(56.0, 22.0),
+    )];
+
+    let mut mount = MountPlan::default();
+    let mut frame = FramePlan::default();
+    let mut scratch = StrokeWalkScratch::default();
+
+    for i in 0..12 {
+        let begin = allocations(|| engine.begin_frame_into(&store, viewport, &mut mount));
+        let finish = allocations(|| {
+            assert_eq!(
+                engine.finish_frame_measurements_into(
+                    &store,
+                    &mut mount,
+                    &measurements,
+                    &mut frame
+                ),
+                FinishFrameStatus::Accepted
+            );
+        });
+        let stroke = allocations(|| {
+            let mut prepared_count = 0usize;
+            for item in frame
+                .edge_plan
+                .resting_edges
+                .iter()
+                .chain(&frame.edge_plan.elevated_edges)
+            {
+                let input = EdgeInkInput::from_edge_item(
+                    item,
+                    &frame.presentation,
+                    style,
+                    frame.viewport.zoom,
+                    2.0,
+                );
+                let ink = resolve_edge_ink(
+                    input,
+                    &palette,
+                    |c, alpha| Rgba(c.0, c.1, c.2, c.3 * alpha),
+                    |c| c.3 > 0.0,
+                )
+                .expect("resolved ink");
+                let prepared = frame
+                    .prepare_edge_stroke_into(
+                        item,
+                        engine.view(),
+                        &label_rects,
+                        ink.stroke_prepare_options(),
+                        &mut scratch,
+                    )
+                    .expect("prepared frame edge stroke");
+                assert!(prepared.total_length_px > 50.0);
+                assert!(scratch.flatten_segments.is_empty());
+                assert_eq!(scratch.knockouts.len(), 1);
+                prepared_count += 1;
+            }
+            assert_eq!(prepared_count, 2);
+        });
+        if i >= 4 {
+            assert_eq!(
+                [begin, finish, stroke],
+                [0, 0, 0],
+                "finish_frame_measurements_into + FramePlan::prepare_edge_stroke_into allocated on frame {i}"
+            );
+        }
+    }
+}

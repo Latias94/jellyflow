@@ -119,6 +119,7 @@ struct EditState {
 struct PointerFallback {
     rect: ViewRect,
     stamp: FrameHitStamp,
+    occluder_rev: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1204,6 +1205,13 @@ impl CanvasEngine {
     #[must_use]
     pub fn is_zooming(&self) -> bool {
         self.viewport_motion_kind() == crate::ViewportMotionKind::Zooming
+    }
+
+    /// Reports whether live raster re-rendering should remain frozen to preserve cached textures
+    /// during active zoom or camera motion.
+    #[must_use]
+    pub fn is_raster_frozen(&self) -> bool {
+        self.is_zooming() || self.is_camera_active()
     }
 
     #[must_use]
@@ -2571,10 +2579,10 @@ impl CanvasEngine {
         let mut changed = false;
         for (&id, &from) in positions {
             if let Some(to) = self.view.view_resting_pos(id) {
-                let had = self.layout_animator.has_node_override(id);
+                let had = self.layout_animator.has_pos_override(id);
                 let started = self.layout_animator.animate_node(id, from, to);
                 active |= started;
-                changed |= started || (had && !self.layout_animator.has_node_override(id));
+                changed |= started || (had && !self.layout_animator.has_pos_override(id));
             }
         }
         (active, changed)
@@ -2605,7 +2613,7 @@ impl CanvasEngine {
         let (mut active, mut changed) = self.animate_synced_positions(&before.positions);
         for (&id, &from) in &before.sizes {
             if let Some(to) = self.view.node_rect(source, id).map(|rect| rect.size) {
-                let had = self.layout_animator.has_node_override(id);
+                let had = self.layout_animator.has_size_override(id);
                 let started = if before.collapsed_containers.contains(&id)
                     != self.view.is_container_collapsed(id)
                 {
@@ -2619,7 +2627,7 @@ impl CanvasEngine {
                     self.layout_animator.animate_size(id, from, to)
                 };
                 active |= started;
-                changed |= started || (had && !self.layout_animator.has_node_override(id));
+                changed |= started || (had && !self.layout_animator.has_size_override(id));
             }
         }
         if changed {

@@ -1042,7 +1042,6 @@ fn stage1b_chrome_style_and_overlay_render_hints() {
         .with_bend_handle_radius(6.0)
         .with_reconnect_knob_radius(5.5)
         .with_connect_handle_border_width(2.0)
-        .with_connect_handle_show_plus(false)
         .with_handle_hover_scale(1.3)
         .with_marquee_corner_radius(4.0)
         .with_marquee_border_width(2.0)
@@ -1064,6 +1063,11 @@ fn stage1b_chrome_style_and_overlay_render_hints() {
     assert_eq!(
         custom.connect_handle_hover_glyph,
         ConnectHandleGlyph::DirectionalArrow
+    );
+    let no_glyph = custom.with_connect_handle_hover_glyph(ConnectHandleGlyph::None);
+    assert_eq!(
+        no_glyph.connect_handle_hover_glyph,
+        ConnectHandleGlyph::None
     );
     assert_eq!(custom.resize_handle_radius, 5.5);
     assert_eq!(custom.edge_label_font_size, 12.0);

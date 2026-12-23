@@ -404,6 +404,7 @@ impl CanvasEngine {
                 .unwrap_or_default()
         };
         pos_map.extend(positions);
+        let container_rects: Vec<_> = container_rects.into_iter().collect();
         let mut cancelled = false;
         if !animate {
             if let Some(old) = self.view.view_layout_overrides().get(&scope_root) {
@@ -411,9 +412,18 @@ impl CanvasEngine {
                     cancelled |= self.layout_animator.cancel_node(id);
                 }
             }
+            for id in self.view.projected_scope_container_ids(scope_root) {
+                cancelled |= self.layout_animator.cancel_node(id);
+            }
             if self.view.view_resting_pos(scope_root).is_some() {
                 for (&id, pos) in &pos_map {
                     if pos.is_finite() {
+                        cancelled |= self.layout_animator.cancel_node(id);
+                    }
+                }
+                for &(id, rect) in &container_rects {
+                    if rect.is_positive_finite() && source.node(id).is_some_and(|n| n.is_container)
+                    {
                         cancelled |= self.layout_animator.cancel_node(id);
                     }
                 }

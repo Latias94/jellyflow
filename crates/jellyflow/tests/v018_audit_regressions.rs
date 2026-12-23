@@ -5063,3 +5063,329 @@ fn r5_cancelling_layout_animation_without_resting_change_invalidates_native_hits
         );
     }
 }
+
+// R5 P2 (a): Cancelling 1 LayoutAnimator channel (position or size) while the other channel
+// remains active must still bump layout_generation and invalidate stale native hits.
+#[test]
+fn r5_p2_per_channel_animator_cancellation_bumps_layout_generation() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(100.0, 100.0, 120.0, 80.0));
+    let b = g.add_node(card(420.0, 100.0, 120.0, 80.0));
+    let e = g.add_edge(Edge::between_nodes(a, b).with_label("link"));
+    let mut store = GraphStore::new(g);
+    let mut engine = CanvasEngine::default();
+    frame(&mut engine, &store);
+
+    let publish_label = |engine: &mut CanvasEngine, store: &GraphStore| {
+        let mut f = frame(engine, store);
+        let pos = f
+            .edge_labels()
+            .iter()
+            .find(|l| l.edge == e)
+            .unwrap()
+            .screen_pos;
+        let rect = ViewRect::new(
+            ViewPoint::new(pos.x - 24.0, pos.y - 12.0),
+            ViewSize::new(48.0, 24.0),
+        );
+        let mut hits = engine.take_frame_hits_scratch();
+        hits.push_label(e, 0, Some(rect));
+        assert_eq!(
+            engine.publish_frame_hits_reusing(&mut f, &mut hits),
+            PublishHitsOutcome::Published
+        );
+        rect
+    };
+
+    // Start BOTH position and size animations on node `a`.
+    let snap = engine.capture_layout_rect_snapshot(&store);
+    engine.command(
+        &mut store,
+        vec![
+            GraphChange::MoveNodes(vec![(a, CanvasPoint::new(220.0, 160.0))]),
+            GraphChange::ResizeNode {
+                node: a,
+                sizing: NodeSizing::fixed(200.0, 130.0),
+            },
+        ],
+    );
+    assert!(engine.animate_layout_from_rect_snapshot(&snap, &store));
+    engine.tick(&store, 0.03);
+    assert!(engine.is_layout_animating());
+
+    // 1. Cancel ONLY the position channel while size remains active -> must bump layout_generation.
+    let rect1 = publish_label(&mut engine, &store);
+    assert_eq!(engine.edge_label_bounds(e), Some(rect1));
+    let mut cancel_pos = FxHashMap::default();
+    cancel_pos.insert(a, CanvasPoint::new(f32::NAN, 0.0));
+    assert!(!engine.animate_layout_from(&cancel_pos, &store));
+    assert!(
+        engine.is_layout_animating(),
+        "size animation channel must still be active"
+    );
+    assert_eq!(
+        engine.edge_label_bounds(e),
+        None,
+        "cancelling position channel while size remains active must bump layout_generation"
+    );
+
+    // 2. Restart BOTH channels, then cancel ONLY the size channel while position remains active.
+    let snap2 = engine.capture_layout_rect_snapshot(&store);
+    engine.command(
+        &mut store,
+        vec![
+            GraphChange::MoveNodes(vec![(a, CanvasPoint::new(80.0, 90.0))]),
+            GraphChange::ResizeNode {
+                node: a,
+                sizing: NodeSizing::fixed(110.0, 70.0),
+            },
+        ],
+    );
+    assert!(engine.animate_layout_from_rect_snapshot(&snap2, &store));
+    engine.tick(&store, 0.03);
+    let rect2 = publish_label(&mut engine, &store);
+    assert_eq!(engine.edge_label_bounds(e), Some(rect2));
+    let mut cancel_size = LayoutSnapshot::default().with_document_key(store.document_key());
+    cancel_size.sizes.insert(a, CanvasSize::new(0.0, 0.0));
+    assert!(!engine.animate_layout_from_rect_snapshot(&cancel_size, &store));
+    assert!(
+        engine.is_layout_animating(),
+        "position animation channel must still be active"
+    );
+    assert_eq!(
+        engine.edge_label_bounds(e),
+        None,
+        "cancelling size channel while position remains active must bump layout_generation"
+    );
+}
+
+// R5 P2 (b): PointerFallback records occluder_rev so installing an occluder or changing minimap
+// override between editor-dismiss PointerDown and PointerUp blocks stale fallback clicks, while
+// FrameHitStamp / publish_frame_hits remains unaffected by set_occluders.
+#[test]
+fn r5_p2_pointer_fallback_tracks_occluder_rev_without_affecting_publish_frame_hits() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(80.0, 80.0, 100.0, 60.0));
+    let b = g.add_node(card(360.0, 80.0, 100.0, 60.0));
+    let e = g.add_edge(Edge::between_nodes(a, b).with_label("edge"));
+    let mut store = GraphStore::new(g);
+
+    // First verify publish_frame_hits is unaffected when occluders change after finish_frame.
+    {
+        let mut engine = CanvasEngine::default();
+        let mut f = frame(&mut engine, &store);
+        assert!(engine.set_occluders(&[ViewRect::new(
+            ViewPoint::new(0.0, 0.0),
+            ViewSize::new(40.0, 40.0),
+        )]));
+        let mut hits = engine.take_frame_hits_scratch();
+        hits.push_label(
+            e,
+            0,
+            Some(ViewRect::new(
+                ViewPoint::new(220.0, 96.0),
+                ViewSize::new(60.0, 24.0),
+            )),
+        );
+        assert_eq!(
+            engine.publish_frame_hits_reusing(&mut f, &mut hits),
+            PublishHitsOutcome::Published
+        );
+    }
+
+    // Now verify changing occluders OR minimap override blocks PointerFallback on PointerUp.
+    for change_minimap in [false, true] {
+        let mut engine = CanvasEngine::default();
+        engine.sync(&store);
+        engine.begin_edit(a);
+        let mut f = frame(&mut engine, &store);
+        let b_rect = f
+            .foreground_nodes
+            .iter()
+            .find(|n| n.id == b)
+            .unwrap()
+            .screen_rect();
+        let badge = ViewRect::new(b_rect.origin, ViewSize::new(24.0, 24.0));
+        let mut hits = engine.take_frame_hits_scratch();
+        hits.push_adornment(b, 3, badge);
+        assert_eq!(
+            engine.publish_frame_hits_reusing(&mut f, &mut hits),
+            PublishHitsOutcome::Published
+        );
+
+        let pt = badge.center().unwrap();
+        let down = engine.dispatch(
+            &mut store,
+            CanvasInput::PointerDown(pointer(pt.x, pt.y)),
+            focused_ctx(),
+        );
+        assert!(down.events.iter().any(|ev| matches!(
+            ev,
+            CanvasEvent::EditingNodeChanged {
+                current: None,
+                reason: EditEndReason::ClickedOutside,
+                ..
+            }
+        )));
+
+        if change_minimap {
+            assert!(engine.hide_minimap_override());
+        } else {
+            assert!(engine.set_occluders(&[ViewRect::new(
+                ViewPoint::new(10.0, 10.0),
+                ViewSize::new(20.0, 20.0),
+            )]));
+        }
+
+        let up = engine.dispatch(
+            &mut store,
+            CanvasInput::PointerUp(pointer(pt.x, pt.y)),
+            focused_ctx(),
+        );
+        assert!(
+            !up.events
+                .iter()
+                .any(|ev| matches!(ev, CanvasEvent::NodeAdornmentClicked { .. })),
+            "PointerFallback must not fire after occluder_rev changed (minimap={change_minimap}): {:?}",
+            up.events
+        );
+    }
+}
+
+// R5 P2 (c): apply_projected_scope_patch with animate=false cancels active layout animations for
+// container IDs in both old projected_scopes[scope_root].container_rects and incoming container_rects.
+#[test]
+fn r5_p2_projected_scope_patch_no_animate_cancels_container_animations() {
+    for cancel_via_old_scope in [false, true] {
+        let mut g: Graph = Graph::new();
+        let scope_root = g.add_node(card(20.0, 400.0, 80.0, 50.0));
+        let c = g.add_node(container(80.0, 80.0, 200.0, 140.0));
+        let _child = g.add_node(card(110.0, 120.0, 80.0, 50.0).with_container(c));
+        let peer = g.add_node(card(600.0, 120.0, 80.0, 50.0));
+        let e = g.add_edge(Edge::between_nodes(c, peer).with_label("conn"));
+        let store = GraphStore::new(g);
+
+        let mut profile = CanvasProfile::default();
+        profile.interaction.layout_coordinate_policy = LayoutCoordinatePolicy::ProjectedView;
+        let mut engine = CanvasEngine::new(profile);
+        frame(&mut engine, &store);
+
+        let target_rect = CanvasRect::new(
+            CanvasPoint::new(260.0, 140.0),
+            CanvasSize::new(240.0, 170.0),
+        );
+        let fx_anim = engine.apply_projected_scope_patch(
+            &store,
+            scope_root,
+            [],
+            [(c, target_rect)],
+            [],
+            true,
+            true,
+        );
+        assert!(fx_anim.redraw);
+        engine.tick(&store, 0.03);
+        assert!(engine.is_layout_animating());
+
+        // Publish native label hit mid-flight.
+        let mut mid = frame(&mut engine, &store);
+        let pos = mid
+            .edge_labels()
+            .iter()
+            .find(|l| l.edge == e)
+            .unwrap()
+            .screen_pos;
+        let label_rect = ViewRect::new(
+            ViewPoint::new(pos.x - 24.0, pos.y - 12.0),
+            ViewSize::new(48.0, 24.0),
+        );
+        let mut hits = engine.take_frame_hits_scratch();
+        hits.push_label(e, 0, Some(label_rect));
+        assert_eq!(
+            engine.publish_frame_hits_reusing(&mut mid, &mut hits),
+            PublishHitsOutcome::Published
+        );
+        assert_eq!(engine.edge_label_bounds(e), Some(label_rect));
+
+        // Re-apply without changing resting rect and with animate=false:
+        // - cancel_via_old_scope=false: incoming container_rects names `c` with same rect.
+        // - cancel_via_old_scope=true: incoming container_rects is empty with replace_scope=false,
+        //   so only old projected_scopes[scope_root].container_rects names `c`.
+        let fx_snap = if cancel_via_old_scope {
+            engine.apply_projected_scope_patch(&store, scope_root, [], [], [], false, false)
+        } else {
+            engine.apply_projected_scope_patch(
+                &store,
+                scope_root,
+                [],
+                [(c, target_rect)],
+                [],
+                true,
+                false,
+            )
+        };
+        assert!(fx_snap.redraw);
+        assert!(
+            !engine.is_layout_animating(),
+            "container animation must cancel on animate=false (via_old_scope={cancel_via_old_scope})"
+        );
+        assert_eq!(
+            engine.edge_label_bounds(e),
+            None,
+            "cancelling container animation must bump layout_generation (via_old_scope={cancel_via_old_scope})"
+        );
+    }
+}
+
+// Ergonomics sanity: hide/clear minimap overrides, is_raster_frozen, attach_label_rect, DynamicPath.
+#[test]
+fn v018_final_ergonomics_minimap_raster_frozen_label_accessor_and_dynamic_path() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(card(80.0, 120.0, 100.0, 60.0));
+    let b = g.add_node(card(380.0, 120.0, 100.0, 60.0));
+    let _e = g.add_edge(Edge::between_nodes(a, b).with_label("lbl"));
+    let mut store = GraphStore::new(g);
+    let mut engine = CanvasEngine::default();
+    let f = frame(&mut engine, &store);
+
+    // Minimap hide / clear overrides return whether state changed.
+    assert!(engine.minimap_panel_rect().is_some());
+    assert!(engine.hide_minimap_override());
+    assert!(!engine.hide_minimap_override());
+    assert!(engine.minimap_panel_rect().is_none());
+    assert!(engine.clear_minimap_override());
+    assert!(!engine.clear_minimap_override());
+    assert!(engine.minimap_panel_rect().is_some());
+
+    // is_raster_frozen tracks zooming & camera activity.
+    assert!(!engine.is_raster_frozen());
+    let wheel = WheelSample::new(
+        ViewPoint::new(300.0, 200.0),
+        ViewDelta::new(0.0, 120.0),
+        ModifiersState::NONE,
+        VIEWPORT,
+    )
+    .with_source(WheelSource::MouseWheel);
+    engine.dispatch(
+        &mut store,
+        CanvasInput::Wheel(wheel),
+        InputContext::default(),
+    );
+    assert!(engine.is_raster_frozen());
+
+    // EdgeLabelPass::attach_label_rect() accessor compiles and mirrors field.
+    let pass = EdgeLabelPass::default();
+    assert_eq!(pass.attach_label_rect(), pass.attach_label_rect);
+
+    // DynamicPath is publicly re-exported at crate root and scene module.
+    fn assert_dynamic_path_type(_: Option<DynamicPath>, _: Option<jellyflow::scene::DynamicPath>) {}
+    let dynamic_ref = f
+        .edge_plan
+        .resting_edges
+        .iter()
+        .find_map(|item| match item.path {
+            EdgePathRef::Dynamic(dp) => Some(dp),
+            _ => None,
+        });
+    assert_dynamic_path_type(dynamic_ref, dynamic_ref);
+}

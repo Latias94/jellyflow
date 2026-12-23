@@ -355,10 +355,16 @@ pub fn build_interaction_overlay_primitives(
         ));
         if let HitTarget::Connect(_, side) = target {
             let alpha = match chrome.connect_handle_visual_style {
-                crate::ConnectHandleVisualStyle::Progressive if chrome.connect_handle_show_plus => {
+                crate::ConnectHandleVisualStyle::Progressive
+                    if chrome.connect_handle_hover_glyph != crate::ConnectHandleGlyph::None =>
+                {
                     hover
                 }
-                crate::ConnectHandleVisualStyle::AlwaysPlus => 1.,
+                crate::ConnectHandleVisualStyle::AlwaysPlus
+                    if chrome.connect_handle_hover_glyph != crate::ConnectHandleGlyph::None =>
+                {
+                    1.
+                }
                 _ => 0.,
             };
             if alpha <= 0. {
@@ -461,6 +467,124 @@ pub fn build_interaction_overlay_primitives(
                 h.radius_px,
                 false,
                 forced,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CanvasEngine, CanvasInput, CanvasProfile, CanvasSize, ConnectHandleGlyph,
+        ConnectHandleVisualStyle, Graph, GraphStore, InputContext, MotionProfile, Node,
+        PointerButton, PointerSample, ViewSize,
+    };
+
+    #[test]
+    fn progressive_connect_handle_glyph_supports_arrow_and_none() {
+        let mut graph: Graph = Graph::new();
+        let node = graph.add_node(
+            Node::new("A", CanvasPoint::new(200.0, 200.0), ())
+                .with_fixed_size(CanvasSize::new(140.0, 80.0)),
+        );
+        let mut store = GraphStore::new(graph);
+        let mut profile = CanvasProfile::default().with_motion(MotionProfile::snappy());
+        profile.connection.small_card_retreat_extent_px = 0.0;
+        let mut engine = CanvasEngine::new(profile);
+        engine.select_node(&store, Some(node));
+
+        let viewport = ViewSize::new(800.0, 600.0);
+        let m0 = engine.begin_frame(&store, viewport);
+        let f0 = engine.finish_frame(&store, m0, []);
+        let handle = f0.connect_handles()[0];
+
+        engine.dispatch(
+            &mut store,
+            CanvasInput::PointerMove(PointerSample::new(
+                handle.screen_pos,
+                PointerButton::Left,
+                Default::default(),
+                viewport,
+                1.0,
+                1,
+            )),
+            InputContext::default(),
+        );
+        let m1 = engine.begin_frame(&store, viewport);
+        let _ = engine.finish_frame(&store, m1, []);
+        engine.tick(&store, 0.05);
+        let m2 = engine.begin_frame(&store, viewport);
+        let hovered_frame = engine.finish_frame(&store, m2, []);
+        assert!(hovered_frame.connect_handles()[0].hover_progress > 0.0);
+
+        let mut scene = InteractionOverlayScene::default();
+        let arrow_chrome = CanvasChromeStyle::gpui_defaults()
+            .with_connect_handle_visual_style(ConnectHandleVisualStyle::Progressive)
+            .with_connect_handle_hover_glyph(ConnectHandleGlyph::DirectionalArrow);
+        build_interaction_overlay_primitives(&hovered_frame, &arrow_chrome, &mut scene);
+        assert_eq!(
+            scene
+                .layer(OverlayLayer::Handles)
+                .filter(|p| matches!(p, OverlayPrimitive::Line { .. }))
+                .count(),
+            3
+        );
+        assert_eq!(
+            scene
+                .layer(OverlayLayer::Handles)
+                .filter(|p| matches!(p, OverlayPrimitive::Plus { .. }))
+                .count(),
+            0
+        );
+
+        let no_glyph_chrome = CanvasChromeStyle::gpui_defaults()
+            .with_connect_handle_visual_style(ConnectHandleVisualStyle::Progressive)
+            .with_connect_handle_hover_glyph(ConnectHandleGlyph::None);
+        build_interaction_overlay_primitives(&hovered_frame, &no_glyph_chrome, &mut scene);
+        assert_eq!(
+            scene
+                .layer(OverlayLayer::Handles)
+                .filter(|p| matches!(
+                    p,
+                    OverlayPrimitive::Plus { .. } | OverlayPrimitive::Line { .. }
+                ))
+                .count(),
+            0
+        );
+        // Handle itself still expands cleanly on hover even with ConnectHandleGlyph::None.
+        let hovered_radius = scene
+            .layer(OverlayLayer::Handles)
+            .find_map(|p| match *p {
+                OverlayPrimitive::Handle { target, radius, .. }
+                    if target == HitTarget::Connect(handle.node, handle.side) =>
+                {
+                    Some(radius)
+                }
+                _ => None,
+            })
+            .expect("hovered connect handle primitive");
+        assert!(hovered_radius > handle.radius_px * 0.875);
+
+        // AlwaysPlus with ConnectHandleGlyph::None emits no glyph, and DotOnly never emits a glyph.
+        for chrome in [
+            CanvasChromeStyle::gpui_defaults()
+                .with_connect_handle_visual_style(ConnectHandleVisualStyle::AlwaysPlus)
+                .with_connect_handle_hover_glyph(ConnectHandleGlyph::None),
+            CanvasChromeStyle::gpui_defaults()
+                .with_connect_handle_visual_style(ConnectHandleVisualStyle::DotOnly)
+                .with_connect_handle_hover_glyph(ConnectHandleGlyph::Plus),
+        ] {
+            build_interaction_overlay_primitives(&hovered_frame, &chrome, &mut scene);
+            assert_eq!(
+                scene
+                    .layer(OverlayLayer::Handles)
+                    .filter(|p| matches!(
+                        p,
+                        OverlayPrimitive::Plus { .. } | OverlayPrimitive::Line { .. }
+                    ))
+                    .count(),
+                0
             );
         }
     }

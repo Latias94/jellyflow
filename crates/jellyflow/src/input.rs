@@ -30,6 +30,13 @@ pub struct ModifiersState {
 }
 
 impl ModifiersState {
+    pub const NONE: Self = Self::new(false, false, false, false, false);
+    pub const SHIFT: Self = Self::new(true, false, false, false, false);
+    pub const ALT: Self = Self::new(false, true, false, false, false);
+    pub const CONTROL: Self = Self::new(false, false, true, false, false);
+    pub const META: Self = Self::new(false, false, false, true, false);
+    pub const SECONDARY: Self = Self::new(false, false, false, false, true);
+
     #[must_use]
     pub const fn new(shift: bool, alt: bool, control: bool, meta: bool, secondary: bool) -> Self {
         Self {
@@ -39,6 +46,36 @@ impl ModifiersState {
             meta,
             secondary,
         }
+    }
+
+    #[must_use]
+    pub const fn with_shift(mut self, shift: bool) -> Self {
+        self.shift = shift;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_alt(mut self, alt: bool) -> Self {
+        self.alt = alt;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_control(mut self, control: bool) -> Self {
+        self.control = control;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_meta(mut self, meta: bool) -> Self {
+        self.meta = meta;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_secondary(mut self, secondary: bool) -> Self {
+        self.secondary = secondary;
+        self
     }
 
     #[must_use]
@@ -452,6 +489,18 @@ impl KeyChord {
         Self { key, modifiers }
     }
 
+    /// Creates a chord with no active modifiers.
+    #[must_use]
+    pub const fn bare(key: LogicalKey) -> Self {
+        Self::new(key, ModifiersState::NONE)
+    }
+
+    /// Creates a cross-platform command chord (`Ctrl` on Windows/Linux, `Cmd` on macOS).
+    #[must_use]
+    pub const fn secondary(key: LogicalKey) -> Self {
+        Self::new(key, ModifiersState::SECONDARY)
+    }
+
     fn normalized(self) -> Self {
         Self::new(self.key, self.modifiers)
     }
@@ -537,6 +586,18 @@ impl KeymapOverrides {
         self
     }
 
+    #[must_use]
+    pub fn with_bind(mut self, chord: KeyChord, binding: KeyBinding) -> Self {
+        self.bind(chord, binding);
+        self
+    }
+
+    #[must_use]
+    pub fn with_unbind(mut self, chord: KeyChord) -> Self {
+        self.unbind(chord);
+        self
+    }
+
     pub fn bind(&mut self, chord: KeyChord, binding: KeyBinding) {
         self.overrides
             .insert(chord.normalized(), KeyBindingOverride::Bind(binding));
@@ -567,6 +628,29 @@ impl KeymapOverrides {
         &self.overrides
     }
 
+    /// Looks up an explicit override for `chord`.
+    ///
+    /// Checks the exact normalized chord first. When absent and `chord.modifiers` has
+    /// `secondary` set without both `control` and `meta` pressed together, falls back to the
+    /// portable secondary-only chord (`control = false, meta = false, secondary = true`,
+    /// preserving `shift` and `alt`).
+    #[must_use]
+    pub fn lookup(&self, chord: KeyChord) -> Option<KeyBindingOverride> {
+        let exact = chord.normalized();
+        if let Some(&entry) = self.overrides.get(&exact) {
+            return Some(entry);
+        }
+        let m = exact.modifiers;
+        if m.secondary && !(m.control && m.meta) && (m.control || m.meta) {
+            let portable = KeyChord::new(
+                exact.key,
+                ModifiersState::new(m.shift, m.alt, false, false, true),
+            );
+            return self.overrides.get(&portable).copied();
+        }
+        None
+    }
+
     #[must_use]
     pub fn resolve(&self, base: InputBindings, sample: KeySample) -> Option<KeyBinding> {
         self.resolve_with(base, sample, KeyBindingOverride::Inherit)
@@ -576,8 +660,9 @@ impl KeymapOverrides {
     /// pane's [`KeymapOverrides`] and base [`InputBindings`].
     ///
     /// Composition events (`sample.composing`) always resolve to `None`. When `decision` is
-    /// [`KeyBindingOverride::Inherit`], pane-local overrides are consulted before falling back to
-    /// `base` under [`KeymapMode::Default`]. Explicit bindings emit key-up releases for
+    /// [`KeyBindingOverride::Inherit`], pane-local overrides are consulted (exact chord first,
+    /// then portable `secondary` fallback when applicable) before falling back to `base` under
+    /// [`KeymapMode::Default`]. Explicit bindings emit key-up releases for
     /// [`KeyBinding::SpacePan`] and ignore auto-repeated presses for non-repeatable bindings.
     #[must_use]
     pub fn resolve_with(
@@ -590,8 +675,9 @@ impl KeymapOverrides {
             return None;
         }
         if decision == KeyBindingOverride::Inherit && !self.overrides.is_empty() {
-            let chord = KeyChord::new(sample.key, sample.modifiers);
-            decision = self.overrides.get(&chord).copied().unwrap_or_default();
+            decision = self
+                .lookup(KeyChord::new(sample.key, sample.modifiers))
+                .unwrap_or_default();
         }
         match decision {
             KeyBindingOverride::Inherit if self.mode == KeymapMode::Default => base.resolve(sample),
@@ -1161,5 +1247,112 @@ impl CanvasEffects {
             self.focus = other.focus;
         }
         self.apply_outcomes.extend(other.apply_outcomes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifiers_and_keymap_secondary_fallback_respects_precedence_and_platform_chords() {
+        assert_eq!(ModifiersState::NONE, ModifiersState::default());
+        assert_eq!(
+            ModifiersState::SECONDARY
+                .with_shift(true)
+                .with_alt(true)
+                .with_control(true)
+                .with_meta(false),
+            ModifiersState::new(true, true, true, false, true)
+        );
+        assert_eq!(
+            KeyChord::bare(LogicalKey::Char('F')),
+            KeyChord::new(LogicalKey::Char('f'), ModifiersState::NONE)
+        );
+        assert_eq!(
+            KeyChord::secondary(LogicalKey::Char('K')),
+            KeyChord::new(LogicalKey::Char('k'), ModifiersState::SECONDARY)
+        );
+
+        let base = InputBindings::default();
+        let win_ctrl = ModifiersState::CONTROL.with_secondary(true);
+        let mac_cmd = ModifiersState::META.with_secondary(true);
+        let both_ctrl_meta = ModifiersState::CONTROL.with_meta(true).with_secondary(true);
+        let toggle = KeyBinding::Action(CanvasKeyAction::ToggleCollapse);
+        let focus = KeyBinding::Action(CanvasKeyAction::FocusSubtree);
+        let zoom_in = KeyBinding::Shortcut(HostShortcut::ZoomIn);
+
+        let map = KeymapOverrides::new()
+            .with_bind(KeyChord::secondary(LogicalKey::Char('k')), toggle)
+            .with_bind(
+                KeyChord::new(
+                    LogicalKey::Char('k'),
+                    ModifiersState::SECONDARY.with_shift(true),
+                ),
+                focus,
+            )
+            .with_unbind(KeyChord::secondary(LogicalKey::Char('z')));
+
+        // Cross-platform secondary chord matches Win/Linux Ctrl+K, macOS Cmd+K, and synthetic Secondary+K.
+        for mods in [win_ctrl, mac_cmd, ModifiersState::SECONDARY] {
+            assert_eq!(
+                map.resolve(base, KeySample::new(LogicalKey::Char('k'), mods)),
+                Some(toggle),
+                "secondary chord must match {mods:?}"
+            );
+            // Shift+Secondary fallback preserves shift.
+            assert_eq!(
+                map.resolve(
+                    base,
+                    KeySample::new(LogicalKey::Char('K'), mods.with_shift(true))
+                ),
+                Some(focus),
+                "shift+secondary chord must match {mods:?}"
+            );
+            // Unbinding Secondary+Z suppresses built-in Undo on Win/Linux, macOS, and synthetic modifiers.
+            assert_eq!(
+                map.resolve(base, KeySample::new(LogicalKey::Char('z'), mods)),
+                None,
+                "unbind(secondary('z')) must suppress Undo for {mods:?}"
+            );
+        }
+
+        // Ctrl+Cmd+K must NOT spuriously collapse onto Secondary+K.
+        assert_eq!(
+            map.lookup(KeyChord::new(LogicalKey::Char('k'), both_ctrl_meta)),
+            None
+        );
+        assert_eq!(
+            map.resolve(base, KeySample::new(LogicalKey::Char('k'), both_ctrl_meta)),
+            None
+        );
+
+        // Exact chord overrides portable secondary fallback, while other platforms still fall back.
+        let exact_override = map.with_bind(KeyChord::new(LogicalKey::Char('k'), win_ctrl), zoom_in);
+        assert_eq!(
+            exact_override.resolve(base, KeySample::new(LogicalKey::Char('k'), win_ctrl)),
+            Some(zoom_in)
+        );
+        assert_eq!(
+            exact_override.resolve(base, KeySample::new(LogicalKey::Char('k'), mac_cmd)),
+            Some(toggle)
+        );
+
+        // Explicit Control-only (secondary=false) binding stays exact and does not affect Meta+Secondary.
+        let ctrl_only = KeymapOverrides::new().with_bind(
+            KeyChord::new(LogicalKey::Char('j'), ModifiersState::CONTROL),
+            focus,
+        );
+        assert_eq!(
+            ctrl_only.resolve(
+                base,
+                KeySample::new(LogicalKey::Char('j'), ModifiersState::CONTROL)
+            ),
+            Some(focus)
+        );
+        assert_eq!(
+            ctrl_only.resolve(base, KeySample::new(LogicalKey::Char('j'), mac_cmd)),
+            None
+        );
     }
 }

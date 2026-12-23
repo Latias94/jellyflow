@@ -140,6 +140,23 @@ impl CanvasEngine {
     ) -> FinishFrameStatus {
         self.finish_core(source, mount, measurements.iter().copied(), out)
     }
+    /// Consume a current mount with owned [`NodeMeasurement`] entries and refill the frame
+    /// with zero steady-state allocations. On rejection the output is marked unaccepted and its
+    /// previous buffers remain available for reuse.
+    pub fn finish_frame_measurements_into<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        mount: &mut MountPlan,
+        measurements: &[NodeMeasurement],
+        out: &mut FramePlan,
+    ) -> FinishFrameStatus {
+        self.finish_core(
+            source,
+            mount,
+            measurements.iter().map(NodeMeasurement::as_ref),
+            out,
+        )
+    }
     fn reject_mount(&mut self, status: FinishFrameStatus) -> FinishFrameStatus {
         self.protocol.stale_mounts_discarded =
             self.protocol.stale_mounts_discarded.saturating_add(1);
@@ -413,13 +430,21 @@ impl CanvasEngine {
         panel: Option<Option<ViewRect>>,
         inner_padding_px: Option<f32>,
     ) {
+        let _ = self.apply_minimap_override(panel, inner_padding_px);
+    }
+
+    fn apply_minimap_override(
+        &mut self,
+        panel: Option<Option<ViewRect>>,
+        inner_padding_px: Option<f32>,
+    ) -> bool {
         let panel = panel.map(|p| p.filter(|r| r.is_positive_finite()));
         let padding = inner_padding_px
             .filter(|p| p.is_finite())
             .unwrap_or(8.0)
             .max(0.0);
         if (self.minimap_override, self.minimap_padding_px) == (panel, padding) {
-            return;
+            return false;
         }
         self.occluder_rev = self.occluder_rev.wrapping_add(1);
         self.minimap_override = panel;
@@ -433,6 +458,19 @@ impl CanvasEngine {
         }
         self.last_frame_rev = None;
         self.refresh_occlusion();
+        true
+    }
+
+    /// Forces the minimap panel hidden via override without changing scene settings.
+    /// Returns `true` when the override changed.
+    pub fn hide_minimap_override(&mut self) -> bool {
+        self.apply_minimap_override(Some(None), None)
+    }
+
+    /// Clears any minimap panel override and restores scene-driven minimap placement.
+    /// Returns `true` when the override changed.
+    pub fn clear_minimap_override(&mut self) -> bool {
+        self.apply_minimap_override(None, None)
     }
 
     /// Resolves and applies the minimap panel override for `viewport`, `placement`, and `style`.
