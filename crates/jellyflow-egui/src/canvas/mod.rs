@@ -199,6 +199,9 @@ impl FlowCanvasResponse {
     }
 }
 
+/// Override individual shortcuts before looking up the pane keymap.
+pub type KeyResolver = dyn Fn(jellyflow::KeySample) -> jellyflow::KeyBindingOverride;
+
 /// Persistent state for one egui Jellyflow canvas.
 pub struct FlowCanvasState {
     pub engine: CanvasEngine,
@@ -210,6 +213,7 @@ pub struct FlowCanvasState {
     minimap_scene: jellyflow::MiniMapScene,
     id_salt: Option<Id>,
     formatter: std::rc::Rc<dyn jellyflow::CanvasA11yFormatter>,
+    key_resolver: Option<std::rc::Rc<KeyResolver>>,
     pending_receipts: Vec<(DocumentKey, jellyflow::ChangeReceipt)>,
     pending_motion_events: Vec<(Option<DocumentKey>, CanvasEvent)>,
     last_rendered: Option<RenderedFrame>,
@@ -274,6 +278,7 @@ impl FlowCanvasState {
             minimap_scene: Default::default(),
             id_salt: None,
             formatter: std::rc::Rc::new(jellyflow::DefaultCanvasA11yFormatter),
+            key_resolver: None,
             pending_receipts: Vec::new(),
             pending_motion_events: Vec::new(),
             last_rendered: None,

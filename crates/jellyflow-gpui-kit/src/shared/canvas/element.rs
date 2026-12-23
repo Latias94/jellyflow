@@ -460,11 +460,10 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         }
 
         let mut frame = std::mem::take(&mut buffers.frame);
-        let refs: Vec<_> = measurements.iter().map(NodeMeasurement::as_ref).collect();
-        let status = self.engine.borrow_mut().finish_frame_into(
+        let status = self.engine.borrow_mut().finish_frame_measurements_into(
             self.source.read(cx),
             &mut mount,
-            &refs,
+            measurements,
             &mut frame,
         );
         buffers.mount = mount;

@@ -9,7 +9,7 @@ mod node;
 mod paint;
 mod theme;
 
-pub use canvas::{ExternalDrop, FlowCanvasResponse, FlowCanvasState};
+pub use canvas::{ExternalDrop, FlowCanvasResponse, FlowCanvasState, KeyResolver};
 pub use ime::{ImeState, ime_state};
 pub use input::key_sample_from_event;
 pub use jellyflow::{
@@ -18,11 +18,11 @@ pub use jellyflow::{
     DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, DropCommitOutcome, DropPreviewLabels, DropRequest,
     EdgeStyleTarget, EdgeVisualRole, EmphasisMode, ExternalDragPayload, FrameBudgetPolicy,
     GesturePhase, GridStyle, HitDetail, HostPartId, InputPreset, KeyBinding, KeyBindingOverride,
-    KeyChord, KeymapMode, KeymapOverrides, LayoutCoordinatePolicy, MiniMapPlacement,
-    OffscreenIndicatorClickPolicy, OverlayOwner, PopoverPlacement, RasterRequest, RasterSlot,
-    ResizeHandleStyle, RevealOptions, RevealOutcome, RevealPlan, RevealRestore, RevealTarget,
-    RevealZoomPolicy, StrokeCap, SwrLookup, SwrRasterCache, SwrRequest, ToolMode, ViewEdgeId,
-    ViewportSettled, WheelSource,
+    KeyChord, KeySample, KeymapMode, KeymapOverrides, LayoutCoordinatePolicy, LogicalKey,
+    MiniMapPlacement, ModifiersState, OffscreenIndicatorClickPolicy, OverlayOwner,
+    PopoverPlacement, RasterRequest, RasterSlot, ResizeHandleStyle, RevealOptions, RevealOutcome,
+    RevealPlan, RevealRestore, RevealTarget, RevealZoomPolicy, StrokeCap, SwrLookup,
+    SwrRasterCache, SwrRequest, ToolMode, ViewEdgeId, ViewportSettled, WheelSource,
 };
 pub use node::{
     CanvasCallbacks, CanvasLayerPainter, CanvasPaintContext, DragPreviewHandler, DropHandler,

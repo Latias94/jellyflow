@@ -22,8 +22,8 @@ use jellyflow::{
     ViewInsets, ViewPoint, ViewRect, ViewSize,
 };
 use jellyflow_gpui::{
-    CanvasBackground, CanvasChromeStyle, MiniMapNodeStyle, MiniMapStyle, StrokeCap,
-    edge_label_renderer, minimap_style_resolver,
+    CanvasBackground, CanvasChromeStyle, ConnectHandleGlyph, ConnectHandleVisualStyle,
+    MiniMapNodeStyle, MiniMapStyle, StrokeCap, edge_label_renderer, minimap_style_resolver,
 };
 
 fn graph() -> (Graph, NodeId, NodeId) {
@@ -703,7 +703,8 @@ fn background_and_connect_handles_follow_world_and_hover_state(cx: &mut TestAppC
         )
         .with_chrome(
             CanvasChromeStyle::default()
-                .with_connect_handle_show_plus(true)
+                .with_connect_handle_visual_style(ConnectHandleVisualStyle::Progressive)
+                .with_connect_handle_hover_glyph(ConnectHandleGlyph::Plus)
                 .with_handle_hover_scale(1.5),
         );
     let side = Rc::new(Cell::new(None));

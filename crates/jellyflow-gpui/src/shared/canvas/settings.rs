@@ -75,6 +75,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     #[must_use]
+    pub fn is_raster_frozen(&self) -> bool {
+        self.engine().is_raster_frozen()
+    }
+
+    #[must_use]
     pub fn is_viewport_settling(&self) -> bool {
         self.engine().is_viewport_settling()
     }
@@ -353,6 +358,10 @@ impl<S: jellyflow::GraphCommandTarget + 'static> super::FlowCanvas<S> {
 
     pub fn set_key_resolver(&mut self, resolver: Option<Rc<super::KeyResolver>>) {
         self.key_resolver = resolver;
+    }
+
+    pub fn clear_key_resolver(&mut self) {
+        self.key_resolver = None;
     }
 
     #[must_use]

@@ -31,13 +31,21 @@ struct PasteScope {
     cancelled_payload: bool,
 }
 
-pub(super) fn is_key_paste(event: &Event, engine: &CanvasEngine) -> bool {
+pub(super) fn is_key_paste(
+    event: &Event,
+    engine: &CanvasEngine,
+    key_resolver: Option<&crate::KeyResolver>,
+) -> bool {
     matches!(event, Event::Key { .. })
         && key_sample_from_event(event).and_then(|sample| {
-            engine.keymap_overrides().resolve(
-                engine.profile().bindings,
-                sample.with_pressed(true).with_repeat(false),
-            )
+            let pressed = sample.with_pressed(true).with_repeat(false);
+            let decision = key_resolver
+                .map_or(jellyflow::KeyBindingOverride::Inherit, |resolver| {
+                    resolver(pressed)
+                });
+            engine
+                .keymap_overrides()
+                .resolve_with(engine.profile().bindings, pressed, decision)
         }) == Some(KeyBinding::Shortcut(HostShortcut::Paste))
 }
 
@@ -73,6 +81,7 @@ impl PasteScope {
         events: &[Event],
         eligible: Option<CanvasOwner>,
         engine: &CanvasEngine,
+        key_resolver: Option<&crate::KeyResolver>,
     ) -> Vec<Option<PasteAction>> {
         let stable_focus = eligible == self.focus;
         self.set_focus(eligible);
@@ -85,7 +94,7 @@ impl PasteScope {
         let mut delivered_here = false;
         let mut actions = Vec::with_capacity(events.len());
         for event in events {
-            let key_paste = is_key_paste(event, engine);
+            let key_paste = is_key_paste(event, engine, key_resolver);
             let matched = match event {
                 Event::ModifiersChanged(mods) => {
                     if mods.command {
@@ -254,15 +263,28 @@ fn is_payload(event: &Event) -> bool {
     matches!(event, Event::Paste(_) | Event::PasteImage(_))
 }
 
+pub(super) struct PasteCheck<'a> {
+    pub canvas: CanvasOwner,
+    pub engine: &'a CanvasEngine,
+    pub key_resolver: Option<&'a crate::KeyResolver>,
+    pub window_focused: bool,
+    pub keyboard_blocked: bool,
+    pub cancel_pending: bool,
+}
+
 pub(super) fn paste_actions(
     ctx: &Context,
-    canvas: CanvasOwner,
     events: &[Event],
-    engine: &CanvasEngine,
-    window_focused: bool,
-    keyboard_blocked: bool,
-    cancel_pending: bool,
+    check: PasteCheck<'_>,
 ) -> Vec<(usize, PasteAction)> {
+    let PasteCheck {
+        canvas,
+        engine,
+        key_resolver,
+        window_focused,
+        keyboard_blocked,
+        cancel_pending,
+    } = check;
     let id = Id::unique(("jellyflow-paste", ctx.viewport_id()));
     let pass = ctx.cumulative_pass_nr();
     let widget = ctx.memory(|m| m.focused());
@@ -303,7 +325,7 @@ pub(super) fn paste_actions(
         // Observe raw releases even if another widget consumed them.
         let raw = &input.raw.events;
         let eligible = widget.filter(|_| !keyboard_blocked).map(|_| canvas);
-        let actions = scope.observe(raw, eligible, engine);
+        let actions = scope.observe(raw, eligible, engine, key_resolver);
         let mut cursor = 0;
         raw.iter()
             .zip(actions)

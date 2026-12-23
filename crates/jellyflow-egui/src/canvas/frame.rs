@@ -131,9 +131,14 @@ impl FlowCanvasState {
         }
         self.sync_scene_settings(projection.size());
         let was_minimap_dragging = self.engine.is_minimap_dragging();
-        let mut input =
-            self.input
-                .handle(&response, projection, &mut self.engine, target, callbacks);
+        let mut input = self.input.handle(
+            &response,
+            projection,
+            &mut self.engine,
+            target,
+            callbacks,
+            self.key_resolver.as_deref(),
+        );
         if was_minimap_dragging && !self.engine.is_minimap_dragging() {
             self.sync_scene_settings(projection.size());
         }
@@ -179,7 +184,11 @@ impl FlowCanvasState {
         let mut measurement_delta = jellyflow::MeasurementDelta::default();
         macro_rules! finish_mount {
             () => {
-                if !finish_measured(&mut self.engine, target, mount, measurements, frame) {
+                if self
+                    .engine
+                    .finish_frame_measurements_into(target, mount, measurements, frame)
+                    != jellyflow::FinishFrameStatus::Accepted
+                {
                     self.frame_buffers = Some(buffers);
                     self.hovered_part = None;
                     discard_or_repaint(ui.ctx(), "canvas mount superseded");
@@ -648,35 +657,6 @@ impl FlowCanvasState {
             viewport_settled,
             external_release: input.external_release,
         }
-    }
-}
-
-fn finish_measured<S: GraphSource + ?Sized>(
-    engine: &mut CanvasEngine,
-    source: &S,
-    mount: &mut jellyflow::MountPlan,
-    measurements: &[NodeMeasurement],
-    frame: &mut FramePlan,
-) -> bool {
-    let finish = |engine: &mut CanvasEngine,
-                  mount: &mut jellyflow::MountPlan,
-                  frame: &mut FramePlan,
-                  refs: &[jellyflow::NodeMeasurementRef<'_>]| {
-        engine.finish_frame_into(source, mount, refs, frame)
-            == jellyflow::FinishFrameStatus::Accepted
-    };
-    let Some(first) = measurements.first() else {
-        return finish(engine, mount, frame, &[]);
-    };
-    let mut inline = [first.as_ref(); 128];
-    if let Some(slots) = inline.get_mut(..measurements.len()) {
-        for (slot, measurement) in slots.iter_mut().zip(measurements) {
-            *slot = measurement.as_ref();
-        }
-        finish(engine, mount, frame, slots)
-    } else {
-        let refs: Vec<_> = measurements.iter().map(NodeMeasurement::as_ref).collect();
-        finish(engine, mount, frame, &refs)
     }
 }
 

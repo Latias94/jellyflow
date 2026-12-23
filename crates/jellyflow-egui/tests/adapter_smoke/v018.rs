@@ -1554,3 +1554,366 @@ fn r5_minimap_collapse_via_scene_settings_during_active_drag_cancels_immediately
     assert!(!canvas.engine.is_minimap_dragging());
     assert_eq!(canvas.engine.minimap_panel_rect(), None);
 }
+
+#[test]
+fn secondary_key_chord_triggers_on_real_egui_command_events() {
+    use jellyflow::CanvasKeyAction;
+    use jellyflow_egui::{KeyBinding, KeyChord, KeymapOverrides, LogicalKey};
+
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("a", CanvasPoint::new(80.0, 80.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let b = graph.add_node(
+        Node::new("b", CanvasPoint::new(260.0, 80.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+
+    let overrides = KeymapOverrides::new().with_bind(
+        KeyChord::secondary(LogicalKey::Char('k')),
+        KeyBinding::Action(CanvasKeyAction::SelectAll),
+    );
+    let mut canvas = FlowCanvasState::default()
+        .with_keymap_overrides(overrides)
+        .with_host_reduce_motion(true);
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+    canvas.request_focus(&ctx);
+
+    let ctrl_cmd = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Modifiers::NONE
+    };
+    let mac_cmd = Modifiers {
+        mac_cmd: true,
+        command: true,
+        ..Modifiers::NONE
+    };
+
+    for (idx, mods) in [ctrl_cmd, mac_cmd].into_iter().enumerate() {
+        canvas.clear_selection(&store);
+        let t = 0.1 + idx as f64 * 0.1;
+        step_canvas(
+            &ctx,
+            &mut canvas,
+            &mut store,
+            t,
+            vec![key(Key::K, mods, true), key(Key::K, mods, false)],
+        );
+        assert!(canvas.engine.view().selection().nodes.contains(&a));
+        assert!(canvas.engine.view().selection().nodes.contains(&b));
+    }
+
+    // Bare K without command modifier must not match KeyChord::secondary.
+    canvas.clear_selection(&store);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.3,
+        vec![
+            key(Key::K, Modifiers::NONE, true),
+            key(Key::K, Modifiers::NONE, false),
+        ],
+    );
+    assert!(canvas.engine.view().selection().nodes.is_empty());
+}
+
+#[test]
+fn stored_key_resolver_works_end_to_end_in_show_and_clears() {
+    use jellyflow::CanvasKeyAction;
+    use jellyflow_egui::{
+        KeyBinding, KeyBindingOverride, KeyResolver, KeySample, LogicalKey, ModifiersState,
+    };
+    use std::rc::Rc;
+
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("a", CanvasPoint::new(80.0, 80.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let b = graph.add_node(
+        Node::new("b", CanvasPoint::new(260.0, 80.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+
+    let mut canvas = FlowCanvasState::default()
+        .with_host_reduce_motion(true)
+        .with_key_resolver(|sample: KeySample| match sample.key {
+            LogicalKey::Char('q') => {
+                KeyBindingOverride::Bind(KeyBinding::Shortcut(HostShortcut::ZoomIn))
+            }
+            LogicalKey::Char('v') if sample.modifiers.secondary => {
+                KeyBindingOverride::Bind(KeyBinding::Shortcut(HostShortcut::ZoomOut))
+            }
+            LogicalKey::Char('a') if sample.modifiers.secondary => KeyBindingOverride::Unbound,
+            _ => KeyBindingOverride::Inherit,
+        });
+    step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
+    canvas.request_focus(&ctx);
+
+    let q_sample = KeySample::new(LogicalKey::Char('q'), ModifiersState::NONE);
+    assert_eq!(
+        canvas.resolve_key_binding(q_sample),
+        Some(KeyBinding::Shortcut(HostShortcut::ZoomIn))
+    );
+    assert_eq!(
+        canvas.resolve_key_binding(q_sample.with_composing(true)),
+        None
+    );
+    assert_eq!(
+        canvas.resolve_key_binding(KeySample::new(
+            LogicalKey::Char('a'),
+            ModifiersState::SECONDARY,
+        )),
+        None
+    );
+
+    // 1. Q zooms in, Cmd+V zooms out (not swallowed as paste), Cmd+A is unbound.
+    let zoom0 = canvas.engine.viewport().zoom;
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.1,
+        vec![
+            key(Key::Q, Modifiers::NONE, true),
+            key(Key::Q, Modifiers::NONE, false),
+        ],
+    );
+    let zoom1 = canvas.engine.viewport().zoom;
+    assert!(zoom1 > zoom0, "resolver-bound Q must zoom in");
+
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.2,
+        vec![
+            key(Key::V, Modifiers::COMMAND, true),
+            key(Key::V, Modifiers::COMMAND, false),
+        ],
+    );
+    let zoom2 = canvas.engine.viewport().zoom;
+    assert!(
+        zoom2 < zoom1,
+        "resolver-rebound Cmd+V must zoom out rather than being swallowed by paste"
+    );
+
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.3,
+        vec![
+            key(Key::A, Modifiers::COMMAND, true),
+            key(Key::A, Modifiers::COMMAND, false),
+        ],
+    );
+    assert!(
+        canvas.engine.view().selection().nodes.is_empty(),
+        "resolver-unbound Cmd+A must not select all"
+    );
+
+    // 2. set_key_resolver replaces the stored resolver dynamically.
+    let select_resolver: Rc<KeyResolver> = Rc::new(|sample: KeySample| {
+        if sample.key == LogicalKey::Char('q') {
+            KeyBindingOverride::Bind(KeyBinding::Action(CanvasKeyAction::SelectAll))
+        } else {
+            KeyBindingOverride::Inherit
+        }
+    });
+    canvas.set_key_resolver(Some(select_resolver));
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.4,
+        vec![
+            key(Key::Q, Modifiers::NONE, true),
+            key(Key::Q, Modifiers::NONE, false),
+        ],
+    );
+    assert!(canvas.engine.view().selection().nodes.contains(&a));
+    assert!(canvas.engine.view().selection().nodes.contains(&b));
+
+    // 3. clear_key_resolver restores default profile bindings.
+    canvas.clear_key_resolver();
+    canvas.clear_selection(&store);
+    assert_eq!(canvas.resolve_key_binding(q_sample), None);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.5,
+        vec![
+            key(Key::Q, Modifiers::NONE, true),
+            key(Key::Q, Modifiers::NONE, false),
+        ],
+    );
+    assert!(canvas.engine.view().selection().nodes.is_empty());
+
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.6,
+        vec![
+            key(Key::A, Modifiers::COMMAND, true),
+            key(Key::A, Modifiers::COMMAND, false),
+        ],
+    );
+    assert!(canvas.engine.view().selection().nodes.contains(&a));
+    assert!(canvas.engine.view().selection().nodes.contains(&b));
+}
+
+#[test]
+fn parity_hit_targets_raster_frozen_fluent_builders_and_minimap_callback_chaining() {
+    use jellyflow::{
+        ArrowKeyMode, Edge, EdgeCrossingPolicy, EdgeLodPolicy, OffscreenIndicatorPolicy,
+        SceneSettings, SideAnchorFanOutPolicy, TabNavigationPolicy, ViewportConstraints,
+        ViewportTransition, ZoomRange,
+    };
+    use jellyflow_egui::{
+        EdgeStyle, EdgeVisualRole, LogicalKey, ModifiersState, RasterRequest, RasterSlot,
+    };
+
+    // Smoke-check newly added re-exports from jellyflow_egui root.
+    let _k = LogicalKey::Char('k');
+    let _m = ModifiersState::SECONDARY;
+    let _slot: RasterSlot<u8, u8> = RasterSlot::new(2, 16);
+    let _req_check: Option<fn(RasterRequest<u8>)> = None;
+
+    // with_min_hit_size and with_comfortable_hit_targets update all three hit-size fields.
+    let custom = CanvasAppearance::default().with_min_hit_size(vec2(24.0, 20.0));
+    assert_eq!(custom.adornment_min_hit_size, vec2(24.0, 20.0));
+    assert_eq!(custom.edge_label_min_hit_size, vec2(24.0, 20.0));
+    assert_eq!(custom.host_part_min_hit_size, vec2(24.0, 20.0));
+    let comfortable = CanvasAppearance::default().with_comfortable_hit_targets();
+    assert_eq!(comfortable.adornment_min_hit_size, vec2(28.0, 28.0));
+    assert_eq!(comfortable.edge_label_min_hit_size, vec2(28.0, 28.0));
+    assert_eq!(comfortable.host_part_min_hit_size, vec2(28.0, 28.0));
+
+    // All 9 fluent with_* builders match GPUI FlowCanvas.
+    let mut scene = SceneSettings::default();
+    scene.minimap_size = ViewSize::new(220.0, 140.0);
+    let zoom_range = ZoomRange::new(0.25, 3.5);
+    let constraints = ViewportConstraints::default();
+    let crossing = EdgeCrossingPolicy::Gap {
+        width_px: 10.0,
+        max_crossings: 16,
+    };
+    let fan_out = SideAnchorFanOutPolicy::balanced();
+    let indicators = OffscreenIndicatorPolicy::default();
+    let edge_lod = EdgeLodPolicy::default();
+
+    let mut canvas = FlowCanvasState::default()
+        .with_scene_settings(scene)
+        .with_zoom_range(zoom_range)
+        .with_camera_constraints(constraints)
+        .with_arrow_key_mode(ArrowKeyMode::NudgeSelection)
+        .with_tab_navigation_policy(TabNavigationPolicy::ExitAtBoundary)
+        .with_edge_crossing_policy(crossing)
+        .with_side_anchor_fan_out(fan_out)
+        .with_offscreen_indicator_policy(indicators)
+        .with_edge_lod_policy(edge_lod)
+        .with_appearance(
+            CanvasAppearance::default()
+                .with_min_hit_size(vec2(28.0, 28.0))
+                .with_minimap(MiniMapPlacement::BottomRight),
+        );
+
+    assert_eq!(
+        canvas.engine.profile().scene.minimap_size,
+        scene.minimap_size
+    );
+    assert_eq!(canvas.engine.profile().camera.zoom_range, zoom_range);
+    assert_eq!(canvas.engine.profile().camera.constraints, constraints);
+    assert_eq!(
+        canvas.engine.profile().bindings.arrow_key_mode,
+        ArrowKeyMode::NudgeSelection
+    );
+    assert_eq!(
+        canvas.engine.profile().bindings.tab_navigation,
+        TabNavigationPolicy::ExitAtBoundary
+    );
+    assert_eq!(canvas.engine.profile().scene.edge_crossings, crossing);
+    assert_eq!(canvas.engine.profile().scene.side_anchor_fan_out, fan_out);
+    assert_eq!(
+        canvas.engine.profile().scene.offscreen_indicators,
+        indicators
+    );
+    assert_eq!(canvas.engine.profile().scene.edge_lod_policy, edge_lod);
+
+    // Build a graph with an edge so both minimap overlay and edge visual style resolver fire.
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(
+        Node::new("a", CanvasPoint::new(80.0, 80.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    let b = graph.add_node(
+        Node::new("b", CanvasPoint::new(300.0, 80.0), ())
+            .with_fixed_size(CanvasSize::new(100.0, 60.0)),
+    );
+    graph.add_edge(Edge::between_nodes(a, b));
+    let mut store = GraphStore::new(graph);
+    let ctx = egui::Context::default();
+
+    // Order A: with_minimap_overlay_painter().with_edge_visual_style_resolver().
+    let mut minimap_a = 0usize;
+    let mut edge_a = 0usize;
+    run_frame(&ctx, raw_frame(0.0, vec![]), |ui| {
+        let mut render = card;
+        let mut resolve_edge = |_: &GraphStore, _, role: EdgeVisualRole| {
+            let _ = role;
+            edge_a += 1;
+            EdgeStyle::default()
+        };
+        let mut callbacks = FlowCanvasCallbacks::new(&mut render)
+            .with_minimap_overlay_painter(|_, _, _| minimap_a += 1)
+            .with_edge_visual_style_resolver(&mut resolve_edge);
+        canvas.show(ui, &mut store, &mut callbacks);
+    });
+    assert!(minimap_a > 0 && edge_a > 0);
+
+    // Order B: with_edge_visual_style_resolver().with_minimap_overlay_painter().
+    let mut minimap_b = 0usize;
+    let mut edge_b = 0usize;
+    run_frame(&ctx, raw_frame(0.05, vec![]), |ui| {
+        let mut render = card;
+        let mut resolve_edge = |_: &GraphStore, _, role: EdgeVisualRole| {
+            let _ = role;
+            edge_b += 1;
+            EdgeStyle::default()
+        };
+        let mut callbacks = FlowCanvasCallbacks::new(&mut render)
+            .with_edge_visual_style_resolver(&mut resolve_edge)
+            .with_minimap_overlay_painter(|_, _, _| minimap_b += 1);
+        canvas.show(ui, &mut store, &mut callbacks);
+    });
+    assert!(minimap_b > 0 && edge_b > 0);
+
+    // is_raster_frozen() reflects animated zoom motion and clears on settle.
+    assert!(!canvas.is_raster_frozen());
+    canvas.set_zoom(1.6, Some(ViewportTransition::SPRING));
+    step_canvas(&ctx, &mut canvas, &mut store, 0.10, vec![]);
+    assert!(canvas.is_raster_frozen());
+    for step in 1..=120 {
+        step_canvas(
+            &ctx,
+            &mut canvas,
+            &mut store,
+            0.10 + step as f64 * 0.05,
+            vec![],
+        );
+        if !canvas.is_raster_frozen() {
+            break;
+        }
+    }
+    assert!(!canvas.is_raster_frozen());
+}

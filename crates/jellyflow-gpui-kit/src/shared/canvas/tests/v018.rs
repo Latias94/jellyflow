@@ -806,3 +806,175 @@ fn single_pass_edge_label_measurement_highlights_attach_target() {
         assert_eq!(c.buffers.borrow().labels.attach_label_rect, Some(slot1));
     });
 }
+
+#[test]
+fn secondary_key_chord_triggers_on_real_gpui_keystroke_and_key_resolver_clears() {
+    use crate::{
+        KeyBinding, KeyBindingOverride, KeyChord, KeySample, KeymapOverrides, LogicalKey,
+        ModifiersState,
+    };
+
+    let mut graph = Graph::new();
+    let a = graph.add_node(card(80., 120.));
+    let b = graph.add_node(card(320., 120.));
+    let (handle, mut ui, canvas) = mount(graph);
+
+    let secondary_k = KeyChord::secondary(LogicalKey::Char('k'));
+    let select_all = KeyBinding::Action(CanvasKeyAction::SelectAll);
+    ui.update(|_, cx| {
+        canvas.update(cx, |c, cx| {
+            c.set_keymap_overrides(
+                KeymapOverrides::new().with_bind(secondary_k, select_all),
+                cx,
+            );
+        });
+    });
+
+    // Portable secondary chord resolves both Windows/Linux Ctrl and macOS Cmd shapes.
+    ui.read(|cx| {
+        let c = canvas.read(cx);
+        for mods in [
+            ModifiersState::SECONDARY,
+            ModifiersState::new(false, false, true, false, true),
+            ModifiersState::new(false, false, false, true, true),
+        ] {
+            assert_eq!(
+                c.resolve_key_binding(KeySample::new(LogicalKey::Char('k'), mods)),
+                Some(select_all)
+            );
+        }
+        assert_eq!(
+            c.resolve_key_binding(KeySample::new(LogicalKey::Char('k'), ModifiersState::NONE)),
+            None
+        );
+        assert_eq!(
+            c.resolve_key_binding(KeySample::new(
+                LogicalKey::Char('k'),
+                ModifiersState::new(false, false, true, true, true),
+            )),
+            None
+        );
+    });
+
+    // Real GPUI Keystroke (`cmd-k` on macOS, `ctrl-k` on Windows/Linux) dispatches through FlowCanvas.
+    let chord_text = if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    };
+    ui.dispatch_keystroke(handle, Keystroke::parse(chord_text).unwrap());
+    ui.read(|cx| {
+        let sel = canvas.read(cx).selection();
+        assert!(sel.nodes.contains(&a));
+        assert!(sel.nodes.contains(&b));
+    });
+
+    // Key resolver overrides and clear_key_resolver restores keymap lookup cleanly.
+    ui.update(|_, cx| {
+        canvas.update(cx, |c, _| {
+            c.set_key_resolver(Some(Rc::new(|sample: KeySample| {
+                if sample.key == LogicalKey::Char('k') {
+                    KeyBindingOverride::Unbound
+                } else {
+                    KeyBindingOverride::Inherit
+                }
+            })));
+        });
+    });
+    ui.read(|cx| {
+        assert_eq!(
+            canvas.read(cx).resolve_key_binding(KeySample::new(
+                LogicalKey::Char('k'),
+                ModifiersState::SECONDARY,
+            )),
+            None
+        );
+    });
+    ui.update(|_, cx| {
+        canvas.update(cx, |c, _| c.clear_key_resolver());
+    });
+    ui.read(|cx| {
+        assert_eq!(
+            canvas.read(cx).resolve_key_binding(KeySample::new(
+                LogicalKey::Char('k'),
+                ModifiersState::SECONDARY,
+            )),
+            Some(select_all)
+        );
+    });
+}
+
+#[test]
+fn appearance_comfortable_hit_targets_raster_frozen_and_reexports_parity() {
+    use crate::{
+        CanvasAppearance, CanvasProfile, CanvasWake, ConnectHandleGlyph, ConnectHandleVisualStyle,
+        ConnectTriggerMode, DropCommitOutcome, DropRequest, EdgeVisualRole, EmphasisMode,
+        FrameBudgetPolicy, InputPreset, KeyBinding, KeyBindingOverride, KeyChord, KeySample,
+        KeymapMode, KeymapOverrides, LayoutCoordinatePolicy, LogicalKey, ModifiersState,
+        OffscreenIndicatorClickPolicy, PopoverPlacement, RasterRequest, RasterSlot,
+        ResizeHandleStyle, ToolMode, ViewEdgeId,
+    };
+
+    // Smoke-verify all parity re-exports from crate root.
+    let _profile = CanvasProfile::default();
+    let _wake = CanvasWake::default();
+    let _glyph = ConnectHandleGlyph::None;
+    let _vis = ConnectHandleVisualStyle::Progressive;
+    let _trigger = ConnectTriggerMode::ClickEmitOrDrag;
+    let _outcome = DropCommitOutcome::Unhandled;
+    let _role = EdgeVisualRole::Default;
+    let _emphasis = EmphasisMode::default();
+    let _budget = FrameBudgetPolicy::default();
+    let _preset = InputPreset::Auto;
+    let _binding = KeyBinding::Action(CanvasKeyAction::SelectAll);
+    let _override = KeyBindingOverride::Inherit;
+    let _chord = KeyChord::secondary(LogicalKey::Char('k'));
+    let _sample = KeySample::new(LogicalKey::Char('k'), ModifiersState::SECONDARY);
+    let _mode = KeymapMode::Default;
+    let _overrides = KeymapOverrides::new();
+    let _coord_policy = LayoutCoordinatePolicy::ProjectedView;
+    let _indicator_policy = OffscreenIndicatorClickPolicy::EmitEvent;
+    let _popover = PopoverPlacement::Bottom;
+    let _resize = ResizeHandleStyle::CornersWithEdgeHit;
+    let _tool = ToolMode::Select;
+    let _slot: RasterSlot<u8, u8> = RasterSlot::new(2, 16);
+    let _fn_check: Option<fn(DropRequest, RasterRequest<u8>, ViewEdgeId)> = None;
+
+    let appearance = CanvasAppearance::default().with_comfortable_hit_targets();
+    assert_eq!(
+        appearance.min_hit_size,
+        jellyflow::ViewSize::new(28.0, 28.0)
+    );
+
+    let mut graph = Graph::new();
+    graph.add_node(card(160., 120.));
+    let (_, mut ui, canvas) = mount(graph);
+    let mut slot: CachedRasterSlot<u8, u8> = CachedRasterSlot::with_quantization(4, 64, 4);
+
+    assert!(!ui.read(|cx| canvas.read(cx).is_raster_frozen()));
+    let ticket = ui.read(|cx| {
+        let mut req = None;
+        slot.for_canvas(1, 1, canvas.read(cx), 2.0, |t| req = Some(t));
+        req.unwrap()
+    });
+    let cached = Arc::new(7u8);
+    assert!(slot.complete(ticket, cached.clone(), 8));
+
+    ui.update(|window, cx| {
+        canvas.update(cx, |c, cx| {
+            c.set_zoom(1.5, Some(ViewportTransition::SPRING), window, cx);
+        });
+    });
+    next_tick(&mut ui);
+    ui.read(|cx| {
+        let c = canvas.read(cx);
+        assert!(c.is_raster_frozen());
+        let shown = slot
+            .for_canvas(1, 1, c, 2.0, |_| panic!("frozen canvas must not schedule"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached, &shown));
+    });
+
+    settle(&mut ui, &canvas);
+    assert!(!ui.read(|cx| canvas.read(cx).is_raster_frozen()));
+}

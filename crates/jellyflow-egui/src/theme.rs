@@ -291,13 +291,18 @@ impl CanvasAppearance {
         self
     }
 
-    /// Set a 28 × 28 logical-point minimum hit area for adornments, edge labels, and host parts.
+    /// Set a uniform minimum hit area in logical points for adornments, edge labels, and host parts.
     #[must_use]
-    pub const fn with_comfortable_hit_targets(self) -> Self {
-        let size = Vec2::splat(28.0);
+    pub const fn with_min_hit_size(self, size: Vec2) -> Self {
         self.with_adornment_min_hit_size(size)
             .with_edge_label_min_hit_size(size)
             .with_host_part_min_hit_size(size)
+    }
+
+    /// Set a 28 × 28 logical-point minimum hit area for adornments, edge labels, and host parts.
+    #[must_use]
+    pub const fn with_comfortable_hit_targets(self) -> Self {
+        self.with_min_hit_size(Vec2::splat(28.0))
     }
 
     pub const fn with_minimap(mut self, placement: MiniMapPlacement) -> Self {

@@ -49,7 +49,7 @@ impl<K: Eq + Hash + Clone, V> CachedRasterSlot<K, V> {
             content_rev,
             canvas.viewport().zoom,
             scale_factor,
-            canvas.is_zooming() || canvas.is_camera_active(),
+            canvas.is_raster_frozen(),
             render,
         )
     }

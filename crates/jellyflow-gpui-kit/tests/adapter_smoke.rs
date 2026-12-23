@@ -488,8 +488,9 @@ fn endpoint_marker_styles_paint_on_both_kit_backends(cx: &mut TestAppContext) {
 fn styled_panel_and_safe_camera_work_on_both_kit_backends(cx: &mut TestAppContext) {
     use jellyflow::{EdgeMarkerKind, ViewInsets, ViewPoint, ViewRect, ViewSize};
     use jellyflow_gpui_kit::{
-        CanvasAppearance, CanvasBackground, CanvasChromeStyle, CanvasTheme, EdgeStyle,
-        MiniMapNodeStyle, MiniMapPlacement, StrokeCap, edge_style_resolver, minimap_style_resolver,
+        CanvasAppearance, CanvasBackground, CanvasChromeStyle, CanvasTheme, ConnectHandleGlyph,
+        ConnectHandleVisualStyle, EdgeStyle, MiniMapNodeStyle, MiniMapPlacement, StrokeCap,
+        edge_style_resolver, minimap_style_resolver,
     };
     let mut graph = Graph::new();
     let a = graph.add_node(
@@ -520,7 +521,11 @@ fn styled_panel_and_safe_camera_work_on_both_kit_backends(cx: &mut TestAppContex
                 .with_major_every(5)
                 .with_vignette(CanvasTheme::subtle_vignette_dark()),
         )
-        .with_chrome(CanvasChromeStyle::default().with_connect_handle_show_plus(true));
+        .with_chrome(
+            CanvasChromeStyle::default()
+                .with_connect_handle_visual_style(ConnectHandleVisualStyle::Progressive)
+                .with_connect_handle_hover_glyph(ConnectHandleGlyph::Plus),
+        );
     let (_, mut vcx, canvas) = mount(cx, false, move |cx| {
         FlowCanvas::new(
             "wave2",

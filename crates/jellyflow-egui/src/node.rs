@@ -816,6 +816,32 @@ pub struct FlowCanvasCallbacksWithMinimap<'a, S: ?Sized> {
 }
 
 impl<'a, S: ?Sized> FlowCanvasCallbacksWithMinimap<'a, S> {
+    /// Installs the resolver receiving the core interaction role, taking precedence over edge_style.
+    pub fn with_edge_visual_style_resolver(
+        mut self,
+        resolver: &'a mut EdgeVisualStyleResolver<'a, S>,
+    ) -> Self {
+        self.callbacks = self.callbacks.with_edge_visual_style_resolver(resolver);
+        self
+    }
+
+    /// Replaces the minimap overlay painter.
+    pub fn with_minimap_overlay_painter(
+        mut self,
+        painter: impl FnMut(&egui::Painter, &S, &MiniMapPaintContext) + 'a,
+    ) -> Self {
+        self.overlay = Box::new(painter);
+        self
+    }
+
+    /// Replaces the minimap overlay painter.
+    pub fn on_paint_minimap_overlay(
+        self,
+        painter: impl FnMut(&egui::Painter, &S, &MiniMapPaintContext) + 'a,
+    ) -> Self {
+        self.with_minimap_overlay_painter(painter)
+    }
+
     pub fn on_paint_layer(&mut self, painter: &'a mut CanvasLayerPainter<'a, S>) -> &mut Self {
         self.callbacks.on_paint_layer(painter);
         self

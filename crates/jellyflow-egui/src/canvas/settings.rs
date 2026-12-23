@@ -29,6 +29,11 @@ impl FlowCanvasState {
     }
 
     #[must_use]
+    pub fn is_raster_frozen(&self) -> bool {
+        self.engine.is_raster_frozen()
+    }
+
+    #[must_use]
     pub fn is_viewport_settling(&self) -> bool {
         self.engine.is_viewport_settling()
     }
@@ -53,6 +58,12 @@ impl FlowCanvasState {
         self.engine.host_reduce_motion()
     }
 
+    #[must_use]
+    pub fn with_scene_settings(mut self, value: jellyflow::SceneSettings) -> Self {
+        self.set_scene_settings(value);
+        self
+    }
+
     pub fn set_scene_settings(&mut self, value: jellyflow::SceneSettings) {
         self.mutate_engine(|state| {
             let was_minimap_dragging = state.engine.is_minimap_dragging();
@@ -64,28 +75,73 @@ impl FlowCanvasState {
         });
     }
 
+    #[must_use]
+    pub fn with_zoom_range(mut self, value: jellyflow::ZoomRange) -> Self {
+        self.set_zoom_range(value);
+        self
+    }
+
     pub fn set_zoom_range(&mut self, value: jellyflow::ZoomRange) -> bool {
         self.mutate_engine(|state| state.engine.set_zoom_range(value))
+    }
+
+    #[must_use]
+    pub fn with_camera_constraints(mut self, value: jellyflow::ViewportConstraints) -> Self {
+        self.set_camera_constraints(value);
+        self
     }
 
     pub fn set_camera_constraints(&mut self, value: jellyflow::ViewportConstraints) -> bool {
         self.mutate_engine(|state| state.engine.set_camera_constraints(value))
     }
 
+    #[must_use]
+    pub fn with_arrow_key_mode(mut self, value: jellyflow::ArrowKeyMode) -> Self {
+        self.set_arrow_key_mode(value);
+        self
+    }
+
     pub fn set_arrow_key_mode(&mut self, value: jellyflow::ArrowKeyMode) -> bool {
         self.mutate_engine(|state| state.engine.set_arrow_key_mode(value))
+    }
+
+    #[must_use]
+    pub fn with_tab_navigation_policy(mut self, value: jellyflow::TabNavigationPolicy) -> Self {
+        self.set_tab_navigation_policy(value);
+        self
     }
 
     pub fn set_tab_navigation_policy(&mut self, value: jellyflow::TabNavigationPolicy) -> bool {
         self.mutate_engine(|state| state.engine.set_tab_navigation_policy(value))
     }
 
+    #[must_use]
+    pub fn with_edge_crossing_policy(mut self, value: jellyflow::EdgeCrossingPolicy) -> Self {
+        self.set_edge_crossing_policy(value);
+        self
+    }
+
     pub fn set_edge_crossing_policy(&mut self, value: jellyflow::EdgeCrossingPolicy) -> bool {
         self.mutate_engine(|state| state.engine.set_edge_crossing_policy(value))
     }
 
+    #[must_use]
+    pub fn with_side_anchor_fan_out(mut self, value: jellyflow::SideAnchorFanOutPolicy) -> Self {
+        self.set_side_anchor_fan_out(value);
+        self
+    }
+
     pub fn set_side_anchor_fan_out(&mut self, value: jellyflow::SideAnchorFanOutPolicy) -> bool {
         self.mutate_engine(|state| state.engine.set_side_anchor_fan_out(value))
+    }
+
+    #[must_use]
+    pub fn with_offscreen_indicator_policy(
+        mut self,
+        value: jellyflow::OffscreenIndicatorPolicy,
+    ) -> Self {
+        self.set_offscreen_indicator_policy(value);
+        self
     }
 
     pub fn set_offscreen_indicator_policy(
@@ -93,6 +149,12 @@ impl FlowCanvasState {
         value: jellyflow::OffscreenIndicatorPolicy,
     ) -> bool {
         self.mutate_engine(|state| state.engine.set_offscreen_indicator_policy(value))
+    }
+
+    #[must_use]
+    pub fn with_edge_lod_policy(mut self, value: jellyflow::EdgeLodPolicy) -> Self {
+        self.set_edge_lod_policy(value);
+        self
     }
 
     pub fn set_edge_lod_policy(&mut self, value: jellyflow::EdgeLodPolicy) -> bool {
@@ -260,12 +322,39 @@ impl FlowCanvasState {
     pub fn keymap_overrides(&self) -> &jellyflow::KeymapOverrides {
         self.engine.keymap_overrides()
     }
+    pub fn set_key_resolver(&mut self, resolver: Option<std::rc::Rc<KeyResolver>>) {
+        self.key_resolver = resolver;
+    }
+
+    #[must_use]
+    pub fn with_key_resolver(
+        mut self,
+        resolver: impl Fn(jellyflow::KeySample) -> jellyflow::KeyBindingOverride + 'static,
+    ) -> Self {
+        self.set_key_resolver(Some(std::rc::Rc::new(resolver)));
+        self
+    }
+
+    pub fn clear_key_resolver(&mut self) {
+        self.key_resolver = None;
+    }
+
+    #[must_use]
     pub fn resolve_key_binding(
         &self,
         sample: jellyflow::KeySample,
     ) -> Option<jellyflow::KeyBinding> {
+        if sample.composing {
+            return None;
+        }
+        let decision = self
+            .key_resolver
+            .as_ref()
+            .map_or(jellyflow::KeyBindingOverride::Inherit, |resolver| {
+                resolver(sample)
+            });
         self.keymap_overrides()
-            .resolve(self.engine.profile().bindings, sample)
+            .resolve_with(self.engine.profile().bindings, sample, decision)
     }
     /// Dispatch a host-resolved binding and forward ordered effects to the next response.
     pub fn dispatch_key_binding<T: GraphCommandTarget + ?Sized>(

@@ -433,8 +433,8 @@ fn chrome_scales_only_hovered_handles_and_exposes_wire_target() {
         .with_resize_handle_radius(6.0)
         .with_bend_handle_radius(6.0)
         .with_reconnect_knob_radius(7.0)
-        .with_connect_handle_visual_style(jellyflow::paint::ConnectHandleVisualStyle::DotOnly)
-        .with_connect_handle_show_plus(false);
+        .with_connect_handle_visual_style(jellyflow_egui::ConnectHandleVisualStyle::DotOnly)
+        .with_connect_handle_hover_glyph(jellyflow_egui::ConnectHandleGlyph::None);
     let mut canvas =
         FlowCanvasState::default().with_appearance(CanvasAppearance::default().with_chrome(chrome));
     let mut selection = Selection::default();

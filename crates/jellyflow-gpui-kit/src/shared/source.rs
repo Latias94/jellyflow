@@ -405,6 +405,12 @@ impl CanvasAppearance {
         self
     }
 
+    /// Set a 28 × 28 logical-pixel minimum hit area for labels, foreground adornments, and host parts.
+    #[must_use]
+    pub const fn with_comfortable_hit_targets(self) -> Self {
+        self.with_min_hit_size(ViewSize::new(28.0, 28.0))
+    }
+
     #[must_use]
     pub const fn with_overlay_margin_px(mut self, margin: f32) -> Self {
         self.overlay_margin_px = margin;

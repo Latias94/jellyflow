@@ -17,7 +17,7 @@ use jellyflow::{
 
 use crate::{ExternalDragPayload, FlowCanvasCallbacks, paint::Projection};
 
-use self::clipboard::{PasteAction, is_key_paste, paste_actions};
+use self::clipboard::{PasteAction, PasteCheck, is_key_paste, paste_actions};
 
 fn modifiers(mods: Modifiers) -> ModifiersState {
     ModifiersState::new(mods.shift, mods.alt, mods.ctrl, mods.mac_cmd, mods.command)
@@ -570,6 +570,7 @@ impl NativeInput {
         engine: &mut CanvasEngine,
         target: &mut T,
         callbacks: &mut FlowCanvasCallbacks<'_, T>,
+        key_resolver: Option<&crate::KeyResolver>,
     ) -> FrameInputEffects {
         let ctx = &response.ctx;
         engine.set_viewport_size(projection.size());
@@ -578,6 +579,7 @@ impl NativeInput {
             engine,
             target,
             callbacks,
+            key_resolver,
             response,
             projection,
             effects: FrameInputEffects::default(),
@@ -629,12 +631,15 @@ impl NativeInput {
         let cancel_pending_paste = std::mem::take(&mut self.paste_fence_dirty);
         let paste = paste_actions(
             ctx,
-            canvas,
             &events,
-            frame.engine,
-            frame.effects.focused,
-            keyboard_blocked,
-            cancel_pending_paste,
+            PasteCheck {
+                canvas,
+                engine: frame.engine,
+                key_resolver: frame.key_resolver,
+                window_focused: frame.effects.focused,
+                keyboard_blocked,
+                cancel_pending: cancel_pending_paste,
+            },
         );
         let release_touch = std::mem::take(&mut self.release_touch);
         if !frame.effects.focused {
@@ -950,13 +955,11 @@ impl NativeInput {
         mods: ModifiersState,
     ) {
         let ctx = &frame.response.ctx;
-        let bindings = frame.engine.profile().bindings;
         let has_key = |shortcut| {
             events.iter().any(|event| {
                 matches!(event, Event::Key { .. })
-                    && key_sample_from_event(event).and_then(|sample| {
-                        frame.engine.keymap_overrides().resolve(bindings, sample)
-                    }) == Some(KeyBinding::Shortcut(shortcut))
+                    && key_sample_from_event(event).and_then(|sample| frame.resolve_key(sample))
+                        == Some(KeyBinding::Shortcut(shortcut))
             })
         };
         let has_copy_key = has_key(HostShortcut::Copy);
@@ -1061,7 +1064,7 @@ impl NativeInput {
                 // Cancelled and unowned payloads must never fall through to
                 // the core's key-only graph paste shortcut.
                 Event::Paste(_) | Event::PasteImage(_) => {}
-                Event::Key { .. } if is_key_paste(event, frame.engine) => {}
+                Event::Key { .. } if is_key_paste(event, frame.engine, frame.key_resolver) => {}
                 _ if frame.response.has_focus() => {
                     let duplicate = match event {
                         Event::Copy => has_copy_key || self.copy_key,
@@ -1105,10 +1108,7 @@ impl NativeInput {
         let copy = Some(KeyBinding::Shortcut(HostShortcut::Copy));
         let cut = Some(KeyBinding::Shortcut(HostShortcut::Cut));
         if !sample.pressed {
-            let pressed_binding = frame
-                .engine
-                .keymap_overrides()
-                .resolve(bindings, sample.with_pressed(true));
+            let pressed_binding = frame.resolve_key(sample.with_pressed(true));
             if pressed_binding == copy || sample.key == LogicalKey::Char('c') {
                 self.copy_key = false;
             }
@@ -1123,7 +1123,11 @@ impl NativeInput {
             }
             return;
         }
-        let binding = frame.engine.keymap_overrides().resolve(bindings, sample);
+        let decision = frame.key_decision(sample);
+        let binding = frame
+            .engine
+            .keymap_overrides()
+            .resolve_with(bindings, sample, decision);
         let context = self.context_at_focus(frame);
         let ctx = &frame.response.ctx;
         let clipboard_action = resolve_clipboard_shortcut(
@@ -1141,7 +1145,7 @@ impl NativeInput {
             && frame.engine.tool_mode() != ToolMode::Passthrough
         {
             consume(ctx, event);
-        } else if frame.send(CanvasInput::Key(sample), context) {
+        } else if frame.send_key(sample, context, decision) {
             if matches!(event, Event::Key { pressed: true, .. }) {
                 self.copy_key |= clipboard_action == ClipboardShortcutAction::CanvasCopy;
                 self.cut_key |= clipboard_action == ClipboardShortcutAction::CanvasCut;
@@ -1340,12 +1344,47 @@ struct Dispatch<'a, 'b, T: ?Sized> {
     engine: &'a mut CanvasEngine,
     target: &'a mut T,
     callbacks: &'a mut FlowCanvasCallbacks<'b, T>,
+    key_resolver: Option<&'a crate::KeyResolver>,
     response: &'a Response,
     projection: Projection,
     effects: FrameInputEffects,
 }
 
 impl<T: GraphCommandTarget + ?Sized> Dispatch<'_, '_, T> {
+    fn key_decision(&self, sample: KeySample) -> jellyflow::KeyBindingOverride {
+        if sample.composing {
+            return jellyflow::KeyBindingOverride::Inherit;
+        }
+        self.key_resolver
+            .map_or(jellyflow::KeyBindingOverride::Inherit, |resolver| {
+                resolver(sample)
+            })
+    }
+
+    fn resolve_key(&self, sample: KeySample) -> Option<KeyBinding> {
+        self.engine.keymap_overrides().resolve_with(
+            self.engine.profile().bindings,
+            sample,
+            self.key_decision(sample),
+        )
+    }
+
+    fn send_key(
+        &mut self,
+        sample: KeySample,
+        context: InputContext,
+        decision: jellyflow::KeyBindingOverride,
+    ) -> bool {
+        let effects = self.engine.dispatch_with_key_resolver(
+            self.target,
+            CanvasInput::Key(sample),
+            context,
+            |_| decision,
+        );
+        let consumed = effects.consumed;
+        self.collect_effects(effects);
+        consumed
+    }
     fn keyboard_blocked(&self) -> bool {
         self.composing || self.engine.is_external_text_editing()
     }
