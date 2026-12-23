@@ -137,7 +137,10 @@ impl CanvasEngine {
         if layers.hit_rects {
             let plan = self.hit_plan().unwrap_or(&frame.hit_plan);
             scene.hit_rects.extend(
-                plan.adornment_debug_rects()
+                frame
+                    .hit_plan
+                    .resize_band_rects()
+                    .chain(plan.adornment_debug_rects())
                     .chain(plan.label_debug_rects())
                     .chain(plan.host_part_debug_rects())
                     .chain(plan.overlay_debug_rects()),

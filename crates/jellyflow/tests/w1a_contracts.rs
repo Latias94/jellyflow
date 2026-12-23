@@ -312,7 +312,11 @@ fn projected_blank_drop_and_container_bounds_are_view_local() {
     assert!(e.auto_fit_projected_containers(&s, 12.));
     assert_eq!(
         e.view().node_rect(&s, owner),
-        e.view().node_rect(&s, child).unwrap().expand(12.)
+        fit_container_rect(
+            None,
+            e.view().node_rect(&s, child).unwrap(),
+            [12., 36., 12., 12.]
+        )
     );
     assert_eq!(DocumentStamp::of(&s), stamp);
     let fitted = e.view().node_rect(&s, owner).unwrap();
@@ -416,6 +420,18 @@ fn summary_selection_confirms_on_release_and_preserves_hierarchy() {
         assert_eq!(e.view().selection().nodes.contains(&owner), selected);
         assert_eq!(e.editing_node(), None);
         frame(&mut e, &s);
+    }
+    for (t, double) in [(1., false), (1.2, true)] {
+        let mut sample = pointer(pos.x, pos.y);
+        sample.timestamp_secs = t;
+        e.dispatch(&mut s, CanvasInput::PointerDown(sample), Default::default());
+        let fx = e.dispatch(&mut s, CanvasInput::PointerUp(sample), Default::default());
+        assert_eq!(
+            fx.events
+                .iter()
+                .any(|ev| matches!(ev,CanvasEvent::NodeDoubleClicked{node,..} if *node==owner)),
+            double
+        );
     }
     assert_eq!(DocumentStamp::of(&s), initial);
 }

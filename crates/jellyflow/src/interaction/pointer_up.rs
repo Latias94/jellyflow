@@ -24,16 +24,16 @@ impl CanvasController {
             return None;
         };
         let now = sample.timestamp_secs;
-        let (last, _) = samples.0[3]?;
-        if !now.is_finite() || !(0.0..=0.08).contains(&(now - last)) {
+        let (last, end) = samples.0[11]?;
+        if !now.is_finite() || !(0.0..=0.035).contains(&(now - last)) {
             return None;
         }
         let &(time, pos) = samples.0.iter().flatten().find(|(t, _)| {
-            let dt = now - t;
-            dt > 0.0 && dt <= 0.12 && *t <= last
+            let dt = last - t;
+            (0.012..=0.08).contains(&dt)
         })?;
-        let delta = crate::ViewDelta::between(pos, sample.view_pos);
-        let dt = (now - time) as f32;
+        let delta = crate::ViewDelta::between(pos, end);
+        let dt = (last - time) as f32;
         Some(crate::ViewDelta::new(delta.x / dt, delta.y / dt))
     }
 
@@ -308,6 +308,7 @@ impl CanvasController {
                 false
             }
             InteractionMode::Connecting {
+                origin_handle_side,
                 from,
                 from_direction,
                 kind,
@@ -325,8 +326,20 @@ impl CanvasController {
                     ..
                 } = phase
                 {
-                    if trigger == ConnectTriggerMode::ClickOrDrag {
+                    if trigger == ConnectTriggerMode::ClickEmitOrDrag
+                        && let Some(side) = origin_handle_side
+                        && let Some(anchor_canvas) = view
+                            .node_rect(source, from.node)
+                            .and_then(|rect| rect.side_anchor(side, 0.5))
+                    {
+                        effects.events.push(CanvasEvent::ConnectHandleClicked {
+                            node: from.node,
+                            side,
+                            anchor_canvas,
+                        });
+                    } else if trigger == ConnectTriggerMode::ClickOrDrag {
                         self.mode = InteractionMode::Connecting {
+                            origin_handle_side,
                             from,
                             from_direction,
                             kind,

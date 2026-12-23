@@ -348,6 +348,7 @@ fn active_source_handle_uses_the_same_core_offset_as_the_resting_handle() {
         let mut store = GraphStore::new(graph);
         let mut profile = CanvasProfile::default();
         profile.connection.show_node_connect_handles = true;
+        profile.connection.small_card_retreat_extent_px = 0.;
         profile.connection.node_connect_anchor_mode = NodeConnectAnchorMode::PinHandleSide;
         profile.connection.node_connect_handle_offset_px = 1.0;
         profile.connection.node_connect_handle_hit_radius_px = 14.0;
@@ -380,7 +381,9 @@ fn active_source_handle_uses_the_same_core_offset_as_the_resting_handle() {
             CanvasInput::PointerMove(pointer(500.0, 450.0, 1.2)),
         );
         let active = frame(&mut engine, &store).active_connect_handle.unwrap();
-        assert_eq!(active, handle);
+        let mut expected = handle;
+        expected.hover_progress = 1.;
+        assert_eq!(active, expected);
         assert_eq!(active.hit_radius_px, 14.0);
         send(&mut engine, &mut store, CanvasInput::PointerCancel);
         assert!(frame(&mut engine, &store).active_connect_handle.is_none());
@@ -394,16 +397,19 @@ fn active_source_handle_follows_a_floating_wire_anchor() {
     let mut store = GraphStore::new(graph);
     let mut profile = CanvasProfile::default();
     profile.connection.show_node_connect_handles = true;
+    profile.connection.small_card_retreat_extent_px = 0.;
     profile.connection.node_connect_anchor_mode = NodeConnectAnchorMode::FloatingNearestSide;
     let mut engine = CanvasEngine::new(profile);
     engine.select_node(&store, Some(node));
     let initial = frame(&mut engine, &store);
     let handle_for = |side| {
-        *initial
+        let mut handle = *initial
             .connect_handles()
             .iter()
             .find(|item| item.side == side)
-            .unwrap()
+            .unwrap();
+        handle.hover_progress = 1.;
+        handle
     };
     let right = handle_for(HandlePosition::Right);
     let sample = pointer(right.screen_pos.x, right.screen_pos.y, 1.0);

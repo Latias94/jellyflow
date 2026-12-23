@@ -124,6 +124,9 @@ pub(super) fn resize_handle_pos(
     node: NodeId,
     handle: ResizeHandle,
 ) -> ViewPoint {
+    let mut scene = engine.profile().scene;
+    scene.resize_handle_style = jellyflow::ResizeHandleStyle::EightHandles;
+    engine.set_scene_settings(scene);
     let plan = frame(engine, source, VIEWPORT);
     let item = plan
         .resize_handles()

@@ -385,6 +385,14 @@ impl CanvasEngine {
         {
             self.refresh_emphasis(target);
         }
+        let camera_changed = self.viewport() != viewport_before;
+        if camera_changed
+            && (camera_input
+                || (visual_tick && self.motion_origin == ChangeOrigin::User)
+                || old_capture.is_some())
+        {
+            effects.redraw |= self.refresh_camera_hover(target);
+        }
         self.controller.flush_hover(&mut effects);
         let connect_side_changed = self.controller.take_connect_side_changed();
         effects.redraw |= connect_side_changed;
@@ -392,7 +400,6 @@ impl CanvasEngine {
         // targets themselves changed. Keep the current hit geometry available to hosts
         // registering overlays between pointer samples.
         // Layout steps invalidate geometry in tick, including their final frame.
-        let camera_changed = self.viewport() != viewport_before;
         let paint_only = (hover || (visual_tick && !camera_changed && !self.is_viewport_moving()))
             && effects.events.is_empty()
             && !connect_side_changed;
@@ -423,6 +430,33 @@ impl CanvasEngine {
         self.complete_effects(effects, paint_only, !ignored)
     }
 
+    fn refresh_camera_hover<S: crate::GraphSource + ?Sized>(&mut self, source: &S) -> bool {
+        let Some((sample, minimap_rect)) = self.last_sample else {
+            return false;
+        };
+        if !self.controller.is_idle()
+            || self.pointer.is_some()
+            || self.over_overlay
+            || self.over_occluder
+            || !crate::ViewRect::new(Default::default(), self.viewport_size)
+                .contains_point(sample.view_pos)
+        {
+            return false;
+        }
+        let mut context = InputContext::default();
+        context.minimap_rect = minimap_rect;
+        let (part, bridge) = self.input_hit(source, sample.view_pos, context);
+        self.controller
+            .on_hover(
+                source,
+                &self.view,
+                part,
+                sample.view_pos,
+                bridge,
+                self.hit_plan.as_ref(),
+            )
+            .redraw
+    }
     fn owns_camera_gesture(
         &mut self,
         stream: Option<crate::WheelSource>,
@@ -573,38 +607,7 @@ impl CanvasEngine {
         if effects.redraw && !paint_only {
             self.invalidate_frame();
         }
-        let mut cursor = if self.text_cursor() {
-            crate::CursorHint::Text
-        } else {
-            self.controller.cursor_hint()
-        };
-        if self.is_minimap_dragging() {
-            cursor = crate::CursorHint::Grabbing;
-        } else if self.tool_mode() == ToolMode::Custom
-            && cursor == crate::CursorHint::Default
-            && !self.over_overlay
-            && !self.over_occluder
-            && self.text_surface.is_none_or(|surface| {
-                !matches!(
-                    surface.hit,
-                    crate::HitTarget::Overlay(_)
-                        | crate::HitTarget::Occluder
-                        | crate::HitTarget::MiniMap
-                        | crate::HitTarget::OffscreenIndicator(_)
-                )
-            })
-            && self.last_sample.is_none_or(|(sample, minimap)| {
-                !self.occluded(sample.view_pos)
-                    && minimap.is_none_or(|rect| !rect.contains_point(sample.view_pos))
-            })
-        {
-            cursor = if self.space_held {
-                crate::CursorHint::Grab
-            } else {
-                crate::CursorHint::Crosshair
-            };
-        }
-        effects.cursor = Some(cursor);
+        effects.cursor = Some(self.resolved_cursor());
         self.refresh_optical();
         if effects.redraw && paint_only {
             self.mark_redraw()
@@ -619,6 +622,61 @@ impl CanvasEngine {
         effects
     }
 
+    pub(super) fn resolved_cursor(&self) -> crate::CursorHint {
+        use crate::{CanvasPart, CursorHint as C};
+        if self.is_minimap_dragging() {
+            return C::Grabbing;
+        }
+        if matches!(
+            self.pointer,
+            Some(HeldPointer::Branch {
+                can_reparent: true,
+                ..
+            })
+        ) {
+            return C::Crosshair;
+        }
+        if !self.controller.is_idle() {
+            return self.controller.cursor_hint();
+        }
+        let part = self.hovered_part();
+        if matches!(part, Some(CanvasPart::MiniMap))
+            || self.last_sample.is_some_and(|(s, p)| {
+                self.resolve_minimap_panel(s.viewport_size, p)
+                    .is_some_and(|r| r.contains_point(s.view_pos))
+            })
+        {
+            return C::Grab;
+        }
+        if self.over_overlay
+            || self.over_occluder
+            || self.text_surface.is_some_and(|t| {
+                matches!(
+                    t.hit,
+                    crate::HitTarget::Occluder | crate::HitTarget::Overlay(_)
+                )
+            })
+            || matches!(part, Some(CanvasPart::Overlay(_) | CanvasPart::Occluder))
+            || self
+                .last_sample
+                .is_some_and(|(s, _)| self.occluded(s.view_pos))
+        {
+            return C::Default;
+        }
+        if matches!(part, Some(CanvasPart::OffscreenIndicator { .. })) {
+            return C::Pointer;
+        }
+        if self.space_held {
+            return C::Grab;
+        }
+        if self.text_cursor() {
+            return C::Text;
+        }
+        if self.tool_mode() == ToolMode::Custom {
+            return C::Crosshair;
+        }
+        self.controller.cursor_hint()
+    }
     pub fn dispatch_into<T: GraphCommandTarget + ?Sized>(
         &mut self,
         target: &mut T,
@@ -796,6 +854,7 @@ impl CanvasEngine {
                 self.ensure_hit_plan(target);
             }
             let layout = self.gesture_layout_geometry(target);
+            let branch = self.dragging_branch(sample);
             let auto_pan = self.controller.on_tick(
                 target,
                 &mut self.view,
@@ -809,6 +868,7 @@ impl CanvasEngine {
                     layout: layout.as_ref(),
                 },
                 &mut effects.events,
+                branch,
             );
             effects.events.extend(auto_pan.events);
             effects.redraw |= auto_pan.redraw;
@@ -984,7 +1044,9 @@ impl CanvasEngine {
                 ..CanvasEffects::default()
             };
         }
-        if sample.composing || self.tool_mode() == ToolMode::Passthrough {
+        if sample.composing
+            || (self.tool_mode() == ToolMode::Passthrough && sample.key != LogicalKey::Space)
+        {
             return CanvasEffects::default();
         }
         if sample.pressed

@@ -201,7 +201,7 @@ fn layout_plan_mounts_measure_only_and_projects_drag_resize_and_knobs() {
         (NodeLayer::MeasureOnly, far)
     );
     assert_eq!(plan.measure_only_nodes.len(), 1);
-    assert_eq!(plan.resize_handles.len(), 8);
+    assert_eq!(plan.resize_handles.len(), 4);
     assert_eq!(plan.edge_labels[0].edge, edge);
     assert!(plan.edge_labels[0].has_bend_handle);
     assert_eq!(

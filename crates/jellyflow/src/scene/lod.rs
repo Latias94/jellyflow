@@ -43,6 +43,7 @@ pub struct RenderLayoutOptions {
     /// Includes a label anchor for unlabeled edges when an adapter supplies a custom renderer.
     pub include_unlabeled_edge_labels: bool,
     pub show_resize_handles: bool,
+    pub resize_handle_style: crate::ResizeHandleStyle,
     pub show_bend_handles: bool,
     pub show_reconnect_knobs: bool,
     pub min_resize_handle_extent_px: f32,
@@ -69,6 +70,7 @@ impl Default for RenderLayoutOptions {
             editing_node: None,
             include_unlabeled_edge_labels: false,
             show_resize_handles: true,
+            resize_handle_style: Default::default(),
             show_bend_handles: true,
             show_reconnect_knobs: true,
             min_resize_handle_extent_px: 28.0,

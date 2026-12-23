@@ -145,6 +145,16 @@ impl CanvasEngine {
         } else {
             profile.bindings.pan_button.contains(sample.button)
         };
+        if sample.button == PointerButton::Right && !is_pan && self.controller.is_connecting() {
+            self.cancel_gesture();
+            if !profile.bindings.context_menu {
+                return CanvasEffects {
+                    consumed: true,
+                    redraw: true,
+                    ..Default::default()
+                };
+            }
+        }
         let right_cut = sample.button == PointerButton::Right
             && sample.modifiers.control
             && profile.bindings.right_ctrl_cut
@@ -329,6 +339,7 @@ impl CanvasEngine {
                     .resolve_node_handle_anchor(side, profile.connection.default_node_edge_kind),
                 profile.connection.default_node_edge_kind,
                 profile.connection.node_handle_trigger,
+                Some(side),
                 sample,
                 &policy,
                 Some(&validator),
@@ -341,22 +352,19 @@ impl CanvasEngine {
                     EdgeAnchor::default(),
                     profile.connection.default_node_edge_kind,
                     ConnectTriggerMode::ClickOrDrag,
+                    None,
                     sample,
                     &policy,
                     Some(&validator),
                 )
             }
-            HitTarget::Reconnect(edge, endpoint) if !connect_tool => self
+            HitTarget::Reconnect(edge, endpoint) if !connect_tool && !connection_active => self
                 .controller
                 .begin_edge_reconnect(target, &self.view, edge, endpoint, sample, &policy),
-            HitTarget::Bend(edge) if !connect_tool => self.controller.on_edge_bend_pointer_down(
-                target,
-                &mut self.view,
-                edge,
-                sample,
-                &policy,
-            ),
-            HitTarget::Resize(node, handle) if !connect_tool => {
+            HitTarget::Bend(edge) if !connect_tool && !connection_active => self
+                .controller
+                .on_edge_bend_pointer_down(target, &mut self.view, edge, sample, &policy),
+            HitTarget::Resize(node, handle) if !connect_tool && !connection_active => {
                 self.controller.on_resize_handle_pointer_down(
                     target,
                     &mut self.view,
@@ -386,17 +394,10 @@ impl CanvasEngine {
             HitTarget::StructuralBranch(child) if !connect_tool && !connection_active => {
                 // Only the start of the interactive path is a reconnect handle.
                 // For fork routes this is the fork, never the shared trunk.
-                let can_reparent = target
-                    .node(child)
-                    .is_some_and(|n| policy.node_draggable(&n))
-                    && self
-                        .hit_plan
-                        .as_ref()
-                        .and_then(|plan| plan.branch_parent_handle(&self.view, child))
-                        .is_some_and(|handle| {
-                            sample.view_pos.distance_to(handle)
-                                <= profile.scene.handle_hit_radius_px
-                        });
+                let can_reparent = matches!(part, CanvasPart::BranchReconnectKnob(_))
+                    && target
+                        .node(child)
+                        .is_some_and(|n| policy.node_draggable(&n));
                 self.pointer = Some(HeldPointer::Branch {
                     child,
                     start: sample.view_pos,
@@ -458,7 +459,7 @@ impl CanvasEngine {
                 };
                 self.clicks.begin(hit, part, sample, threshold);
             }
-            HitTarget::Node(_) | HitTarget::Bend(_) if track => {
+            HitTarget::Node(_) | HitTarget::Bend(_) | HitTarget::Resize(..) if track => {
                 let threshold = if matches!(hit, HitTarget::Node(node) if self.container_interior(target, node, sample))
                 {
                     profile.gestures.canvas_drag_threshold_px
@@ -620,7 +621,7 @@ impl CanvasEngine {
                 part,
                 sample.view_pos,
                 bridge,
-                self.hit_plan.as_ref().map(crate::HitPlan::hulls),
+                self.hit_plan.as_ref(),
             );
         }
         let pointer_occluded =
@@ -746,7 +747,7 @@ impl CanvasEngine {
                     part,
                     sample.view_pos,
                     bridge,
-                    self.hit_plan.as_ref().map(crate::HitPlan::hulls),
+                    self.hit_plan.as_ref(),
                 );
                 if self.view.structural_route(child).is_some() {
                     let dragging = start.distance_to(sample.view_pos)
@@ -968,6 +969,33 @@ impl CanvasEngine {
             HitTarget::Node(node) => effects
                 .events
                 .push(CanvasEvent::NodeDoubleClicked { node, view_pos }),
+            HitTarget::SummaryBracket(node)
+                if source
+                    .node(node)
+                    .is_some_and(|n| source.policy().node_selectable(&n)) =>
+            {
+                effects
+                    .events
+                    .push(CanvasEvent::NodeDoubleClicked { node, view_pos })
+            }
+            HitTarget::Resize(node, handle) => {
+                if let Some(facts) = source
+                    .node(node)
+                    .filter(|n| source.policy().node_resizable(n))
+                {
+                    let mut sizing = facts.sizing;
+                    if handle.moves_horizontal() {
+                        sizing.width = crate::AxisSize::Auto;
+                    }
+                    if handle.moves_vertical() {
+                        sizing.height = crate::AxisSize::Auto;
+                    }
+                    if sizing != facts.sizing {
+                        self.controller.output.batch =
+                            ChangeBatch::new(vec![GraphChange::ResizeNode { node, sizing }]);
+                    }
+                }
+            }
             HitTarget::Edge(edge) => effects
                 .events
                 .push(CanvasEvent::EdgeDoubleClicked { edge, view_pos }),

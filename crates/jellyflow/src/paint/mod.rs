@@ -21,7 +21,7 @@ pub use interaction_overlay::{
 };
 pub use lasso::{MAX_SCANLINES, walk_even_odd_scanlines};
 pub use ribbon_mesh::{RibbonMeshBuilder, RibbonMeshOptions, RibbonVertex};
-pub use style::CanvasChromeStyle;
+pub use style::{CanvasChromeStyle, ConnectHandleGlyph, ConnectHandleVisualStyle};
 pub use vignette::{VignetteTrapezoid, build_vignette_trapezoids};
 
 fn centered(p: ViewPoint, size: ViewSize) -> ViewRect {

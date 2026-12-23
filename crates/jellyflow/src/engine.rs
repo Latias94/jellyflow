@@ -923,9 +923,14 @@ impl CanvasEngine {
         self.captured_button().is_some() || !self.controller.is_idle()
     }
 
+    fn dragging_branch(&self, sample: PointerSample) -> bool {
+        matches!(self.pointer,Some(HeldPointer::Branch{start,can_reparent:true,..}) if start.distance_to(sample.view_pos)>=self.profile().gestures.connection_drag_threshold_px)
+    }
     fn auto_pan_active(&self, sample: PointerSample, panel: Option<ViewRect>) -> bool {
         !self.awaiting_drop_label_publish
-            && self.controller.auto_pan_active(&self.view, sample)
+            && self
+                .controller
+                .auto_pan_active_for(&self.view, sample, self.dragging_branch(sample))
             && !self.pointer_occluded(sample.view_pos, sample.viewport_size, panel)
     }
 
@@ -1581,6 +1586,7 @@ impl CanvasEngine {
         self.controller
             .populate_presentation_into(source, &self.view, presentation);
         presentation.gesture_active |= self.pointer.is_some();
+        presentation.cursor = self.resolved_cursor();
         if let Some(HeldPointer::Branch {
             child,
             start,

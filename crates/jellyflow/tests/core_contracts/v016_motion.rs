@@ -306,6 +306,9 @@ fn deletion_reprojects_and_undo_reattaches_only_in_the_same_document() {
             .unwrap()
     );
     assert!(moved.opacity < 1.0 && moved.scale < 1.0);
+    let progress = 0.04 / e.profile().motion.exit_ghost.duration_secs;
+    assert!((moved.opacity - (1. - progress).powi(2)).abs() < 0.001);
+    assert_eq!(moved.opacity, f.exiting_edges[0].opacity);
     send(&mut e, &mut s, key('z'));
     let f = frame(&mut e, &s);
     assert!(f.exiting_nodes.is_empty() && f.exiting_edges.is_empty());

@@ -320,7 +320,7 @@ fn measured_label_replaces_radius_picking_until_the_next_completed_frame() {
     );
     assert_eq!(
         engine.presentation(&store).hovered_target,
-        HitTarget::Edge(edge)
+        HitTarget::EdgeLabel(edge, 0)
     );
     let mount = engine.begin_frame(&store, SIZE);
     engine.finish_frame(&store, mount, []);

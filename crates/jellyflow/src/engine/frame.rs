@@ -80,9 +80,15 @@ impl CanvasEngine {
                 self.profile(),
                 &layout,
                 &mount.presentation,
+                crate::scene::HandleClip::new(
+                    viewport_size,
+                    &self.occluders,
+                    self.minimap_panel_rect(),
+                ),
             );
             mount.handles = handles;
-            self.optical.set_handles(handles[0].map(|h| h.node));
+            self.optical
+                .set_handles(handles.visible().next().map(|h| h.node));
         } else if mount.presentation.connection_preview.is_none() {
             self.optical.set_handles(None);
         }
@@ -290,13 +296,13 @@ impl CanvasEngine {
             frame,
             reuse,
             minimap,
+            &self.occluders,
         );
         frame.keyboard_focus_visible = self.keyboard_focus_visible;
         frame.hit_plan.frame_rev = frame.frame_rev;
         frame
             .hit_plan
             .set_brackets(&mut self.view, &frame.edge_plan);
-        frame.hit_plan.occluders.clone_from(&self.occluders);
     }
 
     pub(super) fn awaiting_drop_label<S: GraphSource + ?Sized>(&self, source: &S) -> bool {
@@ -366,7 +372,8 @@ impl CanvasEngine {
         self.occluder_rev = self.occluder_rev.wrapping_add(1);
         self.occluders = rects.into();
         if let Some(plan) = &mut self.hit_plan {
-            plan.occluders.clone_from(&self.occluders)
+            plan.occluders.clone_from(&self.occluders);
+            plan.clip_changed = true;
         }
         self.refresh_occlusion();
         true
@@ -677,17 +684,22 @@ impl CanvasEngine {
     }
 
     pub(super) fn ensure_hit_plan<S: GraphSource + ?Sized>(&mut self, source: &S) {
+        if self.hit_plan.as_ref().is_some_and(|p| p.clip_changed)
+            && let Some(old) = self.hit_plan.take()
+        {
+            self.saved_hits = old.hits;
+        }
         if self.hit_plan.is_none() {
             let profile = *self.profile();
             let presentation = self.presentation(source);
             let minimap = self.minimap_panel_rect();
             let mut plan = self.view.rebuild_hit_plan(
                 source,
-                &source.policy(),
                 &profile,
                 self.layout_options(self.viewport_size),
                 &presentation,
                 minimap,
+                &self.occluders,
             );
             plan.frame_rev = self.frame_rev;
             if let Some(nodes) = plan.live_node_overrides(source.document_key()) {
@@ -697,7 +709,7 @@ impl CanvasEngine {
                 self.view.summary_brackets(nodes, area, &mut brackets);
                 plan.set_brackets(&mut self.view, &brackets);
             }
-            plan.occluders.clone_from(&self.occluders);
+
             if self.hit_stamp == Some(self.frame_hit_stamp()) {
                 plan.hits = std::mem::replace(&mut self.saved_hits, self.buffers.empty.clone());
                 plan.revalidate_adornments(&self.view);

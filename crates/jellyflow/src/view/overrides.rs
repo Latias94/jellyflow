@@ -33,6 +33,14 @@ impl CanvasView {
         source: &S,
         padding: f32,
     ) -> bool {
+        self.fit_projected_with_header(source, padding, None)
+    }
+    pub(crate) fn fit_projected_with_header<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        padding: f32,
+        header: Option<f32>,
+    ) -> bool {
         if !padding.is_finite() || padding < 0. {
             return false;
         }
@@ -63,7 +71,21 @@ impl CanvasView {
                             .or_else(|| self.node_rect(source, *c))
                     })
                     .reduce(|a, b| a.union(b).unwrap_or(a));
-                if let Some(rect) = bounds.and_then(|b| b.expand(padding)) {
+                if let Some(rect) = bounds.and_then(|b| {
+                    crate::fit_container_rect(
+                        None,
+                        b,
+                        [
+                            padding,
+                            header
+                                .filter(|h| h.is_finite())
+                                .unwrap_or_default()
+                                .max(padding),
+                            padding,
+                            padding,
+                        ],
+                    )
+                }) {
                     result.insert(*id, rect);
                 }
                 false

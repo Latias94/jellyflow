@@ -1670,7 +1670,7 @@ impl CanvasEngine {
         let bindings = self.profile().bindings;
         let action = bindings.wheel_mode.resolve(sample.source);
         let zoom = match action {
-            WheelAction::Zoom => !sample.modifiers.shift,
+            WheelAction::Zoom => !sample.modifiers.shift && sample.delta_px.y != 0.0,
             WheelAction::Pan => sample.modifiers.secondary || sample.modifiers.control,
         };
         if zoom {
@@ -1696,11 +1696,12 @@ impl CanvasEngine {
                 effects,
             );
         }
-        let delta = if sample.modifiers.shift && sample.delta_px.x.abs() < 0.01 {
-            ViewDelta::new(sample.delta_px.y, 0.0)
-        } else {
-            sample.delta_px
-        };
+        let delta =
+            if sample.modifiers.shift && sample.delta_px.x.abs() < sample.delta_px.y.abs() * 0.15 {
+                ViewDelta::new(sample.delta_px.y, 0.0)
+            } else {
+                sample.delta_px
+            };
         let Some(target) = pan_viewport(
             self.view.viewport,
             delta,

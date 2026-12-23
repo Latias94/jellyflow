@@ -37,6 +37,12 @@ pub struct OpticalMotionPolicy {
     pub max_active_channels: usize,
 }
 
+impl OpticalMotionPolicy {
+    pub(crate) fn transition_factor(dt: f32, tau: f32, entering: bool) -> f32 {
+        exp_decay_factor(dt, tau * if entering { 0.65 } else { 1.35 })
+    }
+}
+
 impl Default for OpticalMotionPolicy {
     fn default() -> Self {
         Self {

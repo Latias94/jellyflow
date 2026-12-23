@@ -508,6 +508,7 @@ fn debug_layers_use_published_hits_and_collect_all_handle_types() {
     let edge = graph.add_edge(Edge::between_nodes(a, b).with_route(EdgeRoute::workflow_bezier()));
     let mut profile = CanvasProfile::workflow();
     profile.connection.show_node_connect_handles = true;
+    profile.connection.small_card_retreat_extent_px = 0.;
     profile.scene.show_resize_handles = true;
     profile.scene.show_reconnect_knobs = true;
     profile.scene.show_bend_handles = true;

@@ -117,6 +117,7 @@ fn motion_and_one_shot_wake() {
 
 fn workflow() -> CanvasProfile {
     let mut profile = CanvasProfile::workflow();
+    profile.scene.resize_handle_style = jellyflow::ResizeHandleStyle::EightHandles;
     profile.scene.side_anchor_fan_out = SideAnchorFanOutPolicy::balanced();
     profile.scene.parallel_edge_spacing = 12.0;
     profile.scene.edge_crossings = EdgeCrossingPolicy::subtle();

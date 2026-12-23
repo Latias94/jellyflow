@@ -107,28 +107,28 @@ struct BendState {
 }
 
 #[derive(Debug, Clone)]
-struct PanSamples([Option<(f64, ViewPoint)>; 4]);
+struct PanSamples([Option<(f64, ViewPoint)>; 12]);
 
 impl PanSamples {
     fn new(sample: PointerSample) -> Self {
-        let mut history = Self([None; 4]);
+        let mut history = Self([None; 12]);
         history.record(sample, true);
         history
     }
 
     fn record(&mut self, sample: PointerSample, moved: bool) {
         let time = sample.timestamp_secs;
-        if !time.is_finite() || self.0[3].is_some_and(|(last, _)| time < last) {
+        if !time.is_finite() || self.0[11].is_some_and(|(last, _)| time < last) {
             self.0.fill(None);
             return;
         }
-        if let Some((last, pos)) = &mut self.0[3]
+        if let Some((last, pos)) = &mut self.0[11]
             && time == *last
         {
             *pos = sample.view_pos;
         } else if moved {
             self.0.rotate_left(1);
-            self.0[3] = Some((time, sample.view_pos));
+            self.0[11] = Some((time, sample.view_pos));
         }
     }
 }
@@ -203,6 +203,7 @@ enum InteractionMode {
         hit_branches: BTreeSet<NodeId>,
     },
     Connecting {
+        origin_handle_side: Option<HandlePosition>,
         from: ConnectionEndpoint,
         from_direction: Option<PortDirection>,
         kind: EdgeKind,
@@ -398,11 +399,19 @@ impl CanvasController {
 
     pub fn cursor_hint(&self) -> CursorHint {
         match &self.mode {
-            InteractionMode::Panning { .. } => CursorHint::Grabbing,
-            InteractionMode::DraggingNodes(_)
+            InteractionMode::SuppressedClick
+            | InteractionMode::Connecting {
+                snapped_target: Some((_, ConnectionDecision::Rejected(_))),
+                ..
+            } => CursorHint::NotAllowed,
+            InteractionMode::PendingClick { .. } => CursorHint::Pointer,
+            InteractionMode::PendingBend { .. } | InteractionMode::PendingLabelDrag { .. } => {
+                CursorHint::Grab
+            }
+            InteractionMode::Panning { .. }
             | InteractionMode::BendingEdge(_)
-            | InteractionMode::DraggingEdgeLabel(_)
-            | InteractionMode::PendingBend { .. } => CursorHint::Move,
+            | InteractionMode::DraggingEdgeLabel(_) => CursorHint::Grabbing,
+            InteractionMode::DraggingNodes(_) => CursorHint::Move,
             InteractionMode::ResizingNode(state) | InteractionMode::PendingResize { state, .. } => {
                 state.handle.cursor_hint()
             }
@@ -450,12 +459,12 @@ impl CanvasController {
         part: crate::CanvasPart,
         pos: ViewPoint,
         hover_bridge: Option<NodeId>,
-        hulls: Option<&crate::view::FrameHulls>,
+        plan: Option<&crate::HitPlan>,
     ) -> CanvasEffects {
         if !self.is_idle() {
             return self.idle_output();
         }
-        let target = part.target();
+        let target = part.precise_target();
         let policy = source.policy();
         let (node, edge, port, chrome_cursor) = match target {
             HitTarget::Background if matches!(part, crate::CanvasPart::Host(_)) => {
@@ -468,6 +477,13 @@ impl CanvasController {
                 let cursor = (!interactive).then_some(CursorHint::Default);
                 (hover_bridge.or(Some(node)), None, None, cursor)
             }
+            HitTarget::SummaryBracket(node)
+                if !source
+                    .node(node)
+                    .is_some_and(|n| policy.node_selectable(&n)) =>
+            {
+                (None, None, None, Some(CursorHint::Default))
+            }
             HitTarget::SummaryBracket(node) | HitTarget::NodeAdornment(node, _) => {
                 (Some(node), None, None, Some(CursorHint::Pointer))
             }
@@ -478,7 +494,26 @@ impl CanvasController {
                 Some(port),
                 None,
             ),
-            HitTarget::StructuralBranch(_) => (hover_bridge, None, None, Some(CursorHint::Pointer)),
+            HitTarget::StructuralBranch(_) => (
+                hover_bridge,
+                None,
+                None,
+                Some(
+                    if matches!(part, crate::CanvasPart::BranchReconnectKnob(_)) {
+                        CursorHint::Crosshair
+                    } else {
+                        CursorHint::Pointer
+                    },
+                ),
+            ),
+            HitTarget::EdgeLabel(edge, _)
+                if self.profile.scene.draggable_edge_labels
+                    && source
+                        .edge(edge)
+                        .is_some_and(|e| policy.edge_label_draggable(&e)) =>
+            {
+                (hover_bridge, Some(edge), None, Some(CursorHint::Grab))
+            }
             HitTarget::Edge(edge) | HitTarget::EdgeLabel(edge, _) => {
                 let interactive = source
                     .edge(edge)
@@ -488,7 +523,7 @@ impl CanvasController {
             }
             HitTarget::Resize(node, handle) => (Some(node), None, None, Some(handle.cursor_hint())),
             HitTarget::GroupResize(handle) => (None, None, None, Some(handle.cursor_hint())),
-            HitTarget::Bend(edge) => (None, Some(edge), None, Some(CursorHint::Move)),
+            HitTarget::Bend(edge) => (None, Some(edge), None, Some(CursorHint::Grab)),
             HitTarget::Reconnect(edge, _) => (None, Some(edge), None, Some(CursorHint::Crosshair)),
             HitTarget::Connect(node, _) => (Some(node), None, None, Some(CursorHint::Crosshair)),
             HitTarget::Overlay(_) | HitTarget::Background => (hover_bridge, None, None, None),
@@ -502,7 +537,7 @@ impl CanvasController {
                     .node(node)
                     .is_some_and(|node| node.is_container || node.z_index < 0)
                     && view.node_rect(source, node).is_some_and(|rect| {
-                        let rect = view.active_bounds(node, hulls, rect);
+                        let rect = view.active_bounds(node, plan.map(crate::HitPlan::hulls), rect);
                         !self
                             .profile
                             .gestures
@@ -511,10 +546,7 @@ impl CanvasController {
             });
         let prev_connect_side = self.hovered_connect_side;
         self.hovered_pointer_pos = pos.is_finite().then_some(pos);
-        let next_connect_side = if self.profile.connection.show_node_connect_handles
-            && self.profile.connection.node_connect_handle_visibility
-                == crate::NodeConnectHandleVisibility::NearestSideOnHover
-        {
+        let next_connect_side = if self.profile.connection.show_node_connect_handles {
             let selected = &view.selection().nodes;
             let single_selected = selected.first().copied().filter(|_| selected.len() == 1);
             let candidate = node
@@ -524,8 +556,8 @@ impl CanvasController {
                 crate::scene::nearest_connect_handle_side(
                     view,
                     source,
-                    &policy,
                     &self.profile,
+                    plan?,
                     cid,
                     pos,
                 )
@@ -736,23 +768,31 @@ impl CanvasController {
         .filter(|next| *next != view.viewport)
     }
 
-    fn auto_pan_step(&self, sample: PointerSample, dt_secs: f32) -> Option<ViewDelta> {
-        if !matches!(
-            self.mode,
-            InteractionMode::DraggingNodes(_)
-                | InteractionMode::ResizingNode(_)
-                | InteractionMode::ResizingGroup(_)
-                | InteractionMode::BendingEdge(_)
-                | InteractionMode::DraggingEdgeLabel(_)
-                | InteractionMode::Marquee { .. }
-                | InteractionMode::Lassoing { .. }
-                | InteractionMode::CuttingEdges { .. }
-                | InteractionMode::ExternalDragging { .. }
-                | InteractionMode::Connecting {
-                    phase: ConnectPhase::Pressed { dragged: true, .. },
-                    ..
-                }
-        ) {
+    fn auto_pan_step(
+        &self,
+        sample: PointerSample,
+        dt_secs: f32,
+        branch: bool,
+    ) -> Option<ViewDelta> {
+        if !branch
+            && !matches!(
+                self.mode,
+                InteractionMode::DraggingNodes(_)
+                    | InteractionMode::ResizingNode(_)
+                    | InteractionMode::ResizingGroup(_)
+                    | InteractionMode::BendingEdge(_)
+                    | InteractionMode::DraggingEdgeLabel(_)
+                    | InteractionMode::Marquee { .. }
+                    | InteractionMode::Lassoing { .. }
+                    | InteractionMode::CuttingEdges { .. }
+                    | InteractionMode::ExternalDragging { .. }
+                    | InteractionMode::Connecting {
+                        phase: ConnectPhase::Pressed { dragged: true, .. }
+                            | ConnectPhase::ClickArmed,
+                        ..
+                    }
+            )
+        {
             return None;
         }
         let v = auto_pan_velocity(
@@ -765,7 +805,15 @@ impl CanvasController {
     }
 
     pub fn auto_pan_active(&self, view: &CanvasView, sample: PointerSample) -> bool {
-        self.auto_pan_step(sample, 1.0)
+        self.auto_pan_active_for(view, sample, false)
+    }
+    pub(crate) fn auto_pan_active_for(
+        &self,
+        view: &CanvasView,
+        sample: PointerSample,
+        branch: bool,
+    ) -> bool {
+        self.auto_pan_step(sample, 1.0, branch)
             .and_then(|delta| self.panned_viewport(view, delta, sample.viewport_size))
             .is_some()
     }
@@ -781,6 +829,7 @@ impl CanvasController {
         validator: Option<ConnectionValidator<'_>>,
         hits: GestureHits<'_>,
         events: &mut Vec<CanvasEvent>,
+        branch: bool,
     ) -> CanvasEffects {
         if policy.is_read_only() && self.has_document_gesture() {
             return self.reject_read_only();
@@ -788,7 +837,7 @@ impl CanvasController {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return self.idle_output();
         }
-        let Some(step) = self.auto_pan_step(sample, dt_secs) else {
+        let Some(step) = self.auto_pan_step(sample, dt_secs, branch) else {
             self.pan_residual = [0.; 2];
             return self.idle_output();
         };
@@ -931,6 +980,16 @@ impl CanvasController {
                         ..
                     }
                 ),
+            pressed_handle: match &self.mode {
+                InteractionMode::PendingBend { state, .. } => Some(HitTarget::Bend(state.edge)),
+                InteractionMode::PendingResize { state, .. } => {
+                    Some(HitTarget::Resize(state.node, state.handle))
+                }
+                InteractionMode::PendingGroupResize { state, .. } => {
+                    Some(HitTarget::GroupResize(state.preview.handle))
+                }
+                _ => None,
+            },
             hovered_target: self.hovered_target,
             hovered_part: self.hovered_part,
             hovered_node,
@@ -990,12 +1049,15 @@ impl CanvasController {
                 Some(&state.fitted_containers)
             }
             InteractionMode::ResizingNode(state) => {
-                out.resizing_node = Some(NodeResizePreview::new(
-                    state.node,
-                    state.current_rect,
-                    state.current_pos,
-                    state.current_sizing,
-                ));
+                out.resizing_node = Some(
+                    NodeResizePreview::new(
+                        state.node,
+                        state.current_rect,
+                        state.current_pos,
+                        state.current_sizing,
+                    )
+                    .with_handle(state.handle),
+                );
                 out.alignment_guides.clone_from(&state.guides);
                 Some(&state.fitted_containers)
             }
@@ -1075,6 +1137,17 @@ impl CanvasController {
         else {
             return;
         };
+        let waiting_for_drag = matches!(
+            self.mode,
+            InteractionMode::Connecting {
+                phase: ConnectPhase::Pressed {
+                    trigger: ConnectTriggerMode::ClickEmitOrDrag,
+                    dragged: false,
+                    ..
+                },
+                ..
+            }
+        );
         let target_ep = snapped_target.as_ref().map(|(ep, _)| *ep);
         let cursor_rect = CanvasRect::new(*current_canvas, CanvasSize::new(1.0, 1.0));
         let target_rect = target_ep
@@ -1095,25 +1168,28 @@ impl CanvasController {
                     position: anchor.position.opposite(),
                 })
             });
-        let path = start_anchor.zip(end_anchor).and_then(|(start, end)| {
-            let (source, target) = if *reverse_preview {
-                (end, start)
-            } else {
-                (start, end)
-            };
-            presentation
-                .connection_preview
-                .take()
-                .and_then(|preview| preview.path)
-                .and_then(|path| {
-                    crate::view::live_path::refill_path(
-                        path,
-                        EdgeRoute::bezier_with_curvature(0.25),
-                        crate::EdgePosition { source, target },
-                    )
-                })
-                .or_else(|| bezier_edge_path(source, target, 0.25))
-        });
+        let path = start_anchor
+            .zip(end_anchor)
+            .filter(|_| !waiting_for_drag)
+            .and_then(|(start, end)| {
+                let (source, target) = if *reverse_preview {
+                    (end, start)
+                } else {
+                    (start, end)
+                };
+                presentation
+                    .connection_preview
+                    .take()
+                    .and_then(|preview| preview.path)
+                    .and_then(|path| {
+                        crate::view::live_path::refill_path(
+                            path,
+                            EdgeRoute::bezier_with_curvature(0.25),
+                            crate::EdgePosition { source, target },
+                        )
+                    })
+                    .or_else(|| bezier_edge_path(source, target, 0.25))
+            });
         presentation.connection_preview = Some(ConnectionPreview {
             from: *from,
             from_position: start_anchor,

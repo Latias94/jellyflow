@@ -617,6 +617,12 @@ pub enum CanvasEvent {
         nodes: Vec<NodeId>,
     },
     WireDropped(WireDrop),
+    /// A node handle was clicked without starting a wire drag.
+    ConnectHandleClicked {
+        node: NodeId,
+        side: crate::HandlePosition,
+        anchor_canvas: CanvasPoint,
+    },
     ContextMenuRequested(crate::input::ContextMenuRequest),
     MutationRejected(CommitError),
     FocusRootChanged {
@@ -697,6 +703,7 @@ impl ResizeHandle {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct NodeResizePreview {
+    pub handle: ResizeHandle,
     pub node: NodeId,
     pub rect: CanvasRect,
     pub pos: CanvasPoint,
@@ -708,6 +715,7 @@ impl NodeResizePreview {
     #[must_use]
     pub const fn new(node: NodeId, rect: CanvasRect, pos: CanvasPoint, sizing: NodeSizing) -> Self {
         Self {
+            handle: ResizeHandle::BottomRight,
             node,
             rect,
             pos,
@@ -715,6 +723,11 @@ impl NodeResizePreview {
         }
     }
 
+    #[must_use]
+    pub const fn with_handle(mut self, handle: ResizeHandle) -> Self {
+        self.handle = handle;
+        self
+    }
     #[must_use]
     pub const fn size(&self) -> CanvasSize {
         self.rect.size
@@ -935,6 +948,7 @@ pub struct InteractionPresentation {
     pub drop_preview: Option<DropPreview>,
     /// Identifier of the active external drag payload while hovering over the canvas.
     pub external_payload_id: Option<String>,
+    pub pressed_handle: Option<crate::HitTarget>,
     pub hovered_target: crate::HitTarget,
     pub hovered_part: Option<crate::CanvasPart>,
     pub hovered_node: Option<NodeId>,

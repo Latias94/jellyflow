@@ -75,7 +75,15 @@ impl CanvasView {
                 .bending_edge
                 .filter(|b| b.edge == edge)
                 .map_or(facts.route, |b| b.route);
-            let has_bend_handle = options.show_bend_handles
+            let span = route
+                .endpoints
+                .source
+                .point
+                .distance_to(route.endpoints.target.point)
+                * viewport.zoom;
+            let has_bend_handle = !plan.overview_mode
+                && span >= 36.0
+                && options.show_bend_handles
                 && facts.waypoints.is_empty()
                 && policy.edge_bendable(&facts)
                 && selected
@@ -134,7 +142,7 @@ impl CanvasView {
                         .map_or(NodeEmphasis::Normal, |r| r.edge_emphasis(edge)),
                 });
             }
-            if options.show_reconnect_knobs && selected && !route.proxied {
+            if !plan.overview_mode && options.show_reconnect_knobs && selected && !route.proxied {
                 push_reconnect_knobs(
                     &mut plan.reconnect_knobs,
                     self.explicit_branch(&facts).is_some(),
@@ -158,7 +166,73 @@ pub(super) fn shows_resize_handles(rect: ViewRect, options: RenderLayoutOptions)
         && rect.size.height >= extent.max(0.0)
 }
 
-pub(super) fn push_resize_handles(out: &mut Vec<ResizeHandleItem>, node: NodeId, rect: ViewRect) {
+pub(super) fn push_resize_handles(
+    out: &mut Vec<ResizeHandleItem>,
+    bands: &mut Vec<(crate::CanvasPart, ViewRect)>,
+    node: NodeId,
+    rect: ViewRect,
+    container: bool,
+    group: bool,
+    options: RenderLayoutOptions,
+) {
+    use crate::{CanvasPart, ResizeHandleStyle};
+
+    let style = options.resize_handle_style;
+    if style != ResizeHandleStyle::EightHandles {
+        let inward = if container { 3.0 } else { 4.0 };
+        let outward = 8.0 - inward;
+        let margin = if style == ResizeHandleStyle::EdgeHitOnly {
+            0.0
+        } else {
+            7.0
+        };
+        let w = rect.size.width - 2.0 * margin;
+        let h = rect.size.height - 2.0 * margin;
+        for (handle, x, y, width, height) in [
+            (
+                ResizeHandle::Top,
+                rect.left() + margin,
+                rect.top() - outward,
+                w,
+                8.0,
+            ),
+            (
+                ResizeHandle::Bottom,
+                rect.left() + margin,
+                rect.bottom() - inward,
+                w,
+                8.0,
+            ),
+            (
+                ResizeHandle::Left,
+                rect.left() - outward,
+                rect.top() + margin,
+                8.0,
+                h,
+            ),
+            (
+                ResizeHandle::Right,
+                rect.right() - inward,
+                rect.top() + margin,
+                8.0,
+                h,
+            ),
+        ] {
+            let band = ViewRect::new(ViewPoint::new(x, y), ViewSize::new(width, height));
+            if let Some(bounds) = band.intersect(viewport_rect(options.viewport_size)) {
+                let part = if group {
+                    CanvasPart::GroupResizeHandle(handle)
+                } else {
+                    CanvasPart::NodeResizeHandle { node, handle }
+                };
+                bands.push((part, bounds));
+            }
+        }
+    }
+    if style == ResizeHandleStyle::EdgeHitOnly {
+        return;
+    }
+
     let ViewPoint { x, y } = rect.origin;
     let ViewSize { width, height } = rect.size;
     let mx = x + width * 0.5;
@@ -174,7 +248,13 @@ pub(super) fn push_resize_handles(out: &mut Vec<ResizeHandleItem>, node: NodeId,
             (ResizeHandle::BottomLeft, x, y + height),
             (ResizeHandle::Left, x, my),
         ]
-        .map(|(handle, hx, hy)| ResizeHandleItem {
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| style == ResizeHandleStyle::EightHandles || i % 2 == 0)
+        .filter(|(_, (_, x, y))| {
+            viewport_rect(options.viewport_size).contains_point(ViewPoint::new(*x, *y))
+        })
+        .map(|(_, (handle, hx, hy))| ResizeHandleItem {
             node,
             handle,
             screen_pos: ViewPoint::new(hx, hy),
@@ -205,7 +285,12 @@ pub(super) fn fill_group_resize_chrome<S: GraphSource + ?Sized>(
                         .is_some_and(|facts| policy.node_resizable(&facts))
             })
             .map(|node| (resize.bounds, node))
-    } else if !presentation.has_active_gesture() {
+    } else if !presentation.has_active_gesture()
+        || matches!(
+            presentation.pressed_handle,
+            Some(crate::HitTarget::GroupResize(_))
+        )
+    {
         crate::interaction::group_resize_selection(
             source,
             view,
@@ -223,7 +308,17 @@ pub(super) fn fill_group_resize_chrome<S: GraphSource + ?Sized>(
         && let Some(rect) = bounds.to_view_rect(view.viewport())
     {
         plan.group_resize_bounds = Some(rect);
-        push_resize_handles(&mut plan.group_resize_handles, node, rect);
+        if shows_resize_handles(rect, options) {
+            push_resize_handles(
+                &mut plan.group_resize_handles,
+                &mut plan.resize_bands,
+                node,
+                rect,
+                false,
+                true,
+                options,
+            );
+        }
     }
 }
 
@@ -246,6 +341,9 @@ fn push_reconnect_knobs(
     ) else {
         return;
     };
+    if start.distance_to(end) < 28.0 {
+        return;
+    }
     let inset = if options.reconnect_knob_inset_px.is_finite()
         && start.distance_to(end) > options.reconnect_knob_min_span_px.max(0.0)
     {
@@ -261,14 +359,17 @@ fn push_reconnect_knobs(
             && policy.edge_reconnectable(edge, endpoint)
             && let Ok(sample) = route.path.sample(anchor)
         {
-            out.push(ReconnectKnobItem {
-                edge: edge.id,
-                endpoint,
-                screen_pos: ViewPoint::new(
-                    screen.x + sample.tangent.x * inset,
-                    screen.y + sample.tangent.y * inset,
-                ),
-            });
+            let screen_pos = ViewPoint::new(
+                screen.x + sample.tangent.x * inset,
+                screen.y + sample.tangent.y * inset,
+            );
+            if viewport_rect(options.viewport_size).contains_point(screen_pos) {
+                out.push(ReconnectKnobItem {
+                    edge: edge.id,
+                    endpoint,
+                    screen_pos,
+                });
+            }
         }
     }
 }

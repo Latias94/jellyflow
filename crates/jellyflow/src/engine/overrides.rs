@@ -21,7 +21,11 @@ impl CanvasEngine {
         padding: f32,
     ) -> bool {
         self.sync(source);
-        let changed = self.view.auto_fit_projected_containers(source, padding);
+        let changed = self.view.fit_projected_with_header(
+            source,
+            padding,
+            self.profile().gestures.container_drag_header_height,
+        );
         if changed {
             self.drop_probe_dirty = true;
             self.invalidate_frame();

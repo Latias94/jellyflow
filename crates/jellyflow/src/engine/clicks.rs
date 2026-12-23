@@ -63,7 +63,7 @@ impl ClickTracker {
                 specific(last.part) == specific(click.part)
             };
             let elapsed = sample.timestamp_secs - last.sample.timestamp_secs;
-            (last.matches(second, threshold)
+            (last.matches(second, 6.0)
                 && (edge_to_bend || same_specific_part)
                 && ((0.0..=DOUBLE_CLICK_SECS).contains(&elapsed)
                     || (!elapsed.is_finite() && sample.click_count == 2)))
@@ -107,7 +107,7 @@ impl ClickTracker {
         if !press.click.matches(click, press.threshold) {
             return None;
         }
-        self.completed = press.double.is_none().then_some(click);
+        self.completed = press.double.is_none().then_some(press.click);
         let (resolved_target, resolved_part) = press.double.unwrap_or((target, part));
         Some((resolved_target, resolved_part, press.double.is_some()))
     }

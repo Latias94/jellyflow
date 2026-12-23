@@ -104,7 +104,7 @@ pub struct MountPlan {
     pub presentation: InteractionPresentation,
     pub(crate) token: crate::engine::MountToken,
     pub(crate) redraw: u64,
-    pub(crate) handles: [Option<NodeConnectHandleItem>; 4],
+    pub(crate) handles: super::hit::ConnectHandles,
     active: FxHashSet<EdgeId>,
     canonical: FxHashSet<NodeId>,
     scratch: super::node_layout::NodeScratch,
@@ -144,7 +144,7 @@ impl Default for MountPlan {
             offscreen_labels: Default::default(),
             live: Default::default(),
             options: Default::default(),
-            handles: [None; 4],
+            handles: Default::default(),
             active: Default::default(),
             canonical: Default::default(),
             scratch: Default::default(),
@@ -170,7 +170,7 @@ impl MountPlan {
         self.visible_edges.clear();
         self.offscreen_labels.clear();
         self.canonical.clear();
-        self.handles = [None; 4];
+        self.handles = Default::default();
         self.frame_rev = 0;
         self.revisions = None;
     }
@@ -236,6 +236,7 @@ impl MeasurementDelta {
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct FramePlan {
+    pub safe_insets: crate::ViewInsets,
     pub mount_accepted: bool,
     pub stats: FrameStats,
     /// This frame's accepted measurements changed canonical geometry.
@@ -282,6 +283,7 @@ impl FramePlan {
     }
 
     pub fn clear(&mut self) {
+        self.safe_insets = Default::default();
         self.mount_accepted = false;
         self.frame_rev = 0;
         self.stats = Default::default();
@@ -575,6 +577,7 @@ impl CanvasView {
         out: &mut FramePlan,
         reuse: bool,
         minimap_projection: Option<MiniMapProjection>,
+        occluders: &std::sync::Arc<[ViewRect]>,
     ) {
         let options = mount.options;
         let reuse =
@@ -649,6 +652,8 @@ impl CanvasView {
         let chrome = &mut std::sync::Arc::get_mut(&mut out.hit_plan.geometry)
             .expect("exclusive frame geometry")
             .chrome;
+        layout.resize_bands = std::mem::take(&mut chrome.resize_bands);
+        layout.resize_bands.clear();
         layout.resize_handles = std::mem::take(&mut chrome.resize);
         layout.resize_handles.clear();
         layout.group_resize_handles = std::mem::take(&mut chrome.group_resize);
@@ -680,12 +685,19 @@ impl CanvasView {
             options.edge_crossings,
             &mut out.edge_plan,
         );
+        out.hit_plan.occluders.clone_from(occluders);
+        let clip = super::HandleClip::new(
+            options.viewport_size,
+            occluders,
+            minimap_projection.map(|p| p.panel_rect),
+        );
         let handles = if reuse {
             mount.handles
         } else {
-            connect_handles(self, source, policy, profile, &layout, presentation)
+            connect_handles(self, source, policy, profile, &layout, presentation, clip)
         };
-        let active_connect_handle = active_connect_handle(profile, layout.viewport, presentation);
+        let active_connect_handle =
+            active_connect_handle(self, profile, &layout, clip, presentation);
         let edge_plan = &out.edge_plan;
         let routed_branches = edge_plan
             .resting_edges
@@ -742,6 +754,7 @@ impl CanvasView {
                 .filter(|rect| rect.intersects(viewport_rect(options.viewport_size)))
                 .map(|rect| (id, rect))
         });
+        out.safe_insets = profile.camera.safe_insets;
         out.drop_preview_opacity = f32::from(presentation.drop_preview.is_some());
         out.exiting_nodes.clear();
         out.exiting_edges.clear();
@@ -766,11 +779,11 @@ impl CanvasView {
     pub(crate) fn rebuild_hit_plan<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
-        policy: &GraphPolicy,
         profile: &CanvasProfile,
         options: RenderLayoutOptions,
         presentation: &InteractionPresentation,
         minimap: Option<ViewRect>,
+        occluders: &std::sync::Arc<[ViewRect]>,
     ) -> HitPlan {
         let viewport_size = options.viewport_size;
         self.resolve_viewport_edges(source, viewport_rect(viewport_size));
@@ -783,8 +796,18 @@ impl CanvasView {
             overview_mode: lod == NodeLod::Overview,
             ..super::RenderLayoutPlan::default()
         };
-        let handles = connect_handles(self, source, policy, profile, &layout, presentation);
+        let clip = super::HandleClip::new(viewport_size, occluders, minimap);
+        let handles = connect_handles(
+            self,
+            source,
+            &source.policy(),
+            profile,
+            &layout,
+            presentation,
+            clip,
+        );
         let mut hit = HitPlan::default();
+        hit.occluders.clone_from(occluders);
         hit.build(
             &mut self.live_geometry_in(
                 source,
@@ -800,7 +823,7 @@ impl CanvasView {
             &handles,
             minimap,
         );
-        hit.with_deferred_chrome(*policy, options, presentation)
+        hit.with_deferred_chrome(source.policy(), options, presentation)
     }
 
     pub(crate) fn project_minimap<S: GraphSource + ?Sized>(
@@ -886,9 +909,11 @@ impl CanvasView {
         presentation: &InteractionPresentation,
         metrics: crate::ViewportMetrics,
         policy: crate::OffscreenIndicatorPolicy,
-        minimap: Option<ViewRect>,
+        clip: super::HandleClip<'_>,
         chrome: &mut super::hit::FrameChrome,
     ) {
+        let minimap = clip.minimap;
+        let occluders = clip.occluders;
         let clusters = &mut chrome.indicators;
         clusters.clear();
         let candidates = &mut chrome.candidates;
@@ -917,6 +942,7 @@ impl CanvasView {
         let half_height = (safe.size.height * 0.5 - 14.0).max(0.0);
 
         obstacles.extend(minimap);
+        obstacles.extend_from_slice(occluders);
         let edge_band = indicator_size(self.draw_order().len().max(1)).width + 2.0;
         for &id in self.draw_order() {
             let Some(rect) = self
@@ -1000,6 +1026,12 @@ impl CanvasView {
         });
         clusters.truncate(max_indicators);
         place_offscreen_indicators(safe, clusters, &[], obstacles);
+        clusters.retain(|item| {
+            !occluders
+                .iter()
+                .chain(&minimap)
+                .any(|r| r.intersect(item.screen_rect).is_some())
+        });
     }
 }
 /// Place measured pills inside the safe viewport. Missing sizes use logical-pixel estimates.

@@ -507,23 +507,6 @@ impl CanvasView {
         best.map(|(_, id)| id)
     }
 
-    pub(crate) fn live_port_hit(
-        &self,
-        port: &PortFacts<'_>,
-        point: ViewPoint,
-        radius_px: f32,
-        overrides: &LiveNodeRects,
-    ) -> bool {
-        let Some(canvas_point) = point.to_canvas_point(self.viewport) else {
-            return false;
-        };
-        if !self.is_node_effectively_visible(port.node) {
-            return false;
-        }
-        self.port_hit_distance(port, canvas_point, point, radius_px, Some(overrides))
-            .is_some()
-    }
-
     fn visit_nearby_ports<S: GraphSource + ?Sized>(
         &self,
         source: &S,
@@ -580,7 +563,7 @@ impl CanvasView {
         }
     }
 
-    fn port_hit_distance(
+    pub(crate) fn port_hit_distance(
         &self,
         port: &PortFacts<'_>,
         canvas_point: CanvasPoint,
@@ -1089,28 +1072,6 @@ impl CanvasView {
     #[must_use]
     pub fn min_node_hit_size(&self) -> Option<f32> {
         self.min_node_hit_size
-    }
-
-    pub(crate) fn measured_port_hit_contains(&self, port: PortId, point: CanvasPoint) -> bool {
-        self.min_measured_port_hit_size
-            .is_some_and(|size| self.port_rect_contains(port, point, size))
-    }
-
-    fn port_rect_contains(&self, port: PortId, point: CanvasPoint, min_size: f32) -> bool {
-        let Some(port) = self.port_geometry(port) else {
-            return false;
-        };
-        let bounds = port.bounds;
-        let width = bounds.size.width.max(min_size);
-        let height = bounds.size.height.max(min_size);
-        CanvasRect::new(
-            CanvasPoint::new(
-                bounds.origin.x - (width - bounds.size.width) * 0.5,
-                bounds.origin.y - (height - bounds.size.height) * 0.5,
-            ),
-            CanvasSize::new(width, height),
-        )
-        .contains_point(point)
     }
 
     /// Cycles selectable visible nodes in reading order.

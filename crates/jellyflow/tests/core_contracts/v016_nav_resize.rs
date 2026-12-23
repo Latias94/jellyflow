@@ -47,6 +47,7 @@ fn close(a: f32, b: f32) {
 }
 fn resize_profile() -> CanvasProfile {
     let mut profile = CanvasProfile::workflow();
+    profile.scene.resize_handle_style = ResizeHandleStyle::EightHandles;
     profile.gestures.grid_snap = Some(CanvasSize::new(31., 23.));
     profile.gestures.min_node_size = CanvasSize::new(48., 48.);
     profile
@@ -108,10 +109,15 @@ fn shift_all_eight_handles_preserve_anchor_and_commit_both_dimensions() {
                 (end.view_pos.y / 23.).round() * 23.,
             );
         } else {
-            close(
-                if ax == 1. { rect.left() } else { rect.right() },
-                (end.view_pos.x / 31.).round() * 31.,
-            );
+            close(if ax == 1. { rect.left() } else { rect.right() }, {
+                let projected = if ay == 0.5 {
+                    end.view_pos.x
+                } else {
+                    at.x + (1. - 2. * ax) * 120. * (71. * 120. + 29. * 80.)
+                        / (120. * 120. + 80. * 80.)
+                };
+                (projected / 31.).round() * 31.
+            });
         }
         assert_eq!(preview.sizing, NodeSizing::fixed_size(rect.size));
         let effects = send(&mut engine, &mut store, CanvasInput::PointerUp(end));
@@ -469,7 +475,7 @@ fn accessibility_labels_include_counts_focus_and_fold_state() {
 fn shift_respects_secondary_minimum_extent_and_alt_bypass() {
     for (dx, min_height, alt, expected) in [
         (-95., 64., false, 96.),
-        (19., 64., true, 139.),
+        (19., 64., true, 144.),
         // The effective minimum stays at 80. The extent allows growth to 96.
         (80., 100., false, 144.),
     ] {
@@ -582,7 +588,9 @@ fn horizontal_resize_preserves_untouched_sizing_and_fractional_height() {
                 height,
             }));
             let mut store = GraphStore::new(graph);
-            let mut engine = CanvasEngine::new(CanvasProfile::workflow());
+            let mut profile = CanvasProfile::workflow();
+            profile.scene.resize_handle_style = jellyflow::ResizeHandleStyle::EightHandles;
+            let mut engine = CanvasEngine::new(profile);
             engine.select_node(&store, Some(id));
             let mount = engine.begin_frame(&store, SIZE);
             let plan = engine.finish_frame(
@@ -623,6 +631,7 @@ fn horizontal_resize_preserves_untouched_sizing_and_fractional_height() {
 
 fn unsnapped() -> CanvasProfile {
     let mut profile = CanvasProfile::workflow();
+    profile.scene.resize_handle_style = ResizeHandleStyle::EightHandles;
     profile.gestures.grid_snap = None;
     profile.gestures.alignment_snap_px = None;
     profile.gestures.min_node_size = CanvasSize::new(120., 64.);

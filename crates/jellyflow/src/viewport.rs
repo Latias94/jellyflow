@@ -1287,7 +1287,7 @@ impl Default for PanInertia {
         Self {
             decay_rate: 8.5,
             launch_speed_px_per_sec: 180.0,
-            stop_speed_px_per_sec: 12.0,
+            stop_speed_px_per_sec: 5.0,
             max_speed_px_per_sec: 3200.0,
         }
     }

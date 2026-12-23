@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::model::{AxisSize, NodeExtent, normalized_origin};
-use crate::store::effective_min_len;
+
 use crate::{
     CanvasEffects, CanvasPoint, CanvasRect, CanvasSize, CanvasView, GestureSettings, GraphChange,
     GraphPolicy, GraphSource, GroupResizePreview, InteractionPresentation, NodeId, PointerSample,
@@ -9,7 +9,7 @@ use crate::{
 };
 
 use super::container_fit::position_in_rect;
-use super::snap::{UniformResize, min_resize_size, resize_extent, scaled_rect, snap_resize_bounds};
+use super::snap::{UniformResize, resize_extent, scaled_rect, snap_resize_bounds};
 use super::{CanvasController, InteractionMode};
 
 #[derive(Debug, Clone, Copy)]
@@ -220,87 +220,78 @@ impl GroupResizeState {
             settings.alignment_snap_px = None;
             settings.grid_snap = None;
         }
-        let (bounds, guides, uniform) = if (!moves_x || delta.x == 0.0)
-            && (!moves_y || delta.y == 0.0)
-        {
-            (initial, Vec::new(), None)
-        } else if sample.modifiers.shift {
-            let mut resize = UniformResize::new(initial, handle, delta, settings);
-            for member in self.members.values().filter(|member| member.resizable) {
-                let Some(facts) = source.node(member.node) else {
-                    return;
-                };
-                let extent = resize_extent(source, view, &facts, Some(&self.members));
-                resize.constrain(member.rect, facts.sizing, extent);
-            }
-            let fixed = self
-                .members
-                .values()
-                .filter(|m| m.movable && !m.resizable)
-                .map(|m| (m.node, m.node, m.rect));
-            let followers = self
-                .followers
-                .iter()
-                .map(|(&id, &(owner, rect))| (id, owner, rect));
-            for (id, owner, rect) in fixed.chain(followers) {
-                let Some(facts) = source.node(id) else { return };
-                let (bounds, parent) = match facts.extent {
-                    NodeExtent::Unbounded => continue,
-                    NodeExtent::Rect(bounds) => (bounds, None),
-                    NodeExtent::Container => {
-                        let Some(parent) = facts.container else {
-                            continue;
-                        };
-                        // Descendants translate rigidly with their collapsed owner.
-                        if parent == owner || self.followers.contains_key(&parent) {
-                            continue;
+        let (bounds, guides, uniform) =
+            if (!moves_x || delta.x == 0.0) && (!moves_y || delta.y == 0.0) {
+                (initial, Vec::new(), None)
+            } else {
+                let mut resize =
+                    UniformResize::new(initial, handle, delta, settings, sample.modifiers.alt);
+                for member in self.members.values().filter(|member| member.resizable) {
+                    let Some(facts) = source.node(member.node) else {
+                        return;
+                    };
+                    let extent = resize_extent(source, view, &facts, Some(&self.members));
+                    resize.constrain(member.rect, facts.sizing, extent);
+                }
+                let fixed = self
+                    .members
+                    .values()
+                    .filter(|m| m.movable && !m.resizable)
+                    .map(|m| (m.node, m.node, m.rect));
+                let followers = self
+                    .followers
+                    .iter()
+                    .map(|(&id, &(owner, rect))| (id, owner, rect));
+                for (id, owner, rect) in fixed.chain(followers) {
+                    let Some(facts) = source.node(id) else { return };
+                    let (bounds, parent) = match facts.extent {
+                        NodeExtent::Unbounded => continue,
+                        NodeExtent::Rect(bounds) => (bounds, None),
+                        NodeExtent::Container => {
+                            let Some(parent) = facts.container else {
+                                continue;
+                            };
+                            // Descendants translate rigidly with their collapsed owner.
+                            if parent == owner || self.followers.contains_key(&parent) {
+                                continue;
+                            }
+                            let Some(bounds) = view.expanded_node_rect(parent) else {
+                                continue;
+                            };
+                            (bounds, self.members.get(&parent))
                         }
-                        let Some(bounds) = view.expanded_node_rect(parent) else {
-                            continue;
-                        };
-                        (bounds, self.members.get(&parent))
-                    }
-                };
-                let owner = self.members[&owner].rect;
-                resize.constrain_translation(
-                    rect,
-                    owner.center().unwrap_or(owner.origin),
-                    bounds,
-                    parent,
-                );
-            }
-            let (anchor, scale) = resize.scale();
-            (
-                scaled_rect(initial, anchor, scale),
-                Vec::new(),
-                Some((anchor, scale)),
-            )
-        } else {
-            let min = min_resize_size(settings);
-            let mut minimum = CanvasSize::new(1.0, 1.0);
-            for node in self.members.values().filter(|member| member.resizable) {
-                minimum.width = minimum.width.max(
-                    effective_min_len(node.rect.size.width, min.width) / node.rect.size.width
-                        * initial.size.width,
-                );
-                minimum.height = minimum.height.max(
-                    effective_min_len(node.rect.size.height, min.height) / node.rect.size.height
-                        * initial.size.height,
-                );
-            }
-            let (bounds, guides) = snap_resize_bounds(
-                settings,
-                source,
-                view,
-                sample.viewport_size,
-                |id| self.members.contains_key(&id),
-                initial,
-                handle,
-                delta,
-                minimum,
-            );
-            (bounds, guides, None)
-        };
+                    };
+                    let owner = self.members[&owner].rect;
+                    resize.constrain_translation(
+                        rect,
+                        owner.center().unwrap_or(owner.origin),
+                        bounds,
+                        parent,
+                    );
+                }
+                if sample.modifiers.shift {
+                    let (anchor, scale) = resize.scale();
+                    (
+                        scaled_rect(initial, anchor, scale),
+                        Vec::new(),
+                        Some((anchor, scale)),
+                    )
+                } else {
+                    let (bounds, guides) = snap_resize_bounds(
+                        settings,
+                        source,
+                        view,
+                        sample.viewport_size,
+                        |id| self.members.contains_key(&id),
+                        initial,
+                        handle,
+                        delta,
+                        resize,
+                        &self.preview.guides,
+                    );
+                    (bounds, guides, None)
+                }
+            };
         if !bounds.is_positive_finite() {
             return;
         }

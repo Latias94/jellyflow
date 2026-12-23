@@ -211,6 +211,9 @@ fn live_resize_edges_and_escape_cancel_preserve_canonical_geometry() {
     assert_eq!(engine.view().node_size(root), Some(canonical_size));
 
     engine.set_viewport(ViewportTransform::default());
+    let mut scene = engine.profile().scene;
+    scene.resize_handle_style = jellyflow::ResizeHandleStyle::EightHandles;
+    engine.set_scene_settings(scene);
     let resting = frame(&mut engine, &store);
     let handle = resting
         .resize_handles()
@@ -738,6 +741,9 @@ fn container_extent_clamping_and_expand_container_work() {
     assert!(grown_width > 480.0);
 
     // Resizing the same child grows its container in both the live frame and the commit.
+    let mut scene = engine.profile().scene;
+    scene.resize_handle_style = jellyflow::ResizeHandleStyle::EightHandles;
+    engine.set_scene_settings(scene);
     let resting = frame(&mut engine, &store);
     let handle = resting
         .resize_handles()

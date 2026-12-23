@@ -1,3 +1,20 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ConnectHandleVisualStyle {
+    #[default]
+    Progressive,
+    AlwaysPlus,
+    DotOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ConnectHandleGlyph {
+    #[default]
+    Plus,
+    DirectionalArrow,
+}
+
 /// Screen-space interaction visuals. Handle hit radii remain controlled by the profile.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -17,6 +34,8 @@ pub struct CanvasChromeStyle {
     pub bend_handle_radius: f32,
     pub reconnect_knob_radius: f32,
     pub connect_handle_border_width: f32,
+    pub connect_handle_visual_style: ConnectHandleVisualStyle,
+    pub connect_handle_hover_glyph: ConnectHandleGlyph,
     pub connect_handle_show_plus: bool,
     pub handle_hover_scale: f32,
     pub marquee_corner_radius: f32,
@@ -50,7 +69,9 @@ impl CanvasChromeStyle {
             bend_handle_radius: 5.0,
             reconnect_knob_radius: 4.5,
             connect_handle_border_width: 1.5,
-            connect_handle_show_plus: false,
+            connect_handle_visual_style: ConnectHandleVisualStyle::Progressive,
+            connect_handle_hover_glyph: ConnectHandleGlyph::Plus,
+            connect_handle_show_plus: true,
             handle_hover_scale: 1.22,
             marquee_corner_radius: 3.0,
             marquee_border_width: 1.5,

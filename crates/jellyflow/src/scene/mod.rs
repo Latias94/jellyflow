@@ -29,7 +29,7 @@ pub use hit::{
     AdornmentPlacement, CanvasPart, FrameHits, HitDetail, HitPlan, HitTarget, HostPartId,
     NodeConnectHandleItem, OverlayId, clip_hit_rect,
 };
-pub(crate) use hit::{connect_handles, nearest_connect_handle_side, project_rect};
+pub(crate) use hit::{HandleClip, connect_handles, nearest_connect_handle_side, project_rect};
 pub use items::{
     BendHandleItem, CanvasHitTarget, CanvasPaintLayer, EdgeLabelItem, EdgePaintItem, EdgePaintPlan,
     EdgePathRef, EdgePathView, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem,

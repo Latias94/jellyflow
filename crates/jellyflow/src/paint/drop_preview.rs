@@ -158,7 +158,10 @@ pub fn build_drop_preview_primitives(
         return;
     };
     let chrome = options.chrome;
-    let viewport = ViewRect::new(ViewPoint::default(), frame.viewport_size);
+    let viewport =
+        crate::ViewportMetrics::new(frame.viewport, frame.viewport_size, frame.safe_insets)
+            .effective_safe_view_rect()
+            .unwrap_or_default();
     let project = |p| frame.viewport.screen_point_for_canvas(p);
     let target = drop
         .target_rect
@@ -168,7 +171,7 @@ pub fn build_drop_preview_primitives(
     for badge in drop.side_badges_iter() {
         if let Some(rect) = badge.rect.to_view_rect(frame.viewport) {
             v.push(BadgeSlot {
-                rect,
+                rect: viewport.clamp_child(rect, 0.),
                 active: badge.active,
                 side: Some(badge.side),
                 radius,
@@ -179,7 +182,7 @@ pub fn build_drop_preview_primitives(
         && let Some(rect) = drop.badge_rect.and_then(|r| r.to_view_rect(frame.viewport))
     {
         v.push(BadgeSlot {
-            rect,
+            rect: viewport.clamp_child(rect, 0.),
             active: true,
             side: None,
             radius,

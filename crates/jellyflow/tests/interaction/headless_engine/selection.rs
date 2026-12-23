@@ -118,6 +118,7 @@ fn backdrop_click_uses_release_position_and_only_raises_selected_group() {
     let mut profile = CanvasProfile::workflow();
     profile.gestures.container_drag_border_px = 0.0;
     profile.scene.handle_hit_radius_px = 1.0;
+    profile.scene.resize_handle_style = jellyflow::ResizeHandleStyle::EightHandles;
     let mut engine = CanvasEngine::new(profile);
     pointer(
         &mut engine,

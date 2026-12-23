@@ -1084,7 +1084,9 @@ fn resize_commits_only_anchor_displacement_under_resting_overrides() {
                 .with_resizable(true),
         );
         let mut store = GraphStore::new(graph.clone());
-        let mut engine = CanvasEngine::new(CanvasProfile::mindmap());
+        let mut profile = CanvasProfile::mindmap();
+        profile.scene.resize_handle_style = jellyflow::ResizeHandleStyle::EightHandles;
+        let mut engine = CanvasEngine::new(profile);
         engine.select_node(&store, Some(id));
         engine.set_view_layout_overrides(id, [(id, CanvasPoint::new(500., 300.))], false);
         let start = frame(&mut engine, &store, VIEWPORT)

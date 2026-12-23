@@ -323,7 +323,8 @@ fn drop_presets_and_overlay_layers_keep_pane_local_geometry() {
         .lasso_polygon
         .extend([rect.origin, pos, CanvasPoint::default()]);
     let mut scene = InteractionOverlayScene::default();
-    let chrome = CanvasChromeStyle::egui_defaults();
+    let mut chrome = CanvasChromeStyle::egui_defaults();
+    chrome.connect_handle_visual_style = ConnectHandleVisualStyle::AlwaysPlus;
     build_interaction_overlay_primitives(&f, &chrome, &mut scene);
     assert_eq!(
         allocations(|| build_interaction_overlay_primitives(&f, &chrome, &mut scene)),

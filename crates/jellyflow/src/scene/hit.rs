@@ -68,6 +68,7 @@ pub enum CanvasPart {
         edge: EdgeId,
         end: EdgeEndpoint,
     },
+    BranchReconnectKnob(NodeId),
     SummaryBracket(NodeId),
     Host(HostPartId),
 }
@@ -86,6 +87,7 @@ impl CanvasPart {
     pub const fn target(self) -> HitTarget {
         match self {
             Self::Canvas | Self::Host(_) => HitTarget::Background,
+            Self::BranchReconnectKnob(child) => HitTarget::StructuralBranch(child),
             Self::SummaryBracket(id) => HitTarget::SummaryBracket(id),
             Self::Occluder => HitTarget::Occluder,
             Self::MiniMap => HitTarget::MiniMap,
@@ -139,6 +141,7 @@ pub struct NodeConnectHandleItem {
     pub screen_pos: ViewPoint,
     pub radius_px: f32,
     pub hit_radius_px: f32,
+    pub hover_progress: f32,
 }
 
 /// The interactive target at a screen point, including canvas chrome.
@@ -254,6 +257,7 @@ pub(crate) struct FrameChrome {
     pub(super) candidates: Vec<(super::OffscreenIndicatorItem, f32)>,
     pub(super) obstacles: Vec<ViewRect>,
     pub(super) resize: Vec<ResizeHandleItem>,
+    pub(super) resize_bands: Vec<(CanvasPart, ViewRect)>,
     pub(super) group_resize: Vec<ResizeHandleItem>,
     pub(super) bends: Vec<BendHandleItem>,
     pub(super) reconnect: Vec<ReconnectKnobItem>,
@@ -261,7 +265,7 @@ pub(crate) struct FrameChrome {
     pub(super) connects: Vec<NodeConnectHandleItem>,
     pub(super) labels: Vec<EdgeLabelItem>,
     pub(super) indicators: Vec<super::OffscreenIndicatorItem>,
-    pub(super) connect_bridges: Vec<(NodeId, ViewRect)>,
+    connect_bridges: Vec<ConnectBridge>,
 }
 impl std::ops::Deref for HitGeometry {
     type Target = FrameChrome;
@@ -649,6 +653,7 @@ pub struct HitPlan {
     overlays: Vec<OverlayHit>,
     pub(crate) hits: Arc<FrameHits>,
     pub(crate) occluders: Arc<[ViewRect]>,
+    pub(crate) clip_changed: bool,
 }
 
 impl Default for HitGeometry {
@@ -689,6 +694,7 @@ impl HitPlan {
         if let Some(g) = Arc::get_mut(&mut self.geometry) {
             g.brackets.clear();
             g.chrome.resize.clear();
+            g.chrome.resize_bands.clear();
             g.chrome.group_resize.clear();
             g.chrome.bends.clear();
             g.chrome.reconnect.clear();
@@ -762,9 +768,12 @@ impl HitPlan {
         profile: &CanvasProfile,
         layout: &mut RenderLayoutPlan,
         presentation: &InteractionPresentation,
-        handles: &[Option<NodeConnectHandleItem>; 4],
+        handles: &ConnectHandles,
         minimap: Option<ViewRect>,
     ) {
+        self.clip_changed = false;
+        let clip = HandleClip::new(options.viewport_size, &self.occluders, minimap);
+        clip.cull(layout, positive_px(profile.scene.handle_hit_radius_px));
         let geometry = Arc::get_mut(&mut self.geometry).expect("exclusive frame geometry");
         let chrome = &mut geometry.chrome;
         chrome.branch_handles.clear();
@@ -774,7 +783,8 @@ impl HitPlan {
                 .iter()
                 .copied()
                 .filter_map(|child| {
-                    if layout.lod == NodeLod::Overview
+                    if !options.show_reconnect_knobs
+                        || layout.lod == NodeLod::Overview
                         || presentation.gesture_active
                         || !source.policy().node_draggable(&source.node(child)?)
                     {
@@ -784,30 +794,44 @@ impl HitPlan {
                         .structural
                         .get(&child)
                         .map_or_else(|| view.structural_route(child), Option::as_ref)?;
-                    let start = layout
-                        .viewport
-                        .screen_point_for_canvas(route.flattened.segments.first()?.from)?;
+                    let start = clip.branch_handle(
+                        layout.viewport,
+                        route.flattened.segments.first()?.from,
+                        route.endpoints.target.point,
+                        profile.scene.handle_hit_radius_px,
+                    )?;
                     Some((child, start))
                 }),
         );
         chrome.connects.clear();
-        chrome.connects.extend(handles.iter().flatten().copied());
+        chrome.connects.extend(handles.visible().copied());
+        // A diagonal crossing can temporarily put a different side closest to the
+        // pointer. Keep every eligible corridor alive across that frame change.
         chrome.connect_bridges.clear();
         chrome
             .connect_bridges
-            .extend(chrome.connects.iter().filter_map(|handle| {
-                let card = view
-                    .effective_node_rect(handle.node, presentation)
-                    .and_then(|rect| project_rect(layout.viewport, rect))?;
-                let bounds = circle_bounds(handle.screen_pos, handle.hit_radius_px);
-                Some((handle.node, bridge_between(card, bounds)))
-            }));
+            .extend(
+                handles
+                    .candidates
+                    .iter()
+                    .flatten()
+                    .map(|handle| ConnectBridge {
+                        card: handles.card,
+                        handle: *handle,
+                    }),
+            );
         let drop_badge = presentation.drop_preview.and_then(|preview| {
             if let DropIntent::AsChild { parent, side } = preview.intent {
                 Some((
                     parent,
                     side,
-                    project_rect(layout.viewport, preview.badge_rect?)?,
+                    crate::ViewportMetrics::new(
+                        layout.viewport,
+                        layout.viewport_size,
+                        profile.camera.safe_insets,
+                    )
+                    .effective_safe_view_rect()?
+                    .clamp_child(project_rect(layout.viewport, preview.badge_rect?)?, 0.),
                 ))
             } else {
                 None
@@ -830,7 +854,7 @@ impl HitPlan {
                 profile.camera.safe_insets,
             ),
             profile.scene.offscreen_indicators,
-            minimap,
+            clip,
             chrome,
         );
         geometry.drop_badge = drop_badge;
@@ -840,6 +864,7 @@ impl HitPlan {
         geometry.dragging_nodes.extend(&presentation.dragging_nodes);
         std::mem::swap(&mut geometry.edge_overrides, &mut live.edges);
         std::mem::swap(&mut geometry.structural, &mut live.structural);
+        chrome.resize_bands = std::mem::take(&mut layout.resize_bands);
         chrome.resize = std::mem::take(&mut layout.resize_handles);
         chrome.group_resize = std::mem::take(&mut layout.group_resize_handles);
         chrome.bends = std::mem::take(&mut layout.bend_handles);
@@ -877,20 +902,6 @@ impl HitPlan {
     }
 
     /// Parent-end handles are keyed by child identity. The shared trunk has no handle.
-    pub(crate) fn branch_parent_handle(
-        &self,
-        view: &CanvasView,
-        child: NodeId,
-    ) -> Option<ViewPoint> {
-        let route = self
-            .geometry
-            .structural
-            .get(&child)
-            .map_or_else(|| view.structural_route(child), Option::as_ref)?;
-        let first = route.flattened.segments.first()?;
-        self.geometry.viewport.screen_point_for_canvas(first.from)
-    }
-
     pub(crate) fn live_node_overrides(
         &self,
         document: crate::DocumentKey,
@@ -1061,6 +1072,37 @@ impl HitPlan {
                 Some(&geometry.structural),
             )
         {
+            // A direct press on the parent end of an unselected branch can
+            // start a reconnect too. Keep the same clipping and span rules.
+            if let crate::ViewEdgeId::Structural(child) = edge
+                && geometry.options.show_reconnect_knobs
+                && geometry.lod != NodeLod::Overview
+                && source
+                    .node(child)
+                    .is_some_and(|n| source.policy().node_draggable(&n))
+                && let Some(route) = geometry
+                    .structural
+                    .get(&child)
+                    .map_or_else(|| view.structural_route(child), Option::as_ref)
+                && let Some(segment) = route.flattened.segments.first()
+                && let Some(start) = HandleClip::new(
+                    geometry.options.viewport_size,
+                    &self.occluders,
+                    geometry.minimap,
+                )
+                .branch_handle(
+                    geometry.viewport,
+                    segment.from,
+                    route.endpoints.target.point,
+                    geometry.handle_radius,
+                )
+                && start.distance_to(point) <= geometry.handle_radius
+            {
+                return self.detail(
+                    CanvasPart::BranchReconnectKnob(child),
+                    Some(circle_bounds(start, geometry.handle_radius)),
+                );
+            }
             return self.detail(CanvasPart::Edge(edge), None);
         }
         if !self.geometry.brackets.is_empty()
@@ -1095,6 +1137,15 @@ impl HitPlan {
             .unwrap_or_else(|| self.detail(CanvasPart::Canvas, None))
     }
 
+    pub(crate) fn connect_handles_mut(&mut self) -> &mut [NodeConnectHandleItem] {
+        &mut Arc::get_mut(&mut self.geometry)
+            .expect("exclusive frame geometry")
+            .chrome
+            .connects
+    }
+    pub(crate) fn resize_band_rects(&self) -> impl Iterator<Item = ViewRect> + '_ {
+        self.geometry.resize_bands.iter().map(|(_, r)| *r)
+    }
     pub(crate) fn overlay_at(&self, point: ViewPoint) -> Option<(OverlayId, ViewRect)> {
         self.overlays
             .iter()
@@ -1166,28 +1217,15 @@ impl HitPlan {
             )
         };
         let radius = geometry.handle_radius;
-        if let Some(handle) = closest(group_resize, point, |handle| (handle.screen_pos, radius)) {
+        if let Some(handle) = closest(&geometry.connects, point, |handle| {
+            (handle.screen_pos, handle.hit_radius_px)
+        }) {
             return Some(self.detail(
-                CanvasPart::GroupResizeHandle(handle.handle),
-                Some(circle_bounds(handle.screen_pos, radius)),
-            ));
-        }
-        if let Some(handle) = closest(resize, point, |handle| (handle.screen_pos, radius)) {
-            return Some(self.detail(
-                CanvasPart::NodeResizeHandle {
+                CanvasPart::NodeConnectHandle {
                     node: handle.node,
-                    handle: handle.handle,
+                    side: handle.side,
                 },
-                Some(circle_bounds(handle.screen_pos, radius)),
-            ));
-        }
-        if let Some(handle) = closest(bends, point, |handle| (handle.screen_pos, radius)) {
-            return Some(self.detail(
-                CanvasPart::EdgeBendHandle {
-                    edge: handle.edge,
-                    waypoint: 0,
-                },
-                Some(circle_bounds(handle.screen_pos, radius)),
+                Some(circle_bounds(handle.screen_pos, handle.hit_radius_px)),
             ));
         }
         if let Some(knob) = closest(reconnect, point, |knob| (knob.screen_pos, radius)) {
@@ -1202,17 +1240,30 @@ impl HitPlan {
         if let Some(&(child, _)) =
             closest(&geometry.branch_handles, point, |(_, pos)| (*pos, radius))
         {
-            return Some(self.detail(CanvasPart::Edge(crate::ViewEdgeId::Structural(child)), None));
+            return Some(self.detail(CanvasPart::BranchReconnectKnob(child), None));
         }
-        if let Some(handle) = closest(&geometry.connects, point, |handle| {
-            (handle.screen_pos, handle.hit_radius_px)
-        }) {
+        if let Some(handle) = closest(bends, point, |handle| (handle.screen_pos, radius)) {
             return Some(self.detail(
-                CanvasPart::NodeConnectHandle {
-                    node: handle.node,
-                    side: handle.side,
+                CanvasPart::EdgeBendHandle {
+                    edge: handle.edge,
+                    waypoint: 0,
                 },
-                Some(circle_bounds(handle.screen_pos, handle.hit_radius_px)),
+                Some(circle_bounds(handle.screen_pos, radius)),
+            ));
+        }
+        if let Some(handle) = closest(group_resize, point, |handle| (handle.screen_pos, radius)) {
+            return Some(self.detail(
+                CanvasPart::GroupResizeHandle(handle.handle),
+                Some(circle_bounds(handle.screen_pos, radius)),
+            ));
+        }
+        if let Some(handle) = closest(resize, point, |handle| (handle.screen_pos, radius)) {
+            return Some(self.detail(
+                CanvasPart::NodeResizeHandle {
+                    node: handle.node,
+                    handle: handle.handle,
+                },
+                Some(circle_bounds(handle.screen_pos, radius)),
             ));
         }
         if let Some((node, side, rect)) = geometry.drop_badge
@@ -1235,6 +1286,16 @@ impl HitPlan {
         ) {
             let node = source.port(port)?.node;
             return Some(self.detail(CanvasPart::Port { node, port }, None));
+        }
+        let bands = deferred
+            .as_ref()
+            .map_or(&geometry.resize_bands, |p| &p.resize_bands);
+        if let Some(&(part, bounds)) = bands
+            .iter()
+            .rev()
+            .find(|(_, band)| band.contains_point(point))
+        {
+            return Some(self.detail(part, Some(bounds)));
         }
         if let Some((&(node, slot), &(rect, _))) = self
             .hits
@@ -1288,9 +1349,10 @@ impl HitPlan {
             viewport: geometry.viewport,
             viewport_size: options.viewport_size,
             lod: geometry.lod,
+            overview_mode: geometry.lod == NodeLod::Overview,
             ..RenderLayoutPlan::default()
         };
-        let radius = geometry.handle_radius.max(1.0);
+        let radius = geometry.handle_radius.max(5.0);
         let query = circle_bounds(point, radius);
         super::chrome::fill_group_resize_chrome(
             view,
@@ -1300,7 +1362,7 @@ impl HitPlan {
             options,
             &mut plan,
         );
-        if plan.group_resize_handles.is_empty()
+        if plan.group_resize_bounds.is_none()
             && options.show_resize_handles
             && !chrome.policy.is_read_only()
             && !view.selection().nodes.is_empty()
@@ -1331,7 +1393,15 @@ impl HitPlan {
                         .node(node)
                         .is_some_and(|facts| chrome.policy.node_resizable(&facts))
                 {
-                    push_resize_handles(&mut plan.resize_handles, node, rect);
+                    push_resize_handles(
+                        &mut plan.resize_handles,
+                        &mut plan.resize_bands,
+                        node,
+                        rect,
+                        source.node(node).is_some_and(|n| n.is_container),
+                        false,
+                        options,
+                    );
                 }
             }
         }
@@ -1364,6 +1434,8 @@ impl HitPlan {
                 &[],
             );
         }
+        HandleClip::new(options.viewport_size, &self.occluders, geometry.minimap)
+            .cull(&mut plan, geometry.handle_radius);
         plan
     }
 
@@ -1377,6 +1449,15 @@ impl HitPlan {
         hit: HitTarget,
     ) -> Option<NodeId> {
         if !self.matches_source(source) {
+            return None;
+        }
+        if !viewport_rect(self.geometry.options.viewport_size).contains_point(point)
+            || self
+                .occluders
+                .iter()
+                .chain(&self.geometry.minimap)
+                .any(|r| r.contains_point(point))
+        {
             return None;
         }
         let bridged_card = || {
@@ -1394,7 +1475,7 @@ impl HitPlan {
                     self.geometry
                         .connect_bridges
                         .iter()
-                        .find_map(|&(node, rect)| rect.contains_point(point).then_some(node))
+                        .find_map(|bridge| bridge.owner(point))
                 })
         };
         match hit {
@@ -1588,28 +1669,135 @@ fn pick_nearest_side_in_proximity(
     if !proximity.contains_point(pointer) {
         return None;
     }
-    candidates.min_by(|(_, a), (_, b)| a.distance_to(pointer).total_cmp(&b.distance_to(pointer)))
+    let score = |(side, center): &(HandlePosition, ViewPoint)| {
+        let distance = center.distance_to(pointer);
+        let primary = if card.contains_point(pointer) {
+            match side {
+                HandlePosition::Left => pointer.x - card.left(),
+                HandlePosition::Right => card.right() - pointer.x,
+                HandlePosition::Top => pointer.y - card.top(),
+                HandlePosition::Bottom => card.bottom() - pointer.y,
+            }
+        } else {
+            distance
+        };
+        (primary, distance)
+    };
+    candidates.min_by(|a, b| {
+        let a = score(a);
+        let b = score(b);
+        a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct HandleClip<'a> {
+    view: ViewRect,
+    pub(super) occluders: &'a [ViewRect],
+    pub(super) minimap: Option<ViewRect>,
+}
+impl<'a> HandleClip<'a> {
+    pub(crate) fn new(
+        size: ViewSize,
+        occluders: &'a [ViewRect],
+        minimap: Option<ViewRect>,
+    ) -> Self {
+        Self {
+            view: viewport_rect(size),
+            occluders,
+            minimap,
+        }
+    }
+    fn branch_handle(
+        self,
+        viewport: ViewportTransform,
+        first: crate::CanvasPoint,
+        last: crate::CanvasPoint,
+        radius: f32,
+    ) -> Option<ViewPoint> {
+        let start = viewport.screen_point_for_canvas(first)?;
+        let end = viewport.screen_point_for_canvas(last)?;
+        (start.distance_to(end) >= 28.0 && self.visible(start, radius)).then_some(start)
+    }
+
+    fn visible(self, center: ViewPoint, radius: f32) -> bool {
+        let bounds = circle_bounds(center, radius);
+        self.view.contains_point(center)
+            && !self
+                .occluders
+                .iter()
+                .chain(&self.minimap)
+                .any(|r| r.contains_point(center) || r.intersects(bounds))
+    }
+    fn cull(self, layout: &mut RenderLayoutPlan, radius: f32) {
+        layout
+            .resize_handles
+            .retain(|h| self.visible(h.screen_pos, radius));
+        layout
+            .group_resize_handles
+            .retain(|h| self.visible(h.screen_pos, radius));
+        layout
+            .bend_handles
+            .retain(|h| self.visible(h.screen_pos, radius));
+        layout
+            .reconnect_knobs
+            .retain(|h| self.visible(h.screen_pos, radius));
+    }
 }
 
 pub(crate) fn nearest_connect_handle_side<S: GraphSource + ?Sized>(
     view: &CanvasView,
     source: &S,
-    policy: &GraphPolicy,
     profile: &CanvasProfile,
+    plan: &HitPlan,
     node: NodeId,
     pointer: ViewPoint,
 ) -> Option<HandlePosition> {
+    let g = &plan.geometry;
     let connection = &profile.connection;
-    if !connection.show_node_connect_handles || policy.is_read_only() || !pointer.is_finite() {
+    if !connection.show_node_connect_handles
+        || source.policy().is_read_only()
+        || g.lod == NodeLod::Overview
+        || !plan.shows_ports(view, node)
+    {
         return None;
     }
     let facts = source.node(node).filter(|facts| facts.z_index >= 0)?;
-    let card = project_rect(view.viewport, view.node_rect(source, node)?)?;
+    // The live overrides contain the effective rects for the published presentation.
+    let rect =
+        g.node_overrides.get(&node).copied().unwrap_or_else(|| {
+            view.effective_node_rect(node, &InteractionPresentation::default())
+        })?;
+    let card = project_rect(view.viewport, rect)?;
     let mask = effective_connect_handle_sides(view, source, &facts, profile);
-    let (_, hit_radius, offset) = connect_handle_metrics(connection);
-    let candidates = card_connect_handle_positions(card, mask, offset);
+    let (_, hit_radius, offset, retreat) = connect_handle_metrics(connection, card)?;
+    if !retreat
+        && connection.node_connect_handle_visibility
+            != crate::NodeConnectHandleVisibility::NearestSideOnHover
+    {
+        return None;
+    }
+    let clip = HandleClip::new(g.options.viewport_size, &plan.occluders, g.minimap);
+    let candidates = card_connect_handle_positions(card, mask, offset)
+        .filter(|(_, p)| clip.visible(*p, hit_radius));
     pick_nearest_side_in_proximity(card, candidates, pointer, offset, hit_radius)
         .map(|(side, _)| side)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct ConnectHandles {
+    card: ViewRect,
+    candidates: [Option<NodeConnectHandleItem>; 4],
+    nearest: Option<HandlePosition>,
+}
+
+impl ConnectHandles {
+    pub(crate) fn visible(&self) -> impl Iterator<Item = &NodeConnectHandleItem> {
+        self.candidates
+            .iter()
+            .flatten()
+            .filter(|h| self.nearest.is_none_or(|side| side == h.side))
+    }
 }
 
 pub(crate) fn connect_handles<S: GraphSource + ?Sized>(
@@ -1619,24 +1807,33 @@ pub(crate) fn connect_handles<S: GraphSource + ?Sized>(
     profile: &CanvasProfile,
     layout: &RenderLayoutPlan,
     presentation: &InteractionPresentation,
-) -> [Option<NodeConnectHandleItem>; 4] {
+    clip: HandleClip<'_>,
+) -> ConnectHandles {
     let connection = &profile.connection;
     if !connection.show_node_connect_handles
         || policy.is_read_only()
         || layout.lod == NodeLod::Overview
         || presentation.has_active_gesture()
     {
-        return [None; 4];
+        return ConnectHandles::default();
     }
     let selected = &view.selection().nodes;
     let single_selected = selected.first().copied().filter(|_| selected.len() == 1);
     let view_rect = viewport_rect(layout.viewport_size);
     let foreground_rect = |node| {
         let facts = source.node(node).filter(|facts| facts.z_index >= 0)?;
-        let rect = project_rect(
-            layout.viewport,
-            view.effective_node_rect(node, presentation)?,
-        )?;
+        let effective = view.effective_node_rect(node, presentation)?;
+        if profile.scene.layout_options(layout.viewport_size).item_lod(
+            view,
+            node,
+            layout.lod,
+            selected.contains(&node),
+            Some(effective.size),
+        ) == NodeLod::Overview
+        {
+            return None;
+        }
+        let rect = project_rect(layout.viewport, effective)?;
         rect.intersects(view_rect).then_some((node, facts, rect))
     };
     let target = match connection.node_connect_handle_visibility {
@@ -1650,32 +1847,45 @@ pub(crate) fn connect_handles<S: GraphSource + ?Sized>(
             .or_else(|| single_selected.and_then(foreground_rect)),
     };
     let Some((node, facts, card)) = target else {
-        return [None; 4];
+        return ConnectHandles::default();
     };
     let mask = effective_connect_handle_sides(view, source, &facts, profile);
-    let (radius, hit_radius, offset) = connect_handle_metrics(connection);
-    let candidates = card_connect_handle_positions(card, mask, offset);
-    let mut resolved = [None; 4];
-    let make = |(side, screen_pos)| {
-        Some(NodeConnectHandleItem {
+    let Some((radius, hit_radius, offset, retreat)) = connect_handle_metrics(connection, card)
+    else {
+        return ConnectHandles::default();
+    };
+    let candidates = card_connect_handle_positions(card, mask, offset)
+        .filter(|(_, p)| clip.visible(*p, hit_radius));
+    let mut resolved = ConnectHandles {
+        card,
+        ..Default::default()
+    };
+    for (slot, (side, screen_pos)) in resolved.candidates.iter_mut().zip(candidates) {
+        *slot = Some(NodeConnectHandleItem {
             node,
             side,
             screen_pos,
             radius_px: radius,
             hit_radius_px: hit_radius,
-        })
-    };
-    if connection.node_connect_handle_visibility
-        == crate::NodeConnectHandleVisibility::NearestSideOnHover
+            hover_progress: 0.,
+        });
+    }
+    if retreat
+        || connection.node_connect_handle_visibility
+            == crate::NodeConnectHandleVisibility::NearestSideOnHover
     {
-        resolved[0] = presentation
+        let positions = resolved
+            .candidates
+            .iter()
+            .flatten()
+            .map(|h| (h.side, h.screen_pos));
+        let Some((side, _)) = presentation
             .pointer_view_pos
-            .and_then(|p| pick_nearest_side_in_proximity(card, candidates, p, offset, hit_radius))
-            .and_then(make);
-    } else {
-        for (slot, item) in resolved.iter_mut().zip(candidates) {
-            *slot = make(item)
-        }
+            .and_then(|p| pick_nearest_side_in_proximity(card, positions, p, offset, hit_radius))
+        else {
+            return ConnectHandles::default();
+        };
+        resolved.nearest = Some(side);
     }
     resolved
 }
@@ -1688,16 +1898,33 @@ fn positive_px(value: f32) -> f32 {
     }
 }
 
-fn connect_handle_metrics(connection: &crate::ConnectionPolicy) -> (f32, f32, f32) {
+fn connect_handle_metrics(
+    connection: &crate::ConnectionPolicy,
+    card: ViewRect,
+) -> Option<(f32, f32, f32, bool)> {
+    let extent = card.size.width.min(card.size.height);
+    let min = positive_px(connection.min_connect_handle_extent_px);
+    if extent < min {
+        return None;
+    }
+    let threshold = positive_px(connection.small_card_retreat_extent_px);
     let radius = positive_px(connection.node_connect_handle_radius_px);
     let hit_radius = positive_px(connection.node_connect_handle_hit_radius_px).max(radius);
     let offset = positive_px(connection.node_connect_handle_offset_px).max(hit_radius + 1.0);
-    (radius, hit_radius, offset)
+    let t = if threshold > min {
+        ((extent - min) / (threshold - min)).clamp(0., 1.)
+    } else {
+        1.
+    };
+    let offset = hit_radius + 1. + (offset - hit_radius - 1.) * t * t * (3. - 2. * t);
+    Some((radius, hit_radius, offset, extent < threshold))
 }
 
 pub(super) fn active_connect_handle(
+    view: &CanvasView,
     profile: &CanvasProfile,
-    viewport: ViewportTransform,
+    layout: &RenderLayoutPlan,
+    clip: HandleClip<'_>,
     presentation: &InteractionPresentation,
 ) -> Option<NodeConnectHandleItem> {
     let connection = &profile.connection;
@@ -1708,23 +1935,39 @@ pub(super) fn active_connect_handle(
     {
         return None;
     }
+    let viewport = layout.viewport;
+    let rect = view.effective_node_rect(wire.from.node, presentation)?;
+    if layout.lod == NodeLod::Overview
+        || profile.scene.layout_options(layout.viewport_size).item_lod(
+            view,
+            wire.from.node,
+            layout.lod,
+            view.selection().nodes.contains(&wire.from.node),
+            Some(rect.size),
+        ) == NodeLod::Overview
+    {
+        return None;
+    }
     let anchor = wire.from_position?;
     let side = anchor.position;
     let mut screen_pos = viewport.screen_point_for_canvas(anchor.point)?;
-    let (radius_px, hit_radius_px, offset) = connect_handle_metrics(connection);
+    let (radius_px, hit_radius_px, offset, _) =
+        connect_handle_metrics(connection, project_rect(viewport, rect)?)?;
     match side {
         HandlePosition::Left => screen_pos.x -= offset,
         HandlePosition::Right => screen_pos.x += offset,
         HandlePosition::Top => screen_pos.y -= offset,
         HandlePosition::Bottom => screen_pos.y += offset,
     }
-    screen_pos.is_finite().then_some(NodeConnectHandleItem {
-        node: wire.from.node,
-        side,
-        screen_pos,
-        radius_px,
-        hit_radius_px,
-    })
+    clip.visible(screen_pos, hit_radius_px)
+        .then_some(NodeConnectHandleItem {
+            hover_progress: 1.,
+            node: wire.from.node,
+            side,
+            screen_pos,
+            radius_px,
+            hit_radius_px,
+        })
 }
 
 /// Clips painted bounds and expands the original visual box to `min_hit_size` before clipping to `clip`.
@@ -1779,6 +2022,49 @@ fn circle_bounds(point: ViewPoint, radius: f32) -> ViewRect {
         ViewPoint::new(point.x - radius, point.y - radius),
         ViewSize::new(radius * 2.0, radius * 2.0),
     )
+}
+
+/// The corridor tapers from the whole card side to the handle hit disk.
+#[derive(Debug, PartialEq)]
+struct ConnectBridge {
+    card: ViewRect,
+    handle: NodeConnectHandleItem,
+}
+impl ConnectBridge {
+    fn owner(&self, point: ViewPoint) -> Option<NodeId> {
+        let card = self.card;
+        let h = self.handle;
+        let p = h.screen_pos;
+        let (along, normal, offset, span) = match h.side {
+            HandlePosition::Top => (
+                point.x - p.x,
+                card.top() - point.y,
+                card.top() - p.y,
+                card.size.width,
+            ),
+            HandlePosition::Bottom => (
+                point.x - p.x,
+                point.y - card.bottom(),
+                p.y - card.bottom(),
+                card.size.width,
+            ),
+            HandlePosition::Left => (
+                point.y - p.y,
+                card.left() - point.x,
+                card.left() - p.x,
+                card.size.height,
+            ),
+            HandlePosition::Right => (
+                point.y - p.y,
+                point.x - card.right(),
+                p.x - card.right(),
+                card.size.height,
+            ),
+        };
+        let t = ((normal - 3.) / (offset + h.hit_radius_px)).clamp(0., 1.);
+        let half_width = (span * 0.5) * (1. - t) + h.hit_radius_px * t + 3.;
+        (normal >= -3. && normal <= offset && along.abs() <= half_width).then_some(h.node)
+    }
 }
 
 fn bridge_between(card: ViewRect, chrome: ViewRect) -> ViewRect {

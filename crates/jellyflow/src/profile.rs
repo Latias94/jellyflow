@@ -142,6 +142,8 @@ impl CameraSettings {
 pub enum ConnectTriggerMode {
     DragOnly,
     ClickOrDrag,
+    /// Emit a quick-create request for a node handle click, or drag a wire.
+    ClickEmitOrDrag,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +225,8 @@ pub struct ConnectionPolicy {
     pub node_connect_handle_offset_px: f32,
     pub node_connect_handle_radius_px: f32,
     pub node_connect_handle_hit_radius_px: f32,
+    pub small_card_retreat_extent_px: f32,
+    pub min_connect_handle_extent_px: f32,
 }
 
 impl ConnectionPolicy {
@@ -328,6 +332,8 @@ impl Default for ConnectionPolicy {
             node_connect_handle_offset_px: 16.0,
             node_connect_handle_radius_px: 4.0,
             node_connect_handle_hit_radius_px: 8.0,
+            small_card_retreat_extent_px: 72.0,
+            min_connect_handle_extent_px: 24.0,
         }
     }
 }
@@ -378,6 +384,16 @@ impl CollapsedContainerSizing {
     }
 }
 
+/// Visible resize chrome and the edge targets available between corners.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ResizeHandleStyle {
+    EightHandles,
+    #[default]
+    CornersWithEdgeHit,
+    EdgeHitOnly,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(default)]
@@ -407,12 +423,20 @@ pub struct SceneSettings {
     pub include_unmeasured_offscreen: bool,
     pub include_unlabeled_edge_labels: bool,
     pub show_resize_handles: bool,
+    #[serde(default)]
+    pub resize_handle_style: ResizeHandleStyle,
+    #[serde(default = "default_resize_extent")]
+    pub min_resize_handle_extent_px: f32,
     pub show_bend_handles: bool,
     pub draggable_edge_labels: bool,
     pub show_reconnect_knobs: bool,
     pub side_anchor_fan_out: SideAnchorFanOutPolicy,
     pub edge_crossings: EdgeCrossingPolicy,
     pub offscreen_indicators: OffscreenIndicatorPolicy,
+}
+
+const fn default_resize_extent() -> f32 {
+    28.0
 }
 
 impl Default for SceneSettings {
@@ -441,6 +465,8 @@ impl Default for SceneSettings {
             include_unmeasured_offscreen: false,
             include_unlabeled_edge_labels: false,
             show_resize_handles: true,
+            resize_handle_style: ResizeHandleStyle::default(),
+            min_resize_handle_extent_px: default_resize_extent(),
             show_bend_handles: true,
             draggable_edge_labels: true,
             show_reconnect_knobs: true,
@@ -484,6 +510,8 @@ impl SceneSettings {
             include_unmeasured_offscreen: self.include_unmeasured_offscreen,
             include_unlabeled_edge_labels: self.include_unlabeled_edge_labels,
             show_resize_handles: self.show_resize_handles,
+            resize_handle_style: self.resize_handle_style,
+            min_resize_handle_extent_px: self.min_resize_handle_extent_px,
             show_bend_handles: self.show_bend_handles,
             show_reconnect_knobs: self.show_reconnect_knobs,
             edge_crossings: self.edge_crossings,

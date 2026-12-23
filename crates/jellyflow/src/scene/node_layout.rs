@@ -310,13 +310,21 @@ impl CanvasView {
                     );
                 }
             }
-            if plan.group_resize_handles.is_empty()
+            if plan.group_resize_bounds.is_none()
                 && item.lod == NodeLod::Full
                 && item.selected
                 && item.resizable
                 && shows_resize_handles(item.screen_rect(), options)
             {
-                push_resize_handles(&mut plan.resize_handles, item.id, item.screen_rect());
+                push_resize_handles(
+                    &mut plan.resize_handles,
+                    &mut plan.resize_bands,
+                    item.id,
+                    item.screen_rect(),
+                    item.is_container,
+                    false,
+                    options,
+                );
             }
         }
     }

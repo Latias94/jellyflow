@@ -414,6 +414,7 @@ fn connect_handle_role_policy_avoids_branch_axes_and_keeps_free_cards_symmetric(
     let store = GraphStore::new(graph);
 
     let mut profile = CanvasProfile::mindmap();
+    profile.connection.small_card_retreat_extent_px = 0.;
     profile.connection.node_connect_handle_visibility =
         NodeConnectHandleVisibility::HoveredOrSelected;
     let mut engine = CanvasEngine::new(profile);
@@ -479,6 +480,7 @@ fn connect_handle_visibility_modes_support_selected_only_and_nearest_side_proxim
 
     // SelectedOnly ignores hover on unselected card_b.
     let mut profile = CanvasProfile::spatial_hypertext();
+    profile.connection.small_card_retreat_extent_px = 0.;
     profile.connection.node_connect_handle_visibility = NodeConnectHandleVisibility::SelectedOnly;
     let mut engine = CanvasEngine::new(profile);
     frame(&mut engine, &store);
@@ -551,6 +553,7 @@ fn mixed_branch_axes_reserve_the_incoming_axis_and_the_child_growth_side() {
     ] {
         let mut profile = CanvasProfile::mindmap();
         profile.scene.structural_connectors = connectors;
+        profile.connection.small_card_retreat_extent_px = 0.;
         profile.connection.node_connect_handle_visibility =
             NodeConnectHandleVisibility::SelectedOnly;
         let mut engine = CanvasEngine::new(profile);

@@ -649,6 +649,13 @@ impl NodeDrag {
     ) {
         let mut raw = canvas_pos - self.start_canvas;
         self.raw_delta = raw;
+        // Recover the press slop continuously over the next threshold of travel.
+        let distance = raw.x.hypot(raw.y) * view.viewport.zoom;
+        let threshold = profile.gestures.node_drag_threshold_px;
+        if threshold > 0. && distance > 0. && distance < 2. * threshold {
+            let remaining = (2. - distance / threshold).min(1.);
+            raw = raw.scale((1. - threshold * remaining * remaining / distance).max(0.));
+        }
         let locked_axis = sample.modifiers.shift.then(|| {
             if raw.x.abs() >= raw.y.abs() {
                 raw.y = 0.0;
@@ -829,8 +836,13 @@ impl NodeDrag {
                 );
             }
         }
-        self.fitted_containers =
-            expanded_containers(source, view, proposed, &self.container_overrides);
+        self.fitted_containers = expanded_containers(
+            source,
+            view,
+            proposed,
+            &self.container_overrides,
+            settings.container_drag_header_height,
+        );
     }
 }
 
@@ -864,6 +876,7 @@ impl ResizeState {
                 self.handle,
                 CanvasPoint::new(x, y),
                 settings,
+                sample.modifiers.alt,
             );
             let extent = source
                 .node(self.node)
@@ -888,6 +901,8 @@ impl ResizeState {
                 self.handle,
                 x,
                 y,
+                sample.modifiers.alt,
+                &self.guides,
             )
         };
         if !rect.is_positive_finite() || !pos.is_finite() {
@@ -909,6 +924,7 @@ impl ResizeState {
                 view,
                 BTreeMap::from([(self.node, rect)]),
                 &crate::FxHashMap::default(),
+                settings.container_drag_header_height,
             )
         };
     }

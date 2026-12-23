@@ -3,7 +3,6 @@ use super::CanvasEngine;
 use crate::{
     CanvasView, ExitGhostPolicy, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem, FramePlan,
     GraphSource, NodeEmphasis, NodeId, NodeLayoutItem, OpticalMotionPolicy, ViewEdgeId,
-    exp_decay_factor,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
@@ -12,6 +11,7 @@ use std::collections::VecDeque;
 enum Channel {
     Hover(NodeId),
     Handles(NodeId),
+    Hot(NodeId, crate::HandlePosition),
     Lift(NodeId),
     Dim(NodeId),
     EdgeHover(ViewEdgeId),
@@ -22,7 +22,9 @@ enum Channel {
 impl Channel {
     fn tau(self, policy: OpticalMotionPolicy) -> f32 {
         match self {
-            Self::Hover(_) | Self::Handles(_) | Self::EdgeHover(_) => policy.hover_tau_secs,
+            Self::Hot(..) | Self::Hover(_) | Self::Handles(_) | Self::EdgeHover(_) => {
+                policy.hover_tau_secs
+            }
             Self::Dim(_) | Self::EdgeDim(_) => policy.emphasis_tau_secs,
             Self::Lift(_) => policy.drag_lift_tau_secs,
             Self::Drop => policy.drop_preview_tau_secs,
@@ -43,6 +45,7 @@ pub(super) struct OpticalTracker {
     hover: Option<NodeId>,
     edge: Option<ViewEdgeId>,
     handles: Option<NodeId>,
+    hot: Option<(NodeId, crate::HandlePosition)>,
     // The handle owner is resolved only once the next frame has been laid out.
     settle_handles: bool,
     settle_emphasis: bool,
@@ -82,6 +85,10 @@ impl OpticalTracker {
     }
 
     fn change(&mut self, key: Channel, target: bool) {
+        if !target && matches!(key, Channel::Handles(_) | Channel::Drop) {
+            self.channels.remove(&key);
+            return;
+        }
         let tau = key.tau(self.policy);
         let value = self
             .channels
@@ -119,17 +126,20 @@ impl OpticalTracker {
         }
         self.channels.retain(|key, fade| {
             let target = f32::from(fade.target);
-            fade.value += (target - fade.value) * exp_decay_factor(dt, key.tau(self.policy));
-            (target - fade.value).abs() > 0.001
+            fade.value += (target - fade.value)
+                * OpticalMotionPolicy::transition_factor(dt, key.tau(self.policy), fade.target);
+            (target - fade.value).abs() > 0.004
         });
         true
     }
 
     pub(super) fn prune<S: GraphSource + ?Sized>(&mut self, view: &CanvasView, source: &S) {
         self.channels.retain(|key, _| match *key {
-            Channel::Hover(id) | Channel::Handles(id) | Channel::Lift(id) | Channel::Dim(id) => {
-                view.is_node_effectively_visible(id)
-            }
+            Channel::Hot(id, _)
+            | Channel::Hover(id)
+            | Channel::Handles(id)
+            | Channel::Lift(id)
+            | Channel::Dim(id) => view.is_node_effectively_visible(id),
             Channel::EdgeHover(id) | Channel::EdgeDim(id) => edge_visible(view, source, id),
             Channel::Drop => true,
         });
@@ -138,6 +148,12 @@ impl OpticalTracker {
             .filter(|&id| view.is_node_effectively_visible(id));
     }
 
+    fn set_hot(&mut self, hot: Option<(NodeId, crate::HandlePosition)>) {
+        if !self.settle_handles {
+            self.switch(self.hot, hot, |(n, s)| Channel::Hot(n, s));
+        }
+        self.hot = hot;
+    }
     pub(super) fn set_handles(&mut self, handles: Option<NodeId>) {
         if !self.settle_handles {
             self.switch(self.handles, handles, Channel::Handles);
@@ -263,7 +279,8 @@ impl ExitingScene {
             Ghost::Node(node) => {
                 node.opacity = (node.opacity - step).max(0.0);
                 if scale.is_finite() {
-                    node.scale = 1.0 - (1.0 - scale.clamp(0.0, 1.0)) * (1.0 - node.opacity);
+                    node.scale =
+                        1.0 - (1.0 - scale.clamp(0.0, 1.0)) * (1.0 - node.opacity * node.opacity);
                 }
                 node.opacity > 0.0
             }
@@ -282,6 +299,7 @@ impl ExitingScene {
                     if let Some(rect) = crate::scene::project_rect(frame.viewport, node.canvas_rect)
                     {
                         frame.exiting_nodes.push(ExitingNodeItem {
+                            opacity: node.opacity * node.opacity,
                             screen_top_left: rect.origin,
                             screen_size: rect.size,
                             ..*node
@@ -289,6 +307,7 @@ impl ExitingScene {
                     }
                 }
                 Ghost::Edge(edge) => frame.exiting_edges.push(ExitingEdgeItem {
+                    opacity: edge.opacity * edge.opacity,
                     path: edge.path.clone(),
                     ..*edge
                 }),
@@ -366,6 +385,10 @@ impl CanvasEngine {
         {
             tracker.set_handles(None);
         }
+        tracker.set_hot(match self.controller.hovered_part() {
+            Some(crate::CanvasPart::NodeConnectHandle { node, side }) => Some((node, side)),
+            _ => None,
+        });
         tracker.hover = node;
         tracker.edge = edge;
         let dropping = self.controller.active_drop().is_some();
@@ -404,6 +427,28 @@ impl CanvasEngine {
             .or(frame.active_connect_handle.as_ref())
             .map(|h| h.node);
         tracker.set_handles(handles);
+        let hot = match frame.presentation.hovered_target {
+            crate::HitTarget::Connect(node, side) => Some((node, side)),
+            _ => None,
+        }
+        .filter(|&(node, side)| {
+            frame
+                .connect_handles()
+                .iter()
+                .any(|h| (h.node, h.side) == (node, side))
+        });
+        tracker.set_hot(hot);
+        tracker.channels.retain(|channel, _| match *channel {
+            Channel::Hot(n, s) => frame
+                .connect_handles()
+                .iter()
+                .any(|h| (h.node, h.side) == (n, s)),
+            _ => true,
+        });
+        for h in frame.hit_plan.connect_handles_mut() {
+            h.hover_progress =
+                tracker.value(Channel::Hot(h.node, h.side), hot == Some((h.node, h.side)));
+        }
         tracker.settle_handles = false;
         frame.drop_preview_opacity =
             tracker.value(Channel::Drop, frame.presentation.drop_preview.is_some());
@@ -686,6 +731,29 @@ impl CanvasEngine {
             }
         }
     }
+}
+
+#[test]
+fn optical_enter_is_faster_and_absent_chrome_does_not_fade() {
+    let mut tracker = OpticalTracker::default();
+    tracker.configure(OpticalMotionPolicy::default());
+    let id = NodeId::from_u64(1);
+    for key in [Channel::Handles(id), Channel::Drop] {
+        tracker.change(key, true);
+        tracker.advance(0.01);
+        tracker.change(key, false);
+        assert!(!tracker.active());
+    }
+    let key = Channel::Hot(id, crate::HandlePosition::Right);
+    tracker.change(key, true);
+    tracker.advance(0.02);
+    let enter = tracker.value(key, true);
+    tracker.advance(1.);
+    tracker.change(key, false);
+    tracker.advance(0.02);
+    assert!(enter > 1. - tracker.value(key, false));
+    tracker.advance(1.);
+    assert!(!tracker.active());
 }
 
 #[test]

@@ -60,3 +60,6 @@ mod v017_camera;
 
 #[path = "core_contracts/v017_blackbox_host.rs"]
 mod v017_blackbox_host;
+
+#[path = "core_contracts/handle_craft.rs"]
+mod handle_craft;

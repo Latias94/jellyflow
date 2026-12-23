@@ -339,6 +339,7 @@ fn handle_wire_creation_preserves_pinned_and_floating_policy_without_allocations
         let id = g.add_node(node_at(180., 100.).with_fixed_size(CanvasSize::new(100., 60.)));
         let mut s = GraphStore::new(g);
         let mut profile = CanvasProfile::default();
+        profile.connection.small_card_retreat_extent_px = 0.;
         profile.connection.node_connect_anchor_mode = mode;
         profile.connection.empty_wire_drop = EmptyWireDropPolicy::EmitWireDrop;
         let mut e = CanvasEngine::new(profile);

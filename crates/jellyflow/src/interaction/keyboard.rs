@@ -216,7 +216,13 @@ impl CanvasController {
                     return self.idle_output();
                 };
                 let proposed = translated_rects(source, view, &origins, delta);
-                let fitted = expanded_containers(source, view, proposed, &containers);
+                let fitted = expanded_containers(
+                    source,
+                    view,
+                    proposed,
+                    &containers,
+                    self.profile.gestures.container_drag_header_height,
+                );
                 let moves: Vec<_> = origins
                     .iter()
                     .filter_map(|&(id, pos)| {

@@ -100,11 +100,12 @@ pub use motion::{
     exp_decay_factor,
 };
 pub use paint::{
-    CanvasChromeStyle, DropPreviewOptions, DropPreviewPrimitive, DropPreviewScene,
-    EdgeLabelFeedback, EdgeLabelPass, EdgeLabelPassScratch, GradientBand, GradientBandBuilder,
-    InteractionOverlayScene, OverlayLayer, OverlayPrimitive, RibbonMeshBuilder, RibbonMeshOptions,
-    RibbonVertex, VignetteTrapezoid, build_drop_preview_primitives,
-    build_interaction_overlay_primitives, build_vignette_trapezoids, walk_even_odd_scanlines,
+    CanvasChromeStyle, ConnectHandleGlyph, ConnectHandleVisualStyle, DropPreviewOptions,
+    DropPreviewPrimitive, DropPreviewScene, EdgeLabelFeedback, EdgeLabelPass, EdgeLabelPassScratch,
+    GradientBand, GradientBandBuilder, InteractionOverlayScene, OverlayLayer, OverlayPrimitive,
+    RibbonMeshBuilder, RibbonMeshOptions, RibbonVertex, VignetteTrapezoid,
+    build_drop_preview_primitives, build_interaction_overlay_primitives, build_vignette_trapezoids,
+    walk_even_odd_scanlines,
 };
 pub use policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionRejection,
@@ -115,8 +116,8 @@ pub use profile::{
     CrossingBudgetPolicy, EdgeCrossingPolicy, EdgeLodPolicy, EmptyWireDropPolicy,
     FrameBudgetPolicy, GestureSettings, InteractionSettings, LayoutCoordinatePolicy,
     NodeConnectAnchorMode, NodeConnectHandleRolePolicy, NodeConnectHandleVisibility,
-    OffscreenIndicatorClickPolicy, OffscreenIndicatorPolicy, PastePlacement, SceneSettings,
-    SideAnchorFanOutPolicy, SideMask, TextDragPolicy,
+    OffscreenIndicatorClickPolicy, OffscreenIndicatorPolicy, PastePlacement, ResizeHandleStyle,
+    SceneSettings, SideAnchorFanOutPolicy, SideMask, TextDragPolicy,
 };
 pub use routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,

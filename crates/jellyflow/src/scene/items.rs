@@ -185,6 +185,7 @@ pub struct RenderLayoutPlan {
     /// frame without re-querying the edge spatial index.
     pub visible_edges: Vec<EdgeId>,
     pub resize_handles: Vec<ResizeHandleItem>,
+    pub(crate) resize_bands: Vec<(crate::CanvasPart, ViewRect)>,
     pub group_resize_bounds: Option<ViewRect>,
     pub group_resize_handles: Vec<ResizeHandleItem>,
     pub edge_labels: Vec<EdgeLabelItem>,
