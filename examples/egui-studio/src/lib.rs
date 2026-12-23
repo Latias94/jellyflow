@@ -404,10 +404,12 @@ impl StudioApp {
             });
         // The side panel runs before the canvas. Publish the final settled frame
         // even when the animation has just stopped scheduling ticks.
-        if let Some(previous) = displayed {
-            let current = self.active_canvas().diagnostics();
+        if let Some((previous, previous_wake)) = displayed {
+            let canvas = self.active_canvas();
+            let current = canvas.diagnostics();
+            let current_wake = canvas.wake_demand();
             if previous.last_frame != current.last_frame
-                || previous.needs_tick != current.needs_tick
+                || previous_wake != current_wake
                 || previous.last_sync_kind != current.last_sync_kind
                 || previous.spatial_cells != current.spatial_cells
                 || previous.dirty_edges != current.dirty_edges

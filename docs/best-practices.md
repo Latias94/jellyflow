@@ -2,7 +2,7 @@
 
 Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial knowledge workspaces, mindmaps, swimlane timelines, compound DAGs, and typed-port node-graph editors**. One headless document and interaction engine powers native official `gpui 0.3`, `gpui-kit 1.0`, `egui 0.38` (desktop & WebAssembly), or custom renderers.
 
-Start with the [v0.17 host recipes](#v017-host-recipes) for controlled storage, split panes, camera controls and localization. See [ADR-0008](adr/0008-v017-production-host-seams.md) for the ownership decisions and the [frame loop](#motion-and-the-last-frame) for scheduling.
+Start with the [v0.18 host recipes](#v018-host-recipes) for zero-allocation custom renderers, `CanvasWake`, projected views, SWR raster caching, tactile handle craft, and customizable keymaps; see the [v0.17 host recipes](#v017-host-recipes) for controlled storage, split panes, camera controls, and localization. Read [ADR-0009](adr/0009-v018-zero-alloc-render-primitives-and-tactile-craft.md) and [ADR-0008](adr/0008-v017-production-host-seams.md) for the ownership decisions.
 
 ## 1. Crate Map & Library vs. Host Ownership
 
@@ -418,6 +418,163 @@ let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
    `CanvasEngine::needs_tick()` returns `false` the instant springs, inertia, and drag auto-pan settle. Never call `request_repaint()` unconditionally in a loop.
 8. **Multi-window tight-tree reflow:**
    Opt in to `ReflowPolicy::LocalSlackFirst` (`policy.with_reflow(ReflowPolicy::LocalSlackFirst)`) when you want local sibling slack to absorb card growth with zero unrelated branch drift (`ReflowPolicy::default()` is `KeepRoot`). Inspect `MindmapPlan::reflow_impact` (`max_displacement_screen_px(zoom)`) when coordinating sibling windows, falling back to `ReflowPolicy::KeepRoot` + per-window `compensate_world_shift` (`CanvasEngine::compensate_world_shift` / `FlowCanvas::compensate_world_shift` / `FlowCanvasState::compensate_world_shift`) if needed.
+
+---
+
+<a id="v018-host-recipes"></a>
+
+## v0.18 host recipes
+
+The [executable v0.18 recipes](../crates/jellyflow/tests/core_contracts/best_practices_v018.rs), 17-workload [zero-alloc frame gate](../crates/jellyflow/tests/zero_alloc_frame.rs), [tactile craft suite](../crates/jellyflow/tests/core_contracts/handle_craft.rs), and v0.18 adapter suites ([layout](../crates/jellyflow-layout/tests/blackbox_v018.rs), [GPUI](../crates/jellyflow-gpui/src/shared/canvas/tests/v018.rs), [egui](../crates/jellyflow-egui/tests/adapter_smoke/v018.rs)) verify every contract below against the public crate boundary.
+
+### Zero-allocation frame loop, `CanvasWake`, and shared `jellyflow::paint` primitives
+
+Custom renderers and host event loops reuse caller-owned `MountPlan`, `FramePlan`, and `StrokeWalkScratch` buffers across frames, advance animations read-only via `engine.tick(&source, dt)`, fold multiple turns with `CanvasEffects::merge`, and drive repaint/timers from the single orthogonal `engine.wake_demand() -> CanvasWake`.
+
+```rust
+use jellyflow::{
+    CanvasEffects, CanvasEngine, CanvasWake, EdgeMarkerKind, FinishFrameStatus, FramePlan,
+    GraphSource, MountPlan, NodeMeasurementRef, StrokeWalkScratch, ViewSize,
+    for_each_shaft_segment, resolve_edge_stroke_interval,
+};
+
+struct HostFrameLoop {
+    mount: MountPlan,
+    frame: FramePlan,
+    scratch: StrokeWalkScratch,
+}
+
+impl HostFrameLoop {
+    fn step<'m, S: GraphSource + ?Sized>(
+        &mut self,
+        engine: &mut CanvasEngine,
+        source: &S,
+        viewport_size: ViewSize,
+        dt_secs: f32,
+        measurements: &[NodeMeasurementRef<'m>],
+    ) -> (CanvasEffects, CanvasWake, FinishFrameStatus) {
+        let mut effects = engine.take_pending_effects();
+        if engine.wake_demand().motion.needs_visual_frame() && dt_secs > 0.0 {
+            effects.merge(engine.tick(source, dt_secs));
+        }
+
+        engine.begin_frame_into(source, viewport_size, &mut self.mount);
+        let status = engine.finish_frame_into(
+            source,
+            &mut self.mount,
+            measurements,
+            &mut self.frame,
+        );
+
+        // Project each pre-refined edge polyline and walk visible shaft spans with 0 allocations.
+        let zoom = self.frame.viewport.zoom;
+        for edge in self
+            .frame
+            .edge_plan
+            .resting_edges
+            .iter()
+            .chain(&self.frame.edge_plan.elevated_edges)
+        {
+            if let Some(total_len) = self.frame.project_edge_stroke_into(edge, &mut self.scratch)
+                && let Some(interval) = resolve_edge_stroke_interval(
+                    total_len,
+                    0.0,
+                    0.0,
+                    zoom,
+                    1.0,
+                    EdgeMarkerKind::None,
+                    EdgeMarkerKind::ArrowClosed,
+                )
+            {
+                for_each_shaft_segment(interval.shaft, &self.scratch.gaps, |_span| {
+                    // Emit arc-length span from `self.scratch.screen_segments` to your renderer.
+                });
+            }
+        }
+
+        (effects, engine.wake_demand(), status)
+    }
+}
+```
+
+- **Orthogonal wake handling**: Repaint immediately when `wake.redraw || wake.motion.needs_visual_frame()`, and independently arm/update a single timer whenever `wake.settle` returns `Some(ViewportSettleWake { generation, delay_secs })`.
+- **Shared primitives**: Reuse `RibbonMeshBuilder` (with optional per-point half-width), `GradientBandBuilder`, `resolve_marker_shape`, `DropPreviewScene`, `InteractionOverlayScene`, `EdgeLabelPass` (2-phase measurement + de-overlap + `FrameHits` registration), `build_vignette_trapezoids`, and `walk_even_odd_scanlines` from `jellyflow::paint` so custom backends match GPUI, egui, and SVG export pixel-for-pixel.
+- **Deterministic frame budgets**: Configure `engine.set_frame_budget_policy(FrameBudgetPolicy::default())` and inspect `engine.diagnostics().protocol` (`FrameProtocolCounters`) on demand to catch stale mounts or budget hits during profiling.
+
+### Read-only projected views (`ProjectedView`) and stamped layout installation
+
+When a pane renders a read-only projected tree or outline over shared freeform cards, enable `LayoutCoordinatePolicy::ProjectedView` (or start from `CanvasProfile::projected_mindmap()` / `CanvasProfile::projected_outline()`). Dragging dispatches semantic reparent/reorder intents without emitting `GraphChange::MoveNodes` to the document, while container framing stays pane-local in `view_container_rect_overrides`.
+
+```rust
+use jellyflow::{CanvasEffects, CanvasEngine, GraphSource, NodeId};
+use jellyflow_layout::{
+    LayoutGeometry, LayoutRequest, LayoutScratch, PatchMode, TreeMode, ViewLayoutScope,
+    layout_stamped_with_scratch,
+};
+
+fn refresh_projected_pane<S: GraphSource + ?Sized>(
+    source: &S,
+    engine: &mut CanvasEngine,
+    root: NodeId,
+    scratch: &mut LayoutScratch,
+) -> Result<CanvasEffects, jellyflow_layout::LayoutError> {
+    let geometry = LayoutGeometry::from_view(source, engine.view());
+    let request = LayoutRequest::tree(TreeMode::Right).with_geometry(geometry);
+    let stamped = layout_stamped_with_scratch(source, &request, Some(engine), scratch)?;
+    stamped.try_apply_view_patch(
+        engine,
+        source,
+        ViewLayoutScope { root },
+        PatchMode::ReplaceScope,
+        true,
+    )
+}
+```
+
+- Start from `CanvasProfile::projected_mindmap()` or `CanvasProfile::projected_outline()` to bundle `LayoutCoordinatePolicy::ProjectedView`, derived branch routing, and sensible mindmap defaults. Call `ViewLayoutPatch::forget_pane(engine)` when permanently closing a projected pane.
+- For persistent layout edits, call `jellyflow_layout::apply_stamped_layout_to_engine(engine, target, stamped, animate)`. For mindmap edits, prefer `jellyflow_mindmap::apply_mindmap_plan_to_engine` to commit the `MindmapPlan`, apply view compaction, and drain returned `MindmapCommitReport` effects in one call.
+
+### SWR raster caching (`SwrRasterCache` / `CachedRasterSlot`) and ink-ready seams
+
+Keep heavy rasterized node payloads (PDF snippets, math/diagram bitmaps, thumbnails) responsive across smooth zoom springs by freezing live re-rasterization while zooming and re-rendering at crisp DPI once `ViewportSettled` arrives:
+
+- **Headless / custom renderer / egui**: Store entries in `jellyflow::SwrRasterCache<K, V>`. Look up with `SwrLookup` to display the previous scale stretched while zooming, mark keys in-flight, and commit refreshed bitmaps after settle.
+- **GPUI / GPUI Kit**: Use `CachedRasterSlot` (`CachedRasterSlot::for_canvas(...)`) directly inside your `NodeRenderer`; it inspects `is_zooming()` / `settled_zoom()`, preserves stale textures on `cancel()`, rejects evicted jobs, and notifies on completion.
+- **Ink / pen & minimap overlays**: Set `PointerSample::pressure` (`Some(p)`) when forwarding stylus input into `ToolMode::Custom` (`CustomPointerEvent::pressure`), triangulate variable-width strokes with `RibbonMeshBuilder`, expand camera/minimap bounds via `set_extra_content_bounds(Some(bounds))`, and paint world-space ink or timeline overlays into the minimap via `with_minimap_overlay_painter` (both GPUI and egui).
+
+### Tactile handles, click-to-create wires, custom drop zones, and `KeymapOverrides`
+
+```rust
+use jellyflow::{
+    CanvasEngine, CanvasKeyAction, CanvasProfile, ConnectTriggerMode, KeyBinding, KeyChord,
+    KeymapMode, KeymapOverrides, LogicalKey, ModifiersState, ResizeHandleStyle,
+};
+
+fn configure_ergonomics() -> CanvasEngine {
+    let mut profile = CanvasProfile::spatial_hypertext();
+    // 4 visible corners + invisible +-4 px edge resize bands (default in v0.18).
+    profile.scene.resize_handle_style = ResizeHandleStyle::CornersWithEdgeHit;
+    // Short click on a connect handle emits CanvasEvent::ConnectHandleClicked; drag wires normally.
+    profile.connection.node_handle_trigger = ConnectTriggerMode::ClickEmitOrDrag;
+
+    let mut engine = CanvasEngine::new(profile);
+    // Customize shortcuts on the engine without breaking Copy on CanvasProfile.
+    let mut overrides = KeymapOverrides::new().with_mode(KeymapMode::Default);
+    overrides.bind(
+        KeyChord::new(
+            LogicalKey::Char('k'),
+            ModifiersState::new(false, false, false, false, true),
+        ),
+        KeyBinding::Action(CanvasKeyAction::ToggleCollapse),
+    );
+    engine.set_keymap_overrides(overrides);
+    engine
+}
+```
+
+- **Connect handle visuals**: Both adapters default to two-stage progressive handles (`3.5 px` resting dot -> `7.5 px` filled hover circle with `+` or directional arrow via `CanvasChromeStyle::with_connect_handle_visual_style` and `with_connect_handle_hover_glyph`). All handles and offscreen indicators automatically cull against `occluders`, the minimap rect, LOD, and `< 72 px` small-card thresholds.
+- **Blank-canvas wire drops & custom drop zones**: Pass a `WireDrop` to `plan_wire_drop_creation(source, view, &wire_drop, &WireDropPlanOptions::default())` to get a collision-free placement + stamped connection `WireDropPlan`. Register host drop targets as `CustomDropRegion`s to receive `DropIntent::CustomRegion(id)` inside `DropHandler`.
+- **Direct semantic dispatch**: Route menu items or custom host key resolvers directly through `CanvasInput::KeyBinding(...)`, `engine.dispatch_key_binding(...)`, or `engine.dispatch_with_key_resolver(...)`.
 
 ---
 
@@ -863,7 +1020,22 @@ Pass `DebugOverlayOptions::hud()` for counters, `DebugOverlayOptions::all()` for
 
 ---
 
-## 10. Migrating from `v0.14` to `v0.15`
+## 10. Migrating from `v0.17` to `v0.18`
+
+| Changed in `v0.18` | Replacement in `v0.18` |
+| --- | --- |
+| `DropHandler` / `on_drop_handler` taking `(target, request)` | Now passes `(target, view: &CanvasView, request)` so handlers inspect live view bounds/folds without extra plumbing |
+| Per-frame allocating `begin_frame` / `finish_frame` in tight host loops | Reuse caller-owned `MountPlan` + `FramePlan` via `begin_frame_into` / `finish_frame_into` (`FinishFrameStatus`) for 0 steady-state allocations |
+| Polling `needs_visual_frame()` + `needs_tick()` + `pending_viewport_settle_wake()` separately | Read orthogonal `engine.wake_demand() -> CanvasWake { redraw, motion, settle }` and advance with read-only `engine.tick(&source, dt)` |
+| Hand-rolled `CanvasEffects` field-by-field merging | Call `effects.merge(next)` and drain out-of-band engine transitions with `engine.take_pending_effects()` |
+| Direct owned slices/vecs on `EdgePaintItem` and cloned `FrameChrome` on `HitPlan` | Read flattened paths, gaps, and labels through `frame.edge_plan.edge_path(edge)` (`EdgePathView`), `crossing_gaps(edge)`, and single-owner `frame.chrome` |
+| Adapter-local stroke flattening, crossing gaps, ribbons, markers, drop/overlay builders | Use `jellyflow::paint` & `jellyflow::stroke` (`flatten_edge_path_to_screen_into`, `for_each_shaft_segment`, `RibbonMeshBuilder`, `GradientBandBuilder`, `resolve_marker_shape`, `DropPreviewScene`, `InteractionOverlayScene`, `EdgeLabelPass`, `VignetteTrapezoid`, `walk_even_odd_scanlines`) |
+| 8 always-visible square resize handles colliding with cardinal connect dots | Defaults to `ResizeHandleStyle::CornersWithEdgeHit` (4 visible corners + invisible `±4 px` edge hit bands); select `EightHandles` or `EdgeHitOnly` via `set_resize_handle_style` |
+| Static `connect_handle_show_plus` styling | Configure two-stage progressive hover via `CanvasChromeStyle::{with_connect_handle_visual_style, with_connect_handle_hover_glyph}` and `ConnectTriggerMode::ClickEmitOrDrag` |
+| Filtering `GraphChange::MoveNodes` manually in read-only projected tree/outline views | Set `LayoutCoordinatePolicy::ProjectedView` (or `CanvasProfile::projected_mindmap()` / `projected_outline()`) and install solves via `apply_stamped_layout_to_engine` |
+| Duplicate `NodeFoldToggled` / `FocusRootChanged` / `ViewportSettled` host bookkeeping | Core emits each transition once via `CanvasEffects::events`; adapters forward all `committed_receipts()` in order |
+
+## 11. Migrating from `v0.14` to `v0.15`
 
 | Changed in `v0.15` | Replacement in `v0.15` |
 | --- | --- |
@@ -881,7 +1053,7 @@ Pass `DebugOverlayOptions::hud()` for counters, `DebugOverlayOptions::all()` for
 | Canonical size writebacks firing during active zoom | `SceneSettings::zoom_measurement_policy` now defaults to `ZoomMeasurementPolicy::FreezeMeasuredDuringZoom` (first-time unmeasured cards still measure on frame 0; opt back in with `ZoomMeasurementPolicy::Live`) |
 | `export_svg_with_callbacks` overlaying default `<text>` over custom node SVG | Custom node bodies now replace the default `<text>` label automatically; opt back in via `SvgNodeOverride::with_default_label(...)` or `SvgExportOptions::with_custom_node_labels(true)` |
 
-## 11. Migrating from `v0.13` to `v0.14`
+## 12. Migrating from `v0.13` to `v0.14`
 
 | Removed / Changed in `v0.14` | Replacement in `v0.14` |
 | --- | --- |

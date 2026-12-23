@@ -475,7 +475,7 @@ impl Diagram {
                 egui::pos2(available.x * 0.5, available.y - 34.),
                 vec2(width.min((available.x - 24.).max(1.)), 44.),
             );
-            self.canvas.set_occluders(vec![ViewRect::new(
+            self.canvas.set_occluders(&[ViewRect::new(
                 ViewPoint::new(rect.left(), rect.top()),
                 ViewSize::new(rect.width(), rect.height()),
             )]);

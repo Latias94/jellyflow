@@ -5,12 +5,13 @@ use egui::{
     Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 use jellyflow::{
-    ApplyOutcome, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, ChangeBatch, CommitError,
-    ConnectionEndpoint, DocumentStamp, DropCommitOutcome, DropIntent, DropRequest, Edge,
-    EdgeAnchor, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute, EditPhase, EditReconcile, EditSession,
-    EmphasisMode, ExternalDragPayload, Graph, GraphChange, GraphPolicy, GraphSource, GraphStore,
-    HandlePosition, HitTarget, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing, Port, PortCapacity,
-    PortDirection, PortId, RevealOptions, RevealZoomPolicy, ToolMode, ViewSize, ViewportTransition,
+    ApplyOutcome, CanvasEvent, CanvasPoint, CanvasProfile, CanvasSize, CanvasView, ChangeBatch,
+    CommitError, ConnectionEndpoint, DocumentStamp, DropCommitOutcome, DropIntent, DropRequest,
+    Edge, EdgeAnchor, EdgeId, EdgeKind, EdgeMarkerKind, EdgeRoute, EditPhase, EditReconcile,
+    EditSession, EmphasisMode, ExternalDragPayload, Graph, GraphChange, GraphPolicy, GraphSource,
+    GraphStore, HandlePosition, HitTarget, Node, NodeEmphasis, NodeId, NodeLod, NodeSizing, Port,
+    PortCapacity, PortDirection, PortId, RevealOptions, RevealZoomPolicy, ToolMode, ViewSize,
+    ViewportTransition,
 };
 use jellyflow_egui::{
     CanvasTheme, EdgeHoverActionContext, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks,

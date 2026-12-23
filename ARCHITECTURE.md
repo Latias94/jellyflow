@@ -19,14 +19,21 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 |    parallel edge offset, Bezier / Arc (1:1 bend handle drag  ) / Straight /   |
 |    rounded Polyline / Orthogonal / SmoothStep / MindmapBranch / ForkSpine /   |
 |    IndentOutline rail, cross-edge label de-overlap & interactive label drag   |
-|  - Scene Planning (`src/scene/`): Two-phase MountPlan -> measurement flush    |
-|    -> FramePlan + HitPlan (multi-tier LOD, role-aware & proximity connect     |
-|    handles, safe-area-clamped side badges, GroupResize, SpacingGuide,         |
-|    MiniMapProjection with overlay context)                                    |
+|  - Scene Planning (`src/scene/`): Reusable two-phase `begin_frame_into` ->     |
+|    measurement flush -> `finish_frame_into` (0-alloc steady state, flat       |
+|    `EdgePaintPlan` arena, bounded `HitGeometry`/`FrameHits` pools, lazy Exit  |
+|    Ghosts, `FrameBudgetPolicy`, `ResizeHandleStyle`, universal occluder       |
+|    culling, `MiniMapProjection`)                                              |
+|  - Shared Render Primitives (`src/paint/`, `src/stroke/`, `src/swr_cache.rs`):|
+|    `ScreenCubic` cusp-split, fine two-curve crossings, `StrokeWalkScratch`,   |
+|    canonical `MarkerShape`, `RibbonMeshBuilder`, `GradientBandBuilder`,       |
+|    `DropPreviewScene`, `InteractionOverlayScene`, 2-phase `EdgeLabelPass`,    |
+|    `VignetteTrapezoid`, `walk_even_odd_scanlines`, `SwrRasterCache<K, V>`     |
 |  - Single-Entry Engine (`src/engine/`, `src/interaction/`, `src/profile.rs`): |
-|    CanvasEngine and CanvasProfile (four scenario presets),                    |
-|    TextDragPolicy, external editing fence, ToolMode (Select/Hand/Connect/     |
-|    Lasso/Cut/Custom), DropPolicy, ViewportMetrics, MotionProfile              |
+|    `CanvasEngine` (`CanvasWake`, read-only `tick`, `CanvasEffects::merge`,    |
+|    `KeymapOverrides`, `ProjectedView`, `DropIntent::CustomRegion`,            |
+|    `WireDropPlan`, `ImeState`, `ClipboardOwnershipTracker`, `pressure`),      |
+|    `CanvasProfile` (six scenario presets including projected mindmap/outline) |
 +---------------------------------------+---------------------------------------+
                                         |
             +---------------------------+---------------------------+
@@ -57,13 +64,13 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 
 - `crates/jellyflow/src/store/` — `Graph`, `GraphSource`, `GraphStore` (`undo_len`, `redo_len`, `history_epoch`), `DocumentStamp`, `GraphCommandTarget`, `GraphTransaction`, `ApplyOutcome` / `ChangeReceipt` / `CommitError`, undo/redo, clipboard (`paste_subgraph_at`, `PastePlacement`), `resolve_splice_ports` / `commit_splice_drop`, serialization, and revision-stamped `ChangeBatch`.
 - `crates/jellyflow/src/view/` — `CanvasView`, incremental `sync_graph` / `sync_delta`, fold/hoist visibility, proxy edges, `OutlineRow`, `EmphasisMode` and `NodeEmphasis` (`Primary`/`Highlighted`), `ViewState` (including container folds & view-hidden filters), live animation overrides, and spatial/traversal/off-screen queries.
-- `crates/jellyflow/src/scene/` — `MountPlan`, `FramePlan` (`FrameStats`), `HitPlan` (`HitTarget::owner_node`, `clip_hit_rect`, unified paint & hit visibility, hover bridges, outside-card connect handles, external side drop badges), `ZoomMeasurementPolicy`, and `EdgeLodPolicy`.
-- `crates/jellyflow/src/engine/` & `crates/jellyflow/src/interaction/` — `CanvasEngine` (`dispatch`, `dispatch_with_drop_handler`, `dispatch_with_handlers`, `begin_frame`, `finish_frame`, `ViewportMotionKind` zoom/pan telemetry, camera navigation, bookmarks, `RevealReturnStack<T>`, view-local fold/focus, `editing_node`, `HostShortcutPolicy`, `has_active_modal_state`), `CanvasProfile`, `TextDragPolicy`, `place_popover_in_safe_area`, and gesture state machines.
-- `crates/jellyflow-layout/src/` — `LayoutRequest`, `LayoutGeometry`, `LayoutResult::{into_changes, try_into_changes, to_derived_edge_routes, to_view_positions, try_to_view_positions}`, `LayoutAlgorithm::Tree` (flextree), `Timeline` (`TimelineGeometry`, `TimelineLane::with_container`), `Matrix` (`MatrixGeometry` & 2×2 quadrants), `Shoal`, `Dagre`, `Force`, `Radial`, `Freeform`, `Grid`, `fit_containers`, `route_edges`, and selection alignment/distribution.
-- `crates/jellyflow-mindmap/src/` — Headless ordered-forest editing with `MindmapCommand`, `MindmapPlan`, `MindmapRadialOptions`, ghost slots, atomic fold compaction (`toggle_fold_compacted`, `sync_and_animate_from_snapshot`, `CompactionOptions`), peek reveal compaction (`pop_reveal_return_compacted`), `MindmapTheme` (`resolve_node_style_in_layout`), keyboard navigation and collector targets.
-- `crates/jellyflow-gpui/src/` — Official `gpui 0.3` adapter (`backend.rs` + canonical `shared/` canvas modules, zoom-aware `NodeRenderContext`, `with_edge_splice_resolver`, `with_minimap_overlay_painter`, `CanvasPaintContext::paint_path_commands`, safe-area popovers, `key_sample_from_keystroke`, `BendHandleItem` shaping with label clearance).
+- `crates/jellyflow/src/scene/`, `src/paint/`, `src/stroke/`, `src/swr_cache.rs`, `src/input_helpers.rs` — Reusable `MountPlan`, `FramePlan` (`FrameStats`, flat `EdgePaintPlan` arena, single-owner `FrameChrome`), `HitPlan` (`HitTarget::owner_node`, `HitTarget::SummaryBracket`, universal occluder/minimap/LOD/small-card culling, invisible resize edge bands), backend-agnostic `paint` builders (`RibbonMeshBuilder`, `GradientBandBuilder`, `DropPreviewScene`, `InteractionOverlayScene`, 2-phase `EdgeLabelPass`, `VignetteTrapezoid`, `walk_even_odd_scanlines`), `ScreenCubic` + fine two-curve crossings + `StrokeWalkScratch`, `SwrRasterCache<K, V>`, `ImeState`, and `ClipboardOwnershipTracker`.
+- `crates/jellyflow/src/engine/` & `crates/jellyflow/src/interaction/` — `CanvasEngine` (`dispatch`, `dispatch_key_binding`, `dispatch_with_key_resolver`, `dispatch_with_drop_handler`, `dispatch_with_handlers`, read-only `tick`, `begin_frame_into`, `finish_frame_into`, `wake_demand() -> CanvasWake`, `take_pending_effects`, `CanvasEffects::merge`, `KeymapOverrides`, `ProjectedView`, `FrameBudgetPolicy`, `FrameProtocolCounters`, `DropIntent::CustomRegion`, `plan_wire_drop_creation`, camera navigation, bookmarks, `RevealReturnStack<T>`), `CanvasProfile`, `TextDragPolicy`, `ResizeHandleStyle`, `ConnectTriggerMode::ClickEmitOrDrag`, and gesture state machines.
+- `crates/jellyflow-layout/src/` — `LayoutRequest`, `LayoutGeometry`, `LayoutResult`, `StampedLayoutResult`, `PreparedLayoutApply`, `apply_stamped_layout_to_engine`, `ViewLayoutScope`, `PatchMode`, `ViewLayoutPatch`, `LayoutAlgorithm::{Tree, Timeline, Matrix, Shoal, Dagre, Force, Radial, Freeform, Grid}`, `fit_containers`, `route_edges`, and selection alignment/distribution.
+- `crates/jellyflow-mindmap/src/` — Headless ordered-forest editing with `MindmapCommand`, `MindmapPlan`, `MindmapCommitReport`, `apply_mindmap_plan_to_engine`, `MindmapRadialOptions`, ghost slots, atomic fold compaction, peek reveal compaction, `MindmapTheme`, keyboard navigation and collector targets.
+- `crates/jellyflow-gpui/src/` — Official `gpui 0.3` adapter (`backend.rs` + canonical `shared/` canvas modules reusing `jellyflow::paint`, `CachedRasterSlot`, zoom-aware `NodeRenderContext`, `with_edge_splice_resolver`, `with_minimap_overlay_painter`, `CanvasPaintContext::paint_path_commands`, safe-area popovers, `key_sample_from_keystroke`).
 - `crates/jellyflow-gpui-kit/src/` — `gpui-kit 1.0` adapter (`backend.rs`, `kit_ext.rs` for `SelectableText` & `ThemeAppearance`, standalone lockfile, plus mirrored `shared/` verified by `tools/sync_gpui_sources.py --check`).
-- `crates/jellyflow-egui/src/` — Immediate-mode `egui 0.38` adapter (`canvas/`, `node.rs`, `paint/`, `input.rs`, `input/clipboard.rs`, `theme.rs`) with `FlowCanvasState::{sync_host_mutations, apply_layout_animated, begin_edit, end_edit, has_focus, request_focus, place_popover_for_node, fit_nodes, fit_selection, fit_content_avoiding_minimap}`, `ime_state`, `key_sample_from_event`, `nodrag_response`, scoped multi-canvas paste/multi-touch ownership, AccessKit/ARIA widget semantics, and unified `ExternalDragPayload` drop previews.
+- `crates/jellyflow-egui/src/` — Immediate-mode `egui 0.38` adapter (`canvas/`, `node.rs`, `paint/`, `input.rs`, `input/clipboard.rs`, `theme.rs`) reusing `jellyflow::paint`, `CanvasWake`, `with_minimap_overlay_painter`, `ImeState`, `ClipboardOwnershipTracker`, `pressure` forwarding, AccessKit/ARIA widget semantics, and unified `ExternalDragPayload` drop previews.
 
 ## Core Data & Ownership Contracts
 
@@ -89,6 +96,15 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
    - `jellyflow-mindmap` shares an edit plan between preview and commit. `dispatch_with_drop_handler` passes a validated `DropRequest` with a revision-stamped batch. `dispatch_with_handlers` also accepts a drag preview callback. Only `DropCommitOutcome::Unhandled` allows fallback.
    - In `StructuralConnectorMode::DerivedFromBranchHierarchy`, the view derives `ViewEdgeId::Structural(child)` from `branch_parent`. Only `ViewEdgeId::Authored(id)` has a stored edge. `ForkSpine` shares paint-only trunks per parent and side while each child leg remains interactive.
    - Geometry progresses from document coordinates (`doc_pos`) through fold and focus compaction (`view_resting_pos`) to animated hit probes (`drop_probe_pos`) and final drag and preview positions (`presented_pos`). Probes exclude ghost-slot shifts. The spring `LayoutAnimator` preserves velocity on retargeting and stops requesting frames at rest.
+
+## Zero-alloc frame pipeline, render primitives and tactile craft in v0.18
+
+[ADR-0009](docs/adr/0009-v018-zero-alloc-render-primitives-and-tactile-craft.md) documents the v0.18 frame, geometry, projection, and interaction contracts. The [v0.18 recipes](docs/best-practices.md#v018-host-recipes) demonstrate end-to-end host wiring.
+
+- **Zero-allocation steady-state loop**: Hosts reuse `MountPlan`, `FramePlan`, and `StrokeWalkScratch` through `begin_frame_into` / `finish_frame_into` (`FinishFrameStatus`). `EdgePaintPlan` stores flattened strokes and crossings in flat arenas exposed via `EdgePathView`; `FrameChrome` is single-owned; `HitGeometry`/`FrameHits` recycle bounded pools; Exit Ghosts materialize lazily by version. `tests/zero_alloc_frame.rs` gates 17 steady-state workloads at 0 allocations.
+- **Unified loop & shared primitives**: `engine.wake_demand()` returns orthogonal `CanvasWake { redraw, motion, settle }`. `engine.tick(&source, dt)` is read-only. `CanvasEffects::merge` folds multiple engine turns deterministically, and `take_pending_effects()` drains out-of-band transitions. `jellyflow::paint` and `jellyflow::stroke` provide cusp-safe `ScreenCubic`, exact two-curve crossing cuts, canonical `MarkerShape` (shared with zoom=1 SVG export), `RibbonMeshBuilder` (with per-point half-width), `GradientBandBuilder`, `DropPreviewScene`, `InteractionOverlayScene`, 2-phase `EdgeLabelPass`, `VignetteTrapezoid`, and `walk_even_odd_scanlines`.
+- **Projected views, SWR caching & ink seams**: `LayoutCoordinatePolicy::ProjectedView` keeps read-only projected trees/outlines isolated from persisted freeform coordinates while preserving pane-local `view_container_rect_overrides` across consecutive layout re-solves (`apply_stamped_layout_to_engine`, `apply_mindmap_plan_to_engine`). `SwrRasterCache<K, V>` (and GPUI `CachedRasterSlot`) freeze live rasterized card media during zoom springs and refresh on settle. `PointerSample::pressure`, variable-width ribbons, `ToolMode::Custom`, and symmetric GPUI/egui minimap overlays expose clean ink-layer seams without bundling an ink engine.
+- **Tactile handles & customizable keymaps**: `ResizeHandleStyle::CornersWithEdgeHit` (default) pairs 4 corner dots with invisible `±4 px` edge hit bands; `ConnectTriggerMode::ClickEmitOrDrag` separates click-to-create (`CanvasEvent::ConnectHandleClicked`) from drag-to-connect; progressive connect handles expand on direct hover; all handle sets and offscreen indicators cull against occluders, minimap, LOD, and `< 72 px` small-card thresholds; obstacle-displaced edge-label drags anchor to their published `FrameHits` visual center; `KeymapOverrides` and `CanvasInput::KeyBinding` decouple keybinding customization from `CanvasProfile`.
 
 ## Production hosts in v0.17
 

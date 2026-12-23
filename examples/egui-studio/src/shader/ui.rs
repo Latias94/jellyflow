@@ -554,13 +554,14 @@ impl ShaderScene {
         };
 
         let mut added = None;
-        let mut handle_drop = |store: &mut ShaderStore, request: DropRequest| {
-            let outcome = Self::handle_drop(store, request);
-            if let DropCommitOutcome::Committed { receipt, .. } = &outcome {
-                added = receipt.delta.added_nodes.first().copied();
-            }
-            outcome
-        };
+        let mut handle_drop =
+            |store: &mut ShaderStore, _view: &CanvasView, request: DropRequest| {
+                let outcome = Self::handle_drop(store, request);
+                if let DropCommitOutcome::Committed { receipt, .. } = &outcome {
+                    added = receipt.delta.added_nodes.first().copied();
+                }
+                outcome
+            };
 
         let mut sel_overlay = |ui: &mut Ui, store: &ShaderStore, sc: SelectionOverlayContext| {
             let nodes = sc.selected_nodes;

@@ -184,7 +184,7 @@ fn study_mindmap_parity() {
             );
             slot.clone()
         },
-        |_, _| unreachable!(),
+        |_, _, _| unreachable!(),
     );
     let slot = slot.unwrap();
     assert_eq!(engine.drop_probe_pos(right), Some(graph.nodes[&right].pos));
@@ -193,10 +193,10 @@ fn study_mindmap_parity() {
         &mut store,
         CanvasInput::PointerUp(end),
         context,
-        |store, request| store.handle_drop(request, &layout, None, |_| SIZE),
+        |store, _view, request| store.handle_drop(request, &layout, None, |_| SIZE),
     );
     assert!(matches!(
-        result.apply_outcome,
+        result.last_apply_outcome(),
         Some(ApplyOutcome::Applied(_))
     ));
     assert_eq!(store.card(left).unwrap().branch_side, BranchSide::Right);
@@ -668,7 +668,7 @@ fn external_excerpt_is_created_or_merged_exactly_once() {
             &mut store,
             CanvasInput::ExternalDrag(ExternalDragInput::Drop(sample)),
             context,
-            |store, request| store.handle_drop(request, &layout, pending.take(), |_| SIZE),
+            |store, _view, request| store.handle_drop(request, &layout, pending.take(), |_| SIZE),
         );
         assert!(result.drop_handled);
         assert_eq!(
@@ -970,11 +970,18 @@ fn summary_packs_and_paints_then_undo_restores_the_document() {
             let mut engine = CanvasEngine::new(CanvasMode::Mindmap.profile(&layout.preset.theme));
             let mount = engine.begin_frame(&store, ViewSize::new(1800., 1400.));
             let plan = engine.finish_frame(&store, mount, []);
-            let brackets = plan.edge_plan.summary_brackets;
+            let brackets = &plan.edge_plan.summary_brackets;
             assert_eq!(brackets.len(), 1);
             assert_eq!(brackets[0].summary_node, id(7));
             assert_eq!(brackets[0].parent, id(1));
-            assert!(brackets[0].path.commands.len() > 2);
+            assert!(
+                plan.edge_plan
+                    .bracket_path(&brackets[0])
+                    .unwrap()
+                    .commands
+                    .len()
+                    > 2
+            );
             assert!(plan.foreground_nodes.iter().any(|node| node.id == id(7)));
             let rect = engine.view().node_rect(&store, id(7)).unwrap();
             for &other in before.nodes.keys() {

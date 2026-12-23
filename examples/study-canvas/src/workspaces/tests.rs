@@ -76,7 +76,7 @@ pub(crate) fn assert_drag_before_return(
     );
     assert!(!engine.has_active_gesture());
     let up = engine.dispatch(store, CanvasInput::PointerUp(sample(52., 0.2)), context);
-    assert!(up.apply_outcome.is_none());
+    assert!(up.apply_outcomes.is_empty());
     assert_eq!(store.node(node).unwrap().pos, pos);
     assert_eq!(store.revisions(), revisions);
     if editor_open {
@@ -123,7 +123,7 @@ fn reference_graphs_validate_and_fit_at_full_lod() {
             engine.viewport().zoom > kind.profile().scene.compact_zoom.unwrap() + 0.04,
             "{kind:?}"
         );
-        assert!(!engine.needs_tick());
+        assert!(!engine.wake_demand().needs_tick());
         for a in g.nodes.values().filter(|n| !n.is_container) {
             for b in g.nodes.values().filter(|n| !n.is_container && n.id > a.id) {
                 assert!(
@@ -151,7 +151,7 @@ fn routed_labels_clear_cards_and_each_other_at_initial_fit() {
         let frame = engine.finish_frame(&graph, mount, []);
         assert_eq!(frame.lod, jellyflow::NodeLod::Full);
         let mut pills = vec![];
-        for item in &frame.edge_labels {
+        for item in frame.edge_labels() {
             let Some(label) = &graph.edges[&item.edge].label else {
                 continue;
             };
@@ -263,7 +263,7 @@ fn revealing_a_folded_leaf_and_returning_preserves_zoom_selection_and_history() 
     assert_eq!(engine.viewport(), before);
     assert!(engine.view().is_collapsed(branch));
     assert!(!store.can_undo());
-    assert!(!engine.needs_tick());
+    assert!(!engine.wake_demand().needs_tick());
 }
 
 #[test]
@@ -326,15 +326,17 @@ fn parallel_claims_are_distinct_bidirectional_arcs() {
         let mount = engine.begin_frame(&g, screen);
         let frame = engine.finish_frame(&g, mount, []);
         let midpoint = |id| {
-            frame
+            let item = frame
                 .edge_plan
                 .resting_edges
                 .iter()
                 .find(|e| e.authored_edge() == Some(id))
+                .unwrap();
+            frame
+                .edge_plan
+                .path(item, engine.view())
                 .unwrap()
-                .path
-                .path(engine.view())
-                .unwrap()
+                .to_owned()
                 .sample(jellyflow::EdgePathAnchor::Center)
                 .unwrap()
                 .point
@@ -362,7 +364,11 @@ fn citation_labels_follow_cross_lane_arcs() {
     let mount = engine.begin_frame(&g, SCREEN);
     let frame = engine.finish_frame(&g, mount, []);
     for item in &frame.edge_plan.resting_edges {
-        let path = item.path.path(engine.view()).unwrap();
+        let path = frame
+            .edge_plan
+            .path(item, engine.view())
+            .unwrap()
+            .to_owned();
         for step in 1..64 {
             let point = path
                 .sample(jellyflow::EdgePathAnchor::Progress(step as f32 / 64.))
@@ -407,7 +413,11 @@ fn citation_labels_follow_cross_lane_arcs() {
             .iter()
             .find(|item| item.authored_edge() == Some(edge.id))
             .unwrap();
-        let path = route.path.path(engine.view()).unwrap();
+        let path = frame
+            .edge_plan
+            .path(route, engine.view())
+            .unwrap()
+            .to_owned();
         let tangent = path.target_tangent().unwrap();
         let inward_component = match endpoint.position {
             jellyflow::HandlePosition::Left => tangent.x,
@@ -673,7 +683,7 @@ fn supporting_lane_precedes_risks_with_distinct_relation_slots() {
     let mount = engine.begin_frame(&g, SCREEN);
     let frame = engine.finish_frame(&g, mount, []);
     let ids: std::collections::BTreeSet<_> = frame
-        .edge_labels
+        .edge_labels()
         .iter()
         .map(|item| relation_id(item.edge, item.label_index))
         .collect();
@@ -727,7 +737,7 @@ fn six_synthesis_cells_form_two_vertical_dot_chains() {
 fn scrubber_steps_pan_to_era_and_stop_ticking() {
     let scene = timeline::build();
     let axis = scene.timeline.unwrap();
-    let mut store = Store::new(scene.graph);
+    let store = Store::new(scene.graph);
     let profile = GenealogyTimeline.profile();
     let mut engine = CanvasEngine::new(profile);
     engine.fit_view(&store, SCREEN, 24., None);
@@ -744,18 +754,14 @@ fn scrubber_steps_pan_to_era_and_stop_ticking() {
             profile.camera.safe_insets,
             Some(jellyflow::ViewportTransition::FAST),
         );
-        assert!(engine.needs_tick());
+        assert!(engine.wake_demand().needs_tick());
         for _ in 0..24 {
-            if !engine.needs_tick() {
+            if !engine.wake_demand().needs_tick() {
                 break;
             }
-            engine.dispatch(
-                &mut store,
-                CanvasInput::Tick { dt_secs: 1. / 60. },
-                InputContext::default(),
-            );
+            engine.tick(&store, 1. / 60.);
         }
-        assert!(!engine.needs_tick());
+        assert!(!engine.wake_demand().needs_tick());
         assert_ne!(engine.viewport().pan, before.pan);
         assert!(
             (engine.viewport().screen_point_for_canvas(target).unwrap().x - SCREEN.width / 2.)

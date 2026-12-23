@@ -434,7 +434,7 @@ fn idle_lab_reports_the_settled_canvas_without_polling() {
         s.frame(vec![]);
     }
     let output = s.frame(vec![]);
-    assert!(!s.app.active_canvas().engine.needs_visual_frame());
+    assert!(s.app.active_canvas().wake_demand().is_idle());
     assert!(
         output.viewport_output[&egui::ViewportId::ROOT]
             .repaint_delay
@@ -444,6 +444,7 @@ fn idle_lab_reports_the_settled_canvas_without_polling() {
     for text in [
         "24 / 0 / 24",
         "23 / 0 / 23",
+        "idle",
         "Spatial cells",
         "Copy Rust",
         "Reset Defaults",

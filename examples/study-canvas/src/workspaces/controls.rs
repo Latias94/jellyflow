@@ -28,7 +28,7 @@ impl Research {
                 KnowledgeGraph => vec![panel((size.width - 450.) / 2., 450., 40.)],
                 _ => vec![],
             };
-            canvas.set_occluders(rects, cx);
+            canvas.set_occluders(&rects, cx);
         });
     }
     pub(super) fn fit(&mut self, window: &mut Window, cx: &mut Context<Self>) {

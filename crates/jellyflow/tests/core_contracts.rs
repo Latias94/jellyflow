@@ -7,6 +7,9 @@ mod best_practices_v016;
 #[path = "core_contracts/best_practices_v017.rs"]
 mod best_practices_v017;
 
+#[path = "core_contracts/best_practices_v018.rs"]
+mod best_practices_v018;
+
 #[path = "core_contracts/edge_styling.rs"]
 mod edge_styling;
 

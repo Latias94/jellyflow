@@ -515,7 +515,7 @@ fn scrub_coalesces_history_and_escape_preserves_prior_stop() {
         engine.navigate_back(None);
         assert_eq!(engine.viewport(), prior);
         assert!(!engine.can_navigate_back());
-        assert!(!engine.needs_tick());
+        assert!(!engine.wake_demand().needs_tick());
     }
 }
 

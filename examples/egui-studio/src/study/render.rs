@@ -228,18 +228,13 @@ impl StudyScene {
 
         let release = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
         let before = release.then(|| self.canvas.capture_layout_rect_snapshot(&self.store));
-        let geometry = if release {
-            LayoutGeometry::sizes_from_view(self.canvas.engine.view())
-        } else {
-            LayoutGeometry::default()
-        };
         let mut added = None;
         let painter = ui.painter().clone();
-        let focus = self.canvas.engine.view().focus_root();
-        let outside_parent = focus
-            .and_then(|id| self.store.node(id))
-            .and_then(|node| node.hierarchy_parent());
-        let mut handler = |store: &mut StudyStore, request: DropRequest| {
+        let mut handler = |store: &mut StudyStore, view: &CanvasView, request: DropRequest| {
+            let focus = view.focus_root();
+            let outside_parent = focus
+                .and_then(|id| store.node(id))
+                .and_then(|node| node.hierarchy_parent());
             let external = request.external_payload_id.is_some();
             if focus.is_some()
                 && match request.preview.intent {
@@ -255,6 +250,7 @@ impl StudyScene {
                     "Exit focus to drop outside this branch.".into(),
                 ));
             }
+            let geometry = LayoutGeometry::sizes_from_view(view);
             let outcome = commit_drop(
                 store,
                 &policy,
