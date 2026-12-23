@@ -286,12 +286,13 @@ impl FramePlan {
     }
 
     /// Obstacles that offscreen indicator pills should avoid inside `safe`:
-    /// non-container or collapsed foreground nodes intersecting `safe`, the minimap panel, and
-    /// registered HUD occluders.
+    /// non-container or collapsed foreground nodes and collapsed backdrop containers intersecting
+    /// `safe`, the minimap panel, and registered HUD occluders.
     pub fn indicator_obstacles(&self, safe: ViewRect) -> impl Iterator<Item = ViewRect> + '_ {
         self.foreground_nodes
             .iter()
             .filter(|n| !n.is_container || n.container_collapsed)
+            .chain(self.backdrop_nodes.iter().filter(|n| n.container_collapsed))
             .map(NodeLayoutItem::screen_rect)
             .filter(move |rect| safe.intersects(*rect))
             .chain(self.minimap_projection.map(|p| p.panel_rect))

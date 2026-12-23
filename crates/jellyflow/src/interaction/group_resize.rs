@@ -258,7 +258,7 @@ impl GroupResizeState {
         }
         let (bounds, guides, uniform) =
             if (!moves_x || delta.x == 0.0) && (!moves_y || delta.y == 0.0) {
-                (initial, Vec::new(), None)
+                (initial, [None, None], None)
             } else {
                 let mut resize =
                     UniformResize::new(initial, handle, delta, settings, sample.modifiers.alt);
@@ -309,7 +309,7 @@ impl GroupResizeState {
                     let (anchor, scale) = resize.scale();
                     (
                         scaled_rect(initial, anchor, scale),
-                        Vec::new(),
+                        [None, None],
                         Some((anchor, scale)),
                     )
                 } else {
@@ -339,10 +339,9 @@ impl GroupResizeState {
             let d = point - initial.origin;
             bounds.origin + CanvasPoint::new(d.x * factor.x, d.y * factor.y)
         };
-        let mut nodes = BTreeMap::new();
-        for (&id, member) in &self.members {
+        let member_rect = |member: &ResizeMember| {
             let old = member.rect;
-            let rect = if bounds == initial || !member.movable {
+            if bounds == initial || !member.movable {
                 old
             } else if member.resizable
                 && let Some((anchor, scale)) = uniform
@@ -364,20 +363,44 @@ impl GroupResizeState {
                     center - CanvasPoint::new(old.size.width * 0.5, old.size.height * 0.5),
                     old.size,
                 )
-            };
-            if !rect.is_positive_finite() {
+            }
+        };
+        for member in self.members.values() {
+            if !member_rect(member).is_positive_finite() {
                 return;
             }
-            nodes.insert(id, rect);
+        }
+        for &(owner, rect) in self.followers.values() {
+            let owner_member = &self.members[&owner];
+            let delta = member_rect(owner_member).origin - owner_member.rect.origin;
+            if rect.translated(delta).is_none() {
+                return;
+            }
+        }
+        self.preview.handle = handle;
+        self.preview.bounds = bounds;
+        self.preview.guides.clear();
+        self.preview.guides.extend(guides.into_iter().flatten());
+        self.preview
+            .nodes
+            .retain(|id, _| self.members.contains_key(id) || self.followers.contains_key(id));
+        for (&id, member) in &self.members {
+            let rect = member_rect(member);
+            if let Some(slot) = self.preview.nodes.get_mut(&id) {
+                *slot = rect;
+            } else {
+                self.preview.nodes.insert(id, rect);
+            }
         }
         for (&node, &(owner, rect)) in &self.followers {
-            let delta = nodes[&owner].origin - self.members[&owner].rect.origin;
-            let Some(rect) = rect.translated(delta) else {
-                return;
-            };
-            nodes.insert(node, rect);
+            let delta = self.preview.nodes[&owner].origin - self.members[&owner].rect.origin;
+            let rect = rect.translated(delta).expect("validated follower rect");
+            if let Some(slot) = self.preview.nodes.get_mut(&node) {
+                *slot = rect;
+            } else {
+                self.preview.nodes.insert(node, rect);
+            }
         }
-        self.preview = GroupResizePreview::new(handle, bounds, nodes, guides);
     }
 
     pub(super) fn changes<S: GraphSource + ?Sized>(

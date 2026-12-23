@@ -976,6 +976,7 @@ impl CanvasController {
     ) {
         let previous_wire = out.connection_preview.take();
         let payload = out.external_payload_id.take();
+        let previous_group_resize = out.group_resize.take();
         out.clear();
         let (hovered_node, hovered_edge, hovered_port) = self.visible_hover(source, view);
         *out = InteractionPresentation {
@@ -1023,7 +1024,28 @@ impl CanvasController {
                 None
             }
             InteractionMode::ResizingGroup(state) => {
-                out.group_resize = Some(state.preview.clone());
+                let mut preview = previous_group_resize.unwrap_or_else(|| {
+                    crate::GroupResizePreview::new(
+                        state.preview.handle,
+                        state.preview.bounds,
+                        BTreeMap::new(),
+                        Vec::new(),
+                    )
+                });
+                preview.handle = state.preview.handle;
+                preview.bounds = state.preview.bounds;
+                preview
+                    .nodes
+                    .retain(|id, _| state.preview.nodes.contains_key(id));
+                for (&id, &rect) in &state.preview.nodes {
+                    if let Some(slot) = preview.nodes.get_mut(&id) {
+                        *slot = rect;
+                    } else {
+                        preview.nodes.insert(id, rect);
+                    }
+                }
+                preview.guides.clone_from(&state.preview.guides);
+                out.group_resize = Some(preview);
                 out.alignment_guides.clone_from(&state.preview.guides);
                 None
             }

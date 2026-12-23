@@ -4,21 +4,33 @@ use super::{CanvasPoint, CanvasView, FxHashMap, FxHashSet, NodeId};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct ProjectedScope {
     pub(super) container_rects: FxHashMap<NodeId, crate::CanvasRect>,
-    pub(super) derived_routes: FxHashMap<crate::EdgeId, crate::DerivedEdgeRoute>,
+    pub(super) derived_routes: FxHashMap<crate::EdgeId, super::StampedDerivedRoute>,
 }
 
 impl CanvasView {
     pub fn view_container_rect_overrides(&self) -> &FxHashMap<NodeId, crate::CanvasRect> {
         &self.container_rect_overrides
     }
-    pub(crate) fn set_projected_view_active(&mut self, active: bool) -> bool {
+    pub(crate) fn set_projected_view_active(
+        &mut self,
+        active: bool,
+    ) -> (Vec<(NodeId, CanvasPoint, CanvasPoint)>, bool) {
         if self.projected_view_active == active {
-            return false;
+            return (Vec::new(), false);
         }
         self.projected_view_active = active;
-        let rects_changed = !self.recompute_effective_container_rects().is_empty();
-        let hulls_changed = self.refresh_projected_hull_visibility();
-        rects_changed || hulls_changed
+        let mut extras_changed = false;
+        // Suspend scope-owned routes before reverting container rects so endpoint changes
+        // caused by disabling projected frames do not prune suspended scope entries.
+        if !active {
+            extras_changed |= self.recompute_effective_derived_routes();
+        }
+        let changes = self.recompute_effective_container_rects();
+        if active {
+            extras_changed |= self.recompute_effective_derived_routes();
+        }
+        extras_changed |= self.refresh_projected_hull_visibility();
+        (changes, extras_changed)
     }
     pub fn set_view_container_rect_overrides(
         &mut self,
@@ -54,7 +66,7 @@ impl CanvasView {
         if self.projected_view_active {
             for scope in self.projected_scopes.values() {
                 for (&id, &rect) in &scope.container_rects {
-                    if self.nodes.get(&id).is_some_and(|n| n.is_container)
+                    if (!self.synced_indexes || self.nodes.get(&id).is_some_and(|n| n.is_container))
                         && rect.is_positive_finite()
                     {
                         next.insert(id, rect);
@@ -74,10 +86,7 @@ impl CanvasView {
         self.container_rect_overrides = next;
         self.refresh_resting(ids)
     }
-    pub(super) fn recompute_projected_hulls_from_scopes<S: crate::GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-    ) -> bool {
+    pub(super) fn recompute_projected_hulls_from_scopes(&mut self) -> bool {
         let mut frames = FxHashMap::default();
         for scope in self.projected_scopes.values() {
             frames.extend(scope.container_rects.iter().map(|(&id, &rect)| (id, rect)));
@@ -87,24 +96,36 @@ impl CanvasView {
             if !self.nodes.get(&id).is_some_and(|n| n.is_container) {
                 continue;
             }
-            let padding = self
-                .container_children(id)
-                .iter()
-                .filter_map(|&child| {
-                    if !self.is_node_effectively_visible(child) {
-                        return None;
-                    }
-                    let member = self.node_rect(source, child)?;
-                    Some(
+            let children = self.container_children(id);
+            let padding = if !children.is_empty() {
+                children
+                    .iter()
+                    .filter_map(|&child| {
+                        let node = self.nodes.get(&child)?;
+                        node.effectively_visible.then_some(node.rect)
+                    })
+                    .map(|member| {
                         (member.left() - rect.left())
                             .min(member.top() - rect.top())
                             .min(rect.right() - member.right())
-                            .min(rect.bottom() - member.bottom()),
-                    )
-                })
-                .reduce(f32::min)
-                .unwrap_or_default()
-                .max(0.0);
+                            .min(rect.bottom() - member.bottom())
+                    })
+                    .reduce(f32::min)
+            } else {
+                self.nodes
+                    .values()
+                    .filter(|n| n.container == Some(id) && n.effectively_visible)
+                    .map(|n| {
+                        let member = n.rect;
+                        (member.left() - rect.left())
+                            .min(member.top() - rect.top())
+                            .min(rect.right() - member.right())
+                            .min(rect.bottom() - member.bottom())
+                    })
+                    .reduce(f32::min)
+            }
+            .unwrap_or_default()
+            .max(0.0);
             next.insert(id, crate::HullOptions::new(padding, padding));
         }
         self.set_projected_hulls(next)
@@ -116,10 +137,9 @@ impl CanvasView {
         container_rects: impl IntoIterator<Item = (NodeId, crate::CanvasRect)>,
         derived_routes: impl IntoIterator<Item = crate::DerivedEdgeRoute>,
         replace_scope: bool,
-    ) -> bool {
-        let mut old_routes = Vec::new();
-        if replace_scope && let Some(old) = self.projected_scopes.remove(&scope_root) {
-            old_routes.extend(old.derived_routes.into_keys());
+    ) -> (Vec<(NodeId, CanvasPoint, CanvasPoint)>, bool) {
+        if replace_scope {
+            self.projected_scopes.remove(&scope_root);
         }
         let new_rects: FxHashMap<_, _> = container_rects
             .into_iter()
@@ -127,21 +147,33 @@ impl CanvasView {
                 self.nodes.get(id).is_some_and(|n| n.is_container) && rect.is_positive_finite()
             })
             .collect();
-        let new_routes: Vec<_> = derived_routes.into_iter().collect();
-        let new_route_edges: FxHashSet<_> = new_routes.iter().map(|r| r.edge).collect();
-        if self.nodes.contains_key(&scope_root) && (!new_rects.is_empty() || !new_routes.is_empty())
-        {
-            let layer = self.projected_scopes.entry(scope_root).or_default();
-            layer.container_rects.extend(new_rects);
-            for route in new_routes {
-                layer.derived_routes.insert(route.edge, route);
+        if self.nodes.contains_key(&scope_root) && !new_rects.is_empty() {
+            self.projected_scopes
+                .entry(scope_root)
+                .or_default()
+                .container_rects
+                .extend(new_rects);
+        }
+        // Apply container rect changes BEFORE stamping derived routes so routes incident to
+        // projected containers are stamped against their updated resting bounds.
+        let rect_changes = self.recompute_effective_container_rects();
+        if self.nodes.contains_key(&scope_root) {
+            let stamped_routes: Vec<_> = derived_routes
+                .into_iter()
+                .filter_map(|route| self.stamp_derived_route(source, route, Some(scope_root)))
+                .collect();
+            if !stamped_routes.is_empty() {
+                let layer = self.projected_scopes.entry(scope_root).or_default();
+                for (edge, route) in stamped_routes {
+                    layer.derived_routes.insert(edge, route);
+                }
             }
         }
-        let mut changed = !self.recompute_effective_container_rects().is_empty();
-        changed |= self.recompute_projected_hulls_from_scopes(source);
-        changed |=
-            self.apply_scope_derived_routes(source, scope_root, old_routes, &new_route_edges);
-        changed
+        self.projected_scopes
+            .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
+        let mut extras_changed = self.recompute_projected_hulls_from_scopes();
+        extras_changed |= self.recompute_effective_derived_routes();
+        (rect_changes, extras_changed)
     }
     pub fn auto_fit_projected_containers<S: crate::GraphSource + ?Sized>(
         &mut self,
@@ -352,7 +384,7 @@ impl CanvasView {
             ids.extend(self.container_rect_overrides.drain().map(|(id, _)| id));
             self.projected_scopes.clear();
             extra_changed |= self.set_projected_hulls(FxHashMap::default());
-            extra_changed |= self.remove_scope_owned_derived_routes(None);
+            extra_changed |= self.recompute_effective_derived_routes();
         }
         let changes = self.refresh_resting(ids);
         (changes, extra_changed)
@@ -471,6 +503,7 @@ impl CanvasView {
         moved: &mut FxHashSet<NodeId>,
     ) {
         let mut affected = FxHashSet::default();
+        let mut scopes_changed = false;
         if clear_all {
             affected.extend(
                 self.manual_container_rect_overrides
@@ -478,11 +511,13 @@ impl CanvasView {
                     .map(|(id, _)| id),
             );
             affected.extend(self.container_rect_overrides.drain().map(|(id, _)| id));
-            self.projected_scopes.clear();
+            if !self.projected_scopes.is_empty() {
+                self.projected_scopes.clear();
+                scopes_changed = true;
+            }
             self.set_projected_hulls(FxHashMap::default());
-            self.remove_scope_owned_derived_routes(None);
+            self.rematerialize_effective_derived_routes_deferred();
         } else {
-            let mut scopes_changed = false;
             for id in removed {
                 if self.manual_container_rect_overrides.remove(id).is_some() {
                     affected.insert(*id);
@@ -493,7 +528,6 @@ impl CanvasView {
                 if let Some(old) = self.projected_scopes.remove(id) {
                     scopes_changed = true;
                     affected.extend(old.container_rects.into_keys());
-                    self.remove_scope_owned_derived_routes(Some(*id));
                 }
                 for scope in self.projected_scopes.values_mut() {
                     if scope.container_rects.remove(id).is_some() {
@@ -504,19 +538,6 @@ impl CanvasView {
             if scopes_changed {
                 self.projected_scopes
                     .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
-                let active_frames: FxHashSet<_> = self
-                    .projected_scopes
-                    .values()
-                    .flat_map(|s| s.container_rects.keys().copied())
-                    .collect();
-                let next_hulls: FxHashMap<_, _> = self
-                    .hulls
-                    .projected_options
-                    .iter()
-                    .filter(|(id, _)| active_frames.contains(id))
-                    .map(|(&id, &opt)| (id, opt))
-                    .collect();
-                self.set_projected_hulls(next_hulls);
                 let mut next = self.manual_container_rect_overrides.clone();
                 if self.projected_view_active {
                     for scope in self.projected_scopes.values() {
@@ -551,10 +572,15 @@ impl CanvasView {
                 }
             }
         }
-        moved.extend(
-            self.reposition_resting(affected)
-                .into_iter()
-                .map(|(id, _, _)| id),
-        );
+        let repositioned = self.reposition_resting(affected);
+        let geometry_changed = !repositioned.is_empty();
+        moved.extend(repositioned.into_iter().map(|(id, _, _)| id));
+        if !clear_all && (scopes_changed || (geometry_changed && !self.projected_scopes.is_empty()))
+        {
+            self.recompute_projected_hulls_from_scopes();
+        }
+        if !clear_all && scopes_changed {
+            self.rematerialize_effective_derived_routes_deferred();
+        }
     }
 }

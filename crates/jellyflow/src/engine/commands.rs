@@ -531,6 +531,7 @@ impl CanvasEngine {
         {
             return self.cancel_gesture();
         }
+        self.awaiting_drop_label_publish &= self.has_label_attach_drop();
         self.refresh_drop_preview(source);
         self.controller
             .restore_drag_positions(&self.view, displayed);

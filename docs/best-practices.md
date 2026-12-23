@@ -264,8 +264,8 @@ Keep `profile.drop.orientation` synchronized with your active layout mode (call 
 ```rust,ignore
 use jellyflow::{CanvasProfile, GraphStore, MiniMapPlacement};
 use jellyflow_egui::{
-    CanvasAppearance, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks, FlowCanvasState,
-    MiniMapNodeStyle, MiniMapNodeTarget, MiniMapStyle, NodeRenderContext, ime_state,
+    CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks,
+    FlowCanvasState, MiniMapNodeStyle, MiniMapNodeTarget, NodeRenderContext, ime_state,
 };
 
 // 1. Setup once (in app state):
@@ -274,7 +274,7 @@ let profile = CanvasProfile::mindmap();
 let appearance = CanvasAppearance::default()
     .with_comfortable_hit_targets() // 28x28 logical min hit area on adornments, labels & host parts
     .with_minimap(MiniMapPlacement::BottomRight)
-    .with_minimap_style(MiniMapStyle::floating_light());
+    .with_minimap_style(CanvasTheme::floating_minimap_light());
 
 let mut canvas = FlowCanvasState::new(profile)
     .with_context_menu(true)
@@ -425,7 +425,7 @@ let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
 
 ## v0.18 host recipes
 
-The [executable v0.18 recipes](../crates/jellyflow/tests/core_contracts/best_practices_v018.rs), 18-workload [zero-alloc frame gate](../crates/jellyflow/tests/zero_alloc_frame.rs), [tactile craft suite](../crates/jellyflow/tests/core_contracts/handle_craft.rs), and v0.18 adapter suites ([layout](../crates/jellyflow-layout/tests/blackbox_v018.rs), [GPUI](../crates/jellyflow-gpui/src/shared/canvas/tests/v018.rs), [egui](../crates/jellyflow-egui/tests/adapter_smoke/v018.rs)) verify every contract below against the public crate boundary.
+The [executable v0.18 recipes](../crates/jellyflow/tests/core_contracts/best_practices_v018.rs), 19-workload [zero-alloc frame gate](../crates/jellyflow/tests/zero_alloc_frame.rs), [tactile craft suite](../crates/jellyflow/tests/core_contracts/handle_craft.rs), and v0.18 adapter suites ([layout](../crates/jellyflow-layout/tests/blackbox_v018.rs), [GPUI](../crates/jellyflow-gpui/src/shared/canvas/tests/v018.rs), [egui](../crates/jellyflow-egui/tests/adapter_smoke/v018.rs)) verify every contract below against the public crate boundary.
 
 ### Zero-allocation frame loop, `CanvasWake`, and shared `jellyflow::paint` primitives
 
@@ -532,7 +532,7 @@ fn refresh_projected_pane<S: GraphSource + ?Sized>(
 ```
 
 - Start from `CanvasProfile::projected_mindmap()` or `CanvasProfile::projected_outline()` to bundle `LayoutCoordinatePolicy::ProjectedView`, derived branch routing, and sensible mindmap defaults. Scope-layered projected container rects, routes, and transient hulls live inside `CanvasView`, so they reset on document switch, clone cleanly with the pane, and drop automatically with `CanvasEngine`.
-- For persistent layout edits, call `jellyflow_layout::apply_stamped_layout_to_engine(engine, target, stamped, animate)`. For mindmap edits, prefer `jellyflow_mindmap::apply_mindmap_plan_to_engine` to commit the `MindmapPlan`, apply view compaction, and drain returned `MindmapCommitReport` effects in one call.
+- For persistent layout edits, call `jellyflow_layout::apply_stamped_layout_to_engine(engine, target, stamped, animate)`. For mindmap edits, prefer `jellyflow_mindmap::apply_mindmap_plan_to_engine` to commit the `MindmapPlan`, sync locally via `sync_local_receipt_selecting`, compensate world shift, animate, and drain returned `MindmapCommitReport` effects in one call.
 
 ### SWR raster caching (`SwrRasterCache` / `RasterSlot` / `CachedRasterSlot`) and ink-ready seams
 
@@ -573,7 +573,7 @@ fn configure_ergonomics() -> CanvasEngine {
 ```
 
 - **Connect handle visuals**: Both adapters default to two-stage progressive handles (`3.5 px` resting dot -> `7.5 px` filled hover circle with `+` or directional arrow via `CanvasChromeStyle::with_connect_handle_visual_style` and `with_connect_handle_hover_glyph`). All handles and offscreen indicators automatically cull against `occluders`, the minimap rect, LOD, and `< 72 px` small-card thresholds.
-- **Blank-canvas wire drops & custom drop zones**: Pass a `WireDrop` to `plan_wire_drop_creation(source, view, &wire_drop, &WireDropPlanOptions::default())` to get a collision-free placement + stamped connection `WireDropPlan`. Register host drop targets as `CustomDropRegion`s to receive `DropIntent::CustomRegion(id)` inside `DropHandler`.
+- **Blank-canvas wire drops & custom drop zones**: Pass a `WireDrop` to `plan_wire_drop_creation(source, view, &wire_drop, WireDropPlanOptions::default())` to get a collision-free placement + stamped connection `WireDropPlan`. Register host drop targets as `CustomDropRegion`s to receive `DropIntent::CustomRegion { region, anchor }` inside `DropHandler`.
 - **Direct semantic dispatch**: Route menu items or custom host key resolvers directly through `CanvasInput::KeyBinding(...)`, `engine.dispatch_key_binding(...)`, or `engine.dispatch_with_key_resolver(...)`.
 
 ---
@@ -688,18 +688,21 @@ fn solve<S: GraphSource + ?Sized>(
 }
 
 fn install<S: GraphSource + ?Sized>(
-    source: &S, pane: &mut CanvasEngine, solved: &StampedLayoutResult,
+    source: &S,
+    pane: &mut CanvasEngine,
+    root: NodeId,
+    solved: &StampedLayoutResult,
 ) -> Result<bool, LayoutError> {
     if !solved.is_fresh_for(source, Some(pane)) {
         return Ok(false);
     }
     let patch: ViewLayoutPatch = solved.result.to_view_layout_patch(source)?;
-    patch.apply_to(pane, source, true);
+    patch.apply_to(pane, source, ViewLayoutScope { root }, PatchMode::ReplaceScope, true);
     Ok(true)
 }
 ```
 
-For worker execution, capture `DocumentStamp::of(source)` and `pane.view().revisions().geometry` alongside an immutable source snapshot and the request. Wrap the returned solve with `StampedLayoutResult::new(result, stamp, Some(generation))` using those original values. Recompute on `Ok(false)`. Track any extra content dependencies yourself. Use `try_into_batch(source)` for a persistent change after the pane check. For routing alone, `StampedEdgeRouteResult::try_install_routes` validates and installs the routes together.
+For worker execution, capture `DocumentStamp::of(source)`, `pane.view().revisions().geometry`, `pane.pane_id()`, and `LayoutGeometry::from_view(source, pane.view())` alongside an immutable source snapshot and the request. Wrap the returned solve with `StampedLayoutResult::new(result, stamp, Some(generation), Some(pane_id), geometry)` using those original values. Recompute on `Ok(false)`. Track any extra content dependencies yourself. Use `try_into_batch(source)` for a persistent change after the pane check. For routing alone, `StampedEdgeRouteResult::try_install_routes` validates and installs the routes together.
 
 ### Tune motion and frame a narrow mindmap
 

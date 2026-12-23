@@ -15,9 +15,9 @@ pub struct RibbonMeshOptions<'a> {
     pub pixels_per_point: f32,
     /// Logical fringe width, zero for backends supplying their own AA.
     pub fringe_px: f32,
-    /// Optional longitudinal fringe override for `Butt` / `Square` caps (e.g. `Some(0.0)` for
-    /// crossing cuts). When `None`, `Butt` caps clamp longitudinal extrusion so wide halos never
-    /// protrude into crossing gaps.
+    /// Optional longitudinal fringe override for `StrokeCap::Butt` caps (e.g. `Some(0.0)` for
+    /// crossing cuts). `Square` and `Round` caps always use `fringe_px`. When `None`, `Butt`
+    /// caps clamp longitudinal extrusion so wide halos never protrude into crossing gaps.
     pub cap_fringe_px: Option<f32>,
     pub caps: [StrokeCap; 2],
     /// Start and end radii over the original path, overridden by per-sample radii.
@@ -334,9 +334,9 @@ fn endpoint(
         )?;
     } else {
         let end_fringe = match (cap, cap_fringe_px) {
-            (_, Some(cf)) => cf,
+            (StrokeCap::Butt, Some(cf)) => cf,
             (StrokeCap::Butt, None) => fringe.min(0.65_f32.max(1.0 / stop.pixels_per_point)),
-            (StrokeCap::Square | StrokeCap::Round, None) => fringe,
+            (StrokeCap::Square | StrokeCap::Round, _) => fringe,
         };
         if end_fringe > 0. {
             let mut fringe_edge = |side: Edge| {
@@ -435,7 +435,7 @@ fn try_strip(
             let next = unit(stop.pos, run[i + 1].pos)?;
             let turn = tangent.cross(next);
             let dot = tangent.dot(next);
-            if i == join.last
+            if i == join.first
                 && let Some(t) = join.support_before
             {
                 let section =
@@ -677,5 +677,79 @@ mod tests {
                     && c.pos.y.is_finite()
             );
         }
+    }
+
+    #[test]
+    fn cap_fringe_override_applies_only_to_butt_caps_preserving_square_halo_spread() {
+        let (samples, len) = samples_for(&[ViewPoint::new(10.0, 0.0), ViewPoint::new(50.0, 0.0)]);
+        let mut builder = RibbonMeshBuilder::default();
+        let (mut verts, mut idx) = (Vec::new(), Vec::new());
+        assert!(builder.append(
+            &samples,
+            0.0..len,
+            RibbonMeshOptions {
+                half_widths: [2.0, 2.0],
+                fringe_px: 4.0,
+                cap_fringe_px: Some(0.0),
+                caps: [StrokeCap::Square, StrokeCap::Butt],
+                ..Default::default()
+            },
+            &mut verts,
+            &mut idx,
+        ));
+        let min_x = verts.iter().map(|v| v.pos.x).fold(f32::INFINITY, f32::min);
+        let max_x = verts
+            .iter()
+            .map(|v| v.pos.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        // Square start keeps full radius (2.0) + longitudinal fringe (4.0) -> 10.0 - 6.0 = 4.0.
+        assert!(
+            (min_x - 4.0).abs() < 1e-3,
+            "Square outer cap lost longitudinal fringe: min_x={min_x}"
+        );
+        // Butt crossing-cut end honors cap_fringe_px = Some(0.0) -> stops cleanly at 50.0.
+        assert!(
+            (max_x - 50.0).abs() < 1e-3,
+            "Butt crossing cut bled past 50.0: max_x={max_x}"
+        );
+    }
+
+    #[test]
+    fn merged_folded_join_group_emits_support_before_on_first_vertex() {
+        let points = [
+            ViewPoint::new(0.0, 0.0),
+            ViewPoint::new(100.0, 0.0),
+            ViewPoint::new(101.0, 0.5),
+            ViewPoint::new(101.0, 5.0),
+            ViewPoint::new(105.0, 5.0),
+        ];
+        let (samples, len) = samples_for(&points);
+        let mut builder = RibbonMeshBuilder::default();
+        let (mut verts, mut idx) = (Vec::new(), Vec::new());
+        assert!(builder.append(
+            &samples,
+            0.0..len,
+            RibbonMeshOptions {
+                half_widths: [6.0, 6.0],
+                fringe_px: 0.65,
+                caps: [StrokeCap::Butt, StrokeCap::Butt],
+                ..Default::default()
+            },
+            &mut verts,
+            &mut idx,
+        ));
+        assert!(!idx.is_empty());
+        // Support section on legs[0] (around x = 100 - 6.65 = 93.35) must preserve full core width
+        // on BOTH sides of y = 0 near x = 93.35 instead of collapsing from x = 0 straight to (101, 0.5).
+        let has_support_core_pos = verts.iter().any(|v| {
+            v.coverage == 1.0 && (v.pos.x - 93.35).abs() < 0.2 && (v.pos.y - 6.0).abs() < 0.1
+        });
+        let has_support_core_neg = verts.iter().any(|v| {
+            v.coverage == 1.0 && (v.pos.x - 93.35).abs() < 0.2 && (v.pos.y + 6.0).abs() < 0.1
+        });
+        assert!(
+            has_support_core_pos && has_support_core_neg,
+            "missing support_before section at x≈93.35 on merged folded join group"
+        );
     }
 }

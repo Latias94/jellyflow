@@ -273,7 +273,11 @@ impl MeasuredScreenCubic {
         });
     }
     /// Unit source-to-target analytic tangent at clamped arc-length `distance` along the curve.
-    pub(crate) fn unit_tangent_at_distance(self, distance: f64) -> Option<ViewPoint> {
+    pub(crate) fn unit_tangent_at_distance(
+        self,
+        distance: f64,
+        from_start: bool,
+    ) -> Option<ViewPoint> {
         if !distance.is_finite() {
             return None;
         }
@@ -283,7 +287,7 @@ impl MeasuredScreenCubic {
         let curve = self.curve.precise();
         let mut v = curve.tangent(t);
         if v.norm() <= len * 1e-12 {
-            let step = if d <= len * 0.5 { 1e-6 } else { -1e-6 };
+            let step = if from_start { 1e-6 } else { -1e-6 };
             let local = (t + step).clamp(0.0, 1.0);
             v = curve.tangent(if local == t {
                 (t - step).clamp(0.0, 1.0)
@@ -370,9 +374,7 @@ impl MeasuredScreenCubic {
                         continue;
                     }
                     let seg_dir = Point(seg.0 / seg_len, seg.1 / seg_len);
-                    if moved > 1e-3
-                        && (prev_back.dot(seg_dir) < 0.75 || init_back.dot(seg_dir) < 0.707)
-                    {
+                    if prev_back.dot(seg_dir) < 0.75 || init_back.dot(seg_dir) < 0.707 {
                         break;
                     }
                     safe_pt = sample_pt;
@@ -516,4 +518,54 @@ fn marker_pose_matches_polyline_chord_on_s_curve_and_preserves_closed_cubic_coll
             (dp.direction.x - dst_dir.0).abs() < 1e-3 && (dp.direction.y - dst_dir.1).abs() < 1e-3
         );
     }
+}
+
+#[test]
+fn step_one_sharp_turn_guard_prevents_near_tip_reversal_marker_inversion() {
+    for scale in [1.0_f32, 0.1_f32] {
+        let curve = ScreenCubic([0., -4., 92., 288.].map(|x| ViewPoint::new(x * scale, 0.)));
+        let measured = curve.measure().unwrap();
+        let interval = crate::resolve_edge_stroke_interval(
+            measured.length(),
+            0.0,
+            0.0,
+            1.5,
+            1.0,
+            crate::EdgeMarkerKind::ArrowClosed,
+            crate::EdgeMarkerKind::None,
+        )
+        .unwrap();
+        let pose = measured.marker_pose(&interval, true).unwrap();
+        // Curve departs left (x'(0) = -12), so the outward source marker direction is (+1, 0).
+        // Without the step == 1 guard, the near-tip reversal inverts the marker 180° to (-1, 0).
+        assert!(
+            pose.direction.x > 0.99 && pose.direction.y.abs() < 1e-3,
+            "scale={scale} near-tip reversal inverted source marker: {:?}",
+            pose.direction
+        );
+    }
+}
+
+#[test]
+fn unit_tangent_at_midpoint_cusp_steps_into_the_active_shaft_side() {
+    // Symmetric cusp at t = 0.5 (x'(0.5) = 0, y'(0.5) = 0): incoming shaft (t < 0.5) rises (+y),
+    // outgoing shaft (t > 0.5) descends (-y).
+    let curve = ScreenCubic([
+        ViewPoint::new(0.0, 0.0),
+        ViewPoint::new(10.0, 10.0),
+        ViewPoint::new(0.0, 10.0),
+        ViewPoint::new(10.0, 0.0),
+    ]);
+    let measured = curve.measure().unwrap();
+    let mid = measured.length() * 0.5;
+    let from_start = measured.unit_tangent_at_distance(mid, true).unwrap();
+    let from_end = measured.unit_tangent_at_distance(mid, false).unwrap();
+    assert!(
+        from_start.y < -0.99 && from_start.x.abs() < 1e-2,
+        "from_start cusp should step into t > 0.5 (-y), got {from_start:?}"
+    );
+    assert!(
+        from_end.y > 0.99 && from_end.x.abs() < 1e-2,
+        "from_end cusp should step into t < 0.5 (+y), got {from_end:?}"
+    );
 }

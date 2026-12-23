@@ -311,6 +311,27 @@ impl CanvasView {
         self.pick_node_filtered(source, view_point, |n| n.z_index < 0)
     }
 
+    pub(crate) fn is_projected_only_hull(&self, id: NodeId) -> bool {
+        self.hulls.is_projected_only(id, self.projected_view_active)
+    }
+
+    pub(crate) fn container_hit_contains(
+        &self,
+        id: NodeId,
+        rect: CanvasRect,
+        hulls: Option<&super::FrameHulls>,
+        pt: CanvasPoint,
+        min_size: f32,
+    ) -> bool {
+        match self.active_hull(id, hulls) {
+            Some(hull) if self.hulls.is_projected_only(id, self.projected_view_active) => {
+                hull.contains_point(pt) || node_hit_contains(rect, pt, min_size)
+            }
+            Some(hull) => hull.contains_point(pt),
+            None => node_hit_contains(rect, pt, min_size),
+        }
+    }
+
     fn pick_node_filtered<S: GraphSource + ?Sized>(
         &self,
         _source: &S,
@@ -337,10 +358,8 @@ impl CanvasView {
                     self.nodes.get(&node_id).is_some_and(|n| {
                         n.effectively_visible
                             && pred(n)
-                            && self.container_hull(node_id).map_or_else(
-                                || node_hit_contains(n.rect, canvas_pt, min_size),
-                                |h| h.contains_point(canvas_pt),
-                            )
+                            && self
+                                .container_hit_contains(node_id, n.rect, None, canvas_pt, min_size)
                     })
                 })
                 .max_by_key(|id| {
@@ -370,10 +389,7 @@ impl CanvasView {
         let mut consider = |id, node: &InternalNode, rect| {
             if node.effectively_visible
                 && foreground.is_none_or(|fg| fg == (node.z_index >= 0))
-                && hulls.get(id).map_or_else(
-                    || node_hit_contains(rect, point, min_size),
-                    |h| h.contains_point(point),
-                )
+                && self.container_hit_contains(id, rect, Some(hulls), point, min_size)
             {
                 let rank = (
                     node.z_index >= 0,
@@ -401,7 +417,9 @@ impl CanvasView {
             }
         }
         self.visit_hull_candidates(query, Some(hulls), |id| {
-            if let Some(node) = self.nodes.get(&id) {
+            if !overrides.contains_key(&id)
+                && let Some(node) = self.nodes.get(&id)
+            {
                 consider(id, node, node.rect);
             }
         });

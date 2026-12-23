@@ -376,10 +376,7 @@ pub(super) fn detached_containers<S: GraphSource + ?Sized>(
                 let frame = view.node_rect(source, container)?;
                 let final_rect = view.node_rect(source, id)?.translated(delta)?;
                 let center = final_rect.center()?;
-                let inside = view.container_hull(container).map_or_else(
-                    || frame.contains_point(center),
-                    |hull| hull.contains_point(center),
-                );
+                let inside = view.container_hit_contains(container, frame, None, center, 0.0);
                 (frame.is_positive_finite() && !inside).then_some((id, None))
             }),
     );

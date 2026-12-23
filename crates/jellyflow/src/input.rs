@@ -1129,7 +1129,9 @@ impl CanvasEffects {
         } else {
             self.needs_tick |= other.needs_tick;
             self.needs_visual_frame |= other.needs_visual_frame;
-            if let Some(mut wake) = self.wake {
+            if other.needs_tick || other.needs_visual_frame {
+                self.wake = None;
+            } else if let Some(mut wake) = self.wake {
                 self.redraw |= wake.redraw;
                 wake.redraw = self.redraw;
                 if (self.needs_tick && !wake.needs_tick())

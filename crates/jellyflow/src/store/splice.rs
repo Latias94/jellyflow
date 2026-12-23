@@ -52,7 +52,7 @@ fn resolve_splice_anchors_with_validator<S: GraphSource + ?Sized>(
         return None;
     }
     let strict = policy.connection_mode == ConnectionMode::Strict;
-    let resolve = |input: bool, blocked_single_port: Option<PortId>| {
+    let resolve = |input: bool, blocked_ports: &[PortId]| {
         let (outer, direction) = if input {
             (
                 ConnectionEndpoint::new(original.source, original.source_anchor),
@@ -67,7 +67,7 @@ fn resolve_splice_anchors_with_validator<S: GraphSource + ?Sized>(
         let valid = |anchor: EdgeAnchor, custom: Option<ConnectionValidator<'_>>| {
             if !anchor.is_valid()
                 || anchor.port_id().is_some_and(|p| {
-                    blocked_single_port == Some(p)
+                    blocked_ports.contains(&p)
                         || source
                             .port(p)
                             .is_none_or(|f| f.node != node || (strict && f.direction != direction))
@@ -147,17 +147,42 @@ fn resolve_splice_anchors_with_validator<S: GraphSource + ?Sized>(
             }
         }
     };
-    let in_anchor = resolve(true, None)?;
+    let in_anchor = resolve(true, &[])?;
     let blocked_single = in_anchor.port_id().filter(|&p| {
         source
             .port(p)
             .is_some_and(|facts| facts.capacity == PortCapacity::Single)
     });
-    let out_anchor = resolve(false, blocked_single)?;
-    Some(ResolvedSpliceAnchors {
-        in_anchor,
-        out_anchor,
-    })
+    if let Some(out_anchor) = resolve(false, blocked_single.as_slice()) {
+        return Some(ResolvedSpliceAnchors {
+            in_anchor,
+            out_anchor,
+        });
+    }
+    if matches!(mode, SpliceAnchorPolicy::AutoCompatible)
+        && !strict
+        && let Some(first_blocked) = blocked_single
+    {
+        let mut excluded_in = vec![first_blocked];
+        while let Some(in_anchor) = resolve(true, &excluded_in) {
+            let out_blocked = in_anchor.port_id().filter(|&p| {
+                source
+                    .port(p)
+                    .is_some_and(|facts| facts.capacity == PortCapacity::Single)
+            });
+            if let Some(out_anchor) = resolve(false, out_blocked.as_slice()) {
+                return Some(ResolvedSpliceAnchors {
+                    in_anchor,
+                    out_anchor,
+                });
+            }
+            let Some(p) = out_blocked else {
+                break;
+            };
+            excluded_in.push(p);
+        }
+    }
+    None
 }
 /// Resolves input and output ports for splicing a node into a typed port-to-port edge.
 /// The compatibility callback receives an output port followed by an input port for each

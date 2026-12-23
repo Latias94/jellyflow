@@ -589,10 +589,15 @@ impl CanvasEngine {
         }
         self.clicks.moved(sample);
         if self.awaiting_drop_label(target) {
-            return CanvasEffects {
-                consumed: true,
-                ..Default::default()
-            };
+            if self.pointer_occluded(sample.view_pos, sample.viewport_size, ctx.minimap_rect) {
+                self.awaiting_drop_label_publish = false;
+                self.controller.clear_occluded_targets();
+            } else {
+                return CanvasEffects {
+                    consumed: true,
+                    ..Default::default()
+                };
+            }
         }
         match self.pointer {
             Some(HeldPointer::MiniMap(projection)) => return self.pan_minimap(projection, sample),

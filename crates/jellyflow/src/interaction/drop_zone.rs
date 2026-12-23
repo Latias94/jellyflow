@@ -885,16 +885,12 @@ fn probe_drop<S: GraphSource + ?Sized>(
                 continue;
             };
             if facts.is_container || facts.z_index < 0 {
-                let hull = view.active_hull(id, hulls);
                 if config.enable_container_drop
                     && facts.is_container
                     && (container_hit.is_none() || explicit_container == Some(id))
                     && !container_excluded.contains(&id)
                     && !subject_set.contains(&id)
-                    && hull.map_or_else(
-                        || rect.contains_point(canvas_pos),
-                        |h| h.contains_point(canvas_pos),
-                    )
+                    && view.container_hit_contains(id, rect, hulls, canvas_pos, 0.0)
                     && container_drop_allowed(
                         source,
                         facts.container,
@@ -903,7 +899,7 @@ fn probe_drop<S: GraphSource + ?Sized>(
                         visited,
                     )
                 {
-                    container_hit = Some((id, hull.map_or(rect, crate::RoundedHull::bounds)));
+                    container_hit = Some((id, view.active_bounds(id, hulls, rect)));
                 }
             } else if !branch_excludes(id) {
                 let node_badges = badges(id, rect);

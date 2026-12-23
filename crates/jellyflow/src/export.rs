@@ -211,6 +211,15 @@ impl<'a> ResolvedSvgEdgeStyle<'a> {
             },
         }
     }
+
+    fn fork_trunk_key(&self) -> (&str, u32, Option<&str>, u32) {
+        (
+            self.stroke_color.as_ref(),
+            (self.opacity + 0.0).to_bits(),
+            self.dash_array.as_deref(),
+            (self.dash_offset + 0.0).to_bits(),
+        )
+    }
 }
 
 /// Borrowed host drawing callbacks. Pass trusted world-space SVG markup to the fragment callbacks.
@@ -730,7 +739,7 @@ fn paint_edges<S: GraphSource + ?Sized>(
     let mut wings = ForkWingAccumulator::new();
     for (slot, item) in items.iter().enumerate() {
         let style = style_at(slot);
-        wings.record_edge_item(item, style, style.stroke_width);
+        wings.record_edge_item(item, style.fork_trunk_key(), style.stroke_width);
     }
     let selected_trunks;
     let trunks = if matches!(scope, ExportScope::Selection) {
@@ -739,15 +748,22 @@ fn paint_edges<S: GraphSource + ?Sized>(
     } else {
         &plan.fork_trunks
     };
+    let default_trunk_key = default_style.fork_trunk_key();
     for (slot, trunk) in trunks.iter().enumerate() {
-        let (style, width, _) = wings.resolve(
+        let ((stroke_color, opacity_bits, dash_array, dash_offset_bits), width, _) = wings.resolve(
             trunk.parent,
             trunk.side,
-            &default_style,
+            default_trunk_key,
             default_style.stroke_width,
         );
-        let mut style = style.clone();
-        style.stroke_width = width;
+        let style = ResolvedSvgEdgeStyle {
+            stroke_color: Cow::Borrowed(stroke_color),
+            stroke_width: width,
+            dash_array: dash_array.map(str::to_owned),
+            opacity: f32::from_bits(opacity_bits),
+            gradient_end_color: None,
+            dash_offset: f32::from_bits(dash_offset_bits),
+        };
         let commands = [
             PathCommand::MoveTo(trunk.start),
             PathCommand::LineTo(trunk.end),

@@ -53,6 +53,20 @@ impl EdgeLabelPass {
         chrome: &CanvasChromeStyle,
         scratch: &mut EdgeLabelPassScratch,
     ) -> &mut [EdgeLabelCandidate] {
+        self.prepare_candidates_with_attach(frame, source, chrome, scratch)
+            .1
+    }
+
+    /// Prepares unmeasured candidates for `frame` and returns both the resolved drag-attach
+    /// `(edge, label_index)` target and the mutable candidate slice so hosts can measure and
+    /// style the attach target in a single pass.
+    pub fn prepare_candidates_with_attach<S: GraphSource + ?Sized>(
+        &mut self,
+        frame: &FramePlan,
+        source: &S,
+        chrome: &CanvasChromeStyle,
+        scratch: &mut EdgeLabelPassScratch,
+    ) -> (Option<(EdgeId, usize)>, &mut [EdgeLabelCandidate]) {
         self.attach_label_rect = None;
         self.target = frame
             .presentation
@@ -101,6 +115,11 @@ impl EdgeLabelPass {
                     .with_pinned(pinned),
             );
         }
+        (self.target, &mut self.candidates)
+    }
+
+    /// Returns the mutable slice of prepared candidates in `FramePlan::edge_labels` order.
+    pub fn candidates_mut(&mut self) -> &mut [EdgeLabelCandidate] {
         &mut self.candidates
     }
     /// Place pinned labels first and clear any previous native feedback.

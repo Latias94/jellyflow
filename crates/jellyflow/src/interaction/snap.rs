@@ -483,7 +483,11 @@ pub(super) fn snap_resize_rect_with_config<S: GraphSource + ?Sized>(
         resize,
         previous,
     );
-    (rect, position_in_rect(rect, origin), guides)
+    (
+        rect,
+        position_in_rect(rect, origin),
+        guides.into_iter().flatten().collect(),
+    )
 }
 
 pub(super) fn min_resize_size(config: GestureSettings) -> CanvasSize {
@@ -513,7 +517,7 @@ pub(super) fn snap_resize_bounds<S: GraphSource + ?Sized>(
     delta: CanvasPoint,
     resize: UniformResize,
     previous: &[AlignmentGuide],
-) -> (CanvasRect, Vec<AlignmentGuide>) {
+) -> (CanvasRect, [Option<AlignmentGuide>; 2]) {
     let [x_limits, y_limits] = resize.limits;
     let [min_w, min_h] = resize.minimum_lengths;
     let CanvasPoint { x: dx, y: dy } = delta;
@@ -556,7 +560,7 @@ pub(super) fn snap_resize_bounds<S: GraphSource + ?Sized>(
 
     let mut snapped_x: Option<f32> = None;
     let mut snapped_y: Option<f32> = None;
-    let mut guides = Vec::with_capacity(2);
+    let mut guides: [Option<AlignmentGuide>; 2] = [None, None];
 
     if let Some(tol_px) = config
         .alignment_snap_px
@@ -628,14 +632,14 @@ pub(super) fn snap_resize_bounds<S: GraphSource + ?Sized>(
 
         if let Some((_, coord, _)) = best_x {
             snapped_x = Some(coord);
-            guides.push(AlignmentGuide {
+            guides[0] = Some(AlignmentGuide {
                 axis: AlignmentAxis::Vertical,
                 coordinate: coord,
             });
         }
         if let Some((_, coord, _)) = best_y {
             snapped_y = Some(coord);
-            guides.push(AlignmentGuide {
+            guides[1] = Some(AlignmentGuide {
                 axis: AlignmentAxis::Horizontal,
                 coordinate: coord,
             });
@@ -698,25 +702,29 @@ pub(super) fn snap_resize_bounds<S: GraphSource + ?Sized>(
         y_limits,
         min_h,
     );
-    guides.retain(|g| {
-        let edge = match g.axis {
-            AlignmentAxis::Vertical => {
-                if moves_left {
-                    x
-                } else {
-                    x + w
+    for slot in &mut guides {
+        if let Some(g) = *slot {
+            let edge = match g.axis {
+                AlignmentAxis::Vertical => {
+                    if moves_left {
+                        x
+                    } else {
+                        x + w
+                    }
                 }
-            }
-            AlignmentAxis::Horizontal => {
-                if moves_top {
-                    y
-                } else {
-                    y + h
+                AlignmentAxis::Horizontal => {
+                    if moves_top {
+                        y
+                    } else {
+                        y + h
+                    }
                 }
+            };
+            if (edge - g.coordinate).abs() >= 0.001 {
+                *slot = None;
             }
-        };
-        (edge - g.coordinate).abs() < 0.001
-    });
+        }
+    }
     (
         CanvasRect::new(CanvasPoint::new(x, y), CanvasSize::new(w, h)),
         guides,

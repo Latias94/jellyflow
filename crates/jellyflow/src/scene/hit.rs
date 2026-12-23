@@ -1633,6 +1633,7 @@ impl HitPlan {
     #[must_use]
     pub fn hover_edge_owner<S: GraphSource + ?Sized>(
         &self,
+        view: &CanvasView,
         source: &S,
         point: ViewPoint,
         hit: HitTarget,
@@ -1657,7 +1658,11 @@ impl HitPlan {
                 .rev()
                 .find(|overlay| overlay.id == id)
                 .and_then(|overlay| overlay.owner.edge())
-                .filter(|&edge| source.edge(edge).is_some()),
+                .filter(|&edge| {
+                    source.edge(edge).is_some_and(|e| {
+                        !e.hidden && view.resolve_effective_edge_endpoints(&e).is_some()
+                    })
+                }),
             _ => None,
         }
     }
@@ -1904,21 +1909,28 @@ impl<'a> HandleClip<'a> {
                     i += 1;
                     continue;
                 }
-                let mut written = false;
+                let mut strips = [(part, ViewRect::default()); 4];
+                let mut count = 0;
                 for strip in subtract_view_rect(band, panel) {
                     if strip.is_positive_finite() {
-                        if !written {
-                            layout.resize_bands[i] = (part, strip);
-                            written = true;
-                        } else {
-                            layout.resize_bands.push((part, strip));
-                        }
+                        strips[count] = (part, strip);
+                        count += 1;
                     }
                 }
-                if written {
-                    i += 1;
-                } else {
-                    layout.resize_bands.swap_remove(i);
+                match count {
+                    0 => {
+                        layout.resize_bands.remove(i);
+                    }
+                    1 => {
+                        layout.resize_bands[i] = strips[0];
+                        i += 1;
+                    }
+                    _ => {
+                        layout
+                            .resize_bands
+                            .splice(i..=i, strips[..count].iter().copied());
+                        i += count;
+                    }
                 }
             }
         }

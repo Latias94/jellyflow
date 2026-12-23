@@ -23,7 +23,7 @@ impl CanvasView {
         let spatial_key = source.revisions().map(|r| r.spatial_key());
         if spatial_key.is_some() && self.last_sync == Some((document, spatial_key)) {
             self.last_sync_kind = super::SyncKind::Noop;
-            if !self.derived_routes.is_empty() {
+            if self.has_any_derived_routes() {
                 self.index_dirty_edges();
             }
             return;
@@ -60,7 +60,7 @@ impl CanvasView {
     /// into a freshly synced projection view without duplicating route caches.
     pub(crate) fn copy_projection_overrides<S: GraphSource + ?Sized>(
         &mut self,
-        source: &S,
+        _source: &S,
         previous: &Self,
     ) {
         self.replace_all_resting(previous.view_layout_overrides.clone());
@@ -101,7 +101,7 @@ impl CanvasView {
         for (&id, &options) in &previous.hulls.options {
             self.set_container_hull(id, Some(options));
         }
-        self.recompute_projected_hulls_from_scopes(source);
+        self.recompute_projected_hulls_from_scopes();
     }
 
     /// True only for a known, synchronized document and spatial revision pair.
@@ -377,6 +377,9 @@ impl CanvasView {
         if hierarchy_dirty {
             self.rebuild_hierarchy_and_visibility(&mut moved_or_changed_nodes);
             bounds_dirty = true;
+            if cold && !self.projected_scopes.is_empty() {
+                self.recompute_projected_hulls_from_scopes();
+            }
         }
         if bounds_dirty {
             self.cached_content_bounds = None;
@@ -452,6 +455,29 @@ impl CanvasView {
         scene_dirty |= !dead_edges.is_empty();
         for id in dead_edges {
             self.remove_synced_edge(id, &mut pair_members_changed);
+        }
+        if cold && self.has_any_derived_routes() {
+            let stale_edges: Vec<_> = self
+                .derived_routes
+                .keys()
+                .chain(self.external_derived_routes.keys())
+                .chain(
+                    self.projected_scopes
+                        .values()
+                        .flat_map(|s| s.derived_routes.keys()),
+                )
+                .filter(|id| !live_edges.contains(id))
+                .copied()
+                .collect();
+            for id in stale_edges {
+                self.derived_routes.remove(&id);
+                self.external_derived_routes.remove(&id);
+                for scope in self.projected_scopes.values_mut() {
+                    scope.derived_routes.remove(&id);
+                }
+            }
+            self.projected_scopes
+                .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
         }
 
         // Parallel siblings need fresh offsets whenever group cardinality changes.
@@ -855,14 +881,24 @@ impl CanvasView {
             self.dirty_edges
                 .extend(self.node_route_edges.get(id).into_iter().flatten().copied());
         }
-        if !self.derived_routes.is_empty() {
+        if self.has_any_derived_routes() {
+            let derived = &self.derived_routes;
+            let external = &self.external_derived_routes;
+            let scopes = &self.projected_scopes;
+            let node_edges = &self.node_document_edges;
             self.dirty_edges.extend(geometry.iter().flat_map(|id| {
-                self.node_document_edges
+                node_edges
                     .get(id)
                     .into_iter()
                     .flatten()
                     .copied()
-                    .filter(|edge| self.derived_routes.contains_key(edge))
+                    .filter(|edge| {
+                        derived.contains_key(edge)
+                            || external.contains_key(edge)
+                            || scopes
+                                .values()
+                                .any(|scope| scope.derived_routes.contains_key(edge))
+                    })
             }));
         }
         self.refresh_hulls(geometry.iter().chain(&changed).copied());
@@ -1093,6 +1129,7 @@ impl CanvasView {
         self.node_ports.clear();
         self.port_geometry.clear();
         self.routes.clear();
+        self.external_derived_routes.clear();
         self.derived_routes.clear();
         self.edge_fingerprints.clear();
         self.fan_out.reset();

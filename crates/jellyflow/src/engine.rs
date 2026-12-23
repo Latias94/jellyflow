@@ -486,7 +486,7 @@ impl CanvasEngine {
         view.set_min_node_hit_size(profile.scene.min_node_hit_size_px);
         view.set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
         view.set_collapsed_container_sizing(profile.scene.collapsed_container_sizing);
-        view.set_projected_view_active(
+        let _ = view.set_projected_view_active(
             profile.interaction.layout_coordinate_policy
                 == crate::LayoutCoordinatePolicy::ProjectedView,
         );
@@ -743,8 +743,10 @@ impl CanvasEngine {
             return false;
         }
         self.controller.profile.interaction.layout_coordinate_policy = policy;
-        self.view
+        let (changes, _) = self
+            .view
             .set_projected_view_active(policy == crate::LayoutCoordinatePolicy::ProjectedView);
+        let _ = self.apply_resting_changes(changes, false);
         self.view.advance_scene_rev();
         self.view.clear_drop_labels();
         self.drop_probe_dirty = true;
@@ -891,7 +893,7 @@ impl CanvasEngine {
         fresh.release_pending = self.release_pending;
         fresh.pending_events = std::mem::take(&mut self.pending_events);
         fresh.view.inherit_state(&mut self.view);
-        fresh.view.set_projected_view_active(
+        let _ = fresh.view.set_projected_view_active(
             fresh.profile().interaction.layout_coordinate_policy
                 == crate::LayoutCoordinatePolicy::ProjectedView,
         );
@@ -930,10 +932,11 @@ impl CanvasEngine {
             .set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
         self.view
             .set_collapsed_container_sizing(profile.scene.collapsed_container_sizing);
-        self.view.set_projected_view_active(
+        let (changes, _) = self.view.set_projected_view_active(
             profile.interaction.layout_coordinate_policy
                 == crate::LayoutCoordinatePolicy::ProjectedView,
         );
+        let _ = self.apply_resting_changes(changes, false);
         self.animator.cancel();
         effects.events.extend(
             self.update_viewport(self.viewport(), crate::ChangeOrigin::Programmatic)
@@ -1563,6 +1566,13 @@ impl CanvasEngine {
         }
         self.layout_animator.prune_missing(source);
         self.preview_animator.prune_missing(source);
+        self.overlays.retain(|overlay| match overlay.owner {
+            crate::OverlayOwner::None => true,
+            crate::OverlayOwner::Node(node, _) => self.view.is_node_effectively_visible(node),
+            crate::OverlayOwner::Edge(edge) => source.edge(edge).is_some_and(|e| {
+                !e.hidden && self.view.resolve_effective_edge_endpoints(&e).is_some()
+            }),
+        });
         self.controller.prune_hover(source, &self.view);
         self.refresh_optical();
         self.optical.prune(&self.view, source);

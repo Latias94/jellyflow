@@ -482,6 +482,7 @@ pub struct CanvasView {
     node_index: HierarchicalSpatialIndex<NodeId>,
     edge_index: HierarchicalSpatialIndex<EdgeId>,
     dirty_edges: DirtyEdges,
+    external_derived_routes: FxHashMap<EdgeId, StampedDerivedRoute>,
     derived_routes: FxHashMap<EdgeId, StampedDerivedRoute>,
     unbounded_dirty_edges: FxHashSet<EdgeId>,
     port_index: HierarchicalSpatialIndex<PortId>,
@@ -573,6 +574,7 @@ impl CanvasView {
             node_index: HierarchicalSpatialIndex::default(),
             edge_index: HierarchicalSpatialIndex::default(),
             dirty_edges: DirtyEdges::default(),
+            external_derived_routes: FxHashMap::default(),
             derived_routes: FxHashMap::default(),
             unbounded_dirty_edges: FxHashSet::default(),
             port_index: HierarchicalSpatialIndex::default(),
@@ -720,6 +722,7 @@ impl CanvasView {
         self.container_fold_overrides = std::mem::take(&mut previous.container_fold_overrides);
         self.collapsed_container_sizes = std::mem::take(&mut previous.collapsed_container_sizes);
         self.view_hidden_nodes = std::mem::take(&mut previous.view_hidden_nodes);
+        self.external_derived_routes = std::mem::take(&mut previous.external_derived_routes);
         self.derived_routes = std::mem::take(&mut previous.derived_routes);
         self.extra_content_bounds = previous.extra_content_bounds;
         self.focus_root = previous.focus_root;
@@ -727,6 +730,7 @@ impl CanvasView {
         self.emphasis_mode = std::mem::take(&mut previous.emphasis_mode);
         self.view_layout_overrides = std::mem::take(&mut previous.view_layout_overrides);
         self.custom_drop_regions = std::mem::take(&mut previous.custom_drop_regions);
+        self.projected_view_active = previous.projected_view_active;
         self.manual_container_rect_overrides =
             std::mem::take(&mut previous.manual_container_rect_overrides);
         self.container_rect_overrides = std::mem::take(&mut previous.container_rect_overrides);

@@ -12,7 +12,7 @@ readme = "README.md"
 keywords = ["graph", "node-graph", "mindmap", "gpui", "canvas"]
 categories = ["gui", "visualization"]
 
-# Standalone workspace so gpui-kit 1.0's gpui_platform_web 0.3.0 (`unicode-properties = "=0.1.3"`)
+# Standalone workspace so gpui-kit 1.1's gpui_platform_web 0.3.0 (`unicode-properties = "=0.1.3"`)
 # resolves independently from the root workspace's egui 0.38 (`unicode-properties = "^0.1.5"`).
 [workspace]
 

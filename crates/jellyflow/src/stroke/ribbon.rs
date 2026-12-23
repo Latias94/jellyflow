@@ -207,12 +207,13 @@ fn inner_joins(
     // Decide supports after folding, since a later turn may consume an
     // earlier anchor. Use the fringe for both clearance and bridge length.
     for join in joins.iter_mut() {
-        let i = join.last;
-        if join.core == points[i] {
-            let radius = radii[i] + fringe;
-            let support = |len: f32| (radius > 0.0 && len > 2.0 * radius).then(|| radius / len);
-            join.support_before = support(legs[i - 1].len);
-            join.support_after = support(legs[i].len);
+        let first = join.first;
+        let last = join.last;
+        if join.core == points[last] {
+            let support =
+                |radius: f32, len: f32| (radius > 0.0 && len > 2.0 * radius).then(|| radius / len);
+            join.support_before = support(radii[first] + fringe, legs[first - 1].len);
+            join.support_after = support(radii[last] + fringe, legs[last].len);
         }
     }
     for index in 1..joins.len() {
@@ -493,7 +494,7 @@ pub fn solve_strip_with_caps(
         for i in join.first..=join.last {
             let prev = legs[i - 1].dir;
             let next = legs[i].dir;
-            if i == join.last
+            if i == join.first
                 && let Some(t) = join.support_before
             {
                 sections.extend(support_section(run[i], run[i - 1], prev, t, radius_at));
@@ -885,5 +886,42 @@ mod tests {
             |s| ranges.push(s[0].distance_px..s[1].distance_px),
         );
         assert_eq!(ranges, [0.0..10., 10.0..20.]);
+    }
+
+    #[test]
+    fn merged_folded_join_group_computes_and_emits_support_before_on_first_vertex() {
+        let points = [
+            P::new(0., 0.),
+            P::new(100., 0.),
+            P::new(101., 0.5),
+            P::new(101., 5.),
+            P::new(105., 5.),
+        ];
+        let radii = [6.; 5];
+        let joins = solve_ribbon_joins_with_fringe(&points, &radii, 0.65);
+        let merged = joins
+            .iter()
+            .find(|g| g.first < g.last)
+            .expect("expected merged join group with first < last");
+        assert_eq!((merged.first, merged.last), (1, 2));
+        let t = merged
+            .support_before
+            .expect("merged folded join group must compute support_before from legs[first - 1]");
+        assert!(
+            (t - 6.65 / 100.0).abs() < 1e-4,
+            "unexpected support_before ratio {t}"
+        );
+
+        let secs = sections(&points, StrokeCap::Butt, |_| 6.0);
+        // With fringe=0 in solve_strip_with_caps, support_before sits at x = 100 - 6 = 94.0 on leg 0.
+        assert!(
+            secs.iter().any(|s| {
+                (s.center.x - 94.0).abs() < 0.2
+                    && s.center.y.abs() < 0.1
+                    && (s.left.y.abs() - 6.0).abs() < 0.1
+                    && (s.right.y.abs() - 6.0).abs() < 0.1
+            }),
+            "expected support_before section at x≈94.0 on long incoming leg"
+        );
     }
 }

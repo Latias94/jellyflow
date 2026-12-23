@@ -482,3 +482,79 @@ fn multi_selected_group_resize_chrome_is_allocation_free() {
         }
     }
 }
+
+#[test]
+fn active_group_resize_drag_with_selected_edge_and_offscreen_dirty_edges_is_allocation_free() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(node_at(80., 80.).with_fixed_size(CanvasSize::new(100., 60.)));
+    let b = g.add_node(node_at(260., 140.).with_fixed_size(CanvasSize::new(120., 70.)));
+    let c = g.add_node(node_at(160., 280.).with_fixed_size(CanvasSize::new(90., 50.)));
+    let e_sel = g.add_edge(Edge::between_nodes(a, b));
+    let o1 = g.add_node(node_at(4000., 4000.).with_fixed_size(CanvasSize::new(100., 60.)));
+    let o2 = g.add_node(node_at(4400., 4000.).with_fixed_size(CanvasSize::new(100., 60.)));
+    let _e_off = g.add_edge(Edge::between_nodes(o1, o2));
+
+    let mut store = GraphStore::new(g).with_policy(GraphPolicy::default().with_resizable(true));
+    let mut profile = CanvasProfile::default();
+    profile.gestures.alignment_snap_px = None;
+    let mut engine = CanvasEngine::new(profile);
+    engine.set_selection(
+        &store,
+        Selection {
+            nodes: [a, b, c].into_iter().collect(),
+            edges: [e_sel].into_iter().collect(),
+            ..Selection::default()
+        },
+    );
+    let size = ViewSize::new(800., 600.);
+    let mut mount = MountPlan::default();
+    let mut frame = FramePlan::default();
+    let mut fx = CanvasEffects::default();
+    engine.begin_frame_into(&store, size, &mut mount);
+    assert_eq!(
+        engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+        FinishFrameStatus::Accepted
+    );
+    let handle = frame
+        .group_resize_handles()
+        .iter()
+        .find(|h| h.handle == ResizeHandle::BottomRight)
+        .expect("BottomRight group resize handle")
+        .screen_pos;
+    let sample = |p| PointerSample::new(p, PointerButton::Left, Default::default(), size, 1., 1);
+    engine.dispatch_into(
+        &mut store,
+        CanvasInput::PointerDown(sample(handle)),
+        Default::default(),
+        &mut fx,
+    );
+    for i in 0..16 {
+        let p = ViewPoint::new(handle.x + 8. + i as f32 * 2., handle.y + 8. + i as f32 * 2.);
+        let input = allocations(|| {
+            engine.dispatch_into(
+                &mut store,
+                CanvasInput::PointerMove(sample(p)),
+                Default::default(),
+                &mut fx,
+            );
+        });
+        let tick = allocations(|| engine.tick_into(&store, 0.016, &mut fx));
+        let begin = allocations(|| engine.begin_frame_into(&store, size, &mut mount));
+        let finish = allocations(|| {
+            assert_eq!(
+                engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+                FinishFrameStatus::Accepted
+            );
+        });
+        assert!(frame.presentation.group_resize.is_some());
+        assert!(engine.view().selection().edges.contains(&e_sel));
+        assert!(engine.diagnostics().dirty_edges > 0);
+        if i >= 6 {
+            assert_eq!(
+                [input, tick, begin, finish],
+                [0, 0, 0, 0],
+                "active group resize drag + selected edge + offscreen dirty edge allocated on frame {i}"
+            );
+        }
+    }
+}

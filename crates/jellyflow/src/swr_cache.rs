@@ -265,6 +265,9 @@ impl<K: Eq + Hash, V> SwrRasterCache<K, V> {
         }
         s.in_flight = None;
         if byte_size > self.max_bytes {
+            if s.cached.is_none() {
+                self.slots.remove(&key);
+            }
             return false;
         }
         let old_bytes = s.bytes;
@@ -272,19 +275,20 @@ impl<K: Eq + Hash, V> SwrRasterCache<K, V> {
         self.bytes -= old_bytes;
         self.sequence = self.sequence.wrapping_add(1).max(1);
         s.used = self.sequence;
-        // Evict other slots before assigning `s.bytes` so byte accounting can never underflow
-        // even if `sequence` wraps around `u64::MAX`.
+        // Evict other cached slots before assigning `s.bytes` so byte accounting can never
+        // underflow even if `sequence` wraps around `u64::MAX`, without evicting 0-byte
+        // in-flight slots that free no memory.
         while self.bytes > self.max_bytes - byte_size {
             let Some(oldest) = self
                 .slots
                 .iter()
-                .filter(|(k, _)| *k != &key)
+                .filter(|(k, slot)| *k != &key && slot.bytes > 0)
                 .map(|(_, slot)| slot.used)
                 .min()
             else {
                 break;
             };
-            self.remove_matching(|k, slot| k != &key && slot.used == oldest);
+            self.remove_matching(|k, slot| k != &key && slot.bytes > 0 && slot.used == oldest);
         }
         if let Some(s) = self.slots.get_mut(&key) {
             s.bytes = byte_size;

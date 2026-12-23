@@ -1192,13 +1192,18 @@ impl CanvasView {
         if budget.remaining.is_none()
             && !self.selection.edges.is_empty()
             && !self.dirty_edges.bounds.is_empty()
+            && self
+                .selection
+                .edges
+                .iter()
+                .any(|id| !live.contains_key(id) && self.dirty_edges.bounds.contains_key(id))
         {
             let selected: Vec<_> = self
                 .selection
                 .edges
                 .iter()
                 .copied()
-                .filter(|id| !live.contains_key(id))
+                .filter(|id| !live.contains_key(id) && self.dirty_edges.bounds.contains_key(id))
                 .collect();
             self.resolve_dirty_edge_ids(source, selected);
         }
@@ -1515,6 +1520,12 @@ impl CanvasView {
         self.routes.remove(&id);
         self.edge_fingerprints.remove(&id);
         self.derived_routes.remove(&id);
+        self.external_derived_routes.remove(&id);
+        for scope in self.projected_scopes.values_mut() {
+            scope.derived_routes.remove(&id);
+        }
+        self.projected_scopes
+            .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
         self.edge_index.remove(id);
         self.dirty_edges.bounds.remove(&id);
         self.dirty_edges.pending.remove(&id);

@@ -164,9 +164,12 @@ fn select_region<S: GraphSource + ?Sized>(
                 ];
                 let region = polygon.unwrap_or(&corners);
                 // A gesture entirely inside a backdrop selects its contents only.
-                return policy.node_selectable(&n)
+                let hull_hits = policy.node_selectable(&n)
                     && (point_in_polygon(hull.top_right_anchor(), region)
                         || view.hull_crosses_region(hull, region));
+                if hull_hits || !view.is_projected_only_hull(id) {
+                    return hull_hits;
+                }
             }
             let Some(bounds) = nodes
                 .and_then(|m| m.get(&id))

@@ -314,19 +314,25 @@ fn polyline_point_and_tangent_at(
     segments: &[(ViewPoint, ViewPoint, f64)],
     dist: f64,
 ) -> Option<(ViewPoint, ViewPoint)> {
-    polyline_sample_with_index(segments, dist).map(|(pt, tan, _)| (pt, tan))
+    polyline_sample_with_index(segments, dist, false).map(|(pt, tan, _)| (pt, tan))
 }
 
 fn polyline_sample_with_index(
     segments: &[(ViewPoint, ViewPoint, f64)],
     dist: f64,
+    from_start: bool,
 ) -> Option<(ViewPoint, ViewPoint, usize)> {
     let mut remaining = dist.max(0.0);
     for (idx, &(a, b, len)) in segments.iter().enumerate() {
         if len == 0.0 || a == b {
             continue;
         }
-        if remaining <= len {
+        let in_segment = if from_start {
+            remaining < len
+        } else {
+            remaining <= len
+        };
+        if in_segment {
             let t = (remaining / len).clamp(0.0, 1.0);
             let x = (1.0 - t) * f64::from(a.x) + t * f64::from(b.x);
             let y = (1.0 - t) * f64::from(a.y) + t * f64::from(b.y);
@@ -525,7 +531,7 @@ fn sample_polyline_marker_pose_inner(
         return None;
     }
     let tip_dist = tip_dist.clamp(span_start, span_end);
-    let (tip, seg_tan, tip_idx) = polyline_sample_with_index(segments, tip_dist)?;
+    let (tip, seg_tan, tip_idx) = polyline_sample_with_index(segments, tip_dist, from_start)?;
     let seg_dir = if from_start {
         normalize_view_dir(-f64::from(seg_tan.x), -f64::from(seg_tan.y))
     } else {
@@ -586,8 +592,8 @@ fn commands_tangent_at_screen_distance(
     if !zoom.is_finite() || zoom <= 0.0 || !distance_px.is_finite() || distance_px < 0.0 {
         return None;
     }
-    let viewport = crate::ViewportTransform::new(crate::CanvasPoint::default(), zoom)?;
     let mut remaining = distance_px;
+    let mut fallback: Option<ViewPoint> = None;
     let mut eval_segment = |from: crate::CanvasPoint,
                             cmd: crate::PathCommand|
      -> Option<ViewPoint> {
@@ -600,27 +606,36 @@ fn commands_tangent_at_screen_distance(
                 if !len.is_finite() || len <= 0.0 {
                     return None;
                 }
-                if remaining <= len {
-                    let t = super::unit_tangent(from, to)?;
-                    Some(ViewPoint::new(t.x, t.y))
+                let tangent = super::unit_tangent(from, to).map(|t| ViewPoint::new(t.x, t.y));
+                if remaining < len {
+                    tangent
                 } else {
+                    if tangent.is_some() {
+                        fallback = tangent;
+                    }
                     remaining -= len;
                     None
                 }
             }
             crate::PathCommand::CubicTo { .. } => {
+                let viewport =
+                    crate::ViewportTransform::new(crate::CanvasPoint::new(-from.x, -from.y), zoom)?;
                 let measured =
                     crate::ScreenCubic::project(viewport, &[crate::PathCommand::MoveTo(from), cmd])
                         .and_then(crate::ScreenCubic::measure)?;
                 let len = measured.length();
-                if remaining <= len {
+                if remaining < len {
                     let local_d = if from_start {
                         remaining
                     } else {
                         (len - remaining).max(0.0)
                     };
-                    measured.unit_tangent_at_distance(local_d)
+                    measured.unit_tangent_at_distance(local_d, from_start)
                 } else {
+                    let end_d = if from_start { len } else { 0.0 };
+                    if let Some(tangent) = measured.unit_tangent_at_distance(end_d, from_start) {
+                        fallback = Some(tangent);
+                    }
                     remaining -= len;
                     None
                 }
@@ -642,7 +657,7 @@ fn commands_tangent_at_screen_distance(
             }
         }
     }
-    None
+    fallback
 }
 
 /// Resolves source and target screen-space (or world-space at `zoom = 1.0`) marker poses for
@@ -863,6 +878,104 @@ mod marker_tests {
             (pose.direction.x - 1.0).abs() < 1e-4 && pose.direction.y.abs() < 1e-4,
             "short orthogonal stub marker tilted around 90° corner: {:?}",
             pose.direction
+        );
+    }
+
+    #[test]
+    fn backed_off_l_corner_markers_pick_the_live_shaft_segment_at_exact_vertex() {
+        let commands = [
+            crate::PathCommand::MoveTo(CanvasPoint::new(0.0, 0.0)),
+            crate::PathCommand::LineTo(CanvasPoint::new(0.0, 40.0)),
+            crate::PathCommand::LineTo(CanvasPoint::new(5.0, 40.0)),
+        ];
+        let segments = vec![
+            (ViewPoint::new(0.0, 0.0), ViewPoint::new(0.0, 40.0), 40.0),
+            (ViewPoint::new(0.0, 40.0), ViewPoint::new(5.0, 40.0), 5.0),
+        ];
+        // Target backoff 5.0 lands exactly on vertex (0, 40): incoming live shaft is (0,0)->(0,40) (+y).
+        let target_tan = commands_tangent_at_screen_distance(&commands, 1.0, 5.0, false).unwrap();
+        assert!(
+            target_tan.x.abs() < 1e-4 && (target_tan.y - 1.0).abs() < 1e-4,
+            "target backoff 5.0 picked backed-off stub instead of incoming shaft: {target_tan:?}"
+        );
+        let bar = marker_metrics(EdgeMarkerKind::Bar, 1.0, 1.0);
+        let target_pose =
+            sample_polyline_marker_pose(&segments, 0.0, 40.0, 40.0, false, bar).unwrap();
+        assert!(
+            target_pose.direction.x.abs() < 1e-4 && (target_pose.direction.y - 1.0).abs() < 1e-4,
+            "target pose at exact elbow pointed wrong way: {:?}",
+            target_pose.direction
+        );
+
+        // Source backoff 40.0 lands exactly on vertex (0, 40): outgoing live shaft is (0,40)->(5,40) (+x),
+        // so outward source marker direction is (-1, 0).
+        let source_tan = commands_tangent_at_screen_distance(&commands, 1.0, 40.0, true).unwrap();
+        assert!(
+            (source_tan.x - 1.0).abs() < 1e-4 && source_tan.y.abs() < 1e-4,
+            "source backoff 40.0 picked backed-off leg instead of outgoing shaft: {source_tan:?}"
+        );
+        let source_pose =
+            sample_polyline_marker_pose(&segments, 40.0, 45.0, 40.0, true, bar).unwrap();
+        assert!(
+            (source_pose.direction.x + 1.0).abs() < 1e-4 && source_pose.direction.y.abs() < 1e-4,
+            "source pose at exact elbow pointed wrong way: {:?}",
+            source_pose.direction
+        );
+
+        // Distance >= total length retains the last valid segment tangent as fallback.
+        let fallback_start =
+            commands_tangent_at_screen_distance(&commands, 1.0, 60.0, true).unwrap();
+        assert!((fallback_start.x - 1.0).abs() < 1e-4 && fallback_start.y.abs() < 1e-4);
+        let fallback_end =
+            commands_tangent_at_screen_distance(&commands, 1.0, 60.0, false).unwrap();
+        assert!(fallback_end.x.abs() < 1e-4 && (fallback_end.y - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn commands_tangent_uses_local_pan_for_far_cubics_and_shaft_side_at_cusps() {
+        let origin_cmds = [
+            crate::PathCommand::MoveTo(CanvasPoint::new(0.0, 0.0)),
+            crate::PathCommand::CubicTo {
+                control1: CanvasPoint::new(10.0, 10.0),
+                control2: CanvasPoint::new(0.0, 10.0),
+                to: CanvasPoint::new(10.0, 0.0),
+            },
+        ];
+        let shift = CanvasPoint::new(1_000_000.0, -1_000_000.0);
+        let far_cmds = [
+            crate::PathCommand::MoveTo(shift),
+            crate::PathCommand::CubicTo {
+                control1: shift + CanvasPoint::new(10.0, 10.0),
+                control2: shift + CanvasPoint::new(0.0, 10.0),
+                to: shift + CanvasPoint::new(10.0, 0.0),
+            },
+        ];
+        let local = commands_tangent_at_screen_distance(&origin_cmds, 1.0, 3.0, true).unwrap();
+        let far = commands_tangent_at_screen_distance(&far_cmds, 1.0, 3.0, true).unwrap();
+        assert!(
+            (local.x - far.x).abs() < 1e-3 && (local.y - far.y).abs() < 1e-3,
+            "far cubic tangent drifted: local={local:?} far={far:?}"
+        );
+
+        let measured = crate::ScreenCubic([
+            ViewPoint::new(0.0, 0.0),
+            ViewPoint::new(10.0, 10.0),
+            ViewPoint::new(0.0, 10.0),
+            ViewPoint::new(10.0, 0.0),
+        ])
+        .measure()
+        .unwrap();
+        let half = measured.length() * 0.5;
+        let cusp_start =
+            commands_tangent_at_screen_distance(&origin_cmds, 1.0, half, true).unwrap();
+        let cusp_end = commands_tangent_at_screen_distance(&origin_cmds, 1.0, half, false).unwrap();
+        assert!(
+            cusp_start.y < -0.99,
+            "expected -y for start cusp, got {cusp_start:?}"
+        );
+        assert!(
+            cusp_end.y > 0.99,
+            "expected +y for end cusp, got {cusp_end:?}"
         );
     }
 }

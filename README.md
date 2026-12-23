@@ -8,7 +8,7 @@
 [![MSRV](https://img.shields.io/badge/rustc-1.95+-orange.svg?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial graph canvases, visual research workspaces, mindmaps, comparison matrices, swimlane timelines and node-graph editors**. One headless document model powers completely different visual paradigms—from extraction trees and knowledge graphs to compound DAGs, 2D synthesis matrices & quadrants, automatic swimlane timelines and typed-port shader editors—rendered natively with official GPUI `0.3`, `gpui-kit 1.0`, `egui 0.38` (desktop & WebAssembly), or your own UI.
+Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial graph canvases, visual research workspaces, mindmaps, comparison matrices, swimlane timelines and node-graph editors**. One headless document model powers completely different visual paradigms—from extraction trees and knowledge graphs to compound DAGs, 2D synthesis matrices & quadrants, automatic swimlane timelines and typed-port shader editors—rendered natively with official GPUI `0.3`, `gpui-kit 1.1`, `egui 0.38` (desktop & WebAssembly), or your own UI.
 
 [**Overview & Benchmarks**](https://frankorz.com/jellyflow/#benchmarks) · [**Live WASM Demo**](https://frankorz.com/jellyflow/demo/#research) ([Research](https://frankorz.com/jellyflow/demo/#research) · [Mindmap](https://frankorz.com/jellyflow/demo/#mindmap) · [Study](https://frankorz.com/jellyflow/demo/#study) · [Shader](https://frankorz.com/jellyflow/demo/#shader) · [5K Stress](https://frankorz.com/jellyflow/demo/#stress)) · [**Architecture**](ARCHITECTURE.md) · [**Best Practices**](docs/best-practices.md) · [**Changelog**](CHANGELOG.md)
 
@@ -150,14 +150,14 @@ The three headless crates enforce `#![forbid(unsafe_code)]`, carry zero UI depen
 | [`jellyflow-layout`](crates/jellyflow-layout) | `LayoutAlgorithm::Tree`, `Radial`, `Timeline` (`TimelineGeometry`), `Matrix` & 2×2 Quadrant (`MatrixGeometry`), `Shoal 0.13.1` compound DAG, `to_derived_edge_routes`, `to_view_positions`, container fit & routing | `shoal` by default. Optional `dagre` and `force`. |
 | [`jellyflow-mindmap`](crates/jellyflow-mindmap) | Forest editing, `WrapSelection`, `LocalSlackFirst` reflow, ghost slots, fold compaction, `RevealReturnStack`, `BranchSummary` & `MindmapTheme` | No default features. Optional `shoal`. |
 | [`jellyflow-gpui`](crates/jellyflow-gpui) | Official `gpui 0.3` adapter with `CanvasPaintLayer`, `AttachToEdge`, peek reveal, `with_min_hit_size` & custom `TextSelectionHost` | No default features. |
-| [`jellyflow-gpui-kit`](crates/jellyflow-gpui-kit) | `gpui-kit 1.0` adapter (mirrored canonically from `jellyflow-gpui/src/shared/`) with `SelectableText` and theme integration | `gpui-pre` by default (official `gpui 0.3`). Opt-in `gpui-fast` (`0.1.23`). |
+| [`jellyflow-gpui-kit`](crates/jellyflow-gpui-kit) | `gpui-kit 1.1` adapter (mirrored canonically from `jellyflow-gpui/src/shared/`) with `SelectableText` and theme integration | `gpui-pre` by default (official `gpui 0.3`). Opt-in `gpui-fast` (`0.1.24`). |
 | [`jellyflow-egui`](crates/jellyflow-egui) | `egui 0.38` adapter for native desktop & WASM with full `CanvasPaintLayer`, `AttachToEdge`, peek reveal, `with_comfortable_hit_targets` & AccessKit parity | No default features. |
 
 | Example | Host | Entry point |
 | --- | --- | --- |
 | [`gpui-minimal`](examples/gpui-minimal) | Official GPUI `0.3` | Minimal desktop canvas |
-| [`study-canvas`](examples/study-canvas) | `gpui-kit 1.0` • `gpui-pre` or `gpui-fast` | Spatial clusters + Types 1–5 research workspaces + 6 mindmap themes |
-| [`shader-graph`](examples/shader-graph) | `gpui-kit 1.0` • `gpui-pre` or `gpui-fast` | Typed-port material editor, live PBR preview & WGSL generation |
+| [`study-canvas`](examples/study-canvas) | `gpui-kit 1.1` • `gpui-pre` or `gpui-fast` | Spatial clusters + Types 1–5 research workspaces + 6 mindmap themes |
+| [`shader-graph`](examples/shader-graph) | `gpui-kit 1.1` • `gpui-pre` or `gpui-fast` | Typed-port material editor, live PBR preview & WGSL generation |
 | [`egui-studio`](examples/egui-studio) | `egui 0.38` • native binary or web `cdylib` | Research (5 archetypes), mindmap, study, shader & 5K stress scenes |
 
 ## Quickstarts

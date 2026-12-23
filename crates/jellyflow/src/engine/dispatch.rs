@@ -816,8 +816,8 @@ impl CanvasEngine {
             out.redraw = true;
             self.invalidate_frame();
         }
-        out.redraw |= self.dirty_redraw != self.presented_redraw;
-        *out = self.complete_effects(std::mem::take(out), true, false)
+        *out = self.complete_effects(std::mem::take(out), true, false);
+        out.redraw |= out.wake.is_some_and(|w| w.redraw);
     }
     pub fn tick<S: crate::GraphSource + ?Sized>(
         &mut self,
@@ -1171,7 +1171,9 @@ impl CanvasEngine {
         // A held pan must end even if focus, modifiers or bindings changed since key-down.
         let normalized_key = normalize_pan_key(sample.key);
         if !sample.pressed
-            && (sample.key == LogicalKey::Space || self.space_pan_key == Some(normalized_key))
+            && self
+                .space_pan_key
+                .map_or(sample.key == LogicalKey::Space, |k| k == normalized_key)
         {
             return self.key_binding(target, KeyBinding::SpacePan(false), ctx);
         }
@@ -1184,6 +1186,11 @@ impl CanvasEngine {
         else {
             return CanvasEffects::default();
         };
+        if binding == KeyBinding::SpacePan(false)
+            && self.space_pan_key.is_some_and(|k| k != normalized_key)
+        {
+            return CanvasEffects::default();
+        }
         let effects = self.key_binding(target, binding, ctx);
         if binding == KeyBinding::SpacePan(true) && self.space_held {
             self.space_pan_key = Some(normalized_key);

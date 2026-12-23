@@ -393,7 +393,7 @@ impl CanvasEngine {
         self.sync(source);
         let projected = self.profile().interaction.layout_coordinate_policy
             == crate::LayoutCoordinatePolicy::ProjectedView;
-        let mut changed = self.view.set_projected_view_active(projected);
+        let (mut changes, mut extras_changed) = self.view.set_projected_view_active(projected);
         let mut pos_map = if replace_scope {
             FxHashMap::default()
         } else {
@@ -404,19 +404,26 @@ impl CanvasEngine {
                 .unwrap_or_default()
         };
         pos_map.extend(positions);
-        changed |= self.update_resting(Some(scope_root), pos_map, animate);
-        let extras = self.view.apply_projected_scope_extras(
+        let (pos_changes, pos_extra) = self
+            .view
+            .replace_resting_with_flag(Some(scope_root), pos_map);
+        merge_resting_changes(&mut changes, pos_changes);
+        extras_changed |= pos_extra;
+        let (extra_changes, extras) = self.view.apply_projected_scope_extras(
             source,
             scope_root,
             container_rects,
             derived_routes,
             replace_scope,
         );
-        if extras {
+        merge_resting_changes(&mut changes, extra_changes);
+        extras_changed |= extras;
+        let applied = self.apply_resting_changes(changes, animate);
+        if !applied && extras_changed {
             self.drop_probe_dirty = true;
             self.invalidate_frame();
         }
-        changed |= extras;
+        let changed = applied || extras_changed;
         self.finish_effects(CanvasEffects {
             redraw: changed,
             ..Default::default()
@@ -532,7 +539,7 @@ impl CanvasEngine {
         applied
     }
 
-    fn apply_resting_changes(
+    pub(super) fn apply_resting_changes(
         &mut self,
         changes: Vec<(NodeId, CanvasPoint, CanvasPoint)>,
         animate: bool,
@@ -621,5 +628,31 @@ impl CanvasEngine {
 
     pub fn clear_drag_preview_overrides(&mut self, animate: bool) -> bool {
         self.set_drag_preview_overrides(FxHashMap::default(), animate)
+    }
+}
+
+fn merge_resting_changes(
+    base: &mut Vec<(NodeId, CanvasPoint, CanvasPoint)>,
+    next: Vec<(NodeId, CanvasPoint, CanvasPoint)>,
+) {
+    if next.is_empty() {
+        return;
+    }
+    if base.is_empty() {
+        *base = next;
+        return;
+    }
+    let mut by_node: FxHashMap<NodeId, usize> = base
+        .iter()
+        .enumerate()
+        .map(|(idx, &(id, _, _))| (id, idx))
+        .collect();
+    for (id, from, to) in next {
+        if let Some(&idx) = by_node.get(&id) {
+            base[idx].2 = to;
+        } else {
+            by_node.insert(id, base.len());
+            base.push((id, from, to));
+        }
     }
 }

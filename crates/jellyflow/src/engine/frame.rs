@@ -11,7 +11,7 @@ use super::{CanvasEngine, FinishFrameStatus, HeldPointer, PublishHitsOutcome};
 pub(super) struct OverlayRegistration {
     id: OverlayId,
     pub(super) bounds: ViewRect,
-    owner: OverlayOwner,
+    pub(super) owner: OverlayOwner,
 }
 
 impl CanvasEngine {
@@ -299,7 +299,7 @@ impl CanvasEngine {
             .set_brackets(&mut self.view, &frame.edge_plan);
     }
 
-    fn has_label_attach_drop(&self) -> bool {
+    pub(super) fn has_label_attach_drop(&self) -> bool {
         self.controller.active_drop().is_some_and(|(p, _)| {
             matches!(
                 p.intent,
@@ -499,6 +499,10 @@ impl CanvasEngine {
                 .overlays
                 .iter()
                 .any(|overlay| overlay.bounds.contains_point(pos))
+            || self
+                .hit_plan
+                .as_ref()
+                .is_some_and(|plan| plan.overlay_at(pos).is_some())
             || self
                 .resolve_minimap_panel(size, panel)
                 .is_some_and(|r| r.contains_point(pos))
@@ -769,7 +773,9 @@ impl CanvasEngine {
                 let valid = match overlay.owner {
                     OverlayOwner::None => true,
                     OverlayOwner::Node(node, _) => self.view.is_node_effectively_visible(node),
-                    OverlayOwner::Edge(edge) => source.edge(edge).is_some(),
+                    OverlayOwner::Edge(edge) => source.edge(edge).is_some_and(|e| {
+                        !e.hidden && self.view.resolve_effective_edge_endpoints(&e).is_some()
+                    }),
                 };
                 if valid {
                     plan.register_overlay_with_owner(overlay.id, overlay.bounds, overlay.owner);
@@ -806,7 +812,7 @@ impl CanvasEngine {
         (
             part,
             plan.hover_owner(source, pos, target),
-            plan.hover_edge_owner(source, pos, target),
+            plan.hover_edge_owner(&self.view, source, pos, target),
         )
     }
 
