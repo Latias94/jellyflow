@@ -30,7 +30,7 @@ Steady-state frames now run with zero heap allocations across reused scene buffe
 ### Fixed
 
 - Anchored obstacle-displaced edge-label drags to their published `FrameHits` visual center to prevent grab jumps, kept sharp-corner backed-off arrowheads axially aligned in `walk_corner_safe_chord_back`, and fixed coarse bounds for bent `Bezier { center: Some(_) }` routes.
-- Preserved pane-local host settings across `reset_profile_preserving_view`, reconciled `edit.focus_root` in `sync_receipt_effects` when the focused node is deleted, and cleared `PointerLeave` occlusion latches while keeping `FrameHits` overlay cursor parity.
+- Preserved pane-local host settings across `reset_profile_preserving_view`, reconciled `edit.focus_root` in `sync_receipt_effects` when the focused node is deleted, and cleared `PointerLeave` occlusion latches cleanly.
 - Guarded `UndoOp::{Connect, Reconnect}` replay against deleting remotely reconnected edges, made `replace_on_single_capacity` respect non-deletable and hidden edges, and fixed `ConnectionMode::Loose` splice backtracking when a custom validator rejects an anchor pair.
 - Fixed GPUI literal `+`, `=`, and `-` keystroke mapping, flushed deferred minimap overrides cleanly on drag end or cancellation, and preserved hidden members of pinned inner containers inside unpinned collapsed outer containers during mindmap fold compaction.
 
@@ -39,7 +39,6 @@ Steady-state frames now run with zero heap allocations across reused scene buffe
 - `DropHandler` and `on_drop_handler` now receive `(target, view: &CanvasView, request)`, and only `DropCommitOutcome::Unhandled` allows fallback; add the `&CanvasView` parameter to custom drop closures.
 - Removed `CanvasChromeStyle::connect_handle_show_plus`; configure connect-handle visuals with `with_connect_handle_visual_style(ConnectHandleVisualStyle::*)` and `with_connect_handle_hover_glyph(ConnectHandleGlyph::{Plus, DirectionalArrow, None})`.
 - `ResizeHandleStyle::CornersWithEdgeHit` replaces 8 always-visible resize squares by default; restore the previous chrome with `ResizeHandleStyle::EightHandles`.
-- Renamed the `SwrRasterCache::lookup` / `lookup_or_schedule` boolean parameter to `allow_stale`; use read-only `SwrRasterCache::peek` or `RasterSlot::request(..., engine.is_raster_frozen(), ...)` while zoom-frozen.
 - `EdgePaintPlan` stores flattened paths and crossing gaps in borrowed arenas (`frame.edge_plan.path(item, view)` / `crossing_gaps(item)`), `FrameChrome` is single-owned on `FramePlan` (`frame.resize_handles()`, `connect_handles()`, `edge_labels()`), adapters re-alias generic core style types (`CanvasBackground<C>`, `MiniMapStyle<C>`, `EdgeStyle<C>` with `with_dash`), and `jellyflow-gpui-kit` now requires `gpui-kit 1.1`.
 
 ---
