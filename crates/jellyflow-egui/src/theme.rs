@@ -1,5 +1,12 @@
 use egui::{Color32, Vec2};
-use jellyflow::{GridStyle, MiniMapOptions, MiniMapPlacement, ViewInsets};
+use jellyflow::{
+    CanvasChromeStyle, DropPreviewLabels, GridStyle, MiniMapOptions, MiniMapPlacement,
+};
+
+pub type BackgroundVignette = jellyflow::BackgroundVignette<Color32>;
+pub type CanvasBackground = jellyflow::CanvasBackground<Color32>;
+pub type MiniMapShadow = jellyflow::MiniMapShadow<Color32>;
+pub type MiniMapStyle = jellyflow::MiniMapStyle<Color32>;
 
 pub(crate) fn finite_opacity(value: f32, fallback: f32) -> f32 {
     if value.is_finite() {
@@ -102,27 +109,74 @@ impl CanvasTheme {
             text: Color32::from_rgb(232, 236, 243),
         }
     }
+
+    fn is_dark(&self) -> bool {
+        let bg = self.background;
+        0.2126 * f32::from(bg.r()) + 0.7152 * f32::from(bg.g()) + 0.0722 * f32::from(bg.b()) < 128.0
+    }
+
+    #[must_use]
+    pub fn floating_minimap_dark() -> MiniMapStyle {
+        MiniMapStyle::egui_defaults()
+            .with_corner_radius(12.0)
+            .with_viewport_corner_radius(4.0)
+            .with_shadow(MiniMapShadow::new(
+                0.0,
+                6.0,
+                20.0,
+                0.0,
+                Color32::from_black_alpha(112),
+            ))
+            .with_top_rim(Color32::from_white_alpha(18))
+    }
+
+    #[must_use]
+    pub fn floating_minimap_light() -> MiniMapStyle {
+        MiniMapStyle::egui_defaults()
+            .with_corner_radius(12.0)
+            .with_viewport_corner_radius(4.0)
+            .with_shadow(MiniMapShadow::new(
+                0.0,
+                4.0,
+                18.0,
+                0.0,
+                Color32::from_black_alpha(28),
+            ))
+            .with_top_rim(Color32::from_white_alpha(180))
+    }
+
+    #[must_use]
+    pub fn minimap_style(&self) -> MiniMapStyle {
+        if self.is_dark() {
+            Self::floating_minimap_dark()
+        } else {
+            Self::floating_minimap_light()
+        }
+    }
+
+    #[must_use]
+    pub const fn subtle_vignette_dark() -> BackgroundVignette {
+        BackgroundVignette::new(Color32::BLACK, 0.24, 0.22)
+    }
+
+    #[must_use]
+    pub const fn subtle_vignette_light() -> BackgroundVignette {
+        BackgroundVignette::new(Color32::BLACK, 0.07, 0.22)
+    }
+
+    #[must_use]
+    pub fn subtle_vignette(&self) -> BackgroundVignette {
+        if self.is_dark() {
+            Self::subtle_vignette_dark()
+        } else {
+            Self::subtle_vignette_light()
+        }
+    }
 }
 
 impl Default for CanvasTheme {
     fn default() -> Self {
         Self::dark()
-    }
-}
-
-/// Localized captions for the built-in drop preview.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DropPreviewLabels {
-    pub child: &'static str,
-    pub detach: &'static str,
-}
-
-impl Default for DropPreviewLabels {
-    fn default() -> Self {
-        Self {
-            child: "+ Child",
-            detach: "Detach",
-        }
     }
 }
 
@@ -161,8 +215,8 @@ impl Default for CanvasAppearance {
             drop_preview_labels: DropPreviewLabels::default(),
             theme: CanvasTheme::default(),
             background: None,
-            chrome: CanvasChromeStyle::default(),
-            minimap_style: MiniMapStyle::default(),
+            chrome: CanvasChromeStyle::egui_defaults(),
+            minimap_style: MiniMapStyle::egui_defaults(),
             grid: GridStyle::Dots,
             grid_spacing: 28.0,
             edge_width: 2.0,
@@ -248,490 +302,6 @@ impl CanvasAppearance {
 
     pub const fn with_minimap(mut self, placement: MiniMapPlacement) -> Self {
         self.minimap = placement;
-        self
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub struct MiniMapShadow {
-    pub offset_x: f32,
-    pub offset_y: f32,
-    pub blur_radius: f32,
-    pub spread_radius: f32,
-    pub color: Color32,
-}
-
-impl MiniMapShadow {
-    pub fn subtle_dark() -> Self {
-        Self {
-            offset_x: 0.0,
-            offset_y: 6.0,
-            blur_radius: 20.0,
-            spread_radius: 0.0,
-            color: Color32::from_black_alpha(112),
-        }
-    }
-    pub fn subtle_light() -> Self {
-        Self {
-            offset_x: 0.0,
-            offset_y: 4.0,
-            blur_radius: 18.0,
-            spread_radius: 0.0,
-            color: Color32::from_black_alpha(28),
-        }
-    }
-    pub const fn with_offset(mut self, x: f32, y: f32) -> Self {
-        self.offset_x = x;
-        self.offset_y = y;
-        self
-    }
-    pub const fn with_offset_x(mut self, value: f32) -> Self {
-        self.offset_x = value;
-        self
-    }
-
-    pub const fn with_offset_y(mut self, value: f32) -> Self {
-        self.offset_y = value;
-        self
-    }
-
-    pub const fn with_blur_radius(mut self, value: f32) -> Self {
-        self.blur_radius = value;
-        self
-    }
-
-    pub const fn with_spread_radius(mut self, value: f32) -> Self {
-        self.spread_radius = value;
-        self
-    }
-
-    pub const fn with_color(mut self, value: Color32) -> Self {
-        self.color = value;
-        self
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub struct MiniMapStyle {
-    pub insets: Option<ViewInsets>,
-    pub size: Option<Vec2>,
-    pub min_viewport: Option<Vec2>,
-    pub inner_padding_px: f32,
-    pub corner_radius: f32,
-    pub border_width: f32,
-    pub shadow: Option<MiniMapShadow>,
-    pub top_rim: Option<Color32>,
-    pub node_corner_radius: f32,
-    pub viewport_corner_radius: f32,
-    pub viewport_border_width: f32,
-    pub show_edges: Option<bool>,
-    pub edge_width: f32,
-}
-
-impl Default for MiniMapStyle {
-    fn default() -> Self {
-        Self {
-            insets: None,
-            size: None,
-            min_viewport: None,
-            inner_padding_px: 8.0,
-            corner_radius: 10.0,
-            border_width: 1.0,
-            shadow: None,
-            top_rim: None,
-            node_corner_radius: 2.0,
-            viewport_corner_radius: 3.0,
-            viewport_border_width: 1.4,
-            show_edges: None,
-            edge_width: 0.75,
-        }
-    }
-}
-
-impl MiniMapStyle {
-    pub fn floating_dark() -> Self {
-        Self::default()
-            .with_corner_radius(12.0)
-            .with_viewport_corner_radius(4.0)
-            .with_shadow(MiniMapShadow::subtle_dark())
-            .with_top_rim(Color32::from_white_alpha(18))
-    }
-    pub fn floating_light() -> Self {
-        Self::default()
-            .with_corner_radius(12.0)
-            .with_viewport_corner_radius(4.0)
-            .with_shadow(MiniMapShadow::subtle_light())
-            .with_top_rim(Color32::from_white_alpha(180))
-    }
-    pub const fn with_insets(mut self, value: ViewInsets) -> Self {
-        self.insets = Some(value);
-        self
-    }
-
-    pub const fn with_size(mut self, value: Vec2) -> Self {
-        self.size = Some(value);
-        self
-    }
-
-    pub const fn with_min_viewport(mut self, value: Vec2) -> Self {
-        self.min_viewport = Some(value);
-        self
-    }
-
-    pub const fn with_inner_padding_px(mut self, value: f32) -> Self {
-        self.inner_padding_px = value;
-        self
-    }
-
-    pub const fn with_corner_radius(mut self, value: f32) -> Self {
-        self.corner_radius = value;
-        self
-    }
-
-    pub const fn with_border_width(mut self, value: f32) -> Self {
-        self.border_width = value;
-        self
-    }
-
-    pub const fn with_shadow(mut self, value: MiniMapShadow) -> Self {
-        self.shadow = Some(value);
-        self
-    }
-
-    pub const fn with_top_rim(mut self, value: Color32) -> Self {
-        self.top_rim = Some(value);
-        self
-    }
-
-    pub const fn with_node_corner_radius(mut self, value: f32) -> Self {
-        self.node_corner_radius = value;
-        self
-    }
-
-    pub const fn with_viewport_corner_radius(mut self, value: f32) -> Self {
-        self.viewport_corner_radius = value;
-        self
-    }
-
-    pub const fn with_viewport_border_width(mut self, value: f32) -> Self {
-        self.viewport_border_width = value;
-        self
-    }
-
-    pub const fn with_show_edges(mut self, value: bool) -> Self {
-        self.show_edges = Some(value);
-        self
-    }
-
-    pub const fn with_edge_width(mut self, value: f32) -> Self {
-        self.edge_width = value;
-        self
-    }
-}
-
-/// Spacing is in canvas units. Stroke sizes are in screen points.
-/// Set major_every to zero to disable the major tier.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-#[non_exhaustive]
-pub enum BackgroundPattern {
-    #[default]
-    None,
-    Dots {
-        spacing: f32,
-        radius: f32,
-        major_every: u32,
-        major_radius: f32,
-    },
-    Lines {
-        spacing: f32,
-        width: f32,
-        major_every: u32,
-        major_width: f32,
-    },
-    Cross {
-        spacing: f32,
-        arm_length: f32,
-        width: f32,
-        major_every: u32,
-    },
-}
-impl BackgroundPattern {
-    pub const fn dots(spacing: f32) -> Self {
-        Self::Dots {
-            spacing,
-            radius: 1.0,
-            major_every: 5,
-            major_radius: 1.5,
-        }
-    }
-    pub const fn lines(spacing: f32) -> Self {
-        Self::Lines {
-            spacing,
-            width: 1.0,
-            major_every: 5,
-            major_width: 1.5,
-        }
-    }
-    pub const fn cross(spacing: f32) -> Self {
-        Self::Cross {
-            spacing,
-            arm_length: 2.0,
-            width: 1.0,
-            major_every: 5,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub struct BackgroundVignette {
-    pub color: Color32,
-    pub strength: f32,
-    pub extent_ratio: f32,
-}
-
-impl BackgroundVignette {
-    pub const fn subtle_dark() -> Self {
-        Self {
-            color: Color32::BLACK,
-            strength: 0.24,
-            extent_ratio: 0.22,
-        }
-    }
-    pub const fn subtle_light() -> Self {
-        Self {
-            strength: 0.07,
-            ..Self::subtle_dark()
-        }
-    }
-    pub const fn with_color(mut self, value: Color32) -> Self {
-        self.color = value;
-        self
-    }
-
-    pub const fn with_strength(mut self, value: f32) -> Self {
-        self.strength = value;
-        self
-    }
-
-    pub const fn with_extent_ratio(mut self, value: f32) -> Self {
-        self.extent_ratio = value;
-        self
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub struct CanvasBackground {
-    pub pattern: BackgroundPattern,
-    pub fade_at_low_zoom: bool,
-    pub vignette: Option<BackgroundVignette>,
-}
-
-impl Default for CanvasBackground {
-    fn default() -> Self {
-        Self {
-            pattern: BackgroundPattern::dots(28.0),
-            fade_at_low_zoom: true,
-            vignette: None,
-        }
-    }
-}
-
-impl CanvasBackground {
-    pub fn new(pattern: BackgroundPattern) -> Self {
-        Self::default().with_pattern(pattern)
-    }
-    pub const fn with_pattern(mut self, value: BackgroundPattern) -> Self {
-        self.pattern = value;
-        self
-    }
-
-    pub const fn with_fade_at_low_zoom(mut self, value: bool) -> Self {
-        self.fade_at_low_zoom = value;
-        self
-    }
-
-    pub const fn with_vignette(mut self, value: BackgroundVignette) -> Self {
-        self.vignette = Some(value);
-        self
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub struct CanvasChromeStyle {
-    pub resize_handle_radius: f32,
-    pub resize_handle_corner_radius: f32,
-    pub resize_handle_border_width: f32,
-    pub bend_handle_radius: f32,
-    pub reconnect_knob_radius: f32,
-    pub connect_handle_border_width: f32,
-    pub connect_handle_show_plus: bool,
-    pub connect_handle_visual_style: jellyflow::paint::ConnectHandleVisualStyle,
-    pub connect_handle_hover_glyph: jellyflow::paint::ConnectHandleGlyph,
-    pub handle_hover_scale: f32,
-    pub marquee_corner_radius: f32,
-    pub marquee_border_width: f32,
-    pub drop_ring_corner_radius: f32,
-    pub drop_ring_border_width: f32,
-    pub drop_merge_corner_radius: f32,
-    pub drop_container_corner_radius: f32,
-    pub drop_side_badge_corner_radius: f32,
-    pub dimmed_edge_opacity: f32,
-    pub dimmed_minimap_opacity: f32,
-}
-
-impl Default for CanvasChromeStyle {
-    fn default() -> Self {
-        let style = jellyflow::paint::CanvasChromeStyle::egui_defaults();
-        Self {
-            resize_handle_radius: style.resize_handle_radius,
-            resize_handle_corner_radius: style.resize_handle_corner_radius,
-            resize_handle_border_width: style.resize_handle_border_width,
-            bend_handle_radius: style.bend_handle_radius,
-            reconnect_knob_radius: style.reconnect_knob_radius,
-            connect_handle_border_width: style.connect_handle_border_width,
-            connect_handle_show_plus: style.connect_handle_show_plus,
-            handle_hover_scale: style.handle_hover_scale,
-            marquee_corner_radius: style.marquee_corner_radius,
-            marquee_border_width: style.marquee_border_width,
-            drop_ring_corner_radius: style.drop_ring_corner_radius,
-            drop_ring_border_width: style.drop_ring_border_width,
-            drop_merge_corner_radius: style.drop_merge_corner_radius,
-            drop_container_corner_radius: style.drop_container_corner_radius,
-            drop_side_badge_corner_radius: style.drop_side_badge_corner_radius,
-            dimmed_edge_opacity: style.dimmed_edge_opacity,
-            dimmed_minimap_opacity: style.dimmed_minimap_opacity,
-            connect_handle_visual_style: style.connect_handle_visual_style,
-            connect_handle_hover_glyph: style.connect_handle_hover_glyph,
-        }
-    }
-}
-
-impl CanvasChromeStyle {
-    pub(crate) fn core(self) -> jellyflow::paint::CanvasChromeStyle {
-        let mut style = jellyflow::paint::CanvasChromeStyle::egui_defaults();
-        style.resize_handle_radius = self.resize_handle_radius;
-        style.resize_handle_corner_radius = self.resize_handle_corner_radius;
-        style.resize_handle_border_width = self.resize_handle_border_width;
-        style.bend_handle_radius = self.bend_handle_radius;
-        style.reconnect_knob_radius = self.reconnect_knob_radius;
-        style.connect_handle_border_width = self.connect_handle_border_width;
-        style.connect_handle_show_plus = self.connect_handle_show_plus;
-        style.handle_hover_scale = self.handle_hover_scale;
-        style.marquee_corner_radius = self.marquee_corner_radius;
-        style.marquee_border_width = self.marquee_border_width;
-        style.drop_ring_corner_radius = self.drop_ring_corner_radius;
-        style.drop_ring_border_width = self.drop_ring_border_width;
-        style.drop_merge_corner_radius = self.drop_merge_corner_radius;
-        style.drop_container_corner_radius = self.drop_container_corner_radius;
-        style.drop_side_badge_corner_radius = self.drop_side_badge_corner_radius;
-        style.dimmed_edge_opacity = self.dimmed_edge_opacity;
-        style.dimmed_minimap_opacity = self.dimmed_minimap_opacity;
-        style.connect_handle_visual_style = self.connect_handle_visual_style;
-        style.connect_handle_hover_glyph = self.connect_handle_hover_glyph;
-        style
-    }
-    pub const fn with_connect_handle_visual_style(
-        mut self,
-        style: jellyflow::paint::ConnectHandleVisualStyle,
-    ) -> Self {
-        self.connect_handle_visual_style = style;
-        self
-    }
-    pub const fn with_connect_handle_hover_glyph(
-        mut self,
-        glyph: jellyflow::paint::ConnectHandleGlyph,
-    ) -> Self {
-        self.connect_handle_hover_glyph = glyph;
-        self
-    }
-
-    pub const fn with_resize_handle_radius(mut self, value: f32) -> Self {
-        self.resize_handle_radius = value;
-        self
-    }
-
-    pub const fn with_resize_handle_corner_radius(mut self, value: f32) -> Self {
-        self.resize_handle_corner_radius = value;
-        self
-    }
-
-    pub const fn with_resize_handle_border_width(mut self, value: f32) -> Self {
-        self.resize_handle_border_width = value;
-        self
-    }
-
-    pub const fn with_bend_handle_radius(mut self, value: f32) -> Self {
-        self.bend_handle_radius = value;
-        self
-    }
-
-    pub const fn with_reconnect_knob_radius(mut self, value: f32) -> Self {
-        self.reconnect_knob_radius = value;
-        self
-    }
-
-    pub const fn with_connect_handle_border_width(mut self, value: f32) -> Self {
-        self.connect_handle_border_width = value;
-        self
-    }
-
-    pub const fn with_connect_handle_show_plus(mut self, value: bool) -> Self {
-        self.connect_handle_show_plus = value;
-        self
-    }
-
-    pub const fn with_handle_hover_scale(mut self, value: f32) -> Self {
-        self.handle_hover_scale = value;
-        self
-    }
-
-    pub const fn with_marquee_corner_radius(mut self, value: f32) -> Self {
-        self.marquee_corner_radius = value;
-        self
-    }
-
-    pub const fn with_marquee_border_width(mut self, value: f32) -> Self {
-        self.marquee_border_width = value;
-        self
-    }
-
-    pub const fn with_drop_ring_corner_radius(mut self, value: f32) -> Self {
-        self.drop_ring_corner_radius = value;
-        self
-    }
-
-    pub const fn with_drop_ring_border_width(mut self, value: f32) -> Self {
-        self.drop_ring_border_width = value;
-        self
-    }
-
-    pub const fn with_drop_merge_corner_radius(mut self, value: f32) -> Self {
-        self.drop_merge_corner_radius = value;
-        self
-    }
-
-    pub const fn with_drop_container_corner_radius(mut self, value: f32) -> Self {
-        self.drop_container_corner_radius = value;
-        self
-    }
-
-    pub const fn with_drop_side_badge_corner_radius(mut self, value: f32) -> Self {
-        self.drop_side_badge_corner_radius = value;
-        self
-    }
-
-    pub const fn with_dimmed_edge_opacity(mut self, value: f32) -> Self {
-        self.dimmed_edge_opacity = value;
-        self
-    }
-
-    pub const fn with_dimmed_minimap_opacity(mut self, value: f32) -> Self {
-        self.dimmed_minimap_opacity = value;
         self
     }
 }

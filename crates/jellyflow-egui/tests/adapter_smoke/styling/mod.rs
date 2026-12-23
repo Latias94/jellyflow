@@ -66,7 +66,8 @@ fn paint_layers_share_the_world_projection_and_bracket_native_shapes() {
             .with_grid(GridStyle::None)
             .with_minimap(MiniMapPlacement::BottomRight)
             .with_minimap_style(
-                jellyflow_egui::MiniMapStyle::default().with_min_viewport(Vec2::ZERO),
+                jellyflow_egui::MiniMapStyle::egui_defaults()
+                    .with_min_viewport(ViewSize::default()),
             ),
     );
     canvas.select_node(&store, Some(left));
@@ -263,13 +264,25 @@ fn marker_colors_resolve_per_endpoint_and_hollow_shapes_mask_the_shaft() {
             .zip(colors)
             .zip([143., 337.])
         {
-            let Shape::LineSegment { points, stroke } = shape else {
-                panic!("missing bar")
+            let Shape::Mesh(mesh) = shape else {
+                panic!("missing bar mesh")
             };
-            assert_eq!(*stroke, Stroke::new(3.6, color));
-            assert_eq!(points[0].x, x);
-            assert_eq!(points[1].x, x);
-            assert!((points[0].distance(points[1]) - 20.8).abs() < 0.001);
+            let core: Vec<_> = mesh.vertices.iter().filter(|v| v.color == color).collect();
+            assert!(!core.is_empty(), "missing bar core vertices for {color:?}");
+            let min_x = core.iter().map(|v| v.pos.x).fold(f32::INFINITY, f32::min);
+            let max_x = core
+                .iter()
+                .map(|v| v.pos.x)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let min_y = core.iter().map(|v| v.pos.y).fold(f32::INFINITY, f32::min);
+            let max_y = core
+                .iter()
+                .map(|v| v.pos.y)
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(((min_x + max_x) * 0.5 - x).abs() < 0.01);
+            assert!((max_x - min_x - 3.6).abs() < 0.05);
+            // Round cap adds half-width (1.8) at each end of the 20.8 bar span.
+            assert!((max_y - min_y - (20.8 + 3.6)).abs() < 0.1);
         }
     }
     canvas.set_emphasis_mode(EmphasisMode::custom_nodes([left]));
@@ -717,7 +730,7 @@ fn first_frame_label_slots_clip_the_shaft_without_restarting_its_style() {
         assert_eq!(
             EdgeStyle::default()
                 .with_label_knockout(padding)
-                .label_knockout_padding_px,
+                .label_knockout,
             None
         );
     }
@@ -756,10 +769,11 @@ fn first_frame_label_slots_clip_the_shaft_without_restarting_its_style() {
                 let style = EdgeStyle::default()
                     .with_gradient(Color32::RED, Color32::BLUE)
                     .with_taper(10., 2.)
-                    .with_halo(EdgeHalo::new(Color32::GOLD, 2.))
+                    .with_halo(EdgeHalo::new(Color32::GOLD).with_width(2.))
                     .with_cap(StrokeCap::Butt)
                     .with_dash(11., 6.)
-                    .with_animated(10.);
+                    .with_animated(true)
+                    .with_speed(10.);
                 if knockout {
                     style.with_label_knockout(3.)
                 } else {
@@ -836,7 +850,8 @@ fn first_frame_label_slots_clip_the_shaft_without_restarting_its_style() {
                 _ => None,
             })
             .collect();
-        assert_eq!(meshes.len(), 1);
+        // Shaft+halo batch followed by the default open Arrow marker ribbon mesh.
+        assert_eq!(meshes.len(), 2);
         let meshes = super::support::split_halo(meshes[0]);
         assert_eq!(meshes.len(), 2);
         if knockout {

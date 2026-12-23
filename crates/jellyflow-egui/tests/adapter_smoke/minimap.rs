@@ -1,5 +1,5 @@
 use super::support::{color_bounds, mesh_with_color, wire_index};
-use egui::{Color32, Event, Modifiers, PointerButton, Pos2, Rect, Sense, Shape, Vec2, pos2, vec2};
+use egui::{Color32, Event, Modifiers, PointerButton, Pos2, Rect, Sense, Shape, pos2, vec2};
 use jellyflow::{
     CanvasPoint, CanvasSize, Edge, EdgeRoute, EmphasisMode, Graph, GraphStore, HitTarget, Node,
     ViewPoint,
@@ -79,7 +79,8 @@ fn center_on_and_minimap_click_center_target_world_point() {
         CanvasAppearance::default()
             .with_minimap(jellyflow_egui::MiniMapPlacement::BottomRight)
             .with_minimap_style(
-                jellyflow_egui::MiniMapStyle::default().with_size(vec2(160.0, 100.0)),
+                jellyflow_egui::MiniMapStyle::egui_defaults()
+                    .with_size(jellyflow::ViewSize::new(160.0, 100.0)),
             ),
     );
     let egui = egui::Context::default();
@@ -152,9 +153,9 @@ fn minimap_hit_uses_the_current_viewport_size_and_placement() {
         CanvasAppearance::default()
             .with_minimap(MiniMapPlacement::BottomRight)
             .with_minimap_style(
-                jellyflow_egui::MiniMapStyle::default()
-                    .with_size(vec2(160.0, 100.0))
-                    .with_min_viewport(vec2(560.0, 300.0)),
+                jellyflow_egui::MiniMapStyle::egui_defaults()
+                    .with_size(jellyflow::ViewSize::new(160.0, 100.0))
+                    .with_min_viewport(jellyflow::ViewSize::new(560.0, 300.0)),
             ),
     );
     let mut step = |canvas: &mut FlowCanvasState, time, width, click: Option<Pos2>| {
@@ -197,7 +198,7 @@ fn minimap_hit_uses_the_current_viewport_size_and_placement() {
 #[test]
 fn styled_minimap_matches_all_corners_and_frozen_custom_padding() {
     use jellyflow::{MiniMapProjection, ViewInsets, ViewRect, ViewSize};
-    use jellyflow_egui::{MiniMapNodeStyle, MiniMapStyle};
+    use jellyflow_egui::{CanvasTheme, MiniMapNodeStyle};
     let mut graph = Graph::new();
     let a = graph.add_node(
         Node::new("near", CanvasPoint::new(40.0, 80.0), ())
@@ -210,10 +211,10 @@ fn styled_minimap_matches_all_corners_and_frozen_custom_padding() {
     graph.add_edge(Edge::between_nodes(a, b));
     let mut store = GraphStore::new(graph);
     let ctx = egui::Context::default();
-    let style = MiniMapStyle::floating_dark()
+    let style = CanvasTheme::floating_minimap_dark()
         .with_insets(ViewInsets::new(13.0, 29.0, 37.0, 41.0))
-        .with_size(vec2(180.0, 120.0))
-        .with_min_viewport(vec2(300.0, 200.0))
+        .with_size(ViewSize::new(180.0, 120.0))
+        .with_min_viewport(ViewSize::new(300.0, 200.0))
         .with_inner_padding_px(24.0)
         .with_top_rim(Color32::RED)
         .with_show_edges(true)
@@ -321,7 +322,7 @@ fn styled_minimap_matches_all_corners_and_frozen_custom_padding() {
         vec![button(screen(end), false)],
     );
     assert_point(center(&canvas), pos2(end.x, end.y));
-    canvas.appearance.minimap_style = style.with_min_viewport(Vec2::splat(800.0));
+    canvas.appearance.minimap_style = style.with_min_viewport(ViewSize::new(800.0, 800.0));
     draw(&mut canvas, &mut store, 0.4, vec![]);
     assert_eq!(canvas.minimap_screen_rect(), None);
 }
@@ -334,9 +335,9 @@ fn minimap_override_preserves_scene_and_clicks_once_at_custom_padding() {
     let insets = ViewInsets::new(27.0, 33.0, 47.0, 55.0);
     profile.scene.minimap_insets = Some(insets);
     profile.scene.minimap_min_viewport = ViewSize::new(650.0, 200.0);
-    let style = MiniMapStyle::default()
+    let style = MiniMapStyle::egui_defaults()
         .with_inner_padding_px(21.0)
-        .with_size(vec2(182.0, 121.0));
+        .with_size(ViewSize::new(182.0, 121.0));
     let mut canvas = FlowCanvasState::new(profile).with_appearance(
         CanvasAppearance::default()
             .with_minimap(MiniMapPlacement::TopLeft)
@@ -346,7 +347,7 @@ fn minimap_override_preserves_scene_and_clicks_once_at_custom_padding() {
     let mut store = store_with_graph_clipboard();
     step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
     assert_eq!(canvas.minimap_bounds(), None);
-    let style = style.with_min_viewport(Vec2::ZERO);
+    let style = style.with_min_viewport(ViewSize::default());
     canvas.appearance.minimap_style = style.with_insets(ViewInsets::all(10.0));
     step_canvas(&ctx, &mut canvas, &mut store, 0.1, vec![]);
     assert_eq!(
@@ -400,8 +401,7 @@ fn minimap_override_preserves_scene_and_clicks_once_at_custom_padding() {
 #[test]
 fn invalid_opacity_and_corner_radius_keep_dimmed_minimap_strips_inside_nodes() {
     use jellyflow_egui::{
-        BackgroundPattern, BackgroundVignette, CanvasBackground, CanvasChromeStyle,
-        MiniMapNodeStyle,
+        BackgroundPattern, CanvasBackground, CanvasChromeStyle, CanvasTheme, MiniMapNodeStyle,
     };
     let [fill, bar] = [Color32::YELLOW, Color32::MAGENTA];
     let mut graph = Graph::new();
@@ -421,7 +421,7 @@ fn invalid_opacity_and_corner_radius_keep_dimmed_minimap_strips_inside_nodes() {
     for i in 1..=12 {
         step_canvas(&ctx, &mut canvas, &mut store, i as f64 * 0.1, vec![]);
     }
-    let defaults = CanvasChromeStyle::default();
+    let defaults = CanvasChromeStyle::egui_defaults();
     for (invalid, radius) in [
         (f32::NAN, -4.0),
         (f32::INFINITY, f32::NAN),
@@ -433,7 +433,7 @@ fn invalid_opacity_and_corner_radius_keep_dimmed_minimap_strips_inside_nodes() {
             .with_dimmed_minimap_opacity(invalid);
         canvas.appearance.background = Some(
             CanvasBackground::new(BackgroundPattern::None)
-                .with_vignette(BackgroundVignette::subtle_dark().with_strength(invalid)),
+                .with_vignette(CanvasTheme::subtle_vignette_dark().with_strength(invalid)),
         );
         let out = run_frame(&ctx, raw_frame(1.3, vec![]), |ui| {
             let mut render = card;

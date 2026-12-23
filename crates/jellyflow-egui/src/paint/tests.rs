@@ -135,7 +135,7 @@ fn resolver_receives_cut_and_splice_flags_and_extreme_tapers_stay_bounded() {
             ..
         }]
     ));
-    let Some(Shape::Mesh(mesh)) = shapes.iter().rev().find(|s| matches!(s, Shape::Mesh(_))) else {
+    let Some(Shape::Mesh(mesh)) = shapes.iter().find(|s| matches!(s, Shape::Mesh(_))) else {
         panic!("missing edge mesh")
     };
     assert!(!mesh.vertices.is_empty());
@@ -320,8 +320,9 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
             EdgeStyle::default()
                 .with_width(if first { 6. } else { 8. })
                 .with_color(color)
-                .with_halo(EdgeHalo::new(blue, 3.))
-                .with_animated(15.)
+                .with_halo(EdgeHalo::new(blue).with_width(3.))
+                .with_animated(true)
+                .with_speed(15.)
         };
         callbacks.edge_style = Some(&mut resolve);
         let (shapes, animated) = painter.edges(
@@ -466,15 +467,17 @@ fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
     ] {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter_at(host);
+            let mut placed = Vec::new();
+            let mut obstacles = Vec::new();
             for indicator in indicators(
                 &painter,
                 projection,
                 &frame,
                 safe,
-                &[],
                 egui::TextStyle::Small.resolve(ui.style()),
                 &mut jellyflow::FrameHits::default(),
-                &mut IndicatorScratch::default(),
+                &mut placed,
+                &mut obstacles,
             ) {
                 indicator.paint(
                     ui,

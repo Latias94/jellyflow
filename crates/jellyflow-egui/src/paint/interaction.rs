@@ -12,7 +12,6 @@ pub(crate) fn interaction(
     drop_preview: impl FnOnce(),
 ) {
     let mut preview = Some(drop_preview);
-    let mut glyph = theme.surface;
     for &(layer, primitive) in &scene.primitives {
         if (layer == L::BackdropWash) != backdrop {
             continue;
@@ -57,17 +56,20 @@ pub(crate) fn interaction(
                     StrokeKind::Outside,
                 );
             }
-            P::Line { start, end, width } => {
+            P::Line {
+                start,
+                end,
+                width,
+                opacity,
+            } => {
+                let color = if layer == L::Handles {
+                    theme.surface
+                } else {
+                    theme.accent
+                };
                 painter.line_segment(
                     [screen(start), screen(end)],
-                    Stroke::new(
-                        width,
-                        if layer == L::Handles {
-                            theme.surface
-                        } else {
-                            theme.accent
-                        },
-                    ),
+                    Stroke::new(width, color.gamma_multiply(opacity)),
                 );
             }
             P::Marquee {
@@ -142,14 +144,18 @@ pub(crate) fn interaction(
                 radius,
                 corner_radius,
                 width,
+                hot,
                 filled,
                 opacity,
                 ..
             } => {
-                glyph = if filled { theme.surface } else { theme.accent };
-                let fill =
-                    if filled { theme.accent } else { theme.surface }.gamma_multiply(opacity);
-                let stroke = Stroke::new(width, theme.accent.gamma_multiply(opacity));
+                let (fill, border) = if filled || hot {
+                    (theme.accent, theme.surface)
+                } else {
+                    (theme.surface, theme.accent)
+                };
+                let fill = fill.gamma_multiply(opacity);
+                let stroke = Stroke::new(width, border.gamma_multiply(opacity));
                 if matches!(target, HitTarget::Resize(..) | HitTarget::GroupResize(_)) {
                     painter.rect(
                         Rect::from_center_size(screen(center), Vec2::splat(2. * radius)),
@@ -159,12 +165,12 @@ pub(crate) fn interaction(
                         StrokeKind::Inside,
                     );
                 } else {
-                    let inset = if matches!(target, HitTarget::Bend(_)) {
-                        width * 0.5
-                    } else {
-                        0.
-                    };
-                    painter.circle(screen(center), radius - inset, fill, stroke);
+                    painter.circle(
+                        screen(center),
+                        (radius - width * 0.5).max(0.0),
+                        fill,
+                        stroke,
+                    );
                 }
             }
             P::Halo {
@@ -184,9 +190,14 @@ pub(crate) fn interaction(
                 center,
                 arm,
                 opacity,
-                ..
+                hot,
+                filled,
             } => {
-                let color = glyph;
+                let color = if filled || hot {
+                    theme.surface
+                } else {
+                    theme.accent
+                };
                 let p = screen(center);
                 for d in [Vec2::X, Vec2::Y] {
                     painter.line_segment(
@@ -286,14 +297,6 @@ pub(crate) fn exiting(
     Shape::Vec(shapes)
 }
 
-#[derive(Default)]
-pub(crate) struct IndicatorScratch {
-    items: Vec<jellyflow::OffscreenIndicatorItem>,
-    sizes: Vec<ViewSize>,
-    obstacles: Vec<ViewRect>,
-    galleys: Vec<Option<std::sync::Arc<egui::Galley>>>,
-    pills: Vec<Indicator>,
-}
 pub(crate) struct Indicator {
     item: jellyflow::OffscreenIndicatorItem,
     representative: jellyflow::NodeId,
@@ -305,43 +308,26 @@ pub(crate) struct Indicator {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn indicators<'a>(
+pub(crate) fn indicators(
     painter: &Painter,
     projection: Projection,
     frame: &FramePlan,
     safe: Rect,
-    occluders: &[ViewRect],
     font: FontId,
     hits: &mut jellyflow::FrameHits,
-    scratch: &'a mut IndicatorScratch,
-) -> std::vec::Drain<'a, Indicator> {
-    let IndicatorScratch {
-        items,
-        sizes,
-        obstacles,
-        galleys,
-        pills,
-    } = scratch;
-    pills.clear();
-    items.clear();
-    sizes.clear();
-    obstacles.clear();
-    galleys.clear();
+    placed: &mut Vec<jellyflow::OffscreenIndicatorItem>,
+    obstacles: &mut Vec<ViewRect>,
+) -> Vec<Indicator> {
     let clip = painter.clip_rect().intersect(safe);
-    if !clip.is_positive() || frame.offscreen_indicators().is_empty() {
-        return pills.drain(..);
+    let raw = frame.offscreen_indicators();
+    if !clip.is_positive() || raw.is_empty() {
+        placed.clear();
+        obstacles.clear();
+        return Vec::new();
     }
-    items.extend_from_slice(frame.offscreen_indicators());
-    obstacles.extend(
-        frame
-            .foreground_nodes
-            .iter()
-            .filter(|n| !n.is_container || n.container_collapsed)
-            .map(jellyflow::NodeLayoutItem::screen_rect),
-    );
-    obstacles.extend(frame.minimap_projection.map(|m| m.panel_rect));
-    obstacles.extend_from_slice(occluders);
-    for item in items.iter() {
+    let mut measured = Vec::with_capacity(raw.len());
+    let mut galleys = Vec::with_capacity(raw.len());
+    for item in raw {
         let count = (item.count > 1).then(|| {
             painter.layout_no_wrap(item.count.to_string(), font.clone(), Color32::PLACEHOLDER)
         });
@@ -350,29 +336,36 @@ pub(crate) fn indicators<'a>(
             size.width = size.width.max(label.size().x + 30.);
             size.height = size.height.max(label.size().y + 6.);
         }
-        sizes.push(size);
+        measured.push(size);
         galleys.push(count);
     }
-    jellyflow::place_offscreen_indicators(projection.local_rect(clip), items, sizes, obstacles);
-    for (item, count) in items.drain(..).zip(galleys.drain(..)) {
-        let bounds = item.screen_rect;
-        let rect = projection.screen_rect(bounds);
-        let visible = rect.intersect(clip);
-        if !visible.is_positive() {
-            continue;
-        }
-        hits.push_offscreen_indicator(item.representative, projection.local_rect(visible));
-        pills.push(Indicator {
-            item,
-            representative: item.representative,
-            rect,
-            clip,
-            direction: vec2(item.direction.x, item.direction.y),
-            selected: item.includes_selected,
-            count,
-        });
-    }
-    pills.drain(..)
+    frame.place_offscreen_indicators_into(
+        projection.local_rect(clip),
+        &measured,
+        placed,
+        obstacles,
+    );
+    placed
+        .drain(..)
+        .zip(galleys)
+        .filter_map(|(item, count)| {
+            let rect = projection.screen_rect(item.screen_rect);
+            let visible = rect.intersect(clip);
+            if !visible.is_positive() {
+                return None;
+            }
+            hits.push_offscreen_indicator(item.representative, projection.local_rect(visible));
+            Some(Indicator {
+                item,
+                representative: item.representative,
+                rect,
+                clip,
+                direction: vec2(item.direction.x, item.direction.y),
+                selected: item.includes_selected,
+                count,
+            })
+        })
+        .collect()
 }
 
 impl Indicator {

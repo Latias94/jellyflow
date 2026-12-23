@@ -93,11 +93,12 @@ fn anchored_auto_card_paints_with_post_flush_chrome_and_hit_geometry() {
                 .connection
                 .node_connect_handle_offset_px,
         );
-    assert!(
-        rendered.shapes.iter().any(
-            |s| matches!(&s.shape, Shape::Circle(c) if c.center == connect && c.radius == 3.5)
-        )
-    );
+    assert!(rendered.shapes.iter().any(
+        |s| matches!(&s.shape, Shape::Circle(c) if c.center == connect
+            && (c.radius + c.stroke.width * 0.5 - 3.5).abs() < 1e-3
+            && c.fill == canvas.appearance.theme.accent.gamma_multiply(0.65)
+            && c.stroke.color == canvas.appearance.theme.surface.gamma_multiply(0.65))
+    ));
     assert_eq!(
         hit(&canvas, &store, connect),
         HitTarget::Connect(left, HandlePosition::Top)
@@ -121,11 +122,10 @@ fn anchored_auto_card_paints_with_post_flush_chrome_and_hit_geometry() {
     let endpoint = route.path.sample(EdgePathAnchor::Source).unwrap();
     let reconnect = pos2(endpoint.point.x, endpoint.point.y)
         + vec2(endpoint.tangent.x, endpoint.tangent.y) * 14.0;
-    assert!(
-        rendered.shapes.iter().any(
-            |s| matches!(&s.shape, Shape::Circle(c) if c.center == reconnect && c.radius == 5.0)
-        )
-    );
+    assert!(rendered.shapes.iter().any(
+        |s| matches!(&s.shape, Shape::Circle(c) if c.center == reconnect
+            && (c.radius + c.stroke.width * 0.5 - 5.0).abs() < 1e-3)
+    ));
     assert_eq!(
         hit(&canvas, &store, reconnect),
         HitTarget::Reconnect(edge, EdgeEndpoint::Source)

@@ -7,17 +7,17 @@ use egui::{
     text_selection::LabelSelectionState,
 };
 use jellyflow::{
-    CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint, CommitError, CursorHint,
-    CustomPointerPhase, DocumentKey, DropCommitOutcome, DropIntent, ExternalDragInput,
+    CanvasEngine, CanvasEvent, CanvasInput, CanvasPoint, ClipboardShortcutAction, CommitError,
+    CursorHint, CustomPointerPhase, DocumentKey, DropCommitOutcome, DropIntent, ExternalDragInput,
     ExternalDragSession, FocusEffect, GesturePhase, GraphCommandTarget, HostShortcut, InputContext,
     KeyBinding, KeySample, LogicalKey, ModifiersState, PinchSample, PointerButton,
     PointerCaptureEffect, PointerSample, ToolMode, ViewDelta, ViewportTransform, WheelSample,
-    WheelSource,
+    WheelSource, resolve_clipboard_shortcut,
 };
 
 use crate::{ExternalDragPayload, FlowCanvasCallbacks, paint::Projection};
 
-use self::clipboard::{PasteAction, paste_actions};
+use self::clipboard::{PasteAction, is_key_paste, paste_actions};
 
 fn modifiers(mods: Modifiers) -> ModifiersState {
     ModifiersState::new(mods.shift, mods.alt, mods.ctrl, mods.mac_cmd, mods.command)
@@ -158,7 +158,7 @@ fn touch_pressure(events: &[Event], pos: Pos2) -> Option<f32> {
             pos: touch_pos,
             force: Some(force),
             ..
-        } if force.is_finite() && touch_pos.distance_sq(pos) <= 1.0 => Some(force),
+        } if force.is_finite() && force >= 0.0 && touch_pos.distance_sq(pos) <= 1.0 => Some(force),
         _ => None,
     })
 }
@@ -371,7 +371,6 @@ pub(crate) struct NativeInput {
     release_touch: bool,
     wheel: Option<WheelGesture>,
     wheel_start: Option<Pos2>,
-    pub captured_minimap: bool,
     external: Option<ExternalDragPayload>,
     drag_session: ExternalDragSession<String>,
     pending_drag_cancel: Option<CanvasInput>,
@@ -513,7 +512,6 @@ impl NativeInput {
         self.external = None;
         self.drag_session = ExternalDragSession::new();
         self.pending_drag_cancel = None;
-        self.captured_minimap = false;
         self.custom_capture = false;
         // Keep last_capture until handle can release the egui drag using its Response.
     }
@@ -557,7 +555,6 @@ impl NativeInput {
             response.ctx.stop_dragging();
         }
         self.last_capture = None;
-        self.captured_minimap = false;
         self.custom_capture = false;
         self.suppress_text = false;
     }
@@ -839,19 +836,12 @@ impl NativeInput {
         // Elapsed idle time predates any motion started by this batch of events.
         if was_visual && frame.engine.wake_demand().needs_visual_frame() && dt > 0.0 {
             let effects = if let Some(handler) = frame.callbacks.on_drag_preview.as_mut() {
-                let mut positions = None;
-                let effects = frame.engine.tick_with_handlers(
+                frame.engine.tick_with_handlers(
                     frame.target,
                     dt,
                     None,
-                    |source, view, preview, roots| {
-                        positions = handler(source, view, preview, roots);
-                    },
-                );
-                if let Some(map) = positions {
-                    frame.engine.set_drag_preview_overrides(map, true);
-                }
-                effects
+                    |source, view, preview, roots| handler(source, view, preview, roots),
+                )
             } else {
                 frame.engine.tick(frame.target, dt)
             };
@@ -1050,11 +1040,6 @@ impl NativeInput {
                                     matches!(event, CanvasEvent::CustomPointer(event)
                                     if event.phase == CustomPointerPhase::Down)
                                 });
-                            self.captured_minimap = button == PointerButton::Left
-                                && frame
-                                    .engine
-                                    .minimap_panel_rect()
-                                    .is_some_and(|panel| panel.contains_point(sample.view_pos));
                             self.last_capture = Some((sample, frame.engine.viewport()));
                             self.suppress_text |= frame.effects.suppress_text;
                         }
@@ -1076,13 +1061,7 @@ impl NativeInput {
                 // Cancelled and unowned payloads must never fall through to
                 // the core's key-only graph paste shortcut.
                 Event::Paste(_) | Event::PasteImage(_) => {}
-                Event::Key { key: Key::V, .. }
-                    if key_sample_from_event(event).and_then(|sample| {
-                        frame
-                            .engine
-                            .keymap_overrides()
-                            .resolve(bindings, sample.with_pressed(true))
-                    }) == Some(KeyBinding::Shortcut(HostShortcut::Paste)) => {}
+                Event::Key { .. } if is_key_paste(event, frame.engine) => {}
                 _ if frame.response.has_focus() => {
                     let duplicate = match event {
                         Event::Copy => has_copy_key || self.copy_key,
@@ -1147,19 +1126,25 @@ impl NativeInput {
         let binding = frame.engine.keymap_overrides().resolve(bindings, sample);
         let context = self.context_at_focus(frame);
         let ctx = &frame.response.ctx;
-        if context.has_text_selection && (binding == copy || binding == cut) {
+        let clipboard_action = resolve_clipboard_shortcut(
+            binding,
+            context.has_text_selection,
+            frame.engine.is_text_editing(),
+            frame.engine.tool_mode(),
+        );
+        if clipboard_action == ClipboardShortcutAction::NativeTextSelection {
             return;
         }
         let start = frame.effects.events.len();
         if clipboard_echo
-            && frame.engine.editing_node().is_none()
+            && !frame.engine.is_text_editing()
             && frame.engine.tool_mode() != ToolMode::Passthrough
         {
             consume(ctx, event);
         } else if frame.send(CanvasInput::Key(sample), context) {
             if matches!(event, Event::Key { pressed: true, .. }) {
-                self.copy_key |= binding == copy;
-                self.cut_key |= binding == cut;
+                self.copy_key |= clipboard_action == ClipboardShortcutAction::CanvasCopy;
+                self.cut_key |= clipboard_action == ClipboardShortcutAction::CanvasCut;
             }
             if frame.effects.events[start..].contains(&CanvasEvent::ClipboardCopied) {
                 mark_graph_copy(ctx, frame.target.document_key());
@@ -1644,5 +1629,22 @@ mod tests {
         };
         assert!(key_sample_from_event(&event).unwrap().repeat);
         assert!(!key_sample_from_event(&Event::Copy).unwrap().repeat);
+    }
+
+    #[test]
+    fn touch_pressure_rejects_negative_and_non_finite_forces() {
+        let pos = egui::pos2(10.0, 20.0);
+        let touch = |force| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase: TouchPhase::Move,
+            pos,
+            force: Some(force),
+        };
+        for invalid in [-0.01, -1.0, f32::NEG_INFINITY, f32::INFINITY, f32::NAN] {
+            assert_eq!(touch_pressure(&[touch(invalid)], pos), None);
+        }
+        assert_eq!(touch_pressure(&[touch(0.0)], pos), Some(0.0));
+        assert_eq!(touch_pressure(&[touch(0.65)], pos), Some(0.65));
     }
 }

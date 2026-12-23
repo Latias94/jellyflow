@@ -3,40 +3,20 @@ use super::*;
 pub(crate) fn background(painter: &Painter, projection: Projection, appearance: CanvasAppearance) {
     let rect = painter.clip_rect();
     painter.rect_filled(rect, 0, appearance.theme.background);
-    let spacing = appearance.grid_spacing;
     let pattern = appearance.background.map_or_else(
-        || match appearance.grid {
-            GridStyle::Dots => BackgroundPattern::Dots {
-                spacing,
-                radius: 1.0,
-                major_every: 0,
-                major_radius: 1.0,
-            },
-            GridStyle::Lines => BackgroundPattern::Lines {
-                spacing,
-                width: 1.0,
-                major_every: 0,
-                major_width: 1.0,
-            },
-            GridStyle::Cross => BackgroundPattern::Cross {
-                spacing,
-                arm_length: 3.5,
-                width: 1.0,
-                major_every: 0,
-            },
-            _ => BackgroundPattern::None,
+        || {
+            BackgroundPattern::from_legacy(
+                appearance.grid,
+                appearance.grid_spacing,
+                projection.viewport.zoom,
+            )
         },
         |bg| bg.pattern,
     );
-    let spacing = match pattern {
-        BackgroundPattern::None => 0.0,
-        BackgroundPattern::Dots { spacing, .. }
-        | BackgroundPattern::Lines { spacing, .. }
-        | BackgroundPattern::Cross { spacing, .. } => spacing,
-    };
     let legacy = appearance.background.is_none();
     let fade = appearance.background.is_some_and(|bg| bg.fade_at_low_zoom);
     if projection.viewport.is_valid()
+        && let Some((spacing, major_every)) = pattern.spacing_and_major()
         && let Some(octaves) = compute_grid_octaves(spacing, projection.viewport.zoom, legacy, fade)
     {
         let mut batch = (tessellator(painter), egui::Mesh::default());
@@ -45,6 +25,7 @@ pub(crate) fn background(painter: &Painter, projection: Projection, appearance: 
                 painter,
                 projection,
                 pattern,
+                major_every,
                 appearance.theme,
                 octave,
                 &mut batch,
@@ -63,6 +44,7 @@ fn grid_layer(
     painter: &Painter,
     projection: Projection,
     pattern: BackgroundPattern,
+    major_every: Option<u32>,
     theme: CanvasTheme,
     octave: GridOctave,
     batch: &mut (egui::epaint::Tessellator, egui::Mesh),
@@ -72,23 +54,18 @@ fn grid_layer(
         return;
     }
     let rect = painter.clip_rect();
-    let (every, minor, major) = match pattern {
+    let (minor, major) = match pattern {
         BackgroundPattern::None => return,
         BackgroundPattern::Lines {
-            width,
-            major_every,
-            major_width,
-            ..
-        } => (major_every, width, major_width),
+            width, major_width, ..
+        } => (width, major_width),
         BackgroundPattern::Dots {
             radius,
-            major_every,
             major_radius,
             ..
-        } => (major_every, radius, major_radius),
-        BackgroundPattern::Cross {
-            width, major_every, ..
-        } => (major_every, width, width),
+        } => (radius, major_radius),
+        BackgroundPattern::Cross { width, .. } => (width, width),
+        _ => return,
     };
     let ink = |is_major| {
         let (size, color) = if is_major {
@@ -102,7 +79,7 @@ fn grid_layer(
     let viewport = projection.viewport;
     let ticks = |pan, origin: f32, min, max: f32| {
         octave
-            .axis_ticks(pan, origin, max - origin, Some(every))
+            .axis_ticks(pan, origin, max - origin, major_every)
             .skip_while(move |tick| tick.pos_px < min)
     };
     let xs = ticks(

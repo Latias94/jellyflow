@@ -10,7 +10,7 @@ mod ribbon;
 pub(crate) use drop_preview::paint as drop_preview;
 pub(crate) use edges::{EdgeBatch, EdgePainter};
 pub(crate) use grid::background;
-pub(crate) use interaction::{IndicatorScratch, exiting, indicators, interaction};
+pub(crate) use interaction::{exiting, indicators, interaction};
 pub(crate) use minimap::minimap;
 
 use egui::{
@@ -30,7 +30,7 @@ use rustc_hash::FxHashMap;
 use crate::theme::finite_opacity;
 use crate::{
     BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasTheme, EdgeHalo, EdgeStyle,
-    EdgeStyleTarget, FlowCanvasCallbacks, GridStyle,
+    EdgeStyleTarget, FlowCanvasCallbacks,
 };
 
 #[derive(Clone, Copy)]

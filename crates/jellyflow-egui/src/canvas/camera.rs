@@ -461,21 +461,14 @@ impl FlowCanvasState {
         padding_px: f32,
         transition: Option<ViewportTransition>,
     ) -> bool {
-        let nodes: Vec<_> = self.mutate_document(source, |state| {
+        let Some(size) = self.camera_size() else {
+            return false;
+        };
+        self.mutate_document(source, |state| {
             state
                 .engine
-                .view()
-                .selection()
-                .nodes
-                .iter()
-                .copied()
-                .collect()
-        });
-        if nodes.is_empty() {
-            self.fit_view(source, padding_px, transition)
-        } else {
-            self.fit_nodes(source, &nodes, padding_px, transition)
-        }
+                .fit_selection(source, size, padding_px, transition)
+        })
     }
 
     pub fn fit_selection_with_insets<S: GraphSource + ?Sized>(
@@ -484,21 +477,14 @@ impl FlowCanvasState {
         insets: ViewInsets,
         transition: Option<ViewportTransition>,
     ) -> bool {
-        let nodes: Vec<_> = self.mutate_document(source, |state| {
+        let Some(size) = self.camera_size() else {
+            return false;
+        };
+        self.mutate_document(source, |state| {
             state
                 .engine
-                .view()
-                .selection()
-                .nodes
-                .iter()
-                .copied()
-                .collect()
-        });
-        if nodes.is_empty() {
-            self.fit_view_with_insets(source, insets, transition)
-        } else {
-            self.fit_nodes_with_insets(source, &nodes, insets, transition)
-        }
+                .fit_selection_with_insets(source, size, insets, transition)
+        })
     }
 
     /// Sets the zoom around the center of the safe area of the last shown canvas.
@@ -533,11 +519,13 @@ impl FlowCanvasState {
 
     pub(super) fn mutate_engine<R>(&mut self, update: impl FnOnce(&mut Self) -> R) -> R {
         self.drain_engine_events();
+        self.queued_redraw = false;
         let before = self.wake_demand();
         self.sync_reduce_motion();
         let result = update(self);
         self.drain_engine_events();
         let wake = self.wake_demand();
+        let redraw = std::mem::take(&mut self.queued_redraw);
         self.viewport_settle_deadline = self.viewport_settle_deadline.filter(|(generation, _)| {
             wake.settle
                 .is_some_and(|timer| timer.generation == *generation)
@@ -545,7 +533,10 @@ impl FlowCanvasState {
         if !before.needs_tick() && wake.needs_tick() && self.engine.captured_button().is_none() {
             self.input.clear_timebase();
         }
-        self.wake_for_motion(before.needs_visual_frame(), wake.redraw || wake != before);
+        self.wake_for_motion(
+            before.needs_visual_frame(),
+            redraw || wake.redraw || wake != before,
+        );
         result
     }
 
@@ -634,6 +625,11 @@ impl FlowCanvasState {
 
     pub(super) fn queue_effects(&mut self, effects: jellyflow::CanvasEffects) {
         if let Some(document) = self.engine.document_key() {
+            if effects.events.contains(&CanvasEvent::ClipboardCopied)
+                && let Some(repaint) = &self.repaint_target
+            {
+                input::mark_graph_copy(&repaint.ctx, document);
+            }
             self.pending_receipts.extend(
                 effects
                     .committed_receipts()
@@ -642,7 +638,7 @@ impl FlowCanvasState {
             );
         }
         if effects.redraw {
-            self.wake_focused_canvas();
+            self.queued_redraw = true;
         }
         if effects.capture == jellyflow::PointerCaptureEffect::Release
             || effects

@@ -269,7 +269,7 @@ fn batches_keep_per_edge_layers_and_restart_after_a_marker() {
             i += 1;
             EdgeStyle::default()
                 .with_color(color)
-                .with_halo(EdgeHalo::new(color.gamma_multiply(0.5), 3.))
+                .with_halo(EdgeHalo::new(color.gamma_multiply(0.5)).with_width(3.))
                 .with_target_marker(if i == 2 {
                     EdgeMarkerKind::Circle
                 } else {

@@ -32,11 +32,17 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
         Stroke::new(border, theme.grid),
         StrokeKind::Inside,
     );
-    if let Some(color) = panel.top_rim {
-        let inset = corner.max(border);
+    if let Some(color) = panel.top_rim
+        && let Some(rim) = jellyflow::minimap_top_rim_rect(
+            context.projection.panel_rect,
+            panel.corner_radius,
+            panel.border_width,
+        )
+    {
+        let rim = context.view_rect_to_screen(rim);
         painter.hline(
-            rect.left() + inset..=rect.right() - inset,
-            (rect.top() + border + 0.5).min(rect.center().y),
+            rim.left()..=rim.right(),
+            (rim.top() + 0.5).min(rect.center().y),
             Stroke::new(1.0, color),
         );
     }
@@ -64,18 +70,12 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
         let opacity = if node.emphasis == NodeEmphasis::Dimmed && !node.selected {
             finite_opacity(
                 appearance.chrome.dimmed_minimap_opacity,
-                crate::CanvasChromeStyle::default().dimmed_minimap_opacity,
+                crate::CanvasChromeStyle::egui_defaults().dimmed_minimap_opacity,
             )
         } else {
             1.0
         };
-        let rect = context.view_rect_to_screen(node.rect);
-        let min = if node.is_container {
-            Vec2::splat(2.)
-        } else {
-            vec2(3., 2.5)
-        };
-        let rect = Rect::from_min_size(rect.min, rect.size().max(min));
+        let rect = context.view_rect_to_screen(jellyflow::minimap_node_display_rect(&node));
         // Epaint draws thin strips as lines with different endpoint rounding.
         // Snap the common parent first to keep their ends inside the card.
         let rect = if snap {
@@ -101,18 +101,22 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
             ),
             mesh,
         );
+        let snapped_view = ViewRect::new(
+            ViewPoint::new(rect.left(), rect.top()),
+            ViewSize::new(rect.width(), rect.height()),
+        );
         if let Some(bar) = style.accent_bar
-            && rect.height() >= 4.0
+            && let Some(strip) =
+                jellyflow::minimap_accent_bar_rect(snapped_view, radius, border.is_some())
         {
-            let inset = radius.min(rect.width() * 0.25);
-            let top = if border.is_some() { 1.0 } else { 0.0 };
-            let strip_w = (rect.width() - 2.0 * inset).max(1.0);
-            let strip_h = (rect.height() * 0.25).clamp(1.5, 2.0);
-            let strip = Rect::from_min_size(rect.min + vec2(inset, top), vec2(strip_w, strip_h));
+            let strip = Rect::from_min_size(
+                pos2(strip.origin.x, strip.origin.y),
+                vec2(strip.size.width, strip.size.height),
+            );
             tess.tessellate_rect(
                 &egui::epaint::RectShape::filled(
                     strip,
-                    radius.min(strip_h * 0.5),
+                    radius.min(strip.height() * 0.5),
                     bar.gamma_multiply(opacity),
                 ),
                 mesh,
@@ -144,12 +148,7 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
     if let Some(overlay) = overlay {
         overlay(&painter, source, &context);
     }
-    if let Some(lens) = context
-        .projection
-        .panel_rect
-        .shrink(2.)
-        .and_then(|panel| scene.clamped_lens_rect(panel))
-    {
+    if let Some(lens) = scene.clamped_lens_rect_inset(context.projection.panel_rect, 2.0) {
         let lens = context.view_rect_to_screen(lens);
         if lens.width() <= 2. || lens.height() <= 2. {
             return;

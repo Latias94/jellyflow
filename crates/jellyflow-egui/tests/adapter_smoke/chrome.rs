@@ -428,7 +428,7 @@ fn chrome_scales_only_hovered_handles_and_exposes_wire_target() {
     let edge = graph.add_edge(Edge::between_nodes(left, right).with_route(EdgeRoute::orthogonal()));
     let mut store = GraphStore::new(graph);
     let ctx = egui::Context::default();
-    let chrome = CanvasChromeStyle::default()
+    let chrome = CanvasChromeStyle::egui_defaults()
         .with_handle_hover_scale(1.5)
         .with_resize_handle_radius(6.0)
         .with_bend_handle_radius(6.0)
@@ -460,12 +460,8 @@ fn chrome_scales_only_hovered_handles_and_exposes_wire_target() {
         assert!(
             out.shapes.iter().any(|entry| match &entry.shape {
                 Shape::Circle(knob) => {
-                    let rendered_radius = if center == bend {
-                        knob.radius + knob.stroke.width * 0.5
-                    } else {
-                        knob.radius
-                    };
-                    knob.center == center && rendered_radius == radius
+                    let rendered_radius = knob.radius + knob.stroke.width * 0.5;
+                    knob.center == center && (rendered_radius - radius).abs() < 1e-3
                 }
                 Shape::Rect(handle) =>
                     handle.rect.center() == center && handle.rect.width() == radius * 2.0,
@@ -500,7 +496,12 @@ fn chrome_scales_only_hovered_handles_and_exposes_wire_target() {
             canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut render));
         });
         if time == 0.5 {
-            assert!(out.shapes.iter().any(|entry|matches!(&entry.shape,Shape::Circle(handle) if handle.center==start && handle.radius==6.0)));
+            assert!(out.shapes.iter().any(|entry| matches!(
+                &entry.shape,
+                Shape::Circle(handle)
+                    if handle.center == start
+                        && (handle.radius + handle.stroke.width * 0.5 - 6.0).abs() < 1e-3
+            )));
         }
     }
     assert_eq!(hovered, Some((left, HandlePosition::Right)));

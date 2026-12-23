@@ -12,10 +12,15 @@ impl FlowCanvasState {
         self.mutate_engine(|state| {
             if state.engine.host_reduce_motion() != value {
                 let effects = state.engine.set_host_reduce_motion_with_effects(value);
-                state.wake_focused_canvas();
+                state.queued_redraw = true;
                 state.queue_effects(effects);
             }
         });
+    }
+
+    #[must_use]
+    pub fn is_zooming(&self) -> bool {
+        self.engine.is_zooming()
     }
 
     #[must_use]
@@ -288,15 +293,26 @@ impl FlowCanvasState {
             consumed
         })
     }
-    pub fn set_resize_handle_style(&mut self, style: jellyflow::ResizeHandleStyle) {
-        let mut scene = self.engine.profile().scene;
-        scene.resize_handle_style = style;
-        self.set_scene_settings(scene);
+    #[must_use]
+    pub fn with_resize_handle_style(mut self, style: jellyflow::ResizeHandleStyle) -> Self {
+        self.set_resize_handle_style(style);
+        self
     }
-    pub fn set_connect_trigger_mode(&mut self, mode: jellyflow::ConnectTriggerMode) {
-        let mut profile = *self.engine.profile();
-        profile.connection.node_handle_trigger = mode;
-        self.set_profile(profile);
+    pub fn set_resize_handle_style(&mut self, style: jellyflow::ResizeHandleStyle) -> bool {
+        self.mutate_engine(|s| s.engine.set_resize_handle_style(style))
+    }
+    #[must_use]
+    pub fn with_connect_trigger_mode(mut self, mode: jellyflow::ConnectTriggerMode) -> Self {
+        self.set_connect_trigger_mode(mode);
+        self
+    }
+    pub fn set_connect_trigger_mode(&mut self, mode: jellyflow::ConnectTriggerMode) -> bool {
+        self.mutate_engine(|s| s.engine.set_connect_trigger_mode(mode))
+    }
+    #[must_use]
+    pub fn with_frame_budget_policy(mut self, policy: jellyflow::FrameBudgetPolicy) -> Self {
+        self.set_frame_budget_policy(policy);
+        self
     }
     pub fn set_frame_budget_policy(&mut self, policy: jellyflow::FrameBudgetPolicy) -> bool {
         self.mutate_engine(|s| s.engine.set_frame_budget_policy(policy))
@@ -304,24 +320,46 @@ impl FlowCanvasState {
     pub fn set_custom_drop_regions(&mut self, regions: &[jellyflow::CustomDropRegion]) -> bool {
         self.mutate_engine(|s| s.engine.set_custom_drop_regions(regions))
     }
-    pub fn set_layout_coordinate_policy(&mut self, policy: jellyflow::LayoutCoordinatePolicy) {
-        let mut profile = *self.engine.profile();
-        profile.interaction.layout_coordinate_policy = policy;
-        self.set_profile(profile);
+    #[must_use]
+    pub fn with_layout_coordinate_policy(
+        mut self,
+        policy: jellyflow::LayoutCoordinatePolicy,
+    ) -> Self {
+        self.set_layout_coordinate_policy(policy);
+        self
+    }
+    pub fn set_layout_coordinate_policy(
+        &mut self,
+        policy: jellyflow::LayoutCoordinatePolicy,
+    ) -> bool {
+        self.mutate_engine(|s| s.engine.set_layout_coordinate_policy(policy))
+    }
+    #[must_use]
+    pub fn with_offscreen_indicator_click_policy(
+        mut self,
+        policy: jellyflow::OffscreenIndicatorClickPolicy,
+    ) -> Self {
+        self.set_offscreen_indicator_click_policy(policy);
+        self
     }
     pub fn set_offscreen_indicator_click_policy(
         &mut self,
         policy: jellyflow::OffscreenIndicatorClickPolicy,
-    ) {
-        let mut profile = *self.engine.profile();
-        profile.interaction.offscreen_indicator_click_policy = policy;
-        self.set_profile(profile);
+    ) -> bool {
+        self.mutate_engine(|s| s.engine.set_offscreen_indicator_click_policy(policy))
+    }
+    #[must_use]
+    pub fn view_container_rect_overrides(&self) -> &FxHashMap<NodeId, CanvasRect> {
+        self.engine.view().view_container_rect_overrides()
     }
     pub fn set_view_container_rect_overrides(
         &mut self,
         rects: impl IntoIterator<Item = (NodeId, CanvasRect)>,
     ) -> bool {
         self.mutate_engine(|s| s.engine.set_view_container_rect_overrides(rects))
+    }
+    pub fn clear_view_container_rect_overrides(&mut self) -> bool {
+        self.set_view_container_rect_overrides([])
     }
     pub fn auto_fit_projected_containers<S: GraphSource + ?Sized>(
         &mut self,

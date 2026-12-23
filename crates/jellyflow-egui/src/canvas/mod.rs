@@ -22,7 +22,6 @@ use jellyflow::{
     OverlayId, PortMeasurement, RevealOptions, RevealOutcome, RevealPlan, RevealRestore,
     RevealTarget, ToolMode, ViewDelta, ViewInsets, ViewPoint, ViewRect, ViewSize, ViewportBookmark,
     ViewportMetrics, ViewportSettled, ViewportTransform, ViewportTransition, WireDrop,
-    resolve_minimap_panel_rect,
 };
 use rustc_hash::FxHashMap;
 
@@ -218,9 +217,9 @@ pub struct FlowCanvasState {
     canvas_id: Option<Id>,
     visible_node_ids: Vec<NodeId>,
     repaint_target: Option<RepaintTarget>,
+    queued_redraw: bool,
     hovered_part: Option<CanvasPart>,
     minimap_bounds: Option<ViewRect>,
-    edge_action: Option<(EdgeId, Rect)>,
     // Preserve the exact Duration supplied to the public const getter.
     settle_delay: Duration,
     viewport_settle_deadline: Option<(u64, f64)>,
@@ -249,7 +248,8 @@ struct FrameBuffers {
     interaction: jellyflow::paint::InteractionOverlayScene,
     drop_preview: jellyflow::paint::DropPreviewScene,
     crossings: Vec<f32>,
-    indicators: paint::IndicatorScratch,
+    indicator_items: Vec<jellyflow::OffscreenIndicatorItem>,
+    indicator_obstacles: Vec<ViewRect>,
 }
 struct RepaintTarget {
     ctx: egui::Context,
@@ -281,9 +281,9 @@ impl FlowCanvasState {
             canvas_id: None,
             visible_node_ids: Vec::new(),
             repaint_target: None,
+            queued_redraw: false,
             hovered_part: None,
             minimap_bounds: None,
-            edge_action: None,
             settle_delay: Duration::from_millis(
                 (DEFAULT_VIEWPORT_SETTLE_DELAY_SECS * 1000.).round() as u64,
             ),
@@ -379,6 +379,16 @@ impl FlowCanvasState {
     #[must_use]
     pub fn with_shader_graph_preset(self) -> Self {
         self.with_profile(CanvasProfile::shader_graph())
+    }
+
+    #[must_use]
+    pub fn with_projected_mindmap_preset(self) -> Self {
+        self.with_profile(CanvasProfile::projected_mindmap())
+    }
+
+    #[must_use]
+    pub fn with_projected_outline_preset(self) -> Self {
+        self.with_profile(CanvasProfile::projected_outline())
     }
 
     /// `true` while a layout transition animation is in flight.
@@ -585,7 +595,8 @@ impl FlowCanvasState {
         if effects.capture == jellyflow::PointerCaptureEffect::Release {
             self.input.reset_after_gesture_cancel();
         }
-        self.wake_for_motion(was_visual, effects.redraw || !self.wake_demand().is_idle());
+        let redraw = std::mem::take(&mut self.queued_redraw) || effects.redraw;
+        self.wake_for_motion(was_visual, redraw || !self.wake_demand().is_idle());
         effects
     }
 
@@ -1021,6 +1032,7 @@ impl FlowCanvasState {
         callbacks: &mut impl CanvasCallbacks<'a, T>,
     ) -> FlowCanvasResponse {
         self.drain_engine_events();
+        self.queued_redraw = false;
         let (callbacks, minimap_overlay) = callbacks.parts();
         let response = self.show_frame(ui, id, target, callbacks, minimap_overlay);
         self.repaint_target = Some(RepaintTarget {
