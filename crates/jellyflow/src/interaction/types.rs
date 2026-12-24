@@ -885,6 +885,9 @@ pub struct WireDrop {
     pub kind: EdgeKind,
     pub canvas_pos: CanvasPoint,
     pub view_pos: ViewPoint,
+    /// Identifies the existing edge and moved endpoint when this empty-space drop came from
+    /// reconnecting an edge (via a reconnect knob or a single-capacity port). `None` for new wires.
+    pub reconnecting_edge: Option<(EdgeId, EdgeEndpoint)>,
 }
 
 /// Live preview state of an active connection/reconnection wire.

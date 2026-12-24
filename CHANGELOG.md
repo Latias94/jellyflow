@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `WireDrop::reconnecting_edge: Option<(EdgeId, EdgeEndpoint)>` identifies the existing edge and moved endpoint when an empty-space `CanvasEvent::WireDropped` came from reconnecting an edge (via a reconnect knob or single-capacity port), letting hosts cleanly distinguish reconnect cancel/disconnect from brand-new wire card creation (`None`).
+
 ---
 
 ## [0.19.0] - 2026-12-24

@@ -21,9 +21,14 @@ pub(super) struct QuickAddMenu {
 
 impl QuickAddMenu {
     pub(super) fn origin_exists(&self, store: &ShaderStore) -> bool {
-        matches!(self.wire.from.anchor, EdgeAnchor::Port(id) if store.graph().ports.get(&id).is_some_and(|p| {
-            p.node == self.wire.from.node && p.direction == self.origin_dir && p.data.ty == self.origin_ty
-        }))
+        let edge_ok = self
+            .wire
+            .reconnecting_edge
+            .is_none_or(|(edge, _)| store.graph().edges.contains_key(&edge));
+        edge_ok
+            && matches!(self.wire.from.anchor, EdgeAnchor::Port(id) if store.graph().ports.get(&id).is_some_and(|p| {
+                p.node == self.wire.from.node && p.direction == self.origin_dir && p.data.ty == self.origin_ty
+            }))
     }
 
     fn filtered(&self) -> Vec<NodeTemplate> {
@@ -317,7 +322,11 @@ impl QuickAddMenu {
         store
             .transaction(|tx| {
                 tx.add_node_with_ports(node, ports)?;
-                tx.connect(source, target, EdgeKind::Flow)?;
+                if let Some((edge, moved_end)) = self.wire.reconnecting_edge {
+                    tx.reconnect(edge, moved_end, endpoint)?;
+                } else {
+                    tx.connect(source, target, EdgeKind::Flow)?;
+                }
                 Ok(id)
             })
             .map_err(|error| error.to_string())

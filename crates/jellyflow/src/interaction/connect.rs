@@ -900,6 +900,7 @@ pub(super) fn finish_empty_wire_drop<S: GraphSource + ?Sized>(
                 kind,
                 canvas_pos,
                 view_pos,
+                reconnecting_edge: reconnecting,
             }));
         }
         EmptyWireDropPolicy::Disconnect => {

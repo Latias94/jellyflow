@@ -42,6 +42,10 @@ pub struct WireDropPlan {
 
 /// Extend the drag ray to the near face of a new card. Skip hidden cards and backdrop
 /// containers during overlap avoidance. Invalid geometry or stale endpoints return None.
+///
+/// Hosts that only want to create new cards on brand-new wires (cancelling or disconnecting when
+/// an existing edge endpoint is dragged to empty space) should inspect `drop.reconnecting_edge`
+/// before calling this helper.
 #[must_use]
 pub fn plan_wire_drop_creation<S: GraphSource + ?Sized>(
     source: &S,
