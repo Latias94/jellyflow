@@ -1072,3 +1072,75 @@ fn tactile_builders_and_live_setters_share_engine_settings() {
         );
     });
 }
+
+#[test]
+fn settle_delay_shortening_replaces_pending_timer_and_round_trip_resize_settles_once() {
+    for immediate in [true, false] {
+        let (_, mut ui, canvas) = mount(Graph::new());
+        let events = Rc::new(RefCell::new(Vec::new()));
+        ui.update(|_, cx| {
+            let events = events.clone();
+            cx.subscribe(&canvas, move |_, event, _| {
+                if let FlowCanvasEvent::ViewportSettled { viewport_size, .. } = *event {
+                    events.borrow_mut().push(viewport_size);
+                }
+            })
+            .detach();
+            canvas.update(cx, |c, _| {
+                c.set_viewport_settle_delay(Duration::from_secs(1))
+            });
+        });
+        for width in [1000., 900.] {
+            ui.simulate_resize(size(px(width), px(640.)));
+            ui.refresh().unwrap();
+            ui.run_until_parked();
+        }
+        ui.update(|_, cx| {
+            canvas.update(cx, |c, cx| {
+                let old = c.viewport_settle_task.as_ref().unwrap().0;
+                let short = Duration::from_millis(20);
+                if immediate {
+                    c.set_viewport_settle_delay_now(short, cx);
+                    assert_ne!(old, c.viewport_settle_task.as_ref().unwrap().0);
+                } else {
+                    c.set_viewport_settle_delay(short);
+                }
+            })
+        });
+        ui.refresh().unwrap();
+        ui.run_until_parked();
+        assert!(events.borrow().is_empty());
+        ui.executor().advance_clock(Duration::from_millis(25));
+        ui.run_until_parked();
+        assert_eq!(*events.borrow(), [jellyflow::ViewSize::new(900., 640.)]);
+        ui.executor().advance_clock(Duration::from_secs(2));
+        ui.run_until_parked();
+        assert_eq!(events.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn pinch_releases_outside_the_canvas_on_end_and_cancel() {
+    use crate::backend::{PinchEvent, TouchPhase};
+    let (_, mut ui, canvas) = mount(Graph::new());
+    for phase in [TouchPhase::Ended, TouchPhase::Cancelled] {
+        ui.simulate_mouse_move(point(px(180.), px(180.)), None, Modifiers::default());
+        ui.simulate_event(PinchEvent {
+            position: point(px(180.), px(180.)),
+            phase: TouchPhase::Started,
+            delta: 0.1,
+            ..Default::default()
+        });
+        assert!(ui.read(|cx| canvas.read(cx).pinch_active));
+        let end = PinchEvent {
+            position: point(px(1100.), px(180.)),
+            phase,
+            ..Default::default()
+        };
+        ui.simulate_event(end.clone());
+        assert!(!ui.read(|cx| canvas.read(cx).pinch_active));
+        let before = ui.read(|cx| canvas.read(cx).viewport());
+        ui.simulate_event(end);
+        assert_eq!(before, ui.read(|cx| canvas.read(cx).viewport()));
+    }
+}

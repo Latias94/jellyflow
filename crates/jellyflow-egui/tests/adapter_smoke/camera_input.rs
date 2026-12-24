@@ -741,3 +741,37 @@ fn synthetic_pointer_moves_keep_hover_suppressed_through_precision_scroll() {
     lab.step(vec![wheel(End, MouseWheelSource::Trackpad)]);
     assert_eq!(hovered(&lab), Some(id));
 }
+
+#[test]
+fn final_scroll_delta_belongs_to_the_stream_before_end() {
+    for blocked in [true, false] {
+        let mut lab = Lab::new(|_, _| {});
+        lab.canvas = lab.canvas.with_preset(InputPreset::Auto);
+        lab.panel();
+        let inside = pos2(280., 250.);
+        let outside = pos2(140., 250.);
+        let start = if blocked { inside } else { outside };
+        let end = if blocked { outside } else { inside };
+        let before = lab.step(vec![
+            Event::PointerMoved(start),
+            wheel(Start, MouseWheelSource::Trackpad),
+        ]);
+        let events = vec![
+            Event::PointerMoved(end),
+            wheel(End, MouseWheelSource::Trackpad),
+        ];
+        run_frame(&lab.ctx, raw_frame(lab.time + 0.035, events), |ui| {
+            // Some backends clear smoothing on End. Supply the trailing sample explicitly.
+            ui.input_mut(|i| i.smooth_scroll_delta = vec2(12., 9.));
+            lab.canvas
+                .show(ui, &mut lab.store, &mut FlowCanvasCallbacks::new(&mut card));
+        });
+        let after = lab.canvas.engine.viewport();
+        assert_eq!(after.zoom, before.zoom);
+        if blocked {
+            assert_eq!(after, before);
+        } else {
+            assert!(after.pan.x > before.pan.x);
+        }
+    }
+}

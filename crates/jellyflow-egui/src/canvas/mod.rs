@@ -496,7 +496,6 @@ impl FlowCanvasState {
             let effects = state
                 .engine
                 .end_edit(jellyflow::EditEndReason::Host, policy, owned);
-            state.input.end_edit(ctx, owned);
             if effects.focus == jellyflow::FocusEffect::RequestCanvas {
                 state.request_focus(ctx);
             }
@@ -506,19 +505,18 @@ impl FlowCanvasState {
 
     /// Sets the node whose editor the host is mounting, or clears edit mode when it closes.
     pub fn set_editing_node(&mut self, node: Option<NodeId>) {
-        if node != self.editing_node() {
-            self.input.edit_owner = None;
-            if node.is_some()
+        let previous = self.editing_node();
+        self.mutate_engine(|state| state.engine.set_editing_node(node));
+        if self.editing_node().is_some() {
+            self.input.cancel_pending_paste();
+            if previous != self.editing_node()
                 && let Some(target) = &self.repaint_target
-                && self.has_focus(&target.ctx)
+                && let Some(id) = self.canvas_id
+                && target.viewport == target.ctx.viewport_id()
             {
-                self.input.edit_owner = self.canvas_id.map(|id| (target.viewport, id));
+                self.input.claim_editor(&target.ctx, id);
             }
         }
-        if node.is_some() {
-            self.input.cancel_pending_paste();
-        }
-        self.mutate_engine(|state| state.engine.set_editing_node(node));
     }
 
     /// Gives a host text editor ownership of keyboard and clipboard input.

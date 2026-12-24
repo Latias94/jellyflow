@@ -249,10 +249,14 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     minimap_focus_handle: FocusHandle,
     key_resolver: Option<Rc<KeyResolver>>,
     key_interceptor: Option<Rc<KeyInterceptor<S>>>,
+    copy_keystroke: Option<Keystroke>,
     subscribed_window: Option<WindowId>,
     text_selection_host: Rc<dyn TextSelectionHost>,
     last_pointer: Option<(Point<Pixels>, Modifiers)>,
     focus_handle: FocusHandle,
+    edit_generation: u64,
+    editor_scope: FocusHandle,
+    editor_focus: Option<(NodeId, FocusHandle)>,
     capture_focus: Option<FocusHandle>,
     focus_before_press: Option<FocusHandle>,
     press_over_child: Rc<Cell<bool>>,
@@ -270,6 +274,8 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     debug_overlay: jellyflow::DebugOverlayOptions,
 
     external_drag: jellyflow::ExternalDragSession<String>,
+    pinch_active: bool,
+    viewport_diverged: bool,
     scroll_streams: rustc_hash::FxHashSet<jellyflow::WheelSource>,
     drag_host: DragHost,
     hovered_payload: Option<String>,
@@ -393,10 +399,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             minimap_focus_handle: cx.focus_handle(),
             key_resolver: None,
             key_interceptor: None,
+            copy_keystroke: None,
             subscribed_window: None,
             text_selection_host: Rc::new(BackendTextSelection::default()),
             last_pointer: None,
             focus_handle: cx.focus_handle(),
+            edit_generation: 0,
+            editor_scope: cx.focus_handle(),
+            editor_focus: None,
             capture_focus: None,
             focus_before_press: None,
             press_over_child: Rc::new(Cell::new(false)),
@@ -415,6 +425,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             last_announced_viewport_size: ViewSize::default(),
             debug_overlay: jellyflow::DebugOverlayOptions::Off,
             external_drag: jellyflow::ExternalDragSession::new(),
+            pinch_active: false,
+            viewport_diverged: false,
             scroll_streams: Default::default(),
             drag_host: DragHost::Idle,
             hovered_payload: None,
@@ -1061,6 +1073,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self
     }
 
+    /// Updates the running timer immediately, including zero-delay settlement.
+    pub fn set_viewport_settle_delay_now(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.set_viewport_settle_delay(delay);
+        self.reconcile_viewport_settle(cx);
+        cx.notify();
+    }
+
     pub fn set_viewport_settle_delay(&mut self, delay: Duration) {
         let secs = delay.as_secs_f32();
         self.viewport_settle_delay = Self::settle_duration(secs);
@@ -1119,6 +1138,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         if self.last_document.replace(document) != Some(document) {
             // Engine sync cancels the old document's preview, including during prepaint.
             self.scroll_streams.clear();
+            self.pinch_active = false;
+            self.editor_focus = None;
+            self.viewport_diverged = false;
             let _ = self.external_drag.sync_document(document);
             self.hovered_payload = None;
             self.capture_focus = None;

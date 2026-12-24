@@ -82,7 +82,21 @@ impl PasteScope {
         eligible: Option<CanvasOwner>,
         engine: &CanvasEngine,
         key_resolver: Option<&crate::KeyResolver>,
+        mac: bool,
     ) -> Vec<Option<PasteAction>> {
+        // Exact platform chords take precedence over portable secondary-only overrides.
+        let native_paste = Event::Key {
+            key: Key::V,
+            pressed: true,
+            repeat: false,
+            physical_key: None,
+            modifiers: egui::Modifiers {
+                command: true,
+                ctrl: !mac,
+                mac_cmd: mac,
+                ..Default::default()
+            },
+        };
         let stable_focus = eligible == self.focus;
         self.set_focus(eligible);
         let has_external = events.iter().any(|event| {
@@ -147,10 +161,14 @@ impl PasteScope {
                         released = None;
                         self.gesture = Some(Gesture {
                             owner: eligible,
-                            delivered: true,
+                            delivered: pending == 0,
                             key: Some(*key),
                         });
-                        PasteAction::Press
+                        if pending == 0 {
+                            PasteAction::Press
+                        } else {
+                            PasteAction::Echo
+                        }
                     } else {
                         PasteAction::Echo
                     };
@@ -230,7 +248,11 @@ impl PasteScope {
                             {
                                 g.owner
                             }
-                            _ => self.command_owner.unwrap_or(eligible),
+                            // Native integrations may replace Cmd/Ctrl+V down with just the payload.
+                            _ => self
+                                .command_owner
+                                .unwrap_or(eligible)
+                                .filter(|_| is_key_paste(&native_paste, engine, key_resolver)),
                         };
                         self.cancelled_payload = false;
                         self.gesture = Some(Gesture {
@@ -321,11 +343,21 @@ pub(super) fn paste_actions(
     {
         scope.set_focus(None);
     }
-    let actions = ctx.input(|input| {
-        // Observe raw releases even if another widget consumed them.
-        let raw = &input.raw.events;
+    // Observe consumed releases, but never invoke a host resolver under the context lock.
+    let raw: Vec<_> = ctx.input(|input| {
+        input
+            .raw
+            .events
+            .iter()
+            .filter(|event| {
+                matches!(event, Event::Key { .. } | Event::ModifiersChanged(_)) || is_payload(event)
+            })
+            .cloned()
+            .collect()
+    });
+    let actions = {
         let eligible = widget.filter(|_| !keyboard_blocked).map(|_| canvas);
-        let actions = scope.observe(raw, eligible, engine, key_resolver);
+        let actions = scope.observe(&raw, eligible, engine, key_resolver, ctx.os().is_mac());
         let mut cursor = 0;
         raw.iter()
             .zip(actions)
@@ -339,7 +371,7 @@ pub(super) fn paste_actions(
                 Some((index, action))
             })
             .collect()
-    });
+    };
     ctx.data_mut(|data| data.insert_temp(id, scope));
     actions
 }

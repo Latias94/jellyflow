@@ -743,3 +743,132 @@ fn node_splice_commits_both_halves_and_move_in_one_undo_step() {
         });
     }
 }
+
+#[test]
+fn focus_out_preserves_child_edits_and_restoration_is_editor_specific() {
+    use crate::backend::{InteractiveElement as _, ParentElement as _};
+    let mut graph = Graph::new();
+    let node = graph.add_node(card(100., 100.));
+    let handles = Rc::new(RefCell::new(None));
+    let out = handles.clone();
+    let (mut ui, canvas) = wave23::mount_custom(
+        graph,
+        node_renderer(move |_, _, _, cx| {
+            let mut out = out.borrow_mut();
+            let (editor, search) =
+                out.get_or_insert_with(|| (cx.focus_handle(), cx.focus_handle()));
+            div()
+                .size_full()
+                .child(div().track_focus(editor))
+                .child(div().track_focus(search))
+        }),
+        |c| c,
+    );
+    ui.update(|window, _| window.activate_window());
+    ui.run_until_parked();
+    let (editor, search) = handles.borrow().clone().unwrap();
+    let outer = ui.update(|window, cx| {
+        window.focus(&canvas.read(cx).focus_handle(cx), cx);
+        cx.focus_handle()
+    });
+    ui.refresh().unwrap();
+    let begin = |ui: &mut VisualTestContext| {
+        ui.update(|window, cx| {
+            canvas.update(cx, |c, cx| {
+                c.begin_edit(node, cx);
+                c.set_active_editor_focus_handle(Some(editor.clone()));
+            });
+            window.focus(&editor, cx);
+        });
+        ui.refresh().unwrap();
+        assert_eq!(ui.read(|cx| canvas.read(cx).editing_node()), Some(node));
+    };
+    begin(&mut ui);
+    let old = ui.read(|cx| canvas.read(cx).active_edit_generation().unwrap());
+    ui.update(|window, cx| window.focus(&search, cx));
+    ui.refresh().unwrap();
+    ui.simulate_keystrokes("escape");
+    ui.update(|window, cx| {
+        assert_eq!(canvas.read(cx).editing_node(), Some(node));
+        canvas.update(cx, |c, cx| {
+            c.end_edit_with_policy(jellyflow::EndEditFocusPolicy::RestoreIfOwned, window, cx)
+        });
+        assert!(search.is_focused(window));
+    });
+    begin(&mut ui);
+    ui.update(|window, cx| {
+        canvas.update(cx, |c, cx| {
+            assert!(!c.end_edit_if_current(
+                old,
+                jellyflow::EndEditFocusPolicy::RestoreIfOwned,
+                window,
+                cx
+            ));
+            assert_eq!(c.editing_node(), Some(node));
+            assert!(editor.is_focused(window));
+        });
+        window.focus(&outer, cx);
+    });
+    ui.refresh().unwrap();
+    assert_eq!(ui.read(|cx| canvas.read(cx).editing_node()), None);
+    begin(&mut ui);
+    ui.deactivate_window();
+    ui.run_until_parked();
+    assert_eq!(ui.read(|cx| canvas.read(cx).editing_node()), None);
+}
+
+#[test]
+fn accessible_frame_labels_edges_ports_summaries_and_indicators() {
+    use crate::backend::ParentElement as _;
+    use jellyflow::{BranchSummary, Edge, HandlePosition, Port, PortDirection};
+    struct SemanticLabels;
+    impl jellyflow::CanvasA11yFormatter for SemanticLabels {
+        fn format(&self, element: jellyflow::CanvasA11yElement<'_>) -> String {
+            use jellyflow::CanvasA11yElement::*;
+            match element {
+                Connection { .. } => "Semantic wire".into(),
+                Port { .. } => "Semantic port".into(),
+                SummaryBracket(_) => "Semantic summary".into(),
+                OffscreenIndicator(_) => "Semantic indicator".into(),
+                _ => jellyflow::default_a11y_label(element),
+            }
+        }
+    }
+    let mut graph = Graph::new();
+    let root = graph.add_node(card(20., 120.));
+    let a = graph.add_node(card(200., 20.).with_branch_parent(root, 0));
+    let b = graph.add_node(card(200., 220.).with_branch_parent(root, 10));
+    graph.add_node(card(410., 120.).with_branch_summary(BranchSummary::new(root, [a, b])));
+    graph.add_edge(Edge::between_nodes(a, b));
+    graph.add_node(card(1700., 120.));
+    let port = graph.add_port(Port::new(root, "out", PortDirection::Out));
+    let (mut ui, _) = wave23::mount_custom(
+        graph,
+        node_renderer(move |_, ctx, _, _| {
+            let body = div().size_full();
+            if ctx.item.id == root {
+                body.child(ctx.track_port(port, HandlePosition::Right, div().size(px(8.))))
+            } else {
+                body
+            }
+        }),
+        |c| {
+            c.with_offscreen_indicator_policy(OffscreenIndicatorPolicy::standard())
+                .with_a11y_formatter(SemanticLabels)
+        },
+    );
+    ui.simulate_accessibility_activation();
+    ui.refresh().unwrap();
+    ui.update(|window, _| {
+        let tree = window.debug_a11y_tree_json().unwrap();
+        for label in [
+            "Semantic wire",
+            "Semantic port",
+            "Semantic summary",
+            "Semantic indicator",
+        ] {
+            assert!(tree.contains(label), "{label}: {tree}");
+        }
+        assert!(tree.contains("Button"));
+    });
+}

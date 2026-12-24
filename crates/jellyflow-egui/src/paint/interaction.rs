@@ -371,7 +371,7 @@ impl Indicator {
         theme: CanvasTheme,
         hovered: HitTarget,
         formatter: &dyn jellyflow::CanvasA11yFormatter,
-    ) {
+    ) -> Option<jellyflow::OffscreenIndicatorItem> {
         let rect = self.rect;
         // Reserve native clicks over interactive children underneath the pill.
         let response = ui.interact(
@@ -420,5 +420,8 @@ impl Indicator {
                 ink,
             );
         }
+        // Core already owns pointer-up. Only synthetic clicks belong to this widget.
+        (response.clicked() && !response.clicked_by(egui::PointerButton::Primary))
+            .then_some(self.item)
     }
 }

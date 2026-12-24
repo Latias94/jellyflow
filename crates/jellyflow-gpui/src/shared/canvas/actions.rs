@@ -468,6 +468,47 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.update_effects(None, cx, |engine, _| engine.begin_edit(node));
     }
 
+    /// Capture this value before starting asynchronous work for the current editor.
+    #[must_use]
+    pub fn active_edit_generation(&self) -> Option<u64> {
+        self.editing_node().map(|_| self.edit_generation)
+    }
+
+    /// Ignore late completions, including those for a previous edit of the same node.
+    pub fn end_edit_if_current(
+        &mut self,
+        generation: u64,
+        policy: jellyflow::EndEditFocusPolicy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.sync_document(cx);
+        if self.active_edit_generation() != Some(generation) {
+            return false;
+        }
+        self.end_edit_with_policy(policy, window, cx);
+        true
+    }
+
+    /// Register the focused native editor after beginning an edit. Without a registration,
+    /// only Escape bubbling from the edited card can restore canvas focus.
+    pub fn set_active_editor_focus_handle(&mut self, handle: Option<FocusHandle>) {
+        self.editor_focus = self.editing_node().zip(handle);
+    }
+
+    fn owns_editor_focus(&self, window: &Window, cx: &App, bubbling: bool) -> bool {
+        let Some(node) = self.editing_node() else {
+            return false;
+        };
+        match &self.editor_focus {
+            Some((owner, handle)) => *owner == node && handle.contains_focused(window, cx),
+            None => {
+                self.focus_handle.is_focused(window)
+                    || (bubbling && self.editor_scope.contains_focused(window, cx))
+            }
+        }
+    }
+
     pub fn end_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_edit_with_policy(jellyflow::EndEditFocusPolicy::RequestCanvas, window, cx);
     }
@@ -478,7 +519,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let owned = self.focus_handle.contains_focused(window, cx);
+        let owned = self.owns_editor_focus(window, cx, false);
         self.update_effects(Some(window), cx, |engine, _| {
             engine.end_edit(jellyflow::EditEndReason::Host, policy, owned)
         });
@@ -625,6 +666,29 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         ))
     }
 
+    pub(super) fn activate_indicator(
+        &mut self,
+        item: jellyflow::OffscreenIndicatorItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let policy = self.profile().interaction.offscreen_indicator_click_policy;
+        if policy != jellyflow::OffscreenIndicatorClickPolicy::Focus {
+            cx.emit(FlowCanvasEvent::Engine(
+                CanvasEvent::OffscreenIndicatorClicked {
+                    representative: item.representative,
+                    count: item.count,
+                    includes_selected: item.includes_selected,
+                },
+            ));
+        }
+        if policy != jellyflow::OffscreenIndicatorClickPolicy::EmitEvent {
+            let options = jellyflow::FocusOptions::default()
+                .with_transition(self.engine().effective_motion().camera);
+            self.focus_node_with(item.representative, options, window, cx);
+        }
+    }
+
     pub(super) fn handle_copy_action(
         &mut self,
         _: &(),
@@ -636,6 +700,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             || self.tool_mode() == jellyflow::ToolMode::Passthrough
         {
             cx.propagate();
+            return;
+        }
+        if let Some(key) = self.copy_keystroke.take() {
+            cx.propagate();
+            self.handle_key(&key, true, false, false, window, cx);
             return;
         }
         if self.has_text_selection(window, cx) {
@@ -692,7 +761,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.handle_key(&event.keystroke, false, false, false, window, cx);
     }
 
-    fn handle_key(
+    pub(super) fn handle_key(
         &mut self,
         key: &Keystroke,
         pressed: bool,
@@ -708,7 +777,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             && key.key == "escape"
             && self.editing_node().is_some()
             && !self.is_external_text_editing()
-            && self.focus_handle.contains_focused(window, cx)
+            && self.owns_editor_focus(window, cx, true)
         {
             self.update_effects(Some(window), cx, |engine, _| {
                 engine.end_edit(

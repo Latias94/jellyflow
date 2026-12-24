@@ -2121,3 +2121,72 @@ fn copy_action_respects_the_external_editor_fence(cx: &mut TestAppContext) {
     vcx.dispatch_action(gpui::base::input::Copy);
     assert!(vcx.read(|cx| canvas.read(cx).source().read(cx).has_clipboard()));
 }
+
+#[gpui_kit::test]
+fn root_keyboard_copy_respects_unbind_and_resolver_but_menu_copy_still_works(
+    cx: &mut TestAppContext,
+) {
+    use jellyflow::{KeyBindingOverride, KeyChord, KeymapOverrides, LogicalKey};
+    let (window, mut ui, canvas, node) = mount_canvas(cx, true);
+    ui.update(|w, cx| {
+        w.focus(&canvas.read(cx).focus_handle(cx), cx);
+        canvas.update(cx, |c, cx| {
+            c.select_node(Some(node), cx);
+            let mut map = KeymapOverrides::default();
+            map.unbind(KeyChord::secondary(LogicalKey::Char('c')));
+            c.set_keymap_overrides(map, cx);
+        });
+    });
+    ui.refresh().unwrap();
+    ui.dispatch_keystroke(window, measured_canvas::command("c"));
+    assert!(!ui.read(|cx| canvas.read(cx).source().read(cx).has_clipboard()));
+    ui.update(|_, cx| {
+        canvas.update(cx, |c, cx| {
+            c.set_keymap_overrides(KeymapOverrides::default(), cx);
+            c.set_key_resolver(Some(Rc::new(|_| KeyBindingOverride::Unbound)));
+        })
+    });
+    ui.dispatch_keystroke(window, measured_canvas::command("c"));
+    assert!(!ui.read(|cx| canvas.read(cx).source().read(cx).has_clipboard()));
+    ui.dispatch_action(gpui::base::input::Copy);
+    assert!(ui.read(|cx| canvas.read(cx).source().read(cx).has_clipboard()));
+}
+
+#[gpui_kit::test]
+fn root_tab_and_reverse_tab_obey_pane_navigation(cx: &mut TestAppContext) {
+    use jellyflow::TabNavigationPolicy::*;
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(Node::new("a", CanvasPoint::new(40., 100.), ()));
+    let b = graph.add_node(Node::new("b", CanvasPoint::new(340., 100.), ()));
+    let store = cx.new(|_| GraphStore::new(graph));
+    let (_, mut ui, canvas) = mount(cx, true, move |cx| {
+        FlowCanvas::new(
+            "tabs",
+            store,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+    });
+    for policy in [CycleNodes, ExitAtBoundary, Host] {
+        ui.update(|window, cx| {
+            window.focus(&canvas.read(cx).focus_handle(cx), cx);
+            canvas.update(cx, |c, cx| {
+                c.set_tab_navigation_policy(policy, cx);
+                c.select_node(Some(a), cx);
+            });
+        });
+        ui.refresh().unwrap();
+        let selected = |ui: &VisualTestContext, node| {
+            ui.read(|cx| canvas.read(cx).selection().nodes.contains(&node))
+        };
+        ui.simulate_keystrokes("tab");
+        assert!(selected(&ui, if policy == Host { a } else { b }));
+        if policy == Host {
+            continue;
+        }
+        ui.simulate_keystrokes("shift-tab");
+        assert!(selected(&ui, a));
+        ui.simulate_keystrokes("shift-tab");
+        assert!(selected(&ui, if policy == CycleNodes { b } else { a }));
+    }
+}
