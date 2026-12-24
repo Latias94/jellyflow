@@ -18,7 +18,7 @@ exclude = [
 resolver = "2"
 
 [workspace.package]
-version = "0.19.0"
+version = "0.19.1"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Mingzhen Zhuang <superfrankie621@gmail.com>"]
@@ -30,8 +30,8 @@ homepage = "https://frankorz.com/jellyflow/"
 dugong = "0.13.1"
 egui = "0.38.1"
 gpui = "0.3.0"
-jellyflow = { version = "0.19.0", path = "crates/jellyflow" }
-jellyflow-layout = { version = "0.19.0", path = "crates/jellyflow-layout", default-features = false }
+jellyflow = { version = "0.19.1", path = "crates/jellyflow" }
+jellyflow-layout = { version = "0.19.1", path = "crates/jellyflow-layout", default-features = false }
 manatee = "0.13.1"
 merman-layout-shoal = "0.13.1"
 rustc-hash = "2"

@@ -230,18 +230,23 @@ impl CanvasView {
             .unwrap_or(canvas_rect);
         self.resolve_dirty_edges_in_rect(source, query_rect);
         if !self.selection.edges.is_empty() {
-            let selected: Vec<_> = self.selection.edges.iter().copied().collect();
-            self.resolve_dirty_edge_ids(source, selected);
+            let mut scratch = std::mem::take(&mut self.edge_scratch);
+            scratch.keys.clear();
+            scratch.keys.extend(self.selection.edges.iter().copied());
+            self.resolve_dirty_edge_ids(source, scratch.keys.iter().copied());
+            self.edge_scratch = scratch;
         }
         Some(query_rect)
     }
 
-    pub(crate) fn indexed_edge_ids(&self, bounds: CanvasRect) -> Vec<EdgeId> {
+    pub(crate) fn indexed_edge_ids_into(&self, bounds: CanvasRect, out: &mut Vec<EdgeId>) {
         self.edge_query.with(|scratch| {
-            self.edge_index
-                .query_rect_into_with_scratch(bounds, scratch)
-                .to_vec()
-        })
+            out.clear();
+            out.extend_from_slice(
+                self.edge_index
+                    .query_rect_into_with_scratch(bounds, scratch),
+            );
+        });
     }
 
     /// The complete resting edge projection, with separate namespaces for stored and derived paths.
@@ -707,27 +712,29 @@ impl CanvasView {
         });
         best.map(|(id, _)| id)
     }
-    pub(crate) fn branches_crossing(
+    pub(crate) fn visit_crossed_branches(
         &self,
         a: CanvasPoint,
         b: CanvasPoint,
         live: Option<&super::LiveStructuralRoutes>,
-    ) -> Vec<NodeId> {
+        mut visit: impl FnMut(NodeId),
+    ) {
         let Some(rect) = CanvasRect::from_points(a, b).and_then(|r| r.expand(2.0)) else {
-            return Vec::new();
+            return;
         };
-        self.structural_candidates(rect, live)
-            .into_iter()
-            .filter(|&id| {
-                live.and_then(|routes| routes.get(&id))
-                    .map_or_else(|| self.structural_route(id), Option::as_ref)
-                    .is_some_and(|r| {
-                        r.curves.intersects(&r.flattened, rect, |s| {
-                            segments_intersect(a, b, s.from, s.to)
-                        })
+        self.visit_structural_candidates(rect, live, |id| {
+            if live
+                .and_then(|routes| routes.get(&id))
+                .map_or_else(|| self.structural_route(id), Option::as_ref)
+                .is_some_and(|r| {
+                    r.curves.intersects(&r.flattened, rect, |s| {
+                        segments_intersect(a, b, s.from, s.to)
                     })
-            })
-            .collect()
+                })
+            {
+                visit(id);
+            }
+        });
     }
 
     fn edge_pick_rect(&self, point: CanvasPoint, radius_px: f32) -> CanvasRect {
@@ -820,22 +827,33 @@ impl CanvasView {
         b: CanvasPoint,
         overrides: Option<&LiveEdgeRoutes>,
     ) -> Vec<EdgeId> {
-        let Some(query) = CanvasRect::from_points(a, b).and_then(|r| r.expand(2.0)) else {
-            return Vec::new();
+        let mut crossed = Vec::new();
+        self.visit_crossed_edges(source, a, b, overrides, |id| crossed.push(id));
+        crossed.sort_unstable();
+        crossed
+    }
+
+    pub(crate) fn visit_crossed_edges<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        a: CanvasPoint,
+        b: CanvasPoint,
+        overrides: Option<&LiveEdgeRoutes>,
+        mut visit: impl FnMut(EdgeId),
+    ) {
+        let Some(query) = CanvasRect::from_points(a, b).and_then(|r| r.expand(2.)) else {
+            return;
         };
         self.resolve_dirty_edges_in_rect(source, query);
-        let mut crossed = Vec::new();
         self.visit_edge_routes(source, query, overrides, |edge, route| {
             if !route.proxied
                 && route.curves.intersects(&route.flattened, query, |s| {
                     segments_intersect(a, b, s.from, s.to)
                 })
             {
-                crossed.push(edge);
+                visit(edge);
             }
         });
-        crossed.sort_unstable();
-        crossed
     }
 
     fn visit_edge_routes<S: GraphSource + ?Sized>(
@@ -1353,11 +1371,14 @@ mod underline_tests {
         ));
         view.sync_graph(&graph);
         let slice = |left| {
-            view.branches_crossing(
+            let mut hits = Vec::new();
+            view.visit_crossed_branches(
                 CanvasPoint::new(left, 20.),
                 CanvasPoint::new(left, 60.),
                 None,
-            )
+                |id| hits.push(id),
+            );
+            hits
         };
         assert_eq!(slice(130.), [child]);
         assert!(slice(220.).is_empty());

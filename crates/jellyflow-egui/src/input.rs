@@ -840,15 +840,19 @@ impl NativeInput {
         }
         // Elapsed idle time predates any motion started by this batch of events.
         if was_visual && frame.engine.wake_demand().needs_visual_frame() && dt > 0.0 {
+            let validator =
+                |from, to, kind| frame.target.validate_custom_connection(from, to, kind);
             let effects = if let Some(handler) = frame.callbacks.on_drag_preview.as_mut() {
                 frame.engine.tick_with_handlers(
                     frame.target,
                     dt,
-                    None,
+                    Some(&validator),
                     |source, view, preview, roots| handler(source, view, preview, roots),
                 )
             } else {
-                frame.engine.tick(frame.target, dt)
+                frame
+                    .engine
+                    .tick_with_handlers(frame.target, dt, Some(&validator), |_, _, _, _| None)
             };
             frame.collect_effects(effects);
         }
@@ -913,7 +917,10 @@ impl NativeInput {
             modifiers: ctx.input(|i| modifiers(i.modifiers)),
             phase: GesturePhase::None,
         });
-        if wheel.phase == GesturePhase::Start {
+        // Move-only devices decide ownership per sample without ending the zoom detent.
+        if self.wheel_start.is_none() {
+            wheel.phase = GesturePhase::None;
+        } else if wheel.phase == GesturePhase::Start {
             wheel.phase = GesturePhase::Update;
         }
         let consumed = if (zoom - 1.).abs() > 1e-4 {
@@ -935,12 +942,6 @@ impl NativeInput {
         } else {
             return;
         };
-        if self.wheel_start.is_none() && wheel.phase != GesturePhase::None {
-            // Move-only devices provide no gesture boundary. Don't let an
-            // isolated notch decide ownership of the next one.
-            wheel.phase = GesturePhase::End;
-            frame.wheel(pos, egui::Vec2::ZERO, wheel, context);
-        }
         if consumed && scroll != egui::Vec2::ZERO {
             ctx.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
         }

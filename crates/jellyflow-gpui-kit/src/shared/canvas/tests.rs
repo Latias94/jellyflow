@@ -1026,3 +1026,49 @@ fn resolve_key_binding_delegates_repeatable_key_resolver_bindings() {
         assert_eq!(c.resolve_key_binding(t.with_repeat(true)), None);
     });
 }
+
+#[test]
+fn tactile_builders_and_live_setters_share_engine_settings() {
+    use crate::{MarqueeSelectionMode, ZoomDetent};
+    let detent = Some(ZoomDetent::hundred_percent());
+    let mut app = TestAppContext::single();
+    let source = app.new(|_| GraphStore::new(Graph::new()));
+    let canvas: Entity<Canvas> = app.new(|cx| {
+        FlowCanvas::new(
+            "tactile",
+            source,
+            node_renderer(|_, _, _, _| div().size_full()),
+            cx,
+        )
+        .with_suppress_hover_during_camera_motion(false)
+        .with_zoom_detent(detent)
+        .with_marquee_selection_mode(MarqueeSelectionMode::Directional)
+        .with_marquee_select_edges(false)
+    });
+    canvas.update(&mut app, |c, cx| {
+        let before = *c.engine().profile();
+        assert_eq!(before.camera.zoom_detent, detent);
+        assert_eq!(
+            before.interaction.marquee_selection_mode,
+            MarqueeSelectionMode::Directional
+        );
+        assert!(
+            !before.interaction.marquee_select_edges
+                && !before.interaction.suppress_hover_during_camera_motion
+        );
+        c.set_zoom_detent(None, cx);
+        c.set_marquee_selection_mode(MarqueeSelectionMode::Contains, cx);
+        c.set_marquee_select_edges(true, cx);
+        c.set_suppress_hover_during_camera_motion(true, cx);
+        let after = *c.engine().profile();
+        assert_eq!(after.camera.zoom_detent, None);
+        assert_eq!(
+            after.interaction.marquee_selection_mode,
+            MarqueeSelectionMode::Contains
+        );
+        assert!(
+            after.interaction.marquee_select_edges
+                && after.interaction.suppress_hover_during_camera_motion
+        );
+    });
+}

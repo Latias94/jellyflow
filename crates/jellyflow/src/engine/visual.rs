@@ -12,6 +12,10 @@ enum Channel {
     Hover(NodeId),
     Handles(NodeId),
     Hot(NodeId, crate::HandlePosition),
+    Resize(NodeId, crate::ResizeHandle),
+    GroupResize(crate::ResizeHandle),
+    Bend(crate::EdgeId),
+    Reconnect(crate::EdgeId, crate::EdgeEndpoint),
     Lift(NodeId),
     Dim(NodeId),
     EdgeHover(ViewEdgeId),
@@ -20,11 +24,27 @@ enum Channel {
 }
 
 impl Channel {
+    fn handle(target: crate::HitTarget) -> Option<Self> {
+        use crate::HitTarget as Hit;
+        match target {
+            Hit::Resize(id, h) => Some(Self::Resize(id, h)),
+            Hit::GroupResize(h) => Some(Self::GroupResize(h)),
+            Hit::Bend(id) => Some(Self::Bend(id)),
+            Hit::Reconnect(id, end) => Some(Self::Reconnect(id, end)),
+            _ => None,
+        }
+    }
+
     fn tau(self, policy: OpticalMotionPolicy) -> f32 {
         match self {
-            Self::Hot(..) | Self::Hover(_) | Self::Handles(_) | Self::EdgeHover(_) => {
-                policy.hover_tau_secs
-            }
+            Self::Resize(..)
+            | Self::GroupResize(_)
+            | Self::Bend(_)
+            | Self::Reconnect(..)
+            | Self::Hot(..)
+            | Self::Hover(_)
+            | Self::Handles(_)
+            | Self::EdgeHover(_) => policy.hover_tau_secs,
             Self::Dim(_) | Self::EdgeDim(_) => policy.emphasis_tau_secs,
             Self::Lift(_) => policy.drag_lift_tau_secs,
             Self::Drop => policy.drop_preview_tau_secs,
@@ -45,6 +65,7 @@ pub(super) struct OpticalTracker {
     hover: Option<NodeId>,
     edge: Option<ViewEdgeId>,
     handles: Option<NodeId>,
+    handle: Option<Channel>,
     hot: Option<(NodeId, crate::HandlePosition)>,
     // The handle owner is resolved only once the next frame has been laid out.
     settle_handles: bool,
@@ -135,7 +156,12 @@ impl OpticalTracker {
 
     pub(super) fn prune<S: GraphSource + ?Sized>(&mut self, view: &CanvasView, source: &S) {
         self.channels.retain(|key, _| match *key {
-            Channel::Hot(id, _)
+            Channel::GroupResize(_) => true,
+            Channel::Bend(id) | Channel::Reconnect(id, _) => {
+                edge_visible(view, source, ViewEdgeId::Authored(id))
+            }
+            Channel::Resize(id, _)
+            | Channel::Hot(id, _)
             | Channel::Hover(id)
             | Channel::Handles(id)
             | Channel::Lift(id)
@@ -323,7 +349,13 @@ impl CanvasEngine {
     /// Finish camera, layout and paint motion without changing motion preferences.
     /// A coast stops at its current position. Held gestures remain under host control.
     pub fn settle_animations(&mut self) -> crate::CanvasEffects {
-        let moving = self.animator.is_active();
+        self.resume_camera_hover();
+        self.overscroll_return = false;
+        let moving = self.animator.is_active()
+            || self
+                .camera_settings(self.viewport_size)
+                .constrain(self.viewport())
+                .is_some_and(|v| v != self.viewport());
         let mut effects = crate::CanvasEffects::default();
         if moving {
             let target = self.viewport_destination();
@@ -370,6 +402,36 @@ impl CanvasEngine {
         self.finish_effects(effects)
     }
 
+    // A stationary pointer resumes at rest, without scheduling a second animation
+    // after the camera has finished or the host explicitly settled motion.
+    pub(super) fn restore_optical_hover(&mut self) {
+        let (node, edge) = self.controller.optical_hover();
+        self.optical.hover = node;
+        self.optical.edge = edge;
+        if let Some(node) = node {
+            self.optical.channels.remove(&Channel::Hover(node));
+        }
+        if let Some(edge) = edge {
+            self.optical.channels.remove(&Channel::EdgeHover(edge));
+        }
+    }
+
+    pub(super) fn clear_group_handle(&mut self) {
+        // Group handles belong to a specific set of selected nodes.
+        self.optical
+            .channels
+            .retain(|key, _| !matches!(key, Channel::GroupResize(_)));
+        if matches!(self.optical.handle, Some(Channel::GroupResize(_))) {
+            self.optical.handle = None;
+        }
+        if matches!(
+            self.hovered_part().map(|part| part.target()),
+            Some(crate::HitTarget::GroupResize(_))
+        ) {
+            self.controller.clear_hover();
+        }
+    }
+
     pub(super) fn refresh_optical(&mut self) {
         let tracker = &mut self.optical;
         let (node, edge) = self.controller.optical_hover();
@@ -389,6 +451,17 @@ impl CanvasEngine {
             Some(crate::CanvasPart::NodeConnectHandle { node, side }) => Some((node, side)),
             _ => None,
         });
+        let active = self.controller.active_handle().and_then(Channel::handle);
+        let handle = active.or_else(|| {
+            self.controller
+                .hovered_part()
+                .and_then(|part| Channel::handle(part.target()))
+        });
+        tracker.switch(tracker.handle, handle, std::convert::identity);
+        if let Some(active) = active {
+            tracker.channels.remove(&active);
+        }
+        tracker.handle = handle;
         tracker.hover = node;
         tracker.edge = edge;
         let dropping = self.controller.active_drop().is_some();
@@ -438,14 +511,40 @@ impl CanvasEngine {
                 .any(|h| (h.node, h.side) == (node, side))
         });
         tracker.set_hot(hot);
-        tracker.channels.retain(|channel, _| match *channel {
+        let visible = |channel: Channel| match channel {
+            Channel::Resize(id, h) => frame
+                .resize_handles()
+                .iter()
+                .any(|i| i.node == id && i.handle == h),
+            Channel::GroupResize(h) => frame.group_resize_handles().iter().any(|i| i.handle == h),
+            Channel::Bend(id) => frame.bend_handles().iter().any(|i| i.edge == id),
+            Channel::Reconnect(id, end) => frame
+                .reconnect_knobs()
+                .iter()
+                .any(|i| i.edge == id && i.endpoint == end),
             Channel::Hot(n, s) => frame
                 .connect_handles()
                 .iter()
                 .any(|h| (h.node, h.side) == (n, s)),
             _ => true,
-        });
-        for h in frame.hit_plan.connect_handles_mut() {
+        };
+        tracker.channels.retain(|channel, _| visible(*channel));
+        tracker.handle = tracker.handle.filter(|&h| visible(h));
+        let chrome = frame.hit_plan.chrome_mut();
+        let progress = |channel| tracker.value(channel, tracker.handle == Some(channel));
+        for h in &mut chrome.resize {
+            h.hover_progress = progress(Channel::Resize(h.node, h.handle));
+        }
+        for h in &mut chrome.group_resize {
+            h.hover_progress = progress(Channel::GroupResize(h.handle));
+        }
+        for h in &mut chrome.bends {
+            h.hover_progress = progress(Channel::Bend(h.edge));
+        }
+        for h in &mut chrome.reconnect {
+            h.hover_progress = progress(Channel::Reconnect(h.edge, h.endpoint));
+        }
+        for h in &mut chrome.connects {
             h.hover_progress =
                 tracker.value(Channel::Hot(h.node, h.side), hot == Some((h.node, h.side)));
         }

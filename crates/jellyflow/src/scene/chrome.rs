@@ -45,6 +45,25 @@ impl CanvasView {
         let show_chrome = viewport.is_valid()
             && view_rect.is_positive_finite()
             && !presentation.has_active_gesture();
+        // The moving wire masks its resting route. Keep only the captured knob visible.
+        if let Some(crate::HitTarget::Reconnect(edge, endpoint)) = presentation.pressed_handle
+            && !plan.overview_mode
+            && options.show_reconnect_knobs
+            && let Some(facts) = source.edge(edge)
+            && let Some(route) = self.edge_route(edge).filter(|route| !route.proxied)
+        {
+            push_reconnect_knobs(
+                &mut plan.reconnect_knobs,
+                self.explicit_branch(&facts).is_some(),
+                policy,
+                &facts,
+                route,
+                viewport,
+                options,
+            );
+            plan.reconnect_knobs
+                .retain(|item| item.endpoint == endpoint);
+        }
         for &edge in plan.visible_edges.iter().chain(offscreen_labels) {
             let Some(facts) = source.edge(edge) else {
                 continue;
@@ -98,6 +117,7 @@ impl CanvasView {
                 }
                 if has_bend_handle {
                     plan.bend_handles.push(BendHandleItem {
+                        hover_progress: 0.,
                         edge,
                         screen_pos,
                         has_custom_center: effective_route.center().is_some(),
@@ -255,6 +275,7 @@ pub(super) fn push_resize_handles(
             viewport_rect(options.viewport_size).contains_point(ViewPoint::new(*x, *y))
         })
         .map(|(_, (handle, hx, hy))| ResizeHandleItem {
+            hover_progress: 0.,
             node,
             handle,
             screen_pos: ViewPoint::new(hx, hy),
@@ -366,6 +387,7 @@ fn push_reconnect_knobs(
             );
             if viewport_rect(options.viewport_size).contains_point(screen_pos) {
                 out.push(ReconnectKnobItem {
+                    hover_progress: 0.,
                     edge: edge.id,
                     endpoint,
                     screen_pos,

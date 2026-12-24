@@ -313,16 +313,19 @@ impl CanvasController {
             }
             InteractionMode::CuttingEdges {
                 polyline,
+                tip,
                 hit_edges,
                 hit_branches,
             } => {
                 if !spatial_changed {
-                    hit_edges.retain(|&id| {
+                    let valid = |&id: &crate::EdgeId| {
                         edge_visible(id)
                             && source
                                 .edge(id)
                                 .is_some_and(|edge| policy.edge_deletable(&edge))
-                    });
+                    };
+                    hit_edges.retain(valid);
+                    tip.edges.retain(valid);
                     return true;
                 }
                 // A moving route cannot be reconstructed at the time of each stroke sample.
@@ -331,16 +334,11 @@ impl CanvasController {
                 }
                 hit_edges.clear();
                 hit_branches.clear();
+                tip.edges.clear();
+                tip.branches.clear();
                 for pair in polyline.windows(2) {
-                    super::pointer_move::extend_cut_hits(
-                        source,
-                        view,
-                        &policy,
-                        [pair[0], pair[1]],
-                        None,
-                        hit_edges,
-                        hit_branches,
-                    );
+                    tip.freeze(hit_edges, hit_branches);
+                    tip.update(source, view, &policy, [pair[0], pair[1]], None);
                 }
                 true
             }
@@ -885,6 +883,9 @@ pub struct WireDrop {
     pub kind: EdgeKind,
     pub canvas_pos: CanvasPoint,
     pub view_pos: ViewPoint,
+    /// Identifies the existing edge and moved endpoint when this empty-space drop came from
+    /// reconnecting an edge (via a reconnect knob or a single-capacity port). `None` for new wires.
+    pub reconnecting_edge: Option<(EdgeId, EdgeEndpoint)>,
 }
 
 /// Live preview state of an active connection/reconnection wire.
@@ -944,6 +945,8 @@ pub struct InteractionPresentation {
     pub dragging_edge_label: Option<EdgeLabelDragPreview>,
     pub alignment_guides: Vec<AlignmentGuide>,
     pub spacing_guides: Vec<SpacingGuide>,
+    /// True only while a rectangular selection requires full containment.
+    pub marquee_contains_mode: bool,
     pub marquee_rect: Option<CanvasRect>,
     pub lasso_polygon: Vec<CanvasPoint>,
     /// Active knife polyline in canvas coordinates during [`ToolMode::Cut`] or Ctrl+Right-Drag cut.

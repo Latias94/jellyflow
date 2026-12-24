@@ -323,6 +323,116 @@ fn selected_edge_knob_click_keeps_edge_and_drag_reconnects_or_disconnects() {
 }
 
 #[test]
+fn wire_drop_reports_reconnecting_edge_for_knobs_and_single_ports_and_none_for_new_wires() {
+    let (mut store, _n1, p1, _n2, p2) = two_node_store();
+    let (edge, _) = store.connect_ports(p1, p2).unwrap();
+    let mut profile = CanvasProfile::shader_graph();
+    profile.connection.empty_wire_drop = jellyflow::EmptyWireDropPolicy::EmitWireDrop;
+    let mut engine = CanvasEngine::new(profile);
+    select_edge(&mut engine, &store, edge);
+
+    let extract_drop = |fx: &jellyflow::CanvasEffects| {
+        fx.events
+            .iter()
+            .find_map(|ev| match ev {
+                CanvasEvent::WireDropped(drop) => Some(*drop),
+                _ => None,
+            })
+            .expect("expected WireDropped")
+    };
+    let knob_pos = |plan: FramePlan, ep: EdgeEndpoint| {
+        let knob = plan
+            .reconnect_knobs()
+            .iter()
+            .find(|k| k.endpoint == ep)
+            .expect("expected reconnect knob");
+        (knob.screen_pos.x, knob.screen_pos.y)
+    };
+    let empty = (700.0, 400.0);
+
+    // 1. Dragging the target reconnect knob onto empty canvas identifies (edge, Target).
+    let target_knob = knob_pos(frame(&mut engine, &store), EdgeEndpoint::Target);
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        target_knob,
+    );
+    pointer(&mut engine, &mut store, CanvasInput::PointerMove, empty);
+    let drop_target = extract_drop(&pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerUp,
+        empty,
+    ));
+    assert_eq!(
+        drop_target.reconnecting_edge,
+        Some((edge, EdgeEndpoint::Target))
+    );
+    assert!(drop_target.existing_is_source);
+
+    // 2. Dragging the source reconnect knob onto empty canvas identifies (edge, Source).
+    let source_knob = knob_pos(frame(&mut engine, &store), EdgeEndpoint::Source);
+    pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown,
+        source_knob,
+    );
+    pointer(&mut engine, &mut store, CanvasInput::PointerMove, empty);
+    let drop_source = extract_drop(&pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerUp,
+        empty,
+    ));
+    assert_eq!(
+        drop_source.reconnecting_edge,
+        Some((edge, EdgeEndpoint::Source))
+    );
+    assert!(!drop_source.existing_is_source);
+
+    // 3. Pulling an already-wired single-capacity input port onto empty canvas identifies (edge, Target).
+    let p2_pos = {
+        let f = frame(&mut engine, &store);
+        let anchor = engine.view().port_anchor(&store, p2).unwrap();
+        let screen = f.viewport.screen_point_for_canvas(anchor.point).unwrap();
+        (screen.x, screen.y)
+    };
+    pointer(&mut engine, &mut store, CanvasInput::PointerDown, p2_pos);
+    pointer(&mut engine, &mut store, CanvasInput::PointerMove, empty);
+    let drop_single = extract_drop(&pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerUp,
+        empty,
+    ));
+    assert_eq!(
+        drop_single.reconnecting_edge,
+        Some((edge, EdgeEndpoint::Target))
+    );
+    assert!(drop_single.existing_is_source);
+
+    // 4. Dragging a brand-new wire from an output port reports reconnecting_edge == None.
+    let p1_pos = {
+        let f = frame(&mut engine, &store);
+        let anchor = engine.view().port_anchor(&store, p1).unwrap();
+        let screen = f.viewport.screen_point_for_canvas(anchor.point).unwrap();
+        (screen.x, screen.y)
+    };
+    pointer(&mut engine, &mut store, CanvasInput::PointerDown, p1_pos);
+    pointer(&mut engine, &mut store, CanvasInput::PointerMove, empty);
+    let drop_new = extract_drop(&pointer(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerUp,
+        empty,
+    ));
+    assert_eq!(drop_new.reconnecting_edge, None);
+    assert!(drop_new.existing_is_source);
+}
+
+#[test]
 fn engine_port_compatibility_reflects_policy_cycles_and_custom_validator() {
     let mut graph: Graph<(), (), &str> = Graph::new();
     let n1 = graph.add_node(

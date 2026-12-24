@@ -684,3 +684,60 @@ fn simultaneous_trackpad_scroll_and_zoom_emit_one_user_change() {
         );
     });
 }
+
+#[test]
+fn move_only_wheel_latches_and_breaks_out_of_hundred_percent() {
+    let mut lab = Lab::new(|_, _| {});
+    lab.canvas
+        .engine
+        .set_zoom_detent(Some(jellyflow::ZoomDetent::hundred_percent()));
+    lab.canvas
+        .engine
+        .set_viewport(ViewportTransform::new(CanvasPoint::default(), 0.96).unwrap());
+    let mut latched = 0;
+    for _ in 0..32 {
+        let zoom = lab
+            .step(vec![
+                Event::PointerMoved(pos2(380., 250.)),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0., 8.),
+                    phase: Move,
+                    source: MouseWheelSource::Trackpad,
+                    modifiers: Modifiers::CTRL | Modifiers::COMMAND,
+                },
+            ])
+            .zoom;
+        if zoom == 1. {
+            latched += 1;
+        }
+        if zoom > 1. {
+            break;
+        }
+    }
+    assert!(latched >= 2);
+    assert!(lab.canvas.engine.viewport().zoom > 1.);
+}
+
+#[test]
+fn synthetic_pointer_moves_keep_hover_suppressed_through_precision_scroll() {
+    let mut lab = Lab::new(|_, _| {});
+    lab.canvas
+        .engine
+        .set_suppress_hover_during_camera_motion(true);
+    let pos = pos2(190., 140.);
+    lab.step(vec![Event::PointerMoved(pos)]);
+    let hovered = |lab: &Lab| lab.canvas.engine.presentation(&lab.store).hovered_node;
+    let id = hovered(&lab).unwrap();
+    for phase in [Start, Move, Move] {
+        lab.step(vec![
+            Event::PointerMoved(pos),
+            wheel(phase, MouseWheelSource::Trackpad),
+        ]);
+        assert_eq!(hovered(&lab), None);
+        lab.step(vec![Event::PointerMoved(pos)]);
+        assert_eq!(hovered(&lab), None);
+    }
+    lab.step(vec![wheel(End, MouseWheelSource::Trackpad)]);
+    assert_eq!(hovered(&lab), Some(id));
+}

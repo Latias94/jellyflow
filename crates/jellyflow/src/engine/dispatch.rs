@@ -165,12 +165,16 @@ impl CanvasEngine {
             input,
             CanvasInput::ExternalDrag(ExternalDragInput::Enter { .. })
         );
-        let camera_input = matches!(input, CanvasInput::Wheel(_) | CanvasInput::Pinch(_));
+        let camera_input = match &input {
+            CanvasInput::Wheel(s) => Some(s.phase),
+            CanvasInput::Pinch(s) => Some(s.phase),
+            _ => None,
+        };
         let dropping = self.controller.has_drop_preview();
         let previous_drop = self.controller.active_drop().map(|(preview, _)| preview);
-        self.sync(target);
-        let focus_root_before = self.view.focus_root();
-        // Preserve the last pointer's native overlay status across timer ticks.
+        let syncing_gesture = self.pending_gesture_camera_sync;
+        // Pending camera hover must see this sample's occlusion before synchronization.
+        let was_blocked = self.over_overlay || self.over_occluder;
         if matches!(
             input,
             CanvasInput::PointerDown(_)
@@ -185,6 +189,18 @@ impl CanvasEngine {
             self.over_overlay = context.over_overlay.is_some();
             self.over_occluder = context.over_occluder;
         }
+        if !was_blocked
+            && (self.over_overlay || self.over_occluder)
+            && self.controller.is_idle()
+            && self.pointer.is_none()
+        {
+            effects.redraw |= self.controller.clear_hover();
+        }
+        self.sync_with_validator(
+            target,
+            Some(&|from, to, kind| target.validate_custom_connection(from, to, kind)),
+        );
+        let focus_root_before = self.view.focus_root();
         if (self.over_overlay || self.over_occluder)
             && (self.controller.has_drop_preview()
                 || self.controller.hovered_structural_branch().is_some())
@@ -237,6 +253,19 @@ impl CanvasEngine {
             self.controller
                 .prepare_drop_takeover(&self.layout_animator, &self.view);
         }
+        let release_camera = matches!(input, CanvasInput::PointerUp(s)
+            if self.captured_button() == Some(s.button) || (self.mid_gesture_pan.is_some() && self.captured_button().is_none()));
+        if release_camera
+            && self.mid_gesture_pan.is_some()
+            && let CanvasInput::PointerUp(sample) = input
+        {
+            // Consume the final pan delta under the displayed transform, including resistance.
+            if sample.view_pos.is_finite() {
+                let pan = self.pointer_move(target, sample, context, &mut effects.events);
+                effects.merge(pan);
+            }
+            self.clear_space_pan();
+        }
         let action = match input {
             CanvasInput::PointerUp(_) | CanvasInput::ExternalDrag(ExternalDragInput::Drop(_))
                 if missing_label =>
@@ -261,7 +290,11 @@ impl CanvasEngine {
             }
             CanvasInput::PointerLeave => {
                 self.text_surface = None;
+                self.last_input_allows_body_connect = false;
                 if self.pointer.is_none() {
+                    if let Some(pan) = &mut self.mid_gesture_pan {
+                        pan.last_view = None;
+                    }
                     self.last_sample = None;
                     self.over_overlay = false;
                     self.over_occluder = false;
@@ -289,7 +322,13 @@ impl CanvasEngine {
                     context.accepts_wheel(),
                 ) =>
             {
-                self.on_wheel(sample, &mut effects);
+                if sample.phase != GesturePhase::Cancel {
+                    self.on_wheel(sample, &mut effects);
+                }
+                if matches!(sample.phase, GesturePhase::End | GesturePhase::Cancel) {
+                    self.zoom_detent_accum = 0.;
+                    effects.consumed |= self.return_overscroll(&mut effects);
+                }
                 std::mem::take(&mut effects)
             }
             CanvasInput::Pinch(sample)
@@ -302,21 +341,34 @@ impl CanvasEngine {
                     context.accepts_pinch(),
                 ) =>
             {
-                self.on_pinch(sample, &mut effects);
+                if sample.phase != GesturePhase::Cancel {
+                    self.on_pinch(sample, &mut effects);
+                }
+                if matches!(sample.phase, GesturePhase::End | GesturePhase::Cancel) {
+                    self.zoom_detent_accum = 0.;
+                }
                 std::mem::take(&mut effects)
             }
             CanvasInput::ExternalDrag(input) => self.external_drag(target, input, current, context),
             CanvasInput::Tick { .. } => unreachable!(),
             CanvasInput::Wheel(_) | CanvasInput::Pinch(_) => CanvasEffects::default(),
         };
-        if effects.events.capacity() == 0 && effects.apply_outcomes.capacity() == 0 {
+        if !effects.consumed
+            && effects.events.capacity() == 0
+            && effects.apply_outcomes.capacity() == 0
+        {
             effects = action
         } else {
             effects.merge(action)
         }
-        effects.redraw |= focus_before != self.keyboard_focus_visible;
-        if camera_input && self.controller.has_drop_preview() {
-            self.refresh_drop_preview(target);
+        effects.redraw |= syncing_gesture || focus_before != self.keyboard_focus_visible;
+        if self.viewport() != viewport_before && self.pending_gesture_camera_sync {
+            let validator = |from, to, kind| target.validate_custom_connection(from, to, kind);
+            effects.redraw |= self.refresh_active_gesture_for_camera(
+                target,
+                Some(&validator),
+                &mut effects.events,
+            );
         }
         effects.redraw |=
             previous_drop != self.controller.active_drop().map(|(preview, _)| preview);
@@ -349,6 +401,10 @@ impl CanvasEngine {
             }
         }
         self.resolve_changes(target, &mut effects, stamp, drop_view_pos, &mut on_drop);
+        // Hit testing, branch drops and the write must precede even an instantaneous return.
+        if release_camera && !(self.overscroll_return && self.animator.is_active()) {
+            self.return_overscroll(&mut effects);
+        }
         if self
             .view
             .focus_root()
@@ -461,7 +517,7 @@ impl CanvasEngine {
         hover: bool,
         visual_tick: bool,
         viewport_before: crate::ViewportTransform,
-        camera_input: bool,
+        camera_input: Option<GesturePhase>,
         queued_before: usize,
         previous_editor: Option<NodeId>,
     ) -> CanvasEffects {
@@ -488,13 +544,27 @@ impl CanvasEngine {
             self.refresh_emphasis(target);
         }
         let camera_changed = self.viewport() != viewport_before;
-        if camera_changed
-            && (camera_input
-                || (visual_tick && self.motion_origin == ChangeOrigin::User)
-                || old_capture.is_some())
-        {
-            effects.redraw |= self.refresh_camera_hover(target);
+        let suppress = self
+            .profile()
+            .interaction
+            .suppress_hover_during_camera_motion;
+        let active = self.is_camera_active() || self.has_canvas_owned_camera_stream();
+        let idle = self.controller.is_idle() && self.pointer.is_none();
+        let standalone = camera_input == Some(GesturePhase::None)
+            && camera_changed
+            && !self.is_motion_disabled();
+        if suppress && (self.controller.is_panning() || (idle && (active || standalone))) {
+            self.hover_suppressed_by_camera = true;
+            self.pending_hover_refresh = false;
+            effects.redraw |= self.controller.clear_hover();
+        } else if idle {
+            self.resume_camera_hover();
+            self.pending_hover_refresh |= camera_changed;
         }
+        effects.redraw |= self.flush_camera_hover(target);
+        let body_connect = self.body_connect_available(target);
+        effects.redraw |= self.body_connect_hover != body_connect;
+        self.body_connect_hover = body_connect;
         self.controller.flush_hover(&mut effects);
         let connect_side_changed = self.controller.take_connect_side_changed();
         effects.redraw |= connect_side_changed;
@@ -505,7 +575,7 @@ impl CanvasEngine {
         let paint_only = (hover || (visual_tick && !camera_changed && !self.is_viewport_moving()))
             && effects.events.is_empty()
             && !connect_side_changed;
-        let debounce = camera_input
+        let debounce = camera_input.is_some()
             && camera_changed
             && effects.events.iter().any(|event| {
                 matches!(
@@ -532,14 +602,116 @@ impl CanvasEngine {
         self.complete_effects(effects, paint_only, !ignored)
     }
 
+    pub(super) fn has_canvas_owned_camera_stream(&self) -> bool {
+        self.camera_owners
+            .values()
+            .any(|owner| *owner == CameraGestureOwner::Canvas)
+    }
+
+    pub(super) fn resume_camera_hover(&mut self) {
+        self.pending_hover_refresh |= std::mem::take(&mut self.hover_suppressed_by_camera);
+    }
+
+    fn flush_camera_hover<S: crate::GraphSource + ?Sized>(&mut self, source: &S) -> bool {
+        if !self.pending_hover_refresh
+            || !self.controller.is_idle()
+            || self.pointer.is_some()
+            || (self
+                .profile()
+                .interaction
+                .suppress_hover_during_camera_motion
+                && (self.is_camera_active() || self.has_canvas_owned_camera_stream()))
+        {
+            return false;
+        }
+        self.pending_hover_refresh = false;
+        let changed = self.refresh_camera_hover(source);
+        if changed && !self.is_camera_active() {
+            self.restore_optical_hover();
+        }
+        changed
+    }
+
+    pub(super) fn flush_camera_sync<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        validator: Option<crate::ConnectionValidator<'_>>,
+    ) {
+        if self.pending_gesture_camera_sync {
+            let mut events = std::mem::take(&mut self.pending_events);
+            let start = events.len();
+            let redraw = self.refresh_active_gesture_for_camera(source, validator, &mut events);
+            if events[start..]
+                .iter()
+                .any(|ev| matches!(ev, CanvasEvent::SelectionChanged { .. }))
+            {
+                self.hit_stamp = None;
+                self.refresh_emphasis(source);
+            }
+            self.pending_events = events;
+            if redraw {
+                self.invalidate_frame();
+            }
+        }
+        if self.flush_camera_hover(source) {
+            self.body_connect_hover = self.body_connect_available(source);
+            self.refresh_optical();
+            self.mark_redraw();
+        }
+    }
+
+    pub(super) fn refresh_active_gesture_for_camera<S: crate::GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        validator: Option<crate::ConnectionValidator<'_>>,
+        events: &mut Vec<CanvasEvent>,
+    ) -> bool {
+        self.pending_gesture_camera_sync = false;
+        let Some((sample, panel)) = self.last_sample.filter(|(s, _)| s.view_pos.is_finite()) else {
+            return false;
+        };
+        // Branch previews project last_sample directly in populate_presentation_into.
+        if !self.controller.follows_camera() {
+            return self.dragging_branch();
+        }
+        if self.controller.has_drop_preview() {
+            self.refresh_drop_preview(source);
+            return true;
+        }
+        let pointer_occluded = self.pointer_occluded(sample.view_pos, sample.viewport_size, panel);
+        // After a viewport change the published hit plan is stale. Connection queries can
+        // resolve ports directly from the view unless there are animated overrides.
+        if self.controller.is_connecting() && self.is_layout_animating() && !pointer_occluded {
+            self.ensure_hit_plan(source);
+        }
+        let layout = self.gesture_layout_geometry(source);
+        let preview_validator = |from, to, kind| source.validate_connection_preview(from, to, kind);
+        let options = self.layout_options(self.viewport_size);
+        self.controller
+            .advance_pointer(
+                source,
+                &mut self.view,
+                sample,
+                &source.policy(),
+                Some(validator.unwrap_or(&preview_validator)),
+                GestureHits {
+                    options,
+                    pointer_occluded,
+                    plan: self.hit_plan.as_ref(),
+                    layout: layout.as_ref(),
+                },
+                crate::interaction::PointerStep::Camera,
+                events,
+            )
+            .redraw
+    }
+
     fn refresh_camera_hover<S: crate::GraphSource + ?Sized>(&mut self, source: &S) -> bool {
         let Some((sample, minimap_rect)) = self.last_sample else {
             return false;
         };
-        if !self.controller.is_idle()
-            || self.pointer.is_some()
-            || self.over_overlay
-            || self.over_occluder
+        if !sample.view_pos.is_finite()
+            || self.pointer_occluded(sample.view_pos, self.viewport_size, minimap_rect)
             || !crate::ViewRect::new(Default::default(), self.viewport_size)
                 .contains_point(sample.view_pos)
         {
@@ -547,7 +719,7 @@ impl CanvasEngine {
         }
         let mut context = InputContext::default();
         context.minimap_rect = minimap_rect;
-        let (part, bridge, hover_edge) = self.input_hit(source, sample.view_pos, context);
+        let (part, bridge, hover_edge) = self.probe_hit(source, sample.view_pos, context, true);
         self.controller
             .on_hover(
                 source,
@@ -587,7 +759,7 @@ impl CanvasEngine {
             });
         match phase {
             GesturePhase::None => {}
-            GesturePhase::End => {
+            GesturePhase::End | GesturePhase::Cancel => {
                 self.camera_owners.remove(&stream);
             }
             _ => {
@@ -604,9 +776,23 @@ impl CanvasEngine {
     }
 
     pub(super) fn cancel_gesture(&mut self) -> CanvasEffects {
+        self.cancel_gesture_core(true)
+    }
+
+    pub(super) fn cancel_gesture_core(&mut self, return_overscroll: bool) -> CanvasEffects {
         self.awaiting_drop_label_publish = false;
         self.camera_owners.clear();
+        self.pending_gesture_camera_sync = false;
+        self.last_input_allows_body_connect = false;
+        self.body_connect_hover = false;
+        if self.mid_gesture_pan.is_some() {
+            self.clear_space_pan();
+        }
+        self.zoom_detent_accum = 0.;
         let mut effects = self.controller.cancel();
+        if return_overscroll {
+            self.return_overscroll(&mut effects);
+        }
         self.preview_slot = None;
         effects.redraw |= self.clear_drag_preview_overrides(true);
         let captured = self.pointer.take();
@@ -675,6 +861,7 @@ impl CanvasEngine {
                 self.invalidate_frame();
             }
             if let crate::ViewportSettleAction::Settled(s) = settle {
+                self.resume_camera_hover();
                 effects.events.push(CanvasEvent::ViewportSettled(s))
             }
             self.pending_settled = None;
@@ -725,8 +912,37 @@ impl CanvasEngine {
         effects
     }
 
+    fn body_connect_available<S: crate::GraphSource + ?Sized>(&self, source: &S) -> bool {
+        let (Some(crate::CanvasPart::Node(node)), Some((sample, _))) =
+            (self.hovered_part(), self.last_sample)
+        else {
+            return false;
+        };
+        self.last_input_allows_body_connect
+            && self.controller.is_idle()
+            && self.pointer.is_none()
+            && !self.space_held
+            && !self
+                .profile()
+                .bindings
+                .pan_button
+                .contains(crate::PointerButton::Left)
+            && self.tool_mode() == ToolMode::Select
+            && !self.is_text_editing()
+            && self
+                .profile()
+                .connection
+                .node_body_connect_modifier
+                .matches(sample.modifiers)
+            && !source.policy().is_read_only()
+            && !self.container_interior(source, node, sample)
+    }
+
     pub(super) fn resolved_cursor(&self) -> crate::CursorHint {
         use crate::{CanvasPart, CursorHint as C};
+        if let Some(pan) = self.mid_gesture_pan {
+            return if pan.moved { C::Grabbing } else { C::Grab };
+        }
         if self.is_minimap_dragging() {
             return C::Grabbing;
         }
@@ -780,6 +996,12 @@ impl CanvasEngine {
         if self.space_held {
             return C::Grab;
         }
+        if self.body_connect_hover
+            && matches!(part, Some(CanvasPart::Node(_)))
+            && !self.is_text_editing()
+        {
+            return C::Crosshair;
+        }
         if self.text_cursor() {
             return C::Text;
         }
@@ -826,6 +1048,7 @@ impl CanvasEngine {
         self.controller.flush_hover(out);
         if let Some(value) = self.pending_settled.take() {
             self.bump_settle_generation();
+            self.resume_camera_hover();
             out.events.push(CanvasEvent::ViewportSettled(value));
             out.redraw = true;
             self.invalidate_frame();
@@ -903,7 +1126,8 @@ impl CanvasEngine {
         let previous_editor = self.editing_node();
         let dropping = self.controller.has_drop_preview();
         let previous_drop = self.controller.active_drop().map(|(p, _)| p);
-        self.sync(target);
+        let syncing_gesture = self.pending_gesture_camera_sync;
+        self.sync_with_validator(target, validator);
         if (self.over_overlay || self.over_occluder)
             && (self.controller.has_drop_preview()
                 || self.controller.hovered_structural_branch().is_some())
@@ -912,8 +1136,12 @@ impl CanvasEngine {
         }
         let old_capture = self.captured_button();
         let viewport_before = self.viewport();
-        let mut effects = self.tick_inner(target, dt_secs, validator, scratch);
-        if self.controller.has_drop_preview() {
+        let mut effects = self.tick_inner(dt_secs, scratch);
+        effects.redraw |= syncing_gesture;
+        if self.viewport() != viewport_before {
+            effects.redraw |=
+                self.refresh_active_gesture_for_camera(target, validator, &mut effects.events);
+        } else if self.controller.has_drop_preview() {
             self.refresh_drop_preview(target)
         }
         effects.redraw |= previous_drop != self.controller.active_drop().map(|(p, _)| p);
@@ -938,38 +1166,44 @@ impl CanvasEngine {
             false,
             true,
             viewport_before,
-            false,
+            None,
             queued_before,
             previous_editor,
         )
     }
-    fn tick_inner<T: crate::GraphSource + ?Sized>(
-        &mut self,
-        target: &T,
-        dt_secs: f32,
-        validator: Option<crate::ConnectionValidator<'_>>,
-        mut effects: CanvasEffects,
-    ) -> CanvasEffects {
+    fn tick_inner(&mut self, dt_secs: f32, mut effects: CanvasEffects) -> CanvasEffects {
         if !self.needs_visual_frame() || !dt_secs.is_finite() || dt_secs <= 0.0 {
             return effects;
         }
         effects.redraw |=
             self.deferred_routes || (self.animated_edges_visible && !self.is_motion_disabled());
         let dt_secs = dt_secs.min(MAX_SIMULATION_DT_SECS);
-        let auto_pan_active = self
-            .last_sample
-            .is_some_and(|(sample, panel)| self.auto_pan_active(sample, panel));
+        let auto_pan_active = !self.overscroll_return
+            && self.animator.wheel_smoothing_target().is_none()
+            && self
+                .last_sample
+                .is_some_and(|(sample, panel)| self.auto_pan_active(sample, panel));
         let camera_was_active = self.animator.is_active();
         if auto_pan_active {
             self.animator.cancel();
         }
-        let constraints = self.camera_settings(self.viewport_size).constraints;
+        let constraints = if self.overscroll_return {
+            crate::ViewportConstraints::unconstrained()
+        } else {
+            self.camera_settings(self.viewport_size).constraints
+        };
         if let Some(next) = self
             .animator
             .advance(dt_secs, self.viewport_size, constraints)
         {
-            self.update_viewport_into(next, self.motion_origin, &mut effects);
+            if self.overscroll_return && self.animator.is_active() {
+                effects.redraw |=
+                    self.publish_viewport(next, self.motion_origin, &mut effects.events);
+            } else {
+                self.update_viewport_into(next, self.motion_origin, &mut effects);
+            }
         }
+        self.overscroll_return &= self.animator.is_active();
         effects.redraw |= camera_was_active && !self.animator.is_active();
         let layout_was_active = self.is_layout_animating();
         let resting_changed = self.layout_animator.advance(dt_secs);
@@ -990,31 +1224,14 @@ impl CanvasEngine {
         effects.redraw |= self.exiting.advance(dt_secs);
         if let Some((sample, _)) = self.last_sample
             && auto_pan_active
-        {
-            let policy = target.policy();
-            if self.controller.is_connecting() {
-                self.ensure_hit_plan(target);
-            }
-            let layout = self.gesture_layout_geometry(target);
-            let branch = self.dragging_branch(sample);
-            let auto_pan = self.controller.on_tick(
-                target,
-                &mut self.view,
+            && let Some(next) = self.controller.auto_pan_viewport(
+                &self.view,
                 dt_secs,
                 sample,
-                &policy,
-                validator,
-                GestureHits {
-                    pointer_occluded: false,
-                    plan: self.hit_plan.as_ref(),
-                    layout: layout.as_ref(),
-                },
-                &mut effects.events,
-                branch,
-            );
-            effects.events.extend(auto_pan.events);
-            effects.redraw |= auto_pan.redraw;
-            effects.apply_outcomes.extend(auto_pan.apply_outcomes);
+                self.dragging_branch(),
+            )
+        {
+            effects.redraw |= self.publish_viewport(next, ChangeOrigin::User, &mut effects.events);
         }
         effects
     }
@@ -1058,6 +1275,7 @@ impl CanvasEngine {
             self.pointer_occluded(sample.view_pos, sample.viewport_size, context.minimap_rect);
         let mut effects = match input {
             ExternalDragInput::Enter { payload_id, .. } => {
+                self.snap_overscroll_to_constraints();
                 let cancelled = self.cancel_gesture();
                 self.gesture_stamp = Some(stamp);
                 self.over_overlay = context.over_overlay.is_some();
@@ -1153,19 +1371,19 @@ impl CanvasEngine {
         }
         let policy = target.policy();
         let layout = self.gesture_layout_geometry(target);
+        let pointer_occluded = self.pointer_occluded(sample.view_pos, sample.viewport_size, panel);
+        let options = self.layout_options(self.viewport_size);
         self.controller.on_modifiers_changed(
             target,
-            &self.view,
+            &mut self.view,
             sample,
             &policy,
+            &|from, to, kind| target.validate_custom_connection(from, to, kind),
             GestureHits {
+                options,
                 layout: layout.as_ref(),
-                pointer_occluded: self.pointer_occluded(
-                    sample.view_pos,
-                    sample.viewport_size,
-                    panel,
-                ),
-                ..Default::default()
+                pointer_occluded,
+                plan: self.hit_plan.as_ref(),
             },
         )
     }
@@ -1219,10 +1437,20 @@ impl CanvasEngine {
         ctx: InputContext,
     ) -> CanvasEffects {
         if binding == KeyBinding::SpacePan(false) {
-            return CanvasEffects {
+            let temporary = self.mid_gesture_pan.is_some();
+            let mut effects = CanvasEffects {
                 consumed: self.clear_space_pan(),
-                ..CanvasEffects::default()
+                ..Default::default()
             };
+            if temporary {
+                self.return_overscroll(&mut effects);
+                effects.redraw |= self.refresh_active_gesture_for_camera(
+                    target,
+                    Some(&|from, to, kind| target.validate_custom_connection(from, to, kind)),
+                    &mut effects.events,
+                );
+            }
+            return effects;
         }
         if self.external_text_editing || self.tool_mode() == ToolMode::Passthrough {
             return CanvasEffects::default();
@@ -1257,6 +1485,18 @@ impl CanvasEngine {
         let mut effects = match binding {
             KeyBinding::SpacePan(pressed) => {
                 if pressed {
+                    if self.mid_gesture_pan.is_none()
+                        && self.tool_mode() != ToolMode::Custom
+                        && !self.controller.is_external_dragging()
+                        && (self.controller.follows_camera() || self.dragging_branch())
+                    {
+                        self.animator.cancel();
+                        self.overscroll_return = false;
+                        self.mid_gesture_pan = Some(super::MidGesturePan {
+                            last_view: self.last_sample.map(|(s, _)| s.view_pos),
+                            moved: false,
+                        });
+                    }
                     self.space_held = true;
                 } else {
                     self.clear_space_pan();

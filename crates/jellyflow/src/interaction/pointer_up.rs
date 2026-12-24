@@ -82,7 +82,7 @@ impl CanvasController {
                 policy,
                 validator,
                 hits,
-                true,
+                super::PointerStep::Release,
                 &mut events,
             );
             effects.events.extend(events);
@@ -266,10 +266,12 @@ impl CanvasController {
                 false
             }
             InteractionMode::CuttingEdges {
-                hit_edges,
-                hit_branches,
+                mut hit_edges,
+                mut hit_branches,
+                mut tip,
                 ..
             } => {
+                tip.freeze(&mut hit_edges, &mut hit_branches);
                 let edges: Vec<_> = hit_edges
                     .into_iter()
                     .filter(|&id| {

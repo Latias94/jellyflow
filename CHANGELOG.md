@@ -8,6 +8,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.19.1] - 2026-12-24
+
+SemVer-compatible tactile craft release adding live camera-sync across all active gestures, mid-gesture `Space` panning, camera-motion hover suppression with zero-allocation continuous fallback, unified optical handle `hover_progress`, opt-in 100% zoom detents and bounded rubber-band overscroll, configurable marquee selection modes, and `WireDrop::reconnecting_edge`.
+
+### Added
+
+- Live camera-sync across all active gestures (`DraggingNodes`, `ExternalDragging`, `Connecting` including `ClickArmed`, `Marquee`, `Lasso`, `Cut`, `ResizingNode`, `ResizingGroup`, `BendingEdge`, `DraggingEdgeLabel`, and `HeldPointer::Branch`) on wheel, pinch, smooth-zoom ticks, instant camera commands, and programmatic viewport updates, backed by `GraphSource::validate_connection_preview` on read-only ticks while preserving zero-allocation steady-state loops.
+- Mid-gesture `Space` temporary panning: hold `Space` during an active canvas gesture to pan directly (suspending edge auto-pan and showing grab/grabbing cursors), release `Space` to resume seamlessly, or release the pointer first to commit under the displayed camera transform before snapping back from overscroll.
+- Live `ModifiersChanged` recomputation for marquee and lasso selection (including pre-threshold `PendingMarquee` and `PendingLasso` mode updates while preserving the press baseline), instant `CursorHint::Crosshair` hover feedback for configured `NodeBodyConnectModifier` shortcuts honoring press ownership, plus `MarqueeSelectionMode::{Intersects, Contains, Directional}`, `InteractionSettings::marquee_select_edges`, and `InteractionPresentation::marquee_contains_mode`.
+- Default idle hover suppression during active camera motion (`InteractionSettings::suppress_hover_during_camera_motion`, default `true`) with deterministic post-settle restoration, zero-allocation steady-state hover refresh when disabled (including simultaneous layout and camera animations), and unified optical `hover_progress` on `ResizeHandleItem`, `BendHandleItem`, and `ReconnectKnobItem` across core and shared overlays.
+- Opt-in 100% zoom detent (`ZoomDetent::hundred_percent()` via `CameraSettings::with_zoom_detent` / `set_zoom_detent`, plus GPUI / GPUI Kit / egui builder and live setter parity) with non-sticky breakout physics across GPUI and egui move-only scroll streams, and opt-in bounded-canvas rubber-band panning (`MotionProfile::with_overscroll_resistance`) with spring return (instant under `reduce_motion`).
+- `WireDrop::reconnecting_edge: Option<(EdgeId, EdgeEndpoint)>` identifying the existing edge and moved endpoint when an empty-space `CanvasEvent::WireDropped` came from reconnecting an edge (via a reconnect knob or single-capacity port), letting hosts cleanly distinguish reconnect cancel/disconnect from brand-new wire card creation (`None`).
+
+### Fixed
+
+- Qualified standard library paths in `delegate_graph_source!` and `delegate_graph_command_target!` via `::core` and `$crate::__private` so downstream crates shadowing `Result`/`String`/`Option`/`Vec` or compiling under `#![no_std]` with `alloc` expand cleanly without compile errors.
+
+---
+
 ## [0.19.0] - 2026-12-24
 
 Focus hoisting now stays orthogonal to read-only projected views, mixed canvases gain per-node coordinate protection (`ProjectedNodesOnly`) backed by unified drag/resize/planner guards, and accessibility localization shrinks from 14 root exports to a single `CanvasA11yElement` enum with closure-friendly fallback and zero English leaks. See the [migration guide](docs/best-practices.md#migrating-from-v018-to-v019).
@@ -620,7 +639,8 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
-[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.19.1...HEAD
+[0.19.1]: https://github.com/Latias94/jellyflow/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/Latias94/jellyflow/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/Latias94/jellyflow/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/Latias94/jellyflow/compare/v0.16.0...v0.17.0

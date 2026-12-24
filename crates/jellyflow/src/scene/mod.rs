@@ -8,7 +8,7 @@ mod edge_paint;
 mod frame;
 mod hit;
 pub use frame::{NodeMeasurementRef, PortMeasurementRef, place_offscreen_indicators};
-pub(crate) use hit::HitGeometry;
+pub(crate) use hit::{ChromeScratch, HitGeometry};
 mod items;
 mod labels;
 mod lod;
@@ -25,7 +25,7 @@ pub use frame::{
     FramePlan, FrameStats, MeasurementDelta, MountPlan, NodeMeasurement, PortMeasurement,
     resolve_minimap_panel_rect,
 };
-pub(crate) use frame::{Measurement, minimap_panel};
+pub(crate) use frame::{InputGeometryScratch, Measurement, minimap_panel};
 pub use hit::{
     AdornmentPlacement, CanvasPart, FrameHits, HitDetail, HitPlan, HitTarget, HostPartId,
     NodeConnectHandleItem, OverlayId, OverlayOwner, clip_hit_rect,

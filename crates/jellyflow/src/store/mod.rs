@@ -219,6 +219,17 @@ pub trait GraphSource {
         GraphPolicy::default()
     }
 
+    /// Optional domain checks for stationary wire previews on read-only camera ticks.
+    /// An explicit validator supplied to the engine takes precedence.
+    fn validate_connection_preview(
+        &self,
+        _from: ConnectionEndpoint,
+        _to: ConnectionEndpoint,
+        _kind: EdgeKind,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     fn node_count(&self) -> usize {
         let mut count = 0;
         self.for_each_node(&mut |_| count += 1);
@@ -1192,45 +1203,46 @@ macro_rules! __delegate_graph {
         $crate::__delegate_graph!(@forward GraphSource $emit $this [$source]
             index_capabilities(&) -> $crate::GraphIndexCapabilities;
             source_id(&) -> $crate::GraphId;
-            instance_id(&) -> Option<u64>;
-            revisions(&) -> Option<$crate::GraphRevisions>;
+            instance_id(&) -> ::core::option::Option<::core::primitive::u64>;
+            revisions(&) -> ::core::option::Option<$crate::GraphRevisions>;
             policy(&) -> $crate::GraphPolicy;
-            node_count(&) -> usize;
-            edge_count(&) -> usize;
-            node(&, id: $crate::NodeId) -> Option<$crate::NodeFacts<'_>>;
-            edge(&, id: $crate::EdgeId) -> Option<$crate::EdgeFacts<'_>>;
-            port(&, id: $crate::PortId) -> Option<$crate::PortFacts<'_>>;
-            for_each_node(&, f: &mut dyn FnMut($crate::NodeFacts<'_>));
-            for_each_edge(&, f: &mut dyn FnMut($crate::EdgeFacts<'_>));
-            for_each_port(&, f: &mut dyn FnMut($crate::PortFacts<'_>));
-            for_each_node_port(&, node: $crate::NodeId, f: &mut dyn FnMut($crate::PortFacts<'_>));
-            for_each_node_edge(&, node: $crate::NodeId, f: &mut dyn FnMut($crate::EdgeId));
-            for_each_port_edge(&, port: $crate::PortId, f: &mut dyn FnMut($crate::EdgeId));
-            is_port_connected(&, port: $crate::PortId) -> bool;
-            for_each_branch_child(&, parent: Option<$crate::NodeId>, f: &mut dyn FnMut($crate::NodeId));
-            for_each_branch_summary_child(&, key: $crate::NodeId, f: &mut dyn FnMut($crate::NodeId));
-            for_each_summary_for_target(&, key: $crate::NodeId, f: &mut dyn FnMut($crate::NodeId));
-            for_each_container_child(&, container: $crate::NodeId, f: &mut dyn FnMut($crate::NodeId));
+            validate_connection_preview(&, from: $crate::ConnectionEndpoint, to: $crate::ConnectionEndpoint, kind: $crate::EdgeKind) -> ::core::result::Result<(), $crate::__private::String>;
+            node_count(&) -> ::core::primitive::usize;
+            edge_count(&) -> ::core::primitive::usize;
+            node(&, id: $crate::NodeId) -> ::core::option::Option<$crate::NodeFacts<'_>>;
+            edge(&, id: $crate::EdgeId) -> ::core::option::Option<$crate::EdgeFacts<'_>>;
+            port(&, id: $crate::PortId) -> ::core::option::Option<$crate::PortFacts<'_>>;
+            for_each_node(&, f: &mut dyn ::core::ops::FnMut($crate::NodeFacts<'_>));
+            for_each_edge(&, f: &mut dyn ::core::ops::FnMut($crate::EdgeFacts<'_>));
+            for_each_port(&, f: &mut dyn ::core::ops::FnMut($crate::PortFacts<'_>));
+            for_each_node_port(&, node: $crate::NodeId, f: &mut dyn ::core::ops::FnMut($crate::PortFacts<'_>));
+            for_each_node_edge(&, node: $crate::NodeId, f: &mut dyn ::core::ops::FnMut($crate::EdgeId));
+            for_each_port_edge(&, port: $crate::PortId, f: &mut dyn ::core::ops::FnMut($crate::EdgeId));
+            is_port_connected(&, port: $crate::PortId) -> ::core::primitive::bool;
+            for_each_branch_child(&, parent: ::core::option::Option<$crate::NodeId>, f: &mut dyn ::core::ops::FnMut($crate::NodeId));
+            for_each_branch_summary_child(&, key: $crate::NodeId, f: &mut dyn ::core::ops::FnMut($crate::NodeId));
+            for_each_summary_for_target(&, key: $crate::NodeId, f: &mut dyn ::core::ops::FnMut($crate::NodeId));
+            for_each_container_child(&, container: $crate::NodeId, f: &mut dyn ::core::ops::FnMut($crate::NodeId));
         );
     };
     (@methods GraphCommandTarget $emit:ident $this:ident [$field:expr]) => {
         $crate::__delegate_graph!(@forward GraphCommandTarget $emit $this [$field]
             validate_custom_connection(&, source: $crate::ConnectionEndpoint,
-                target: $crate::ConnectionEndpoint, kind: $crate::EdgeKind) -> Result<(), String>;
+                target: $crate::ConnectionEndpoint, kind: $crate::EdgeKind) -> ::core::result::Result<(), $crate::__private::String>;
             apply_change_batch(&mut, batch: &$crate::ChangeBatch) -> $crate::ApplyOutcome;
-            undo(&mut) -> bool;
-            redo(&mut) -> bool;
+            undo(&mut) -> ::core::primitive::bool;
+            redo(&mut) -> ::core::primitive::bool;
             undo_outcome(&mut) -> $crate::UndoOutcome;
             redo_outcome(&mut) -> $crate::UndoOutcome;
-            has_graph_clipboard(&) -> bool;
-            pasted_nodes_have_ports(&, nodes: &[$crate::NodeId]) -> bool;
-            paste_is_insert_only(&) -> bool;
+            has_graph_clipboard(&) -> ::core::primitive::bool;
+            pasted_nodes_have_ports(&, nodes: &[$crate::NodeId]) -> ::core::primitive::bool;
+            paste_is_insert_only(&) -> ::core::primitive::bool;
             cut_selection(&mut, batch: &$crate::ChangeBatch) -> $crate::ApplyOutcome;
-            copy_selection(&mut, nodes: &[$crate::NodeId]) -> bool;
+            copy_selection(&mut, nodes: &[$crate::NodeId]) -> ::core::primitive::bool;
             paste_clipboard(&mut, step: $crate::CanvasPoint) -> $crate::PasteOutcome;
             paste_clipboard_at(&mut, target_center: $crate::CanvasPoint) -> $crate::PasteOutcome;
             duplicate_selection(&mut, nodes: &[$crate::NodeId], offset: $crate::CanvasPoint)
-                -> Option<(Vec<$crate::NodeId>, Vec<$crate::EdgeId>)>;
+                -> ::core::option::Option<($crate::__private::Vec<$crate::NodeId>, $crate::__private::Vec<$crate::EdgeId>)>;
             duplicate_selection_outcome(&mut, nodes: &[$crate::NodeId], offset: $crate::CanvasPoint) -> $crate::PasteOutcome;
         );
     };

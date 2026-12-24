@@ -21,38 +21,42 @@ use super::snap::{
 };
 use super::{
     AlignmentAxis, AlignmentGuide, CanvasController, CanvasEvent, ChangeOrigin, ChildDropZoneMode,
-    ConnectPhase, DragSubject, DropIntent, DropMergeMode, GestureHits, InteractionMode, NodeDrag,
-    ResizeState, edge_effectively_visible,
+    ConnectPhase, CutTip, DragSubject, DropIntent, DropMergeMode, GestureHits, InteractionMode,
+    NodeDrag, PointerStep, ResizeState, edge_effectively_visible,
 };
 
-pub(super) fn extend_cut_hits<S: GraphSource + ?Sized>(
-    source: &S,
-    view: &mut CanvasView,
-    policy: &GraphPolicy,
-    [prev, canvas_pos]: [CanvasPoint; 2],
-    layout: Option<&crate::view::LiveGeometry>,
-    hit_edges: &mut std::collections::BTreeSet<crate::EdgeId>,
-    hit_branches: &mut std::collections::BTreeSet<crate::NodeId>,
-) {
-    hit_branches.extend(view.branches_crossing(
-        prev,
-        canvas_pos,
-        layout.map(|geometry| &geometry.structural),
-    ));
-    hit_edges.extend(
-        view.live_edges_crossing_segment(
-            source,
-            prev,
-            canvas_pos,
-            layout.map(|geometry| &geometry.edges),
-        )
-        .into_iter()
-        .filter(|&id| {
+impl CutTip {
+    pub(super) fn freeze(
+        &mut self,
+        edges: &mut std::collections::BTreeSet<crate::EdgeId>,
+        branches: &mut std::collections::BTreeSet<crate::NodeId>,
+    ) {
+        edges.extend(self.edges.drain(..));
+        branches.extend(self.branches.drain(..));
+    }
+
+    pub(super) fn update<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        view: &mut CanvasView,
+        policy: &GraphPolicy,
+        [a, b]: [CanvasPoint; 2],
+        layout: Option<&crate::view::LiveGeometry>,
+    ) {
+        self.edges.clear();
+        self.branches.clear();
+        view.visit_crossed_branches(a, b, layout.map(|l| &l.structural), |id| {
+            self.branches.push(id)
+        });
+        view.visit_crossed_edges(source, a, b, layout.map(|l| &l.edges), |id| {
+            self.edges.push(id)
+        });
+        self.edges.retain(|&id| {
             source.edge(id).is_some_and(|edge| {
                 edge_effectively_visible(view, &edge) && policy.edge_deletable(&edge)
             })
-        }),
-    );
+        });
+    }
 }
 
 impl CanvasController {
@@ -73,7 +77,7 @@ impl CanvasController {
             policy,
             validator,
             hits,
-            false,
+            PointerStep::Move,
             &mut events,
         );
         effects.events.extend(events);
@@ -86,105 +90,24 @@ impl CanvasController {
     pub fn on_modifiers_changed<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
-        view: &CanvasView,
+        view: &mut CanvasView,
         sample: PointerSample,
         policy: &GraphPolicy,
+        validator: ConnectionValidator<'_>,
         hits: GestureHits<'_>,
     ) -> CanvasEffects {
-        let Some(canvas_pos) = sample.view_pos.to_canvas_point(view.viewport) else {
-            return self.idle_output();
-        };
-        if policy.is_read_only() && self.mode.mutates_document() {
-            return self.reject_read_only();
+        if let InteractionMode::PendingMarquee { selection_mode, .. }
+        | InteractionMode::PendingLasso { selection_mode, .. } = &mut self.mode
+        {
+            *selection_mode = self.profile.bindings.selection_mode(sample.modifiers);
+            return CanvasEffects::default();
         }
-        let settings = self.profile.gestures;
-        let redraw = match &mut self.mode {
-            InteractionMode::ExternalDragging { .. } => {
-                return self.on_external_drag_move(source, view, sample, hits.layout);
-            }
-            InteractionMode::DraggingNodes(state) => {
-                let before = (
-                    state.delta,
-                    state.guides.clone(),
-                    state.spacing.clone(),
-                    state.drop_preview,
-                    state.container_overrides.clone(),
-                    state.fitted_containers.clone(),
-                );
-                state.update(source, view, sample, canvas_pos, self.profile, hits);
-                before
-                    != (
-                        state.delta,
-                        state.guides.clone(),
-                        state.spacing.clone(),
-                        state.drop_preview,
-                        state.container_overrides.clone(),
-                        state.fitted_containers.clone(),
-                    )
-            }
-            InteractionMode::ResizingNode(state) => {
-                let before = (
-                    state.current_rect,
-                    state.current_pos,
-                    state.current_sizing,
-                    state.guides.clone(),
-                    state.fitted_containers.clone(),
-                );
-                state.update(source, view, sample, canvas_pos, settings);
-                before
-                    != (
-                        state.current_rect,
-                        state.current_pos,
-                        state.current_sizing,
-                        state.guides.clone(),
-                        state.fitted_containers.clone(),
-                    )
-            }
-            InteractionMode::DraggingEdgeLabel(state) => {
-                let before = state.preview;
-                state.update(source, view, canvas_pos, sample.modifiers.alt, policy);
-                before != state.preview
-            }
-            InteractionMode::ResizingGroup(state) => {
-                state.update(source, view, sample, canvas_pos, settings);
-                true
-            }
-            InteractionMode::BendingEdge(state) => {
-                let before = (state.current_route, state.handle_pos);
-                let snapped = match settings.grid_snap {
-                    Some(g) if !sample.modifiers.alt && g.is_positive_finite() => CanvasPoint::new(
-                        (canvas_pos.x / g.width).round() * g.width,
-                        (canvas_pos.y / g.height).round() * g.height,
-                    ),
-                    _ => canvas_pos,
-                };
-                state.current_route = if canvas_pos == state.start_canvas {
-                    state.initial_route
-                } else {
-                    state.initial_route.with_center(Some(snapped))
-                };
-                state.handle_pos = source
-                    .edge(state.edge)
-                    .and_then(|facts| {
-                        view.resolve_bend_preview_into(
-                            source,
-                            &facts,
-                            state.current_route,
-                            &mut self.bend_route_scratch,
-                        )
-                    })
-                    .unwrap_or(snapped);
-                before != (state.current_route, state.handle_pos)
-            }
-            _ => false,
-        };
-        self.track_pointer(sample, view);
-        CanvasEffects {
-            redraw,
-            cursor: Some(self.cursor_hint()),
-            needs_tick: self.auto_pan_active(view, sample),
-            ..CanvasEffects::default()
+        if let InteractionMode::Marquee { selection_mode, .. }
+        | InteractionMode::Lassoing { selection_mode, .. } = &mut self.mode
+        {
+            *selection_mode = self.profile.bindings.selection_mode(sample.modifiers);
         }
+        self.on_pointer_move(source, view, sample, policy, Some(validator), hits)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -196,7 +119,7 @@ impl CanvasController {
         policy: &GraphPolicy,
         validator: Option<ConnectionValidator<'_>>,
         hits: GestureHits<'_>,
-        releasing: bool,
+        step: PointerStep,
         events: &mut Vec<CanvasEvent>,
     ) -> CanvasEffects {
         let pos = sample.view_pos;
@@ -214,7 +137,7 @@ impl CanvasController {
         {
             return self.cancel();
         }
-        self.activate_pending(source, view, pos, policy);
+        self.activate_pending(source, view, sample, policy);
         if let InteractionMode::DraggingNodes(state) = &self.mode
             && state.moving_nodes.iter().any(|&id| {
                 !source.node(id).is_some_and(|node| {
@@ -280,12 +203,21 @@ impl CanvasController {
                     .unwrap_or(snapped);
             }
             InteractionMode::Panning { last_view, samples } => {
-                if !releasing {
+                if step == PointerStep::Move {
                     samples.record(sample, pos != *last_view);
                 }
                 let delta = ViewDelta::between(*last_view, pos);
                 *last_view = pos;
-                let Some(next) = self.panned_viewport(view, delta, sample.viewport_size) else {
+                let Some(next) = crate::viewport::direct_pan_viewport(
+                    view.viewport,
+                    delta,
+                    self.profile
+                        .camera
+                        .constraints
+                        .for_viewport(sample.viewport_size),
+                    self.profile.motion.overscroll_resistance,
+                )
+                .filter(|next| *next != view.viewport) else {
                     self.track_pointer(sample, view);
                     return self.idle_output();
                 };
@@ -308,6 +240,7 @@ impl CanvasController {
                     policy,
                     *start_canvas,
                     canvas_pos,
+                    self.profile.interaction,
                     *selection_mode,
                     baseline,
                     hits.layout,
@@ -319,12 +252,16 @@ impl CanvasController {
                 selection_mode,
                 baseline,
             } => {
-                let min_step = if releasing {
-                    0.0
-                } else {
+                let min_step = if step == PointerStep::Move {
                     4.0 / view.viewport.zoom.max(0.05)
+                } else {
+                    0.
                 };
-                if points.last().is_none_or(|last| {
+                if step == PointerStep::Camera
+                    && let [_, .., tip] = points.as_mut_slice()
+                {
+                    *tip = canvas_pos;
+                } else if points.last().is_none_or(|last| {
                     *last != canvas_pos && last.distance_to(canvas_pos) >= min_step
                 }) {
                     points.push(canvas_pos);
@@ -342,26 +279,28 @@ impl CanvasController {
             }
             InteractionMode::CuttingEdges {
                 polyline,
+                tip,
                 hit_edges,
                 hit_branches,
             } => {
                 let prev = polyline.last().copied().unwrap_or(canvas_pos);
-                let min_step = if releasing {
-                    0.0
-                } else {
+                let min_step = if step == PointerStep::Move {
                     2.0 / view.viewport.zoom.max(0.05)
+                } else {
+                    0.
                 };
                 if prev != canvas_pos && prev.distance_to(canvas_pos) >= min_step {
-                    extend_cut_hits(
-                        source,
-                        view,
-                        policy,
-                        [prev, canvas_pos],
-                        hits.layout,
-                        hit_edges,
-                        hit_branches,
-                    );
-                    polyline.push(canvas_pos);
+                    let start = if step == PointerStep::Camera
+                        && let [.., start, end] = polyline.as_mut_slice()
+                    {
+                        *end = canvas_pos;
+                        *start
+                    } else {
+                        tip.freeze(hit_edges, hit_branches);
+                        polyline.push(canvas_pos);
+                        prev
+                    };
+                    tip.update(source, view, policy, [start, canvas_pos], hits.layout);
                 }
             }
             InteractionMode::Connecting {
@@ -406,8 +345,7 @@ impl CanvasController {
                     policy,
                     validator,
                     self.profile,
-                    hits.plan,
-                    hits.pointer_occluded,
+                    hits,
                     &mut self.connect_candidates,
                 );
             }
@@ -427,9 +365,10 @@ impl CanvasController {
         &mut self,
         source: &S,
         view: &CanvasView,
-        pos: ViewPoint,
+        sample: PointerSample,
         policy: &GraphPolicy,
     ) {
+        let pos = sample.view_pos;
         let settings = self.profile.gestures;
         let threshold = match self.mode {
             InteractionMode::PendingClick { start_view, .. }
@@ -492,18 +431,16 @@ impl CanvasController {
             InteractionMode::PendingBend { state, .. } => InteractionMode::BendingEdge(state),
             InteractionMode::PendingMarquee {
                 start_canvas,
-                selection_mode,
                 baseline,
                 ..
             } => InteractionMode::Marquee {
                 start_canvas,
                 current_canvas: start_canvas,
-                selection_mode,
+                selection_mode: self.profile.bindings.selection_mode(sample.modifiers),
                 baseline,
             },
             InteractionMode::PendingLasso {
                 start_canvas,
-                selection_mode,
                 baseline,
                 ..
             } => {
@@ -511,7 +448,7 @@ impl CanvasController {
                 points.push(start_canvas);
                 InteractionMode::Lassoing {
                     points,
-                    selection_mode,
+                    selection_mode: self.profile.bindings.selection_mode(sample.modifiers),
                     baseline,
                 }
             }

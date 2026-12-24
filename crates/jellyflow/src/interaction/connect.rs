@@ -229,8 +229,7 @@ impl CanvasController {
             policy,
             validator,
             self.profile,
-            hits.plan,
-            hits.pointer_occluded,
+            hits,
             &mut self.connect_candidates,
         );
         if let Some((target, decision)) = resolved
@@ -900,6 +899,7 @@ pub(super) fn finish_empty_wire_drop<S: GraphSource + ?Sized>(
                 kind,
                 canvas_pos,
                 view_pos,
+                reconnecting_edge: reconnecting,
             }));
         }
         EmptyWireDropPolicy::Disconnect => {
@@ -941,13 +941,13 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
     policy: &GraphPolicy,
     validator: Option<ConnectionValidator<'_>>,
     profile: CanvasProfile,
-    hit_plan: Option<&HitPlan>,
-    pointer_occluded: bool,
+    hits: GestureHits<'_>,
     candidates: &mut Vec<NodeId>,
 ) -> Option<(ConnectionEndpoint, ConnectionDecision)> {
-    if pointer_occluded {
+    if hits.pointer_occluded {
         return None;
     }
+    let hit_plan = hits.plan;
     let pointer = sample.view_pos;
     let config = profile.connection;
     let acquire = config.acquire_radius_px.max(0.0);
@@ -955,7 +955,7 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
     let shows_ports = |id| {
         hit_plan.map_or_else(
             || {
-                let options = profile.scene.layout_options(sample.viewport_size);
+                let options = hits.options;
                 options.item_lod(
                     view,
                     id,

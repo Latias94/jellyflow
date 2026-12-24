@@ -69,6 +69,7 @@ impl CanvasController {
                 }
                 InteractionMode::CuttingEdges {
                     polyline: vec![start_canvas],
+                    tip: Default::default(),
                     hit_branches: if let HitTarget::StructuralBranch(id) = target {
                         BTreeSet::from([id])
                     } else {
@@ -113,6 +114,7 @@ pub(super) fn apply_marquee_selection<S: GraphSource + ?Sized>(
     policy: &GraphPolicy,
     start: CanvasPoint,
     current: CanvasPoint,
+    settings: crate::InteractionSettings,
     mode: SelectionMode,
     baseline: &Selection,
     live: Option<&crate::view::LiveGeometry>,
@@ -120,7 +122,17 @@ pub(super) fn apply_marquee_selection<S: GraphSource + ?Sized>(
 ) -> bool {
     if let Some(rect) = CanvasRect::from_points(start, current) {
         select_region(
-            source, view, policy, rect, None, mode, baseline, live, scratch,
+            source,
+            view,
+            policy,
+            rect,
+            None,
+            settings.marquee_selection_mode.contains(start.x, current.x),
+            settings.marquee_select_edges,
+            mode,
+            baseline,
+            live,
+            scratch,
         )
     } else {
         false
@@ -147,6 +159,8 @@ pub(super) fn apply_lasso_selection<S: GraphSource + ?Sized>(
             policy,
             rect,
             Some(polygon),
+            false,
+            true,
             mode,
             baseline,
             live,
@@ -164,6 +178,8 @@ fn select_region<S: GraphSource + ?Sized>(
     policy: &GraphPolicy,
     rect: CanvasRect,
     polygon: Option<&[CanvasPoint]>,
+    contains: bool,
+    select_edges: bool,
     mode: SelectionMode,
     baseline: &Selection,
     live: Option<&crate::view::LiveGeometry>,
@@ -202,6 +218,7 @@ fn select_region<S: GraphSource + ?Sized>(
             let region = polygon.unwrap_or(&corners);
             // A gesture entirely inside a backdrop selects its contents only.
             let hull_hits = policy.node_selectable(&n)
+                && (!contains || rect.contains_rect(hull.bounds()))
                 && (point_in_polygon(hull.top_right_anchor(), region)
                     || view.hull_crosses_region(hull, region));
             if hull_hits || !projected_only {
@@ -220,12 +237,21 @@ fn select_region<S: GraphSource + ?Sized>(
             continue;
         };
         if policy.node_selectable(&n)
-            && bounds.intersects(rect)
+            && (if contains {
+                rect.contains_rect(bounds)
+            } else {
+                bounds.intersects(rect)
+            })
             && !((n.is_container || n.z_index < 0) && bounds.contains_rect(rect))
             && polygon.is_none_or(|p| bounds.center().is_some_and(|c| point_in_polygon(c, p)))
         {
             scratch.hit_nodes.push(id);
         }
+    }
+    if !select_edges {
+        scratch.hit_edges.clear();
+        scratch.hit_branches.clear();
+        return apply_hit_selection(view, scratch, mode, baseline);
     }
     let inside = |point| polygon.is_none_or(|p| point_in_polygon(point, p));
     view.live_edges_in_rect_into(

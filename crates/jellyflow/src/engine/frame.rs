@@ -43,6 +43,7 @@ impl CanvasEngine {
         mount.clear_geometry();
         self.sync(source);
         self.set_viewport_size(viewport_size);
+        self.flush_camera_sync(source, None);
         self.frame_rev = self.frame_rev.wrapping_add(1);
         self.last_frame_rev = None;
         self.refresh_emphasis(source);
@@ -196,6 +197,9 @@ impl CanvasEngine {
             .adornment_debug_rects()
             .next()
             .is_some();
+        if self.hit_plan.as_ref().is_some_and(HitPlan::is_deferred) {
+            self.recycle_input_plan();
+        }
         if let Some(old) = self.hit_plan.take() {
             if !Arc::ptr_eq(&old.geometry, &frame.hit_plan.geometry)
                 && self.buffers.geometry.len() < 2
@@ -778,31 +782,49 @@ impl CanvasEngine {
         self.hit_plan.as_ref()
     }
 
+    pub(super) fn recycle_input_plan(&mut self) {
+        if let Some(mut plan) = self.hit_plan.take() {
+            self.saved_hits = self.buffers.empty.clone();
+            std::mem::swap(&mut self.saved_hits, &mut plan.hits);
+            if plan.is_deferred() {
+                self.buffers.input_plan = Some(plan);
+            }
+        }
+    }
+
     pub(super) fn ensure_hit_plan<S: GraphSource + ?Sized>(&mut self, source: &S) {
-        if self.hit_plan.as_ref().is_some_and(|p| p.clip_changed)
-            && let Some(old) = self.hit_plan.take()
-        {
-            self.saved_hits = old.hits;
+        self.ensure_hit_plan_for(source, false);
+    }
+
+    fn ensure_hit_plan_for<S: GraphSource + ?Sized>(&mut self, source: &S, passive: bool) {
+        if self.hit_plan.as_ref().is_some_and(|p| p.clip_changed) {
+            self.recycle_input_plan();
         }
         if self.hit_plan.is_none() {
             let profile = *self.profile();
-            let presentation = self.presentation(source);
+            let mut plan = self.buffers.input_plan.take().unwrap_or_default();
+            let mut presentation = plan.take_presentation();
+            self.populate_presentation_into(source, &mut presentation);
             let minimap = self.minimap_panel_rect();
-            let mut plan = self.view.rebuild_hit_plan(
+            self.view.rebuild_hit_plan_into(
                 source,
                 &profile,
                 self.layout_options(self.viewport_size),
-                &presentation,
+                presentation,
                 minimap,
                 &self.occluders,
+                &mut plan,
+                self.buffers.input_geometry.get_or_insert_with(Box::default),
+                passive,
             );
             plan.frame_rev = self.frame_rev;
             if let Some(nodes) = plan.live_node_overrides(source.document_key()) {
                 let area = ViewRect::new(ViewPoint::default(), self.viewport_size)
                     .to_canvas_rect(self.viewport());
-                let mut brackets = crate::EdgePaintPlan::default();
-                self.view.summary_brackets(nodes, area, &mut brackets);
-                plan.set_brackets(&mut self.view, &brackets);
+                let brackets = self.buffers.brackets.get_or_insert_with(Box::default);
+                brackets.clear();
+                self.view.summary_brackets(nodes, area, brackets);
+                plan.set_brackets(&mut self.view, brackets);
             }
 
             if self.hit_stamp == Some(self.frame_hit_stamp()) {
@@ -834,7 +856,17 @@ impl CanvasEngine {
         pos: ViewPoint,
         ctx: InputContext,
     ) -> (CanvasPart, Option<NodeId>, Option<EdgeId>) {
-        self.ensure_hit_plan(source);
+        self.probe_hit(source, pos, ctx, false)
+    }
+
+    pub(super) fn probe_hit<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        pos: ViewPoint,
+        ctx: InputContext,
+        passive: bool,
+    ) -> (CanvasPart, Option<NodeId>, Option<EdgeId>) {
+        self.ensure_hit_plan_for(source, passive);
         let Some(plan) = &self.hit_plan else {
             return (CanvasPart::Canvas, None, None);
         };
@@ -849,7 +881,8 @@ impl CanvasEngine {
         } else if minimap.is_some_and(|rect| rect.contains_point(pos)) {
             CanvasPart::MiniMap
         } else {
-            plan.pick_with_minimap(&self.view, source, pos, false).part
+            plan.pick_with_minimap(&self.view, source, pos, false, &mut self.buffers.chrome)
+                .part
         };
         let target = part.target();
         (

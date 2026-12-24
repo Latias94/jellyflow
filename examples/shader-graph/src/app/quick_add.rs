@@ -7,12 +7,32 @@ use gpui_kit::{
     px,
 };
 use jellyflow::{
-    ConnectionEndpoint, EdgeAnchor, EdgeKind, NodeId, PortDirection, ViewSize, WireDrop,
+    ConnectionEndpoint, DocumentKey, EdgeAnchor, EdgeId, EdgeKind, GraphSource, NodeId,
+    PortDirection, ViewSize, WireDrop,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ReconnectSnapshot {
+    document: DocumentKey,
+    source: ConnectionEndpoint,
+    target: ConnectionEndpoint,
+}
+
+impl ReconnectSnapshot {
+    fn capture(store: &impl GraphSource, edge: EdgeId) -> Option<Self> {
+        let edge = store.edge(edge)?;
+        Some(Self {
+            document: store.document_key(),
+            source: ConnectionEndpoint::new(edge.source, edge.source_anchor),
+            target: ConnectionEndpoint::new(edge.target, edge.target_anchor),
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct QuickAddMenu {
     wire: WireDrop,
+    reconnect: Option<ReconnectSnapshot>,
     origin_dir: PortDirection,
     origin_ty: PortType,
     templates: Vec<NodeTemplate>,
@@ -21,9 +41,16 @@ pub(super) struct QuickAddMenu {
 
 impl QuickAddMenu {
     pub(super) fn origin_exists(&self, store: &ShaderStore) -> bool {
-        matches!(self.wire.from.anchor, EdgeAnchor::Port(id) if store.graph().ports.get(&id).is_some_and(|p| {
-            p.node == self.wire.from.node && p.direction == self.origin_dir && p.data.ty == self.origin_ty
-        }))
+        self.wire
+            .reconnecting_edge
+            .is_none_or(|(edge, _)| self.reconnect_valid(store, edge))
+            && matches!(self.wire.from.anchor, EdgeAnchor::Port(id) if store.graph().ports.get(&id).is_some_and(|p| {
+                p.node == self.wire.from.node && p.direction == self.origin_dir && p.data.ty == self.origin_ty
+            }))
+    }
+
+    fn reconnect_valid(&self, store: &impl GraphSource, edge: EdgeId) -> bool {
+        self.reconnect.is_some() && self.reconnect == ReconnectSnapshot::capture(store, edge)
     }
 
     fn filtered(&self) -> Vec<NodeTemplate> {
@@ -56,6 +83,14 @@ impl ShaderGraphWorkspace {
         let Some((origin_dir, origin_ty)) = origin_info else {
             return;
         };
+        let reconnect = if let Some((edge, _)) = wire.reconnecting_edge {
+            let Some(snapshot) = ReconnectSnapshot::capture(self.store.read(cx), edge) else {
+                return;
+            };
+            Some(snapshot)
+        } else {
+            None
+        };
         self.finish_rename(RenameExit::Suspend, window, cx);
         self.context_menu = None;
         let mut templates: Vec<NodeTemplate> = NodeTemplate::ALL
@@ -66,6 +101,7 @@ impl ShaderGraphWorkspace {
         templates.push(NodeTemplate::Reroute(origin_ty));
         self.quick_add = Some(QuickAddMenu {
             wire,
+            reconnect,
             origin_dir,
             origin_ty,
             templates,
@@ -295,7 +331,7 @@ impl ShaderGraphWorkspace {
 }
 
 impl QuickAddMenu {
-    fn spawn_connected(
+    pub(super) fn spawn_connected(
         &self,
         store: &mut ShaderStore,
         template: NodeTemplate,
@@ -317,7 +353,17 @@ impl QuickAddMenu {
         store
             .transaction(|tx| {
                 tx.add_node_with_ports(node, ports)?;
-                tx.connect(source, target, EdgeKind::Flow)?;
+                if let Some((edge, moved_end)) = self.wire.reconnecting_edge {
+                    if !self.reconnect_valid(&tx.as_source(), edge) {
+                        return Err(jellyflow::ConnectionRejection::Custom(
+                            "Reconnect edge changed while Quick Add was open".into(),
+                        )
+                        .into());
+                    }
+                    tx.reconnect(edge, moved_end, endpoint)?;
+                } else {
+                    tx.connect(source, target, EdgeKind::Flow)?;
+                }
                 Ok(id)
             })
             .map_err(|error| error.to_string())

@@ -276,154 +276,154 @@ pub fn build_interaction_overlay_primitives(
         .or_else(|| p.resizing_node.map(|r| HitTarget::Resize(r.node, r.handle)))
         .or_else(|| p.bending_edge.map(|b| HitTarget::Bend(b.edge)))
         .or(p.pressed_handle);
-    let mut handle = |target, center: ViewPoint, base: f32, filled: bool, forced: bool| {
-        let hot = forced || active == Some(target) || p.hovered_target == target;
-        let hover = if let HitTarget::Connect(node, side) = target {
-            if forced {
-                1.0
+    let mut handle =
+        |target, center: ViewPoint, base: f32, filled: bool, forced: bool, raw: f32| {
+            let pressed = forced || active == Some(target);
+            let hot = pressed || p.hovered_target == target;
+            let hover = if pressed {
+                1.
+            } else if raw.is_finite() {
+                raw.clamp(0., 1.)
             } else {
-                let raw = frame
-                    .connect_handles()
-                    .iter()
-                    .find(|h| (h.node, h.side) == (node, side))
-                    .map_or(0., |h| h.hover_progress);
-                if raw.is_finite() {
-                    raw.clamp(0., 1.)
+                0.
+            };
+            let progressive = matches!(target, HitTarget::Connect(..))
+                && chrome.connect_handle_visual_style
+                    == crate::ConnectHandleVisualStyle::Progressive;
+            let radius = base
+                * if progressive {
+                    0.875 + hover
+                } else if matches!(
+                    target,
+                    HitTarget::Connect(..) | HitTarget::StructuralBranch(_)
+                ) {
+                    if hot {
+                        chrome.handle_hover_scale.max(0.)
+                    } else {
+                        1.
+                    }
                 } else {
-                    0.
-                }
+                    1. + (chrome.handle_hover_scale.max(0.) - 1.) * hover
+                };
+            if !center.is_finite() || !radius.is_finite() || radius <= 0. {
+                return;
             }
-        } else {
-            0.
-        };
-        let progressive = matches!(target, HitTarget::Connect(..))
-            && chrome.connect_handle_visual_style == crate::ConnectHandleVisualStyle::Progressive;
-        let radius = base
-            * if progressive {
-                0.875 + hover
-            } else if hot {
-                chrome.handle_hover_scale.max(0.)
+            let connect = matches!(target, HitTarget::Connect(..));
+            let opacity = if progressive && !forced {
+                (0.48 + 0.52 * hover.clamp(0., 1.)) * (0.65 + 0.35 * progress.clamp(0., 1.))
+            } else if connect && !forced && !chrome.connect_halo {
+                0.65 + 0.35 * progress
             } else {
                 1.
             };
-        if !center.is_finite() || !radius.is_finite() || radius <= 0. {
-            return;
-        }
-        let connect = matches!(target, HitTarget::Connect(..));
-        let opacity = if progressive && !forced {
-            (0.48 + 0.52 * hover.clamp(0., 1.)) * (0.65 + 0.35 * progress.clamp(0., 1.))
-        } else if connect && !forced && !chrome.connect_halo {
-            0.65 + 0.35 * progress
-        } else {
-            1.
-        };
-        let (corner_radius, width) = match target {
-            HitTarget::Resize(..) | HitTarget::GroupResize(_) => (
-                chrome.resize_handle_corner_radius,
-                chrome.resize_handle_border_width,
-            ),
-            HitTarget::Bend(_) => {
-                v.push((
-                    L::Handles,
-                    Halo {
-                        center,
-                        radius: radius + 2.,
-                        opacity: 1.,
-                        target,
-                    },
-                ));
-                (radius, 1.5)
-            }
-            HitTarget::Connect(..) => {
-                let halo_progress = if progressive { hover } else { progress };
-                if chrome.connect_halo && halo_progress > 0. {
+            let (corner_radius, width) = match target {
+                HitTarget::Resize(..) | HitTarget::GroupResize(_) => (
+                    chrome.resize_handle_corner_radius,
+                    chrome.resize_handle_border_width,
+                ),
+                HitTarget::Bend(_) => {
                     v.push((
                         L::Handles,
                         Halo {
                             center,
-                            radius: radius + 3. * halo_progress,
-                            opacity: 0.16 * halo_progress,
+                            radius: radius + 2.,
+                            opacity: 1.,
                             target,
                         },
                     ));
+                    (radius, 1.5)
                 }
-                (radius, chrome.connect_handle_border_width)
-            }
-            _ => (radius, chrome.reconnect_border_width),
-        };
-        let handle_filled =
-            filled || (progressive && hover > 0.) || (connect && hot) || active == Some(target);
-        v.push((
-            L::Handles,
-            Handle {
-                target,
-                center,
-                radius,
-                corner_radius: corner_radius.clamp(0., radius),
-                width: width.max(0.).min(radius),
-                hot,
-                filled: handle_filled,
-                opacity,
-            },
-        ));
-        if let HitTarget::Connect(_, side) = target {
-            let alpha = match chrome.connect_handle_visual_style {
-                crate::ConnectHandleVisualStyle::Progressive
-                    if chrome.connect_handle_hover_glyph != crate::ConnectHandleGlyph::None =>
-                {
-                    hover
+                HitTarget::Connect(..) => {
+                    let halo_progress = if progressive { hover } else { progress };
+                    if chrome.connect_halo && halo_progress > 0. {
+                        v.push((
+                            L::Handles,
+                            Halo {
+                                center,
+                                radius: radius + 3. * halo_progress,
+                                opacity: 0.16 * halo_progress,
+                                target,
+                            },
+                        ));
+                    }
+                    (radius, chrome.connect_handle_border_width)
                 }
-                crate::ConnectHandleVisualStyle::AlwaysPlus
-                    if chrome.connect_handle_hover_glyph != crate::ConnectHandleGlyph::None =>
-                {
-                    1.
-                }
-                _ => 0.,
+                _ => (radius, chrome.reconnect_border_width),
             };
-            if alpha <= 0. {
-                return;
-            }
-            let arm = radius * 0.55;
-            if progressive
-                && chrome.connect_handle_hover_glyph == crate::ConnectHandleGlyph::DirectionalArrow
-            {
-                let (x, y) = match side {
-                    crate::HandlePosition::Left => (-1., 0.),
-                    crate::HandlePosition::Right => (1., 0.),
-                    crate::HandlePosition::Top => (0., -1.),
-                    crate::HandlePosition::Bottom => (0., 1.),
+            let handle_filled =
+                filled || (progressive && hover > 0.) || (connect && hot) || active == Some(target);
+            v.push((
+                L::Handles,
+                Handle {
+                    target,
+                    center,
+                    radius,
+                    corner_radius: corner_radius.clamp(0., radius),
+                    width: width.max(0.).min(radius),
+                    hot,
+                    filled: handle_filled,
+                    opacity,
+                },
+            ));
+            if let HitTarget::Connect(_, side) = target {
+                let alpha = match chrome.connect_handle_visual_style {
+                    crate::ConnectHandleVisualStyle::Progressive
+                        if chrome.connect_handle_hover_glyph != crate::ConnectHandleGlyph::None =>
+                    {
+                        hover
+                    }
+                    crate::ConnectHandleVisualStyle::AlwaysPlus
+                        if chrome.connect_handle_hover_glyph != crate::ConnectHandleGlyph::None =>
+                    {
+                        1.
+                    }
+                    _ => 0.,
                 };
-                let point = |u: f32, w: f32| {
-                    ViewPoint::new(
-                        center.x + arm * (u * x - w * y),
-                        center.y + arm * (u * y + w * x),
-                    )
-                };
-                for start in [point(-1., 0.), point(0., -0.85), point(0., 0.85)] {
+                if alpha <= 0. {
+                    return;
+                }
+                let arm = radius * 0.55;
+                if progressive
+                    && chrome.connect_handle_hover_glyph
+                        == crate::ConnectHandleGlyph::DirectionalArrow
+                {
+                    let (x, y) = match side {
+                        crate::HandlePosition::Left => (-1., 0.),
+                        crate::HandlePosition::Right => (1., 0.),
+                        crate::HandlePosition::Top => (0., -1.),
+                        crate::HandlePosition::Bottom => (0., 1.),
+                    };
+                    let point = |u: f32, w: f32| {
+                        ViewPoint::new(
+                            center.x + arm * (u * x - w * y),
+                            center.y + arm * (u * y + w * x),
+                        )
+                    };
+                    for start in [point(-1., 0.), point(0., -0.85), point(0., 0.85)] {
+                        v.push((
+                            L::Handles,
+                            Line {
+                                start,
+                                end: point(1., 0.),
+                                width: 1.5,
+                                opacity: opacity * alpha,
+                            },
+                        ));
+                    }
+                } else {
                     v.push((
                         L::Handles,
-                        Line {
-                            start,
-                            end: point(1., 0.),
-                            width: 1.5,
+                        Plus {
+                            center,
+                            arm,
                             opacity: opacity * alpha,
+                            hot,
+                            filled: handle_filled,
                         },
                     ));
                 }
-            } else {
-                v.push((
-                    L::Handles,
-                    Plus {
-                        center,
-                        arm,
-                        opacity: opacity * alpha,
-                        hot,
-                        filled: handle_filled,
-                    },
-                ));
             }
-        }
-    };
+        };
     for h in frame.resize_handles() {
         handle(
             HitTarget::Resize(h.node, h.handle),
@@ -431,6 +431,7 @@ pub fn build_interaction_overlay_primitives(
             chrome.resize_handle_radius,
             false,
             false,
+            h.hover_progress,
         );
     }
     for h in frame.group_resize_handles() {
@@ -440,6 +441,7 @@ pub fn build_interaction_overlay_primitives(
             chrome.resize_handle_radius,
             false,
             false,
+            h.hover_progress,
         );
     }
     for h in frame.bend_handles() {
@@ -449,6 +451,7 @@ pub fn build_interaction_overlay_primitives(
             chrome.bend_handle_radius,
             h.has_custom_center,
             false,
+            h.hover_progress,
         );
     }
     for &(child, pos) in frame.branch_reconnect_knobs() {
@@ -458,6 +461,7 @@ pub fn build_interaction_overlay_primitives(
             chrome.reconnect_knob_radius,
             false,
             false,
+            0.,
         );
     }
     for h in frame.reconnect_knobs() {
@@ -467,6 +471,7 @@ pub fn build_interaction_overlay_primitives(
             chrome.reconnect_knob_radius,
             false,
             false,
+            h.hover_progress,
         );
     }
     for (handles, forced) in [
@@ -480,6 +485,7 @@ pub fn build_interaction_overlay_primitives(
                 h.radius_px,
                 false,
                 forced,
+                h.hover_progress,
             );
         }
     }

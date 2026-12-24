@@ -590,3 +590,63 @@ fn core_align_distribute_and_stamped_shoal_layout_undo_cleanly(cx: &mut TestAppC
         assert_ne!(positions(app.store.read(cx)), original);
     });
 }
+
+#[gpui_kit::test]
+fn quick_add_rejects_an_externally_reconnected_edge_atomically(cx: &mut TestAppContext) {
+    use jellyflow::{ConnectionEndpoint, EdgeEndpoint};
+    with_workspace(cx, ShaderDemoState::Default, |app, window, cx| {
+        let mut wire = app
+            .store
+            .update(cx, |s, _| drop_noise_wire(s, app.noise_out_port));
+        let graph = app.store.read(cx).graph();
+        let id = graph
+            .edges
+            .values()
+            .find(|edge| edge.target == app.color_ramp_node && edge.source == wire.from.node)
+            .unwrap()
+            .id;
+        wire.reconnecting_edge = Some((id, EdgeEndpoint::Target));
+        app.open_quick_add_for_wire(wire, window, cx);
+        let menu = app.quick_add.as_ref().unwrap().clone();
+        app.store.update(cx, |store, _| {
+            assert!(menu.origin_exists(store));
+            let (node, ports) =
+                NodeTemplate::Invert.build_node_and_ports(jellyflow::CanvasPoint::new(1200., 500.));
+            let input = ports
+                .iter()
+                .find(|p| p.direction == jellyflow::PortDirection::In)
+                .unwrap();
+            let endpoint = ConnectionEndpoint::port(node.id, input.id);
+            store
+                .transaction(|tx| {
+                    tx.add_node_with_ports(node, ports)?;
+                    Ok(())
+                })
+                .unwrap();
+            store.reconnect(id, EdgeEndpoint::Target, endpoint).unwrap();
+            assert!(!menu.origin_exists(store));
+            let before = (
+                store.revisions(),
+                store.graph().nodes.len(),
+                store.graph().ports.len(),
+                store.graph().edges.clone(),
+            );
+            assert!(
+                menu.spawn_connected(store, NodeTemplate::Invert)
+                    .unwrap_err()
+                    .contains("Reconnect edge changed")
+            );
+            assert_eq!(
+                (
+                    store.revisions(),
+                    store.graph().nodes.len(),
+                    store.graph().ports.len(),
+                    store.graph().edges.clone()
+                ),
+                before
+            );
+            assert!(store.undo());
+            assert!(menu.origin_exists(store));
+        });
+    });
+}

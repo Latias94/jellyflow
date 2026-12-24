@@ -927,3 +927,6 @@ fn view_clipping_and_ports_take_priority_over_bands() {
         HitTarget::Connect(id, HandlePosition::Right)
     );
 }
+
+#[path = "tactile_suite.rs"]
+mod tactile_suite;

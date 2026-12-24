@@ -81,6 +81,8 @@ impl Default for ExitGhostPolicy {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct MotionProfile {
+    /// Strength of bounded direct-pan resistance. Zero keeps the hard clamp.
+    pub overscroll_resistance: f32,
     pub preset: MotionPreset,
     pub camera: ViewportTransition,
     pub wheel_zoom_smoothing: Option<ViewportTransition>,
@@ -108,8 +110,19 @@ impl Default for MotionProfile {
 
 impl MotionProfile {
     #[must_use]
+    pub fn with_overscroll_resistance(mut self, resistance: f32) -> Self {
+        self.overscroll_resistance = if resistance.is_finite() {
+            resistance.clamp(0., 0.95)
+        } else {
+            0.
+        };
+        self
+    }
+
+    #[must_use]
     pub fn snappy() -> Self {
         Self {
+            overscroll_resistance: 0.,
             preset: MotionPreset::Snappy,
             camera: ViewportTransition::spring(0.16, 1.0),
             wheel_zoom_smoothing: Some(ViewportTransition::spring(0.08, 1.0)),
@@ -151,6 +164,7 @@ impl MotionProfile {
     #[must_use]
     pub fn instant() -> Self {
         Self {
+            overscroll_resistance: 0.,
             preset: MotionPreset::Instant,
             camera: ViewportTransition::instant(),
             wheel_zoom_smoothing: None,

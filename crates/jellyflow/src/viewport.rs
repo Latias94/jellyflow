@@ -1889,6 +1889,47 @@ impl ViewportAnimator {
     }
 }
 
+/// Uncompress the previous displacement before adding another screen delta. This
+/// keeps the response independent of event frequency and makes reversal continuous.
+pub(crate) fn direct_pan_viewport(
+    current: ViewportTransform,
+    delta: ViewDelta,
+    constraints: ViewportConstraints,
+    resistance: f32,
+) -> Option<ViewportTransform> {
+    if resistance <= 0. || !resistance.is_finite() || constraints.translate_extent.is_none() {
+        return pan_viewport(current, delta, constraints);
+    }
+    let bound = constrain_viewport(current, constraints)?;
+    let r = f64::from(resistance.min(0.95));
+    let scale = f64::from(current.zoom);
+    let limit = 120. / scale;
+    let raw = |x: f32, wall: f32, d: f32| {
+        let offset = f64::from(x) - f64::from(wall);
+        let excess = offset / ((1. - r) * (1. - offset.abs() / limit).max(1e-7));
+        (f64::from(wall) + excess + f64::from(d) / scale) as f32
+    };
+    let requested = ViewportTransform::new(
+        CanvasPoint::new(
+            raw(current.pan.x, bound.pan.x, delta.x),
+            raw(current.pan.y, bound.pan.y, delta.y),
+        ),
+        current.zoom,
+    )?;
+    let wall = constrain_viewport(requested, constraints)?;
+    let compress = |x: f32, wall: f32| {
+        let excess = (f64::from(x) - f64::from(wall)) * (1. - r);
+        (f64::from(wall) + excess / (1. + excess.abs() / limit)) as f32
+    };
+    ViewportTransform::new(
+        CanvasPoint::new(
+            compress(requested.pan.x, wall.pan.x),
+            compress(requested.pan.y, wall.pan.y),
+        ),
+        current.zoom,
+    )
+}
+
 /// Applies a screen-pixel pan delta to the current viewport.
 #[must_use]
 pub fn pan_viewport(

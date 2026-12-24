@@ -9,6 +9,12 @@
 
 #![forbid(unsafe_code)]
 
+#[doc(hidden)]
+pub mod __private {
+    pub type String = ::std::string::String;
+    pub type Vec<T> = ::std::vec::Vec<T>;
+}
+
 pub mod animation;
 pub mod edit_session;
 pub mod engine;
@@ -118,10 +124,10 @@ pub use profile::{
     CameraSettings, CanvasProfile, CollapsedContainerSizing, ConnectTriggerMode, ConnectionPolicy,
     CrossingBudgetPolicy, EdgeCrossingPolicy, EdgeLodPolicy, EmptyWireDropPolicy,
     FrameBudgetPolicy, GestureSettings, InteractionSettings, LayoutCoordinatePolicy,
-    NodeBodyConnectModifier, NodeConnectAnchorMode, NodeConnectHandleRolePolicy,
-    NodeConnectHandleVisibility, OffscreenIndicatorClickPolicy, OffscreenIndicatorPolicy,
-    PastePlacement, ResizeHandleStyle, SceneSettings, SideAnchorFanOutPolicy, SideMask,
-    TextDragPolicy,
+    MarqueeSelectionMode, NodeBodyConnectModifier, NodeConnectAnchorMode,
+    NodeConnectHandleRolePolicy, NodeConnectHandleVisibility, OffscreenIndicatorClickPolicy,
+    OffscreenIndicatorPolicy, PastePlacement, ResizeHandleStyle, SceneSettings,
+    SideAnchorFanOutPolicy, SideMask, TextDragPolicy, ZoomDetent,
 };
 pub use routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, DEFAULT_PARALLEL_EDGE_SPACING, EdgeEndpointPosition,
