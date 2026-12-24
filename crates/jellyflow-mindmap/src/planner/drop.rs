@@ -119,8 +119,28 @@ pub(super) fn split_projected_changes<S: GraphSource + ?Sized>(
         return Ok(());
     }
     for (&id, &pos) in &plan.preview_positions {
-        if geometry.is_coordinate_locked(id) && source.node(id).is_some() {
+        if geometry.is_coordinate_locked(id)
+            && geometry
+                .node_position(source, id)
+                .is_some_and(|before| pos != before)
+        {
             plan.projected_positions.insert(id, pos);
+        }
+    }
+    // The draft and extent checks used pane coordinates. Translate only the authored record.
+    if let super::Command::Drop(request) = command
+        && request.external_payload_id.is_some()
+        && let DropIntent::InsideContainer { container } = request.preview.intent
+        && geometry.is_coordinate_locked(container)
+    {
+        let frame = facts(source, container)?;
+        let resting = geometry
+            .node_position(source, container)
+            .ok_or(StoreError::InvalidGeometry)?;
+        for pending in &mut plan.create_nodes {
+            let id = pending.spec.id;
+            plan.projected_positions.insert(id, pending.pos);
+            pending.pos = finite(frame.pos + (pending.pos - resting))?;
         }
     }
     for &id in sizes.keys().chain(plan.projected_positions.keys()) {

@@ -100,7 +100,7 @@ impl CanvasEngine {
         {
             self.optical.paint_node(node);
         }
-        mount.token = self.pending_frame.begin();
+        mount.token = self.view.pending_frame.begin();
     }
     /// Completes the scene after the host has measured the mount plan. Measurements from a
     /// superseded mount are discarded, and the returned plan reflects the current view.
@@ -171,7 +171,7 @@ impl CanvasEngine {
         frame: &mut FramePlan,
     ) -> FinishFrameStatus {
         frame.mount_accepted = false;
-        if self.pending_frame.0 != Some(mount.token) {
+        if self.view.pending_frame.0 != Some(mount.token) {
             return self.reject_mount(FinishFrameStatus::Superseded);
         }
         if mount.document != source.document_key()
@@ -181,13 +181,13 @@ impl CanvasEngine {
             return self.reject_mount(FinishFrameStatus::StaleSource);
         }
         self.sync(source);
-        if self.pending_frame.0 != Some(mount.token)
+        if self.view.pending_frame.0 != Some(mount.token)
             || mount.document != source.document_key()
             || mount.revisions() != source.revisions()
         {
             return self.reject_mount(FinishFrameStatus::InvalidatedDuringSync);
         }
-        self.pending_frame.0 = None;
+        self.view.pending_frame.0 = None;
         // Native adornments are host-owned. A previous publication is the only
         // evidence that the pane actually supplies them.
         let had_adornments = self

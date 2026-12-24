@@ -359,13 +359,16 @@ impl<'a> SpeculativeView<'a> {
         {
             rect
         } else {
-            // replace_all_resting_overrides gives the greatest overlapping root precedence.
-            let pos = layouts
-                .values()
-                .rev()
-                .find_map(|map| map.get(&id))
-                .copied()
-                .unwrap_or(node.pos);
+            let pos = if self.base.is_node_projected(id) {
+                self.base.view_resting_pos(id)?
+            } else {
+                layouts
+                    .values()
+                    .rev()
+                    .find_map(|map| map.get(&id))
+                    .copied()
+                    .unwrap_or(node.pos)
+            };
             let size = if node.is_container && self.clears_container_rect_override(id) {
                 node.sizing
                     .resolve(self.base.node_size(id), self.base.default_node_size())

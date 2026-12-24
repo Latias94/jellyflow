@@ -58,12 +58,17 @@ pub fn layout_stamped_with_scratch<S: GraphSource + ?Sized>(
     let stamp = DocumentStamp::of(source);
     let view_layout_generation = engine.map(generation);
     let originating_pane = engine.map(CanvasEngine::pane_id);
+    let result = layout_with_scratch(source, request, scratch)?;
+    let mut geometry = request.geometry.clone();
+    if let Some(engine) = engine {
+        geometry.capture_origin(engine.view());
+    }
     Ok(StampedLayoutResult {
-        result: layout_with_scratch(source, request, scratch)?,
+        result,
         stamp,
         view_layout_generation,
         originating_pane,
-        geometry: request.geometry.clone(),
+        geometry,
     })
 }
 
@@ -190,6 +195,7 @@ impl StampedLayoutResult {
             engine,
         )
         .is_ok()
+            && engine.is_none_or(|engine| self.geometry.matches_origin(engine.view()))
     }
 
     pub(crate) fn check_view<S: GraphSource + ?Sized>(

@@ -87,13 +87,14 @@ fn finish_plan<S: GraphSource + ?Sized>(
     if uses_projected_geometry(geometry) {
         drop::split_projected_changes(source, geometry, command, plan)?;
     }
-    // Compare final placements against the original document, before any draft edits.
+    // Retain only non-document baselines needed for subsequent impact queries.
     for (&id, &after) in &plan.preview_positions {
-        let before = if plan.projected_positions.contains_key(&id) {
-            geometry.node_position(source, id)
-        } else {
-            source.node(id).map(|node| node.pos)
-        };
+        let before = geometry.node_position(source, id);
+        if let Some(pos) = before
+            && source.node(id).is_some_and(|n| n.pos != pos)
+        {
+            plan.projected_baseline.insert(id, pos);
+        }
         if let Some(before) = before.filter(|&pos| pos != after) {
             plan.displaced_nodes += 1;
             if plan.anchor_node == Some(id) {
@@ -150,6 +151,8 @@ pub(crate) fn prepare<'a, S: GraphSource + ?Sized>(
         policy,
         geometry,
         plan: MindmapPlan {
+            view_origin: geometry.view_origin(),
+            projected_baseline: Default::default(),
             base_source_id: stamp.key.source_id(),
             base_document_key: Some(stamp.key),
             base_stamp: Some(stamp),
@@ -191,7 +194,13 @@ pub(crate) fn prepare<'a, S: GraphSource + ?Sized>(
         for (&id, &rect) in &geometry.view_container_rects {
             if geometry.is_coordinate_locked(id) && source.node(id).is_some_and(|n| n.is_container)
             {
-                e.draft.edit(id)?.sizing = jellyflow::NodeSizing::fixed_size(rect.size);
+                let frame = e.draft.edit(id)?;
+                frame.pos = finite(
+                    geometry
+                        .node_position(source, id)
+                        .ok_or(StoreError::InvalidGeometry)?,
+                )?;
+                frame.sizing = jellyflow::NodeSizing::fixed_size(rect.size);
             }
         }
     }
@@ -263,7 +272,7 @@ pub(crate) fn prepare<'a, S: GraphSource + ?Sized>(
             e.set_summary(*summary, None)?;
             e.plan
                 .preview_positions
-                .insert(*summary, facts(source, *summary)?.pos);
+                .insert(*summary, facts(&e.draft, *summary)?.pos);
         }
         Command::SetBranchConnector { node, connector } => {
             e.draft.set_connector(*node, *connector)?;
@@ -273,7 +282,7 @@ pub(crate) fn prepare<'a, S: GraphSource + ?Sized>(
             });
             e.plan
                 .preview_positions
-                .insert(*node, facts(source, *node)?.pos);
+                .insert(*node, facts(&e.draft, *node)?.pos);
         }
         Command::Drop(r) => e.drop_nodes(r, scratch)?,
         Command::Indent { nodes } | Command::Outdent { nodes } => {

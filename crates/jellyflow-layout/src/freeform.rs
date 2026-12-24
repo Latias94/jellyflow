@@ -5,7 +5,7 @@ use jellyflow::{CanvasRect, CanvasSize, HierarchicalSpatialIndex, NodeId};
 
 use crate::projection::{
     Centers, CoordinateFrame, Placements, Point64, PreparedInput, PreparedNode, checked_f32,
-    placements_from_centers, rect_at_center,
+    checked_point, placements_from_centers, rect_at,
 };
 use crate::work::WorkBudget;
 use crate::{LayoutDirection, LayoutError};
@@ -15,6 +15,22 @@ struct NodeInfo {
     size: CanvasSize,
     current_center: Point64,
     pinned: bool,
+    origin: (f32, f32),
+    expanded: CanvasSize,
+    offset: Point64,
+}
+
+impl NodeInfo {
+    fn rect(self, center: Point64) -> Option<CanvasRect> {
+        let anchor = center.offset(self.offset);
+        let expanded = rect_at(
+            checked_point(anchor.x, anchor.y)?,
+            self.expanded,
+            self.origin,
+        )?;
+        let rect = CanvasRect::new(expanded.origin, self.size);
+        rect.is_positive_finite().then_some(rect)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -68,6 +84,9 @@ pub(crate) fn resolve_overlaps(
                     size: n.size,
                     current_center: n.current_center,
                     pinned: n.pinned,
+                    origin: n.origin,
+                    expanded: n.expanded_size.unwrap_or(n.size),
+                    offset: n.position_offset(n.size),
                 },
             )
         })
@@ -113,8 +132,9 @@ pub(crate) fn resolve_overlaps(
             }
             resolved.ok_or(LayoutError::UnresolvedOverlap(node))?
         };
-        let rect =
-            rect_at_center(center, info.size).ok_or(LayoutError::InvalidNodeGeometry(node))?;
+        let rect = info
+            .rect(center)
+            .ok_or(LayoutError::InvalidNodeGeometry(node))?;
         let expanded = rect
             .expand(gap)
             .ok_or(LayoutError::InvalidNodeGeometry(node))?;
@@ -175,8 +195,9 @@ fn resolve_center(
         if bounds.is_some_and(|bounds| !bounds.contains(center)) {
             return Ok(None);
         }
-        let rect =
-            rect_at_center(center, info.size).ok_or(LayoutError::InvalidNodeGeometry(node))?;
+        let rect = info
+            .rect(center)
+            .ok_or(LayoutError::InvalidNodeGeometry(node))?;
         let candidates = spatial.query_rect(rect);
         work.charge(candidates.len())?;
 
@@ -188,7 +209,7 @@ fn resolve_center(
                 continue;
             };
             if overlaps_with_gap(rect, other, gap).ok_or(LayoutError::InvalidNodeGeometry(node))? {
-                let candidate_next = shift_out(center, info.size, other, direction, gap)
+                let candidate_next = shift_out(center, info, other, direction, gap)
                     .ok_or(LayoutError::InvalidNodeGeometry(node))?;
                 let is_farther = farthest_shift.is_none_or(|cur| match direction {
                     LayoutDirection::TopToBottom => candidate_next.y > cur.y,
@@ -226,12 +247,13 @@ fn overlaps_with_gap(candidate: CanvasRect, other: CanvasRect, gap: f32) -> Opti
 
 fn shift_out(
     mut center: Point64,
-    size: CanvasSize,
+    info: NodeInfo,
     other: CanvasRect,
     direction: LayoutDirection,
     gap: f32,
 ) -> Option<Point64> {
     let expanded = other.expand(gap)?;
+    let size = info.size;
     let emax = expanded.checked_max()?;
     let (axis, edge, extent, sign) = match direction {
         LayoutDirection::TopToBottom => (&mut center.y, emax.y, size.height, 1.0),
@@ -242,20 +264,22 @@ fn shift_out(
     *axis = f64::from(edge) + f64::from(extent) * 0.5 * sign;
 
     for _ in 0..4 {
-        let rect = rect_at_center(center, size)?;
+        let rect = info.rect(center)?;
         if !overlaps_with_gap(rect, other, gap)? {
             break;
         }
-        let axis = match direction {
-            LayoutDirection::TopToBottom | LayoutDirection::BottomToTop => &mut center.y,
-            _ => &mut center.x,
+        let (axis, offset) = match direction {
+            LayoutDirection::TopToBottom | LayoutDirection::BottomToTop => {
+                (&mut center.y, info.offset.y)
+            }
+            _ => (&mut center.x, info.offset.x),
         };
-        let rounded = checked_f32(*axis)?;
+        let rounded = checked_f32(*axis + offset)?;
         *axis = f64::from(if sign > 0.0 {
             rounded.next_up()
         } else {
             rounded.next_down()
-        });
+        }) - offset;
     }
     center.is_finite().then_some(center)
 }

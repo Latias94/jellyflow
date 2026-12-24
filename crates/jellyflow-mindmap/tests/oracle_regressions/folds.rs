@@ -20,7 +20,7 @@ fn forest() -> GraphStore {
 fn roots(engine: &CanvasEngine) -> Vec<NodeId> {
     engine
         .view()
-        .view_layout_overrides()
+        .fold_compaction_overrides()
         .keys()
         .copied()
         .collect()
@@ -52,7 +52,7 @@ fn fold_compaction_carries_non_branch_members_with_their_header() {
         .unwrap()
     );
     assert!(!engine.view().is_node_effectively_visible(id(4)));
-    let resting = &engine.view().view_layout_overrides()[&id(1)];
+    let resting = &engine.view().fold_compaction_overrides()[&id(1)];
     let delta = resting[&id(2)] - pos(&store, 2);
     assert_ne!(delta, CanvasPoint::default());
     assert_eq!(resting.get(&id(4)), Some(&(pos(&store, 4) + delta)));
@@ -96,7 +96,7 @@ fn container_only_reveal_recompacts_and_return_recomputes_restored_layout() {
     let (mut store, mut engine, policy) = container_reveal_fixture();
     let mut scratch = LayoutScratch::default();
     let options = RevealOptions::default();
-    let old = engine.view().view_layout_overrides()[&id(1)][&id(2)];
+    let old = engine.view().fold_compaction_overrides()[&id(1)][&id(2)];
     let mut first_pass = engine.clone();
     let (first, _) = first_pass
         .reveal_node(&store, id(4), options, None)
@@ -148,13 +148,13 @@ fn container_only_reveal_recompacts_and_return_recomputes_restored_layout() {
     let expected =
         compact_view_for_fold(&store, engine.view(), &policy, id(1), &mut scratch).unwrap();
     assert_ne!(expected[&id(2)], old);
-    assert_eq!(engine.view().view_layout_overrides()[&id(1)], expected);
+    assert_eq!(engine.view().fold_compaction_overrides()[&id(1)], expected);
 }
 
 #[test]
 fn container_only_peek_reframes_at_the_compacted_position_and_refolds_on_return() {
     let (store, mut engine, policy) = container_reveal_fixture();
-    let previous_layout = engine.view().view_layout_overrides().clone();
+    let previous_layout = engine.view().fold_compaction_overrides().clone();
     let previous_camera = engine.viewport();
     let mut scratch = LayoutScratch::default();
     let compaction = CompactionOptions::new(false);
@@ -181,14 +181,14 @@ fn container_only_peek_reframes_at_the_compacted_position_and_refolds_on_return(
     assert_ne!(plan.target_viewport, first.target_viewport);
     assert_eq!(plan.target_viewport, engine.viewport());
     assert!(engine.is_peek_reveal_active());
-    assert!(engine.view().view_layout_overrides()[&id(1)].contains_key(&id(4)));
+    assert!(engine.view().fold_compaction_overrides()[&id(1)].contains_key(&id(4)));
     end_peek_reveal_compacted(&store, &mut engine, &policy, &mut scratch, compaction, None)
         .unwrap()
         .unwrap();
     assert!(!engine.is_peek_reveal_active());
     assert_eq!(engine.view().container_fold_override(id(9)), Some(true));
     assert_eq!(engine.viewport(), previous_camera);
-    assert_eq!(engine.view().view_layout_overrides(), &previous_layout);
+    assert_eq!(engine.view().fold_compaction_overrides(), &previous_layout);
 }
 
 #[test]
@@ -275,10 +275,10 @@ fn sync_tracks_only_active_roots_and_reports_even_stationary_maps() {
     assert!(sync(&mut engine));
     assert_eq!(roots(&engine), [id(1), id(6)]);
     assert!(!sync(&mut engine));
-    assert!(!engine.view().view_layout_overrides()[&id(1)].contains_key(&id(4)));
+    assert!(!engine.view().fold_compaction_overrides()[&id(1)].contains_key(&id(4)));
     engine.set_view_collapsed(&s, id(2), Some(false));
     assert!(sync(&mut engine));
-    assert!(engine.view().view_layout_overrides()[&id(1)].contains_key(&id(4)));
+    assert!(engine.view().fold_compaction_overrides()[&id(1)].contains_key(&id(4)));
     engine.set_view_collapsed(&s, id(3), Some(false));
     assert!(sync(&mut engine));
     assert_eq!(roots(&engine), [id(6)]);
@@ -286,7 +286,7 @@ fn sync_tracks_only_active_roots_and_reports_even_stationary_maps() {
     assert!(sync(&mut engine));
     assert_eq!(roots(&engine), [id(7)]);
     assert_eq!(
-        engine.view().view_layout_overrides()[&id(7)][&id(7)],
+        engine.view().fold_compaction_overrides()[&id(7)][&id(7)],
         s.node(id(7)).unwrap().pos
     );
     assert!(!sync(&mut engine));
@@ -315,7 +315,7 @@ fn sync_ignores_container_fit_without_changing_the_callers_policy() {
     let pinned = compact_view_for_fold(&s, engine.view(), &policy, id(1), &mut scratch).unwrap();
     assert_ne!(expected[&id(2)], pinned[&id(2)]);
     assert!(sync_fold_compaction(&s, &mut engine, &policy, &mut scratch, true).unwrap());
-    assert_eq!(engine.view().view_layout_overrides()[&id(1)], expected);
+    assert_eq!(engine.view().fold_compaction_overrides()[&id(1)], expected);
     assert!(policy.container_fit.is_some());
     assert!(engine.is_layout_animating());
     assert!(!s.can_undo());
@@ -329,7 +329,7 @@ fn solve_failure_preserves_other_roots_and_the_previous_camera() {
     let mut scratch = LayoutScratch::default();
     let mut policy = MindmapPolicy::default();
     sync_fold_compaction(&s, &mut engine, &policy, &mut scratch, false).unwrap();
-    let previous = engine.view().view_layout_overrides().clone();
+    let previous = engine.view().fold_compaction_overrides().clone();
     let state = engine.view().save_state();
     policy.spacing.nodesep = f32::NAN;
     assert!(matches!(
@@ -345,7 +345,7 @@ fn solve_failure_preserves_other_roots_and_the_previous_camera() {
         Err(MindmapError::Layout(_))
     ));
     assert_eq!(engine.view().save_state(), state);
-    assert_eq!(engine.view().view_layout_overrides(), &previous);
+    assert_eq!(engine.view().fold_compaction_overrides(), &previous);
 }
 
 #[test]
@@ -359,7 +359,7 @@ fn two_pass_reveal_reframes_then_restores_folds_camera_and_surviving_selection()
     let mut returns = RevealReturnStack::default();
     engine.set_view_collapsed(&s, id(2), Some(true));
     sync_fold_compaction(&s, &mut engine, &policy, &mut scratch, false).unwrap();
-    let previous = engine.view().view_layout_overrides().clone();
+    let previous = engine.view().fold_compaction_overrides().clone();
     let mut selection = Selection::default();
     selection.nodes.extend([id(1), id(9)]);
     selection.structural_branches.insert(id(2));
@@ -450,7 +450,7 @@ fn two_pass_reveal_reframes_then_restores_folds_camera_and_surviving_selection()
         Some(&true)
     );
     assert!(!engine.view().is_node_effectively_visible(id(4)));
-    assert_eq!(engine.view().view_layout_overrides(), &previous);
+    assert_eq!(engine.view().fold_compaction_overrides(), &previous);
     assert!(returns.is_empty());
 }
 
@@ -678,7 +678,7 @@ fn failed_cross_focus_reveal_preserves_the_entire_resting_layout() {
     assert!(!engine.needs_tick());
     let state = engine.view().save_state();
     let camera = engine.viewport();
-    let previous = engine.view().view_layout_overrides().clone();
+    let previous = engine.view().fold_compaction_overrides().clone();
     assert_eq!(roots(&engine), [id(1)]);
     let resting = engine.view().view_resting_pos(id(3));
     assert_ne!(resting, Some(pos(&s, 3)));
@@ -700,7 +700,7 @@ fn failed_cross_focus_reveal_preserves_the_entire_resting_layout() {
     assert_eq!(engine.view().save_state(), state);
     assert_eq!(engine.view().focus_root(), Some(id(1)));
     assert!(engine.view().is_collapsed(id(2)));
-    assert_eq!(engine.view().view_layout_overrides(), &previous);
+    assert_eq!(engine.view().fold_compaction_overrides(), &previous);
     assert_eq!(engine.view().view_resting_pos(id(3)), resting);
     assert!(!engine.needs_tick());
 }
@@ -779,7 +779,7 @@ fn failed_fold_compaction_preserves_the_previous_visibility_and_layout() {
     let mut policy = MindmapPolicy::default();
     sync_fold_compaction(&s, &mut engine, &policy, &mut scratch, true).unwrap();
     let before = engine.view().save_state();
-    let layouts = engine.view().view_layout_overrides().clone();
+    let layouts = engine.view().fold_compaction_overrides().clone();
     let presented = engine.drop_probe_pos(id(2));
     policy.spacing.nodesep = f32::NAN;
     let result = toggle_fold_compacted(
@@ -792,7 +792,7 @@ fn failed_fold_compaction_preserves_the_previous_visibility_and_layout() {
     );
     assert!(matches!(result, Err(MindmapError::Layout(_))));
     assert_eq!(engine.view().save_state(), before);
-    assert_eq!(engine.view().view_layout_overrides(), &layouts);
+    assert_eq!(engine.view().fold_compaction_overrides(), &layouts);
     assert_eq!(engine.drop_probe_pos(id(2)), presented);
     assert!(engine.is_layout_animating());
     assert!(!engine.view().is_node_effectively_visible(id(4)));
@@ -959,7 +959,7 @@ fn compacted_peek_frames_settled_geometry_and_returns_to_updated_measurements() 
     assert!(engine.view().is_collapsed(id(2)));
     assert!(engine.view().selection().nodes.contains(&id(1)));
     let expected = compact_view_for_fold(&s, engine.view(), &policy, id(1), &mut scratch).unwrap();
-    assert_eq!(engine.view().view_layout_overrides()[&id(1)], expected);
+    assert_eq!(engine.view().fold_compaction_overrides()[&id(1)], expected);
     assert_ne!(engine.view().view_resting_pos(id(2)), old_rest);
     assert!(
         end_peek_reveal_compacted(&s, &mut engine, &policy, &mut scratch, preserve, None)
@@ -977,7 +977,7 @@ fn failed_compacted_peek_leaves_the_original_view_intact() {
     engine.begin_frame(&s, ViewSize::new(350., 240.));
     sync_fold_compaction(&s, &mut engine, &policy, &mut scratch, false).unwrap();
     let state = engine.view().save_state();
-    let layouts = engine.view().view_layout_overrides().clone();
+    let layouts = engine.view().fold_compaction_overrides().clone();
     policy.spacing.nodesep = f32::NAN;
     let result = begin_peek_reveal_compacted(
         &s,
@@ -991,7 +991,7 @@ fn failed_compacted_peek_leaves_the_original_view_intact() {
     );
     assert!(matches!(result, Err(MindmapError::Layout(_))));
     assert_eq!(engine.view().save_state(), state);
-    assert_eq!(engine.view().view_layout_overrides(), &layouts);
+    assert_eq!(engine.view().fold_compaction_overrides(), &layouts);
     assert!(!engine.is_peek_reveal_active());
     assert!(!engine.needs_tick());
 }
@@ -1005,7 +1005,7 @@ fn reveal_return_recomputes_auto_height_layout_after_an_edit() {
     let preserve = CompactionOptions::new(false).with_preserve_measured_roots(true);
     measure_auto_height(&s, &mut engine, 180.);
     sync_fold_compaction_with_options(&s, &mut engine, &policy, &mut scratch, preserve).unwrap();
-    let previous = engine.view().view_layout_overrides().clone();
+    let previous = engine.view().fold_compaction_overrides().clone();
     let (plan, _) = reveal_node_compacted_with_options(
         &s,
         &mut engine,
@@ -1036,7 +1036,7 @@ fn reveal_return_recomputes_auto_height_layout_after_an_edit() {
     .unwrap()
     .unwrap();
     assert!(!engine.view().is_node_effectively_visible(id(4)));
-    assert_ne!(engine.view().view_layout_overrides(), &previous);
+    assert_ne!(engine.view().fold_compaction_overrides(), &previous);
     assert_eq!(roots(&engine), [id(1)]);
     assert!(returns.is_empty());
 }
@@ -1064,7 +1064,7 @@ fn failed_compacted_return_keeps_the_stack_camera_selection_and_folds() {
     stack.push(plan.restore, 42);
     engine.select_node(&store, Some(id(4)));
     let before = engine.view().save_state();
-    let positions = engine.view().view_layout_overrides().clone();
+    let positions = engine.view().fold_compaction_overrides().clone();
     let camera = engine.viewport_destination();
     let limited = policy
         .clone()
@@ -1083,7 +1083,7 @@ fn failed_compacted_return_keeps_the_stack_camera_selection_and_folds() {
     );
     assert_eq!(stack.len(), 1);
     assert_eq!(engine.view().save_state(), before);
-    assert_eq!(engine.view().view_layout_overrides(), &positions);
+    assert_eq!(engine.view().fold_compaction_overrides(), &positions);
     assert_eq!(engine.viewport_destination(), camera);
     let (effects, payload) = pop_reveal_return_compacted(
         &mut stack,

@@ -261,7 +261,9 @@ fn accepts_drop<S: GraphSource + ?Sized>(
 ) -> Result<bool, CommitError> {
     if matches!(
         request.preview.intent,
-        DropIntent::AttachToEdge { .. } | DropIntent::SpliceEdge { .. }
+        DropIntent::CustomRegion { .. }
+            | DropIntent::AttachToEdge { .. }
+            | DropIntent::SpliceEdge { .. }
     ) {
         return Ok(false);
     }
@@ -316,6 +318,7 @@ fn plan_drop<S: GraphSource + ?Sized>(
             .then_some(request.preview.target_rect)
             .flatten()
             .filter(|r| r.is_positive_finite())
+            .or_else(|| geometry.view_container_rects.get(&container).copied())
             .or_else(|| {
                 node_bounds_checked(
                     geometry.node_position(source, container)?,
@@ -352,8 +355,10 @@ fn plan_drop<S: GraphSource + ?Sized>(
                 release.map(|p| p.y),
             ),
         );
-        // Convert the pane-local release back to the expanded document frame.
-        if let Some(&rest) = geometry.view_positions.get(&container) {
+        // Unlocked drafts use document coordinates. Locked frames stay in pane space through fitting.
+        if !geometry.is_coordinate_locked(container)
+            && let Some(&rest) = geometry.view_positions.get(&container)
+        {
             pos = frame.pos + (pos - rest);
         }
     }

@@ -17,6 +17,7 @@ struct RadialNode {
     depth: usize,
     height: usize,
     summary_depth: usize,
+    sibling_index: usize,
     displacement: Point64,
     start: f64,
     span: f64,
@@ -110,7 +111,7 @@ pub(crate) fn run<S: GraphSource + ?Sized>(
             occupied_x.push((left - comp_gap, right + comp_gap));
             centers.extend(anchored.into_iter().map(|(node, _, center)| (node, center)));
         }
-        if forest.roots.len() == 1 {
+        if forest.roots.len() == 1 && occupied_x.is_empty() {
             centers.extend(movable.into_iter().map(|(node, _, center)| (node, center)));
         } else if !movable.is_empty() {
             movable_clusters.push((horizontal_bounds(&movable), movable));
@@ -130,6 +131,9 @@ pub(crate) fn run<S: GraphSource + ?Sized>(
     let mut cursor_x: f64 = 0.0;
     for ((left, right), cluster) in movable_clusters {
         work.charge(cluster.len())?;
+        if forest.roots.len() == 1 {
+            cursor_x = left;
+        }
         let width = right - left;
         while let Some((_, end)) = occupied_x.next_if(|&(start, _)| cursor_x + width > start) {
             work.charge(1)?;
@@ -172,8 +176,22 @@ fn prepare_rings(
             .filter_map(|id| forest.indices.get(id).copied())
             .filter(move |&target| forest.parent(target) == forest.parent(index))
     };
+    let mut siblings = Vec::new();
     for &index in component.iter().rev() {
         work.charge(1)?;
+        if !input.summaries.is_empty() {
+            siblings.clear();
+            for child in forest.children(index) {
+                work.charge(1)?;
+                if !input
+                    .summaries
+                    .contains_key(&input.nodes[child as usize].id)
+                {
+                    plan[child as usize].sibling_index = siblings.len();
+                    siblings.push(child);
+                }
+            }
+        }
         let mut height = 0;
         let mut demand = 0.0;
         let mut outer = 0;
@@ -181,7 +199,19 @@ fn prepare_rings(
             let entry = plan[child as usize];
             if let Some(summary) = input.summaries.get(&input.nodes[child as usize].id) {
                 work.charge(summary.targets.len())?;
-                if let Some(depth) = targets(child).map(|t| plan[t as usize].height).max() {
+                // A bilateral summary spans the angular sectors of intervening siblings too.
+                let mut indices = targets(child)
+                    .filter(|&t| !input.summaries.contains_key(&input.nodes[t as usize].id))
+                    .map(|t| plan[t as usize].sibling_index);
+                if let Some(first) = indices.next() {
+                    let (lo, hi) =
+                        indices.fold((first, first), |(lo, hi), i| (lo.min(i), hi.max(i)));
+                    work.charge(hi - lo + 1)?;
+                    let depth = siblings[lo..=hi]
+                        .iter()
+                        .map(|&t| plan[t as usize].height)
+                        .max()
+                        .unwrap_or(0);
                     let ring = (depth + 2).max(outer + 1);
                     plan[child as usize].summary_depth = ring;
                     outer = ring + entry.height;
@@ -289,8 +319,13 @@ fn place_component(
         .copied()
         .find(|&index| input.anchor == Some(input.nodes[index as usize].id));
     let root = input.nodes[component[0] as usize];
-    let anchor =
-        anchor.or_else(|| (tree_source == TreeSource::BranchHierarchy).then_some(component[0]));
+    let single_with_pins = forest.roots.len() == 1
+        && component
+            .iter()
+            .any(|&index| input.nodes[index as usize].pinned);
+    let anchor = anchor.or_else(|| {
+        (tree_source == TreeSource::BranchHierarchy && !single_with_pins).then_some(component[0])
+    });
     for &index in component {
         if let Some(parent) = forest.parent(index) {
             let offset = input.nodes[index as usize].branch_offset;
@@ -313,12 +348,7 @@ fn place_component(
         input.nodes[anchor as usize]
             .current_center
             .difference(plan[anchor as usize].offset(radii))
-    } else if root.pinned
-        || (forest.roots.len() == 1
-            && component
-                .iter()
-                .any(|&index| input.nodes[index as usize].pinned))
-    {
+    } else if root.pinned || single_with_pins {
         root.current_center
     } else {
         Point64::default()

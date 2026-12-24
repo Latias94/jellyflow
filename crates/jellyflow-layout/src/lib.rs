@@ -200,8 +200,9 @@ fn solve_layout<S: GraphSource + ?Sized>(
     solve: impl FnOnce(&PreparedInput, &mut WorkBudget) -> Result<Placements, LayoutError>,
 ) -> Result<LayoutResult, LayoutError> {
     let mut work = WorkBudget::new(request.budget.max_work_steps);
-    let run = PreparedRun::prepare(source, request, &mut work)?;
+    let mut run = PreparedRun::prepare(source, request, &mut work)?;
     let placements = solve(&run.input, &mut work)?;
+    let bound_containers = std::mem::take(&mut run.timeline_containers);
     let mut result = run.finish(placements, &mut work)?;
     work.charge(request.geometry.collapsed_containers.len())?;
     result.collapsed_containers.extend(
@@ -232,10 +233,18 @@ fn solve_layout<S: GraphSource + ?Sized>(
     result.pinned_nodes.extend(&constraints.pinned_nodes);
     result.anchor_node = result.anchor_node.or(constraints.anchor_node);
     if let LayoutAlgorithm::Timeline(options) = &request.algorithm {
-        timeline::bind_containers(source, request, options, &mut result, &mut work)?;
+        timeline::bind_containers(
+            source,
+            request,
+            options,
+            &bound_containers,
+            &mut result,
+            &mut work,
+        )?;
     }
     if let Some(fit) = &constraints.container_fit {
         let geometry = &request.geometry;
+        work.charge(geometry.locked_coordinates.len())?;
         work.charge(geometry.node_sizes.len())?;
         work.charge(geometry.view_positions.len())?;
         work.charge(geometry.view_container_rects.len())?;

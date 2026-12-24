@@ -103,6 +103,7 @@ struct ResolvedNodeBox {
     pos: CanvasPoint,
     anchor_offset: CanvasPoint,
     rect: CanvasRect,
+    fixed: bool,
 }
 
 fn resolve_boxes<S: GraphSource + ?Sized>(
@@ -127,6 +128,7 @@ fn resolve_boxes<S: GraphSource + ?Sized>(
             out.push(ResolvedNodeBox {
                 id,
                 pos: facts.pos,
+                fixed: false,
                 anchor_offset: CanvasPoint::new(
                     expanded_size.width * origin.0,
                     expanded_size.height * origin.1,
@@ -173,6 +175,13 @@ fn view_boxes<S: GraphSource + ?Sized>(
     });
     for b in &mut boxes {
         b.pos = view.view_resting_pos(b.id).unwrap_or(b.pos);
+        b.fixed = view.locks_node_coordinates(b.id)
+            || (view.is_projected_view()
+                && view.is_container_collapsed(b.id)
+                && view
+                    .container_descendants(b.id)
+                    .into_iter()
+                    .any(|member| view.locks_node_coordinates(member)));
     }
     boxes
 }
@@ -221,6 +230,9 @@ fn align_boxes(
 
     let mut moves = Vec::with_capacity(boxes.len());
     for b in boxes {
+        if b.fixed {
+            continue;
+        }
         let mut next_pos = b.pos;
         match alignment {
             NodeAlignment::Left => next_pos.x = min_x + b.anchor_offset.x,
@@ -282,42 +294,56 @@ fn distribute_boxes(
             .then_with(|| a.id.cmp(&b.id))
     };
     boxes.sort_unstable_by(compare);
-    let (first, rest) = boxes.split_first()?;
-    let (last, middle) = rest.split_last()?;
-
-    let (first_start, first_extent) = interval(first);
-    let (last_start, _) = interval(last);
-    let available = f64::from(last_start) - f64::from(first_start) - f64::from(first_extent);
-    let occupied: f64 = middle.iter().map(|b| f64::from(interval(b).1)).sum();
-    let gap = (available - occupied) / (middle.len() + 1) as f64;
-
-    let mut cursor = f64::from(first_start) + f64::from(first_extent) + gap;
-    let mut previous = *first;
+    // A locked interior card is the end of one interval and the start of the next.
     let mut moves = Vec::new();
-    for mut b in middle.iter().copied() {
-        let (_, extent) = interval(&b);
-        let (pos, start, offset) = match axis {
-            DistributeAxis::Horizontal => (&mut b.pos.x, &mut b.rect.origin.x, b.anchor_offset.x),
-            DistributeAxis::Vertical => (&mut b.pos.y, &mut b.rect.origin.y, b.anchor_offset.y),
-        };
-        let next_pos = checked_f32(cursor + f64::from(offset))?;
-        cursor += f64::from(extent) + gap;
-        if (next_pos - *pos).abs() > 1e-3 {
-            *pos = next_pos;
-            *start = next_pos - offset;
-            if !b.rect.is_positive_finite() {
+    let mut begin = 0;
+    for end in 1..boxes.len() {
+        if !boxes[end].fixed && end + 1 != boxes.len() {
+            continue;
+        }
+        let (first, rest) = boxes[begin..=end].split_first()?;
+        let (last, middle) = rest.split_last()?;
+
+        let (first_start, first_extent) = interval(first);
+        let (last_start, _) = interval(last);
+        let available = f64::from(last_start) - f64::from(first_start) - f64::from(first_extent);
+        let occupied: f64 = middle.iter().map(|b| f64::from(interval(b).1)).sum();
+        let gap = (available - occupied) / (middle.len() + 1) as f64;
+
+        let mut cursor = f64::from(first_start) + f64::from(first_extent) + gap;
+        let mut previous = *first;
+
+        for mut b in middle.iter().copied() {
+            let (_, extent) = interval(&b);
+            let (pos, start, offset) = match axis {
+                DistributeAxis::Horizontal => {
+                    (&mut b.pos.x, &mut b.rect.origin.x, b.anchor_offset.x)
+                }
+                DistributeAxis::Vertical => (&mut b.pos.y, &mut b.rect.origin.y, b.anchor_offset.y),
+            };
+            let next_pos = checked_f32(cursor + f64::from(offset))?;
+            cursor += f64::from(extent) + gap;
+            if (next_pos - *pos).abs() > 1e-3 {
+                *pos = next_pos;
+                *start = next_pos - offset;
+                if !b.rect.is_positive_finite() {
+                    return None;
+                }
+                moves.push((b.id, b.pos));
+            }
+
+            // Check the same order a subsequent call will see after rounding and change filtering.
+            if compare(&previous, &b).is_gt() {
                 return None;
             }
-            moves.push((b.id, b.pos));
+            previous = b;
         }
-
-        // Check the same order a subsequent call will see after rounding and change filtering.
-        if compare(&previous, &b).is_gt() {
+        if compare(&previous, last).is_gt() {
             return None;
         }
-        previous = b;
+        begin = end;
     }
-    (compare(&previous, last).is_le() && !moves.is_empty()).then_some(moves)
+    (!moves.is_empty()).then_some(moves)
 }
 
 /// Computes a padded canvas rectangle wrapping `nodes` (ideal for creating a `Node::group_frame`
@@ -362,7 +388,8 @@ pub fn align_nodes_in_view<S: GraphSource + ?Sized>(
     with_view_carry(source, view, moves)
 }
 
-/// Distributes effectively visible nodes from their resting view rectangles, carrying folded members.
+/// Distributes effectively visible nodes between fixed endpoints and locked reference cards.
+/// A folded container stays fixed if any of its carried members is locked.
 #[must_use]
 pub fn distribute_nodes_in_view<S: GraphSource + ?Sized>(
     source: &S,
@@ -398,7 +425,10 @@ fn with_view_carry<S: GraphSource + ?Sized>(
         |node| !view.is_node_effectively_visible(node.id),
         |_, pos, previous| pos != previous,
     )?;
-    Some(GraphChange::MoveNodes(moves))
+    let change = GraphChange::MoveNodes(moves);
+    view.first_locked_coordinate_write(source, std::slice::from_ref(&change))
+        .is_none()
+        .then_some(change)
 }
 
 #[cfg(test)]

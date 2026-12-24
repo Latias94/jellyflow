@@ -519,7 +519,7 @@ impl AxisPlan {
             let content = band.inset(start, leading, trailing, track.size)?;
             if let Some(previous) = tracks.last() {
                 let end = previous.band.end();
-                let divider = end + self.gap * 0.5;
+                let divider = end.midpoint(band.start);
                 if end > band.start || (self.gap > 0.0 && (divider <= end || divider >= band.start))
                 {
                     return Err(LayoutError::InvalidBounds);

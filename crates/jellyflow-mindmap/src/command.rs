@@ -364,9 +364,14 @@ impl ReflowImpact {
 }
 
 /// Snapshot of one proposed edit. Replan against the live source at commit time.
+/// Plans derived from a view are specific to its runtime pane and coordinate lock revision.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct MindmapPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) view_origin: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "FxHashMap::is_empty")]
+    pub(crate) projected_baseline: FxHashMap<NodeId, CanvasPoint>,
     pub base_source_id: GraphId,
     #[serde(default, with = "plan_key")]
     pub base_document_key: Option<jellyflow::DocumentKey>,
@@ -499,12 +504,15 @@ impl MindmapPlan {
             Some(rustc_hash::FxHashSet::from_iter(ids))
         });
         for (&id, &after) in &self.preview_positions {
-            if let Some(before) = source.node(id)
-                && before.pos != after
+            if let Some(before) = self
+                .projected_baseline
+                .get(&id)
+                .copied()
+                .or_else(|| source.node(id).map(|n| n.pos))
+                && before != after
             {
-                impact.max_displacement_px = impact
-                    .max_displacement_px
-                    .max((after - before.pos).length());
+                impact.max_displacement_px =
+                    impact.max_displacement_px.max((after - before).length());
                 if related.as_ref().is_some_and(|ids| !ids.contains(&id)) {
                     impact.moved_unrelated_nodes += 1;
                 }

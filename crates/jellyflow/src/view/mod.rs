@@ -425,6 +425,7 @@ pub enum SyncKind {
 /// authoritative graph document.
 #[derive(Debug, Clone)]
 pub struct CanvasView {
+    pub(crate) pending_frame: crate::engine::PendingFrame,
     pub(crate) viewport: ViewportTransform,
     pub(crate) selection: Selection,
     pub(crate) emphasis_mode: EmphasisMode,
@@ -533,6 +534,7 @@ impl CanvasView {
             viewport: ViewportTransform::default(),
             selection: Selection::default(),
             emphasis_mode: EmphasisMode::None,
+            pending_frame: Default::default(),
             draw_order: Vec::new(),
             default_node_size: DEFAULT_FALLBACK_NODE_SIZE,
             parallel_edge_spacing: crate::routing::DEFAULT_PARALLEL_EDGE_SPACING,

@@ -316,6 +316,7 @@ pub fn reset_theme<S: GraphSource + ?Sized>(
     source: &S,
     profile: CanvasProfile,
 ) {
+    engine.replace_fold_compaction_overrides(Default::default(), false);
     engine.clear_view_layout_overrides(None, false);
     engine.reset_profile_preserving_view(profile);
     engine.sync(source);

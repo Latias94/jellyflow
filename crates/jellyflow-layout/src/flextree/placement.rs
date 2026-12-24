@@ -43,7 +43,7 @@ impl FlexTreeScratch {
                 }
             } else if let Some(parent) = node.branch_parent {
                 validate_ancestors(source, parent, &mut ancestors, work)?;
-                if node.branch_layout.is_none() {
+                if super::explicit_mode(node.branch_layout).is_none() {
                     mode = inherited_mode(
                         &ancestors,
                         node,
@@ -344,7 +344,7 @@ fn inherited_mode(
         path.push(id);
         let next = parent.and_then(|id| ancestors.get(&id));
         if let Some(ancestor) = next
-            && ancestor.branch_layout.is_none()
+            && super::explicit_mode(ancestor.branch_layout).is_none()
             && ancestor.hierarchy_parent().is_some()
         {
             (id, parent, side, x) = (

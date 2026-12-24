@@ -13,6 +13,8 @@ use crate::{projection::ContainerVisibility, work::WorkBudget};
 #[serde(default)]
 #[non_exhaustive]
 pub struct LayoutGeometry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<(u64, u64)>,
     pub default_node_size: CanvasSize,
     pub node_sizes: BTreeMap<NodeId, CanvasSize>,
     /// Coordinate write policy captured independently of placement or visibility.
@@ -92,6 +94,7 @@ mod port_anchors_serde {
 impl Default for LayoutGeometry {
     fn default() -> Self {
         Self {
+            origin: None,
             default_node_size: CanvasSize::new(220.0, 120.0),
             node_sizes: BTreeMap::new(),
             all_coordinates_locked: false,
@@ -114,12 +117,44 @@ impl LayoutGeometry {
         self.all_coordinates_locked || self.locked_coordinates.contains(&id)
     }
 
+    /// Process-local pane identity and coordinate lock revision captured by a live view snapshot.
+    /// Document geometry and size-only snapshots have no originating pane.
+    #[must_use]
+    pub fn view_origin(&self) -> Option<(u64, u64)> {
+        self.origin
+    }
+
+    pub(crate) fn capture_origin(&mut self, view: &CanvasView) {
+        self.origin
+            .get_or_insert((view.pane_id().as_u64(), view.coordinate_lock_rev()));
+    }
+
+    pub(crate) fn matches_origin(&self, view: &CanvasView) -> bool {
+        self.origin
+            .is_none_or(|origin| origin == (view.pane_id().as_u64(), view.coordinate_lock_rev()))
+    }
+
     /// Capture canonical sizes for document edits without importing view-local visibility.
     #[must_use]
     pub fn sizes_from_view(view: &CanvasView) -> Self {
+        let fallback = view.default_node_size();
+        let node_sizes = view
+            .draw_order()
+            .iter()
+            .filter_map(|&id| {
+                let (width, height) = view.canonical_axis_measured_size(id)?;
+                (width.is_some() || height.is_some()).then_some((
+                    id,
+                    CanvasSize::new(
+                        width.unwrap_or(fallback.width),
+                        height.unwrap_or(fallback.height),
+                    ),
+                ))
+            })
+            .collect();
         Self {
-            default_node_size: view.default_node_size(),
-            node_sizes: view.measured_node_sizes(),
+            default_node_size: fallback,
+            node_sizes,
             ..Self::default()
         }
     }
@@ -163,6 +198,7 @@ impl LayoutGeometry {
 
     pub(crate) fn from_view_nodes<S: GraphSource + ?Sized>(source: &S, view: &CanvasView) -> Self {
         let mut geometry = Self::sizes_from_view(view);
+        geometry.capture_origin(view);
         geometry.all_coordinates_locked =
             view.layout_coordinate_policy() == jellyflow::LayoutCoordinatePolicy::ProjectedView;
         let overrides = view.view_container_rect_overrides();
@@ -202,6 +238,9 @@ impl LayoutGeometry {
         view: &CanvasView,
     ) -> bool {
         let mut actual = Self::from_view(source, view);
+        if self.origin.is_none() {
+            actual.origin = None;
+        }
         // Label measurements belong to the host. The engine owns node and port measurements.
         if self
             .edge_label_sizes
@@ -225,6 +264,7 @@ impl LayoutGeometry {
     pub(crate) fn nodes_only(&self) -> Self {
         Self {
             default_node_size: self.default_node_size,
+            origin: self.origin,
             node_sizes: self.node_sizes.clone(),
             all_coordinates_locked: self.all_coordinates_locked,
             locked_coordinates: self.locked_coordinates.clone(),

@@ -15,6 +15,14 @@ impl WorkBudget {
         }
     }
 
+    pub(crate) fn is_limited(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn check_capacity(&self, units: usize) -> Result<(), LayoutError> {
+        Self(self.0).charge(units)
+    }
+
     pub(crate) fn charge_log(&mut self, count: usize) -> Result<(), LayoutError> {
         self.charge(count.checked_ilog2().unwrap_or(0) as usize + 1)
     }

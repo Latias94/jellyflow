@@ -151,6 +151,12 @@ struct TextSurface {
 #[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Hash)]
 pub struct PaneId(u64);
 impl PaneId {
+    /// Opaque process-local value for comparing captured pane identities.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
     fn mint() -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -168,7 +174,7 @@ pub(crate) struct MountToken {
     seq: u64,
 }
 #[derive(Debug)]
-struct PendingFrame(Option<MountToken>, MountToken);
+pub(crate) struct PendingFrame(Option<MountToken>, MountToken);
 impl Default for PendingFrame {
     fn default() -> Self {
         Self(
@@ -180,6 +186,14 @@ impl Default for PendingFrame {
         )
     }
 }
+impl CanvasView {
+    /// Runtime identity shared with the owning engine. Clones start a distinct pane.
+    #[must_use]
+    pub fn pane_id(&self) -> PaneId {
+        self.pending_frame.1.pane
+    }
+}
+
 impl PendingFrame {
     fn begin(&mut self) -> MountToken {
         if self.1.seq == u64::MAX {
@@ -497,7 +511,6 @@ pub struct CanvasEngine {
     observed_selection: Selection,
     observed_viewport: crate::ViewportTransform,
     observed_revisions: crate::ViewRevisions,
-    pending_frame: PendingFrame,
     hit_plan: Option<HitPlan>,
     overlays: Vec<OverlayRegistration>,
     // While chrome is being rebuilt, move the native data here to preserve valid measurements.
@@ -607,7 +620,6 @@ impl CanvasEngine {
             observed_selection: Default::default(),
             observed_viewport: Default::default(),
             observed_revisions: Default::default(),
-            pending_frame: PendingFrame::default(),
             hit_plan: None,
             overlays: Vec::new(),
             saved_hits: Default::default(),
@@ -1242,7 +1254,7 @@ impl CanvasEngine {
         self.change_editing_node(None, crate::EditEndReason::Host);
         let mut fresh = Self::new(profile);
         fresh.protocol = self.protocol;
-        fresh.pending_frame.1 = self.pending_frame.1;
+        fresh.view.pending_frame.1 = self.view.pending_frame.1;
         fresh.reported_timer = self.reported_timer;
         fresh.document = self.document;
         fresh.settle_generation = self.settle_generation.wrapping_add(1);
@@ -1410,7 +1422,7 @@ impl CanvasEngine {
 
     #[must_use]
     pub fn pane_id(&self) -> PaneId {
-        self.pending_frame.1.pane
+        self.view.pane_id()
     }
     pub fn frame_protocol_counters(&self) -> FrameProtocolCounters {
         self.protocol
@@ -2161,7 +2173,7 @@ impl CanvasEngine {
             self.text_surface = None;
         }
         self.frame_rev = self.frame_rev.wrapping_add(1);
-        self.pending_frame.0 = None;
+        self.view.pending_frame.0 = None;
         self.last_frame_rev = None;
         self.recycle_input_plan();
         if self
