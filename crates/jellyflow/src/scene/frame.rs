@@ -790,6 +790,10 @@ impl CanvasView {
             routed_edges: edge_plan.resting_edges.len() + edge_plan.elevated_edges.len(),
             lod: layout.lod,
         };
+        self.publish_previews(
+            &live,
+            profile.frame_budget.max_dirty_routes_per_frame.is_some(),
+        );
         out.hit_plan.build(
             &mut live,
             options,
@@ -845,13 +849,12 @@ impl CanvasView {
         occluders: &std::sync::Arc<[ViewRect]>,
         hit: &mut HitPlan,
         scratch: &mut InputGeometryScratch,
-        passive: bool,
     ) {
         let viewport_size = options.viewport_size;
         let viewport_rect = viewport_rect(viewport_size);
-        if passive && profile.frame_budget.max_dirty_routes_per_frame.is_some() {
+        if profile.frame_budget.max_dirty_routes_per_frame.is_some() {
             // Reserve the entire dirty-route allowance for the two formal frame phases.
-            // Passive probes use the same straight previews as a budget-exhausted frame.
+            // All probes use the same straight previews as a budget-exhausted frame.
             scratch.budget.remaining = Some(0);
             (scratch.visible, scratch.extra, scratch.live) = self.scene_edges_reusing(
                 source,
@@ -901,6 +904,10 @@ impl CanvasView {
             hit.geometry = Default::default();
         }
         hit.occluders.clone_from(occluders);
+        self.publish_previews(
+            &scratch.live,
+            profile.frame_budget.max_dirty_routes_per_frame.is_some(),
+        );
         hit.build(
             &mut scratch.live,
             options,

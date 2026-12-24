@@ -434,6 +434,9 @@ pub struct CanvasView {
     fan_out: routes::FanOut,
     lineage: Option<selection::LineageCursor>,
     nodes: FxHashMap<NodeId, InternalNode>,
+    coordinate_lock_rev: u64,
+    fold_compaction: BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
+    compacted_positions: FxHashMap<NodeId, CanvasPoint>,
     resting_roots: FxHashMap<NodeId, BTreeMap<NodeId, CanvasPoint>>,
     pub(crate) has_valid_custom_drop_regions: bool,
     pub(crate) custom_drop_regions: Vec<crate::CustomDropRegion>,
@@ -441,7 +444,7 @@ pub struct CanvasView {
     internal_drop_enabled: bool,
     manual_container_rect_overrides: FxHashMap<NodeId, CanvasRect>,
     container_rect_overrides: FxHashMap<NodeId, CanvasRect>,
-    projected_scopes: BTreeMap<NodeId, overrides::ProjectedScope>,
+    projected_scopes: overrides::ProjectedScopes,
     // Only the active policy participates in the reverse resting index.
     inactive_layouts: BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
     view_layout_overrides: BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
@@ -501,6 +504,12 @@ pub struct CanvasView {
     live_scratch: crate::spatial::SharedScratch<LiveGeometryScratch>,
     pub(crate) drop_probe: crate::spatial::SharedScratch<crate::interaction::DropProbeScratch>,
     node_query: crate::spatial::SharedQuery<NodeId>,
+    hull_query: crate::spatial::SharedQuery<NodeId>,
+    sync_nodes: FxHashSet<NodeId>,
+    sync_edges: FxHashSet<EdgeId>,
+    sync_moved: FxHashSet<NodeId>,
+    preview_geometry: std::sync::Arc<LiveGeometry>,
+    preview_revision: u64,
     edge_query: crate::spatial::SharedQuery<EdgeId>,
     port_query: crate::spatial::SharedQuery<PortId>,
     emphasis_cache: selection::EmphasisCache,
@@ -530,6 +539,9 @@ impl CanvasView {
             fan_out: Default::default(),
             lineage: None,
             nodes: FxHashMap::default(),
+            coordinate_lock_rev: Default::default(),
+            fold_compaction: Default::default(),
+            compacted_positions: Default::default(),
             resting_roots: FxHashMap::default(),
             has_valid_custom_drop_regions: false,
             custom_drop_regions: Vec::new(),
@@ -537,7 +549,7 @@ impl CanvasView {
             internal_drop_enabled: crate::DropPolicy::default().allows_internal_drop(),
             manual_container_rect_overrides: Default::default(),
             container_rect_overrides: Default::default(),
-            projected_scopes: BTreeMap::new(),
+            projected_scopes: Default::default(),
             inactive_layouts: BTreeMap::new(),
             view_layout_overrides: BTreeMap::new(),
             drag_preview_overrides: FxHashMap::default(),
@@ -596,6 +608,12 @@ impl CanvasView {
             live_scratch: Default::default(),
             drop_probe: Default::default(),
             node_query: Default::default(),
+            hull_query: Default::default(),
+            sync_nodes: Default::default(),
+            sync_edges: Default::default(),
+            sync_moved: Default::default(),
+            preview_geometry: Default::default(),
+            preview_revision: 0,
             edge_query: Default::default(),
             port_query: Default::default(),
             emphasis_cache: Default::default(),
@@ -745,6 +763,9 @@ impl CanvasView {
             std::mem::take(&mut previous.manual_container_rect_overrides);
         self.container_rect_overrides = std::mem::take(&mut previous.container_rect_overrides);
         self.projected_scopes = std::mem::take(&mut previous.projected_scopes);
+        self.coordinate_lock_rev = std::mem::take(&mut previous.coordinate_lock_rev);
+        self.fold_compaction = std::mem::take(&mut previous.fold_compaction);
+        self.compacted_positions = std::mem::take(&mut previous.compacted_positions);
         self.resting_roots = std::mem::take(&mut previous.resting_roots);
         self.hulls = std::mem::take(&mut previous.hulls);
         self.node_lod_overrides = std::mem::take(&mut previous.node_lod_overrides);
@@ -777,6 +798,148 @@ impl CanvasView {
             LayoutCoordinatePolicy::ProjectedView => true,
             LayoutCoordinatePolicy::ProjectedNodesOnly => self.is_node_projected(id),
         }
+    }
+
+    /// Publish only deferred shafts. Exact stationary paths already live in the spatial index.
+    pub(crate) fn publish_previews(&mut self, live: &LiveGeometry, budgeted: bool) {
+        let ready = &live.edges.ready;
+        let previews = &self.preview_geometry.edges.ready;
+        if !budgeted && previews.is_empty() {
+            return;
+        }
+        let current = || {
+            ready
+                .iter()
+                .filter(|(id, _)| budgeted && self.is_edge_dirty(**id))
+        };
+        if current().count() == previews.len()
+            && current().all(|(id, r)| previews.get(id) == Some(r))
+        {
+            return;
+        }
+        let hulls = self.frame_hulls(&Default::default());
+        let mut geometry = std::mem::take(&mut self.preview_geometry);
+        std::sync::Arc::make_mut(&mut geometry).hulls = hulls;
+        let paths = &mut std::sync::Arc::make_mut(&mut geometry).edges.ready;
+        paths.retain(|id, _| budgeted && self.is_edge_dirty(*id) && ready.contains_key(id));
+        for (&id, route) in ready {
+            if budgeted && self.is_edge_dirty(id) && paths.get(&id) != Some(route) {
+                paths.insert(id, route.clone());
+            }
+        }
+        self.preview_geometry = geometry;
+        self.preview_revision = self.preview_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn preview_snapshot(&self) -> (u64, &std::sync::Arc<LiveGeometry>) {
+        (self.preview_revision, &self.preview_geometry)
+    }
+
+    /// Revision of host projection membership and coordinate policy.
+    #[must_use]
+    pub const fn coordinate_lock_rev(&self) -> u64 {
+        self.coordinate_lock_rev
+            .saturating_add(self.projected_scopes.revision)
+    }
+
+    /// Canonical measurements on axes whose constraints are still valid.
+    #[must_use]
+    pub fn canonical_axis_measured_size(&self, node: NodeId) -> Option<(Option<f32>, Option<f32>)> {
+        let n = self.nodes.get(&node)?;
+        let size = n.canonical_size?;
+        Some((
+            n.measured_axes[0].then_some(size.width),
+            n.measured_axes[1].then_some(size.height),
+        ))
+    }
+
+    /// First prohibited persisted coordinate write, including implicit collapsed members.
+    #[must_use]
+    pub fn first_locked_coordinate_write<S: crate::GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        changes: &[crate::GraphChange],
+    ) -> Option<NodeId> {
+        if !self.is_projected_view() {
+            return None;
+        }
+        for change in changes {
+            match change {
+                crate::GraphChange::MoveNodes(moves) => {
+                    for &(id, _) in moves {
+                        if self.locks_node_coordinates(id) {
+                            return Some(id);
+                        }
+                        if self.is_container_collapsed(id)
+                            && let Some(member) = self
+                                .container_descendants(id)
+                                .into_iter()
+                                .find(|&id| self.locks_node_coordinates(id))
+                        {
+                            return Some(member);
+                        }
+                    }
+                }
+                crate::GraphChange::ResizeNode { node, .. }
+                    if self.locks_node_coordinates(*node)
+                        && source.node(*node).is_some_and(|n| n.is_container) =>
+                {
+                    return Some(*node);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub(crate) fn effective_folds(&self) -> Vec<(NodeId, bool, bool)> {
+        self.draw_order()
+            .iter()
+            .map(|&id| (id, self.is_collapsed(id), self.is_container_collapsed(id)))
+            .collect()
+    }
+
+    pub(crate) fn report_fold_changes(
+        &self,
+        before: Vec<(NodeId, bool, bool)>,
+        view_local: bool,
+        events: &mut Vec<crate::CanvasEvent>,
+    ) {
+        for (node, branch, container) in before {
+            if !self.nodes.contains_key(&node) {
+                continue;
+            }
+            let collapsed = self.is_collapsed(node);
+            if branch != collapsed {
+                events.push(crate::CanvasEvent::NodeFoldToggled {
+                    node,
+                    collapsed,
+                    view_local,
+                });
+            }
+            let collapsed = self.is_container_collapsed(node);
+            if container != collapsed {
+                events.push(crate::CanvasEvent::ContainerFoldChanged { node, collapsed });
+            }
+        }
+    }
+
+    pub(crate) fn has_ancestor(&self, mut node: NodeId, ancestor: NodeId) -> bool {
+        // Bound malformed cycles without allocating a visited set.
+        for _ in 0..self.nodes.len() {
+            let Some(parent) = self
+                .nodes
+                .get(&node)
+                .and_then(InternalNode::hierarchy_parent)
+            else {
+                return false;
+            };
+            if parent == ancestor {
+                return true;
+            }
+            node = parent;
+        }
+        false
     }
 
     pub(crate) fn selection_has_locked_coordinates(&self) -> bool {
@@ -872,11 +1035,15 @@ impl CanvasView {
             .filter(|id| self.nodes.contains_key(id))
             .collect();
         let focus = state.focus_root.filter(|id| self.nodes.contains_key(id));
-        if (self.focus_root != focus && !self.is_projected_view())
-            || self.fold_overrides != folds
-            || self.container_fold_overrides != containers
-        {
+        if self.focus_root != focus && !self.is_projected_view() {
             self.replace_resting(None, FxHashMap::default());
+        }
+        if self.fold_overrides != folds || self.container_fold_overrides != containers {
+            // Legacy resting layouts in document mode predate the explicit compaction layer.
+            if !self.is_projected_view() {
+                self.replace_all_resting(Default::default());
+            }
+            self.replace_fold_compaction(Default::default());
         }
         self.focus_root = focus;
         self.fold_overrides = folds;
@@ -1482,6 +1649,8 @@ struct LiveGeometryScratch {
     wings: Vec<NodeId>,
     visited: rustc_hash::FxHashSet<NodeId>,
     hull_rects: Vec<CanvasRect>,
+    hull_segments: Vec<crate::EdgePathSegment>,
+    port_owners: FxHashSet<NodeId>,
     hull: crate::HullScratch,
     recycled_hulls: Vec<crate::RoundedHull>,
 }

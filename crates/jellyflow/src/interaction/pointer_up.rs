@@ -13,8 +13,7 @@ use super::container_fit::expanded_container_changes;
 use super::drag::{branch_drop_changes, shifted_bent_edge_changes};
 use super::pointer_move::selection_changed;
 use super::{
-    CanvasController, CanvasEvent, ConnectPhase, DropIntent, GestureHits, InteractionMode,
-    NodeDrag, edge_effectively_visible,
+    CanvasController, CanvasEvent, ConnectPhase, DropIntent, GestureHits, InteractionMode, NodeDrag,
 };
 
 impl CanvasController {
@@ -56,7 +55,11 @@ impl CanvasController {
         if policy.is_read_only() && self.mode.mutates_document() {
             return (self.reject_read_only(), false);
         }
-        if hits.pointer_occluded && self.is_connecting() {
+        if self.primary_hidden(view)
+            || (hits.pointer_occluded
+                && (self.is_connecting()
+                    || matches!(self.mode, InteractionMode::PendingClick { .. })))
+        {
             return (self.cancel(), false);
         }
         let pos = sample.view_pos;
@@ -198,9 +201,7 @@ impl CanvasController {
             InteractionMode::BendingEdge(state) => {
                 if state.current_route != state.initial_route
                     && state.current_route.is_valid()
-                    && source.edge(state.edge).is_some_and(|edge| {
-                        policy.edge_bendable(&edge) && edge_effectively_visible(view, &edge)
-                    })
+                    && state.valid(source, view, policy)
                 {
                     self.output.batch = ChangeBatch::new(vec![GraphChange::SetEdgeRoute {
                         edge: state.edge,
@@ -456,6 +457,13 @@ fn finish_drag<S: GraphSource + ?Sized>(
             .map(|(&node, &container)| GraphChange::SetContainer { node, container }),
     );
     changes.extend(expanded_container_changes(source, view, &fitted_containers));
+    if view
+        .first_locked_coordinate_write(source, &changes)
+        .is_some()
+    {
+        effects.redraw = true;
+        return;
+    }
     if let Some(preview) = drop_preview {
         let requested = match preview.intent {
             DropIntent::AsChild { parent, side } => {

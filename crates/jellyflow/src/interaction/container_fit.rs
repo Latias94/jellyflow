@@ -38,6 +38,16 @@ pub fn fit_container_rect(
     current.map_or(Some(padded), |rect| rect.union(padded))
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct FitScratch {
+    pub proposed: crate::FxHashMap<NodeId, CanvasRect>,
+    parents: crate::FxHashMap<NodeId, NodeId>,
+    expanding: FxHashSet<NodeId>,
+    pending: crate::FxHashMap<NodeId, usize>,
+    ready: Vec<NodeId>,
+    fitted: crate::FxHashMap<NodeId, CanvasRect>,
+}
+
 pub(super) fn expanded_containers<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
@@ -45,6 +55,34 @@ pub(super) fn expanded_containers<S: GraphSource + ?Sized>(
     containers: &crate::FxHashMap<NodeId, Option<NodeId>>,
     header: Option<f32>,
 ) -> BTreeMap<NodeId, CanvasRect> {
+    let mut scratch = FitScratch::default();
+    scratch.proposed.extend(proposed);
+    let mut result = BTreeMap::new();
+    fit_into(source, view, containers, header, &mut scratch, &mut result);
+    result
+}
+
+pub(super) fn fit_into<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    containers: &crate::FxHashMap<NodeId, Option<NodeId>>,
+    header: Option<f32>,
+    scratch: &mut FitScratch,
+    result: &mut BTreeMap<NodeId, CanvasRect>,
+) {
+    let FitScratch {
+        proposed,
+        parents,
+        expanding,
+        pending,
+        ready,
+        fitted,
+    } = scratch;
+    parents.clear();
+    expanding.clear();
+    pending.clear();
+    ready.clear();
+    fitted.clear();
     let policy = source.policy();
     let top = header
         .filter(|h| h.is_finite())
@@ -52,10 +90,7 @@ pub(super) fn expanded_containers<S: GraphSource + ?Sized>(
         .max(16.);
     let rest_rect = |id| view.node_rect(source, id);
     let base_rect = |id| proposed.get(&id).copied().or_else(|| rest_rect(id));
-    let mut parents = BTreeMap::new();
-    let mut expanding = FxHashSet::default();
-
-    for (&id, &rect) in &proposed {
+    for (&id, &rect) in proposed.iter() {
         let Some(node) = source.node(id).filter(|n| n.expand_container) else {
             continue;
         };
@@ -70,6 +105,11 @@ pub(super) fn expanded_containers<S: GraphSource + ?Sized>(
             && parent_rest.size == parent_live.size
             && rect.origin - rest.origin == parent_live.origin - parent_rest.origin
         {
+            continue;
+        }
+        if base_rect(parent).is_some_and(|frame| {
+            fit_container_rect(Some(frame), rect, [16., top, 16., 16.]) == Some(frame)
+        }) {
             continue;
         }
         expanding.insert(id);
@@ -90,16 +130,20 @@ pub(super) fn expanded_containers<S: GraphSource + ?Sized>(
 
     // An expanded child frame contributes its final rectangle to its parent exactly once.
     // Edges of cyclic owner chains never reach the work queue.
-    let mut pending = BTreeMap::new();
-    for (&child, &parent) in &parents {
+    if parents.is_empty() {
+        result.clear();
+        return;
+    }
+    for (&child, &parent) in parents.iter() {
         pending.entry(child).or_insert(0_usize);
         *pending.entry(parent).or_insert(0) += 1;
     }
-    let mut ready: Vec<_> = pending
-        .iter()
-        .filter_map(|(&id, &count)| (count == 0).then_some(id))
-        .collect();
-    let mut fitted = BTreeMap::new();
+    ready.extend(
+        pending
+            .iter()
+            .filter_map(|(&id, &count)| (count == 0).then_some(id)),
+    );
+    ready.sort_unstable();
     let mut cursor = 0;
     while let Some(&id) = ready.get(cursor) {
         cursor += 1;
@@ -121,7 +165,10 @@ pub(super) fn expanded_containers<S: GraphSource + ?Sized>(
             }
         }
     }
-    fitted
+    result.retain(|id, _| fitted.contains_key(id));
+    for (&id, &rect) in fitted.iter() {
+        result.insert(id, rect);
+    }
 }
 
 pub(super) fn expanded_container_changes<S: GraphSource + ?Sized>(
@@ -181,4 +228,38 @@ pub(super) fn translated_rects<S: GraphSource + ?Sized>(
             Some((id, view.node_rect(source, id)?.translated(delta)?))
         })
         .collect()
+}
+
+#[test]
+fn fit_reuses_parent_storage_and_skips_interior_motion() {
+    let mut g: crate::Graph = crate::Graph::new();
+    let frame = g.add_node(crate::Node::container_frame(
+        "frame",
+        CanvasRect::new(CanvasPoint::default(), CanvasSize::new(600., 400.)),
+        (),
+    ));
+    let child = g.add_node(
+        crate::Node::new("card", CanvasPoint::new(50., 50.), ())
+            .with_container(frame)
+            .with_expand_container(true),
+    );
+    let mut view = CanvasView::new();
+    view.sync_graph(&g);
+    let mut scratch = FitScratch::default();
+    let mut out = BTreeMap::new();
+    let mut capacity = 0;
+    for x in [550., 560., 100.] {
+        scratch.proposed.insert(
+            child,
+            CanvasRect::new(CanvasPoint::new(x, 100.), CanvasSize::new(100., 60.)),
+        );
+        fit_into(&g, &view, &Default::default(), None, &mut scratch, &mut out);
+        if x == 550. {
+            capacity = scratch.parents.capacity();
+            assert!(capacity > 0);
+        }
+        assert_eq!(capacity, scratch.parents.capacity());
+        assert_eq!(out.is_empty(), x == 100.);
+        assert_eq!(scratch.ready.is_empty(), x == 100.);
+    }
 }

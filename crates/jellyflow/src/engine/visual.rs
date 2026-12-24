@@ -363,15 +363,10 @@ impl CanvasEngine {
             self.keyboard_reveal = None;
             effects = self.update_viewport(target, self.motion_origin);
         }
-        if moving || self.pending_viewport_settle_wake().is_some() {
-            self.bump_settle_generation();
-            self.pending_settled = None;
-            self.viewport_settle
-                .reset(self.viewport(), self.viewport_size);
-            effects.events.push(crate::CanvasEvent::ViewportSettled(
-                crate::ViewportSettled::new(self.viewport(), self.viewport_size, self.lod()),
-            ));
-            effects.redraw = true;
+        // Reconcile held gestures on release. A previously queued setter event or
+        // debounce can be delivered immediately through the normal timer path.
+        if self.pending_viewport_settle_wake().is_some() {
+            self.flush_settle(&mut effects);
         }
 
         let layout = self.is_layout_animating();

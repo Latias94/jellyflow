@@ -4,7 +4,7 @@ use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewPoint};
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::input::PointerSample;
 use crate::model::{EdgeEndpoint, EdgeKind, EdgeRoute, NodeSizing, PortDirection};
-use crate::policy::{ConnectionDecision, ConnectionEndpoint, GraphPolicy};
+use crate::policy::{ConnectionDecision, ConnectionEndpoint};
 use crate::routing::EdgePath;
 use crate::store::{CommitError, GraphSource};
 use crate::view::{CanvasView, Selection};
@@ -283,10 +283,7 @@ impl CanvasController {
                     .is_some()
             }
             InteractionMode::PendingBend { state, .. } | InteractionMode::BendingEdge(state) => {
-                edge_visible(state.edge)
-                    && source
-                        .edge(state.edge)
-                        .is_some_and(|edge| policy.edge_bendable(&edge))
+                state.valid(source, view, &policy)
             }
             InteractionMode::PendingLabelDrag { state, .. }
             | InteractionMode::DraggingEdgeLabel(state) => {
@@ -365,35 +362,24 @@ impl CanvasController {
                         }
                     };
                 }
-                if !endpoint_live(*from)
-                    || source
-                        .node(from.node)
-                        .is_some_and(|n| remote_node_locked(&policy, &n))
-                {
+                if !endpoint_live(*from) || source.node(from.node).is_some_and(|n| n.locked) {
                     return false;
                 }
-                *from_direction = from
+                let direction = from
                     .anchor
                     .port_id()
                     .and_then(|id| source.port(id))
                     .map(|port| port.direction);
-                *cycle_cache = None;
-                if snapped_target
-                    .as_ref()
-                    .is_some_and(|(endpoint, _)| !endpoint_live(*endpoint))
-                {
-                    *snapped_target = None;
+                if *from_direction != direction {
+                    return false;
                 }
+                *cycle_cache = None;
+                *snapped_target = None;
                 true
             }
             _ => true,
         }
     }
-}
-
-fn remote_node_locked(policy: &GraphPolicy, facts: &crate::NodeFacts<'_>) -> bool {
-    // Revalidate a connection against the remote document lock, independent of local drop surfaces.
-    !policy.node_draggable(facts) && !policy.node_resizable(facts)
 }
 
 /// A spatial drop validated against the document on which the gesture began.

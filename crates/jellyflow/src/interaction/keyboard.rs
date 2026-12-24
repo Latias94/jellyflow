@@ -245,6 +245,12 @@ impl CanvasController {
                     changes.extend(shifted_bent_edge_changes(source, &translated, delta));
                 }
                 changes.extend(expanded_container_changes(source, view, &fitted));
+                if view
+                    .first_locked_coordinate_write(source, &changes)
+                    .is_some()
+                {
+                    return self.idle_output();
+                }
                 self.output.batch = ChangeBatch::new(changes);
                 CanvasEffects {
                     cursor: Some(self.cursor_hint()),

@@ -594,13 +594,17 @@ pub(super) fn shifted_bent_edge_changes<S: GraphSource + ?Sized>(
             } else {
                 edge.route
             };
-            let next_waypoints = has_waypoints.then(|| {
+            let next_waypoints = if has_waypoints {
                 edge.waypoints
                     .iter()
-                    .map(|p| p.offset(delta))
-                    .filter(|p| p.is_finite())
-                    .collect()
-            });
+                    .map(|p| {
+                        let shifted = p.offset(delta);
+                        shifted.is_finite().then_some(shifted)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            } else {
+                None
+            };
             changes.push(GraphChange::SetEdgeRoute {
                 edge: eid,
                 route: next_route,

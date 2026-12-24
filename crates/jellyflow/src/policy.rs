@@ -500,26 +500,22 @@ pub(crate) fn evaluate_connection_with_cycle_check<S: GraphSource + ?Sized>(
     let mut replaced_edges = FxHashSet::default();
     for port in [from_port, to_port].into_iter().flatten() {
         if port.capacity == PortCapacity::Single {
-            let mut existing = Vec::new();
-            source.for_each_port_edge(port.id, &mut |edge_id| {
-                if Some(edge_id) != ignoring_edge {
-                    existing.push(edge_id);
+            let mut blocked = false;
+            source.for_each_port_edge(port.id, &mut |id| {
+                if !blocked && Some(id) != ignoring_edge {
+                    if policy.replace_on_single_capacity
+                        && source.edge(id).is_some_and(|e| policy.edge_deletable(&e))
+                    {
+                        replaced_edges.insert(id);
+                    } else {
+                        blocked = true;
+                    }
                 }
             });
-            if !existing.is_empty() {
-                if policy.replace_on_single_capacity
-                    && existing.iter().all(|&id| {
-                        source
-                            .edge(id)
-                            .is_some_and(|edge| policy.edge_deletable(&edge))
-                    })
-                {
-                    replaced_edges.extend(existing);
-                } else {
-                    return ConnectionDecision::Rejected(ConnectionRejection::CapacityExceeded(
-                        port.id,
-                    ));
-                }
+            if blocked {
+                return ConnectionDecision::Rejected(ConnectionRejection::CapacityExceeded(
+                    port.id,
+                ));
             }
         }
     }

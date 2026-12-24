@@ -507,12 +507,19 @@ fn probe_relation<S: GraphSource + ?Sized>(
         return None;
     }
     let can_attach = !external || policy.external_allow_edge_attach;
+    // Engine drags already exclude every primary. Public callers may supply partial sets.
+    let extra: FxHashSet<_> = subject
+        .nodes()
+        .iter()
+        .copied()
+        .filter(|id| !excluded.contains(id))
+        .collect();
     let eligible = |id| {
         source.edge(id).is_some_and(|edge| {
             super::edge_effectively_visible(view, &edge)
                 && [edge.source, edge.target]
                     .into_iter()
-                    .all(|node| !excluded.contains(&node) && !subject.nodes().contains(&node))
+                    .all(|node| !excluded.contains(&node) && !extra.contains(&node))
         })
     };
     let progress = |edge| {
@@ -1604,4 +1611,38 @@ mod tests {
         remove_occluded_gaps(&mut gaps, &nearby, 77., &mut Default::default());
         assert_eq!(gaps.iter().map(|g| g.above).collect::<Vec<_>>(), expected);
     }
+}
+
+#[test]
+fn relation_probe_excludes_all_subjects_with_partial_exclusion_sets() {
+    let mut g: crate::Graph = crate::Graph::new();
+    let mut node = |x| {
+        g.add_node(
+            crate::Node::new("card", CanvasPoint::new(x, 100.), ())
+                .with_fixed_size(crate::CanvasSize::new(100., 60.)),
+        )
+    };
+    let a = node(100.);
+    let b = node(500.);
+    let mut ids: Vec<_> = (0..256).map(|_| node(800.)).collect();
+    g.add_edge(crate::Edge::between_nodes(a, b));
+    let mut view = CanvasView::new();
+    view.sync_graph(&g);
+    view.refresh_routes(&g);
+    let mut policy = DropPolicy::default();
+    policy.set_edge_drop_mode(EdgeDropMode::Attach);
+    let probe = |ids: &[NodeId]| {
+        probe_relation(
+            &g,
+            &view,
+            CanvasPoint::new(350., 130.),
+            DragSubject::Nodes(ids),
+            &Default::default(),
+            policy,
+            None,
+        )
+    };
+    assert!(probe(&ids).is_some());
+    ids.push(b);
+    assert!(probe(&ids).is_none());
 }

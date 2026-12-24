@@ -47,11 +47,45 @@ impl CanvasView {
                     && self.nodes.get(&id).is_some_and(|node| {
                         node.effectively_visible && has_positive_intersection(node.rect, bounds)
                     })
+            }) || self.hulls.index.any_in_rect(bounds, |id| {
+                include(id)
+                    && self
+                        .container_hull(id)
+                        .is_some_and(|h| has_positive_intersection(h.bounds(), bounds))
             })
         })
     }
 
-    /// Tests viewport coverage with live drag, resize, and animation geometry, without allocating.
+    pub(crate) fn live_rects_visible(
+        &self,
+        viewport: ViewRect,
+        transform: ViewportTransform,
+        nodes: &LiveNodeRects,
+    ) -> bool {
+        let hulls = self.frame_hulls(nodes);
+        let Some(bounds) = viewport.to_canvas_rect(transform) else {
+            return false;
+        };
+        let mut visible = false;
+        self.visit_hull_candidates(bounds, Some(&hulls), |id| {
+            visible |= hulls
+                .get(id)
+                .is_some_and(|h| has_positive_intersection(h.bounds(), bounds));
+        });
+        visible
+            || nodes
+                .values()
+                .flatten()
+                .any(|r| has_positive_intersection(*r, bounds))
+            || self.node_index.any_in_rect(bounds, |id| {
+                !nodes.contains_key(&id)
+                    && self.nodes.get(&id).is_some_and(|n| {
+                        n.effectively_visible && has_positive_intersection(n.rect, bounds)
+                    })
+            })
+    }
+
+    /// Tests viewport coverage with live drag, resize, and animation geometry.
     #[must_use]
     pub fn has_live_visible_nodes(
         &self,
@@ -59,6 +93,10 @@ impl CanvasView {
         transform: ViewportTransform,
         presentation: &InteractionPresentation,
     ) -> bool {
+        if self.has_container_hulls() && visual_node_ids(presentation).next().is_some() {
+            let nodes = self.live_node_overrides(presentation);
+            return self.live_rects_visible(viewport, transform, &nodes);
+        }
         self.has_visible_nodes_where(viewport, transform, |id| {
             !has_visual_override(presentation, id)
         }) || viewport.to_canvas_rect(transform).is_some_and(|bounds| {
@@ -354,11 +392,18 @@ impl CanvasView {
             CanvasSize::new(pad * 2.0, pad * 2.0),
         );
         self.node_query.with(|scratch| {
-            self.node_index
-                .query_rect_into_with_scratch(query, scratch)
+            self.node_index.query_rect_into_with_scratch(query, scratch);
+            if self.has_container_hulls() {
+                self.hull_query.with(|hulls| {
+                    for &id in self.hulls.index.query_rect_into_with_scratch(query, hulls) {
+                        scratch.push_unique(id);
+                    }
+                });
+            }
+            scratch
+                .keys
                 .iter()
                 .copied()
-                .chain(self.hull_candidates(query, None))
                 .filter(|&node_id| {
                     self.nodes.get(&node_id).is_some_and(|n| {
                         n.effectively_visible
@@ -551,6 +596,41 @@ impl CanvasView {
         else {
             return;
         };
+        if !source.index_capabilities().node_ports {
+            self.live_scratch.with(|scratch| {
+                let owners = &mut scratch.port_owners;
+                owners.clear();
+                self.node_query.with(|nodes| {
+                    owners.extend(
+                        self.node_index
+                            .query_rect_into_with_scratch(query, nodes)
+                            .iter()
+                            .copied(),
+                    );
+                });
+                self.port_query.with(|ports| {
+                    owners.extend(
+                        self.port_index
+                            .query_rect_into_with_scratch(query, ports)
+                            .iter()
+                            .filter_map(|&id| self.port_geometry(id).map(|g| g.node)),
+                    );
+                });
+                if let Some(live) = overrides {
+                    owners.extend(live.keys().copied());
+                }
+                source.for_each_port(&mut |port| {
+                    if owners.contains(&port.node)
+                        && self.is_node_effectively_visible(port.node)
+                        && let Some(dist) =
+                            self.port_hit_distance(&port, canvas_point, point, radius_px, overrides)
+                    {
+                        visit(port, dist);
+                    }
+                });
+            });
+            return;
+        }
         let mut visit_node = |id| {
             source.visit_node_ports(id, &mut |port| {
                 if let Some(dist) =
@@ -844,7 +924,9 @@ impl CanvasView {
         let Some(query) = CanvasRect::from_points(a, b).and_then(|r| r.expand(2.)) else {
             return;
         };
-        self.resolve_dirty_edges_in_rect(source, query);
+        if overrides.is_none() {
+            self.resolve_dirty_edges_in_rect(source, query);
+        }
         self.visit_edge_routes(source, query, overrides, |edge, route| {
             if !route.proxied
                 && route.curves.intersects(&route.flattened, query, |s| {
@@ -947,15 +1029,17 @@ impl CanvasView {
         options.max_segments = options
             .max_segments
             .max(hull.vertices().len().saturating_mul(8));
-        crate::routing::flatten_commands(hull.path(), options).is_ok_and(|path| {
-            region
-                .iter()
-                .zip(region.iter().cycle().skip(1))
-                .any(|(&a, &b)| {
-                    path.segments
-                        .iter()
-                        .any(|s| segments_intersect(a, b, s.from, s.to))
-                })
+        self.live_scratch.with(|scratch| {
+            let segments = &mut scratch.hull_segments;
+            crate::routing::flatten_commands_into(hull.path(), options, segments).is_ok()
+                && region
+                    .iter()
+                    .zip(region.iter().cycle().skip(1))
+                    .any(|(&a, &b)| {
+                        segments
+                            .iter()
+                            .any(|s| segments_intersect(a, b, s.from, s.to))
+                    })
         })
     }
 
@@ -984,6 +1068,12 @@ impl CanvasView {
         _source: &S,
         rect: CanvasRect,
     ) -> Vec<NodeId> {
+        if self.has_container_hulls() && !self.node_index.any_in_rect(rect, |_| true) {
+            let mut ids = self.hull_candidates(rect, None);
+            ids.sort_unstable();
+            ids.dedup();
+            return ids;
+        }
         self.live_nodes_in_rect(rect, None, None)
     }
 
@@ -1071,7 +1161,9 @@ impl CanvasView {
         label_filter: Option<&dyn Fn(CanvasPoint) -> bool>,
         out: &mut Vec<EdgeId>,
     ) {
-        self.resolve_dirty_edges_in_rect(source, rect);
+        if overrides.is_none() {
+            self.resolve_dirty_edges_in_rect(source, rect);
+        }
         out.clear();
         self.visit_edge_routes(source, rect, overrides, |id, route| {
             if ((route.trunk_segment.is_none()

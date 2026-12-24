@@ -517,29 +517,35 @@ fn visit_world<S: GraphSource + ?Sized>(
         if remaining == 0 {
             return;
         }
-        source.for_each_edge(&mut |edge| {
+        use std::ops::ControlFlow;
+        let _ = source.try_for_each_edge(&mut |edge| {
             if view.suppresses(edge.kind)
                 || remaining == 0
                 || edge.hidden
                 || Some(edge.id) == hidden
             {
-                return;
+                return ControlFlow::Continue(());
             }
             let Some((eff_src, eff_dst)) = view.scene_endpoints(&edge) else {
-                return;
+                return ControlFlow::Continue(());
             };
             if eff_src == eff_dst && edge.source != edge.target {
-                return;
+                return ControlFlow::Continue(());
             }
             let (Some(src_rect), Some(dst_rect)) = (
                 view.effective_node_rect(eff_src, presentation),
                 view.effective_node_rect(eff_dst, presentation),
             ) else {
-                return;
+                return ControlFlow::Continue(());
             };
             if let (Some(start), Some(end)) = (src_rect.center(), dst_rect.center()) {
                 edge_line(start, end);
                 remaining -= 1;
+            }
+            if remaining == 0 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
             }
         });
     }

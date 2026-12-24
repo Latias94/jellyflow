@@ -42,7 +42,11 @@ impl CanvasController {
             return;
         };
         let Some(center) = visual_center.filter(|p| p.is_finite()).or_else(|| {
-            view.edge_route(edge)
+            view.preview_snapshot()
+                .1
+                .edges
+                .get(&edge)
+                .map_or_else(|| view.edge_route(edge), Option::as_ref)
                 .and_then(|r| r.label_anchors.iter().nth(label_index))
                 .map(|a| a.point)
         }) else {
@@ -94,10 +98,14 @@ impl LabelDragState {
         canvas_pos: CanvasPoint,
         alt: bool,
         policy: &GraphPolicy,
+        live: Option<&crate::view::LiveGeometry>,
     ) {
         let canvas_pos = canvas_pos + self.offset;
         self.preview = self.label_facts(source, view, policy).and_then(|_| {
-            let projection = view.project_point_on_edge(source, self.edge, canvas_pos)?;
+            let projection = live.and_then(|g| g.edges.get(&self.edge)).map_or_else(
+                || view.project_point_on_edge(source, self.edge, canvas_pos),
+                |route| route.as_ref()?.flattened.project_point(canvas_pos),
+            )?;
             let normal = CanvasPoint::new(-projection.tangent.y, projection.tangent.x);
             let delta = canvas_pos - projection.point;
             let offset = delta.x * normal.x + delta.y * normal.y;
