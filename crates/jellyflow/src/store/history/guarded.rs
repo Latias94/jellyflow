@@ -68,17 +68,20 @@ impl StagedPolicyGate {
             .as_ref()
             .map(|v| move |from, to, kind| v(graph, from, to, kind));
         for edge in self.edges.iter().filter_map(|id| graph.edges.get(id)) {
+            let from = ConnectionEndpoint::new(edge.source, edge.source_anchor);
+            let to = ConnectionEndpoint::new(edge.target, edge.target_anchor);
             let decision = evaluate_connection(
                 graph,
                 &store.policy,
-                ConnectionEndpoint::new(edge.source, edge.source_anchor),
-                ConnectionEndpoint::new(edge.target, edge.target_anchor),
+                from,
+                to,
                 edge.kind,
                 Some(edge.id),
                 custom.as_ref().map(|f| f as ConnectionValidator<'_>),
             );
-            // A replacement would evict a connection outside the history entry.
-            if !matches!(decision, ConnectionDecision::Allowed { replaced_edges, .. } if replaced_edges.is_empty())
+            // Replay must neither evict other connections nor reverse the stored direction.
+            if !matches!(decision, ConnectionDecision::Allowed { source, target, replaced_edges, .. }
+                if source == from && target == to && replaced_edges.is_empty())
             {
                 return None;
             }
@@ -480,16 +483,22 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
             UndoOp::TranslateEdgeExtraLabels { edge, points } => {
                 if let Some(record) = self.graph.edges.get_mut(edge) {
                     let mut changed = Vec::new();
-                    for (index, before, after) in points {
-                        let Some(label) = record.extra_labels.get_mut(*index) else {
-                            continue;
-                        };
+                    for (index, text, before, after) in points {
+                        let label = record.extra_labels.get_mut(*index)?;
                         let EdgeLabelPlacement::CanvasPoint(live) = &mut label.placement else {
-                            continue;
+                            return None;
                         };
+                        if label.text != *text || *live != *desired(undo, after, before) {
+                            return None;
+                        }
                         let target = *desired(undo, before, after);
                         if *live != target {
-                            changed.push((*index, std::mem::replace(live, target), target));
+                            changed.push((
+                                *index,
+                                text.clone(),
+                                std::mem::replace(live, target),
+                                target,
+                            ));
                         }
                     }
                     if !changed.is_empty() {
@@ -763,6 +772,9 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
     }
 
     fn remove(&mut self, nodes: &[Node<N>], ports: &[Port<P>], edges: &[Edge<E>]) -> Option<()> {
+        if (!nodes.is_empty() || !ports.is_empty()) && !self.removed_edges_unchanged(edges) {
+            return None;
+        }
         let nodes: BTreeSet<_> = nodes.iter().map(|n| n.id).collect();
         let ports: BTreeSet<_> = ports.iter().map(|p| p.id).collect();
         let edges: BTreeSet<_> = edges.iter().map(|e| e.id).collect();

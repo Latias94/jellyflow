@@ -178,6 +178,7 @@ pub fn compute_rounded_hull_with_scratch<'a>(
         polygon,
         hull,
     } = scratch;
+    let previous = hull.take();
     let options = HullOptions::new(padding, corner_radius).clamped()?;
     let pad = f64::from(padding);
     points.clear();
@@ -202,7 +203,7 @@ pub fn compute_rounded_hull_with_scratch<'a>(
     if n < 3 {
         return None;
     }
-    let hull = hull.get_or_insert_with(|| RoundedHull {
+    let mut result = previous.unwrap_or_else(|| RoundedHull {
         vertices: Vec::new(),
         path: Vec::new(),
         bounds: CanvasRect::default(),
@@ -213,7 +214,7 @@ pub fn compute_rounded_hull_with_scratch<'a>(
         path,
         corners,
         ..
-    } = hull;
+    } = &mut result;
     vertices.clear();
     for &point in polygon.iter() {
         vertices.push(point.canvas()?);
@@ -261,6 +262,26 @@ pub fn compute_rounded_hull_with_scratch<'a>(
     if let PathCommand::MoveTo(start) = path[0] {
         path.push(PathCommand::LineTo(start));
     }
-    hull.bounds = bounds;
-    Some(hull)
+    result.bounds = bounds;
+    Some(hull.insert(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CanvasSize;
+
+    #[test]
+    fn overflowing_bounds_never_publish_a_partial_hull() {
+        let mut scratch = HullScratch::default();
+        let rect =
+            |x, width| CanvasRect::new(CanvasPoint::new(x, 0.), CanvasSize::new(width, 100.));
+        let valid = [rect(0., 100.)];
+        let wide = [rect(-3e38, 1e38), rect(2e38, 1e38)];
+        assert!(wide.iter().all(|r| r.is_positive_finite()));
+        assert!(compute_rounded_hull_with_scratch(&valid, 0., 0., &mut scratch).is_some());
+        assert!(compute_rounded_hull_with_scratch(&wide, 0., 0., &mut scratch).is_none());
+        assert!(scratch.hull.is_none());
+        assert!(compute_rounded_hull_with_scratch(&valid, 0., 0., &mut scratch).is_some());
+    }
 }

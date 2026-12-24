@@ -204,7 +204,7 @@ pub(super) enum UndoOp<N, E, P> {
     },
     TranslateEdgeExtraLabels {
         edge: EdgeId,
-        points: Vec<(usize, CanvasPoint, CanvasPoint)>,
+        points: Vec<(usize, String, CanvasPoint, CanvasPoint)>,
     },
     SetEdgeLabelPlacement {
         edge: EdgeId,
@@ -808,7 +808,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             UndoOp::TranslateEdgeExtraLabels { edge, points } => {
                 self.translate_edge_extra_labels_raw(
                     edge,
-                    points.into_iter().map(|(i, _, p)| (i, p)),
+                    points.into_iter().map(|(i, _, _, p)| (i, p)),
                 );
             }
             UndoOp::SetEdgeLabelPlacement { edge, after, .. } => {
@@ -1051,7 +1051,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             UndoOp::TranslateEdgeExtraLabels { edge, points } => {
                 self.translate_edge_extra_labels_raw(
                     edge,
-                    points.into_iter().map(|(i, p, _)| (i, p)),
+                    points.into_iter().map(|(i, _, p, _)| (i, p)),
                 );
             }
             UndoOp::SetEdgeLabelPlacement { edge, before, .. } => {

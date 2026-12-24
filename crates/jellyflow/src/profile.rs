@@ -295,6 +295,8 @@ pub struct ConnectionPolicy {
     pub default_node_edge_kind: EdgeKind,
     /// Optional default route applied by [`crate::GraphStore::for_profile`] when connecting edges.
     pub default_edge_route: Option<crate::EdgeRoute>,
+    /// Optional source marker applied by [`crate::GraphStore::for_profile`] when connecting edges.
+    pub default_edge_source_marker: Option<crate::EdgeMarkerKind>,
     /// Optional default target marker applied by [`crate::GraphStore::for_profile`] when connecting edges.
     pub default_edge_target_marker: Option<crate::EdgeMarkerKind>,
     pub port_trigger: ConnectTriggerMode,
@@ -314,6 +316,12 @@ pub struct ConnectionPolicy {
 }
 
 impl ConnectionPolicy {
+    #[must_use]
+    pub const fn with_default_edge_source_marker(mut self, marker: crate::EdgeMarkerKind) -> Self {
+        self.default_edge_source_marker = Some(marker);
+        self
+    }
+
     #[must_use]
     pub const fn with_node_connect_anchor_mode(mut self, mode: NodeConnectAnchorMode) -> Self {
         self.node_connect_anchor_mode = mode;
@@ -415,6 +423,7 @@ impl Default for ConnectionPolicy {
             default_port_edge_kind: EdgeKind::Flow,
             default_node_edge_kind: EdgeKind::Reference,
             default_edge_route: None,
+            default_edge_source_marker: None,
             default_edge_target_marker: None,
             port_trigger: ConnectTriggerMode::ClickOrDrag,
             node_handle_trigger: ConnectTriggerMode::DragOnly,

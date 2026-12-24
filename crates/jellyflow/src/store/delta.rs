@@ -1,3 +1,5 @@
+mod history;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -281,7 +283,7 @@ impl<'a, N, E, P> BeforeChanges<'a, N, E, P> {
             UndoOp::TranslateEdgeExtraLabels { edge, points } => {
                 if let Some(facts) = self.edge(*edge) {
                     let labels = facts.extra_labels.to_mut();
-                    for &(index, point, _) in points {
+                    for &(index, _, point, _) in points {
                         if let Some(label) = labels.get_mut(index)
                             && matches!(label.placement, crate::EdgeLabelPlacement::CanvasPoint(_))
                         {
