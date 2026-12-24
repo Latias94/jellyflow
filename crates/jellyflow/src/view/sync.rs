@@ -60,9 +60,17 @@ impl CanvasView {
     /// into a freshly synced projection view without duplicating route caches.
     pub(crate) fn copy_projection_overrides<S: GraphSource + ?Sized>(
         &mut self,
-        _source: &S,
+        source: &S,
         previous: &Self,
     ) {
+        self.has_valid_custom_drop_regions = previous.has_valid_custom_drop_regions;
+        self.custom_drop_regions.extend(
+            previous
+                .custom_drop_regions
+                .iter()
+                .copied()
+                .filter(|r| r.rect.is_positive_finite()),
+        );
         self.replace_all_resting(previous.view_layout_overrides.clone());
         self.manual_container_rect_overrides = previous
             .manual_container_rect_overrides
@@ -88,7 +96,11 @@ impl CanvasView {
                     })
                     .map(|(&id, &rect)| (id, rect))
                     .collect();
-                (!container_rects.is_empty()).then_some((
+                let has_routes = scope
+                    .derived_routes
+                    .keys()
+                    .any(|&edge| source.edge(edge).is_some());
+                (!container_rects.is_empty() || has_routes).then_some((
                     root,
                     super::overrides::ProjectedScope {
                         container_rects,
@@ -304,6 +316,7 @@ impl CanvasView {
             }
         });
 
+        let previous_focus = self.focus_root;
         // Prune removed nodes.
         let dead_nodes: Vec<NodeId> = self
             .nodes
@@ -330,7 +343,11 @@ impl CanvasView {
                 self.node_index.remove(id);
                 self.invalidate_node_ports(id);
             }
-            self.forget_overrides(&dead_nodes, lost_focus, &mut moved_or_changed_nodes);
+            self.forget_overrides(
+                &dead_nodes,
+                lost_focus && !self.is_projected_view(),
+                &mut moved_or_changed_nodes,
+            );
         }
 
         // A cold profile reset can retain IDs without any cached node to remove.
@@ -339,6 +356,8 @@ impl CanvasView {
                 .view_layout_overrides
                 .keys()
                 .chain(self.resting_roots.keys())
+                .chain(self.inactive_layouts.keys())
+                .chain(self.inactive_layouts.values().flat_map(|map| map.keys()))
                 .chain(self.manual_container_rect_overrides.keys())
                 .chain(self.container_rect_overrides.keys())
                 .chain(self.projected_scopes.keys())
@@ -382,7 +401,7 @@ impl CanvasView {
         if hierarchy_dirty {
             self.rebuild_hierarchy_and_visibility(&mut moved_or_changed_nodes);
             bounds_dirty = true;
-            if cold && !self.projected_scopes.is_empty() {
+            if (cold || previous_focus != self.focus_root) && !self.projected_scopes.is_empty() {
                 self.recompute_projected_hulls_from_scopes();
             }
         }
@@ -1109,6 +1128,7 @@ impl CanvasView {
     fn reset_document_caches(&mut self) {
         self.nodes.clear();
         self.resting_roots.clear();
+        self.inactive_layouts.clear();
         self.view_layout_overrides.clear();
         self.manual_container_rect_overrides.clear();
         self.container_rect_overrides.clear();

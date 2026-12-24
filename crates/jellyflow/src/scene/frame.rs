@@ -643,11 +643,9 @@ impl CanvasView {
                 {
                     if let Some(node) = source.node(item.id) {
                         item.muted = node.muted;
-                        item.can_resize = policy.node_resizable(&node);
-                        item.can_drag = policy.node_draggable(&node);
-                        item.resizable = !item.container_collapsed
-                            && item.can_resize
-                            && !(item.is_container && self.is_projected_view());
+                        item.can_resize = self.can_resize_node(policy, &node);
+                        item.can_drag = self.can_drag_node(policy, &node);
+                        item.resizable = !item.container_collapsed && item.can_resize;
                         item.locked = node.locked;
                     }
                 }

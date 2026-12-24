@@ -312,7 +312,7 @@ impl CanvasView {
     }
 
     pub(crate) fn is_projected_only_hull(&self, id: NodeId) -> bool {
-        self.hulls.is_projected_only(id, self.projected_view_active)
+        self.hulls.is_projected_only(id, self.is_projected_view())
     }
 
     pub(crate) fn container_hit_contains(
@@ -324,7 +324,7 @@ impl CanvasView {
         min_size: f32,
     ) -> bool {
         match self.active_hull(id, hulls) {
-            Some(hull) if self.hulls.is_projected_only(id, self.projected_view_active) => {
+            Some(hull) if self.hulls.is_projected_only(id, self.is_projected_view()) => {
                 hull.contains_point(pt) || node_hit_contains(rect, pt, min_size)
             }
             Some(hull) => hull.contains_point(pt),
@@ -913,7 +913,7 @@ impl CanvasView {
     }
 
     pub(crate) fn has_container_hulls(&self) -> bool {
-        self.hulls.has_any(self.projected_view_active)
+        self.hulls.has_any(self.is_projected_view())
     }
 
     pub(crate) fn hull_crosses_region(
@@ -1008,7 +1008,7 @@ impl CanvasView {
         if self.has_container_hulls() {
             out.retain(|&id| {
                 self.active_hull(id, hulls).is_none()
-                    || self.hulls.is_projected_only(id, self.projected_view_active)
+                    || self.hulls.is_projected_only(id, self.is_projected_view())
             });
             self.visit_hull_candidates(rect, hulls, |id| {
                 if self

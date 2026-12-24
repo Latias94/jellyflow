@@ -508,17 +508,15 @@ fn simplified_cards_keep_their_minimum_size_and_clip_overflow() {
 fn formatter_receives_the_focused_title_and_a_visible_minimap_landmark() {
     struct Labels;
     impl CanvasA11yFormatter for Labels {
-        fn canvas_summary(&self, _: jellyflow::CanvasA11ySummary) -> String {
-            "Board".into()
-        }
-        fn selection_announcement(&self, context: jellyflow::SelectionA11yContext<'_>) -> String {
-            format!("Focus {}", context.focused_title.unwrap())
-        }
-        fn node_label(&self, context: jellyflow::NodeA11yContext<'_>) -> String {
-            format!("Card {}", context.title.unwrap())
-        }
-        fn minimap_label(&self, summary: jellyflow::MiniMapA11ySummary) -> String {
-            format!("Map {}", summary.total_nodes)
+        fn format(&self, element: jellyflow::CanvasA11yElement<'_>) -> String {
+            use jellyflow::CanvasA11yElement::*;
+            match element {
+                Canvas { .. } => "Board".into(),
+                Node { title, .. } => format!("Card {}", title.unwrap()),
+                Selection { focused_title, .. } => format!("Focus {}", focused_title.unwrap()),
+                MiniMap { total_nodes, .. } => format!("Map {total_nodes}"),
+                _ => jellyflow::default_a11y_label(element),
+            }
         }
     }
     let ctx = egui::Context::default();
@@ -633,4 +631,109 @@ fn indicator_hit_follows_scaled_paint_and_blocks_the_card_underneath() {
             .distance(pos2(320., 240.))
             < 1.
     );
+}
+
+#[test]
+fn unnamed_cards_and_wire_endpoints_reach_localization_without_english_titles() {
+    use jellyflow_egui::CanvasA11yElement as E;
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut rows: Graph = Graph::new();
+    let a = rows.add_node(
+        Node::new("topic", CanvasPoint::new(100., 100.), ())
+            .with_fixed_size(CanvasSize::new(120., 80.)),
+    );
+    let b = rows.add_node(
+        Node::new("topic", CanvasPoint::new(400., 100.), ())
+            .with_fixed_size(CanvasSize::new(120., 80.)),
+    );
+    rows.add_edge(jellyflow::Edge::between_nodes(a, b));
+    let input = rows.add_port(Port::new(a, "in", PortDirection::In));
+    let output = rows.add_port(Port::new(a, "out", PortDirection::Out));
+    let mut store = GraphStore::new(rows);
+    let mut canvas =
+        FlowCanvasState::default().with_a11y_formatter(|element: E<'_>| match element {
+            E::Node {
+                title, kind_label, ..
+            } => {
+                assert_eq!(title, None);
+                assert_eq!(kind_label, Some("topic"));
+                Some("Sin nombre".into())
+            }
+            E::MiniMap { .. } => Some("Overview map".into()),
+            E::Port { label, side, .. } => match (label, side) {
+                (Some("Color"), Some(HandlePosition::Left)) => Some("Entrada de color".into()),
+                (None, Some(HandlePosition::Right)) => Some("Salida".into()),
+                other => panic!("expected raw port data, got {other:?}"),
+            },
+            E::Connection {
+                structural,
+                source_title,
+                target_title,
+                ..
+            } => {
+                assert!(!structural);
+                assert_eq!((source_title, target_title), (None, None));
+                Some("Conexión".into())
+            }
+            _ => None,
+        });
+    canvas.appearance.minimap = MiniMapPlacement::TopRight;
+    let mut render = |canvas: &mut FlowCanvasState, time| {
+        let out = run_frame(&ctx, raw_frame(time, vec![]), |ui| {
+            let mut draw = |ui: &mut egui::Ui, _: &GraphStore, n: &mut NodeRenderContext<'_>| {
+                if n.id() == a {
+                    n.track_port_labeled(
+                        ui,
+                        input,
+                        HandlePosition::Left,
+                        Rect::from_center_size(n.rect.left_center(), Vec2::splat(10.)),
+                        "Color",
+                    );
+                    n.track_port(
+                        ui,
+                        output,
+                        HandlePosition::Right,
+                        Rect::from_center_size(n.rect.right_center(), Vec2::splat(10.)),
+                    );
+                }
+            };
+            canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut draw));
+        });
+        out.platform_output.accesskit_update.unwrap().nodes
+    };
+    let nodes = render(&mut canvas, 0.);
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|(_, n)| n.label() == Some("Sin nombre"))
+            .count(),
+        2
+    );
+    assert!(nodes.iter().any(|(_, n)| n.label() == Some("Conexión")));
+    for label in ["Entrada de color", "Salida", "Overview map"] {
+        assert!(
+            nodes.iter().any(|(_, n)| n.label() == Some(label)),
+            "{label}"
+        );
+    }
+    canvas.appearance.minimap = MiniMapPlacement::Hidden;
+    let hidden = render(&mut canvas, 0.1);
+    assert!(
+        !hidden
+            .iter()
+            .any(|(_, n)| n.label() == Some("Overview map"))
+    );
+    assert!(hidden.iter().any(|(_, n)| n.label() == Some("Salida")));
+    canvas.appearance.minimap = MiniMapPlacement::TopRight;
+    canvas.set_a11y_formatter(None);
+    let restored = render(&mut canvas, 0.2);
+    for label in ["Canvas minimap", "Color, left port", "right port"] {
+        assert!(
+            restored
+                .iter()
+                .any(|(_, n)| n.label().is_some_and(|name| name.starts_with(label))),
+            "{label}"
+        );
+    }
 }

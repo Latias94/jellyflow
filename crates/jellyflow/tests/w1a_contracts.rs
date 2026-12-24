@@ -542,18 +542,29 @@ fn measured_indicators_avoid_three_blocked_edges_and_publish_exact_hits() {
             })
     );
     assert!(!engine.is_camera_active());
-    let fmt: &dyn CanvasA11yFormatter = &DefaultCanvasA11yFormatter;
-    assert_eq!(fmt.offscreen_indicator_label(&first), "1 node offscreen");
+    use CanvasA11yElement as E;
     assert_eq!(
-        fmt.edge_label(BranchA11yContext::new(a, b, Some("A"), Some("B"), true)),
+        default_a11y_label(E::OffscreenIndicator(&first)),
+        "1 node offscreen"
+    );
+    assert_eq!(
+        default_a11y_label(E::Connection {
+            structural: false,
+            source: a,
+            target: b,
+            source_title: Some("A"),
+            target_title: Some("B"),
+            selected: true
+        }),
         "Edge from A to B, selected"
     );
     assert_eq!(
-        fmt.port_label(PortA11yContext::new(
-            PortId::from_u64(5),
-            Some("Send"),
-            false
-        )),
+        default_a11y_label(E::Port {
+            side: None,
+            port: PortId::from_u64(5),
+            label: Some("Send"),
+            enabled: false
+        }),
         "Send, disabled"
     );
 }

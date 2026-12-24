@@ -335,12 +335,12 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
     ));
     let selection = canvas.engine.view().selection();
     assert!(selection.structural_branches.contains(&child) && selection.edges.is_empty());
-    let label = "Branch from topic to topic, selected";
+    let label = format!("Branch from Node {parent} to Node {child}, selected");
     let nodes = out.platform_output.accesskit_update.unwrap().nodes;
     assert!(
         nodes
             .iter()
-            .any(|(_, n)| n.label() == Some(label) && n.is_selected() == Some(true))
+            .any(|(_, n)| n.label() == Some(label.as_str()) && n.is_selected() == Some(true))
     );
     assert!(
         nodes

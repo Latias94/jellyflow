@@ -283,7 +283,7 @@ impl StudyCanvasWorkspace {
         if self.run_command(command, Some(node), window, cx) {
             self.canvas.update(cx, |canvas, cx| {
                 if position.is_some() && canvas.engine().view().focus_root() == Some(anchor) {
-                    canvas.set_focus_root(None, false, window, cx);
+                    canvas.set_focus_root(None, window, cx);
                 }
             });
             self.begin_title_edit(id, window, cx);

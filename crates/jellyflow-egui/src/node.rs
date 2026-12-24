@@ -418,26 +418,17 @@ impl NodeRenderContext<'_> {
             }
         }
         let resp = ui.interact(rect, ui.scope_id().with(port), Sense::hover());
-        let side_name = match side {
-            HandlePosition::Left => "left",
-            HandlePosition::Right => "right",
-            HandlePosition::Top => "top",
-            HandlePosition::Bottom => "bottom",
-        };
-        let a11y_label = match label.filter(|s| !s.is_empty()) {
-            Some(name) => format!("{name}, {side_name} port"),
-            None => format!("{side_name} port"),
-        };
         resp.widget_info(|| {
             let enabled = (self.port_enabled)(port);
             WidgetInfo::labeled(
                 Role::Group,
                 enabled,
-                self.formatter.port_label(jellyflow::PortA11yContext::new(
+                self.formatter.format(jellyflow::CanvasA11yElement::Port {
                     port,
-                    Some(&a11y_label),
+                    label: label.as_deref(),
+                    side: Some(side),
                     enabled,
-                )),
+                }),
             )
         });
         resp

@@ -132,6 +132,9 @@ pub(super) fn expanded_container_changes<S: GraphSource + ?Sized>(
     fitted
         .iter()
         .filter_map(move |(&node, &rect)| {
+            if view.locks_node_coordinates(node) {
+                return None;
+            }
             let facts = source.node(node)?;
             let anchor = position_in_rect(rect, normalized_origin(facts.origin));
             let pos = facts.pos + (anchor - view.view_resting_pos(node)?);
@@ -155,6 +158,16 @@ pub(super) fn position_in_rect(rect: CanvasRect, origin: (f32, f32)) -> CanvasPo
     )
 }
 
+pub(super) fn drag_destination(
+    view: &CanvasView,
+    node: NodeId,
+    pos: CanvasPoint,
+    delta: CanvasPoint,
+) -> Option<CanvasPoint> {
+    let target = pos + delta;
+    (!view.locks_node_coordinates(node) && target != pos && target.is_finite()).then_some(target)
+}
+
 pub(super) fn translated_rects<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
@@ -163,6 +176,9 @@ pub(super) fn translated_rects<S: GraphSource + ?Sized>(
 ) -> BTreeMap<NodeId, CanvasRect> {
     origins
         .iter()
-        .filter_map(|&(id, _)| Some((id, view.node_rect(source, id)?.translated(delta)?)))
+        .filter_map(|&(id, _)| {
+            drag_destination(view, id, source.node(id)?.pos, delta)?;
+            Some((id, view.node_rect(source, id)?.translated(delta)?))
+        })
         .collect()
 }

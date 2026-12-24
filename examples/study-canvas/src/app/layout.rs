@@ -235,7 +235,7 @@ impl StudyCanvasWorkspace {
         cx: &mut Context<Self>,
     ) {
         let padding = self.canvas.update(cx, |canvas, cx| {
-            canvas.set_focus_root(root, false, window, cx);
+            canvas.set_focus_root(root, window, cx);
             canvas.profile().camera.fit_view_padding_px
         });
         self.refresh_fold_layout(cx);

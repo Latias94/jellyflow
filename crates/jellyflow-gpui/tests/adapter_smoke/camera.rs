@@ -162,7 +162,7 @@ fn camera_navigation_records_discrete_moves_and_restores_bookmark_focus(cx: &mut
             assert_eq!(c.viewport(), focused_b);
             assert!(!c.can_navigate_forward());
 
-            c.set_focus_root(Some(a), false, window, cx);
+            c.set_focus_root(Some(a), window, cx);
             c.fit_view(50.0, None, window, cx);
             c.save_bookmark("branch", cx);
             let branch = c.viewport();
@@ -552,7 +552,7 @@ fn canvas_bookmarks_round_trip_through_view_state_and_clear_on_switch(cx: &mut T
     });
     vcx.update(|w, cx| {
         canvas.update(cx, |c, cx| {
-            c.set_focus_root(Some(node), false, w, cx);
+            c.set_focus_root(Some(node), w, cx);
             c.save_bookmark("topic", cx);
             let state = c.engine().view().save_state();
             assert_eq!(state.bookmarks.len(), 1);
@@ -706,9 +706,9 @@ fn deleted_bookmark_root_does_not_change_focus_or_camera(cx: &mut TestAppContext
     });
     vcx.update(|w, cx| {
         canvas.update(cx, |c, cx| {
-            c.set_focus_root(Some(a), false, w, cx);
+            c.set_focus_root(Some(a), w, cx);
             c.save_bookmark("a", cx);
-            c.set_focus_root(Some(b), false, w, cx);
+            c.set_focus_root(Some(b), w, cx);
             c.fit_view(20., None, w, cx);
             let before = c.viewport();
             c.source().update(cx, |store, cx| {

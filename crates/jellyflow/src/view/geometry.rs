@@ -651,7 +651,7 @@ impl CanvasView {
         let Some(hull) = self.active_hull(id, hulls) else {
             return fallback;
         };
-        if self.hulls.is_projected_only(id, self.projected_view_active) {
+        if self.hulls.is_projected_only(id, self.is_projected_view()) {
             fallback.union(hull.bounds()).unwrap_or(fallback)
         } else {
             hull.bounds()

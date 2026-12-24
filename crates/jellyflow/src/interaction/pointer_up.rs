@@ -144,23 +144,17 @@ impl CanvasController {
             }
             InteractionMode::DraggingNodes(state) => {
                 // The final sample can move the drag even without a preceding move event.
-                if self.profile.motion.drop_settle.is_some()
-                    || self.profile.interaction.layout_coordinate_policy
-                        == crate::LayoutCoordinatePolicy::ProjectedView
-                {
-                    self.output.released_positions = state
-                        .origins
-                        .iter()
-                        .filter_map(|&(id, _)| {
-                            let pos = view.view_resting_pos(id)? + state.display_delta(id);
-                            (!state.fitted_containers.contains_key(&id)).then_some((id, pos))
-                        })
-                        .collect();
-                }
+                let settle = self.profile.motion.drop_settle.is_some();
+                self.output.released_positions = state
+                    .origins
+                    .iter()
+                    .filter(|(id, _)| settle || view.locks_node_coordinates(*id))
+                    .filter_map(|&(id, _)| {
+                        Some((id, view.view_resting_pos(id)? + state.display_delta(id)))
+                    })
+                    .collect();
                 finish_drag(
                     &mut self.output.batch,
-                    self.profile.interaction.layout_coordinate_policy
-                        == crate::LayoutCoordinatePolicy::ProjectedView,
                     source,
                     view,
                     *state,
@@ -175,9 +169,11 @@ impl CanvasController {
                 if !view.is_container_collapsed(state.node)
                     && source
                         .node(state.node)
-                        .is_some_and(|node| policy.node_resizable(&node))
+                        .is_some_and(|node| view.can_resize_node(policy, &node))
                 {
-                    if state.current_pos != state.initial_view_anchor {
+                    if state.current_pos != state.initial_view_anchor
+                        && !view.locks_node_coordinates(state.node)
+                    {
                         changes.push(GraphChange::MoveNodes(vec![(
                             state.node,
                             state.initial_doc_pos + (state.current_pos - state.initial_view_anchor),
@@ -393,10 +389,8 @@ impl CanvasController {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finish_drag<S: GraphSource + ?Sized>(
     batch: &mut ChangeBatch,
-    projected: bool,
     source: &S,
     view: &CanvasView,
     mut state: NodeDrag,
@@ -426,17 +420,23 @@ fn finish_drag<S: GraphSource + ?Sized>(
         .collect();
     dragging_nodes.sort_unstable();
     let mut changes = Vec::new();
-    if !projected
-        && delta != CanvasPoint::default()
+    if delta != CanvasPoint::default()
         && !drop_preview.is_some_and(|preview| preview.intent.is_host_only())
     {
         let moves: Vec<_> = origins
             .into_iter()
             .filter_map(|(node, _)| {
                 // Drag anchors include local compaction. Only the translation is persistent.
-                let target = source.node(node)?.pos + delta;
-                (target.is_finite() && !fitted_containers.contains_key(&node))
-                    .then_some((node, target))
+                if fitted_containers.contains_key(&node) {
+                    return None;
+                }
+                let target = super::container_fit::drag_destination(
+                    view,
+                    node,
+                    source.node(node)?.pos,
+                    delta,
+                )?;
+                Some((node, target))
             })
             .collect();
         if !moves.is_empty() {
@@ -453,9 +453,7 @@ fn finish_drag<S: GraphSource + ?Sized>(
             .into_iter()
             .map(|(&node, &container)| GraphChange::SetContainer { node, container }),
     );
-    if !projected {
-        changes.extend(expanded_container_changes(source, view, &fitted_containers));
-    }
+    changes.extend(expanded_container_changes(source, view, &fitted_containers));
     if let Some(preview) = drop_preview {
         let requested = match preview.intent {
             DropIntent::AsChild { parent, side } => {

@@ -468,7 +468,7 @@ impl CanvasEngine {
                 return Some(self.view.authored_node_rect(&source.node(node)?));
             }
             let rect = self.view.node_rect(source, node)?;
-            if restore.previous_focus_root.is_some() {
+            if restore.previous_focus_root.is_some() && !self.view.is_projected_view() {
                 let facts = source.node(node)?;
                 let expanded = crate::node_bounds_checked(
                     facts.pos,

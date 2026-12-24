@@ -899,7 +899,7 @@ impl HitPlan {
                     if !options.show_reconnect_knobs
                         || layout.lod == NodeLod::Overview
                         || presentation.gesture_active
-                        || !source.policy().node_draggable(&source.node(child)?)
+                        || !view.can_drag_node(&source.policy(), &source.node(child)?)
                     {
                         return None;
                     }
@@ -1225,7 +1225,7 @@ impl HitPlan {
                 && geometry.lod != NodeLod::Overview
                 && source
                     .node(child)
-                    .is_some_and(|n| source.policy().node_draggable(&n))
+                    .is_some_and(|n| view.can_drag_node(&source.policy(), &n))
                 && let Some(route) = geometry
                     .structural
                     .get(&child)
@@ -1535,10 +1535,9 @@ impl HitPlan {
                     .and_then(|rect| project_rect(geometry.viewport, rect))
                     && rect.intersects(query)
                     && shows_resize_handles(rect, options)
-                    && source.node(node).is_some_and(|facts| {
-                        chrome.policy.node_resizable(&facts)
-                            && !(facts.is_container && view.is_projected_view())
-                    })
+                    && source
+                        .node(node)
+                        .is_some_and(|facts| view.can_resize_node(&chrome.policy, &facts))
                 {
                     push_resize_handles(
                         &mut plan.resize_handles,

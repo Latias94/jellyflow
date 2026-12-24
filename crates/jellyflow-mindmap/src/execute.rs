@@ -278,6 +278,16 @@ fn plan_drop<S: GraphSource + ?Sized>(
     pending: Option<(PendingNodeSpec, CanvasPoint)>,
 ) -> Result<Option<MindmapDropPlan>, MindmapError> {
     if request.external_payload_id.is_none() {
+        if matches!(request.preview.intent, DropIntent::Canvas { .. })
+            && !request.drag_roots.is_empty()
+            && request
+                .drag_roots
+                .iter()
+                .chain(&request.dragging_nodes)
+                .all(|&id| geometry.is_coordinate_locked(id))
+        {
+            return Ok(None);
+        }
         return plan_mindmap_command(
             source,
             policy,

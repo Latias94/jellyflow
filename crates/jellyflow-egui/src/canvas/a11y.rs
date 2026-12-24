@@ -1,8 +1,5 @@
 use super::*;
-use jellyflow::{
-    BranchA11yContext, CanvasA11yFormatter, CanvasA11ySummary, MiniMapA11ySummary, NodeA11yContext,
-    SelectionA11yContext,
-};
+use jellyflow::{CanvasA11yElement, CanvasA11yFormatter};
 
 pub(super) struct Accessibility<'a> {
     pub(super) formatter: &'a dyn CanvasA11yFormatter,
@@ -21,12 +18,12 @@ impl Accessibility<'_> {
     ) {
         let selection = view.selection();
         response.widget_info(|| {
-            let label = self.formatter.canvas_summary(CanvasA11ySummary::new(
-                frame.stats.total_nodes,
-                selection.nodes.len(),
-                frame.stats.total_edges,
-                frame.viewport.zoom,
-            ));
+            let label = self.formatter.format(CanvasA11yElement::Canvas {
+                total_nodes: frame.stats.total_nodes,
+                selected_nodes: selection.nodes.len(),
+                total_edges: frame.stats.total_edges,
+                zoom: frame.viewport.zoom,
+            });
             WidgetInfo::labeled(Role::Region, true, label)
         });
         if !ui.ctx().has_accesskit_node(response.id) {
@@ -39,9 +36,10 @@ impl Accessibility<'_> {
             .first()
             .filter(|_| selection.nodes.len() == 1)
             .and_then(title);
-        let announcement = self
-            .formatter
-            .selection_announcement(SelectionA11yContext::new(selection, focused));
+        let announcement = self.formatter.format(CanvasA11yElement::Selection {
+            selection,
+            focused_title: focused,
+        });
         ui.ctx()
             .accesskit_node_builder(response.id, |node| node.set_description(announcement));
         if let Some(map) = frame.minimap_projection {
@@ -54,11 +52,11 @@ impl Accessibility<'_> {
                     WidgetInfo::labeled(
                         Role::Group,
                         true,
-                        self.formatter.minimap_label(MiniMapA11ySummary::new(
-                            frame.stats.visible_nodes,
-                            frame.stats.total_nodes,
-                            frame.viewport.zoom,
-                        )),
+                        self.formatter.format(CanvasA11yElement::MiniMap {
+                            visible_nodes: frame.stats.visible_nodes,
+                            total_nodes: frame.stats.total_nodes,
+                            zoom: frame.viewport.zoom,
+                        }),
                     )
                 });
             }
@@ -77,7 +75,8 @@ impl Accessibility<'_> {
                     WidgetInfo::labeled(
                         Role::Group,
                         true,
-                        self.formatter.summary_bracket_label(item),
+                        self.formatter
+                            .format(CanvasA11yElement::SummaryBracket(item)),
                     )
                 });
                 ui.ctx()
@@ -91,20 +90,18 @@ impl Accessibility<'_> {
                 let bounds = Rect::from_center_size(center, Vec2::splat(12.0));
                 let branch = ui.interact(bounds, canvas_id.with(item.view_edge), Sense::hover());
                 branch.widget_info(|| {
-                    WidgetInfo::labeled(Role::Group, true, {
-                        let context = BranchA11yContext::new(
-                            item.source,
-                            item.target,
-                            title(&item.source).or(Some("Untitled node")),
-                            title(&item.target).or(Some("Untitled node")),
-                            item.selected,
-                        );
-                        if item.is_derived_structural() {
-                            self.formatter.branch_label(context)
-                        } else {
-                            self.formatter.edge_label(context)
-                        }
-                    })
+                    WidgetInfo::labeled(
+                        Role::Group,
+                        true,
+                        self.formatter.format(CanvasA11yElement::Connection {
+                            structural: item.is_derived_structural(),
+                            source: item.source,
+                            target: item.target,
+                            source_title: title(&item.source),
+                            target_title: title(&item.target),
+                            selected: item.selected,
+                        }),
+                    )
                 });
                 ui.ctx()
                     .accesskit_node_builder(branch.id, |node| node.set_selected(item.selected));
@@ -123,18 +120,24 @@ impl Accessibility<'_> {
         if let Some(response) = ui.ctx().read_response(child_id)
             && ui.ctx().has_accesskit_node(child_id)
         {
-            let title = accessible_label
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| source.node(item.id).map(|node| node.kind.into_owned()))
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "Untitled node".into());
+            let title = accessible_label.filter(|s| !s.trim().is_empty());
             response.widget_info(|| {
-                let label =
-                    self.formatter
-                        .node_label(NodeA11yContext::new(item, Some(&title), None));
+                let node = source.node(item.id);
+                let kind_label = node
+                    .as_ref()
+                    .filter(|_| title.is_none())
+                    .map(|n| n.kind.as_ref())
+                    .filter(|s| !s.trim().is_empty());
+                let label = self.formatter.format(CanvasA11yElement::Node {
+                    item,
+                    title: title.as_deref(),
+                    kind_label,
+                });
                 WidgetInfo::labeled(Role::Group, true, label)
             });
-            self.titles.borrow_mut().insert(item.id, title);
+            if let Some(title) = title {
+                self.titles.borrow_mut().insert(item.id, title);
+            }
             ui.ctx()
                 .accesskit_node_builder(child_id, |node| node.set_selected(item.selected));
         }

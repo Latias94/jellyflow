@@ -126,17 +126,18 @@ fn owned_bookmarks_focus_folding_selection_and_state_round_trip() {
 
 struct Labels;
 impl jellyflow::CanvasA11yFormatter for Labels {
-    fn canvas_summary(&self, _: jellyflow::CanvasA11ySummary) -> String {
-        "Workspace".into()
-    }
-    fn node_label(&self, _: jellyflow::NodeA11yContext<'_>) -> String {
-        "Topic".into()
-    }
-    fn selection_announcement(&self, _: jellyflow::SelectionA11yContext<'_>) -> String {
-        "Active topic".into()
-    }
-    fn minimap_label(&self, _: jellyflow::MiniMapA11ySummary) -> String {
-        "Overview map".into()
+    fn format(&self, element: jellyflow::CanvasA11yElement<'_>) -> String {
+        use jellyflow::CanvasA11yElement::*;
+        match element {
+            Canvas { .. } => "Workspace".into(),
+            Node { title, .. } => {
+                assert_eq!(title, None);
+                "Topic".into()
+            }
+            Selection { .. } => "Active topic".into(),
+            MiniMap { .. } => "Overview map".into(),
+            _ => jellyflow::default_a11y_label(element),
+        }
     }
 }
 
@@ -186,6 +187,21 @@ fn formatter_labels_native_minimap_group_and_distinguishes_drag_policy() {
                 .unwrap()
                 .contains("Overview map")
         )
+    });
+    ui.update(|_, cx| {
+        canvas.update(cx, |c, cx| {
+            c.set_minimap_placement(MiniMapPlacement::BottomRight, cx);
+            c.set_a11y_formatter(None, cx);
+            assert_eq!(c.accessible_node_label(id), Some(format!("Node {id}")));
+        })
+    });
+    ui.refresh().unwrap();
+    ui.update(|window, _| {
+        let tree = window.debug_a11y_tree_json().unwrap();
+        assert!(
+            tree.contains("Canvas minimap") && !tree.contains("Overview map"),
+            "{tree}"
+        );
     });
 }
 

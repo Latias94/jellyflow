@@ -58,10 +58,5 @@ fn viewport_rect(size: ViewSize) -> ViewRect {
     ViewRect::new(ViewPoint::default(), size)
 }
 
-pub use a11y::{
-    BranchA11yContext, CanvasA11yFormatter, CanvasA11ySummary, DefaultCanvasA11yFormatter,
-    MiniMapA11ySummary, NodeA11yContext, PortA11yContext, SelectionA11yContext,
-    format_canvas_a11y_label, format_node_a11y_label, format_node_item_a11y_label,
-    format_selection_announcement, format_selection_announcement_for,
-};
+pub use a11y::{CanvasA11yElement, CanvasA11yFormatter, default_a11y_label};
 pub use items::{EdgeCrossingGap, OffscreenIndicatorItem};

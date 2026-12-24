@@ -168,16 +168,35 @@ fn readable_workflow_and_keyboard_focus() {
     assert!(engine.keyboard_focus_visible());
     assert!(engine.view().selection().nodes.contains(&b));
     assert_ne!(engine.viewport_destination(), engine.viewport());
+    engine.set_viewport(engine.viewport_destination());
+    let visible = frame(&mut engine, &store);
+    let item = visible
+        .foreground_nodes
+        .iter()
+        .find(|item| item.id == b)
+        .unwrap();
     assert_eq!(
-        format_node_a11y_label("Review", None, true, false, 0),
+        default_a11y_label(CanvasA11yElement::Node {
+            item,
+            title: Some("Review"),
+            kind_label: None
+        }),
         "Review, selected"
     );
     assert_eq!(
-        format_selection_announcement(1, 0, Some("Review")),
+        default_a11y_label(CanvasA11yElement::Selection {
+            selection: engine.view().selection(),
+            focused_title: Some("Review")
+        }),
         "Review selected"
     );
     assert_eq!(
-        format_canvas_a11y_label(2, 1, 1, 1.0),
+        default_a11y_label(CanvasA11yElement::Canvas {
+            total_nodes: 2,
+            selected_nodes: 1,
+            total_edges: 1,
+            zoom: 1.0
+        }),
         "Canvas, 2 nodes, 1 selected, 1 edge, 100% zoom"
     );
 }

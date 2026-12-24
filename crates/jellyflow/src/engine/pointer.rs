@@ -539,7 +539,7 @@ impl CanvasEngine {
                 let can_reparent = matches!(part, CanvasPart::BranchReconnectKnob(_))
                     && target
                         .node(child)
-                        .is_some_and(|n| policy.node_draggable(&n));
+                        .is_some_and(|n| self.view.can_drag_node(&policy, &n));
                 self.pointer = Some(HeldPointer::Branch {
                     child,
                     start: sample.view_pos,
@@ -964,7 +964,8 @@ impl CanvasEngine {
                         && parent != child
                         && !self.view.ancestors(parent).contains(&child)
                         && target.node(child).is_some_and(|n| {
-                            n.branch_parent != Some(parent) && target.policy().node_draggable(&n)
+                            n.branch_parent != Some(parent)
+                                && self.view.can_drag_node(&target.policy(), &n)
                         })
                     {
                         let order = self
@@ -1202,7 +1203,7 @@ impl CanvasEngine {
             HitTarget::Resize(node, handle) => {
                 if let Some(facts) = source
                     .node(node)
-                    .filter(|n| source.policy().node_resizable(n))
+                    .filter(|n| self.view.can_resize_node(&source.policy(), n))
                 {
                     let mut sizing = facts.sizing;
                     if handle.moves_horizontal() {

@@ -484,7 +484,7 @@ fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
                     ui.unique_id(),
                     CanvasTheme::light(),
                     HitTarget::Background,
-                    &jellyflow::DefaultCanvasA11yFormatter,
+                    &|_: jellyflow::CanvasA11yElement<'_>| None,
                 );
             }
         });

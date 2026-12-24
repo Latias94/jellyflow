@@ -202,7 +202,7 @@ pub fn plan_match_size<S: GraphSource + ?Sized>(
     target: MatchSizeTarget,
 ) -> Option<ChangeBatch> {
     let nodes = eligible(source, view, policy, nodes, |policy, facts| {
-        policy.node_resizable(facts)
+        view.can_resize_node(policy, facts)
             && !view.is_container_collapsed(facts.id)
             && !view.is_collapsed(facts.id)
     });
@@ -442,7 +442,9 @@ fn movable_roots<'a, S: GraphSource + ?Sized>(
     policy: &GraphPolicy,
     nodes: impl IntoIterator<Item = impl Borrow<NodeId>>,
 ) -> Nodes<'a> {
-    let mut nodes = eligible(source, view, policy, nodes, GraphPolicy::node_draggable);
+    let mut nodes = eligible(source, view, policy, nodes, |policy, node| {
+        policy.node_draggable(node) && !view.locks_node_coordinates(node.id)
+    });
     let owned: Vec<_> = nodes
         .keys()
         .copied()
@@ -513,7 +515,8 @@ pub(crate) fn container_is_growable<S: GraphSource + ?Sized>(
     policy: &GraphPolicy,
     id: NodeId,
 ) -> bool {
-    !view.is_container_collapsed(id)
+    !view.locks_node_coordinates(id)
+        && !view.is_container_collapsed(id)
         && view.is_node_effectively_visible(id)
         && source.node(id).is_some_and(|facts| {
             facts.is_container && policy.node_draggable(&facts) && policy.node_resizable(&facts)
@@ -530,12 +533,15 @@ fn plan_translations<S: GraphSource + ?Sized>(
     let mut translations = BTreeMap::new();
     for (root, requested) in moves {
         let zero = CanvasPoint::default();
-        if requested == zero {
+        if requested == zero || view.locks_node_coordinates(root) {
             continue;
         }
         let mut members = BTreeSet::from([root]);
         let mut folded = BTreeSet::new();
         for id in std::iter::once(root).chain(view.container_descendants(root)) {
+            if view.locks_node_coordinates(id) {
+                continue;
+            }
             let under_fold = view
                 .container_ancestors(id)
                 .iter()
@@ -679,7 +685,11 @@ fn layout_batch<S: GraphSource + ?Sized>(
             .get(&id)
             .copied()
             .unwrap_or_else(|| anchor(rect, origin) - anchor(old, origin));
-        let pos = facts.pos + delta;
+        let pos = if view.locks_node_coordinates(id) {
+            facts.pos
+        } else {
+            facts.pos + delta
+        };
         let sizing = if expanded.contains(&id) {
             NodeSizing::fixed_size(rect.size)
         } else {

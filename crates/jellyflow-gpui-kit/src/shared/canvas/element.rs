@@ -200,7 +200,7 @@ struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
     buffers: Rc<RefCell<FrameBuffers>>,
     frame_stats: Rc<Cell<jellyflow::FrameStats>>,
     pick_source: Rc<RefCell<super::picking::PickSource>>,
-    formatter: Rc<dyn jellyflow::CanvasA11yFormatter>,
+    formatter: Option<Rc<dyn jellyflow::CanvasA11yFormatter>>,
     minimap_focus: FocusHandle,
     document_generation: u64,
     edge_anim_phase: Rc<Cell<f32>>,
@@ -373,8 +373,13 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             if item.layer != NodeLayer::MeasureOnly {
                 let title = context.accessible_label.filter(|s| !s.trim().is_empty());
                 if window.is_a11y_active() {
-                    card = card.role(Role::Group).aria_label(self.formatter.node_label(
-                        jellyflow::NodeA11yContext::new(&item, title.as_deref(), None),
+                    card = card.role(Role::Group).aria_label(super::format_label(
+                        self.formatter.as_deref(),
+                        jellyflow::CanvasA11yElement::Node {
+                            item: &item,
+                            title: title.as_deref(),
+                            kind_label: None,
+                        },
                     ));
                 }
                 titles.insert(item.id, super::CardTitle { title, item });
@@ -529,13 +534,14 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             && let Some(rect) = panel
         {
             let panel = crate::shared::paint::view_rect_to_window(bounds.origin, rect);
-            let label = self
-                .formatter
-                .minimap_label(jellyflow::MiniMapA11ySummary::new(
-                    self.frame_stats.get().visible_nodes,
-                    self.frame_stats.get().total_nodes,
-                    frame.viewport.zoom,
-                ));
+            let label = super::format_label(
+                self.formatter.as_deref(),
+                jellyflow::CanvasA11yElement::MiniMap {
+                    visible_nodes: self.frame_stats.get().visible_nodes,
+                    total_nodes: self.frame_stats.get().total_nodes,
+                    zoom: frame.viewport.zoom,
+                },
+            );
             let mut landmark = div()
                 .id("minimap-landmark")
                 .role(Role::Group)

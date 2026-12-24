@@ -627,11 +627,24 @@ pub struct InteractionSettings {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LayoutCoordinatePolicy {
+    /// Persist gesture coordinates to the document.
     #[default]
     PersistentDocument,
+    /// Protect every node's coordinates. Drags require a semantic drop surface.
     ProjectedView,
+    /// Protect only projected nodes, leaving freeform siblings editable.
+    ProjectedNodesOnly,
 }
+
+impl LayoutCoordinatePolicy {
+    #[must_use]
+    pub const fn is_projected(self) -> bool {
+        matches!(self, Self::ProjectedView | Self::ProjectedNodesOnly)
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum OffscreenIndicatorClickPolicy {
     Focus,

@@ -181,6 +181,18 @@ impl Default for DropPolicy {
 }
 
 impl DropPolicy {
+    /// Whether a node drag can produce an internal drop intent or request.
+    #[must_use]
+    pub fn allows_internal_drop(&self) -> bool {
+        self.enable_detach_zone
+            || self.emit_blank_canvas_drop_request
+            || !matches!(self.merge_mode, DropMergeMode::Disabled)
+            || !matches!(self.child_zone, ChildDropZoneMode::Disabled)
+            || self.enable_sibling_reorder
+            || self.enable_container_drop
+            || !matches!(self.edge_drop_mode, EdgeDropMode::Disabled)
+    }
+
     /// Sets the edge-drop behavior (`Disabled`, `Splice`, `Attach`, or `AttachOnLabelSpliceOnWire`).
     pub fn set_edge_drop_mode(&mut self, mode: EdgeDropMode) {
         self.edge_drop_mode = mode;

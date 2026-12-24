@@ -383,7 +383,7 @@ impl Indicator {
             egui::WidgetInfo::labeled(
                 egui::Role::Button,
                 true,
-                formatter.offscreen_indicator_label(&self.item),
+                formatter.format(jellyflow::CanvasA11yElement::OffscreenIndicator(&self.item)),
             )
         });
         let painter = painter.with_clip_rect(self.clip);

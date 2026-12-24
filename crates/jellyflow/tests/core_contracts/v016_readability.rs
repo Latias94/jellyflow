@@ -393,15 +393,29 @@ fn accessible_items_include_both_folds_status_and_structural_selection() {
     item.collapsed_member_count = 1;
     for title in [None, Some("  ")] {
         assert_eq!(
-            format_node_item_a11y_label(&item, title, Some(" card ")),
+            default_a11y_label(CanvasA11yElement::Node {
+                item: &item,
+                title,
+                kind_label: Some(" card ")
+            }),
             format!("Node {id}, card, selected, collapsed, 3 nodes hidden, muted, locked")
         );
     }
-    assert!(format_node_item_a11y_label(&item, Some(" Name "), None).starts_with("Name, selected"));
+    assert!(
+        default_a11y_label(CanvasA11yElement::Node {
+            item: &item,
+            title: Some(" Name "),
+            kind_label: None
+        })
+        .starts_with("Name, selected")
+    );
     let mut selected = Selection::default();
     selected.structural_branches.insert(id);
     assert_eq!(
-        format_selection_announcement_for(&selected, None),
+        default_a11y_label(CanvasA11yElement::Selection {
+            selection: &selected,
+            focused_title: None
+        }),
         "1 edge selected"
     );
 }
@@ -631,41 +645,86 @@ fn formatter_covers_all_surfaces_and_exposes_independent_node_capabilities() {
     assert!(!item.can_drag && item.can_resize && !item.locked);
     assert!(other.can_drag && !other.can_resize && !other.locked);
     assert!(!locked.can_drag && !locked.can_resize && locked.locked);
-    let fmt: &dyn CanvasA11yFormatter = &DefaultCanvasA11yFormatter;
+    use CanvasA11yElement as E;
+    let partial = |element: E<'_>| match element {
+        E::Port {
+            label: Some(label),
+            enabled,
+            ..
+        } => Some(format!("{label} {enabled}")),
+        E::Connection {
+            structural: true, ..
+        } => Some("Lineage".into()),
+        _ => None,
+    };
+    let fmt: std::rc::Rc<dyn CanvasA11yFormatter> = std::rc::Rc::new(partial);
     assert_eq!(
-        fmt.canvas_summary(CanvasA11ySummary::new(2, 1, 0, 1.25)),
-        format_canvas_a11y_label(2, 1, 0, 1.25)
+        fmt.format(E::Canvas {
+            total_nodes: 2,
+            selected_nodes: 1,
+            total_edges: 0,
+            zoom: 1.25
+        }),
+        "Canvas, 2 nodes, 1 selected, 0 edges, 125% zoom"
     );
-    let ctx = NodeA11yContext::new(item, Some("A"), Some("task"));
     assert_eq!(
-        fmt.node_label(ctx),
-        format_node_item_a11y_label(item, ctx.title, ctx.kind_label)
+        fmt.format(E::Node {
+            item,
+            title: Some("A"),
+            kind_label: Some("task")
+        }),
+        "A, task, selected"
     );
-    let selection = SelectionA11yContext::new(engine.view().selection(), Some("A"));
-    assert_eq!(fmt.selection_announcement(selection), "A selected");
     assert_eq!(
-        fmt.minimap_label(MiniMapA11ySummary::new(1, 2, 1.25)),
+        fmt.format(E::Selection {
+            selection: engine.view().selection(),
+            focused_title: Some("A")
+        }),
+        "A selected"
+    );
+    assert_eq!(
+        fmt.format(E::MiniMap {
+            visible_nodes: 1,
+            total_nodes: 2,
+            zoom: 1.25
+        }),
         "Canvas minimap, 2 nodes, 1 node displayed, 125% zoom"
     );
+    let connection = |structural| E::Connection {
+        structural,
+        source: a,
+        target: b,
+        source_title: Some(" Branch A "),
+        target_title: None,
+        selected: false,
+    };
     assert_eq!(
-        fmt.branch_label(BranchA11yContext::new(a, b, Some(" A "), None, false)),
-        format!("Branch from A to Node {b}")
+        default_a11y_label(connection(true)),
+        format!("Branch from Branch A to Node {b}")
+    );
+    assert_eq!(fmt.format(connection(true)), "Lineage");
+    assert_eq!(
+        fmt.format(connection(false)),
+        format!("Edge from Branch A to Node {b}")
     );
     assert_eq!(
-        fmt.port_label(PortA11yContext::new(port, None, true)),
+        fmt.format(E::Port {
+            side: None,
+            port,
+            label: None,
+            enabled: true
+        }),
         format!("Port {port}")
     );
-    struct Host;
-    impl CanvasA11yFormatter for Host {
-        fn port_label(&self, ctx: PortA11yContext<'_>) -> String {
-            format!("{} {}", ctx.label.unwrap(), ctx.enabled)
-        }
-    }
     assert_eq!(
-        Host.port_label(PortA11yContext::new(port, Some("Send"), false)),
+        fmt.format(E::Port {
+            side: None,
+            port,
+            label: Some("Send"),
+            enabled: false
+        }),
         "Send false"
     );
-    assert_eq!(Host.node_label(ctx), fmt.node_label(ctx));
 }
 
 #[test]

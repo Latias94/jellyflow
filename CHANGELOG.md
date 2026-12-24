@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking** GPUI and GPUI Kit now expose `set_focus_root(root, window, cx) -> bool`. Remove the `fit_after` argument. Programmatic focus changes leave the camera in place across adapters. Call `fit_view` explicitly when needed.
+- **Breaking** `LayoutCoordinatePolicy` is now non-exhaustive. Choose `ProjectedNodesOnly` to keep freeform cards editable alongside protected projections. Protected nodes only drag when a semantic drop rule or custom region is available.
+- **Breaking** `CanvasA11yFormatter::format` takes one `CanvasA11yElement`. This replaces the per-surface methods, context types and standalone label helpers. Use `default_a11y_label` for English, return `None` from a partial closure for fallback, or clear the adapter formatter with `None`. Unnamed egui nodes and endpoints now reach localizers without English placeholder text.
+
+### Fixed
+
+- Focus changes and reveals preserve projected positions, container frames, hulls and routes. Deleting a focused root preserves sibling projections. Freeform focus changes still clear fold compaction offsets.
+- Mixed drags and keyboard nudges persist only editable coordinates. Container expansion and resize handles respect each frame's projection status.
+
 ---
 
 ## [0.18.0] - 2026-12-23

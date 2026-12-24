@@ -11,6 +11,26 @@ impl CanvasView {
     pub fn view_container_rect_overrides(&self) -> &FxHashMap<NodeId, crate::CanvasRect> {
         &self.container_rect_overrides
     }
+    /// The highest-priority scope that supplies the current projected geometry.
+    #[must_use]
+    pub fn projected_layout_owner(&self, id: NodeId) -> Option<NodeId> {
+        if !self.is_projected_view() {
+            return None;
+        }
+        if self.container_rect_overrides.contains_key(&id)
+            && let Some((&root, _)) = self
+                .projected_scopes
+                .iter()
+                .rev()
+                .find(|(_, scope)| scope.container_rects.contains_key(&id))
+        {
+            return Some(root);
+        }
+        self.resting_roots
+            .get(&id)?
+            .last_key_value()
+            .map(|(&root, _)| root)
+    }
     pub(crate) fn projected_scope_container_ids(
         &self,
         scope_root: NodeId,
@@ -20,28 +40,65 @@ impl CanvasView {
             .into_iter()
             .flat_map(|scope| scope.container_rects.keys().copied())
     }
-    pub(crate) fn set_projected_view_active(
+    pub(crate) fn sync_view_interaction_policy(
         &mut self,
-        active: bool,
-    ) -> (Vec<(NodeId, CanvasPoint, CanvasPoint)>, bool) {
-        if self.projected_view_active == active {
-            return (Vec::new(), false);
+        profile: &crate::CanvasProfile,
+    ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
+        let policy = profile.interaction.layout_coordinate_policy;
+        let internal = profile.drop.allows_internal_drop();
+        let was_active = self.is_projected_view();
+        if self.layout_coordinate_policy != policy || self.internal_drop_enabled != internal {
+            self.layout_coordinate_policy = policy;
+            self.internal_drop_enabled = internal;
+            self.advance_scene_rev();
         }
-        self.projected_view_active = active;
-        let mut extras_changed = false;
+        let active = self.is_projected_view();
+        if active == was_active {
+            return Vec::new();
+        }
         // Suspend scope-owned routes before reverting container rects so endpoint changes
         // caused by disabling projected frames do not prune suspended scope entries.
         if !active {
-            extras_changed |= self.recompute_effective_derived_routes();
+            self.recompute_effective_derived_routes();
         }
-        let changes = self.recompute_effective_container_rects();
+        let mut affected: FxHashSet<_> = self.resting_roots.drain().map(|(id, _)| id).collect();
+        let mut layouts = std::mem::take(&mut self.inactive_layouts);
+        self.inactive_layouts = std::mem::take(&mut self.view_layout_overrides);
+        layouts.retain(|&root, positions| {
+            // A cold profile reset has no nodes yet. Its first full sync prunes missing IDs.
+            if self.synced_indexes {
+                self.index_resting(root, positions, &mut affected)
+            } else {
+                self.index_validated_positions(root, positions, &mut affected);
+                true
+            }
+        });
+        self.view_layout_overrides = layouts;
+        // Validate route stamps only after both frames and positions have switched.
+        let changes = self.refresh_container_rects_and_positions(affected);
         if active {
-            extras_changed |= self.recompute_effective_derived_routes();
-            extras_changed |= self.recompute_projected_hulls_from_scopes();
+            self.recompute_effective_derived_routes();
+            self.recompute_projected_hulls_from_scopes();
         }
-        extras_changed |= self.refresh_projected_hull_visibility();
-        (changes, extras_changed)
+        self.refresh_projected_hull_visibility();
+        changes
     }
+    pub(crate) fn patch_inactive_layout(
+        &mut self,
+        root: NodeId,
+        positions: impl IntoIterator<Item = (NodeId, CanvasPoint)>,
+        replace: bool,
+    ) {
+        let mut map = self.inactive_layouts.remove(&root).unwrap_or_default();
+        if replace {
+            map.clear();
+        }
+        map.extend(positions);
+        if self.validate_layout(root, &mut map) {
+            self.inactive_layouts.insert(root, map);
+        }
+    }
+
     pub(super) fn projected_scope_node_rect(&self, id: NodeId) -> Option<crate::CanvasRect> {
         let node = self.nodes.get(&id)?;
         if node.is_container {
@@ -61,7 +118,22 @@ impl CanvasView {
                 });
             }
         }
-        Some(node.rect)
+        if self.is_projected_view() {
+            return Some(node.rect);
+        }
+        // Stamp paused routes against the geometry that will win on resume.
+        let pos = self
+            .inactive_layouts
+            .values()
+            .rev()
+            .find_map(|positions| positions.get(&id).copied())
+            .unwrap_or(node.doc_pos);
+        let expanded = rect_at(pos, node.origin, node.expanded_rect.size);
+        Some(if self.collapsed_containers.contains(&id) {
+            self.folded_rect(id, expanded)
+        } else {
+            expanded
+        })
     }
     pub fn set_view_container_rect_overrides(
         &mut self,
@@ -86,15 +158,23 @@ impl CanvasView {
         self.projected_scopes
             .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
         self.manual_container_rect_overrides = next;
-        let rects_changed = !self.recompute_effective_container_rects().is_empty();
+        let rev = self.scene_rev();
+        self.recompute_effective_container_rects();
+        let rects_changed = rev != self.scene_rev();
         let hulls_changed = self.set_projected_hulls(FxHashMap::default());
         rects_changed || hulls_changed
     }
     pub(super) fn recompute_effective_container_rects(
         &mut self,
     ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
+        self.refresh_container_rects_and_positions(FxHashSet::default())
+    }
+    fn refresh_container_rects_and_positions(
+        &mut self,
+        mut ids: FxHashSet<NodeId>,
+    ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
         let mut next = self.manual_container_rect_overrides.clone();
-        if self.projected_view_active {
+        if self.is_projected_view() {
             for scope in self.projected_scopes.values() {
                 for (&id, &rect) in &scope.container_rects {
                     if (!self.synced_indexes || self.nodes.get(&id).is_some_and(|n| n.is_container))
@@ -106,16 +186,24 @@ impl CanvasView {
             }
         }
         if self.container_rect_overrides == next {
-            return Vec::new();
+            return if ids.is_empty() {
+                Vec::new()
+            } else {
+                self.refresh_resting(ids)
+            };
         }
-        let ids: FxHashSet<_> = self
-            .container_rect_overrides
-            .keys()
-            .chain(next.keys())
-            .copied()
-            .collect();
+        ids.extend(
+            self.container_rect_overrides
+                .keys()
+                .chain(next.keys())
+                .copied(),
+        );
         self.container_rect_overrides = next;
-        self.refresh_resting(ids)
+        let changes = self.refresh_resting(ids);
+        if changes.is_empty() {
+            self.invalidate_projection_membership();
+        }
+        changes
     }
     pub(super) fn recompute_projected_hulls_from_scopes(&mut self) -> bool {
         let mut frames = FxHashMap::default();
@@ -183,6 +271,8 @@ impl CanvasView {
         derived_routes: impl IntoIterator<Item = crate::DerivedEdgeRoute>,
         replace_scope: bool,
     ) -> (Vec<(NodeId, CanvasPoint, CanvasPoint)>, bool) {
+        let was_scope = self.projected_scopes.contains_key(&scope_root);
+        let rev = self.scene_rev();
         if replace_scope {
             self.projected_scopes.remove(&scope_root);
         }
@@ -216,9 +306,16 @@ impl CanvasView {
         }
         self.projected_scopes
             .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
+        if !self.is_projected_view() {
+            // The policy switch rebuilds hulls and validates routes after restoring positions.
+            return (rect_changes, false);
+        }
         let mut extras_changed = self.recompute_projected_hulls_from_scopes();
         extras_changed |= self.recompute_effective_derived_routes();
-        (rect_changes, extras_changed)
+        if was_scope != self.projected_scopes.contains_key(&scope_root) {
+            self.invalidate_projection_membership();
+        }
+        (rect_changes, extras_changed || self.scene_rev() != rev)
     }
     pub fn auto_fit_projected_containers<S: crate::GraphSource + ?Sized>(
         &mut self,
@@ -406,6 +503,15 @@ impl CanvasView {
         self.replace_resting_with_flag(root, map).0
     }
 
+    // Even an override equal to the authored geometry changes gesture eligibility.
+    fn invalidate_projection_membership(&mut self) -> bool {
+        if self.layout_coordinate_policy != crate::LayoutCoordinatePolicy::ProjectedNodesOnly {
+            return false;
+        }
+        self.advance_scene_rev();
+        true
+    }
+
     pub(crate) fn replace_resting_with_flag(
         &mut self,
         root: Option<NodeId>,
@@ -415,8 +521,18 @@ impl CanvasView {
         let mut extra_changed = false;
         if let Some(root) = root {
             self.remove_resting_root(root, &mut ids);
+            let old_len = ids.len();
             if self.index_resting(root, &mut map, &mut ids) {
                 self.view_layout_overrides.insert(root, map);
+            }
+            if old_len != ids.len()
+                || self
+                    .view_layout_overrides
+                    .get(&root)
+                    .map_or(0, FxHashMap::len)
+                    != old_len
+            {
+                extra_changed |= self.invalidate_projection_membership();
             }
         } else {
             ids.extend(self.resting_roots.drain().map(|(id, _)| id));
@@ -427,6 +543,9 @@ impl CanvasView {
                     .map(|(id, _)| id),
             );
             ids.extend(self.container_rect_overrides.drain().map(|(id, _)| id));
+            if !ids.is_empty() || !self.projected_scopes.is_empty() {
+                extra_changed |= self.invalidate_projection_membership();
+            }
             self.projected_scopes.clear();
             extra_changed |= self.set_projected_hulls(FxHashMap::default());
             extra_changed |= self.recompute_effective_derived_routes();
@@ -441,6 +560,14 @@ impl CanvasView {
         map: &mut FxHashMap<NodeId, CanvasPoint>,
         ids: &mut FxHashSet<NodeId>,
     ) -> bool {
+        if !self.validate_layout(root, map) {
+            return false;
+        }
+        self.index_validated_positions(root, map, ids);
+        true
+    }
+
+    fn validate_layout(&self, root: NodeId, map: &mut FxHashMap<NodeId, CanvasPoint>) -> bool {
         if !self.nodes.contains_key(&root) {
             return false;
         }
@@ -449,11 +576,19 @@ impl CanvasView {
                 rect_at(*p, node.origin, node.expanded_rect.size).is_positive_finite()
             })
         });
-        for (&id, &pos) in map.iter() {
+        !map.is_empty()
+    }
+
+    fn index_validated_positions(
+        &mut self,
+        root: NodeId,
+        map: &FxHashMap<NodeId, CanvasPoint>,
+        ids: &mut FxHashSet<NodeId>,
+    ) {
+        for (&id, &pos) in map {
             self.resting_roots.entry(id).or_default().insert(root, pos);
             ids.insert(id);
         }
-        !map.is_empty()
     }
 
     pub(crate) fn replace_all_resting(
@@ -462,6 +597,11 @@ impl CanvasView {
     ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
         let mut ids = self.resting_roots.drain().map(|(id, _)| id).collect();
         layouts.retain(|&root, map| self.index_resting(root, map, &mut ids));
+        if self.layout_coordinate_policy == crate::LayoutCoordinatePolicy::ProjectedNodesOnly
+            && self.view_layout_overrides != layouts
+        {
+            self.advance_scene_rev();
+        }
         self.view_layout_overrides = layouts;
         self.refresh_resting(ids)
     }
@@ -584,7 +724,7 @@ impl CanvasView {
                 self.projected_scopes
                     .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
                 let mut next = self.manual_container_rect_overrides.clone();
-                if self.projected_view_active {
+                if self.is_projected_view() {
                     for scope in self.projected_scopes.values() {
                         for (&id, &rect) in &scope.container_rects {
                             if self.nodes.get(&id).is_some_and(|n| n.is_container)
@@ -605,6 +745,13 @@ impl CanvasView {
             for map in std::mem::take(&mut self.view_layout_overrides).into_values() {
                 affected.extend(map.into_keys());
             }
+        }
+        if !removed.is_empty() && !self.inactive_layouts.is_empty() {
+            let removed: FxHashSet<_> = removed.iter().copied().collect();
+            self.inactive_layouts.retain(|root, positions| {
+                positions.retain(|id, _| !removed.contains(id));
+                !removed.contains(root) && !positions.is_empty()
+            });
         }
         for &id in removed {
             self.drag_preview_overrides.remove(&id);

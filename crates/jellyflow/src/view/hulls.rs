@@ -156,7 +156,7 @@ impl CanvasView {
             }
         }
         self.hulls.projected_options = next;
-        if !self.projected_view_active {
+        if !self.is_projected_view() {
             return false;
         }
         let mut changed = false;
@@ -195,9 +195,7 @@ impl CanvasView {
     }
 
     fn derive_hull(&self, id: NodeId, live: Option<&LiveNodeRects>) -> Option<RoundedHull> {
-        let options = self
-            .hulls
-            .effective_options(id, self.projected_view_active)?;
+        let options = self.hulls.effective_options(id, self.is_projected_view())?;
         if !self.is_node_effectively_visible(id) || self.is_container_collapsed(id) {
             return None;
         }
@@ -224,7 +222,7 @@ impl CanvasView {
     }
 
     pub(crate) fn refresh_hulls(&mut self, changed: impl IntoIterator<Item = NodeId>) {
-        if !self.hulls.has_any(self.projected_view_active) && self.hulls.dirty.is_empty() {
+        if !self.hulls.has_any(self.is_projected_view()) && self.hulls.dirty.is_empty() {
             return;
         }
         for id in changed {
@@ -258,12 +256,12 @@ impl CanvasView {
                     .extend(hulls.moving.drain().filter_map(|(_, hull)| hull));
             });
         }
-        if self.hulls.has_any(self.projected_view_active) {
+        if self.hulls.has_any(self.is_projected_view()) {
             for member in nodes.keys() {
                 if let Some(owner) = self.nodes.get(member).and_then(|node| node.container)
                     && self
                         .hulls
-                        .effective_options(owner, self.projected_view_active)
+                        .effective_options(owner, self.is_projected_view())
                         .is_some()
                 {
                     hulls
@@ -290,7 +288,7 @@ impl CanvasView {
         live: Option<&FrameHulls>,
         mut visit: impl FnMut(NodeId),
     ) {
-        if !self.hulls.has_any(self.projected_view_active) {
+        if !self.hulls.has_any(self.is_projected_view()) {
             return;
         }
         self.node_query.with(|scratch| {

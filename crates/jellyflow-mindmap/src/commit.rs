@@ -10,15 +10,15 @@ use jellyflow::{
 pub struct MindmapCommitReport {
     pub apply_outcome: ApplyOutcome,
     pub effects: CanvasEffects,
-    /// Planned document displacement. The pane compensates for the actual displayed displacement.
+    /// Planned displacement in the layout's coordinate system.
     pub anchor_world_delta: CanvasPoint,
     /// First requested node, if any. Multi-selection and explicit clearing are applied in full.
     pub next_selection: Option<NodeId>,
     pub edit_target: Option<NodeId>,
 }
 
-/// Commit pending records and existing-record edits together. Only a successful transaction
-/// changes the pane. A rejected command leaves pending input and camera directives untouched.
+/// Commit pending records and existing-record edits together. A validated projection-only
+/// plan updates the pane with a document no-op. Rejections preserve pending input and camera directives.
 pub fn apply_mindmap_plan_to_engine<T: MindmapCommitTarget + ?Sized>(
     engine: &mut CanvasEngine,
     target: &mut T,
@@ -34,7 +34,16 @@ pub fn apply_mindmap_plan_to_engine<T: MindmapCommitTarget + ?Sized>(
             target.node(id).map(|node| node.pos)
         }
     });
-    let outcome = apply_mindmap_plan_to(target, plan);
+    // Pending records are writes even when there are no edits to existing records.
+    let projection_only = plan.create_nodes.is_empty()
+        && plan.changes.is_empty()
+        && (!plan.projected_positions.is_empty() || !plan.projected_container_rects.is_empty());
+    let outcome = if projection_only {
+        plan.validate_for(target)
+            .map_or_else(ApplyOutcome::Rejected, |()| ApplyOutcome::Noop)
+    } else {
+        apply_mindmap_plan_to(target, plan)
+    };
     let mut effects = CanvasEffects::default();
     effects.apply_outcomes.push(outcome.clone());
     if let ApplyOutcome::Applied(receipt) = &outcome {
@@ -45,6 +54,11 @@ pub fn apply_mindmap_plan_to_engine<T: MindmapCommitTarget + ?Sized>(
             plan.next_selection.as_deref(),
         ));
         finish_commit(engine, target, plan, before, anchor, false, &mut effects);
+    } else if projection_only
+        && engine.view().is_projected_view()
+        && matches!(outcome, ApplyOutcome::Noop)
+    {
+        finish_commit(engine, target, plan, before, anchor, true, &mut effects);
     } else {
         if let ApplyOutcome::Rejected(error) = &outcome {
             effects
@@ -119,6 +133,43 @@ fn finish_commit<S: GraphSource + ?Sized>(
     apply_selection: bool,
     effects: &mut CanvasEffects,
 ) {
+    if engine.view().is_projected_view() {
+        // Patch the winning scopes in place so clearing a scope still releases its members.
+        let mut patches = std::collections::BTreeMap::new();
+        let owner_for = |id| {
+            engine.view().projected_layout_owner(id).unwrap_or_else(|| {
+                match plan.affected_roots.as_slice() {
+                    [root] if engine.view().locks_node_coordinates(*root) => *root,
+                    _ => id,
+                }
+            })
+        };
+        for (&id, &pos) in &plan.projected_positions {
+            patches
+                .entry(owner_for(id))
+                .or_insert_with(jellyflow_layout::ViewLayoutPatch::default)
+                .positions
+                .insert(id, pos);
+        }
+        for (&id, &rect) in &plan.projected_container_rects {
+            patches
+                .entry(owner_for(id))
+                .or_default()
+                .container_rects
+                .insert(id, rect);
+        }
+        for (root, patch) in patches {
+            effects.merge(engine.apply_projected_scope_patch(
+                source,
+                root,
+                patch.positions,
+                patch.container_rects,
+                [],
+                false,
+                false,
+            ));
+        }
+    }
     let delta = match (
         anchor,
         plan.anchor_node

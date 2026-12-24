@@ -210,7 +210,7 @@ fn extra_modifier_shortcut_does_not_trigger_copy_and_paste_filters_focus_root(
     );
 
     vcx.update(|window, cx| {
-        canvas.update(cx, |c, cx| c.set_focus_root(Some(root), false, window, cx));
+        canvas.update(cx, |c, cx| c.set_focus_root(Some(root), window, cx));
     });
     vcx.refresh().expect("refresh focus root");
     vcx.dispatch_keystroke(window, secondary_keystroke("d", false));

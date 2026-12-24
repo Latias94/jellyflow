@@ -375,14 +375,14 @@ impl CanvasEngine {
             self.preview_slot = None;
             effects.redraw |= self.clear_drag_preview_overrides(!committed);
         }
-        if !committed
-            && self.profile().interaction.layout_coordinate_policy
-                == crate::LayoutCoordinatePolicy::ProjectedView
+        if (!committed || settle.is_none())
+            && self.view.is_projected_view()
             && self.document == Some(stamp.key)
         {
             let mut animated = false;
             for (&id, &from) in &released {
-                if self.view.is_node_effectively_visible(id)
+                if self.view.locks_node_coordinates(id)
+                    && self.view.is_node_effectively_visible(id)
                     && let Some(to) = self.view.view_resting_pos(id)
                 {
                     animated |= self.layout_animator.animate_node(id, from, to);

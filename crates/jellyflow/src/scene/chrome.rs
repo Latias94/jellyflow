@@ -273,7 +273,7 @@ pub(super) fn fill_group_resize_chrome<S: GraphSource + ?Sized>(
     if !options.show_resize_handles
         || plan.overview_mode
         || policy.is_read_only()
-        || view.is_projected_view()
+        || view.selection_has_locked_coordinates()
     {
         return;
     }
@@ -286,7 +286,7 @@ pub(super) fn fill_group_resize_chrome<S: GraphSource + ?Sized>(
                 !view.is_container_collapsed(id)
                     && source
                         .node(id)
-                        .is_some_and(|facts| policy.node_resizable(&facts))
+                        .is_some_and(|facts| view.can_resize_node(policy, &facts))
             })
             .map(|node| (resize.bounds, node))
     } else if !presentation.has_active_gesture()

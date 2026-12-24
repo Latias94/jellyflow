@@ -28,10 +28,11 @@ impl ResizeMember {
         facts: &crate::NodeFacts<'_>,
     ) -> bool {
         view.is_node_effectively_visible(self.node)
+            && !view.locks_node_coordinates(self.node)
             && if self.resizable {
-                !view.is_container_collapsed(self.node) && policy.node_resizable(facts)
+                !view.is_container_collapsed(self.node) && view.can_resize_node(policy, facts)
             } else {
-                !self.movable || policy.node_draggable(facts)
+                !self.movable || view.can_drag_node(policy, facts)
             }
     }
 }
@@ -43,7 +44,10 @@ pub(crate) fn group_resize_bounds_and_anchor<S: GraphSource + ?Sized>(
     viewport: ViewRect,
     policy: &GraphPolicy,
 ) -> Option<(CanvasRect, NodeId)> {
-    if view.selection().nodes.len() < 2 || policy.is_read_only() || view.is_projected_view() {
+    if view.selection().nodes.len() < 2
+        || policy.is_read_only()
+        || view.selection_has_locked_coordinates()
+    {
         return None;
     }
     let visible = viewport.to_canvas_rect(view.viewport())?;
@@ -57,7 +61,7 @@ pub(crate) fn group_resize_bounds_and_anchor<S: GraphSource + ?Sized>(
         let Some(facts) = source.node(node) else {
             continue;
         };
-        let resizable = !view.is_container_collapsed(node) && policy.node_resizable(&facts);
+        let resizable = !view.is_container_collapsed(node) && view.can_resize_node(policy, &facts);
         if resizable {
             anchor.get_or_insert(node);
             if rect.intersection(visible).is_some() {
@@ -76,7 +80,10 @@ pub(crate) fn group_resize_selection<S: GraphSource + ?Sized>(
     viewport: ViewRect,
     policy: &GraphPolicy,
 ) -> Option<(CanvasRect, Vec<ResizeMember>)> {
-    if view.selection().nodes.len() < 2 || policy.is_read_only() || view.is_projected_view() {
+    if view.selection().nodes.len() < 2
+        || policy.is_read_only()
+        || view.selection_has_locked_coordinates()
+    {
         return None;
     }
     let visible = viewport.to_canvas_rect(view.viewport())?;
@@ -89,7 +96,8 @@ pub(crate) fn group_resize_selection<S: GraphSource + ?Sized>(
         .filter_map(|&node| {
             let rect = view.effective_node_rect(node, presentation)?;
             let facts = source.node(node)?;
-            let resizable = !view.is_container_collapsed(node) && policy.node_resizable(&facts);
+            let resizable =
+                !view.is_container_collapsed(node) && view.can_resize_node(policy, &facts);
             if resizable && rect.intersection(visible).is_some() {
                 resizable_count += 1;
             }
@@ -98,7 +106,7 @@ pub(crate) fn group_resize_selection<S: GraphSource + ?Sized>(
                 node,
                 rect,
                 resizable,
-                movable: resizable || policy.node_draggable(&facts),
+                movable: resizable || view.can_drag_node(policy, &facts),
             })
         })
         .collect();
@@ -126,10 +134,7 @@ impl CanvasController {
         sample: PointerSample,
         policy: &GraphPolicy,
     ) -> CanvasEffects {
-        if !self.profile.scene.show_resize_handles
-            || self.profile.interaction.layout_coordinate_policy
-                == crate::LayoutCoordinatePolicy::ProjectedView
-        {
+        if !self.profile.scene.show_resize_handles {
             return self.idle_output();
         }
         let viewport = ViewRect::new(Default::default(), sample.viewport_size);

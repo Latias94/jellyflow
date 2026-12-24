@@ -88,12 +88,9 @@ impl CanvasController {
         let Some(facts) = source.node(node) else {
             return self.idle_output();
         };
-        if !policy.node_resizable(&facts)
+        if !view.can_resize_node(policy, &facts)
             || !view.is_node_effectively_visible(node)
             || view.is_container_collapsed(node)
-            || (facts.is_container
-                && self.profile.interaction.layout_coordinate_policy
-                    == crate::LayoutCoordinatePolicy::ProjectedView)
         {
             return self.idle_output();
         }

@@ -309,7 +309,7 @@ fn window_peek_releases_pointer_capture_and_schedules_camera_motion() {
     let events = pointer_events(&mut ui, &canvas);
     ui.update(|window, cx| {
         canvas.update(cx, |canvas, cx| {
-            canvas.set_focus_root(Some(focus), false, window, cx);
+            canvas.set_focus_root(Some(focus), window, cx);
             canvas.set_tool_mode(ToolMode::Custom, cx);
         });
     });
