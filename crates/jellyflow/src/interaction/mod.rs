@@ -22,7 +22,7 @@ use crate::geometry::{CanvasPoint, CanvasRect, CanvasSize, ViewDelta, ViewPoint}
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::input::{CanvasEffects, PointerSample};
 use crate::model::{EdgeEndpoint, EdgeKind, EdgeRoute, HandlePosition, NodeSizing, PortDirection};
-use crate::policy::{ConnectionDecision, ConnectionEndpoint, ConnectionValidator, GraphPolicy};
+use crate::policy::{ConnectionDecision, ConnectionEndpoint};
 use crate::profile::{CanvasProfile, ConnectTriggerMode};
 use crate::routing::{EdgeEndpointPosition, bezier_edge_path, resolve_anchor_position};
 use crate::scene::{HitPlan, HitTarget};
@@ -134,6 +134,21 @@ impl PanSamples {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PointerStep {
+    Move,
+    Camera,
+    Release,
+}
+
+// Only the final segment can move while the pointer is stationary. Keep its
+// intersections separate so retracting the tip leaves older cuts intact.
+#[derive(Debug, Clone, Default)]
+struct CutTip {
+    edges: Vec<EdgeId>,
+    branches: Vec<NodeId>,
+}
+
 #[derive(Debug, Clone)]
 enum InteractionMode {
     Idle,
@@ -200,6 +215,7 @@ enum InteractionMode {
     },
     CuttingEdges {
         polyline: Vec<CanvasPoint>,
+        tip: CutTip,
         hit_edges: BTreeSet<EdgeId>,
         hit_branches: BTreeSet<NodeId>,
     },
@@ -273,6 +289,7 @@ pub(crate) struct CanvasController {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct GestureHits<'a> {
+    pub options: crate::RenderLayoutOptions,
     pub pointer_occluded: bool,
     pub plan: Option<&'a HitPlan>,
     pub layout: Option<&'a LiveGeometry>,
@@ -626,7 +643,7 @@ impl CanvasController {
         }
     }
 
-    fn clear_hover(&mut self) -> bool {
+    pub(crate) fn clear_hover(&mut self) -> bool {
         let side_cleared = self.clear_connect_hover();
         let hover_cleared = self.set_hover(HitTarget::Background, None, None, None);
         side_cleared || hover_cleared
@@ -803,31 +820,33 @@ impl CanvasController {
         .filter(|next| *next != view.viewport)
     }
 
+    /// Only gestures that already own a world-space preview follow camera changes.
+    pub(crate) fn follows_camera(&self) -> bool {
+        matches!(
+            self.mode,
+            InteractionMode::DraggingNodes(_)
+                | InteractionMode::ResizingNode(_)
+                | InteractionMode::ResizingGroup(_)
+                | InteractionMode::BendingEdge(_)
+                | InteractionMode::DraggingEdgeLabel(_)
+                | InteractionMode::Marquee { .. }
+                | InteractionMode::Lassoing { .. }
+                | InteractionMode::CuttingEdges { .. }
+                | InteractionMode::ExternalDragging { .. }
+                | InteractionMode::Connecting {
+                    phase: ConnectPhase::Pressed { dragged: true, .. } | ConnectPhase::ClickArmed,
+                    ..
+                }
+        )
+    }
+
     fn auto_pan_step(
         &self,
         sample: PointerSample,
         dt_secs: f32,
         branch: bool,
     ) -> Option<ViewDelta> {
-        if !branch
-            && !matches!(
-                self.mode,
-                InteractionMode::DraggingNodes(_)
-                    | InteractionMode::ResizingNode(_)
-                    | InteractionMode::ResizingGroup(_)
-                    | InteractionMode::BendingEdge(_)
-                    | InteractionMode::DraggingEdgeLabel(_)
-                    | InteractionMode::Marquee { .. }
-                    | InteractionMode::Lassoing { .. }
-                    | InteractionMode::CuttingEdges { .. }
-                    | InteractionMode::ExternalDragging { .. }
-                    | InteractionMode::Connecting {
-                        phase: ConnectPhase::Pressed { dragged: true, .. }
-                            | ConnectPhase::ClickArmed,
-                        ..
-                    }
-            )
-        {
+        if !branch && !self.follows_camera() {
             return None;
         }
         let v = auto_pan_velocity(
@@ -853,28 +872,16 @@ impl CanvasController {
             .is_some()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn on_tick<S: GraphSource + ?Sized>(
+    pub(crate) fn auto_pan_viewport(
         &mut self,
-        source: &S,
-        view: &mut CanvasView,
+        view: &CanvasView,
         dt_secs: f32,
         sample: PointerSample,
-        policy: &GraphPolicy,
-        validator: Option<ConnectionValidator<'_>>,
-        hits: GestureHits<'_>,
-        events: &mut Vec<CanvasEvent>,
         branch: bool,
-    ) -> CanvasEffects {
-        if policy.is_read_only() && self.has_document_gesture() {
-            return self.reject_read_only();
-        }
-        if !dt_secs.is_finite() || dt_secs <= 0.0 {
-            return self.idle_output();
-        }
+    ) -> Option<ViewportTransform> {
         let Some(step) = self.auto_pan_step(sample, dt_secs, branch) else {
             self.pan_residual = [0.; 2];
-            return self.idle_output();
+            return None;
         };
         let current = view.viewport;
         let advance = |old: f32, delta: f32, residual: f64| {
@@ -899,24 +906,13 @@ impl CanvasController {
             })
         else {
             self.pan_residual = [0.; 2];
-            return self.idle_output();
+            return None;
         };
         self.pan_residual = [
             if next.pan.x == x { rx } else { 0. },
             if next.pan.y == y { ry } else { 0. },
         ];
-        if next == current {
-            return self.idle_output();
-        }
-        view.viewport = next;
-        let mut effects =
-            self.advance_pointer(source, view, sample, policy, validator, hits, false, events);
-        events.push(CanvasEvent::ViewportChanged {
-            viewport: next,
-            origin: ChangeOrigin::User,
-        });
-        effects.redraw = true;
-        effects
+        (next != current).then_some(next)
     }
 
     pub fn visual_rect(&self, node: NodeId, rect: CanvasRect) -> Option<CanvasRect> {
@@ -987,8 +983,40 @@ impl CanvasController {
                 | InteractionMode::ResizingGroup(_)
                 | InteractionMode::BendingEdge(_)
                 | InteractionMode::DraggingEdgeLabel(_)
+                | InteractionMode::PendingMarquee { .. }
+                | InteractionMode::PendingLasso { .. }
+                | InteractionMode::Marquee { .. }
+                | InteractionMode::Lassoing { .. }
+                | InteractionMode::Connecting {
+                    phase: ConnectPhase::ClickArmed | ConnectPhase::Pressed { dragged: true, .. },
+                    ..
+                }
                 | InteractionMode::ExternalDragging { .. }
         )
+    }
+
+    pub(crate) fn active_handle(&self) -> Option<HitTarget> {
+        match &self.mode {
+            InteractionMode::Connecting {
+                reconnecting: Some((edge, endpoint)),
+                ..
+            } => Some(HitTarget::Reconnect(*edge, *endpoint)),
+            InteractionMode::PendingBend { state, .. } => Some(HitTarget::Bend(state.edge)),
+            InteractionMode::PendingResize { state, .. } => {
+                Some(HitTarget::Resize(state.node, state.handle))
+            }
+            InteractionMode::PendingGroupResize { state, .. } => {
+                Some(HitTarget::GroupResize(state.preview.handle))
+            }
+            InteractionMode::ResizingNode(state) => {
+                Some(HitTarget::Resize(state.node, state.handle))
+            }
+            InteractionMode::ResizingGroup(state) => {
+                Some(HitTarget::GroupResize(state.preview.handle))
+            }
+            InteractionMode::BendingEdge(state) => Some(HitTarget::Bend(state.edge)),
+            _ => None,
+        }
     }
 
     pub(crate) const fn hovered_part(&self) -> Option<crate::CanvasPart> {
@@ -1016,16 +1044,7 @@ impl CanvasController {
                         ..
                     }
                 ),
-            pressed_handle: match &self.mode {
-                InteractionMode::PendingBend { state, .. } => Some(HitTarget::Bend(state.edge)),
-                InteractionMode::PendingResize { state, .. } => {
-                    Some(HitTarget::Resize(state.node, state.handle))
-                }
-                InteractionMode::PendingGroupResize { state, .. } => {
-                    Some(HitTarget::GroupResize(state.preview.handle))
-                }
-                _ => None,
-            },
+            pressed_handle: self.active_handle(),
             hovered_target: self.hovered_target,
             hovered_part: self.hovered_part,
             hovered_node,
@@ -1142,6 +1161,11 @@ impl CanvasController {
                 current_canvas,
                 ..
             } => {
+                out.marquee_contains_mode = self
+                    .profile
+                    .interaction
+                    .marquee_selection_mode
+                    .contains(start_canvas.x, current_canvas.x);
                 out.marquee_rect = CanvasRect::from_points(*start_canvas, *current_canvas);
             }
             InteractionMode::Lassoing { points, .. } => {
@@ -1149,10 +1173,13 @@ impl CanvasController {
             }
             InteractionMode::CuttingEdges {
                 polyline,
+                tip,
                 hit_edges,
                 hit_branches,
             } => {
                 out.cut_polyline.clone_from(polyline);
+                out.cut_edges.extend(&tip.edges);
+                out.cut_structural_branches.extend(&tip.branches);
                 out.cut_edges.extend(hit_edges);
                 out.cut_structural_branches.extend(hit_branches);
             }

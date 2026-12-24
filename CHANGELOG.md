@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Hold `Space` during an active canvas gesture to pan, then release it to resume. Wire targets, drag previews, selection regions, knife strokes, resize handles, bends and labels follow wheel, pinch and animated camera changes.
+- Shift and Ctrl/Cmd update live marquee and lasso selection immediately. A configured body-connect shortcut shows a crosshair over eligible cards. Rectangular selection supports containment, directional selection and optional edge exclusion.
+- Camera motion suppresses idle hover by default. Resize, bend and reconnect handles expose animated `hover_progress` for shared and custom renderers.
+- Opt in to a wheel and pinch zoom stop with `ZoomDetent::hundred_percent()` or bounded rubber-band panning with `MotionProfile::with_overscroll_resistance`.
 - `WireDrop::reconnecting_edge: Option<(EdgeId, EdgeEndpoint)>` identifies the existing edge and moved endpoint when an empty-space `CanvasEvent::WireDropped` came from reconnecting an edge (via a reconnect knob or single-capacity port), letting hosts cleanly distinguish reconnect cancel/disconnect from brand-new wire card creation (`None`).
 
 ---

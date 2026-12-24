@@ -9,6 +9,8 @@ mod node;
 mod paint;
 mod theme;
 
+/// The egui canvas state, also available under its original name [FlowCanvasState].
+pub use canvas::FlowCanvasState as EguiCanvas;
 pub use canvas::{ExternalDrop, FlowCanvasResponse, FlowCanvasState, KeyResolver};
 pub use ime::{ImeState, ime_state};
 pub use input::key_sample_from_event;
@@ -19,12 +21,12 @@ pub use jellyflow::{
     DropCommitOutcome, DropPreviewLabels, DropRequest, EdgeStyleTarget, EdgeVisualRole,
     EmphasisMode, ExternalDragPayload, FrameBudgetPolicy, GesturePhase, GridStyle, HitDetail,
     HostPartId, InputPreset, KeyBinding, KeyBindingOverride, KeyChord, KeySample, KeymapMode,
-    KeymapOverrides, LayoutCoordinatePolicy, LogicalKey, MiniMapPlacement, ModifiersState,
-    NodeBodyConnectModifier, NodeConnectAnchorMode, NodeConnectHandleRolePolicy,
+    KeymapOverrides, LayoutCoordinatePolicy, LogicalKey, MarqueeSelectionMode, MiniMapPlacement,
+    ModifiersState, NodeBodyConnectModifier, NodeConnectAnchorMode, NodeConnectHandleRolePolicy,
     NodeConnectHandleVisibility, OffscreenIndicatorClickPolicy, OverlayOwner, PopoverPlacement,
     RasterRequest, RasterSlot, ResizeHandleStyle, RevealOptions, RevealOutcome, RevealPlan,
     RevealRestore, RevealTarget, RevealZoomPolicy, StrokeCap, SwrLookup, SwrRasterCache,
-    SwrRequest, ToolMode, ViewEdgeId, ViewportSettled, WheelSource, default_a11y_label,
+    SwrRequest, ToolMode, ViewEdgeId, ViewportSettled, WheelSource, ZoomDetent, default_a11y_label,
 };
 pub use node::{
     CanvasCallbacks, CanvasLayerPainter, CanvasPaintContext, DragPreviewHandler, DropHandler,

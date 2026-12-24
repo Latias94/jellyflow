@@ -146,6 +146,7 @@ pub enum GesturePhase {
     Update,
     Momentum,
     End,
+    Cancel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

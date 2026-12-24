@@ -197,6 +197,8 @@ impl NodeLayoutItem {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct ResizeHandleItem {
+    /// Paint-only hover intensity in the unit interval.
+    pub hover_progress: f32,
     /// For a group handle, identifies the first resizable member of the selection.
     pub node: NodeId,
     pub handle: ResizeHandle,
@@ -222,6 +224,8 @@ pub struct EdgeLabelItem {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct BendHandleItem {
+    /// Paint-only hover intensity in the unit interval.
+    pub hover_progress: f32,
     pub edge: EdgeId,
     pub screen_pos: ViewPoint,
     pub has_custom_center: bool,
@@ -230,6 +234,8 @@ pub struct BendHandleItem {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct ReconnectKnobItem {
+    /// Paint-only hover intensity in the unit interval.
+    pub hover_progress: f32,
     pub edge: EdgeId,
     pub endpoint: EdgeEndpoint,
     pub screen_pos: ViewPoint,

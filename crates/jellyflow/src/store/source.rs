@@ -308,6 +308,15 @@ impl<N, E, P> GraphSource for GraphStore<N, E, P> {
         self.policy
     }
 
+    fn validate_connection_preview(
+        &self,
+        from: crate::ConnectionEndpoint,
+        to: crate::ConnectionEndpoint,
+        kind: crate::EdgeKind,
+    ) -> Result<(), String> {
+        self.validate_custom_connection(from, to, kind)
+    }
+
     fn node_count(&self) -> usize {
         self.graph.nodes.len()
     }

@@ -335,13 +335,13 @@ pub(crate) struct HitGeometry {
 pub(crate) struct FrameChrome {
     pub(super) candidates: Vec<(super::OffscreenIndicatorItem, f32)>,
     pub(super) obstacles: Vec<ViewRect>,
-    pub(super) resize: Vec<ResizeHandleItem>,
+    pub(crate) resize: Vec<ResizeHandleItem>,
     pub(super) resize_bands: Vec<(CanvasPart, ViewRect)>,
-    pub(super) group_resize: Vec<ResizeHandleItem>,
-    pub(super) bends: Vec<BendHandleItem>,
-    pub(super) reconnect: Vec<ReconnectKnobItem>,
+    pub(crate) group_resize: Vec<ResizeHandleItem>,
+    pub(crate) bends: Vec<BendHandleItem>,
+    pub(crate) reconnect: Vec<ReconnectKnobItem>,
     pub(super) branch_handles: Vec<(NodeId, ViewPoint)>,
-    pub(super) connects: Vec<NodeConnectHandleItem>,
+    pub(crate) connects: Vec<NodeConnectHandleItem>,
     pub(super) labels: Vec<EdgeLabelItem>,
     pub(super) indicators: Vec<super::OffscreenIndicatorItem>,
     connect_bridges: Vec<ConnectBridge>,
@@ -792,6 +792,12 @@ impl Default for HitGeometry {
         }
     }
 }
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ChromeScratch {
+    layout: RenderLayoutPlan,
+    nodes: Vec<NodeId>,
+}
+
 impl HitPlan {
     pub(super) fn clear(&mut self) {
         self.frame_rev = 0;
@@ -882,7 +888,12 @@ impl HitPlan {
         presentation: &InteractionPresentation,
         handles: &ConnectHandles,
         minimap: Option<ViewRect>,
+        defer_chrome: bool,
     ) {
+        if !defer_chrome {
+            // A host can seed a formal frame with a cloned engine input snapshot.
+            self.deferred = None;
+        }
         self.clip_changed = false;
         let handle_radius = positive_px(profile.scene.handle_hit_radius_px);
         let clip = HandleClip::new(options.viewport_size, &self.occluders, minimap);
@@ -995,20 +1006,36 @@ impl HitPlan {
         geometry.edge_radius = positive_px(profile.scene.edge_pick_radius_px);
         geometry.min_node_hit_size_px = profile.scene.min_node_hit_size_px;
         self.overlays.clear();
-        self.deferred = None;
     }
-    pub(super) fn with_deferred_chrome(
-        mut self,
+
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.deferred.is_some()
+    }
+
+    pub(crate) fn take_presentation(&mut self) -> InteractionPresentation {
+        self.deferred
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .map(|chrome| std::mem::take(&mut chrome.presentation))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn set_deferred_chrome(
+        &mut self,
         policy: GraphPolicy,
         options: RenderLayoutOptions,
-        presentation: &InteractionPresentation,
-    ) -> Self {
-        self.deferred = Some(Arc::new(DeferredChrome {
+        presentation: InteractionPresentation,
+    ) {
+        let next = DeferredChrome {
             policy,
             options,
-            presentation: presentation.clone(),
-        }));
-        self
+            presentation,
+        };
+        if let Some(chrome) = self.deferred.as_mut().and_then(Arc::get_mut) {
+            *chrome = next;
+        } else {
+            self.deferred = Some(Arc::new(next));
+        }
     }
 
     /// The resolved panel used for minimap hits in this plan.
@@ -1147,7 +1174,7 @@ impl HitPlan {
         source: &S,
         point: ViewPoint,
     ) -> HitDetail {
-        self.pick_with_minimap(view, source, point, true)
+        self.pick_with_minimap(view, source, point, true, &mut Default::default())
     }
 
     pub(crate) fn set_brackets(&mut self, view: &mut CanvasView, plan: &super::EdgePaintPlan) {
@@ -1197,6 +1224,7 @@ impl HitPlan {
         source: &S,
         point: ViewPoint,
         include_minimap: bool,
+        scratch: &mut ChromeScratch,
     ) -> HitDetail {
         let geometry = &self.geometry;
         if view.viewport() != geometry.viewport
@@ -1206,7 +1234,7 @@ impl HitPlan {
         {
             return self.detail(CanvasPart::Canvas, None);
         }
-        if let Some(chrome) = self.pick_chrome(view, source, point, include_minimap) {
+        if let Some(chrome) = self.pick_chrome(view, source, point, include_minimap, scratch) {
             return chrome;
         }
         if let Some(canvas) = point.to_canvas_point(geometry.viewport)
@@ -1283,11 +1311,10 @@ impl HitPlan {
             .unwrap_or_else(|| self.detail(CanvasPart::Canvas, None))
     }
 
-    pub(crate) fn connect_handles_mut(&mut self) -> &mut [NodeConnectHandleItem] {
+    pub(crate) fn chrome_mut(&mut self) -> &mut FrameChrome {
         &mut Arc::get_mut(&mut self.geometry)
             .expect("exclusive frame geometry")
             .chrome
-            .connects
     }
     pub(crate) fn resize_band_rects(&self) -> impl Iterator<Item = ViewRect> + '_ {
         self.geometry.resize_bands.iter().map(|(_, r)| *r)
@@ -1307,6 +1334,7 @@ impl HitPlan {
         source: &S,
         point: ViewPoint,
         include_minimap: bool,
+        scratch: &mut ChromeScratch,
     ) -> Option<HitDetail> {
         let geometry = &self.geometry;
         if let Some(&rect) = self
@@ -1341,10 +1369,10 @@ impl HitPlan {
                 ));
             }
         }
-        let deferred = self
-            .deferred
-            .as_ref()
-            .map(|chrome| self.resolve_chrome(view, source, point, chrome));
+        let deferred = self.deferred.as_ref().map(|chrome| {
+            self.resolve_chrome(view, source, point, chrome, scratch);
+            &scratch.layout
+        });
         let (resize, group_resize, bends, reconnect, labels) = if let Some(plan) = &deferred {
             (
                 &plan.resize_handles,
@@ -1488,16 +1516,23 @@ impl HitPlan {
         source: &S,
         point: ViewPoint,
         chrome: &DeferredChrome,
-    ) -> RenderLayoutPlan {
+        scratch: &mut ChromeScratch,
+    ) {
         let geometry = &self.geometry;
         let options = chrome.options;
-        let mut plan = RenderLayoutPlan {
-            viewport: geometry.viewport,
-            viewport_size: options.viewport_size,
-            lod: geometry.lod,
-            overview_mode: geometry.lod == NodeLod::Overview,
-            ..RenderLayoutPlan::default()
-        };
+        let plan = &mut scratch.layout;
+        plan.viewport = geometry.viewport;
+        plan.viewport_size = options.viewport_size;
+        plan.lod = geometry.lod;
+        plan.overview_mode = geometry.lod == NodeLod::Overview;
+        plan.group_resize_bounds = None;
+        plan.group_resize_handles.clear();
+        plan.resize_handles.clear();
+        plan.resize_bands.clear();
+        plan.bend_handles.clear();
+        plan.reconnect_knobs.clear();
+        plan.edge_labels.clear();
+        plan.visible_edges.clear();
         let radius = geometry.handle_radius.max(5.0);
         let query = circle_bounds(point, radius);
         super::chrome::fill_group_resize_chrome(
@@ -1506,18 +1541,19 @@ impl HitPlan {
             &chrome.presentation,
             &chrome.policy,
             options,
-            &mut plan,
+            plan,
         );
         if plan.group_resize_bounds.is_none()
             && options.show_resize_handles
             && !chrome.policy.is_read_only()
             && !view.selection().nodes.is_empty()
         {
-            let mut ids = view.visible_nodes(source, query, 0.0);
+            let ids = &mut scratch.nodes;
+            view.visible_nodes_into(query, 0., ids);
             ids.retain(|id| !geometry.node_overrides.contains_key(id));
             ids.extend(geometry.node_overrides.keys().copied());
-            view.sort_nodes_for_paint(&mut ids);
-            for node in ids {
+            view.sort_nodes_for_paint(ids);
+            for &node in ids.iter() {
                 if !view.selection().nodes.contains(&node)
                     || options.item_lod(
                         view,
@@ -1553,7 +1589,7 @@ impl HitPlan {
         }
         let edge_radius = radius + positive_px(options.reconnect_knob_inset_px);
         if let Some(bounds) = circle_bounds(point, edge_radius).to_canvas_rect(geometry.viewport) {
-            plan.visible_edges = view.indexed_edge_ids(bounds);
+            view.indexed_edge_ids_into(bounds, &mut plan.visible_edges);
             plan.visible_edges
                 .retain(|edge| !geometry.edge_overrides.contains_key(edge));
             plan.visible_edges
@@ -1574,15 +1610,14 @@ impl HitPlan {
                 &chrome.presentation,
                 &chrome.policy,
                 options,
-                &mut plan,
+                plan,
                 false,
                 Some(&geometry.edge_overrides),
                 &[],
             );
         }
         HandleClip::new(options.viewport_size, &self.occluders, geometry.minimap)
-            .cull(&mut plan, geometry.handle_radius);
-        plan
+            .cull(plan, geometry.handle_radius);
     }
 
     /// Identifies the owning card for a hit or a hover bridge. Hover bridges keep the card's

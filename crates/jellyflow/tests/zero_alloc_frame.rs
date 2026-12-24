@@ -1357,3 +1357,224 @@ fn programmatic_zero_handle_connect_pointer_move_is_allocation_free() {
             .is_some_and(|(ep, d)| ep.node == b && d.is_allowed())
     );
 }
+
+#[test]
+fn camera_sync_and_optical_handle_frames_reuse_scratch() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(
+        node_at(160., 160.)
+            .with_fixed_size(CanvasSize::new(120., 80.))
+            .with_resizable(true),
+    );
+    let b = g.add_node(node_at(460., 160.).with_fixed_size(CanvasSize::new(120., 80.)));
+    let edge = g.add_edge(Edge::between_nodes(a, b).with_route(EdgeRoute::workflow_bezier()));
+    let mut store = GraphStore::new(g);
+    let mut profile = CanvasProfile::workflow();
+    profile.motion = MotionProfile::snappy();
+    profile.connection.show_node_connect_handles = false;
+    let mut engine = CanvasEngine::new(profile);
+    let size = ViewSize::new(900., 600.);
+    let mut mount = MountPlan::default();
+    let mut frame = FramePlan::default();
+    let mut fx = CanvasEffects::default();
+    let mut selection = Selection::default();
+    selection.nodes.insert(a);
+    selection.edges.insert(edge);
+    engine.set_selection(&store, selection);
+    let mut render = |e: &mut CanvasEngine, s: &GraphStore, f: &mut FramePlan| {
+        e.begin_frame_into(s, size, &mut mount);
+        assert_eq!(
+            e.finish_frame_into(s, &mut mount, &[], f),
+            FinishFrameStatus::Accepted
+        );
+    };
+    render(&mut engine, &store, &mut frame);
+    let pos = frame.resize_handles()[0].screen_pos;
+    let bend = frame.bend_handles()[0].screen_pos;
+    let sample =
+        |pos| PointerSample::new(pos, PointerButton::Left, Default::default(), size, 1., 1);
+    for i in 0..32 {
+        let input = CanvasInput::PointerMove(sample(if i % 2 == 0 { pos } else { bend }));
+        let count = allocations(|| {
+            engine.dispatch_into(&mut store, input, Default::default(), &mut fx);
+            engine.tick_into(&store, 0.016, &mut fx);
+            render(&mut engine, &store, &mut frame);
+        });
+        if i >= 8 {
+            assert_eq!(count, 0, "optical handle transition {i}");
+            assert!(
+                frame.resize_handles()[0].hover_progress > 0.
+                    && frame.bend_handles()[0].hover_progress > 0.
+            );
+        }
+    }
+    engine.begin_connect_from_node(&store, a, None);
+    let pointer = ViewPoint::new(350., 300.);
+    engine.dispatch_into(
+        &mut store,
+        CanvasInput::PointerMove(sample(pointer)),
+        Default::default(),
+        &mut fx,
+    );
+    for i in 0..32 {
+        let pan = ViewDelta::new(if i % 2 == 0 { 4. } else { -4. }, 0.);
+        let input = CanvasInput::Pinch(PinchSample::new(pointer, 1., size).with_pan_delta(pan));
+        let zoom = CanvasInput::Wheel(
+            WheelSample::new(
+                ViewPoint::new(320., 260.),
+                ViewDelta::new(0., pan.x),
+                Default::default(),
+                size,
+            )
+            .with_source(WheelSource::MouseWheel),
+        );
+        let count = allocations(|| {
+            engine.dispatch_into(&mut store, input, Default::default(), &mut fx);
+            engine.dispatch_into(&mut store, zoom, Default::default(), &mut fx);
+            let before = engine.viewport();
+            engine.tick_into(&store, 0.016, &mut fx);
+            assert_ne!(engine.viewport(), before);
+            render(&mut engine, &store, &mut frame);
+        });
+        if i >= 8 {
+            assert_eq!(count, 0, "wire camera sync {i}");
+        }
+        assert_eq!(
+            frame
+                .presentation
+                .connection_preview
+                .as_ref()
+                .unwrap()
+                .cursor_canvas,
+            pointer.to_canvas_point(engine.viewport()).unwrap()
+        );
+    }
+}
+
+#[test]
+fn stationary_lasso_and_knife_tips_do_not_grow_with_camera_frames() {
+    let mut g: Graph = Graph::new();
+    let a = g.add_node(node_at(100., 100.).with_fixed_size(CanvasSize::new(120., 80.)));
+    let b = g.add_node(node_at(500., 100.).with_fixed_size(CanvasSize::new(120., 80.)));
+    let edge = g.add_edge(Edge::between_nodes(a, b).with_route(EdgeRoute::Straight));
+    let mut store = GraphStore::new(g);
+    let size = ViewSize::new(800., 600.);
+    let sample = |y| {
+        PointerSample::new(
+            ViewPoint::new(350., y),
+            PointerButton::Left,
+            Default::default(),
+            size,
+            1.,
+            1,
+        )
+    };
+    for tool in [ToolMode::Lasso, ToolMode::Cut] {
+        let mut e = CanvasEngine::new(CanvasProfile::workflow());
+        e.set_tool_mode(tool);
+        let mut fx = CanvasEffects::default();
+        let mut presentation = InteractionPresentation::default();
+        for input in [
+            CanvasInput::PointerDown(sample(80.)),
+            CanvasInput::PointerMove(sample(180.)),
+        ] {
+            e.dispatch_into(&mut store, input, Default::default(), &mut fx);
+        }
+        for i in 0..160 {
+            let retract = i % 2 == 0;
+            let delta = ViewDelta::new(0., if retract { 70. } else { -70. });
+            let input = CanvasInput::Pinch(
+                PinchSample::new(sample(180.).view_pos, 1., size).with_pan_delta(delta),
+            );
+            let count = allocations(|| {
+                e.dispatch_into(&mut store, input, Default::default(), &mut fx);
+                e.populate_presentation_into(&store, &mut presentation);
+            });
+            if i > 5 {
+                assert_eq!(count, 0, "{tool:?} camera step {i}");
+            }
+            if tool == ToolMode::Cut {
+                assert_eq!(presentation.cut_polyline.len(), 2);
+                assert_eq!(presentation.cut_edges.contains(&edge), !retract);
+            } else {
+                assert_eq!(presentation.lasso_polygon.len(), 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn stationary_card_hover_reuses_hit_geometry_during_camera_animation() {
+    camera_hover_workload(false);
+}
+
+#[test]
+fn stationary_card_hover_during_combined_camera_and_layout_animation() {
+    camera_hover_workload(true);
+}
+
+fn camera_hover_workload(animate_layout: bool) {
+    let mut graph: Graph = Graph::new();
+    let id = graph.add_node(
+        node_at(100., 100.)
+            .with_fixed_size(CanvasSize::new(180., 120.))
+            .with_resizable(true),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::new(CanvasProfile::workflow());
+    engine.set_suppress_hover_during_camera_motion(false);
+    engine.select_node(&store, Some(id));
+    let size = ViewSize::new(900., 600.);
+    let mut mount = MountPlan::default();
+    let mut frame = FramePlan::default();
+    let mut fx = CanvasEffects::default();
+    engine.begin_frame_into(&store, size, &mut mount);
+    engine.finish_frame_into(&store, &mut mount, &[], &mut frame);
+    engine.dispatch_into(
+        &mut store,
+        CanvasInput::PointerMove(PointerSample::new(
+            ViewPoint::new(190., 160.),
+            PointerButton::Left,
+            Default::default(),
+            size,
+            0.,
+            1,
+        )),
+        Default::default(),
+        &mut fx,
+    );
+    for i in 0..6 {
+        let x = if i % 2 == 0 { 24. } else { 0. };
+        if animate_layout {
+            // Finish the previous transition so the same destination starts a fresh flight.
+            engine.settle_animations();
+            let before = LayoutSnapshot::new(
+                [(id, CanvasPoint::new(80., 100.))].into_iter().collect(),
+                Default::default(),
+            );
+            assert!(engine.animate_layout_from(&before, &store));
+        }
+        engine.animate_viewport_to(
+            ViewportTransform::new(CanvasPoint::new(x, 0.), 1.).unwrap(),
+            ViewportTransition::FAST,
+        );
+        for j in 0..8 {
+            let before = engine.viewport();
+            let count = allocations(|| {
+                engine.tick_into(&store, 0.008, &mut fx);
+                engine.begin_frame_into(&store, size, &mut mount);
+                assert_eq!(
+                    engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+                    FinishFrameStatus::Accepted
+                );
+            });
+            assert_ne!(engine.viewport(), before);
+            assert_eq!(frame.presentation.hovered_node, Some(id));
+            assert_eq!(engine.is_layout_animating(), animate_layout);
+            assert!(engine.is_camera_active());
+            if i > 0 {
+                assert_eq!(count, 0, "camera hover {i}/{j}");
+            }
+        }
+    }
+}

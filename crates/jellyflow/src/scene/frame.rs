@@ -121,6 +121,16 @@ pub struct MountPlan {
     options: RenderLayoutOptions,
 }
 
+/// Reuse both sides of the geometry swap with the engine's deferred hit plan.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InputGeometryScratch {
+    live: crate::view::LiveGeometry,
+    active: FxHashSet<EdgeId>,
+    visible: Vec<EdgeId>,
+    extra: Vec<EdgeId>,
+    budget: crate::view::FrameRouteBudget,
+}
+
 impl Default for MountPlan {
     fn default() -> Self {
         Self {
@@ -780,6 +790,7 @@ impl CanvasView {
             presentation,
             &handles,
             minimap_projection.map(|projection| projection.panel_rect),
+            false,
         );
         mount.live = live;
         let hovered_node_rect = presentation.hovered_node.and_then(|id| {
@@ -813,17 +824,49 @@ impl CanvasView {
         mount.visible_edges = layout.visible_edges;
         mount.offscreen_labels = offscreen_labels;
     }
-    pub(crate) fn rebuild_hit_plan<S: GraphSource + ?Sized>(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rebuild_hit_plan_into<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
         profile: &CanvasProfile,
         options: RenderLayoutOptions,
-        presentation: &InteractionPresentation,
+        presentation: InteractionPresentation,
         minimap: Option<ViewRect>,
         occluders: &std::sync::Arc<[ViewRect]>,
-    ) -> HitPlan {
+        hit: &mut HitPlan,
+        scratch: &mut InputGeometryScratch,
+        passive: bool,
+    ) {
         let viewport_size = options.viewport_size;
-        self.resolve_viewport_edges(source, viewport_rect(viewport_size));
+        let viewport_rect = viewport_rect(viewport_size);
+        if passive && profile.frame_budget.max_dirty_routes_per_frame.is_some() {
+            // Reserve the entire dirty-route allowance for the two formal frame phases.
+            // Passive probes use the same straight previews as a budget-exhausted frame.
+            scratch.budget.remaining = Some(0);
+            (scratch.visible, scratch.extra, scratch.live) = self.scene_edges_reusing(
+                source,
+                viewport_rect,
+                &presentation,
+                profile.scene.include_unlabeled_edge_labels,
+                (
+                    std::mem::take(&mut scratch.visible),
+                    std::mem::take(&mut scratch.extra),
+                    std::mem::take(&mut scratch.live),
+                ),
+                &mut scratch.active,
+                &mut scratch.budget,
+            );
+        } else {
+            self.resolve_viewport_edges(source, viewport_rect);
+            self.live_geometry_in_into(
+                source,
+                &presentation,
+                super::chrome::edge_label_view_rect(viewport_size).to_canvas_rect(self.viewport()),
+                &mut scratch.live,
+                &mut scratch.active,
+                &mut Default::default(),
+            );
+        }
         let viewport = self.viewport();
         let lod = options.resolve_lod(viewport.zoom);
         let mut layout = super::RenderLayoutPlan {
@@ -840,27 +883,27 @@ impl CanvasView {
             &source.policy(),
             profile,
             &layout,
-            presentation,
+            &presentation,
             clip,
         );
-        let mut hit = HitPlan::default();
+        if std::sync::Arc::get_mut(&mut hit.geometry).is_none() {
+            // A host can retain a clone of the previous input snapshot.
+            hit.geometry = Default::default();
+        }
         hit.occluders.clone_from(occluders);
         hit.build(
-            &mut self.live_geometry_in(
-                source,
-                presentation,
-                super::chrome::edge_label_view_rect(viewport_size).to_canvas_rect(viewport),
-            ),
+            &mut scratch.live,
             options,
             self,
             source,
             profile,
             &mut layout,
-            presentation,
+            &presentation,
             &handles,
             minimap,
+            true,
         );
-        hit.with_deferred_chrome(source.policy(), options, presentation)
+        hit.set_deferred_chrome(source.policy(), options, presentation);
     }
 
     pub(crate) fn project_minimap<S: GraphSource + ?Sized>(

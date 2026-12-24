@@ -151,9 +151,18 @@ impl CanvasEngine {
         ctx: InputContext,
         stamp: DocumentStamp,
     ) -> CanvasEffects {
+        self.last_input_allows_body_connect = ctx.allow_drag && !ctx.child_owns_press();
         if ctx.over_occluder || self.occluded(sample.view_pos) {
             self.record_text_surface(target, HitTarget::Occluder, sample, ctx);
             return CanvasEffects::default();
+        }
+        if self.mid_gesture_pan.is_some() {
+            // Click-armed wires have no captured button. A second press while Space is
+            // down must not replace the suspended wire with a normal canvas pan.
+            return CanvasEffects {
+                consumed: true,
+                ..Default::default()
+            };
         }
         if !ctx.allow_drag
             || self.pointer.is_some()
@@ -223,6 +232,7 @@ impl CanvasEngine {
             || owner != PressOwner::Canvas
             || (tool == ToolMode::Custom && editing_here && !self.controller.is_connecting())
         {
+            self.last_input_allows_body_connect = false;
             self.clicks.clear();
             return CanvasEffects {
                 focus: if primary && owner == PressOwner::Text && !ctx.has_keyboard_focus {
@@ -256,6 +266,12 @@ impl CanvasEngine {
             && self.controller.is_connecting()
             && !self.space_held
             && !profile.bindings.pan_button.contains(sample.button);
+        let resume_return = self.overscroll_return && active_click_connect;
+        if self.overscroll_return && !is_pan && !active_click_connect {
+            self.snap_overscroll_to_constraints();
+        }
+        // A direct pan takes over the displayed overshoot and owns its next release.
+        self.overscroll_return = false;
         self.animator.cancel();
         let edit_ended = self.editing_node().is_some() && !editing_here;
         if edit_ended {
@@ -297,7 +313,7 @@ impl CanvasEngine {
                 hit,
             )
         } else if sample.button == PointerButton::Right && profile.bindings.context_menu {
-            let canceled = self.cancel_gesture();
+            let canceled = self.cancel_gesture_core(!is_pan);
             if is_pan {
                 self.pointer = Some(HeldPointer::RightClickOrPan {
                     start: sample,
@@ -315,7 +331,7 @@ impl CanvasEngine {
                 effects
             }
         } else if is_pan || (primary && tool == ToolMode::Lasso) {
-            self.cancel_gesture();
+            self.cancel_gesture_core(!is_pan);
             let action = if is_pan {
                 CanvasPressAction::Pan
             } else {
@@ -382,6 +398,10 @@ impl CanvasEngine {
             self.clicks.clear();
             CanvasEffects::default()
         };
+        // Resolve the entire armed click under the transform used by input_hit.
+        if resume_return {
+            self.return_overscroll(&mut effects);
+        }
         if self.controller.is_pointer_captured() && self.pointer.is_none() {
             self.pointer = Some(HeldPointer::Gesture(sample.button));
         }
@@ -544,6 +564,7 @@ impl CanvasEngine {
                     child,
                     start: sample.view_pos,
                     can_reparent,
+                    dragged: false,
                     mode: selection,
                 });
                 CanvasEffects::default()
@@ -587,6 +608,7 @@ impl CanvasEngine {
                 if !pointer_occluded {
                     self.ensure_hit_plan(target);
                 }
+                let options = self.layout_options(self.viewport_size);
                 self.controller.finish_click_connect_background(
                     target,
                     &self.view,
@@ -594,6 +616,7 @@ impl CanvasEngine {
                     &policy,
                     Some(&validator),
                     GestureHits {
+                        options,
                         pointer_occluded,
                         plan: self.hit_plan.as_ref(),
                         layout: None,
@@ -640,7 +663,7 @@ impl CanvasEngine {
         effects
     }
 
-    fn container_interior<S: GraphSource + ?Sized>(
+    pub(super) fn container_interior<S: GraphSource + ?Sized>(
         &self,
         source: &S,
         node: NodeId,
@@ -713,6 +736,24 @@ impl CanvasEngine {
         }
         self.set_viewport_size(sample.viewport_size);
         self.last_sample = Some((sample, ctx.minimap_rect));
+        self.last_input_allows_body_connect = ctx.allow_drag && !ctx.child_owns_press();
+        if let Some(pan) = &mut self.mid_gesture_pan {
+            if let Some(prev) = pan.last_view.replace(sample.view_pos) {
+                let delta = crate::ViewDelta::between(prev, sample.view_pos);
+                pan.moved |= !delta.is_zero();
+                self.direct_pan(delta, events);
+            }
+            let redraw = self.refresh_active_gesture_for_camera(
+                target,
+                Some(&|from, to, kind| target.validate_custom_connection(from, to, kind)),
+                events,
+            );
+            return CanvasEffects {
+                consumed: true,
+                redraw: redraw || !events.is_empty(),
+                ..Default::default()
+            };
+        }
         if let Some(HeldPointer::CustomPrimary { doc, .. }) = self.pointer {
             let Some(canvas_pos) = sample.view_pos.to_canvas_point(self.viewport()) else {
                 return CanvasEffects::default();
@@ -764,7 +805,18 @@ impl CanvasEngine {
                     };
                 }
             }
-            Some(HeldPointer::Branch { can_reparent, .. }) => {
+            Some(HeldPointer::Branch {
+                can_reparent,
+                start,
+                ref mut dragged,
+                ..
+            }) => {
+                *dragged |= start.distance_to(sample.view_pos)
+                    >= self
+                        .controller
+                        .profile
+                        .gestures
+                        .connection_drag_threshold_px;
                 return CanvasEffects {
                     consumed: true,
                     redraw: can_reparent,
@@ -781,9 +833,24 @@ impl CanvasEngine {
             _ => {}
         }
         if self.controller.is_panning() {
+            self.overscroll_return = false;
             self.animator.cancel();
         }
         if self.controller.is_idle() {
+            if self
+                .profile()
+                .interaction
+                .suppress_hover_during_camera_motion
+                && (self.is_camera_active() || self.has_canvas_owned_camera_stream())
+            {
+                self.hover_suppressed_by_camera = true;
+                return CanvasEffects {
+                    redraw: self.controller.clear_hover(),
+                    ..Default::default()
+                };
+            }
+            self.hover_suppressed_by_camera = false;
+            self.pending_hover_refresh = false;
             let (part, bridge, hover_edge) = self.input_hit(target, sample.view_pos, ctx);
             self.record_text_surface(target, part.target(), sample, ctx);
             return self.controller.on_hover(
@@ -803,6 +870,7 @@ impl CanvasEngine {
         }
         let layout = self.gesture_layout_geometry(target);
         let validator = |from, to, kind| target.validate_custom_connection(from, to, kind);
+        let options = self.layout_options(self.viewport_size);
         let mut effects = self.controller.advance_pointer(
             target,
             &mut self.view,
@@ -810,11 +878,12 @@ impl CanvasEngine {
             &target.policy(),
             Some(&validator),
             GestureHits {
+                options,
                 pointer_occluded,
                 plan: self.hit_plan.as_ref(),
                 layout: layout.as_ref(),
             },
-            false,
+            crate::interaction::PointerStep::Move,
             events,
         );
         effects.consumed = true;
@@ -940,9 +1009,14 @@ impl CanvasEngine {
             HeldPointer::Branch {
                 child,
                 start,
+                dragged,
                 can_reparent,
                 mode,
+                ..
             } => {
+                let dragging = dragged
+                    || start.distance_to(sample.view_pos)
+                        >= self.profile().gestures.connection_drag_threshold_px;
                 let effects = self.controller.on_hover(
                     target,
                     &self.view,
@@ -953,8 +1027,6 @@ impl CanvasEngine {
                     self.hit_plan.as_ref(),
                 );
                 if self.view.structural_route(child).is_some() {
-                    let dragging = start.distance_to(sample.view_pos)
-                        >= self.profile().gestures.connection_drag_threshold_px;
                     if !dragging && hit == HitTarget::StructuralBranch(child) {
                         self.view.selection.select_structural_branch(child, mode);
                     } else if dragging
@@ -1130,6 +1202,7 @@ impl CanvasEngine {
         let layout = self.gesture_layout_geometry(target);
         let validator = |from, to, kind| target.validate_custom_connection(from, to, kind);
         let velocity = self.controller.pan_release_velocity(sample);
+        let options = self.layout_options(self.viewport_size);
         let result = self.controller.on_pointer_up(
             target,
             &mut self.view,
@@ -1137,13 +1210,16 @@ impl CanvasEngine {
             &target.policy(),
             Some(&validator),
             GestureHits {
+                options,
                 pointer_occluded,
                 plan: self.hit_plan.as_ref(),
                 layout: layout.as_ref(),
             },
         );
         let camera = self.camera_settings(self.viewport_size);
-        if let (Some(velocity), Some(inertia)) = (velocity, self.effective_motion().pan_inertia) {
+        if let (Some(velocity), Some(inertia)) = (velocity, self.effective_motion().pan_inertia)
+            && camera.constrain(self.viewport()) == Some(self.viewport())
+        {
             self.motion_origin = ChangeOrigin::User;
             self.animator
                 .start_coast(self.view.viewport, velocity, inertia, camera.constraints);

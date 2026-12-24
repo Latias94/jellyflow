@@ -454,13 +454,18 @@ fn chrome_scales_only_hovered_handles_and_exposes_wire_target() {
     let resize = pos2(260.0, 250.0);
     let bend = pos2(midpoint.x, midpoint.y);
     for (time, center, radius) in [(0.1, resize, 9.0), (0.2, bend, 9.0), (0.3, reconnect, 10.5)] {
-        let out = run_frame(
+        // Inspect the settled radius. The first hover frame starts at the resting size.
+        step_canvas(
             &ctx,
-            raw_frame(time, vec![Event::PointerMoved(center)]),
-            |ui| {
-                canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
-            },
+            &mut canvas,
+            &mut store,
+            time,
+            vec![Event::PointerMoved(center)],
         );
+        canvas.engine.settle_animations();
+        let out = run_frame(&ctx, raw_frame(time + 0.01, vec![]), |ui| {
+            canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+        });
         assert!(
             out.shapes.iter().any(|entry| match &entry.shape {
                 Shape::Circle(knob) => {
@@ -627,4 +632,30 @@ fn hud_blocks_hits_pauses_external_drag_and_clamps_overlays() {
     );
     assert!(released.external_drop().is_none());
     assert!(canvas.active_external_drag().is_none());
+}
+
+#[test]
+fn tactile_builders_and_live_setters_share_engine_settings() {
+    use jellyflow_egui::{EguiCanvas, MarqueeSelectionMode, ZoomDetent};
+    let detent = Some(ZoomDetent::hundred_percent());
+    let mut canvas = EguiCanvas::default()
+        .with_suppress_hover_during_camera_motion(false)
+        .with_zoom_detent(detent)
+        .with_marquee_selection_mode(MarqueeSelectionMode::Directional)
+        .with_marquee_select_edges(false);
+    let profile = canvas.engine.profile();
+    assert_eq!(profile.camera.zoom_detent, detent);
+    assert_eq!(
+        profile.interaction.marquee_selection_mode,
+        MarqueeSelectionMode::Directional
+    );
+    assert!(
+        !profile.interaction.marquee_select_edges
+            && !profile.interaction.suppress_hover_during_camera_motion
+    );
+    assert!(!canvas.set_zoom_detent(detent));
+    assert!(canvas.set_zoom_detent(None));
+    assert!(canvas.set_suppress_hover_during_camera_motion(true));
+    assert!(canvas.set_marquee_selection_mode(MarqueeSelectionMode::Contains));
+    assert!(canvas.set_marquee_select_edges(true));
 }

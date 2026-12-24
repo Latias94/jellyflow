@@ -87,9 +87,37 @@ impl GestureSettings {
     }
 }
 
+/// Optional magnetic stop for wheel and pinch zoom. Programmatic moves bypass it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ZoomDetent {
+    /// Positive zoom ratio at the stop.
+    pub target_zoom: f32,
+    /// Relative half-width of the capture band.
+    pub half_band: f32,
+    /// Additional log-zoom travel needed to leave the stop.
+    pub breakout_delta: f32,
+}
+
+impl ZoomDetent {
+    #[must_use]
+    pub const fn new(target_zoom: f32, half_band: f32, breakout_delta: f32) -> Self {
+        Self {
+            target_zoom,
+            half_band,
+            breakout_delta,
+        }
+    }
+    #[must_use]
+    pub const fn hundred_percent() -> Self {
+        Self::new(1., 0.035, 0.08)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct CameraSettings {
+    pub zoom_detent: Option<ZoomDetent>,
     /// Optional zoom floor for focus operations that omit their own minimum.
     pub default_focus_min_zoom: Option<f32>,
     pub zoom_range: ZoomRange,
@@ -101,6 +129,7 @@ pub struct CameraSettings {
 impl Default for CameraSettings {
     fn default() -> Self {
         Self {
+            zoom_detent: None,
             zoom_range: ZoomRange::default(),
             constraints: ViewportConstraints::unconstrained(),
             default_focus_min_zoom: None,
@@ -111,6 +140,12 @@ impl Default for CameraSettings {
 }
 
 impl CameraSettings {
+    #[must_use]
+    pub const fn with_zoom_detent(mut self, detent: Option<ZoomDetent>) -> Self {
+        self.zoom_detent = detent;
+        self
+    }
+
     #[must_use]
     pub const fn with_default_focus_min_zoom(mut self, min_zoom: Option<f32>) -> Self {
         self.default_focus_min_zoom = min_zoom;
@@ -618,12 +653,45 @@ impl Default for PastePlacement {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// Node hit rule for rectangular selection. Lasso selection is independent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum MarqueeSelectionMode {
+    #[default]
+    Intersects,
+    Contains,
+    /// Left to right contains, right to left intersects.
+    Directional,
+}
+
+impl MarqueeSelectionMode {
+    pub(crate) fn contains(self, start_x: f32, current_x: f32) -> bool {
+        self == Self::Contains || (self == Self::Directional && start_x <= current_x)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct InteractionSettings {
+    pub suppress_hover_during_camera_motion: bool,
+    pub marquee_selection_mode: MarqueeSelectionMode,
+    pub marquee_select_edges: bool,
     pub layout_coordinate_policy: LayoutCoordinatePolicy,
     pub offscreen_indicator_click_policy: OffscreenIndicatorClickPolicy,
     pub paste_placement: PastePlacement,
+}
+
+impl Default for InteractionSettings {
+    fn default() -> Self {
+        Self {
+            suppress_hover_during_camera_motion: true,
+            marquee_selection_mode: MarqueeSelectionMode::default(),
+            marquee_select_edges: true,
+            layout_coordinate_policy: LayoutCoordinatePolicy::default(),
+            offscreen_indicator_click_policy: OffscreenIndicatorClickPolicy::default(),
+            paste_placement: PastePlacement::default(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

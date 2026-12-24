@@ -390,6 +390,38 @@ impl FlowCanvasState {
         })
     }
     #[must_use]
+    pub fn with_suppress_hover_during_camera_motion(mut self, suppress: bool) -> Self {
+        self.set_suppress_hover_during_camera_motion(suppress);
+        self
+    }
+    pub fn set_suppress_hover_during_camera_motion(&mut self, suppress: bool) -> bool {
+        self.mutate_engine(|s| s.engine.set_suppress_hover_during_camera_motion(suppress))
+    }
+    #[must_use]
+    pub fn with_zoom_detent(mut self, detent: Option<jellyflow::ZoomDetent>) -> Self {
+        self.set_zoom_detent(detent);
+        self
+    }
+    pub fn set_zoom_detent(&mut self, detent: Option<jellyflow::ZoomDetent>) -> bool {
+        self.mutate_engine(|s| s.engine.set_zoom_detent(detent))
+    }
+    #[must_use]
+    pub fn with_marquee_selection_mode(mut self, mode: jellyflow::MarqueeSelectionMode) -> Self {
+        self.set_marquee_selection_mode(mode);
+        self
+    }
+    pub fn set_marquee_selection_mode(&mut self, mode: jellyflow::MarqueeSelectionMode) -> bool {
+        self.mutate_engine(|s| s.engine.set_marquee_selection_mode(mode))
+    }
+    #[must_use]
+    pub fn with_marquee_select_edges(mut self, enabled: bool) -> Self {
+        self.set_marquee_select_edges(enabled);
+        self
+    }
+    pub fn set_marquee_select_edges(&mut self, enabled: bool) -> bool {
+        self.mutate_engine(|s| s.engine.set_marquee_select_edges(enabled))
+    }
+    #[must_use]
     pub fn with_resize_handle_style(mut self, style: jellyflow::ResizeHandleStyle) -> Self {
         self.set_resize_handle_style(style);
         self

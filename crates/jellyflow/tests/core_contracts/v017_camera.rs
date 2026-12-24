@@ -562,8 +562,10 @@ fn settlement_snaps_all_channels_once_and_preserves_the_motion_profile() {
     send(
         &mut e,
         &mut store,
-        CanvasInput::PointerMove(pointer(ViewPoint::new(60., 60.))),
+        // Keep the stationary pointer inside the card before and after layout and zoom.
+        CanvasInput::PointerMove(pointer(ViewPoint::new(120., 95.))),
     );
+    assert_eq!(e.presentation(&store).hovered_node, Some(a));
     e.set_view_collapsed(&store, a, Some(true));
     let ghosts = frame(&mut e, &store);
     assert!(ghosts.exiting_nodes.iter().any(|n| n.id == child));
@@ -614,6 +616,7 @@ fn settlement_snaps_all_channels_once_and_preserves_the_motion_profile() {
     assert_eq!(e.presented_rect(&store, child), None);
     let rested = frame(&mut e, &store);
     assert!(rested.exiting_nodes.is_empty() && rested.exiting_edges.is_empty());
+    assert_eq!(rested.presentation.hovered_node, Some(a));
     assert_eq!(
         rested
             .foreground_nodes

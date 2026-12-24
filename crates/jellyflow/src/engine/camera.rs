@@ -890,7 +890,7 @@ impl CanvasEngine {
         if self.is_camera_preview_active() || self.is_peek_reveal_active() {
             return false;
         }
-        let redraw = self.animator.cancel();
+        let redraw = self.snap_overscroll_to_constraints() | self.animator.cancel();
         self.camera_preview_start = Some(self.viewport());
         self.reconcile_without_effects(CanvasEffects {
             redraw,
@@ -1003,6 +1003,10 @@ impl CanvasEngine {
         origin: ChangeOrigin,
         effects: &mut CanvasEffects,
     ) {
+        self.overscroll_return = false;
+        if origin == ChangeOrigin::Programmatic {
+            self.zoom_detent_accum = 0.;
+        }
         let camera = self.camera_settings(self.viewport_size);
         let Some(target) = camera.constrain(target) else {
             return;
@@ -1063,14 +1067,31 @@ impl CanvasEngine {
         let Some(target) = self.camera_settings(self.viewport_size).constrain(target) else {
             return false;
         };
-        if target == self.view.viewport {
-            return false;
-        }
+        self.publish_viewport(target, origin, events)
+    }
+
+    fn apply_displayed_viewport(&mut self, target: ViewportTransform) {
         self.text_surface = None;
         self.view.viewport = target;
+        self.pending_hover_refresh |=
+            self.last_sample.is_some() && self.controller.is_idle() && self.pointer.is_none();
+        self.pending_gesture_camera_sync =
+            self.controller.follows_camera() || self.dragging_branch();
         self.view.advance_camera();
         self.drop_probe_dirty = true;
         self.invalidate_frame();
+    }
+
+    pub(super) fn publish_viewport(
+        &mut self,
+        target: ViewportTransform,
+        origin: ChangeOrigin,
+        events: &mut Vec<CanvasEvent>,
+    ) -> bool {
+        if target == self.view.viewport {
+            return false;
+        }
+        self.apply_displayed_viewport(target);
         events.push(CanvasEvent::ViewportChanged {
             viewport: target,
             origin,
@@ -1831,6 +1852,74 @@ impl CanvasEngine {
         )?)
     }
 
+    pub(super) fn direct_pan(&mut self, delta: ViewDelta, events: &mut Vec<CanvasEvent>) -> bool {
+        let constraints = self.camera_settings(self.viewport_size).constraints;
+        let Some(next) = crate::viewport::direct_pan_viewport(
+            self.viewport(),
+            delta,
+            constraints,
+            self.profile().motion.overscroll_resistance,
+        ) else {
+            return false;
+        };
+        self.animator.cancel();
+        self.overscroll_return = false;
+        self.publish_viewport(next, ChangeOrigin::User, events)
+    }
+
+    pub(super) fn snap_overscroll_to_constraints(&mut self) -> bool {
+        if std::mem::take(&mut self.overscroll_return) {
+            self.animator.cancel();
+        }
+        let Some(target) = self
+            .camera_settings(self.viewport_size)
+            .constrain(self.viewport())
+            .filter(|v| *v != self.viewport())
+        else {
+            return false;
+        };
+        // The enclosing dispatch or preview reconciles settlement after takeover.
+        let mut events = std::mem::take(&mut self.pending_events);
+        let changed = self.publish_viewport(target, ChangeOrigin::User, &mut events);
+        self.pending_events = events;
+        changed
+    }
+
+    pub(super) fn return_overscroll(&mut self, effects: &mut CanvasEffects) -> bool {
+        let camera = self.camera_settings(self.viewport_size);
+        // Resistance may have been disabled between the last drag sample and release.
+        if camera.constraints.translate_extent.is_none() {
+            return false;
+        }
+        let Some(target) = camera
+            .constrain(self.viewport())
+            .filter(|v| *v != self.viewport())
+        else {
+            return false;
+        };
+        self.animator.cancel();
+        self.motion_origin = ChangeOrigin::User;
+        // Only this return flight may start outside the wall. Its destination is constrained.
+        self.overscroll_return = !self.is_motion_disabled()
+            && self
+                .animator
+                .start_with_zoom_range(
+                    self.viewport(),
+                    target,
+                    None,
+                    ViewportTransition::FAST,
+                    ViewportConstraints::unconstrained(),
+                    camera.zoom_range,
+                )
+                .is_some()
+            && self.animator.is_active();
+        if !self.overscroll_return {
+            self.update_viewport_into(target, ChangeOrigin::User, effects);
+        }
+        effects.redraw = true;
+        true
+    }
+
     pub(super) fn on_wheel(&mut self, sample: WheelSample, effects: &mut CanvasEffects) {
         if !sample.delta_px.is_finite() || sample.delta_px.is_zero() || !sample.view_pos.is_finite()
         {
@@ -1872,14 +1961,23 @@ impl CanvasEngine {
             } else {
                 sample.delta_px
             };
-        let Some(target) = pan_viewport(
-            self.view.viewport,
-            delta,
-            self.camera_settings(self.viewport_size).constraints,
-        ) else {
-            return;
-        };
-        self.move_anchored_into(target, None, None, ChangeOrigin::User, effects);
+        if matches!(sample.source, WheelSource::Precision | WheelSource::Touch)
+            && matches!(
+                sample.phase,
+                GesturePhase::Start | GesturePhase::Update | GesturePhase::End
+            )
+        {
+            effects.redraw |= self.direct_pan(delta, &mut effects.events);
+        } else {
+            let Some(target) = pan_viewport(
+                self.view.viewport,
+                delta,
+                self.camera_settings(self.viewport_size).constraints,
+            ) else {
+                return;
+            };
+            self.move_anchored_into(target, None, None, ChangeOrigin::User, effects);
+        }
         effects.consumed = true;
     }
 
@@ -1899,6 +1997,52 @@ impl CanvasEngine {
             None,
             effects,
         )
+    }
+
+    fn detented_zoom(&mut self, current: f32, factor: f64) -> f32 {
+        let camera = self.profile().camera;
+        let range = camera.zoom_range;
+        let clamp = |z: f64| z.clamp(f64::from(range.min()), f64::from(range.max())) as f32;
+        let requested = clamp(f64::from(current) * factor);
+        let Some(d) = camera.zoom_detent.filter(|d| {
+            d.target_zoom.is_finite()
+                && d.target_zoom > 0.
+                && d.half_band.is_finite()
+                && d.half_band >= 0.
+                && d.breakout_delta.is_finite()
+                && d.breakout_delta >= 0.
+        }) else {
+            return requested;
+        };
+        let stop = range.clamp(d.target_zoom);
+        if current == stop {
+            let delta = factor.ln();
+            if self.zoom_detent_accum * delta < 0. {
+                self.zoom_detent_accum = 0.;
+            }
+            self.zoom_detent_accum += delta;
+            let excess = self.zoom_detent_accum.abs() - f64::from(d.breakout_delta);
+            if excess <= 0. {
+                return stop;
+            }
+            let next = clamp(f64::from(stop) * (excess.copysign(self.zoom_detent_accum)).exp());
+            if next != stop {
+                self.zoom_detent_accum = 0.;
+            }
+            return next;
+        }
+        self.zoom_detent_accum = 0.;
+        let low = stop * (1. - d.half_band);
+        let high = stop * (1. + d.half_band);
+        if (current < stop && requested >= stop)
+            || (current > stop && requested <= stop)
+            || (current < low && requested >= low)
+            || (current > high && requested <= high)
+        {
+            stop
+        } else {
+            requested
+        }
     }
 
     fn zoom_from_input(
@@ -1921,8 +2065,8 @@ impl CanvasEngine {
             base.pan.x += carry.x;
             base.pan.y += carry.y;
         }
-        let zoom = (f64::from(wheel_target.unwrap_or(base).zoom) * factor)
-            .clamp(f64::from(range.min()), f64::from(range.max())) as f32;
+        let current = wheel_target.unwrap_or(base).zoom;
+        let zoom = self.detented_zoom(current, factor);
         // Constrain the composed transform once. Clamping the intermediate zoom
         // would lose part of the pan when pinching at a translate extent.
         let Some(target) = zoom_viewport(

@@ -439,6 +439,29 @@ fn configure_ergonomics() -> (CanvasEngine, CanvasChromeStyle) {
 - **Keyboard navigation, modal fences & minimap overrides**: Choose `ArrowKeyMode::{BranchOrSpatial, SpatialOnly, NudgeSelection}`, `NavigateUpstream`/`NavigateDownstream` (`Alt+Up`/`Alt+Down`), `CycleLineagePeer` (`[`/`]`), `auto_reveal_keyboard_selection`, and `keyboard_focus_visible()`. Fence inline editors with `set_external_text_editing(true)`, delegate global Undo/Redo/Clipboard with `HostShortcutPolicy::EmitEvent`, check `engine.has_active_modal_state()` before closing sidebars on `Esc`, toggle engine minimap visibility cleanly with `hide_minimap_override()` / `clear_minimap_override()`, and prefer non-destructive setters (`set_safe_insets`, `set_input_bindings`, `set_input_preset`, `set_branch_layout_mode`, `set_grid_snap`, `set_alignment_snap`, `set_show_bend_handles`) over replacing `CanvasProfile`.
 - **Safe-area popovers, selection queries & deterministic ports**: Anchor popovers via `place_popover_in_safe_area` / `place_popover_for_node` / `place_popover_at_point` / `clamp_overlay_pos`, map hit targets back to cards with `.owner_node(&store)`, highlight primary + secondary search matches with `EmphasisMode::custom_with_primary`, order ports by explicit `slot: u16` (never `PortId` UUID order), and read `ctx.port_compatibility(port_id)` during wire drags.
 
+### Camera motion during editing gestures
+
+Keep forwarding wheel, pinch, modifier changes and Space key-up while the canvas owns a gesture. The engine reprojects the last pointer on camera changes, including smooth zoom ticks. Pending clicks still require pointer travel. Holding Space temporarily replaces edge auto-pan with direct pan. Releasing the pointer first completes the gesture. Send `PointerCancel` or `FocusLost` when capture ends unexpectedly.
+
+Use `tick_with_handlers` with your connection validator, or dispatch `CanvasInput::Tick` to the command target, when preview decisions depend on application rules. Plain `tick` takes a read-only `GraphSource` and uses its `validate_connection_preview` hook after structural checks. `GraphStore` forwards this to its custom validator. GPUI and egui forward the command target validator. Use `dispatch_into` and `tick_into` to reuse event buffers.
+
+```rust
+use jellyflow::{CanvasEngine, CanvasProfile, MarqueeSelectionMode, ZoomDetent};
+
+let mut profile = CanvasProfile::workflow();
+profile.camera = profile.camera.with_zoom_detent(Some(ZoomDetent::hundred_percent()));
+profile.motion = profile.motion.with_overscroll_resistance(0.55);
+let mut engine = CanvasEngine::new(profile);
+engine.set_marquee_selection_mode(MarqueeSelectionMode::Directional);
+engine.set_marquee_select_edges(false);
+```
+
+The zoom stop catches crossings and entry into a ±3.5% band around 100%. Continue in one direction for 0.08 log-zoom units to leave the stop. Programmatic camera commands bypass it. Overscroll requires finite camera bounds. Send a final `GesturePhase::End` or `Cancel` even with zero wheel delta. Reduced motion returns to the wall immediately. Both effects are opt-in.
+
+By default a marquee intersects nodes and includes edges and branches. Directional selection requires containment from left to right and intersects from right to left. A custom renderer can read `marquee_contains_mode` to distinguish these cases. Shift adds to the selection captured on press and Ctrl/Cmd toggles against it. Both shortcuts work for lasso too.
+
+Idle hover clears during camera motion. Use `set_suppress_hover_during_camera_motion(false)` for continuous hover. Active wires keep snapping in either mode. For custom chrome, interpolate resize, group resize, bend and reconnect radii using each item's `hover_progress`, with full scale on press. Keep hit geometry fixed. `EguiCanvas` (also exported as `FlowCanvasState`) and GPUI `FlowCanvas` expose matching `with_*` builders and live setters for the zoom stop, hover suppression and both marquee options.
+
 ### Localize AccessKit, CJK Cards & SVG
 
 Both adapters accept a closure, a formatter struct or a shared `Rc<dyn CanvasA11yFormatter>` through `with_a11y_formatter`. A closure can return `None` for any element to use `default_a11y_label`. For full localization, implement `CanvasA11yFormatter::format(&self, element: CanvasA11yElement<'_>) -> String` and handle future variants with a wildcard. Unnamed cards and connection endpoints pass `None`. The egui port formatter receives the original optional label and the handle side separately. The default formatter supplies English side names. Use `Connection { structural, .. }` to distinguish branches from authored edges. Clear a custom formatter with `set_a11y_formatter(None)` in egui or `set_a11y_formatter(None, cx)` in GPUI.

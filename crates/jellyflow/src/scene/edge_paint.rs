@@ -627,7 +627,7 @@ impl CanvasView {
         self.index_dirty_edges();
         budget.deferred = false;
         let Some(bounds) = bounds.filter(|_| viewport.is_positive_finite()) else {
-            self.refill_live(
+            self.live_geometry_in_into(
                 source,
                 presentation,
                 labels,
@@ -639,7 +639,7 @@ impl CanvasView {
             extra.clear();
             return (visible, extra, live);
         };
-        self.refill_live(source, presentation, labels, &mut live, active, budget);
+        self.live_geometry_in_into(source, presentation, labels, &mut live, active, budget);
         let line = bounds.expand(32.0 / self.viewport.zoom).unwrap_or(bounds);
         let (visible, extra) = self.frame_edge_query(
             source,
@@ -732,24 +732,7 @@ impl CanvasView {
         }
     }
 
-    pub(super) fn live_geometry_in<S: GraphSource + ?Sized>(
-        &self,
-        source: &S,
-        presentation: &InteractionPresentation,
-        query: Option<CanvasRect>,
-    ) -> LiveGeometry {
-        let mut live = LiveGeometry::default();
-        self.refill_live(
-            source,
-            presentation,
-            query,
-            &mut live,
-            &mut FxHashSet::default(),
-            &mut Default::default(),
-        );
-        live
-    }
-    fn refill_live<S: GraphSource + ?Sized>(
+    pub(super) fn live_geometry_in_into<S: GraphSource + ?Sized>(
         &self,
         source: &S,
         presentation: &InteractionPresentation,
