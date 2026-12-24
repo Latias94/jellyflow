@@ -59,16 +59,21 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
                         });
                     }),
                 );
-            self.window_subscriptions.push(cx.on_blur(
+            self.window_subscriptions.push(cx.on_focus_out(
                 &self.focus_handle,
                 window,
-                Self::handle_focus_lost,
+                |this, _, window, cx| {
+                    // Deactivation also empties GPUI's focus path. Its observer owns WindowBlur.
+                    if window.is_window_active() {
+                        this.handle_focus_lost(window, cx);
+                    }
+                },
             ));
             self.window_subscriptions.push(cx.observe_window_activation(
                 window,
                 |this, window, cx| {
                     if !window.is_window_active() {
-                        this.handle_focus_lost(window, cx);
+                        this.handle_window_blur(window, cx);
                     }
                 },
             ));
@@ -94,6 +99,19 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
                             cx.stop_propagation();
                             return;
                         }
+                        if focus.is_focused(window) && !canvas.is_text_editing() {
+                            let key = &event.keystroke;
+                            if key.key == "c" && key.modifiers.secondary(cx) {
+                                // Preserve the real modifiers for a synchronous native Copy action.
+                                // A later menu action has no keyboard binding to consult.
+                                canvas.copy_keystroke = Some(key.clone());
+                                let weak = cx.entity().downgrade();
+                                window.defer(cx, move |_, cx| {
+                                    let _ =
+                                        weak.update(cx, |canvas, _| canvas.copy_keystroke = None);
+                                });
+                            }
+                        }
                         if !escape {
                             return;
                         }
@@ -118,6 +136,7 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
         self.focus_handle = self.focus_handle.clone().tab_index(0).tab_stop(tab_stop);
         let viewport = FlowCanvasViewport {
             formatter: self.a11y_formatter.clone(),
+            editor_scope: self.editor_scope.clone(),
             minimap_focus: self.minimap_focus_handle.clone(),
             document_generation: self.document_generation,
             canvas: cx.entity().downgrade(),
@@ -146,34 +165,60 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             viewport_settle_pending: self.engine().wake_demand().settle.is_some(),
             has_native_external_drag: self.drag_host.native(),
         };
+        let mut root = bind_copy_action(
+            div().id(self.id.clone()),
+            cx.listener(Self::handle_copy_action),
+        );
+        // Kit keeps the action types private but registers their names with GPUI.
+        // Resolving them here leaves ordinary raw key dispatch untouched in standalone GPUI.
+        for (name, reverse) in [("root::Tab", false), ("root::TabPrev", true)] {
+            if let Ok(action) = cx.build_action(name, None) {
+                let weak = cx.entity().downgrade();
+                root = root.on_boxed_action(action.as_ref(), move |_, window, cx| {
+                    cx.propagate();
+                    let _ = weak.update(cx, |canvas, cx| {
+                        if canvas.profile().bindings.tab_navigation
+                            == jellyflow::TabNavigationPolicy::Host
+                        {
+                            return;
+                        }
+                        let key = Keystroke {
+                            key: "tab".into(),
+                            key_char: None,
+                            modifiers: Modifiers {
+                                shift: reverse,
+                                ..Default::default()
+                            },
+                        };
+                        canvas.handle_key(&key, true, false, false, window, cx);
+                    });
+                });
+            }
+        }
         div()
             .size_full()
             // Selection layers paint before the input region so canvas-owned presses can
             // suppress the layer during bubble dispatch.
             .children(self.text_selection_host.standalone_layer(window))
             .child(
-                bind_copy_action(
-                    div().id(self.id.clone()),
-                    cx.listener(Self::handle_copy_action),
-                )
-                .relative()
-                .size_full()
-                .overflow_hidden()
-                .when(window.is_a11y_active(), |el| {
-                    el.role(Role::Group).aria_label(self.accessible_summary())
-                })
-                .track_focus(&self.focus_handle)
-                .cursor(self.cursor_style())
-                .capture_any_mouse_down(cx.listener(Self::capture_mouse_down))
-                .on_any_mouse_down(cx.listener(Self::handle_mouse_down))
-                .on_hover(cx.listener(Self::handle_hover))
-                .on_mouse_move(cx.listener(Self::handle_mouse_move))
-                .on_key_down(cx.listener(Self::handle_key_down))
-                .on_key_up(cx.listener(Self::handle_key_up))
-                .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
-                .on_drag_move(cx.listener(Self::handle_external_drag_move))
-                .on_drop(cx.listener(Self::handle_external_drop))
-                .child(contain_selection(viewport)),
+                root.relative()
+                    .size_full()
+                    .overflow_hidden()
+                    .when(window.is_a11y_active(), |el| {
+                        el.role(Role::Group).aria_label(self.accessible_summary())
+                    })
+                    .track_focus(&self.focus_handle)
+                    .cursor(self.cursor_style())
+                    .capture_any_mouse_down(cx.listener(Self::capture_mouse_down))
+                    .on_any_mouse_down(cx.listener(Self::handle_mouse_down))
+                    .on_hover(cx.listener(Self::handle_hover))
+                    .on_mouse_move(cx.listener(Self::handle_mouse_move))
+                    .on_key_down(cx.listener(Self::handle_key_down))
+                    .on_key_up(cx.listener(Self::handle_key_up))
+                    .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
+                    .on_drag_move(cx.listener(Self::handle_external_drag_move))
+                    .on_drop(cx.listener(Self::handle_external_drop))
+                    .child(contain_selection(viewport)),
             )
     }
 }
@@ -201,6 +246,7 @@ struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
     frame_stats: Rc<Cell<jellyflow::FrameStats>>,
     pick_source: Rc<RefCell<super::picking::PickSource>>,
     formatter: Option<Rc<dyn jellyflow::CanvasA11yFormatter>>,
+    editor_scope: FocusHandle,
     minimap_focus: FocusHandle,
     document_generation: u64,
     edge_anim_phase: Rc<Cell<f32>>,
@@ -348,6 +394,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         let measurements = &mut buffers.measurements;
         measurements.clear();
         let mut titles = FxHashMap::default();
+        let mut semantics = Vec::new();
         let mut prepaint_node = |item: NodeLayoutItem| {
             let recorder = PortRecorder::new();
             let mut context = NodeRenderContext::new(
@@ -370,6 +417,9 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             );
             let content = (self.renderer)(&self.source, &mut context, window, cx);
             let mut card = div().id(node_element_id(item.id));
+            if editing_node == Some(item.id) && item.layer != NodeLayer::MeasureOnly {
+                card = card.track_focus(&self.editor_scope);
+            }
             if item.layer != NodeLayer::MeasureOnly {
                 let title = context.accessible_label.filter(|s| !s.trim().is_empty());
                 if window.is_a11y_active() {
@@ -413,22 +463,41 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 bounds.origin.y + px(top_left.y),
             );
             window.with_content_mask(Some(mask), |window| wrapper.prepaint_at(origin, window, cx));
+            let recorded = recorder.take();
+            if window.is_a11y_active() && item.layer != NodeLayer::MeasureOnly {
+                let source = self.source.read(cx);
+                for &(port, side, bounds) in &recorded {
+                    if bounds.intersects(&mask.bounds)
+                        && bounds.size.width > px(0.)
+                        && bounds.size.height > px(0.)
+                    {
+                        let facts = source.port(port);
+                        let enabled = item.lod != jellyflow::NodeLod::Overview
+                            && !source.policy().is_read_only()
+                            && matches!(
+                                self.engine.borrow().tool_mode(),
+                                jellyflow::ToolMode::Select | jellyflow::ToolMode::Connect
+                            )
+                            && facts.as_ref().is_some_and(|p| p.node == item.id);
+                        let label = super::format_label(
+                            self.formatter.as_deref(),
+                            jellyflow::CanvasA11yElement::Port {
+                                port,
+                                side: Some(side),
+                                enabled,
+                                label: facts.as_ref().map(|p| p.key.as_ref()),
+                            },
+                        );
+                        semantics.push((format!("port-{port:?}"), bounds, label, None));
+                    }
+                }
+            }
             let ports = if canonical && !context.skip_ports {
-                let ports: Vec<_> = recorder
-                    .take()
+                let ports: Vec<_> = recorded
                     .into_iter()
                     .filter_map(|(id, side, bounds)| {
-                        let rect_in_node = CanvasRect::new(
-                            CanvasPoint::new(
-                                (bounds.origin.x - origin.x).as_f32() / zoom,
-                                (bounds.origin.y - origin.y).as_f32() / zoom,
-                            ),
-                            CanvasSize::new(
-                                (bounds.size.width.as_f32() / zoom).max(1.0),
-                                (bounds.size.height.as_f32() / zoom).max(1.0),
-                            ),
-                        );
-                        rect_in_node.is_positive_finite().then_some(MeasuredPort {
+                        let rect_in_node = canonical_port_rect(bounds, origin, zoom)?;
+                        Some(MeasuredPort {
                             id,
                             side,
                             rect_in_node,
@@ -529,6 +598,109 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             .buffers
             .indicators
             .prepare(&frame, safe, self.appearance.resolved_ui_scale(window));
+        if window.is_a11y_active() {
+            let plan = &frame.edge_plan;
+            let marker = |p| {
+                frame.viewport.screen_point_for_canvas(p).map(|p| {
+                    let center = view_to_window(bounds.origin, p);
+                    Bounds::new(
+                        point(center.x - px(6.), center.y - px(6.)),
+                        crate::backend::size(px(12.), px(12.)),
+                    )
+                })
+            };
+            {
+                let cards = self.pick_source.borrow();
+                let title = |id| cards.titles.get(&id).and_then(|card| card.title.as_deref());
+                let engine = self.engine.borrow();
+                for edge in plan.resting_edges.iter().chain(&plan.elevated_edges) {
+                    if let Some(path) = plan.path(edge, engine.view())
+                        && let Some(rect) = marker(path.label.point)
+                    {
+                        let label = super::format_label(
+                            self.formatter.as_deref(),
+                            jellyflow::CanvasA11yElement::Connection {
+                                structural: edge.is_derived_structural(),
+                                source: edge.source,
+                                target: edge.target,
+                                source_title: title(edge.source),
+                                target_title: title(edge.target),
+                                selected: edge.selected,
+                            },
+                        );
+                        semantics.push((
+                            format!("connection-{:?}", edge.view_edge),
+                            rect,
+                            label,
+                            None,
+                        ));
+                    }
+                }
+            }
+            for item in &plan.summary_brackets {
+                if let Some(path) = plan.bracket_path(item)
+                    && let Some(rect) = marker(path.label.point)
+                {
+                    let label = super::format_label(
+                        self.formatter.as_deref(),
+                        jellyflow::CanvasA11yElement::SummaryBracket(item),
+                    );
+                    semantics.push((
+                        format!("summary-{:?}", item.summary_node),
+                        rect,
+                        label,
+                        None,
+                    ));
+                }
+            }
+            for item in &state.buffers.indicators.items {
+                if item.screen_rect.is_positive_finite() {
+                    let rect =
+                        crate::shared::paint::view_rect_to_window(bounds.origin, item.screen_rect);
+                    let label = super::format_label(
+                        self.formatter.as_deref(),
+                        jellyflow::CanvasA11yElement::OffscreenIndicator(item),
+                    );
+                    semantics.push((
+                        format!("indicator-{:?}", item.representative),
+                        rect,
+                        label,
+                        Some(*item),
+                    ));
+                }
+            }
+            // These landmarks have no pointer listeners. The painted canvas retains hit testing.
+            for (id, rect, label, indicator) in semantics {
+                let mut landmark = div()
+                    .id(SharedString::from(id))
+                    .aria_label(label)
+                    .w(rect.size.width)
+                    .h(rect.size.height);
+                if let Some(item) = indicator {
+                    let weak = self.canvas.clone();
+                    let generation = self.document_generation;
+                    landmark = landmark.role(Role::Button).on_a11y_action(
+                        AccessibleAction::Click,
+                        move |_, window, cx| {
+                            let _ = weak.update(cx, |canvas, cx| {
+                                canvas.sync_document(cx);
+                                if generation == canvas.document_generation {
+                                    canvas.activate_indicator(item, window, cx);
+                                }
+                            });
+                        },
+                    );
+                } else {
+                    landmark = landmark.role(Role::Group);
+                }
+                let mut landmark = landmark.into_any_element();
+                landmark.layout_as_root(rect.size.map(AvailableSpace::Definite), window, cx);
+                window.with_content_mask(Some(mask), |window| {
+                    landmark.prepaint_at(rect.origin, window, cx)
+                });
+                state.chrome.push(landmark);
+            }
+        }
         let panel = self.engine.borrow().minimap_panel_rect();
         if frame.minimap_projection.is_some()
             && let Some(rect) = panel
@@ -1219,7 +1391,22 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         let weak = self.canvas.clone();
         let pinch = regions.pinch.clone();
         window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
-            if hitbox.bounds.contains(&event.position) {
+            if !hitbox.bounds.contains(&event.position) {
+                if phase.capture()
+                    && matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled)
+                {
+                    let _ = weak.update(cx, |canvas, cx| {
+                        if canvas.pinch_active {
+                            canvas.handle_pinch(
+                                event,
+                                InputContext::default().with_allow_pinch(false),
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                }
+            } else {
                 let allow = hitbox.is_hovered(window)
                     && !pinch.borrow().iter().any(|id| id.is_hovered(window));
                 let _ = weak.update(cx, |canvas, cx| {
@@ -1335,6 +1522,24 @@ fn render_default_edge_label(
         .into_any_element()
 }
 
+fn canonical_port_rect(
+    bounds: Bounds<Pixels>,
+    origin: Point<Pixels>,
+    zoom: f32,
+) -> Option<CanvasRect> {
+    let rect = CanvasRect::new(
+        CanvasPoint::new(
+            (bounds.origin.x - origin.x).as_f32() / zoom,
+            (bounds.origin.y - origin.y).as_f32() / zoom,
+        ),
+        CanvasSize::new(
+            bounds.size.width.as_f32() / zoom,
+            bounds.size.height.as_f32() / zoom,
+        ),
+    );
+    rect.is_positive_finite().then_some(rect)
+}
+
 fn node_element_id(id: NodeId) -> ElementId {
     ElementId::Uuid(id.0)
 }
@@ -1395,5 +1600,25 @@ fn apply_node_sizing_for_layout(
             .when_some(min, |d, v| d.min_h(px((v * zoom).max(1.0))))
             .when_some(max, |d, v| d.max_h(px((v * zoom).max(1.0)))),
         AxisSize::Auto => el,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Bounds, CanvasPoint, CanvasRect, CanvasSize, canonical_port_rect, point, px, size,
+    };
+    #[test]
+    fn canonical_port_preserves_subunit_width_and_rejects_empty_bounds() {
+        let origin = point(px(20.), px(10.));
+        let bounds = |width| Bounds::new(point(px(32.), px(18.)), size(px(width), px(2.)));
+        assert_eq!(
+            canonical_port_rect(bounds(1.), origin, 4.),
+            Some(CanvasRect::new(
+                CanvasPoint::new(3., 2.),
+                CanvasSize::new(0.25, 0.5)
+            ))
+        );
+        assert!(canonical_port_rect(bounds(0.), origin, 4.).is_none());
     }
 }

@@ -24,6 +24,7 @@ impl FlowCanvasState {
                 rendered.document != source.document_key() || rendered.revisions != revisions;
             if source_changed || revisions.is_none() {
                 self.engine.sync(source);
+                self.input.reconcile_editor(&self.engine);
             }
 
             source_changed
@@ -118,7 +119,7 @@ impl FlowCanvasState {
         }
         let previous = self.last_rendered.map(|frame| frame.document);
         if previous.is_some_and(|last| last != document) {
-            self.input.edit_owner = None;
+            self.input.end_edit();
             self.input.reset_document(&response);
         }
         self.sync_reduce_motion();
@@ -131,6 +132,7 @@ impl FlowCanvasState {
         }
         self.sync_scene_settings(projection.size());
         let was_minimap_dragging = self.engine.is_minimap_dragging();
+        self.input.reconcile_editor(&self.engine);
         let mut input = self.input.handle(
             &response,
             projection,
@@ -151,6 +153,7 @@ impl FlowCanvasState {
             .pending_motion_events
             .drain(..)
             .filter_map(|(key, event)| key.is_none_or(|key| key == document).then_some(event));
+        self.input.reconcile_editor(&self.engine);
         input.events.splice(..0, pending);
         self.reconcile_viewport_settle(document, input.now, &mut input.events);
         let viewport_moving = self.is_viewport_moving();
@@ -325,10 +328,10 @@ impl FlowCanvasState {
                 Some(&mut widgets),
             ));
         }
-        if self.engine.editing_node().is_none() {
-            self.input.edit_owner = None;
-        } else if let Some(id) = editor.get() {
-            self.input.edit_owner = Some((ui.ctx().viewport_id(), id));
+        if self.engine.editing_node().is_some()
+            && let Some(id) = editor.get()
+        {
+            self.input.claim_editor(ui.ctx(), id);
         }
         finish_mount!();
         merge_ids(
@@ -506,14 +509,39 @@ impl FlowCanvasState {
             },
         );
         for indicator in indicators {
-            indicator.paint(
+            if let Some(item) = indicator.paint(
                 overlays.ui,
                 &painter,
                 canvas_id,
                 self.appearance.theme,
                 hovered,
                 formatter,
-            );
+            ) {
+                let policy = overlays
+                    .engine
+                    .profile()
+                    .interaction
+                    .offscreen_indicator_click_policy;
+                if policy != jellyflow::OffscreenIndicatorClickPolicy::Focus {
+                    input.events.push(CanvasEvent::OffscreenIndicatorClicked {
+                        representative: item.representative,
+                        count: item.count,
+                        includes_selected: item.includes_selected,
+                    });
+                }
+                if policy != jellyflow::OffscreenIndicatorClickPolicy::EmitEvent {
+                    let options = jellyflow::FocusOptions::default()
+                        .with_transition(overlays.engine.effective_motion().camera);
+                    let effects =
+                        overlays
+                            .engine
+                            .focus_node_with(target, item.representative, options);
+                    input.events.extend(effects.events);
+                    if effects.redraw {
+                        overlays.ui.ctx().request_repaint();
+                    }
+                }
+            }
         }
         overlays.paint_chrome(target, frame, callbacks);
         // Native chrome registers its overlays after interaction paint.

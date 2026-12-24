@@ -523,7 +523,11 @@ impl FlowCanvasState {
         let before = self.wake_demand();
         let was_minimap_dragging = self.engine.is_minimap_dragging();
         self.sync_reduce_motion();
+        let editing = self.engine.editing_node();
         let result = update(self);
+        if editing.is_some() && editing != self.engine.editing_node() {
+            self.input.end_edit();
+        }
         let minimap_drag_ended = was_minimap_dragging && !self.engine.is_minimap_dragging();
         if minimap_drag_ended {
             self.sync_scene_settings_if_known();

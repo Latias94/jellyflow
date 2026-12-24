@@ -379,7 +379,7 @@ pub(crate) struct NativeInput {
     last_modifiers: Option<ModifiersState>,
     time: Option<f64>,
     had_focus: bool,
-    pub(crate) edit_owner: Option<(egui::ViewportId, Id)>,
+    edit_owner: Option<crate::ime::EditOwner>,
     copy_key: bool,
     cut_key: bool,
     paste_fence_dirty: bool,
@@ -396,19 +396,26 @@ impl NativeInput {
     }
 
     pub(crate) fn owns_editor_focus(&self, ctx: &Context) -> bool {
-        self.edit_owner.is_some_and(|(viewport, widget)| {
-            viewport == ctx.viewport_id() && ctx.memory(|m| m.has_focus(widget))
-        })
+        self.edit_owner
+            .as_ref()
+            .is_some_and(|owner| owner.focused(ctx))
     }
 
-    pub(crate) fn end_edit(&mut self, ctx: &Context, owned: bool) {
+    pub(crate) fn claim_editor(&mut self, ctx: &Context, widget: Id) {
+        crate::ime::EditOwner::claim(&mut self.edit_owner, ctx, widget);
+    }
+
+    pub(crate) fn reconcile_editor(&mut self, engine: &CanvasEngine) {
+        if self.edit_owner.is_some() && engine.editing_node().is_none() {
+            self.end_edit();
+        }
+    }
+
+    pub(crate) fn end_edit(&mut self) {
         self.edit_owner = None;
         self.cancel_pending_paste();
         self.copy_key = false;
         self.cut_key = false;
-        if owned {
-            crate::ime::reset_ime(ctx);
-        }
     }
 }
 
@@ -879,36 +886,58 @@ impl NativeInput {
         context.over_occluder |= !frame.inside_layer(pos);
         frame.effects.yields_cursor = context.over_interactive_child;
 
-        // egui normalizes and smooths the whole pass into one delta. Forward even
-        // zero-motion boundaries, but apply that delta only once, after the events.
+        // A pass has one smoothed delta. Keep the last stream alive until it is delivered.
+        let mut ending = false;
         for mut wheel in events.iter().filter_map(WheelGesture::from_event) {
-            // Keep the initiating source even when the backend switches to momentum.
-            if self.wheel_start.is_some()
-                && wheel.phase != GesturePhase::Start
+            if ending {
+                self.finish_wheel(frame, pos, context);
+                ending = false;
+            }
+            if wheel.phase == GesturePhase::End {
+                self.wheel.get_or_insert(wheel);
+                ending = true;
+                continue;
+            }
+            if wheel.phase == GesturePhase::Start {
+                self.wheel_start = Some(pos);
+                frame.wheel(pos, egui::Vec2::ZERO, wheel, context);
+            } else if self.wheel_start.is_some()
                 && let Some(active) = self.wheel
             {
                 wheel.source = active.source;
             }
             self.wheel = Some(wheel);
-            match wheel.phase {
-                GesturePhase::Start => self.wheel_start = Some(pos),
-                GesturePhase::End => {
-                    self.wheel_start = None;
-                    self.wheel = None;
-                }
-                _ => continue,
-            }
+        }
+        self.apply_wheel_delta(frame, pos, context, events, scroll, zoom);
+        if ending || !ctx.input(|i| i.is_scrolling()) {
+            self.finish_wheel(frame, pos, context);
+        }
+    }
+
+    fn finish_wheel<T: GraphCommandTarget + ?Sized>(
+        &mut self,
+        frame: &mut Dispatch<'_, '_, T>,
+        pos: Pos2,
+        context: InputContext,
+    ) {
+        if let Some(mut wheel) = self.wheel.take()
+            && (self.wheel_start.take().is_some() || wheel.phase == GesturePhase::End)
+        {
+            wheel.phase = GesturePhase::End;
             frame.wheel(pos, egui::Vec2::ZERO, wheel, context);
         }
-        if !ctx.input(|i| i.is_scrolling())
-            && let Some(mut wheel) = self.wheel.take()
-        {
-            // Some backends omit End. Follow egui's own scroll timeout.
-            if self.wheel_start.take().is_some() {
-                wheel.phase = GesturePhase::End;
-                frame.wheel(pos, egui::Vec2::ZERO, wheel, context);
-            }
-        }
+    }
+
+    fn apply_wheel_delta<T: GraphCommandTarget + ?Sized>(
+        &self,
+        frame: &mut Dispatch<'_, '_, T>,
+        pos: Pos2,
+        context: InputContext,
+        events: &[Event],
+        scroll: egui::Vec2,
+        zoom: f32,
+    ) {
+        let ctx = &frame.response.ctx;
         if self.wheel_start.is_none() && context.over_occluder {
             return;
         }
@@ -1076,6 +1105,9 @@ impl NativeInput {
                 // Cancelled and unowned payloads must never fall through to
                 // the core's key-only graph paste shortcut.
                 Event::Paste(_) | Event::PasteImage(_) => {}
+                Event::Key { pressed: false, .. } if frame.composing => {
+                    self.handle_key(frame, event, false)
+                }
                 Event::Key { .. } if is_key_paste(event, frame.engine, frame.key_resolver) => {}
                 _ if frame.response.has_focus() => {
                     let duplicate = match event {
@@ -1130,7 +1162,7 @@ impl NativeInput {
         }
         if !frame.owns_keyboard() {
             // Release a previously held space-pan without consuming the editor's event.
-            if sample.composing && !sample.pressed && sample.key == LogicalKey::Space {
+            if sample.composing && !sample.pressed {
                 frame.send(CanvasInput::Key(sample), InputContext::default());
             }
             return;

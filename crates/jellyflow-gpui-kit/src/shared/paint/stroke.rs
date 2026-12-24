@@ -87,20 +87,11 @@ impl crate::CanvasPaintContext {
             let mut builder = stroke_builder(width, StrokeCap::Round);
             let path = if let Some(pattern) = dash.and_then(|d| sanitize_dash_pattern_min(d, 0.25))
             {
-                // Expand only visible dashes, with the phase measured from the original path.
-                let mut scratch = jellyflow::StrokeWalkScratch::default();
-                if flatten_edge_path_to_screen_into(commands, self.viewport, 0.1, &mut scratch)
-                    .is_none()
-                {
-                    return;
-                }
-                walk_visible_stroke_runs(
-                    &scratch.screen_segments,
-                    0.0..f64::INFINITY,
+                walk_command_dashes(
+                    commands,
+                    self.viewport,
                     stroke_clip(self.bounds, width),
-                    &[],
-                    Some(pattern),
-                    0.,
+                    pattern,
                     MAX_VISIBLE_DASHES,
                     |run| append_run(&mut builder, self.bounds.origin, run),
                 );
@@ -112,6 +103,43 @@ impl crate::CanvasPaintContext {
                 paint(path, color);
             }
         }
+    }
+}
+
+// MoveTo starts a new contour, but the work limit belongs to the entire draw call.
+fn walk_command_dashes(
+    commands: &[PathCommand],
+    viewport: ViewportTransform,
+    clip: ViewRect,
+    pattern: (f32, f32),
+    mut remaining: usize,
+    mut emit: impl FnMut(&[StrokeSample]),
+) {
+    let mut scratch = jellyflow::StrokeWalkScratch::default();
+    let mut rest = commands;
+    while !rest.is_empty() && remaining > 0 {
+        let end = rest[1..]
+            .iter()
+            .position(|cmd| matches!(cmd, PathCommand::MoveTo(_)))
+            .map_or(rest.len(), |i| i + 1);
+        let (contour, tail) = rest.split_at(end);
+        rest = tail;
+        if flatten_edge_path_to_screen_into(contour, viewport, 0.1, &mut scratch).is_none() {
+            continue;
+        }
+        walk_visible_stroke_runs(
+            &scratch.screen_segments,
+            0.0..f64::INFINITY,
+            clip,
+            &[],
+            Some(pattern),
+            0.,
+            remaining,
+            |run| {
+                remaining -= 1;
+                emit(run);
+            },
+        );
     }
 }
 
@@ -729,5 +757,31 @@ fn short_closed_cubic_uses_endpoint_directions_when_marker_chords_collapse() {
             assert_eq!(pose.tip, origin);
             assert!(pose.direction.distance_to(direction) < 0.001);
         }
+    }
+}
+
+#[test]
+fn move_to_restarts_dashes_without_replenishing_the_budget() {
+    let commands = [
+        PathCommand::MoveTo(CanvasPoint::new(0., 0.)),
+        PathCommand::LineTo(CanvasPoint::new(6., 0.)),
+        PathCommand::MoveTo(CanvasPoint::new(0., 20.)),
+        PathCommand::LineTo(CanvasPoint::new(30., 20.)),
+    ];
+    let clip = ViewRect::new(ViewPoint::new(-1., -1.), jellyflow::ViewSize::new(40., 40.));
+    for budget in [2, 4] {
+        let mut starts = Vec::new();
+        walk_command_dashes(
+            &commands,
+            ViewportTransform::default(),
+            clip,
+            (6., 4.),
+            budget,
+            |run| starts.push((run[0].point.x, run[0].point.y)),
+        );
+        assert_eq!(
+            starts,
+            [(0., 0.), (0., 20.), (10., 20.), (20., 20.)][..budget]
+        );
     }
 }

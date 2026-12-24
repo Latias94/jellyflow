@@ -1133,11 +1133,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     ) {
         // Suppress unchanged pan releases even during unrelated visual animations.
         if viewport_size.is_positive_finite()
-            && (
-                self.last_announced_viewport,
-                self.last_announced_viewport_size,
-            ) != (viewport, viewport_size)
+            && (self.viewport_diverged
+                || (
+                    self.last_announced_viewport,
+                    self.last_announced_viewport_size,
+                ) != (viewport, viewport_size))
         {
+            self.viewport_diverged = false;
             self.last_announced_viewport = viewport;
             self.last_announced_viewport_size = viewport_size;
             cx.emit(FlowCanvasEvent::ViewportSettled {
@@ -1149,16 +1151,17 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     }
 
     pub(super) fn reconcile_viewport_settle(&mut self, cx: &mut Context<Self>) {
+        // A burst may return to its initial geometry before the final wake.
+        self.viewport_diverged |= self.viewport_size().is_positive_finite()
+            && (
+                self.last_announced_viewport,
+                self.last_announced_viewport_size,
+            ) != (self.viewport(), self.viewport_size());
         let wake = self.engine.borrow().wake_demand().settle;
         let Some(wake) = wake else {
             self.viewport_settle_task = None;
             // Raw engine edits and bool-returning camera helpers can discard CanvasEffects.
-            if !self.engine().is_viewport_moving()
-                && (
-                    self.last_announced_viewport,
-                    self.last_announced_viewport_size,
-                ) != (self.viewport(), self.viewport_size())
-            {
+            if !self.engine().is_viewport_moving() && self.viewport_diverged {
                 self.publish_settled(self.viewport(), self.viewport_size(), self.lod(), cx);
             }
             return;

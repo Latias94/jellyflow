@@ -488,22 +488,8 @@ impl FlowCanvasState {
         side: Option<jellyflow::HandlePosition>,
     ) -> bool {
         self.mutate_document(source, |state| {
-            let was_editing = state.engine.editing_node().is_some();
-            let owned_editor = was_editing
-                && state
-                    .repaint_target
-                    .as_ref()
-                    .is_some_and(|target| state.input.owns_editor_focus(&target.ctx));
             let effects = state.engine.begin_connect_from_node(source, node, side);
             let armed = state.engine.is_connecting();
-            if was_editing && state.engine.editing_node().is_none() {
-                if let Some(target) = &state.repaint_target {
-                    state.input.end_edit(&target.ctx, owned_editor);
-                } else {
-                    state.input.edit_owner = None;
-                    state.input.cancel_pending_paste();
-                }
-            }
             if armed && let Some(target) = &state.repaint_target {
                 state.request_focus(&target.ctx);
             }
@@ -518,22 +504,8 @@ impl FlowCanvasState {
         port: jellyflow::PortId,
     ) -> bool {
         self.mutate_document(source, |state| {
-            let was_editing = state.engine.editing_node().is_some();
-            let owned_editor = was_editing
-                && state
-                    .repaint_target
-                    .as_ref()
-                    .is_some_and(|target| state.input.owns_editor_focus(&target.ctx));
             let effects = state.engine.begin_connect_from_port(source, port);
             let armed = state.engine.is_connecting();
-            if was_editing && state.engine.editing_node().is_none() {
-                if let Some(target) = &state.repaint_target {
-                    state.input.end_edit(&target.ctx, owned_editor);
-                } else {
-                    state.input.edit_owner = None;
-                    state.input.cancel_pending_paste();
-                }
-            }
             if armed && let Some(target) = &state.repaint_target {
                 state.request_focus(&target.ctx);
             }
