@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `ConnectionPolicy::{default_edge_route, default_edge_target_marker}` and `GraphStore::{for_profile, with_profile_edge_defaults}` let hosts construct profile-aligned stores in one call (with `CanvasProfile::shader_graph()` defaulting new edges to `EdgeRoute::shader_noodle()` and `EdgeMarkerKind::None`).
+
+### Fixed
+
+- Eliminated hidden std driftsort heap scratch allocations on >200-node scenes across `CanvasView::sort_nodes_for_paint`, `build_node_layout_into` dragged-node elevation (replaced `O(N log N)` stable sort with an `O(N)` reused `NodeScratch::dragged_foreground` partition), and all remaining total-order production sorts, locked by a 500-visible-node / 1,000-edge zero-allocation frame and live-drag gate.
+
 ---
 
 ## [0.19.1] - 2026-12-24

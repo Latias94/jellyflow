@@ -488,7 +488,7 @@ impl CanvasView {
                 hits.push((port.id, dist));
             }
         });
-        hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        hits.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         hits
     }
 
@@ -1236,7 +1236,7 @@ impl CanvasView {
                 nodes.push((id, internal.rect, internal.z_index >= 0));
             }
         }
-        nodes.sort_by(|(a, ar, _), (b, br, _)| {
+        nodes.sort_unstable_by(|(a, ar, _), (b, br, _)| {
             (ar.origin.y / 32.0)
                 .floor()
                 .total_cmp(&(br.origin.y / 32.0).floor())

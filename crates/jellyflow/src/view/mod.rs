@@ -1007,7 +1007,7 @@ impl CanvasView {
     }
 
     pub(crate) fn sort_nodes_for_paint(&self, nodes: &mut [NodeId]) {
-        nodes.sort_by_key(|id| {
+        nodes.sort_unstable_by_key(|id| {
             let internal = self.nodes.get(id);
             (
                 internal.map_or(0, |n| n.z_index),

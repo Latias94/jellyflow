@@ -42,7 +42,7 @@ This guide is organized by host integration task: start with the [frame loop and
 | **Literature Synthesis Matrix / 2×2 Quadrant** | `CanvasProfile::workflow()` | Authored `EdgeRoute::bezier()` / `Straight` | `LayoutAlgorithm::Matrix` (`MatrixOptions::comparison` / `quadrant`) | `MatrixGeometry::{row_dividers, col_dividers, cell_at_point, nearest_cell}`, `set_extra_content_bounds` |
 | **Argumentation / Causal DAG** | `CanvasProfile::workflow()` | Semantic `EdgeRoute::smooth_step()` + view-owned `DerivedEdgeRoute` | `LayoutAlgorithm::Shoal` (`edge_label_sizes` + `to_derived_edge_routes(14.0)`) | `BehindBackdrop` stage chevrons, `set_extra_content_bounds`, `set_occluders` for floating HUDs |
 | **Swimlane Genealogy Timeline** | `CanvasProfile::workflow()` | Authored `EdgeRoute::arc(...)` | `LayoutAlgorithm::Timeline` | `TimelineGeometry::{lanes, coord_for_time, time_for_coord, divider_before_time}` |
-| **Shader / Blueprint Node Graph** | `CanvasProfile::shader_graph()` | Typed-port `EdgeRoute::shader_noodle()` / `shader_taut()` | `LayoutAlgorithm::Shoal` (`LeftToRight`) | `Port<P>`, `nc.is_port_hovered(pid)`, `SpliceNodeOntoEdge`, `dissolve_node`, `KnifeCut` |
+| **Shader / Blueprint Node Graph** | `CanvasProfile::shader_graph()` + `GraphStore::for_profile` | Typed-port `EdgeRoute::shader_noodle()` / `shader_taut()` (no arrows) | `LayoutAlgorithm::Shoal` (`LeftToRight`) | `Port<P>`, `nc.is_port_hovered(pid)`, `SpliceNodeOntoEdge`, `dissolve_node`, `KnifeCut` |
 
 ---
 
@@ -50,7 +50,7 @@ This guide is organized by host integration task: start with the [frame loop and
 
 ## 2. Frame Loop, Zero-Alloc Pipeline & Motion
 
-The [executable v0.18 recipes](../crates/jellyflow/tests/core_contracts/best_practices_v018.rs), 27-workload [zero-alloc frame gate](../crates/jellyflow/tests/zero_alloc_frame.rs), [tactile craft suite](../crates/jellyflow/tests/core_contracts/handle_craft.rs), and v0.18 adapter suites ([layout](../crates/jellyflow-layout/tests/blackbox_v018.rs), [GPUI](../crates/jellyflow-gpui/src/shared/canvas/tests/v018.rs), [egui](../crates/jellyflow-egui/tests/adapter_smoke/v018.rs)) verify every contract below against the public crate boundary.
+The [executable v0.18 recipes](../crates/jellyflow/tests/core_contracts/best_practices_v018.rs), 32-workload [zero-alloc frame gate](../crates/jellyflow/tests/zero_alloc_frame.rs) (including 500-visible-node / 1,000-edge pan & live-drag workloads), [tactile craft suite](../crates/jellyflow/tests/core_contracts/handle_craft.rs), and v0.18 adapter suites ([layout](../crates/jellyflow-layout/tests/blackbox_v018.rs), [GPUI](../crates/jellyflow-gpui/src/shared/canvas/tests/v018.rs), [egui](../crates/jellyflow-egui/tests/adapter_smoke/v018.rs)) verify every contract below against the public crate boundary.
 
 ### Zero-Allocation Two-Phase Frame Loop & Orthogonal `CanvasWake`
 

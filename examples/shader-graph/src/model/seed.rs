@@ -395,9 +395,8 @@ pub fn build_initial_shader_graph() -> InitialShaderSeed {
         master_ports["emission"],
     );
 
-    let store = GraphStore::new(graph)
+    let store = GraphStore::for_profile(&jellyflow::CanvasProfile::shader_graph(), graph)
         .with_policy(GraphPolicy::dag())
-        .with_edge_defaults(EdgeRoute::shader_noodle(), EdgeMarkerKind::None)
         .with_connection_validator(validate_shader_connection);
 
     let _ = e_noise_rough;

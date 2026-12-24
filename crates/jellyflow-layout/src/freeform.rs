@@ -74,7 +74,7 @@ pub(crate) fn resolve_overlaps(
         .collect();
 
     let mut order: Vec<NodeId> = infos.keys().copied().collect();
-    order.sort_by(|left, right| compare_nodes(&infos, *left, *right, direction));
+    order.sort_unstable_by(|left, right| compare_nodes(&infos, *left, *right, direction));
 
     let mut placements = Centers::with_capacity_and_hasher(count, Default::default());
     let mut placed_rects: BTreeMap<NodeId, CanvasRect> = BTreeMap::new();

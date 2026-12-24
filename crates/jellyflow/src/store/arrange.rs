@@ -174,11 +174,7 @@ pub fn plan_distribute_nodes<S: GraphSource + ?Sized>(
     if spans.len() < 3 {
         return None;
     }
-    spans.sort_by(|a, b| {
-        a.1.partial_cmp(&b.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.0.cmp(&b.0))
-    });
+    spans.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     let first = spans.first()?;
     let last = spans.last()?;
     let gap = (last.1 + last.2 - first.1 - spans.iter().map(|s| s.2).sum::<f64>())

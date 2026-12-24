@@ -537,7 +537,7 @@ pub(crate) fn evaluate_connection_with_cycle_check<S: GraphSource + ?Sized>(
     }
 
     let mut replaced: Vec<EdgeId> = replaced_edges.into_iter().collect();
-    replaced.sort();
+    replaced.sort_unstable();
     ConnectionDecision::Allowed {
         source: from_ep,
         target: to_ep,

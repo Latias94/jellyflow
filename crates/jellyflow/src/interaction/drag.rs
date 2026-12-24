@@ -436,7 +436,7 @@ pub(super) fn branch_drop_changes<S: GraphSource + ?Sized>(
         .filter(|&id| Some(id) != parent && (selected.len() < 2 || !has_selected_ancestor(id)))
         .filter_map(|id| source.node(id))
         .collect();
-    dragged.sort_by_key(|node| (node.branch_parent, node.sibling_order, node.id));
+    dragged.sort_unstable_by_key(|node| (node.branch_parent, node.sibling_order, node.id));
     primary_nodes.clear();
     primary_nodes.extend(dragged.iter().map(|node| node.id));
     if dragged.is_empty() {

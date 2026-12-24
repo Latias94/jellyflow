@@ -293,6 +293,10 @@ pub struct ConnectionPolicy {
     pub release_radius_px: f32,
     pub default_port_edge_kind: EdgeKind,
     pub default_node_edge_kind: EdgeKind,
+    /// Optional default route applied by [`crate::GraphStore::for_profile`] when connecting edges.
+    pub default_edge_route: Option<crate::EdgeRoute>,
+    /// Optional default target marker applied by [`crate::GraphStore::for_profile`] when connecting edges.
+    pub default_edge_target_marker: Option<crate::EdgeMarkerKind>,
     pub port_trigger: ConnectTriggerMode,
     pub node_handle_trigger: ConnectTriggerMode,
     pub node_connect_anchor_mode: NodeConnectAnchorMode,
@@ -410,6 +414,8 @@ impl Default for ConnectionPolicy {
             release_radius_px: 26.0,
             default_port_edge_kind: EdgeKind::Flow,
             default_node_edge_kind: EdgeKind::Reference,
+            default_edge_route: None,
+            default_edge_target_marker: None,
             port_trigger: ConnectTriggerMode::ClickOrDrag,
             node_handle_trigger: ConnectTriggerMode::DragOnly,
             node_connect_anchor_mode: NodeConnectAnchorMode::AutoByKind,
@@ -895,6 +901,8 @@ impl CanvasProfile {
         profile.drop.edge_splice_radius_px = 26.0;
         profile.connection.acquire_radius_px = 18.0;
         profile.connection.port_trigger = ConnectTriggerMode::DragOnly;
+        profile.connection.default_edge_route = Some(crate::EdgeRoute::shader_noodle());
+        profile.connection.default_edge_target_marker = Some(crate::EdgeMarkerKind::None);
         profile.scene.edge_pick_radius_px = 14.0;
         profile.scene.min_node_hit_size_px = Some(30.0);
         profile

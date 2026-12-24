@@ -303,7 +303,7 @@ pub trait GraphSource {
                 children.push((node.sibling_order, node.id));
             }
         });
-        children.sort();
+        children.sort_unstable();
         for (_, id) in children {
             f(id);
         }
@@ -922,6 +922,14 @@ impl<N, E, P> GraphStore<N, E, P> {
         }
     }
 
+    /// Creates a store wrapping `graph` with edge defaults taken from `profile`
+    /// (for example `EdgeRoute::shader_noodle()` and `EdgeMarkerKind::None` for
+    /// [`crate::CanvasProfile::shader_graph()`]).
+    #[must_use]
+    pub fn for_profile(profile: &crate::CanvasProfile, graph: Graph<N, E, P>) -> Self {
+        Self::new(graph).with_profile_edge_defaults(profile)
+    }
+
     #[must_use]
     pub fn with_policy(mut self, policy: GraphPolicy) -> Self {
         self.policy = policy;
@@ -934,6 +942,14 @@ impl<N, E, P> GraphStore<N, E, P> {
     pub fn with_edge_defaults(mut self, route: EdgeRoute, target_marker: EdgeMarkerKind) -> Self {
         self.default_edge_route = Some(route);
         self.default_edge_target_marker = Some(target_marker);
+        self
+    }
+
+    /// Applies any optional default edge route and target marker declared on `profile.connection`.
+    #[must_use]
+    pub fn with_profile_edge_defaults(mut self, profile: &crate::CanvasProfile) -> Self {
+        self.default_edge_route = profile.connection.default_edge_route;
+        self.default_edge_target_marker = profile.connection.default_edge_target_marker;
         self
     }
 

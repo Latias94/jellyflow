@@ -363,9 +363,8 @@ pub(super) fn build_seed_shader_store() -> (ShaderStore, NodeId) {
         );
     }
 
-    let store = GraphStore::new(g)
+    let store = GraphStore::for_profile(&jellyflow::CanvasProfile::shader_graph(), g)
         .with_policy(GraphPolicy::dag())
-        .with_edge_defaults(EdgeRoute::shader_noodle(), EdgeMarkerKind::None)
         .with_connection_validator(validate_shader_connection);
     (store, ramp)
 }

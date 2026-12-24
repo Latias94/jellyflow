@@ -758,7 +758,7 @@ impl CanvasView {
             }
         }
         for (parent, mut list) in branch_map {
-            list.sort();
+            list.sort_unstable();
             self.branch_children
                 .insert(parent, list.into_iter().map(|(_, id)| id).collect());
         }
@@ -768,7 +768,7 @@ impl CanvasView {
             .chain(self.summaries_by_parent.values_mut())
             .chain(self.summaries_by_target.values_mut())
         {
-            children.sort();
+            children.sort_unstable();
         }
 
         // A hoisted subtree still inherits orientation from its document ancestors.

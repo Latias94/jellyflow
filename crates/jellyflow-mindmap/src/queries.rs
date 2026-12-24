@@ -739,11 +739,11 @@ pub fn root_drop_position<S: GraphSource + ?Sized>(
     if !valid {
         return None;
     }
-    intervals.sort_by(|a, b| {
+    intervals.sort_unstable_by(|a, b| {
         if before {
-            b.1.total_cmp(&a.1)
+            b.1.total_cmp(&a.1).then_with(|| b.0.total_cmp(&a.0))
         } else {
-            a.0.total_cmp(&b.0)
+            a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))
         }
     });
     let mut pos = if before {
