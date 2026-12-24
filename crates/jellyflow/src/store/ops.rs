@@ -673,7 +673,6 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         }
         let mut records = Vec::with_capacity(ordered_nodes.len());
         let mut seen = FxHashSet::default();
-        let mut any_changed = false;
         for (idx, node_id) in ordered_nodes.into_iter().enumerate() {
             if !seen.insert(node_id) {
                 continue;
@@ -688,11 +687,10 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
             }
             let next_order = (idx as i64) * 10;
             if node.sibling_order != next_order {
-                any_changed = true;
+                records.push((node_id, node.sibling_order, next_order));
             }
-            records.push((node_id, node.sibling_order, next_order));
         }
-        if !any_changed || records.is_empty() {
+        if records.is_empty() {
             return Ok(None);
         }
         let op = UndoOp::ReorderSiblings { parent, records };
@@ -908,6 +906,8 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         remote: bool,
     ) -> ExecResult<(EdgeId, Vec<EdgeId>), N, E, P> {
         let (src, dst, replaced_ids) = self.resolve_connection_mode(a, b, kind, None, remote)?;
+        self.default_edge_route
+            .map_err(|()| StoreError::InvalidGeometry)?;
         let added = self.new_connection_edge(src, dst, kind, data);
         let id = added.id;
         let op = self.exec_insert_connection(added, &replaced_ids)?;
@@ -923,7 +923,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
     ) -> Edge<E> {
         let mut added =
             Edge::with_anchors(src.node, src.anchor, dst.node, dst.anchor, data).with_kind(kind);
-        if let Some(route) = self.default_edge_route {
+        if let Ok(Some(route)) = self.default_edge_route {
             added.route = route;
         }
         if let Some(marker) = self.default_edge_source_marker {
@@ -1131,7 +1131,7 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
                     return Err(StoreError::InvalidGeometry);
                 }
                 if after != before {
-                    points.push((index, before, after));
+                    points.push((index, label.text.clone(), before, after));
                 }
             }
         }

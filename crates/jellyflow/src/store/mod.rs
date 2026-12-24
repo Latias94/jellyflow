@@ -251,8 +251,38 @@ pub trait GraphSource {
 
     fn node(&self, id: NodeId) -> Option<NodeFacts<'_>>;
     fn for_each_node(&self, f: &mut dyn FnMut(NodeFacts<'_>));
+
+    /// Stops calling the visitor on its first break. The default may finish scanning
+    /// the underlying collection. Indexed sources can stop the scan immediately.
+    fn try_for_each_node(
+        &self,
+        visit: &mut dyn FnMut(NodeFacts<'_>) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
+        let mut result = std::ops::ControlFlow::Continue(());
+        self.for_each_node(&mut |facts| {
+            if result.is_continue() {
+                result = visit(facts);
+            }
+        });
+        result
+    }
     fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>>;
     fn for_each_edge(&self, f: &mut dyn FnMut(EdgeFacts<'_>));
+
+    /// Stops calling the visitor on its first break. The default may finish scanning
+    /// the underlying collection. Indexed sources can stop the scan immediately.
+    fn try_for_each_edge(
+        &self,
+        visit: &mut dyn FnMut(EdgeFacts<'_>) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
+        let mut result = std::ops::ControlFlow::Continue(());
+        self.for_each_edge(&mut |facts| {
+            if result.is_continue() {
+                result = visit(facts);
+            }
+        });
+        result
+    }
 
     /// Optional port lookup (default: no ports).
     fn port(&self, _id: PortId) -> Option<PortFacts<'_>> {
@@ -834,7 +864,8 @@ pub struct GraphStore<N = (), E = (), P = ()> {
     index: GraphIndex,
     policy: GraphPolicy,
     validator: Option<StoreValidator<N, E, P>>,
-    default_edge_route: Option<EdgeRoute>,
+    // Legacy setters defer reporting a configuration error until connect.
+    default_edge_route: Result<Option<EdgeRoute>, ()>,
     default_edge_source_marker: Option<EdgeMarkerKind>,
     default_edge_target_marker: Option<EdgeMarkerKind>,
     revisions: GraphRevisions,
@@ -908,7 +939,7 @@ impl<N, E, P> GraphStore<N, E, P> {
             index,
             policy: GraphPolicy::default(),
             validator: None,
-            default_edge_route: None,
+            default_edge_route: Ok(None),
             default_edge_source_marker: None,
             default_edge_target_marker: None,
             revisions: GraphRevisions::default(),
@@ -937,25 +968,59 @@ impl<N, E, P> GraphStore<N, E, P> {
     }
 
     /// Configures default routing and target marker applied to every edge created via
-    /// [`GraphChange::Connect`] or [`Self::connect`].
+    /// [`GraphChange::Connect`] or [`Self::connect`]. Invalid routes fail on connection.
+    /// Use [`Self::try_with_edge_defaults`] to report errors immediately.
     #[must_use]
     pub fn with_edge_defaults(mut self, route: EdgeRoute, target_marker: EdgeMarkerKind) -> Self {
-        self.default_edge_route = Some(route);
+        self.set_default_edge_route(Some(route));
         self.default_edge_target_marker = Some(target_marker);
         self
     }
 
-    /// Applies any optional default edge route and target marker declared on `profile.connection`.
+    /// Rejects invalid geometry before configuring either default.
+    pub fn try_with_edge_defaults(
+        mut self,
+        route: EdgeRoute,
+        target_marker: EdgeMarkerKind,
+    ) -> Result<Self, StoreError> {
+        self.try_set_default_edge_route(Some(route))?;
+        self.default_edge_target_marker = Some(target_marker);
+        Ok(self)
+    }
+
+    /// Applies only the route and markers specified by the profile, preserving other defaults.
     #[must_use]
     pub fn with_profile_edge_defaults(mut self, profile: &crate::CanvasProfile) -> Self {
-        self.default_edge_route = profile.connection.default_edge_route;
-        self.default_edge_target_marker = profile.connection.default_edge_target_marker;
+        let connection = &profile.connection;
+        if let Some(route) = connection.default_edge_route {
+            self.set_default_edge_route(Some(route));
+        }
+        self.default_edge_source_marker = connection
+            .default_edge_source_marker
+            .or(self.default_edge_source_marker);
+        self.default_edge_target_marker = connection
+            .default_edge_target_marker
+            .or(self.default_edge_target_marker);
         self
     }
 
-    /// Updates the default route used for newly connected edges.
+    /// An invalid route makes future connections fail until the default is reset.
     pub fn set_default_edge_route(&mut self, route: Option<EdgeRoute>) {
-        self.default_edge_route = route;
+        if self.try_set_default_edge_route(route).is_err() {
+            self.default_edge_route = Err(());
+        }
+    }
+
+    /// Validates the route immediately, preserving the previous default on failure.
+    pub fn try_set_default_edge_route(
+        &mut self,
+        route: Option<EdgeRoute>,
+    ) -> Result<(), StoreError> {
+        if route.is_some_and(|route| !route.is_valid()) {
+            return Err(StoreError::InvalidGeometry);
+        }
+        self.default_edge_route = Ok(route);
+        Ok(())
     }
 
     /// Updates default source/target arrow markers used for newly connected edges.
@@ -1081,6 +1146,7 @@ impl<N, E, P> GraphStore<N, E, P> {
         self.graph = graph;
         self.index = GraphIndex::rebuild(&self.graph);
         self.clear_history();
+        self.clipboard = None;
         for bump in RevisionBump::ALL {
             self.bump_revision(bump);
         }

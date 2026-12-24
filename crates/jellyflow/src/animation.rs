@@ -543,10 +543,6 @@ impl LayoutAnimator {
         to: CanvasSize,
         source: AnimationSource,
     ) -> bool {
-        if !from.is_positive_finite() || !to.is_positive_finite() {
-            self.active_sizes.remove(&node);
-            return false;
-        }
         self.retarget(
             node,
             [from.width, from.height],
@@ -567,6 +563,12 @@ impl LayoutAnimator {
         curve: LayoutMotionCurve,
     ) -> bool {
         let motions = if size {
+            if !CanvasSize::new(from[0], from[1]).is_positive_finite()
+                || !CanvasSize::new(to[0], to[1]).is_positive_finite()
+            {
+                self.active_sizes.remove(&node);
+                return false;
+            }
             &mut self.active_sizes
         } else {
             &mut self.active
@@ -698,6 +700,24 @@ impl LayoutAnimator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_fold_dimensions_clear_active_size() {
+        let mut animator = LayoutAnimator::default();
+        let id = NodeId::from_u64(1);
+        let small = CanvasSize::new(80., 30.);
+        let large = CanvasSize::new(200., 150.);
+        for invalid in [f32::NAN, f32::INFINITY, 0., -1.] {
+            for (from, to) in [
+                (CanvasSize::new(invalid, 30.), large),
+                (small, CanvasSize::new(200., invalid)),
+            ] {
+                assert!(animator.animate_fold_size(id, small, large, animator.curve));
+                assert!(!animator.animate_fold_size(id, from, to, animator.curve));
+                assert!(!animator.is_active());
+            }
+        }
+    }
 
     #[test]
     fn spring_retarget_retains_both_state_components_and_settles_only_at_low_speed() {
