@@ -789,6 +789,15 @@ Use `GraphStore::ungroup_container` (or stamped `plan_ungroup_container` for con
 | Render floating GPUI popups without `.occlude()` or `.on_mouse_down_out(...)` | Always attach both `.occlude()` and `.on_mouse_down_out(...)` on canvas overlays |
 | Return opaque solid fills for container frames in `minimap_style` | Check `target.is_container` and return translucent tints so interior cards stay visible |
 
+### Migrating from `v0.18` to `v0.19`
+
+| Changed in `v0.19` | Replacement in `v0.19` |
+| --- | --- |
+| `FlowCanvas::set_focus_root(root, fit_after, window, cx)` (GPUI / GPUI Kit) | Call `canvas.set_focus_root(root, window, cx) -> bool` and invoke `fit_view` / `fit_content_avoiding_minimap` explicitly when framing is needed |
+| `LayoutCoordinatePolicy` exhaustive `match` | Enum is now `#[non_exhaustive]` with `ProjectedNodesOnly` for mixed projected + freeform panes; add a wildcard arm or handle `ProjectedNodesOnly` |
+| Legacy `format_*_a11y*` helpers, 6 `*A11yContext`/`*A11ySummary` structs, `DefaultCanvasA11yFormatter`, and 9-method `CanvasA11yFormatter` | Implement `CanvasA11yFormatter::format(&self, element: CanvasA11yElement<'_>) -> String` or pass a partial-override closure returning `Option<String>` to `with_a11y_formatter` (`default_a11y_label` provides the English fallback; `set_a11y_formatter(None, ...)` resets to default) |
+| Customizing drop preview badges via `DropPreviewOverlay::replace(...)` | Prefer `DropPreviewOverlay::augment(element)` to keep Jellyflow's orientation-aware vector sibling/child guides underneath your custom semantic badge |
+
 ### Migrating from `v0.17` to `v0.18`
 
 | Changed in `v0.18` | Replacement in `v0.18` |

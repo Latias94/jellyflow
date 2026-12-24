@@ -1,6 +1,6 @@
 # Jellyflow Agent Guide
 
-## Repository map and contracts for v0.18
+## Repository map and contracts for v0.19
 
 - **Headless crates** — Keep `jellyflow`, `jellyflow-layout` and `jellyflow-mindmap` synchronous, host-timed and compatible with `wasm32-unknown-unknown`. Keep UI and `serde_json` out of default normal dependencies. Enforce MIT OR Apache-2.0 dependency boundaries. All six crates forbid unsafe code and ship both MIT and Apache-2.0 licenses.
 - **Adapters** — Edit `crates/jellyflow-gpui/src/shared/`, run `python3 tools/sync_gpui_sources.py` and verify the mirror. Reuse `jellyflow::paint`, `jellyflow::stroke`, `ImeState`, and `ClipboardOwnershipTracker` across GPUI, egui and SVG export rather than duplicating geometry. Use official `gpui 0.3` and test standalone GPUI Kit with `gpui-pre` and `gpui-fast`.
