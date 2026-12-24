@@ -497,6 +497,9 @@ pub struct RevealRestore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) previous_layout:
         Option<std::collections::BTreeMap<NodeId, rustc_hash::FxHashMap<NodeId, CanvasPoint>>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) previous_compaction:
+        std::collections::BTreeMap<NodeId, rustc_hash::FxHashMap<NodeId, CanvasPoint>>,
 }
 
 impl RevealRestore {
@@ -514,6 +517,7 @@ impl RevealRestore {
             previous_selection: None,
             layout_focus: None,
             previous_layout: None,
+            previous_compaction: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -648,6 +652,8 @@ impl RevealRestore {
         if self.previous_layout.is_none() {
             self.layout_focus = next.layout_focus;
             self.previous_layout.clone_from(&next.previous_layout);
+            self.previous_compaction
+                .clone_from(&next.previous_compaction);
         }
         self.previous_focus_root = self.previous_focus_root.or(next.previous_focus_root);
         self.previous_selection = self

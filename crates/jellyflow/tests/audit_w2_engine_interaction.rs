@@ -258,6 +258,193 @@ fn selection_and_knife_follow_only_the_painted_shaft() {
     }
 }
 #[test]
+fn history_reports_only_effective_fold_transitions() {
+    let mut g: Graph = Graph::new();
+    let owner = g.add_node(container(0., 0.));
+    let branch = g.add_node(card(100., 100.));
+    let mut s = GraphStore::new(g);
+    let mut e = CanvasEngine::default();
+    frame(&mut e, &s);
+    applied(e.command(
+        &mut s,
+        vec![
+            GraphChange::SetCollapsed {
+                node: branch,
+                collapsed: true,
+            },
+            GraphChange::SetContainerCollapsed {
+                node: owner,
+                collapsed: true,
+            },
+        ],
+    ));
+    e.take_pending_effects();
+    let folds = |fx: &CanvasEffects| {
+        fx.events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    CanvasEvent::NodeFoldToggled { .. } | CanvasEvent::ContainerFoldChanged { .. }
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..2 {
+        for collapsed in [false, true] {
+            let fx = if collapsed {
+                e.redo(&mut s)
+            } else {
+                e.undo(&mut s)
+            };
+            let events = folds(&fx);
+            assert_eq!(events.len(), 2);
+            assert!(events.contains(&CanvasEvent::NodeFoldToggled {
+                node: branch,
+                collapsed,
+                view_local: false
+            }));
+            assert!(events.contains(&CanvasEvent::ContainerFoldChanged {
+                node: owner,
+                collapsed
+            }));
+        }
+    }
+    e.set_view_collapsed(&s, branch, Some(true));
+    e.take_pending_effects();
+    assert_eq!(
+        folds(&e.undo(&mut s)),
+        [CanvasEvent::ContainerFoldChanged {
+            node: owner,
+            collapsed: false
+        }]
+    );
+    assert!(folds(&e.undo(&mut s)).is_empty());
+    assert_eq!(
+        folds(&e.redo(&mut s)),
+        [CanvasEvent::ContainerFoldChanged {
+            node: owner,
+            collapsed: true
+        }]
+    );
+    let receipt = applied(
+        s.apply_remote_changes(&[GraphChange::Delete {
+            nodes: vec![owner, branch],
+            edges: vec![],
+        }])
+        .unwrap(),
+    );
+    e.sync_remote_receipt(&s, &receipt);
+    let skipped = e.undo(&mut s);
+    assert!(
+        skipped
+            .events
+            .iter()
+            .any(|event| matches!(event, CanvasEvent::UndoConflict { .. }))
+    );
+    assert!(folds(&skipped).is_empty());
+}
+
+#[test]
+fn document_compaction_follows_peek_focus_and_history() {
+    let (g, node, other) = pair();
+    let mut s = GraphStore::new(g);
+    let mut e = CanvasEngine::default();
+    frame(&mut e, &s);
+    let state = e.save_view_state();
+    let compact = |e: &mut CanvasEngine| {
+        e.replace_fold_compaction_overrides(
+            [(
+                node,
+                [(node, CanvasPoint::new(250., 120.))].into_iter().collect(),
+            )]
+            .into_iter()
+            .collect(),
+            false,
+        );
+        assert!(!e.view().fold_compaction_overrides().is_empty());
+    };
+    compact(&mut e);
+    assert_eq!(
+        e.view().view_layout_overrides(),
+        e.view().fold_compaction_overrides()
+    );
+    e.set_view_layout_overrides(other, [(other, CanvasPoint::new(550., 150.))], false);
+    e.begin_peek_reveal(&s, RevealTarget::Node(node), Default::default(), None)
+        .unwrap();
+    e.clear_view_layout_overrides(None, false);
+    assert!(e.view().fold_compaction_overrides().is_empty());
+    e.end_peek_reveal(&s, None).unwrap();
+    assert_eq!(
+        e.view().fold_compaction_overrides()[&node][&node],
+        CanvasPoint::new(250., 120.)
+    );
+    assert_eq!(
+        e.view().view_layout_overrides()[&other][&other],
+        CanvasPoint::new(550., 150.)
+    );
+    e.set_focus_root(&s, Some(node));
+    assert!(e.view().fold_compaction_overrides().is_empty());
+    compact(&mut e);
+    e.restore_view_state(&s, state);
+    assert!(e.view().fold_compaction_overrides().is_empty());
+    compact(&mut e);
+    e.replace_all_resting_overrides(
+        std::iter::empty::<(NodeId, Vec<(NodeId, CanvasPoint)>)>(),
+        false,
+    );
+    assert!(e.view().fold_compaction_overrides().is_empty());
+    applied(e.command(
+        &mut s,
+        vec![GraphChange::MoveNodes(vec![(
+            other,
+            CanvasPoint::new(600., 120.),
+        )])],
+    ));
+    compact(&mut e);
+    e.undo(&mut s);
+    assert!(e.view().fold_compaction_overrides().is_empty());
+    compact(&mut e);
+    e.redo(&mut s);
+    assert!(e.view().fold_compaction_overrides().is_empty());
+}
+
+#[test]
+fn unchanged_edge_preview_does_not_freeze_marquee_hulls() {
+    let (mut g, a, b) = pair();
+    let owner = g.add_node(container(1000., 800.));
+    let child = g.add_node(card(150., 300.).with_container(owner));
+    let edge =
+        g.add_edge(Edge::between_nodes(a, b).with_waypoints(vec![CanvasPoint::new(350., 200.)]));
+    let mut s = GraphStore::new(g);
+    let mut profile = CanvasProfile::default();
+    profile.frame_budget.max_dirty_routes_per_frame = Some(0);
+    let mut e = CanvasEngine::new(profile);
+    e.sync(&s);
+    e.set_container_hull(owner, Some(HullOptions::new(24., 4.)));
+    for x in [150., 550.] {
+        e.set_view_layout_overrides(owner, [(child, CanvasPoint::new(x, 300.))], false);
+        let f = frame(&mut e, &s);
+        assert_eq!(f.stats.dirty_edges_resolved, 0);
+        assert_eq!(
+            f.hit_plan.pick(e.view(), &s, ViewPoint::new(350., 130.)),
+            HitTarget::Edge(edge)
+        );
+    }
+    let end = sample(540., 350.);
+    for input in [
+        CanvasInput::PointerDown(sample(490., 310.)),
+        CanvasInput::PointerMove(end),
+        CanvasInput::PointerUp(end),
+    ] {
+        send(&mut e, &mut s, input);
+    }
+    assert!(e.view().selection().nodes.contains(&owner));
+    assert!(!e.view().selection().nodes.contains(&child));
+}
+
+#[test]
 fn peek_keeps_new_projection() {
     let (g, a, b) = pair();
     let s = GraphStore::new(g);
@@ -272,6 +459,55 @@ fn peek_keeps_new_projection() {
     assert_eq!(e.view().view_resting_pos(b), Some(pos));
     assert!(e.view().is_node_projected(b));
 }
+fn drag_from_strict_input(port_hit: Option<PortDirection>, x: f32) {
+    let (mut g, a, b) = pair();
+    let input = g.add_port(Port::new(a, "in", PortDirection::In));
+    let direction = port_hit.unwrap_or(PortDirection::In);
+    let port = g.add_port(Port::new(b, "target", direction));
+    let mut s = GraphStore::new(g)
+        .with_policy(GraphPolicy::default().with_connection_mode(ConnectionMode::Strict));
+    let mut profile = CanvasProfile::default();
+    profile.connection.acquire_radius_px = 24.;
+    let mut e = CanvasEngine::new(profile);
+    frame(&mut e, &s);
+    e.begin_connect_from_port(&s, input);
+    send(&mut e, &mut s, CanvasInput::PointerMove(sample(x, 130.)));
+    let preview = e.presentation(&s).connection_preview.unwrap();
+    assert_eq!(preview.from, ConnectionEndpoint::port(a, input));
+    let (hit, decision) = preview.target.unwrap();
+    let anchor = port_hit.map_or_else(EdgeAnchor::default, |_| EdgeAnchor::Port(port));
+    assert_eq!(hit, ConnectionEndpoint::new(b, anchor));
+    assert_eq!(decision.is_allowed(), port_hit != Some(PortDirection::In));
+    send(&mut e, &mut s, CanvasInput::PointerDown(sample(x, 130.)));
+    if decision.is_allowed() {
+        assert_eq!(s.graph().edges.len(), 1);
+        let edge = s.graph().edges.values().next().unwrap();
+        assert_eq!(edge.source, b);
+        assert_eq!(edge.source_anchor.port_id(), anchor.port_id());
+        assert_eq!(
+            (edge.target, edge.target_anchor),
+            (a, EdgeAnchor::Port(input))
+        );
+    } else {
+        assert!(s.graph().edges.is_empty());
+    }
+}
+
+#[test]
+fn strict_input_drag_rejects_a_direct_input_hit() {
+    drag_from_strict_input(Some(PortDirection::In), 501.);
+}
+
+#[test]
+fn strict_input_drag_accepts_a_direct_output_hit() {
+    drag_from_strict_input(Some(PortDirection::Out), 599.);
+}
+
+#[test]
+fn strict_input_drag_reverses_on_bare_card() {
+    drag_from_strict_input(None, 540.);
+}
+
 #[test]
 fn strict_input_to_body_reverses_the_persisted_edge() {
     let (mut g, a, b) = pair();

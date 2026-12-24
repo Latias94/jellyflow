@@ -712,7 +712,7 @@ pub(crate) fn bind_containers<S: GraphSource + ?Sized>(
     source: &S,
     request: &LayoutRequest,
     options: &TimelineOptions,
-    bound_containers: &FxHashSet<NodeId>,
+    bound_lanes: &FxHashSet<usize>,
     result: &mut LayoutResult,
     work: &mut WorkBudget,
 ) -> Result<(), LayoutError> {
@@ -730,7 +730,7 @@ pub(crate) fn bind_containers<S: GraphSource + ?Sized>(
     let mut visibility = crate::projection::ContainerVisibility::default();
     for (index, lane) in options.lanes.iter().enumerate() {
         let Some(id) = lane.container else { continue };
-        if !bound_containers.contains(&id) {
+        if !bound_lanes.contains(&index) {
             continue;
         }
         if !seen.insert(id) || items.contains_key(&id) {

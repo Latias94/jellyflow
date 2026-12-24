@@ -29,9 +29,65 @@ use crate::{
 
 use super::{FlowCanvas, FlowCanvasEvent};
 
+// Kit dispatches actions before raw key listeners. Only KeyDownEvent carries both
+// is_held and prefer_character_input, so let these chords reach handle_key_down.
+// Targeted unbinding leaves menu actions and unrelated host bindings intact.
+struct CanvasKeyBindings(KeymapVersion);
+impl Global for CanvasKeyBindings {}
+
+fn install_canvas_key_bindings(cx: &mut App) {
+    // Later Kit bindings at equal depth take precedence. Recheck only when
+    // the host changes the keymap, including after a complete reload.
+    let keymap = cx.key_bindings();
+    if cx
+        .try_global::<CanvasKeyBindings>()
+        .is_some_and(|seen| seen.0 == keymap.borrow().version())
+    {
+        return;
+    }
+    let copy = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    let mut bindings = Vec::new();
+    for (key, action, context) in [
+        (copy, "input::Copy", "JellyflowCopy"),
+        ("tab", "root::Tab", "JellyflowTab"),
+        ("shift-tab", "root::TabPrev", "JellyflowTab"),
+    ] {
+        let unbind = KeyBinding::new(key, Unbind(action.into()), Some(context));
+        let needs_unbind = keymap
+            .borrow()
+            .bindings()
+            .rev()
+            .filter(|binding| binding.keystrokes() == unbind.keystrokes())
+            .find_map(|binding| {
+                if binding.action().name() == action {
+                    Some(true)
+                } else if binding.action().partial_eq(unbind.action())
+                    && binding.predicate() == unbind.predicate()
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(false);
+        if needs_unbind {
+            bindings.push(unbind);
+        }
+    }
+    if !bindings.is_empty() {
+        cx.bind_keys(bindings);
+    }
+    cx.set_global(CanvasKeyBindings(keymap.borrow().version()));
+}
+
 impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let window_id = window.window_handle().window_id();
+        install_canvas_key_bindings(cx);
         if self.subscribed_window != Some(window_id) {
             self.window_subscriptions.clear();
             if self.subscribed_window.replace(window_id).is_some() {
@@ -99,19 +155,6 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
                             cx.stop_propagation();
                             return;
                         }
-                        if focus.is_focused(window) && !canvas.is_text_editing() {
-                            let key = &event.keystroke;
-                            if key.key == "c" && key.modifiers.secondary(cx) {
-                                // Preserve the real modifiers for a synchronous native Copy action.
-                                // A later menu action has no keyboard binding to consult.
-                                canvas.copy_keystroke = Some(key.clone());
-                                let weak = cx.entity().downgrade();
-                                window.defer(cx, move |_, cx| {
-                                    let _ =
-                                        weak.update(cx, |canvas, _| canvas.copy_keystroke = None);
-                                });
-                            }
-                        }
                         if !escape {
                             return;
                         }
@@ -165,36 +208,20 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             viewport_settle_pending: self.engine().wake_demand().settle.is_some(),
             has_native_external_drag: self.drag_host.native(),
         };
-        let mut root = bind_copy_action(
+        let root = bind_copy_action(
             div().id(self.id.clone()),
             cx.listener(Self::handle_copy_action),
         );
-        // Kit keeps the action types private but registers their names with GPUI.
-        // Resolving them here leaves ordinary raw key dispatch untouched in standalone GPUI.
-        for (name, reverse) in [("root::Tab", false), ("root::TabPrev", true)] {
-            if let Ok(action) = cx.build_action(name, None) {
-                let weak = cx.entity().downgrade();
-                root = root.on_boxed_action(action.as_ref(), move |_, window, cx| {
-                    cx.propagate();
-                    let _ = weak.update(cx, |canvas, cx| {
-                        if canvas.profile().bindings.tab_navigation
-                            == jellyflow::TabNavigationPolicy::Host
-                        {
-                            return;
-                        }
-                        let key = Keystroke {
-                            key: "tab".into(),
-                            key_char: None,
-                            modifiers: Modifiers {
-                                shift: reverse,
-                                ..Default::default()
-                            },
-                        };
-                        canvas.handle_key(&key, true, false, false, window, cx);
-                    });
-                });
-            }
-        }
+        let owns_keys = self.focus_handle.is_focused(window)
+            && !self.is_text_editing()
+            && self.tool_mode() != jellyflow::ToolMode::Passthrough;
+        let root = root.when(owns_keys, |root| {
+            root.key_context(if tab_stop {
+                "JellyflowCopy JellyflowTab"
+            } else {
+                "JellyflowCopy"
+            })
+        });
         div()
             .size_full()
             // Selection layers paint before the input region so canvas-owned presses can

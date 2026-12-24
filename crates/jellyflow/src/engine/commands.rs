@@ -696,6 +696,8 @@ impl CanvasEngine {
                     });
                 }
                 let after = DocumentStamp::of(target);
+                // The view still reflects the state before this successful replay.
+                let folds = self.receipt_folds(&receipt, self.receipt_continues(&receipt, after));
                 if before.key != after.key {
                     self.sync(target);
                 } else if !after.topology_or_geometry_changed(&before) {
@@ -719,6 +721,8 @@ impl CanvasEngine {
                         self.animate_layout_from_rect_snapshot(&snapshot, target);
                     }
                 }
+                self.view
+                    .report_fold_changes(folds, false, &mut effects.events);
                 ApplyOutcome::Applied(receipt)
             }
         };

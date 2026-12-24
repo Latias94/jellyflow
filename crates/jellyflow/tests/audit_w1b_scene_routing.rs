@@ -90,6 +90,42 @@ fn rounded_staircase_tail_retains_curvature() {
     }
 }
 #[test]
+fn many_polyline_labels_sample_vertices_and_segment_interiors_in_slot_order() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(-20., -10.));
+    let b = graph.add_node(card(12288., -10.));
+    // Each of the 4096 alternating segments is exactly five units long.
+    let points = (1..4096)
+        .map(|i| CanvasPoint::new(3. * i as f32, 4. * (i % 2) as f32))
+        .collect();
+    let mut edge = wire(a, b)
+        .with_route(EdgeRoute::polyline())
+        .with_waypoints(points)
+        .with_label("primary")
+        .with_label_progress(1.);
+    for i in (0..256).rev() {
+        let progress = (i * 16) as f32 / 4096.;
+        for t in [progress, progress + 1.5 / 4096.] {
+            edge = edge.with_extra_label(
+                EdgeLabel::new("extra").with_placement(EdgeLabelPlacement::along_path(t)),
+            );
+        }
+    }
+    let id = graph.add_edge(edge);
+    let (store, mut view) = synced(graph);
+    let anchors = &view.resolve_edge_route(&store, id).unwrap().label_anchors;
+    assert_eq!(anchors[0].point, CanvasPoint::new(12288., 0.));
+    for i in 0..256 {
+        let x = (255 - i) as f32 * 48.;
+        let vertex = anchors[1 + 2 * i];
+        let interior = anchors[2 + 2 * i];
+        assert_eq!(vertex.point, CanvasPoint::new(x, 0.));
+        assert_eq!(vertex.tangent, CanvasPoint::new(0.6, 0.8));
+        assert_eq!(interior.point, CanvasPoint::new(x + 4.5, 2.));
+        assert_eq!(interior.tangent, CanvasPoint::new(0.6, -0.8));
+    }
+}
+#[test]
 fn thick_wire_reaches_view_and_svg_gradients_follow_the_turns() {
     let mut graph = Graph::new();
     let a = graph.add_node(card(-20., -10.));

@@ -471,7 +471,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     /// Capture this value before starting asynchronous work for the current editor.
     #[must_use]
     pub fn active_edit_generation(&self) -> Option<u64> {
-        self.editing_node().map(|_| self.edit_generation)
+        let engine = self.engine();
+        engine.editing_node().map(|_| engine.edit_generation())
     }
 
     /// Ignore late completions, including those for a previous edit of the same node.
@@ -702,11 +703,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             cx.propagate();
             return;
         }
-        if let Some(key) = self.copy_keystroke.take() {
-            cx.propagate();
-            self.handle_key(&key, true, false, false, window, cx);
-            return;
-        }
         if self.has_text_selection(window, cx) {
             self.copy_owned_text(window, cx);
         } else {
@@ -803,6 +799,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         let mut context = jellyflow::InputContext::default();
         context.has_keyboard_focus = self.focus_handle.is_focused(window);
         let mut decision = jellyflow::KeyBindingOverride::Inherit;
+        let mut resolved = None;
         if pressed {
             if !context.has_keyboard_focus
                 || sample.composing
@@ -823,6 +820,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             let binding =
                 self.keymap_overrides()
                     .resolve_with(self.profile().bindings, sample, decision);
+            resolved = binding;
             match jellyflow::resolve_clipboard_shortcut(
                 binding,
                 context.has_text_selection,
@@ -856,6 +854,24 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         });
         if consumed {
             cx.stop_propagation();
+        }
+        // Return boundary navigation to Kit without replaying the key through the resolver.
+        if !consumed
+            && logical == LogicalKey::Tab
+            && let Some(KeyBinding::Action(jellyflow::CanvasKeyAction::FocusNext { reverse })) =
+                resolved
+            && self.profile().bindings.tab_navigation
+                == jellyflow::TabNavigationPolicy::ExitAtBoundary
+        {
+            let name = if reverse {
+                "root::TabPrev"
+            } else {
+                "root::Tab"
+            };
+            if let Ok(action) = cx.build_action(name, None) {
+                window.dispatch_action(action, cx);
+                cx.stop_propagation();
+            }
         }
         if logical == LogicalKey::Space
             && let Some((position, _)) = self.last_pointer

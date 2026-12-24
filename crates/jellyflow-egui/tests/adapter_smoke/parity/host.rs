@@ -533,6 +533,66 @@ fn native_paste_requires_the_panes_command_v_binding() {
 }
 
 #[test]
+fn child_preedit_keeps_the_inline_editor_when_the_root_focuses_another_widget() {
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(false);
+    let child = egui::ViewportId::from_hash_of("editor viewport");
+    let editor = egui::Id::unique("child editor");
+    let mut store = store_with_graph_clipboard();
+    let node = *store.graph().nodes.keys().next().unwrap();
+    let mut canvas = FlowCanvasState::default();
+    canvas.engine.sync(&store);
+    canvas.begin_edit(node);
+    let mut text = String::new();
+    let mut show_child = |time, events| {
+        let mut raw = raw_frame(time, events);
+        raw.viewport_id = child;
+        raw.viewports.insert(
+            child,
+            egui::ViewportInfo {
+                parent: Some(egui::ViewportId::ROOT),
+                ..Default::default()
+            },
+        );
+        run_frame(&ctx, raw, |ui| {
+            if time > 0. {
+                assert!(ui.memory(|m| m.has_focus(editor)));
+            }
+            let mut draw = |ui: &mut egui::Ui, _: &GraphStore, n: &mut NodeRenderContext<'_>| {
+                if n.is_editing() {
+                    let response = ui.add(egui::TextEdit::singleline(&mut text).id(editor));
+                    if time == 0. {
+                        response.request_focus();
+                    }
+                }
+            };
+            let response = canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut draw));
+            assert_eq!(
+                canvas.editing_node(),
+                Some(node),
+                "child pass {time}: {:?}",
+                response.events
+            );
+            assert!(ui.memory(|m| m.has_focus(editor)));
+        });
+    };
+    show_child(0., vec![]);
+    // Let the canvas observe the transfer from the card to its native editor.
+    show_child(0.1, vec![]);
+    run_frame(&ctx, raw_frame(0.2, vec![]), |ui| {
+        ctx.show_viewport_deferred(child, Default::default(), |_, _| {});
+        ui.button("Root widget").request_focus();
+    });
+    show_child(
+        0.3,
+        vec![Event::Ime(egui::ImeEvent::Preedit {
+            text: "ka".into(),
+            active_range_chars: None,
+        })],
+    );
+}
+
+#[test]
 fn preedit_is_released_on_clear_reload_click_and_drop() {
     use super::super::support::button;
     for exit in ["clear", "reload", "click", "drop"] {
@@ -643,6 +703,53 @@ fn custom_space_pan_releases_during_preedit_without_consuming_key_up() {
         ],
     );
     assert!(!canvas.engine.is_panning());
+}
+
+#[test]
+fn editor_owned_keys_do_not_activate_an_indicator_but_accesskit_can() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+    use jellyflow::{OffscreenIndicatorClickPolicy, OffscreenIndicatorPolicy};
+
+    for (activation, external) in [(Key::Enter, false), (Key::Space, true)] {
+        let ctx = egui::Context::default();
+        let mut graph: Graph = Graph::new();
+        let far = graph.add_node(Node::new("far", CanvasPoint::new(1600., 200.), ()));
+        let mut store = GraphStore::new(graph);
+        let mut canvas = FlowCanvasState::default()
+            .with_host_reduce_motion(true)
+            .with_offscreen_indicator_policy(OffscreenIndicatorPolicy::standard())
+            .with_offscreen_indicator_click_policy(OffscreenIndicatorClickPolicy::FocusAndEmit);
+        let id = step_canvas(&ctx, &mut canvas, &mut store, 0., vec![])
+            .response
+            .id
+            .with((ctx.viewport_id(), store.document_key()))
+            .with(("indicator", far));
+        canvas.set_external_text_editing(external);
+        ctx.memory_mut(|m| m.request_focus(id));
+        let before = canvas.engine.viewport();
+        let mut events = vec![];
+        if !external {
+            events.push(Event::Ime(egui::ImeEvent::Preedit {
+                text: "ka".into(),
+                active_range_chars: None,
+            }));
+        }
+        events.push(key(activation, Modifiers::NONE, true));
+        let clicked = |event: &CanvasEvent| matches!(event, CanvasEvent::OffscreenIndicatorClicked { representative, .. } if *representative == far);
+        let blocked = step_canvas(&ctx, &mut canvas, &mut store, 0.1, events);
+        assert!(!blocked.events.iter().any(clicked));
+        assert_eq!(before, canvas.engine.viewport());
+
+        let click = Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: id.accesskit_id(),
+            data: None,
+        });
+        let accessible = step_canvas(&ctx, &mut canvas, &mut store, 0.2, vec![click]);
+        assert!(accessible.events.iter().any(clicked));
+        assert_ne!(before, canvas.engine.viewport());
+    }
 }
 
 #[test]

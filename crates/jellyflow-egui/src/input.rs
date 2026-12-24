@@ -425,6 +425,7 @@ pub(crate) struct FrameInputEffects {
     pub paste_images: Vec<std::sync::Arc<egui::ColorImage>>,
     pub now: f64,
     pub focused: bool,
+    pub keyboard_blocked: bool,
     pub events: Vec<CanvasEvent>,
     pub committed_receipts: Vec<jellyflow::ChangeReceipt>,
     pub drop_handled: bool,
@@ -631,6 +632,7 @@ impl NativeInput {
             document: frame.target.document_key(),
         };
         let keyboard_blocked = frame.keyboard_blocked();
+        frame.effects.keyboard_blocked = keyboard_blocked;
         if keyboard_blocked {
             self.copy_key = false;
             self.cut_key = false;

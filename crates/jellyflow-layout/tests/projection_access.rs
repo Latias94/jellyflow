@@ -57,6 +57,12 @@ impl GraphSource for Counted<'_> {
     fn node_count(&self) -> usize {
         self.source.node_count()
     }
+    fn exact_node_count(&self) -> Option<usize> {
+        self.source.exact_node_count()
+    }
+    fn exact_edge_count(&self) -> Option<usize> {
+        self.source.exact_edge_count()
+    }
     fn source_id(&self) -> GraphId {
         self.source.source_id()
     }

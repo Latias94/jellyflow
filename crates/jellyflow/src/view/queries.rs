@@ -60,32 +60,37 @@ impl CanvasView {
         &self,
         viewport: ViewRect,
         transform: ViewportTransform,
-        nodes: &LiveNodeRects,
+        rects: impl Iterator<Item = (NodeId, Option<CanvasRect>)>,
     ) -> bool {
-        let hulls = self.frame_hulls(nodes);
         let Some(bounds) = viewport.to_canvas_rect(transform) else {
             return false;
         };
-        let mut visible = false;
-        self.visit_hull_candidates(bounds, Some(&hulls), |id| {
-            visible |= hulls
-                .get(id)
-                .is_some_and(|h| has_positive_intersection(h.bounds(), bounds));
-        });
-        visible
-            || nodes
-                .values()
-                .flatten()
-                .any(|r| has_positive_intersection(*r, bounds))
-            || self.node_index.any_in_rect(bounds, |id| {
-                !nodes.contains_key(&id)
-                    && self.nodes.get(&id).is_some_and(|n| {
-                        n.effectively_visible && has_positive_intersection(n.rect, bounds)
-                    })
-            })
+        self.visibility_scratch.with(|(nodes, hulls)| {
+            nodes.clear();
+            nodes.extend(rects);
+            self.frame_hulls_into(nodes, hulls);
+            let mut visible = false;
+            self.visit_hull_candidates(bounds, Some(hulls), |id| {
+                visible |= hulls
+                    .get(id)
+                    .is_some_and(|h| has_positive_intersection(h.bounds(), bounds));
+            });
+            hulls.resting_release();
+            visible
+                || nodes
+                    .values()
+                    .flatten()
+                    .any(|r| has_positive_intersection(*r, bounds))
+                || self.node_index.any_in_rect(bounds, |id| {
+                    !nodes.contains_key(&id)
+                        && self.nodes.get(&id).is_some_and(|n| {
+                            n.effectively_visible && has_positive_intersection(n.rect, bounds)
+                        })
+                })
+        })
     }
 
-    /// Tests viewport coverage with live drag, resize, and animation geometry.
+    /// Tests live drag, resize, and animation coverage without allocating after warm-up.
     #[must_use]
     pub fn has_live_visible_nodes(
         &self,
@@ -94,8 +99,9 @@ impl CanvasView {
         presentation: &InteractionPresentation,
     ) -> bool {
         if self.has_container_hulls() && visual_node_ids(presentation).next().is_some() {
-            let nodes = self.live_node_overrides(presentation);
-            return self.live_rects_visible(viewport, transform, &nodes);
+            let nodes = visual_node_ids(presentation)
+                .map(|id| (id, self.effective_node_rect(id, presentation)));
+            return self.live_rects_visible(viewport, transform, nodes);
         }
         self.has_visible_nodes_where(viewport, transform, |id| {
             !has_visual_override(presentation, id)

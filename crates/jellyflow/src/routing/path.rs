@@ -185,18 +185,40 @@ impl EdgePath {
 /// Borrowed length sampler. A single label needs no allocated prefix table.
 pub(crate) struct PathLengths<'a> {
     segments: &'a [EdgePathSegment],
+    prefix: &'a [f64],
     total: f64,
     endpoints: Option<[EdgePathSample; 2]>,
 }
 
 impl<'a> PathLengths<'a> {
     pub(crate) fn new(route: &EdgePath, path: &'a FlattenedEdgePath) -> Self {
-        let total = match path.segments.as_slice() {
-            [_] => 1.0,
-            segments => segments.iter().copied().map(segment_length).sum(),
+        Self::build(route, path, None)
+    }
+
+    pub(crate) fn build(
+        route: &EdgePath,
+        path: &'a FlattenedEdgePath,
+        scratch: Option<&'a mut Vec<f64>>,
+    ) -> Self {
+        let mut prefix: &[f64] = &[];
+        let total = match (path.segments.as_slice(), scratch) {
+            ([_], _) => 1.0,
+            (segments, Some(buffer)) => {
+                buffer.clear();
+                buffer.push(0.);
+                let mut sum = 0.;
+                for &segment in segments {
+                    sum += segment_length(segment);
+                    buffer.push(sum);
+                }
+                prefix = buffer;
+                sum
+            }
+            (segments, None) => segments.iter().copied().map(segment_length).sum(),
         };
         Self {
             segments: &path.segments,
+            prefix,
             total,
             endpoints: route
                 .commands
@@ -237,8 +259,13 @@ impl<'a> PathLengths<'a> {
             return Ok(start);
         }
         let distance = f64::from(progress) * self.total;
-        let mut acc = 0.;
-        for &segment in self.segments {
+        // At a vertex, skip repeated points and use the outgoing tangent just as the scan does.
+        let index = self
+            .prefix
+            .partition_point(|&d| d <= distance)
+            .saturating_sub(1);
+        let mut acc = self.prefix.get(index).copied().unwrap_or(0.);
+        for &segment in &self.segments[index..] {
             let length = segment_length(segment);
             if acc + length > distance {
                 let amount = ((distance - acc) / length).clamp(0., 1.);

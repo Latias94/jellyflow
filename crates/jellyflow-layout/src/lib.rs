@@ -202,7 +202,7 @@ fn solve_layout<S: GraphSource + ?Sized>(
     let mut work = WorkBudget::new(request.budget.max_work_steps);
     let mut run = PreparedRun::prepare(source, request, &mut work)?;
     let placements = solve(&run.input, &mut work)?;
-    let bound_containers = std::mem::take(&mut run.timeline_containers);
+    let bound_lanes = std::mem::take(&mut run.bound_lanes);
     let mut result = run.finish(placements, &mut work)?;
     work.charge(request.geometry.collapsed_containers.len())?;
     result.collapsed_containers.extend(
@@ -237,7 +237,7 @@ fn solve_layout<S: GraphSource + ?Sized>(
             source,
             request,
             options,
-            &bound_containers,
+            &bound_lanes,
             &mut result,
             &mut work,
         )?;

@@ -485,6 +485,7 @@ pub struct CanvasEngine {
     space_pan_key: Option<crate::LogicalKey>,
     external_text_editing: bool,
     observed_editor: Option<NodeId>,
+    edit_generation: u64,
     edit: Option<EditState>,
     clicks: ClickTracker,
     animator: ViewportAnimator,
@@ -594,6 +595,7 @@ impl CanvasEngine {
             space_pan_key: None,
             external_text_editing: false,
             observed_editor: None,
+            edit_generation: 0,
             edit: None,
             clicks: ClickTracker::default(),
             animator: ViewportAnimator::default(),
@@ -1771,6 +1773,13 @@ impl CanvasEngine {
         }
     }
 
+    /// Advances whenever an editor opens, closes, or changes, even if its events are drained.
+    /// Compare this token on the same engine to reject stale asynchronous completions.
+    #[must_use]
+    pub const fn edit_generation(&self) -> u64 {
+        self.edit_generation
+    }
+
     /// Called by the host only once an editor actually mounts, or to signal that it closed.
     pub fn set_editing_node(&mut self, node: Option<NodeId>) {
         self.change_editing_node(node, crate::EditEndReason::Host);
@@ -1835,6 +1844,7 @@ impl CanvasEngine {
         let current = self.editing_node();
         let previous = std::mem::replace(&mut self.observed_editor, current);
         if previous != current {
+            self.edit_generation = self.edit_generation.wrapping_add(1);
             self.pending_events
                 .push(crate::CanvasEvent::EditingNodeChanged {
                     previous,

@@ -230,6 +230,16 @@ pub trait GraphSource {
         Ok(())
     }
 
+    /// Exact number of nodes when available in constant time without traversal.
+    fn exact_node_count(&self) -> Option<usize> {
+        None
+    }
+
+    /// Exact number of edges when available in constant time without traversal.
+    fn exact_edge_count(&self) -> Option<usize> {
+        None
+    }
+
     fn node_count(&self) -> usize {
         let mut count = 0;
         self.for_each_node(&mut |_| count += 1);
@@ -1291,6 +1301,8 @@ macro_rules! __delegate_graph {
             validate_connection_preview(&, from: $crate::ConnectionEndpoint, to: $crate::ConnectionEndpoint, kind: $crate::EdgeKind) -> ::core::result::Result<(), $crate::__private::String>;
             node_count(&) -> ::core::primitive::usize;
             edge_count(&) -> ::core::primitive::usize;
+            exact_node_count(&) -> ::core::option::Option<::core::primitive::usize>;
+            exact_edge_count(&) -> ::core::option::Option<::core::primitive::usize>;
             node(&, id: $crate::NodeId) -> ::core::option::Option<$crate::NodeFacts<'_>>;
             edge(&, id: $crate::EdgeId) -> ::core::option::Option<$crate::EdgeFacts<'_>>;
             port(&, id: $crate::PortId) -> ::core::option::Option<$crate::PortFacts<'_>>;

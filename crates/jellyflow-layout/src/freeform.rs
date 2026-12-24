@@ -268,18 +268,23 @@ fn shift_out(
         if !overlaps_with_gap(rect, other, gap)? {
             break;
         }
-        let (axis, offset) = match direction {
+        // The far edge is computed from the rounded rectangle origin. With a
+        // wide card, many adjacent anchors can produce the same origin. Step
+        // both representations outward and use the farther anchor.
+        let (axis, offset, start) = match direction {
             LayoutDirection::TopToBottom | LayoutDirection::BottomToTop => {
-                (&mut center.y, info.offset.y)
+                (&mut center.y, info.offset.y, rect.origin.y)
             }
-            _ => (&mut center.x, info.offset.x),
+            _ => (&mut center.x, info.offset.x, rect.origin.x),
         };
-        let rounded = checked_f32(*axis + offset)?;
-        *axis = f64::from(if sign > 0.0 {
-            rounded.next_up()
+        let anchor = checked_f32(*axis + offset)?;
+        let anchor_from_start = |start: f32| f64::from(start) + f64::from(extent) * 0.5 + offset;
+        let next = if sign > 0.0 {
+            anchor_from_start(start.next_up()).max(f64::from(anchor.next_up()))
         } else {
-            rounded.next_down()
-        }) - offset;
+            anchor_from_start(start.next_down()).min(f64::from(anchor.next_down()))
+        };
+        *axis = next - offset;
     }
     center.is_finite().then_some(center)
 }

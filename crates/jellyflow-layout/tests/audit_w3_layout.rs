@@ -98,6 +98,28 @@ fn prepared_batch_expires_even_if_the_lock_is_released_again() {
     assert!(apply_stamped_layout_to_engine(&mut engine, &mut store, prepared, false).is_err());
 }
 
+#[cfg(feature = "shoal")]
+#[test]
+fn stamped_routes_keep_the_geometry_origin_without_an_explicit_engine() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(0., 0.));
+    let b = graph.add_node(card(450., 0.));
+    let edge = graph.add_edge(Edge::between_nodes(a, b));
+    let store = GraphStore::new(graph);
+    let mut owner = CanvasEngine::default();
+    owner.sync(&store);
+    let mut sibling = owner.clone();
+    let request = EdgeRouteRequest::new([edge])
+        .with_geometry(LayoutGeometry::from_view(&store, owner.view()));
+    let routes = route_edges_stamped(&store, &request, None).unwrap();
+    assert!(routes.is_fresh_for(&store, Some(&owner)));
+    assert!(!routes.is_fresh_for(&store, Some(&sibling)));
+    assert!(routes.try_install_routes(&mut sibling, &store).is_err());
+    let mismatched = route_edges_stamped(&store, &request, Some(&sibling)).unwrap();
+    assert!(!mismatched.is_fresh_for(&store, Some(&sibling)));
+    assert!(mismatched.try_install_routes(&mut sibling, &store).is_err());
+}
+
 #[test]
 fn persisting_routes_requires_matching_final_placements() {
     let (store, _, _) = tree();
@@ -140,6 +162,48 @@ fn timeline_binds_only_frames_in_the_expanded_scope() {
         );
         assert_eq!(result.solved_containers, expected.into_iter().collect());
     }
+}
+
+#[test]
+fn timeline_item_scopes_bind_only_their_own_lane_frames() {
+    let mut graph: Graph = Graph::new();
+    let first = graph.add_node(frame(1000.));
+    let second = graph.add_node(frame(2000.));
+    let a = graph.add_node(card(0., 0.).with_container(first));
+    let b = graph.add_node(card(0., 0.).with_container(second));
+    let unrelated = graph.add_node(card(0., 0.));
+    let options = TimelineOptions::default()
+        .with_lanes([first, second].map(|id| TimelineLane::default().with_container(id)))
+        .with_items([
+            TimelineItemSpec::new(a, 0, TimelinePosition::Point(0.)),
+            TimelineItemSpec::new(b, 1, TimelinePosition::Point(0.)),
+            TimelineItemSpec::new(unrelated, 0, TimelinePosition::Point(1.)),
+        ]);
+    for (scope, expected) in [
+        (LayoutScope::nodes([]), vec![]),
+        (LayoutScope::nodes([unrelated]), vec![]),
+        (LayoutScope::nodes([b]), vec![second]),
+        (LayoutScope::nodes([a, b]), vec![first, second]),
+    ] {
+        let result = layout(
+            &graph,
+            &LayoutRequest::timeline(options.clone()).with_scope(scope),
+        )
+        .unwrap();
+        assert_eq!(result.timeline.as_ref().unwrap().lanes.len(), 2);
+        for &id in &expected {
+            assert!(placed(&result, id).size.is_positive_finite());
+        }
+        assert_eq!(result.solved_containers, expected.into_iter().collect());
+    }
+    let hidden = layout(
+        &graph,
+        &LayoutRequest::timeline(options)
+            .with_scope(LayoutScope::nodes([a]))
+            .with_geometry(LayoutGeometry::default().with_visible_nodes([first, second])),
+    )
+    .unwrap();
+    assert_eq!(hidden.solved_containers, [first].into_iter().collect());
 }
 
 #[test]
@@ -302,6 +366,7 @@ fn zero_budget_rejects_a_million_nodes_without_visiting_them() {
     jellyflow::delegate_graph_source!(impl for Large => |this| &this.0;
         overrides {
             fn node_count(&self) -> usize { 1_000_000 }
+            fn exact_node_count(&self) -> Option<usize> { Some(1_000_000) }
             fn for_each_node(&self, _: &mut dyn FnMut(NodeFacts<'_>)) { panic!("unexpected traversal") }
         }
     );
@@ -310,6 +375,57 @@ fn zero_budget_rejects_a_million_nodes_without_visiting_them() {
         layout(&Large(Graph::new()), &request),
         Err(LayoutError::WorkBudgetExceeded)
     );
+}
+
+#[test]
+fn zero_budget_stops_an_uncounted_source_at_the_first_node() {
+    use std::cell::Cell;
+    use std::ops::ControlFlow;
+
+    struct Uncounted(Graph, Cell<usize>);
+    impl GraphSource for Uncounted {
+        fn source_id(&self) -> GraphId {
+            self.0.source_id()
+        }
+        fn revisions(&self) -> Option<GraphRevisions> {
+            None
+        }
+        fn node(&self, id: NodeId) -> Option<NodeFacts<'_>> {
+            self.0.node(id)
+        }
+        fn for_each_node(&self, visit: &mut dyn FnMut(NodeFacts<'_>)) {
+            self.0.for_each_node(&mut |node| {
+                self.1.set(self.1.get() + 1);
+                visit(node);
+            });
+        }
+        fn try_for_each_node(
+            &self,
+            visit: &mut dyn FnMut(NodeFacts<'_>) -> ControlFlow<()>,
+        ) -> ControlFlow<()> {
+            self.0.try_for_each_node(&mut |node| {
+                self.1.set(self.1.get() + 1);
+                visit(node)
+            })
+        }
+        fn edge(&self, id: EdgeId) -> Option<EdgeFacts<'_>> {
+            self.0.edge(id)
+        }
+        fn for_each_edge(&self, visit: &mut dyn FnMut(EdgeFacts<'_>)) {
+            self.0.for_each_edge(visit);
+        }
+    }
+    let mut graph: Graph = Graph::new();
+    for _ in 0..128 {
+        graph.add_node(card(0., 0.));
+    }
+    let source = Uncounted(graph, Cell::new(0));
+    let request = LayoutRequest::freeform().with_budget(LayoutBudget::steps(0));
+    assert_eq!(
+        layout(&source, &request),
+        Err(LayoutError::WorkBudgetExceeded)
+    );
+    assert_eq!(source.1.get(), 1);
 }
 
 #[test]
@@ -333,6 +449,35 @@ fn freeform_checks_rectangles_after_anchor_rounding() {
     .unwrap();
     let moved = placed(&result, other);
     assert!(moved.pos.x - 3. >= m + 2.);
+}
+
+#[test]
+fn reverse_freeform_push_advances_the_rounded_edge_of_a_wide_card() {
+    for direction in [LayoutDirection::RightToLeft, LayoutDirection::BottomToTop] {
+        let mut graph: Graph = Graph::new();
+        let fixed = graph.add_node(card(0.2, 0.2));
+        let moving = graph.add_node(
+            card(1., 1.)
+                .with_fixed_size(CanvasSize::new(1000., 1000.))
+                .with_origin((1., 1.)),
+        );
+        let mut options = FreeformOptions::default();
+        options.direction = direction;
+        options.node_gap = 0.;
+        let result = layout(
+            &graph,
+            &LayoutRequest::new(LayoutAlgorithm::Freeform(options))
+                .with_constraints(LayoutConstraints::default().with_pinned_nodes([fixed])),
+        )
+        .unwrap();
+        let moved = placed(&result, moving);
+        let rect = node_bounds_checked(moved.pos, moved.size, (1., 1.)).unwrap();
+        if direction == LayoutDirection::RightToLeft {
+            assert!(rect.right() <= 0.2);
+        } else {
+            assert!(rect.bottom() <= 0.2);
+        }
+    }
 }
 
 #[test]

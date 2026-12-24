@@ -494,8 +494,18 @@ impl CanvasView {
     }
 
     /// Resting overrides are transient and intentionally omitted from serialized view state.
+    /// In document mode, hosts without explicit layouts see the current fold compaction.
     #[must_use]
     pub fn view_layout_overrides(
+        &self,
+    ) -> &std::collections::BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>> {
+        if !self.is_projected_view() && self.view_layout_overrides.is_empty() {
+            return &self.fold_compaction;
+        }
+        self.explicit_layouts()
+    }
+
+    pub(crate) fn explicit_layouts(
         &self,
     ) -> &std::collections::BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>> {
         &self.view_layout_overrides
@@ -648,6 +658,7 @@ impl CanvasView {
         } else {
             ids.extend(self.resting_roots.drain().map(|(id, _)| id));
             self.view_layout_overrides.clear();
+            self.clear_document_compaction(&mut ids);
             ids.extend(
                 self.manual_container_rect_overrides
                     .drain()
@@ -663,6 +674,13 @@ impl CanvasView {
         }
         let changes = self.refresh_resting(ids);
         (changes, extra_changed)
+    }
+
+    fn clear_document_compaction(&mut self, ids: &mut FxHashSet<NodeId>) {
+        if !self.is_projected_view() {
+            self.fold_compaction.clear();
+            ids.extend(self.compacted_positions.drain().map(|(id, _)| id));
+        }
     }
 
     fn index_resting(
@@ -707,6 +725,9 @@ impl CanvasView {
         mut layouts: std::collections::BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
     ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
         let mut ids = self.resting_roots.drain().map(|(id, _)| id).collect();
+        if layouts.is_empty() {
+            self.clear_document_compaction(&mut ids);
+        }
         layouts.retain(|&root, map| self.index_resting(root, map, &mut ids));
         if self.view_layout_overrides != layouts {
             self.invalidate_projection_membership();

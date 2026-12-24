@@ -208,6 +208,15 @@ fn after_drop_requires_spatial_sync_and_ignores_cross_document_snapshot() {
     assert_eq!(stale_sibling.viewport(), stale_cam);
     assert!(!stale_sibling.is_layout_animating());
 
+    // Even a fully synchronized sibling cannot consume the originating pane's plan.
+    stale_sibling.sync(&store);
+    assert!(stale_sibling.is_spatially_synced_with(&store));
+    let returned_effects =
+        MindmapCommitReport::after_drop(&mut stale_sibling, &store, &plan, *returned_effects, None)
+            .expect_err("a synchronized sibling must reject after_drop");
+    assert_eq!(stale_sibling.viewport(), stale_cam);
+    assert!(!stale_sibling.is_layout_animating());
+
     // Part B: Synced pane ignores wrong-document `before` snapshot for BOTH anchor & animation,
     // falling back cleanly to plan.anchor_world_delta instead of shifting by ~9000px.
     assert!(engine.is_spatially_synced_with(&store));

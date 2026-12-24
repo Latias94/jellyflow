@@ -71,8 +71,8 @@ impl CanvasView {
                 .copied()
                 .filter(|r| r.rect.is_positive_finite()),
         );
-        self.replace_fold_compaction(previous.fold_compaction.clone());
         self.replace_all_resting(previous.view_layout_overrides.clone());
+        self.replace_fold_compaction(previous.fold_compaction.clone());
         self.manual_container_rect_overrides = previous
             .manual_container_rect_overrides
             .iter()

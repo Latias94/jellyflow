@@ -1,7 +1,7 @@
 //! Keep guarded replay scoped to fields the transaction actually changed.
 use super::{BeforeChanges, PayloadDelta, PayloadEq, TransactionDiff, UndoOp};
 use crate::{EdgeId, Graph, GraphSource, NodeId};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Default)]
 pub(in crate::store) struct HistoryFields {
@@ -118,13 +118,28 @@ impl HistoryFields {
             return;
         }
         // Insertions (including ID reuse) and removals need the full intermediate log.
-        let mut inserted_nodes = rustc_hash::FxHashSet::default();
-        let mut inserted_edges = rustc_hash::FxHashSet::default();
+        let mut inserted_nodes = FxHashSet::default();
+        let mut inserted_edges = FxHashSet::default();
+        let mut changed_ports = FxHashSet::default();
         for op in ops.iter() {
             match op {
-                UndoOp::AddSubgraph { nodes, edges, .. } => {
+                UndoOp::AddSubgraph {
+                    nodes,
+                    ports,
+                    edges,
+                } => {
                     inserted_nodes.extend(nodes.iter().map(|node| node.id));
                     inserted_edges.extend(edges.iter().map(|edge| edge.id));
+                    changed_ports.extend(ports.iter().map(|port| port.id));
+                }
+                UndoOp::Delete { ports, .. } => {
+                    changed_ports.extend(ports.iter().map(|port| port.id));
+                }
+                UndoOp::AddPort(port) | UndoOp::RemovePort { port, .. } => {
+                    changed_ports.insert(port.id);
+                }
+                UndoOp::TransferPort { port, .. } => {
+                    changed_ports.insert(*port);
                 }
                 // Once temporary parent changes are removed, a reorder under that
                 // temporary parent must travel with the net branch edit instead.
@@ -144,11 +159,53 @@ impl HistoryFields {
                 _ => {}
             }
         }
+        // Only IDs present both before and after the transaction have field masks.
+        let mut recreated_nodes = FxHashSet::default();
         for id in &inserted_nodes {
-            self.nodes.remove(id);
+            if self.nodes.remove(id).is_some() {
+                recreated_nodes.insert(*id);
+            }
         }
         for id in &inserted_edges {
             self.edges.remove(id);
+        }
+        // Even a net-unchanged child must detach before replay removes its parent.
+        if !recreated_nodes.is_empty() {
+            for (id, fields) in &mut self.nodes {
+                let node = &graph.nodes[id];
+                if node
+                    .branch_parent
+                    .is_some_and(|p| recreated_nodes.contains(&p))
+                {
+                    fields.branch_parent = true;
+                    fields.order_in_branch_op = false;
+                }
+                if node.container.is_some_and(|p| recreated_nodes.contains(&p)) {
+                    fields.container = true;
+                }
+            }
+        }
+        // Preserve the entire chain on the affected endpoint, including hops between
+        // stable ports. Removing a port clears its incidence index during replay.
+        if !changed_ports.is_empty() {
+            let changed = |anchor: crate::EdgeAnchor| {
+                anchor.port_id().is_some_and(|p| changed_ports.contains(&p))
+            };
+            for op in ops.iter() {
+                if let UndoOp::Reconnect {
+                    edge,
+                    old_source_anchor,
+                    new_source_anchor,
+                    old_target_anchor,
+                    new_target_anchor,
+                    ..
+                } = op
+                    && let Some(fields) = self.edges.get_mut(edge)
+                {
+                    fields.source |= changed(*old_source_anchor) || changed(*new_source_anchor);
+                    fields.target |= changed(*old_target_anchor) || changed(*new_target_anchor);
+                }
+            }
         }
         ops.retain_mut(|op| match op {
             UndoOp::UpdateNodeData { node, .. } => {
@@ -333,5 +390,58 @@ impl HistoryFields {
             }
             _ => true,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::store::source::GraphIndex;
+    use crate::{
+        CanvasPoint, ConnectionEndpoint, Edge, EdgeEndpoint, Graph, GraphStore, Node, Port,
+        PortDirection,
+    };
+
+    #[test]
+    fn reconnect_across_port_recreation_preserves_the_incidence_index() {
+        let mut graph: Graph = Graph::new();
+        let [a, b, c] =
+            ["a", "b", "c"].map(|name| graph.add_node(Node::new(name, CanvasPoint::default(), ())));
+        let out = graph.add_port(Port::new(a, "out", PortDirection::Out));
+        let input = graph.add_port(Port::new(b, "old", PortDirection::In));
+        let other = graph.add_port(Port::new(c, "in", PortDirection::In));
+        let edge = graph.add_edge(Edge::between_ports(a, out, b, input));
+        let mut store = GraphStore::new(graph);
+        let check = |store: &GraphStore| {
+            assert_eq!(store.index, GraphIndex::rebuild(store.graph()));
+        };
+        check(&store);
+        store
+            .transaction(|tx| {
+                tx.reconnect(
+                    edge,
+                    EdgeEndpoint::Target,
+                    ConnectionEndpoint::port(c, other),
+                )?;
+                let mut port = tx.remove_port(input)?;
+                port.key = "new".into();
+                assert_eq!(tx.add_port(port)?, input);
+                tx.reconnect(
+                    edge,
+                    EdgeEndpoint::Target,
+                    ConnectionEndpoint::port(b, input),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        check(&store);
+        assert!(store.undo());
+        check(&store);
+        assert_eq!(store.graph().ports[&input].key, "old");
+        assert!(store.redo());
+        check(&store);
+        assert_eq!(store.graph().ports[&input].key, "new");
+        store.remove_port(input).unwrap();
+        check(&store);
+        assert!(!store.graph().edges.contains_key(&edge));
     }
 }

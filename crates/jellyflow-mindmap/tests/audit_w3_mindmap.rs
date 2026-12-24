@@ -215,6 +215,69 @@ fn external_insert_fits_in_pane_space_and_creates_in_document_space() {
 }
 
 #[test]
+fn projected_drop_clamps_to_the_persisted_frame_or_rejects_before_commit() {
+    let mut graph: Graph = Graph::new();
+    let bounds = CanvasRect::new(CanvasPoint::default(), CanvasSize::new(200., 150.));
+    let frame = graph.add_node(Node::container_frame("frame", bounds, ()));
+    let mut store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::default();
+    engine.set_layout_coordinate_policy(LayoutCoordinatePolicy::ProjectedNodesOnly);
+    let origin = CanvasPoint::new(1000., 0.);
+    let projected = CanvasRect::new(origin, CanvasSize::new(500., 300.));
+    engine.apply_projected_scope_patch(
+        &store,
+        frame,
+        [(frame, origin)],
+        [(frame, projected)],
+        [],
+        true,
+        false,
+    );
+    let mut drop = request(DropIntent::InsideContainer { container: frame });
+    let release = CanvasPoint::new(1300., 60.);
+    drop.drop_canvas_pos = Some(release);
+    for (width, anchor, expected) in [
+        (201., 0., None),
+        (80., 0., Some(120.)),
+        (80., 0.5, Some(160.)),
+    ] {
+        let id = NodeId::new();
+        let mut spec = PendingNodeSpec::new(id, CanvasSize::new(width, 60.));
+        spec.extent = NodeExtent::Container;
+        spec.origin = (anchor, 0.);
+        spec.sizing = NodeSizing::fixed_size(spec.size_hint);
+        let before = DocumentStamp::of(&store);
+        let result = try_plan_external_mindmap_drop(
+            &store,
+            engine.view(),
+            &drop,
+            &MindmapPolicy::default(),
+            &mut LayoutScratch::default(),
+            Some(spec),
+        );
+        let Some(x) = expected else {
+            assert!(matches!(
+                result,
+                Err(MindmapError::Invalid("layout exceeds node extent"))
+            ));
+            assert_eq!(DocumentStamp::of(&store), before);
+            assert!(!store.can_undo());
+            continue;
+        };
+        let plan = result.unwrap().unwrap();
+        assert_eq!(plan.projected_positions[&id], release);
+        assert_eq!(plan.create_nodes[0].pos, CanvasPoint::new(x, 60.));
+        assert!(matches!(
+            apply_mindmap_plan_to_engine(&mut engine, &mut store, &plan, false).apply_outcome,
+            ApplyOutcome::Applied(_)
+        ));
+        let node = store.node(id).unwrap();
+        assert!(bounds.contains_rect(node.bounds_checked(CanvasSize::new(80., 60.)).unwrap()));
+        assert_eq!(engine.view().view_resting_pos(id), Some(release));
+    }
+}
+
+#[test]
 fn metadata_and_detachment_do_not_reset_projected_anchors() {
     let mut graph: Graph = Graph::new();
     let root = graph.add_node(card(0., 0.));

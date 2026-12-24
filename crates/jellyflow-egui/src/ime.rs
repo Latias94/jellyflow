@@ -99,17 +99,24 @@ impl egui::Plugin for ImeTracker {
         let pass = ctx.cumulative_pass_nr_for(input.viewport_id);
         let repeat = ctx.viewport_for(input.viewport_id, |vp| vp.output.num_completed_passes > 0);
         self.release_closed_editor(input.viewport_id);
-        // A new preedit in an unrelated native widget supersedes the old claim.
-        if input
-            .events
-            .iter()
-            .any(|e| matches!(e, Event::Ime(ImeEvent::Preedit { .. })))
-            && let Some((widget, _)) = self.owners.get(&input.viewport_id)
-            && ctx.memory(|m| m.focused().is_some_and(|id| id != *widget))
-        {
-            self.owners.remove(&input.viewport_id);
-        }
         self.record(input, pass, repeat);
+    }
+
+    fn on_begin_pass(&mut self, ui: &mut egui::Ui) {
+        // Only now does egui's memory refer to the incoming viewport.
+        let viewport = ui.ctx().viewport_id();
+        if let Some((widget, _)) = self.owners.get(&viewport)
+            && ui.memory(|m| m.focused().is_some_and(|id| id != *widget))
+            && ui.input(|input| {
+                input
+                    .raw
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, Event::Ime(ImeEvent::Preedit { .. })))
+            })
+        {
+            self.owners.remove(&viewport);
+        }
     }
 }
 

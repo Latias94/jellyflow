@@ -39,6 +39,40 @@ fn node_at(x: f32, y: f32) -> Node {
 }
 
 #[test]
+fn live_visibility_reuses_moving_hull_buffers() {
+    let mut graph: Graph = Graph::new();
+    let owner = graph.add_node(Node::container_frame(
+        "owner",
+        CanvasRect::new(CanvasPoint::new(500., 500.), CanvasSize::new(400., 300.)),
+        (),
+    ));
+    let child = graph.add_node(
+        node_at(200., 50.)
+            .with_fixed_size(CanvasSize::new(100., 60.))
+            .with_container(owner),
+    );
+    let mut view = CanvasView::new();
+    view.sync_graph(&graph);
+    view.set_container_hull(owner, Some(HullOptions::new(24., 4.)));
+    let area = ViewRect::new(ViewPoint::default(), ViewSize::new(100., 100.));
+    let mut live = InteractionPresentation::default();
+    live.dragging_nodes.insert(child);
+    for i in 0..32 {
+        let visible = i % 2 == 0;
+        live.drag_delta = CanvasPoint::new(if visible { -95. } else { 100. }, 0.);
+        let n = allocations(|| {
+            assert_eq!(
+                view.has_live_visible_nodes(area, view.viewport(), &live),
+                visible
+            )
+        });
+        if i > 3 {
+            assert_eq!(n, 0);
+        }
+    }
+}
+
+#[test]
 fn default_keymap_and_idle_key_dispatch_are_allocation_free() {
     let mut engine = CanvasEngine::default();
     let graph: Graph = Graph::new();

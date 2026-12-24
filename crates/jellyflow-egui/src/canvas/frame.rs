@@ -509,7 +509,7 @@ impl FlowCanvasState {
             },
         );
         for indicator in indicators {
-            if let Some(item) = indicator.paint(
+            if let Some((item, id)) = indicator.paint(
                 overlays.ui,
                 &painter,
                 canvas_id,
@@ -517,6 +517,14 @@ impl FlowCanvasState {
                 hovered,
                 formatter,
             ) {
+                // egui reports Enter, Space and AccessKit Click as synthetic clicks.
+                if input.keyboard_blocked
+                    && !overlays.ui.input(|i| {
+                        i.has_accesskit_action_request(id, egui::accesskit::Action::Click)
+                    })
+                {
+                    continue;
+                }
                 let policy = overlays
                     .engine
                     .profile()

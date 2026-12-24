@@ -113,6 +113,13 @@ impl FrameHulls {
 }
 
 impl CanvasView {
+    pub(super) fn shares_resting_hulls(&self, frame: &FrameHulls) -> bool {
+        frame
+            .resting
+            .as_ref()
+            .is_some_and(|map| Arc::ptr_eq(map, &self.hulls.resting))
+    }
+
     /// Enables a view-local outline derived solely from explicit container membership.
     pub fn set_container_hull(&mut self, container: NodeId, options: Option<HullOptions>) -> bool {
         if let Some(options) = options {

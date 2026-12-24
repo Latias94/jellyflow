@@ -135,6 +135,8 @@ impl RoundedHull {
 pub struct HullScratch {
     points: Vec<Point>,
     polygon: Vec<Point>,
+    // Failed attempts retain the contour buffers without publishing partial geometry.
+    working: Option<RoundedHull>,
     pub(crate) hull: Option<RoundedHull>,
 }
 
@@ -176,9 +178,12 @@ pub fn compute_rounded_hull_with_scratch<'a>(
     let HullScratch {
         points,
         polygon,
+        working,
         hull,
     } = scratch;
-    let previous = hull.take();
+    if hull.is_some() {
+        *working = hull.take();
+    }
     let options = HullOptions::new(padding, corner_radius).clamped()?;
     let pad = f64::from(padding);
     points.clear();
@@ -203,7 +208,7 @@ pub fn compute_rounded_hull_with_scratch<'a>(
     if n < 3 {
         return None;
     }
-    let mut result = previous.unwrap_or_else(|| RoundedHull {
+    let result = working.get_or_insert_with(|| RoundedHull {
         vertices: Vec::new(),
         path: Vec::new(),
         bounds: CanvasRect::default(),
@@ -214,7 +219,7 @@ pub fn compute_rounded_hull_with_scratch<'a>(
         path,
         corners,
         ..
-    } = &mut result;
+    } = result;
     vertices.clear();
     for &point in polygon.iter() {
         vertices.push(point.canvas()?);
@@ -263,7 +268,8 @@ pub fn compute_rounded_hull_with_scratch<'a>(
         path.push(PathCommand::LineTo(start));
     }
     result.bounds = bounds;
-    Some(hull.insert(result))
+    *hull = working.take();
+    hull.as_ref()
 }
 
 #[cfg(test)]

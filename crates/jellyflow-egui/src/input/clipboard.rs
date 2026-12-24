@@ -99,16 +99,25 @@ impl PasteScope {
         };
         let stable_focus = eligible == self.focus;
         self.set_focus(eligible);
-        let has_external = events.iter().any(|event| {
-            matches!(event, Event::PasteImage(_))
-                || matches!(event, Event::Paste(text) if !text.is_empty())
-        });
-        let mut pending = events.iter().filter(|event| is_payload(event)).count();
+        let mut gesture_start = 0;
         let mut released = None;
         let mut delivered_here = false;
         let mut actions = Vec::with_capacity(events.len());
-        for event in events {
+        for (index, event) in events.iter().enumerate() {
             let key_paste = is_key_paste(event, engine, key_resolver);
+            // A payload may follow key-up, but a new chord starts a separate paste.
+            if released.is_some()
+                && let Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } = event
+                && (key_paste || *key == Key::V)
+            {
+                settle_paste(&events[gesture_start..index], &mut actions[gesture_start..]);
+                gesture_start = index;
+            }
             let matched = match event {
                 Event::ModifiersChanged(mods) => {
                     if mods.command {
@@ -159,16 +168,13 @@ impl PasteScope {
                         self.orphaned_release = false;
                         self.cancelled_payload = false;
                         released = None;
+                        delivered_here = true;
                         self.gesture = Some(Gesture {
                             owner: eligible,
-                            delivered: pending == 0,
+                            delivered: true,
                             key: Some(*key),
                         });
-                        if pending == 0 {
-                            PasteAction::Press
-                        } else {
-                            PasteAction::Echo
-                        }
+                        PasteAction::Press
                     } else {
                         PasteAction::Echo
                     };
@@ -203,10 +209,7 @@ impl PasteScope {
                         });
                     delivered_here = false;
                     released = Some(gesture.owner);
-                    // Keep a cancelled owner's identity through the full batch.
-                    // If the OS payload is delayed, discard it on arrival instead.
-                    self.cancelled_payload &= pending == 0;
-                    let action = if gesture.delivered || pending > 0 {
+                    let action = if gesture.delivered {
                         PasteAction::Echo
                     } else {
                         PasteAction::Press
@@ -228,12 +231,11 @@ impl PasteScope {
                             });
                     delivered_here = false;
                     released = Some(gesture.owner);
-                    self.cancelled_payload &= pending == 0;
                     Some((gesture.owner, PasteAction::Echo))
                 }
                 Event::Paste(_) | Event::PasteImage(_) => {
-                    pending -= 1;
                     let owner = if let Some(owner) = released {
+                        self.cancelled_payload = false;
                         owner
                     } else if self.gesture.is_none() && std::mem::take(&mut self.cancelled_payload)
                     {
@@ -263,13 +265,7 @@ impl PasteScope {
                         delivered_here = true;
                         owner
                     };
-                    let action = if has_external && matches!(event, Event::Paste(s) if s.is_empty())
-                    {
-                        PasteAction::Echo
-                    } else {
-                        PasteAction::Press
-                    };
-                    Some((owner, action))
+                    Some((owner, PasteAction::Press))
                 }
                 _ => None,
             };
@@ -277,7 +273,28 @@ impl PasteScope {
                 (owner.is_some() && owner == eligible).then_some(action)
             }));
         }
+        settle_paste(&events[gesture_start..], &mut actions[gesture_start..]);
         actions
+    }
+}
+
+// Prefer the native payload over its keyboard fallback, and real content over
+// an empty clipboard notification. Keep independent text and image payloads.
+fn settle_paste(events: &[Event], actions: &mut [Option<PasteAction>]) {
+    if !events.iter().any(is_payload) {
+        return;
+    }
+    let has_external = events.iter().any(|event| {
+        matches!(event, Event::PasteImage(_))
+            || matches!(event, Event::Paste(text) if !text.is_empty())
+    });
+    for (event, action) in events.iter().zip(actions) {
+        if action.is_some()
+            && (matches!(event, Event::Key { .. })
+                || has_external && matches!(event, Event::Paste(s) if s.is_empty()))
+        {
+            *action = Some(PasteAction::Echo);
+        }
     }
 }
 

@@ -252,6 +252,14 @@ impl<N, E, P> GraphSource for Graph<N, E, P> {
         self.edges.len()
     }
 
+    fn exact_node_count(&self) -> Option<usize> {
+        Some(self.nodes.len())
+    }
+
+    fn exact_edge_count(&self) -> Option<usize> {
+        Some(self.edges.len())
+    }
+
     fn for_each_port(&self, f: &mut dyn FnMut(PortFacts<'_>)) {
         for port in self.ports.values() {
             f(port_to_facts(port));
@@ -341,6 +349,14 @@ impl<N, E, P> GraphSource for GraphStore<N, E, P> {
 
     fn edge_count(&self) -> usize {
         self.graph.edges.len()
+    }
+
+    fn exact_node_count(&self) -> Option<usize> {
+        self.graph.exact_node_count()
+    }
+
+    fn exact_edge_count(&self) -> Option<usize> {
+        self.graph.exact_edge_count()
     }
 
     fn for_each_port(&self, f: &mut dyn FnMut(PortFacts<'_>)) {

@@ -319,6 +319,32 @@ pub struct CachedEdgeRoute {
     pub trunk_segment: Option<(CanvasPoint, CanvasPoint)>,
 }
 
+impl CachedEdgeRoute {
+    fn reuse_from(&mut self, source: &Self) {
+        self.path.commands.clone_from(&source.path.commands);
+        self.path.label = source.path.label;
+        self.flattened
+            .segments
+            .clone_from(&source.flattened.segments);
+        self.flattened.conservative_bounds = source.flattened.conservative_bounds;
+        self.curves.reuse_from(&source.curves);
+        self.label_anchors.primary = source.label_anchors.primary;
+        self.label_anchors
+            .extra
+            .clone_from(&source.label_anchors.extra);
+        self.geometry_midpoint = source.geometry_midpoint;
+        self.edge = source.edge;
+        self.effective_source = source.effective_source;
+        self.effective_target = source.effective_target;
+        self.proxied = source.proxied;
+        self.endpoints = source.endpoints;
+        self.derived = source.derived;
+        self.bounds = source.bounds;
+        self.interaction_width = source.interaction_width;
+        self.trunk_segment = source.trunk_segment;
+    }
+}
+
 #[derive(Debug, Clone)]
 struct InternalNode {
     doc_pos: CanvasPoint,
@@ -503,6 +529,7 @@ pub struct CanvasView {
     edge_scratch: crate::spatial::SpatialQueryScratch<EdgeId>,
     fan_scratch: crate::spatial::SharedScratch<routes::FanScratch>,
     live_scratch: crate::spatial::SharedScratch<LiveGeometryScratch>,
+    visibility_scratch: crate::spatial::SharedScratch<(LiveNodeRects, FrameHulls)>,
     pub(crate) drop_probe: crate::spatial::SharedScratch<crate::interaction::DropProbeScratch>,
     node_query: crate::spatial::SharedQuery<NodeId>,
     hull_query: crate::spatial::SharedQuery<NodeId>,
@@ -608,6 +635,7 @@ impl CanvasView {
             edge_scratch: Default::default(),
             fan_scratch: Default::default(),
             live_scratch: Default::default(),
+            visibility_scratch: Default::default(),
             drop_probe: Default::default(),
             node_query: Default::default(),
             hull_query: Default::default(),
@@ -809,27 +837,31 @@ impl CanvasView {
         if !budgeted && previews.is_empty() {
             return;
         }
-        let current = || {
-            ready
-                .iter()
-                .filter(|(id, _)| budgeted && self.is_edge_dirty(**id))
+        let dirty = |id: &EdgeId| {
+            budgeted
+                && (self.dirty_edges.pending.contains(id)
+                    || self.dirty_edges.bounds.contains_key(id)
+                    || self.unbounded_dirty_edges.contains(id))
         };
+        let current = || ready.iter().filter(|(id, _)| dirty(id));
         if current().count() == previews.len()
             && current().all(|(id, r)| previews.get(id) == Some(r))
+            && (previews.is_empty() || self.shares_resting_hulls(&self.preview_geometry.hulls))
         {
             return;
         }
         let hulls = self.frame_hulls(&Default::default());
-        let mut geometry = std::mem::take(&mut self.preview_geometry);
-        std::sync::Arc::make_mut(&mut geometry).hulls = hulls;
-        let paths = &mut std::sync::Arc::make_mut(&mut geometry).edges.ready;
-        paths.retain(|id, _| budgeted && self.is_edge_dirty(*id) && ready.contains_key(id));
-        for (&id, route) in ready {
-            if budgeted && self.is_edge_dirty(id) && paths.get(&id) != Some(route) {
-                paths.insert(id, route.clone());
+        let geometry = std::sync::Arc::make_mut(&mut self.preview_geometry);
+        geometry.hulls = hulls;
+        let paths = &mut geometry.edges.ready;
+        paths.retain(|id, _| dirty(id) && ready.contains_key(id));
+        for (&id, route) in current() {
+            let slot = paths.entry(id).or_default();
+            match (slot.as_mut(), route) {
+                (Some(old), Some(new)) => old.reuse_from(new),
+                _ => slot.clone_from(route),
             }
         }
-        self.preview_geometry = geometry;
         self.preview_revision = self.preview_revision.wrapping_add(1);
     }
 

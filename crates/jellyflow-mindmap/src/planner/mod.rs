@@ -42,7 +42,7 @@ pub(crate) fn plan_with_factory<S: GraphSource + ?Sized, T>(
     let (mut draft, mut plan) = prepare(source, policy, geometry, scratch, command)?;
     let nodes = plan.create_nodes.iter().map(|p| make(&p.spec)).collect();
     placement::finish(&mut draft, policy, geometry, scratch, command, &mut plan)?;
-    finish_plan(source, command, geometry, &mut plan)?;
+    finish_plan(source, command, policy, geometry, &mut plan)?;
     Ok((plan, nodes))
 }
 
@@ -74,18 +74,19 @@ pub(crate) fn plan_pending_drop<S: GraphSource + ?Sized>(
     plan.create_nodes
         .push(crate::PendingNodePlacement::from_facts(spec, &n));
     placement::finish(&mut draft, policy, geometry, scratch, &command, &mut plan)?;
-    finish_plan(source, &command, geometry, &mut plan)?;
+    finish_plan(source, &command, policy, geometry, &mut plan)?;
     Ok(plan)
 }
 
 fn finish_plan<S: GraphSource + ?Sized>(
     source: &S,
     command: &Command,
+    policy: &MindmapPolicy,
     geometry: &LayoutGeometry,
     plan: &mut MindmapPlan,
 ) -> Result<()> {
     if uses_projected_geometry(geometry) {
-        drop::split_projected_changes(source, geometry, command, plan)?;
+        drop::split_projected_changes(source, geometry, policy, command, plan)?;
     }
     // Retain only non-document baselines needed for subsequent impact queries.
     for (&id, &after) in &plan.preview_positions {

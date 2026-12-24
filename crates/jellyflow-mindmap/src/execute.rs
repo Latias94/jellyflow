@@ -335,26 +335,10 @@ fn plan_drop<S: GraphSource + ?Sized>(
         if !card.is_positive_finite() {
             return Err(jellyflow::StoreError::InvalidGeometry.into());
         }
-        let (origin_x, origin_y) = jellyflow::model::normalized_origin(spec.origin);
         let release = request
             .drop_canvas_pos
             .filter(|&pos| rect.contains_point(pos));
-        pos = CanvasPoint::new(
-            clamped_drop_axis(
-                rect.left(),
-                rect.size.width,
-                card.width,
-                origin_x,
-                release.map(|p| p.x),
-            ),
-            clamped_drop_axis(
-                rect.top(),
-                rect.size.height,
-                card.height,
-                origin_y,
-                release.map(|p| p.y),
-            ),
-        );
+        pos = clamped_drop_position(rect, card, spec.origin, release);
         // Unlocked drafts use document coordinates. Locked frames stay in pane space through fitting.
         if !geometry.is_coordinate_locked(container)
             && let Some(&rest) = geometry.view_positions.get(&container)
@@ -372,6 +356,31 @@ fn plan_drop<S: GraphSource + ?Sized>(
         pos,
     )
     .map(Some)
+}
+
+pub(crate) fn clamped_drop_position(
+    rect: jellyflow::CanvasRect,
+    card: jellyflow::CanvasSize,
+    origin: (f32, f32),
+    release: Option<CanvasPoint>,
+) -> CanvasPoint {
+    let (origin_x, origin_y) = jellyflow::model::normalized_origin(origin);
+    CanvasPoint::new(
+        clamped_drop_axis(
+            rect.left(),
+            rect.size.width,
+            card.width,
+            origin_x,
+            release.map(|p| p.x),
+        ),
+        clamped_drop_axis(
+            rect.top(),
+            rect.size.height,
+            card.height,
+            origin_y,
+            release.map(|p| p.y),
+        ),
+    )
 }
 
 fn clamped_drop_axis(start: f32, span: f32, size: f32, origin: f32, release: Option<f32>) -> f32 {

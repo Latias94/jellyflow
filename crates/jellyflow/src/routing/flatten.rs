@@ -433,6 +433,10 @@ impl Cubic {
 pub(crate) struct QueryCurves(Vec<(usize, Cubic, f32)>);
 
 impl QueryCurves {
+    pub(crate) fn reuse_from(&mut self, source: &Self) {
+        self.0.clone_from(&source.0);
+    }
+
     #[cfg(test)]
     pub(crate) fn storage(&self) -> (*const (), usize) {
         (self.0.as_ptr().cast(), self.0.capacity())

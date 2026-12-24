@@ -138,6 +138,8 @@ pub(super) struct EdgePaintScratch {
 #[derive(Debug, Default, Clone)]
 struct CrossingScratch {
     fine: Vec<Segment>,
+    lower_segments: Vec<(usize, f64, f64)>,
+    upper_segments: Vec<usize>,
     items: Vec<(usize, CanvasRect)>,
     sweep: Vec<usize>,
     max_right: Vec<f32>,
@@ -526,6 +528,8 @@ impl CanvasView {
         };
         let CrossingScratch {
             items,
+            lower_segments,
+            upper_segments,
             sweep,
             max_right,
             candidates,
@@ -618,8 +622,27 @@ impl CanvasView {
                 (f64::from(s.to.x) - f64::from(s.from.x))
                     .hypot(f64::from(s.to.y) - f64::from(s.from.y))
             };
-            let total: f64 = lower_path.iter().map(length).sum();
-            if total == 0.0 {
+            // Keep original segment indices for vertex lookahead and full-path distances
+            // for gap placement, but only pair segments that reach the viewport.
+            let in_view = |s: &Segment| {
+                visible.is_none_or(|r| {
+                    crate::stroke::clip_axes([
+                        (s.from.x, s.to.x, r.origin.x, r.size.width),
+                        (s.from.y, s.to.y, r.origin.y, r.size.height),
+                    ])
+                    .is_some()
+                })
+            };
+            lower_segments.clear();
+            let mut total = 0.;
+            for (i, segment) in lower_path.iter().enumerate() {
+                let len = length(segment);
+                if in_view(segment) {
+                    lower_segments.push((i, total, len));
+                }
+                total += len;
+            }
+            if total == 0.0 || lower_segments.is_empty() {
                 continue;
             }
             for &upper in candidates.iter() {
@@ -632,13 +655,23 @@ impl CanvasView {
                 } else {
                     &mut plan.elevated_edges[index - n]
                 };
-                let mut base = 0.0;
-                for (i, a) in lower_path.iter().enumerate() {
-                    let len = length(a);
-                    for (j, b) in upper_path.iter().enumerate() {
+                upper_segments.clear();
+                upper_segments.extend(
+                    upper_path
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, b)| in_view(b).then_some(j)),
+                );
+                if upper_segments.is_empty() {
+                    continue;
+                }
+                for &(i, base, len) in lower_segments.iter() {
+                    let a = &lower_path.segments[i];
+                    for &j in upper_segments.iter() {
                         if !CrossingWork::charge(&mut work.segments) {
                             return;
                         }
+                        let b = &upper_path.segments[j];
                         if a.from.x.max(a.to.x) < b.from.x.min(b.to.x)
                             || b.from.x.max(b.to.x) < a.from.x.min(a.to.x)
                             || a.from.y.max(a.to.y) < b.from.y.min(b.to.y)
@@ -679,7 +712,6 @@ impl CanvasView {
                             }
                         }
                     }
-                    base += len;
                 }
             }
         }
@@ -741,26 +773,20 @@ impl CanvasView {
             .max(32.)
             .max(self.max_interaction_width() * 0.5);
         let line = bounds.expand(radius / self.viewport.zoom).unwrap_or(bounds);
-        let (visible, mut extra) = self.frame_edge_query(
+        let dragged_label = presentation
+            .dragging_edge_label
+            .map(|drag| drag.edge)
+            .filter(|&id| reconnecting_edge(presentation) != Some(id));
+        let (visible, extra) = self.frame_edge_query(
             source,
             line,
             labels.unwrap_or(line),
             include_empty,
+            dragged_label,
             &mut live.edges,
             (visible, extra),
             budget,
         );
-        if let Some(drag) = presentation.dragging_edge_label
-            && reconnecting_edge(presentation) != Some(drag.edge)
-            && !visible.contains(&drag.edge)
-            && !extra.contains(&drag.edge)
-            && source
-                .edge(drag.edge)
-                .is_some_and(|edge| self.scene_endpoints(&edge).is_some())
-        {
-            self.resolve_dirty_edge_ids(source, [drag.edge]);
-            extra.push(drag.edge);
-        }
         (visible, extra, live)
     }
 
@@ -865,9 +891,11 @@ impl CanvasView {
             crate::view::visual_node_ids(presentation)
                 .map(|id| (id, self.effective_node_rect(id, presentation))),
         );
-        let query = query.and_then(|r| {
-            r.expand(self.max_interaction_width().max(PAINT_MARGIN) / self.viewport.zoom)
-        });
+        let radius = self
+            .max_interaction_width()
+            .max(PAINT_MARGIN)
+            .max(budget.paint_margin);
+        let query = query.and_then(|r| r.expand(radius / self.viewport.zoom));
         active_edges.clear();
         self.incident_route_ids_into(nodes.keys().copied(), active_edges);
         self.with_live_fan(active_edges, presentation, |active_edges, fan| {
@@ -1405,6 +1433,35 @@ mod audit_crossings {
         assert_eq!(plan.dynamic_paint_segments.len(), 40000);
     }
     #[test]
+    fn offscreen_prefixes_leave_segment_work_for_the_visible_crossing() {
+        let mut graph: Graph = Graph::new();
+        for (y, end_y) in [(50., 250.), (250., 50.)] {
+            let a = graph.add_node(card(-1326., y - 8.));
+            let b = graph.add_node(card(310., end_y - 8.));
+            let points = (1..=130)
+                .map(|i| CanvasPoint::new(-1310. + i as f32 * 10., y))
+                .collect();
+            graph.add_edge(
+                wire(a, b)
+                    .with_waypoints(points)
+                    .with_route(EdgeRoute::polyline()),
+            );
+        }
+        let mut profile = crate::CanvasProfile::default();
+        profile.scene.edge_crossings = EdgeCrossingPolicy::Gap {
+            width_px: 6.,
+            max_crossings: 1,
+        };
+        let mut engine = crate::CanvasEngine::new(profile);
+        let mount = engine.begin_frame(&graph, ViewSize::new(400., 300.));
+        let plan = engine.finish_frame(&graph, mount, []).edge_plan;
+        let gaps = plan.crossing_gaps(&plan.resting_edges[0]);
+        assert_eq!(gaps.len(), 1);
+        let tail = 320_f32.hypot(200.);
+        let expected = (1300. + tail * 0.5) / (1300. + tail);
+        assert!((gaps[0].arc_fraction - expected).abs() < 1e-6);
+    }
+    #[test]
     fn z_order_and_absolute_crossing_progress_survive_large_worlds() {
         let mut graph = Graph::new();
         let a = graph.add_node(card(-50_000_016., -8.));
@@ -1423,6 +1480,69 @@ mod audit_crossings {
         let cuts = crate::resolve_crossing_arc_gaps(1e8, gaps);
         assert_eq!(cuts.len(), 2);
         assert!((cuts[1].start - cuts[0].start - 24.).abs() < 0.001);
+    }
+    #[test]
+    fn offscreen_label_drag_uses_a_preview_under_zero_route_budget() {
+        let mut graph: Graph = Graph::new();
+        let a = graph.add_node(card(5000., 0.));
+        let b = graph.add_node(card(5400., 0.));
+        let id = graph.add_edge(wire(a, b).with_label("label"));
+        let store = GraphStore::new(graph);
+        let mut view = CanvasView::new();
+        view.sync_graph(&store);
+        let mut profile = crate::CanvasProfile::default();
+        profile.frame_budget.max_dirty_routes_per_frame = Some(0);
+        let mut mount = crate::MountPlan::default();
+        mount.route_budget.remaining = profile.frame_budget.max_dirty_routes_per_frame;
+        let center = CanvasPoint::new(150., 150.);
+        mount.presentation.dragging_edge_label = Some(EdgeLabelDragPreview::new(
+            id,
+            0,
+            EdgeLabelPlacement::Auto,
+            center,
+        ));
+        let options =
+            crate::RenderLayoutOptions::default().with_viewport_size(ViewSize::new(500., 500.));
+        view.mount_plan(&store, &store.policy(), options, 1, &mut mount);
+        assert!(mount.visible_edges.is_empty());
+        let mut frame = crate::FramePlan::default();
+        view.complete_frame(
+            &store,
+            &store.policy(),
+            &profile,
+            &mut mount,
+            &mut frame,
+            true,
+            None,
+            &Default::default(),
+        );
+        assert_eq!(frame.stats.dirty_edges_resolved, 0);
+        assert!(view.route_is_dirty(id));
+        assert!(matches!(
+            view.preview_snapshot().1.edges.get(&id),
+            Some(Some(_))
+        ));
+        assert_eq!(frame.edge_labels()[0].canvas_pos, center);
+    }
+    #[test]
+    fn dragged_edge_respects_the_mount_paint_margin() {
+        let mut graph: Graph = Graph::new();
+        let a = graph.add_node(card(50., 42.));
+        let b = graph.add_node(card(350., 42.));
+        let id = graph.add_edge(wire(a, b));
+        let store = GraphStore::new(graph);
+        let mut view = CanvasView::new();
+        view.sync_graph(&store);
+        let mut mount = crate::MountPlan::default();
+        mount.presentation.dragging_nodes.extend([a, b]);
+        mount.presentation.drag_delta = CanvasPoint::new(0., -500.);
+        let options =
+            crate::RenderLayoutOptions::default().with_viewport_size(ViewSize::new(500., 500.));
+        view.mount_plan(&store, &store.policy(), options, 1, &mut mount);
+        assert!(mount.visible_edges.is_empty());
+        mount.set_edge_paint_margin_px(600.);
+        view.mount_plan(&store, &store.policy(), options, 2, &mut mount);
+        assert_eq!(mount.visible_edges, [id]);
     }
     #[test]
     fn offscreen_motion_preserves_spare_and_dragged_label_candidate() {

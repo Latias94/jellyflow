@@ -225,6 +225,39 @@ fn projected_match_size_clamps_both_sides_of_fixed_anchor() {
     }
 }
 
+#[test]
+fn projected_match_size_rounds_a_fractional_anchor_limit_inward() {
+    let mut graph: Graph = Graph::new();
+    let extent = CanvasRect::new(point(0.), CanvasSize::new(300., 300.));
+    let id = graph.add_node(
+        card(10., 80.)
+            .with_origin((0.1, 0.))
+            .with_extent(NodeExtent::Rect(extent)),
+    );
+    let reference = graph.add_node(card(400., 200.));
+    let mut store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::default();
+    engine.set_layout_coordinate_policy(LayoutCoordinatePolicy::ProjectedView);
+    engine.sync(&store);
+    let batch = plan_match_size(
+        &store,
+        engine.view(),
+        &store.policy(),
+        [id],
+        MatchSizeAxis::Width,
+        MatchSizeTarget::Reference(reference),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.apply_change_batch(&batch),
+        ApplyOutcome::Applied(_)
+    ));
+    let rect = synced(&store).node_rect(&store, id).unwrap();
+    assert_eq!(rect.size.width, 100_f32.next_down());
+    assert!(extent.contains_rect(rect));
+    assert_eq!(store.node(id).unwrap().pos, point(10.));
+}
+
 fn check_reconnected_delete(port_only: bool) {
     let (mut graph, [a, b, c]) = cards();
     let out = graph.add_port(Port::new(a, "out", PortDirection::Out));
@@ -435,6 +468,40 @@ fn reorder_under_a_temporary_parent_keeps_only_the_net_order_change() {
     assert_eq!(store.node(c).unwrap().branch_parent, Some(a));
     assert_eq!(store.node(c).unwrap().sibling_order, 20);
     assert!(store.node(a).unwrap().muted);
+}
+
+#[test]
+fn guarded_history_reattaches_children_when_a_parent_id_is_reused() {
+    let (mut graph, [parent, child, other]) = cards();
+    graph.nodes.get_mut(&parent).unwrap().is_container = true;
+    let member = graph.nodes.get_mut(&child).unwrap();
+    member.branch_parent = Some(parent);
+    member.container = Some(parent);
+    let mut replacement = graph.nodes[&parent].clone();
+    replacement.pos = point(200.);
+    let mut store = GraphStore::new(graph);
+    store
+        .transaction(|tx| {
+            tx.delete([parent], []);
+            assert_eq!(tx.add_node_with_ports(replacement, [])?, parent);
+            tx.reparent_branch(child, Some(parent), 0, None)?;
+            tx.set_container(child, Some(parent))?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .remote_transaction(|tx| tx.move_nodes([(other, point(600.))]))
+        .unwrap();
+    let check = |store: &GraphStore, x| {
+        assert_eq!(store.node(parent).unwrap().pos, point(x));
+        assert_eq!(store.node(child).unwrap().branch_parent, Some(parent));
+        assert_eq!(store.node(child).unwrap().container, Some(parent));
+        assert_eq!(store.node(other).unwrap().pos, point(600.));
+    };
+    assert!(store.undo());
+    check(&store, 0.);
+    assert!(store.redo());
+    check(&store, 200.);
 }
 
 #[test]

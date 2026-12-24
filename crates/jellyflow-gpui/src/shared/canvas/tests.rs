@@ -60,6 +60,35 @@ fn settle(ui: &mut VisualTestContext, canvas: &Entity<Canvas>) {
 }
 
 #[test]
+fn reopening_the_same_editor_inside_engine_mutation_invalidates_late_completions() {
+    use jellyflow::{EditEndReason, EndEditFocusPolicy};
+
+    let mut graph = Graph::new();
+    let node = graph.add_node(card(100., 100.));
+    let (_, mut ui, canvas) = mount(graph);
+    ui.update(|window, cx| {
+        canvas.update(cx, |c, cx| {
+            c.begin_edit(node, cx);
+            let old = c.active_edit_generation().unwrap();
+            c.begin_edit(node, cx);
+            assert_eq!(c.active_edit_generation(), Some(old));
+
+            let policy = EndEditFocusPolicy::RestoreIfOwned;
+            c.with_engine_mut(cx, |engine, _| {
+                // Both calls drain their own events before the adapter sees pending effects.
+                assert!(engine.end_edit(EditEndReason::Host, policy, false).redraw);
+                assert!(engine.begin_edit(node).redraw);
+            });
+            let current = c.active_edit_generation().unwrap();
+            assert!(!c.end_edit_if_current(old, policy, window, cx));
+            assert_eq!(c.editing_node(), Some(node));
+            assert!(c.end_edit_if_current(current, policy, window, cx));
+            assert_eq!(c.active_edit_generation(), None);
+        });
+    });
+}
+
+#[test]
 fn zoom_accumulates_at_safe_center_and_reset_retargets_a_running_spring() {
     let (_, mut ui, canvas) = mount(Graph::new());
     for insets in [ViewInsets::ZERO, ViewInsets::new(180., 24., 52., 16.)] {
@@ -985,6 +1014,68 @@ fn key_sample_from_keystroke_maps_plus_equals_minus_and_triggers_keymap_override
         }
         prev = next;
     }
+}
+
+#[test]
+fn native_copy_and_tab_preserve_held_and_composing_key_down_events() {
+    use jellyflow::{CanvasKeyAction, HostShortcut, KeyBinding, KeyBindingOverride, LogicalKey};
+
+    let copy = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    let mut graph = Graph::new();
+    let node = graph.add_node(card(100., 100.));
+    let (_, mut ui, canvas) = mount(graph);
+    let samples = Rc::new(RefCell::new(Vec::new()));
+    ui.update(|_, cx| {
+        // Use Kit's native actions when registered and the ordinary raw keys in standalone GPUI.
+        for (key, name) in [
+            (copy, "input::Copy"),
+            ("tab", "root::Tab"),
+            ("shift-tab", "root::TabPrev"),
+        ] {
+            if let Ok(action) = cx.build_action(name, None) {
+                let binding =
+                    crate::backend::KeyBinding::load(key, action, None, false, None, cx).unwrap();
+                cx.bind_keys([binding]);
+            }
+        }
+        canvas.update(cx, |c, cx| {
+            c.select_node(Some(node), cx);
+            let seen = samples.clone();
+            c.set_key_resolver(Some(Rc::new(move |sample| {
+                seen.borrow_mut().push((sample.key, sample.repeat));
+                KeyBindingOverride::Bind(match sample.key {
+                    LogicalKey::Tab => KeyBinding::Action(CanvasKeyAction::ToggleCollapse),
+                    _ => KeyBinding::Shortcut(HostShortcut::Duplicate),
+                })
+            })));
+        });
+    });
+    ui.refresh().unwrap();
+    for (key, logical) in [
+        (copy, LogicalKey::Char('c')),
+        ("tab", LogicalKey::Tab),
+        ("shift-tab", LogicalKey::Tab),
+    ] {
+        samples.borrow_mut().clear();
+        let keystroke = Keystroke::parse(key).unwrap();
+        for (is_held, prefer_character_input) in [(false, false), (true, false), (false, true)] {
+            ui.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held,
+                prefer_character_input,
+            });
+        }
+        ui.simulate_event(KeyUpEvent { keystroke });
+        assert_eq!(*samples.borrow(), [(logical, false), (logical, true)]);
+    }
+    assert_eq!(
+        ui.read(|cx| canvas.read(cx).source().read(cx).node_count()),
+        2
+    );
 }
 
 #[test]

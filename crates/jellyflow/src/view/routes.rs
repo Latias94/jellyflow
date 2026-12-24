@@ -92,6 +92,7 @@ impl FrameRouteBudget {
 /// these new invalidations before a query, never scan the offscreen backlog.
 #[derive(Debug, Clone, Default)]
 pub(super) struct DirtyEdges {
+    label_prefix: crate::spatial::SharedScratch<Vec<f64>>,
     pub(super) pending: FxHashSet<EdgeId>,
     pub(super) bounds: FxHashMap<EdgeId, CanvasRect>,
     // A cold view restores projected scopes independently of its route index.
@@ -787,65 +788,80 @@ impl CanvasView {
             point: geometry_midpoint,
             tangent,
         };
-        let mut lengths = None;
-        let mut sample_at = |progress| {
-            lengths
-                .get_or_insert_with(|| PathLengths::new(&path, &flattened))
-                .sample(progress)
-                .ok()
-        };
-        let auto = self
-            .auto_label_progress
-            .get(&edge.id)
-            .filter(|_| {
-                edge.label.as_deref().is_some_and(|label| !label.is_empty())
-                    || !edge.extra_labels.is_empty()
-            })
-            .and_then(|&canonical_t| {
-                let local_t = if eff_src <= eff_dst {
-                    canonical_t
-                } else {
-                    1.0 - canonical_t
-                };
-                sample_at(local_t)
-            })
-            .unwrap_or(midpoint);
-        let mut resolve = |placement: EdgeLabelPlacement| {
-            let mut anchor = auto;
-            match placement {
-                EdgeLabelPlacement::AlongPath {
-                    progress,
-                    normal_offset,
-                    tangent_offset,
-                } if placement.is_valid() => {
-                    if let Some(sample) = sample_at(progress) {
-                        let tangent = sample.tangent;
-                        let normal = CanvasPoint::new(-tangent.y, tangent.x);
-                        anchor.point = sample.point
-                            + tangent.scale(tangent_offset)
-                            + normal.scale(normal_offset);
-                        anchor.tangent = tangent;
+        let mut resolve_labels = |prefix: Option<&mut Vec<f64>>| {
+            let mut lengths = prefix.map(|p| PathLengths::build(&path, &flattened, Some(p)));
+            let mut sample_at = |progress| {
+                lengths
+                    .get_or_insert_with(|| PathLengths::new(&path, &flattened))
+                    .sample(progress)
+                    .ok()
+            };
+            let auto = self
+                .auto_label_progress
+                .get(&edge.id)
+                .filter(|_| {
+                    edge.label.as_deref().is_some_and(|label| !label.is_empty())
+                        || !edge.extra_labels.is_empty()
+                })
+                .and_then(|&canonical_t| {
+                    let local_t = if eff_src <= eff_dst {
+                        canonical_t
+                    } else {
+                        1.0 - canonical_t
+                    };
+                    sample_at(local_t)
+                })
+                .unwrap_or(midpoint);
+            let mut resolve = |placement: EdgeLabelPlacement| {
+                let mut anchor = auto;
+                match placement {
+                    EdgeLabelPlacement::AlongPath {
+                        progress,
+                        normal_offset,
+                        tangent_offset,
+                    } if placement.is_valid() => {
+                        if let Some(sample) = sample_at(progress) {
+                            let tangent = sample.tangent;
+                            let normal = CanvasPoint::new(-tangent.y, tangent.x);
+                            anchor.point = sample.point
+                                + tangent.scale(tangent_offset)
+                                + normal.scale(normal_offset);
+                            anchor.tangent = tangent;
+                        }
                     }
+                    EdgeLabelPlacement::CanvasPoint(point) => {
+                        anchor.point = point + translation.unwrap_or_default();
+                    }
+                    _ => {}
                 }
-                EdgeLabelPlacement::CanvasPoint(point) => {
-                    anchor.point = point + translation.unwrap_or_default();
+                if anchor.point.is_finite() {
+                    anchor
+                } else {
+                    auto
                 }
-                _ => {}
+            };
+            let mut primary_anchor = resolve(edge.label_placement);
+            if edge.label_placement.is_auto()
+                && let Some((derived, delta)) = derived
+                && let Some(center) = derived.label_center
+            {
+                primary_anchor.point = center + delta;
             }
-            if anchor.point.is_finite() {
-                anchor
-            } else {
-                auto
-            }
+            extra.extend(edge.extra_labels.iter().map(|l| resolve(l.placement)));
+            primary_anchor
         };
-        let mut primary_anchor = resolve(edge.label_placement);
-        if edge.label_placement.is_auto()
-            && let Some((derived, delta)) = derived
-            && let Some(center) = derived.label_center
-        {
-            primary_anchor.point = center + delta;
-        }
-        extra.extend(edge.extra_labels.iter().map(|l| resolve(l.placement)));
+        let multiple = std::iter::once(edge.label_placement)
+            .chain(edge.extra_labels.iter().map(|label| label.placement))
+            .filter(|p| matches!(p, EdgeLabelPlacement::AlongPath { .. }))
+            .nth(1)
+            .is_some();
+        let primary_anchor = if multiple && flattened.segments.len() > 1 {
+            self.dirty_edges
+                .label_prefix
+                .with(|prefix| resolve_labels(Some(prefix)))
+        } else {
+            resolve_labels(None)
+        };
         let label_anchors = super::LabelAnchors {
             primary: primary_anchor,
             extra,
@@ -1132,6 +1148,7 @@ impl CanvasView {
         line: CanvasRect,
         labels: CanvasRect,
         include_empty: bool,
+        dragged_label: Option<EdgeId>,
         live: &mut super::LiveEdgeRoutes,
         buffers: (Vec<EdgeId>, Vec<EdgeId>),
         budget: &mut FrameRouteBudget,
@@ -1206,6 +1223,20 @@ impl CanvasView {
             }
         }
         self.edge_scratch = scratch;
+        // The dragged label can be visible even when its entire route misses both queries.
+        // Reuse any live preview and charge only a still-unresolved route.
+        if let Some(id) = dragged_label
+            && !visible.contains(&id)
+            && !extra.contains(&id)
+            && source
+                .edge(id)
+                .is_some_and(|edge| self.scene_endpoints(&edge).is_some())
+        {
+            if !live.contains_key(&id) && self.route_is_dirty(id) {
+                self.resolve_frame_route(source, id, live, budget);
+            }
+            extra.push(id);
+        }
         if budget.remaining.is_none()
             && !self.selection.edges.is_empty()
             && !self.dirty_edges.bounds.is_empty()

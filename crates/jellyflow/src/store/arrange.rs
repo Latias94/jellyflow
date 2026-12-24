@@ -524,14 +524,23 @@ pub(crate) fn effective_min_len(current_len: f32, policy_min: f32) -> f32 {
 
 // The two fractions of the length must fit on opposite sides of the anchor.
 fn anchored_limit(pos: f32, origin: f32, lo: f32, hi: f32) -> f32 {
-    let mut limit = f32::INFINITY;
+    let pos = f64::from(pos);
+    let origin = f64::from(origin);
+    let mut limit = f64::INFINITY;
     if origin > 0.0 {
-        limit = (pos - lo) / origin;
+        limit = (pos - f64::from(lo)) / origin;
     }
     if origin < 1.0 {
-        limit = limit.min((hi - pos) / (1.0 - origin));
+        limit = limit.min((f64::from(hi) - pos) / (1.0 - origin));
     }
-    limit
+    // Match node_bounds: the near edge is narrowed before adding the length.
+    let length = limit as f32;
+    let start = (pos - f64::from(length) * origin) as f32;
+    if f64::from(length) > limit || start < lo || start + length > hi {
+        length.next_down()
+    } else {
+        length
+    }
 }
 
 fn matched_extent(

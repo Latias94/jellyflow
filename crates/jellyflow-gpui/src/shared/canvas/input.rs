@@ -108,7 +108,6 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
                 self.reset_input_streams();
             }
             if matches!(event, CanvasEvent::EditingNodeChanged { .. }) {
-                self.edit_generation = self.edit_generation.wrapping_add(1);
                 self.editor_focus = None;
                 // Old card focus paths can survive until the next prepaint.
                 self.editor_scope = cx.focus_handle();

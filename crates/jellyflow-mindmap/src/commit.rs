@@ -117,6 +117,9 @@ impl MindmapCommitReport {
         };
         if receipt.document_key() != source.document_key()
             || source.revisions() != Some(receipt.revisions)
+            || plan
+                .view_origin
+                .is_some_and(|(pane, _)| pane != engine.pane_id().as_u64())
             || !engine.is_spatially_synced_with(source)
             || !effects
                 .events

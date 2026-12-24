@@ -92,6 +92,7 @@ pub(super) fn preserve_routes<S: GraphSource + ?Sized>(
 pub(super) fn split_projected_changes<S: GraphSource + ?Sized>(
     source: &S,
     geometry: &jellyflow_layout::LayoutGeometry,
+    policy: &crate::MindmapPolicy,
     command: &super::Command,
     plan: &mut MindmapPlan,
 ) -> Result<()> {
@@ -141,7 +142,40 @@ pub(super) fn split_projected_changes<S: GraphSource + ?Sized>(
             let id = pending.spec.id;
             plan.projected_positions.insert(id, pending.pos);
             pending.pos = finite(frame.pos + (pending.pos - resting))?;
+            // Locked frame moves and fits were filtered out above. Its authored
+            // bounds can be smaller than the frame used for the preview.
+            if pending.spec.extent == jellyflow::NodeExtent::Container {
+                let size = frame.sizing.resolve(
+                    geometry.node_sizes.get(&container).copied(),
+                    policy.default_card_size,
+                );
+                let bounds = jellyflow::node_bounds_checked(frame.pos, size, frame.origin)
+                    .ok_or(StoreError::InvalidGeometry)?;
+                let spec = &pending.spec;
+                let card = spec
+                    .sizing
+                    .resolve(Some(spec.size_hint), policy.default_card_size);
+                pending.pos = crate::execute::clamped_drop_position(
+                    bounds,
+                    card,
+                    spec.origin,
+                    Some(pending.pos),
+                );
+                let placed = jellyflow::node_bounds_checked(pending.pos, card, spec.origin)
+                    .ok_or(StoreError::InvalidGeometry)?;
+                if !bounds.contains_rect(placed) {
+                    return Err(Error::Invalid("layout exceeds node extent"));
+                }
+            }
+            // The creation record already carries the final document anchor.
+            for change in &mut plan.changes {
+                if let Change::MoveNodes(moves) = change {
+                    moves.retain(|(node, _)| *node != id);
+                }
+            }
         }
+        plan.changes
+            .retain(|change| !matches!(change, Change::MoveNodes(moves) if moves.is_empty()));
     }
     for &id in sizes.keys().chain(plan.projected_positions.keys()) {
         let Some(node) = source.node(id).filter(|n| n.is_container) else {

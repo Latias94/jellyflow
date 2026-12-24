@@ -179,7 +179,7 @@ impl Placements {
 }
 
 pub(crate) struct PreparedRun {
-    pub timeline_containers: FxHashSet<NodeId>,
+    pub bound_lanes: FxHashSet<usize>,
     pub input: PreparedInput,
     tree_routes: bool,
 }
@@ -297,17 +297,38 @@ impl PreparedRun {
         let mut prepared = Vec::new();
         let mut summaries = FxHashMap::default();
         let mut timeline_containers = FxHashSet::default();
+        let mut bound_lanes = FxHashSet::default();
         if matrix.is_none()
             && let LayoutAlgorithm::Timeline(options) = &request.algorithm
         {
             work.charge(options.lanes.len())?;
-            timeline_containers.extend(
-                options
-                    .lanes
-                    .iter()
-                    .filter_map(|lane| lane.container)
-                    .filter(|id| scope.as_ref().is_none_or(|members| members.contains(id))),
-            );
+            for (index, lane) in options.lanes.iter().enumerate() {
+                if let Some(id) = lane.container {
+                    timeline_containers.insert(id);
+                    if scope.as_ref().is_none_or(|members| members.contains(&id)) {
+                        bound_lanes.insert(index);
+                    }
+                }
+            }
+            // Resolve membership before visibility filtering. Even a hidden item
+            // can bring its own lane frame into an item-only scope.
+            if let Some(members) = &scope
+                && !timeline_containers.is_empty()
+            {
+                work.charge(options.items.len())?;
+                for item in &options.items {
+                    if !bound_lanes.contains(&item.lane)
+                        && members.contains(&item.node)
+                        && let Some(id) =
+                            options.lanes.get(item.lane).and_then(|lane| lane.container)
+                        && source
+                            .node(item.node)
+                            .is_some_and(|node| node.container == Some(id))
+                    {
+                        bound_lanes.insert(item.lane);
+                    }
+                }
+            }
         }
         visit_document_nodes(source, scope.as_deref(), work, |node, work| {
             if timeline_containers.contains(&node.id) {
@@ -540,7 +561,7 @@ impl PreparedRun {
 
         Ok(Self {
             tree_routes: tree && request.compute_edge_routes && !edges.is_empty(),
-            timeline_containers,
+            bound_lanes,
             input: PreparedInput {
                 direction,
                 spacing,
@@ -1225,8 +1246,10 @@ pub(crate) fn visit_document_nodes<S: GraphSource + ?Sized>(
         return Ok(());
     }
     let mut result = Ok(());
-    if work.is_limited() {
-        work.check_capacity(source.node_count())?;
+    if work.is_limited()
+        && let Some(count) = source.exact_node_count()
+    {
+        work.check_capacity(count)?;
     }
     let _ = source.try_for_each_node(&mut |node| {
         result = work.charge(1).and_then(|()| visit(node, work));

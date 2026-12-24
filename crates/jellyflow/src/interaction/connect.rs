@@ -1074,8 +1074,14 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
         decision.is_allowed().then_some((distance, ep, decision))
     });
     let from_port = from.anchor.port_id();
+    let reverse_body = reconnecting.is_none()
+        && policy.connection_mode == ConnectionMode::Strict
+        && from_port
+            .and_then(|id| source.port(id))
+            .is_some_and(|p| p.direction == PortDirection::In);
+    let direct_radius = profile.scene.handle_hit_radius_px.max(0.0).min(acquire);
     let mut nearest = None;
-    let mut allowed = None;
+    let mut port_target = None;
     view.nearest_port_by_distance(source, pointer, acquire, live, |p, distance| {
         if Some(p.id) == from_port
             || !shows_ports(p.node)
@@ -1097,8 +1103,15 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
             cycle_cache,
             validator,
         );
-        if decision.is_allowed() {
-            allowed = Some((ep, decision));
+        // A rejected handle owns a direct hit, even over a previously snapped body.
+        // A port merely within the larger snap radius still leaves the card available.
+        if decision.is_allowed()
+            || reverse_body
+                && view
+                    .port_hit_distance(p, canvas, pointer, direct_radius, live)
+                    .is_some()
+        {
+            port_target = Some((ep, decision));
             true
         } else {
             if nearest
@@ -1110,8 +1123,8 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
             false
         }
     });
-    if allowed.is_some() {
-        return allowed;
+    if port_target.is_some() {
+        return port_target;
     }
     if let Some((_, ep, decision)) = sticky {
         return Some((ep, decision));
@@ -1162,11 +1175,6 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
                 .map(|(id, _)| id)
         })
     };
-    let reverse_body = reconnecting.is_none()
-        && policy.connection_mode == ConnectionMode::Strict
-        && from_port
-            .and_then(|id| source.port(id))
-            .is_some_and(|p| p.direction == PortDirection::In);
     if (from_port.is_none() || reverse_body)
         && let Some(hit_node) = node_hit()
     {

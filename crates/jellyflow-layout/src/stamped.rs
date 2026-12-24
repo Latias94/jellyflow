@@ -82,7 +82,11 @@ pub fn route_edges_stamped<S: GraphSource + ?Sized>(
     let view = engine.map(generation);
     let pane = engine.map(CanvasEngine::pane_id);
     let mut solve = StampedEdgeRouteResult::new(route_edges(source, request)?, stamp, view, pane);
-    solve.geometry = Some(request.geometry.clone());
+    let mut geometry = request.geometry.clone();
+    if let Some(engine) = engine {
+        geometry.capture_origin(engine.view());
+    }
+    solve.geometry = Some(geometry);
     Ok(solve)
 }
 
@@ -331,6 +335,11 @@ impl StampedEdgeRouteResult {
             engine,
         )
         .is_ok()
+            && engine.is_none_or(|engine| {
+                self.geometry
+                    .as_ref()
+                    .is_none_or(|geometry| geometry.matches_origin(engine.view()))
+            })
     }
 
     pub fn try_into_batch<S: GraphSource + ?Sized>(
