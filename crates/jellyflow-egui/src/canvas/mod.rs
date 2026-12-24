@@ -212,7 +212,7 @@ pub struct FlowCanvasState {
     frame_buffers: Option<Box<FrameBuffers>>,
     minimap_scene: jellyflow::MiniMapScene,
     id_salt: Option<Id>,
-    formatter: std::rc::Rc<dyn jellyflow::CanvasA11yFormatter>,
+    a11y_formatter: Option<std::rc::Rc<dyn jellyflow::CanvasA11yFormatter>>,
     key_resolver: Option<std::rc::Rc<KeyResolver>>,
     pending_receipts: Vec<(DocumentKey, jellyflow::ChangeReceipt)>,
     pending_motion_events: Vec<(Option<DocumentKey>, CanvasEvent)>,
@@ -277,7 +277,7 @@ impl FlowCanvasState {
             frame_buffers: Default::default(),
             minimap_scene: Default::default(),
             id_salt: None,
-            formatter: std::rc::Rc::new(jellyflow::DefaultCanvasA11yFormatter),
+            a11y_formatter: None,
             key_resolver: None,
             pending_receipts: Vec::new(),
             pending_motion_events: Vec::new(),
@@ -330,17 +330,17 @@ impl FlowCanvasState {
     #[must_use]
     pub fn with_a11y_formatter(
         mut self,
-        formatter: std::rc::Rc<dyn jellyflow::CanvasA11yFormatter>,
+        formatter: impl jellyflow::CanvasA11yFormatter + 'static,
     ) -> Self {
-        self.set_a11y_formatter(formatter);
+        self.a11y_formatter = Some(std::rc::Rc::new(formatter));
         self
     }
 
     pub fn set_a11y_formatter(
         &mut self,
-        formatter: std::rc::Rc<dyn jellyflow::CanvasA11yFormatter>,
+        formatter: Option<std::rc::Rc<dyn jellyflow::CanvasA11yFormatter>>,
     ) {
-        self.formatter = formatter;
+        self.a11y_formatter = formatter;
         self.wake_focused_canvas();
     }
 

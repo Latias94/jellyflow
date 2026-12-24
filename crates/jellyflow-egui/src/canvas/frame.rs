@@ -157,9 +157,12 @@ impl FlowCanvasState {
         let motion_kind = self.engine.viewport_motion_kind();
         let settled_zoom = self.engine.settled_zoom();
 
-        let formatter = self.formatter.clone();
+        let formatter = self.a11y_formatter.clone();
+        let formatter = formatter
+            .as_deref()
+            .unwrap_or(&|_: jellyflow::CanvasA11yElement<'_>| None);
         let accessibility = a11y::Accessibility {
-            formatter: formatter.as_ref(),
+            formatter,
             titles: RefCell::default(),
         };
         let editor = std::cell::Cell::new(None);
@@ -509,7 +512,7 @@ impl FlowCanvasState {
                 canvas_id,
                 self.appearance.theme,
                 hovered,
-                formatter.as_ref(),
+                formatter,
             );
         }
         overlays.paint_chrome(target, frame, callbacks);

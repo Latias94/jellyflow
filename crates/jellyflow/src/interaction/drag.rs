@@ -91,7 +91,7 @@ impl CanvasController {
             start_canvas,
             selection_mode,
             deferred_toggle_deselect,
-            draggable: policy.node_draggable(&facts),
+            draggable: view.can_drag_node(policy, &facts),
             carry_members,
         };
         self.track_pointer(sample, view);
@@ -304,7 +304,7 @@ pub(super) fn expand_drag_carry<S: GraphSource + ?Sized>(
         if config.carry_container_members && source.node(seed).is_some_and(|n| n.is_container) {
             for child in view.nodes_contained_in(source, seed) {
                 if source.node(child).is_some_and(|n| {
-                    policy.node_draggable(&n) && n.container.is_none_or(|owner| owner == seed)
+                    view.can_drag_node(policy, &n) && n.container.is_none_or(|owner| owner == seed)
                 }) && seen.insert(child)
                 {
                     moving_ids.push(child);
@@ -316,7 +316,7 @@ pub(super) fn expand_drag_carry<S: GraphSource + ?Sized>(
             for &child in view.hierarchy_children(seed) {
                 if source
                     .node(child)
-                    .is_some_and(|n| policy.node_draggable(&n))
+                    .is_some_and(|n| view.can_drag_node(policy, &n))
                     && seen.insert(child)
                 {
                     moving_ids.push(child);
@@ -366,7 +366,7 @@ pub(super) fn detached_containers<S: GraphSource + ?Sized>(
     out.extend(
         primary_nodes
             .iter()
-            .filter(|id| moved_nodes.contains(id))
+            .filter(|&&id| moved_nodes.contains(&id) && !view.locks_node_coordinates(id))
             .filter_map(|&id| {
                 let node = source.node(id)?;
                 let container = node.container?;

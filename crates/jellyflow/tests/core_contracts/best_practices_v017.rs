@@ -150,32 +150,27 @@ fn deliver_a_storage_receipt_to_each_pane_before_refreshing_widgets() {
 
 struct Chinese;
 impl CanvasA11yFormatter for Chinese {
-    fn canvas_summary(&self, s: CanvasA11ySummary) -> String {
-        format!("画布，共{}个节点", s.total_nodes)
-    }
-
-    fn node_label(&self, c: NodeA11yContext<'_>) -> String {
-        format!("节点{}", c.title.unwrap_or("未命名"))
-    }
-
-    fn selection_announcement(&self, c: SelectionA11yContext<'_>) -> String {
-        format!("已选{}项", c.selection.nodes.len())
-    }
-
-    fn minimap_label(&self, s: MiniMapA11ySummary) -> String {
-        format!("缩略图，可见{}项", s.visible_nodes)
-    }
-
-    fn branch_label(&self, c: BranchA11yContext<'_>) -> String {
-        format!(
-            "从{}到{}",
-            c.source_title.unwrap_or_default(),
-            c.target_title.unwrap_or_default()
-        )
-    }
-
-    fn port_label(&self, c: PortA11yContext<'_>) -> String {
-        format!("端口{}", c.label.unwrap_or_default())
+    fn format(&self, element: CanvasA11yElement<'_>) -> String {
+        use CanvasA11yElement::*;
+        match element {
+            Canvas { total_nodes, .. } => format!("画布，共{total_nodes}个节点"),
+            Node { title, .. } => format!("节点{}", title.unwrap_or("未命名")),
+            Selection { selection, .. } => format!("已选{}项", selection.nodes.len()),
+            MiniMap { visible_nodes, .. } => format!("缩略图，可见{visible_nodes}项"),
+            Connection {
+                source_title,
+                target_title,
+                ..
+            } => format!(
+                "从{}到{}",
+                source_title.unwrap_or_default(),
+                target_title.unwrap_or_default()
+            ),
+            Port { label, .. } => format!("端口{}", label.unwrap_or_default()),
+            SummaryBracket(item) => format!("概要{}", item.summary_node),
+            OffscreenIndicator(item) => format!("屏幕外{}项", item.count),
+            _ => default_a11y_label(element),
+        }
     }
 }
 
@@ -194,34 +189,57 @@ fn use_the_same_titles_for_assistive_technology_and_vector_export() {
         .find(|item| item.id == root)
         .unwrap();
     let labels: &dyn CanvasA11yFormatter = &Chinese;
+    use CanvasA11yElement as E;
     assert_eq!(
-        labels.canvas_summary(CanvasA11ySummary::new(2, 1, 0, 1.)),
+        labels.format(E::Canvas {
+            total_nodes: 2,
+            selected_nodes: 1,
+            total_edges: 0,
+            zoom: 1.
+        }),
         "画布，共2个节点"
     );
     assert_eq!(
-        labels.node_label(NodeA11yContext::new(item, Some("主题"), None)),
+        labels.format(E::Node {
+            item,
+            title: Some("主题"),
+            kind_label: None
+        }),
         "节点主题"
     );
     assert_eq!(
-        labels.selection_announcement(SelectionA11yContext::new(canvas.view().selection(), None)),
+        labels.format(E::Selection {
+            selection: canvas.view().selection(),
+            focused_title: None
+        }),
         "已选1项"
     );
     assert_eq!(
-        labels.minimap_label(MiniMapA11ySummary::new(2, 2, 1.)),
+        labels.format(E::MiniMap {
+            visible_nodes: 2,
+            total_nodes: 2,
+            zoom: 1.
+        }),
         "缩略图，可见2项"
     );
     assert_eq!(
-        labels.branch_label(BranchA11yContext::new(
-            root,
-            child,
-            Some("主题"),
-            Some("分支"),
-            false
-        )),
+        labels.format(E::Connection {
+            structural: true,
+            source: root,
+            target: child,
+            source_title: Some("主题"),
+            target_title: Some("分支"),
+            selected: false
+        }),
         "从主题到分支"
     );
     assert_eq!(
-        labels.port_label(PortA11yContext::new(port, Some("输出"), true)),
+        labels.format(E::Port {
+            side: None,
+            port,
+            label: Some("输出"),
+            enabled: true
+        }),
         "端口输出"
     );
     canvas.finish_frame(&graph, mount, []);

@@ -203,18 +203,23 @@ impl CanvasController {
                     && (!*draggable
                         || source
                             .node(*node)
-                            .is_some_and(|n| policy.node_draggable(&n)))
+                            .is_some_and(|n| view.can_drag_node(&policy, &n)))
             }
             InteractionMode::DraggingNodes(drag) => {
                 if drag.primary_nodes.iter().any(|&id| {
-                    !available(id) || !source.node(id).is_some_and(|n| policy.node_draggable(&n))
+                    !available(id)
+                        || !source
+                            .node(id)
+                            .is_some_and(|n| view.can_drag_node(&policy, &n))
                 }) {
                     return false;
                 }
                 if !spatial_changed
                     && drag.moving_nodes.iter().all(|&id| {
                         drag.carried_followers.contains(&id)
-                            || source.node(id).is_some_and(|n| policy.node_draggable(&n))
+                            || source
+                                .node(id)
+                                .is_some_and(|n| view.can_drag_node(&policy, &n))
                     })
                 {
                     return true;
@@ -232,7 +237,10 @@ impl CanvasController {
                 if !available(node) || view.is_container_collapsed(node) {
                     return false;
                 }
-                let Some(facts) = source.node(node).filter(|n| policy.node_resizable(n)) else {
+                let Some(facts) = source
+                    .node(node)
+                    .filter(|n| view.can_resize_node(&policy, n))
+                else {
                     return false;
                 };
                 let (Some(rest), Some(rect)) =
@@ -386,6 +394,7 @@ impl CanvasController {
 }
 
 fn remote_node_locked(policy: &GraphPolicy, facts: &crate::NodeFacts<'_>) -> bool {
+    // Revalidate a connection against the remote document lock, independent of local drop surfaces.
     !policy.node_draggable(facts) && !policy.node_resizable(facts)
 }
 

@@ -539,7 +539,7 @@ fn compact_projected<S: GraphSource + ?Sized>(
         }
         positions
     };
-    if view.focus_root() == view.base.focus_root() {
+    if view.preserves_container_rects() {
         preserve_pinned_collapsed_members(source, view, &geometry, &mut positions);
     }
     Ok(positions)
@@ -629,7 +629,7 @@ fn visible_geometry<S: GraphSource + ?Sized>(
 ) -> LayoutGeometry {
     let mut geometry = LayoutGeometry::default();
     let mut visible = BTreeSet::new();
-    if view.focus_root() == view.base.focus_root() {
+    if view.preserves_container_rects() {
         for (&id, &rect) in view.base.view_container_rect_overrides() {
             if rect.is_positive_finite() && source.node(id).is_some_and(|node| node.is_container) {
                 geometry.view_container_rects.insert(id, rect);

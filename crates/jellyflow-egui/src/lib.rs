@@ -13,17 +13,18 @@ pub use canvas::{ExternalDrop, FlowCanvasResponse, FlowCanvasState, KeyResolver}
 pub use ime::{ImeState, ime_state};
 pub use input::key_sample_from_event;
 pub use jellyflow::{
-    self, AxisInputPolicy, BackgroundPattern, CanvasChromeStyle, CanvasPaintLayer, CanvasPart,
-    CanvasProfile, CanvasWake, ConnectHandleGlyph, ConnectHandleVisualStyle, ConnectTriggerMode,
-    DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, DropCommitOutcome, DropPreviewLabels, DropRequest,
-    EdgeStyleTarget, EdgeVisualRole, EmphasisMode, ExternalDragPayload, FrameBudgetPolicy,
-    GesturePhase, GridStyle, HitDetail, HostPartId, InputPreset, KeyBinding, KeyBindingOverride,
-    KeyChord, KeySample, KeymapMode, KeymapOverrides, LayoutCoordinatePolicy, LogicalKey,
-    MiniMapPlacement, ModifiersState, NodeBodyConnectModifier, NodeConnectAnchorMode,
-    NodeConnectHandleRolePolicy, NodeConnectHandleVisibility, OffscreenIndicatorClickPolicy,
-    OverlayOwner, PopoverPlacement, RasterRequest, RasterSlot, ResizeHandleStyle, RevealOptions,
-    RevealOutcome, RevealPlan, RevealRestore, RevealTarget, RevealZoomPolicy, StrokeCap, SwrLookup,
-    SwrRasterCache, SwrRequest, ToolMode, ViewEdgeId, ViewportSettled, WheelSource,
+    self, AxisInputPolicy, BackgroundPattern, CanvasA11yElement, CanvasA11yFormatter,
+    CanvasChromeStyle, CanvasPaintLayer, CanvasPart, CanvasProfile, CanvasWake, ConnectHandleGlyph,
+    ConnectHandleVisualStyle, ConnectTriggerMode, DEFAULT_VIEWPORT_SETTLE_DELAY_SECS,
+    DropCommitOutcome, DropPreviewLabels, DropRequest, EdgeStyleTarget, EdgeVisualRole,
+    EmphasisMode, ExternalDragPayload, FrameBudgetPolicy, GesturePhase, GridStyle, HitDetail,
+    HostPartId, InputPreset, KeyBinding, KeyBindingOverride, KeyChord, KeySample, KeymapMode,
+    KeymapOverrides, LayoutCoordinatePolicy, LogicalKey, MiniMapPlacement, ModifiersState,
+    NodeBodyConnectModifier, NodeConnectAnchorMode, NodeConnectHandleRolePolicy,
+    NodeConnectHandleVisibility, OffscreenIndicatorClickPolicy, OverlayOwner, PopoverPlacement,
+    RasterRequest, RasterSlot, ResizeHandleStyle, RevealOptions, RevealOutcome, RevealPlan,
+    RevealRestore, RevealTarget, RevealZoomPolicy, StrokeCap, SwrLookup, SwrRasterCache,
+    SwrRequest, ToolMode, ViewEdgeId, ViewportSettled, WheelSource, default_a11y_label,
 };
 pub use node::{
     CanvasCallbacks, CanvasLayerPainter, CanvasPaintContext, DragPreviewHandler, DropHandler,

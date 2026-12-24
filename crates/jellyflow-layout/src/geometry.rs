@@ -15,6 +15,11 @@ use crate::{projection::ContainerVisibility, work::WorkBudget};
 pub struct LayoutGeometry {
     pub default_node_size: CanvasSize,
     pub node_sizes: BTreeMap<NodeId, CanvasSize>,
+    /// Coordinate write policy captured independently of placement or visibility.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub all_coordinates_locked: bool,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub locked_coordinates: BTreeSet<NodeId>,
     /// Resting anchors that differ from the document, excluding drag previews and animation.
     #[serde(skip_serializing_if = "FxHashMap::is_empty")]
     pub view_positions: FxHashMap<NodeId, CanvasPoint>,
@@ -89,6 +94,8 @@ impl Default for LayoutGeometry {
         Self {
             default_node_size: CanvasSize::new(220.0, 120.0),
             node_sizes: BTreeMap::new(),
+            all_coordinates_locked: false,
+            locked_coordinates: BTreeSet::new(),
             view_positions: FxHashMap::default(),
             view_container_rects: FxHashMap::default(),
             edge_label_sizes: HashMap::new(),
@@ -102,6 +109,11 @@ impl Default for LayoutGeometry {
 }
 
 impl LayoutGeometry {
+    #[must_use]
+    pub fn is_coordinate_locked(&self, id: NodeId) -> bool {
+        self.all_coordinates_locked || self.locked_coordinates.contains(&id)
+    }
+
     /// Capture canonical sizes for document edits without importing view-local visibility.
     #[must_use]
     pub fn sizes_from_view(view: &CanvasView) -> Self {
@@ -151,10 +163,15 @@ impl LayoutGeometry {
 
     pub(crate) fn from_view_nodes<S: GraphSource + ?Sized>(source: &S, view: &CanvasView) -> Self {
         let mut geometry = Self::sizes_from_view(view);
+        geometry.all_coordinates_locked =
+            view.layout_coordinate_policy() == jellyflow::LayoutCoordinatePolicy::ProjectedView;
         let overrides = view.view_container_rect_overrides();
         let mut visible = BTreeSet::new();
         source.for_each_node(&mut |node| {
             let id = node.id;
+            if !geometry.all_coordinates_locked && view.locks_node_coordinates(id) {
+                geometry.locked_coordinates.insert(id);
+            }
             if node.is_container
                 && let Some(&rect) = overrides.get(&id)
                 && rect.is_positive_finite()
@@ -209,6 +226,8 @@ impl LayoutGeometry {
         Self {
             default_node_size: self.default_node_size,
             node_sizes: self.node_sizes.clone(),
+            all_coordinates_locked: self.all_coordinates_locked,
+            locked_coordinates: self.locked_coordinates.clone(),
             view_positions: self.view_positions.clone(),
             view_container_rects: self.view_container_rects.clone(),
             visible_nodes: self.visible_nodes.clone(),

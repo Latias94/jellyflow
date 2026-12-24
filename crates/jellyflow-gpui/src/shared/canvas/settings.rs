@@ -9,15 +9,15 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     #[must_use]
     pub fn with_a11y_formatter(
         mut self,
-        formatter: Rc<dyn jellyflow::CanvasA11yFormatter>,
+        formatter: impl jellyflow::CanvasA11yFormatter + 'static,
     ) -> Self {
-        self.a11y_formatter = formatter;
+        self.a11y_formatter = Some(Rc::new(formatter));
         self
     }
 
     pub fn set_a11y_formatter(
         &mut self,
-        formatter: Rc<dyn jellyflow::CanvasA11yFormatter>,
+        formatter: Option<Rc<dyn jellyflow::CanvasA11yFormatter>>,
         cx: &mut Context<Self>,
     ) {
         self.a11y_formatter = formatter;

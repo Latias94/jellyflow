@@ -386,7 +386,7 @@ pub(crate) fn escape_focus_or_selection<S: jellyflow::GraphCommandTarget + 'stat
     canvas.update(cx, |canvas, cx| {
         let focused = canvas.engine().view().focus_root().is_some();
         if focused {
-            canvas.set_focus_root(None, false, window, cx);
+            canvas.set_focus_root(None, window, cx);
             true
         } else {
             canvas.clear_selection(cx)

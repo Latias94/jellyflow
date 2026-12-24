@@ -364,6 +364,11 @@ impl CanvasController {
         }
     }
 
+    pub(crate) fn dragging_locked_nodes(&self, view: &CanvasView) -> bool {
+        matches!(&self.mode, InteractionMode::DraggingNodes(drag)
+            if drag.moving_nodes.iter().any(|&id| view.locks_node_coordinates(id)))
+    }
+
     pub fn has_drop_preview(&self) -> bool {
         matches!(
             self.mode,
@@ -482,7 +487,7 @@ impl CanvasController {
             HitTarget::Node(node) => {
                 let interactive = source
                     .node(node)
-                    .is_some_and(|n| policy.node_draggable(&n) || policy.node_selectable(&n));
+                    .is_some_and(|n| view.can_drag_node(&policy, &n) || policy.node_selectable(&n));
                 let cursor = (!interactive).then_some(CursorHint::Default);
                 (hover_bridge.or(Some(node)), None, None, cursor)
             }

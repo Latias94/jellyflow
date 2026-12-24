@@ -30,7 +30,7 @@ fn hidden_focus_preserves_selection_and_reveal_publishes_one_focus_event() {
                 canvas.selection().nodes.into_iter().collect::<Vec<_>>(),
                 vec![selected]
             );
-            canvas.set_focus_root(Some(selected), false, window, cx);
+            canvas.set_focus_root(Some(selected), window, cx);
         });
     });
     events.borrow_mut().clear();

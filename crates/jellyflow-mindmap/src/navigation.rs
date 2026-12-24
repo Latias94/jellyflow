@@ -2,7 +2,7 @@ use crate::{
     CompactionOptions, MindmapError, MindmapPolicy, RevealReturnStack,
     ordering::{BranchIndex, Measurements},
     projection::{Overrides, SpeculativeView, camera_at, fresh_projection},
-    queries::{commit_layouts, layout_effects, plan_fold_compaction},
+    queries::{RestingLayouts, commit_layouts, layout_effects, plan_fold_compaction},
 };
 use jellyflow::{
     BranchLayoutMode as Mode, BranchSide, CanvasEffects, CanvasEngine, CanvasView, GraphSource,
@@ -93,6 +93,19 @@ enum RevealAction {
     Peek(RevealTarget),
 }
 
+fn preserve_projected_layouts(view: &CanvasView, layouts: &mut RestingLayouts) {
+    if !view.is_projected_view() {
+        return;
+    }
+    layouts.retain(|_, map| {
+        map.retain(|&id, _| !view.is_node_projected(id));
+        !map.is_empty()
+    });
+    for (&root, positions) in view.view_layout_overrides() {
+        layouts.entry(root).or_default().extend(positions);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compact_reveal<S: GraphSource + ?Sized>(
     source: &S,
@@ -126,7 +139,8 @@ fn compact_reveal<S: GraphSource + ?Sized>(
     if changed || matches!(action, RevealAction::Peek(_)) || compaction.preserve_measured_roots {
         let view = SpeculativeView::project(source, current.view(), changes)
             .with_collapsed_container_sizing(current.profile().scene.collapsed_container_sizing);
-        let layouts = plan_fold_compaction(source, &view, policy, scratch, compaction)?;
+        let mut layouts = plan_fold_compaction(source, &view, policy, scratch, compaction)?;
+        preserve_projected_layouts(current.view(), &mut layouts);
         if changed || &layouts != current.view().view_layout_overrides() {
             let Some(rect) = view.resting_target(source, &layouts, target) else {
                 return Ok(None);
@@ -200,10 +214,11 @@ pub fn end_peek_reveal_compacted<S: GraphSource + ?Sized>(
     let changes = Overrides::restore(source, base, restore);
     let view = SpeculativeView::project(source, base, changes)
         .with_collapsed_container_sizing(current.profile().scene.collapsed_container_sizing);
-    let layouts = plan_fold_compaction(source, &view, policy, scratch, compaction)?;
+    let mut layouts = plan_fold_compaction(source, &view, policy, scratch, compaction)?;
     let Some(mut effects) = engine.end_peek_reveal(source, transition) else {
         return Ok(None);
     };
+    preserve_projected_layouts(engine.view(), &mut layouts);
     let changed = commit_layouts(engine, layouts, compaction);
     effects.merge(layout_effects(engine, changed));
     Ok(Some(effects))
@@ -248,7 +263,8 @@ pub fn pop_reveal_return_compacted<S: GraphSource + ?Sized, T>(
         None
     };
     let mut effects = engine.restore_reveal(source, restore, transition);
-    if let Some(layouts) = layouts {
+    if let Some(mut layouts) = layouts {
+        preserve_projected_layouts(engine.view(), &mut layouts);
         let changed = commit_layouts(engine, layouts, compaction);
         effects.merge(layout_effects(engine, changed));
     }

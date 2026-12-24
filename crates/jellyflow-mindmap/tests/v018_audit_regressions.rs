@@ -376,68 +376,69 @@ fn compaction_and_reveal_respect_view_container_rect_overrides() {
 }
 
 #[test]
-fn reveal_exiting_focus_root_uses_unoverridden_collapsed_container_header_size() {
-    let build_scene = |sizing: CollapsedContainerSizing, per_container: Option<CanvasSize>| {
-        let mut rows: Graph = Graph::new();
-        let root = rows.add_node(card(0., 0.));
-        let focus_branch = rows.add_node(
-            card(220., 0.)
-                .with_branch_parent(root, 0)
-                .with_branch_side(BranchSide::Right),
-        );
-        let _focus_leaf = rows.add_node(
-            card(440., 0.)
-                .with_branch_parent(focus_branch, 0)
-                .with_branch_side(BranchSide::Right),
-        );
-        let target_frame = rows.add_node(
-            Node::container_frame(
-                "target",
-                CanvasRect::new(CanvasPoint::new(220., 200.), CanvasSize::new(600., 240.)),
-                (),
-            )
-            .with_branch_parent(root, 1)
-            .with_branch_side(BranchSide::Right)
-            .with_container_collapsed(true),
-        );
-        let trailing_child = rows.add_node(
-            card(920., 200.)
-                .with_branch_parent(target_frame, 0)
-                .with_branch_side(BranchSide::Right),
-        );
-        // Keep a folded sibling branch so fold compaction always runs on focus exit.
-        let folded_branch = rows.add_node(
-            card(220., 500.)
-                .with_branch_parent(root, 2)
+fn reveal_exiting_focus_root_frames_the_effective_collapsed_header_for_each_policy() {
+    let build_scene =
+        |coordinates, sizing: CollapsedContainerSizing, per_container: Option<CanvasSize>| {
+            let mut rows: Graph = Graph::new();
+            let root = rows.add_node(card(0., 0.));
+            let focus_branch = rows.add_node(
+                card(220., 0.)
+                    .with_branch_parent(root, 0)
+                    .with_branch_side(BranchSide::Right),
+            );
+            let _focus_leaf = rows.add_node(
+                card(440., 0.)
+                    .with_branch_parent(focus_branch, 0)
+                    .with_branch_side(BranchSide::Right),
+            );
+            let target_frame = rows.add_node(
+                Node::container_frame(
+                    "target",
+                    CanvasRect::new(CanvasPoint::new(220., 200.), CanvasSize::new(600., 240.)),
+                    (),
+                )
+                .with_branch_parent(root, 1)
                 .with_branch_side(BranchSide::Right)
-                .with_collapsed(true),
-        );
-        let _hidden_leaf = rows.add_node(
-            card(440., 500.)
-                .with_branch_parent(folded_branch, 0)
-                .with_branch_side(BranchSide::Right),
-        );
+                .with_container_collapsed(true),
+            );
+            let trailing_child = rows.add_node(
+                card(920., 200.)
+                    .with_branch_parent(target_frame, 0)
+                    .with_branch_side(BranchSide::Right),
+            );
+            // Keep a folded sibling branch so fold compaction always runs on focus exit.
+            let folded_branch = rows.add_node(
+                card(220., 500.)
+                    .with_branch_parent(root, 2)
+                    .with_branch_side(BranchSide::Right)
+                    .with_collapsed(true),
+            );
+            let _hidden_leaf = rows.add_node(
+                card(440., 500.)
+                    .with_branch_parent(folded_branch, 0)
+                    .with_branch_side(BranchSide::Right),
+            );
 
-        let store = GraphStore::new(rows);
-        let mut profile = CanvasProfile::mindmap();
-        profile.interaction.layout_coordinate_policy = LayoutCoordinatePolicy::ProjectedView;
-        profile.scene.collapsed_container_sizing = sizing;
-        let mut engine = CanvasEngine::new(profile);
-        let viewport = ViewSize::new(360., 240.);
-        let mount = engine.begin_frame(&store, viewport);
-        engine.finish_frame(&store, mount, []);
+            let store = GraphStore::new(rows);
+            let mut profile = CanvasProfile::mindmap();
+            profile.interaction.layout_coordinate_policy = coordinates;
+            profile.scene.collapsed_container_sizing = sizing;
+            let mut engine = CanvasEngine::new(profile);
+            let viewport = ViewSize::new(360., 240.);
+            let mount = engine.begin_frame(&store, viewport);
+            engine.finish_frame(&store, mount, []);
 
-        assert!(engine.set_focus_root(&store, Some(focus_branch)));
-        if let Some(custom) = per_container {
-            assert!(engine.set_collapsed_container_size(&store, target_frame, Some(custom)));
-        }
-        // Apply a narrow 120x80 view container override while hoisted in focus_branch.
-        assert!(engine.set_view_container_rect_overrides([(
-            target_frame,
-            CanvasRect::new(CanvasPoint::new(220., 200.), CanvasSize::new(120., 80.)),
-        )]));
-        (store, engine, viewport, target_frame, trailing_child)
-    };
+            assert!(engine.set_focus_root(&store, Some(focus_branch)));
+            if let Some(custom) = per_container {
+                assert!(engine.set_collapsed_container_size(&store, target_frame, Some(custom)));
+            }
+            // Apply a narrow 120x80 view container override while hoisted in focus_branch.
+            assert!(engine.set_view_container_rect_overrides([(
+                target_frame,
+                CanvasRect::new(CanvasPoint::new(220., 200.), CanvasSize::new(120., 80.)),
+            )]));
+            (store, engine, viewport, target_frame, trailing_child)
+        };
 
     let mut policy = MindmapPolicy::default();
     policy.layout = MindmapLayout::Right;
@@ -472,46 +473,64 @@ fn reveal_exiting_focus_root_uses_unoverridden_collapsed_container_header_size()
             CanvasSize::new(120., 32.),
         ),
     ] {
-        let (store, mut engine, viewport, target_frame, trailing_child) =
-            build_scene(sizing, per_container);
-        let mut scratch = LayoutScratch::default();
-        let (plan, _effects) = reveal_node_compacted(
-            &store,
-            &mut engine,
-            &policy,
-            &mut scratch,
-            target_frame,
-            options,
-            None,
-        )
-        .unwrap()
-        .unwrap();
-
-        assert_eq!(engine.view().focus_root(), None, "{label}");
-        assert!(
-            engine.view().view_container_rect_overrides().is_empty(),
-            "{label}"
-        );
-        let actual = engine.view().node_rect(&store, target_frame).unwrap();
-        assert_eq!(actual.size, expected_size, "{label}");
-
-        // Compaction must have laid out trailing_child clear of the un-overridden header width.
-        let child_rect = engine.view().node_rect(&store, trailing_child).unwrap();
-        assert!(
-            child_rect.left() >= actual.right(),
-            "{label}: trailing child {child_rect:?} overlaps actual header {actual:?}"
-        );
-
-        // The two-phase reveal camera must already frame the actual post-focus-exit header rect.
-        let recheck = engine
-            .plan_reveal(&store, RevealTarget::CanvasRect(actual), viewport, options)
+        for coordinates in [
+            LayoutCoordinatePolicy::PersistentDocument,
+            LayoutCoordinatePolicy::ProjectedView,
+            LayoutCoordinatePolicy::ProjectedNodesOnly,
+        ] {
+            let (store, mut engine, viewport, target_frame, trailing_child) =
+                build_scene(coordinates, sizing, per_container);
+            let expected_size = if coordinates.is_projected()
+                && per_container.is_none()
+                && matches!(sizing, CollapsedContainerSizing::HeaderHeight { .. })
+            {
+                CanvasSize::new(120., expected_size.height)
+            } else {
+                expected_size
+            };
+            let mut scratch = LayoutScratch::default();
+            let (plan, _effects) = reveal_node_compacted(
+                &store,
+                &mut engine,
+                &policy,
+                &mut scratch,
+                target_frame,
+                options,
+                None,
+            )
+            .unwrap()
             .unwrap();
-        assert!(
-            !recheck.moved,
-            "{label}: viewport should already frame actual header {actual:?}; plan={:?}, actual_vp={:?}",
-            plan.target_viewport,
-            engine.viewport()
-        );
+
+            assert_eq!(engine.view().focus_root(), None, "{label}");
+            assert_eq!(
+                engine
+                    .view()
+                    .view_container_rect_overrides()
+                    .contains_key(&target_frame),
+                coordinates.is_projected(),
+                "{label}"
+            );
+            let actual = engine.view().node_rect(&store, target_frame).unwrap();
+            assert_eq!(actual.size, expected_size, "{label}");
+
+            // Compaction must have laid out trailing_child clear of the effective header width.
+            let child_rect = engine.view().node_rect(&store, trailing_child).unwrap();
+            assert!(
+                child_rect.left() >= actual.right(),
+                "{label}: trailing child {child_rect:?} overlaps actual header {actual:?}"
+            );
+
+            // The two-phase reveal camera must already frame the actual post-focus-exit header rect.
+            let recheck = engine
+                .plan_reveal(&store, RevealTarget::CanvasRect(actual), viewport, options)
+                .unwrap();
+            assert!(
+                !recheck.moved,
+                "{label}: viewport should already frame actual header {actual:?}; plan={:?}, actual_vp={:?}",
+                plan.target_viewport,
+                engine.viewport()
+            );
+        }
     }
 }
 
@@ -853,4 +872,493 @@ fn fold_compaction_preserves_members_of_pinned_expanded_inner_container_inside_u
             "unfolded member {id:?} at {pos:?} must remain anchored inside pinned inner {inner_pinned_rect:?}"
         );
     }
+}
+
+#[test]
+fn focus_visibility_round_trips_scope_geometry_hulls_and_routing() {
+    for coordinates in [
+        LayoutCoordinatePolicy::ProjectedView,
+        LayoutCoordinatePolicy::ProjectedNodesOnly,
+    ] {
+        let mut graph: Graph = Graph::new();
+        let focus = graph.add_node(card(20., 40.));
+        let root = graph.add_node(card(180., 260.));
+        let owner = graph.add_node(Node::container_frame(
+            "owner",
+            CanvasRect::new(CanvasPoint::new(0., 500.), CanvasSize::new(240., 180.)),
+            (),
+        ));
+        let member = graph.add_node(card(40., 540.).with_container(owner));
+        let edge = graph.add_edge(Edge::between_nodes(root, member));
+        let mut store = GraphStore::new(graph);
+        let mut engine = CanvasEngine::new(CanvasProfile::projected_mindmap());
+        engine.set_layout_coordinate_policy(coordinates);
+        engine.set_reduce_motion(true);
+        let size = ViewSize::new(800., 600.);
+        let render = |engine: &mut CanvasEngine, store: &GraphStore| {
+            let mount = engine.begin_frame(store, size);
+            engine.finish_frame(store, mount, [])
+        };
+        render(&mut engine, &store);
+        let rect = CanvasRect::new(CanvasPoint::new(440., 200.), CanvasSize::new(240., 180.));
+        let position = CanvasPoint::new(480., 240.);
+        let label = CanvasPoint::new(340., 270.);
+        engine.apply_projected_scope_patch(
+            &store,
+            root,
+            [(member, position)],
+            [(owner, rect)],
+            [DerivedEdgeRoute::new(edge, vec![label]).with_label_center(Some(label))],
+            true,
+            false,
+        );
+        let layouts = engine.view().view_layout_overrides().clone();
+        let hull_bounds = engine.view().container_hull(owner).unwrap().bounds();
+        let padding = CanvasPoint::new(position.x - 12., position.y + 40.);
+        let options = RevealOptions::default().with_allow_exit_focus_root(true);
+        for exit in ["direct", "reveal", "compacted", "delete"] {
+            assert!(engine.set_focus_root(&store, Some(focus)));
+            let hidden = render(&mut engine, &store);
+            assert!(!hidden.foreground_nodes.iter().any(|n| n.id == member));
+            assert!(!engine.has_active_derived_route(edge));
+            assert_eq!(engine.view().view_layout_overrides(), &layouts);
+            assert_eq!(
+                engine.view().view_container_rect_overrides().get(&owner),
+                Some(&rect)
+            );
+            assert!(engine.view().is_node_projected(root));
+            match exit {
+                "direct" => assert!(engine.set_focus_root(&store, None)),
+                "reveal" => {
+                    engine.reveal_node(&store, member, options, None).unwrap();
+                }
+                "compacted" => {
+                    reveal_node_compacted(
+                        &store,
+                        &mut engine,
+                        &MindmapPolicy::default(),
+                        &mut LayoutScratch::default(),
+                        member,
+                        options,
+                        None,
+                    )
+                    .unwrap()
+                    .unwrap();
+                }
+                "delete" => {
+                    engine.select_node(&store, Some(focus));
+                    engine.delete_selection(&mut store);
+                    assert!(store.node(focus).is_none());
+                }
+                _ => unreachable!(),
+            }
+            let visible = render(&mut engine, &store);
+            assert_eq!(engine.view().focus_root(), None);
+            assert_eq!(engine.view().view_layout_overrides(), &layouts);
+            assert_eq!(engine.view().node_rect(&store, owner), Some(rect));
+            let hull = engine.view().container_hull(owner).unwrap();
+            assert_eq!(hull.bounds(), hull_bounds, "{exit}");
+            assert!(hull.contains_point(padding), "{exit}");
+            let point = engine.viewport().screen_point_for_canvas(padding).unwrap();
+            assert_eq!(
+                engine.view().pick_node(&store, point),
+                Some(owner),
+                "{exit}"
+            );
+            assert!(
+                visible
+                    .foreground_nodes
+                    .iter()
+                    .any(|n| n.id == member && n.pos == position)
+            );
+            assert!(engine.has_active_derived_route(edge), "{exit}");
+            assert_eq!(
+                engine.view().edge_route(edge).unwrap().path.label.point,
+                label
+            );
+        }
+        engine.clear_projected_scope(&store, root, false);
+        assert!(!engine.has_active_derived_route(edge));
+        assert!(engine.view().view_container_rect_overrides().is_empty());
+        assert!(!engine.view().is_node_projected(member));
+    }
+}
+
+#[test]
+fn compacted_peeks_and_return_stack_keep_projected_sibling_locked() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(40., 40.));
+    let b = graph.add_node(card(120., 300.));
+    let child = graph.add_node(card(300., 300.).with_branch_parent(b, 0));
+    let mut engine = CanvasEngine::new(CanvasProfile::projected_mindmap());
+    engine.set_layout_coordinate_policy(LayoutCoordinatePolicy::ProjectedNodesOnly);
+    engine.set_viewport_size(ViewSize::new(800., 600.));
+    engine.sync(&graph);
+    let pos = CanvasPoint::new(600., 200.);
+    engine.set_view_layout_overrides(b, [(child, pos)], false);
+    let check = |e: &CanvasEngine| {
+        assert_eq!(e.view().view_resting_pos(child), Some(pos));
+        assert!(e.view().locks_node_coordinates(b) && e.view().locks_node_coordinates(child));
+    };
+    let policy = MindmapPolicy::default();
+    let mut scratch = LayoutScratch::default();
+    let options = RevealOptions::default().with_allow_exit_focus_root(true);
+    let compact = CompactionOptions::new(false);
+    for focus in [None, Some(a)] {
+        engine.set_focus_root(&graph, focus);
+        begin_peek_reveal_compacted(
+            &graph,
+            &mut engine,
+            &policy,
+            &mut scratch,
+            RevealTarget::Node(child),
+            options,
+            compact,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        check(&engine);
+        end_peek_reveal_compacted(&graph, &mut engine, &policy, &mut scratch, compact, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(engine.view().focus_root(), focus);
+        check(&engine);
+    }
+    let (plan, _) = reveal_node_compacted(
+        &graph,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        child,
+        options,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let mut stack = RevealReturnStack::default();
+    stack.push(plan.restore, ());
+    pop_reveal_return_compacted(
+        &mut stack,
+        &graph,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        compact,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(engine.view().focus_root(), Some(a));
+    check(&engine);
+    engine.set_focus_root(&graph, Some(b));
+    engine.set_view_collapsed_with_animation(&graph, b, Some(true), false);
+    let (same_scope, _) = reveal_node_compacted(
+        &graph,
+        &mut engine,
+        &policy,
+        &mut scratch,
+        child,
+        options,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(same_scope.unfolded_ancestors, [b]);
+    assert_eq!(engine.view().focus_root(), Some(b));
+    check(&engine);
+}
+
+#[test]
+fn official_drop_handler_preserves_projected_roots_and_commits_free_or_structural_edits() {
+    for case in ["blank", "contained", "mixed", "attach"] {
+        let mut graph: Graph = Graph::new();
+        let original = CanvasPoint::new(10., 400.);
+        let mut topic = card(original.x, original.y);
+        let mut profile = CanvasProfile::projected_mindmap();
+        if case == "contained" {
+            let bounds = CanvasRect::new(CanvasPoint::new(0., 50.), CanvasSize::new(220., 450.));
+            let owner = graph.add_node(Node::container_frame("frame", bounds, ()));
+            topic = topic
+                .with_container(owner)
+                .with_extent(NodeExtent::Unbounded);
+            profile.drop.enable_container_drop = true;
+        }
+        let locked = graph.add_node(topic);
+        let free = graph.add_node(card(350., 100.));
+        let mut store = GraphStore::new(graph);
+        let original_container = store.node(locked).unwrap().container;
+        let mut engine = CanvasEngine::new(profile);
+        let snap_back = matches!(case, "blank" | "contained");
+        if case == "mixed" {
+            engine.set_layout_coordinate_policy(LayoutCoordinatePolicy::ProjectedNodesOnly);
+        }
+        let size = ViewSize::new(900., 640.);
+        engine.sync(&store);
+        let projected = CanvasPoint::new(100., 100.);
+        engine.set_view_layout_overrides(locked, [(locked, projected)], false);
+        if case == "mixed" {
+            engine.set_selection(
+                &store,
+                Selection {
+                    nodes: [locked, free].into_iter().collect(),
+                    ..Default::default()
+                },
+            );
+        }
+        let mount = engine.begin_frame(&store, size);
+        engine.finish_frame(&store, mount, []);
+        let sample = |x, y| {
+            PointerSample::new(
+                ViewPoint::new(x, y),
+                PointerButton::Left,
+                ModifiersState::default(),
+                size,
+                1.,
+                1,
+            )
+        };
+        let start = sample(150., 140.);
+        let end = if case == "attach" {
+            sample(400., 140.)
+        } else {
+            sample(250., 340.)
+        };
+        let before = DocumentStamp::of(&store);
+        let ctx = InputContext::default();
+        engine.dispatch(&mut store, CanvasInput::PointerDown(start), ctx);
+        engine.dispatch(&mut store, CanvasInput::PointerMove(end), ctx);
+        let mut called = false;
+        let mut committed = None;
+        let effects = engine.dispatch_with_drop_handler(
+            &mut store,
+            CanvasInput::PointerUp(end),
+            ctx,
+            |store, view, request| {
+                called = true;
+                assert_eq!(
+                    matches!(request.preview.intent, DropIntent::Canvas { .. }),
+                    case != "attach"
+                );
+                let (outcome, plan) = handle_mindmap_drop_detailed(
+                    store,
+                    &MindmapPolicy::default(),
+                    view,
+                    &mut LayoutScratch::default(),
+                    request,
+                    |_, _| unreachable!(),
+                    |_| None,
+                );
+                assert_eq!(
+                    matches!(outcome, DropCommitOutcome::Unhandled),
+                    snap_back,
+                    "{case} {outcome:?}"
+                );
+                committed = plan;
+                outcome
+            },
+        );
+        assert!(called, "{case}");
+        assert_eq!(store.node(locked).unwrap().pos, original);
+        let mut expected = projected;
+        if snap_back {
+            assert_eq!(store.node(locked).unwrap().container, original_container);
+            assert!(committed.is_none());
+            assert_eq!(DocumentStamp::of(&store), before);
+        } else {
+            let plan = committed.unwrap();
+            assert!(plan.changes.iter().all(|c| !matches!(c, GraphChange::MoveNodes(moves) if moves.iter().any(|(id,_)| *id==locked))));
+            MindmapCommitReport::after_drop(&mut engine, &store, &plan, effects, None).unwrap();
+            if case == "mixed" {
+                assert_eq!(store.node(free).unwrap().pos, CanvasPoint::new(450., 300.));
+            } else {
+                assert_eq!(store.node(locked).unwrap().branch_parent, Some(free));
+                expected = plan.projected_positions[&locked];
+                assert_ne!(expected, projected);
+            }
+        }
+        engine.settle_animations();
+        assert_eq!(engine.presented_pos(locked), Some(expected), "{case}");
+        assert!(engine.view().locks_node_coordinates(locked));
+    }
+}
+
+#[test]
+fn projected_tidy_reflow_and_insert_preserve_locked_document_positions() {
+    for policy in [
+        LayoutCoordinatePolicy::ProjectedView,
+        LayoutCoordinatePolicy::ProjectedNodesOnly,
+    ] {
+        let mut graph: Graph = Graph::new();
+        let root = graph.add_node(card(10., 10.));
+        let child = graph.add_node(
+            card(30., 400.)
+                .with_branch_parent(root, 0)
+                .with_branch_side(BranchSide::Right),
+        );
+        let new_id = NodeId::from_u64(100);
+        for command in [
+            MindmapCommand::ReflowOnSizeChange {
+                changed_nodes: vec![root],
+                anchor: Some(root),
+            },
+            MindmapCommand::TidySubtree {
+                root,
+                clear_manual_offsets: false,
+                rebalance_wings: false,
+            },
+            MindmapCommand::InsertChild {
+                parent: root,
+                new_node: PendingNodeSpec::new(new_id, CanvasSize::new(100., 80.)),
+                side: Some(BranchSide::Right),
+            },
+        ] {
+            let mut store = GraphStore::new(graph.clone());
+            let mut engine = CanvasEngine::default();
+            engine.set_layout_coordinate_policy(policy);
+            let projected = CanvasPoint::new(200., 150.);
+            let old_child = CanvasPoint::new(260., 380.);
+            engine.apply_projected_scope_patch(
+                &store,
+                root,
+                [(root, projected), (child, old_child)],
+                [],
+                [],
+                true,
+                false,
+            );
+            let plan = plan_mindmap_command(
+                &store,
+                &MindmapPolicy::default(),
+                &LayoutGeometry::from_view(&store, engine.view()),
+                &mut LayoutScratch::default(),
+                &command,
+            )
+            .unwrap();
+            for change in &plan.changes {
+                if let GraphChange::MoveNodes(moves) = change {
+                    assert!(moves.iter().all(|(id, _)| *id != root && *id != child));
+                }
+            }
+            let next = plan.projected_positions[&child];
+            assert_ne!(next, old_child);
+            assert!(next.x > projected.x);
+            let before = DocumentStamp::of(&store);
+            let report = apply_mindmap_plan_to_engine(&mut engine, &mut store, &plan, false);
+            if matches!(command, MindmapCommand::InsertChild { .. }) {
+                assert!(matches!(report.apply_outcome, ApplyOutcome::Applied(_)));
+                assert_eq!(store.node(new_id).unwrap().branch_parent, Some(root));
+            } else {
+                assert!(plan.changes.is_empty());
+                assert!(matches!(report.apply_outcome, ApplyOutcome::Noop));
+                assert_eq!(DocumentStamp::of(&store), before);
+                assert!(report.effects.redraw);
+                assert!(report.effects.committed_receipts().next().is_none());
+            }
+            assert_eq!(store.node(root).unwrap().pos, CanvasPoint::new(10., 10.));
+            assert_eq!(store.node(child).unwrap().pos, CanvasPoint::new(30., 400.));
+            assert_eq!(engine.presented_pos(root), Some(projected));
+            assert_eq!(engine.presented_pos(child), Some(next));
+            if plan.create_nodes.is_empty() {
+                store
+                    .apply_changes(&[GraphChange::MoveNodes(vec![(
+                        root,
+                        CanvasPoint::new(20., 10.),
+                    )])])
+                    .unwrap();
+                engine.sync(&store);
+                engine.clear_projected_scope(&store, root, false);
+                let rejected = apply_mindmap_plan_to_engine(&mut engine, &mut store, &plan, false);
+                assert!(matches!(rejected.apply_outcome, ApplyOutcome::Rejected(_)));
+                assert_eq!(
+                    engine.presented_pos(child),
+                    Some(store.node(child).unwrap().pos)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn semantic_plan_installs_locked_frame_and_positions_only_in_the_originating_view() {
+    let mut graph: Graph = Graph::new();
+    let parent = graph.add_node(card(10., 10.));
+    let child = graph.add_node(card(100., 380.));
+    let bounds = CanvasRect::new(CanvasPoint::new(10., 500.), CanvasSize::new(200., 120.));
+    let frame = graph.add_node(Node::container_frame("frame", bounds, ()));
+    let mut store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::new(CanvasProfile::projected_mindmap());
+    let parent_pos = CanvasPoint::new(250., 100.);
+    let projected_frame = CanvasRect::new(CanvasPoint::new(120., 350.), bounds.size);
+    engine.apply_projected_scope_patch(
+        &store,
+        parent,
+        [(parent, parent_pos), (child, CanvasPoint::new(160., 370.))],
+        [(frame, projected_frame)],
+        [],
+        true,
+        false,
+    );
+    let request = DropRequest::new(
+        DropPreview::new(
+            DropIntent::AsChild {
+                parent,
+                side: BranchSide::Right,
+            },
+            None,
+            None,
+        ),
+        vec![child],
+        vec![child],
+        CanvasPoint::default(),
+        CanvasPoint::default(),
+        None,
+        ChangeBatch::new(vec![
+            GraphChange::ResizeNode {
+                node: frame,
+                sizing: NodeSizing::fixed(300., 160.),
+            },
+            GraphChange::SetContainer {
+                node: child,
+                container: Some(frame),
+            },
+        ])
+        .with_stamp(DocumentStamp::of(&store)),
+    );
+    let plan = plan_external_mindmap_drop(
+        &store,
+        engine.view(),
+        &request,
+        &MindmapPolicy::default(),
+        &mut LayoutScratch::default(),
+        None,
+    )
+    .unwrap();
+    assert!(plan.changes.iter().all(|c| !matches!(
+        c,
+        GraphChange::MoveNodes(_) | GraphChange::ResizeNode { .. }
+    )));
+    let result = apply_mindmap_plan_to_engine(&mut engine, &mut store, &plan, false);
+    assert!(matches!(result.apply_outcome, ApplyOutcome::Applied(_)));
+    assert_eq!(store.node(child).unwrap().branch_parent, Some(parent));
+    assert_eq!(store.node(child).unwrap().container, Some(frame));
+    assert_eq!(store.node(child).unwrap().pos, CanvasPoint::new(100., 380.));
+    assert_eq!(
+        store.node(frame).unwrap().sizing,
+        NodeSizing::fixed_size(bounds.size)
+    );
+    assert_eq!(
+        engine.view().node_rect(&store, frame).unwrap().size,
+        CanvasSize::new(300., 160.)
+    );
+    assert_eq!(engine.view().view_resting_pos(parent), Some(parent_pos));
+    let position = plan.projected_positions[&child];
+    assert!(position.x > parent_pos.x);
+    assert_eq!(engine.view().view_resting_pos(child), Some(position));
+    engine.clear_projected_scope(&store, parent, false);
+    assert_eq!(
+        engine.view().view_resting_pos(child),
+        Some(store.node(child).unwrap().pos)
+    );
+    assert_eq!(engine.view().node_rect(&store, frame), Some(bounds));
 }

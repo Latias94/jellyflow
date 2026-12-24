@@ -275,8 +275,30 @@ fn programmatic_fold_and_focus_emit_single_events_without_duplicates() {
         .detach();
         canvas.update(cx, |canvas, cx| {
             canvas.toggle_view_collapsed(root, window, cx);
-            canvas.set_focus_root(Some(root), false, window, cx);
-            canvas.set_focus_root(None, false, window, cx);
+            canvas.set_layout_coordinate_policy(LayoutCoordinatePolicy::ProjectedView, cx);
+            let projected = CanvasPoint::new(700., 350.);
+            assert!(canvas.set_view_layout_overrides(
+                root,
+                [(root, projected)].into_iter().collect(),
+                false,
+                window,
+                cx
+            ));
+            let camera = canvas.viewport();
+            assert!(canvas.set_focus_root(Some(root), window, cx));
+            assert!(!canvas.set_focus_root(Some(root), window, cx));
+            assert_eq!(canvas.engine().viewport_destination(), camera);
+            assert_eq!(
+                canvas.engine().view().view_resting_pos(root),
+                Some(projected)
+            );
+            assert!(canvas.set_focus_root(None, window, cx));
+            assert_eq!(canvas.engine().viewport_destination(), camera);
+            assert_eq!(canvas.viewport(), camera);
+            assert_eq!(
+                canvas.engine().view().view_resting_pos(root),
+                Some(projected)
+            );
         });
     });
     ui.refresh().unwrap();

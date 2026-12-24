@@ -42,7 +42,7 @@ pub(crate) fn plan_with_factory<S: GraphSource + ?Sized, T>(
     let (mut draft, mut plan) = prepare(source, policy, geometry, scratch, command)?;
     let nodes = plan.create_nodes.iter().map(|p| make(&p.spec)).collect();
     placement::finish(&mut draft, policy, geometry, scratch, command, &mut plan)?;
-    finish_plan(source, command, &mut plan)?;
+    finish_plan(source, command, geometry, &mut plan)?;
     Ok((plan, nodes))
 }
 
@@ -74,30 +74,41 @@ pub(crate) fn plan_pending_drop<S: GraphSource + ?Sized>(
     plan.create_nodes
         .push(crate::PendingNodePlacement::from_facts(spec, &n));
     placement::finish(&mut draft, policy, geometry, scratch, &command, &mut plan)?;
-    finish_plan(source, &command, &mut plan)?;
+    finish_plan(source, &command, geometry, &mut plan)?;
     Ok(plan)
 }
 
 fn finish_plan<S: GraphSource + ?Sized>(
     source: &S,
     command: &Command,
+    geometry: &LayoutGeometry,
     plan: &mut MindmapPlan,
 ) -> Result<()> {
+    if uses_projected_geometry(geometry) {
+        drop::split_projected_changes(source, geometry, command, plan)?;
+    }
     // Compare final placements against the original document, before any draft edits.
     for (&id, &after) in &plan.preview_positions {
-        if let Some(before) = source.node(id)
-            && before.pos != after
-        {
+        let before = if plan.projected_positions.contains_key(&id) {
+            geometry.node_position(source, id)
+        } else {
+            source.node(id).map(|node| node.pos)
+        };
+        if let Some(before) = before.filter(|&pos| pos != after) {
             plan.displaced_nodes += 1;
             if plan.anchor_node == Some(id) {
-                plan.anchor_world_delta = after - before.pos;
+                plan.anchor_world_delta = after - before;
             }
         }
     }
     if let Command::Drop(request) = command {
-        drop::preserve_routes(source, request, plan)?;
+        drop::preserve_routes(source, request, geometry, plan)?;
     }
     Ok(())
+}
+
+fn uses_projected_geometry(geometry: &LayoutGeometry) -> bool {
+    geometry.all_coordinates_locked || !geometry.locked_coordinates.is_empty()
 }
 
 struct Editor<'a, 'b, S: GraphSource + ?Sized> {
@@ -151,6 +162,8 @@ pub(crate) fn prepare<'a, S: GraphSource + ?Sized>(
             changes: vec![],
             affected_roots: vec![],
             preview_positions: Default::default(),
+            projected_positions: Default::default(),
+            projected_container_rects: Default::default(),
             anchor_node: match command {
                 Command::ReflowOnSizeChange {
                     changed_nodes,
@@ -168,6 +181,20 @@ pub(crate) fn prepare<'a, S: GraphSource + ?Sized>(
             edit_target: None,
         },
     };
+    if uses_projected_geometry(geometry) {
+        // Solve in the pane's coordinate system. A merge may already have removed nodes.
+        for (&id, &pos) in &geometry.view_positions {
+            if geometry.is_coordinate_locked(id) && source.node(id).is_some() {
+                e.draft.edit(id)?.pos = finite(pos)?;
+            }
+        }
+        for (&id, &rect) in &geometry.view_container_rects {
+            if geometry.is_coordinate_locked(id) && source.node(id).is_some_and(|n| n.is_container)
+            {
+                e.draft.edit(id)?.sizing = jellyflow::NodeSizing::fixed_size(rect.size);
+            }
+        }
+    }
     match command {
         Command::InsertChild {
             parent,

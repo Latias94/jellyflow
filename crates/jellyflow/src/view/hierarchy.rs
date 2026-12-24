@@ -303,7 +303,9 @@ impl CanvasView {
         if self.focus_root == next {
             return false;
         }
-        self.replace_resting(None, FxHashMap::default());
+        if !self.is_projected_view() {
+            self.replace_resting(None, FxHashMap::default());
+        }
         self.focus_root = next;
         self.recompute_visibility_and_folds(source);
         true

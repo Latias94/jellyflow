@@ -381,10 +381,15 @@ pub struct MindmapPlan {
     pub changes: Vec<GraphChange>,
     pub affected_roots: Vec<NodeId>,
     pub preview_positions: FxHashMap<NodeId, CanvasPoint>,
+    /// Placements to install in the originating pane after a successful commit.
+    #[serde(default, skip_serializing_if = "FxHashMap::is_empty")]
+    pub projected_positions: FxHashMap<NodeId, CanvasPoint>,
+    #[serde(default, skip_serializing_if = "FxHashMap::is_empty")]
+    pub projected_container_rects: FxHashMap<NodeId, jellyflow::CanvasRect>,
     /// Reference card for measuring edit stability, even when the root is pinned.
     #[serde(default)]
     pub anchor_node: Option<NodeId>,
-    /// Final position minus document position, in canvas units.
+    /// Final position minus the starting document or projected position, in canvas units.
     #[serde(default)]
     pub anchor_world_delta: CanvasPoint,
     /// Number of distinct pre-existing nodes that changed position.

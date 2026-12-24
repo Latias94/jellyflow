@@ -9,9 +9,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 pub(super) fn preserve_routes<S: GraphSource + ?Sized>(
     source: &S,
     request: &DropRequest,
+    geometry: &jellyflow_layout::LayoutGeometry,
     plan: &mut MindmapPlan,
 ) -> Result<()> {
     let delta = |id| {
+        if geometry.is_coordinate_locked(id) {
+            return None;
+        }
         let from = source.node(id)?.pos;
         Some((from, *plan.preview_positions.get(&id)? - from))
     };
@@ -80,6 +84,69 @@ pub(super) fn preserve_routes<S: GraphSource + ?Sized>(
         });
     }
     plan.changes.extend(routes);
+    Ok(())
+}
+
+/// Separate solver outputs only after fitting and deduplicating placements. This also
+/// covers frames outside the edited branch and members carried by collapsed headers.
+pub(super) fn split_projected_changes<S: GraphSource + ?Sized>(
+    source: &S,
+    geometry: &jellyflow_layout::LayoutGeometry,
+    command: &super::Command,
+    plan: &mut MindmapPlan,
+) -> Result<()> {
+    let blank = matches!(command, super::Command::Drop(r) if r.external_payload_id.is_none() && matches!(r.preview.intent, DropIntent::Canvas { .. }));
+    let mut sizes = FxHashMap::default();
+    plan.changes.retain_mut(|change| match change {
+        Change::MoveNodes(moves) => {
+            moves.retain(|(id, _)| !geometry.is_coordinate_locked(*id));
+            !moves.is_empty()
+        }
+        Change::ResizeNode { node, sizing } if geometry.is_coordinate_locked(*node) => {
+            sizes.insert(*node, *sizing);
+            false
+        }
+        Change::SetEdgeRoute { edge, .. }
+        | Change::SetEdgeLabelPlacement { edge, .. }
+        | Change::TranslateEdgeExtraLabels { edge, .. } => source.edge(*edge).is_none_or(|e| {
+            !geometry.is_coordinate_locked(e.source) && !geometry.is_coordinate_locked(e.target)
+        }),
+        _ => true,
+    });
+    if blank {
+        plan.preview_positions
+            .retain(|&id, _| !geometry.is_coordinate_locked(id));
+        return Ok(());
+    }
+    for (&id, &pos) in &plan.preview_positions {
+        if geometry.is_coordinate_locked(id) && source.node(id).is_some() {
+            plan.projected_positions.insert(id, pos);
+        }
+    }
+    for &id in sizes.keys().chain(plan.projected_positions.keys()) {
+        let Some(node) = source.node(id).filter(|n| n.is_container) else {
+            continue;
+        };
+        let pos = plan
+            .projected_positions
+            .get(&id)
+            .copied()
+            .or_else(|| geometry.node_position(source, id))
+            .ok_or(StoreError::InvalidGeometry)?;
+        let size = if let Some(sizing) = sizes.get(&id) {
+            sizing.resolve(
+                geometry.node_sizes.get(&id).copied(),
+                geometry.default_node_size,
+            )
+        } else if let Some(rect) = geometry.view_container_rects.get(&id) {
+            rect.size
+        } else {
+            continue;
+        };
+        let rect = jellyflow::node_bounds_checked(pos, size, node.origin)
+            .ok_or(StoreError::InvalidGeometry)?;
+        plan.projected_container_rects.insert(id, rect);
+    }
     Ok(())
 }
 
@@ -152,6 +219,12 @@ impl<S: GraphSource + ?Sized> Editor<'_, '_, S> {
         let mut branch_nodes = None;
         for change in &request.default_batch.changes {
             match change {
+                Change::SetContainer { node, .. }
+                    if matches!(request.preview.intent, DropIntent::Canvas { .. })
+                        && self.geometry.is_coordinate_locked(*node) =>
+                {
+                    continue;
+                }
                 Change::SetContainer { node, container } if !nested.contains(node) => {
                     self.set_container(*node, *container)?
                 }
@@ -195,7 +268,27 @@ impl<S: GraphSource + ?Sized> Editor<'_, '_, S> {
         r: &DropRequest,
         scratch: &mut LayoutScratch,
     ) -> Result<()> {
-        let ids = selected_roots(&self.draft, &r.drag_roots)?;
+        let blank = matches!(r.preview.intent, DropIntent::Canvas { .. })
+            && r.external_payload_id.is_none();
+        let ids = if blank
+            && r.drag_roots
+                .iter()
+                .any(|&id| self.geometry.is_coordinate_locked(id))
+        {
+            let writable: Vec<_> = r
+                .drag_roots
+                .iter()
+                .chain(&r.dragging_nodes)
+                .copied()
+                .filter(|&id| !self.geometry.is_coordinate_locked(id))
+                .collect();
+            if writable.is_empty() {
+                return Ok(());
+            }
+            selected_roots(&self.draft, &writable)?
+        } else {
+            selected_roots(&self.draft, &r.drag_roots)?
+        };
         if ids.is_empty() {
             return Err(Error::Invalid(
                 "drop requires branch roots or an external node",

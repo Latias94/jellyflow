@@ -67,16 +67,14 @@ impl GraphCommandTarget for ControlledHostDoc {
 
 struct Chinese;
 impl CanvasA11yFormatter for Chinese {
-    fn canvas_summary(&self, s: CanvasA11ySummary) -> String {
-        format!("画布，共{}项", s.total_nodes)
-    }
-
-    fn minimap_label(&self, s: MiniMapA11ySummary) -> String {
-        format!("缩略图，共{}项", s.total_nodes)
-    }
-
-    fn node_label(&self, _: NodeA11yContext<'_>) -> String {
-        "主题".into()
+    fn format(&self, element: jellyflow::CanvasA11yElement<'_>) -> String {
+        use jellyflow::CanvasA11yElement::*;
+        match element {
+            Canvas { total_nodes, .. } => format!("画布，共{total_nodes}项"),
+            MiniMap { total_nodes, .. } => format!("缩略图，共{total_nodes}项"),
+            Node { .. } => "主题".into(),
+            _ => jellyflow::default_a11y_label(element),
+        }
     }
 }
 
@@ -106,7 +104,7 @@ fn mount(rows: Graph) -> (AnyWindowHandle, VisualTestContext, Entity<Pane>) {
             cx,
         )
         .with_spatial_preset()
-        .with_a11y_formatter(Rc::new(Chinese))
+        .with_a11y_formatter(Chinese)
         .with_offscreen_indicator_policy(OffscreenIndicatorPolicy::standard())
     });
     let pane = window.root(&mut app).unwrap();

@@ -445,30 +445,53 @@ fn indicators_use_inset_border_cluster_and_prioritize_selected() {
 
 #[test]
 fn accessibility_labels_include_counts_focus_and_fold_state() {
+    use CanvasA11yElement as E;
+    let mut graph: Graph = Graph::new();
+    let id = graph.add_node(card(40., 40.));
+    let mut item = frame(&mut CanvasEngine::default(), &GraphStore::new(graph))
+        .foreground_nodes
+        .remove(0);
     assert_eq!(
-        format_canvas_a11y_label(4, 1, 1, 1.25),
+        default_a11y_label(E::Canvas {
+            total_nodes: 4,
+            selected_nodes: 1,
+            total_edges: 1,
+            zoom: 1.25
+        }),
         "Canvas, 4 nodes, 1 selected, 1 edge, 125% zoom"
     );
     assert_eq!(
-        format_node_a11y_label(" Book ", Some("Topic"), true, true, 2),
+        default_a11y_label(E::Node {
+            item: &item,
+            title: Some(""),
+            kind_label: None
+        }),
+        format!("Node {id}")
+    );
+    item.selected = true;
+    item.collapsed = true;
+    item.collapsed_descendant_count = 2;
+    assert_eq!(
+        default_a11y_label(E::Node {
+            item: &item,
+            title: Some(" Book "),
+            kind_label: Some("Topic")
+        }),
         "Book, Topic, selected, collapsed, 2 nodes hidden"
     );
-    assert_eq!(
-        format_node_a11y_label("", None, false, false, 0),
-        "Untitled node"
-    );
-    assert_eq!(
-        format_selection_announcement(0, 0, None),
-        "Selection cleared"
-    );
-    assert_eq!(
-        format_selection_announcement(1, 0, Some("Book")),
-        "Book selected"
-    );
-    assert_eq!(
-        format_selection_announcement(1, 2, None),
-        "1 node and 2 edges selected"
-    );
+    let mut selection = Selection::default();
+    let announce = |selection: &Selection| {
+        default_a11y_label(E::Selection {
+            selection,
+            focused_title: Some("Book"),
+        })
+    };
+    assert_eq!(announce(&selection), "Selection cleared");
+    selection.nodes.insert(id);
+    assert_eq!(announce(&selection), "Book selected");
+    selection.edges.insert(EdgeId::from_u64(1));
+    selection.structural_branches.insert(id);
+    assert_eq!(announce(&selection), "1 node and 2 edges selected");
 }
 
 #[test]

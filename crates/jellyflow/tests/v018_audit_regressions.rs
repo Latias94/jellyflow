@@ -7,6 +7,9 @@ use jellyflow::paint::{
 };
 use jellyflow::*;
 
+#[path = "v018_audit_regressions/projection.rs"]
+mod projection;
+
 const VIEWPORT: ViewSize = ViewSize::new(900.0, 640.0);
 
 fn card(x: f32, y: f32, w: f32, h: f32) -> Node {

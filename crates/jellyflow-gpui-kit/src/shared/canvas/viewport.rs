@@ -1057,15 +1057,15 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.with_engine_mut(cx, update)
     }
 
+    /// Change visibility scope. Call fit_view separately to reframe the camera.
     pub fn set_focus_root(
         &mut self,
         root: Option<NodeId>,
-        fit_after: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if root.is_some_and(|node| self.source.read(cx).node(node).is_none()) {
-            return;
+            return false;
         }
         let changed = self.with_engine_mut_and_tick(window, cx, |engine, source| {
             engine.set_focus_root(source, root)
@@ -1075,14 +1075,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             self.reset_input_streams();
             cx.notify();
         }
-        if fit_after {
-            self.fit_view(
-                self.profile().camera.fit_view_padding_px,
-                Some(ViewportTransition::FAST),
-                window,
-                cx,
-            );
-        }
+        changed
     }
 
     pub(super) fn sync_reduce_motion(&mut self, cx: &mut Context<Self>) {

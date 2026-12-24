@@ -378,7 +378,8 @@ impl CanvasEngine {
     /// transient hulls, and scope-owned derived edge routes) owned by `scope_root`.
     ///
     /// Greatest `scope_root` wins across overlapping scopes. External derived routes and
-    /// persisted host container hulls are preserved.
+    /// persisted host container hulls are preserved. In persistent document mode, the patch
+    /// stays paused until projection resumes, leaving fold compaction untouched.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_projected_scope_patch<S: GraphSource + ?Sized>(
         &mut self,
@@ -391,9 +392,19 @@ impl CanvasEngine {
         animate: bool,
     ) -> CanvasEffects {
         self.sync(source);
-        let projected = self.profile().interaction.layout_coordinate_policy
-            == crate::LayoutCoordinatePolicy::ProjectedView;
-        let (mut changes, mut extras_changed) = self.view.set_projected_view_active(projected);
+        if !self.view.is_projected_view() {
+            // The active layouts and animations belong to document fold compaction.
+            self.view
+                .patch_inactive_layout(scope_root, positions, replace_scope);
+            self.view.apply_projected_scope_extras(
+                source,
+                scope_root,
+                container_rects,
+                derived_routes,
+                replace_scope,
+            );
+            return self.finish_effects(CanvasEffects::default());
+        }
         let mut pos_map = if replace_scope {
             FxHashMap::default()
         } else {
@@ -429,11 +440,9 @@ impl CanvasEngine {
                 }
             }
         }
-        let (pos_changes, pos_extra) = self
+        let (mut changes, mut extras_changed) = self
             .view
             .replace_resting_with_flag(Some(scope_root), pos_map);
-        merge_resting_changes(&mut changes, pos_changes);
-        extras_changed |= pos_extra;
         let (extra_changes, extras) = self.view.apply_projected_scope_extras(
             source,
             scope_root,
@@ -490,12 +499,16 @@ impl CanvasEngine {
             .is_some_and(|id| source.node(id).is_none())
         {
             self.cancel_gesture();
-            self.clear_view_layout_overrides(None, false);
-            if self.layout_animator.is_active() {
-                self.layout_animator.clear();
-                self.layout_generation = self.layout_generation.wrapping_add(1);
+            if !self.view.is_projected_view() {
+                self.clear_view_layout_overrides(None, false);
+                if self.layout_animator.is_active() {
+                    self.layout_animator.clear();
+                    self.layout_generation = self.layout_generation.wrapping_add(1);
+                }
+                return;
             }
-        } else if self.layout_animator.is_active() {
+        }
+        if self.layout_animator.is_active() {
             let missing: Vec<_> = self
                 .view
                 .view_layout_overrides()
@@ -589,9 +602,10 @@ impl CanvasEngine {
                 }
             }
         }
+        let rev = self.view.scene_rev();
         let changes = self.view.replace_all_resting(layouts);
         let applied = self.apply_resting_changes(changes, animate);
-        if !applied && cancelled {
+        if !applied && (cancelled || rev != self.view.scene_rev()) {
             self.layout_generation = self.layout_generation.wrapping_add(1);
             self.drop_probe_dirty = true;
             self.invalidate_frame();

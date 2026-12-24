@@ -266,16 +266,14 @@ fn ending_an_edit_in_the_first_pane_preserves_sibling_composition() {
 
 struct Chinese;
 impl CanvasA11yFormatter for Chinese {
-    fn canvas_summary(&self, s: CanvasA11ySummary) -> String {
-        format!("画布，共{}项", s.total_nodes)
-    }
-
-    fn node_label(&self, c: NodeA11yContext<'_>) -> String {
-        format!("节点{}", c.title.unwrap_or_default())
-    }
-
-    fn minimap_label(&self, s: MiniMapA11ySummary) -> String {
-        format!("缩略图，共{}项", s.total_nodes)
+    fn format(&self, element: jellyflow::CanvasA11yElement<'_>) -> String {
+        use jellyflow::CanvasA11yElement::*;
+        match element {
+            Canvas { total_nodes, .. } => format!("画布，共{total_nodes}项"),
+            MiniMap { total_nodes, .. } => format!("缩略图，共{total_nodes}项"),
+            Node { title, .. } => format!("节点{}", title.unwrap_or_default()),
+            _ => jellyflow::default_a11y_label(element),
+        }
     }
 }
 
@@ -293,7 +291,7 @@ fn localized_landmark_and_child_preview_reach_the_native_output() {
         gap_px: 10.,
     };
     let mut canvas = FlowCanvasState::new(profile)
-        .with_a11y_formatter(std::rc::Rc::new(Chinese))
+        .with_a11y_formatter(Chinese)
         .with_host_reduce_motion(true);
     canvas.appearance.minimap = MiniMapPlacement::TopRight;
     canvas.appearance = canvas

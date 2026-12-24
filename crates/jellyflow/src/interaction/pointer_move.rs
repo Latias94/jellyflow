@@ -17,7 +17,7 @@ use super::resize_bend::compute_resized_sizing;
 use super::selection::{apply_lasso_selection, apply_marquee_selection};
 use super::snap::{
     AlignmentSnapLocks, clamp_drag_delta_to_extents, snap_drag_delta_with_config,
-    snap_resize_rect_with_config,
+    snap_resize_bounds,
 };
 use super::{
     AlignmentAxis, AlignmentGuide, CanvasController, CanvasEvent, ChangeOrigin, ChildDropZoneMode,
@@ -218,7 +218,7 @@ impl CanvasController {
         if let InteractionMode::DraggingNodes(state) = &self.mode
             && state.moving_nodes.iter().any(|&id| {
                 !source.node(id).is_some_and(|node| {
-                    state.carried_followers.contains(&id) || policy.node_draggable(&node)
+                    state.carried_followers.contains(&id) || view.can_drag_node(policy, &node)
                 })
             })
         {
@@ -459,7 +459,11 @@ impl CanvasController {
                 mut display_offsets,
                 ..
             } => {
-                if !draggable || !source.node(node).is_some_and(|n| policy.node_draggable(&n)) {
+                if !draggable
+                    || !source
+                        .node(node)
+                        .is_some_and(|n| view.can_drag_node(policy, &n))
+                {
                     InteractionMode::SuppressedClick
                 } else {
                     NodeDrag::new(
@@ -564,7 +568,10 @@ impl NodeDrag {
             if !view.is_node_effectively_visible(id) {
                 continue;
             }
-            if source.node(id).is_some_and(|n| policy.node_draggable(&n)) {
+            if source
+                .node(id)
+                .is_some_and(|n| view.can_drag_node(policy, &n))
+            {
                 primary_nodes.push(id);
                 moving.push(id);
             } else {
@@ -828,7 +835,6 @@ impl NodeDrag {
         }
         self.drop_preview = Some(preview);
         if host_only
-            || view.is_projected_view()
             || !self.origins.iter().any(|(id, _)| {
                 source.node(*id).is_some_and(|n| {
                     n.expand_container
@@ -837,26 +843,20 @@ impl NodeDrag {
                             .get(id)
                             .copied()
                             .unwrap_or(n.container)
-                            .is_some()
+                            .is_some_and(|owner| !view.locks_node_coordinates(owner))
                 })
             })
         {
             self.fitted_containers.clear();
             return;
         }
-        let mut proposed = BTreeMap::new();
-        {
-            if delta != CanvasPoint::default() {
-                proposed = translated_rects(source, view, &self.origins, delta);
-            } else {
-                proposed.extend(
-                    self.container_overrides
-                        .iter()
-                        .filter_map(|(&node, target)| {
-                            target.as_ref()?;
-                            Some((node, view.node_rect(source, node)?))
-                        }),
-                );
+        let mut proposed = translated_rects(source, view, &self.origins, delta);
+        // Arrivals also affect fitting when their coordinates stay at rest.
+        for (&node, target) in &self.container_overrides {
+            if target.is_some()
+                && let Some(rect) = view.node_rect(source, node)
+            {
+                proposed.entry(node).or_insert(rect);
             }
         }
         self.fitted_containers = expanded_containers(
@@ -893,41 +893,63 @@ impl ResizeState {
             settings.alignment_snap_px = None;
             settings.grid_snap = None;
         }
-        let (rect, pos, guides) = if sample.modifiers.shift {
-            let mut resize = super::snap::UniformResize::new(
-                self.initial_rect,
-                self.handle,
-                CanvasPoint::new(x, y),
-                settings,
-                sample.modifiers.alt,
-            );
-            let extent = source
-                .node(self.node)
-                .and_then(|node| super::snap::resize_extent(source, view, &node, None));
-            resize.constrain(self.initial_rect, self.initial_sizing, extent);
+        let delta = CanvasPoint::new(x, y);
+        let mut resize = super::snap::UniformResize::new(
+            self.initial_rect,
+            self.handle,
+            delta,
+            settings,
+            sample.modifiers.alt,
+        );
+        // A locked card can change size but cannot persist a handle-induced translation.
+        // Constrain both independent and proportional resizing about its actual anchor.
+        let locked = view.locks_node_coordinates(self.node);
+        if locked {
+            resize.anchor = self.initial_view_anchor;
+        }
+        let extent = source
+            .node(self.node)
+            .and_then(|node| super::snap::resize_extent(source, view, &node, None));
+        resize.constrain(self.initial_rect, self.initial_sizing, extent);
+        let (mut rect, mut guides) = if sample.modifiers.shift {
             let (anchor, scale) = resize.scale();
-            let rect = super::snap::scaled_rect(self.initial_rect, anchor, scale);
             (
-                rect,
-                super::container_fit::position_in_rect(rect, self.initial_origin),
+                super::snap::scaled_rect(self.initial_rect, anchor, scale),
                 [None, None],
             )
         } else {
-            snap_resize_rect_with_config(
+            snap_resize_bounds(
                 settings,
                 source,
                 view,
                 sample.viewport_size,
-                self.node,
+                |id| id == self.node,
                 self.initial_rect,
-                self.initial_origin,
                 self.handle,
-                x,
-                y,
-                sample.modifiers.alt,
+                delta,
+                resize,
                 &self.guides,
                 &mut self.snap_candidates,
             )
+        };
+        let pos = if locked {
+            let Some(anchored) = crate::node_bounds_checked(
+                self.initial_view_anchor,
+                rect.size,
+                self.initial_origin,
+            ) else {
+                return;
+            };
+            if anchored.origin.x != rect.origin.x {
+                guides[0] = None;
+            }
+            if anchored.origin.y != rect.origin.y {
+                guides[1] = None;
+            }
+            rect = anchored;
+            self.initial_view_anchor
+        } else {
+            super::container_fit::position_in_rect(rect, self.initial_origin)
         };
         if !rect.is_positive_finite() || !pos.is_finite() {
             return;
@@ -942,10 +964,11 @@ impl ResizeState {
         self.guides.clear();
         self.guides.extend(guides.into_iter().flatten());
         if rect == self.initial_rect
-            || view.is_projected_view()
-            || !source
-                .node(self.node)
-                .is_some_and(|n| n.expand_container && n.container.is_some())
+            || !source.node(self.node).is_some_and(|n| {
+                n.expand_container
+                    && n.container
+                        .is_some_and(|owner| !view.locks_node_coordinates(owner))
+            })
         {
             self.fitted_containers.clear();
         } else {

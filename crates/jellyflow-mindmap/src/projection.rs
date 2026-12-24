@@ -218,9 +218,7 @@ impl<'a> SpeculativeView<'a> {
             },
         );
         view.visibility = visibility;
-        if view.focus_root() != base.focus_root()
-            && !base.view_container_rect_overrides().is_empty()
-        {
+        if !view.preserves_container_rects() && !base.view_container_rect_overrides().is_empty() {
             view.collapsed_container_sizes = base.save_state().collapsed_container_sizes;
         }
         view
@@ -277,8 +275,12 @@ impl<'a> SpeculativeView<'a> {
         None
     }
 
+    pub(crate) fn preserves_container_rects(&self) -> bool {
+        self.base.is_projected_view() || self.focus_root() == self.base.focus_root()
+    }
+
     fn clears_container_rect_override(&self, id: NodeId) -> bool {
-        self.focus_root() != self.base.focus_root()
+        !self.preserves_container_rects()
             && self.base.view_container_rect_overrides().contains_key(&id)
     }
 
@@ -351,7 +353,7 @@ impl<'a> SpeculativeView<'a> {
         }
         let node = source.node(id)?;
         let expanded = if node.is_container
-            && self.focus_root() == self.base.focus_root()
+            && self.preserves_container_rects()
             && let Some(&rect) = self.base.view_container_rect_overrides().get(&id)
             && rect.is_positive_finite()
         {

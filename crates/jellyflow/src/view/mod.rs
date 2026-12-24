@@ -28,7 +28,7 @@ use crate::routing::{
 use crate::spatial::HierarchicalSpatialIndex;
 use crate::store::GraphSource;
 use crate::viewport::{ViewportBookmark, ViewportTransform};
-use crate::{CollapsedContainerSizing, NodeLod};
+use crate::{CollapsedContainerSizing, GraphPolicy, LayoutCoordinatePolicy, NodeFacts, NodeLod};
 
 pub(crate) use self::geometry::{has_visual_override, visual_node_ids, visual_position_size};
 pub(crate) use self::queries::flattened_touches_rect as branch_touches_rect;
@@ -435,11 +435,15 @@ pub struct CanvasView {
     lineage: Option<selection::LineageCursor>,
     nodes: FxHashMap<NodeId, InternalNode>,
     resting_roots: FxHashMap<NodeId, BTreeMap<NodeId, CanvasPoint>>,
+    pub(crate) has_valid_custom_drop_regions: bool,
     pub(crate) custom_drop_regions: Vec<crate::CustomDropRegion>,
-    projected_view_active: bool,
+    layout_coordinate_policy: LayoutCoordinatePolicy,
+    internal_drop_enabled: bool,
     manual_container_rect_overrides: FxHashMap<NodeId, CanvasRect>,
     container_rect_overrides: FxHashMap<NodeId, CanvasRect>,
     projected_scopes: BTreeMap<NodeId, overrides::ProjectedScope>,
+    // Only the active policy participates in the reverse resting index.
+    inactive_layouts: BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
     view_layout_overrides: BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
     pub(crate) drag_preview_overrides: FxHashMap<NodeId, CanvasPoint>,
     pub(crate) detach_structural_edges: bool,
@@ -527,11 +531,14 @@ impl CanvasView {
             lineage: None,
             nodes: FxHashMap::default(),
             resting_roots: FxHashMap::default(),
+            has_valid_custom_drop_regions: false,
             custom_drop_regions: Vec::new(),
-            projected_view_active: false,
+            layout_coordinate_policy: LayoutCoordinatePolicy::default(),
+            internal_drop_enabled: crate::DropPolicy::default().allows_internal_drop(),
             manual_container_rect_overrides: Default::default(),
             container_rect_overrides: Default::default(),
             projected_scopes: BTreeMap::new(),
+            inactive_layouts: BTreeMap::new(),
             view_layout_overrides: BTreeMap::new(),
             drag_preview_overrides: FxHashMap::default(),
             detach_structural_edges: false,
@@ -728,9 +735,12 @@ impl CanvasView {
         self.focus_root = previous.focus_root;
         self.bookmarks = std::mem::take(&mut previous.bookmarks);
         self.emphasis_mode = std::mem::take(&mut previous.emphasis_mode);
+        self.inactive_layouts = std::mem::take(&mut previous.inactive_layouts);
         self.view_layout_overrides = std::mem::take(&mut previous.view_layout_overrides);
+        self.has_valid_custom_drop_regions = previous.has_valid_custom_drop_regions;
         self.custom_drop_regions = std::mem::take(&mut previous.custom_drop_regions);
-        self.projected_view_active = previous.projected_view_active;
+        self.layout_coordinate_policy = previous.layout_coordinate_policy;
+        self.internal_drop_enabled = previous.internal_drop_enabled;
         self.manual_container_rect_overrides =
             std::mem::take(&mut previous.manual_container_rect_overrides);
         self.container_rect_overrides = std::mem::take(&mut previous.container_rect_overrides);
@@ -740,8 +750,57 @@ impl CanvasView {
         self.node_lod_overrides = std::mem::take(&mut previous.node_lod_overrides);
     }
 
-    pub(crate) const fn is_projected_view(&self) -> bool {
-        self.projected_view_active
+    #[must_use]
+    pub const fn layout_coordinate_policy(&self) -> LayoutCoordinatePolicy {
+        self.layout_coordinate_policy
+    }
+
+    #[must_use]
+    pub const fn is_projected_view(&self) -> bool {
+        self.layout_coordinate_policy.is_projected()
+    }
+
+    /// Includes scope roots even when only their descendants have positions.
+    #[must_use]
+    pub fn is_node_projected(&self, id: NodeId) -> bool {
+        self.is_projected_view()
+            && (self.resting_roots.contains_key(&id)
+                || self.view_layout_overrides.contains_key(&id)
+                || self.projected_scopes.contains_key(&id)
+                || self.container_rect_overrides.contains_key(&id))
+    }
+
+    #[must_use]
+    pub fn locks_node_coordinates(&self, id: NodeId) -> bool {
+        match self.layout_coordinate_policy {
+            LayoutCoordinatePolicy::PersistentDocument => false,
+            LayoutCoordinatePolicy::ProjectedView => true,
+            LayoutCoordinatePolicy::ProjectedNodesOnly => self.is_node_projected(id),
+        }
+    }
+
+    pub(crate) fn selection_has_locked_coordinates(&self) -> bool {
+        self.is_projected_view()
+            && self
+                .selection
+                .nodes
+                .iter()
+                .any(|&id| self.locks_node_coordinates(id))
+    }
+
+    pub(crate) fn allows_internal_drop(&self) -> bool {
+        self.internal_drop_enabled || self.has_valid_custom_drop_regions
+    }
+
+    #[must_use]
+    pub fn can_drag_node(&self, policy: &GraphPolicy, node: &NodeFacts<'_>) -> bool {
+        policy.node_draggable(node)
+            && (!self.locks_node_coordinates(node.id) || self.allows_internal_drop())
+    }
+
+    #[must_use]
+    pub fn can_resize_node(&self, policy: &GraphPolicy, node: &NodeFacts<'_>) -> bool {
+        policy.node_resizable(node) && !(node.is_container && self.locks_node_coordinates(node.id))
     }
 
     /// Exports sanitized persistent view state.
@@ -813,7 +872,7 @@ impl CanvasView {
             .filter(|id| self.nodes.contains_key(id))
             .collect();
         let focus = state.focus_root.filter(|id| self.nodes.contains_key(id));
-        if self.focus_root != focus
+        if (self.focus_root != focus && !self.is_projected_view())
             || self.fold_overrides != folds
             || self.container_fold_overrides != containers
         {

@@ -14,6 +14,14 @@ Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial graph ca
 
 ![Jellyflow Multi-Paradigm Spatial Canvas Engine — Extraction Tree, Bidirectional Knowledge Graph, Academic Genealogy Timeline, and PBR Shader Graph](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/jellyflow-hero.png)
 
+## What's new in v0.19.0
+
+- **Focus hoist & projected-view orthogonality**: Entering, switching, or exiting `set_focus_root`, Undo/Redo, and compacted mindmap reveals now preserve projected positions, container rects, hulls, and derived routes; `FlowCanvas::set_focus_root(root, window, cx) -> bool` drops the bare `fit_after: bool` trap to match `CanvasEngine` and `EguiCanvas`.
+- **Hybrid `ProjectedNodesOnly` & unified coordinate-lock closure**: `LayoutCoordinatePolicy::ProjectedNodesOnly` protects projected trees and frames while letting unprojected freeform cards drag, nudge, resize, and auto-expand containers; `CanvasView::{can_drag_node, can_resize_node, locks_node_coordinates}` enforce zero-false-affordance dragging across core, `arrange`, and `jellyflow-mindmap`.
+- **Slim 3-export accessibility localization**: Collapsed 14 root a11y exports into `CanvasA11yElement<'a>`, single-method `CanvasA11yFormatter` (with closure partial-override fallback, `Rc`/`Arc` impls, and zero default allocation), and `default_a11y_label`, eliminating English placeholder leaks in `jellyflow-egui`.
+
+[Migration notes](docs/best-practices.md#migrating-from-v018-to-v019) · [Full changelog](CHANGELOG.md#0190---2026-12-24)
+
 ## What's new in v0.18.0
 
 - **Zero-allocation frame loop & orthogonal wake demand**: Reuse caller-owned `MountPlan`, `FramePlan`, and `StrokeWalkScratch` buffers via `begin_frame_into` / `finish_frame_measurements_into` / `finish_frame_into` (gated at 0 steady-state allocations across 27 workloads), drive repaints and settle timers from orthogonal `engine.wake_demand() -> CanvasWake`, advance animations read-only via `engine.tick(&source, dt)`, and fold turns with `CanvasEffects::merge` / `take_pending_effects()`.

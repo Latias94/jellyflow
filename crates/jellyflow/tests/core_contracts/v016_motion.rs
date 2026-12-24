@@ -596,6 +596,8 @@ fn branch_ghosts_never_hit_and_reverse_without_a_spawn_jump() {
     e.set_focus_root(&s, Some(b));
     let f = frame(&mut e, &s);
     assert_eq!(f.exiting_nodes[0].reason, ExitGhostReason::FocusHoist);
+    assert!(!e.is_viewport_moving());
+    e.fit_view(&s, e.viewport_size(), 20., Some(ViewportTransition::FAST));
     assert!(e.is_viewport_moving());
 }
 

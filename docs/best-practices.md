@@ -330,6 +330,8 @@ fn request_card_raster<'a>(
 
 ### Read-Only Projected Views (`ProjectedView`) & Stamped Layout Application
 
+Choose a coordinate policy per pane. `PersistentDocument` stores gesture coordinates in the document. `ProjectedNodesOnly` protects projected positions, scope roots and container frames while freeform siblings remain movable, nudgeable and resizable. A mixed drag persists only free nodes. Group resize requires every selected node to have editable coordinates. Use `CanvasView::locks_node_coordinates` for coordinate writes and `can_drag_node` / `can_resize_node` for affordances. A protected card can still participate in a semantic drag when `DropPolicy::allows_internal_drop()` is true or a custom region exists. A blank release returns it to its resting position.
+
 When a pane renders a read-only projected tree or outline over shared freeform cards, set `LayoutCoordinatePolicy::ProjectedView` (or start from `CanvasProfile::projected_mindmap()` / `CanvasProfile::projected_outline()`). Node drags emit semantic reparent/reorder intents without persisting `GraphChange::MoveNodes`, while scope-layered positions, pane-local `view_container_rect_overrides`, derived routes, and transient projected hulls live directly inside `CanvasView` (resetting on document switch, cloning with the pane, and dropping automatically with `CanvasEngine`).
 
 ```rust
@@ -439,19 +441,13 @@ fn configure_ergonomics() -> (CanvasEngine, CanvasChromeStyle) {
 
 ### Localize AccessKit, CJK Cards & SVG
 
-Both adapters accept `Rc<dyn CanvasA11yFormatter>` via `with_a11y_formatter` and expose WCAG AAA `CanvasTheme::high_contrast_light()` / `high_contrast_dark()`. Note that `DropPreviewLabels` holds static `&'static str` labels (`child`, `detach`) so `CanvasAppearance` stays `Copy`—select the active locale table before building `CanvasAppearance`.
+Both adapters accept a closure, a formatter struct or a shared `Rc<dyn CanvasA11yFormatter>` through `with_a11y_formatter`. A closure can return `None` for any element to use `default_a11y_label`. For full localization, implement `CanvasA11yFormatter::format(&self, element: CanvasA11yElement<'_>) -> String` and handle future variants with a wildcard. Unnamed cards and connection endpoints pass `None`. The egui port formatter receives the original optional label and the handle side separately. The default formatter supplies English side names. Use `Connection { structural, .. }` to distinguish branches from authored edges. Clear a custom formatter with `set_a11y_formatter(None)` in egui or `set_a11y_formatter(None, cx)` in GPUI.
+
+Both adapters expose WCAG AAA `CanvasTheme::high_contrast_light()` / `high_contrast_dark()`. Note that `DropPreviewLabels` holds static `&'static str` labels (`child`, `detach`) so `CanvasAppearance` stays `Copy`—select the active locale table before building `CanvasAppearance`.
 
 ```rust
-use jellyflow::{AxisSize, CanvasA11yFormatter, MiniMapA11ySummary, NodeSizing};
+use jellyflow::{AxisSize, CanvasA11yElement, NodeSizing};
 use jellyflow_egui::{CanvasAppearance, DropPreviewLabels, FlowCanvasState};
-use std::rc::Rc;
-
-struct Labels;
-impl CanvasA11yFormatter for Labels {
-    fn minimap_label(&self, s: MiniMapA11ySummary) -> String {
-        format!("Overview, {} nodes, {:.0}% zoom", s.total_nodes, s.zoom * 100.0)
-    }
-}
 
 fn reading_pane() -> (FlowCanvasState, NodeSizing) {
     let appearance = CanvasAppearance::default()
@@ -460,7 +456,11 @@ fn reading_pane() -> (FlowCanvasState, NodeSizing) {
         .with_drop_preview_labels(DropPreviewLabels { child: "Add child", detach: "Detach" });
     let state = FlowCanvasState::default()
         .with_appearance(appearance)
-        .with_a11y_formatter(Rc::new(Labels));
+        .with_a11y_formatter(|element: CanvasA11yElement<'_>| match element {
+            CanvasA11yElement::MiniMap { total_nodes, zoom, .. } =>
+                Some(format!("Overview, {total_nodes} nodes, {:.0}% zoom", zoom * 100.0)),
+            _ => None,
+        });
     let mut sizing = NodeSizing::auto();
     sizing.width = AxisSize::range(Some(180.0), Some(320.0));
     (state, sizing)
@@ -588,7 +588,8 @@ let canvas = FlowCanvas::new("my-canvas", store, renderer, cx)
 - **Avoid GPUI rounded-corner bleed**: Use inset pills for thin top stripes (`height < radius`) and `rounded_t(px((radius - 1.0).max(0.0)))` for header bands.
 - **Wrap card controls in `ctx.nodrag(...)` and scrollable card bodies in `ctx.nowheel(...)`**, use `ctx.is_port_hovered(pid)` for idle port hover rings, and pair `CachedRasterSlot::for_canvas(...)` (which checks `canvas.is_raster_frozen()`) for rich-media card bitmaps.
 - **Split-pane external drags**: Forward the parent container's `.on_modifiers_changed` into `canvas.sync_modifiers(...)` so stationary `Alt` toggles merge/detach previews while a sibling pane holds focus.
-- **Focus hoist with fold compaction**: Pass `fit_after = false` to `canvas.set_focus_root(...)`, run fold compaction first, then call `canvas.fit_content_avoiding_minimap(padding, transition, window, cx)`.
+- **Focus hoist** changes visibility and returns whether the scope changed. Call `canvas.set_focus_root(root, window, cx)` in GPUI or `set_focus_root(source, root)` in core and egui. Both projected policies preserve pane layouts, container frames, hulls and routes across focus changes. Freeform focus changes clear local compaction offsets. To reframe, run any fold compaction first, then call `canvas.fit_view(padding, transition, window, cx)` or `canvas.fit_content_avoiding_minimap(padding, transition, window, cx)` explicitly.
+- **Drop previews** can keep the built-in vector highlight under a host element with `DropPreviewOverlay::augment(element)`. Use `DropPreviewOverlay::replace(element)` when the host draws the entire preview. Both work for internal and external drags.
 - **Window-aware helpers**: Use `canvas.set_branch_layout_mode`, `canvas.animate_layout_from_rect_snapshot`, `canvas.spawn_layout_from`, `canvas.set_view_collapsed_with_animation`, `CanvasPaintContext::paint_path_commands`, `key_sample_from_keystroke`, `canvas.with_engine_mut(cx, ...)` (keeps OS `reduce_motion` synced), and `canvas.with_engine_and_source_mut(window, cx, ...)` (publishes receipts, events, and ticks for combined engine + store commits).
 
 ---
@@ -787,6 +788,15 @@ Use `GraphStore::ungroup_container` (or stamped `plan_ungroup_container` for con
 | Paint hover tooltips inside `ScreenOverlay` below `ctx.rect.bottom()` (`egui`) | Render tooltips with `egui::Tooltip::always_open(...)` |
 | Render floating GPUI popups without `.occlude()` or `.on_mouse_down_out(...)` | Always attach both `.occlude()` and `.on_mouse_down_out(...)` on canvas overlays |
 | Return opaque solid fills for container frames in `minimap_style` | Check `target.is_container` and return translucent tints so interior cards stay visible |
+
+### Migrating from `v0.18` to `v0.19`
+
+| Changed in `v0.19` | Replacement in `v0.19` |
+| --- | --- |
+| `FlowCanvas::set_focus_root(root, fit_after, window, cx)` (GPUI / GPUI Kit) | Call `canvas.set_focus_root(root, window, cx) -> bool` and invoke `fit_view` / `fit_content_avoiding_minimap` explicitly when framing is needed |
+| `LayoutCoordinatePolicy` exhaustive `match` | Enum is now `#[non_exhaustive]` with `ProjectedNodesOnly` for mixed projected + freeform panes; add a wildcard arm or handle `ProjectedNodesOnly` |
+| Legacy `format_*_a11y*` helpers, 6 `*A11yContext`/`*A11ySummary` structs, `DefaultCanvasA11yFormatter`, and 9-method `CanvasA11yFormatter` | Implement `CanvasA11yFormatter::format(&self, element: CanvasA11yElement<'_>) -> String` or pass a partial-override closure returning `Option<String>` to `with_a11y_formatter` (`default_a11y_label` provides the English fallback; `set_a11y_formatter(None, ...)` resets to default) |
+| Customizing drop preview badges via `DropPreviewOverlay::replace(...)` | Prefer `DropPreviewOverlay::augment(element)` to keep Jellyflow's orientation-aware vector sibling/child guides underneath your custom semantic badge |
 
 ### Migrating from `v0.17` to `v0.18`
 

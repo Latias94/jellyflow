@@ -8,6 +8,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.19.0] - 2026-12-24
+
+Focus hoisting now stays orthogonal to read-only projected views, mixed canvases gain per-node coordinate protection (`ProjectedNodesOnly`) backed by unified drag/resize/planner guards, and accessibility localization shrinks from 14 root exports to a single `CanvasA11yElement` enum with closure-friendly fallback and zero English leaks. See the [migration guide](docs/best-practices.md#migrating-from-v018-to-v019).
+
+### Added
+
+- `LayoutCoordinatePolicy::ProjectedNodesOnly` (`#[non_exhaustive]`) lets hybrid panes protect projected nodes and scopes from coordinate writes while keeping unprojected freeform cards and containers freely draggable, nudgeable, resizable, and auto-expanding.
+- Single-source projection and interaction predicates on `CanvasView` (`layout_coordinate_policy()`, `is_node_projected(id)`, `locks_node_coordinates(id)`, `can_drag_node(policy, node)`, and `can_resize_node(policy, node)`) plus `DropPolicy::allows_internal_drop()`.
+- Slim 3-export accessibility localization surface: `CanvasA11yElement<'a>` (including `Connection { structural, .. }` and `Port { port, label, side, enabled }`), single-method `CanvasA11yFormatter` (with blanket impls for partial fallback closures `Fn(CanvasA11yElement<'_>) -> Option<String>`, `Rc<T>`, and `Arc<T>`), and `default_a11y_label`.
+
+### Changed
+
+- `FlowCanvas::set_focus_root(root, window, cx) -> bool` (GPUI and GPUI Kit) drops the bare `fit_after: bool` parameter and implicit camera fit, matching `CanvasEngine` and `EguiCanvas`; call `fit_view` or `fit_content_avoiding_minimap` explicitly when framing is desired.
+- Coordinate-locked nodes under `ProjectedView` or `ProjectedNodesOnly` are draggable only when at least one internal drop rule or valid `CustomDropRegion` is active, preventing ghost drags with no legal commit target.
+- `jellyflow-gpui`, `jellyflow-gpui-kit`, and `jellyflow-egui` store `Option<Rc<dyn CanvasA11yFormatter>>` with zero default allocation, accept `impl CanvasA11yFormatter + 'static` in `with_a11y_formatter`, clear back to English via `set_a11y_formatter(None, ...)`, and pass raw optional titles and port sides into host formatters without pre-baked English placeholder strings.
+
+### Fixed
+
+- Preserved projected positions, scope container frames, projected hulls, and derived routes across `set_focus_root` transitions, focus-root deletion, Undo/Redo, and all compacted `jellyflow-mindmap` reveal/peek/return flows while suspending projected overrides cleanly when switching back to `PersistentDocument`.
+- Aligned mixed-selection drags, container extent clamping (`NodeExtent::Container`), left/top locked-card resizes, arrangement planners (`plan_align_nodes`, `plan_distribute_nodes`, `plan_match_size`), and `jellyflow-mindmap` planners/commits (`handle_mindmap_drop_detailed`, `apply_mindmap_plan_to_engine`, pure-view projected reflows) with `CanvasView::locks_node_coordinates`.
+- Eliminated the `branch_label().replacen("Branch", "Edge", 1)` localization bug for non-English formatters and fixed `spatial_projection` parity for valid `CustomDropRegion` entries and route-only projected scopes.
+
+### Breaking Changes
+
+- `FlowCanvas::set_focus_root` now takes `(root, window, cx) -> bool` without `fit_after: bool`; remove the boolean argument and call `fit_view` explicitly if you want a camera move.
+- `LayoutCoordinatePolicy` is now `#[non_exhaustive]` with the added `ProjectedNodesOnly` variant; add a wildcard arm when matching exhaustively.
+- Removed the legacy v0.16 standalone `format_*_a11y*` helpers, the 6 per-surface `*A11yContext`/`*A11ySummary` structs, `DefaultCanvasA11yFormatter`, and the 9 per-surface methods on `CanvasA11yFormatter`; implement `CanvasA11yFormatter::format(&self, element: CanvasA11yElement<'_>) -> String` or pass a closure returning `Option<String>` to `with_a11y_formatter`.
+
+---
+
 ## [0.18.0] - 2026-12-23
 
 Steady-state frames now run with zero heap allocations across reused scene buffers while sharing edge ink, stroke preparation, crossing cuts, markers, overlays, and SWR raster caching directly from core across GPUI, `gpui-kit 1.1`, `egui`, and SVG export. Read-only projected views, decoupled tactile handles, and customizable keymaps simplify split-pane and knowledge-canvas hosts. See [ADR-0009](docs/adr/0009-v018-zero-alloc-render-primitives-and-tactile-craft.md) and the [host recipes](docs/best-practices.md#v018-host-recipes).
@@ -590,7 +620,8 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
-[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/Latias94/jellyflow/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/Latias94/jellyflow/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/Latias94/jellyflow/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/Latias94/jellyflow/compare/v0.15.0...v0.16.0

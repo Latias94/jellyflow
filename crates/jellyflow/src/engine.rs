@@ -512,10 +512,7 @@ impl CanvasEngine {
         view.set_min_node_hit_size(profile.scene.min_node_hit_size_px);
         view.set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
         view.set_collapsed_container_sizing(profile.scene.collapsed_container_sizing);
-        let _ = view.set_projected_view_active(
-            profile.interaction.layout_coordinate_policy
-                == crate::LayoutCoordinatePolicy::ProjectedView,
-        );
+        let _ = view.sync_view_interaction_policy(&profile);
         let mut viewport_settle = crate::ViewportSettleTracker::default();
         viewport_settle.reset(view.viewport(), ViewSize::default());
         let mut engine = Self {
@@ -633,6 +630,9 @@ impl CanvasEngine {
     pub fn set_branch_layout_mode(&mut self, orientation: crate::BranchLayoutMode) {
         if self.controller.profile.drop.orientation != orientation {
             self.controller.profile.drop.orientation = orientation;
+            let _ = self
+                .view
+                .sync_view_interaction_policy(&self.controller.profile);
             self.view.clear_drop_labels();
             self.drop_probe_dirty = true;
             self.hit_stamp = None;
@@ -679,11 +679,35 @@ impl CanvasEngine {
         if self.view.custom_drop_regions == regions {
             return false;
         }
+        let allowed = self.view.allows_internal_drop();
+        self.view.has_valid_custom_drop_regions =
+            regions.iter().any(|r| r.rect.is_positive_finite());
         self.view.custom_drop_regions.clear();
         self.view.custom_drop_regions.extend_from_slice(regions);
+        if self.view.is_projected_view() && allowed != self.view.allows_internal_drop() {
+            self.cancel_disabled_projected_drag();
+            self.view.advance_scene_rev();
+            self.hit_stamp = None;
+        }
         self.drop_probe_dirty = true;
         self.invalidate_frame();
         true
+    }
+
+    fn cancel_disabled_projected_drag(&mut self) {
+        if self.view.is_projected_view()
+            && !self.view.allows_internal_drop()
+            && (matches!(
+                self.pointer,
+                Some(HeldPointer::Branch {
+                    child,
+                    can_reparent: true,
+                    ..
+                }) if self.view.locks_node_coordinates(child)
+            ) || self.controller.dragging_locked_nodes(&self.view))
+        {
+            self.cancel_gesture();
+        }
     }
 
     /// Change synchronous work limits without resetting camera or input state.
@@ -971,18 +995,17 @@ impl CanvasEngine {
     }
 
     /// Switches between persistent document coordinates and pane-local projected views in place
-    /// without cancelling active animations or gestures, refreshing projected container frames
-    /// and hulls when toggling `ProjectedView`.
+    /// and cancels an active drag if the new policy disables internal drops.
     pub fn set_layout_coordinate_policy(&mut self, policy: crate::LayoutCoordinatePolicy) -> bool {
         if self.controller.profile.interaction.layout_coordinate_policy == policy {
             return false;
         }
         self.controller.profile.interaction.layout_coordinate_policy = policy;
-        let (changes, _) = self
+        let changes = self
             .view
-            .set_projected_view_active(policy == crate::LayoutCoordinatePolicy::ProjectedView);
+            .sync_view_interaction_policy(&self.controller.profile);
+        self.cancel_disabled_projected_drag();
         let _ = self.apply_resting_changes(changes, false);
-        self.view.advance_scene_rev();
         self.view.clear_drop_labels();
         self.drop_probe_dirty = true;
         self.hit_stamp = None;
@@ -1136,10 +1159,9 @@ impl CanvasEngine {
             .viewport_settle
             .set_delay_secs(self.viewport_settle.delay_secs());
         fresh.view.inherit_state(&mut self.view);
-        let _ = fresh.view.set_projected_view_active(
-            fresh.profile().interaction.layout_coordinate_policy
-                == crate::LayoutCoordinatePolicy::ProjectedView,
-        );
+        let _ = fresh
+            .view
+            .sync_view_interaction_policy(&fresh.controller.profile);
         fresh.view.viewport = fresh
             .camera_settings(fresh.viewport_size)
             .constrain(self.viewport())
@@ -1175,10 +1197,7 @@ impl CanvasEngine {
             .set_min_measured_port_hit_size(profile.scene.min_measured_port_hit_size_px);
         self.view
             .set_collapsed_container_sizing(profile.scene.collapsed_container_sizing);
-        let (changes, _) = self.view.set_projected_view_active(
-            profile.interaction.layout_coordinate_policy
-                == crate::LayoutCoordinatePolicy::ProjectedView,
-        );
+        let changes = self.view.sync_view_interaction_policy(&profile);
         let _ = self.apply_resting_changes(changes, false);
         self.animator.cancel();
         effects.events.extend(
@@ -1693,7 +1712,10 @@ impl CanvasEngine {
             projection.view.seed_projection(source, &self.view);
         }
         projection.sync(source);
-        if same && projection.view.focus_root() == self.view.focus_root() {
+        if same
+            && (self.view.is_projected_view()
+                || projection.view.focus_root() == self.view.focus_root())
+        {
             projection
                 .view
                 .copy_projection_overrides(source, &self.view);
@@ -2481,7 +2503,7 @@ impl CanvasEngine {
         changed
     }
 
-    /// Hoist a subtree and center its root using the profile camera transition.
+    /// Change subtree visibility without reframing the camera.
     pub fn set_focus_root<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -2490,8 +2512,7 @@ impl CanvasEngine {
         let changed = self.project_focus_root(source, root);
         if changed {
             let origin = crate::ChangeOrigin::Programmatic;
-            let mut effects =
-                root.map_or_else(CanvasEffects::default, |id| self.center_focus(id, origin));
+            let mut effects = CanvasEffects::default();
             effects.events.push(crate::CanvasEvent::FocusRootChanged {
                 root: self.view.focus_root(),
                 origin,

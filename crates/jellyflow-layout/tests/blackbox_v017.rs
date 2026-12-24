@@ -125,6 +125,11 @@ fn independent_patches_supply_pane_geometry_without_persisting_positions() {
         );
     }
     for (pane, y) in panes.iter_mut().zip([150., 410.]) {
+        assert_eq!(
+            pane.view().view_resting_pos(a),
+            Some(doc.node(a).unwrap().pos)
+        );
+        pane.set_layout_coordinate_policy(LayoutCoordinatePolicy::ProjectedNodesOnly);
         let geometry = LayoutGeometry::from_view(&doc, pane.view());
         assert_eq!(
             geometry.node_position(&doc, a),

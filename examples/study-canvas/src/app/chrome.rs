@@ -313,7 +313,7 @@ impl StudyCanvasWorkspace {
                     canvas.sync_now(cx);
                     let endpoint = canvas.engine().view().visible_endpoint_or_proxy(node);
                     if endpoint.is_none() {
-                        canvas.set_focus_root(None, false, window, cx);
+                        canvas.set_focus_root(None, window, cx);
                     }
                     if endpoint == Some(node) {
                         canvas.select_node(Some(node), cx);

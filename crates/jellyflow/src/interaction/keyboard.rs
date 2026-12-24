@@ -41,9 +41,13 @@ impl CanvasController {
         action: CanvasKeyAction,
         policy: &GraphPolicy,
     ) -> CanvasEffects {
-        if self.profile.interaction.layout_coordinate_policy
-            == crate::LayoutCoordinatePolicy::ProjectedView
-            && matches!(action, CanvasKeyAction::Nudge { .. })
+        if matches!(action, CanvasKeyAction::Nudge { .. })
+            && view.is_projected_view()
+            && view
+                .selection()
+                .nodes
+                .iter()
+                .all(|&id| view.locks_node_coordinates(id))
         {
             return self.idle_output();
         }
@@ -190,10 +194,14 @@ impl CanvasController {
                     .copied()
                     .filter(|&id| {
                         view.is_node_effectively_visible(id)
-                            && source.node(id).is_some_and(|n| policy.node_draggable(&n))
+                            && !view.locks_node_coordinates(id)
+                            && source
+                                .node(id)
+                                .is_some_and(|n| view.can_drag_node(policy, &n))
                     })
                     .collect();
                 expand_drag_carry(source, view, policy, self.profile.gestures, &mut moving_ids);
+                moving_ids.retain(|&id| !view.locks_node_coordinates(id));
                 let origins: Vec<(NodeId, CanvasPoint)> = moving_ids
                     .iter()
                     .copied()

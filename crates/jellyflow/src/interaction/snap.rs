@@ -102,7 +102,7 @@ pub(super) fn clamp_drag_delta_to_extents<S: GraphSource + ?Sized>(
             NodeExtent::Rect(bounds) => Some(bounds),
             NodeExtent::Container => container
                 .filter(|id| {
-                    !moving.contains(id)
+                    (!moving.contains(id) || view.locks_node_coordinates(*id))
                         && !(node.expand_container
                             && container_is_growable(source, view, &source.policy(), *id))
                 })
@@ -442,50 +442,6 @@ fn spacing_snap_into(
         }
     }
     best
-}
-
-/// Computes a resized node's canvas rectangle, origin-preserving position, and active neighbor
-/// alignment guides across all 8 resize handles (`TopLeft`, `Top`, `TopRight`, `Right`,
-/// `BottomRight`, `Bottom`, `BottomLeft`, `Left`).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn snap_resize_rect_with_config<S: GraphSource + ?Sized>(
-    config: GestureSettings,
-    source: &S,
-    view: &CanvasView,
-    viewport_size: ViewSize,
-    node: NodeId,
-    initial: CanvasRect,
-    origin: (f32, f32),
-    handle: ResizeHandle,
-    dx: f32,
-    dy: f32,
-    centered: bool,
-    previous: &[AlignmentGuide],
-    candidate_ids: &mut Vec<NodeId>,
-) -> (CanvasRect, CanvasPoint, [Option<AlignmentGuide>; 2]) {
-    let mut resize =
-        UniformResize::new(initial, handle, CanvasPoint::new(dx, dy), config, centered);
-    if let Some(facts) = source.node(node) {
-        resize.constrain(
-            initial,
-            facts.sizing,
-            resize_extent(source, view, &facts, None),
-        );
-    }
-    let (rect, guides) = snap_resize_bounds(
-        config,
-        source,
-        view,
-        viewport_size,
-        |id| id == node,
-        initial,
-        handle,
-        CanvasPoint::new(dx, dy),
-        resize,
-        previous,
-        candidate_ids,
-    );
-    (rect, position_in_rect(rect, origin), guides)
 }
 
 pub(super) fn min_resize_size(config: GestureSettings) -> CanvasSize {
@@ -871,7 +827,7 @@ fn best_axis_snap(
 
 /// Intersect size and containment constraints before scaling either dimension.
 pub(super) struct UniformResize {
-    anchor: CanvasPoint,
+    pub(super) anchor: CanvasPoint,
     desired: f32,
     limits: [AxisLimits; 2],
     centered: bool,

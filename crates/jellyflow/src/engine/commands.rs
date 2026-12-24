@@ -79,16 +79,18 @@ impl CanvasEngine {
         F: FnMut(&mut T, &crate::CanvasView, DropRequest) -> DropCommitOutcome,
     {
         let mut batch = std::mem::take(&mut self.controller.output.batch);
-        if self.profile().interaction.layout_coordinate_policy
-            == crate::LayoutCoordinatePolicy::ProjectedView
-        {
-            batch.changes.retain(|c| match c {
-                GraphChange::MoveNodes(_) => false,
+        if self.view.is_projected_view() {
+            batch.changes.retain_mut(|change| match change {
+                GraphChange::MoveNodes(moves) => {
+                    moves.retain(|(id, _)| !self.view.locks_node_coordinates(*id));
+                    !moves.is_empty()
+                }
                 GraphChange::ResizeNode { node, .. } => {
-                    target.node(*node).is_some_and(|n| !n.is_container)
+                    !self.view.locks_node_coordinates(*node)
+                        || target.node(*node).is_some_and(|n| !n.is_container)
                 }
                 _ => true,
-            })
+            });
         }
         let request = effects
             .events
@@ -491,7 +493,7 @@ impl CanvasEngine {
                     && (!can_reparent
                         || source
                             .node(child)
-                            .is_some_and(|node| source.policy().node_draggable(&node)))
+                            .is_some_and(|node| self.view.can_drag_node(&source.policy(), &node)))
             }
             Some(HeldPointer::Adornment { node, .. }) => visible(node),
             Some(HeldPointer::Click { part, .. } | HeldPointer::RightClickOrPan { part, .. }) => {
@@ -624,7 +626,9 @@ impl CanvasEngine {
                 } else if !after.topology_or_geometry_changed(&before) {
                     self.sync_receipt(target, &receipt);
                 } else {
-                    self.clear_view_layout_overrides(None, false);
+                    if !self.view.is_projected_view() {
+                        self.clear_view_layout_overrides(None, false);
+                    }
                     self.layout_animator.clear();
                     self.preview_animator.clear();
                     self.sync_receipt_view(target, &receipt, after, Some(previous));

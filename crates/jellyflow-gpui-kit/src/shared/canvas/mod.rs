@@ -245,7 +245,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     drag_preview: Option<Box<DragPreviewHandler<S>>>,
     last_document: Option<DocumentKey>,
     document_generation: u64,
-    a11y_formatter: Rc<dyn jellyflow::CanvasA11yFormatter>,
+    a11y_formatter: Option<Rc<dyn jellyflow::CanvasA11yFormatter>>,
     minimap_focus_handle: FocusHandle,
     key_resolver: Option<Rc<KeyResolver>>,
     key_interceptor: Option<Rc<KeyInterceptor<S>>>,
@@ -286,6 +286,16 @@ impl<S: GraphCommandTarget + 'static> Focusable for FlowCanvas<S> {
     }
 }
 
+fn format_label(
+    formatter: Option<&dyn jellyflow::CanvasA11yFormatter>,
+    element: jellyflow::CanvasA11yElement<'_>,
+) -> String {
+    formatter.map_or_else(
+        || jellyflow::default_a11y_label(element),
+        |f| f.format(element),
+    )
+}
+
 struct CardTitle {
     title: Option<String>,
     item: jellyflow::NodeLayoutItem,
@@ -296,13 +306,15 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     #[must_use]
     pub fn accessible_summary(&self) -> String {
         let d = self.diagnostics();
-        self.a11y_formatter
-            .canvas_summary(jellyflow::CanvasA11ySummary::new(
-                d.total_nodes,
-                d.selected_nodes,
-                d.total_edges,
-                self.viewport().zoom,
-            ))
+        format_label(
+            self.a11y_formatter.as_deref(),
+            jellyflow::CanvasA11yElement::Canvas {
+                total_nodes: d.total_nodes,
+                selected_nodes: d.selected_nodes,
+                total_edges: d.total_edges,
+                zoom: self.viewport().zoom,
+            },
+        )
     }
 
     /// Spoken title and state for a card on the last mounted frame.
@@ -313,14 +325,14 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         // Selection changes can be announced before the next prepaint.
         let mut item = card.item;
         item.selected = self.engine().view().selection().nodes.contains(&id);
-        Some(
-            self.a11y_formatter
-                .node_label(jellyflow::NodeA11yContext::new(
-                    &item,
-                    card.title.as_deref(),
-                    None,
-                )),
-        )
+        Some(format_label(
+            self.a11y_formatter.as_deref(),
+            jellyflow::CanvasA11yElement::Node {
+                item: &item,
+                title: card.title.as_deref(),
+                kind_label: None,
+            },
+        ))
     }
 
     /// Text for a host live region when selection changes.
@@ -334,11 +346,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             .first()
             .and_then(|id| cards.titles.get(id))
             .and_then(|card| card.title.as_deref());
-        self.a11y_formatter
-            .selection_announcement(jellyflow::SelectionA11yContext::new(
+        format_label(
+            self.a11y_formatter.as_deref(),
+            jellyflow::CanvasA11yElement::Selection {
                 selection,
                 focused_title,
-            ))
+            },
+        )
     }
 
     /// Creates a canvas for `source`. The target supplies the graph policy and applies commands.
@@ -375,7 +389,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             edge_splice_resolver: None,
             drag_preview: None,
             document_generation: 0,
-            a11y_formatter: Rc::new(jellyflow::DefaultCanvasA11yFormatter),
+            a11y_formatter: None,
             minimap_focus_handle: cx.focus_handle(),
             key_resolver: None,
             key_interceptor: None,

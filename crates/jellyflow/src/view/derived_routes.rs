@@ -185,6 +185,7 @@ pub(super) fn relative_port_offset(
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct StampedDerivedRoute {
     source_id: GraphId,
+    authored: (NodeId, EdgeAnchor, NodeId, EdgeAnchor),
     pub(super) owner: Option<NodeId>,
     endpoints: RouteEndpoints,
     pub(super) waypoints: Vec<CanvasPoint>,
@@ -239,6 +240,12 @@ impl CanvasView {
             route.edge,
             StampedDerivedRoute {
                 source_id: source.source_id(),
+                authored: (
+                    edge.source,
+                    edge.source_anchor,
+                    edge.target,
+                    edge.target_anchor,
+                ),
                 owner,
                 endpoints,
                 waypoints: route.points,
@@ -273,20 +280,32 @@ impl CanvasView {
         {
             return false;
         }
-        self.edge_fingerprints
-            .get(&edge)
-            .and_then(|fp| {
-                let mut endpoints = self.resting_route_endpoints(fp)?;
-                if !fp.waypoints.is_empty() || fp.route.center().is_some() {
-                    endpoints.route = stamp.endpoints.route;
-                }
-                let delta = endpoints.translation_since(stamp.endpoints)?;
-                stamp
-                    .points()
-                    .all(|point| (point + delta).is_finite())
-                    .then_some(delta)
-            })
-            .is_some()
+        let Some(fp) = self.edge_fingerprints.get(&edge) else {
+            return false;
+        };
+        if stamp.authored != (fp.source, fp.source_anchor, fp.target, fp.target_anchor) {
+            return false;
+        }
+        // Focus can hide a wire or expose its authored endpoint behind a folded proxy.
+        // Active routing still requires matching effective endpoints.
+        if self.is_projected_view()
+            && self.focus_root().is_some()
+            && (fp.hidden
+                || (stamp.owner.is_some()
+                    && fp.effective_source.zip(fp.effective_target)
+                        != Some((stamp.endpoints.src_node, stamp.endpoints.dst_node))))
+        {
+            return true;
+        }
+        let Some(mut endpoints) = self.resting_route_endpoints(fp) else {
+            return false;
+        };
+        if !fp.waypoints.is_empty() || fp.route.center().is_some() {
+            endpoints.route = stamp.endpoints.route;
+        }
+        endpoints
+            .translation_since(stamp.endpoints)
+            .is_some_and(|delta| stamp.points().all(|point| (point + delta).is_finite()))
     }
 
     fn update_derived_edge_routes<S: GraphSource + ?Sized>(
@@ -355,7 +374,7 @@ impl CanvasView {
 
     pub(super) fn rematerialize_effective_derived_routes_deferred(&mut self) -> bool {
         let mut next = self.external_derived_routes.clone();
-        if self.projected_view_active {
+        if self.is_projected_view() {
             for scope in self.projected_scopes.values() {
                 for (&edge, route) in &scope.derived_routes {
                     next.insert(edge, route.clone());
@@ -393,7 +412,7 @@ impl CanvasView {
             for edge in stale_ext {
                 self.external_derived_routes.remove(&edge);
             }
-            if self.projected_view_active {
+            if self.is_projected_view() {
                 let mut stale_scoped = Vec::new();
                 for (&root, scope) in &self.projected_scopes {
                     for (&edge, stamp) in &scope.derived_routes {
@@ -526,7 +545,7 @@ impl CanvasView {
                 self.external_derived_routes.remove(&id);
                 edge_pruned = true;
             }
-            if self.projected_view_active {
+            if self.is_projected_view() {
                 let mut stale_roots = Vec::new();
                 for (&root, scope) in &self.projected_scopes {
                     if let Some(stamp) = scope.derived_routes.get(&id)
@@ -558,7 +577,7 @@ impl CanvasView {
         self.projected_scopes
             .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
         for id in touched_edges {
-            let replacement = if self.projected_view_active {
+            let replacement = if self.is_projected_view() {
                 self.projected_scopes
                     .values()
                     .rev()
