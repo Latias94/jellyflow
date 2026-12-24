@@ -126,7 +126,29 @@ where
     FExternal: FnOnce(&DropRequest) -> Option<Node<N>>,
 {
     let geometry = LayoutGeometry::from_view(store, view);
-    commit_drop(store, policy, &geometry, scratch, request, merge, external)
+    let (outcome, mut plan) =
+        commit_drop(store, policy, &geometry, scratch, request, merge, external);
+    if let Some(plan) = &mut plan {
+        let owners = plan
+            .projected_positions
+            .keys()
+            .chain(plan.projected_container_rects.keys())
+            .chain(&plan.affected_roots)
+            .copied()
+            .chain(plan.create_nodes.iter().filter_map(|p| p.spec.container))
+            .map(|id| {
+                (
+                    id,
+                    (view.is_node_projected(id), view.projected_layout_owner(id)),
+                )
+            })
+            .collect();
+        plan.drop_projection = Some(crate::command::DropProjection {
+            policy: view.layout_coordinate_policy(),
+            owners,
+        });
+    }
+    (outcome, plan)
 }
 
 fn commit_drop<N: Clone, E: Clone + Default, P: Clone, FMerge, FExternal>(

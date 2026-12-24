@@ -336,9 +336,13 @@ impl StampedEdgeRouteResult {
         )
         .is_ok()
             && engine.is_none_or(|engine| {
-                self.geometry
-                    .as_ref()
-                    .is_none_or(|geometry| geometry.matches_origin(engine.view()))
+                self.geometry.as_ref().is_none_or(|geometry| {
+                    if self.view_layout_generation.is_none() {
+                        geometry.matches_view(source, engine.view())
+                    } else {
+                        geometry.matches_origin(engine.view())
+                    }
+                })
             })
     }
 

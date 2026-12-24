@@ -186,14 +186,18 @@ impl HistoryFields {
             }
         }
         // Preserve the entire chain on the affected endpoint, including hops between
-        // stable ports. Removing a port clears its incidence index during replay.
-        if !changed_ports.is_empty() {
+        // stable endpoints. Removing a node or port clears its incidence index.
+        if !changed_ports.is_empty() || !recreated_nodes.is_empty() {
             let changed = |anchor: crate::EdgeAnchor| {
                 anchor.port_id().is_some_and(|p| changed_ports.contains(&p))
             };
             for op in ops.iter() {
                 if let UndoOp::Reconnect {
                     edge,
+                    old_source,
+                    new_source,
+                    old_target,
+                    new_target,
                     old_source_anchor,
                     new_source_anchor,
                     old_target_anchor,
@@ -202,8 +206,14 @@ impl HistoryFields {
                 } = op
                     && let Some(fields) = self.edges.get_mut(edge)
                 {
-                    fields.source |= changed(*old_source_anchor) || changed(*new_source_anchor);
-                    fields.target |= changed(*old_target_anchor) || changed(*new_target_anchor);
+                    fields.source |= recreated_nodes.contains(old_source)
+                        || recreated_nodes.contains(new_source)
+                        || changed(*old_source_anchor)
+                        || changed(*new_source_anchor);
+                    fields.target |= recreated_nodes.contains(old_target)
+                        || recreated_nodes.contains(new_target)
+                        || changed(*old_target_anchor)
+                        || changed(*new_target_anchor);
                 }
             }
         }
@@ -400,6 +410,41 @@ mod tests {
         CanvasPoint, ConnectionEndpoint, Edge, EdgeEndpoint, Graph, GraphStore, Node, Port,
         PortDirection,
     };
+
+    #[test]
+    fn reconnect_across_node_recreation_preserves_the_incidence_index() {
+        let mut graph: Graph = Graph::new();
+        let [a, b, c] =
+            ["a", "b", "c"].map(|name| graph.add_node(Node::new(name, CanvasPoint::default(), ())));
+        let edge = graph.add_edge(Edge::between_nodes(a, b));
+        let mut replacement = graph.nodes[&b].clone();
+        replacement.pos.x = 250.;
+        let mut store = GraphStore::new(graph);
+        let check = |store: &GraphStore| {
+            assert_eq!(store.index, GraphIndex::rebuild(store.graph()));
+            store.graph().validate().unwrap();
+        };
+        check(&store);
+        store
+            .transaction(|tx| {
+                tx.reconnect(edge, EdgeEndpoint::Target, ConnectionEndpoint::floating(c))?;
+                tx.delete([b], []);
+                assert_eq!(tx.add_node_with_ports(replacement, [])?, b);
+                tx.reconnect(edge, EdgeEndpoint::Target, ConnectionEndpoint::floating(b))?;
+                Ok(())
+            })
+            .unwrap();
+        check(&store);
+        assert!(store.undo());
+        check(&store);
+        assert_eq!(store.graph().nodes[&b].pos.x, 0.);
+        assert!(store.redo());
+        check(&store);
+        assert_eq!(store.graph().nodes[&b].pos.x, 250.);
+        store.delete([b], []);
+        check(&store);
+        assert!(!store.graph().edges.contains_key(&edge));
+    }
 
     #[test]
     fn reconnect_across_port_recreation_preserves_the_incidence_index() {

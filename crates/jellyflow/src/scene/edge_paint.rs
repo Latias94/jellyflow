@@ -16,12 +16,16 @@ const PAINT_MARGIN: f32 =
     (crate::stroke::MAX_STROKE_WIDTH_PX + crate::stroke::MAX_HALO_WIDTH_PX) * 0.5 + 32.;
 #[derive(Debug, Clone, Default)]
 struct CrossingWork {
+    #[cfg(test)]
+    scanned_segments: usize,
     pairs: usize,
     segments: usize,
 }
 impl CrossingWork {
     fn new(limit: usize) -> Self {
         Self {
+            #[cfg(test)]
+            scanned_segments: 0,
             pairs: limit.saturating_mul(4096).min(65536),
             segments: limit.saturating_mul(16384).min(262144),
         }
@@ -135,11 +139,17 @@ pub(super) struct EdgePaintScratch {
     authored: Vec<(i32, EdgeId)>,
     crossings: CrossingScratch,
 }
+#[derive(Debug, Clone)]
+struct VisiblePath {
+    paint: super::items::ArenaSpan,
+    segments: std::ops::Range<usize>,
+    total: f64,
+}
 #[derive(Debug, Default, Clone)]
 struct CrossingScratch {
     fine: Vec<Segment>,
-    lower_segments: Vec<(usize, f64, f64)>,
-    upper_segments: Vec<usize>,
+    visible_segments: Vec<(usize, f64, f64)>,
+    visible_ranges: Vec<VisiblePath>,
     items: Vec<(usize, CanvasRect)>,
     sweep: Vec<usize>,
     max_right: Vec<f32>,
@@ -528,8 +538,8 @@ impl CanvasView {
         };
         let CrossingScratch {
             items,
-            lower_segments,
-            upper_segments,
+            visible_segments,
+            visible_ranges,
             sweep,
             max_right,
             candidates,
@@ -553,6 +563,37 @@ impl CanvasView {
             {
                 items.push((i, bounds))
             }
+        }
+        visible_segments.clear();
+        visible_ranges.clear();
+        for &(index, _) in items.iter() {
+            let span = plan.ensure_paint(self, index, fine);
+            let path = CrossingPath::from_span(span, &plan.dynamic_paint_segments);
+            let start = visible_segments.len();
+            let mut total = 0.0;
+            for (segment_index, segment) in path.iter().enumerate() {
+                #[cfg(test)]
+                {
+                    work.scanned_segments += 1;
+                }
+                let len = (f64::from(segment.to.x) - f64::from(segment.from.x))
+                    .hypot(f64::from(segment.to.y) - f64::from(segment.from.y));
+                if visible.is_none_or(|r| {
+                    crate::stroke::clip_axes([
+                        (segment.from.x, segment.to.x, r.origin.x, r.size.width),
+                        (segment.from.y, segment.to.y, r.origin.y, r.size.height),
+                    ])
+                    .is_some()
+                }) {
+                    visible_segments.push((segment_index, total, len));
+                }
+                total += len;
+            }
+            visible_ranges.push(VisiblePath {
+                paint: span,
+                segments: start..visible_segments.len(),
+                total,
+            });
         }
         sweep.extend(0..items.len());
         sweep.sort_unstable_by(|&a, &b| {
@@ -615,59 +656,27 @@ impl CanvasView {
                 continue;
             }
             candidates.sort_unstable();
-            // Refine both curves after the sweep. A coarse chord can miss both crossings.
-            let span = plan.ensure_paint(self, index, fine);
-            let lower_path = CrossingPath::from_span(span, &plan.dynamic_paint_segments);
-            let length = |s: &crate::routing::EdgePathSegment| {
-                (f64::from(s.to.x) - f64::from(s.from.x))
-                    .hypot(f64::from(s.to.y) - f64::from(s.from.y))
-            };
-            // Keep original segment indices for vertex lookahead and full-path distances
-            // for gap placement, but only pair segments that reach the viewport.
-            let in_view = |s: &Segment| {
-                visible.is_none_or(|r| {
-                    crate::stroke::clip_axes([
-                        (s.from.x, s.to.x, r.origin.x, r.size.width),
-                        (s.from.y, s.to.y, r.origin.y, r.size.height),
-                    ])
-                    .is_some()
-                })
-            };
-            lower_segments.clear();
-            let mut total = 0.;
-            for (i, segment) in lower_path.iter().enumerate() {
-                let len = length(segment);
-                if in_view(segment) {
-                    lower_segments.push((i, total, len));
-                }
-                total += len;
-            }
-            if total == 0.0 || lower_segments.is_empty() {
+            let lower = &visible_ranges[lower];
+            let total = lower.total;
+            if total == 0.0 || lower.segments.is_empty() {
                 continue;
             }
+            let lower_path = CrossingPath::from_span(lower.paint, &plan.dynamic_paint_segments);
             for &upper in candidates.iter() {
-                let upper_span = plan.ensure_paint(self, items[upper].0, fine);
-                let lower_path = CrossingPath::from_span(span, &plan.dynamic_paint_segments);
-                let upper_path = CrossingPath::from_span(upper_span, &plan.dynamic_paint_segments);
+                let upper = &visible_ranges[upper];
+                if upper.segments.is_empty() {
+                    continue;
+                }
+                let upper_path = CrossingPath::from_span(upper.paint, &plan.dynamic_paint_segments);
                 let n = plan.resting_edges.len();
                 let item = if index < n {
                     &mut plan.resting_edges[index]
                 } else {
                     &mut plan.elevated_edges[index - n]
                 };
-                upper_segments.clear();
-                upper_segments.extend(
-                    upper_path
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(j, b)| in_view(b).then_some(j)),
-                );
-                if upper_segments.is_empty() {
-                    continue;
-                }
-                for &(i, base, len) in lower_segments.iter() {
+                for &(i, base, len) in &visible_segments[lower.segments.clone()] {
                     let a = &lower_path.segments[i];
-                    for &j in upper_segments.iter() {
+                    for &(j, _, _) in &visible_segments[upper.segments.clone()] {
                         if !CrossingWork::charge(&mut work.segments) {
                             return;
                         }
@@ -1432,6 +1441,40 @@ mod audit_crossings {
         assert_eq!(plan.scratch.crossings.work.segments, 0);
         assert_eq!(plan.dynamic_paint_segments.len(), 40000);
     }
+    #[test]
+    fn shared_upper_polyline_is_clipped_once_for_all_lower_candidates() {
+        let mut graph: Graph = Graph::new();
+        for i in 1..=128 {
+            let y = 16. + 4. * i as f32;
+            let a = graph.add_node(card(-16., y - 8.));
+            let b = graph.add_node(card(400., y - 8.));
+            graph.add_edge(wire(a, b).with_id(EdgeId::from_u64(i)));
+        }
+        let a = graph.add_node(card(-20026., -8.));
+        let b = graph.add_node(card(380., 532.));
+        let points = (1..=20000)
+            .map(|i| CanvasPoint::new(-20010. + i as f32, 0.))
+            .collect();
+        graph.add_edge(
+            wire(a, b)
+                .with_id(EdgeId::from_u64(129))
+                .with_waypoints(points)
+                .with_route(EdgeRoute::polyline()),
+        );
+        let mut profile = crate::CanvasProfile::default();
+        profile.scene.edge_crossings = EdgeCrossingPolicy::Gap {
+            width_px: 4.,
+            max_crossings: 128,
+        };
+        let mut engine = crate::CanvasEngine::new(profile);
+        let mount = engine.begin_frame(&graph, ViewSize::new(420., 560.));
+        let plan = engine.finish_frame(&graph, mount, []).edge_plan;
+        assert_eq!(plan.crossing_gaps.len(), 128);
+        let scanned = plan.scratch.crossings.work.scanned_segments;
+        assert!(scanned >= 20000);
+        assert_eq!(scanned, plan.dynamic_paint_segments.len());
+    }
+
     #[test]
     fn offscreen_prefixes_leave_segment_work_for_the_visible_crossing() {
         let mut graph: Graph = Graph::new();

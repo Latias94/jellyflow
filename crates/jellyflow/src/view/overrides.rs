@@ -642,6 +642,7 @@ impl CanvasView {
         let mut extra_changed = false;
         if let Some(root) = root {
             self.remove_resting_root(root, &mut ids);
+            let map_is_empty = map.is_empty();
             let old_len = ids.len();
             if self.index_resting(root, &mut map, &mut ids) {
                 self.view_layout_overrides.insert(root, map);
@@ -654,6 +655,18 @@ impl CanvasView {
                     != old_len
             {
                 extra_changed |= self.invalidate_projection_membership();
+            }
+            if map_is_empty
+                && !self.is_projected_view()
+                && let Some(removed) = self.fold_compaction.remove(&root)
+            {
+                ids.extend(removed.keys().copied());
+                self.compacted_positions
+                    .retain(|id, _| !removed.contains_key(id));
+                // A lower-priority root may still supply a position for the same node.
+                for positions in self.fold_compaction.values() {
+                    self.compacted_positions.extend(positions);
+                }
             }
         } else {
             ids.extend(self.resting_roots.drain().map(|(id, _)| id));
@@ -725,9 +738,7 @@ impl CanvasView {
         mut layouts: std::collections::BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
     ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
         let mut ids = self.resting_roots.drain().map(|(id, _)| id).collect();
-        if layouts.is_empty() {
-            self.clear_document_compaction(&mut ids);
-        }
+        self.clear_document_compaction(&mut ids);
         layouts.retain(|&root, map| self.index_resting(root, map, &mut ids));
         if self.view_layout_overrides != layouts {
             self.invalidate_projection_membership();

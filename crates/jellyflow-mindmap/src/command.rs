@@ -363,6 +363,12 @@ impl ReflowImpact {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DropProjection {
+    pub policy: jellyflow::LayoutCoordinatePolicy,
+    pub owners: FxHashMap<NodeId, (bool, Option<NodeId>)>,
+}
+
 /// Snapshot of one proposed edit. Replan against the live source at commit time.
 /// Plans derived from a view are specific to its runtime pane and coordinate lock revision.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -370,6 +376,9 @@ impl ReflowImpact {
 pub struct MindmapPlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) view_origin: Option<(u64, u64)>,
+    // Runtime ownership sampled during dispatch, before receipt synchronization.
+    #[serde(skip)]
+    pub(crate) drop_projection: Option<DropProjection>,
     #[serde(default, skip_serializing_if = "FxHashMap::is_empty")]
     pub(crate) projected_baseline: FxHashMap<NodeId, CanvasPoint>,
     pub base_source_id: GraphId,

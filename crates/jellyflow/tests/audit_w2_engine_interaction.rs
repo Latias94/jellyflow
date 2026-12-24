@@ -411,6 +411,59 @@ fn document_compaction_follows_peek_focus_and_history() {
 }
 
 #[test]
+fn persistent_layout_override_replacement_and_root_clear_release_compaction() {
+    let (g, node, other) = pair();
+    let store = GraphStore::new(g);
+    let mut engine = CanvasEngine::default();
+    frame(&mut engine, &store);
+    engine.replace_fold_compaction_overrides(
+        [(
+            node,
+            [(node, CanvasPoint::new(250., 120.))].into_iter().collect(),
+        )]
+        .into_iter()
+        .collect(),
+        false,
+    );
+    engine.set_view_layout_overrides(other, [(other, CanvasPoint::new(550., 150.))], false);
+    engine.clear_view_layout_overrides(Some(node), false);
+    assert!(
+        !engine
+            .view()
+            .fold_compaction_overrides()
+            .contains_key(&node)
+    );
+    assert_eq!(
+        engine.view().view_resting_pos(node),
+        Some(store.node(node).unwrap().pos)
+    );
+    assert_eq!(
+        engine.view().view_resting_pos(other),
+        Some(CanvasPoint::new(550., 150.))
+    );
+
+    engine.replace_fold_compaction_overrides(
+        [(
+            node,
+            [(node, CanvasPoint::new(300., 160.))].into_iter().collect(),
+        )]
+        .into_iter()
+        .collect(),
+        false,
+    );
+    engine.replace_all_resting_overrides([(other, [(other, CanvasPoint::new(350., 180.))])], false);
+    assert!(engine.view().fold_compaction_overrides().is_empty());
+    assert_eq!(
+        engine.view().view_resting_pos(node),
+        Some(store.node(node).unwrap().pos)
+    );
+    assert_eq!(
+        engine.view().view_resting_pos(other),
+        Some(CanvasPoint::new(350., 180.))
+    );
+}
+
+#[test]
 fn unchanged_edge_preview_does_not_freeze_marquee_hulls() {
     let (mut g, a, b) = pair();
     let owner = g.add_node(container(1000., 800.));

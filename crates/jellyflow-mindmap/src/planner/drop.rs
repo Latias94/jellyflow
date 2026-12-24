@@ -142,25 +142,31 @@ pub(super) fn split_projected_changes<S: GraphSource + ?Sized>(
             let id = pending.spec.id;
             plan.projected_positions.insert(id, pending.pos);
             pending.pos = finite(frame.pos + (pending.pos - resting))?;
-            // Locked frame moves and fits were filtered out above. Its authored
-            // bounds can be smaller than the frame used for the preview.
-            if pending.spec.extent == jellyflow::NodeExtent::Container {
-                let size = frame.sizing.resolve(
-                    geometry.node_sizes.get(&container).copied(),
-                    policy.default_card_size,
-                );
-                let bounds = jellyflow::node_bounds_checked(frame.pos, size, frame.origin)
-                    .ok_or(StoreError::InvalidGeometry)?;
-                let spec = &pending.spec;
-                let card = spec
-                    .sizing
-                    .resolve(Some(spec.size_hint), policy.default_card_size);
-                pending.pos = crate::execute::clamped_drop_position(
-                    bounds,
-                    card,
-                    spec.origin,
-                    Some(pending.pos),
-                );
+            let spec = &pending.spec;
+            let card = spec
+                .sizing
+                .resolve(Some(spec.size_hint), policy.default_card_size);
+            let extent = match spec.extent {
+                jellyflow::NodeExtent::Unbounded => None,
+                jellyflow::NodeExtent::Rect(bounds) => Some(bounds),
+                jellyflow::NodeExtent::Container => {
+                    // The authored frame can be smaller than the projected preview.
+                    let size = frame.sizing.resolve(
+                        geometry.node_sizes.get(&container).copied(),
+                        policy.default_card_size,
+                    );
+                    let bounds = jellyflow::node_bounds_checked(frame.pos, size, frame.origin)
+                        .ok_or(StoreError::InvalidGeometry)?;
+                    pending.pos = crate::execute::clamped_drop_position(
+                        bounds,
+                        card,
+                        spec.origin,
+                        Some(pending.pos),
+                    );
+                    Some(bounds)
+                }
+            };
+            if let Some(bounds) = extent {
                 let placed = jellyflow::node_bounds_checked(pending.pos, card, spec.origin)
                     .ok_or(StoreError::InvalidGeometry)?;
                 if !bounds.contains_rect(placed) {

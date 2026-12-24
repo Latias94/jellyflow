@@ -118,6 +118,16 @@ fn stamped_routes_keep_the_geometry_origin_without_an_explicit_engine() {
     let mismatched = route_edges_stamped(&store, &request, Some(&sibling)).unwrap();
     assert!(!mismatched.is_fresh_for(&store, Some(&sibling)));
     assert!(mismatched.try_install_routes(&mut sibling, &store).is_err());
+    let locks = owner.view().coordinate_lock_rev();
+    owner.replace_fold_compaction_overrides(
+        [(a, [(a, CanvasPoint::new(120., 40.))].into_iter().collect())]
+            .into_iter()
+            .collect(),
+        false,
+    );
+    assert_eq!(owner.view().coordinate_lock_rev(), locks);
+    assert!(!routes.is_fresh_for(&store, Some(&owner)));
+    assert!(routes.try_install_routes(&mut owner, &store).is_err());
 }
 
 #[test]
@@ -204,6 +214,38 @@ fn timeline_item_scopes_bind_only_their_own_lane_frames() {
     )
     .unwrap();
     assert_eq!(hidden.solved_containers, [first].into_iter().collect());
+}
+
+#[test]
+fn timeline_scoped_binding_defaults_omitted_items_to_lane_zero_and_last_spec_wins() {
+    let mut graph: Graph = Graph::new();
+    let first = graph.add_node(frame(1000.));
+    let second = graph.add_node(frame(2000.));
+    let item = graph.add_node(card(0., 0.).with_container(first));
+    let lanes = [first, second].map(|id| TimelineLane::default().with_container(id));
+    let omitted = layout(
+        &graph,
+        &LayoutRequest::timeline(TimelineOptions::default().with_lanes(lanes))
+            .with_scope(LayoutScope::nodes([item])),
+    )
+    .unwrap();
+    assert_eq!(omitted.solved_containers, [first].into_iter().collect());
+
+    // An obsolete first entry cannot pull in a frame the final lane does not own.
+    let options = TimelineOptions::default().with_lanes(lanes).with_items([
+        TimelineItemSpec::new(item, 0, TimelinePosition::Point(0.)),
+        TimelineItemSpec::new(item, 1, TimelinePosition::Point(1.)),
+    ]);
+    let request = LayoutRequest::timeline(options).with_scope(LayoutScope::nodes([item]));
+    assert!(
+        layout(&graph, &request)
+            .unwrap()
+            .solved_containers
+            .is_empty()
+    );
+    graph.nodes.get_mut(&item).unwrap().container = Some(second);
+    let duplicate = layout(&graph, &request).unwrap();
+    assert_eq!(duplicate.solved_containers, [second].into_iter().collect());
 }
 
 #[test]

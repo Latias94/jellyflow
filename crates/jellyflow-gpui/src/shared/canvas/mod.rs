@@ -228,6 +228,8 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     id: ElementId,
     source: Entity<S>,
     engine: Rc<RefCell<CanvasEngine>>,
+    edit_token: Cell<u64>,
+    observed_edit_identity: Cell<(jellyflow::PaneId, u64)>,
     appearance: CanvasAppearance,
     renderer: NodeRenderer<S>,
     node_adornment_renderer: Option<crate::NodeAdornmentRenderer<S>>,
@@ -371,12 +373,15 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         engine.sync(source.read(cx));
         engine.set_reduce_motion(cx.reduce_motion());
         let last_document = source.read(cx).document_key();
+        let edit_identity = (engine.pane_id(), engine.edit_generation());
         let source_subscription = cx.observe(&source, |this, _, cx| this.sync_now(cx));
         Self {
             id: id.into(),
             last_document: Some(last_document),
             source,
             engine: Rc::new(RefCell::new(engine)),
+            edit_token: Cell::new(0),
+            observed_edit_identity: Cell::new(edit_identity),
             appearance: CanvasAppearance::default(),
             renderer,
             node_adornment_renderer: None,
@@ -803,6 +808,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.sync_document(cx);
         self.sync_reduce_motion(cx);
         let (result, effects) = update(self, &mut self.engine.borrow_mut(), cx);
+        self.observe_edit_identity();
         let minimap_drag_ended =
             was_minimap_dragging && !self.engine.borrow().is_minimap_dragging();
         if minimap_drag_ended {
@@ -826,6 +832,16 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             self.publish_effects(effects, cx);
         }
         result
+    }
+
+    fn observe_edit_identity(&self) {
+        let identity = {
+            let engine = self.engine.borrow();
+            (engine.pane_id(), engine.edit_generation())
+        };
+        if self.observed_edit_identity.replace(identity) != identity {
+            self.edit_token.set(self.edit_token.get().wrapping_add(1));
+        }
     }
 
     fn update_effects(

@@ -471,8 +471,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     /// Capture this value before starting asynchronous work for the current editor.
     #[must_use]
     pub fn active_edit_generation(&self) -> Option<u64> {
+        self.observe_edit_identity();
         let engine = self.engine();
-        engine.editing_node().map(|_| engine.edit_generation())
+        engine.editing_node().map(|_| self.edit_token.get())
     }
 
     /// Ignore late completions, including those for a previous edit of the same node.
@@ -856,13 +857,26 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             cx.stop_propagation();
         }
         // Return boundary navigation to Kit without replaying the key through the resolver.
+        let policy = self.profile().bindings.tab_navigation;
         if !consumed
+            && pressed
+            && !repeat
             && logical == LogicalKey::Tab
-            && let Some(KeyBinding::Action(jellyflow::CanvasKeyAction::FocusNext { reverse })) =
-                resolved
-            && self.profile().bindings.tab_navigation
-                == jellyflow::TabNavigationPolicy::ExitAtBoundary
+            && matches!(
+                sample.modifiers,
+                jellyflow::ModifiersState::NONE | jellyflow::ModifiersState::SHIFT
+            )
+            && policy != jellyflow::TabNavigationPolicy::Host
         {
+            let reverse = match resolved {
+                None => key.modifiers.shift,
+                Some(KeyBinding::Action(jellyflow::CanvasKeyAction::FocusNext { reverse }))
+                    if policy == jellyflow::TabNavigationPolicy::ExitAtBoundary =>
+                {
+                    reverse
+                }
+                _ => return,
+            };
             let name = if reverse {
                 "root::TabPrev"
             } else {

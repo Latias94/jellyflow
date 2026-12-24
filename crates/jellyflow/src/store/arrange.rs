@@ -534,13 +534,18 @@ fn anchored_limit(pos: f32, origin: f32, lo: f32, hi: f32) -> f32 {
         limit = limit.min((f64::from(hi) - pos) / (1.0 - origin));
     }
     // Match node_bounds: the near edge is narrowed before adding the length.
-    let length = limit as f32;
-    let start = (pos - f64::from(length) * origin) as f32;
-    if f64::from(length) > limit || start < lo || start + length > hi {
-        length.next_down()
-    } else {
-        length
+    let mut length = limit as f32;
+    for _ in 0..8 {
+        let start = (pos - f64::from(length) * origin) as f32;
+        if f64::from(length) <= limit && start >= lo && start + length <= hi {
+            break;
+        }
+        if length <= 0.0 {
+            break;
+        }
+        length = length.next_down();
     }
+    length
 }
 
 fn matched_extent(

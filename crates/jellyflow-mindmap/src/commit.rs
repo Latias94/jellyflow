@@ -117,9 +117,17 @@ impl MindmapCommitReport {
         };
         if receipt.document_key() != source.document_key()
             || source.revisions() != Some(receipt.revisions)
-            || plan
-                .view_origin
-                .is_some_and(|(pane, _)| pane != engine.pane_id().as_u64())
+            || plan.view_origin.is_some_and(|(pane, rev)| {
+                let view = engine.view();
+                pane != engine.pane_id().as_u64() || (rev != view.coordinate_lock_rev()
+                    // Receipt sync may invalidate unrelated routes or remove merged nodes.
+                    && plan.drop_projection.as_ref().is_none_or(|snapshot| {
+                        snapshot.policy != view.layout_coordinate_policy()
+                            || snapshot.owners.iter().any(|(&id, &owner)| {
+                                source.node(id).is_some() && owner != (view.is_node_projected(id), view.projected_layout_owner(id))
+                            })
+                    }))
+            })
             || !engine.is_spatially_synced_with(source)
             || !effects
                 .events

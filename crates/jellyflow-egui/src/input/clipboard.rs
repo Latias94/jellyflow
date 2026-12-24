@@ -105,18 +105,15 @@ impl PasteScope {
         let mut actions = Vec::with_capacity(events.len());
         for (index, event) in events.iter().enumerate() {
             let key_paste = is_key_paste(event, engine, key_resolver);
-            // A payload may follow key-up, but a new chord starts a separate paste.
-            if released.is_some()
-                && let Event::Key {
-                    key,
-                    pressed: true,
-                    repeat: false,
-                    ..
-                } = event
-                && (key_paste || *key == Key::V)
+            // A native payload can replace V-down entirely. Only a released V
+            // can still own that payload as part of the same gesture.
+            let new_chord = matches!(event, Event::Key { key, pressed: true, repeat: false, .. } if key_paste || *key == Key::V);
+            if let Some((key, _)) = released
+                && (new_chord || (key != Key::V && is_payload(event)))
             {
                 settle_paste(&events[gesture_start..index], &mut actions[gesture_start..]);
                 gesture_start = index;
+                released = None;
             }
             let matched = match event {
                 Event::ModifiersChanged(mods) => {
@@ -208,7 +205,7 @@ impl PasteScope {
                             key: Some(Key::V),
                         });
                     delivered_here = false;
-                    released = Some(gesture.owner);
+                    released = Some((Key::V, gesture.owner));
                     let action = if gesture.delivered {
                         PasteAction::Echo
                     } else {
@@ -230,16 +227,16 @@ impl PasteScope {
                                 key: Some(*key),
                             });
                     delivered_here = false;
-                    released = Some(gesture.owner);
+                    released = Some((*key, gesture.owner));
                     Some((gesture.owner, PasteAction::Echo))
                 }
                 Event::Paste(_) | Event::PasteImage(_) => {
-                    let owner = if let Some(owner) = released {
+                    let owner = if let Some((_, owner)) = released {
                         self.cancelled_payload = false;
                         owner
                     } else if self.gesture.is_none() && std::mem::take(&mut self.cancelled_payload)
                     {
-                        released = Some(None);
+                        released = Some((Key::V, None));
                         None
                     } else {
                         let owner = match self.gesture {

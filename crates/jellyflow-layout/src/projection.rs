@@ -316,16 +316,28 @@ impl PreparedRun {
                 && !timeline_containers.is_empty()
             {
                 work.charge(options.items.len())?;
+                let mut item_lanes = FxHashMap::default();
+                item_lanes
+                    .try_reserve(options.items.len())
+                    .map_err(|_| LayoutError::InvalidOptions("too many timeline items"))?;
                 for item in &options.items {
-                    if !bound_lanes.contains(&item.lane)
-                        && members.contains(&item.node)
-                        && let Some(id) =
-                            options.lanes.get(item.lane).and_then(|lane| lane.container)
-                        && source
-                            .node(item.node)
-                            .is_some_and(|node| node.container == Some(id))
+                    item_lanes.insert(item.node, item.lane);
+                }
+                work.charge(members.len())?;
+                for &member in members.iter() {
+                    let Some(node) = source.node(member) else {
+                        continue;
+                    };
+                    let lane = match item_lanes.get(&member) {
+                        Some(&index) => index,
+                        None if node.is_container => continue,
+                        None => 0,
+                    };
+                    if !bound_lanes.contains(&lane)
+                        && let Some(id) = options.lanes.get(lane).and_then(|lane| lane.container)
+                        && node.container == Some(id)
                     {
-                        bound_lanes.insert(item.lane);
+                        bound_lanes.insert(lane);
                     }
                 }
             }

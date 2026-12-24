@@ -258,6 +258,114 @@ fn projected_match_size_rounds_a_fractional_anchor_limit_inward() {
     assert_eq!(store.node(id).unwrap().pos, point(10.));
 }
 
+#[test]
+fn projected_match_size_rounds_multiple_fractional_anchor_ulps_inward() {
+    let mut graph: Graph = Graph::new();
+    let extent = CanvasRect::new(CanvasPoint::new(-690., 0.), CanvasSize::new(300., 300.));
+    let id = graph.add_node(
+        card(-476., 80.)
+            .with_origin((0.3, 0.))
+            .with_extent(NodeExtent::Rect(extent)),
+    );
+    let reference = graph.add_node(card(400., 200.));
+    let mut store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::default();
+    engine.set_layout_coordinate_policy(LayoutCoordinatePolicy::ProjectedView);
+    engine.sync(&store);
+    let batch = plan_match_size(
+        &store,
+        engine.view(),
+        &store.policy(),
+        [id],
+        MatchSizeAxis::Width,
+        MatchSizeTarget::Reference(reference),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.apply_change_batch(&batch),
+        ApplyOutcome::Applied(_)
+    ));
+    let rect = synced(&store).node_rect(&store, id).unwrap();
+    assert!(extent.contains_rect(rect));
+    assert_eq!(rect.size.width, 122.857_13);
+}
+
+#[test]
+fn guarded_undo_preserves_remote_reconnect_after_port_recreation() {
+    let (mut graph, [a, b, c]) = cards();
+    let d = graph.add_node(card(700., 100.));
+    let out = graph.add_port(Port::new(a, "out", PortDirection::Out));
+    let input = graph.add_port(Port::new(b, "input", PortDirection::In));
+    let c_input = graph.add_port(Port::new(c, "input", PortDirection::In));
+    let d_input = graph.add_port(Port::new(d, "input", PortDirection::In));
+    let edge = graph.add_edge(Edge::between_ports(a, out, b, input));
+    let mut store = GraphStore::new(graph);
+    store
+        .transaction(|tx| {
+            tx.reconnect(
+                edge,
+                EdgeEndpoint::Target,
+                ConnectionEndpoint::port(c, c_input),
+            )?;
+            let mut replacement = tx.remove_port(input)?;
+            replacement.key = "replacement".into();
+            tx.add_port(replacement)?;
+            tx.reconnect(
+                edge,
+                EdgeEndpoint::Target,
+                ConnectionEndpoint::port(b, input),
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    store
+        .remote_transaction(|tx| {
+            tx.reconnect(
+                edge,
+                EdgeEndpoint::Target,
+                ConnectionEndpoint::port(d, d_input),
+            )
+        })
+        .unwrap();
+    assert!(store.undo());
+    let edge_after = store.edge(edge).unwrap();
+    assert_eq!(edge_after.target, d);
+    assert_eq!(edge_after.target_anchor, EdgeAnchor::port(d_input));
+}
+
+#[test]
+fn guarded_undo_preserves_remote_reparent_after_parent_recreation() {
+    let (mut graph, [parent, child, other]) = cards();
+    graph.nodes.get_mut(&parent).unwrap().is_container = true;
+    graph.nodes.get_mut(&other).unwrap().is_container = true;
+    graph.nodes.get_mut(&child).unwrap().container = Some(parent);
+    graph.nodes.get_mut(&child).unwrap().branch_parent = Some(parent);
+    let mut replacement = graph.nodes[&parent].clone();
+    replacement.pos = point(200.);
+    let mut store = GraphStore::new(graph);
+    store
+        .transaction(|tx| {
+            tx.delete([parent], []);
+            tx.add_node_with_ports(replacement, [])?;
+            tx.set_container(child, Some(parent))?;
+            tx.reparent_branch(child, Some(parent), 0, None)?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    store
+        .remote_transaction(|tx| {
+            tx.set_container(child, Some(other))?;
+            tx.reparent_branch(child, Some(other), 0, None)
+        })
+        .unwrap();
+    assert!(store.undo());
+    assert_eq!(store.node(child).unwrap().branch_parent, Some(other));
+    assert_eq!(store.node(child).unwrap().container, Some(other));
+    assert!(store.redo());
+    assert_eq!(store.node(child).unwrap().branch_parent, Some(other));
+    assert_eq!(store.node(child).unwrap().container, Some(other));
+}
+
 fn check_reconnected_delete(port_only: bool) {
     let (mut graph, [a, b, c]) = cards();
     let out = graph.add_port(Port::new(a, "out", PortDirection::Out));

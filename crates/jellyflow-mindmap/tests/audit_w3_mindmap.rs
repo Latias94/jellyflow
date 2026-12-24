@@ -471,3 +471,48 @@ fn stationary_projected_sibling_does_not_count_as_unrelated_motion() {
     assert_eq!(impact.max_displacement_px, 20.);
     assert_eq!(impact.moved_unrelated_nodes, 0);
 }
+
+#[test]
+fn projected_external_drop_rechecks_explicit_extent_in_document_space() {
+    let mut graph: Graph = Graph::new();
+    let size = CanvasSize::new(400., 300.);
+    let frame = graph.add_node(Node::container_frame(
+        "frame",
+        CanvasRect::new(CanvasPoint::default(), size),
+        (),
+    ));
+    let store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::default();
+    engine.set_layout_coordinate_policy(LayoutCoordinatePolicy::ProjectedNodesOnly);
+    let origin = CanvasPoint::new(1000., 0.);
+    engine.apply_projected_scope_patch(
+        &store,
+        frame,
+        [(frame, origin)],
+        [(frame, CanvasRect::new(origin, size))],
+        [],
+        true,
+        false,
+    );
+    let release = CanvasPoint::new(1050., 50.);
+    let mut drop = request(DropIntent::InsideContainer { container: frame });
+    drop.drop_canvas_pos = Some(release);
+    let mut spec = PendingNodeSpec::new(NodeId::new(), CanvasSize::new(80., 60.));
+    spec.sizing = NodeSizing::fixed_size(spec.size_hint);
+    spec.extent = NodeExtent::Rect(CanvasRect::new(release, spec.size_hint));
+    let stamp = DocumentStamp::of(&store);
+    let result = try_plan_external_mindmap_drop(
+        &store,
+        engine.view(),
+        &drop,
+        &MindmapPolicy::default(),
+        &mut LayoutScratch::default(),
+        Some(spec),
+    );
+    assert!(matches!(
+        result,
+        Err(MindmapError::Invalid("layout exceeds node extent"))
+    ));
+    assert_eq!(stamp, DocumentStamp::of(&store));
+    assert!(!store.can_undo());
+}

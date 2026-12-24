@@ -60,6 +60,34 @@ fn settle(ui: &mut VisualTestContext, canvas: &Entity<Canvas>) {
 }
 
 #[test]
+fn replacing_the_engine_invalidates_edit_tokens_even_when_generations_match() {
+    let mut graph = Graph::new();
+    let node = graph.add_node(card(100., 100.));
+    let (_, mut ui, canvas) = mount(graph);
+    ui.update(|window, cx| {
+        canvas.update(cx, |c, cx| {
+            c.begin_edit(node, cx);
+            let old = c.active_edit_generation().unwrap();
+            c.with_engine_mut(cx, |engine, source| {
+                let pane = engine.pane_id();
+                let generation = engine.edit_generation();
+                *engine = jellyflow::CanvasEngine::default();
+                engine.sync(source);
+                engine.begin_edit(node);
+                assert_ne!(engine.pane_id(), pane);
+                assert_eq!(engine.edit_generation(), generation);
+            });
+            let current = c.active_edit_generation().unwrap();
+            assert_ne!(old, current);
+            let policy = jellyflow::EndEditFocusPolicy::RestoreIfOwned;
+            assert!(!c.end_edit_if_current(old, policy, window, cx));
+            assert_eq!(c.editing_node(), Some(node));
+            assert!(c.end_edit_if_current(current, policy, window, cx));
+        });
+    });
+}
+
+#[test]
 fn reopening_the_same_editor_inside_engine_mutation_invalidates_late_completions() {
     use jellyflow::{EditEndReason, EndEditFocusPolicy};
 

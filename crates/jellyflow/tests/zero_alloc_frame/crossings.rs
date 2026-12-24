@@ -136,3 +136,64 @@ fn fine_crossing_has_zero_pixel_drift() {
 fn fine_crossing_finds_both_transverse_cuts() {
     check([-0.25, 0.25, 0.25, -0.25], &[20.8, 75.2]);
 }
+
+#[test]
+fn shared_upper_polyline_reuses_visible_segment_storage() {
+    let mut graph: Graph = Graph::new();
+    for i in 1..=33 {
+        let y = if i == 33 { 0. } else { i as f32 * 10. };
+        let a = graph.add_node(node_at(-16., y - 8.).with_fixed_size(CanvasSize::new(16., 16.)));
+        let b = graph.add_node(
+            node_at(400., if i == 33 { 322. } else { y - 8. })
+                .with_fixed_size(CanvasSize::new(16., 16.)),
+        );
+        let mut edge = Edge::with_anchors(
+            a,
+            EdgeAnchor::side(HandlePosition::Right),
+            b,
+            EdgeAnchor::side(HandlePosition::Left),
+            (),
+        )
+        .with_id(EdgeId::from_u64(i))
+        .with_route(EdgeRoute::Straight);
+        if i == 33 {
+            let points = (1..=20000)
+                .map(|j| CanvasPoint::new(200., j as f32 - 20000.))
+                .collect();
+            edge = edge
+                .with_waypoints(points)
+                .with_route(EdgeRoute::polyline());
+        }
+        graph.add_edge(edge);
+    }
+    let store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::default();
+    profile.scene.edge_crossings = EdgeCrossingPolicy::Gap {
+        width_px: 4.,
+        max_crossings: 32,
+    };
+    let mut engine = CanvasEngine::new(profile);
+    let mut mount = MountPlan::default();
+    let mut frame = FramePlan::default();
+    for step in 0..8 {
+        let n = allocations(|| {
+            engine.begin_frame_into(&store, ViewSize::new(420., 360.), &mut mount);
+            assert_eq!(
+                engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+                FinishFrameStatus::Accepted
+            );
+        });
+        assert_eq!(
+            frame
+                .edge_plan
+                .resting_edges
+                .iter()
+                .filter(|e| !frame.edge_plan.crossing_gaps(e).is_empty())
+                .count(),
+            32
+        );
+        if step >= 4 {
+            assert_eq!(n, 0);
+        }
+    }
+}

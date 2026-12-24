@@ -153,6 +153,7 @@ pub(crate) fn prepare<'a, S: GraphSource + ?Sized>(
         geometry,
         plan: MindmapPlan {
             view_origin: geometry.view_origin(),
+            drop_projection: None,
             projected_baseline: Default::default(),
             base_source_id: stamp.key.source_id(),
             base_document_key: Some(stamp.key),
