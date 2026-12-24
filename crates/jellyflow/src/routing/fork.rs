@@ -2,7 +2,7 @@ use crate::geometry::CanvasPoint;
 use crate::model::{EdgeRoute, HandlePosition};
 
 use super::anchors::handle_dir;
-use super::path::{edge_center_label, polyline_midpoint_label, rounded_path, translate_checked};
+use super::path::{edge_center_label, polyline_midpoint_label, translate_checked};
 use super::{EdgeEndpointPosition, EdgePath, PathCommand};
 
 /// The shared parent stem and the independently interactive child path.
@@ -20,6 +20,21 @@ pub fn fork_spine_segments(
     target: EdgeEndpointPosition,
     spine_offset: f32,
     border_radius: f32,
+) -> Option<ForkSpineSegments> {
+    fork_into(
+        source,
+        target,
+        spine_offset,
+        border_radius,
+        EdgePath::empty(),
+    )
+}
+fn fork_into(
+    source: EdgeEndpointPosition,
+    target: EdgeEndpointPosition,
+    spine_offset: f32,
+    border_radius: f32,
+    mut branch_path: EdgePath,
 ) -> Option<ForkSpineSegments> {
     if !source.point.is_finite()
         || !target.point.is_finite()
@@ -41,7 +56,8 @@ pub fn fork_spine_segments(
         }
     };
     let points = [junction, elbow, target.point];
-    let branch_path = rounded_path(&points, polyline_midpoint_label(&points)?, border_radius)?;
+    branch_path.label = polyline_midpoint_label(&points)?;
+    super::path::rounded_path_into(&points, border_radius, &mut branch_path.commands)?;
     branch_path.is_finite().then_some(ForkSpineSegments {
         trunk_segment: (source.point != junction).then_some((source.point, junction)),
         branch_path,
@@ -51,13 +67,14 @@ pub fn fork_spine_segments(
 /// The public split retains the complete path from the junction for standalone
 /// callers. In the canvas the straight run along the spine is paint-only too.
 /// Keep the rounded elbow and outgoing leg as the child-specific hit path.
-pub(crate) fn interactive_fork(
+pub(crate) fn refill_fork(
     source: EdgeEndpointPosition,
     target: EdgeEndpointPosition,
     offset: f32,
     radius: f32,
+    path: EdgePath,
 ) -> Option<ForkSpineSegments> {
-    let mut split = fork_spine_segments(source, target, offset, radius)?;
+    let mut split = fork_into(source, target, offset, radius, path)?;
     let junction = split.trunk_segment.map_or(source.point, |(_, end)| end);
     let path = &mut split.branch_path;
     if let Some(&PathCommand::LineTo(end)) = path.commands.get(1) {

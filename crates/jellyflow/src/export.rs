@@ -8,11 +8,10 @@ use std::fmt::Write;
 use crate::geometry::include_canvas_rect;
 use crate::{
     CanvasPoint, CanvasRect, CanvasSize, CanvasView, EdgeFlattenOptions, EdgeId,
-    EdgeLabelCandidate, EdgeMarkerKind, EdgePaintItem, EdgePath, EdgePathRef, FlattenedEdgePath,
-    ForkTrunkPaintItem, ForkWingAccumulator, GraphSource, HierarchicalSpatialIndex,
-    InteractionPresentation, NodeFacts, NodeId, PathCommand, ViewEdgeId, ViewPoint, ViewRect,
-    ViewSize, ViewportTransform, flatten_edge_path, knockout_polyline_spans,
-    resolve_edge_label_rects,
+    EdgeLabelCandidate, EdgeMarkerKind, EdgePaintItem, EdgePath, ForkTrunkPaintItem,
+    ForkWingAccumulator, GraphSource, HierarchicalSpatialIndex, InteractionPresentation, NodeFacts,
+    NodeId, PathCommand, ViewEdgeId, ViewPoint, ViewRect, ViewSize, ViewportTransform,
+    flatten_edge_path, knockout_polyline_spans, resolve_edge_label_rects,
 };
 
 /// The effectively visible document content to export.
@@ -636,13 +635,13 @@ fn paint_nodes<S: GraphSource + ?Sized>(
         } else {
             None
         };
+        if !node.is_container || view.is_container_collapsed(id) {
+            obstacles.extend(rect.to_view_rect(ViewportTransform::default()));
+        }
         if !scope.intersects(visual_bounds) {
             continue;
         }
         include_canvas_rect(&mut scene.bounds, visual_bounds);
-        if !node.is_container || view.is_container_collapsed(id) {
-            obstacles.extend(rect.to_view_rect(ViewportTransform::default()));
-        }
         let output = if node.z_index < 0 {
             &mut scene.backdrop
         } else {
@@ -749,7 +748,21 @@ fn paint_edges<S: GraphSource + ?Sized>(
         &plan.fork_trunks
     };
     let default_trunk_key = default_style.fork_trunk_key();
+    // The wing accumulator resolves one style for each parent and direction.
+    // Composite all runs in that wing once, including the shared T junction.
+    let mut groups: Vec<Vec<_>> = Vec::new();
+    let mut by_wing = rustc_hash::FxHashMap::default();
     for (slot, trunk) in trunks.iter().enumerate() {
+        let index = *by_wing
+            .entry((trunk.parent, trunk.side))
+            .or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+        groups[index].push((slot, trunk));
+    }
+    for group in groups {
+        let trunk = group[0].1;
         let ((stroke_color, opacity_bits, dash_array, dash_offset_bits), width, _) = wings.resolve(
             trunk.parent,
             trunk.side,
@@ -760,27 +773,45 @@ fn paint_edges<S: GraphSource + ?Sized>(
             stroke_color: Cow::Borrowed(stroke_color),
             stroke_width: width,
             dash_array: dash_array.map(str::to_owned),
-            opacity: f32::from_bits(opacity_bits),
+            opacity: 1.,
             gradient_end_color: None,
             dash_offset: f32::from_bits(dash_offset_bits),
         };
-        let commands = [
-            PathCommand::MoveTo(trunk.start),
-            PathCommand::LineTo(trunk.end),
-        ];
-        let path = export_path(commands.to_vec());
-        let id = trunk.parent.to_string();
-        let key = format!("trunk-{slot}");
-        paint_path(
-            scene,
-            &path,
-            None,
-            scope,
-            &knockouts,
-            &style,
-            options,
-            SvgPathTag::new("data-trunk", &id, &key),
-        );
+        let opacity = f32::from_bits(opacity_bits);
+        if opacity == 0. {
+            continue;
+        }
+        let before = scene.edges.len();
+        if opacity < 1. {
+            writeln!(scene.edges, "<g opacity=\"{opacity}\">").unwrap();
+        }
+        let content = scene.edges.len();
+        for (slot, trunk) in group {
+            let commands = [
+                PathCommand::MoveTo(trunk.start),
+                PathCommand::LineTo(trunk.end),
+            ];
+            let path = export_path(commands.to_vec());
+            let id = trunk.parent.to_string();
+            let key = format!("trunk-{slot}");
+            paint_path(
+                scene,
+                &path,
+                None,
+                scope,
+                &knockouts,
+                &style,
+                options,
+                SvgPathTag::new("data-trunk", &id, &key),
+            );
+        }
+        if opacity < 1. {
+            if scene.edges.len() == content {
+                scene.edges.truncate(before);
+            } else {
+                scene.edges.push_str("</g>\n");
+            }
+        }
     }
     for bracket in &plan.summary_brackets {
         if !scope.includes_node(view, bracket.summary_node) {
@@ -806,25 +837,15 @@ fn paint_edges<S: GraphSource + ?Sized>(
         let Some(path) = plan.path(edge, view) else {
             continue;
         };
-        let (attribute, id, key, flattened) = match edge.view_edge {
-            ViewEdgeId::Authored(id) => (
-                "data-edge",
-                id.to_string(),
-                format!("edge-{id}"),
-                view.edge_route(id).map(|route| &route.flattened),
-            ),
+        let (attribute, id, key) = match edge.view_edge {
+            ViewEdgeId::Authored(id) => ("data-edge", id.to_string(), format!("edge-{id}")),
             ViewEdgeId::Structural(id) => (
                 "data-structural",
                 id.to_string(),
                 format!("structural-{id}"),
-                view.structural_route(id).map(|route| &route.flattened),
             ),
         };
-        let flattened = if matches!(edge.path, EdgePathRef::Dynamic(_)) {
-            None
-        } else {
-            flattened
-        };
+        let flattened = plan.paint_segments(edge, view);
         paint_path(
             scene,
             &path.to_owned(),
@@ -835,6 +856,7 @@ fn paint_edges<S: GraphSource + ?Sized>(
             options,
             SvgPathTag {
                 markers: [edge.source_marker, edge.target_marker],
+                source_backoff: edge.source_marker_backoff_px,
                 target_backoff: edge.target_marker_backoff_px,
                 ..SvgPathTag::new(attribute, &id, &key)
             },
@@ -1271,6 +1293,7 @@ struct SvgPathTag<'a> {
     id: &'a str,
     key: &'a str,
     markers: [EdgeMarkerKind; 2],
+    source_backoff: f32,
     target_backoff: f32,
 }
 
@@ -1281,6 +1304,7 @@ impl<'a> SvgPathTag<'a> {
             id,
             key,
             markers: [EdgeMarkerKind::None; 2],
+            source_backoff: 0.,
             target_backoff: 0.,
         }
     }
@@ -1290,7 +1314,7 @@ impl<'a> SvgPathTag<'a> {
 fn paint_path(
     scene: &mut SvgScene,
     path: &EdgePath,
-    flattened: Option<&FlattenedEdgePath>,
+    flattened: Option<&[crate::EdgePathSegment]>,
     scope: &ExportScope,
     knockouts: &LabelKnockouts,
     style: &ResolvedSvgEdgeStyle<'_>,
@@ -1302,6 +1326,7 @@ fn paint_path(
         id,
         key,
         markers: [source, target],
+        source_backoff,
         target_backoff,
     } = tag;
     let shaft_radius = style.stroke_width * 0.5;
@@ -1313,7 +1338,13 @@ fn paint_path(
     };
     let start = path.commands.first().map(command_endpoint);
     let end = path.commands.last().map(command_endpoint);
-    let ink = world_ink(path, [source, target], style.stroke_width, target_backoff);
+    let ink = world_ink(
+        path,
+        [source, target],
+        style.stroke_width,
+        source_backoff,
+        target_backoff,
+    );
     let marker_bounds = ink.markers.map(|shape| {
         shape?
             .cull_bounds
@@ -1348,9 +1379,16 @@ fn paint_path(
                 Some(flattened) => cuts_labels(flattened, shaft_radius, &local_knockouts),
                 None => flatten_edge_path(path, EdgeFlattenOptions::default())
                     .ok()
-                    .is_none_or(|flat| cuts_labels(&flat, shaft_radius, &local_knockouts)),
+                    .is_none_or(|flat| cuts_labels(&flat.segments, shaft_radius, &local_knockouts)),
             });
-    let stroke = if let Some(target_color) = &style.gradient_end_color {
+    let bands = style
+        .gradient_end_color
+        .as_ref()
+        .and(flattened)
+        .filter(|s| s.len() > 1);
+    let stroke = if let Some(target_color) = &style.gradient_end_color
+        && bands.is_none()
+    {
         let (start, end) = match (start, end) {
             (Some(start), Some(end)) if start != end => (start, end),
             _ => (
@@ -1404,21 +1442,68 @@ fn paint_path(
         }
         definitions.push_str("</mask>\n");
     }
-    write!(output, "<path {attribute}=\"{id}\" d=\"{}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"",
-        ink.shaft, style.stroke_width).unwrap();
-    if let Some(array) = &style.dash_array {
-        write!(
-            output,
-            " stroke-dasharray=\"{}\" stroke-dashoffset=\"{}\"",
-            xml(array),
-            style.dash_offset + ink.trim as f32
-        )
-        .unwrap();
+    let mut emit = |data: &str, stroke: &str, trim: f64| {
+        write!(output,"<path {attribute}=\"{id}\" d=\"{data}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"",style.stroke_width).unwrap();
+        if let Some(array) = &style.dash_array {
+            write!(
+                output,
+                " stroke-dasharray=\"{}\" stroke-dashoffset=\"{}\"",
+                xml(array),
+                style.dash_offset + trim as f32
+            )
+            .unwrap();
+        }
+        if transparent_open {
+            write!(output, " mask=\"url(#jf-{key}-open)\"").unwrap();
+        }
+        output.push_str("/>\n");
+    };
+    if let (Some(segments), Some(target)) = (bands, &style.gradient_end_color) {
+        // Extend each gradient axis to the full arc length. SVG then samples
+        // the correct subrange for any CSS color, including named colors.
+        let vector = |s: &crate::EdgePathSegment| {
+            (
+                f64::from(s.to.x) - f64::from(s.from.x),
+                f64::from(s.to.y) - f64::from(s.from.y),
+            )
+        };
+        let total: f64 = segments
+            .iter()
+            .map(|s| {
+                let (x, y) = vector(s);
+                x.hypot(y)
+            })
+            .sum();
+        let mut base = 0f64;
+        for (i, segment) in segments.iter().enumerate() {
+            let (dx, dy) = vector(segment);
+            let length = dx.hypot(dy);
+            let start = base.max(ink.trim);
+            let end = (base + length).min(total - ink.end_trim);
+            if start < end && length > 0. {
+                let at = |d: f64| {
+                    (
+                        f64::from(segment.from.x) + (d - base) * dx / length,
+                        f64::from(segment.from.y) + (d - base) * dy / length,
+                    )
+                };
+                let (x1, y1) = at(0.);
+                let (x2, y2) = at(total);
+                let name = format!("jf-{key}-gradient-{i}");
+                writeln!(definitions,r#"<linearGradient id="{name}" gradientUnits="userSpaceOnUse" x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}"><stop offset="0" stop-color="{}"/><stop offset="1" stop-color="{}"/></linearGradient>"#,xml(&style.stroke_color),xml(target)).unwrap();
+                let (x, y) = at(start);
+                let (u, v) = at(end);
+                emit(
+                    &format!("M{x} {y}L{u} {v}"),
+                    &format!("url(#{name})"),
+                    start,
+                );
+            }
+            base += length;
+        }
+    } else {
+        emit(&ink.shaft, &stroke, ink.trim);
     }
-    if transparent_open {
-        write!(output, " mask=\"url(#jf-{key}-open)\"").unwrap();
-    }
-    output.push_str("/>\n");
     for ((end, kind, color), shape) in [
         ("start", source, style.stroke_color.as_ref()),
         (
@@ -1451,14 +1536,18 @@ fn paint_path(
     output.push_str("</g>\n");
 }
 
-fn cuts_labels(path: &FlattenedEdgePath, shaft_radius: f32, knockouts: &[CanvasRect]) -> bool {
+fn cuts_labels(
+    path: &[crate::EdgePathSegment],
+    shaft_radius: f32,
+    knockouts: &[CanvasRect],
+) -> bool {
     let clearance = shaft_radius + crate::routing::DEFAULT_EDGE_FLATTEN_ERROR;
     let knockouts: Vec<_> = knockouts
         .iter()
         .filter_map(|rect| rect.expand(clearance))
         .filter_map(|rect| rect.to_view_rect(ViewportTransform::default()))
         .collect();
-    path.segments.iter().any(|segment| {
+    path.iter().any(|segment| {
         if segment.from == segment.to {
             return false;
         }
@@ -1538,6 +1627,7 @@ fn marker_geometry(output: &mut String, shape: &crate::MarkerShape) {
 struct WorldInk {
     shaft: String,
     trim: f64,
+    end_trim: f64,
     markers: [Option<crate::MarkerShape>; 2],
 }
 
@@ -1545,11 +1635,13 @@ fn world_ink(
     path: &EdgePath,
     kinds: [EdgeMarkerKind; 2],
     width: f32,
+    source_backoff: f32,
     target_backoff: f32,
 ) -> WorldInk {
     let plain = || WorldInk {
         shaft: path_data(&path.commands),
         trim: 0.,
+        end_trim: 0.,
         markers: [None; 2],
     };
     if kinds == [EdgeMarkerKind::None; 2] {
@@ -1581,9 +1673,14 @@ fn world_ink(
         })
         .collect();
     let total = pieces.iter().map(|p| p.3).sum();
+    let source_backoff = if kinds[0] == EdgeMarkerKind::None {
+        0.
+    } else {
+        source_backoff
+    };
     let Some(interval) = crate::resolve_edge_stroke_interval_with_cap(
         total,
-        0.,
+        f64::from(source_backoff),
         0.,
         1.,
         1.,
@@ -1606,7 +1703,7 @@ fn world_ink(
         &interval,
         single_cubic,
         1.0,
-        (0.0, target_backoff),
+        (source_backoff, target_backoff),
     );
     let markers = [
         poses[0].and_then(|pose| {
@@ -1657,6 +1754,7 @@ fn world_ink(
     WorldInk {
         shaft,
         trim: interval.shaft.start,
+        end_trim: total - interval.shaft.end,
         markers,
     }
 }

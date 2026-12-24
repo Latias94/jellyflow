@@ -164,14 +164,19 @@ fn inner_joins(
                 support_after: None,
                 bridge_to_next: false,
             };
-
+            if !join.core.is_finite() || !join.fade.is_finite() {
+                join.core = points[i];
+                join.fade = points[i];
+            }
+            let too_short =
+                |distance: f32, minimum: f32| !distance.is_finite() || distance < minimum;
             // A new intersection can reverse several preceding inner edges.
             // Pop each crossing and intersect the surviving outermost legs again.
             let clearance = 0.02 * legs[first - 1].len;
             if let Some(last) = joins.last()
                 && last.sign == sign
                 && dot > -0.2
-                && Vector::between(last.fade, join.fade).dot(prev) < clearance
+                && too_short(Vector::between(last.fade, join.fade).dot(prev), clearance)
             {
                 let before = legs[last.first - 1].dir;
                 if before.dot(next) > -0.2 && before.cross(next) * sign > 1e-4 {
@@ -183,9 +188,14 @@ fn inner_joins(
 
             // Reserve 2% at either end (98% maximum miter reach). Only an
             // actual endpoint can supply a cap anchor for a short leg.
-            let short_in = Vector::between(points[first - 1], join.fade).dot(prev) < clearance;
-            let short_out =
-                Vector::between(join.fade, points[i + 1]).dot(next) < 0.02 * legs[i].len;
+            let short_in = too_short(
+                Vector::between(points[first - 1], join.fade).dot(prev),
+                clearance,
+            );
+            let short_out = too_short(
+                Vector::between(join.fade, points[i + 1]).dot(next),
+                0.02 * legs[i].len,
+            );
             let cap = match (short_in, short_out) {
                 (true, false) if first == 1 => Some((0, prev)),
                 (false, true) if i + 2 == points.len() => Some((i + 1, next)),
@@ -197,6 +207,10 @@ fn inner_joins(
                     .normal()
                     .along(points[end], sign * (radii[end] + fringe));
             } else if short_in || short_out {
+                join.core = points[i];
+                join.fade = points[i];
+            }
+            if !join.core.is_finite() || !join.fade.is_finite() {
                 join.core = points[i];
                 join.fade = points[i];
             }

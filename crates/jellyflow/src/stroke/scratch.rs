@@ -451,11 +451,7 @@ mod tests {
             },
         ];
         let viewport = ViewportTransform::default();
-        let gaps = [EdgeCrossingGap {
-            arc_fraction: 0.5,
-            width_px: 10.0,
-            center_canvas: CanvasPoint::new(100.0, 0.0),
-        }];
+        let gaps = [EdgeCrossingGap::new(CanvasPoint::new(100., 0.), 0.5, 10.)];
         let labels = [ViewRect::new(
             ViewPoint::new(80.0, -10.0),
             ViewSize::new(40.0, 20.0),

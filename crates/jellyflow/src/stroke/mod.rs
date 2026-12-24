@@ -767,7 +767,7 @@ pub fn resolve_crossing_arc_gaps_into(
         {
             return None;
         }
-        let center = f64::from(g.arc_fraction) * total_len_px;
+        let center = g.fraction() * total_len_px;
         let half = 0.5 * f64::from(g.width_px);
         let range = (center - half).max(0.0)..(center + half).min(total_len_px);
         (!range.is_empty()).then_some(range)
@@ -1320,6 +1320,7 @@ mod tests {
             hide_markers: false,
             lod_opacity: 1.0,
             target_marker: crate::EdgeMarkerKind::None,
+            source_marker_backoff_px: 0.,
             target_marker_backoff_px: 0.,
             path: crate::EdgePathRef::Structural(child),
         };

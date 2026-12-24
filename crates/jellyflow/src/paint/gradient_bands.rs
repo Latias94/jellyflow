@@ -17,8 +17,13 @@ pub struct GradientBandBuilder {
 // Follow both sides of the seam, including a fan's stationary inner vertex.
 fn joint_backing([prev, joint, next]: &[RibbonSection; 3], pixel: f32) -> [ViewPoint; 6] {
     let toward = |p: ViewPoint, q: ViewPoint| {
-        let t = (pixel / p.distance_to(q)).min(0.5);
-        ViewPoint::new(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t)
+        let dx = f64::from(q.x) - f64::from(p.x);
+        let dy = f64::from(q.y) - f64::from(p.y);
+        let t = (f64::from(pixel) / dx.hypot(dy)).min(0.5);
+        ViewPoint::new(
+            (f64::from(p.x) + dx * t) as f32,
+            (f64::from(p.y) + dy * t) as f32,
+        )
     };
     [
         toward(joint.left, prev.left),
@@ -39,7 +44,12 @@ impl GradientBandBuilder {
         mut can_merge: impl FnMut(f64, f64) -> bool,
         mut emit: impl FnMut(GradientBand<'_>),
     ) {
-        if !pixels_per_point.is_finite() || pixels_per_point <= 0. {
+        if !pixels_per_point.is_finite()
+            || pixels_per_point <= 0.
+            || sections
+                .iter()
+                .any(|s| !s.left.is_finite() || !s.right.is_finite())
+        {
             return;
         }
         // The same section terminates one band and starts the next. Only true run ends
@@ -88,4 +98,25 @@ impl GradientBandBuilder {
             i = end;
         }
     }
+}
+
+#[test]
+fn extreme_joint_and_fold_are_finite() {
+    let section = |x| RibbonSection {
+        center: ViewPoint::new(x, 0.),
+        left: ViewPoint::new(x, -1.),
+        right: ViewPoint::new(x, 1.),
+        round_cap: false,
+        distance_px: 0.,
+    };
+    let vertices = joint_backing(&[section(-2e38), section(2e38), section(-2e38)], 1.);
+    assert!(vertices.iter().all(|v| v.is_finite()));
+    let points = [
+        ViewPoint::new(0., 2e38),
+        ViewPoint::new(1., 2e38),
+        ViewPoint::new(1., 2.1e38),
+    ];
+    let joins = crate::solve_ribbon_joins_with_fringe(&points, &[2e38; 3], 1.);
+    assert_eq!(joins.len(), 1);
+    assert!(joins[0].core.is_finite() && joins[0].fade.is_finite());
 }

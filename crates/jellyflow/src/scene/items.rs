@@ -395,6 +395,7 @@ pub struct EdgePaintItem {
     pub hide_markers: bool,
     pub lod_opacity: f32,
     pub target_marker: EdgeMarkerKind,
+    pub source_marker_backoff_px: f32,
     pub target_marker_backoff_px: f32,
     pub path: EdgePathRef,
     pub hover_progress: f32,
@@ -769,19 +770,46 @@ pub struct ExitingEdgeItem {
 }
 
 /// A screen-space interruption centered on the lower route's normalized arc length.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct EdgeCrossingGap {
     pub center_canvas: CanvasPoint,
     pub arc_fraction: f32,
     pub width_px: f32,
+    precise_fraction: Option<f64>,
+}
+impl PartialEq for EdgeCrossingGap {
+    fn eq(&self, other: &Self) -> bool {
+        self.center_canvas == other.center_canvas
+            && self.arc_fraction == other.arc_fraction
+            && self.width_px == other.width_px
+    }
 }
 impl EdgeCrossingGap {
+    pub(crate) fn at_distance(
+        point: CanvasPoint,
+        distance: f64,
+        total: f64,
+        width_px: f32,
+    ) -> Self {
+        let fraction = distance / total;
+        Self {
+            precise_fraction: ((fraction - f64::from(fraction as f32)).abs() * total > 1e-3)
+                .then_some(fraction),
+            ..Self::new(point, fraction as f32, width_px)
+        }
+    }
+    pub(crate) fn fraction(self) -> f64 {
+        self.precise_fraction
+            .filter(|v| *v as f32 == self.arc_fraction)
+            .unwrap_or(f64::from(self.arc_fraction))
+    }
     #[must_use]
     pub const fn new(center_canvas: CanvasPoint, arc_fraction: f32, width_px: f32) -> Self {
         Self {
             center_canvas,
             arc_fraction,
+            precise_fraction: None,
             width_px,
         }
     }

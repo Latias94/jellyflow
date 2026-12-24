@@ -4,7 +4,7 @@ use super::{CanvasView, LiveNodeRects, LiveStructuralRoutes, visual_node_ids};
 use crate::{
     BranchAttachment, BranchLayoutMode, BranchSide, CanvasPoint, CanvasRect, EdgeKind, EdgePath,
     EdgePosition, EdgeRoute, FlattenedEdgePath, InteractionPresentation, NodeId,
-    StructuralConnectorMode, handle_anchor_position, resolve_edge_path,
+    StructuralConnectorMode, handle_anchor_position,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -13,8 +13,28 @@ pub(super) struct SummaryBoundsCache {
     revision: u64,
     braces: RwLock<FxHashMap<NodeId, Brace>>,
     brackets: FxHashMap<NodeId, (EdgePath, Arc<FlattenedEdgePath>)>,
+    traversal: RwLock<SummaryTraversal>,
     resting: RwLock<Option<Arc<SummaryBounds>>>,
     preview: RwLock<Option<Arc<SummaryBounds>>>,
+}
+
+#[derive(Debug, Default)]
+struct SummaryTraversal {
+    revision: Option<u64>,
+    stack: Vec<(NodeId, bool)>,
+    members: FxHashSet<NodeId>,
+    order: Vec<NodeId>,
+    relevant: LiveNodeRects,
+}
+
+// Only discard the interrupted computation. Clear poison while holding the guard.
+fn cache_write<T: Default>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|err| {
+        let mut entry = err.into_inner();
+        *entry = T::default();
+        lock.clear_poison();
+        entry
+    })
 }
 
 #[derive(Debug)]
@@ -28,7 +48,7 @@ impl SummaryBoundsCache {
     pub(super) fn invalidate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.brackets.clear();
-        self.braces.get_mut().unwrap().clear();
+        cache_write(&self.braces).clear();
     }
 }
 
@@ -38,13 +58,14 @@ impl Clone for SummaryBoundsCache {
             revision: self.revision,
             braces: Default::default(),
             brackets: Default::default(),
-            resting: RwLock::new(self.resting.read().ok().and_then(|entry| entry.clone())),
+            traversal: Default::default(),
+            resting: RwLock::new(cache_write(&self.resting).clone()),
             preview: RwLock::default(),
         }
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Default)]
 struct SummaryBounds {
     revision: u64,
     live: LiveNodeRects,
@@ -407,7 +428,17 @@ impl CanvasView {
         } else {
             None
         };
-        let mut prepared = None;
+        let (old_path, flat, curves) = reusable
+            .map(|old| (old.path, old.flattened, old.curves))
+            .unwrap_or_else(|| (EdgePath::empty(), Default::default(), Default::default()));
+        let outside = |a: CanvasPoint, b: CanvasPoint, pad: f32| {
+            query.is_some_and(|q| {
+                CanvasRect::from_points(a, b)
+                    .and_then(|r| r.union(child_rect))
+                    .and_then(|r| r.expand(pad))
+                    .is_some_and(|r| !q.intersects(r))
+            })
+        };
         let (source, target, mut path, trunk_segment) = if let Some((rail_x, target_y)) =
             outline_rail
         {
@@ -419,7 +450,10 @@ impl CanvasView {
                 point: CanvasPoint::new(child_rect.left(), target_y),
                 position: crate::HandlePosition::Left,
             };
-            let path = indent_outline_rail_path(source.point, target.point)?;
+            if outside(source.point, target.point, 0.) {
+                return None;
+            }
+            let path = indent_outline_rail_path(source.point, target.point, old_path.commands)?;
             (source, target, path, None)
         } else {
             let mut source = crate::routing::branch_endpoint(
@@ -462,23 +496,40 @@ impl CanvasView {
             } else {
                 route
             };
+            // Bound every connector before constructing commands. Explicit centers
+            // may lie anywhere, so leave those to the exact bounds check.
+            let span = (source.point.x - target.point.x)
+                .abs()
+                .max((source.point.y - target.point.y).abs());
+            let pad = match route {
+                EdgeRoute::Straight | EdgeRoute::Polyline { .. } => 0.,
+                EdgeRoute::ForkSpine { spine_offset, .. } => spine_offset.abs(),
+                EdgeRoute::Orthogonal { offset, .. } | EdgeRoute::SmoothStep { offset, .. } => {
+                    offset.abs()
+                }
+                EdgeRoute::MindmapBranch { .. } => span.max(24.) + 16.,
+                EdgeRoute::Arc { curvature, .. } => 2. * span * curvature.abs(),
+                EdgeRoute::Bezier { .. } => 4. * span + 56. * span.sqrt() + 192.,
+            };
+            if route.center().is_none() && outside(source.point, target.point, pad) {
+                return None;
+            }
             let (path, trunk_segment) = if let EdgeRoute::ForkSpine {
                 spine_offset,
                 border_radius,
             } = route
             {
-                let split =
-                    crate::routing::interactive_fork(source, target, spine_offset, border_radius)?;
+                let split = crate::routing::refill_fork(
+                    source,
+                    target,
+                    spine_offset,
+                    border_radius,
+                    old_path,
+                )?;
                 (split.branch_path, split.trunk_segment)
             } else {
-                let recycled = reusable.and_then(|old| {
-                    let path = super::live_path::refill_path(old.path, route, endpoints)?;
-                    prepared = super::live_path::refill_query(&path, old.flattened)
-                        .map(|flat| (flat, Default::default()));
-                    Some(path)
-                });
                 (
-                    recycled.or_else(|| resolve_edge_path(route, endpoints))?,
+                    super::live_path::refill_path(old_path, route, endpoints)?,
                     None,
                 )
             };
@@ -503,8 +554,9 @@ impl CanvasView {
         }
         // Underlines are paint-only.
         let commands = &path.commands[..path.commands.len() - usize::from(underline_end.is_some())];
-        let (flattened, curves) = prepared
-            .or_else(|| crate::routing::flatten_for_queries(commands, Default::default()).ok())?;
+        let (flattened, curves) =
+            crate::routing::refill_flattened_into(commands, Default::default(), flat, curves)
+                .ok()?;
         Some(CachedStructuralRoute {
             underline_end,
             parent,
@@ -519,57 +571,70 @@ impl CanvasView {
     }
 
     fn summary_bounds(&self, live: &LiveNodeRects) -> Arc<SummaryBounds> {
-        let cache = if live.is_empty() {
-            &self.summary_bounds_cache.resting
+        let cache = &self.summary_bounds_cache;
+        let mut traversal = cache_write(&cache.traversal);
+        let SummaryTraversal {
+            revision,
+            stack,
+            members,
+            order,
+            relevant,
+        } = &mut *traversal;
+        if *revision != Some(cache.revision) {
+            members.clear();
+            order.clear();
+            stack.clear();
+            stack.extend(self.summaries_by_target.keys().map(|&id| (id, false)));
+            while let Some((id, expanded)) = stack.pop() {
+                if expanded {
+                    order.push(id);
+                } else if members.insert(id) {
+                    stack.push((id, true));
+                    stack.extend(self.hierarchy_children(id).map(|&child| (child, false)));
+                }
+            }
+            *revision = Some(cache.revision);
+        }
+        relevant.clear();
+        for (&id, &rect) in live {
+            if members.contains(&id) {
+                relevant.insert(id, rect);
+            }
+        }
+        let mut entry = cache_write(if relevant.is_empty() {
+            &cache.resting
         } else {
-            &self.summary_bounds_cache.preview
-        };
-        if let Ok(entry) = cache.read()
-            && let Some(bounds) = entry.as_ref()
-            && bounds.revision == self.summary_bounds_cache.revision
-            && bounds.live == *live
+            &cache.preview
+        });
+        if let Some(bounds) = entry.as_ref()
+            && bounds.revision == cache.revision
+            && bounds.live == *relevant
         {
             return Arc::clone(bounds);
         }
-        // Accumulate bottom-up across the union of target subtrees.
-        let mut stack: Vec<_> = self
-            .summaries_by_target
-            .keys()
-            .copied()
-            .map(|id| (id, false))
-            .collect();
-        let mut visited = FxHashSet::default();
-        let mut subtrees = FxHashMap::default();
-        while let Some((id, expanded)) = stack.pop() {
-            if expanded {
-                let own = self
-                    .is_node_effectively_visible(id)
-                    .then(|| self.summary_node_rect(live, id))
-                    .flatten();
-                let bounds = own
-                    .into_iter()
-                    .chain(
-                        self.hierarchy_children(id)
-                            .filter_map(|child| subtrees.get(child).copied()),
-                    )
-                    .reduce(|a, b| a.union(b).unwrap_or(a));
-                if let Some(bounds) = bounds {
-                    subtrees.insert(id, bounds);
-                }
-            } else if visited.insert(id) {
-                stack.push((id, true));
-                stack.extend(self.hierarchy_children(id).map(|&child| (child, false)));
+        let slot = entry.get_or_insert_with(Arc::default);
+        let bounds = Arc::make_mut(slot);
+        bounds.revision = cache.revision;
+        bounds.live.clone_from(relevant);
+        let subtrees = &mut bounds.subtrees;
+        subtrees.clear();
+        for &id in order.iter() {
+            let own = self
+                .is_node_effectively_visible(id)
+                .then(|| self.summary_node_rect(live, id))
+                .flatten();
+            let bounds = own
+                .into_iter()
+                .chain(
+                    self.hierarchy_children(id)
+                        .filter_map(|child| subtrees.get(child).copied()),
+                )
+                .reduce(|a, b| a.union(b).unwrap_or(a));
+            if let Some(bounds) = bounds {
+                subtrees.insert(id, bounds);
             }
         }
-        let bounds = Arc::new(SummaryBounds {
-            revision: self.summary_bounds_cache.revision,
-            live: live.clone(),
-            subtrees,
-        });
-        if let Ok(mut entry) = cache.write() {
-            *entry = Some(Arc::clone(&bounds));
-        }
-        bounds
+        Arc::clone(slot)
     }
 
     fn summary_node_rect(&self, live: &LiveNodeRects, id: NodeId) -> Option<CanvasRect> {
@@ -608,7 +673,7 @@ impl CanvasView {
         }
         let viewport = viewport.and_then(|r| r.expand(128.0 / self.viewport.zoom));
         let cached = self.summary_bounds(live);
-        let mut braces = self.summary_bounds_cache.braces.write().unwrap();
+        let mut braces = cache_write(&self.summary_bounds_cache.braces);
         for &id in self.summaries_by_parent.values().flatten() {
             if self.focus_root == Some(id) || !self.is_node_effectively_visible(id) {
                 continue;
@@ -723,11 +788,10 @@ impl CanvasView {
                 *brace = build()
             }
             let path = &brace.path;
-            if let Some(viewport) = viewport
-                && path
-                    .conservative_bounds()
-                    .is_some_and(|r| !r.intersects(viewport))
-            {
+            let Some(bounds) = path.conservative_bounds() else {
+                continue;
+            };
+            if !path.is_finite() || viewport.is_some_and(|r| !r.intersects(bounds)) {
                 continue;
             }
             let item = plan.push_bracket(id, parent, axes.growth_handle, path);
@@ -859,7 +923,11 @@ impl CanvasView {
 #[path = "../../tests/v015/wave23_summary_private.rs"]
 mod wave23_summary_private;
 
-fn indent_outline_rail_path(source: CanvasPoint, target: CanvasPoint) -> Option<EdgePath> {
+fn indent_outline_rail_path(
+    source: CanvasPoint,
+    target: CanvasPoint,
+    mut commands: Vec<crate::PathCommand>,
+) -> Option<EdgePath> {
     if !source.is_finite() || !target.is_finite() {
         return None;
     }
@@ -867,7 +935,7 @@ fn indent_outline_rail_path(source: CanvasPoint, target: CanvasPoint) -> Option<
     let dy = target.y - source.y;
     let r = dx.abs().min(dy.abs()).min(10.0);
     let corner = CanvasPoint::new(source.x, target.y);
-    let mut commands = Vec::with_capacity(4);
+    commands.clear();
     commands.push(crate::PathCommand::MoveTo(source));
     if r > 0.5 && dx.abs() > 0.5 && dy.abs() > 0.5 {
         let sy = dy.signum();
@@ -895,7 +963,7 @@ fn indent_outline_rail_path(source: CanvasPoint, target: CanvasPoint) -> Option<
             commands.push(crate::PathCommand::LineTo(target));
         }
     }
-    let mid = CanvasPoint::new(source.x + dx * 0.5, target.y);
+    let mid = CanvasPoint::new(source.x * 0.5 + target.x * 0.5, target.y);
     let path = EdgePath {
         commands,
         label: crate::EdgePathLabel {
@@ -905,4 +973,93 @@ fn indent_outline_rail_path(source: CanvasPoint, target: CanvasPoint) -> Option<
         },
     };
     path.is_finite().then_some(path)
+}
+#[test]
+fn poisoned_summary_entries_recover() {
+    fn poison<T>(lock: &RwLock<T>) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = lock.write().unwrap();
+            panic!("interrupted refresh");
+        }));
+        assert!(lock.is_poisoned());
+    }
+    let mut view = CanvasView::default();
+    let cache = &view.summary_bounds_cache;
+    poison(&cache.braces);
+    poison(&cache.resting);
+    poison(&cache.preview);
+    poison(&cache.traversal);
+    view.summary_bounds_cache.invalidate();
+    let original = view.summary_bounds(&Default::default());
+    let mut live = LiveNodeRects::default();
+    live.insert(NodeId::new(), None);
+    assert!(Arc::ptr_eq(&original, &view.summary_bounds(&live)));
+    let cache = &view.summary_bounds_cache;
+    assert!(
+        !cache.braces.is_poisoned()
+            && !cache.resting.is_poisoned()
+            && !cache.traversal.is_poisoned()
+    );
+    assert!(cache_write(&cache.preview).is_none());
+    assert!(!cache.preview.is_poisoned());
+}
+
+#[test]
+fn summary_only_tracks_target_descendants_and_culls_unrepresentable_braces() {
+    use crate::*;
+    let mut graph: Graph = Graph::new();
+    let node = |x| {
+        Node::new("card", CanvasPoint::new(x, 0.), ()).with_fixed_size(CanvasSize::new(60., 40.))
+    };
+    let root = graph.add_node(node(0.));
+    let a = graph.add_node(node(150.).with_branch_parent(root, 0));
+    let b = graph.add_node(node(200.).with_branch_parent(root, 1));
+    let child = graph.add_node(node(250.).with_branch_parent(a, 0));
+    let summary = graph.add_node(node(400.).with_branch_summary(BranchSummary::new(root, [a, b])));
+    let other = graph.add_node(node(500.));
+    let store = GraphStore::new(graph);
+    let mut view = CanvasView::new();
+    view.set_structural_connectors(StructuralConnectorMode::derived_with_attachment(
+        EdgeRoute::fork_spine(),
+        BranchAttachment::SideCenter,
+    ));
+    view.sync_graph(&store);
+    let mut live = LiveNodeRects::default();
+    let original = view.summary_bounds(&live);
+    assert!(original.subtrees.contains_key(&child));
+    live.insert(other, Some(view.node_rect(&store, other).unwrap()));
+    assert!(Arc::ptr_eq(&original, &view.summary_bounds(&live)));
+    live.insert(child, None);
+    let preview = view.summary_bounds(&live);
+    assert!(!Arc::ptr_eq(&preview, &original));
+    live.insert(other, None);
+    assert!(Arc::ptr_eq(&preview, &view.summary_bounds(&live)));
+    let far = CanvasRect::new(CanvasPoint::new(-5000., -5000.), CanvasSize::new(50., 50.));
+    assert!(
+        view.compute_structural_in(a, None, None, Some(far), None)
+            .is_none()
+    );
+    for (id, x) in [(a, -2e38), (b, -2e38), (summary, 2e38)] {
+        live.insert(
+            id,
+            Some(CanvasRect::new(
+                CanvasPoint::new(x, 0.),
+                CanvasSize::new(1e32, 60.),
+            )),
+        );
+    }
+    let mut plan = EdgePaintPlan::default();
+    view.summary_brackets(&live, None, &mut plan);
+    assert!(
+        plan.summary_brackets.iter().all(|item| plan
+            .bracket_path(item)
+            .unwrap()
+            .to_owned()
+            .is_finite())
+    );
+    let bounds = CanvasRect::new(CanvasPoint::new(-2e38, 0.), CanvasSize::new(1e32, 60.));
+    assert!(
+        crate::routing::summary_brace(bounds, HandlePosition::Right, CanvasPoint::new(2e38, 25.))
+            .is_finite()
+    );
 }

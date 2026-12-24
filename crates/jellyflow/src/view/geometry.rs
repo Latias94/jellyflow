@@ -658,6 +658,28 @@ impl CanvasView {
         }
     }
 
+    pub(crate) fn motion_content_bounds(
+        &self,
+        presentation: &InteractionPresentation,
+    ) -> Option<CanvasRect> {
+        self.hulls.motion.with(|(nodes, hulls)| {
+            nodes.clear();
+            nodes.extend(
+                visual_node_ids(presentation)
+                    .map(|id| (id, self.effective_node_rect(id, presentation))),
+            );
+            self.frame_hulls_into(nodes, hulls);
+            let mut bounds = self.extra_content_bounds;
+            for &id in &self.draw_order {
+                if let Some(rect) = self.effective_node_rect(id, presentation) {
+                    include_canvas_rect(&mut bounds, self.active_bounds(id, Some(hulls), rect));
+                }
+            }
+            hulls.resting_release();
+            bounds
+        })
+    }
+
     fn all_node_bounds(&self) -> Option<CanvasRect> {
         if let Some(cached) = self.cached_content_bounds {
             return cached;

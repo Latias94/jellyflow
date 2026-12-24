@@ -33,6 +33,7 @@ impl CanvasView {
             viewport_rect(options.viewport_size),
             presentation,
             options.include_unlabeled_edge_labels,
+            options.edge_paint_margin_px,
         );
         plan.visible_edges = edges;
         self.fill_edge_chrome(

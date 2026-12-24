@@ -100,52 +100,60 @@ impl LabelLayoutScratch {
         if candidates.is_empty() {
             return;
         }
-        let Self {
-            index,
-            occupied,
-            query,
-        } = self;
-        let previous = occupied.len();
-        occupied.clear();
-        let identity = ViewportTransform::default();
-        let insert = |index: &mut HierarchicalSpatialIndex<usize>,
-                      occupied: &mut Vec<ViewRect>,
-                      rect: ViewRect| {
-            if let Some(bounds) = rect.to_canvas_rect(identity) {
-                index.upsert(occupied.len(), bounds);
-                occupied.push(rect);
-            }
-        };
-        for &rect in obstacles {
-            insert(index, occupied, rect);
-        }
-        // Keep unchanged obstacle buckets. Drop any tail (including previously
-        // placed labels) before the first query of this pass.
-        for stale in occupied.len()..previous {
-            index.remove(stale);
-        }
-        results.resize(candidates.len(), None);
-
-        for pinned in [true, false] {
-            for (slot, &candidate) in candidates
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.pinned == pinned)
-            {
-                let rect = solve_label(viewport, candidate, |rect| {
-                    let bounds = rect.to_canvas_rect(identity)?.expand(LABEL_GAP_PX)?;
-                    let mut span = None;
-                    for &key in index.query_rect_into_with_scratch(bounds, query) {
-                        include_blocker(&mut span, rect, occupied[key], LABEL_GAP_PX);
-                    }
-                    span
-                });
-                if let Some(rect) = rect {
-                    insert(index, occupied, rect);
+        thread_local! {static SEEN:std::cell::RefCell<rustc_hash::FxHashSet<[u32;4]>>=Default::default();}
+        SEEN.with_borrow_mut(|seen| {
+            seen.clear();
+            let Self {
+                index,
+                occupied,
+                query,
+            } = self;
+            let previous = occupied.len();
+            occupied.clear();
+            let identity = ViewportTransform::default();
+            let mut insert = |index: &mut HierarchicalSpatialIndex<usize>,
+                              occupied: &mut Vec<ViewRect>,
+                              rect: ViewRect| {
+                if let Some(bounds) = rect.to_canvas_rect(identity)
+                    && seen.insert(
+                        [rect.left(), rect.top(), rect.right(), rect.bottom()].map(f32::to_bits),
+                    )
+                {
+                    index.upsert(occupied.len(), bounds);
+                    occupied.push(rect);
                 }
-                results[slot] = rect;
+            };
+            for &rect in obstacles {
+                insert(index, occupied, rect);
             }
-        }
+            // Keep unchanged obstacle buckets. Drop any tail (including previously
+            // placed labels) before the first query of this pass.
+            for stale in occupied.len()..previous {
+                index.remove(stale);
+            }
+            results.resize(candidates.len(), None);
+
+            for pinned in [true, false] {
+                for (slot, &candidate) in candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.pinned == pinned)
+                {
+                    let rect = solve_label(viewport, candidate, |rect| {
+                        let bounds = rect.to_canvas_rect(identity)?.expand(LABEL_GAP_PX)?;
+                        let mut span = None;
+                        for &key in index.query_rect_into_with_scratch(bounds, query) {
+                            include_blocker(&mut span, rect, occupied[key], LABEL_GAP_PX);
+                        }
+                        span
+                    });
+                    if let Some(rect) = rect {
+                        insert(index, occupied, rect);
+                    }
+                    results[slot] = rect;
+                }
+            }
+        });
     }
 }
 
@@ -395,4 +403,18 @@ mod tests {
         assert!(settled.top() >= sibling_label.bottom() + LABEL_GAP_PX - 1e-3);
         assert!(settled.top() < 240.0);
     }
+}
+
+#[test]
+fn identical_obstacles_and_fallback_labels_share_one_bucket_entry() {
+    let size = ViewSize::new(40., 18.);
+    let candidate = EdgeLabelCandidate::new(ViewPoint::new(24., 13.), size);
+    let viewport = ViewRect::new(ViewPoint::default(), ViewSize::new(48., 26.));
+    let obstacle = ViewRect::new(ViewPoint::new(4., 4.), size);
+    let mut scratch = LabelLayoutScratch::default();
+    let mut candidates = vec![candidate; 512];
+    candidates[511] = candidate.with_pinned(true);
+    let output = scratch.resolve(viewport, &candidates, &[obstacle; 512]);
+    assert!(output.iter().all(|r| *r == Some(obstacle)));
+    assert_eq!(scratch.occupied.len(), 1);
 }
