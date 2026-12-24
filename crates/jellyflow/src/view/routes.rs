@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
@@ -8,7 +9,7 @@ use crate::ids::{EdgeId, NodeId, PortId};
 use crate::model::{EdgeAnchor, EdgeLabelPlacement, EdgeRoute, FloatingStrategy, HandlePosition};
 use crate::routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, EdgePathSample, EdgePosition, PathLengths,
-    resolve_anchor_position, resolve_edge_path_ex,
+    resolve_anchor_position,
 };
 use crate::store::{EdgeFacts, GraphSource};
 
@@ -58,6 +59,7 @@ pub(crate) enum RouteMode {
 /// Shared by both phases, including a second query after native measurement.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct FrameRouteBudget {
+    pub(crate) paint_margin: f32,
     pub remaining: Option<usize>,
     pub deferred: bool,
     pub spare: Vec<CachedEdgeRoute>,
@@ -92,6 +94,8 @@ impl FrameRouteBudget {
 pub(super) struct DirtyEdges {
     pub(super) pending: FxHashSet<EdgeId>,
     pub(super) bounds: FxHashMap<EdgeId, CanvasRect>,
+    // A cold view restores projected scopes independently of its route index.
+    pub(super) scope_owners: Option<FxHashMap<EdgeId, Vec<NodeId>>>,
 }
 
 impl DirtyEdges {
@@ -140,7 +144,7 @@ impl EdgeRouteFingerprint {
     /// Upper bound on the excursion beyond the endpoint/waypoint box. Self-edges
     /// use the same two handle positions and route formulas as any other edge.
     fn route_margin(&self, bounds: CanvasRect, lane: f32) -> f32 {
-        // offset_polyline caps the miter multiplier at 0.5 / 0.0625,
+        // offset_into caps the miter multiplier at 0.5 / 0.0625,
         // applied to the sum of two unit normals scaled by at most one lane each.
         if !self.waypoints.is_empty() {
             return 16.0 * lane;
@@ -594,7 +598,32 @@ impl CanvasView {
         ratios: [f32; 2],
         reusable: Option<CachedEdgeRoute>,
     ) -> Option<CachedEdgeRoute> {
-        let (eff_src, eff_dst) = self.resolve_effective_edge_endpoints(edge)?;
+        let resolved = self.resolve_effective_edge_endpoints(edge)?;
+        self.resolve_edge_at(
+            source,
+            edge,
+            resolved,
+            route_override,
+            mode,
+            rect_for_node,
+            delta_for_node,
+            ratios,
+            reusable,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_edge_at<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        edge: &EdgeFacts<'_>,
+        (eff_src, eff_dst): (NodeId, NodeId),
+        route_override: Option<EdgeRoute>,
+        mode: RouteMode,
+        rect_for_node: impl Fn(NodeId) -> Option<CanvasRect>,
+        delta_for_node: impl Fn(NodeId) -> Option<CanvasPoint>,
+        ratios: [f32; 2],
+        reusable: Option<CachedEdgeRoute>,
+    ) -> Option<CachedEdgeRoute> {
         let proxied = eff_src != edge.source || eff_dst != edge.target;
 
         let src_rect = rect_for_node(eff_src)?;
@@ -699,69 +728,54 @@ impl CanvasView {
             source: src_ep,
             target: dst_ep,
         };
-        let (waypoints, lane) = if mode == RouteMode::StraightPreview {
-            (Cow::Borrowed(&[][..]), 0.0)
+        let (waypoints, delta, lane): (&[CanvasPoint], _, _) = if mode == RouteMode::StraightPreview
+        {
+            (&[], None, 0.)
         } else if let Some((derived, delta)) = derived {
             route = EdgeRoute::polyline_rounded(derived.border_radius);
-            let translation = (delta != CanvasPoint::default()).then_some(delta);
-            (translated_waypoints(&derived.waypoints, translation), 0.0)
+            (&derived.waypoints, Some(delta), 0.)
         } else {
-            (
-                translated_waypoints(&edge.waypoints, translation),
-                (rank * spacing) as f32,
-            )
+            let spacing = if matches!(route, EdgeRoute::Arc { .. }) && edge.waypoints.is_empty() {
+                let dx = f64::from(dst_ep.point.x) - f64::from(src_ep.point.x);
+                let dy = f64::from(dst_ep.point.y) - f64::from(src_ep.point.y);
+                spacing.min(1.5 * dx.hypot(dy))
+            } else {
+                spacing
+            };
+            (&edge.waypoints, translation, rank * spacing)
         };
-
-        let mut prepared = None;
-        let mut extra = Vec::new();
-        let recycled = reusable.and_then(|old| {
-            extra = old.label_anchors.extra;
-            extra.clear();
-            if !waypoints.is_empty() || lane.abs() > 1e-3 {
-                return None;
-            }
-            let path = super::live_path::refill_path(old.path, route, endpoints)?;
-            prepared = super::live_path::refill_query(&path, old.flattened)
-                .map(|flat| (flat, Default::default()));
-            Some(path)
-        });
-        let (mut path, trunk_segment) = if let Some(path) = recycled {
-            (path, None)
-        } else if let EdgeRoute::Polyline { border_radius } = route
-            && border_radius > 0.0
-        {
-            let (path, flat, curves) =
-                crate::EdgePath::rounded_for_queries(endpoints, &waypoints, lane, border_radius)?;
-            prepared = Some((flat, curves));
-            (path, None)
-        } else if let EdgeRoute::Arc { curvature, center } = route
-            && waypoints.is_empty()
-        {
-            let dx = f64::from(dst_ep.point.x) - f64::from(src_ep.point.x);
-            let dy = f64::from(dst_ep.point.y) - f64::from(src_ep.point.y);
-            let effective_spacing = spacing.min(1.5 * dx.hypot(dy));
-            (
-                crate::routing::arc_path(endpoints, curvature, center, rank * effective_spacing)?,
-                None,
-            )
-        } else if let EdgeRoute::ForkSpine {
+        let (path, flat, curves, mut extra) = reusable
+            .map(|old| (old.path, old.flattened, old.curves, old.label_anchors.extra))
+            .unwrap_or_else(|| {
+                (
+                    crate::EdgePath::empty(),
+                    Default::default(),
+                    Default::default(),
+                    Vec::new(),
+                )
+            });
+        extra.clear();
+        let (mut path, trunk_segment) = if let EdgeRoute::ForkSpine {
             spine_offset,
             border_radius,
         } = route
             && waypoints.is_empty()
         {
             let split =
-                crate::routing::interactive_fork(src_ep, dst_ep, spine_offset, border_radius)?;
+                crate::routing::refill_fork(src_ep, dst_ep, spine_offset, border_radius, path)?;
             (split.branch_path, split.trunk_segment)
         } else {
             (
-                resolve_edge_path_ex(route, endpoints, &waypoints, lane)?,
+                crate::routing::refill_route(path, route, endpoints, waypoints, delta, lane)?,
                 None,
             )
         };
-        let (flattened, curves) = prepared.or_else(|| {
-            crate::routing::flatten_for_queries(&path.commands, Default::default()).ok()
-        })?;
+        let (flattened, curves) =
+            crate::routing::refill_flattened_into(&path.commands, Default::default(), flat, curves)
+                .ok()?;
+        if matches!(route,EdgeRoute::Polyline{border_radius} if border_radius>0.) {
+            path.recenter_rounded(&flattened, src_ep.point)?;
+        }
         let geometry_midpoint = path.label.point;
         let tangent = if matches!(route, EdgeRoute::Arc { .. }) && waypoints.is_empty() {
             crate::routing::unit_tangent(src_ep.point, dst_ep.point)
@@ -775,18 +789,10 @@ impl CanvasView {
         };
         let mut lengths = None;
         let mut sample_at = |progress| {
-            if mode == RouteMode::StraightPreview {
-                // A segment has constant speed. Even displaced labels need no prefix table.
-                Some(EdgePathSample {
-                    point: src_ep.point.lerp(dst_ep.point, progress),
-                    tangent,
-                })
-            } else {
-                lengths
-                    .get_or_insert_with(|| PathLengths::new(&path, &flattened))
-                    .sample(progress)
-                    .ok()
-            }
+            lengths
+                .get_or_insert_with(|| PathLengths::new(&path, &flattened))
+                .sample(progress)
+                .ok()
         };
         let auto = self
             .auto_label_progress
@@ -920,9 +926,10 @@ impl CanvasView {
         {
             return None;
         }
-        self.resolve_edge_live(
+        self.resolve_edge_at(
             source,
             edge,
+            (eff_src, eff_dst),
             None,
             RouteMode::AllowDerived,
             rect,
@@ -1171,7 +1178,7 @@ impl CanvasView {
         let mut scratch = std::mem::take(&mut self.edge_scratch);
         let ids = self
             .edge_index
-            .query_rect_into_with_scratch(labels, &mut scratch);
+            .query_rect_into_with_scratch(labels.union(line).unwrap_or(labels), &mut scratch);
         for &id in ids {
             if live.contains_key(&id) {
                 continue;
@@ -1182,7 +1189,7 @@ impl CanvasView {
                 .dirty_edges
                 .bounds
                 .get(&id)
-                .is_some_and(|b| b.intersects(if has_label { labels } else { line }))
+                .is_some_and(|b| b.intersects(line) || (has_label && b.intersects(labels)))
             {
                 self.resolve_frame_route(source, id, live, budget);
             }
@@ -1355,6 +1362,19 @@ impl CanvasView {
         } else {
             self.edge_index.remove(id);
         }
+    }
+
+    pub(crate) fn scene_endpoints(&self, edge: &EdgeFacts<'_>) -> Option<(NodeId, NodeId)> {
+        if edge.hidden || self.suppresses(edge.kind) {
+            return None;
+        }
+        if let Some(fp) = self.edge_fingerprints.get(&edge.id)
+            && fp.source == edge.source
+            && fp.target == edge.target
+        {
+            return fp.effective_source.zip(fp.effective_target);
+        }
+        self.resolve_effective_edge_endpoints(edge)
     }
 
     pub(crate) fn resolve_effective_edge_endpoints(
@@ -1679,6 +1699,7 @@ fn shared_translation(
         .then_some(delta)
 }
 
+#[cfg(test)]
 pub(super) fn translated_waypoints(
     waypoints: &[CanvasPoint],
     translation: Option<CanvasPoint>,
@@ -1738,4 +1759,97 @@ fn deferred_hub_cut_uses_one_batch_of_live_fan_ratios() {
     );
     assert_eq!(cut.len(), 128);
     assert_eq!(SINGLE_FAN_QUERIES.get(), 0);
+}
+
+#[test]
+fn live_folded_hub_reuses_commands_queries_and_progress_labels() {
+    use crate::*;
+    let mut graph: Graph = Graph::new();
+    let node = |x| {
+        Node::new("card", CanvasPoint::new(x, 10.), ()).with_fixed_size(CanvasSize::new(80., 40.))
+    };
+    let parent = graph.add_node(
+        node(0.)
+            .with_is_container(true)
+            .with_container_collapsed(true),
+    );
+    let hub = graph.add_node(node(500.));
+    let mut ids = Vec::new();
+    for i in 0..200 {
+        let member = graph.add_node(node(0.).with_container(parent));
+        let route = [
+            EdgeRoute::polyline(),
+            EdgeRoute::polyline_rounded(5.),
+            EdgeRoute::orthogonal(),
+            EdgeRoute::smooth_step(),
+            EdgeRoute::fork_spine(),
+            EdgeRoute::MindmapBranch {
+                curvature: 0.5,
+                underline: true,
+            },
+            EdgeRoute::Straight,
+            EdgeRoute::bezier(),
+            EdgeRoute::arc(0.4),
+        ][i % 9];
+        let mut edge = Edge::between_nodes(member, hub)
+            .with_label("sample")
+            .with_label_progress(0.4)
+            .with_route(route);
+        if i % 9 == 1 || i % 9 == 2 || i % 9 == 3 {
+            edge = edge.with_waypoints(vec![
+                CanvasPoint::new(300., 30.),
+                CanvasPoint::new(300., 180.),
+            ]);
+        }
+        ids.push((member, graph.add_edge(edge)));
+    }
+    let store = GraphStore::new(graph);
+    let mut view = CanvasView::new();
+    view.set_parallel_edge_spacing(2.);
+    view.sync_graph(&store);
+    for (member, id) in ids {
+        assert_eq!(view.visible_endpoint_or_proxy(member), Some(parent));
+        let facts = store.edge(id).unwrap();
+        let ends = view.scene_endpoints(&facts).unwrap();
+        assert_eq!(ends, (parent, hub));
+        let solve = |old, dx| {
+            view.resolve_edge_at(
+                &store,
+                &facts,
+                ends,
+                None,
+                RouteMode::AllowDerived,
+                |id| {
+                    let r = view.node_rect(&store, id)?;
+                    if id == hub {
+                        r.translated(CanvasPoint::new(dx, 60.))
+                    } else {
+                        Some(r)
+                    }
+                },
+                |_| Some(CanvasPoint::new(dx, 0.)),
+                [0.5, 0.5],
+                old,
+            )
+            .unwrap()
+        };
+        let mut old = solve(None, 2.);
+        for dx in [3., 2., 3., 2.] {
+            old = solve(Some(old), dx);
+        }
+        let storage = |r: &CachedEdgeRoute| {
+            (
+                r.path.commands.as_ptr(),
+                r.path.commands.capacity(),
+                r.flattened.segments.as_ptr(),
+                r.flattened.segments.capacity(),
+                r.curves.storage(),
+            )
+        };
+        let warm = storage(&old);
+        let current = solve(Some(old), 3.);
+        assert_eq!(storage(&current), warm);
+        assert_eq!(current, solve(None, 3.));
+        assert!(current.label_anchors[0].point.is_finite());
+    }
 }

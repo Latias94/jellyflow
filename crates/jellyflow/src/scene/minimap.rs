@@ -1,4 +1,3 @@
-use crate::geometry::include_canvas_rect;
 use crate::view::{NodeEmphasis, visual_node_ids};
 use crate::{
     CanvasPoint, CanvasRect, CanvasSize, CanvasView, GraphSource, InteractionPresentation, NodeId,
@@ -69,13 +68,7 @@ impl MiniMapProjection {
         let content = if !has_live_motion {
             view.content_bounds(source, false)
         } else {
-            let mut acc = view.extra_content_bounds();
-            for &id in &view.draw_order {
-                if let Some(rect) = view.effective_node_rect(id, presentation) {
-                    include_canvas_rect(&mut acc, rect);
-                }
-            }
-            acc
+            view.motion_content_bounds(presentation)
         };
 
         let visible =
@@ -521,6 +514,9 @@ fn visit_world<S: GraphSource + ?Sized>(
                 }
             }
         }
+        if remaining == 0 {
+            return;
+        }
         source.for_each_edge(&mut |edge| {
             if view.suppresses(edge.kind)
                 || remaining == 0
@@ -529,10 +525,7 @@ fn visit_world<S: GraphSource + ?Sized>(
             {
                 return;
             }
-            let (Some(eff_src), Some(eff_dst)) = (
-                view.visible_endpoint_or_proxy(edge.source),
-                view.visible_endpoint_or_proxy(edge.target),
-            ) else {
+            let Some((eff_src, eff_dst)) = view.scene_endpoints(&edge) else {
                 return;
             };
             if eff_src == eff_dst && edge.source != edge.target {
@@ -589,18 +582,23 @@ impl crate::CanvasEngine {
             })
         });
         changed |= c.key != key;
-        let mut count = 0;
+        // Check both directions. The same ID may be present in several
+        // override maps, so counting iterator entries cannot detect eviction.
+        changed |= c
+            .motion
+            .keys()
+            .any(|&id| !crate::view::has_visual_override(presentation, id));
         for id in visual_node_ids(presentation) {
-            count += 1;
-            changed |= c.motion.get(&id) != Some(&view.effective_node_rect(id, presentation));
+            let rect = view.effective_node_rect(id, presentation);
+            if c.motion.get(&id) != Some(&rect) {
+                c.motion.insert(id, rect);
+                changed = true;
+            }
         }
-        if changed || count != c.motion.len() {
+        if changed {
             c.key = key;
-            c.motion.clear();
-            c.motion.extend(
-                visual_node_ids(presentation)
-                    .map(|id| (id, view.effective_node_rect(id, presentation))),
-            );
+            c.motion
+                .retain(|&id, _| crate::view::has_visual_override(presentation, id));
             let world = &mut c.world;
             world.cards.clear();
             world.edges.clear();

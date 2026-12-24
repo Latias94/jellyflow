@@ -27,6 +27,9 @@ pub enum NodeLod {
 pub struct RenderLayoutOptions {
     pub viewport_size: ViewSize,
     pub cull_margin_px: f32,
+    /// Maximum screen-space reach of custom edge ink for standalone layout.
+    /// For engine frames, set this on the reusable MountPlan instead.
+    pub edge_paint_margin_px: f32,
     pub include_unmeasured_offscreen: bool,
     /// Zoom below this threshold switches cards to [`NodeLod::Compact`] (unless below overview).
     pub compact_zoom_threshold: Option<f32>,
@@ -57,6 +60,7 @@ impl Default for RenderLayoutOptions {
         Self {
             viewport_size: ViewSize::default(),
             cull_margin_px: 128.0,
+            edge_paint_margin_px: 32.,
             include_unmeasured_offscreen: false,
             compact_zoom_threshold: None,
             overview_zoom_threshold: None,

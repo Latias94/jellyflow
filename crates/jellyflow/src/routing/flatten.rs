@@ -257,16 +257,20 @@ pub(crate) fn flatten_for_queries(
     commands: &[PathCommand],
     options: EdgeFlattenOptions,
 ) -> Result<(FlattenedEdgePath, QueryCurves), EdgePathFlattenError> {
-    let mut curves = QueryCurves::default();
-    let mut segments = Vec::new();
-    let conservative_bounds = flatten_into(commands, options, &mut segments, Some(&mut curves))?;
-    Ok((
-        FlattenedEdgePath {
-            segments,
-            conservative_bounds,
-        },
-        curves,
-    ))
+    refill_flattened_into(commands, options, Default::default(), Default::default())
+}
+
+pub(crate) fn refill_flattened_into(
+    commands: &[PathCommand],
+    options: EdgeFlattenOptions,
+    mut flat: FlattenedEdgePath,
+    mut curves: QueryCurves,
+) -> Result<(FlattenedEdgePath, QueryCurves), EdgePathFlattenError> {
+    flat.segments.clear();
+    curves.0.clear();
+    flat.conservative_bounds =
+        flatten_into(commands, options, &mut flat.segments, Some(&mut curves))?;
+    Ok((flat, curves))
 }
 
 fn flatten_into(
@@ -284,6 +288,12 @@ fn flatten_into(
         .filter(|c| matches!(c, PathCommand::CubicTo { .. }))
         .count();
     // Explicit commands always have a slot, even when subdivision exhausts its budget.
+    // Reserve a fair share per corner on long rounded paths. Honor smaller explicit limits.
+    if options.max_segments == DEFAULT_EDGE_FLATTEN_MAX_SEGMENTS {
+        options.max_segments = options
+            .max_segments
+            .max(remaining_curves.saturating_mul(8).min(8192));
+    }
     options.max_segments = options.max_segments.max(remaining_curves);
     for command in commands {
         match *command {
@@ -310,11 +320,13 @@ fn flatten_into(
                 bounds.include(control2)?;
                 bounds.include(to)?;
                 remaining_curves -= 1;
-                let budget = options
-                    .max_segments
-                    .saturating_sub(segments.len())
-                    .saturating_sub(remaining_curves)
-                    .max(1);
+                let available = options.max_segments.saturating_sub(segments.len());
+                let budget = if remaining_curves >= 32 {
+                    available / (remaining_curves + 1)
+                } else {
+                    available.saturating_sub(remaining_curves)
+                }
+                .max(1);
                 flatten_cubic(
                     segments,
                     &mut curves,
@@ -421,6 +433,11 @@ impl Cubic {
 pub(crate) struct QueryCurves(Vec<(usize, Cubic, f32)>);
 
 impl QueryCurves {
+    #[cfg(test)]
+    pub(crate) fn storage(&self) -> (*const (), usize) {
+        (self.0.as_ptr().cast(), self.0.capacity())
+    }
+
     fn visit(
         &self,
         path: &FlattenedEdgePath,

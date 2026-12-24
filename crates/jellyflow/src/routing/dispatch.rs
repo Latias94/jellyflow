@@ -2,17 +2,161 @@ use crate::geometry::CanvasPoint;
 use crate::model::{EdgeRoute, HandlePosition};
 
 use super::anchors::{Axis, handle_dir};
-use super::orthogonal::{coord, orthogonal_route_path, plan_orthogonal_route, rounded_route_path};
-use super::parallel::{chord_normal, offset_polyline};
+use super::orthogonal::coord;
+use super::parallel::chord_normal;
 use super::path::{
-    add_checked, edge_center_label, interpolate_f64, polyline_midpoint_label, polyline_path,
-    polyline_points, rounded_path, rounded_polyline_path, translate_checked,
+    add_checked, edge_center_label, interpolate_f64, polyline_midpoint_label, translate_checked,
 };
 use super::{
     EdgeEndpointPosition, EdgePath, EdgePathLabel, EdgePosition, PathCommand, fork_spine_edge_path,
-    rounded_polyline_edge_path,
 };
 
+// The scratch never escapes the builder or spans a host callback. Both buffers
+// retain capacity across parallel offsets and arbitrary waypoint translations.
+thread_local! {
+    static POINTS: std::cell::RefCell<(Vec<CanvasPoint>, Vec<CanvasPoint>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+pub(crate) fn refill_route(
+    mut path: EdgePath,
+    route: EdgeRoute,
+    ends: EdgePosition,
+    waypoints: &[CanvasPoint],
+    delta: Option<CanvasPoint>,
+    lane: f64,
+) -> Option<EdgePath> {
+    let EdgePosition { source, target } = ends;
+    let (a, b) = (source.point, target.point);
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    let lane = if lane.is_finite() && (lane.abs() > 1e-3 || matches!(route, EdgeRoute::Arc { .. }))
+    {
+        lane
+    } else {
+        0.
+    };
+    let offset = lane as f32;
+    if matches!(
+        route,
+        EdgeRoute::ForkSpine { .. } | EdgeRoute::Polyline { .. }
+    ) && !route.is_valid()
+    {
+        return None;
+    }
+    let translated = || {
+        waypoints
+            .iter()
+            .copied()
+            .map(|p| delta.map_or(p, |d| p + d))
+            .filter(|p| p.is_finite())
+    };
+    let explicit = translated().next().is_some();
+    if explicit
+        || matches!(
+            route,
+            EdgeRoute::Polyline { .. }
+                | EdgeRoute::Orthogonal { .. }
+                | EdgeRoute::SmoothStep { .. }
+        )
+    {
+        POINTS.with_borrow_mut(|(points, shifted)| {
+            points.clear();
+            let mut bend = None;
+            if !explicit
+                && let EdgeRoute::Orthogonal {
+                    offset,
+                    step_position,
+                    center,
+                }
+                | EdgeRoute::SmoothStep {
+                    offset,
+                    step_position,
+                    center,
+                    ..
+                } = route
+            {
+                let (raw, n, label) = super::orthogonal::plan_orthogonal_points_stack(
+                    source,
+                    target,
+                    offset,
+                    step_position,
+                    center,
+                )?;
+                points.extend_from_slice(&raw[..n]);
+                bend = Some(label);
+            } else {
+                points.push(a);
+                for p in translated() {
+                    super::path::push_distinct(points, p);
+                }
+                super::path::push_distinct(points, b);
+                if points.len() == 1 {
+                    points.push(b);
+                }
+            }
+            if offset != 0. {
+                super::parallel::offset_into(
+                    points,
+                    shifted,
+                    offset,
+                    route.is_orthogonal_step(),
+                    bend.as_mut(),
+                )?;
+            }
+            path.label = if let Some(point) = bend {
+                EdgePathLabel {
+                    point,
+                    offset_x: (point.x - a.x).abs().min(f32::MAX),
+                    offset_y: (point.y - a.y).abs().min(f32::MAX),
+                }
+            } else {
+                polyline_midpoint_label(points)?
+            };
+            match route {
+                EdgeRoute::SmoothStep { border_radius, .. }
+                | EdgeRoute::ForkSpine { border_radius, .. }
+                | EdgeRoute::Polyline { border_radius }
+                    if border_radius != 0. =>
+                {
+                    super::path::rounded_path_into(points, border_radius, &mut path.commands)?
+                }
+                _ => {
+                    path.commands.clear();
+                    path.commands.push(PathCommand::MoveTo(points[0]));
+                    path.commands
+                        .extend(points[1..].iter().copied().map(PathCommand::LineTo));
+                }
+            }
+            Some(())
+        })?;
+    } else {
+        match route {
+            EdgeRoute::Straight if offset != 0. => {
+                refill_offset_curve(source, target, offset, &mut path)?
+            }
+            EdgeRoute::Straight => {
+                path.commands.clear();
+                path.commands
+                    .extend([PathCommand::MoveTo(a), PathCommand::LineTo(b)]);
+                path.label = edge_center_label(a, b)?;
+            }
+            EdgeRoute::Bezier { curvature, center } => refill_bezier_path_with_offset(
+                source, target, curvature, center, offset, &mut path,
+            )?,
+            EdgeRoute::Arc { curvature, center } => {
+                refill_arc_path(ends, curvature, center, &mut path, lane)?
+            }
+            EdgeRoute::MindmapBranch {
+                curvature,
+                underline,
+            } => refill_branch(source, target, curvature, underline, offset, &mut path)?,
+            _ => return None,
+        }
+    }
+    path.is_finite().then_some(path)
+}
 /// Resolves an [`EdgeRoute`] into a concrete [`EdgePath`].
 #[must_use]
 pub fn resolve_edge_path(route: EdgeRoute, endpoints: EdgePosition) -> Option<EdgePath> {
@@ -33,118 +177,34 @@ pub fn resolve_edge_path_ex(
     } else {
         0.0
     };
-    if matches!(
-        route,
-        EdgeRoute::ForkSpine { .. } | EdgeRoute::Polyline { .. }
-    ) && !route.is_valid()
+    // Standalone forks include the shared trunk. In the scene it is painted separately.
+    if let EdgeRoute::ForkSpine {
+        spine_offset,
+        border_radius,
+    } = route
+        && !waypoints.iter().any(|p| p.is_finite())
     {
-        return None;
+        return fork_spine_edge_path(
+            endpoints.source,
+            endpoints.target,
+            spine_offset,
+            border_radius,
+        )
+        .filter(EdgePath::is_finite);
     }
-    let path = if waypoints.iter().any(|point| point.is_finite()) {
-        let mut points =
-            polyline_points(endpoints.source.point, endpoints.target.point, waypoints)?;
-        if offset != 0.0 {
-            points = offset_polyline(points, offset, route.is_orthogonal_step(), None)?;
-        }
-        if let EdgeRoute::SmoothStep { border_radius, .. }
-        | EdgeRoute::ForkSpine { border_radius, .. } = route
-        {
-            rounded_path(&points, polyline_midpoint_label(&points)?, border_radius)?
-        } else if let EdgeRoute::Polyline { border_radius } = route {
-            rounded_polyline_path(&points, border_radius)?
-        } else {
-            polyline_path(&points)?
-        }
-    } else {
-        match route {
-            EdgeRoute::Arc { curvature, center } => {
-                arc_path(endpoints, curvature, center, f64::from(offset))?
-            }
-            EdgeRoute::Straight => {
-                if offset != 0.0 {
-                    offset_curve_edge_path(endpoints.source, endpoints.target, offset)?
-                } else {
-                    straight_edge_path(endpoints.source, endpoints.target)?
-                }
-            }
-            EdgeRoute::Bezier { curvature, center } => bezier_edge_path_with_offset(
-                endpoints.source,
-                endpoints.target,
-                curvature,
-                center,
-                offset,
-            )?,
-            EdgeRoute::Orthogonal {
-                offset: step_offset,
-                step_position,
-                center,
-            } => orthogonal_route_path(plan_orthogonal_route(
-                endpoints.source,
-                endpoints.target,
-                step_offset,
-                step_position,
-                center,
-                offset,
-            )?)?,
-            EdgeRoute::SmoothStep {
-                offset: step_offset,
-                step_position,
-                border_radius,
-                center,
-            } => rounded_route_path(
-                plan_orthogonal_route(
-                    endpoints.source,
-                    endpoints.target,
-                    step_offset,
-                    step_position,
-                    center,
-                    offset,
-                )?,
-                border_radius,
-            )?,
-            EdgeRoute::ForkSpine {
-                spine_offset,
-                border_radius,
-            } => fork_spine_edge_path(
-                endpoints.source,
-                endpoints.target,
-                spine_offset,
-                border_radius,
-            )?,
-            EdgeRoute::MindmapBranch {
-                curvature,
-                underline,
-            } => mindmap_branch_edge_path_with_offset(
-                endpoints.source,
-                endpoints.target,
-                curvature,
-                underline,
-                offset,
-            )?,
-            EdgeRoute::Polyline { border_radius } => {
-                if offset != 0.0 {
-                    let from = endpoints.source.point;
-                    let to = endpoints.target.point;
-                    let middle =
-                        add_checked(from.lerp(to, 0.5), chord_normal(from, to).scale(offset))?;
-                    rounded_polyline_edge_path(
-                        endpoints.source,
-                        endpoints.target,
-                        &[middle],
-                        border_radius,
-                    )?
-                } else {
-                    rounded_polyline_edge_path(
-                        endpoints.source,
-                        endpoints.target,
-                        &[],
-                        border_radius,
-                    )?
-                }
-            }
-        }
-    };
-    path.is_finite().then_some(path)
+    let mut path = refill_route(
+        EdgePath::empty(),
+        route,
+        endpoints,
+        waypoints,
+        None,
+        f64::from(offset),
+    )?;
+    if matches!(route, EdgeRoute::Polyline { .. }) && super::path::has_rounding(&path) {
+        let flat = super::flatten_edge_path(&path, Default::default()).ok()?;
+        path.recenter_rounded(&flat, endpoints.source.point)?;
+    }
+    Some(path)
 }
 
 #[must_use]
@@ -167,6 +227,7 @@ pub(crate) fn refill_arc_path(
     curvature: f32,
     center: Option<CanvasPoint>,
     path: &mut EdgePath,
+    offset: f64,
 ) -> Option<()> {
     if !EdgeRoute::arc(curvature).with_center(center).is_valid() {
         return None;
@@ -210,7 +271,7 @@ pub(crate) fn refill_arc_path(
         path.label = label;
         return path.is_finite().then_some(());
     }
-    let bulge = f64::from(curvature) * length;
+    let bulge = f64::from(curvature) * length + 2.0 * offset;
     let coordinate = |a: f32, b: f32, normal: f64| {
         let (a, b) = (f64::from(a), f64::from(b));
         let mid = (a + b) * 0.5;
@@ -237,90 +298,12 @@ pub(crate) fn refill_arc_path(
     path.is_finite().then_some(())
 }
 
-pub(crate) fn arc_path(
-    endpoints: EdgePosition,
-    curvature: f32,
-    center: Option<CanvasPoint>,
-    offset: f64,
-) -> Option<EdgePath> {
-    if !EdgeRoute::arc(curvature).with_center(center).is_valid() {
-        return None;
-    }
-    let from = endpoints.source.point;
-    let to = endpoints.target.point;
-    if let Some(mid) = center.filter(|p| p.is_finite()) {
-        // Degree elevation of the unique quadratic Bezier passing through `mid` at t = 0.5:
-        // Q = 2 * mid - 0.5 * (from + to).
-        let elevate = |a: f32, b: f32, m: f32| {
-            let (a, b, m) = (f64::from(a), f64::from(b), f64::from(m));
-            let q = 2.0 * m - 0.5 * (a + b);
-            (
-                (a + (2.0 / 3.0) * (q - a)) as f32,
-                (b + (2.0 / 3.0) * (q - b)) as f32,
-            )
-        };
-        let (x1, x2) = elevate(from.x, to.x, mid.x);
-        let (y1, y2) = elevate(from.y, to.y, mid.y);
-        let path = EdgePath {
-            commands: vec![
-                PathCommand::MoveTo(from),
-                PathCommand::CubicTo {
-                    control1: CanvasPoint::new(x1, y1),
-                    control2: CanvasPoint::new(x2, y2),
-                    to,
-                },
-            ],
-            label: EdgePathLabel {
-                point: mid,
-                offset_x: (mid.x - from.x).abs(),
-                offset_y: (mid.y - from.y).abs(),
-            },
-        };
-        return path.is_finite().then_some(path);
-    }
-    let dx = f64::from(to.x) - f64::from(from.x);
-    let dy = f64::from(to.y) - f64::from(from.y);
-    let length = dx.hypot(dy);
-    if length <= 1e-4 {
-        return straight_edge_path(endpoints.source, endpoints.target);
-    }
-    let bulge = f64::from(curvature) * length + 2.0 * offset;
-    // Degree elevation of a quadratic with control at mid + normal * bulge.
-    let coordinate = |a: f32, b: f32, normal: f64| {
-        let (a, b) = (f64::from(a), f64::from(b));
-        let mid = (a + b) * 0.5;
-        let q = mid + normal * bulge;
-        (
-            (a + (2.0 / 3.0) * (q - a)) as f32,
-            (b + (2.0 / 3.0) * (q - b)) as f32,
-            (mid + 0.5 * normal * bulge) as f32,
-        )
-    };
-    let (x1, x2, x) = coordinate(from.x, to.x, -dy / length);
-    let (y1, y2, y) = coordinate(from.y, to.y, dx / length);
-    let path = EdgePath {
-        commands: vec![
-            PathCommand::MoveTo(from),
-            PathCommand::CubicTo {
-                control1: CanvasPoint::new(x1, y1),
-                control2: CanvasPoint::new(x2, y2),
-                to,
-            },
-        ],
-        label: EdgePathLabel {
-            point: CanvasPoint::new(x, y),
-            offset_x: (x - from.x).abs(),
-            offset_y: (y - from.y).abs(),
-        },
-    };
-    path.is_finite().then_some(path)
-}
-
-fn offset_curve_edge_path(
+fn refill_offset_curve(
     source: EdgeEndpointPosition,
     target: EdgeEndpointPosition,
     parallel_offset: f32,
-) -> Option<EdgePath> {
+    path: &mut EdgePath,
+) -> Option<()> {
     if !source.point.is_finite() || !target.point.is_finite() {
         return None;
     }
@@ -334,17 +317,17 @@ fn offset_curve_edge_path(
         .lerp(target.point, 2.0 / 3.0)
         .offset(normal.scale(parallel_offset));
     let label = bezier_label(source.point, c1, c2, target.point)?;
-    Some(EdgePath {
-        commands: vec![
-            PathCommand::MoveTo(source.point),
-            PathCommand::CubicTo {
-                control1: c1,
-                control2: c2,
-                to: target.point,
-            },
-        ],
-        label,
-    })
+    path.label = label;
+    path.commands.clear();
+    path.commands.extend([
+        PathCommand::MoveTo(source.point),
+        PathCommand::CubicTo {
+            control1: c1,
+            control2: c2,
+            to: target.point,
+        },
+    ]);
+    Some(())
 }
 
 #[must_use]
@@ -353,17 +336,9 @@ pub fn bezier_edge_path(
     target: EdgeEndpointPosition,
     curvature: f32,
 ) -> Option<EdgePath> {
-    bezier_edge_path_with_offset(source, target, curvature, None, 0.0)
-}
-
-pub(crate) fn refill_bezier_path(
-    source: EdgeEndpointPosition,
-    target: EdgeEndpointPosition,
-    curvature: f32,
-    center: Option<CanvasPoint>,
-    path: &mut EdgePath,
-) -> Option<()> {
-    refill_bezier_path_with_offset(source, target, curvature, center, 0.0, path)
+    let mut path = EdgePath::empty();
+    refill_bezier_path_with_offset(source, target, curvature, None, 0., &mut path)?;
+    Some(path)
 }
 
 fn refill_bezier_path_with_offset(
@@ -465,32 +440,6 @@ fn refill_bezier_path_with_offset(
     path.is_finite().then_some(())
 }
 
-fn bezier_edge_path_with_offset(
-    source: EdgeEndpointPosition,
-    target: EdgeEndpointPosition,
-    curvature: f32,
-    center: Option<CanvasPoint>,
-    parallel_offset: f32,
-) -> Option<EdgePath> {
-    let mut path = EdgePath {
-        commands: Vec::with_capacity(3),
-        label: EdgePathLabel {
-            point: CanvasPoint::default(),
-            offset_x: 0.0,
-            offset_y: 0.0,
-        },
-    };
-    refill_bezier_path_with_offset(
-        source,
-        target,
-        curvature,
-        center,
-        parallel_offset,
-        &mut path,
-    )?;
-    Some(path)
-}
-
 /// Organic mindmap S-curve branch connector between parent and child cards.
 #[must_use]
 pub fn mindmap_branch_edge_path(
@@ -499,16 +448,18 @@ pub fn mindmap_branch_edge_path(
     curvature: f32,
     underline: bool,
 ) -> Option<EdgePath> {
-    mindmap_branch_edge_path_with_offset(source, target, curvature, underline, 0.0)
+    let mut path = EdgePath::empty();
+    refill_branch(source, target, curvature, underline, 0., &mut path)?;
+    Some(path)
 }
-
-fn mindmap_branch_edge_path_with_offset(
+fn refill_branch(
     source: EdgeEndpointPosition,
     target: EdgeEndpointPosition,
     curvature: f32,
     underline: bool,
     offset: f32,
-) -> Option<EdgePath> {
+    path: &mut EdgePath,
+) -> Option<()> {
     if !source.point.is_finite() || !target.point.is_finite() {
         return None;
     }
@@ -519,14 +470,22 @@ fn mindmap_branch_edge_path_with_offset(
     };
     let control = |endpoint: EdgeEndpointPosition, other: CanvasPoint, factor: f32| {
         let axis = Axis::for_handle(endpoint.position);
-        let span = (coord(other, axis) - coord(endpoint.point, axis))
+        let span = (f64::from(coord(other, axis)) - f64::from(coord(endpoint.point, axis)))
             .abs()
             .max(24.0);
-        translate_checked(endpoint.point, handle_dir(endpoint.position), span * factor)
+        let dir = handle_dir(endpoint.position);
+        let shift =
+            |p: f32, d: f32| (f64::from(p) + f64::from(d) * span * f64::from(factor)) as f32;
+        let point = CanvasPoint::new(
+            shift(endpoint.point.x, dir.x),
+            shift(endpoint.point.y, dir.y),
+        );
+        point.is_finite().then_some(point)
     };
     let control1 = control(source, target.point, c)?;
     let control2 = control(target, source.point, 1.0 - c * 0.5)?;
-    let mut commands = Vec::with_capacity(2 + usize::from(underline) + usize::from(offset != 0.0));
+    let commands = &mut path.commands;
+    commands.clear();
     commands.push(PathCommand::MoveTo(source.point));
     let label = if offset == 0.0 {
         commands.push(PathCommand::CubicTo {
@@ -566,7 +525,8 @@ fn mindmap_branch_edge_path_with_offset(
     {
         commands.push(PathCommand::LineTo(stub));
     }
-    Some(EdgePath { commands, label })
+    path.label = label;
+    path.is_finite().then_some(())
 }
 
 fn bezier_label(

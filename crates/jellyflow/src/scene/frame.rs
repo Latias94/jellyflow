@@ -163,6 +163,16 @@ impl Default for MountPlan {
     }
 }
 impl MountPlan {
+    /// Set the maximum screen-space extent of custom edge ink beyond its centerline.
+    /// Call before begin_frame_into. The hint survives reuse, and includes caps,
+    /// markers and halo. The default overscan is 32 logical pixels.
+    pub fn set_edge_paint_margin_px(&mut self, margin: f32) {
+        self.route_budget.paint_margin = if margin.is_finite() {
+            margin.max(0.)
+        } else {
+            0.
+        };
+    }
     pub fn clear(&mut self) {
         self.clear_geometry();
         self.presentation.clear();
@@ -1087,13 +1097,40 @@ impl CanvasView {
                 .then(a.representative.cmp(&b.representative))
         });
 
-        for (item, _) in candidates.drain(..) {
-            if let Some(current) = clusters.iter_mut().find(|c| {
-                (c.screen_pos.x - item.screen_pos.x).hypot(c.screen_pos.y - item.screen_pos.y)
-                    <= cluster_distance_px.max(0.0)
-            }) {
-                current.count += 1;
+        let grid = &mut chrome.cluster_grid;
+        let links = &mut chrome.cluster_links;
+        grid.clear();
+        links.clear();
+        let radius = cluster_distance_px.max(0.);
+        let cell = |v: f32| {
+            if radius == 0. {
+                i64::from((v + 0.).to_bits())
             } else {
+                (f64::from(v) / f64::from(radius)).floor() as i64
+            }
+        };
+        for (item, _) in candidates.drain(..) {
+            let p = item.screen_pos;
+            let key = (cell(p.x), cell(p.y));
+            let mut first = usize::MAX;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    let mut slot = grid
+                        .get(&(key.0.saturating_add(dx), key.1.saturating_add(dy)))
+                        .copied();
+                    while let Some(i) = slot {
+                        let q = clusters[i].screen_pos;
+                        if i < first && (p.x - q.x).hypot(p.y - q.y) <= radius {
+                            first = i;
+                        }
+                        slot = links[i];
+                    }
+                }
+            }
+            if let Some(cluster) = clusters.get_mut(first) {
+                cluster.count += 1;
+            } else {
+                links.push(grid.insert(key, clusters.len()));
                 clusters.push(item);
             }
         }
@@ -1156,6 +1193,12 @@ fn indicator_size(count: usize) -> ViewSize {
     ViewSize::new((digits as f32 * 7.5 + 30.0).max(38.0), 22.0)
 }
 
+#[derive(Default)]
+struct RailScratch {
+    events: Vec<(f32, f32)>,
+    starts: Vec<(f32, usize, ViewRect)>,
+}
+
 fn place_indicator(
     safe: ViewRect,
     pill: ViewRect,
@@ -1174,46 +1217,123 @@ fn place_indicator(
     if cost.0 == 0.0 {
         return best;
     }
-    // Along one edge, overlap is piecewise linear. Its minima occur at a boundary
-    // of the allowed interval or where the pill clears an obstacle.
-    for (along_y, edge) in [
-        (vertical, None),
-        (true, Some(safe.left())),
-        (true, Some(safe.right() - pill.size.width)),
-        (false, Some(safe.top())),
-        (false, Some(safe.bottom() - pill.size.height)),
-    ] {
-        for rect in obstacles.clone().chain([safe, pill]) {
-            let starts = if along_y {
-                [rect.top() - pill.size.height, rect.bottom()]
-            } else {
-                [rect.left() - pill.size.width, rect.right()]
+    // Sweep the weighted intervals along each rail. Keep the original
+    // candidate ordinal as the final tie breaker after displacement.
+    thread_local! {static RAIL:std::cell::RefCell<RailScratch>=Default::default();}
+    RAIL.with_borrow_mut(|rail| {
+        for (along_y, edge) in [
+            (vertical, None),
+            (true, Some(safe.left())),
+            (true, Some(safe.right() - pill.size.width)),
+            (false, Some(safe.top())),
+            (false, Some(safe.bottom() - pill.size.height)),
+        ] {
+            let mut fixed = pill;
+            if let Some(edge) = edge {
+                if along_y {
+                    fixed.origin.x = edge;
+                } else {
+                    fixed.origin.y = edge;
+                }
+            }
+            fixed = safe.clamp_child(fixed, 2.);
+            let axes = |r: ViewRect| {
+                if along_y {
+                    (r.top(), r.bottom(), r.left(), r.right())
+                } else {
+                    (r.left(), r.right(), r.top(), r.bottom())
+                }
             };
-            for start in starts {
-                let mut candidate = pill;
-                if let Some(start) = edge {
-                    if along_y {
-                        candidate.origin.x = start
-                    } else {
-                        candidate.origin.y = start
+            let (_, _, lo, hi) = axes(fixed);
+            let width = if along_y {
+                fixed.size.height
+            } else {
+                fixed.size.width
+            };
+            rail.events.clear();
+            rail.starts.clear();
+            for rect in obstacles.clone() {
+                let (a, b, l, h) = axes(rect);
+                let weight = hi.min(h) - lo.max(l);
+                if rect.is_positive_finite() && weight > 0. {
+                    for (x, slope) in [
+                        (a - width, weight),
+                        (b - width, -weight),
+                        (a, -weight),
+                        (b, weight),
+                    ] {
+                        rail.events.push((x, slope));
                     }
                 }
-                if along_y {
-                    candidate.origin.y = start;
-                } else {
-                    candidate.origin.x = start;
+            }
+            for rect in obstacles.clone().chain([safe, pill]) {
+                let (a, b, _, _) = axes(rect);
+                for start in [a - width, b] {
+                    let mut candidate = fixed;
+                    if along_y {
+                        candidate.origin.y = start;
+                    } else {
+                        candidate.origin.x = start;
+                    }
+                    let candidate = safe.clamp_child(candidate, 2.);
+                    rail.starts
+                        .push((axes(candidate).0, rail.starts.len(), candidate));
                 }
-                let candidate = safe.clamp_child(candidate, 2.0);
-                let score = (
-                    overlap(candidate),
-                    candidate.origin.distance_to(pill.origin),
-                );
-                if score < cost {
+            }
+            rail.events.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            rail.starts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut events = rail.events.iter().peekable();
+            let (mut area, mut slope, mut last) = (0f64, 0f64, 0f64);
+            let mut order = 0;
+            for &(x, i, candidate) in &rail.starts {
+                while let Some(&&(at, delta)) = events.peek()
+                    && at <= x
+                {
+                    area += slope * (f64::from(at) - last);
+                    last = f64::from(at);
+                    slope += f64::from(delta);
+                    events.next();
+                }
+                let overlap = (area + slope * (f64::from(x) - last)).max(0.) as f32;
+                let score = (overlap, candidate.origin.distance_to(pill.origin));
+                if score < cost || (score == cost && i < order) {
                     cost = score;
                     best = candidate;
+                    order = i;
                 }
             }
         }
-    }
+    });
     best
+}
+
+#[test]
+fn rail_sweep_retains_first_equal_distance_and_cluster_priority() {
+    use crate::*;
+    let size = ViewSize::new(600., 400.);
+    let safe = ViewRect::new(ViewPoint::default(), size);
+    let pill = ViewRect::new(ViewPoint::new(550., 180.), ViewSize::new(40., 20.));
+    let obstacle = ViewRect::new(ViewPoint::new(540., 170.), ViewSize::new(60., 40.));
+    let result = place_indicator(safe, pill, true, std::iter::repeat_n(obstacle, 2048));
+    assert_eq!(result.origin, ViewPoint::new(550., 150.));
+    let mut graph: Graph = Graph::new();
+    let mut node = |x| {
+        graph.add_node(
+            Node::new("card", CanvasPoint::new(x, 190.), ())
+                .with_fixed_size(CanvasSize::new(20., 20.)),
+        )
+    };
+    let far = node(2000.);
+    let near = node(900.);
+    let store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::default();
+    profile.scene.offscreen_indicators = OffscreenIndicatorPolicy::standard();
+    let mut engine = CanvasEngine::new(profile);
+    let mount = engine.begin_frame(&store, size);
+    let frame = engine.finish_frame(&store, mount, []);
+    let items = frame.offscreen_indicators();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].count, 2);
+    assert_eq!(items[0].representative, near);
+    assert_ne!(far, near);
 }

@@ -40,6 +40,7 @@ pub(super) struct HullCache {
     pub(super) index: HierarchicalSpatialIndex<NodeId>,
     resting: Arc<HullMap>,
     dirty: FxHashSet<NodeId>,
+    pub(super) motion: crate::spatial::SharedScratch<(LiveNodeRects, FrameHulls)>,
 }
 
 impl HullCache {
@@ -96,6 +97,13 @@ pub(crate) struct FrameHulls {
 }
 
 impl FrameHulls {
+    pub(crate) fn clear(&mut self) {
+        self.resting = None;
+        self.moving.clear();
+    }
+    pub(super) fn resting_release(&mut self) {
+        self.resting = None;
+    }
     pub(crate) fn get(&self, id: NodeId) -> Option<&RoundedHull> {
         match self.moving.get(&id) {
             Some(hull) => hull.as_ref(),
