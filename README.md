@@ -14,13 +14,14 @@ Jellyflow is a synchronous, renderer-agnostic Rust engine for **spatial graph ca
 
 ![Jellyflow Multi-Paradigm Spatial Canvas Engine — Extraction Tree, Bidirectional Knowledge Graph, Academic Genealogy Timeline, and PBR Shader Graph](https://raw.githubusercontent.com/Latias94/jellyflow/main/docs/assets/jellyflow-hero.png)
 
-## What's new in v0.19.0
+## What's new in v0.19
 
+- **Tactile craft suite & reconnect metadata (`v0.19.1`)**: Hold `Space` to pan mid-gesture without losing drags, wires, marquees, or resizes; all active gestures reproject live during wheel/pinch/animated/programmatic camera moves; camera motion suppresses noisy idle hover by default while keeping continuous hover zero-alloc; `ResizeHandleItem`/`BendHandleItem`/`ReconnectKnobItem` share optical `hover_progress`; opt into `ZoomDetent::hundred_percent()`, `MotionProfile::with_overscroll_resistance`, `MarqueeSelectionMode::{Intersects, Contains, Directional}`, and inspect `WireDrop::reconnecting_edge` on empty-space drops.
 - **Focus hoist & projected-view orthogonality**: Entering, switching, or exiting `set_focus_root`, Undo/Redo, and compacted mindmap reveals now preserve projected positions, container rects, hulls, and derived routes; `FlowCanvas::set_focus_root(root, window, cx) -> bool` drops the bare `fit_after: bool` trap to match `CanvasEngine` and `EguiCanvas`.
 - **Hybrid `ProjectedNodesOnly` & unified coordinate-lock closure**: `LayoutCoordinatePolicy::ProjectedNodesOnly` protects projected trees and frames while letting unprojected freeform cards drag, nudge, resize, and auto-expand containers; `CanvasView::{can_drag_node, can_resize_node, locks_node_coordinates}` enforce zero-false-affordance dragging across core, `arrange`, and `jellyflow-mindmap`.
 - **Slim 3-export accessibility localization**: Collapsed 14 root a11y exports into `CanvasA11yElement<'a>`, single-method `CanvasA11yFormatter` (with closure partial-override fallback, `Rc`/`Arc` impls, and zero default allocation), and `default_a11y_label`, eliminating English placeholder leaks in `jellyflow-egui`.
 
-[Migration notes](docs/best-practices.md#migrating-from-v018-to-v019) · [Full changelog](CHANGELOG.md#0190---2026-12-24)
+[Migration notes](docs/best-practices.md#migrating-from-v018-to-v019) · [Full changelog](CHANGELOG.md#0191---2026-12-24)
 
 ## What's new in v0.18.0
 
