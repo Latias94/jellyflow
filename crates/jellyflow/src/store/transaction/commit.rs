@@ -170,51 +170,23 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         if remote && let Err(errors) = tx.graph().validate() {
             return Err(StoreError::Validation(errors.len(), errors).into());
         }
+        let (diff, fields) = TransactionDiff::for_commit(tx.graph(), &tx.ops, eq.as_ref(), remote);
         let TransactionDiff {
             delta,
             revisions,
             content,
             payloads,
-        } = TransactionDiff::from_undo_ops(tx.graph(), &tx.ops, eq.as_ref());
+        } = diff;
         // Taking the log disarms the guard, including for a net no-op.
         let mut ops = std::mem::take(&mut tx.ops);
-        let compare_payloads = eq.is_some();
-        if compare_payloads {
+        if eq.is_some() {
             tx.store.payload_eq = eq;
         }
         if delta.is_empty() && !revisions.content {
             return Ok((value, None));
         }
-        // A reverted payload must not overwrite a later remote edit during guarded replay.
-        // Keep intermediate payloads needed to recreate inserted or deleted records.
-        if !remote && compare_payloads {
-            let mut inserted_nodes = rustc_hash::FxHashSet::default();
-            let mut inserted_edges = rustc_hash::FxHashSet::default();
-            for op in &ops {
-                match op {
-                    UndoOp::AddSubgraph { nodes, edges, .. } => {
-                        inserted_nodes.extend(nodes.iter().map(|node| node.id));
-                        inserted_edges.extend(edges.iter().map(|edge| edge.id));
-                    }
-                    UndoOp::Connect { added, .. } => {
-                        inserted_edges.insert(added.id);
-                    }
-                    _ => {}
-                }
-            }
-            ops.retain(|op| match op {
-                UndoOp::UpdateNodeData { node, .. } => {
-                    inserted_nodes.contains(node)
-                        || !tx.graph().nodes.contains_key(node)
-                        || payloads.nodes.contains(node)
-                }
-                UndoOp::UpdateEdgeData { edge, .. } => {
-                    inserted_edges.contains(edge)
-                        || !tx.graph().edges.contains_key(edge)
-                        || payloads.edges.contains(edge)
-                }
-                _ => true,
-            });
+        if !remote {
+            fields.prune(tx.graph(), &mut ops, &payloads);
         }
         let base = tx.store.revisions;
         let op = UndoOp::Batch { ops, revisions };

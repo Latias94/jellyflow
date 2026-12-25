@@ -15,6 +15,7 @@ pub(super) struct NodeScratch {
     seen: FxHashSet<NodeId>,
     overrides: crate::view::LiveNodeRects,
     hulls: crate::view::FrameHulls,
+    dragged_foreground: Vec<NodeLayoutItem>,
 }
 impl CanvasView {
     /// Plans node mounting and element-level chrome from the latest known geometry.
@@ -32,6 +33,7 @@ impl CanvasView {
             viewport_rect(options.viewport_size),
             presentation,
             options.include_unlabeled_edge_labels,
+            options.edge_paint_margin_px,
         );
         plan.visible_edges = edges;
         self.fill_edge_chrome(
@@ -90,9 +92,11 @@ impl CanvasView {
             seen,
             overrides,
             hulls,
+            dragged_foreground,
         } = scratch;
         ids.clear();
         seen.clear();
+        dragged_foreground.clear();
         if let Some(bounds) = view_rect.to_canvas_rect(viewport) {
             let margin = options.cull_margin_px.max(0.0);
             self.visible_nodes_into(view_rect, margin, ids);
@@ -228,9 +232,10 @@ impl CanvasView {
                 .map_or(NodeEmphasis::Normal, |r| r.node_emphasis(id));
             let can_drag = self.can_drag_node(policy, &node);
             let can_resize = self.can_resize_node(policy, &node);
+            let dragged = presentation.dragging_nodes.contains(&id);
             let item = NodeLayoutItem {
                 hover_progress: f32::from(presentation.hovered_node == Some(id)),
-                drag_elevation: f32::from(presentation.dragging_nodes.contains(&id)),
+                drag_elevation: f32::from(dragged),
                 emphasis_dim: f32::from(emphasis == NodeEmphasis::Dimmed),
                 hover_handle_progress: 0.0,
                 id,
@@ -256,8 +261,7 @@ impl CanvasView {
                     == super::ZoomMeasurementPolicy::FreezeMeasuredDuringZoom
                     && presentation.is_zooming()
                     && self.node_size(id).is_some(),
-                moving: presentation.dragging_nodes.contains(&id)
-                    || presentation.node_visual_overrides.contains_key(&id),
+                moving: dragged || presentation.node_visual_overrides.contains_key(&id),
                 is_container: node.is_container,
                 collapsed: self.is_collapsed(id),
                 collapsed_descendant_count: self.collapsed_descendant_count(id),
@@ -274,14 +278,14 @@ impl CanvasView {
             };
             match layer {
                 NodeLayer::Backdrop => plan.backdrop_nodes.push(item),
+                NodeLayer::Foreground if dragged => dragged_foreground.push(item),
                 NodeLayer::Foreground => plan.foreground_nodes.push(item),
                 NodeLayer::MeasureOnly => plan.measure_only_nodes.push(item),
             }
         }
 
-        if !presentation.dragging_nodes.is_empty() && plan.foreground_nodes.len() > 1 {
-            plan.foreground_nodes
-                .sort_by_key(|item| presentation.dragging_nodes.contains(&item.id));
+        if !dragged_foreground.is_empty() {
+            plan.foreground_nodes.append(dragged_foreground);
         }
     }
 

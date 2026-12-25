@@ -456,9 +456,10 @@ impl CanvasEngine {
         {
             return None;
         }
-        if restore.previous_focus_root.is_some() {
+        if restore.previous_focus_root.is_some() && !self.view.is_projected_view() {
             restore.layout_focus = focus;
-            restore.previous_layout = Some(self.view.view_layout_overrides().clone());
+            restore.previous_layout = Some(self.view.explicit_layouts().clone());
+            restore.previous_compaction = self.view.fold_compaction_overrides().clone();
         }
         let projected = restore.previous_focus_root.is_some()
             || !restore.unfolded_ancestors.is_empty()
@@ -647,9 +648,13 @@ impl CanvasEngine {
             return None;
         }
         let mut plan = self.plan_reveal(source, target, self.viewport_size, options)?;
-        if self.peek_restore.is_none() && plan.restore.previous_layout.is_none() {
+        if !self.view.is_projected_view()
+            && self.peek_restore.is_none()
+            && plan.restore.previous_layout.is_none()
+        {
             plan.restore.layout_focus = self.view.focus_root();
-            plan.restore.previous_layout = Some(self.view.view_layout_overrides().clone());
+            plan.restore.previous_layout = Some(self.view.explicit_layouts().clone());
+            plan.restore.previous_compaction = self.view.fold_compaction_overrides().clone();
         }
         let (outcome, effects) = self.apply_reveal_checked(source, &plan, transition);
         if outcome == RevealOutcome::Stale {
@@ -774,11 +779,17 @@ impl CanvasEngine {
         } else {
             false
         };
-        if let Some(layout) = &restore.previous_layout
+        if !self.view.is_projected_view()
+            && let Some(layout) = &restore.previous_layout
             && self.view.focus_root() == restore.layout_focus
-            && layout != self.view.view_layout_overrides()
         {
-            changed |= self.replace_all_resting_overrides(layout.clone(), false);
+            if layout != self.view.explicit_layouts() {
+                changed |= self.replace_all_resting_overrides(layout.clone(), false);
+            }
+            if &restore.previous_compaction != self.view.fold_compaction_overrides() {
+                changed |= self
+                    .replace_fold_compaction_overrides(restore.previous_compaction.clone(), false);
+            }
         }
         let mut effects =
             self.move_viewport(restore.viewport, transition, ChangeOrigin::Programmatic);
@@ -1982,7 +1993,8 @@ impl CanvasEngine {
     }
 
     pub(super) fn on_pinch(&mut self, sample: PinchSample, effects: &mut CanvasEffects) {
-        if !sample.scale_factor.is_finite()
+        if !sample.view_pos.is_finite()
+            || !sample.scale_factor.is_finite()
             || sample.scale_factor <= 0.0
             || !sample.pan_delta.is_finite()
         {
@@ -2066,6 +2078,7 @@ impl CanvasEngine {
             base.pan.y += carry.y;
         }
         let current = wheel_target.unwrap_or(base).zoom;
+        let previous = self.zoom_detent_accum;
         let zoom = self.detented_zoom(current, factor);
         // Constrain the composed transform once. Clamping the intermediate zoom
         // would lose part of the pan when pinching at a translate extent.
@@ -2078,6 +2091,7 @@ impl CanvasEngine {
             ViewportConstraints::unconstrained(),
         )
         .and_then(|zoomed| pan_viewport(zoomed, pan_delta, ViewportConstraints::unconstrained())) else {
+            self.zoom_detent_accum = previous;
             return;
         };
         self.move_anchored_into(
@@ -2195,6 +2209,16 @@ impl CanvasEngine {
     }
 
     fn has_visible_nodes_at(&self, viewport: ViewportTransform, screen: ViewRect) -> bool {
+        if self.view.has_container_hulls() && self.has_live_gesture_geometry() {
+            let nodes = self
+                .controller
+                .visual_node_ids()
+                .chain(self.layout_animator.visual_node_ids())
+                .chain(self.preview_animator.visual_node_ids())
+                .chain(self.view.drag_preview_overrides.keys().copied())
+                .map(|id| (id, self.live_node_rect(id)));
+            return self.view.live_rects_visible(screen, viewport, nodes);
+        }
         self.view.has_visible_nodes_where(screen, viewport, |node| {
             !self.controller.has_visual_override(node)
                 && !self.layout_animator.has_node_override(node)

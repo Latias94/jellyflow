@@ -12,6 +12,33 @@ use crate::{
 
 use super::{EdgePaintItem, EdgePaintPlan, EdgePathRef, ForkTrunkPaintItem};
 
+const PAINT_MARGIN: f32 =
+    (crate::stroke::MAX_STROKE_WIDTH_PX + crate::stroke::MAX_HALO_WIDTH_PX) * 0.5 + 32.;
+#[derive(Debug, Clone, Default)]
+struct CrossingWork {
+    #[cfg(test)]
+    scanned_segments: usize,
+    pairs: usize,
+    segments: usize,
+}
+impl CrossingWork {
+    fn new(limit: usize) -> Self {
+        Self {
+            #[cfg(test)]
+            scanned_segments: 0,
+            pairs: limit.saturating_mul(4096).min(65536),
+            segments: limit.saturating_mul(16384).min(262144),
+        }
+    }
+    fn charge(left: &mut usize) -> bool {
+        if *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        true
+    }
+}
+
 type PointKey = (i64, i64);
 type Stem = (crate::NodeId, HandlePosition, PointKey, PointKey);
 type Ray = (
@@ -109,15 +136,26 @@ pub(super) struct EdgePaintScratch {
     stems: FxHashSet<Stem>,
     spines: rustc_hash::FxHashMap<Ray, usize>,
     ids: Vec<crate::NodeId>,
+    authored: Vec<(i32, EdgeId)>,
     crossings: CrossingScratch,
+}
+#[derive(Debug, Clone)]
+struct VisiblePath {
+    paint: super::items::ArenaSpan,
+    segments: std::ops::Range<usize>,
+    total: f64,
 }
 #[derive(Debug, Default, Clone)]
 struct CrossingScratch {
     fine: Vec<Segment>,
+    visible_segments: Vec<(usize, f64, f64)>,
+    visible_ranges: Vec<VisiblePath>,
     items: Vec<(usize, CanvasRect)>,
     sweep: Vec<usize>,
     max_right: Vec<f32>,
     candidates: Vec<usize>,
+    work: CrossingWork,
+    distances: rustc_hash::FxHashMap<u64, f64>,
 }
 // A negative live result must mask the indexed resting route, even if that
 // route crosses the viewport. Only ReuseResting permits a cache lookup.
@@ -151,7 +189,17 @@ impl CanvasView {
         presentation: &InteractionPresentation,
     ) -> EdgePaintPlan {
         let view_rect = ViewRect::new(ViewPoint::default(), viewport_size);
-        let (scene_edges, _, live) = self.scene_edges(source, view_rect, presentation, false);
+        let mut budget = crate::view::FrameRouteBudget::default();
+        budget.paint_margin = PAINT_MARGIN;
+        let (scene_edges, _, live) = self.scene_edges_reusing(
+            source,
+            view_rect,
+            presentation,
+            false,
+            Default::default(),
+            &mut FxHashSet::default(),
+            &mut budget,
+        );
         let mut plan = EdgePaintPlan::default();
         self.paint_edges(
             &live,
@@ -189,8 +237,15 @@ impl CanvasView {
             );
             for &id in edges {
                 if let Some(facts) = source.edge(id) {
-                    self.live_route(source, &facts, presentation, fan.get(&id).copied(), None)
-                        .record(&mut live.edges, id);
+                    self.live_route(
+                        source,
+                        &facts,
+                        presentation,
+                        fan.get(&id).copied(),
+                        None,
+                        &mut Vec::new(),
+                    )
+                    .record(&mut live.edges, id);
                 }
             }
         }
@@ -227,7 +282,11 @@ impl CanvasView {
         plan.clear();
         let mut scratch = std::mem::take(&mut plan.scratch);
         let EdgePaintScratch {
-            stems, spines, ids, ..
+            stems,
+            spines,
+            ids,
+            authored,
+            ..
         } = &mut scratch;
         stems.clear();
         spines.clear();
@@ -243,7 +302,15 @@ impl CanvasView {
             };
             collect_fork_trunks_into(stems, spines, &mut trunks, parent, side, segment, leg_start);
         };
-        for &edge in edges {
+        authored.clear();
+        authored.extend(edges.iter().map(|&id| {
+            (
+                source.edge(id).and_then(|e| e.z_index).unwrap_or_default(),
+                id,
+            )
+        }));
+        authored.sort_unstable();
+        for &(_, edge) in authored.iter() {
             let Some(facts) = source.edge(edge) else {
                 continue;
             };
@@ -282,13 +349,13 @@ impl CanvasView {
                 .as_ref()
                 .map_or(NodeEmphasis::Normal, |r| r.edge_emphasis(edge));
             let elevated = selected || hovered || emphasis == NodeEmphasis::Highlighted;
-            let target_backoff = if proxied {
+            let target_backoff = if effective_target != facts.target {
                 0.0
             } else {
                 facts
                     .target_anchor
                     .port_id()
-                    .map_or(0.0, |pid| self.target_border_backoff_px(pid, presentation))
+                    .map_or(0.0, |pid| self.port_border_backoff_px(pid, presentation))
             };
             let mut item = EdgePaintItem {
                 hover_progress: f32::from(hovered),
@@ -315,6 +382,14 @@ impl CanvasView {
                 emphasis,
                 source_marker: facts.source_marker,
                 target_marker: facts.target_marker,
+                source_marker_backoff_px: if effective_source == facts.source {
+                    facts
+                        .source_anchor
+                        .port_id()
+                        .map_or(0., |pid| self.port_border_backoff_px(pid, presentation))
+                } else {
+                    0.
+                },
                 target_marker_backoff_px: target_backoff,
                 path,
             };
@@ -338,7 +413,9 @@ impl CanvasView {
             let live = &live.structural;
             if let Some(bounds) = bounds {
                 self.visit_structural_candidates(
-                    bounds.expand(32.0 / self.viewport.zoom).unwrap_or(bounds),
+                    bounds
+                        .expand(PAINT_MARGIN / self.viewport.zoom)
+                        .unwrap_or(bounds),
                     Some(live),
                     |id| ids.push(id),
                 );
@@ -392,6 +469,7 @@ impl CanvasView {
                     proxied: false,
                     source_marker: EdgeMarkerKind::None,
                     target_marker: EdgeMarkerKind::None,
+                    source_marker_backoff_px: 0.,
                     target_marker_backoff_px: 0.0,
                     path: if live.contains_key(&child) {
                         plan.dynamic(&route.path, &route.flattened.segments)
@@ -460,11 +538,16 @@ impl CanvasView {
         };
         let CrossingScratch {
             items,
+            visible_segments,
+            visible_ranges,
             sweep,
             max_right,
             candidates,
             fine,
+            work,
+            distances,
         } = scratch;
+        *work = CrossingWork::new(remaining);
         items.clear();
         sweep.clear();
         max_right.clear();
@@ -480,6 +563,37 @@ impl CanvasView {
             {
                 items.push((i, bounds))
             }
+        }
+        visible_segments.clear();
+        visible_ranges.clear();
+        for &(index, _) in items.iter() {
+            let span = plan.ensure_paint(self, index, fine);
+            let path = CrossingPath::from_span(span, &plan.dynamic_paint_segments);
+            let start = visible_segments.len();
+            let mut total = 0.0;
+            for (segment_index, segment) in path.iter().enumerate() {
+                #[cfg(test)]
+                {
+                    work.scanned_segments += 1;
+                }
+                let len = (f64::from(segment.to.x) - f64::from(segment.from.x))
+                    .hypot(f64::from(segment.to.y) - f64::from(segment.from.y));
+                if visible.is_none_or(|r| {
+                    crate::stroke::clip_axes([
+                        (segment.from.x, segment.to.x, r.origin.x, r.size.width),
+                        (segment.from.y, segment.to.y, r.origin.y, r.size.height),
+                    ])
+                    .is_some()
+                }) {
+                    visible_segments.push((segment_index, total, len));
+                }
+                total += len;
+            }
+            visible_ranges.push(VisiblePath {
+                paint: span,
+                segments: start..visible_segments.len(),
+                total,
+            });
         }
         sweep.extend(0..items.len());
         sweep.sort_unstable_by(|&a, &b| {
@@ -498,6 +612,10 @@ impl CanvasView {
             right
         }));
         for lower in 0..items.len() {
+            if work.pairs == 0 {
+                return;
+            }
+            distances.clear();
             let (index, bounds) = items[lower];
             let at = |i: usize| {
                 if i < plan.resting_edges.len() {
@@ -510,6 +628,9 @@ impl CanvasView {
             let start = max_right.partition_point(|&x| x < bounds.left());
             candidates.clear();
             for &upper in &sweep[start..] {
+                if !CrossingWork::charge(&mut work.pairs) {
+                    break;
+                }
                 let (idx, other) = items[upper];
                 let second = at(idx);
                 if other.left() > bounds.right() {
@@ -535,50 +656,64 @@ impl CanvasView {
                 continue;
             }
             candidates.sort_unstable();
-            // Refine both curves after the sweep. A coarse chord can miss both crossings.
-            let span = plan.ensure_paint(self, index, fine);
-            let lower_path = CrossingPath::from_span(span, &plan.dynamic_paint_segments);
-            let length = |s: &crate::routing::EdgePathSegment| {
-                (f64::from(s.to.x) - f64::from(s.from.x))
-                    .hypot(f64::from(s.to.y) - f64::from(s.from.y))
-            };
-            let total: f64 = lower_path.iter().map(length).sum();
-            if total == 0.0 {
+            let lower = &visible_ranges[lower];
+            let total = lower.total;
+            if total == 0.0 || lower.segments.is_empty() {
                 continue;
             }
+            let lower_path = CrossingPath::from_span(lower.paint, &plan.dynamic_paint_segments);
             for &upper in candidates.iter() {
-                let upper_span = plan.ensure_paint(self, items[upper].0, fine);
-                let lower_path = CrossingPath::from_span(span, &plan.dynamic_paint_segments);
-                let upper_path = CrossingPath::from_span(upper_span, &plan.dynamic_paint_segments);
+                let upper = &visible_ranges[upper];
+                if upper.segments.is_empty() {
+                    continue;
+                }
+                let upper_path = CrossingPath::from_span(upper.paint, &plan.dynamic_paint_segments);
                 let n = plan.resting_edges.len();
                 let item = if index < n {
                     &mut plan.resting_edges[index]
                 } else {
                     &mut plan.elevated_edges[index - n]
                 };
-                let mut base = 0.0;
-                for (i, a) in lower_path.iter().enumerate() {
-                    let len = length(a);
-                    for (j, b) in upper_path.iter().enumerate() {
-                        if let Some((point, t)) =
-                            transverse_crossing(a, b, || lower_path.next(i), || upper_path.next(j))
-                            && visible.is_none_or(|r| r.contains_point(point))
+                for &(i, base, len) in &visible_segments[lower.segments.clone()] {
+                    let a = &lower_path.segments[i];
+                    for &(j, _, _) in &visible_segments[upper.segments.clone()] {
+                        if !CrossingWork::charge(&mut work.segments) {
+                            return;
+                        }
+                        let b = &upper_path.segments[j];
+                        if a.from.x.max(a.to.x) < b.from.x.min(b.to.x)
+                            || b.from.x.max(b.to.x) < a.from.x.min(a.to.x)
+                            || a.from.y.max(a.to.y) < b.from.y.min(b.to.y)
+                            || b.from.y.max(b.to.y) < a.from.y.min(a.to.y)
                         {
-                            let fraction = ((base + t * len) / total) as f32;
-                            if item
-                                .crossing_gaps
-                                .get(&plan.crossing_gaps)
-                                .unwrap_or_default()
-                                .iter()
-                                .any(|gap| {
-                                    (gap.arc_fraction - fraction).abs() <= 4.0 * f32::EPSILON
-                                })
-                            {
+                            continue;
+                        }
+                        let lookahead = std::cell::Cell::from_mut(&mut work.segments);
+                        if let Some((point, t)) = transverse_crossing(
+                            a,
+                            b,
+                            || lower_path.next(i, lookahead),
+                            || upper_path.next(j, lookahead),
+                        ) && visible.is_none_or(|r| r.contains_point(point))
+                        {
+                            let distance = base + t * len;
+                            let epsilon = 1e-3 / f64::from(self.viewport.zoom);
+                            // One accepted distance per cell. Adjacent cells may
+                            // also contain the same vertex after rounding.
+                            let cell = (distance / epsilon).floor();
+                            if [cell - 1., cell, cell + 1.].into_iter().any(|key| {
+                                distances
+                                    .get(&key.to_bits())
+                                    .is_some_and(|&d| (d - distance).abs() <= epsilon)
+                            }) {
                                 continue;
                             }
+                            distances.insert(cell.to_bits(), distance);
                             item.crossing_gaps.push(
                                 &mut plan.crossing_gaps,
-                                super::EdgeCrossingGap::new(point, fraction, width_px),
+                                super::EdgeCrossingGap::at_distance(
+                                    point, distance, total, width_px,
+                                ),
                             );
                             remaining -= 1;
                             if remaining == 0 {
@@ -586,7 +721,6 @@ impl CanvasView {
                             }
                         }
                     }
-                    base += len;
                 }
             }
         }
@@ -598,7 +732,10 @@ impl CanvasView {
         viewport: ViewRect,
         presentation: &InteractionPresentation,
         include_empty: bool,
+        paint_margin: f32,
     ) -> (Vec<EdgeId>, Vec<EdgeId>, LiveGeometry) {
+        let mut budget = crate::view::FrameRouteBudget::default();
+        budget.paint_margin = paint_margin;
         self.scene_edges_reusing(
             source,
             viewport,
@@ -606,7 +743,7 @@ impl CanvasView {
             include_empty,
             Default::default(),
             &mut FxHashSet::default(),
-            &mut Default::default(),
+            &mut budget,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -640,12 +777,21 @@ impl CanvasView {
             return (visible, extra, live);
         };
         self.live_geometry_in_into(source, presentation, labels, &mut live, active, budget);
-        let line = bounds.expand(32.0 / self.viewport.zoom).unwrap_or(bounds);
+        let radius = budget
+            .paint_margin
+            .max(32.)
+            .max(self.max_interaction_width() * 0.5);
+        let line = bounds.expand(radius / self.viewport.zoom).unwrap_or(bounds);
+        let dragged_label = presentation
+            .dragging_edge_label
+            .map(|drag| drag.edge)
+            .filter(|&id| reconnecting_edge(presentation) != Some(id));
         let (visible, extra) = self.frame_edge_query(
             source,
             line,
             labels.unwrap_or(line),
             include_empty,
+            dragged_label,
             &mut live.edges,
             (visible, extra),
             budget,
@@ -714,8 +860,15 @@ impl CanvasView {
                     },
                 );
             } else if let Some(facts) = source.edge(id) {
-                self.live_route(source, &facts, &presentation, fan.get(&id).copied(), None)
-                    .record(&mut edges, id);
+                self.live_route(
+                    source,
+                    &facts,
+                    &presentation,
+                    fan.get(&id).copied(),
+                    None,
+                    &mut Vec::new(),
+                )
+                .record(&mut edges, id);
             }
         }
         if !candidates.is_empty() {
@@ -747,8 +900,11 @@ impl CanvasView {
             crate::view::visual_node_ids(presentation)
                 .map(|id| (id, self.effective_node_rect(id, presentation))),
         );
-        let query = query
-            .and_then(|r| r.expand(self.max_interaction_width().max(64.) / self.viewport.zoom));
+        let radius = self
+            .max_interaction_width()
+            .max(PAINT_MARGIN)
+            .max(budget.paint_margin);
+        let query = query.and_then(|r| r.expand(radius / self.viewport.zoom));
         active_edges.clear();
         self.incident_route_ids_into(nodes.keys().copied(), active_edges);
         self.with_live_fan(active_edges, presentation, |active_edges, fan| {
@@ -768,11 +924,7 @@ impl CanvasView {
             edges.culled.clear();
             edges.deferred = None;
             for id in active_edges.drain() {
-                let old = edges
-                    .ready
-                    .remove(&id)
-                    .flatten()
-                    .or_else(|| budget.spare.pop());
+                let old = edges.ready.remove(&id).flatten();
                 if let Some(query) = query
                     && presentation.bending_edge.is_none_or(|bend| bend.edge != id)
                     && presentation
@@ -784,28 +936,39 @@ impl CanvasView {
                         })
                         .is_some_and(|bounds| !bounds.intersects(query))
                 {
+                    if let Some(old) = old {
+                        budget.spare.push(old);
+                    }
                     LiveRoute::CulledOffscreen.record(edges, id);
                     continue;
                 }
+                let Some(facts) = source.edge(id) else {
+                    if let Some(old) = old {
+                        budget.spare.push(old);
+                    }
+                    LiveRoute::CulledOffscreen.record(edges, id);
+                    continue;
+                };
                 if budget.remaining.is_some() && self.route_is_dirty(id) && !budget.claim_live(id) {
-                    let route = source.edge(id).and_then(|facts| {
-                        self.straight_preview(
-                            source,
-                            &facts,
-                            |nid| self.effective_node_rect(nid, presentation),
-                            fan.get(&id).copied(),
-                            old,
-                        )
-                    });
+                    let route = self.straight_preview(
+                        source,
+                        &facts,
+                        |nid| self.effective_node_rect(nid, presentation),
+                        fan.get(&id).copied(),
+                        old.or_else(|| budget.spare.pop()),
+                    );
                     edges.ready.insert(id, route);
                     continue;
                 }
-                source
-                    .edge(id)
-                    .map_or(LiveRoute::CulledOffscreen, |facts| {
-                        self.live_route(source, &facts, presentation, fan.get(&id).copied(), old)
-                    })
-                    .record(edges, id);
+                self.live_route(
+                    source,
+                    &facts,
+                    presentation,
+                    fan.get(&id).copied(),
+                    old,
+                    &mut budget.spare,
+                )
+                .record(edges, id);
             }
             if let Some(hidden) = reconnecting_edge(presentation) {
                 edges.ready.insert(hidden, None);
@@ -832,7 +995,7 @@ impl CanvasView {
         presentation: &InteractionPresentation,
         fan: Option<[f32; 2]>,
     ) -> Option<Cow<'_, CachedEdgeRoute>> {
-        match self.live_route(source, edge, presentation, fan, None) {
+        match self.live_route(source, edge, presentation, fan, None, &mut Vec::new()) {
             LiveRoute::ReuseResting => self.edge_route(edge.id).map(Cow::Borrowed),
             LiveRoute::Solved(route) => Some(Cow::Owned(route)),
             LiveRoute::CulledOffscreen => None,
@@ -846,8 +1009,10 @@ impl CanvasView {
         presentation: &InteractionPresentation,
         fan: Option<[f32; 2]>,
         old: Option<CachedEdgeRoute>,
+        spare: &mut Vec<CachedEdgeRoute>,
     ) -> LiveRoute {
-        let Some((eff_src, eff_dst)) = self.resolve_effective_edge_endpoints(edge) else {
+        let Some((eff_src, eff_dst)) = self.scene_endpoints(edge) else {
+            spare.extend(old);
             return LiveRoute::CulledOffscreen;
         };
         let bend = presentation.bending_edge.filter(|b| b.edge == edge.id);
@@ -859,11 +1024,13 @@ impl CanvasView {
             && bend.is_none()
             && delta.is_none()
         {
+            spare.extend(old);
             return LiveRoute::ReuseResting;
         }
-        self.resolve_edge_live(
+        self.resolve_edge_at(
             source,
             edge,
+            (eff_src, eff_dst),
             bend.map(|b| b.route),
             if bend.is_none() {
                 crate::view::RouteMode::AllowDerived
@@ -873,16 +1040,12 @@ impl CanvasView {
             |nid| self.effective_node_rect(nid, presentation),
             translation,
             fan.unwrap_or_else(|| self.fan_ratios(edge.id)),
-            old,
+            old.or_else(|| spare.pop()),
         )
         .map_or(LiveRoute::CulledOffscreen, LiveRoute::Solved)
     }
 
-    fn target_border_backoff_px(
-        &self,
-        port: PortId,
-        presentation: &InteractionPresentation,
-    ) -> f32 {
+    fn port_border_backoff_px(&self, port: PortId, presentation: &InteractionPresentation) -> f32 {
         let Some(geom) = self.port_geometry(port) else {
             return 0.0;
         };
@@ -1022,13 +1185,16 @@ impl<'a> CrossingPath<'a> {
         self.segments.iter()
     }
 
-    fn next(&self, i: usize) -> Option<CanvasPoint> {
+    fn next(&self, i: usize, budget: &std::cell::Cell<usize>) -> Option<CanvasPoint> {
         let end = self.segments.get(i)?.to;
-        self.segments[i + 1..]
-            .iter()
-            .find(|s| s.from != s.to)
-            .filter(|s| s.from == end)
-            .map(|s| s.to)
+        for s in &self.segments[i + 1..] {
+            if s.from != s.to {
+                return (s.from == end).then_some(s.to);
+            }
+            // Repeated vertices must not evade the segment work limit.
+            budget.set(budget.get().checked_sub(1)?);
+        }
+        None
     }
 }
 
@@ -1179,6 +1345,294 @@ mod crossing_tests {
         assert_eq!(
             transverse_crossing(&a_horiz, &b_short, || None, || None),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod audit_crossings {
+    use super::*;
+    use crate::{
+        CanvasSize, Edge, EdgeAnchor, EdgeCrossingPolicy, EdgeLabelDragPreview, EdgeLabelPlacement,
+        EdgeRoute, Graph, GraphStore, Node, NodeId,
+    };
+    fn card(x: f32, y: f32) -> Node {
+        Node::new("node", CanvasPoint::new(x, y), ()).with_fixed_size(CanvasSize::new(16., 16.))
+    }
+    fn wire(a: NodeId, b: NodeId) -> Edge {
+        Edge::with_anchors(
+            a,
+            EdgeAnchor::side(HandlePosition::Right),
+            b,
+            EdgeAnchor::side(HandlePosition::Left),
+            (),
+        )
+        .with_route(EdgeRoute::Straight)
+    }
+    fn paint(graph: Graph, ids: &[EdgeId], limit: usize) -> EdgePaintPlan {
+        let store = GraphStore::new(graph);
+        let mut view = CanvasView::new();
+        view.sync_graph(&store);
+        view.resolve_dirty_edge_ids(&store, ids.iter().copied());
+        let mut plan = EdgePaintPlan::default();
+        view.paint_edges(
+            &Default::default(),
+            &store,
+            &Default::default(),
+            ids,
+            None,
+            EdgeLodPolicy::Full,
+            EdgeCrossingPolicy::Gap {
+                width_px: 6.,
+                max_crossings: limit,
+            },
+            &mut plan,
+        );
+        assert_eq!(plan.resting_edges.len(), ids.len());
+        plan
+    }
+    #[test]
+    fn repeated_vertex_lookahead_charges_the_segment_budget() {
+        let a = CanvasPoint::new(0., 0.);
+        let b = CanvasPoint::new(10., 10.);
+        let mut segments = [Segment { from: a, to: a }; 65];
+        segments[64].to = b;
+        let path = CrossingPath {
+            segments: &segments,
+        };
+        let budget = std::cell::Cell::new(8);
+        assert_eq!(path.next(0, &budget), None);
+        assert_eq!(budget.get(), 0);
+        assert_eq!(path.next(63, &budget), Some(b));
+    }
+    #[test]
+    fn dense_oblique_misses_exhaust_only_pair_work() {
+        let mut graph = Graph::new();
+        let mut ids = Vec::new();
+        for i in 0..1000 {
+            let y = i as f32;
+            let a = graph.add_node(card(-16., y));
+            let b = graph.add_node(card(2048., 2048. + y));
+            ids.push(graph.add_edge(wire(a, b)));
+        }
+        let plan = paint(graph, &ids, 1);
+        let work = &plan.scratch.crossings.work;
+        assert!(plan.crossing_gaps.is_empty());
+        assert_eq!(work.pairs, 0);
+        assert!(work.segments >= 12288);
+    }
+    #[test]
+    fn parallel_twenty_thousand_leg_zigzags_stop_at_segment_limit() {
+        let mut graph = Graph::new();
+        let ids = [0., 1.].map(|y| {
+            let a = graph.add_node(card(-16., y - 8.));
+            let b = graph.add_node(card(20000., y - 8.));
+            let points = (1..20000)
+                .map(|x| CanvasPoint::new(x as f32, y + (x % 2) as f32 * 12.))
+                .collect();
+            graph.add_edge(
+                wire(a, b)
+                    .with_waypoints(points)
+                    .with_route(EdgeRoute::polyline()),
+            )
+        });
+        let plan = paint(graph, &ids, 1);
+        assert!(plan.crossing_gaps.is_empty());
+        assert_eq!(plan.scratch.crossings.work.segments, 0);
+        assert_eq!(plan.dynamic_paint_segments.len(), 40000);
+    }
+    #[test]
+    fn shared_upper_polyline_is_clipped_once_for_all_lower_candidates() {
+        let mut graph: Graph = Graph::new();
+        for i in 1..=128 {
+            let y = 16. + 4. * i as f32;
+            let a = graph.add_node(card(-16., y - 8.));
+            let b = graph.add_node(card(400., y - 8.));
+            graph.add_edge(wire(a, b).with_id(EdgeId::from_u64(i)));
+        }
+        let a = graph.add_node(card(-20026., -8.));
+        let b = graph.add_node(card(380., 532.));
+        let points = (1..=20000)
+            .map(|i| CanvasPoint::new(-20010. + i as f32, 0.))
+            .collect();
+        graph.add_edge(
+            wire(a, b)
+                .with_id(EdgeId::from_u64(129))
+                .with_waypoints(points)
+                .with_route(EdgeRoute::polyline()),
+        );
+        let mut profile = crate::CanvasProfile::default();
+        profile.scene.edge_crossings = EdgeCrossingPolicy::Gap {
+            width_px: 4.,
+            max_crossings: 128,
+        };
+        let mut engine = crate::CanvasEngine::new(profile);
+        let mount = engine.begin_frame(&graph, ViewSize::new(420., 560.));
+        let plan = engine.finish_frame(&graph, mount, []).edge_plan;
+        assert_eq!(plan.crossing_gaps.len(), 128);
+        let scanned = plan.scratch.crossings.work.scanned_segments;
+        assert!(scanned >= 20000);
+        assert_eq!(scanned, plan.dynamic_paint_segments.len());
+    }
+
+    #[test]
+    fn offscreen_prefixes_leave_segment_work_for_the_visible_crossing() {
+        let mut graph: Graph = Graph::new();
+        for (y, end_y) in [(50., 250.), (250., 50.)] {
+            let a = graph.add_node(card(-1326., y - 8.));
+            let b = graph.add_node(card(310., end_y - 8.));
+            let points = (1..=130)
+                .map(|i| CanvasPoint::new(-1310. + i as f32 * 10., y))
+                .collect();
+            graph.add_edge(
+                wire(a, b)
+                    .with_waypoints(points)
+                    .with_route(EdgeRoute::polyline()),
+            );
+        }
+        let mut profile = crate::CanvasProfile::default();
+        profile.scene.edge_crossings = EdgeCrossingPolicy::Gap {
+            width_px: 6.,
+            max_crossings: 1,
+        };
+        let mut engine = crate::CanvasEngine::new(profile);
+        let mount = engine.begin_frame(&graph, ViewSize::new(400., 300.));
+        let plan = engine.finish_frame(&graph, mount, []).edge_plan;
+        let gaps = plan.crossing_gaps(&plan.resting_edges[0]);
+        assert_eq!(gaps.len(), 1);
+        let tail = 320_f32.hypot(200.);
+        let expected = (1300. + tail * 0.5) / (1300. + tail);
+        assert!((gaps[0].arc_fraction - expected).abs() < 1e-6);
+    }
+    #[test]
+    fn z_order_and_absolute_crossing_progress_survive_large_worlds() {
+        let mut graph = Graph::new();
+        let a = graph.add_node(card(-50_000_016., -8.));
+        let b = graph.add_node(card(50_000_000., -8.));
+        let lower = graph.add_edge(wire(a, b).with_id(EdgeId::from_u64(10)).with_z_index(-1));
+        let [first, second] = [0, 1].map(|i| {
+            let x = i as f32 * 24.;
+            let c = graph.add_node(card(x - 16., -108.));
+            let d = graph.add_node(card(x, 92.));
+            graph.add_edge(wire(c, d).with_id(EdgeId::from_u64(i + 1)).with_z_index(1))
+        });
+        let plan = paint(graph, &[first, second, lower], 4);
+        assert_eq!(plan.resting_edges[0].authored_edge(), Some(lower));
+        let gaps = plan.crossing_gaps(&plan.resting_edges[0]);
+        assert_eq!(gaps.len(), 2);
+        let cuts = crate::resolve_crossing_arc_gaps(1e8, gaps);
+        assert_eq!(cuts.len(), 2);
+        assert!((cuts[1].start - cuts[0].start - 24.).abs() < 0.001);
+    }
+    #[test]
+    fn offscreen_label_drag_uses_a_preview_under_zero_route_budget() {
+        let mut graph: Graph = Graph::new();
+        let a = graph.add_node(card(5000., 0.));
+        let b = graph.add_node(card(5400., 0.));
+        let id = graph.add_edge(wire(a, b).with_label("label"));
+        let store = GraphStore::new(graph);
+        let mut view = CanvasView::new();
+        view.sync_graph(&store);
+        let mut profile = crate::CanvasProfile::default();
+        profile.frame_budget.max_dirty_routes_per_frame = Some(0);
+        let mut mount = crate::MountPlan::default();
+        mount.route_budget.remaining = profile.frame_budget.max_dirty_routes_per_frame;
+        let center = CanvasPoint::new(150., 150.);
+        mount.presentation.dragging_edge_label = Some(EdgeLabelDragPreview::new(
+            id,
+            0,
+            EdgeLabelPlacement::Auto,
+            center,
+        ));
+        let options =
+            crate::RenderLayoutOptions::default().with_viewport_size(ViewSize::new(500., 500.));
+        view.mount_plan(&store, &store.policy(), options, 1, &mut mount);
+        assert!(mount.visible_edges.is_empty());
+        let mut frame = crate::FramePlan::default();
+        view.complete_frame(
+            &store,
+            &store.policy(),
+            &profile,
+            &mut mount,
+            &mut frame,
+            true,
+            None,
+            &Default::default(),
+        );
+        assert_eq!(frame.stats.dirty_edges_resolved, 0);
+        assert!(view.route_is_dirty(id));
+        assert!(matches!(
+            view.preview_snapshot().1.edges.get(&id),
+            Some(Some(_))
+        ));
+        assert_eq!(frame.edge_labels()[0].canvas_pos, center);
+    }
+    #[test]
+    fn dragged_edge_respects_the_mount_paint_margin() {
+        let mut graph: Graph = Graph::new();
+        let a = graph.add_node(card(50., 42.));
+        let b = graph.add_node(card(350., 42.));
+        let id = graph.add_edge(wire(a, b));
+        let store = GraphStore::new(graph);
+        let mut view = CanvasView::new();
+        view.sync_graph(&store);
+        let mut mount = crate::MountPlan::default();
+        mount.presentation.dragging_nodes.extend([a, b]);
+        mount.presentation.drag_delta = CanvasPoint::new(0., -500.);
+        let options =
+            crate::RenderLayoutOptions::default().with_viewport_size(ViewSize::new(500., 500.));
+        view.mount_plan(&store, &store.policy(), options, 1, &mut mount);
+        assert!(mount.visible_edges.is_empty());
+        mount.set_edge_paint_margin_px(600.);
+        view.mount_plan(&store, &store.policy(), options, 2, &mut mount);
+        assert_eq!(mount.visible_edges, [id]);
+    }
+    #[test]
+    fn offscreen_motion_preserves_spare_and_dragged_label_candidate() {
+        let mut graph: Graph = Graph::new();
+        let a = graph.add_node(card(5000., 0.));
+        let b = graph.add_node(card(5400., 0.));
+        let id = graph.add_edge(wire(a, b).with_label("label"));
+        let store = GraphStore::new(graph);
+        let mut view = CanvasView::new();
+        view.sync_graph(&store);
+        let mut budget = crate::view::FrameRouteBudget::default();
+        budget
+            .spare
+            .push(view.resolve_edge_route(&store, id).unwrap().clone());
+        let mut presentation = InteractionPresentation::default();
+        presentation
+            .node_visual_overrides
+            .insert(a, CanvasPoint::new(5100., 0.));
+        let viewport = ViewRect::new(ViewPoint::default(), ViewSize::new(500., 500.));
+        let (_, _, live) = view.scene_edges_reusing(
+            &store,
+            viewport,
+            &presentation,
+            false,
+            Default::default(),
+            &mut Default::default(),
+            &mut budget,
+        );
+        assert!(live.edges.culled.contains(&id));
+        assert_eq!(budget.spare.len(), 1);
+        presentation.node_visual_overrides.clear();
+        presentation.dragging_edge_label = Some(EdgeLabelDragPreview::new(
+            id,
+            0,
+            EdgeLabelPlacement::Auto,
+            CanvasPoint::new(150., 150.),
+        ));
+        let (visible, extra, _) = view.scene_edges(&store, viewport, &presentation, false, 0.);
+        assert!(visible.is_empty());
+        assert_eq!(extra, [id]);
+        let options = crate::RenderLayoutOptions::default().with_viewport_size(viewport.size);
+        let layout =
+            view.build_render_layout_plan(&store, &presentation, &Default::default(), options);
+        assert_eq!(layout.edge_labels.len(), 1);
+        assert_eq!(
+            layout.edge_labels[0].canvas_pos,
+            CanvasPoint::new(150., 150.)
         );
     }
 }

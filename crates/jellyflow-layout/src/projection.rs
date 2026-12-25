@@ -35,7 +35,7 @@ pub(crate) struct PreparedNode {
     pub projected_container: bool,
     #[cfg(feature = "force")]
     pub fixed_bounds: bool,
-    #[cfg(feature = "force")]
+    #[cfg(any(feature = "force", feature = "shoal"))]
     pub extent: NodeExtent,
     pub branch_parent: Option<NodeId>,
     pub sibling_order: i64,
@@ -50,7 +50,7 @@ pub(crate) struct PreparedNode {
 }
 
 impl PreparedNode {
-    fn position_offset(self, size: CanvasSize) -> Point64 {
+    pub(crate) fn position_offset(self, size: CanvasSize) -> Point64 {
         self.expanded_size.map_or_else(
             || origin_offset(size, self.origin),
             |expanded| {
@@ -179,6 +179,7 @@ impl Placements {
 }
 
 pub(crate) struct PreparedRun {
+    pub bound_lanes: FxHashSet<usize>,
     pub input: PreparedInput,
     tree_routes: bool,
 }
@@ -296,11 +297,50 @@ impl PreparedRun {
         let mut prepared = Vec::new();
         let mut summaries = FxHashMap::default();
         let mut timeline_containers = FxHashSet::default();
+        let mut bound_lanes = FxHashSet::default();
         if matrix.is_none()
             && let LayoutAlgorithm::Timeline(options) = &request.algorithm
         {
             work.charge(options.lanes.len())?;
-            timeline_containers.extend(options.lanes.iter().filter_map(|lane| lane.container));
+            for (index, lane) in options.lanes.iter().enumerate() {
+                if let Some(id) = lane.container {
+                    timeline_containers.insert(id);
+                    if scope.as_ref().is_none_or(|members| members.contains(&id)) {
+                        bound_lanes.insert(index);
+                    }
+                }
+            }
+            // Resolve membership before visibility filtering. Even a hidden item
+            // can bring its own lane frame into an item-only scope.
+            if let Some(members) = &scope
+                && !timeline_containers.is_empty()
+            {
+                work.charge(options.items.len())?;
+                let mut item_lanes = FxHashMap::default();
+                item_lanes
+                    .try_reserve(options.items.len())
+                    .map_err(|_| LayoutError::InvalidOptions("too many timeline items"))?;
+                for item in &options.items {
+                    item_lanes.insert(item.node, item.lane);
+                }
+                work.charge(members.len())?;
+                for &member in members.iter() {
+                    let Some(node) = source.node(member) else {
+                        continue;
+                    };
+                    let lane = match item_lanes.get(&member) {
+                        Some(&index) => index,
+                        None if node.is_container => continue,
+                        None => 0,
+                    };
+                    if !bound_lanes.contains(&lane)
+                        && let Some(id) = options.lanes.get(lane).and_then(|lane| lane.container)
+                        && node.container == Some(id)
+                    {
+                        bound_lanes.insert(lane);
+                    }
+                }
+            }
         }
         visit_document_nodes(source, scope.as_deref(), work, |node, work| {
             if timeline_containers.contains(&node.id) {
@@ -364,7 +404,7 @@ impl PreparedRun {
                     projected_container,
                     #[cfg(feature = "force")]
                     fixed_bounds: pinned && node.is_container && !collapsed,
-                    #[cfg(feature = "force")]
+                    #[cfg(any(feature = "force", feature = "shoal"))]
                     extent: node.extent,
                     branch_parent: if hierarchical {
                         node.hierarchy_parent()
@@ -533,6 +573,7 @@ impl PreparedRun {
 
         Ok(Self {
             tree_routes: tree && request.compute_edge_routes && !edges.is_empty(),
+            bound_lanes,
             input: PreparedInput {
                 direction,
                 spacing,
@@ -857,6 +898,7 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
         LayoutScope::Nodes(ids) => return Ok(Some(Cow::Borrowed(ids))),
         LayoutScope::Branches(roots) => roots,
     };
+    work.charge(roots.len())?;
     if roots.is_empty() {
         return Ok(Some(Cow::Owned(BTreeSet::new())));
     }
@@ -865,25 +907,16 @@ fn expand_scope<'a, S: GraphSource + ?Sized>(
     let mut summary_targets = FxHashSet::default();
     let mut children = FxHashMap::<_, Vec<_>>::default();
     if !indexed {
-        let mut result = Ok(());
-        source.for_each_node(&mut |node| {
-            if result.is_ok() {
-                result = work.charge(1);
-                if result.is_ok()
-                    && let Some(parent) = node.hierarchy_parent()
-                {
-                    if hierarchical && let Some(summary) = node.branch_summary {
-                        result = work.charge(summary.targets.len());
-                        if result.is_err() {
-                            return;
-                        }
-                        summary_targets.extend(summary.targets.iter().copied());
-                    }
-                    children.entry(parent).or_default().push(node.id);
+        visit_document_nodes(source, None, work, |node, work| {
+            if let Some(parent) = node.hierarchy_parent() {
+                if hierarchical && let Some(summary) = node.branch_summary {
+                    work.charge(summary.targets.len())?;
+                    summary_targets.extend(summary.targets.iter().copied());
                 }
+                children.entry(parent).or_default().push(node.id);
             }
-        });
-        result?;
+            Ok(())
+        })?;
     }
     let mut pending = VecDeque::new();
     let mut visited = FxHashSet::default();
@@ -1050,9 +1083,12 @@ fn visit_edges<S: GraphSource + ?Sized>(
     mut visit: impl FnMut(EdgeFacts<'_>, &mut WorkBudget) -> Result<(), LayoutError>,
 ) -> Result<(), LayoutError> {
     let mut result = Ok(());
-    source.for_each_edge(&mut |edge| {
-        if result.is_ok() {
-            result = work.charge(1).and_then(|()| visit(edge, work));
+    let _ = source.try_for_each_edge(&mut |edge| {
+        result = work.charge(1).and_then(|()| visit(edge, work));
+        if result.is_err() {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
         }
     });
     result
@@ -1141,10 +1177,8 @@ impl ContainerVisibility {
         } else {
             return Ok(None);
         };
-        let container_proxy = from != edge.source
-            && (geometry.visible_nodes.is_none()
-                || geometry.collapsed_containers.contains_key(&from));
-        Ok((from != to || (edge.source == edge.target && !container_proxy)).then_some((from, to)))
+        let proxied = from != edge.source || to != edge.target;
+        Ok((from != to || !proxied).then_some((from, to)))
     }
 
     fn project_endpoint<S: GraphSource + ?Sized>(
@@ -1208,7 +1242,7 @@ impl ContainerVisibility {
     }
 }
 
-fn visit_document_nodes<S: GraphSource + ?Sized>(
+pub(crate) fn visit_document_nodes<S: GraphSource + ?Sized>(
     source: &S,
     scope: Option<&BTreeSet<NodeId>>,
     work: &mut WorkBudget,
@@ -1224,9 +1258,17 @@ fn visit_document_nodes<S: GraphSource + ?Sized>(
         return Ok(());
     }
     let mut result = Ok(());
-    source.for_each_node(&mut |node| {
-        if result.is_ok() {
-            result = work.charge(1).and_then(|()| visit(node, work));
+    if work.is_limited()
+        && let Some(count) = source.exact_node_count()
+    {
+        work.check_capacity(count)?;
+    }
+    let _ = source.try_for_each_node(&mut |node| {
+        result = work.charge(1).and_then(|()| visit(node, work));
+        if result.is_err() {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
         }
     });
     result
@@ -1399,6 +1441,7 @@ fn origin_offset(size: CanvasSize, origin: (f32, f32)) -> Point64 {
     )
 }
 
+#[cfg(feature = "force")]
 pub(crate) fn rect_at_center(center: Point64, size: CanvasSize) -> Option<CanvasRect> {
     let top_left = center.offset(origin_offset(size, (0.0, 0.0)));
     let rect = CanvasRect::new(checked_point(top_left.x, top_left.y)?, size);
@@ -1456,6 +1499,40 @@ mod tests {
     use super::*;
     use crate::{TimelineOptions, matrix, timeline};
     use jellyflow::{Graph, Node};
+
+    #[test]
+    fn full_scans_break_on_the_first_unaffordable_visit() {
+        use std::ops::ControlFlow;
+        struct Stream(Graph);
+        jellyflow::delegate_graph_source!(impl for Stream => |this| &this.0;
+            overrides {
+                fn for_each_node(&self, _: &mut dyn FnMut(NodeFacts<'_>)) { panic!("unbounded node scan") }
+                fn for_each_edge(&self, _: &mut dyn FnMut(EdgeFacts<'_>)) { panic!("unbounded edge scan") }
+                fn try_for_each_node(&self, visit: &mut dyn FnMut(NodeFacts<'_>) -> ControlFlow<()>) -> ControlFlow<()> {
+                    visit(self.0.node(NodeId::from_u64(1)).unwrap())?;
+                    panic!("node traversal continued after exhaustion")
+                }
+                fn try_for_each_edge(&self, visit: &mut dyn FnMut(EdgeFacts<'_>) -> ControlFlow<()>) -> ControlFlow<()> {
+                    visit(self.0.edge(EdgeId::from_u64(1)).unwrap())?;
+                    panic!("edge traversal continued after exhaustion")
+                }
+            }
+        );
+        let mut graph: Graph = Graph::new();
+        let id = graph
+            .add_node(Node::new("card", CanvasPoint::default(), ()).with_id(NodeId::from_u64(1)));
+        graph.add_edge(jellyflow::Edge::between_nodes(id, id).with_id(EdgeId::from_u64(1)));
+        let source = Stream(graph);
+        let mut work = WorkBudget::new(Some(1));
+        assert_eq!(
+            visit_document_nodes(&source, None, &mut work, |_, work| work.charge(1)),
+            Err(LayoutError::WorkBudgetExceeded)
+        );
+        assert_eq!(
+            visit_edges(&source, &mut work, |_, _| panic!("over budget")),
+            Err(LayoutError::WorkBudgetExceeded)
+        );
+    }
 
     #[test]
     fn finish_charges_node_projection_and_banded_geometry_from_the_remaining_budget() {

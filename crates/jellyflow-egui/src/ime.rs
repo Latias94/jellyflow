@@ -23,6 +23,7 @@ pub fn ime_state(ctx: &Context) -> ImeState {
     let plugin = ctx.plugin_or_default::<ImeTracker>();
     let mut tracker = plugin.lock();
     let pass = ctx.cumulative_pass_nr();
+    tracker.release_closed_editor(ctx.viewport_id());
     if let Some(&(cached_pass, state)) = tracker.viewports.get(&ctx.viewport_id())
         && cached_pass == pass
     {
@@ -33,18 +34,59 @@ pub fn ime_state(ctx: &Context) -> ImeState {
     ctx.input(|input| tracker.record(&input.raw, pass, repeat).into())
 }
 
-pub(crate) fn reset_ime(ctx: &Context) {
-    ctx.plugin_or_default::<ImeTracker>()
-        .lock()
-        .viewports
-        .insert(
-            ctx.viewport_id(),
-            (ctx.cumulative_pass_nr(), jellyflow::ImeState::default()),
-        );
+/// A fresh token distinguishes edits even when egui reuses the same widget id.
+/// Dropping the canvas invalidates the token without locking egui during Drop.
+pub(crate) struct EditOwner {
+    viewport: egui::ViewportId,
+    widget: egui::Id,
+    generation: std::sync::Arc<()>,
+}
+
+impl EditOwner {
+    pub(crate) fn focused(&self, ctx: &Context) -> bool {
+        self.viewport == ctx.viewport_id()
+            && ctx.memory(|m| m.has_focus(self.widget))
+            && ctx
+                .plugin_or_default::<ImeTracker>()
+                .lock()
+                .owners
+                .get(&self.viewport)
+                .is_some_and(|(widget, generation)| {
+                    *widget == self.widget
+                        && generation.ptr_eq(&std::sync::Arc::downgrade(&self.generation))
+                })
+    }
+
+    pub(crate) fn claim(slot: &mut Option<Self>, ctx: &Context, widget: egui::Id) {
+        if !ctx.memory(|m| m.has_focus(widget)) {
+            return;
+        }
+        let viewport = ctx.viewport_id();
+        let plugin = ctx.plugin_or_default::<ImeTracker>();
+        let mut tracker = plugin.lock();
+        tracker.release_closed_editor(viewport);
+        if !slot
+            .as_ref()
+            .is_some_and(|s| s.widget == widget && s.viewport == viewport)
+        {
+            *slot = Some(Self {
+                viewport,
+                widget,
+                generation: std::sync::Arc::new(()),
+            });
+        }
+        if let Some(owner) = slot {
+            tracker.owners.insert(
+                viewport,
+                (widget, std::sync::Arc::downgrade(&owner.generation)),
+            );
+        }
+    }
 }
 
 #[derive(Default)]
 struct ImeTracker {
+    owners: ViewportIdMap<(egui::Id, std::sync::Weak<()>)>,
     viewports: ViewportIdMap<(u64, jellyflow::ImeState)>,
 }
 
@@ -56,11 +98,45 @@ impl egui::Plugin for ImeTracker {
     fn input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
         let pass = ctx.cumulative_pass_nr_for(input.viewport_id);
         let repeat = ctx.viewport_for(input.viewport_id, |vp| vp.output.num_completed_passes > 0);
+        self.release_closed_editor(input.viewport_id);
         self.record(input, pass, repeat);
+    }
+
+    fn on_begin_pass(&mut self, ui: &mut egui::Ui) {
+        // Only now does egui's memory refer to the incoming viewport.
+        let viewport = ui.ctx().viewport_id();
+        if let Some((widget, _)) = self.owners.get(&viewport)
+            && ui.memory(|m| m.focused().is_some_and(|id| id != *widget))
+            && ui.input(|input| {
+                input
+                    .raw
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, Event::Ime(ImeEvent::Preedit { .. })))
+            })
+        {
+            self.owners.remove(&viewport);
+        }
     }
 }
 
 impl ImeTracker {
+    fn release_closed_editor(&mut self, viewport: egui::ViewportId) {
+        if self
+            .owners
+            .get(&viewport)
+            .is_some_and(|(_, token)| token.upgrade().is_none())
+        {
+            self.owners.remove(&viewport);
+            if let Some((_, state)) = self.viewports.get_mut(&viewport)
+                && state.is_composing()
+            {
+                // Keep the triggering batch blocked, including discard passes.
+                state.focus_lost();
+            }
+        }
+    }
+
     fn record(&mut self, input: &RawInput, pass: u64, repeat: bool) -> jellyflow::ImeState {
         let entry = self
             .viewports

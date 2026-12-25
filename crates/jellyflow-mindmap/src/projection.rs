@@ -359,13 +359,17 @@ impl<'a> SpeculativeView<'a> {
         {
             rect
         } else {
-            // replace_all_resting_overrides gives the greatest overlapping root precedence.
-            let pos = layouts
-                .values()
-                .rev()
-                .find_map(|map| map.get(&id))
-                .copied()
-                .unwrap_or(node.pos);
+            // A scope root can lock coordinates while only positioning descendants.
+            let pos = if self.base.projected_layout_owner(id).is_some() {
+                self.base.view_resting_pos(id)?
+            } else {
+                layouts
+                    .values()
+                    .rev()
+                    .find_map(|map| map.get(&id))
+                    .copied()
+                    .unwrap_or(node.pos)
+            };
             let size = if node.is_container && self.clears_container_rect_override(id) {
                 node.sizing
                     .resolve(self.base.node_size(id), self.base.default_node_size())
@@ -464,4 +468,43 @@ fn walk<S: GraphSource + ?Sized, T: Copy + Default>(
             marks.insert(id, Mark::Done(inherited));
         }
     });
+}
+
+#[cfg(test)]
+mod compact_reveal_tests {
+    use super::*;
+    use jellyflow::{CanvasPoint, Graph, LayoutCoordinatePolicy, Node};
+
+    #[test]
+    fn compact_reveal_uses_new_layout_for_a_scope_root_that_only_projects_its_child() {
+        let mut graph: Graph = Graph::new();
+        let card = || Node::new("card", CanvasPoint::default(), ());
+        let root = graph.add_node(card());
+        let child = graph.add_node(card().with_branch_parent(root, 0));
+        let mut engine = CanvasEngine::default();
+        engine.set_layout_coordinate_policy(LayoutCoordinatePolicy::ProjectedNodesOnly);
+        let projected = CanvasPoint::new(700., 10.);
+        engine.apply_projected_scope_patch(&graph, root, [(child, projected)], [], [], true, false);
+        let stale = CanvasPoint::new(9000., 0.);
+        let mut layouts = RestingLayouts::new();
+        layouts.entry(root).or_default().insert(root, stale);
+        engine.replace_fold_compaction_overrides(layouts.clone(), false);
+        assert!(engine.view().is_node_projected(root));
+        assert_eq!(engine.view().view_resting_pos(root), Some(stale));
+
+        let view = SpeculativeView::live(engine.view());
+        let target = |id, layouts: &RestingLayouts| {
+            view.resting_target(&graph, layouts, RevealTarget::Node(id))
+                .unwrap()
+                .origin
+        };
+        let next = CanvasPoint::new(80., 40.);
+        layouts
+            .entry(root)
+            .or_default()
+            .extend([(root, next), (child, next)]);
+        assert_eq!(target(root, &layouts), next);
+        assert_eq!(target(child, &layouts), projected);
+        assert_eq!(target(root, &RestingLayouts::new()), CanvasPoint::default());
+    }
 }

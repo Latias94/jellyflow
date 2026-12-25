@@ -307,6 +307,48 @@ impl OverlayHit {
     }
 }
 
+// Preserve registration order across replacements without shifting the tail.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Overlays {
+    slots: Vec<Option<OverlayHit>>,
+    index: FxHashMap<OverlayId, usize>,
+}
+impl Overlays {
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &OverlayHit> {
+        self.slots.iter().flatten()
+    }
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.index.clear();
+    }
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+    fn retain(&mut self, mut keep: impl FnMut(&OverlayHit) -> bool) {
+        self.slots.retain(|o| o.as_ref().is_some_and(&mut keep));
+        self.index.clear();
+        self.index.extend(
+            self.slots
+                .iter()
+                .flatten()
+                .enumerate()
+                .map(|(i, o)| (o.id, i)),
+        );
+    }
+    fn register(&mut self, id: OverlayId, bounds: ViewRect, owner: OverlayOwner) {
+        if let Some(i) = self.index.remove(&id) {
+            self.slots[i] = None;
+        }
+        if bounds.is_positive_finite() {
+            self.index.insert(id, self.slots.len());
+            self.slots.push(Some(OverlayHit::new(id, bounds, owner)));
+        }
+        if self.slots.len() > self.index.len() * 2 + 32 {
+            self.retain(|_| true);
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct HitGeometry {
     pub(super) chrome: FrameChrome,
@@ -343,6 +385,11 @@ pub(crate) struct FrameChrome {
     pub(super) branch_handles: Vec<(NodeId, ViewPoint)>,
     pub(crate) connects: Vec<NodeConnectHandleItem>,
     pub(super) labels: Vec<EdgeLabelItem>,
+    label_slots: FxHashSet<LabelKey>,
+
+    bands_scratch: Vec<(CanvasPart, ViewRect)>,
+    pub(super) cluster_grid: rustc_hash::FxHashMap<(i64, i64), usize>,
+    pub(super) cluster_links: Vec<Option<usize>>,
     pub(super) indicators: Vec<super::OffscreenIndicatorItem>,
     connect_bridges: Vec<ConnectBridge>,
 }
@@ -411,7 +458,8 @@ type LabelKey = (EdgeId, usize);
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct FrameHits {
-    overlays: Vec<OverlayHit>,
+    overlays: Overlays,
+    painted: FxHashSet<EdgeId>,
     valid: FxHashSet<LabelKey>,
     eligible: FxHashSet<NodeId>,
     entries: Vec<(EdgeId, ViewRect)>,
@@ -462,10 +510,7 @@ impl FrameHits {
         bounds: ViewRect,
         owner: OverlayOwner,
     ) {
-        self.overlays.retain(|overlay| overlay.id != id);
-        if bounds.is_positive_finite() {
-            self.overlays.push(OverlayHit::new(id, bounds, owner));
-        }
+        self.overlays.register(id, bounds, owner);
     }
 
     pub fn label_debug_rects(&self) -> impl Iterator<Item = ViewRect> + '_ {
@@ -676,19 +721,27 @@ impl FrameHits {
                 .filter(|item| item.accepts_adornments())
                 .map(|item| item.id),
         );
+        self.painted.clear();
+        if self.overlays.iter().any(|o| o.owner.edge().is_some()) {
+            self.painted.extend(
+                frame
+                    .edge_plan
+                    .resting_edges
+                    .iter()
+                    .chain(&frame.edge_plan.elevated_edges)
+                    .filter_map(|item| item.authored_edge()),
+            );
+        }
+        let painted = &self.painted;
         self.overlays.retain(|o| match o.owner {
             OverlayHitOwner::None => true,
             OverlayHitOwner::Node(node) => eligible.contains(&node),
-            OverlayHitOwner::Edge(edge) => frame
-                .edge_plan
-                .resting_edges
-                .iter()
-                .chain(&frame.edge_plan.elevated_edges)
-                .any(|item| item.authored_edge() == Some(edge)),
+            OverlayHitOwner::Edge(edge) => painted.contains(&edge),
         });
         self.adornments
             .retain(|(node, _), _| eligible.contains(node));
         eligible.clear();
+        self.painted.clear();
     }
 
     pub(crate) fn adornment_rect(&self, node: NodeId, slot: u32) -> Option<ViewRect> {
@@ -760,7 +813,7 @@ pub struct HitPlan {
     pub(crate) frame_rev: u64,
     pub(crate) geometry: Arc<HitGeometry>,
     deferred: Option<Arc<DeferredChrome>>,
-    overlays: Vec<OverlayHit>,
+    overlays: Overlays,
     pub(crate) hits: Arc<FrameHits>,
     pub(crate) occluders: Arc<[ViewRect]>,
     pub(crate) clip_changed: bool,
@@ -796,11 +849,13 @@ impl Default for HitGeometry {
 pub(crate) struct ChromeScratch {
     layout: RenderLayoutPlan,
     nodes: Vec<NodeId>,
+    bands: Vec<(CanvasPart, ViewRect)>,
 }
 
 impl HitPlan {
     pub(super) fn clear(&mut self) {
         self.frame_rev = 0;
+        self.clip_changed = false;
         self.overlays.clear();
         self.deferred = None;
         if let Some(h) = Arc::get_mut(&mut self.hits) {
@@ -809,6 +864,21 @@ impl HitPlan {
             self.hits = Default::default()
         }
         if let Some(g) = Arc::get_mut(&mut self.geometry) {
+            g.hulls.clear();
+            g.node_overrides.clear();
+            g.dragging_nodes.clear();
+            g.drop_badge = None;
+            g.edge_overrides.deferred = None;
+
+            g.edge_overrides.ready.clear();
+            g.edge_overrides.culled.clear();
+            g.structural.deferred = None;
+
+            g.structural.ready.clear();
+            g.structural.culled.clear();
+            g.chrome.label_slots.clear();
+            g.chrome.candidates.clear();
+            g.chrome.obstacles.clear();
             g.brackets.clear();
             g.resizing_nodes.clear();
             g.chrome.resize.clear();
@@ -822,7 +892,18 @@ impl HitPlan {
             g.chrome.indicators.clear();
             g.chrome.connect_bridges.clear();
             g.minimap = None;
-            g.scene_rev = u64::MAX;
+            g.chrome.cluster_grid.clear();
+            g.chrome.cluster_links.clear();
+            g.document = crate::DocumentKey::new(Default::default(), None);
+            g.source_revision = None;
+            g.scene_rev = Default::default();
+            g.viewport = Default::default();
+            g.lod = Default::default();
+            g.options = Default::default();
+            g.handle_radius = 0.;
+            g.port_radius = 0.;
+            g.edge_radius = 0.;
+            g.min_node_hit_size_px = None;
         } else {
             self.geometry = Default::default()
         }
@@ -843,7 +924,7 @@ impl HitPlan {
     pub fn overlay_debug_rects(&self) -> impl Iterator<Item = ViewRect> + '_ {
         self.overlays
             .iter()
-            .chain(&self.hits.overlays)
+            .chain(self.hits.overlays.iter())
             .map(|overlay| overlay.bounds)
     }
 
@@ -852,7 +933,12 @@ impl HitPlan {
     }
 
     pub(crate) fn revalidate_adornments(&mut self, view: &CanvasView) {
-        if self.hits.adornments.is_empty() {
+        if self
+            .hits
+            .adornments
+            .keys()
+            .all(|&(id, _)| self.geometry.adornment_owner(view, id))
+        {
             return;
         }
         let geometry = &self.geometry;
@@ -897,9 +983,10 @@ impl HitPlan {
         self.clip_changed = false;
         let handle_radius = positive_px(profile.scene.handle_hit_radius_px);
         let clip = HandleClip::new(options.viewport_size, &self.occluders, minimap);
-        clip.cull(layout, handle_radius);
+
         let geometry = Arc::get_mut(&mut self.geometry).expect("exclusive frame geometry");
         let chrome = &mut geometry.chrome;
+        clip.cull(layout, handle_radius, &mut chrome.bands_scratch);
         chrome.branch_handles.clear();
         chrome.branch_handles.extend(
             view.selection()
@@ -993,6 +1080,7 @@ impl HitPlan {
         if let Some(group) = &presentation.group_resize {
             geometry.resizing_nodes.extend(group.nodes.keys().copied());
         }
+
         std::mem::swap(&mut geometry.edge_overrides, &mut live.edges);
         std::mem::swap(&mut geometry.structural, &mut live.structural);
         chrome.resize_bands = std::mem::take(&mut layout.resize_bands);
@@ -1001,6 +1089,13 @@ impl HitPlan {
         chrome.bends = std::mem::take(&mut layout.bend_handles);
         chrome.reconnect = std::mem::take(&mut layout.reconnect_knobs);
         chrome.labels = std::mem::take(&mut layout.edge_labels);
+        chrome.label_slots.clear();
+        chrome.label_slots.extend(
+            chrome
+                .labels
+                .iter()
+                .map(|item| (item.edge, item.label_index)),
+        );
         geometry.handle_radius = handle_radius;
         geometry.port_radius = positive_px(profile.connection.acquire_radius_px);
         geometry.edge_radius = positive_px(profile.scene.edge_pick_radius_px);
@@ -1086,10 +1181,7 @@ impl HitPlan {
     }
 
     pub(crate) fn has_label_slot(&self, edge: EdgeId, index: usize) -> bool {
-        self.geometry
-            .labels
-            .iter()
-            .any(|item| (item.edge, item.label_index) == (edge, index))
+        self.geometry.label_slots.contains(&(edge, index))
     }
 
     pub fn register_edge_label_bounds_at(&mut self, edge: EdgeId, index: usize, bounds: ViewRect) {
@@ -1150,10 +1242,7 @@ impl HitPlan {
         bounds: ViewRect,
         owner: OverlayOwner,
     ) {
-        self.overlays.retain(|overlay| overlay.id != id);
-        if bounds.is_positive_finite() {
-            self.overlays.push(OverlayHit::new(id, bounds, owner));
-        }
+        self.overlays.register(id, bounds, owner);
     }
 
     /// Picks the topmost interactive target using the frame's screen-space chrome and live geometry.
@@ -1322,7 +1411,7 @@ impl HitPlan {
     pub(crate) fn overlay_at(&self, point: ViewPoint) -> Option<(OverlayId, ViewRect)> {
         self.overlays
             .iter()
-            .chain(&self.hits.overlays)
+            .chain(self.hits.overlays.iter())
             .rev()
             .find(|overlay| overlay.bounds.contains_point(point))
             .map(|overlay| (overlay.id, overlay.bounds))
@@ -1616,8 +1705,11 @@ impl HitPlan {
                 &[],
             );
         }
-        HandleClip::new(options.viewport_size, &self.occluders, geometry.minimap)
-            .cull(plan, geometry.handle_radius);
+        HandleClip::new(options.viewport_size, &self.occluders, geometry.minimap).cull(
+            plan,
+            geometry.handle_radius,
+            &mut scratch.bands,
+        );
     }
 
     /// Identifies the owning card for a hit or a hover bridge. Hover bridges keep the card's
@@ -1633,18 +1725,22 @@ impl HitPlan {
             return None;
         }
         if !viewport_rect(self.geometry.options.viewport_size).contains_point(point)
-            || self
-                .occluders
-                .iter()
-                .chain(&self.geometry.minimap)
-                .any(|r| r.contains_point(point))
+            || self.occluders.iter().any(|r| r.contains_point(point))
+        {
+            return None;
+        }
+        if !matches!(hit, HitTarget::Overlay(_))
+            && self
+                .geometry
+                .minimap
+                .is_some_and(|r| r.contains_point(point))
         {
             return None;
         }
         let bridged_card = || {
             self.overlays
                 .iter()
-                .chain(&self.hits.overlays)
+                .chain(self.hits.overlays.iter())
                 .rev()
                 .find_map(|overlay| {
                     overlay
@@ -1664,9 +1760,9 @@ impl HitPlan {
             HitTarget::Overlay(id) => self
                 .overlays
                 .iter()
-                .chain(&self.hits.overlays)
+                .chain(self.hits.overlays.iter())
                 .rev()
-                .find(|overlay| overlay.id == id)
+                .find(|overlay| overlay.id == id && overlay.bounds.contains_point(point))
                 .and_then(|overlay| overlay.owner.node()),
             HitTarget::Node(node)
                 if source
@@ -1703,11 +1799,7 @@ impl HitPlan {
             return None;
         }
         if !viewport_rect(self.geometry.options.viewport_size).contains_point(point)
-            || self
-                .occluders
-                .iter()
-                .chain(&self.geometry.minimap)
-                .any(|r| r.contains_point(point))
+            || self.occluders.iter().any(|r| r.contains_point(point))
         {
             return None;
         }
@@ -1715,9 +1807,9 @@ impl HitPlan {
             HitTarget::Overlay(id) => self
                 .overlays
                 .iter()
-                .chain(&self.hits.overlays)
+                .chain(self.hits.overlays.iter())
                 .rev()
-                .find(|overlay| overlay.id == id)
+                .find(|overlay| overlay.id == id && overlay.bounds.contains_point(point))
                 .and_then(|overlay| overlay.owner.edge())
                 .filter(|&edge| {
                     source.edge(edge).is_some_and(|e| {
@@ -1949,7 +2041,12 @@ impl<'a> HandleClip<'a> {
                 .chain(&self.minimap)
                 .any(|r| r.contains_point(center) || r.intersects(bounds))
     }
-    fn cull(self, layout: &mut RenderLayoutPlan, radius: f32) {
+    fn cull(
+        self,
+        layout: &mut RenderLayoutPlan,
+        radius: f32,
+        scratch: &mut Vec<(CanvasPart, ViewRect)>,
+    ) {
         layout
             .resize_handles
             .retain(|h| self.visible(h.screen_pos, radius));
@@ -1963,37 +2060,21 @@ impl<'a> HandleClip<'a> {
             .reconnect_knobs
             .retain(|h| self.visible(h.screen_pos, radius));
         for panel in self.occluders.iter().copied().chain(self.minimap) {
-            let mut i = 0;
-            while i < layout.resize_bands.len() {
-                let (part, band) = layout.resize_bands[i];
+            scratch.clear();
+            for &(part, band) in &layout.resize_bands {
                 if !band.intersects(panel) {
-                    i += 1;
+                    scratch.push((part, band));
                     continue;
                 }
-                let mut strips = [(part, ViewRect::default()); 4];
-                let mut count = 0;
-                for strip in subtract_view_rect(band, panel) {
-                    if strip.is_positive_finite() {
-                        strips[count] = (part, strip);
-                        count += 1;
-                    }
-                }
-                match count {
-                    0 => {
-                        layout.resize_bands.remove(i);
-                    }
-                    1 => {
-                        layout.resize_bands[i] = strips[0];
-                        i += 1;
-                    }
-                    _ => {
-                        layout
-                            .resize_bands
-                            .splice(i..=i, strips[..count].iter().copied());
-                        i += count;
-                    }
-                }
+                scratch.extend(
+                    subtract_view_rect(band, panel)
+                        .into_iter()
+                        .filter(|r| r.is_positive_finite())
+                        .map(|r| (part, r)),
+                );
             }
+            std::mem::swap(scratch, &mut layout.resize_bands);
+            scratch.clear();
         }
     }
 }
@@ -2381,5 +2462,71 @@ impl HitGeometry {
                 view.selection().nodes.contains(&id),
                 self.node_size(view, id),
             ) == NodeLod::Full
+    }
+}
+
+#[cfg(test)]
+mod audit_hits {
+    use super::*;
+    use crate::{CanvasPoint, CanvasSize, Edge, Graph, GraphStore, Node};
+    #[test]
+    fn overlay_order_owner_occlusion_and_unchanged_hits() {
+        let mut graph: Graph = Graph::new();
+        let mut add = |x| {
+            graph.add_node(
+                Node::new("n", CanvasPoint::new(x, 10.), ())
+                    .with_fixed_size(CanvasSize::new(100., 60.)),
+            )
+        };
+        let a = add(0.);
+        let b = add(300.);
+        let edge = graph.add_edge(Edge::between_nodes(a, b).with_label("test"));
+        let source = GraphStore::new(graph);
+        let mut engine = crate::CanvasEngine::default();
+        let size = ViewSize::new(600., 400.);
+        let panel = ViewRect::new(ViewPoint::new(400., 200.), ViewSize::new(150., 100.));
+        let p = panel.center().unwrap();
+        engine.set_minimap_override(Some(Some(panel)), None);
+        let mount = engine.begin_frame(&source, size);
+        let mut plan = engine.finish_frame(&source, mount, []).hit_plan;
+        let view = engine.view();
+        assert_eq!(plan.pick(view, &source, p), HitTarget::MiniMap);
+        let id = OverlayId::new(1);
+        plan.register_overlay(id, panel, Some((a, panel)));
+        plan.register_edge_overlay(OverlayId::new(2), panel, edge);
+        let hit = plan.pick(view, &source, p);
+        assert_eq!(plan.hover_edge_owner(view, &source, p, hit), Some(edge));
+        plan.register_overlay(id, panel, Some((a, panel)));
+        let hit = plan.pick(view, &source, p);
+        assert_eq!(hit, HitTarget::Overlay(id));
+        assert_eq!(plan.hover_owner(&source, p, hit), Some(a));
+        assert_eq!(plan.overlay_debug_rects().count(), 2);
+        plan.occluders = Arc::from([panel]);
+        assert_eq!(plan.hover_owner(&source, p, hit), None);
+        plan.register_edge_label_bounds_at(edge, 0, panel);
+        plan.register_edge_label_bounds_at(edge, 1, panel);
+        assert_eq!(plan.all_edge_label_bounds().len(), 1);
+        Arc::make_mut(&mut plan.hits).push_adornment(a, 1, panel);
+        let shared = Arc::clone(&plan.hits);
+        plan.occluders = Arc::from([ViewRect::new(ViewPoint::new(900., 900.), panel.size)]);
+        plan.revalidate_adornments(view);
+        assert!(Arc::ptr_eq(&plan.hits, &shared));
+    }
+    #[test]
+    fn clipped_bands_keep_original_strip_order() {
+        let size = ViewSize::new(100., 100.);
+        let panel = ViewRect::new(ViewPoint::new(20., 20.), ViewSize::new(60., 60.));
+        let full = ViewRect::new(ViewPoint::default(), size);
+        let mut layout = RenderLayoutPlan::default();
+        let mut expected = Vec::new();
+        for part in [
+            CanvasPart::GroupResizeHandle(crate::ResizeHandle::Left),
+            CanvasPart::GroupResizeHandle(crate::ResizeHandle::Right),
+        ] {
+            layout.resize_bands.push((part, full));
+            expected.extend(subtract_view_rect(full, panel).map(|r| (part, r)));
+        }
+        HandleClip::new(size, &[panel], None).cull(&mut layout, 4., &mut Vec::new());
+        assert_eq!(layout.resize_bands, expected);
     }
 }

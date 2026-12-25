@@ -150,7 +150,7 @@ impl<'a> CompoundGraph<'a> {
             }
         }
         let padding = input.group_padding;
-        let mut collapsed_lanes = Vec::new();
+        let mut header_groups = Vec::new();
         for (seq, node) in (0..limit).zip(&input.nodes) {
             let parent = match node.container.and_then(|id| endpoints.get(&id)) {
                 Some(kernel::Endpoint::Group(group)) => Some(*group),
@@ -182,7 +182,24 @@ impl<'a> CompoundGraph<'a> {
                 graph.groups.push(spec);
             } else {
                 let mut spec = kernel::NodeSpec::new(size, seq);
-                spec.parent = if node.expanded_size.is_some()
+                spec.parent = if let Some(expanded) = node.expanded_size
+                    && node.extent == jellyflow::NodeExtent::Container
+                    && parent.is_some()
+                {
+                    // Reserve the hidden body on the trailing sides. Edges still target the header.
+                    let group = kernel::GroupId(groups.len() as u32);
+                    groups.push(None);
+                    let mut wrapper = kernel::GroupSpec::new(seq);
+                    wrapper.parent = parent;
+                    wrapper.padding = kernel::Insets {
+                        top: 0.0,
+                        left: 0.0,
+                        right: (f64::from(expanded.width) - size.width).max(0.0),
+                        bottom: (f64::from(expanded.height) - size.height).max(0.0),
+                    };
+                    header_groups.push(wrapper);
+                    Some(group)
+                } else if node.expanded_size.is_some()
                     && node.container.is_none()
                     && listed_lanes.contains(&node.id)
                 {
@@ -190,7 +207,7 @@ impl<'a> CompoundGraph<'a> {
                     // its edge endpoint and size on the leaf node.
                     let group = kernel::GroupId(groups.len() as u32);
                     groups.push(None);
-                    collapsed_lanes.push(kernel::GroupSpec::new(seq));
+                    header_groups.push(kernel::GroupSpec::new(seq));
                     lane_candidates.insert(node.id, group);
                     Some(group)
                 } else {
@@ -199,7 +216,7 @@ impl<'a> CompoundGraph<'a> {
                 graph.nodes.push(spec);
             }
         }
-        graph.groups.extend(collapsed_lanes);
+        graph.groups.extend(header_groups);
         for lane in swimlanes {
             let Some(group) = lane_candidates.remove(lane) else {
                 return Err(LayoutError::InvalidOptions(

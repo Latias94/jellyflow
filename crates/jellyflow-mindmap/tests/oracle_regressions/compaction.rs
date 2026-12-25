@@ -49,7 +49,7 @@ fn exhausted_budget_preserves_live_motion_peek_and_pending_mount() {
         let mount = engine.begin_frame(&s, size);
         let state = engine.view().save_state();
         let revisions = engine.view().revisions();
-        let layouts = engine.view().view_layout_overrides().clone();
+        let layouts = engine.view().fold_compaction_overrides().clone();
         let peek = engine.peek_restore().unwrap().clone();
         let camera = engine.viewport();
         let destination = engine.viewport_destination();
@@ -103,7 +103,7 @@ fn exhausted_budget_preserves_live_motion_peek_and_pending_mount() {
         );
         assert_eq!(engine.view().save_state(), state);
         assert_eq!(engine.view().revisions(), revisions);
-        assert_eq!(engine.view().view_layout_overrides(), &layouts);
+        assert_eq!(engine.view().fold_compaction_overrides(), &layouts);
         assert_eq!(engine.peek_restore(), Some(&peek));
         assert_eq!(engine.viewport(), camera);
         assert_eq!(engine.viewport_destination(), destination);
@@ -147,7 +147,7 @@ fn subrect_overflow_only_after_compaction_leaves_first_pass_unapplied() {
     assert!(result.is_none());
     assert_eq!(engine.view().save_state(), before);
     assert!(engine.peek_restore().is_none());
-    assert!(engine.view().view_layout_overrides().is_empty());
+    assert!(engine.view().fold_compaction_overrides().is_empty());
     let mut frame = engine.finish_frame(&s, mount, []);
     assert!(engine.publish_frame_hits(&mut frame, FrameHits::default()));
 }
@@ -195,8 +195,8 @@ fn rapid_toggles_and_reveals_match_sequential_resting_plans() {
             )
             .unwrap();
             assert_eq!(
-                engine.view().view_layout_overrides(),
-                reference.view().view_layout_overrides()
+                engine.view().fold_compaction_overrides(),
+                reference.view().fold_compaction_overrides()
             );
         }
         let (first, _) = reference
@@ -246,8 +246,8 @@ fn rapid_toggles_and_reveals_match_sequential_resting_plans() {
             reference.viewport_destination()
         );
         assert_eq!(
-            engine.view().view_layout_overrides(),
-            reference.view().view_layout_overrides()
+            engine.view().fold_compaction_overrides(),
+            reference.view().fold_compaction_overrides()
         );
         assert_eq!(engine.is_layout_animating(), transition.is_some());
     }
@@ -269,7 +269,7 @@ fn chained_peeks_compose_and_restore_the_first_return_point() {
     engine.set_view_container_collapsed_with_animation(&s, id(9), Some(true), false);
     sync_fold_compaction_with_options(&s, &mut engine, &policy, &mut scratch, preserve).unwrap();
     let original = engine.viewport_destination();
-    let resting = engine.view().view_layout_overrides().clone();
+    let resting = engine.view().fold_compaction_overrides().clone();
     let mut reference = engine.clone();
     for i in [4, 8, 5] {
         let target = RevealTarget::Node(id(i));
@@ -301,15 +301,15 @@ fn chained_peeks_compose_and_restore_the_first_return_point() {
             reference.viewport_destination()
         );
         assert_eq!(
-            engine.view().view_layout_overrides(),
-            reference.view().view_layout_overrides()
+            engine.view().fold_compaction_overrides(),
+            reference.view().fold_compaction_overrides()
         );
     }
     end_peek_reveal_compacted(&s, &mut engine, &policy, &mut scratch, preserve, motion)
         .unwrap()
         .unwrap();
     assert_eq!(engine.viewport_destination(), original);
-    assert_eq!(engine.view().view_layout_overrides(), &resting);
+    assert_eq!(engine.view().fold_compaction_overrides(), &resting);
     assert_eq!(engine.view().focus_root(), Some(id(1)));
     assert!(engine.view().is_container_collapsed(id(9)));
     assert!(engine.peek_restore().is_none());
@@ -395,7 +395,7 @@ fn peek_return_reflows_with_current_custom_header_size() {
     assert_eq!(engine.view().node_rect(&s, id(2)).unwrap().size, size);
     assert_ne!(engine.view().view_resting_pos(id(3)), before);
     let expected = compact_view_for_fold(&s, engine.view(), &policy, id(1), &mut scratch).unwrap();
-    assert_eq!(engine.view().view_layout_overrides()[&id(1)], expected);
+    assert_eq!(engine.view().fold_compaction_overrides()[&id(1)], expected);
 }
 
 #[test]
@@ -470,8 +470,8 @@ fn unsynced_compaction_matches_explicit_sync_through_peek_and_restore() {
             "operation {op}"
         );
         assert_eq!(
-            actual.view().view_layout_overrides(),
-            reference.view().view_layout_overrides()
+            actual.view().fold_compaction_overrides(),
+            reference.view().fold_compaction_overrides()
         );
         assert!(actual.view().is_view_hidden(id(5)));
     }

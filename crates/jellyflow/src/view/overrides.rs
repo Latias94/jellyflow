@@ -7,6 +7,73 @@ pub(super) struct ProjectedScope {
     pub(super) derived_routes: FxHashMap<crate::EdgeId, super::StampedDerivedRoute>,
 }
 
+/// A route-only scope also locks its root. Route invalidation may remove the
+/// last entry independently of position updates, including during lazy queries.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ProjectedScopes {
+    entries: std::collections::BTreeMap<NodeId, ProjectedScope>,
+    pub(super) revision: u64,
+}
+impl std::ops::Deref for ProjectedScopes {
+    type Target = std::collections::BTreeMap<NodeId, ProjectedScope>;
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+impl<'a> IntoIterator for &'a ProjectedScopes {
+    type Item = (&'a NodeId, &'a ProjectedScope);
+    type IntoIter = std::collections::btree_map::Iter<'a, NodeId, ProjectedScope>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+impl ProjectedScopes {
+    pub(super) fn values_mut(
+        &mut self,
+    ) -> std::collections::btree_map::ValuesMut<'_, NodeId, ProjectedScope> {
+        self.entries.values_mut()
+    }
+    pub(super) fn get_mut(&mut self, id: &NodeId) -> Option<&mut ProjectedScope> {
+        self.entries.get_mut(id)
+    }
+    pub(super) fn entry(
+        &mut self,
+        id: NodeId,
+    ) -> std::collections::btree_map::Entry<'_, NodeId, ProjectedScope> {
+        let entry = self.entries.entry(id);
+        if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
+            self.revision = self.revision.saturating_add(1);
+        }
+        entry
+    }
+    pub(super) fn remove(&mut self, id: &NodeId) -> Option<ProjectedScope> {
+        let old = self.entries.remove(id)?;
+        self.revision = self.revision.saturating_add(1);
+        Some(old)
+    }
+    pub(super) fn retain(&mut self, keep: impl FnMut(&NodeId, &mut ProjectedScope) -> bool) {
+        let before = self.entries.len();
+        self.entries.retain(keep);
+        if self.entries.len() != before {
+            self.revision = self.revision.saturating_add(1);
+        }
+    }
+    pub(super) fn clear(&mut self) {
+        if !self.is_empty() {
+            self.entries.clear();
+            self.revision = self.revision.saturating_add(1);
+        }
+    }
+}
+impl FromIterator<(NodeId, ProjectedScope)> for ProjectedScopes {
+    fn from_iter<T: IntoIterator<Item = (NodeId, ProjectedScope)>>(iter: T) -> Self {
+        Self {
+            entries: iter.into_iter().collect(),
+            revision: 0,
+        }
+    }
+}
+
 impl CanvasView {
     pub fn view_container_rect_overrides(&self) -> &FxHashMap<NodeId, crate::CanvasRect> {
         &self.container_rect_overrides
@@ -48,6 +115,9 @@ impl CanvasView {
         let internal = profile.drop.allows_internal_drop();
         let was_active = self.is_projected_view();
         if self.layout_coordinate_policy != policy || self.internal_drop_enabled != internal {
+            if self.layout_coordinate_policy != policy {
+                self.bump_coordinate_lock_rev();
+            }
             self.layout_coordinate_policy = policy;
             self.internal_drop_enabled = internal;
             self.advance_scene_rev();
@@ -89,6 +159,7 @@ impl CanvasView {
         positions: impl IntoIterator<Item = (NodeId, CanvasPoint)>,
         replace: bool,
     ) {
+        self.bump_coordinate_lock_rev();
         let mut map = self.inactive_layouts.remove(&root).unwrap_or_default();
         if replace {
             map.clear();
@@ -157,6 +228,7 @@ impl CanvasView {
         }
         self.projected_scopes
             .retain(|_, s| !s.container_rects.is_empty() || !s.derived_routes.is_empty());
+        self.bump_coordinate_lock_rev();
         self.manual_container_rect_overrides = next;
         let rev = self.scene_rev();
         self.recompute_effective_container_rects();
@@ -198,6 +270,7 @@ impl CanvasView {
                 .chain(next.keys())
                 .copied(),
         );
+        self.bump_coordinate_lock_rev();
         self.container_rect_overrides = next;
         let changes = self.refresh_resting(ids);
         if changes.is_empty() {
@@ -335,52 +408,62 @@ impl CanvasView {
         }
         self.sync_graph(source);
         let mut result = FxHashMap::default();
-        let mut pending: Vec<_> = self
-            .container_children
-            .keys()
-            .copied()
-            .filter(|id| self.is_node_effectively_visible(*id) && !self.is_container_collapsed(*id))
-            .collect();
-        // Resolve nested frames bottom-up. Stop if malformed membership contains a cycle.
-        while !pending.is_empty() {
-            let old = pending.len();
-            let waiting: FxHashSet<_> = pending.iter().copied().collect();
-            pending.retain(|id| {
-                let children = &self.container_children[id];
-                if children.iter().any(|c| waiting.contains(c)) {
-                    return true;
-                }
-                let bounds = children
+        let mut pending = FxHashMap::default();
+        for &id in self.container_children.keys() {
+            if self.is_node_effectively_visible(id) && !self.is_container_collapsed(id) {
+                pending.insert(id, 0usize);
+            }
+        }
+        let mut leaves = Vec::new();
+        for &id in self.container_children.keys() {
+            if pending.contains_key(&id) {
+                let count = self.container_children[&id]
                     .iter()
-                    .filter(|c| self.is_node_effectively_visible(**c))
-                    .filter_map(|c| {
-                        result
-                            .get(c)
-                            .copied()
-                            .or_else(|| self.node_rect(source, *c))
-                    })
-                    .reduce(|a, b| a.union(b).unwrap_or(a));
-                if let Some(rect) = bounds.and_then(|b| {
-                    crate::fit_container_rect(
-                        None,
-                        b,
-                        [
-                            padding,
-                            header
-                                .filter(|h| h.is_finite())
-                                .unwrap_or_default()
-                                .max(padding),
-                            padding,
-                            padding,
-                        ],
-                    )
-                }) {
-                    result.insert(*id, rect);
+                    .filter(|c| pending.contains_key(*c))
+                    .count();
+                pending.insert(id, count);
+                if count == 0 {
+                    leaves.push(id);
                 }
-                false
-            });
-            if pending.len() == old {
-                break;
+            }
+        }
+        // Cyclic memberships never become leaves.
+        while let Some(id) = leaves.pop() {
+            let children = &self.container_children[&id];
+            let bounds = children
+                .iter()
+                .filter(|c| self.is_node_effectively_visible(**c))
+                .filter_map(|c| {
+                    result
+                        .get(c)
+                        .copied()
+                        .or_else(|| self.node_rect(source, *c))
+                })
+                .reduce(|a, b| a.union(b).unwrap_or(a));
+            if let Some(rect) = bounds.and_then(|b| {
+                crate::fit_container_rect(
+                    None,
+                    b,
+                    [
+                        padding,
+                        header
+                            .filter(|h| h.is_finite())
+                            .unwrap_or_default()
+                            .max(padding),
+                        padding,
+                        padding,
+                    ],
+                )
+            }) {
+                result.insert(id, rect);
+            }
+            if let Some(parent) = self.nodes[&id].container
+                && let Some(count) = pending.get_mut(&parent)
+            {
+                *count -= 1;
+                if *count == 0 {
+                    leaves.push(parent);
+                }
             }
         }
         // Folded frames and hidden descendants have no expanded content to fit this pass.
@@ -411,8 +494,18 @@ impl CanvasView {
     }
 
     /// Resting overrides are transient and intentionally omitted from serialized view state.
+    /// In document mode, hosts without explicit layouts see the current fold compaction.
     #[must_use]
     pub fn view_layout_overrides(
+        &self,
+    ) -> &std::collections::BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>> {
+        if !self.is_projected_view() && self.view_layout_overrides.is_empty() {
+            return &self.fold_compaction;
+        }
+        self.explicit_layouts()
+    }
+
+    pub(crate) fn explicit_layouts(
         &self,
     ) -> &std::collections::BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>> {
         &self.view_layout_overrides
@@ -476,9 +569,10 @@ impl CanvasView {
         }
         // Overlapping roots retain the previous greatest-root precedence.
         self.resting_roots
-            .get(&id)?
-            .last_key_value()
+            .get(&id)
+            .and_then(|roots| roots.last_key_value())
             .map(|(_, pos)| *pos)
+            .or_else(|| self.compacted_positions.get(&id).copied())
     }
 
     fn remove_resting_root(&mut self, root: NodeId, affected: &mut FxHashSet<NodeId>) {
@@ -503,8 +597,35 @@ impl CanvasView {
         self.replace_resting_with_flag(root, map).0
     }
 
+    pub(super) fn bump_coordinate_lock_rev(&mut self) {
+        self.coordinate_lock_rev = self.coordinate_lock_rev.saturating_add(1);
+    }
+
+    /// Ephemeral displacement, below host projections and independent of coordinate locks.
+    #[must_use]
+    pub fn fold_compaction_overrides(
+        &self,
+    ) -> &std::collections::BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>> {
+        &self.fold_compaction
+    }
+
+    pub(crate) fn replace_fold_compaction(
+        &mut self,
+        mut layouts: std::collections::BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
+    ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
+        layouts.retain(|&root, map| self.validate_layout(root, map));
+        let mut ids: FxHashSet<_> = self.compacted_positions.drain().map(|(id, _)| id).collect();
+        for map in layouts.values() {
+            self.compacted_positions.extend(map);
+        }
+        ids.extend(self.compacted_positions.keys().copied());
+        self.fold_compaction = layouts;
+        self.refresh_resting(ids)
+    }
+
     // Even an override equal to the authored geometry changes gesture eligibility.
     fn invalidate_projection_membership(&mut self) -> bool {
+        self.bump_coordinate_lock_rev();
         if self.layout_coordinate_policy != crate::LayoutCoordinatePolicy::ProjectedNodesOnly {
             return false;
         }
@@ -521,6 +642,7 @@ impl CanvasView {
         let mut extra_changed = false;
         if let Some(root) = root {
             self.remove_resting_root(root, &mut ids);
+            let map_is_empty = map.is_empty();
             let old_len = ids.len();
             if self.index_resting(root, &mut map, &mut ids) {
                 self.view_layout_overrides.insert(root, map);
@@ -534,9 +656,22 @@ impl CanvasView {
             {
                 extra_changed |= self.invalidate_projection_membership();
             }
+            if map_is_empty
+                && !self.is_projected_view()
+                && let Some(removed) = self.fold_compaction.remove(&root)
+            {
+                ids.extend(removed.keys().copied());
+                self.compacted_positions
+                    .retain(|id, _| !removed.contains_key(id));
+                // A lower-priority root may still supply a position for the same node.
+                for positions in self.fold_compaction.values() {
+                    self.compacted_positions.extend(positions);
+                }
+            }
         } else {
             ids.extend(self.resting_roots.drain().map(|(id, _)| id));
             self.view_layout_overrides.clear();
+            self.clear_document_compaction(&mut ids);
             ids.extend(
                 self.manual_container_rect_overrides
                     .drain()
@@ -552,6 +687,13 @@ impl CanvasView {
         }
         let changes = self.refresh_resting(ids);
         (changes, extra_changed)
+    }
+
+    fn clear_document_compaction(&mut self, ids: &mut FxHashSet<NodeId>) {
+        if !self.is_projected_view() {
+            self.fold_compaction.clear();
+            ids.extend(self.compacted_positions.drain().map(|(id, _)| id));
+        }
     }
 
     fn index_resting(
@@ -596,11 +738,10 @@ impl CanvasView {
         mut layouts: std::collections::BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
     ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
         let mut ids = self.resting_roots.drain().map(|(id, _)| id).collect();
+        self.clear_document_compaction(&mut ids);
         layouts.retain(|&root, map| self.index_resting(root, map, &mut ids));
-        if self.layout_coordinate_policy == crate::LayoutCoordinatePolicy::ProjectedNodesOnly
-            && self.view_layout_overrides != layouts
-        {
-            self.advance_scene_rev();
+        if self.view_layout_overrides != layouts {
+            self.invalidate_projection_membership();
         }
         self.view_layout_overrides = layouts;
         self.refresh_resting(ids)
@@ -737,6 +878,7 @@ impl CanvasView {
                 }
                 affected.extend(self.container_rect_overrides.keys().copied());
                 affected.extend(next.keys().copied());
+                self.bump_coordinate_lock_rev();
                 self.container_rect_overrides = next;
             }
         }
@@ -757,6 +899,7 @@ impl CanvasView {
             self.drag_preview_overrides.remove(&id);
             self.remove_resting_root(id, &mut affected);
             if let Some(roots) = self.resting_roots.remove(&id) {
+                affected.insert(id);
                 for root in roots.into_keys() {
                     if let Some(map) = self.view_layout_overrides.get_mut(&root) {
                         map.remove(&id);
@@ -765,6 +908,19 @@ impl CanvasView {
                         }
                     }
                 }
+            }
+        }
+        if !affected.is_empty() || scopes_changed {
+            self.bump_coordinate_lock_rev();
+        }
+        if !removed.is_empty() && !self.fold_compaction.is_empty() {
+            affected.extend(self.compacted_positions.drain().map(|(id, _)| id));
+            self.fold_compaction.retain(|root, map| {
+                map.retain(|id, _| self.nodes.contains_key(id));
+                self.nodes.contains_key(root) && !map.is_empty()
+            });
+            for map in self.fold_compaction.values() {
+                self.compacted_positions.extend(map);
             }
         }
         let repositioned = self.reposition_resting(affected);

@@ -581,6 +581,38 @@ impl CanvasEngine {
         applied
     }
 
+    /// Replace only transient fold displacement. Host projections retain priority.
+    pub fn replace_fold_compaction_overrides(
+        &mut self,
+        layouts: std::collections::BTreeMap<NodeId, FxHashMap<NodeId, CanvasPoint>>,
+        animate: bool,
+    ) -> bool {
+        let mut cancelled = false;
+        if !animate {
+            for id in self
+                .view
+                .fold_compaction_overrides()
+                .values()
+                .chain(layouts.values())
+                .flat_map(|map| map.keys())
+            {
+                if !self.view.is_node_projected(*id) {
+                    cancelled |= self.layout_animator.cancel_node(*id);
+                }
+            }
+        }
+        let changes = self.view.replace_fold_compaction(layouts);
+        if !self.apply_resting_changes(changes, animate) {
+            if !cancelled {
+                return false;
+            }
+            self.layout_generation = self.layout_generation.wrapping_add(1);
+            self.drop_probe_dirty = true;
+            self.invalidate_frame();
+        }
+        true
+    }
+
     /// Replace the complete view-local layout in one pass. Nodes shared by
     /// multiple roots move directly to their final position.
     pub fn replace_all_resting_overrides<M: IntoIterator<Item = (NodeId, CanvasPoint)>>(

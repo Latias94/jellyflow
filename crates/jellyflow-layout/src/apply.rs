@@ -38,6 +38,7 @@ pub struct PreparedLayoutApply {
     stamp: DocumentStamp,
     pane: PaneId,
     generation: u64,
+    coordinate_lock_rev: u64,
     batch: ChangeBatch,
     routes: Vec<DerivedEdgeRoute>,
     expected: Option<ExpectedGeometry>,
@@ -192,12 +193,41 @@ impl StampedLayoutResult {
             options.edge_route_border_radius,
         )?;
         let changes = self.result.try_into_changes_strict(source, options)?;
+        let coordinate_lock_rev = engine.view().coordinate_lock_rev();
+        if engine
+            .view()
+            .first_locked_coordinate_write(source, &changes)
+            .is_some()
+        {
+            return Err(LayoutError::StaleView);
+        }
         let expected = if routes.is_empty() {
             None
         } else {
             let mut expected =
                 ExpectedGeometry::capture(engine, source, &routes).ok_or(LayoutError::StaleView)?;
             expected.after_changes(&changes)?;
+            if options.include_edge_routes {
+                // A fitted frame outside the solve is also an obstacle for persisted routes.
+                let placements: FxHashMap<_, _> =
+                    self.result.nodes.iter().map(|p| (p.node, p)).collect();
+                for (&id, node) in &expected.nodes {
+                    if !node.visible {
+                        continue;
+                    }
+                    let solved = placements.get(&id);
+                    let pos = solved
+                        .map(|p| p.pos)
+                        .or_else(|| self.geometry.node_position(source, id));
+                    let size = solved
+                        .map(|p| p.size)
+                        .or_else(|| self.geometry.node_rect(source, id).map(|r| r.size));
+                    if pos != Some(node.pos) || pos != Some(node.resting) || size != Some(node.size)
+                    {
+                        return Err(LayoutError::InvalidGeometry);
+                    }
+                }
+            }
             // An epsilon, pin, moves-only, or post-solve container-fit policy can diverge from
             // the solved geometry. Those routes must still match the actual resting scene before
             // publication.
@@ -215,6 +245,7 @@ impl StampedLayoutResult {
             stamp: self.stamp,
             pane: engine.pane_id(),
             generation: engine.view().revisions().geometry,
+            coordinate_lock_rev,
             batch: ChangeBatch::new(changes).with_geometry_stamp(self.stamp),
             routes,
             expected,
@@ -375,7 +406,13 @@ pub fn apply_stamped_layout_to_engine<T: GraphCommandTarget + ?Sized>(
         target,
         Some(engine),
     )?;
-    if !engine.is_spatially_synced_with(target) {
+    if !engine.is_spatially_synced_with(target)
+        || prepared.coordinate_lock_rev != engine.view().coordinate_lock_rev()
+        || engine
+            .view()
+            .first_locked_coordinate_write(target, &prepared.batch.changes)
+            .is_some()
+    {
         return Err(LayoutError::StaleView);
     }
     let apply_outcome = if animate {

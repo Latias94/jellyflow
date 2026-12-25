@@ -10,7 +10,7 @@ use crate::store::GraphSource;
 use crate::view::{CanvasView, Selection};
 
 use super::connect::resolve_connection_target;
-use super::container_fit::{expanded_containers, translated_rects};
+use super::container_fit::{drag_destination, fit_into};
 use super::drag::{assigned_containers, detached_containers, expand_drag_carry};
 use super::drop_zone::evaluate_drop_with_container;
 use super::resize_bend::compute_resized_sizing;
@@ -131,10 +131,11 @@ impl CanvasController {
         }
         if let InteractionMode::BendingEdge(state) | InteractionMode::PendingBend { state, .. } =
             self.mode
-            && !source.edge(state.edge).is_some_and(|facts| {
-                policy.edge_bendable(&facts) && edge_effectively_visible(view, &facts)
-            })
+            && !state.valid(source, view, policy)
         {
+            return self.cancel();
+        }
+        if self.primary_hidden(view) {
             return self.cancel();
         }
         self.activate_pending(source, view, sample, policy);
@@ -175,7 +176,14 @@ impl CanvasController {
                 state.update(source, view, sample, canvas_pos, settings)
             }
             InteractionMode::DraggingEdgeLabel(state) => {
-                state.update(source, view, canvas_pos, sample.modifiers.alt, policy);
+                state.update(
+                    source,
+                    view,
+                    canvas_pos,
+                    sample.modifiers.alt,
+                    policy,
+                    hits.layout,
+                );
             }
             InteractionMode::BendingEdge(state) => {
                 let snapped = match settings.grid_snap {
@@ -333,6 +341,18 @@ impl CanvasController {
                 let prev = snapped_target
                     .as_ref()
                     .and_then(|(ep, decision)| decision.is_allowed().then_some(*ep));
+                let stamp = source
+                    .revisions()
+                    .map(|r| (source.document_key(), r, *policy, view.scene_rev()));
+                let cached = if stamp.is_some()
+                    && stamp == self.snap_stamp
+                    && prev.is_some_and(|ep| ep.anchor.port_id().is_some())
+                {
+                    snapped_target.take().map(|(_, decision)| decision)
+                } else {
+                    None
+                };
+                self.snap_stamp = stamp;
                 *snapped_target = resolve_connection_target(
                     source,
                     view,
@@ -340,6 +360,7 @@ impl CanvasController {
                     *from,
                     *kind,
                     prev,
+                    cached,
                     *reconnecting,
                     cycle_cache.as_ref(),
                     policy,
@@ -541,6 +562,7 @@ impl NodeDrag {
             drop_preview: None,
             container_overrides: Default::default(),
             fitted_containers: BTreeMap::new(),
+            fit_scratch: None,
         };
         drag.rebuild_carry(source, view, policy, settings, moving)
             .then_some(drag)
@@ -787,7 +809,13 @@ impl NodeDrag {
             self.fitted_containers.clear();
             return;
         }
-        let mut proposed = translated_rects(source, view, &self.origins, delta);
+        let scratch = self.fit_scratch.get_or_insert_with(Box::default);
+        let proposed = &mut scratch.proposed;
+        proposed.clear();
+        proposed.extend(self.origins.iter().filter_map(|&(id, _)| {
+            drag_destination(view, id, source.node(id)?.pos, delta)?;
+            Some((id, view.node_rect(source, id)?.translated(delta)?))
+        }));
         // Arrivals also affect fitting when their coordinates stay at rest.
         for (&node, target) in &self.container_overrides {
             if target.is_some()
@@ -796,12 +824,13 @@ impl NodeDrag {
                 proposed.entry(node).or_insert(rect);
             }
         }
-        self.fitted_containers = expanded_containers(
+        fit_into(
             source,
             view,
-            proposed,
             &self.container_overrides,
             settings.container_drag_header_height,
+            scratch,
+            &mut self.fitted_containers,
         );
     }
 }
@@ -909,12 +938,16 @@ impl ResizeState {
         {
             self.fitted_containers.clear();
         } else {
-            self.fitted_containers = expanded_containers(
+            let scratch = self.fit_scratch.get_or_insert_with(Box::default);
+            scratch.proposed.clear();
+            scratch.proposed.insert(self.node, rect);
+            fit_into(
                 source,
                 view,
-                BTreeMap::from([(self.node, rect)]),
-                &crate::FxHashMap::default(),
+                &Default::default(),
                 settings.container_drag_header_height,
+                scratch,
+                &mut self.fitted_containers,
             );
         }
     }

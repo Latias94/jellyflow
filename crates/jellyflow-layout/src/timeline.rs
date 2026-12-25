@@ -215,6 +215,8 @@ impl TimelineAxis {
 /// Retain double precision until projection applies the scope or anchor translation.
 pub(crate) struct TimelinePlan {
     axis: TimelineAxis,
+    lane_gap: f32,
+    track_gap: f32,
     item_gap: f32,
     undated_gap: f32,
     padding: f64,
@@ -256,7 +258,7 @@ impl TimelinePlan {
                 return Err(LayoutError::InvalidBounds);
             }
             let (_, start, _, end) = self.axis.edges(rect);
-            if start < previous_band_end {
+            if gap_collapsed(previous_band_end, start, self.lane_gap) {
                 return Err(LayoutError::InvalidBounds);
             }
             previous_band_end = end;
@@ -276,8 +278,7 @@ impl TimelinePlan {
             &self.cards,
             &self.rects,
             &ticks,
-            self.item_gap,
-            self.undated_gap,
+            (self.item_gap, self.track_gap, self.undated_gap),
         )?;
         let mut tick_spans = buffer(ticks.len())?;
         tick_spans.extend(ticks.iter().map(|&(time, start)| TimelineTickSpan {
@@ -325,8 +326,7 @@ fn validate_cards(
     cards: &[Card],
     rects: &[CanvasRect],
     ticks: &[(f64, f32)],
-    item_gap: f32,
-    undated_gap: f32,
+    (item_gap, track_gap, undated_gap): (f32, f32, f32),
 ) -> Result<(), LayoutError> {
     let mut dated_end = f32::NEG_INFINITY;
     let mut undated_start = f32::INFINITY;
@@ -368,7 +368,10 @@ fn validate_cards(
                 Order::Undated(_) => undated_start = undated_start.min(start),
             }
         }
-        if tracks.windows(2).any(|pair| pair[0].2 > pair[1].1) {
+        if tracks
+            .windows(2)
+            .any(|pair| gap_collapsed(pair[0].2, pair[1].1, track_gap))
+        {
             return Err(LayoutError::InvalidBounds);
         }
     }
@@ -638,6 +641,8 @@ fn prepare(
     lanes.resize(count, (0.0, 0.0));
     let plan = TimelinePlan {
         axis: options.axis,
+        lane_gap: options.lane_gap,
+        track_gap: options.track_gap,
         item_gap: options.item_gap,
         undated_gap: options.undated_gap.max(options.item_gap),
         padding,
@@ -707,6 +712,7 @@ pub(crate) fn bind_containers<S: GraphSource + ?Sized>(
     source: &S,
     request: &LayoutRequest,
     options: &TimelineOptions,
+    bound_lanes: &FxHashSet<usize>,
     result: &mut LayoutResult,
     work: &mut WorkBudget,
 ) -> Result<(), LayoutError> {
@@ -724,6 +730,9 @@ pub(crate) fn bind_containers<S: GraphSource + ?Sized>(
     let mut visibility = crate::projection::ContainerVisibility::default();
     for (index, lane) in options.lanes.iter().enumerate() {
         let Some(id) = lane.container else { continue };
+        if !bound_lanes.contains(&index) {
+            continue;
+        }
         if !seen.insert(id) || items.contains_key(&id) {
             return Err(LayoutError::InvalidOptions(
                 "timeline containers must bind one lane and cannot be items",
@@ -780,11 +789,13 @@ pub(crate) fn bind_containers<S: GraphSource + ?Sized>(
     }
     let timeline = result.timeline.as_ref().ok_or(LayoutError::InvalidBounds)?;
     work.charge(timeline.lanes.len())?;
-    if timeline
-        .lanes
-        .windows(2)
-        .any(|pair| timeline.axis.edges(pair[0].rect).3 > timeline.axis.edges(pair[1].rect).1)
-    {
+    if timeline.lanes.windows(2).any(|pair| {
+        gap_collapsed(
+            timeline.axis.edges(pair[0].rect).3,
+            timeline.axis.edges(pair[1].rect).1,
+            options.lane_gap,
+        )
+    }) {
         return Err(LayoutError::InvalidBounds);
     }
     work.charge(result.nodes.len())?;

@@ -623,6 +623,88 @@ fn paste_batch_cannot_cross_focus_or_reload_in_either_order() {
 }
 
 #[test]
+fn completed_custom_paste_is_independent_of_a_later_native_chord_in_one_batch() {
+    use jellyflow::{
+        HostShortcut, KeyBinding, KeyChord, KeymapOverrides, LogicalKey, ModifiersState,
+    };
+
+    let ctx = egui::Context::default();
+    let mut overrides = KeymapOverrides::default();
+    overrides.bind(
+        KeyChord::new(
+            LogicalKey::Char('y'),
+            ModifiersState::new(true, false, false, false, true),
+        ),
+        KeyBinding::Shortcut(HostShortcut::Paste),
+    );
+    let mut canvas = FlowCanvasState::default().with_keymap_overrides(overrides);
+    let mut store = store_with_graph_clipboard();
+    step_canvas(&ctx, &mut canvas, &mut store, 0., vec![])
+        .response
+        .request_focus();
+    let custom = Modifiers::COMMAND | Modifiers::SHIFT;
+    let result = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.1,
+        vec![
+            key(Key::Y, custom, true),
+            key(Key::Y, custom, false),
+            key(Key::V, Modifiers::COMMAND, true),
+            Event::Paste("native text".into()),
+            key(Key::V, Modifiers::COMMAND, false),
+        ],
+    );
+    assert_eq!(store.graph().nodes.len(), 2);
+    assert_eq!(result.committed_receipts.len(), 1);
+    assert_eq!(
+        result.paste_request.unwrap().text.as_deref(),
+        Some("native text")
+    );
+    assert!(result.additional_paste_requests.is_empty());
+}
+
+#[test]
+fn released_custom_paste_stays_a_press_before_native_payload_without_v_down() {
+    use jellyflow::{
+        HostShortcut, KeyBinding, KeyChord, KeymapOverrides, LogicalKey, ModifiersState,
+    };
+
+    let ctx = egui::Context::default();
+    let mut overrides = KeymapOverrides::default();
+    overrides.bind(
+        KeyChord::new(
+            LogicalKey::Char('y'),
+            ModifiersState::new(true, false, false, false, true),
+        ),
+        KeyBinding::Shortcut(HostShortcut::Paste),
+    );
+    let mut canvas = FlowCanvasState::default().with_keymap_overrides(overrides);
+    let mut store = store_with_graph_clipboard();
+    step_canvas(&ctx, &mut canvas, &mut store, 0., vec![])
+        .response
+        .request_focus();
+    let result = step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.1,
+        vec![
+            key(Key::Y, Modifiers::COMMAND | Modifiers::SHIFT, true),
+            key(Key::Y, Modifiers::COMMAND | Modifiers::SHIFT, false),
+            Event::Paste("native text".into()),
+            key(Key::V, Modifiers::COMMAND, false),
+        ],
+    );
+    assert_eq!(result.committed_receipts.len(), 1);
+    assert_eq!(
+        result.paste_request.unwrap().text.as_deref(),
+        Some("native text")
+    );
+}
+
+#[test]
 fn repeated_custom_non_v_paste_key_is_consumed_without_duplicate_paste() {
     use jellyflow::{
         HostShortcut, KeyBinding, KeyChord, KeymapOverrides, LogicalKey, ModifiersState,

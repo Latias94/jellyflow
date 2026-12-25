@@ -197,16 +197,12 @@ impl Forest {
             }
         } else {
             // Authored branches still govern a component when folding hides all of a root's children.
-            let mut result = Ok(());
-            source.for_each_node(&mut |node| {
-                if result.is_ok() {
-                    result = work.charge(1);
-                    if let Some(&parent) = node.branch_parent.and_then(|id| self.indices.get(&id)) {
-                        self.flow_nodes[parent as usize].visited = true;
-                    }
+            crate::projection::visit_document_nodes(source, None, work, |node, _| {
+                if let Some(&parent) = node.branch_parent.and_then(|id| self.indices.get(&id)) {
+                    self.flow_nodes[parent as usize].visited = true;
                 }
-            });
-            result?;
+                Ok(())
+            })?;
         }
         self.stack.extend(
             self.ordered

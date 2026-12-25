@@ -24,6 +24,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             CanvasInput::PointerCancel | CanvasInput::FocusLost | CanvasInput::WindowBlur
         ) {
             self.scroll_streams.clear();
+            self.pinch_active = false;
         }
         self.mutate_engine(window, cx, |canvas, engine, cx| {
             super::element::sync_minimap_override(
@@ -105,6 +106,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         for event in events {
             if matches!(event, CanvasEvent::FocusRootChanged { .. }) {
                 self.reset_input_streams();
+            }
+            if matches!(event, CanvasEvent::EditingNodeChanged { .. }) {
+                self.editor_focus = None;
+                // Old card focus paths can survive until the next prepaint.
+                self.editor_scope = cx.focus_handle();
             }
             let event = match event {
                 CanvasEvent::ViewportSettled(settled) => {
@@ -248,13 +254,19 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     pub(super) fn handle_focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.capture_focus = None;
         self.reset_input_streams();
+        self.forward(CanvasInput::FocusLost, InputContext::default(), window, cx);
+    }
+
+    pub(super) fn handle_window_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_focus = None;
+        self.reset_input_streams();
         self.forward(CanvasInput::WindowBlur, InputContext::default(), window, cx);
     }
 
-    fn capture_lost_focus(&self, window: &Window) -> bool {
-        self.capture_focus
-            .as_ref()
-            .is_some_and(|focus| !focus.is_focused(window))
+    fn capture_lost_focus(&self, window: &Window, cx: &App) -> bool {
+        self.capture_focus.as_ref().is_some_and(|focus| {
+            !focus.is_focused(window) && !self.focus_handle.contains_focused(window, cx)
+        })
     }
 
     pub(super) fn local_point(&self, pos: Point<Pixels>) -> ViewPoint {
@@ -384,7 +396,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     ) {
         let captured = self.engine.borrow().captured_button();
         if let Some(button) = captured {
-            if self.capture_lost_focus(window) {
+            if self.capture_lost_focus(window, cx) {
                 self.handle_focus_lost(window, cx);
             } else if event.pressed_button.and_then(convert_mouse_button) == Some(button) {
                 self.handle_mouse_move(event, window, cx);
@@ -421,7 +433,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             return;
         }
         // GPUI blur subscriptions can run on the next draw, after a native release.
-        if self.capture_lost_focus(window) {
+        if self.capture_lost_focus(window, cx) {
             self.handle_focus_lost(window, cx);
             cx.stop_propagation();
             return;
@@ -599,6 +611,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            if !std::mem::take(&mut self.pinch_active) {
+                return;
+            }
+        } else {
+            self.pinch_active = true;
+        }
         // GPUI supplies a focal point and incremental magnification, with no pan delta.
         let sample = PinchSample::new(
             self.local_point(event.position),
@@ -710,6 +729,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     // Profile, focus and tool changes have already cancelled the engine gesture.
     pub(super) fn reset_input_streams(&mut self) {
         self.scroll_streams.clear();
+        self.pinch_active = false;
         let _ = self.external_drag.cancel();
         self.mark_host_drag_cancelled();
     }

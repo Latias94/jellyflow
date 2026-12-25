@@ -332,14 +332,15 @@ impl CanvasEngine {
                 std::mem::take(&mut effects)
             }
             CanvasInput::Pinch(sample)
-                if self.owns_camera_gesture(
-                    None,
-                    sample.phase,
-                    sample.view_pos,
-                    sample.viewport_size,
-                    context,
-                    context.accepts_pinch(),
-                ) =>
+                if sample.view_pos.is_finite()
+                    && self.owns_camera_gesture(
+                        None,
+                        sample.phase,
+                        sample.view_pos,
+                        sample.viewport_size,
+                        context,
+                        context.accepts_pinch(),
+                    ) =>
             {
                 if sample.phase != GesturePhase::Cancel {
                     self.on_pinch(sample, &mut effects);
@@ -698,7 +699,7 @@ impl CanvasEngine {
                     options,
                     pointer_occluded,
                     plan: self.hit_plan.as_ref(),
-                    layout: layout.as_ref(),
+                    layout: layout.as_deref(),
                 },
                 crate::interaction::PointerStep::Camera,
                 events,
@@ -719,7 +720,7 @@ impl CanvasEngine {
         }
         let mut context = InputContext::default();
         context.minimap_rect = minimap_rect;
-        let (part, bridge, hover_edge) = self.probe_hit(source, sample.view_pos, context, true);
+        let (part, bridge, hover_edge) = self.input_hit(source, sample.view_pos, context);
         self.controller
             .on_hover(
                 source,
@@ -1172,11 +1173,14 @@ impl CanvasEngine {
         )
     }
     fn tick_inner(&mut self, dt_secs: f32, mut effects: CanvasEffects) -> CanvasEffects {
+        if dt_secs.is_finite() && dt_secs > 0. && std::mem::take(&mut self.deferred_notice) {
+            effects.redraw = true;
+        }
         if !self.needs_visual_frame() || !dt_secs.is_finite() || dt_secs <= 0.0 {
             return effects;
         }
-        effects.redraw |=
-            self.deferred_routes || (self.animated_edges_visible && !self.is_motion_disabled());
+        effects.redraw |= self.tick_breakdown().route_progress
+            || (self.animated_edges_visible && !self.is_motion_disabled());
         let dt_secs = dt_secs.min(MAX_SIMULATION_DT_SECS);
         let auto_pan_active = !self.overscroll_return
             && self.animator.wheel_smoothing_target().is_none()
@@ -1293,7 +1297,7 @@ impl CanvasEngine {
                     &self.view,
                     sample,
                     payload_id,
-                    layout.as_ref(),
+                    layout.as_deref(),
                 )
             }
             ExternalDragInput::Move(_) if self.controller.is_external_dragging() => {
@@ -1310,7 +1314,7 @@ impl CanvasEngine {
                 }
                 let layout = self.animated_hit_geometry(target);
                 self.controller
-                    .on_external_drag_move(target, &self.view, sample, layout.as_ref())
+                    .on_external_drag_move(target, &self.view, sample, layout.as_deref())
             }
             ExternalDragInput::Drop(_) if self.controller.is_external_dragging() => {
                 self.last_sample = None;
@@ -1320,7 +1324,7 @@ impl CanvasEngine {
                 }
                 let layout = self.animated_hit_geometry(target);
                 self.controller
-                    .on_external_drag_drop(target, &self.view, sample, layout.as_ref())
+                    .on_external_drag_drop(target, &self.view, sample, layout.as_deref())
             }
             _ => CanvasEffects::default(),
         };
@@ -1363,7 +1367,7 @@ impl CanvasEngine {
                 target,
                 &self.view,
                 sample,
-                layout.as_ref(),
+                layout.as_deref(),
             );
         }
         if !self.controller.has_modifier_sensitive_gesture() {
@@ -1381,7 +1385,7 @@ impl CanvasEngine {
             &|from, to, kind| target.validate_custom_connection(from, to, kind),
             GestureHits {
                 options,
-                layout: layout.as_ref(),
+                layout: layout.as_deref(),
                 pointer_occluded,
                 plan: self.hit_plan.as_ref(),
             },

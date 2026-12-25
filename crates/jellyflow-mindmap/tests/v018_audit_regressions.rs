@@ -208,6 +208,15 @@ fn after_drop_requires_spatial_sync_and_ignores_cross_document_snapshot() {
     assert_eq!(stale_sibling.viewport(), stale_cam);
     assert!(!stale_sibling.is_layout_animating());
 
+    // Even a fully synchronized sibling cannot consume the originating pane's plan.
+    stale_sibling.sync(&store);
+    assert!(stale_sibling.is_spatially_synced_with(&store));
+    let returned_effects =
+        MindmapCommitReport::after_drop(&mut stale_sibling, &store, &plan, *returned_effects, None)
+            .expect_err("a synchronized sibling must reject after_drop");
+    assert_eq!(stale_sibling.viewport(), stale_cam);
+    assert!(!stale_sibling.is_layout_animating());
+
     // Part B: Synced pane ignores wrong-document `before` snapshot for BOTH anchor & animation,
     // falling back cleanly to plan.anchor_world_delta instead of shifting by ~9000px.
     assert!(engine.is_spatially_synced_with(&store));
@@ -1071,7 +1080,8 @@ fn compacted_peeks_and_return_stack_keep_projected_sibling_locked() {
 
 #[test]
 fn official_drop_handler_preserves_projected_roots_and_commits_free_or_structural_edits() {
-    for case in ["blank", "contained", "mixed", "attach"] {
+    for case in ["blank", "contained", "mixed", "attach", "cleared"] {
+        let attach = matches!(case, "attach" | "cleared");
         let mut graph: Graph = Graph::new();
         let original = CanvasPoint::new(10., 400.);
         let mut topic = card(original.x, original.y);
@@ -1119,7 +1129,7 @@ fn official_drop_handler_preserves_projected_roots_and_commits_free_or_structura
             )
         };
         let start = sample(150., 140.);
-        let end = if case == "attach" {
+        let end = if attach {
             sample(400., 140.)
         } else {
             sample(250., 340.)
@@ -1138,7 +1148,7 @@ fn official_drop_handler_preserves_projected_roots_and_commits_free_or_structura
                 called = true;
                 assert_eq!(
                     matches!(request.preview.intent, DropIntent::Canvas { .. }),
-                    case != "attach"
+                    !attach
                 );
                 let (outcome, plan) = handle_mindmap_drop_detailed(
                     store,
@@ -1167,6 +1177,23 @@ fn official_drop_handler_preserves_projected_roots_and_commits_free_or_structura
             assert_eq!(DocumentStamp::of(&store), before);
         } else {
             let plan = committed.unwrap();
+            if case == "cleared" {
+                let stamp = DocumentStamp::of(&store);
+                engine.clear_projected_scope(&store, locked, false);
+                let camera = engine.viewport();
+                assert!(!engine.view().is_node_projected(locked));
+                let returned =
+                    MindmapCommitReport::after_drop(&mut engine, &store, &plan, effects, None)
+                        .unwrap_err();
+                assert!(matches!(
+                    returned.last_apply_outcome(),
+                    Some(ApplyOutcome::Applied(_))
+                ));
+                assert!(!engine.view().is_node_projected(locked));
+                assert_eq!(engine.viewport(), camera);
+                assert_eq!(DocumentStamp::of(&store), stamp);
+                continue;
+            }
             assert!(plan.changes.iter().all(|c| !matches!(c, GraphChange::MoveNodes(moves) if moves.iter().any(|(id,_)| *id==locked))));
             MindmapCommitReport::after_drop(&mut engine, &store, &plan, effects, None).unwrap();
             if case == "mixed" {

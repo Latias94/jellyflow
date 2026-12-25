@@ -60,6 +60,63 @@ fn settle(ui: &mut VisualTestContext, canvas: &Entity<Canvas>) {
 }
 
 #[test]
+fn replacing_the_engine_invalidates_edit_tokens_even_when_generations_match() {
+    let mut graph = Graph::new();
+    let node = graph.add_node(card(100., 100.));
+    let (_, mut ui, canvas) = mount(graph);
+    ui.update(|window, cx| {
+        canvas.update(cx, |c, cx| {
+            c.begin_edit(node, cx);
+            let old = c.active_edit_generation().unwrap();
+            c.with_engine_mut(cx, |engine, source| {
+                let pane = engine.pane_id();
+                let generation = engine.edit_generation();
+                *engine = jellyflow::CanvasEngine::default();
+                engine.sync(source);
+                engine.begin_edit(node);
+                assert_ne!(engine.pane_id(), pane);
+                assert_eq!(engine.edit_generation(), generation);
+            });
+            let current = c.active_edit_generation().unwrap();
+            assert_ne!(old, current);
+            let policy = jellyflow::EndEditFocusPolicy::RestoreIfOwned;
+            assert!(!c.end_edit_if_current(old, policy, window, cx));
+            assert_eq!(c.editing_node(), Some(node));
+            assert!(c.end_edit_if_current(current, policy, window, cx));
+        });
+    });
+}
+
+#[test]
+fn reopening_the_same_editor_inside_engine_mutation_invalidates_late_completions() {
+    use jellyflow::{EditEndReason, EndEditFocusPolicy};
+
+    let mut graph = Graph::new();
+    let node = graph.add_node(card(100., 100.));
+    let (_, mut ui, canvas) = mount(graph);
+    ui.update(|window, cx| {
+        canvas.update(cx, |c, cx| {
+            c.begin_edit(node, cx);
+            let old = c.active_edit_generation().unwrap();
+            c.begin_edit(node, cx);
+            assert_eq!(c.active_edit_generation(), Some(old));
+
+            let policy = EndEditFocusPolicy::RestoreIfOwned;
+            c.with_engine_mut(cx, |engine, _| {
+                // Both calls drain their own events before the adapter sees pending effects.
+                assert!(engine.end_edit(EditEndReason::Host, policy, false).redraw);
+                assert!(engine.begin_edit(node).redraw);
+            });
+            let current = c.active_edit_generation().unwrap();
+            assert!(!c.end_edit_if_current(old, policy, window, cx));
+            assert_eq!(c.editing_node(), Some(node));
+            assert!(c.end_edit_if_current(current, policy, window, cx));
+            assert_eq!(c.active_edit_generation(), None);
+        });
+    });
+}
+
+#[test]
 fn zoom_accumulates_at_safe_center_and_reset_retargets_a_running_spring() {
     let (_, mut ui, canvas) = mount(Graph::new());
     for insets in [ViewInsets::ZERO, ViewInsets::new(180., 24., 52., 16.)] {
@@ -988,6 +1045,68 @@ fn key_sample_from_keystroke_maps_plus_equals_minus_and_triggers_keymap_override
 }
 
 #[test]
+fn native_copy_and_tab_preserve_held_and_composing_key_down_events() {
+    use jellyflow::{CanvasKeyAction, HostShortcut, KeyBinding, KeyBindingOverride, LogicalKey};
+
+    let copy = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    let mut graph = Graph::new();
+    let node = graph.add_node(card(100., 100.));
+    let (_, mut ui, canvas) = mount(graph);
+    let samples = Rc::new(RefCell::new(Vec::new()));
+    ui.update(|_, cx| {
+        // Use Kit's native actions when registered and the ordinary raw keys in standalone GPUI.
+        for (key, name) in [
+            (copy, "input::Copy"),
+            ("tab", "root::Tab"),
+            ("shift-tab", "root::TabPrev"),
+        ] {
+            if let Ok(action) = cx.build_action(name, None) {
+                let binding =
+                    crate::backend::KeyBinding::load(key, action, None, false, None, cx).unwrap();
+                cx.bind_keys([binding]);
+            }
+        }
+        canvas.update(cx, |c, cx| {
+            c.select_node(Some(node), cx);
+            let seen = samples.clone();
+            c.set_key_resolver(Some(Rc::new(move |sample| {
+                seen.borrow_mut().push((sample.key, sample.repeat));
+                KeyBindingOverride::Bind(match sample.key {
+                    LogicalKey::Tab => KeyBinding::Action(CanvasKeyAction::ToggleCollapse),
+                    _ => KeyBinding::Shortcut(HostShortcut::Duplicate),
+                })
+            })));
+        });
+    });
+    ui.refresh().unwrap();
+    for (key, logical) in [
+        (copy, LogicalKey::Char('c')),
+        ("tab", LogicalKey::Tab),
+        ("shift-tab", LogicalKey::Tab),
+    ] {
+        samples.borrow_mut().clear();
+        let keystroke = Keystroke::parse(key).unwrap();
+        for (is_held, prefer_character_input) in [(false, false), (true, false), (false, true)] {
+            ui.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held,
+                prefer_character_input,
+            });
+        }
+        ui.simulate_event(KeyUpEvent { keystroke });
+        assert_eq!(*samples.borrow(), [(logical, false), (logical, true)]);
+    }
+    assert_eq!(
+        ui.read(|cx| canvas.read(cx).source().read(cx).node_count()),
+        2
+    );
+}
+
+#[test]
 fn resolve_key_binding_delegates_repeatable_key_resolver_bindings() {
     use jellyflow::{
         CanvasKeyAction, HostShortcut, KeyBinding, KeyBindingOverride, KeySample, LogicalKey,
@@ -1071,4 +1190,76 @@ fn tactile_builders_and_live_setters_share_engine_settings() {
                 && after.interaction.suppress_hover_during_camera_motion
         );
     });
+}
+
+#[test]
+fn settle_delay_shortening_replaces_pending_timer_and_round_trip_resize_settles_once() {
+    for immediate in [true, false] {
+        let (_, mut ui, canvas) = mount(Graph::new());
+        let events = Rc::new(RefCell::new(Vec::new()));
+        ui.update(|_, cx| {
+            let events = events.clone();
+            cx.subscribe(&canvas, move |_, event, _| {
+                if let FlowCanvasEvent::ViewportSettled { viewport_size, .. } = *event {
+                    events.borrow_mut().push(viewport_size);
+                }
+            })
+            .detach();
+            canvas.update(cx, |c, _| {
+                c.set_viewport_settle_delay(Duration::from_secs(1))
+            });
+        });
+        for width in [1000., 900.] {
+            ui.simulate_resize(size(px(width), px(640.)));
+            ui.refresh().unwrap();
+            ui.run_until_parked();
+        }
+        ui.update(|_, cx| {
+            canvas.update(cx, |c, cx| {
+                let old = c.viewport_settle_task.as_ref().unwrap().0;
+                let short = Duration::from_millis(20);
+                if immediate {
+                    c.set_viewport_settle_delay_now(short, cx);
+                    assert_ne!(old, c.viewport_settle_task.as_ref().unwrap().0);
+                } else {
+                    c.set_viewport_settle_delay(short);
+                }
+            })
+        });
+        ui.refresh().unwrap();
+        ui.run_until_parked();
+        assert!(events.borrow().is_empty());
+        ui.executor().advance_clock(Duration::from_millis(25));
+        ui.run_until_parked();
+        assert_eq!(*events.borrow(), [jellyflow::ViewSize::new(900., 640.)]);
+        ui.executor().advance_clock(Duration::from_secs(2));
+        ui.run_until_parked();
+        assert_eq!(events.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn pinch_releases_outside_the_canvas_on_end_and_cancel() {
+    use crate::backend::{PinchEvent, TouchPhase};
+    let (_, mut ui, canvas) = mount(Graph::new());
+    for phase in [TouchPhase::Ended, TouchPhase::Cancelled] {
+        ui.simulate_mouse_move(point(px(180.), px(180.)), None, Modifiers::default());
+        ui.simulate_event(PinchEvent {
+            position: point(px(180.), px(180.)),
+            phase: TouchPhase::Started,
+            delta: 0.1,
+            ..Default::default()
+        });
+        assert!(ui.read(|cx| canvas.read(cx).pinch_active));
+        let end = PinchEvent {
+            position: point(px(1100.), px(180.)),
+            phase,
+            ..Default::default()
+        };
+        ui.simulate_event(end.clone());
+        assert!(!ui.read(|cx| canvas.read(cx).pinch_active));
+        let before = ui.read(|cx| canvas.read(cx).viewport());
+        ui.simulate_event(end);
+        assert_eq!(before, ui.read(|cx| canvas.read(cx).viewport()));
+    }
 }

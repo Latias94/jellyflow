@@ -80,7 +80,8 @@ fn ending_inline_edit_restores_focus_and_cancels_stale_ime_and_paste() {
         canvas.end_edit(ui.ctx());
         assert_eq!(canvas.editing_node(), None);
         assert!(canvas.has_focus(ui.ctx()));
-        assert!(!ime_state(ui.ctx()).blocked);
+        assert!(!ime_state(ui.ctx()).active);
+        assert!(ime_state(ui.ctx()).blocked);
     });
     let after = step_canvas(
         &ctx,
@@ -445,4 +446,345 @@ fn clamp_overlay_pos_stays_inside_safe_area_around_flush_minimap() {
     let pos = canvas.clamp_overlay_pos(map.origin, overlay_size, 8.);
     let placed = ViewRect::new(pos, overlay_size);
     assert_eq!(safe.intersect(placed), Some(placed));
+}
+
+#[test]
+fn delete_resolver_can_reenter_context_during_paste_matching() {
+    let ctx = egui::Context::default();
+    let (mut store, _, _) = labeled_graph();
+    let resolved = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut canvas = FlowCanvasState::default().with_key_resolver({
+        let ctx = ctx.clone();
+        let resolved = resolved.clone();
+        move |sample| {
+            if sample.key == LogicalKey::Delete {
+                let _ = ctx.memory(|m| m.focused());
+                let _ = ctx.data(|data| data.get_temp::<bool>(egui::Id::NULL));
+                resolved.set(true);
+            }
+            jellyflow::KeyBindingOverride::Inherit
+        }
+    });
+    step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
+    canvas.request_focus(&ctx);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.1,
+        vec![key(Key::Delete, Modifiers::NONE, true)],
+    );
+    assert!(resolved.get());
+}
+
+#[test]
+fn native_paste_requires_the_panes_command_v_binding() {
+    use jellyflow::{HostShortcut, KeyBinding, KeyChord, KeymapMode, KeymapOverrides};
+    for (mode, exact) in [
+        (KeymapMode::Default, false),
+        (KeymapMode::Default, true),
+        (KeymapMode::HostOnly, false),
+    ] {
+        let ctx = egui::Context::default();
+        let (mut store, _, _) = labeled_graph();
+        let mut bindings = KeymapOverrides::default().with_mode(mode);
+        if exact {
+            let mac = ctx.os().is_mac();
+            bindings.unbind(KeyChord::new(
+                LogicalKey::Char('v'),
+                jellyflow::ModifiersState::new(false, false, !mac, mac, true),
+            ));
+        } else if mode == KeymapMode::Default {
+            bindings.unbind(KeyChord::secondary(LogicalKey::Char('v')));
+        }
+        bindings.bind(
+            KeyChord::bare(LogicalKey::Char('g')),
+            KeyBinding::Shortcut(HostShortcut::Paste),
+        );
+        let mut canvas = FlowCanvasState::default().with_keymap_overrides(bindings);
+        step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
+        canvas.request_focus(&ctx);
+        let image = egui::ColorImage::new([1, 1], vec![egui::Color32::WHITE]);
+        for (i, event) in [
+            Event::Paste("external".into()),
+            Event::PasteImage(std::sync::Arc::new(image)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let result = step_canvas(&ctx, &mut canvas, &mut store, 0.1 + i as f64, vec![event]);
+            assert!(result.paste_request.is_none());
+        }
+        let result = step_canvas(
+            &ctx,
+            &mut canvas,
+            &mut store,
+            2.,
+            vec![
+                key(Key::G, Modifiers::NONE, true),
+                Event::Paste("custom".into()),
+            ],
+        );
+        assert_eq!(
+            result.paste_request.unwrap().text.as_deref(),
+            Some("custom")
+        );
+    }
+}
+
+#[test]
+fn child_preedit_keeps_the_inline_editor_when_the_root_focuses_another_widget() {
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(false);
+    let child = egui::ViewportId::from_hash_of("editor viewport");
+    let editor = egui::Id::unique("child editor");
+    let mut store = store_with_graph_clipboard();
+    let node = *store.graph().nodes.keys().next().unwrap();
+    let mut canvas = FlowCanvasState::default();
+    canvas.engine.sync(&store);
+    canvas.begin_edit(node);
+    let mut text = String::new();
+    let mut show_child = |time, events| {
+        let mut raw = raw_frame(time, events);
+        raw.viewport_id = child;
+        raw.viewports.insert(
+            child,
+            egui::ViewportInfo {
+                parent: Some(egui::ViewportId::ROOT),
+                ..Default::default()
+            },
+        );
+        run_frame(&ctx, raw, |ui| {
+            if time > 0. {
+                assert!(ui.memory(|m| m.has_focus(editor)));
+            }
+            let mut draw = |ui: &mut egui::Ui, _: &GraphStore, n: &mut NodeRenderContext<'_>| {
+                if n.is_editing() {
+                    let response = ui.add(egui::TextEdit::singleline(&mut text).id(editor));
+                    if time == 0. {
+                        response.request_focus();
+                    }
+                }
+            };
+            let response = canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut draw));
+            assert_eq!(
+                canvas.editing_node(),
+                Some(node),
+                "child pass {time}: {:?}",
+                response.events
+            );
+            assert!(ui.memory(|m| m.has_focus(editor)));
+        });
+    };
+    show_child(0., vec![]);
+    // Let the canvas observe the transfer from the card to its native editor.
+    show_child(0.1, vec![]);
+    run_frame(&ctx, raw_frame(0.2, vec![]), |ui| {
+        ctx.show_viewport_deferred(child, Default::default(), |_, _| {});
+        ui.button("Root widget").request_focus();
+    });
+    show_child(
+        0.3,
+        vec![Event::Ime(egui::ImeEvent::Preedit {
+            text: "ka".into(),
+            active_range_chars: None,
+        })],
+    );
+}
+
+#[test]
+fn preedit_is_released_on_clear_reload_click_and_drop() {
+    use super::super::support::button;
+    for exit in ["clear", "reload", "click", "drop"] {
+        let ctx = egui::Context::default();
+        let (mut store, node, _) = labeled_graph();
+        let mut canvas = FlowCanvasState::default();
+        step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
+        canvas.request_focus(&ctx);
+        canvas.begin_edit(node);
+        let preedit = Event::Ime(egui::ImeEvent::Preedit {
+            text: "preedit".into(),
+            active_range_chars: None,
+        });
+        run_frame(&ctx, raw_frame(0.1, vec![preedit]), |ui| {
+            let mut draw = |ui: &mut egui::Ui, _: &GraphStore, n: &mut NodeRenderContext<'_>| {
+                if n.is_editing() {
+                    ui.text_edit_singleline(&mut String::new()).request_focus();
+                }
+            };
+            canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut draw));
+            assert!(ime_state(&ctx).active);
+        });
+        let mut events = vec![];
+        match exit {
+            "clear" => canvas.set_editing_node(None),
+            "reload" => {
+                store.reload_graph(store.graph().clone()).unwrap();
+            }
+            "click" => {
+                let pos = egui::pos2(420., 310.);
+                events.extend([Event::PointerMoved(pos), button(pos, true)]);
+            }
+            _ => canvas = FlowCanvasState::default(),
+        }
+        step_canvas(&ctx, &mut canvas, &mut store, 0.2, events);
+        assert_eq!(canvas.editing_node(), None, "{exit}");
+        canvas.select_node(&store, Some(node));
+        canvas.request_focus(&ctx);
+        let response = step_canvas(
+            &ctx,
+            &mut canvas,
+            &mut store,
+            0.3,
+            vec![key(Key::F2, Modifiers::NONE, true)],
+        );
+        assert!(
+            response.events.contains(&CanvasEvent::EditRequested(node)),
+            "{exit}: {:?}",
+            response.events
+        );
+    }
+}
+
+#[test]
+fn custom_space_pan_releases_during_preedit_without_consuming_key_up() {
+    let ctx = egui::Context::default();
+    let (mut store, _, _) = labeled_graph();
+    let mut bindings = jellyflow::KeymapOverrides::default();
+    bindings.bind(
+        jellyflow::KeyChord::bare(LogicalKey::Char('g')),
+        jellyflow::KeyBinding::SpacePan(true),
+    );
+    let mut canvas = FlowCanvasState::default().with_keymap_overrides(bindings);
+    step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
+    canvas.request_focus(&ctx);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.1,
+        vec![key(Key::G, Modifiers::NONE, true)],
+    );
+    assert_eq!(
+        canvas.engine.presentation(&store).cursor,
+        jellyflow::CursorHint::Grab
+    );
+    let release = key(Key::G, Modifiers::NONE, false);
+    run_frame(
+        &ctx,
+        raw_frame(
+            0.2,
+            vec![
+                Event::Ime(egui::ImeEvent::Preedit {
+                    text: "active".into(),
+                    active_range_chars: None,
+                }),
+                release.clone(),
+            ],
+        ),
+        |ui| {
+            canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+            assert!(ui.input(|i| i.events.contains(&release)));
+            assert_ne!(
+                canvas.engine.presentation(&store).cursor,
+                jellyflow::CursorHint::Grab
+            );
+        },
+    );
+    let pos = egui::pos2(420., 310.);
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.3,
+        vec![
+            Event::PointerMoved(pos),
+            super::super::support::button(pos, true),
+        ],
+    );
+    assert!(!canvas.engine.is_panning());
+}
+
+#[test]
+fn editor_owned_keys_do_not_activate_an_indicator_but_accesskit_can() {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+    use jellyflow::{OffscreenIndicatorClickPolicy, OffscreenIndicatorPolicy};
+
+    for (activation, external) in [(Key::Enter, false), (Key::Space, true)] {
+        let ctx = egui::Context::default();
+        let mut graph: Graph = Graph::new();
+        let far = graph.add_node(Node::new("far", CanvasPoint::new(1600., 200.), ()));
+        let mut store = GraphStore::new(graph);
+        let mut canvas = FlowCanvasState::default()
+            .with_host_reduce_motion(true)
+            .with_offscreen_indicator_policy(OffscreenIndicatorPolicy::standard())
+            .with_offscreen_indicator_click_policy(OffscreenIndicatorClickPolicy::FocusAndEmit);
+        let id = step_canvas(&ctx, &mut canvas, &mut store, 0., vec![])
+            .response
+            .id
+            .with((ctx.viewport_id(), store.document_key()))
+            .with(("indicator", far));
+        canvas.set_external_text_editing(external);
+        ctx.memory_mut(|m| m.request_focus(id));
+        let before = canvas.engine.viewport();
+        let mut events = vec![];
+        if !external {
+            events.push(Event::Ime(egui::ImeEvent::Preedit {
+                text: "ka".into(),
+                active_range_chars: None,
+            }));
+        }
+        events.push(key(activation, Modifiers::NONE, true));
+        let clicked = |event: &CanvasEvent| matches!(event, CanvasEvent::OffscreenIndicatorClicked { representative, .. } if *representative == far);
+        let blocked = step_canvas(&ctx, &mut canvas, &mut store, 0.1, events);
+        assert!(!blocked.events.iter().any(clicked));
+        assert_eq!(before, canvas.engine.viewport());
+
+        let click = Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: id.accesskit_id(),
+            data: None,
+        });
+        let accessible = step_canvas(&ctx, &mut canvas, &mut store, 0.2, vec![click]);
+        assert!(accessible.events.iter().any(clicked));
+        assert_ne!(before, canvas.engine.viewport());
+    }
+}
+
+#[test]
+fn keyboard_indicator_click_obeys_each_click_policy_once() {
+    use jellyflow::{OffscreenIndicatorClickPolicy::*, OffscreenIndicatorPolicy};
+    for policy in [Focus, EmitEvent, FocusAndEmit] {
+        let ctx = egui::Context::default();
+        let mut graph: jellyflow::Graph = jellyflow::Graph::new();
+        let far = graph.add_node(jellyflow::Node::new(
+            "far",
+            CanvasPoint::new(1600., 200.),
+            (),
+        ));
+        let mut store = GraphStore::new(graph);
+        let mut canvas = FlowCanvasState::default()
+            .with_host_reduce_motion(true)
+            .with_offscreen_indicator_policy(OffscreenIndicatorPolicy::standard())
+            .with_offscreen_indicator_click_policy(policy);
+        let response = step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
+        let id = response
+            .response
+            .id
+            .with((ctx.viewport_id(), store.document_key()))
+            .with(("indicator", far));
+        ctx.memory_mut(|m| m.request_focus(id));
+        let before = canvas.engine.viewport();
+        let result = step_canvas(
+            &ctx,
+            &mut canvas,
+            &mut store,
+            0.1,
+            vec![key(Key::Enter, Modifiers::NONE, true)],
+        );
+        let clicks = result.events.iter().filter(|event| matches!(event, CanvasEvent::OffscreenIndicatorClicked { representative, count: 1, .. } if *representative == far)).count();
+        assert_eq!(clicks, usize::from(policy != Focus));
+        assert_eq!(before != canvas.engine.viewport(), policy != EmitEvent);
+    }
 }

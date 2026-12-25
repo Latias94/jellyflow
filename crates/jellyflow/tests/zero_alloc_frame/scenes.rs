@@ -44,6 +44,57 @@ impl Host {
     }
 }
 #[test]
+fn changing_deferred_endpoint_reuses_published_paths() {
+    let mut graph: Graph = Graph::new();
+    let a = graph.add_node(card(100., 100.));
+    let b = graph.add_node(card(490., 200.));
+    let edge = graph
+        .add_edge(Edge::between_nodes(a, b).with_waypoints(vec![CanvasPoint::new(360., 350.)]));
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::default();
+    profile.frame_budget.max_dirty_routes_per_frame = Some(0);
+    let mut engine = CanvasEngine::new(profile);
+    let mut host = Host::default();
+    host.draw(&mut engine, &store);
+    host.dispatch(
+        &mut engine,
+        &mut store,
+        CanvasInput::PointerDown(pointer(130., 130.)),
+    );
+    for i in 0..48 {
+        let n = allocations(|| {
+            host.dispatch(
+                &mut engine,
+                &mut store,
+                CanvasInput::PointerMove(pointer(210. + i as f32, 130.)),
+            );
+            host.draw(&mut engine, &store);
+        });
+        assert!(host.frame.presentation.dragging_nodes.contains(&a));
+        assert_eq!(host.frame.stats.dirty_edges_resolved, 0);
+        assert!(engine.view().edge_route(edge).is_none());
+        if i > 10 {
+            assert_eq!(n, 0, "frame {i}");
+        }
+    }
+}
+
+#[test]
+fn failed_hull_and_retry_reuse_contour_storage() {
+    let rect = |x, width| CanvasRect::new(CanvasPoint::new(x, 0.), CanvasSize::new(width, 100.));
+    let valid = [rect(0., 100.)];
+    let wide = [rect(-3e38, 1e38), rect(2e38, 1e38)];
+    let mut scratch = HullScratch::default();
+    let mut retry = || {
+        assert!(compute_rounded_hull_with_scratch(&wide, 0., 4., &mut scratch).is_none());
+        assert!(compute_rounded_hull_with_scratch(&valid, 0., 4., &mut scratch).is_some());
+        assert!(compute_rounded_hull_with_scratch(&[], 0., 4., &mut scratch).is_none());
+    };
+    retry();
+    assert_eq!(allocations(|| (0..32).for_each(|_| retry())), 0);
+}
+
+#[test]
 fn connection_rejects_closest_port_and_acquires_next() {
     let mut g: Graph = Graph::new();
     let a = g.add_node(card(50., 100.));

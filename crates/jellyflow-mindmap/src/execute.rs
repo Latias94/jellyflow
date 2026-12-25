@@ -126,7 +126,29 @@ where
     FExternal: FnOnce(&DropRequest) -> Option<Node<N>>,
 {
     let geometry = LayoutGeometry::from_view(store, view);
-    commit_drop(store, policy, &geometry, scratch, request, merge, external)
+    let (outcome, mut plan) =
+        commit_drop(store, policy, &geometry, scratch, request, merge, external);
+    if let Some(plan) = &mut plan {
+        let owners = plan
+            .projected_positions
+            .keys()
+            .chain(plan.projected_container_rects.keys())
+            .chain(&plan.affected_roots)
+            .copied()
+            .chain(plan.create_nodes.iter().filter_map(|p| p.spec.container))
+            .map(|id| {
+                (
+                    id,
+                    (view.is_node_projected(id), view.projected_layout_owner(id)),
+                )
+            })
+            .collect();
+        plan.drop_projection = Some(crate::command::DropProjection {
+            policy: view.layout_coordinate_policy(),
+            owners,
+        });
+    }
+    (outcome, plan)
 }
 
 fn commit_drop<N: Clone, E: Clone + Default, P: Clone, FMerge, FExternal>(
@@ -261,7 +283,9 @@ fn accepts_drop<S: GraphSource + ?Sized>(
 ) -> Result<bool, CommitError> {
     if matches!(
         request.preview.intent,
-        DropIntent::AttachToEdge { .. } | DropIntent::SpliceEdge { .. }
+        DropIntent::CustomRegion { .. }
+            | DropIntent::AttachToEdge { .. }
+            | DropIntent::SpliceEdge { .. }
     ) {
         return Ok(false);
     }
@@ -316,6 +340,7 @@ fn plan_drop<S: GraphSource + ?Sized>(
             .then_some(request.preview.target_rect)
             .flatten()
             .filter(|r| r.is_positive_finite())
+            .or_else(|| geometry.view_container_rects.get(&container).copied())
             .or_else(|| {
                 node_bounds_checked(
                     geometry.node_position(source, container)?,
@@ -332,28 +357,14 @@ fn plan_drop<S: GraphSource + ?Sized>(
         if !card.is_positive_finite() {
             return Err(jellyflow::StoreError::InvalidGeometry.into());
         }
-        let (origin_x, origin_y) = jellyflow::model::normalized_origin(spec.origin);
         let release = request
             .drop_canvas_pos
             .filter(|&pos| rect.contains_point(pos));
-        pos = CanvasPoint::new(
-            clamped_drop_axis(
-                rect.left(),
-                rect.size.width,
-                card.width,
-                origin_x,
-                release.map(|p| p.x),
-            ),
-            clamped_drop_axis(
-                rect.top(),
-                rect.size.height,
-                card.height,
-                origin_y,
-                release.map(|p| p.y),
-            ),
-        );
-        // Convert the pane-local release back to the expanded document frame.
-        if let Some(&rest) = geometry.view_positions.get(&container) {
+        pos = clamped_drop_position(rect, card, spec.origin, release);
+        // Unlocked drafts use document coordinates. Locked frames stay in pane space through fitting.
+        if !geometry.is_coordinate_locked(container)
+            && let Some(&rest) = geometry.view_positions.get(&container)
+        {
             pos = frame.pos + (pos - rest);
         }
     }
@@ -367,6 +378,31 @@ fn plan_drop<S: GraphSource + ?Sized>(
         pos,
     )
     .map(Some)
+}
+
+pub(crate) fn clamped_drop_position(
+    rect: jellyflow::CanvasRect,
+    card: jellyflow::CanvasSize,
+    origin: (f32, f32),
+    release: Option<CanvasPoint>,
+) -> CanvasPoint {
+    let (origin_x, origin_y) = jellyflow::model::normalized_origin(origin);
+    CanvasPoint::new(
+        clamped_drop_axis(
+            rect.left(),
+            rect.size.width,
+            card.width,
+            origin_x,
+            release.map(|p| p.x),
+        ),
+        clamped_drop_axis(
+            rect.top(),
+            rect.size.height,
+            card.height,
+            origin_y,
+            release.map(|p| p.y),
+        ),
+    )
 }
 
 fn clamped_drop_axis(start: f32, span: f32, size: f32, origin: f32, release: Option<f32>) -> f32 {

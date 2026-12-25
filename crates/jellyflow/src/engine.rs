@@ -151,6 +151,12 @@ struct TextSurface {
 #[derive(Debug, Copy, Clone, Default, Eq, PartialEq, Hash)]
 pub struct PaneId(u64);
 impl PaneId {
+    /// Opaque process-local value for comparing captured pane identities.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
     fn mint() -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -168,7 +174,7 @@ pub(crate) struct MountToken {
     seq: u64,
 }
 #[derive(Debug)]
-struct PendingFrame(Option<MountToken>, MountToken);
+pub(crate) struct PendingFrame(Option<MountToken>, MountToken);
 impl Default for PendingFrame {
     fn default() -> Self {
         Self(
@@ -180,6 +186,14 @@ impl Default for PendingFrame {
         )
     }
 }
+impl CanvasView {
+    /// Runtime identity shared with the owning engine. Clones start a distinct pane.
+    #[must_use]
+    pub fn pane_id(&self) -> PaneId {
+        self.pending_frame.1.pane
+    }
+}
+
 impl PendingFrame {
     fn begin(&mut self) -> MountToken {
         if self.1.seq == u64::MAX {
@@ -205,8 +219,14 @@ pub enum PublishHitsOutcome {
     RejectedSuperseded,
     BuffersBusy,
 }
+#[derive(Debug, Clone)]
+struct GestureSnapshot {
+    stamp: (u64, u64, u64),
+    geometry: std::sync::Arc<LiveGeometry>,
+}
 #[derive(Debug, Clone, Default)]
 struct FrameBuffers {
+    gesture: Option<GestureSnapshot>,
     input_plan: Option<HitPlan>,
     input_geometry: Option<Box<crate::scene::InputGeometryScratch>>,
     brackets: Option<Box<crate::EdgePaintPlan>>,
@@ -276,6 +296,8 @@ impl DebugOverlayOptions {
 pub struct NeedsTickBreakdown {
     /// Visible routes still using temporary endpoint segments.
     pub deferred_routes: bool,
+    /// Deferred routes can consume work on the next frame.
+    pub route_progress: bool,
     pub animated_edges: bool,
     pub viewport_animation: bool,
     pub layout_animation: bool,
@@ -288,7 +310,7 @@ impl NeedsTickBreakdown {
     #[must_use]
     pub const fn needs_visual_frame(self) -> bool {
         self.needs_tick()
-            || self.deferred_routes
+            || self.route_progress
             || self.animated_edges
             || self.optical_animation
             || self.exit_ghost_animation
@@ -428,6 +450,7 @@ pub struct CanvasEngine {
     protocol: FrameProtocolCounters,
     awaiting_hit_publish: bool,
     deferred_routes: bool,
+    deferred_notice: bool,
     buffers: FrameBuffers,
     dirty_redraw: u64,
     presented_redraw: u64,
@@ -462,6 +485,7 @@ pub struct CanvasEngine {
     space_pan_key: Option<crate::LogicalKey>,
     external_text_editing: bool,
     observed_editor: Option<NodeId>,
+    edit_generation: u64,
     edit: Option<EditState>,
     clicks: ClickTracker,
     animator: ViewportAnimator,
@@ -488,7 +512,6 @@ pub struct CanvasEngine {
     observed_selection: Selection,
     observed_viewport: crate::ViewportTransform,
     observed_revisions: crate::ViewRevisions,
-    pending_frame: PendingFrame,
     hit_plan: Option<HitPlan>,
     overlays: Vec<OverlayRegistration>,
     // While chrome is being rebuilt, move the native data here to preserve valid measurements.
@@ -538,6 +561,7 @@ impl CanvasEngine {
             protocol: Default::default(),
             awaiting_hit_publish: false,
             deferred_routes: false,
+            deferred_notice: false,
             buffers: Default::default(),
             dirty_redraw: 1,
             presented_redraw: 0,
@@ -571,6 +595,7 @@ impl CanvasEngine {
             space_pan_key: None,
             external_text_editing: false,
             observed_editor: None,
+            edit_generation: 0,
             edit: None,
             clicks: ClickTracker::default(),
             animator: ViewportAnimator::default(),
@@ -597,7 +622,6 @@ impl CanvasEngine {
             observed_selection: Default::default(),
             observed_viewport: Default::default(),
             observed_revisions: Default::default(),
-            pending_frame: PendingFrame::default(),
             hit_plan: None,
             overlays: Vec::new(),
             saved_hits: Default::default(),
@@ -1232,7 +1256,7 @@ impl CanvasEngine {
         self.change_editing_node(None, crate::EditEndReason::Host);
         let mut fresh = Self::new(profile);
         fresh.protocol = self.protocol;
-        fresh.pending_frame.1 = self.pending_frame.1;
+        fresh.view.pending_frame.1 = self.view.pending_frame.1;
         fresh.reported_timer = self.reported_timer;
         fresh.document = self.document;
         fresh.settle_generation = self.settle_generation.wrapping_add(1);
@@ -1400,7 +1424,7 @@ impl CanvasEngine {
 
     #[must_use]
     pub fn pane_id(&self) -> PaneId {
-        self.pending_frame.1.pane
+        self.view.pane_id()
     }
     pub fn frame_protocol_counters(&self) -> FrameProtocolCounters {
         self.protocol
@@ -1477,6 +1501,8 @@ impl CanvasEngine {
     pub fn tick_breakdown(&self) -> NeedsTickBreakdown {
         NeedsTickBreakdown {
             deferred_routes: self.deferred_routes,
+            route_progress: self.deferred_routes
+                && self.profile().frame_budget.max_dirty_routes_per_frame != Some(0),
             animated_edges: self.animated_edges_visible && !self.is_motion_disabled(),
             viewport_animation: self.animator.is_active(),
             optical_animation: self.optical.active(),
@@ -1641,6 +1667,11 @@ impl CanvasEngine {
         }
     }
     fn deliver_settle_into(&mut self, effects: &mut CanvasEffects) {
+        self.flush_settle(effects);
+        *effects = self.finish_effects(std::mem::take(effects));
+    }
+
+    fn flush_settle(&mut self, effects: &mut CanvasEffects) {
         if self.pending_viewport_settle_wake().is_some() {
             self.bump_settle_generation();
         }
@@ -1657,7 +1688,6 @@ impl CanvasEngine {
             effects.redraw = true;
             self.invalidate_frame();
         }
-        *effects = self.finish_effects(std::mem::take(effects));
     }
 
     #[must_use]
@@ -1743,6 +1773,13 @@ impl CanvasEngine {
         }
     }
 
+    /// Advances whenever an editor opens, closes, or changes, even if its events are drained.
+    /// Compare this token on the same engine to reject stale asynchronous completions.
+    #[must_use]
+    pub const fn edit_generation(&self) -> u64 {
+        self.edit_generation
+    }
+
     /// Called by the host only once an editor actually mounts, or to signal that it closed.
     pub fn set_editing_node(&mut self, node: Option<NodeId>) {
         self.change_editing_node(node, crate::EditEndReason::Host);
@@ -1807,6 +1844,7 @@ impl CanvasEngine {
         let current = self.editing_node();
         let previous = std::mem::replace(&mut self.observed_editor, current);
         if previous != current {
+            self.edit_generation = self.edit_generation.wrapping_add(1);
             self.pending_events
                 .push(crate::CanvasEvent::EditingNodeChanged {
                     previous,
@@ -2015,7 +2053,10 @@ impl CanvasEngine {
             }
             _ => false,
         };
-        if pointer_lost || self.controller.prune_connecting(source, &self.view) {
+        if pointer_lost
+            || self.controller.primary_hidden(&self.view)
+            || self.controller.prune_connecting(source, &self.view)
+        {
             self.cancel_gesture();
         }
         if let Some(edit) = self.edit {
@@ -2142,7 +2183,7 @@ impl CanvasEngine {
             self.text_surface = None;
         }
         self.frame_rev = self.frame_rev.wrapping_add(1);
-        self.pending_frame.0 = None;
+        self.view.pending_frame.0 = None;
         self.last_frame_rev = None;
         self.recycle_input_plan();
         if self
@@ -2241,16 +2282,43 @@ impl CanvasEngine {
         }
     }
 
-    fn animated_hit_geometry<S: GraphSource + ?Sized>(&self, source: &S) -> Option<LiveGeometry> {
+    fn animated_hit_geometry<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+    ) -> Option<std::sync::Arc<LiveGeometry>> {
+        let (revision, previews) = self.view.preview_snapshot();
         if !self.layout_animator.is_active() {
-            return None;
+            self.buffers.gesture = None;
+            return (!previews.edges.ready.is_empty()).then(|| previews.clone());
+        }
+        let stamp = (self.layout_generation, self.view.scene_rev(), revision);
+        if let Some(cached) = &self.buffers.gesture
+            && cached.stamp == stamp
+        {
+            return Some(cached.geometry.clone());
         }
         let mut presentation = InteractionPresentation::default();
         self.add_layout_overrides(&mut presentation);
-        Some(self.view.gesture_geometry(source, presentation))
+        let mut live = self.view.gesture_geometry(source, presentation);
+        for (&id, route) in &previews.edges.ready {
+            if let Some(deferred) = &mut live.edges.deferred {
+                deferred.candidates.remove(&id);
+            }
+            live.edges.culled.remove(&id);
+            live.edges.ready.insert(id, route.clone());
+        }
+        let geometry = std::sync::Arc::new(live);
+        self.buffers.gesture = Some(GestureSnapshot {
+            stamp,
+            geometry: geometry.clone(),
+        });
+        Some(geometry)
     }
 
-    fn gesture_layout_geometry<S: GraphSource + ?Sized>(&self, source: &S) -> Option<LiveGeometry> {
+    fn gesture_layout_geometry<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+    ) -> Option<std::sync::Arc<LiveGeometry>> {
         if self.controller.queries_layout_geometry() {
             self.animated_hit_geometry(source)
         } else {
@@ -2388,8 +2456,13 @@ impl CanvasEngine {
 
     fn apply_reduce_motion(&mut self) -> CanvasEffects {
         let was_active = self.needs_visual_frame();
+        let optical = self.optical.active();
+        let ghosts = self.exiting.active();
         self.configure_motion();
-        let mut effects = CanvasEffects::default();
+        let mut effects = CanvasEffects {
+            redraw: (optical && !self.optical.active()) || (ghosts && !self.exiting.active()),
+            ..Default::default()
+        };
         if self.is_motion_disabled() {
             if let Some(destination) = self.animator.target() {
                 effects = self.update_viewport(destination, self.motion_origin);
@@ -2578,7 +2651,10 @@ impl CanvasEngine {
             .unwrap_or(before);
         self.hit_stamp = None;
         self.exiting.clear_ghosts();
+        let folds = self.view.effective_folds();
         self.view.restore_state(state, source);
+        self.view
+            .report_fold_changes(folds, true, &mut effects.events);
         self.refresh_emphasis(source);
         let origin = crate::ChangeOrigin::Programmatic;
         if selection != self.view.selection {
@@ -2880,6 +2956,7 @@ impl CanvasEngine {
             .view
             .view_layout_overrides()
             .values()
+            .chain(self.view.fold_compaction_overrides().values())
             .flat_map(|m| m.keys())
         {
             if let (Some(pos), Some(rest)) = (positions.get_mut(id), self.drop_probe_pos(*id)) {

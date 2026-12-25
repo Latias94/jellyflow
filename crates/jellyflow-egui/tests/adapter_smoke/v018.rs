@@ -856,7 +856,11 @@ fn keymap_overrides_rebind_paste_and_dispatch_copy_tracks_ownership() {
         &mut canvas,
         &mut store,
         0.05,
-        vec![Event::Paste("stale native clipboard".into())],
+        vec![
+            key(Key::Y, Modifiers::COMMAND | Modifiers::SHIFT, true),
+            Event::Paste("stale native clipboard".into()),
+            key(Key::Y, Modifiers::COMMAND | Modifiers::SHIFT, false),
+        ],
     );
     assert!(copied.paste_request.is_none());
     assert_eq!(store.graph().nodes.len(), 2);
@@ -881,7 +885,11 @@ fn keymap_overrides_rebind_paste_and_dispatch_copy_tracks_ownership() {
         &mut canvas,
         &mut store,
         0.10,
-        vec![Event::Paste("stale native clipboard".into())],
+        vec![
+            key(Key::Y, Modifiers::COMMAND | Modifiers::SHIFT, true),
+            Event::Paste("stale native clipboard".into()),
+            key(Key::Y, Modifiers::COMMAND | Modifiers::SHIFT, false),
+        ],
     );
     assert!(second.paste_request.is_none());
     assert_eq!(store.graph().nodes.len(), 3);

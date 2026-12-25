@@ -497,6 +497,9 @@ pub struct RevealRestore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) previous_layout:
         Option<std::collections::BTreeMap<NodeId, rustc_hash::FxHashMap<NodeId, CanvasPoint>>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) previous_compaction:
+        std::collections::BTreeMap<NodeId, rustc_hash::FxHashMap<NodeId, CanvasPoint>>,
 }
 
 impl RevealRestore {
@@ -514,6 +517,7 @@ impl RevealRestore {
             previous_selection: None,
             layout_focus: None,
             previous_layout: None,
+            previous_compaction: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -648,6 +652,8 @@ impl RevealRestore {
         if self.previous_layout.is_none() {
             self.layout_focus = next.layout_focus;
             self.previous_layout.clone_from(&next.previous_layout);
+            self.previous_compaction
+                .clone_from(&next.previous_compaction);
         }
         self.previous_focus_root = self.previous_focus_root.or(next.previous_focus_root);
         self.previous_selection = self
@@ -1274,6 +1280,7 @@ impl ViewportTransition {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct PanInertia {
+    /// Positive rates below 1 per second are raised to 1 at launch. Coasts last at most 10 seconds.
     pub decay_rate: f32,
     /// Minimum release speed after capping, bounded below by the stop speed.
     pub launch_speed_px_per_sec: f32,
@@ -1372,6 +1379,7 @@ enum ViewportMotion {
         max_elapsed_secs: f64,
     },
     Coast {
+        elapsed: f64,
         pan: [f64; 2],
         zoom: f32,
         velocity: Velocity,
@@ -1709,7 +1717,10 @@ impl ViewportAnimator {
         {
             let scale = f64::from((inertia.max_speed_px_per_sec / speed).min(1.0))
                 / f64::from(current.zoom);
+            let mut inertia = inertia;
+            inertia.decay_rate = inertia.decay_rate.max(1.0);
             self.motion = Some(ViewportMotion::Coast {
+                elapsed: 0.0,
                 pan: [f64::from(current.pan.x), f64::from(current.pan.y)],
                 zoom: current.zoom,
                 velocity: Velocity {
@@ -1764,7 +1775,12 @@ impl ViewportAnimator {
                 zoom,
                 velocity,
                 inertia,
+                elapsed,
             } => {
+                const MAX_COAST_SECS: f64 = 10.0;
+                let dt = dt.min(MAX_COAST_SECS - *elapsed);
+                *elapsed += dt;
+                let previous = *pan;
                 let rate = f64::from(inertia.decay_rate);
                 let factor = (-rate * dt).exp();
                 let travel = -(-rate * dt).exp_m1() / rate;
@@ -1779,8 +1795,12 @@ impl ViewportAnimator {
                 }
                 let next =
                     ViewportTransform::new(CanvasPoint::new(pan[0] as f32, pan[1] as f32), *zoom)?;
-                if velocity.x.hypot(velocity.y) * f64::from(*zoom)
-                    >= f64::from(inertia.stop_speed_px_per_sec)
+                // Compare the accumulator so subpixel steps survive f32 rounding.
+                if *elapsed < MAX_COAST_SECS
+                    && *pan != previous
+                    && factor < 1.0
+                    && velocity.x.hypot(velocity.y) * f64::from(*zoom)
+                        >= f64::from(inertia.stop_speed_px_per_sec)
                 {
                     self.motion = Some(motion);
                 }
@@ -2146,6 +2166,36 @@ const fn valid_zoom(zoom: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiny_decay_and_unrepresentable_pan_steps_terminate() {
+        let mut animator = ViewportAnimator::default();
+        let size = ViewSize::new(800., 600.);
+        let free = ViewportConstraints::default();
+        for (x, frames) in [(0., 601), (1e30, 1)] {
+            let from = ViewportTransform::new(CanvasPoint::new(x, 0.), 1.).unwrap();
+            animator.start_coast(
+                from,
+                ViewDelta::new(2000., 0.),
+                PanInertia::default()
+                    .with_decay_rate(1e-20)
+                    .with_stop_speed(f32::MIN_POSITIVE),
+                free,
+            );
+            assert!(animator.is_active());
+            for _ in 0..frames {
+                if !animator.is_active() {
+                    break;
+                }
+                let next = animator.advance(1. / 60., size, free).unwrap();
+                assert!(next.is_valid());
+                if x == 0. {
+                    assert!(next.pan.x < 2001.);
+                }
+            }
+            assert!(!animator.is_active());
+        }
+    }
 
     #[test]
     fn reveal_delta_aligns_each_axis_independently() {

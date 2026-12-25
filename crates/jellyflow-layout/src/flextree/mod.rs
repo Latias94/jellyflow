@@ -88,15 +88,19 @@ struct Slot {
 }
 
 fn effective_mode(layout: Option<BranchLayoutMode>, inherited: TreeMode) -> TreeMode {
-    match layout {
+    explicit_mode(layout).unwrap_or(inherited)
+}
+
+fn explicit_mode(layout: Option<BranchLayoutMode>) -> Option<TreeMode> {
+    Some(match layout {
         Some(BranchLayoutMode::Right) => TreeMode::Right,
         Some(BranchLayoutMode::Left) => TreeMode::Left,
         Some(BranchLayoutMode::Bilateral) => TreeMode::Bilateral,
         Some(BranchLayoutMode::TopDown) => TreeMode::TopDown,
         Some(BranchLayoutMode::BottomUp) => TreeMode::BottomUp,
         Some(BranchLayoutMode::IndentOutline) => TreeMode::IndentOutline,
-        _ => inherited,
-    }
+        _ => return None,
+    })
 }
 
 impl FlexTreeScratch {

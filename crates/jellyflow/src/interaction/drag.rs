@@ -436,7 +436,7 @@ pub(super) fn branch_drop_changes<S: GraphSource + ?Sized>(
         .filter(|&id| Some(id) != parent && (selected.len() < 2 || !has_selected_ancestor(id)))
         .filter_map(|id| source.node(id))
         .collect();
-    dragged.sort_by_key(|node| (node.branch_parent, node.sibling_order, node.id));
+    dragged.sort_unstable_by_key(|node| (node.branch_parent, node.sibling_order, node.id));
     primary_nodes.clear();
     primary_nodes.extend(dragged.iter().map(|node| node.id));
     if dragged.is_empty() {
@@ -594,13 +594,17 @@ pub(super) fn shifted_bent_edge_changes<S: GraphSource + ?Sized>(
             } else {
                 edge.route
             };
-            let next_waypoints = has_waypoints.then(|| {
+            let next_waypoints = if has_waypoints {
                 edge.waypoints
                     .iter()
-                    .map(|p| p.offset(delta))
-                    .filter(|p| p.is_finite())
-                    .collect()
-            });
+                    .map(|p| {
+                        let shifted = p.offset(delta);
+                        shifted.is_finite().then_some(shifted)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            } else {
+                None
+            };
             changes.push(GraphChange::SetEdgeRoute {
                 edge: eid,
                 route: next_route,

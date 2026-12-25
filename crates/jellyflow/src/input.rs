@@ -1207,7 +1207,7 @@ impl CanvasEffects {
 
     /// Append events in dispatch order. Later explicit host directives take precedence.
     pub fn merge(&mut self, other: Self) {
-        self.redraw |= other.redraw;
+        self.redraw |= other.redraw || self.wake.is_some_and(|wake| wake.redraw);
         self.consumed |= other.consumed;
         self.drop_handled |= other.drop_handled;
         self.suppress_text_selection |= other.suppress_text_selection;
@@ -1227,7 +1227,6 @@ impl CanvasEffects {
             if other.needs_tick || other.needs_visual_frame {
                 self.wake = None;
             } else if let Some(mut wake) = self.wake {
-                self.redraw |= wake.redraw;
                 wake.redraw = self.redraw;
                 if (self.needs_tick && !wake.needs_tick())
                     || (self.needs_visual_frame && !wake.needs_visual_frame())
@@ -1254,6 +1253,38 @@ impl CanvasEffects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merging_wakes_preserves_redraw_in_both_orders() {
+        let effects = |redraw| CanvasEffects {
+            wake: Some(crate::CanvasWake {
+                redraw,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for first in [false, true] {
+            let mut merged = effects(first);
+            merged.merge(effects(!first));
+            assert!(merged.redraw && merged.wake.unwrap().redraw);
+        }
+    }
+
+    #[test]
+    fn tick_without_wake_keeps_earlier_redraw() {
+        let mut effects = CanvasEffects {
+            wake: Some(crate::CanvasWake {
+                redraw: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        effects.merge(CanvasEffects {
+            needs_tick: true,
+            ..Default::default()
+        });
+        assert!(effects.redraw && effects.needs_tick && effects.wake.is_none());
+    }
 
     #[test]
     fn modifiers_and_keymap_secondary_fallback_respects_precedence_and_platform_chords() {

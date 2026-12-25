@@ -72,6 +72,7 @@ impl CanvasView {
                 .filter(|r| r.rect.is_positive_finite()),
         );
         self.replace_all_resting(previous.view_layout_overrides.clone());
+        self.replace_fold_compaction(previous.fold_compaction.clone());
         self.manual_container_rect_overrides = previous
             .manual_container_rect_overrides
             .iter()
@@ -290,8 +291,10 @@ impl CanvasView {
             self.reset_document_caches();
         }
         let cold = self.nodes.is_empty() && self.last_sync.is_some();
-        let mut live_nodes = FxHashSet::default();
-        let mut moved_or_changed_nodes = FxHashSet::default();
+        let mut live_nodes = std::mem::take(&mut self.sync_nodes);
+        live_nodes.clear();
+        let mut moved_or_changed_nodes = std::mem::take(&mut self.sync_moved);
+        moved_or_changed_nodes.clear();
         let mut hierarchy_dirty = switching_document || self.last_sync.is_none();
         self.last_sync = Some((document, spatial_key));
         self.synced_indexes = true;
@@ -355,6 +358,8 @@ impl CanvasView {
             let missing: Vec<_> = self
                 .view_layout_overrides
                 .keys()
+                .chain(self.fold_compaction.keys())
+                .chain(self.compacted_positions.keys())
                 .chain(self.resting_roots.keys())
                 .chain(self.inactive_layouts.keys())
                 .chain(self.inactive_layouts.values().flat_map(|map| map.keys()))
@@ -433,7 +438,8 @@ impl CanvasView {
         scene_dirty |= !invalidated_ports.is_empty();
 
         // Single-pass O(E) edge diff & dirty marking (never O(V * E)!).
-        let mut live_edges = FxHashSet::default();
+        let mut live_edges = std::mem::take(&mut self.sync_edges);
+        live_edges.clear();
         let mut max_width = DEFAULT_EDGE_INTERACTION_WIDTH;
         let mut pair_members_changed = FxHashSet::default();
 
@@ -508,8 +514,13 @@ impl CanvasView {
         scene_dirty |= self.prune_stale_derived_routes();
         self.invalidate_parallel_routes(pair_members_changed);
 
-        self.refresh_hulls(moved_or_changed_nodes);
-        self.refresh_all_structural();
+        if hierarchy_dirty || scene_dirty || !moved_or_changed_nodes.is_empty() {
+            self.refresh_all_structural();
+        }
+        self.refresh_hulls(moved_or_changed_nodes.drain());
+        self.sync_nodes = live_nodes;
+        self.sync_edges = live_edges;
+        self.sync_moved = moved_or_changed_nodes;
         self.prune_edge_selection();
         if self.selection_size() != selection_size {
             self.advance_selection();
@@ -579,7 +590,9 @@ impl CanvasView {
     fn synced_position(&mut self, node: &NodeFacts<'_>) -> crate::CanvasPoint {
         if !node.is_container {
             self.manual_container_rect_overrides.remove(&node.id);
-            self.container_rect_overrides.remove(&node.id);
+            if self.container_rect_overrides.remove(&node.id).is_some() {
+                self.bump_coordinate_lock_rev();
+            }
             let mut pruned = false;
             for scope in self.projected_scopes.values_mut() {
                 pruned |= scope.container_rects.remove(&node.id).is_some();
@@ -1127,6 +1140,10 @@ impl CanvasView {
 
     fn reset_document_caches(&mut self) {
         self.nodes.clear();
+        self.preview_geometry = Default::default();
+        self.bump_coordinate_lock_rev();
+        self.fold_compaction.clear();
+        self.compacted_positions.clear();
         self.resting_roots.clear();
         self.inactive_layouts.clear();
         self.view_layout_overrides.clear();
@@ -1245,4 +1262,24 @@ fn patch_children<K: Copy + Eq + std::hash::Hash, T: Ord>(
             lists.insert(owner, next);
         }
     }
+}
+
+#[test]
+fn unchanged_unversioned_sync_keeps_structural_route_and_diff_capacity() {
+    let mut g: crate::Graph = crate::Graph::new();
+    let a = g.add_node(crate::Node::new("root", crate::CanvasPoint::default(), ()));
+    let b = g.add_node(
+        crate::Node::new("child", crate::CanvasPoint::new(300., 200.), ()).with_branch_parent(a, 0),
+    );
+    let mut view = crate::CanvasView::new();
+    view.set_structural_connectors(crate::StructuralConnectorMode::derived(
+        crate::EdgeRoute::Straight,
+    ));
+    view.sync_graph(&g);
+    let route = view.structural_routes[&b].clone();
+    let capacity = view.sync_nodes.capacity();
+    view.sync_graph(&g);
+    assert!(std::sync::Arc::ptr_eq(&route, &view.structural_routes[&b]));
+    assert_eq!(view.sync_nodes.capacity(), capacity);
+    assert!(capacity >= 2);
 }

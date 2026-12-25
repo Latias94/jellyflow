@@ -1617,3 +1617,38 @@ fn rejected_down_revokes_body_connect_without_pointer_motion() {
         assert_ne!(fx.cursor, Some(CursorHint::Crosshair));
     }
 }
+
+#[test]
+fn graph_store_for_profile_applies_shader_graph_edge_defaults_without_arrows() {
+    let mut shader_graph: Graph = Graph::new();
+    let a = shader_graph.add_node(Node::new("a", CanvasPoint::new(0., 0.), ()));
+    let b = shader_graph.add_node(Node::new("b", CanvasPoint::new(220., 0.), ()));
+    let mut shader_store = GraphStore::for_profile(&CanvasProfile::shader_graph(), shader_graph);
+    let (edge_id, _) = shader_store
+        .connect(
+            ConnectionEndpoint::floating(a),
+            ConnectionEndpoint::floating(b),
+            EdgeKind::Flow,
+        )
+        .unwrap();
+    let edge = shader_store.graph().edges.get(&edge_id).unwrap();
+    assert_eq!(edge.route, EdgeRoute::shader_noodle());
+    assert_eq!(edge.target_marker, EdgeMarkerKind::None);
+    assert_eq!(edge.source_marker, EdgeMarkerKind::None);
+
+    let mut workflow_graph: Graph = Graph::new();
+    let c = workflow_graph.add_node(Node::new("c", CanvasPoint::new(0., 0.), ()));
+    let d = workflow_graph.add_node(Node::new("d", CanvasPoint::new(220., 0.), ()));
+    let default_edge: Edge = Edge::between_nodes(c, d);
+    let mut workflow_store = GraphStore::for_profile(&CanvasProfile::workflow(), workflow_graph);
+    let (wf_edge_id, _) = workflow_store
+        .connect(
+            ConnectionEndpoint::floating(c),
+            ConnectionEndpoint::floating(d),
+            EdgeKind::Flow,
+        )
+        .unwrap();
+    let wf_edge = workflow_store.graph().edges.get(&wf_edge_id).unwrap();
+    assert_eq!(wf_edge.route, default_edge.route);
+    assert_eq!(wf_edge.target_marker, default_edge.target_marker);
+}

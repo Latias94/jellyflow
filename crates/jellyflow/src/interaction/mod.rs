@@ -78,6 +78,7 @@ struct NodeDrag {
     drop_preview: Option<DropPreview>,
     container_overrides: crate::FxHashMap<NodeId, Option<NodeId>>,
     fitted_containers: BTreeMap<NodeId, CanvasRect>,
+    fit_scratch: Option<Box<container_fit::FitScratch>>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +96,7 @@ struct ResizeState {
     current_sizing: NodeSizing,
     guides: Vec<AlignmentGuide>,
     fitted_containers: BTreeMap<NodeId, CanvasRect>,
+    fit_scratch: Option<Box<container_fit::FitScratch>>,
     snap_candidates: Vec<NodeId>,
 }
 
@@ -284,6 +286,12 @@ pub(crate) struct CanvasController {
     connect_side_changed: bool,
     bend_route_scratch: Option<crate::view::CachedEdgeRoute>,
     connect_candidates: Vec<NodeId>,
+    snap_stamp: Option<(
+        crate::DocumentKey,
+        crate::GraphRevisions,
+        crate::GraphPolicy,
+        u64,
+    )>,
     selection_scratch: selection::SelectionScratch,
 }
 
@@ -333,6 +341,7 @@ impl CanvasController {
             connect_side_changed: false,
             bend_route_scratch: None,
             connect_candidates: Vec::new(),
+            snap_stamp: None,
             selection_scratch: selection::SelectionScratch::default(),
         }
     }
@@ -393,12 +402,28 @@ impl CanvasController {
         )
     }
 
+    pub(crate) fn primary_hidden(&self, view: &CanvasView) -> bool {
+        let hidden = |id| !view.is_node_effectively_visible(id);
+        match &self.mode {
+            InteractionMode::PendingClick { node, .. } => hidden(*node),
+            InteractionMode::DraggingNodes(drag) => drag.primary_nodes.iter().copied().any(hidden),
+            InteractionMode::PendingResize { state, .. } | InteractionMode::ResizingNode(state) => {
+                hidden(state.node)
+            }
+            InteractionMode::PendingGroupResize { state, .. }
+            | InteractionMode::ResizingGroup(state) => state.member_ids().any(hidden),
+            _ => false,
+        }
+    }
+
     pub fn queries_layout_geometry(&self) -> bool {
         self.has_drop_preview()
             || matches!(
                 self.mode,
                 InteractionMode::PendingClick { .. }
                     | InteractionMode::CuttingEdges { .. }
+                    | InteractionMode::PendingLabelDrag { .. }
+                    | InteractionMode::DraggingEdgeLabel(_)
                     | InteractionMode::PendingMarquee { .. }
                     | InteractionMode::Marquee { .. }
                     | InteractionMode::PendingLasso { .. }
@@ -1330,4 +1355,158 @@ fn resolve_endpoint_position<S: GraphSource + ?Sized>(
 
 fn edge_effectively_visible(view: &CanvasView, edge: &EdgeFacts<'_>) -> bool {
     view.resolve_effective_edge_endpoints(edge).is_some()
+}
+#[cfg(test)]
+mod stage_two {
+    use super::*;
+    use crate::*;
+    fn sample(x: f32, y: f32) -> PointerSample {
+        PointerSample::new(
+            ViewPoint::new(x, y),
+            PointerButton::Left,
+            ModifiersState::default(),
+            ViewSize::new(800., 600.),
+            1.,
+            1,
+        )
+    }
+    fn fixture() -> (Graph, NodeId, NodeId, EdgeId) {
+        let mut g: Graph = Graph::new();
+        let mut card = |x| {
+            g.add_node(
+                Node::new("card", CanvasPoint::new(x, 100.), ())
+                    .with_fixed_size(CanvasSize::new(100., 60.)),
+            )
+        };
+        let a = card(100.);
+        let b = card(500.);
+        let id = g.add_edge(Edge::between_nodes(a, b));
+        (g, a, b, id)
+    }
+    #[test]
+    fn direction_change_cancels_armed_wire() {
+        let (mut g, a, _, _) = fixture();
+        let port = g.add_port(Port::new(a, "pin", PortDirection::In));
+        let mut view = CanvasView::new();
+        view.sync_graph(&g);
+        let mut c = CanvasController::default();
+        c.begin_programmatic_port_connect(
+            &g,
+            &view,
+            port,
+            CanvasPoint::new(100., 130.),
+            &g.policy(),
+        );
+        assert!(c.is_connecting());
+        g.ports.get_mut(&port).unwrap().direction = PortDirection::Out;
+        view.sync_graph(&g);
+        assert!(!c.reconcile_remote_gesture(&g, &mut view, &Default::default(), None, true, false));
+    }
+    #[test]
+    fn overflow_keeps_all_waypoints() {
+        let (mut g, a, b, id) = fixture();
+        g.edges.get_mut(&id).unwrap().waypoints =
+            vec![CanvasPoint::new(1., 3.), CanvasPoint::new(f32::MAX, 1.)];
+        let changes = super::drag::shifted_bent_edge_changes(
+            &g,
+            &[a, b].into_iter().collect(),
+            CanvasPoint::new(f32::MAX, 0.),
+        );
+        assert!(changes.iter().all(|c| !matches!(
+            c,
+            GraphChange::SetEdgeRoute {
+                waypoints: Some(_),
+                ..
+            }
+        )));
+    }
+    #[test]
+    fn rejected_magnetic_reconnect_never_becomes_empty_drop() {
+        let (mut g, _, b, id) = fixture();
+        let occupied = g.add_port(Port::new(b, "occupied", PortDirection::In));
+        g.edges.get_mut(&id).unwrap().target_anchor = EdgeAnchor::Port(occupied);
+        let other = g.add_node(
+            Node::new("peer", CanvasPoint::new(350., 300.), ())
+                .with_fixed_size(CanvasSize::new(100., 60.)),
+        );
+        let port = g.add_port(Port::new(other, "pin", PortDirection::In));
+        let mut view = CanvasView::new();
+        view.sync_graph(&g);
+        let mut c = CanvasController::default();
+        c.profile.connection.port_trigger = ConnectTriggerMode::ClickOrDrag;
+        c.profile.connection.empty_wire_drop = EmptyWireDropPolicy::Disconnect;
+        c.profile.connection.acquire_radius_px = 24.;
+        let press = sample(500., 130.);
+        c.on_port_pointer_down(&g, &mut view, occupied, press, &g.policy(), None);
+        c.on_pointer_up(
+            &g,
+            &mut view,
+            press,
+            &g.policy(),
+            None,
+            GestureHits::default(),
+        );
+        assert!(
+            matches!(c.mode,InteractionMode::Connecting {reconnecting:Some((edge,EdgeEndpoint::Target)),phase:ConnectPhase::ClickArmed,..} if edge==id)
+        );
+        let validator = |_: ConnectionEndpoint, to: ConnectionEndpoint, _: EdgeKind| {
+            assert_eq!(to.anchor, EdgeAnchor::Port(port));
+            Err("blocked".to_owned())
+        };
+        let fx = c.finish_click_connect_background(
+            &g,
+            &view,
+            sample(334., 330.),
+            &g.policy(),
+            Some(&validator),
+            GestureHits::default(),
+        );
+        assert!(c.output.batch.is_empty());
+        assert!(
+            fx.events
+                .iter()
+                .any(|x| matches!(x, CanvasEvent::MutationRejected(_)))
+        );
+    }
+    #[test]
+    fn remote_route_change_invalidates_bend_on_sync_and_release() {
+        for reconcile in [true, false] {
+            let (mut g, _, _, id) = fixture();
+            let initial = EdgeRoute::orthogonal();
+            g.edges.get_mut(&id).unwrap().route = initial;
+            let mut view = CanvasView::new();
+            view.sync_graph(&g);
+            let mut c = CanvasController::default();
+            let policy = g.policy().with_bendable(true);
+            c.on_edge_bend_pointer_down(&g, &mut view, id, sample(350., 130.), &policy);
+            let InteractionMode::PendingBend { mut state, .. } = c.mode else {
+                panic!()
+            };
+            state.current_route = initial.with_center(Some(CanvasPoint::new(330., 200.)));
+            c.mode = InteractionMode::BendingEdge(state);
+            g.edges.get_mut(&id).unwrap().route = EdgeRoute::Straight;
+            view.sync_graph(&g);
+            if reconcile {
+                assert!(!c.reconcile_remote_gesture(
+                    &g,
+                    &mut view,
+                    &Default::default(),
+                    None,
+                    true,
+                    false
+                ));
+            } else {
+                c.on_pointer_up(
+                    &g,
+                    &mut view,
+                    sample(330., 200.),
+                    &policy,
+                    None,
+                    GestureHits::default(),
+                );
+                assert!(c.output.batch.is_empty());
+                assert!(c.is_idle());
+            }
+        }
+    }
 }

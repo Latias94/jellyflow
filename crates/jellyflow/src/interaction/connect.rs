@@ -147,22 +147,48 @@ impl CanvasController {
     }
 
     pub(crate) fn resolve_click_connect_node_anchor<S: GraphSource + ?Sized>(
-        &self,
+        &mut self,
         source: &S,
         view: &CanvasView,
         node: NodeId,
-        view_pos: ViewPoint,
+        sample: PointerSample,
+        plan: Option<&HitPlan>,
+        validator: Option<ConnectionValidator<'_>>,
     ) -> EdgeAnchor {
         if let InteractionMode::Connecting {
             from,
             kind,
             phase: ConnectPhase::ClickArmed,
             snapped_target,
+            reconnecting,
+            cycle_cache,
             ..
         } = &self.mode
         {
-            if let Some((ep, decision)) = snapped_target
-                && ep.node == node
+            let view_pos = sample.view_pos;
+            let previous = snapped_target
+                .as_ref()
+                .and_then(|(ep, d)| d.is_allowed().then_some(*ep));
+            if let Some((ep, decision)) = resolve_connection_target(
+                source,
+                view,
+                sample,
+                *from,
+                *kind,
+                previous,
+                None,
+                *reconnecting,
+                cycle_cache.as_ref(),
+                &source.policy(),
+                validator,
+                self.profile,
+                GestureHits {
+                    plan,
+                    ..Default::default()
+                },
+                &mut self.connect_candidates,
+            ) && ep.node == node
+                && ep.anchor.port_id().is_some()
                 && decision.is_allowed()
             {
                 return ep.anchor;
@@ -224,6 +250,7 @@ impl CanvasController {
             from,
             kind,
             prev,
+            None,
             reconnecting,
             cycle_cache.as_ref(),
             policy,
@@ -232,9 +259,7 @@ impl CanvasController {
             hits,
             &mut self.connect_candidates,
         );
-        if let Some((target, decision)) = resolved
-            && decision.is_allowed()
-        {
+        if let Some((target, _)) = resolved {
             let mut effects = finish_connection(
                 source,
                 view,
@@ -577,11 +602,12 @@ impl CanvasController {
         let mut edge_kind = self.profile.connection.default_port_edge_kind;
 
         if port.capacity == PortCapacity::Single {
-            let mut incident = Vec::new();
-            source.for_each_port_edge(port_id, &mut |eid| incident.push(eid));
-            if incident.len() == 1
-                && let Some(edge) = source.edge(incident[0])
-            {
+            let mut incident = None;
+            let mut multiple = false;
+            source.for_each_port_edge(port_id, &mut |id| {
+                multiple |= incident.replace(id).is_some()
+            });
+            if !multiple && let Some(edge) = incident.and_then(|id| source.edge(id)) {
                 let endpoint = if edge.target_anchor == EdgeAnchor::Port(port_id) {
                     Some((
                         EdgeEndpoint::Target,
@@ -755,12 +781,23 @@ fn evaluate_connection_for_gesture<S: GraphSource + ?Sized>(
         && let Some(child) = source.edge(id).and_then(|edge| view.explicit_branch(&edge))
         && (endpoint != EdgeEndpoint::Source
             || child == target.node
-            || view.ancestors(target.node).contains(&child))
+            || view.has_ancestor(target.node, child))
     {
         return ConnectionDecision::Rejected(crate::ConnectionRejection::CycleDetected);
     }
     let ignoring = reconnecting.map(|(eid, _)| eid);
-    let (a, b) = ordered_connection_pair(anchor, target, reconnecting);
+    let reverse = reconnecting.is_none()
+        && policy.connection_mode == ConnectionMode::Strict
+        && anchor
+            .anchor
+            .port_id()
+            .and_then(|id| source.port(id))
+            .is_some_and(|p| p.direction == PortDirection::In);
+    let (a, b) = if reverse {
+        (target, anchor)
+    } else {
+        ordered_connection_pair(anchor, target, reconnecting)
+    };
     evaluate_connection_with_cycle_check(
         source,
         policy,
@@ -936,6 +973,7 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
     from: ConnectionEndpoint,
     kind: EdgeKind,
     previous_valid_target: Option<ConnectionEndpoint>,
+    cached_port: Option<ConnectionDecision>,
     reconnecting: Option<(EdgeId, EdgeEndpoint)>,
     cycle_cache: Option<&CycleReachCache>,
     policy: &GraphPolicy,
@@ -1004,22 +1042,46 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
             }
             (node_endpoint(prev.node), f32::INFINITY)
         };
-        let decision = evaluate_connection_for_gesture(
-            source,
-            view,
-            policy,
-            from,
-            ep,
-            kind,
-            reconnecting,
-            cycle_cache,
-            validator,
-        );
+        // Reuse the owned replacement list only after the live radius and LOD checks.
+        // Host validation may change independently of the document revision.
+        let decision = if let Some(
+            decision @ ConnectionDecision::Allowed {
+                source: a,
+                target: b,
+                ..
+            },
+        ) = cached_port
+        {
+            if let Some(validate) = validator
+                && validate(a, b, kind).is_err()
+            {
+                return None;
+            }
+            decision
+        } else {
+            evaluate_connection_for_gesture(
+                source,
+                view,
+                policy,
+                from,
+                ep,
+                kind,
+                reconnecting,
+                cycle_cache,
+                validator,
+            )
+        };
         decision.is_allowed().then_some((distance, ep, decision))
     });
     let from_port = from.anchor.port_id();
+    let reverse_body = reconnecting.is_none()
+        && policy.connection_mode == ConnectionMode::Strict
+        && from_port
+            .and_then(|id| source.port(id))
+            .is_some_and(|p| p.direction == PortDirection::In);
+    let direct_radius = profile.scene.handle_hit_radius_px.max(0.0).min(acquire);
     let mut nearest = None;
-    let mut allowed = None;
+    let mut port_target = None;
     view.nearest_port_by_distance(source, pointer, acquire, live, |p, distance| {
         if Some(p.id) == from_port
             || !shows_ports(p.node)
@@ -1041,8 +1103,15 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
             cycle_cache,
             validator,
         );
-        if decision.is_allowed() {
-            allowed = Some((ep, decision));
+        // A rejected handle owns a direct hit, even over a previously snapped body.
+        // A port merely within the larger snap radius still leaves the card available.
+        if decision.is_allowed()
+            || reverse_body
+                && view
+                    .port_hit_distance(p, canvas, pointer, direct_radius, live)
+                    .is_some()
+        {
+            port_target = Some((ep, decision));
             true
         } else {
             if nearest
@@ -1054,8 +1123,8 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
             false
         }
     });
-    if allowed.is_some() {
-        return allowed;
+    if port_target.is_some() {
+        return port_target;
     }
     if let Some((_, ep, decision)) = sticky {
         return Some((ep, decision));
@@ -1106,10 +1175,14 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
                 .map(|(id, _)| id)
         })
     };
-    if from_port.is_none()
+    if (from_port.is_none() || reverse_body)
         && let Some(hit_node) = node_hit()
     {
-        let ep = node_endpoint(hit_node);
+        let ep = if reverse_body {
+            ConnectionEndpoint::new(hit_node, EdgeAnchor::default())
+        } else {
+            node_endpoint(hit_node)
+        };
         let decision = evaluate_connection_for_gesture(
             source,
             view,

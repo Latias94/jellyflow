@@ -92,6 +92,7 @@ pub(super) fn preserve_routes<S: GraphSource + ?Sized>(
 pub(super) fn split_projected_changes<S: GraphSource + ?Sized>(
     source: &S,
     geometry: &jellyflow_layout::LayoutGeometry,
+    policy: &crate::MindmapPolicy,
     command: &super::Command,
     plan: &mut MindmapPlan,
 ) -> Result<()> {
@@ -119,9 +120,68 @@ pub(super) fn split_projected_changes<S: GraphSource + ?Sized>(
         return Ok(());
     }
     for (&id, &pos) in &plan.preview_positions {
-        if geometry.is_coordinate_locked(id) && source.node(id).is_some() {
+        if geometry.is_coordinate_locked(id)
+            && geometry
+                .node_position(source, id)
+                .is_some_and(|before| pos != before)
+        {
             plan.projected_positions.insert(id, pos);
         }
+    }
+    // The draft and extent checks used pane coordinates. Translate only the authored record.
+    if let super::Command::Drop(request) = command
+        && request.external_payload_id.is_some()
+        && let DropIntent::InsideContainer { container } = request.preview.intent
+        && geometry.is_coordinate_locked(container)
+    {
+        let frame = facts(source, container)?;
+        let resting = geometry
+            .node_position(source, container)
+            .ok_or(StoreError::InvalidGeometry)?;
+        for pending in &mut plan.create_nodes {
+            let id = pending.spec.id;
+            plan.projected_positions.insert(id, pending.pos);
+            pending.pos = finite(frame.pos + (pending.pos - resting))?;
+            let spec = &pending.spec;
+            let card = spec
+                .sizing
+                .resolve(Some(spec.size_hint), policy.default_card_size);
+            let extent = match spec.extent {
+                jellyflow::NodeExtent::Unbounded => None,
+                jellyflow::NodeExtent::Rect(bounds) => Some(bounds),
+                jellyflow::NodeExtent::Container => {
+                    // The authored frame can be smaller than the projected preview.
+                    let size = frame.sizing.resolve(
+                        geometry.node_sizes.get(&container).copied(),
+                        policy.default_card_size,
+                    );
+                    let bounds = jellyflow::node_bounds_checked(frame.pos, size, frame.origin)
+                        .ok_or(StoreError::InvalidGeometry)?;
+                    pending.pos = crate::execute::clamped_drop_position(
+                        bounds,
+                        card,
+                        spec.origin,
+                        Some(pending.pos),
+                    );
+                    Some(bounds)
+                }
+            };
+            if let Some(bounds) = extent {
+                let placed = jellyflow::node_bounds_checked(pending.pos, card, spec.origin)
+                    .ok_or(StoreError::InvalidGeometry)?;
+                if !bounds.contains_rect(placed) {
+                    return Err(Error::Invalid("layout exceeds node extent"));
+                }
+            }
+            // The creation record already carries the final document anchor.
+            for change in &mut plan.changes {
+                if let Change::MoveNodes(moves) = change {
+                    moves.retain(|(node, _)| *node != id);
+                }
+            }
+        }
+        plan.changes
+            .retain(|change| !matches!(change, Change::MoveNodes(moves) if moves.is_empty()));
     }
     for &id in sizes.keys().chain(plan.projected_positions.keys()) {
         let Some(node) = source.node(id).filter(|n| n.is_container) else {

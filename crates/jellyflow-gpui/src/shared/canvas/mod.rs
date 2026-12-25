@@ -228,6 +228,8 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     id: ElementId,
     source: Entity<S>,
     engine: Rc<RefCell<CanvasEngine>>,
+    edit_token: Cell<u64>,
+    observed_edit_identity: Cell<(jellyflow::PaneId, u64)>,
     appearance: CanvasAppearance,
     renderer: NodeRenderer<S>,
     node_adornment_renderer: Option<crate::NodeAdornmentRenderer<S>>,
@@ -253,6 +255,8 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     text_selection_host: Rc<dyn TextSelectionHost>,
     last_pointer: Option<(Point<Pixels>, Modifiers)>,
     focus_handle: FocusHandle,
+    editor_scope: FocusHandle,
+    editor_focus: Option<(NodeId, FocusHandle)>,
     capture_focus: Option<FocusHandle>,
     focus_before_press: Option<FocusHandle>,
     press_over_child: Rc<Cell<bool>>,
@@ -270,6 +274,8 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     debug_overlay: jellyflow::DebugOverlayOptions,
 
     external_drag: jellyflow::ExternalDragSession<String>,
+    pinch_active: bool,
+    viewport_diverged: bool,
     scroll_streams: rustc_hash::FxHashSet<jellyflow::WheelSource>,
     drag_host: DragHost,
     hovered_payload: Option<String>,
@@ -367,12 +373,15 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         engine.sync(source.read(cx));
         engine.set_reduce_motion(cx.reduce_motion());
         let last_document = source.read(cx).document_key();
+        let edit_identity = (engine.pane_id(), engine.edit_generation());
         let source_subscription = cx.observe(&source, |this, _, cx| this.sync_now(cx));
         Self {
             id: id.into(),
             last_document: Some(last_document),
             source,
             engine: Rc::new(RefCell::new(engine)),
+            edit_token: Cell::new(0),
+            observed_edit_identity: Cell::new(edit_identity),
             appearance: CanvasAppearance::default(),
             renderer,
             node_adornment_renderer: None,
@@ -397,6 +406,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             text_selection_host: Rc::new(BackendTextSelection::default()),
             last_pointer: None,
             focus_handle: cx.focus_handle(),
+            editor_scope: cx.focus_handle(),
+            editor_focus: None,
             capture_focus: None,
             focus_before_press: None,
             press_over_child: Rc::new(Cell::new(false)),
@@ -415,6 +426,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             last_announced_viewport_size: ViewSize::default(),
             debug_overlay: jellyflow::DebugOverlayOptions::Off,
             external_drag: jellyflow::ExternalDragSession::new(),
+            pinch_active: false,
+            viewport_diverged: false,
             scroll_streams: Default::default(),
             drag_host: DragHost::Idle,
             hovered_payload: None,
@@ -795,6 +808,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.sync_document(cx);
         self.sync_reduce_motion(cx);
         let (result, effects) = update(self, &mut self.engine.borrow_mut(), cx);
+        self.observe_edit_identity();
         let minimap_drag_ended =
             was_minimap_dragging && !self.engine.borrow().is_minimap_dragging();
         if minimap_drag_ended {
@@ -818,6 +832,16 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             self.publish_effects(effects, cx);
         }
         result
+    }
+
+    fn observe_edit_identity(&self) {
+        let identity = {
+            let engine = self.engine.borrow();
+            (engine.pane_id(), engine.edit_generation())
+        };
+        if self.observed_edit_identity.replace(identity) != identity {
+            self.edit_token.set(self.edit_token.get().wrapping_add(1));
+        }
     }
 
     fn update_effects(
@@ -1061,6 +1085,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self
     }
 
+    /// Updates the running timer immediately, including zero-delay settlement.
+    pub fn set_viewport_settle_delay_now(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.set_viewport_settle_delay(delay);
+        self.reconcile_viewport_settle(cx);
+        cx.notify();
+    }
+
     pub fn set_viewport_settle_delay(&mut self, delay: Duration) {
         let secs = delay.as_secs_f32();
         self.viewport_settle_delay = Self::settle_duration(secs);
@@ -1119,6 +1150,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         if self.last_document.replace(document) != Some(document) {
             // Engine sync cancels the old document's preview, including during prepaint.
             self.scroll_streams.clear();
+            self.pinch_active = false;
+            self.editor_focus = None;
+            self.viewport_diverged = false;
             let _ = self.external_drag.sync_document(document);
             self.hovered_payload = None;
             self.capture_focus = None;

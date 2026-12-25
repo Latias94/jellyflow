@@ -54,6 +54,15 @@ impl GraphSource for Counted<'_> {
     fn index_capabilities(&self) -> GraphIndexCapabilities {
         self.caps
     }
+    fn node_count(&self) -> usize {
+        self.source.node_count()
+    }
+    fn exact_node_count(&self) -> Option<usize> {
+        self.source.exact_node_count()
+    }
+    fn exact_edge_count(&self) -> Option<usize> {
+        self.source.exact_edge_count()
+    }
     fn source_id(&self) -> GraphId {
         self.source.source_id()
     }
@@ -470,7 +479,7 @@ fn duplicate_roots_and_children_are_only_enqueued_once() {
     let source = Counted::new(&store);
     let req = LayoutRequest::default()
         .with_scope(LayoutScope::Branches([root, child].repeat(1000)))
-        .with_budget(LayoutBudget::steps(40));
+        .with_budget(LayoutBudget::steps(2000 + 40));
     assert_eq!(
         layout(&source, &req).unwrap(),
         layout(&store, &branch(root)).unwrap()
@@ -874,7 +883,8 @@ fn unindexed_empty_frames_share_one_charged_membership_scan() {
         layout(&counted, &limited),
         Err(LayoutError::WorkBudgetExceeded)
     );
-    assert_eq!(counted.scans.get(), 1);
+    // The count preflight rejects the full membership pass before traversal.
+    assert_eq!(counted.scans.get(), 0);
     let counted = Counted::new(&graph);
     assert_eq!(layout(&counted, &request).unwrap().nodes.len(), 128);
     assert_eq!(counted.scans.get(), 1);

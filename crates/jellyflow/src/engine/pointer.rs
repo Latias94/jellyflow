@@ -476,7 +476,9 @@ impl CanvasEngine {
                     target,
                     &self.view,
                     node,
-                    sample.view_pos,
+                    sample,
+                    self.hit_plan.as_ref(),
+                    Some(&validator),
                 );
                 self.controller.on_node_connect_down(
                     target,
@@ -881,7 +883,7 @@ impl CanvasEngine {
                 options,
                 pointer_occluded,
                 plan: self.hit_plan.as_ref(),
-                layout: layout.as_ref(),
+                layout: layout.as_deref(),
             },
             crate::interaction::PointerStep::Move,
             events,
@@ -1213,7 +1215,7 @@ impl CanvasEngine {
                 options,
                 pointer_occluded,
                 plan: self.hit_plan.as_ref(),
-                layout: layout.as_ref(),
+                layout: layout.as_deref(),
             },
         );
         let camera = self.camera_settings(self.viewport_size);

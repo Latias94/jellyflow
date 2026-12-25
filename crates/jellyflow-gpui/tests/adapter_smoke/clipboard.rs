@@ -250,7 +250,7 @@ fn reload_revokes_bookmarks_copy_precedence_and_stale_selection(cx: &mut TestApp
             assert!(c.copy_selection(cx));
             c.source().update(cx, |store, cx| {
                 store.reload_graph(store.graph().clone()).unwrap();
-                assert!(store.has_clipboard());
+                assert!(!store.has_clipboard());
                 cx.notify();
             });
             // The observer has not run yet. Even reused node IDs must be inert.

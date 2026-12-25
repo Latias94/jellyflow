@@ -16,7 +16,7 @@ impl CanvasEngine {
     ) -> ApplyOutcome {
         self.sync(target);
         let batch = ChangeBatch::new(changes).with_stamp(DocumentStamp::of(target));
-        self.submit_batch(target, &batch)
+        self.submit_and_sync(target, &batch, true)
     }
 
     pub fn apply_batch<T: GraphCommandTarget + ?Sized>(
@@ -25,7 +25,7 @@ impl CanvasEngine {
         batch: impl std::borrow::Borrow<ChangeBatch>,
     ) -> ApplyOutcome {
         self.sync(target);
-        self.submit_batch(target, batch.borrow())
+        self.submit_and_sync(target, batch.borrow(), true)
     }
     pub fn apply_batch_animated<T: GraphCommandTarget + ?Sized>(
         &mut self,
@@ -34,7 +34,7 @@ impl CanvasEngine {
     ) -> ApplyOutcome {
         self.sync(target);
         let before = self.capture_layout_rect_snapshot(target);
-        let result = self.submit_batch(target, batch.borrow());
+        let result = self.submit_and_sync(target, batch.borrow(), true);
         if matches!(result, ApplyOutcome::Applied(_)) {
             self.animate_layout_from_rect_snapshot(&before, target);
         }
@@ -167,7 +167,7 @@ impl CanvasEngine {
                         }
                         _ => None,
                     };
-                    let outcome = self.submit_batch(target, &batch);
+                    let outcome = self.submit_and_sync(target, &batch, false);
                     let done = match (&outcome, preview.intent) {
                         (ApplyOutcome::Applied(receipt), DropIntent::SpliceEdge { .. }) => expected
                             .is_some_and(|expected| {
@@ -198,7 +198,7 @@ impl CanvasEngine {
             }
             outcome
         } else {
-            self.submit_batch(target, &batch)
+            self.submit_and_sync(target, &batch, false)
         };
         effects.events.retain_mut(|event| match event {
             CanvasEvent::EdgesCut { edges } => {
@@ -224,10 +224,33 @@ impl CanvasEngine {
         self.report_outcome(effects, outcome);
     }
 
-    fn submit_batch<T: GraphCommandTarget + ?Sized>(
+    fn receipt_folds(
+        &self,
+        receipt: &ChangeReceipt,
+        continuous: bool,
+    ) -> Vec<(NodeId, bool, bool)> {
+        if !continuous {
+            return self.view.effective_folds();
+        }
+        receipt
+            .delta
+            .dirty_nodes
+            .iter()
+            .map(|&id| {
+                (
+                    id,
+                    self.view.is_collapsed(id),
+                    self.view.is_container_collapsed(id),
+                )
+            })
+            .collect()
+    }
+
+    fn submit_and_sync<T: GraphCommandTarget + ?Sized>(
         &mut self,
         target: &mut T,
         batch: &ChangeBatch,
+        report: bool,
     ) -> ApplyOutcome {
         if batch.is_empty() {
             return ApplyOutcome::Noop;
@@ -237,7 +260,32 @@ impl CanvasEngine {
         }
         let outcome = target.apply_change_batch(batch);
         if let ApplyOutcome::Applied(receipt) = &outcome {
+            let focus = self.view.focus_root();
+            let folds = report.then(|| {
+                self.receipt_folds(
+                    receipt,
+                    self.receipt_continues(receipt, DocumentStamp::of(target)),
+                )
+            });
             self.sync_receipt(target, receipt);
+            if let Some(folds) = folds {
+                if self
+                    .view
+                    .focus_root()
+                    .is_some_and(|id| !self.view.is_node_effectively_visible(id))
+                {
+                    self.view.set_focus_root(target, None);
+                    self.prune_transients(target);
+                }
+                self.view
+                    .report_fold_changes(folds, false, &mut self.pending_events);
+                if focus != self.view.focus_root() {
+                    self.pending_events.push(CanvasEvent::FocusRootChanged {
+                        root: self.view.focus_root(),
+                        origin: ChangeOrigin::Programmatic,
+                    });
+                }
+            }
         }
         outcome
     }
@@ -365,8 +413,10 @@ impl CanvasEngine {
         }
         let selection = self.view.selection().clone();
         let focus = self.view.focus_root();
+
         let gesture_nodes = self.controller.remote_sync_gesture_nodes();
         let continuous = self.receipt_continues(receipt, current);
+        let old_folds = self.receipt_folds(receipt, continuous);
         let folds = |view: &crate::CanvasView, node| {
             (view.is_collapsed(node), view.is_container_collapsed(node))
         };
@@ -395,8 +445,31 @@ impl CanvasEngine {
             Vec::new()
         };
 
+        // A receipt gap can change any active target, including a node absent from this delta.
+        let resting: Vec<_> = self
+            .layout_animator
+            .visual_node_ids()
+            .filter(|_| !animate || !continuous)
+            .map(|id| {
+                (
+                    id,
+                    self.view.view_resting_pos(id),
+                    self.view.node_rect(source, id),
+                )
+            })
+            .collect();
         let previous = self.snapshot_if_topology_changed(current);
         self.sync_receipt_view(source, receipt, current, previous);
+        let mut cancelled = false;
+        for (id, position, rect) in resting {
+            if position != self.view.view_resting_pos(id) || rect != self.view.node_rect(source, id)
+            {
+                cancelled |= self.layout_animator.cancel_node(id);
+            }
+        }
+        if cancelled {
+            self.layout_generation = self.layout_generation.wrapping_add(1);
+        }
         self.graph_policy = Some(source.policy());
         if self
             .view
@@ -432,6 +505,8 @@ impl CanvasEngine {
             !from.is_empty() || self.layout_animator.is_active(),
         );
         effects.redraw = true;
+        self.view
+            .report_fold_changes(old_folds, false, &mut effects.events);
         for (id, resting, from) in from {
             if let Some(to) = self.view.view_resting_pos(id)
                 && to != resting
@@ -621,6 +696,8 @@ impl CanvasEngine {
                     });
                 }
                 let after = DocumentStamp::of(target);
+                // The view still reflects the state before this successful replay.
+                let folds = self.receipt_folds(&receipt, self.receipt_continues(&receipt, after));
                 if before.key != after.key {
                     self.sync(target);
                 } else if !after.topology_or_geometry_changed(&before) {
@@ -644,6 +721,8 @@ impl CanvasEngine {
                         self.animate_layout_from_rect_snapshot(&snapshot, target);
                     }
                 }
+                self.view
+                    .report_fold_changes(folds, false, &mut effects.events);
                 ApplyOutcome::Applied(receipt)
             }
         };

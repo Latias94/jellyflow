@@ -174,10 +174,12 @@ pub fn plan_distribute_nodes<S: GraphSource + ?Sized>(
     if spans.len() < 3 {
         return None;
     }
-    spans.sort_by(|a, b| {
-        a.1.partial_cmp(&b.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.0.cmp(&b.0))
+    spans.sort_unstable_by(|a, b| {
+        if a.1 == b.1 {
+            a.0.cmp(&b.0)
+        } else {
+            a.1.total_cmp(&b.1)
+        }
     });
     let first = spans.first()?;
     let last = spans.last()?;
@@ -192,7 +194,7 @@ pub fn plan_distribute_nodes<S: GraphSource + ?Sized>(
     plan_translations(source, view, policy, moves)
 }
 
-/// Applies the requested dimensions to eligible nodes, keeping their top-left corners fixed.
+/// Keeps each top-left fixed unless projection locks the node to its anchor.
 pub fn plan_match_size<S: GraphSource + ?Sized>(
     source: &S,
     view: &CanvasView,
@@ -240,7 +242,13 @@ pub fn plan_match_size<S: GraphSource + ?Sized>(
                 })
                 .and_then(|id| view.expanded_node_rect(id)),
         };
-        if extent.is_some_and(|bounds| !bounds.contains_point(rect.origin)) {
+        let origin = normalized_origin(facts.origin);
+        let fixed = if view.locks_node_coordinates(id) {
+            Some(view.view_resting_pos(id)?)
+        } else {
+            None
+        };
+        if extent.is_some_and(|bounds| !bounds.contains_point(fixed.unwrap_or(rect.origin))) {
             continue;
         }
         let mut next_size = rect.size;
@@ -251,7 +259,12 @@ pub fn plan_match_size<S: GraphSource + ?Sized>(
                 rect.size.width,
                 size.width,
                 min.width,
-                extent.map(|r| r.right() - rect.left()),
+                extent.map(|r| {
+                    fixed.map_or_else(
+                        || r.right() - rect.left(),
+                        |p| anchored_limit(p.x, origin.0, r.left(), r.right()),
+                    )
+                }),
             );
             if rect.size.width != next_size.width {
                 sizing.width = AxisSize::fixed(next_size.width);
@@ -263,14 +276,28 @@ pub fn plan_match_size<S: GraphSource + ?Sized>(
                 rect.size.height,
                 size.height,
                 min.height,
-                extent.map(|r| r.bottom() - rect.top()),
+                extent.map(|r| {
+                    fixed.map_or_else(
+                        || r.bottom() - rect.top(),
+                        |p| anchored_limit(p.y, origin.1, r.top(), r.bottom()),
+                    )
+                }),
             );
             if rect.size.height != next_size.height {
                 sizing.height = AxisSize::fixed(next_size.height);
             }
         }
         if next_size != rect.size {
-            rects.insert(id, CanvasRect::new(rect.origin, next_size));
+            let next = if let Some(pos) = fixed {
+                let anchored = crate::node_bounds_checked(pos, next_size, origin)?;
+                if extent.is_some_and(|bounds| !bounds.contains_rect(anchored)) {
+                    continue;
+                }
+                anchored
+            } else {
+                CanvasRect::new(rect.origin, next_size)
+            };
+            rects.insert(id, next);
             sizings.insert(id, sizing);
         }
     }
@@ -351,6 +378,9 @@ pub fn plan_ungroup_container_details<S: GraphSource + ?Sized>(
     policy: &GraphPolicy,
     container: NodeId,
 ) -> Option<UngroupContainerPlan> {
+    if !arrange_view_is_current(source, view) {
+        return None;
+    }
     let facts = source.node(container)?;
     if !facts.is_container
         || !view.is_node_effectively_visible(container)
@@ -409,6 +439,14 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
     }
 }
 
+fn arrange_view_is_current<S: GraphSource + ?Sized>(source: &S, view: &CanvasView) -> bool {
+    if source.revisions().is_some() {
+        view.is_spatially_synced_with(source)
+    } else {
+        view.spatial_state_matches(source)
+    }
+}
+
 type Nodes<'a> = BTreeMap<NodeId, (NodeFacts<'a>, CanvasRect)>;
 
 fn eligible<'a, S: GraphSource + ?Sized>(
@@ -418,7 +456,10 @@ fn eligible<'a, S: GraphSource + ?Sized>(
     nodes: impl IntoIterator<Item = impl Borrow<NodeId>>,
     permits: impl Fn(&GraphPolicy, &NodeFacts<'_>) -> bool,
 ) -> Nodes<'a> {
-    if policy.is_read_only() || source.policy().is_read_only() {
+    if policy.is_read_only()
+        || source.policy().is_read_only()
+        || !arrange_view_is_current(source, view)
+    {
         return BTreeMap::new();
     }
     nodes
@@ -479,6 +520,32 @@ fn axis_delta(delta: f64, horizontal: bool) -> CanvasPoint {
 /// Policy minima prevent further shrinking without enlarging already smaller cards.
 pub(crate) fn effective_min_len(current_len: f32, policy_min: f32) -> f32 {
     policy_min.min(current_len)
+}
+
+// The two fractions of the length must fit on opposite sides of the anchor.
+fn anchored_limit(pos: f32, origin: f32, lo: f32, hi: f32) -> f32 {
+    let pos = f64::from(pos);
+    let origin = f64::from(origin);
+    let mut limit = f64::INFINITY;
+    if origin > 0.0 {
+        limit = (pos - f64::from(lo)) / origin;
+    }
+    if origin < 1.0 {
+        limit = limit.min((f64::from(hi) - pos) / (1.0 - origin));
+    }
+    // Match node_bounds: the near edge is narrowed before adding the length.
+    let mut length = limit as f32;
+    for _ in 0..8 {
+        let start = (pos - f64::from(length) * origin) as f32;
+        if f64::from(length) <= limit && start >= lo && start + length <= hi {
+            break;
+        }
+        if length <= 0.0 {
+            break;
+        }
+        length = length.next_down();
+    }
+    length
 }
 
 fn matched_extent(

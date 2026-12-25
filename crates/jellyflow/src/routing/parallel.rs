@@ -6,24 +6,25 @@ use super::path::{add_checked, interpolate_f64, push_distinct};
 
 /// Offsets each leg along its own normal. Right-angle joins keep orthogonal routes on-axis
 /// while tapering back to the shared anchors.
-pub(super) fn offset_polyline(
-    mut points: Vec<CanvasPoint>,
+pub(super) fn offset_into(
+    points: &mut Vec<CanvasPoint>,
+    shifted: &mut Vec<CanvasPoint>,
     offset: f32,
     preserve_right_angles: bool,
     mut bend_point: Option<&mut CanvasPoint>,
-) -> Option<Vec<CanvasPoint>> {
+) -> Option<()> {
     let orthogonal = preserve_right_angles
         && points
             .windows(2)
             .all(|leg| leg[0].x == leg[1].x || leg[0].y == leg[1].y);
     if orthogonal {
-        simplify_orthogonal_legs(&mut points);
+        simplify_orthogonal_legs(points);
     }
     let Some(&[start, first]) = points.first_chunk() else {
-        return Some(points);
+        return Some(());
     };
     if start == first {
-        return Some(points);
+        return Some(());
     }
     let &[last, end] = points.last_chunk()?;
     let last_leg = points.len() - 2;
@@ -62,17 +63,17 @@ pub(super) fn offset_polyline(
         *bend = add_checked(*bend, lane_normal(leg))?;
     }
 
-    let mut shifted = Vec::with_capacity(points.len() + 4);
+    shifted.clear();
     shifted.push(start);
     if let Some([head, _]) = leads {
-        push_distinct(&mut shifted, head);
-        push_distinct(&mut shifted, add_checked(head, lane_normal(0))?);
+        push_distinct(shifted, head);
+        push_distinct(shifted, add_checked(head, lane_normal(0))?);
     } else if points.len() == 2 {
         let middle = add_checked(
             interpolate_f64(start, end, 0.5),
             chord_normal(start, end).scale(offset),
         )?;
-        push_distinct(&mut shifted, middle);
+        push_distinct(shifted, middle);
     }
     for (index, corner) in points.windows(3).enumerate() {
         let [before, at, after] = [corner[0], corner[1], corner[2]];
@@ -87,26 +88,27 @@ pub(super) fn offset_polyline(
             .filter(|_| bend_corner == Some(index));
         if length_squared < 0.0625 {
             let shifted_in = add_checked(at, incoming_lane)?;
-            push_distinct(&mut shifted, shifted_in);
-            push_distinct(&mut shifted, add_checked(at, outgoing_lane)?);
+            push_distinct(shifted, shifted_in);
+            push_distinct(shifted, add_checked(at, outgoing_lane)?);
             if let Some(bend) = bend {
                 *bend = shifted_in;
             }
         } else {
             let miter = (incoming_lane + outgoing_lane).scale(0.5 / length_squared);
             let shifted_corner = add_checked(at, miter)?;
-            push_distinct(&mut shifted, shifted_corner);
+            push_distinct(shifted, shifted_corner);
             if let Some(bend) = bend {
                 *bend = shifted_corner;
             }
         }
     }
     if let Some([_, tail]) = leads {
-        push_distinct(&mut shifted, add_checked(tail, lane_normal(last_leg))?);
-        push_distinct(&mut shifted, tail);
+        push_distinct(shifted, add_checked(tail, lane_normal(last_leg))?);
+        push_distinct(shifted, tail);
     }
-    push_distinct(&mut shifted, end);
-    Some(shifted)
+    push_distinct(shifted, end);
+    std::mem::swap(points, shifted);
+    Some(())
 }
 
 fn simplify_orthogonal_legs(points: &mut Vec<CanvasPoint>) {

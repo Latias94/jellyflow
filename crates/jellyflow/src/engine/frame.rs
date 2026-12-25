@@ -100,7 +100,7 @@ impl CanvasEngine {
         {
             self.optical.paint_node(node);
         }
-        mount.token = self.pending_frame.begin();
+        mount.token = self.view.pending_frame.begin();
     }
     /// Completes the scene after the host has measured the mount plan. Measurements from a
     /// superseded mount are discarded, and the returned plan reflects the current view.
@@ -171,7 +171,7 @@ impl CanvasEngine {
         frame: &mut FramePlan,
     ) -> FinishFrameStatus {
         frame.mount_accepted = false;
-        if self.pending_frame.0 != Some(mount.token) {
+        if self.view.pending_frame.0 != Some(mount.token) {
             return self.reject_mount(FinishFrameStatus::Superseded);
         }
         if mount.document != source.document_key()
@@ -181,13 +181,13 @@ impl CanvasEngine {
             return self.reject_mount(FinishFrameStatus::StaleSource);
         }
         self.sync(source);
-        if self.pending_frame.0 != Some(mount.token)
+        if self.view.pending_frame.0 != Some(mount.token)
             || mount.document != source.document_key()
             || mount.revisions() != source.revisions()
         {
             return self.reject_mount(FinishFrameStatus::InvalidatedDuringSync);
         }
-        self.pending_frame.0 = None;
+        self.view.pending_frame.0 = None;
         // Native adornments are host-owned. A previous publication is the only
         // evidence that the pane actually supplies them.
         let had_adornments = self
@@ -256,6 +256,9 @@ impl CanvasEngine {
 
         self.view.clear_drop_labels();
         self.awaiting_drop_label_publish = self.has_label_attach_drop();
+        // An explicitly supplied tick may acknowledge a new backlog once. It must
+        // never schedule itself when the host has disabled route work.
+        self.deferred_notice = mount.route_budget.deferred && !self.deferred_routes;
         self.deferred_routes = mount.route_budget.deferred;
         self.awaiting_hit_publish = self.awaiting_drop_label_publish
             || !frame.edge_labels().is_empty()
@@ -367,7 +370,7 @@ impl CanvasEngine {
                 None,
                 crate::interaction::GestureHits {
                     pointer_occluded,
-                    layout: layout.as_ref(),
+                    layout: layout.as_deref(),
                     ..Default::default()
                 },
             );
@@ -793,10 +796,6 @@ impl CanvasEngine {
     }
 
     pub(super) fn ensure_hit_plan<S: GraphSource + ?Sized>(&mut self, source: &S) {
-        self.ensure_hit_plan_for(source, false);
-    }
-
-    fn ensure_hit_plan_for<S: GraphSource + ?Sized>(&mut self, source: &S, passive: bool) {
         if self.hit_plan.as_ref().is_some_and(|p| p.clip_changed) {
             self.recycle_input_plan();
         }
@@ -815,7 +814,6 @@ impl CanvasEngine {
                 &self.occluders,
                 &mut plan,
                 self.buffers.input_geometry.get_or_insert_with(Box::default),
-                passive,
             );
             plan.frame_rev = self.frame_rev;
             if let Some(nodes) = plan.live_node_overrides(source.document_key()) {
@@ -856,17 +854,7 @@ impl CanvasEngine {
         pos: ViewPoint,
         ctx: InputContext,
     ) -> (CanvasPart, Option<NodeId>, Option<EdgeId>) {
-        self.probe_hit(source, pos, ctx, false)
-    }
-
-    pub(super) fn probe_hit<S: GraphSource + ?Sized>(
-        &mut self,
-        source: &S,
-        pos: ViewPoint,
-        ctx: InputContext,
-        passive: bool,
-    ) -> (CanvasPart, Option<NodeId>, Option<EdgeId>) {
-        self.ensure_hit_plan_for(source, passive);
+        self.ensure_hit_plan(source);
         let Some(plan) = &self.hit_plan else {
             return (CanvasPart::Canvas, None, None);
         };
@@ -918,4 +906,30 @@ impl CanvasEngine {
             self.minimap_padding_px,
         )
     }
+}
+
+#[test]
+fn gesture_snapshot_tracks_layout_samples() {
+    let mut g: crate::Graph = crate::Graph::new();
+    let a = g.add_node(crate::Node::new("root", crate::CanvasPoint::default(), ()));
+    let mut s = crate::GraphStore::new(g);
+    let mut e = crate::CanvasEngine::default();
+    e.sync(&s);
+    let before = e.capture_layout_snapshot(&s);
+    e.command(
+        &mut s,
+        vec![crate::GraphChange::MoveNodes(vec![(
+            a,
+            crate::CanvasPoint::new(120., 200.),
+        )])],
+    );
+    assert!(e.animate_layout_from(&before, &s));
+    let first = e.animated_hit_geometry(&s).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &first,
+        &e.animated_hit_geometry(&s).unwrap()
+    ));
+    e.tick(&s, 0.01);
+    let next = e.animated_hit_geometry(&s).unwrap();
+    assert_ne!(first.nodes, next.nodes);
 }

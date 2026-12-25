@@ -8,6 +8,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.19.2] - 2026-12-25
+
+SemVer-compatible hardening, performance, and cross-adapter parity release across all six crates: large-scene zero-allocation closure, bounded crossing detection and early-exit `GraphSource` traversal, separated host-projection vs fold-compaction ownership with unified coordinate-lock guards, safer guarded history and clipboard isolation, and critical GPUI/GPUI Kit/egui focus, IME, deadlock, and accessibility fixes.
+
+### Added
+
+- `ConnectionPolicy::{default_edge_route, default_edge_source_marker, default_edge_target_marker}` (`with_default_edge_source_marker`) and `GraphStore::{for_profile, with_profile_edge_defaults, try_with_edge_defaults, try_set_default_edge_route}` let hosts construct profile-aligned stores in one call (with `CanvasProfile::shader_graph()` defaulting new edges to `EdgeRoute::shader_noodle()` and `EdgeMarkerKind::None`).
+- Dyn-compatible early-exit traversal and constant-time cardinality hints on `GraphSource` (`try_for_each_node`, `try_for_each_edge`, `exact_node_count`, `exact_edge_count`), implemented for `Graph` and `GraphStore` so minimap edge limits and `jellyflow-layout` `WorkBudget` stop in `O(1)` when exhausted.
+- Separated host-projection vs ephemeral fold-compaction layering and coordinate-lock inspection (`CanvasView::{coordinate_lock_rev, first_locked_coordinate_write, pane_id, canonical_axis_measured_size, fold_compaction_overrides}`, `PaneId::as_u64`, `CanvasEngine::{replace_fold_compaction_overrides, edit_generation}`, `LayoutGeometry::view_origin`, `MountPlan::set_edge_paint_margin_px`, `RenderLayoutOptions::edge_paint_margin_px`, and `EdgeInkInput`/`EdgePaintItem` `source_marker_backoff_px`).
+- Adapter edit-session and timer seams on GPUI / GPUI Kit (`FlowCanvas::{active_edit_generation, end_edit_if_current, set_active_editor_focus_handle, set_viewport_settle_delay_now}`) and shared `CanvasA11yFormatter` publication for visible connections, ports, summary brackets, and offscreen indicators.
+
+### Fixed
+
+- **Large-scene zero-allocation & performance bounds (`jellyflow`)**: Eliminated hidden std driftsort heap allocations on >200-node scenes across all 6 crates (replacing `build_node_layout_into` dragged-node elevation with an `O(N)` reused `NodeScratch::dragged_foreground` partition), reused live-route buffers for waypoint/parallel/`Polyline`/`ForkSpine`/`MindmapBranch` drags, eliminated per-edge allocations in `visible_endpoint_or_proxy`, scoped `summary_bounds` caching to affected summary subtrees, bounded `add_crossings` with deterministic pair/segment work budgets plus per-frame visible-segment caching (preventing `O(E^2 * S^2)` stalls on non-intersecting oblique or long zigzag edges), and eliminated secondary quadratic hotspots in offscreen indicator placement, dense auto-labels, long lassos, multi-label sampling, resize-band clipping, overlay indexing, and projected container fitting.
+- **Budgeted preview, interaction & rendering SSOT (`jellyflow`, `export`)**: Unified budgeted straight previews (`max_dirty_routes_per_frame`) across formal frames, pointer hit plans, marquee selection, knife cuts, and edge-label drags without draining dirty queues on passive input or spinning `wake_demand()` when budget is `Some(0)`; fixed click-to-reconnect deleting edges on magnetically snapped rejected targets, stale `ClickArmed` port reuse, `Strict` `In`-port direction consistency, active bend gestures overwriting remote route changes, occluded `PendingClick` collapsing multi-selection, overflowing waypoint truncation, non-finite pinch detent pollution, infinite low-decay `PanInertia` coasting, `CanvasEffects::merge` redraw preservation, `SummaryBoundsCache` lock-poison recovery, and extreme-coordinate (`±2e38`) `NaN`/`Inf` routing and ribbon guards; aligned native edge `z_index` ordering, separate source/target folded-proxy marker backoffs, SVG arc-length segmented gradients, semi-transparent `ForkSpine` opacity grouping, SVG crop obstacle ordering, and `BottomUnderline` label masks.
+- **Store, guarded history & arrange integrity (`jellyflow`)**: Compacts net-no-op intra-transaction structural edits while preserving replay-index integrity across same-ID port/node recreations without clobbering newer remote edits during guarded undo/redo; verifies endpoint direction in `StagedPolicyGate`, dependency ownership on cascaded delete redo, and label identity on extra-label undo; clears internal `GraphStore` clipboard on `reload_graph`/`replace_graph`; rejects stale `CanvasView` inputs and respects fixed anchors and multi-ULP extent bounds in `plan_align_nodes`/`plan_distribute_nodes`/`plan_match_size`.
+- **Projection locks, layout & mindmap accuracy (`jellyflow-layout`, `jellyflow-mindmap`)**: Kept host projections intact across `restore_state` fold changes, `begin_peek_reveal`/`end_peek_reveal`, and `toggle_fold_compacted`/`sync_fold_compaction`; enforced pane and `coordinate_lock_rev` write-set guards on `PreparedLayoutApply`, `MindmapPlan`, `MindmapCommitReport::after_drop`, and `align_nodes_in_view`; respected `LayoutScope` in `Timeline` container binding, opposite-wing grandchildren in `Radial` cross-wing summaries, single-component non-root `Radial` pin avoidance, collapsed constrained child containers in `Shoal`/`Grid`, single-axis canonical measurements in `LayoutGeometry::from_view`, folded hidden self-loop suppression, `FlexTree` `Radial` ancestor inheritance, large-coordinate `Freeform`/`Matrix`/`Timeline` precision, unified projected external drops with persisted `NodeExtent` validation, `CustomRegion` `Unhandled` fallback, and `SetBranchConnector` non-geometric preview preservation.
+- **GPUI, GPUI Kit & egui adapter safety (`jellyflow-gpui`, `jellyflow-gpui-kit`, `jellyflow-egui`)**: Eliminated re-entrant UI deadlock calling host `KeyResolver` inside `egui::Context::input` write lock; unified multi-viewport `ImeTracker` teardown across non-explicit edit exits, custom `SpacePan` key release during IME, same-batch wheel `End` ownership, native `Paste` keymap/gesture correlation, and keyboard/AccessKit offscreen indicator activation; switched GPUI/Kit to `on_focus_out` subtree blur (preventing child inline editors from triggering `WindowBlur`), fixed out-of-bounds pinch completion, `A -> B -> A` `ViewportSettled` delivery, sub-unit high-zoom port measurements, per-contour `MoveTo` dash phase resets, and Kit `Root` `Tab`/`Copy` repeat & focus handoff.
+
+---
+
 ## [0.19.1] - 2026-12-24
 
 SemVer-compatible tactile craft release adding live camera-sync across all active gestures, mid-gesture `Space` panning, camera-motion hover suppression with zero-allocation continuous fallback, unified optical handle `hover_progress`, opt-in 100% zoom detents and bounded rubber-band overscroll, configurable marquee selection modes, and `WireDrop::reconnecting_edge`.
@@ -639,7 +660,8 @@ Initial public release establishing the headless graph engine, adapter boundary,
 
 ---
 
-[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.19.1...HEAD
+[Unreleased]: https://github.com/Latias94/jellyflow/compare/v0.19.2...HEAD
+[0.19.2]: https://github.com/Latias94/jellyflow/compare/v0.19.1...v0.19.2
 [0.19.1]: https://github.com/Latias94/jellyflow/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/Latias94/jellyflow/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/Latias94/jellyflow/compare/v0.17.0...v0.18.0

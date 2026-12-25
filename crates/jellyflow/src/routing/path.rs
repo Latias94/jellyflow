@@ -58,8 +58,9 @@ pub(crate) fn summary_brace(
             CanvasPoint::new(sibling, growth)
         }
     };
-    let rim = outer + (tip - outer) * 0.2;
-    let spine = outer + (tip - outer) * 0.6;
+    let along = |t: f64| (f64::from(outer) + (f64::from(tip) - f64::from(outer)) * t) as f32;
+    let rim = along(0.2);
+    let spine = along(0.6);
     let radius = ((end - start) * 0.2).min(14.0);
     let mid = mid.max(start + radius).min(end - radius);
     let radius = radius.min(0.5 * (mid - start).min(end - mid)).max(0.0);
@@ -167,32 +168,58 @@ impl EdgePath {
             });
         }
 
+        if matches!(
+            self.commands.as_slice(),
+            [PathCommand::MoveTo(_), PathCommand::LineTo(_)]
+        ) {
+            return Ok(EdgePathSample {
+                point: interpolate_f64(first_point, last_point, f64::from(progress)),
+                tangent: unit_tangent(first_point, last_point).unwrap_or(DEFAULT_TANGENT),
+            });
+        }
         let flattened = flatten_edge_path(self, options)?;
         PathLengths::new(self, &flattened).sample(progress)
     }
 }
 
-/// Prefix distances shared by all samples of a resolved route.
+/// Borrowed length sampler. A single label needs no allocated prefix table.
 pub(crate) struct PathLengths<'a> {
     segments: &'a [EdgePathSegment],
-    ends: Vec<f64>,
+    prefix: &'a [f64],
+    total: f64,
     endpoints: Option<[EdgePathSample; 2]>,
 }
 
 impl<'a> PathLengths<'a> {
     pub(crate) fn new(route: &EdgePath, path: &'a FlattenedEdgePath) -> Self {
-        let mut length = 0.0;
-        let ends = path
-            .segments
-            .iter()
-            .map(|segment| {
-                length += segment_length(*segment);
-                length
-            })
-            .collect();
+        Self::build(route, path, None)
+    }
+
+    pub(crate) fn build(
+        route: &EdgePath,
+        path: &'a FlattenedEdgePath,
+        scratch: Option<&'a mut Vec<f64>>,
+    ) -> Self {
+        let mut prefix: &[f64] = &[];
+        let total = match (path.segments.as_slice(), scratch) {
+            ([_], _) => 1.0,
+            (segments, Some(buffer)) => {
+                buffer.clear();
+                buffer.push(0.);
+                let mut sum = 0.;
+                for &segment in segments {
+                    sum += segment_length(segment);
+                    buffer.push(sum);
+                }
+                prefix = buffer;
+                sum
+            }
+            (segments, None) => segments.iter().copied().map(segment_length).sum(),
+        };
         Self {
             segments: &path.segments,
-            ends,
+            prefix,
+            total,
             endpoints: route
                 .commands
                 .first()
@@ -222,23 +249,34 @@ impl<'a> PathLengths<'a> {
         if progress >= 1.0 {
             return Ok(end);
         }
-        let total = self.ends.last().copied().unwrap_or_default();
-        if total <= f64::EPSILON {
+        if let [segment] = self.segments {
+            return Ok(EdgePathSample {
+                point: interpolate_f64(segment.from, segment.to, f64::from(progress)),
+                tangent: unit_tangent(segment.from, segment.to).unwrap_or(start.tangent),
+            });
+        }
+        if self.total <= f64::EPSILON {
             return Ok(start);
         }
-        let distance = f64::from(progress) * total;
-        let index = self.ends.partition_point(|&end| end <= distance);
-        let segment = self.segments[index];
-        let start = if index == 0 {
-            0.0
-        } else {
-            self.ends[index - 1]
-        };
-        let amount = ((distance - start) / (self.ends[index] - start)).clamp(0.0, 1.0);
-        Ok(EdgePathSample {
-            point: interpolate_f64(segment.from, segment.to, amount),
-            tangent: unit_tangent(segment.from, segment.to).unwrap_or(DEFAULT_TANGENT),
-        })
+        let distance = f64::from(progress) * self.total;
+        // At a vertex, skip repeated points and use the outgoing tangent just as the scan does.
+        let index = self
+            .prefix
+            .partition_point(|&d| d <= distance)
+            .saturating_sub(1);
+        let mut acc = self.prefix.get(index).copied().unwrap_or(0.);
+        for &segment in &self.segments[index..] {
+            let length = segment_length(segment);
+            if acc + length > distance {
+                let amount = ((distance - acc) / length).clamp(0., 1.);
+                return Ok(EdgePathSample {
+                    point: interpolate_f64(segment.from, segment.to, amount),
+                    tangent: unit_tangent(segment.from, segment.to).unwrap_or(DEFAULT_TANGENT),
+                });
+            }
+            acc += length;
+        }
+        Ok(end)
     }
 }
 
@@ -282,7 +320,7 @@ pub(super) fn rounded_polyline_path(
     Some(path)
 }
 
-fn has_rounding(path: &EdgePath) -> bool {
+pub(super) fn has_rounding(path: &EdgePath) -> bool {
     path.commands
         .iter()
         .any(|cmd| matches!(cmd, PathCommand::CubicTo { .. }))
@@ -296,44 +334,32 @@ fn set_polyline_center(
     let point = PathLengths::new(path, flattened).sample(0.5).ok()?.point;
     path.label = EdgePathLabel {
         point,
-        offset_x: (point.x - first.x).abs(),
-        offset_y: (point.y - first.y).abs(),
+        offset_x: (point.x - first.x).abs().min(f32::MAX),
+        offset_y: (point.y - first.y).abs().min(f32::MAX),
     };
     Some(())
 }
 
 impl EdgePath {
-    /// Build the rounded route and its query data together. The center label
-    /// samples the exact segments subsequently used for hits and distances.
-    pub(crate) fn rounded_for_queries(
-        endpoints: super::EdgePosition,
-        waypoints: &[CanvasPoint],
-        lane: f32,
-        radius: f32,
-    ) -> Option<(Self, FlattenedEdgePath, super::QueryCurves)> {
-        if !EdgeRoute::polyline_rounded(radius).is_valid() {
-            return None;
+    pub(crate) fn recenter_rounded(
+        &mut self,
+        flat: &FlattenedEdgePath,
+        first: CanvasPoint,
+    ) -> Option<()> {
+        if has_rounding(self) {
+            set_polyline_center(self, flat, first)?;
         }
-        let from = endpoints.source.point;
-        let to = endpoints.target.point;
-        let mut points = polyline_points(from, to, waypoints)?;
-        if lane.is_finite() && lane.abs() > 1e-3 {
-            if waypoints.iter().any(|p| p.is_finite()) {
-                points = super::parallel::offset_polyline(points, lane, false, None)?;
-            } else {
-                let mid = add_checked(
-                    from.lerp(to, 0.5),
-                    super::parallel::chord_normal(from, to).scale(lane),
-                )?;
-                points = polyline_points(from, to, &[mid])?;
-            }
+        self.is_finite().then_some(())
+    }
+    pub(crate) fn empty() -> Self {
+        Self {
+            commands: Vec::new(),
+            label: EdgePathLabel {
+                point: CanvasPoint::default(),
+                offset_x: 0.,
+                offset_y: 0.,
+            },
         }
-        let mut path = rounded_path(&points, polyline_midpoint_label(&points)?, radius)?;
-        let (flat, curves) = super::flatten_for_queries(&path.commands, Default::default()).ok()?;
-        if has_rounding(&path) {
-            set_polyline_center(&mut path, &flat, points[0])?;
-        }
-        path.is_finite().then_some((path, flat, curves))
     }
 }
 
@@ -391,8 +417,8 @@ pub(super) fn rounded_path_into(
         };
         push_line(commands, &mut current, bend_start);
         commands.push(PathCommand::CubicTo {
-            control1: interpolate_f32(bend_start, corner, 2.0 / 3.0),
-            control2: interpolate_f32(bend_end, corner, 2.0 / 3.0),
+            control1: interpolate_f64(bend_start, corner, 2.0 / 3.0),
+            control2: interpolate_f64(bend_end, corner, 2.0 / 3.0),
             to: bend_end,
         });
         current = bend_end;
@@ -436,8 +462,8 @@ pub(super) fn polyline_midpoint_label(points: &[CanvasPoint]) -> Option<EdgePath
             let point = interpolate_f64(pair[0], pair[1], t);
             return point.is_finite().then_some(EdgePathLabel {
                 point,
-                offset_x: (point.x - first.x).abs(),
-                offset_y: (point.y - first.y).abs(),
+                offset_x: (point.x - first.x).abs().min(f32::MAX),
+                offset_y: (point.y - first.y).abs().min(f32::MAX),
             });
         }
         acc += len;
@@ -506,20 +532,9 @@ pub(super) fn edge_center_label(source: CanvasPoint, target: CanvasPoint) -> Opt
     if !source.is_finite() || !target.is_finite() {
         return None;
     }
-    let offset_x = (target.x - source.x).abs() * 0.5;
-    let offset_y = (target.y - source.y).abs() * 0.5;
-    let point = CanvasPoint {
-        x: if target.x < source.x {
-            target.x + offset_x
-        } else {
-            target.x - offset_x
-        },
-        y: if target.y < source.y {
-            target.y + offset_y
-        } else {
-            target.y - offset_y
-        },
-    };
+    let point = interpolate_f64(source, target, 0.5);
+    let offset_x = ((f64::from(target.x) - f64::from(source.x)).abs() * 0.5) as f32;
+    let offset_y = ((f64::from(target.y) - f64::from(source.y)).abs() * 0.5) as f32;
     point.is_finite().then_some(EdgePathLabel {
         point,
         offset_x,
@@ -558,22 +573,22 @@ fn rounded_corner(
     {
         return None;
     }
-    let incoming = before.distance_to(corner);
-    let outgoing = corner.distance_to(after);
-    let bend = radius.min(incoming * 0.5).min(outgoing * 0.5);
-    (bend > f32::EPSILON).then(|| {
-        (
-            interpolate_f32(corner, before, bend / incoming),
-            interpolate_f32(corner, after, bend / outgoing),
-        )
-    })
-}
-
-fn interpolate_f32(from: CanvasPoint, to: CanvasPoint, amount: f32) -> CanvasPoint {
-    CanvasPoint::new(
-        from.x + (to.x - from.x) * amount,
-        from.y + (to.y - from.y) * amount,
-    )
+    let incoming = segment_length(EdgePathSegment {
+        from: before,
+        to: corner,
+    });
+    let outgoing = segment_length(EdgePathSegment {
+        from: corner,
+        to: after,
+    });
+    let bend = f64::from(radius).min(incoming * 0.5).min(outgoing * 0.5);
+    if bend <= f64::from(f32::EPSILON) {
+        return None;
+    }
+    let start = interpolate_f64(corner, before, bend / incoming);
+    let end = interpolate_f64(corner, after, bend / outgoing);
+    // A sub-ULP corner at extreme world coordinates has no representable arc.
+    (start != end).then_some((start, end))
 }
 
 pub(super) fn interpolate_f64(from: CanvasPoint, to: CanvasPoint, amount: f64) -> CanvasPoint {

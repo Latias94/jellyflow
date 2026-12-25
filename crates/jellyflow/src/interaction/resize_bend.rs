@@ -127,6 +127,7 @@ impl CanvasController {
                 current_sizing: facts.sizing,
                 guides: Vec::new(),
                 fitted_containers: Default::default(),
+                fit_scratch: None,
                 snap_candidates: Vec::new(),
             },
         };
@@ -156,5 +157,23 @@ pub(super) fn compute_resized_sizing(
         } else {
             initial.height
         },
+    }
+}
+
+impl super::BendState {
+    pub(super) fn valid<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        view: &CanvasView,
+        policy: &GraphPolicy,
+    ) -> bool {
+        source.edge(self.edge).is_some_and(|edge| {
+            !edge.hidden
+                && edge.route == self.initial_route
+                && edge.route.supports_bend_handle()
+                && policy.edge_bendable(&edge)
+                && edge_effectively_visible(view, &edge)
+                && !view.has_active_derived_route(self.edge)
+        })
     }
 }

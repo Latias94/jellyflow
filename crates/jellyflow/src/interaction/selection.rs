@@ -97,6 +97,7 @@ impl CanvasController {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct SelectionScratch {
+    polygon: PolygonIndex,
     node_candidates: Vec<NodeId>,
     edge_candidates: Vec<EdgeId>,
     hit_nodes: Vec<NodeId>,
@@ -185,6 +186,9 @@ fn select_region<S: GraphSource + ?Sized>(
     live: Option<&crate::view::LiveGeometry>,
     scratch: &mut SelectionScratch,
 ) -> bool {
+    if let Some(points) = polygon {
+        scratch.polygon.rebuild(points);
+    }
     let nodes = live.map(|g| &g.nodes);
     let hulls = live.map(|g| &g.hulls);
     view.live_nodes_in_rect_into(rect, nodes, hulls, &mut scratch.node_candidates);
@@ -219,7 +223,7 @@ fn select_region<S: GraphSource + ?Sized>(
             // A gesture entirely inside a backdrop selects its contents only.
             let hull_hits = policy.node_selectable(&n)
                 && (!contains || rect.contains_rect(hull.bounds()))
-                && (point_in_polygon(hull.top_right_anchor(), region)
+                && (scratch.polygon.contains(hull.top_right_anchor(), region)
                     || view.hull_crosses_region(hull, region));
             if hull_hits || !projected_only {
                 if hull_hits {
@@ -243,7 +247,11 @@ fn select_region<S: GraphSource + ?Sized>(
                 bounds.intersects(rect)
             })
             && !((n.is_container || n.z_index < 0) && bounds.contains_rect(rect))
-            && polygon.is_none_or(|p| bounds.center().is_some_and(|c| point_in_polygon(c, p)))
+            && polygon.is_none_or(|p| {
+                bounds
+                    .center()
+                    .is_some_and(|c| scratch.polygon.contains(c, p))
+            })
         {
             scratch.hit_nodes.push(id);
         }
@@ -253,7 +261,7 @@ fn select_region<S: GraphSource + ?Sized>(
         scratch.hit_branches.clear();
         return apply_hit_selection(view, scratch, mode, baseline);
     }
-    let inside = |point| polygon.is_none_or(|p| point_in_polygon(point, p));
+    let inside = |point| polygon.is_none_or(|p| scratch.polygon.contains(point, p));
     view.live_edges_in_rect_into(
         source,
         rect,
@@ -449,15 +457,8 @@ fn point_in_polygon(point: CanvasPoint, polygon: &[CanvasPoint]) -> bool {
     for i in 0..polygon.len() {
         let pi = polygon[i];
         let pj = polygon[j];
-        let crosses_y = (pi.y > point.y) != (pj.y > point.y);
-        if crosses_y {
-            let denom = pj.y - pi.y;
-            if denom.abs() > f32::EPSILON {
-                let x_intersect = (pj.x - pi.x) * (point.y - pi.y) / denom + pi.x;
-                if point.x < x_intersect {
-                    inside = !inside;
-                }
-            }
+        if crosses_ray(point, pi, pj) {
+            inside = !inside;
         }
         j = i;
     }
@@ -531,5 +532,83 @@ pub(super) fn delete_selection<S: GraphSource + ?Sized>(
     }
     if !nodes.is_empty() || !edges.is_empty() {
         batch.changes.push(GraphChange::Delete { nodes, edges });
+    }
+}
+
+/// Group polygon segments by vertical range once per sample. Each parity query
+/// visits only edges whose range overlaps the query row.
+#[derive(Debug, Clone, Default)]
+struct PolygonIndex {
+    bins: Vec<Vec<usize>>,
+    top: f32,
+    scale: f32,
+}
+impl PolygonIndex {
+    fn row(&self, y: f32) -> usize {
+        (((y - self.top) * self.scale) as usize).min(self.bins.len() - 1)
+    }
+    fn rebuild(&mut self, points: &[CanvasPoint]) {
+        if points.len() < 32 {
+            return;
+        }
+        let Some(bounds) = polygon_bounds(points) else {
+            return;
+        };
+        let rows = (points.len() as f32).sqrt().ceil().min(128.) as usize;
+        self.bins.resize_with(rows, Vec::new);
+        for bin in &mut self.bins {
+            bin.clear();
+        }
+        self.top = bounds.top();
+        self.scale = rows as f32 / bounds.size.height.max(f32::EPSILON);
+        for (i, p) in points.iter().enumerate() {
+            let j = if i == 0 { points.len() - 1 } else { i - 1 };
+            let a = self.row(p.y);
+            let b = self.row(points[j].y);
+            for row in &mut self.bins[a.min(b)..=a.max(b)] {
+                row.push(i);
+            }
+        }
+    }
+    fn contains(&self, point: CanvasPoint, points: &[CanvasPoint]) -> bool {
+        if points.len() < 32 {
+            return point_in_polygon(point, points);
+        }
+        if !point.is_finite() {
+            return false;
+        }
+        let mut inside = false;
+        for &i in &self.bins[self.row(point.y)] {
+            let a = points[i];
+            let b = points[if i == 0 { points.len() - 1 } else { i - 1 }];
+            if crosses_ray(point, a, b) {
+                inside = !inside;
+            }
+        }
+        inside
+    }
+}
+fn crosses_ray(point: CanvasPoint, a: CanvasPoint, b: CanvasPoint) -> bool {
+    (a.y > point.y) != (b.y > point.y)
+        && (b.y - a.y).abs() > f32::EPSILON
+        && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x
+}
+
+#[test]
+fn indexed_parity_matches_scalar_at_vertices_and_between_rows() {
+    let polygon: Vec<_> = (0..2048)
+        .map(|i| {
+            let angle = i as f32 * std::f32::consts::TAU / 2048.;
+            CanvasPoint::new(300. * angle.cos(), 200. * angle.sin())
+        })
+        .collect();
+    let mut index = PolygonIndex::default();
+    index.rebuild(&polygon);
+    assert!(index.bins.iter().all(|row| row.len() < polygon.len() / 2));
+    for &p in polygon.iter().step_by(13) {
+        for x in [p.x, 0., 299., -301.] {
+            let q = CanvasPoint::new(x, p.y);
+            assert_eq!(index.contains(q, &polygon), point_in_polygon(q, &polygon));
+        }
     }
 }

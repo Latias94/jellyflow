@@ -1,3 +1,4 @@
+use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
 
 use crate::ids::{EdgeId, NodeId};
@@ -27,6 +28,8 @@ impl<N: Clone, E: Clone, P: Clone> GraphStore<N, E, P> {
         // its edges. Only publish after validating the complete staged graph.
         let mut staged = Staged {
             graph: self.graph.clone(),
+            live: &self.graph,
+            links: LinkChanges::collect(op),
             ops: Vec::new(),
             gate: StagedPolicyGate::default(),
             eq: self.payload_eq.as_ref(),
@@ -68,17 +71,20 @@ impl StagedPolicyGate {
             .as_ref()
             .map(|v| move |from, to, kind| v(graph, from, to, kind));
         for edge in self.edges.iter().filter_map(|id| graph.edges.get(id)) {
+            let from = ConnectionEndpoint::new(edge.source, edge.source_anchor);
+            let to = ConnectionEndpoint::new(edge.target, edge.target_anchor);
             let decision = evaluate_connection(
                 graph,
                 &store.policy,
-                ConnectionEndpoint::new(edge.source, edge.source_anchor),
-                ConnectionEndpoint::new(edge.target, edge.target_anchor),
+                from,
+                to,
                 edge.kind,
                 Some(edge.id),
                 custom.as_ref().map(|f| f as ConnectionValidator<'_>),
             );
-            // A replacement would evict a connection outside the history entry.
-            if !matches!(decision, ConnectionDecision::Allowed { replaced_edges, .. } if replaced_edges.is_empty())
+            // Replay must neither evict other connections nor reverse the stored direction.
+            if !matches!(decision, ConnectionDecision::Allowed { source, target, replaced_edges, .. }
+                if source == from && target == to && replaced_edges.is_empty())
             {
                 return None;
             }
@@ -87,9 +93,104 @@ impl StagedPolicyGate {
     }
 }
 
+// Normal replay needs intermediate detachments to maintain incidence indexes.
+// Guarded replay owns only net edits. If the live link still matches, replay the
+// entire chain so the replacement history entry can also be replayed normally.
+#[derive(Default)]
+struct LinkChanges {
+    parents: FxHashMap<NodeId, (Option<NodeId>, Option<NodeId>)>,
+    containers: FxHashMap<NodeId, (Option<NodeId>, Option<NodeId>)>,
+    sources: FxHashMap<EdgeId, (ConnectionEndpoint, ConnectionEndpoint)>,
+    targets: FxHashMap<EdgeId, (ConnectionEndpoint, ConnectionEndpoint)>,
+}
+
+impl LinkChanges {
+    fn collect<N, E, P>(op: &UndoOp<N, E, P>) -> Self {
+        let mut links = Self::default();
+        links.record(op);
+        links
+    }
+
+    fn record<N, E, P>(&mut self, op: &UndoOp<N, E, P>) {
+        match op {
+            UndoOp::Batch { ops, .. } => {
+                for op in ops {
+                    self.record(op);
+                }
+            }
+            UndoOp::ReparentBranch {
+                node,
+                old_parent,
+                new_parent,
+                ..
+            } => {
+                self.parents
+                    .entry(*node)
+                    .or_insert((*old_parent, *new_parent))
+                    .1 = *new_parent;
+            }
+            UndoOp::SetContainer {
+                node,
+                before,
+                after,
+            } => {
+                self.containers.entry(*node).or_insert((*before, *after)).1 = *after;
+            }
+            UndoOp::Delete {
+                reparented_branches,
+                reparented_containers,
+                ..
+            } => {
+                for &(id, before, after) in reparented_branches {
+                    self.parents.entry(id).or_insert((before, after)).1 = after;
+                }
+                for &(id, before, after) in reparented_containers {
+                    self.containers.entry(id).or_insert((before, after)).1 = after;
+                }
+            }
+            UndoOp::Reconnect {
+                edge,
+                old_source,
+                old_source_anchor,
+                old_target,
+                old_target_anchor,
+                new_source,
+                new_source_anchor,
+                new_target,
+                new_target_anchor,
+                ..
+            } => {
+                let source = ConnectionEndpoint::new(*new_source, *new_source_anchor);
+                let target = ConnectionEndpoint::new(*new_target, *new_target_anchor);
+                self.sources
+                    .entry(*edge)
+                    .or_insert((
+                        ConnectionEndpoint::new(*old_source, *old_source_anchor),
+                        source,
+                    ))
+                    .1 = source;
+                self.targets
+                    .entry(*edge)
+                    .or_insert((
+                        ConnectionEndpoint::new(*old_target, *old_target_anchor),
+                        target,
+                    ))
+                    .1 = target;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn remotely_changed<T: PartialEq>(change: Option<&(T, T)>, live: &T) -> bool {
+    change.is_some_and(|(before, after)| before == after && live != before)
+}
+
 struct Staged<'a, N, E, P> {
     gate: StagedPolicyGate,
+    links: LinkChanges,
     graph: Graph<N, E, P>,
+    live: &'a Graph<N, E, P>,
     ops: Vec<UndoOp<N, E, P>>,
     eq: Option<&'a PayloadEq<N, E, P>>,
 }
@@ -252,7 +353,11 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
                 node,
                 before,
                 after,
-            } => property!(node, nodes, container, SetContainer, before, after),
+            } => {
+                if !self.preserve_container(*node) {
+                    property!(node, nodes, container, SetContainer, before, after);
+                }
+            }
             UndoOp::SetBranchOffset {
                 node,
                 before,
@@ -331,7 +436,7 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
                 new_side,
             } => {
                 if let Some(live) = self.graph.nodes.get(node) {
-                    let parent_changed = old_parent != new_parent;
+                    let parent_changed = old_parent != new_parent && !self.preserve_parent(*node);
                     let order_changed = old_order != new_order;
                     let side_changed = old_side != new_side;
                     if order_changed && !parent_changed && live.branch_parent != *old_parent {
@@ -480,16 +585,22 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
             UndoOp::TranslateEdgeExtraLabels { edge, points } => {
                 if let Some(record) = self.graph.edges.get_mut(edge) {
                     let mut changed = Vec::new();
-                    for (index, before, after) in points {
-                        let Some(label) = record.extra_labels.get_mut(*index) else {
-                            continue;
-                        };
+                    for (index, text, before, after) in points {
+                        let label = record.extra_labels.get_mut(*index)?;
                         let EdgeLabelPlacement::CanvasPoint(live) = &mut label.placement else {
-                            continue;
+                            return None;
                         };
+                        if label.text != *text || *live != *desired(undo, after, before) {
+                            return None;
+                        }
                         let target = *desired(undo, before, after);
                         if *live != target {
-                            changed.push((*index, std::mem::replace(live, target), target));
+                            changed.push((
+                                *index,
+                                text.clone(),
+                                std::mem::replace(live, target),
+                                target,
+                            ));
                         }
                     }
                     if !changed.is_empty() {
@@ -551,6 +662,7 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
                 }
                 for (id, before, after) in reparented_branches {
                     if let Some(record) = self.graph.nodes.get(id)
+                        && !self.preserve_parent(*id)
                         && record.branch_parent == *desired(undo, after, before)
                     {
                         self.set_branch(
@@ -562,7 +674,8 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
                     }
                 }
                 for (id, before, after) in reparented_containers {
-                    if let Some(record) = self.graph.nodes.get_mut(id)
+                    if !self.preserve_container(*id)
+                        && let Some(record) = self.graph.nodes.get_mut(id)
                         && record.container == *desired(undo, after, before)
                         && before != after
                     {
@@ -655,6 +768,20 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
         Some(())
     }
 
+    fn preserve_parent(&self, id: NodeId) -> bool {
+        self.live
+            .nodes
+            .get(&id)
+            .is_some_and(|n| remotely_changed(self.links.parents.get(&id), &n.branch_parent))
+    }
+
+    fn preserve_container(&self, id: NodeId) -> bool {
+        self.live
+            .nodes
+            .get(&id)
+            .is_some_and(|n| remotely_changed(self.links.containers.get(&id), &n.container))
+    }
+
     fn removed_edges_unchanged(&self, removed: &[Edge<E>]) -> bool {
         removed.iter().all(|expected| {
             self.graph.edges.get(&expected.id).is_none_or(|live| {
@@ -703,15 +830,26 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
         let record = self.graph.edges.get_mut(&id)?;
         let live_source = ConnectionEndpoint::new(record.source, record.source_anchor);
         let live_target = ConnectionEndpoint::new(record.target, record.target_anchor);
-        let endpoint = |live, (before, after)| {
-            if before == after {
+        let original = self.live.edges.get(&id);
+        let endpoint = |live, (before, after), change, initial: Option<ConnectionEndpoint>| {
+            if before == after || initial.is_some_and(|v| remotely_changed(change, &v)) {
                 live
             } else {
                 *desired(undo, &before, &after)
             }
         };
-        let source = endpoint(live_source, source);
-        let target = endpoint(live_target, target);
+        let source = endpoint(
+            live_source,
+            source,
+            self.links.sources.get(&id),
+            original.map(|e| ConnectionEndpoint::new(e.source, e.source_anchor)),
+        );
+        let target = endpoint(
+            live_target,
+            target,
+            self.links.targets.get(&id),
+            original.map(|e| ConnectionEndpoint::new(e.target, e.target_anchor)),
+        );
         if (source, target) != (live_source, live_target) {
             self.gate.edges.insert(id);
             record.source = source.node;
@@ -763,6 +901,9 @@ impl<N: Clone, E: Clone, P: Clone> Staged<'_, N, E, P> {
     }
 
     fn remove(&mut self, nodes: &[Node<N>], ports: &[Port<P>], edges: &[Edge<E>]) -> Option<()> {
+        if (!nodes.is_empty() || !ports.is_empty()) && !self.removed_edges_unchanged(edges) {
+            return None;
+        }
         let nodes: BTreeSet<_> = nodes.iter().map(|n| n.id).collect();
         let ports: BTreeSet<_> = ports.iter().map(|p| p.id).collect();
         let edges: BTreeSet<_> = edges.iter().map(|e| e.id).collect();

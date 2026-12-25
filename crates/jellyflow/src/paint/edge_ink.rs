@@ -191,6 +191,7 @@ pub struct EdgeInkInput<C = [u8; 4]> {
     pub elapsed_secs: f64,
     pub source_marker: EdgeMarkerKind,
     pub target_marker: EdgeMarkerKind,
+    pub source_marker_backoff_px: f32,
     pub target_marker_backoff_px: f32,
     pub hide_markers: bool,
     pub simplified_lod: bool,
@@ -225,6 +226,7 @@ impl<C> EdgeInkInput<C> {
             elapsed_secs: 0.0,
             source_marker: EdgeMarkerKind::None,
             target_marker: EdgeMarkerKind::None,
+            source_marker_backoff_px: 0.,
             target_marker_backoff_px: 0.0,
             hide_markers: false,
             simplified_lod: false,
@@ -257,6 +259,7 @@ impl<C> EdgeInkInput<C> {
             elapsed_secs: 0.0,
             source_marker: item.source_marker,
             target_marker: item.target_marker,
+            source_marker_backoff_px: item.source_marker_backoff_px,
             target_marker_backoff_px: item.target_marker_backoff_px,
             hide_markers: item.hide_markers,
             simplified_lod: item.simplified_lod,
@@ -645,7 +648,14 @@ pub fn resolve_edge_ink<C: Copy>(
         halo,
         label_knockout,
         marker_scale: input.style.marker_scale.unwrap_or(1.0),
-        source_backoff_px: input.style.source_backoff_px,
+        source_backoff_px: if source_marker != EdgeMarkerKind::None
+            && input.source_marker_backoff_px > 0.
+            && input.source_marker_backoff_px.is_finite()
+        {
+            input.style.source_backoff_px.max(0.) + input.source_marker_backoff_px
+        } else {
+            input.style.source_backoff_px
+        },
         target_backoff_px: input.style.target_backoff_px,
         target_marker_backoff_px,
         simplified_lod: input.simplified_lod,

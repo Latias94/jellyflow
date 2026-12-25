@@ -342,28 +342,59 @@ impl CanvasView {
         if internal.effectively_visible {
             return Some(node);
         }
-        let mut visited = FxHashSet::default();
-        let mut pending = vec![node];
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
-                continue;
+        // Most folded endpoints have just one successor. Only a genuine
+        // fork needs the depth-first fallback with cycle detection.
+        let mut current = node;
+        for _ in 0..self.nodes.len() {
+            let n = self.nodes.get(&current)?;
+            if n.effectively_visible {
+                return Some(current);
             }
-            let Some(node) = self.nodes.get(&id) else {
-                continue;
-            };
-            if node.effectively_visible {
-                return Some(id);
+            if n.doc_hidden || self.is_view_hidden(current) || !n.in_focus_scope {
+                return None;
             }
-            if node.doc_hidden || self.is_view_hidden(id) || !node.in_focus_scope {
-                continue;
-            }
-            pending.extend(node.visibility_block.and_then(|block| match block {
+            let branch = n.visibility_block.and_then(|block| match block {
                 VisibilityBlock::Folded(id) => Some(id),
-                VisibilityBlock::HiddenRange(endpoint) => endpoint,
-            }));
-            pending.extend(node.container_block);
+                VisibilityBlock::HiddenRange(id) => id,
+            });
+            if n.container_block.is_some() && branch.is_some() && n.container_block != branch {
+                return self.resolve_proxy_fork(current);
+            }
+            current = n.container_block.or(branch)?;
         }
         None
+    }
+    fn resolve_proxy_fork(&self, node: NodeId) -> Option<NodeId> {
+        // A node can be blocked on both axes. Preserve depth-first precedence
+        // while retaining the uncommon fork's storage across endpoint queries.
+        thread_local! {
+            static FORK: std::cell::RefCell<(FxHashSet<NodeId>, Vec<NodeId>)> = Default::default();
+        }
+        FORK.with_borrow_mut(|(visited, pending)| {
+            visited.clear();
+            pending.clear();
+            pending.push(node);
+            while let Some(id) = pending.pop() {
+                if !visited.insert(id) {
+                    continue;
+                }
+                let Some(node) = self.nodes.get(&id) else {
+                    continue;
+                };
+                if node.effectively_visible {
+                    return Some(id);
+                }
+                if node.doc_hidden || self.is_view_hidden(id) || !node.in_focus_scope {
+                    continue;
+                }
+                pending.extend(node.visibility_block.and_then(|block| match block {
+                    VisibilityBlock::Folded(id) => Some(id),
+                    VisibilityBlock::HiddenRange(endpoint) => endpoint,
+                }));
+                pending.extend(node.container_block);
+            }
+            None
+        })
     }
 
     /// Returns `true` if `node` currently has at least one branch child in the synchronized tree.
@@ -758,7 +789,7 @@ impl CanvasView {
             }
         }
         for (parent, mut list) in branch_map {
-            list.sort();
+            list.sort_unstable();
             self.branch_children
                 .insert(parent, list.into_iter().map(|(_, id)| id).collect());
         }
@@ -768,7 +799,7 @@ impl CanvasView {
             .chain(self.summaries_by_parent.values_mut())
             .chain(self.summaries_by_target.values_mut())
         {
-            children.sort();
+            children.sort_unstable();
         }
 
         // A hoisted subtree still inherits orientation from its document ancestors.

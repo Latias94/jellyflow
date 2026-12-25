@@ -241,7 +241,7 @@ pub fn sync_fold_compaction_with_options<S: GraphSource + ?Sized>(
     scratch: &mut LayoutScratch,
     options: CompactionOptions,
 ) -> Result<bool, MindmapError> {
-    let old_count = engine.view().view_layout_overrides().len();
+    let old_count = engine.view().fold_compaction_overrides().len();
     let fresh = fresh_projection(source, engine);
     let layouts = plan_fold_compaction(
         source,
@@ -252,7 +252,7 @@ pub fn sync_fold_compaction_with_options<S: GraphSource + ?Sized>(
     )?;
     engine.sync(source);
     Ok(commit_layouts(engine, layouts, options)
-        || old_count != engine.view().view_layout_overrides().len())
+        || old_count != engine.view().fold_compaction_overrides().len())
 }
 
 impl From<bool> for CompactionOptions {
@@ -321,9 +321,9 @@ pub(crate) fn commit_layouts(
     layouts: RestingLayouts,
     options: CompactionOptions,
 ) -> bool {
-    let changed = engine.view().view_layout_overrides() != &layouts;
+    let changed = engine.view().fold_compaction_overrides() != &layouts;
     if changed || (!options.animate && engine.is_layout_animating()) {
-        engine.replace_all_resting_overrides(layouts, options.animate);
+        engine.replace_fold_compaction_overrides(layouts, options.animate);
     }
     changed
 }
@@ -662,7 +662,20 @@ pub(crate) fn obstacle_bounds(
     if !geometry.is_visible(node) || (node.is_container && !collapsed) {
         return Ok(None);
     }
-    let pos = placement.map_or(node.pos, |p| p.pos);
+    let projected = geometry
+        .view_container_rects
+        .get(&node.id)
+        .filter(|_| node.is_container);
+    let pos = placement.map_or_else(
+        || {
+            geometry
+                .view_positions
+                .get(&node.id)
+                .copied()
+                .unwrap_or(node.pos)
+        },
+        |p| p.pos,
+    );
     let size = placement.filter(|_| !collapsed).map_or_else(
         || {
             node.sizing
@@ -670,8 +683,10 @@ pub(crate) fn obstacle_bounds(
         },
         |p| p.size,
     );
-    let expanded =
-        node_bounds_checked(pos, size, node.origin).ok_or(StoreError::InvalidGeometry)?;
+    let expanded = match (placement, projected) {
+        (None, Some(rect)) => *rect,
+        _ => node_bounds_checked(pos, size, node.origin).ok_or(StoreError::InvalidGeometry)?,
+    };
     let size = geometry
         .collapsed_container_size(node, expanded.size)
         .unwrap_or(expanded.size);
@@ -739,11 +754,11 @@ pub fn root_drop_position<S: GraphSource + ?Sized>(
     if !valid {
         return None;
     }
-    intervals.sort_by(|a, b| {
+    intervals.sort_unstable_by(|a, b| {
         if before {
-            b.1.total_cmp(&a.1)
+            b.1.total_cmp(&a.1).then_with(|| b.0.total_cmp(&a.0))
         } else {
-            a.0.total_cmp(&b.0)
+            a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))
         }
     });
     let mut pos = if before {

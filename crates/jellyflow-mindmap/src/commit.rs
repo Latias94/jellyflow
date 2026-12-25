@@ -19,6 +19,8 @@ pub struct MindmapCommitReport {
 
 /// Commit pending records and existing-record edits together. A validated projection-only
 /// plan updates the pane with a document no-op. Rejections preserve pending input and camera directives.
+/// View-derived plans require the original pane and unchanged coordinate locks. Document-only
+/// plans can be applied in any pane that allows all proposed coordinate writes.
 pub fn apply_mindmap_plan_to_engine<T: MindmapCommitTarget + ?Sized>(
     engine: &mut CanvasEngine,
     target: &mut T,
@@ -38,7 +40,20 @@ pub fn apply_mindmap_plan_to_engine<T: MindmapCommitTarget + ?Sized>(
     let projection_only = plan.create_nodes.is_empty()
         && plan.changes.is_empty()
         && (!plan.projected_positions.is_empty() || !plan.projected_container_rects.is_empty());
-    let outcome = if projection_only {
+    let stale_pane = plan.view_origin.is_some_and(|(pane, rev)| {
+        pane != engine.pane_id().as_u64() || engine.view().coordinate_lock_rev() != rev
+    });
+    let outcome = if stale_pane {
+        ApplyOutcome::Rejected(jellyflow::CommitError::Validation(
+            "stale mindmap pane or coordinate policy".into(),
+        ))
+    } else if engine
+        .view()
+        .first_locked_coordinate_write(target, &plan.changes)
+        .is_some()
+    {
+        ApplyOutcome::Rejected(jellyflow::CommitError::ReadOnly)
+    } else if projection_only {
         plan.validate_for(target)
             .map_or_else(ApplyOutcome::Rejected, |()| ApplyOutcome::Noop)
     } else {
@@ -102,6 +117,17 @@ impl MindmapCommitReport {
         };
         if receipt.document_key() != source.document_key()
             || source.revisions() != Some(receipt.revisions)
+            || plan.view_origin.is_some_and(|(pane, rev)| {
+                let view = engine.view();
+                pane != engine.pane_id().as_u64() || (rev != view.coordinate_lock_rev()
+                    // Receipt sync may invalidate unrelated routes or remove merged nodes.
+                    && plan.drop_projection.as_ref().is_none_or(|snapshot| {
+                        snapshot.policy != view.layout_coordinate_policy()
+                            || snapshot.owners.iter().any(|(&id, &owner)| {
+                                source.node(id).is_some() && owner != (view.is_node_projected(id), view.projected_layout_owner(id))
+                            })
+                    }))
+            })
             || !engine.is_spatially_synced_with(source)
             || !effects
                 .events
@@ -137,12 +163,22 @@ fn finish_commit<S: GraphSource + ?Sized>(
         // Patch the winning scopes in place so clearing a scope still releases its members.
         let mut patches = std::collections::BTreeMap::new();
         let owner_for = |id| {
-            engine.view().projected_layout_owner(id).unwrap_or_else(|| {
-                match plan.affected_roots.as_slice() {
+            engine
+                .view()
+                .projected_layout_owner(id)
+                .or_else(|| {
+                    let frame = plan
+                        .create_nodes
+                        .iter()
+                        .find(|p| p.spec.id == id)?
+                        .spec
+                        .container?;
+                    engine.view().projected_layout_owner(frame)
+                })
+                .unwrap_or_else(|| match plan.affected_roots.as_slice() {
                     [root] if engine.view().locks_node_coordinates(*root) => *root,
                     _ => id,
-                }
-            })
+                })
         };
         for (&id, &pos) in &plan.projected_positions {
             patches

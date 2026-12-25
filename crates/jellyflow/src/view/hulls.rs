@@ -40,6 +40,7 @@ pub(super) struct HullCache {
     pub(super) index: HierarchicalSpatialIndex<NodeId>,
     resting: Arc<HullMap>,
     dirty: FxHashSet<NodeId>,
+    pub(super) motion: crate::spatial::SharedScratch<(LiveNodeRects, FrameHulls)>,
 }
 
 impl HullCache {
@@ -96,6 +97,13 @@ pub(crate) struct FrameHulls {
 }
 
 impl FrameHulls {
+    pub(crate) fn clear(&mut self) {
+        self.resting = None;
+        self.moving.clear();
+    }
+    pub(super) fn resting_release(&mut self) {
+        self.resting = None;
+    }
     pub(crate) fn get(&self, id: NodeId) -> Option<&RoundedHull> {
         match self.moving.get(&id) {
             Some(hull) => hull.as_ref(),
@@ -105,6 +113,13 @@ impl FrameHulls {
 }
 
 impl CanvasView {
+    pub(super) fn shares_resting_hulls(&self, frame: &FrameHulls) -> bool {
+        frame
+            .resting
+            .as_ref()
+            .is_some_and(|map| Arc::ptr_eq(map, &self.hulls.resting))
+    }
+
     /// Enables a view-local outline derived solely from explicit container membership.
     pub fn set_container_hull(&mut self, container: NodeId, options: Option<HullOptions>) -> bool {
         if let Some(options) = options {

@@ -252,6 +252,14 @@ impl<N, E, P> GraphSource for Graph<N, E, P> {
         self.edges.len()
     }
 
+    fn exact_node_count(&self) -> Option<usize> {
+        Some(self.nodes.len())
+    }
+
+    fn exact_edge_count(&self) -> Option<usize> {
+        Some(self.edges.len())
+    }
+
     fn for_each_port(&self, f: &mut dyn FnMut(PortFacts<'_>)) {
         for port in self.ports.values() {
             f(port_to_facts(port));
@@ -266,6 +274,15 @@ impl<N, E, P> GraphSource for Graph<N, E, P> {
         for node in self.nodes.values() {
             f(node_to_facts(node));
         }
+    }
+
+    fn try_for_each_node(
+        &self,
+        visit: &mut dyn FnMut(NodeFacts<'_>) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
+        self.nodes
+            .values()
+            .try_for_each(|record| visit(node_to_facts(record)))
     }
 
     fn port(&self, id: PortId) -> Option<PortFacts<'_>> {
@@ -286,6 +303,15 @@ impl<N, E, P> GraphSource for Graph<N, E, P> {
         for edge in self.edges.values() {
             f(edge_to_facts(edge));
         }
+    }
+
+    fn try_for_each_edge(
+        &self,
+        visit: &mut dyn FnMut(EdgeFacts<'_>) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
+        self.edges
+            .values()
+            .try_for_each(|record| visit(edge_to_facts(record)))
     }
 }
 
@@ -325,6 +351,14 @@ impl<N, E, P> GraphSource for GraphStore<N, E, P> {
         self.graph.edges.len()
     }
 
+    fn exact_node_count(&self) -> Option<usize> {
+        self.graph.exact_node_count()
+    }
+
+    fn exact_edge_count(&self) -> Option<usize> {
+        self.graph.exact_edge_count()
+    }
+
     fn for_each_port(&self, f: &mut dyn FnMut(PortFacts<'_>)) {
         for port in self.graph.ports.values() {
             f(port_to_facts(port));
@@ -339,6 +373,13 @@ impl<N, E, P> GraphSource for GraphStore<N, E, P> {
         for node in self.graph.nodes.values() {
             f(node_to_facts(node));
         }
+    }
+
+    fn try_for_each_node(
+        &self,
+        visit: &mut dyn FnMut(NodeFacts<'_>) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
+        self.graph.try_for_each_node(visit)
     }
 
     fn port(&self, id: PortId) -> Option<PortFacts<'_>> {
@@ -363,6 +404,13 @@ impl<N, E, P> GraphSource for GraphStore<N, E, P> {
         for edge in self.graph.edges.values() {
             f(edge_to_facts(edge));
         }
+    }
+
+    fn try_for_each_edge(
+        &self,
+        visit: &mut dyn FnMut(EdgeFacts<'_>) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
+        self.graph.try_for_each_edge(visit)
     }
 
     fn for_each_port_edge(&self, port: PortId, f: &mut dyn FnMut(EdgeId)) {

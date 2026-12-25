@@ -39,6 +39,40 @@ fn node_at(x: f32, y: f32) -> Node {
 }
 
 #[test]
+fn live_visibility_reuses_moving_hull_buffers() {
+    let mut graph: Graph = Graph::new();
+    let owner = graph.add_node(Node::container_frame(
+        "owner",
+        CanvasRect::new(CanvasPoint::new(500., 500.), CanvasSize::new(400., 300.)),
+        (),
+    ));
+    let child = graph.add_node(
+        node_at(200., 50.)
+            .with_fixed_size(CanvasSize::new(100., 60.))
+            .with_container(owner),
+    );
+    let mut view = CanvasView::new();
+    view.sync_graph(&graph);
+    view.set_container_hull(owner, Some(HullOptions::new(24., 4.)));
+    let area = ViewRect::new(ViewPoint::default(), ViewSize::new(100., 100.));
+    let mut live = InteractionPresentation::default();
+    live.dragging_nodes.insert(child);
+    for i in 0..32 {
+        let visible = i % 2 == 0;
+        live.drag_delta = CanvasPoint::new(if visible { -95. } else { 100. }, 0.);
+        let n = allocations(|| {
+            assert_eq!(
+                view.has_live_visible_nodes(area, view.viewport(), &live),
+                visible
+            )
+        });
+        if i > 3 {
+            assert_eq!(n, 0);
+        }
+    }
+}
+
+#[test]
 fn default_keymap_and_idle_key_dispatch_are_allocation_free() {
     let mut engine = CanvasEngine::default();
     let graph: Graph = Graph::new();
@@ -1575,6 +1609,162 @@ fn camera_hover_workload(animate_layout: bool) {
             if i > 0 {
                 assert_eq!(count, 0, "camera hover {i}/{j}");
             }
+        }
+    }
+}
+
+#[test]
+fn large_scene_500_nodes_1000_edges_frame_and_drag_are_zero_alloc() {
+    let mut graph: Graph = Graph::new();
+    let cols = 25usize;
+    let rows = 20usize;
+    let mut ids = Vec::with_capacity(cols * rows);
+    for r in 0..rows {
+        for c in 0..cols {
+            let x = c as f32 * 48.0;
+            let y = r as f32 * 36.0;
+            let id = graph.add_node(
+                Node::new("n", CanvasPoint::new(x, y), ())
+                    .with_fixed_size(CanvasSize::new(36.0, 24.0)),
+            );
+            ids.push(id);
+        }
+    }
+    for i in 0..ids.len() {
+        let next = (i + 1) % ids.len();
+        let jump = (i + cols) % ids.len();
+        graph.add_edge(Edge::between_nodes(ids[i], ids[next]));
+        graph.add_edge(Edge::between_nodes(ids[i], ids[jump]));
+    }
+    assert_eq!(ids.len(), 500);
+    assert_eq!(graph.edges.len(), 1_000);
+
+    let mut store = GraphStore::for_profile(&CanvasProfile::shader_graph(), graph);
+    let mut profile = CanvasProfile::shader_graph();
+    profile.motion = MotionProfile::instant();
+    let mut engine = CanvasEngine::new(profile);
+    engine.set_alignment_snap(None);
+    engine.set_grid_snap(None);
+    let size = ViewSize::new(1400.0, 900.0);
+    engine.set_viewport(ViewportTransform::new(CanvasPoint::new(20.0, 20.0), 1.0).unwrap());
+
+    let mut mount = MountPlan::default();
+    let mut frame = FramePlan::default();
+    let mut fx = CanvasEffects::default();
+
+    // Warm up scene buffers and effects storage across all 500 visible nodes and 1,000 edges.
+    for i in 0..4 {
+        engine.set_viewport_into(
+            ViewportTransform::new(CanvasPoint::new(20.0 + (i % 2) as f32 * 2.0, 20.0), 1.0)
+                .unwrap(),
+            &mut fx,
+        );
+        engine.begin_frame_into(&store, size, &mut mount);
+        assert_eq!(
+            engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+            FinishFrameStatus::Accepted
+        );
+    }
+    assert_eq!(frame.foreground_nodes.len(), 500);
+    assert_eq!(mount.visible_edges.len(), 1_000);
+
+    // 1. Forced-rebuild pan across 500 visible nodes must stay strictly 0-alloc
+    //    (catches std driftsort scratch allocations in sort_nodes_for_paint).
+    for i in 0..6 {
+        let pan_x = 20.0 + if i % 2 == 0 { 4.0 } else { 0.0 };
+        let vp_allocs = allocations(|| {
+            engine.set_viewport_into(
+                ViewportTransform::new(CanvasPoint::new(pan_x, 20.0), 1.0).unwrap(),
+                &mut fx,
+            );
+        });
+        let begin_allocs = allocations(|| {
+            engine.begin_frame_into(&store, size, &mut mount);
+        });
+        let finish_allocs = allocations(|| {
+            assert_eq!(
+                engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+                FinishFrameStatus::Accepted
+            );
+        });
+        assert_eq!(frame.foreground_nodes.len(), 500);
+        assert_eq!(vp_allocs, 0, "500-node set_viewport_into iter {i}");
+        assert_eq!(begin_allocs, 0, "500-node begin_frame_into iter {i}");
+        assert_eq!(finish_allocs, 0, "500-node finish_frame_into iter {i}");
+    }
+
+    // Record pre-drag foreground paint order for non-dragged nodes.
+    let target = ids[0];
+    let expected_non_dragged: Vec<NodeId> = frame
+        .foreground_nodes
+        .iter()
+        .map(|item| item.id)
+        .filter(|&id| id != target)
+        .collect();
+
+    // Start dragging node 0 (positioned at canvas (0, 0) -> screen (20, 20) .. (56, 44)).
+    let down = PointerSample::new(
+        ViewPoint::new(38.0, 32.0),
+        PointerButton::Left,
+        Default::default(),
+        size,
+        1.0,
+        1,
+    );
+    engine.dispatch_into(
+        &mut store,
+        CanvasInput::PointerDown(down),
+        Default::default(),
+        &mut fx,
+    );
+    // Warm up live drag across double-buffered hit pools, dragged_foreground scratch,
+    // SpliceEdge preview state, and stretched incident Bezier flatten capacity, then verify
+    // every steady-state drag frame across 500 visible nodes allocates 0 bytes.
+    for step in 1..=20 {
+        let phase = if step <= 10 { step } else { 20 - step };
+        let mv = PointerSample::new(
+            ViewPoint::new(38.0 + phase as f32 * 5.0, 32.0 + phase as f32 * 3.0),
+            PointerButton::Left,
+            Default::default(),
+            size,
+            1.0 + step as f64 * 0.016,
+            1,
+        );
+        let move_allocs = allocations(|| {
+            engine.dispatch_into(
+                &mut store,
+                CanvasInput::PointerMove(mv),
+                Default::default(),
+                &mut fx,
+            );
+        });
+        let begin_allocs = allocations(|| {
+            engine.begin_frame_into(&store, size, &mut mount);
+        });
+        let finish_allocs = allocations(|| {
+            assert_eq!(
+                engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+                FinishFrameStatus::Accepted
+            );
+        });
+        assert_eq!(frame.foreground_nodes.len(), 500);
+        if step >= 3 {
+            // Dragged node must be painted last while all 499 others preserve relative order.
+            assert_eq!(frame.foreground_nodes.last().map(|n| n.id), Some(target));
+            assert!(
+                frame.foreground_nodes[..499]
+                    .iter()
+                    .map(|n| n.id)
+                    .eq(expected_non_dragged.iter().copied()),
+                "non-dragged paint order must be preserved"
+            );
+        }
+        if step >= 12 {
+            assert_eq!(
+                (move_allocs, begin_allocs, finish_allocs),
+                (0, 0, 0),
+                "500-node live drag iter {step} (move, begin, finish)"
+            );
         }
     }
 }
