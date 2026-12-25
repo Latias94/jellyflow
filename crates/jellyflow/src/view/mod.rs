@@ -1366,6 +1366,72 @@ impl CanvasView {
     }
 }
 
+/// Inline primary anchor and optional extra slots in authored order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LabelAnchors {
+    primary: crate::EdgePathSample,
+    extra: Vec<crate::EdgePathSample>,
+}
+impl LabelAnchors {
+    pub fn iter(&self) -> impl Iterator<Item = &crate::EdgePathSample> {
+        std::iter::once(&self.primary).chain(&self.extra)
+    }
+    pub fn len(&self) -> usize {
+        1 + self.extra.len()
+    }
+    pub const fn is_empty(&self) -> bool {
+        false
+    }
+}
+impl std::ops::Index<usize> for LabelAnchors {
+    type Output = crate::EdgePathSample;
+    fn index(&self, i: usize) -> &Self::Output {
+        if i == 0 {
+            &self.primary
+        } else {
+            &self.extra[i - 1]
+        }
+    }
+}
+impl CanvasView {
+    pub(crate) fn retained_route(&self, id: crate::ViewEdgeId) -> Option<RetainedRoute> {
+        match id {
+            crate::ViewEdgeId::Authored(e) => {
+                self.routes.get(&e).cloned().map(RetainedRoute::Authored)
+            }
+            crate::ViewEdgeId::Structural(n) => self
+                .structural_routes
+                .get(&n)
+                .cloned()
+                .map(RetainedRoute::Structural),
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub(crate) enum RetainedRoute {
+    Authored(std::sync::Arc<CachedEdgeRoute>),
+    Structural(std::sync::Arc<CachedStructuralRoute>),
+}
+impl RetainedRoute {
+    pub(crate) fn path(&self) -> &crate::EdgePath {
+        match self {
+            Self::Authored(r) => &r.path,
+            Self::Structural(r) => &r.path,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct LiveGeometryScratch {
+    affected: rustc_hash::FxHashSet<NodeId>,
+    wings: Vec<NodeId>,
+    visited: rustc_hash::FxHashSet<NodeId>,
+    hull_rects: Vec<CanvasRect>,
+    hull_segments: Vec<crate::EdgePathSegment>,
+    port_owners: FxHashSet<NodeId>,
+    hull: crate::HullScratch,
+    recycled_hulls: Vec<crate::RoundedHull>,
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1620,71 +1686,4 @@ mod tests {
         assert!(geom_view.dirty_edges.pending.contains(&edge));
         assert_eq!(geom_view.node_size(a), Some(CanvasSize::new(140.0, 72.0)));
     }
-}
-
-/// Inline primary anchor and optional extra slots in authored order.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LabelAnchors {
-    primary: crate::EdgePathSample,
-    extra: Vec<crate::EdgePathSample>,
-}
-impl LabelAnchors {
-    pub fn iter(&self) -> impl Iterator<Item = &crate::EdgePathSample> {
-        std::iter::once(&self.primary).chain(&self.extra)
-    }
-    pub fn len(&self) -> usize {
-        1 + self.extra.len()
-    }
-    pub const fn is_empty(&self) -> bool {
-        false
-    }
-}
-impl std::ops::Index<usize> for LabelAnchors {
-    type Output = crate::EdgePathSample;
-    fn index(&self, i: usize) -> &Self::Output {
-        if i == 0 {
-            &self.primary
-        } else {
-            &self.extra[i - 1]
-        }
-    }
-}
-impl CanvasView {
-    pub(crate) fn retained_route(&self, id: crate::ViewEdgeId) -> Option<RetainedRoute> {
-        match id {
-            crate::ViewEdgeId::Authored(e) => {
-                self.routes.get(&e).cloned().map(RetainedRoute::Authored)
-            }
-            crate::ViewEdgeId::Structural(n) => self
-                .structural_routes
-                .get(&n)
-                .cloned()
-                .map(RetainedRoute::Structural),
-        }
-    }
-}
-#[derive(Clone, Debug)]
-pub(crate) enum RetainedRoute {
-    Authored(std::sync::Arc<CachedEdgeRoute>),
-    Structural(std::sync::Arc<CachedStructuralRoute>),
-}
-impl RetainedRoute {
-    pub(crate) fn path(&self) -> &crate::EdgePath {
-        match self {
-            Self::Authored(r) => &r.path,
-            Self::Structural(r) => &r.path,
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct LiveGeometryScratch {
-    affected: rustc_hash::FxHashSet<NodeId>,
-    wings: Vec<NodeId>,
-    visited: rustc_hash::FxHashSet<NodeId>,
-    hull_rects: Vec<CanvasRect>,
-    hull_segments: Vec<crate::EdgePathSegment>,
-    port_owners: FxHashSet<NodeId>,
-    hull: crate::HullScratch,
-    recycled_hulls: Vec<crate::RoundedHull>,
 }

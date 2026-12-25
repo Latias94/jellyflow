@@ -113,7 +113,7 @@ impl Leg {
     fn new(a: ViewPoint, b: ViewPoint) -> Option<Self> {
         let delta = Vector::between(a, b);
         let len = delta.x.hypot(delta.y);
-        (len > 0.0 && len.is_finite()).then(|| Self {
+        (len > 0.0 && len.is_finite()).then_some(Self {
             dir: Vector {
                 x: delta.x / len,
                 y: delta.y / len,
@@ -224,8 +224,9 @@ fn inner_joins(
         let first = join.first;
         let last = join.last;
         if join.core == points[last] {
-            let support =
-                |radius: f32, len: f32| (radius > 0.0 && len > 2.0 * radius).then(|| radius / len);
+            let support = |radius: f32, len: f32| {
+                (radius > 0.0 && len > 2.0 * radius).then_some(radius / len)
+            };
             join.support_before = support(radii[first] + fringe, legs[first - 1].len);
             join.support_after = support(radii[last] + fringe, legs[last].len);
         }

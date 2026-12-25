@@ -698,43 +698,6 @@ impl CanvasView {
     }
 }
 
-#[cfg(test)]
-#[path = "../../tests/v015/wave23_emphasis_private.rs"]
-mod wave23_emphasis_private;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{CanvasPoint, Graph, GraphStore, Node};
-
-    #[test]
-    fn poisoned_emphasis_entry_is_rebuilt_before_reuse() {
-        let mut graph: Graph = Graph::new();
-        let node = graph.add_node(Node::new("card", CanvasPoint::default(), ()));
-        let store = GraphStore::new(graph);
-        let mut view = CanvasView::new();
-        view.sync_graph(&store);
-        view.selection_mut()
-            .select_node(node, SelectionMode::Replace);
-        view.set_emphasis_mode(EmphasisMode::selection_neighborhood(1));
-        let original = view.cached_emphasis(&store).unwrap();
-        let cache = &view.emphasis_cache.0;
-        let interrupted = std::panic::catch_unwind(|| {
-            let mut guard = cache.write().unwrap();
-            guard.as_mut().unwrap().reach = None;
-            panic!("interrupted cache update");
-        });
-        assert!(interrupted.is_err() && cache.is_poisoned());
-        let rebuilt = view.cached_emphasis(&store).unwrap();
-        assert_eq!(rebuilt, original);
-        assert!(!cache.is_poisoned());
-        assert!(std::sync::Arc::ptr_eq(
-            &rebuilt,
-            &view.cached_emphasis(&store).unwrap()
-        ));
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct LineageCursor {
     anchor: NodeId,
@@ -843,5 +806,41 @@ impl CanvasView {
         let next = cursor.peers[cursor.active];
         self.lineage = Some(cursor);
         Some(next)
+    }
+}
+#[cfg(test)]
+#[path = "../../tests/v015/wave23_emphasis_private.rs"]
+mod wave23_emphasis_private;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CanvasPoint, Graph, GraphStore, Node};
+
+    #[test]
+    fn poisoned_emphasis_entry_is_rebuilt_before_reuse() {
+        let mut graph: Graph = Graph::new();
+        let node = graph.add_node(Node::new("card", CanvasPoint::default(), ()));
+        let store = GraphStore::new(graph);
+        let mut view = CanvasView::new();
+        view.sync_graph(&store);
+        view.selection_mut()
+            .select_node(node, SelectionMode::Replace);
+        view.set_emphasis_mode(EmphasisMode::selection_neighborhood(1));
+        let original = view.cached_emphasis(&store).unwrap();
+        let cache = &view.emphasis_cache.0;
+        let interrupted = std::panic::catch_unwind(|| {
+            let mut guard = cache.write().unwrap();
+            guard.as_mut().unwrap().reach = None;
+            panic!("interrupted cache update");
+        });
+        assert!(interrupted.is_err() && cache.is_poisoned());
+        let rebuilt = view.cached_emphasis(&store).unwrap();
+        assert_eq!(rebuilt, original);
+        assert!(!cache.is_poisoned());
+        assert!(std::sync::Arc::ptr_eq(
+            &rebuilt,
+            &view.cached_emphasis(&store).unwrap()
+        ));
     }
 }

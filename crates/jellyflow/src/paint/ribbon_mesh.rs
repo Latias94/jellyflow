@@ -82,7 +82,7 @@ impl RibbonMeshBuilder {
             let [a, b] = options.half_widths;
             let radius = options
                 .per_point_half_width
-                .map_or_else(|| a * (1. - progress) + b * progress, |w| w[i]);
+                .map_or(a * (1. - progress) + b * progress, |w| w[i]);
             if !s.point.is_finite()
                 || !s.distance_px.is_finite()
                 || radius < 0.
