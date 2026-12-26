@@ -540,6 +540,12 @@ impl FlexTreeScratch {
             }
             for &index in component.iter().rev() {
                 let root = self.slots[index as usize];
+                // Both packers place ordinary children first, then measure summary_gap
+                // outward from the packed target envelopes at this level.
+                let packing = TreeOptions {
+                    rank_gap: options.rank_gap_for_parent(index == component[0]),
+                    ..*options
+                };
                 let mut bounds = root.bounds;
                 for left in [false, true] {
                     if left && root.mode != TreeMode::Bilateral {
@@ -567,12 +573,12 @@ impl FlexTreeScratch {
                             index,
                             &children,
                             &mut self.slots,
-                            options,
+                            &packing,
                             work,
                         )?;
                         break;
                     }
-                    groups.pack_wing(&children, mode, &mut self.slots, input, options, work)?;
+                    groups.pack_wing(&children, mode, &mut self.slots, input, &packing, work)?;
                     let vertical = matches!(mode, TreeMode::TopDown | TreeMode::BottomUp);
                     let (start, end) = root.bounds.interval(!vertical);
                     let offset = axis_shift(

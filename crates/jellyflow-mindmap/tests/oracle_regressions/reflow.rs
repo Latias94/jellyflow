@@ -896,3 +896,190 @@ fn summary_container_and_upstream_collision_fall_back_atomically() {
         }
     }
 }
+
+#[test]
+fn density_presets_are_opt_in_and_round_trip() {
+    use MindmapDensity::{Airy, Comfortable, Compact};
+    let default = MindmapPolicy::default();
+    assert_eq!(default.root_rank_gap, None);
+    assert!(
+        serde_json::to_value(&default)
+            .unwrap()
+            .get("root_rank_gap")
+            .is_none()
+    );
+    for (density, nodesep, ranksep, root_gap, edgesep) in [
+        (Compact, 24., 88., 112., 20.),
+        (Comfortable, 36., 120., 148., 24.),
+        (Airy, 48., 152., 184., 30.),
+    ] {
+        let p = default.clone().with_density(density);
+        assert_eq!(p.spacing, density.spacing());
+        assert_eq!(p.root_rank_gap, density.root_rank_gap());
+        assert_eq!(
+            (
+                p.spacing.nodesep,
+                p.spacing.ranksep,
+                p.root_rank_gap,
+                p.spacing.edgesep
+            ),
+            (nodesep, ranksep, Some(root_gap), edgesep)
+        );
+        let wire = serde_json::to_value(&p).unwrap();
+        assert_eq!(serde_json::from_value::<MindmapPolicy>(wire).unwrap(), p);
+        assert_eq!(p.with_root_rank_gap(None).root_rank_gap, None);
+    }
+}
+
+#[test]
+fn density_inserts_match_full_tree_depths_in_every_orientation() {
+    for mode in [
+        Mode::Right,
+        Mode::Left,
+        Mode::Bilateral,
+        Mode::TopDown,
+        Mode::BottomUp,
+        Mode::IndentOutline,
+    ] {
+        let p = policy(mode).with_density(MindmapDensity::Comfortable);
+        let full = p.clone().with_reflow(KeepEditedNode);
+        let mut s = GraphStore::new(graph([card(1, 0, Auto)]));
+        let sizes = LayoutGeometry::default();
+        for (parent, rank) in [(1, 148.), (2, 120.)] {
+            let cmd = Cmd::InsertChild {
+                parent: id(parent),
+                new_node: fixed_spec(parent + 1),
+                side: (mode == Mode::Bilateral && parent == 1).then_some(Left),
+            };
+            let expected = preview(&s, &full, &sizes, &cmd);
+            let local = round_trip(&mut s, &p, &sizes, &cmd);
+            assert!(local.used_local_slack, "{mode:?} {parent}");
+            assert_eq!(
+                local.preview_positions, expected.preview_positions,
+                "{mode:?} {parent}"
+            );
+            let delta = pos(&s, parent + 1) - pos(&s, parent);
+            let gap = match mode {
+                Mode::Left | Mode::Bilateral => -delta.x - 100.,
+                Mode::TopDown => delta.y - 80.,
+                Mode::BottomUp => -delta.y - 80.,
+                Mode::IndentOutline => delta.x,
+                _ => delta.x - 100.,
+            };
+            assert_eq!(gap, rank, "{mode:?} {parent}");
+        }
+    }
+}
+
+#[test]
+fn density_resizes_clear_only_the_edited_rank_and_match_full_solve() {
+    let p = policy(Mode::Right).with_density(MindmapDensity::Comfortable);
+    let full = p.clone().with_reflow(KeepEditedNode);
+    let mut s =
+        GraphStore::new(graph((1..=4).map(|i| {
+            card(i, i - 1, Right).with_sizing(NodeSizing::fixed_height(80.))
+        })));
+    let mut sizes = LayoutGeometry::default();
+    for i in 1..=4 {
+        sizes.node_sizes.insert(id(i), CanvasSize::new(100., 80.));
+    }
+    round_trip(&mut s, &p, &sizes, &tidy());
+    for i in 1..=3 {
+        sizes.node_sizes.insert(id(i), CanvasSize::new(156., 80.));
+        let expected = preview(&s, &full, &sizes, &resize(i));
+        let local = round_trip(&mut s, &p, &sizes, &resize(i));
+        assert!(local.used_local_slack);
+        assert_eq!(local.preview_positions, expected.preview_positions);
+        assert_eq!(pos(&s, 2).x - pos(&s, 1).x - 156., 148.);
+        assert_eq!(
+            pos(&s, i + 1).x - pos(&s, i).x - 156.,
+            if i == 1 { 148. } else { 120. }
+        );
+    }
+    for gap in [-1., f32::NAN, f32::INFINITY] {
+        let invalid = p.clone().with_root_rank_gap(Some(gap));
+        assert_eq!(
+            plan_mindmap_command(
+                &s,
+                &invalid,
+                &sizes,
+                &mut LayoutScratch::default(),
+                &resize(1)
+            ),
+            Err(MindmapError::Layout(LayoutError::InvalidGeometry))
+        );
+    }
+}
+
+#[test]
+fn pinned_left_card_growing_toward_the_root_preserves_the_density_gap() {
+    let p = policy(Mode::Bilateral).with_density(MindmapDensity::Comfortable);
+    let mut s = GraphStore::new(graph([
+        card(1, 0, Auto),
+        card(2, 1, Left).with_sizing(NodeSizing::fixed_height(80.)),
+    ]));
+    let mut sizes = LayoutGeometry::default();
+    sizes.node_sizes.insert(id(2), CanvasSize::new(100., 80.));
+    round_trip(&mut s, &p, &sizes, &tidy());
+    let anchor = pos(&s, 2);
+    sizes.node_sizes.insert(id(2), CanvasSize::new(128., 80.));
+    let expected = preview(
+        &s,
+        &p.clone().with_reflow(KeepEditedNode),
+        &sizes,
+        &resize(2),
+    );
+    let plan = round_trip(&mut s, &p, &sizes, &resize(2));
+    assert!(!plan.used_local_slack);
+    assert_eq!(plan.preview_positions, expected.preview_positions);
+    assert_eq!(pos(&s, 2), anchor);
+    assert_eq!(pos(&s, 1).x - anchor.x - 128., 148.);
+}
+
+#[test]
+fn radial_child_inherits_tree_navigation_theme_and_local_reflow() {
+    use ArrowDirection::{Down, Up};
+    for mode in [Mode::TopDown, Mode::Bilateral] {
+        let p = policy(mode).with_density(MindmapDensity::Comfortable);
+        let mut s = GraphStore::new(graph([
+            card(1, 0, Auto),
+            card(2, 1, Left).with_branch_layout(Mode::Radial),
+        ]));
+        let sizes = LayoutGeometry::default();
+        round_trip(&mut s, &p, &sizes, &tidy());
+        let cmd = Cmd::InsertChild {
+            parent: id(2),
+            new_node: fixed_spec(3),
+            side: None,
+        };
+        let expected = preview(&s, &p.clone().with_reflow(KeepEditedNode), &sizes, &cmd);
+        let local = round_trip(&mut s, &p, &sizes, &cmd);
+        assert!(local.used_local_slack);
+        assert_eq!(local.preview_positions, expected.preview_positions);
+        let (forward, back, delta) = if mode == Mode::TopDown {
+            (Down, Up, CanvasPoint::new(0., 200.))
+        } else {
+            (
+                ArrowDirection::Left,
+                ArrowDirection::Right,
+                CanvasPoint::new(-220., 0.),
+            )
+        };
+        assert_eq!(pos(&s, 3) - pos(&s, 2), delta);
+        // Move the child outside the radial search cone. Tree arrows still follow topology.
+        let mut g = s.graph().clone();
+        g.nodes.get_mut(&id(3)).unwrap().pos = CanvasPoint::new(1000., -1000.);
+        let mut view = CanvasView::default();
+        view.sync_graph(&g);
+        assert_eq!(navigate_branch(&g, &view, &p, id(2), forward), Some(id(3)));
+        assert_eq!(navigate_branch(&g, &view, &p, id(3), back), Some(id(2)));
+        let theme = MindmapTheme::organic_underline_light();
+        let mut cache = BranchPaletteCache::default();
+        let (style, branch) = theme.resolve_node_style_in_layout(&g, &mut cache, id(3), Some(mode));
+        assert_eq!(branch, Some(id(2)));
+        assert_eq!(style.underlined, mode == Mode::Bilateral);
+        let (radial, _) =
+            theme.resolve_node_style_in_layout(&g, &mut cache, id(3), Some(Mode::Radial));
+        assert!(!radial.underlined);
+    }
+}

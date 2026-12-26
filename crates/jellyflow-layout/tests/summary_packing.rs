@@ -20,6 +20,118 @@ fn fixture() -> (Graph, [NodeId; 4]) {
 }
 
 #[test]
+fn root_gap_applies_once_per_component_with_and_without_summary_lanes() {
+    use TreeMode::{Bilateral, BottomUp, IndentOutline, Left, Right, TopDown};
+    for mode in [Right, Left, Bilateral, TopDown, BottomUp, IndentOutline] {
+        let mut graph: Graph = Graph::new();
+        let root = graph.add_node(card(1).with_fixed_size(CanvasSize::new(114., 68.)));
+        let child = graph.add_node(
+            card(2)
+                .with_branch_parent(root, 0)
+                .with_branch_side(BranchSide::Left),
+        );
+        let leaf = graph.add_node(
+            card(3)
+                .with_branch_parent(child, 0)
+                .with_fixed_size(CanvasSize::new(58., 32.)),
+        );
+        let opposite = (mode == Bilateral).then(|| {
+            graph.add_node(
+                card(4)
+                    .with_branch_parent(root, 1)
+                    .with_branch_side(BranchSide::Right),
+            )
+        });
+        let options = TreeOptions::new(mode).with_gaps(36., 120.);
+        for summaries in [false, true] {
+            let lanes = summaries.then(|| {
+                let inner =
+                    graph.add_node(card(5).with_branch_summary(BranchSummary::new(child, [leaf])));
+                let outer =
+                    graph.add_node(card(6).with_branch_summary(BranchSummary::new(root, [child])));
+                (inner, outer)
+            });
+            let solve =
+                |opts| layout(&graph, &LayoutRequest::new(LayoutAlgorithm::Tree(opts))).unwrap();
+            let baseline = solve(options);
+            assert_eq!(baseline, solve(options.with_root_rank_gap(None)));
+            assert_eq!(
+                baseline,
+                solve(options.with_root_rank_gap(Some(options.rank_gap)))
+            );
+            for gap in [0., 148.] {
+                let result = solve(options.with_root_rank_gap(Some(gap)));
+                let node = |id| result.nodes.iter().find(|n| n.node == id).unwrap();
+                let distance = |a, b| {
+                    let (a, b) = (node(a), node(b));
+                    match mode {
+                        TopDown => b.pos.y - a.pos.y - a.size.height,
+                        BottomUp => a.pos.y - b.pos.y - b.size.height,
+                        Left | Bilateral => a.pos.x - b.pos.x - b.size.width,
+                        _ => b.pos.x - a.pos.x - a.size.width,
+                    }
+                };
+                let rank = |a, b| {
+                    if mode == IndentOutline {
+                        node(b).pos.x - node(a).pos.x
+                    } else {
+                        distance(a, b)
+                    }
+                };
+                assert_eq!(rank(root, child), gap, "{mode:?} {summaries}");
+                assert_eq!(rank(child, leaf), options.rank_gap, "{mode:?} {summaries}");
+                if let Some(right) = opposite {
+                    assert_eq!(
+                        node(right).pos.x - node(root).pos.x - node(root).size.width,
+                        gap
+                    );
+                }
+                if let Some((inner, outer)) = lanes {
+                    assert_eq!(distance(leaf, inner), options.summary_gap, "{mode:?}");
+                    assert_eq!(distance(inner, outer), options.summary_gap, "{mode:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_mode_boundaries_do_not_restart_the_root_gap() {
+    use jellyflow::BranchLayoutMode;
+    for mode in [BranchLayoutMode::TopDown, BranchLayoutMode::IndentOutline] {
+        let mut graph: Graph = Graph::new();
+        let root = graph.add_node(card(1));
+        let child = graph.add_node(card(2).with_branch_parent(root, 0).with_branch_layout(mode));
+        let leaf = graph.add_node(card(3).with_branch_parent(child, 0));
+        let opts = TreeOptions::new(TreeMode::Right).with_root_rank_gap(Some(148.));
+        let result = layout(&graph, &LayoutRequest::new(LayoutAlgorithm::Tree(opts))).unwrap();
+        let pos = |id| result.nodes.iter().find(|n| n.node == id).unwrap().pos;
+        assert_eq!(pos(child).x - pos(root).x - 80., 148.);
+        if mode == BranchLayoutMode::TopDown {
+            assert_eq!(pos(leaf).y - pos(child).y - 40., opts.rank_gap);
+        } else {
+            assert_eq!(pos(leaf).x - pos(child).x, opts.rank_gap);
+        }
+    }
+}
+
+#[test]
+fn root_gap_is_optional_on_the_wire_and_must_be_finite_and_non_negative() {
+    let (graph, _) = fixture();
+    let opts = TreeOptions::default();
+    let wire = serde_json::to_value(opts).unwrap();
+    assert!(wire.get("root_rank_gap").is_none());
+    assert_eq!(serde_json::from_value::<TreeOptions>(wire).unwrap(), opts);
+    for gap in [-1., f32::NAN, f32::INFINITY] {
+        let request = LayoutRequest::new(LayoutAlgorithm::Tree(opts.with_root_rank_gap(Some(gap))));
+        assert!(matches!(
+            layout(&graph, &request),
+            Err(LayoutError::InvalidOptions(_))
+        ));
+    }
+}
+
+#[test]
 fn tall_subtrees_reserve_their_entire_span_in_all_directions() {
     let (mut graph, [root, _, middle, _]) = fixture();
     let owner = graph.add_node(card(5).with_branch_summary(BranchSummary::new(root, [middle])));

@@ -68,6 +68,7 @@ fn layout_algorithm(policy: &MindmapPolicy, balance: BilateralBalancePolicy) -> 
         TreeOptions::new(mode)
             .with_forest_policy(TreeForestPolicy::PreserveRootPositions)
             .with_gaps(policy.spacing.nodesep, policy.spacing.ranksep)
+            .with_root_rank_gap(policy.root_rank_gap)
             .with_balance_policy(balance),
     )
 }

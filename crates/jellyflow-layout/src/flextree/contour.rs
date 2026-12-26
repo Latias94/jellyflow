@@ -97,6 +97,8 @@ impl LocalSolver {
         let vertical = matches!(mode, TreeMode::TopDown | TreeMode::BottomUp);
         let bilateral = mode == TreeMode::Bilateral;
         let rank_gap = f64::from(options.rank_gap);
+        // A nested section starts at a mode boundary inside the same component.
+        let root_gap = f64::from(options.rank_gap_for_parent(forest.parent(root).is_none()));
         let gap = f64::from(options.node_gap);
         for &index in order {
             let i = index as usize;
@@ -111,7 +113,8 @@ impl LocalSolver {
             } else {
                 Branch::LEAF
             };
-            let mut contour = Contour::new(index, breadth, depth + rank_gap, branch);
+            let trailing_gap = if index == root { root_gap } else { rank_gap };
+            let mut contour = Contour::new(index, breadth, depth + trailing_gap, branch);
             if index != root {
                 contour.top = self.contours[forest.parent[i] as usize].bottom();
             }
@@ -167,7 +170,7 @@ impl LocalSolver {
             )?;
             wing_offsets[usize::from(wing)] = self.contours[root as usize].prelim;
         }
-        let depth_offset = (self.contours[root as usize].depth_size - rank_gap) * 0.5;
+        let depth_offset = (self.contours[root as usize].depth_size - root_gap) * 0.5;
         for &index in &order[1..] {
             let i = index as usize;
             let parent = forest.parent[i];

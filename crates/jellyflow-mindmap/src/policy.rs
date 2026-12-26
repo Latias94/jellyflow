@@ -4,6 +4,12 @@ use jellyflow_layout::{
 };
 use serde::{Deserialize, Serialize};
 
+/// A radial solve applies to the whole map. Within a tree, Radial inherits
+/// the enclosing direction and wing, just as an absent override does.
+pub(crate) fn tree_override(layout: Option<BranchLayoutMode>) -> Option<BranchLayoutMode> {
+    layout.filter(|mode| !mode.is_radial())
+}
+
 /// Radial-only controls. All gaps come from [`MindmapPolicy::spacing`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -119,6 +125,38 @@ pub enum ReflowPolicy {
     LocalSlackFirst,
 }
 
+/// Spacing presets for mindmap placement in canvas units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum MindmapDensity {
+    Compact,
+    Comfortable,
+    Airy,
+}
+
+impl MindmapDensity {
+    pub const fn spacing(self) -> LayoutSpacing {
+        let (nodesep, ranksep, edgesep) = match self {
+            Self::Compact => (24., 88., 20.),
+            Self::Comfortable => (36., 120., 24.),
+            Self::Airy => (48., 152., 30.),
+        };
+        LayoutSpacing {
+            nodesep,
+            ranksep,
+            edgesep,
+        }
+    }
+
+    pub const fn root_rank_gap(self) -> Option<f32> {
+        Some(match self {
+            Self::Compact => 112.,
+            Self::Comfortable => 148.,
+            Self::Airy => 184.,
+        })
+    }
+}
+
 /// Stateless editor defaults. Authored choices belong to the graph's nodes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -127,6 +165,9 @@ pub struct MindmapPolicy {
     pub layout: MindmapLayout,
     pub reflow: ReflowPolicy,
     pub spacing: LayoutSpacing,
+    /// Tree-only separation or indentation from a root to its direct children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_rank_gap: Option<f32>,
     pub default_card_size: CanvasSize,
     pub blank_drag: BlankDragBehavior,
     pub container_fit: Option<ContainerFitOptions>,
@@ -152,6 +193,7 @@ impl Default for MindmapPolicy {
                 ranksep: 86.,
                 edgesep: 22.,
             },
+            root_rank_gap: None,
             default_card_size: CanvasSize::new(256., 120.),
             blank_drag: BlankDragBehavior::KeepParentWithOffset,
             container_fit: None,
@@ -162,6 +204,27 @@ impl Default for MindmapPolicy {
     }
 }
 impl MindmapPolicy {
+    #[must_use]
+    pub const fn with_density(mut self, density: MindmapDensity) -> Self {
+        self.spacing = density.spacing();
+        self.root_rank_gap = density.root_rank_gap();
+        self
+    }
+
+    #[must_use]
+    pub const fn with_root_rank_gap(mut self, gap: Option<f32>) -> Self {
+        self.root_rank_gap = gap;
+        self
+    }
+
+    pub(crate) fn rank_gap_for_parent(&self, is_root: bool) -> f32 {
+        if is_root && !self.layout.is_radial() {
+            self.root_rank_gap.unwrap_or(self.spacing.ranksep)
+        } else {
+            self.spacing.ranksep
+        }
+    }
+
     #[must_use]
     pub const fn with_budget(mut self, budget: LayoutBudget) -> Self {
         self.budget = budget;

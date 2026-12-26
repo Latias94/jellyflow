@@ -1,6 +1,6 @@
 //! Single-card reflow on the authored tree. All speculative translations stay
 //! here until the complete set of rounded canvas positions passes clearance checks.
-use crate::{MindmapCommand, MindmapPolicy, ReflowPolicy};
+use crate::{MindmapCommand, MindmapPolicy, ReflowPolicy, policy::tree_override};
 use jellyflow::{
     BranchAxis, BranchLayoutMode as Mode, BranchSide, CanvasPoint, CanvasSize, GraphSource,
     NodeExtent, NodeId, model::normalized_origin, node_bounds_checked,
@@ -90,28 +90,28 @@ impl Card {
         self.start + self.size
     }
 
-    fn clear_parent(&mut self, parent: &Self, edited: bool, gap: f32) -> Result<()> {
-        let space = if self.reverse {
+    fn parent_gap(&self, parent: &Self) -> f32 {
+        if self.reverse {
             parent.start.x - self.end().x
         } else {
             self.start.x - parent.end().x
-        };
+        }
+    }
+
+    fn clear_parent(&mut self, parent: &Self, edited: bool, gap: f32) -> Result<()> {
         // A child carries its whole subtree. Preserve the authored offsets
         // within it and never pull children inward on shrink.
         self.depth_shift = if edited {
-            let push = (gap - space).max(0.);
+            let push = (gap - self.parent_gap(parent)).max(0.);
             if self.reverse { -push } else { push }
         } else {
             parent.depth_shift
         };
         self.set_pos(CanvasPoint::new(self.pos.x + self.depth_shift, self.pos.y))?;
         let required = if edited { gap } else { 0. };
-        let clear = if self.reverse {
-            parent.start.x - self.end().x >= required
-        } else {
-            self.start.x - parent.end().x >= required
-        };
-        clear.then_some(()).ok_or(Failure::NotApplicable)
+        (self.parent_gap(parent) >= required)
+            .then_some(())
+            .ok_or(Failure::NotApplicable)
     }
 }
 
@@ -151,7 +151,6 @@ fn try_placements<S: GraphSource + ?Sized>(
     };
     let inserting = target != anchor;
     let gap = policy.spacing.nodesep;
-    let rank_gap = policy.spacing.ranksep;
     if policy.reflow != ReflowPolicy::LocalSlackFirst
         || policy.layout.is_radial()
         || policy.compute_edge_routes
@@ -159,21 +158,22 @@ fn try_placements<S: GraphSource + ?Sized>(
         return Err(Failure::NotApplicable);
     }
     if !policy.default_card_size.is_positive_finite()
-        || ![gap, rank_gap]
-            .into_iter()
-            .all(|value| value.is_finite() && value >= 0.)
+        || ![
+            gap,
+            policy.spacing.ranksep,
+            policy.rank_gap_for_parent(true),
+        ]
+        .into_iter()
+        .all(|value| value.is_finite() && value >= 0.)
     {
         return Err(Failure::InvalidGeometry);
     }
     work.charge(1)?;
-    let mode = source
+    let root_layout = source
         .node(root)
         .ok_or(Failure::InvalidGeometry)?
-        .branch_layout
-        .unwrap_or(policy.layout.branch_layout_mode());
-    if mode.is_radial() {
-        return Err(Failure::NotApplicable);
-    }
+        .branch_layout;
+    let mode = tree_override(root_layout).unwrap_or(policy.layout.branch_layout_mode());
     let transpose = mode.resolve_axes(None).sibling_axis == BranchAxis::Horizontal;
     let outline = mode == Mode::IndentOutline;
     let mut cards: Vec<Card> = Vec::new();
@@ -198,7 +198,7 @@ fn try_placements<S: GraphSource + ?Sized>(
             || node.extent != NodeExtent::Unbounded
             || has_summary
             || node.branch_summary.is_some()
-            || (parent.is_some() && node.branch_layout.is_some())
+            || (parent.is_some() && tree_override(node.branch_layout).is_some())
         {
             return Err(Failure::NotApplicable);
         }
@@ -246,7 +246,13 @@ fn try_placements<S: GraphSource + ?Sized>(
                 };
             }
             if !inserting || id != target {
-                card.clear_parent(owner, owner.id == target, rank_gap)?;
+                let rank = policy.rank_gap_for_parent(p == 0);
+                // A pinned L1 can grow toward the root. Only a full solve can
+                // move the root to restore a distinct first-rank clearance.
+                if id == target && rank != policy.spacing.ranksep && card.parent_gap(owner) < rank {
+                    return Err(Failure::NotApplicable);
+                }
+                card.clear_parent(owner, owner.id == target, rank)?;
             }
         }
         work.reserve(&mut cards, 1)?;
@@ -316,7 +322,7 @@ fn insert_card(
     let p = card.parent.ok_or(Failure::NotApplicable)?;
     let parent = &cards[p];
     let gap = policy.spacing.nodesep;
-    let rank = policy.spacing.ranksep;
+    let rank = policy.rank_gap_for_parent(p == 0);
     let x = if outline {
         parent.start.x + rank
     } else if card.reverse {

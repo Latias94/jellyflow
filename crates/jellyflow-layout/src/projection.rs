@@ -1314,13 +1314,17 @@ fn validate_options(
     let ProjectionOptions {
         spacing, margin, ..
     } = projection;
-    if projection.tree
-        && let LayoutAlgorithm::Tree(options) = &request.algorithm
-        && !non_negative(options.summary_gap)
-    {
-        return Err(LayoutError::InvalidOptions(
-            "summary_gap must be non-negative finite",
-        ));
+    if let LayoutAlgorithm::Tree(options) = &request.algorithm {
+        if !non_negative(options.summary_gap) {
+            return Err(LayoutError::InvalidOptions(
+                "summary_gap must be non-negative finite",
+            ));
+        }
+        if options.root_rank_gap.is_some_and(|gap| !non_negative(gap)) {
+            return Err(LayoutError::InvalidOptions(
+                "root_rank_gap must be non-negative finite",
+            ));
+        }
     }
     if !request.geometry.default_node_size.is_positive_finite() {
         return Err(LayoutError::InvalidOptions(
