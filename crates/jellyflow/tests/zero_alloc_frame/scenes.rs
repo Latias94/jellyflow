@@ -382,3 +382,64 @@ fn measured_zoom_freezes_switches_lod_and_settles() {
         "compact {compact} full {full} frozen {frozen}"
     );
 }
+
+#[test]
+fn horizontal_auto_drag_reorders_authored_and_structural_peers_without_allocations() {
+    for mixed in [false, true] {
+        let mut g: Graph = Graph::new();
+        let hub = g.add_node(card(60., 200.));
+        let child = g.add_node(card(430., 260.).with_branch_parent(hub, 0));
+        let moving = g.add_node(card(530., 80.));
+        let strategy = FloatingStrategy::HorizontalAuto;
+        let anchor = EdgeAnchor::Floating(strategy);
+        let wire = |peer| {
+            Edge::with_anchors(hub, anchor, peer, anchor, ())
+                .with_kind(EdgeKind::Reference)
+                .with_route(EdgeRoute::Straight)
+        };
+        g.add_edge(wire(moving));
+        let mut profile = CanvasProfile::workflow();
+        profile.scene.side_anchor_fan_out =
+            SideAnchorFanOutPolicy::balanced().with_max_span_ratio(0.45);
+        if mixed {
+            profile.scene.structural_connectors = StructuralConnectorMode::derived_with_attachment(
+                EdgeRoute::Straight,
+                BranchAttachment::Floating(strategy),
+            );
+        } else {
+            g.add_edge(wire(child));
+        }
+        let mut store = GraphStore::new(g);
+        let mut e = CanvasEngine::new(profile);
+        let mut host = Host::default();
+        host.draw(&mut e, &store);
+        host.dispatch(
+            &mut e,
+            &mut store,
+            CanvasInput::PointerDown(pointer(570., 110.)),
+        );
+        for i in 0..48 {
+            let n = allocations(|| {
+                host.dispatch(
+                    &mut e,
+                    &mut store,
+                    CanvasInput::PointerMove(pointer(590., 390. + i as f32)),
+                );
+                host.draw(&mut e, &store);
+            });
+            assert!(host.frame.presentation.dragging_nodes.contains(&moving));
+            let plan = &host.frame.edge_plan;
+            assert_eq!(
+                plan.resting_edges
+                    .iter()
+                    .chain(&plan.elevated_edges)
+                    .filter(|edge| matches!(edge.path, EdgePathRef::Dynamic(_)))
+                    .count(),
+                2
+            );
+            if i >= 10 {
+                assert_eq!(n, 0, "mixed={mixed} frame={i}");
+            }
+        }
+    }
+}

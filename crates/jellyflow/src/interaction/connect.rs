@@ -21,6 +21,33 @@ use super::{
     WireDrop, edge_effectively_visible,
 };
 
+fn connect_rect<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    plan: Option<&HitPlan>,
+    node: NodeId,
+) -> Option<crate::CanvasRect> {
+    plan.and_then(|plan| plan.live_node_overrides(source.document_key()))
+        .and_then(|rects| rects.get(&node))
+        .copied()
+        .unwrap_or_else(|| view.node_rect(source, node))
+}
+
+impl crate::ConnectionPolicy {
+    fn body_anchor(
+        &self,
+        effective_rect: Option<crate::CanvasRect>,
+        point: Option<CanvasPoint>,
+        kind: EdgeKind,
+        fallback: EdgeAnchor,
+    ) -> EdgeAnchor {
+        effective_rect
+            .zip(point)
+            .and_then(|(rect, point)| rect.facing_side(point))
+            .map_or(fallback, |side| self.resolve_node_handle_anchor(side, kind))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct CycleReachCache {
     document: crate::DocumentKey,
@@ -131,19 +158,15 @@ impl CanvasController {
         view: &CanvasView,
         node: NodeId,
         view_pos: ViewPoint,
+        plan: Option<&HitPlan>,
     ) -> EdgeAnchor {
-        let kind = self.profile.connection.default_node_edge_kind;
-        view_pos
-            .to_canvas_point(view.viewport)
-            .and_then(|canvas| view.node_rect(source, node)?.facing_side(canvas))
-            .map_or(
-                EdgeAnchor::Floating(FloatingStrategy::NearestSide),
-                |side| {
-                    self.profile
-                        .connection
-                        .resolve_node_handle_anchor(side, kind)
-                },
-            )
+        let connection = self.profile.connection;
+        connection.body_anchor(
+            connect_rect(source, view, plan, node),
+            view_pos.to_canvas_point(view.viewport),
+            connection.default_node_edge_kind,
+            EdgeAnchor::default(),
+        )
     }
 
     pub(crate) fn resolve_click_connect_node_anchor<S: GraphSource + ?Sized>(
@@ -194,17 +217,12 @@ impl CanvasController {
                 return ep.anchor;
             }
             if from.anchor.port_id().is_none() {
-                return view_pos
-                    .to_canvas_point(view.viewport)
-                    .and_then(|canvas| view.node_rect(source, node)?.facing_side(canvas))
-                    .map_or(
-                        EdgeAnchor::Floating(FloatingStrategy::NearestSide),
-                        |side| {
-                            self.profile
-                                .connection
-                                .resolve_node_handle_anchor(side, *kind)
-                        },
-                    );
+                return self.profile.connection.body_anchor(
+                    connect_rect(source, view, plan, node),
+                    view_pos.to_canvas_point(view.viewport),
+                    *kind,
+                    EdgeAnchor::default(),
+                );
             }
         }
         EdgeAnchor::default()
@@ -1014,10 +1032,7 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
 
     // 1. Sticky hysteresis for previous valid target.
     let node_endpoint = |node| {
-        let anchor = node_rect(node).and_then(|r| r.facing_side(canvas)).map_or(
-            EdgeAnchor::Floating(FloatingStrategy::NearestSide),
-            |side| config.resolve_node_handle_anchor(side, kind),
-        );
+        let anchor = config.body_anchor(node_rect(node), Some(canvas), kind, EdgeAnchor::default());
         ConnectionEndpoint::new(node, anchor)
     };
     let sticky = previous_valid_target.and_then(|prev| {

@@ -402,7 +402,8 @@ fn active_source_handle_follows_a_floating_wire_anchor() {
     profile.connection.node_connect_handle_visibility =
         jellyflow::NodeConnectHandleVisibility::HoveredOrSelected;
     profile.connection.small_card_retreat_extent_px = 0.;
-    profile.connection.node_connect_anchor_mode = NodeConnectAnchorMode::FloatingNearestSide;
+    profile.connection.node_connect_anchor_mode =
+        NodeConnectAnchorMode::Floating(jellyflow::FloatingStrategy::NearestSide);
     let mut engine = CanvasEngine::new(profile);
     engine.select_node(&store, Some(node));
     let initial = frame(&mut engine, &store);

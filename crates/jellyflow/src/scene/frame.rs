@@ -117,7 +117,7 @@ pub struct MountPlan {
     pub(crate) route_budget: crate::view::FrameRouteBudget,
     dirty_before: u64,
     offscreen_labels: Vec<EdgeId>,
-    live: crate::view::LiveGeometry,
+    pub(crate) live: crate::view::LiveGeometry,
     options: RenderLayoutOptions,
 }
 
@@ -751,7 +751,7 @@ impl CanvasView {
         let handles = if reuse {
             mount.handles
         } else {
-            connect_handles(self, source, policy, profile, &layout, presentation, clip)
+            connect_handles(self, source, &live, profile, &layout, presentation, clip)
         };
         let active_connect_handle =
             active_connect_handle(self, profile, &layout, clip, presentation);
@@ -893,7 +893,7 @@ impl CanvasView {
         let handles = connect_handles(
             self,
             source,
-            &source.policy(),
+            &scratch.live,
             profile,
             &layout,
             &presentation,

@@ -715,7 +715,7 @@ impl CanvasView {
             self.recompute_projected_hulls_from_scopes();
         }
         self.refresh_hulls(changed.iter().copied());
-        self.refresh_structural_nodes(changed.iter().copied());
+        self.queue_structural_nodes(changed.iter().copied());
         let mut pair_changed = FxHashSet::default();
         let incident: FxHashSet<_> = changed
             .iter()

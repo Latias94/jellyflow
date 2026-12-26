@@ -198,8 +198,8 @@ pub enum NodeConnectAnchorMode {
     /// edge kinds. Prevents backward hairpin U-turns when mindmap or knowledge nodes move.
     #[default]
     AutoByKind,
-    /// Always use [`crate::EdgeAnchor::Floating`] (`NearestSide`) on node perimeter connect handles.
-    FloatingNearestSide,
+    /// Resolve both endpoints dynamically with the specified strategy.
+    Floating(crate::FloatingStrategy),
     /// Always pin the clicked side (`EdgeAnchor::side(side)`), matching strict flowchart editors.
     PinHandleSide,
 }
@@ -371,9 +371,7 @@ impl NodeConnectAnchorMode {
             NodeConnectAnchorMode::AutoByKind if matches!(kind, EdgeKind::Reference) => {
                 crate::EdgeAnchor::Floating(crate::FloatingStrategy::NearestSide)
             }
-            NodeConnectAnchorMode::FloatingNearestSide => {
-                crate::EdgeAnchor::Floating(crate::FloatingStrategy::NearestSide)
-            }
+            NodeConnectAnchorMode::Floating(strategy) => crate::EdgeAnchor::Floating(strategy),
             NodeConnectAnchorMode::AutoByKind | NodeConnectAnchorMode::PinHandleSide => {
                 crate::EdgeAnchor::side(side)
             }
@@ -944,6 +942,9 @@ pub enum SideAnchorFanOutPolicy {
     SpreadPeers {
         corner_inset: f32,
         preferred_spacing: f32,
+        /// Maximum fraction of a side occupied by the entire group of peers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_span_ratio: Option<f32>,
     },
 }
 impl SideAnchorFanOutPolicy {
@@ -952,7 +953,17 @@ impl SideAnchorFanOutPolicy {
         Self::SpreadPeers {
             corner_inset: 0.14,
             preferred_spacing: 18.0,
+            max_span_ratio: None,
         }
+    }
+
+    /// Caps the total spread. Ratios outside (0, 1] are ignored.
+    #[must_use]
+    pub const fn with_max_span_ratio(mut self, ratio: f32) -> Self {
+        if let Self::SpreadPeers { max_span_ratio, .. } = &mut self {
+            *max_span_ratio = Some(ratio);
+        }
+        self
     }
 }
 

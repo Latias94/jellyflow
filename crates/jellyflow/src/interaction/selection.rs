@@ -278,16 +278,17 @@ fn select_region<S: GraphSource + ?Sized>(
     let routes = live.map(|g| &g.structural);
     scratch.hit_branches.clear();
     view.visit_structural_candidates(rect, routes, |id| {
-        if routes
-            .and_then(|m| m.get(&id))
-            .map_or_else(|| view.structural_route(id), Option::as_ref)
-            .is_some_and(|r| {
-                if polygon.is_some() {
-                    inside(r.path.label.point)
-                } else {
-                    crate::view::branch_touches_rect(&r.flattened, &r.curves, rect)
-                }
-            })
+        if policy.structural_branch_selectable()
+            && routes
+                .and_then(|m| m.get(&id))
+                .map_or_else(|| view.structural_route(id), Option::as_ref)
+                .is_some_and(|r| {
+                    if polygon.is_some() {
+                        inside(r.path.label.point)
+                    } else {
+                        crate::view::branch_touches_rect(&r.flattened, &r.curves, rect)
+                    }
+                })
         {
             scratch.hit_branches.push(id);
         }

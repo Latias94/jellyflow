@@ -68,6 +68,10 @@ pub struct NodeLayoutItem {
     pub container_collapsed: bool,
     pub collapsed_member_count: usize,
     pub has_branch_children: bool,
+    /// Zero for a tree root or summary, absent for standalone cards.
+    pub branch_depth: Option<u16>,
+    /// First branch below the tree root, when available.
+    pub root_branch: Option<NodeId>,
     pub has_structural_underline: bool,
     pub can_drag: bool,
     pub can_resize: bool,

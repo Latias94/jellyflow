@@ -63,6 +63,22 @@ impl BranchLayoutMode {
         }
     }
 
+    /// Nominal outgoing and incoming connector sides. Radial links depend on geometry.
+    #[must_use]
+    pub const fn connector_sides(
+        self,
+        effective_wing: Option<BranchSide>,
+    ) -> Option<(HandlePosition, HandlePosition)> {
+        match self {
+            Self::Radial => None,
+            Self::IndentOutline => Some((HandlePosition::Bottom, HandlePosition::Left)),
+            Self::Right | Self::Left | Self::Bilateral | Self::TopDown | Self::BottomUp => {
+                let axes = self.resolve_axes(effective_wing);
+                Some((axes.growth_handle, axes.incoming_handle))
+            }
+        }
+    }
+
     #[must_use]
     pub const fn is_radial(self) -> bool {
         matches!(self, Self::Radial)

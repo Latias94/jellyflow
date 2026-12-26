@@ -353,3 +353,27 @@ fn hidden_summary_proxy_loses_its_edge_when_the_leaf_becomes_hidden() {
         assert_eq!(view.resolve_edge_route(&graph, edge).is_none(), hidden);
     }
 }
+
+#[test]
+fn vertical_auto_summary_uses_opposite_brace_and_card_normals() {
+    let (mut graph, [_, _, _, owner, _]) = fixture();
+    let node = graph.nodes.get_mut(&owner).unwrap();
+    node.branch_connector = Some(
+        BranchConnectorStyle::new()
+            .with_attachment(BranchAttachment::Floating(FloatingStrategy::VerticalAuto)),
+    );
+    for (y, side, apex) in [
+        (-200., HandlePosition::Top, -160.),
+        (400., HandlePosition::Bottom, 400.),
+    ] {
+        graph.nodes.get_mut(&owner).unwrap().pos = CanvasPoint::new(180., y);
+        let mut view = derived(&graph);
+        let plan = view.build_edge_paint_plan_for_edges(&graph, &Default::default(), &[]);
+        let bracket = &plan.summary_brackets[0];
+        assert_eq!(bracket.side, side);
+        assert_eq!(
+            plan.bracket_path(bracket).unwrap().label.point,
+            CanvasPoint::new(220., apex)
+        );
+    }
+}

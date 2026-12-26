@@ -114,20 +114,23 @@ pub(crate) fn refill_route(
             } else {
                 polyline_midpoint_label(points)?
             };
-            match route {
+            let radius = match route {
                 EdgeRoute::SmoothStep { border_radius, .. }
                 | EdgeRoute::ForkSpine { border_radius, .. }
-                | EdgeRoute::Polyline { border_radius }
-                    if border_radius != 0. =>
-                {
-                    super::path::rounded_path_into(points, border_radius, &mut path.commands)?
-                }
-                _ => {
-                    path.commands.clear();
-                    path.commands.push(PathCommand::MoveTo(points[0]));
-                    path.commands
-                        .extend(points[1..].iter().copied().map(PathCommand::LineTo));
-                }
+                | EdgeRoute::Polyline { border_radius } => border_radius,
+                EdgeRoute::Straight
+                | EdgeRoute::Orthogonal { .. }
+                | EdgeRoute::Arc { .. }
+                | EdgeRoute::Bezier { .. }
+                | EdgeRoute::MindmapBranch { .. } => 0.,
+            };
+            if radius != 0. {
+                super::path::rounded_path_into(points, radius, &mut path.commands)?;
+            } else {
+                path.commands.clear();
+                path.commands.push(PathCommand::MoveTo(points[0]));
+                path.commands
+                    .extend(points[1..].iter().copied().map(PathCommand::LineTo));
             }
             Some(())
         })?;
@@ -152,7 +155,13 @@ pub(crate) fn refill_route(
                 curvature,
                 underline,
             } => refill_branch(source, target, curvature, underline, offset, &mut path)?,
-            _ => return None,
+            EdgeRoute::ForkSpine {
+                spine_offset,
+                border_radius,
+            } => return fork_spine_edge_path(source, target, spine_offset, border_radius),
+            EdgeRoute::Polyline { .. }
+            | EdgeRoute::Orthogonal { .. }
+            | EdgeRoute::SmoothStep { .. } => unreachable!("point routes are handled above"),
         }
     }
     path.is_finite().then_some(path)
@@ -177,21 +186,6 @@ pub fn resolve_edge_path_ex(
     } else {
         0.0
     };
-    // Standalone forks include the shared trunk. In the scene it is painted separately.
-    if let EdgeRoute::ForkSpine {
-        spine_offset,
-        border_radius,
-    } = route
-        && !waypoints.iter().any(|p| p.is_finite())
-    {
-        return fork_spine_edge_path(
-            endpoints.source,
-            endpoints.target,
-            spine_offset,
-            border_radius,
-        )
-        .filter(EdgePath::is_finite);
-    }
     let mut path = refill_route(
         EdgePath::empty(),
         route,

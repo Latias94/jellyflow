@@ -1454,6 +1454,54 @@ mod underline_tests {
     }
 
     #[test]
+    fn deferred_branch_pick_and_knife_follow_a_moving_reference_peer() {
+        use crate::{Edge, InteractionPresentation, SideAnchorFanOutPolicy, ViewEdgeId};
+        let mut graph: Graph = Graph::new();
+        let card = |x, y| {
+            Node::new("card", CanvasPoint::new(x, y), ())
+                .with_fixed_size(CanvasSize::new(100., 100.))
+        };
+        let root = graph.add_node(card(0., 200.));
+        let child = graph.add_node(card(500., 200.).with_branch_parent(root, 0));
+        let peer = graph.add_node(card(500., 300.));
+        graph.add_edge(Edge::reference(root, peer).with_route(EdgeRoute::Straight));
+        let mut view = CanvasView::new();
+        view.set_structural_connectors(StructuralConnectorMode::derived(EdgeRoute::Straight));
+        view.set_side_anchor_fan_out(SideAnchorFanOutPolicy::balanced());
+        view.sync_graph(&graph);
+        let mut presentation = InteractionPresentation::default();
+        presentation
+            .node_visual_overrides
+            .insert(peer, CanvasPoint::new(500., 100.));
+        let live = view.gesture_geometry(&graph, presentation);
+        let point = |y| CanvasPoint::new(140., y);
+        let mut cut = Vec::new();
+        view.visit_crossed_branches(point(256.), point(260.), Some(&live.structural), |id| {
+            cut.push(id)
+        });
+        assert_eq!(cut, [child]);
+        assert_eq!(
+            view.pick_live_view_edge(
+                &graph,
+                point(258.),
+                3.,
+                Some(&live.edges),
+                Some(&live.structural)
+            ),
+            Some(ViewEdgeId::Structural(child))
+        );
+        assert_eq!(
+            view.structural_route(child)
+                .unwrap()
+                .endpoints
+                .source
+                .point
+                .y,
+            241.
+        );
+    }
+
+    #[test]
     fn cuts_only_intersect_the_branch_leg() {
         let mut graph: Graph = Graph::new();
         let card = |left| {

@@ -206,6 +206,10 @@ impl GraphPolicy {
             && node.resizable.unwrap_or(self.default_resizable)
     }
 
+    pub(crate) fn structural_branch_selectable(&self) -> bool {
+        self.default_selectable
+    }
+
     #[must_use]
     pub fn edge_selectable(&self, edge: &EdgeFacts<'_>) -> bool {
         !edge.hidden && edge.selectable.unwrap_or(self.default_selectable)

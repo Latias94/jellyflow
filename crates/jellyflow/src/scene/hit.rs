@@ -1835,6 +1835,8 @@ fn effective_connect_handle_sides<S: GraphSource + ?Sized>(
     source: &S,
     facts: &crate::NodeFacts<'_>,
     profile: &CanvasProfile,
+    nodes: &LiveNodeRects,
+    branches: &crate::view::LiveStructuralRoutes,
 ) -> crate::SideMask {
     let base = facts
         .connect_handle_sides
@@ -1849,90 +1851,41 @@ fn effective_connect_handle_sides<S: GraphSource + ?Sized>(
             }
         }
         crate::NodeConnectHandleRolePolicy::AvoidBranchAxes => {
-            let has_children = view.has_branch_children(facts.id);
-            if facts.branch_parent.is_none() && !has_children {
-                return base;
-            }
+            let rect = |id| {
+                nodes
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_else(|| view.node_rect(source, id))
+            };
+            let sides = |parent, child| {
+                if let Some(route) = branches
+                    .get(&child)
+                    .map_or_else(|| view.structural_route(child), Option::as_ref)
+                {
+                    return (
+                        route.endpoints.source.position,
+                        route.endpoints.target.position,
+                    );
+                }
+                let orientation = view.orientation_for(parent, profile.drop.orientation);
+                let wing = view.child_wing(parent, Some(child), Some(nodes));
+                orientation.connector_sides(wing).unwrap_or_else(|| {
+                    let facing = |a, b| rect(a)?.facing_side(rect(b)?.center()?);
+                    (
+                        facing(parent, child).unwrap_or(HandlePosition::Right),
+                        facing(child, parent).unwrap_or(HandlePosition::Left),
+                    )
+                })
+            };
             let mut mask = base;
             if let Some(parent) = facts.branch_parent {
-                let orientation = view.orientation_for(parent, profile.drop.orientation);
-                let incoming = view
-                    .structural_route(facts.id)
-                    .map(|route| route.endpoints.target.position)
-                    .unwrap_or_else(|| match orientation {
-                        crate::BranchLayoutMode::Right => HandlePosition::Left,
-                        crate::BranchLayoutMode::Left => HandlePosition::Right,
-                        crate::BranchLayoutMode::TopDown => HandlePosition::Top,
-                        crate::BranchLayoutMode::BottomUp => HandlePosition::Bottom,
-                        crate::BranchLayoutMode::Bilateral => {
-                            let wing = match facts.branch_side {
-                                crate::BranchSide::Left => Some(crate::BranchSide::Left),
-                                crate::BranchSide::Right => Some(crate::BranchSide::Right),
-                                crate::BranchSide::Auto => {
-                                    view.child_wing(parent, Some(facts.id), None).or_else(|| {
-                                        let node_c = view.node_rect(source, facts.id)?.center()?;
-                                        let parent_c = view.node_rect(source, parent)?.center()?;
-                                        Some(if node_c.x < parent_c.x {
-                                            crate::BranchSide::Left
-                                        } else {
-                                            crate::BranchSide::Right
-                                        })
-                                    })
-                                }
-                            };
-                            if wing == Some(crate::BranchSide::Left) {
-                                HandlePosition::Right
-                            } else {
-                                HandlePosition::Left
-                            }
-                        }
-                        crate::BranchLayoutMode::Radial => view
-                            .node_rect(source, facts.id)
-                            .zip(view.node_rect(source, parent).and_then(|r| r.center()))
-                            .and_then(|(rect, center)| rect.facing_side(center))
-                            .unwrap_or(HandlePosition::Left),
-                        _ => HandlePosition::Left,
-                    });
+                let incoming = sides(parent, facts.id).1;
                 mask = mask
                     .with(incoming, false)
                     .with(opposite_handle_side(incoming), false);
             }
-            if has_children {
-                match view.orientation_for(facts.id, profile.drop.orientation) {
-                    crate::BranchLayoutMode::Right => {
-                        mask = mask.with(HandlePosition::Right, false);
-                    }
-                    crate::BranchLayoutMode::Left => {
-                        mask = mask.with(HandlePosition::Left, false);
-                    }
-                    crate::BranchLayoutMode::Bilateral => {
-                        mask = mask
-                            .with(HandlePosition::Left, false)
-                            .with(HandlePosition::Right, false);
-                    }
-                    crate::BranchLayoutMode::TopDown => {
-                        mask = mask.with(HandlePosition::Bottom, false);
-                    }
-                    crate::BranchLayoutMode::BottomUp => {
-                        mask = mask.with(HandlePosition::Top, false);
-                    }
-                    crate::BranchLayoutMode::Radial => {
-                        if let Some(root_rect) = view.node_rect(source, facts.id) {
-                            for &child in view.branch_children(Some(facts.id)) {
-                                if let Some(side) = view
-                                    .node_rect(source, child)
-                                    .and_then(|r| r.center())
-                                    .and_then(|center| root_rect.facing_side(center))
-                                {
-                                    mask = mask.with(side, false);
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        mask = mask.with(HandlePosition::Right, false);
-                    }
-                }
+            for &child in view.branch_children(Some(facts.id)) {
+                mask = mask.with(sides(facts.id, child).0, false);
             }
             mask
         }
@@ -2121,7 +2074,14 @@ pub(crate) fn nearest_connect_handle_side<S: GraphSource + ?Sized>(
             view.effective_node_rect(node, &InteractionPresentation::default())
         })?;
     let card = project_rect(view.viewport, rect)?;
-    let mask = effective_connect_handle_sides(view, source, &facts, profile);
+    let mask = effective_connect_handle_sides(
+        view,
+        source,
+        &facts,
+        profile,
+        &g.node_overrides,
+        &g.structural,
+    );
     let (_, hit_radius, offset, retreat) = connect_handle_metrics(connection, card)?;
     if !retreat
         && connection.node_connect_handle_visibility
@@ -2155,7 +2115,7 @@ impl ConnectHandles {
 pub(crate) fn connect_handles<S: GraphSource + ?Sized>(
     view: &CanvasView,
     source: &S,
-    policy: &GraphPolicy,
+    live: &crate::view::LiveGeometry,
     profile: &CanvasProfile,
     layout: &RenderLayoutPlan,
     presentation: &InteractionPresentation,
@@ -2163,7 +2123,7 @@ pub(crate) fn connect_handles<S: GraphSource + ?Sized>(
 ) -> ConnectHandles {
     let connection = &profile.connection;
     if !connection.show_node_connect_handles
-        || policy.is_read_only()
+        || source.policy().is_read_only()
         || layout.lod == NodeLod::Overview
         || presentation.has_active_gesture()
     {
@@ -2201,7 +2161,14 @@ pub(crate) fn connect_handles<S: GraphSource + ?Sized>(
     let Some((node, facts, card)) = target else {
         return ConnectHandles::default();
     };
-    let mask = effective_connect_handle_sides(view, source, &facts, profile);
+    let mask = effective_connect_handle_sides(
+        view,
+        source,
+        &facts,
+        profile,
+        &live.nodes,
+        &live.structural,
+    );
     let Some((radius, hit_radius, offset, retreat)) = connect_handle_metrics(connection, card)
     else {
         return ConnectHandles::default();

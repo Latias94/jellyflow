@@ -435,9 +435,9 @@ impl CanvasView {
     /// Reports whether the layout route matches the edge's current resting geometry.
     #[must_use]
     pub fn has_active_derived_route(&self, edge: EdgeId) -> bool {
-        self.edge_fingerprints.get(&edge).is_some_and(|fp| {
-            !self.projection_dirty && self.active_resting_derived_route(edge, fp).is_some()
-        })
+        self.edge_fingerprints
+            .get(&edge)
+            .is_some_and(|fp| self.active_resting_derived_route(edge, fp).is_some())
     }
 
     pub(super) fn resting_route_endpoints(

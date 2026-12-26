@@ -162,6 +162,7 @@ fn live_drag_reorders_siblings_without_poisoning_resting_cache() {
     v.set_side_anchor_fan_out(SideAnchorFanOutPolicy::SpreadPeers {
         corner_inset: 0.14,
         preferred_spacing: 18.001,
+        max_span_ratio: None,
     });
     assert!(v.cached_edge_route(eb).is_some());
     let mut live = InteractionPresentation::default();
@@ -764,3 +765,6 @@ fn public_builders_scratch_types_and_map_inputs_are_available_at_root() {
     assert!(e.set_drag_preview_overrides(tree, false));
     assert_eq!(e.presented_pos(a), Some(pos));
 }
+
+#[path = "branch_fan_out.rs"]
+mod branch_fan_out;
