@@ -12,38 +12,7 @@ use crate::{
 
 use super::CanvasEngine;
 
-fn contains_rect(outer: ViewRect, inner: ViewRect) -> bool {
-    outer.contains_point(inner.origin)
-        && outer.contains_point(ViewPoint::new(
-            inner.origin.x + inner.size.width,
-            inner.origin.y + inner.size.height,
-        ))
-}
-
-/// Split around each panel, discarding duplicates and contained strips after every split.
-fn reveal_areas(safe: ViewRect, panels: impl Iterator<Item = ViewRect>) -> Vec<ViewRect> {
-    let mut areas = vec![safe];
-    for panel in panels.filter(|panel| panel.intersects(safe)) {
-        let mut next = Vec::new();
-        let mut insert = |rect: ViewRect| {
-            if rect.is_positive_finite() && !next.iter().any(|&other| contains_rect(other, rect)) {
-                next.retain(|&other| !contains_rect(rect, other));
-                next.push(rect);
-            }
-        };
-        for area in areas {
-            if !area.intersects(panel) {
-                insert(area);
-                continue;
-            }
-            for strip in crate::viewport::panel_strips(area, panel) {
-                insert(strip);
-            }
-        }
-        areas = next;
-    }
-    areas
-}
+use crate::{PlacementScratch, geometry::contains_rect};
 
 /// Count clipped pixels, ignoring subpixel round-off from the camera round trip.
 fn remaining_clip(screen: ViewRect, area: ViewRect) -> ViewSize {
@@ -227,7 +196,14 @@ impl CanvasEngine {
             .copied()
             .chain(self.resolve_minimap_panel(viewport_size, None))
             .filter(|_| options.respect_occluders);
-        let areas = reveal_areas(safe, panels);
+        let mut areas = Vec::new();
+        crate::maximal_free_rects_into(
+            safe,
+            &panels.collect::<Vec<_>>(),
+            0.,
+            &mut Vec::new(),
+            &mut areas,
+        );
         let range = camera.zoom_range;
         let anchor = safe.center()?;
         // Even a completely covered canvas has a useful fallback destination.
@@ -1268,8 +1244,8 @@ impl CanvasEngine {
             .unwrap_or(ViewRect::new(ViewPoint::default(), viewport_size))
     }
 
-    /// Clamps the top-left of a screen-space overlay inside the safe area while avoiding any
-    /// active minimap panel. Returns `pos` unchanged if the viewport or safe area is invalid.
+    /// Clamp inside the safe area, clearing HUD panels and the minimap where possible.
+    /// Return the input position unchanged for an invalid viewport or safe area.
     #[must_use]
     pub fn clamp_overlay_pos(
         &self,
@@ -1278,14 +1254,40 @@ impl CanvasEngine {
         size: ViewSize,
         margin_px: f32,
     ) -> ViewPoint {
-        self.place_overlay(viewport_size, size, |safe| {
-            safe.clamp_child(ViewRect::new(pos, size), margin_px)
+        self.clamp_overlay_pos_with_scratch(
+            viewport_size,
+            pos,
+            size,
+            margin_px,
+            &mut PlacementScratch::default(),
+        )
+    }
+
+    /// Reuse pane-local buffers for repeated placement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn clamp_overlay_pos_with_scratch(
+        &self,
+        viewport_size: ViewSize,
+        pos: ViewPoint,
+        size: ViewSize,
+        margin_px: f32,
+        scratch: &mut PlacementScratch,
+    ) -> ViewPoint {
+        self.place_overlay(viewport_size, size, margin_px, scratch, |safe| {
+            safe.clamp_child(ViewRect::new(pos, size), 0.)
         })
-        .map_or(pos, |rect| rect.origin)
+        .map_or_else(
+            || {
+                self.safe_viewport_rect(viewport_size)
+                    .clamp_child(ViewRect::new(pos, size), margin_px)
+                    .origin
+            },
+            |rect| rect.origin,
+        )
     }
 
     /// Places a popover beside a visible node's live screen rectangle inside the unobstructed
-    /// safe area, avoiding any active minimap panel. Returns `None` if the document mismatches
+    /// safe area, avoiding HUD panels and the minimap. Returns `None` if the document mismatches
     /// or the node is not effectively visible.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
@@ -1299,21 +1301,54 @@ impl CanvasEngine {
         gap_px: f32,
         margin_px: f32,
     ) -> Option<ViewRect> {
+        self.place_popover_for_node_with_scratch(
+            source,
+            node,
+            viewport_size,
+            size,
+            placement,
+            gap_px,
+            margin_px,
+            &mut PlacementScratch::default(),
+        )
+    }
+
+    /// Reuse pane-local buffers for repeated placement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_popover_for_node_with_scratch<S: GraphSource + ?Sized>(
+        &self,
+        source: &S,
+        node: NodeId,
+        viewport_size: ViewSize,
+        size: ViewSize,
+        placement: crate::PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+        scratch: &mut PlacementScratch,
+    ) -> Option<ViewRect> {
         if self.document != Some(source.document_key())
             || !self.view.is_node_effectively_visible(node)
         {
             return None;
         }
-        let presentation = self.presentation(source);
+        self.populate_presentation_into(source, &mut scratch.presentation);
         let anchor = self
             .view
-            .effective_node_rect(node, &presentation)?
+            .effective_node_rect(node, &scratch.presentation)?
             .to_view_rect(self.viewport())?;
-        self.place_popover(viewport_size, anchor, size, placement, gap_px, margin_px)
+        self.place_popover(
+            viewport_size,
+            anchor,
+            size,
+            placement,
+            gap_px,
+            margin_px,
+            scratch,
+        )
     }
 
     /// Places a popover around a canvas-local logical pixel point inside the unobstructed safe
-    /// area, flipping sides if needed and avoiding any active minimap panel.
+    /// area, flipping sides if needed and avoiding HUD panels and the minimap.
     #[must_use]
     pub fn place_popover_at_point(
         &self,
@@ -1324,6 +1359,29 @@ impl CanvasEngine {
         gap_px: f32,
         margin_px: f32,
     ) -> Option<ViewRect> {
+        self.place_popover_at_point_with_scratch(
+            viewport_size,
+            point,
+            size,
+            placement,
+            gap_px,
+            margin_px,
+            &mut PlacementScratch::default(),
+        )
+    }
+
+    /// Reuse pane-local buffers for repeated placement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_popover_at_point_with_scratch(
+        &self,
+        viewport_size: ViewSize,
+        point: ViewPoint,
+        size: ViewSize,
+        placement: crate::PopoverPlacement,
+        gap_px: f32,
+        margin_px: f32,
+        scratch: &mut PlacementScratch,
+    ) -> Option<ViewRect> {
         self.place_popover(
             viewport_size,
             ViewRect::new(point, ViewSize::default()),
@@ -1331,9 +1389,11 @@ impl CanvasEngine {
             placement,
             gap_px,
             margin_px,
+            scratch,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn place_popover(
         &self,
         viewport_size: ViewSize,
@@ -1342,9 +1402,10 @@ impl CanvasEngine {
         placement: crate::PopoverPlacement,
         gap_px: f32,
         margin_px: f32,
+        scratch: &mut PlacementScratch,
     ) -> Option<ViewRect> {
-        self.place_overlay(viewport_size, size, |area| {
-            crate::place_popover_in_safe_area(anchor, size, area, placement, gap_px, margin_px)
+        self.place_overlay(viewport_size, size, margin_px, scratch, |area| {
+            crate::place_popover_in_safe_area(anchor, size, area, placement, gap_px, 0.)
         })
     }
 
@@ -1352,6 +1413,8 @@ impl CanvasEngine {
         &self,
         viewport_size: ViewSize,
         size: ViewSize,
+        margin: f32,
+        scratch: &mut PlacementScratch,
         place: impl Fn(ViewRect) -> ViewRect,
     ) -> Option<ViewRect> {
         let safe = self
@@ -1359,8 +1422,27 @@ impl CanvasEngine {
             .camera
             .safe_insets
             .inset_rect(viewport_size)?;
-        let panel = self.resolve_minimap_panel(viewport_size, None);
-        crate::place_overlay_avoiding_panel(safe, size, panel, 0.0, |area| Some(place(area)))
+        if !size.is_positive_finite() || !margin.is_finite() {
+            return None;
+        }
+        let margin = margin.max(0.);
+        // Inset the viewport once and expand the panels by the same amount.
+        // The preferred fast path and the free-area search then agree.
+        let safe = safe.shrink(margin)?;
+        scratch.panels.clear();
+        scratch.panels.extend_from_slice(&self.occluders);
+        scratch
+            .panels
+            .extend(self.resolve_minimap_panel(viewport_size, None));
+        crate::geometry::best_free_placement(
+            safe,
+            size,
+            &scratch.panels,
+            margin,
+            &mut scratch.next,
+            &mut scratch.areas,
+            |area| Some(place(area)),
+        )
     }
 
     pub(super) fn padded_insets(&self, padding_px: f32) -> Option<ViewInsets> {
@@ -1391,11 +1473,18 @@ impl CanvasEngine {
     ) -> bool {
         self.set_viewport_size(viewport_size);
         let camera = self.camera_settings(viewport_size);
-        let Some(target) = crate::fit_viewport_avoiding_panel(
+        let panels: Vec<_> = self
+            .occluders
+            .iter()
+            .copied()
+            .chain(panel)
+            .chain(self.resolve_minimap_panel(viewport_size, None))
+            .collect();
+        let Some(target) = crate::fit_viewport_avoiding_panels(
             bounds,
             viewport_size,
             camera.safe_insets,
-            panel,
+            &panels,
             padding_px,
             camera.zoom_range.min(),
             camera.zoom_range.max(),

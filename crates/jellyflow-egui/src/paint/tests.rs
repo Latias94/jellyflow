@@ -468,27 +468,28 @@ fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
         viewport: ViewportTransform::default(),
     };
     let mount = engine.begin_frame(&graph, projection.size());
-    let frame = engine.finish_frame(&graph, mount, []);
+    let mut frame = engine.finish_frame(&graph, mount, []);
     assert_eq!(frame.offscreen_indicators().len(), 1);
     let ctx = egui::Context::default();
     let host = Rect::from_min_max(pos2(100., 10.), pos2(630., 440.));
+    let mut hits = jellyflow::FrameHits::default();
+    let mut buffers = IndicatorBuffers::default();
     for safe in [
         projection.rect.shrink(20.),
         Rect::from_min_size(Pos2::ZERO, vec2(80., 80.)),
     ] {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter_at(host);
-            let mut placed = Vec::new();
-            let mut obstacles = Vec::new();
+            hits.clear();
             for indicator in indicators(
                 &painter,
                 projection,
                 &frame,
                 safe,
                 egui::TextStyle::Small.resolve(ui.style()),
-                &mut jellyflow::FrameHits::default(),
-                &mut placed,
-                &mut obstacles,
+                &mut hits,
+                &[],
+                &mut buffers,
             ) {
                 indicator.paint(
                     ui,
@@ -510,6 +511,21 @@ fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
             assert_eq!(clips, [host.intersect(safe)]);
         } else {
             assert!(clips.is_empty());
+            let item = frame.offscreen_indicators()[0];
+            assert_eq!(
+                hits.indicator_override(item.representative),
+                Some(jellyflow::IndicatorOverride::Suppressed)
+            );
+            assert_eq!(
+                engine.publish_frame_hits_reusing(&mut frame, &mut hits),
+                jellyflow::PublishHitsOutcome::Published
+            );
+            assert_eq!(
+                frame
+                    .hit_plan
+                    .pick(engine.view(), &graph, item.screen_rect.center().unwrap()),
+                HitTarget::Background
+            );
         }
     }
 }

@@ -296,6 +296,10 @@ pub(super) struct FrameBuffers {
     overlays: jellyflow::paint::InteractionOverlayScene,
     pub(super) drop_scene: jellyflow::paint::DropPreviewScene,
     indicators: crate::shared::paint::IndicatorBuffers,
+    placement: jellyflow::PlacementScratch,
+    pub(super) memory: jellyflow::OverlayPlacementMemory,
+    pending: jellyflow::OverlayPlacementMemory,
+    selection_nodes: Vec<NodeId>,
 }
 
 #[derive(Default)]
@@ -306,16 +310,43 @@ struct ViewportPrepaintState {
     foreground_adornments: Vec<AnyElement>,
     attach_label_rect: Option<ViewRect>,
     buffers: FrameBuffers,
-    labels: Vec<AnyElement>,
+    labels: Vec<(ContentMask<Pixels>, AnyElement)>,
     drop_preview: Option<AnyElement>,
     show_default_drop_preview: bool,
-    chrome: Vec<AnyElement>,
+    chrome: Vec<(ChromeOwner, AnyElement)>,
     frame: Option<Rc<FramePlan>>,
     hits: Option<Rc<RefCell<FrameHits>>>,
     camera_hitbox: Option<Hitbox>,
     input_regions: InputRegions,
 }
 
+#[derive(Clone, Copy)]
+enum ChromeOwner {
+    Selection,
+    NodeHover(NodeId),
+    EdgeHover(jellyflow::EdgeId),
+    Landmark,
+}
+impl ChromeOwner {
+    fn should_paint(self, accepted: bool, frame: &FramePlan) -> bool {
+        match self {
+            Self::Landmark => true,
+            Self::Selection => accepted && frame.selection_screen_bounds.is_some(),
+            Self::NodeHover(id) => {
+                accepted
+                    && frame
+                        .hovered_node_rect
+                        .is_some_and(|(owner, _)| owner == id)
+            }
+            Self::EdgeHover(id) => {
+                accepted
+                    && frame
+                        .hovered_edge_midpoint
+                        .is_some_and(|(owner, _)| owner == id)
+            }
+        }
+    }
+}
 struct ChromePrepaintContext {
     mask: ContentMask<Pixels>,
     safe: ViewRect,
@@ -423,6 +454,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         measurements.clear();
         let mut titles = FxHashMap::default();
         let mut semantics = Vec::new();
+        let mut editor_rect = None;
         let mut prepaint_node = |item: NodeLayoutItem| {
             let recorder = PortRecorder::new();
             let mut context = NodeRenderContext::new(
@@ -444,6 +476,9 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 },
             );
             let content = (self.renderer)(&self.source, &mut context, window, cx);
+            if let Some(rect) = context.editor_rect {
+                editor_rect = Some(rect);
+            }
             let mut card = div().id(node_element_id(item.id));
             if editing_node == Some(item.id) && item.layer != NodeLayer::MeasureOnly {
                 card = card.track_focus(&self.editor_scope);
@@ -595,11 +630,30 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         };
         let mut hits = std::mem::take(&mut state.buffers.hits);
         hits.clear();
+        if let Some(rect) = editor_rect {
+            hits.push_editor_rect(rect);
+        }
         self.prepaint_adornments(&frame, mask, &mut state, &mut hits, window, cx);
         self.prepaint_labels(&frame, mask, &mut state, &mut hits, window, cx);
         (state.drop_preview, state.show_default_drop_preview) =
             self.prepaint_drop_preview(&frame, mask, state.attach_label_rect, window, cx);
-        state.chrome = self.prepaint_screen_chrome(&frame, mask, window, cx);
+        self.resolve_edge_styles(&frame, cx, &mut state.buffers.edge_styles);
+        if (self.selection_overlay_renderer.is_some() && frame.selection_screen_bounds.is_some())
+            || (self.node_hover_chrome_renderer.is_some() && frame.hovered_node_rect.is_some())
+            || (self.edge_hover_action_renderer.is_some() && frame.hovered_edge_midpoint.is_some())
+        {
+            let clearance = state.buffers.edge_styles.corridor_half_width(
+                &frame,
+                &self.appearance,
+                &mut state.buffers.strokes,
+            );
+            state
+                .buffers
+                .placement
+                .set_clearances(clearance, self.appearance.chrome.bend_handle_radius);
+        }
+        state.chrome =
+            self.prepaint_screen_chrome(&frame, mask, &mut hits, &mut state.buffers, window, cx);
         let chrome = self.appearance.chrome;
         jellyflow::paint::build_interaction_overlay_primitives(
             &frame,
@@ -622,10 +676,18 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             &mut state.buffers.drop_scene,
         );
         let safe = self.engine.borrow().safe_viewport_rect(frame.viewport_size);
-        state
-            .buffers
-            .indicators
-            .prepare(&frame, safe, self.appearance.resolved_ui_scale(window));
+        let clip = local_rect(
+            bounds.origin,
+            window.content_mask().bounds.intersect(&bounds),
+        );
+        let safe = safe.intersect(clip).unwrap_or_default();
+        state.buffers.indicators.prepare(
+            &frame,
+            safe,
+            self.appearance.resolved_ui_scale(window),
+            &mut hits,
+            state.buffers.pending.placed(),
+        );
         if window.is_a11y_active() {
             let plan = &frame.edge_plan;
             let marker = |p| {
@@ -682,7 +744,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 }
             }
             for item in &state.buffers.indicators.items {
-                if item.screen_rect.is_positive_finite() {
+                if hits.indicator_rect(item).is_some() {
                     let rect =
                         crate::shared::paint::view_rect_to_window(bounds.origin, item.screen_rect);
                     let label = super::format_label(
@@ -726,7 +788,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 window.with_content_mask(Some(mask), |window| {
                     landmark.prepaint_at(rect.origin, window, cx)
                 });
-                state.chrome.push(landmark);
+                state.chrome.push((ChromeOwner::Landmark, landmark));
             }
         }
         let panel = self.engine.borrow().minimap_panel_rect();
@@ -756,13 +818,12 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             window.with_content_mask(Some(mask), |window| {
                 landmark.prepaint_at(panel.origin, window, cx)
             });
-            state.chrome.push(landmark);
+            state.chrome.push((ChromeOwner::Landmark, landmark));
         }
-        if self.layer_painter.is_some() || !frame.offscreen_indicators().is_empty() {
-            // Publishing a partial set here would cancel a held host press on every redraw.
+        // Native paint layers can still register host parts before publication.
+        if self.layer_painter.is_some() {
             state.hits = Some(Rc::new(RefCell::new(hits)));
         } else {
-            self.publish_hits(&mut frame, &mut hits);
             state.buffers.hits = hits;
         }
         if frame.geometry_measured || !frame.measurement_delta.is_empty() {
@@ -814,13 +875,13 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             self.install_camera_listeners(window, hitbox.clone(), &state.input_regions);
         }
         let edge_styles = &mut state.buffers.edge_styles;
-        self.resolve_edge_styles(frame, cx, edge_styles);
+
         let phase = self.edge_anim_phase.get();
         let reduce_motion = self.engine.borrow().is_motion_disabled();
         let visible_canvas = self.layer_painter.as_ref().and_then(|_| {
             ViewRect::new(ViewPoint::default(), frame.viewport_size).to_canvas_rect(frame.viewport)
         });
-        let paint_layer = |layer, window: &mut Window, cx: &mut App| {
+        let paint_layer = |frame: &Rc<FramePlan>, layer, window: &mut Window, cx: &mut App| {
             if let (Some(paint), Some(hits)) = (&self.layer_painter, &state.hits) {
                 let context = CanvasPaintContext {
                     frame: frame.clone(),
@@ -842,12 +903,12 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         };
         let animated = window.with_content_mask(Some(ContentMask { bounds }), |window| {
             paint_background_and_grid(bounds, frame.viewport, &self.appearance, window);
-            paint_layer(CanvasPaintLayer::BehindBackdrop, window, cx);
+            paint_layer(frame, CanvasPaintLayer::BehindBackdrop, window, cx);
             for el in &mut state.backdrop {
                 el.paint(window, cx);
             }
             paint_backdrop_dim(bounds, &state.buffers.overlays, &self.appearance, window);
-            paint_layer(CanvasPaintLayer::AboveBackdrop, window, cx);
+            paint_layer(frame, CanvasPaintLayer::AboveBackdrop, window, cx);
             for el in &mut state.backdrop_adornments {
                 el.paint(window, cx);
             }
@@ -873,11 +934,22 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 .foreground
                 .iter_mut()
                 .chain(&mut state.foreground_adornments)
-                .chain(&mut state.labels)
             {
                 el.paint(window, cx);
             }
-            paint_layer(CanvasPaintLayer::AboveForeground, window, cx);
+            for (mask, element) in &mut state.labels {
+                window.with_content_mask(Some(*mask), |window| element.paint(window, cx));
+            }
+            paint_layer(frame, CanvasPaintLayer::AboveForeground, window, cx);
+            if let Some(hits) = &state.hits {
+                state.buffers.hits = hits.take();
+            }
+            let accepted = self.publish_hits(Rc::make_mut(frame), &mut state.buffers.hits);
+            if accepted {
+                state.buffers.memory = state.buffers.pending.published(frame);
+            } else {
+                window.request_animation_frame();
+            }
             let preview_animated = paint_overlays(
                 OverlayPaintContext {
                     bounds,
@@ -897,8 +969,10 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             if let Some(overlay) = &mut state.drop_preview {
                 overlay.paint(window, cx);
             }
-            for el in &mut state.chrome {
-                el.paint(window, cx);
+            for (owner, el) in &mut state.chrome {
+                if owner.should_paint(accepted, frame) {
+                    el.paint(window, cx);
+                }
             }
             if let Some(projection) = frame.minimap_projection {
                 let engine = self.engine.borrow();
@@ -941,25 +1015,18 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 };
                 paint_scene(&state.buffers.minimap, window);
             }
-            if !frame.offscreen_indicators().is_empty()
-                && let Some(hits) = &state.hits
-            {
+            if accepted && !frame.offscreen_indicators().is_empty() {
                 paint_indicators(
                     bounds.origin,
                     frame,
                     &state.buffers.indicators,
                     &self.appearance,
-                    &mut hits.borrow_mut(),
                     window,
                     cx,
                 );
             }
             edges_animated || preview_animated
         });
-        if let Some(hits) = state.hits.take() {
-            state.buffers.hits = hits.take();
-            self.publish_hits(Rc::make_mut(frame), &mut state.buffers.hits);
-        }
         if let jellyflow::DebugOverlayOptions::Active(layers) = self.debug_overlay {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 paint_debug(
@@ -998,7 +1065,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
 }
 
 impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
-    fn publish_hits(&self, frame: &mut FramePlan, hits: &mut FrameHits) {
+    fn publish_hits(&self, frame: &mut FramePlan, hits: &mut FrameHits) -> bool {
         if self
             .engine
             .borrow_mut()
@@ -1006,6 +1073,9 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             == jellyflow::PublishHitsOutcome::Published
         {
             self.pick_source.borrow_mut().frame_rev = Some(frame.frame_rev);
+            true
+        } else {
+            false
         }
     }
 
@@ -1031,6 +1101,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 item,
                 viewport: frame.viewport,
                 zoom: frame.viewport.zoom,
+                hull_top_left: frame.container_hull(item.id).and_then(|hull| {
+                    frame
+                        .viewport
+                        .screen_point_for_canvas(hull.top_left_anchor())
+                }),
                 hull_top_right: frame.container_hull(item.id).and_then(|hull| {
                     frame
                         .viewport
@@ -1061,8 +1136,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                     adornment.element.prepaint_at(origin, window, cx)
                 });
                 if adornment.interactive && adornment.layer == NodeLayer::Foreground {
-                    let (_, hit) = clip_hit_rect(rect, clip, self.appearance.min_hit_size);
-                    hits.push_adornment(item.id, adornment.slot, hit);
+                    let (visual, hit) = clip_hit_rect(rect, clip, self.appearance.min_hit_size);
+                    hits.push_adornment_rects(item.id, adornment.slot, visual, hit, adornment.role);
+                } else if let Some(visual) = rect.intersect(clip) {
+                    hits.push_passive_adornment(visual, adornment.role);
                 }
                 layer.push(adornment.element);
             }
@@ -1126,7 +1203,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             candidate.size = ViewSize::new(measured.width.as_f32(), measured.height.as_f32());
             measured_labels.push((index, element));
         }
-        pass.resolve_layout(frame, scratch);
+        pass.resolve_layout_with_hits(frame, hits, scratch);
         state.labels.reserve(measured_labels.len());
         let clip_rect = local_rect(
             mask.bounds.origin,
@@ -1145,8 +1222,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 jellyflow::paint::EdgeLabelFeedback::Visible { visual, hit },
             );
             let origin = view_to_window(mask.bounds.origin, label_rect.origin);
-            window.with_content_mask(Some(mask), |window| element.prepaint_at(origin, window, cx));
-            state.labels.push(element);
+            let bounds = crate::shared::paint::view_rect_to_window(mask.bounds.origin, visual);
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                element.prepaint_at(origin, window, cx)
+            });
+            state.labels.push((ContentMask { bounds }, element));
         }
         pass.finalize(scratch, hits);
         state.attach_label_rect = pass.attach_label_rect;
@@ -1242,10 +1322,18 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         &self,
         frame: &FramePlan,
         mask: ContentMask<Pixels>,
+        hits: &mut FrameHits,
+        buffers: &mut FrameBuffers,
         window: &mut Window,
         cx: &mut App,
-    ) -> Vec<AnyElement> {
+    ) -> Vec<(ChromeOwner, AnyElement)> {
         let mut elements = Vec::new();
+        let document = self.source.read(cx).document_key();
+        let root = self.engine.borrow().view().focus_root();
+        let memory = buffers.memory.for_focus(root);
+        let pending = &mut buffers.pending;
+        *pending = jellyflow::OverlayPlacementMemory::in_focus(document, root);
+        let scratch = &mut buffers.placement;
         if frame.presentation.has_active_gesture() {
             return elements;
         }
@@ -1255,16 +1343,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
         if let Some(render) = &self.selection_overlay_renderer
             && let Some(bounds) = frame.selection_screen_bounds
         {
-            let selected_nodes = self
-                .engine
-                .borrow()
-                .view()
-                .selection()
-                .nodes
-                .iter()
-                .copied()
-                .collect();
+            let mut selected_nodes = std::mem::take(&mut buffers.selection_nodes);
+            selected_nodes.clear();
+            selected_nodes.extend(
+                self.engine
+                    .borrow()
+                    .view()
+                    .selection()
+                    .nodes
+                    .iter()
+                    .copied(),
+            );
+            let kind = jellyflow::OverlayKind::selection(&selected_nodes);
             let context = SelectionOverlayContext {
+                previous_placement: memory.outcome(document, kind),
                 bounds,
                 selected_nodes,
                 zoom,
@@ -1272,15 +1364,25 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             if let Some((element, bounds)) = self.prepaint_chrome(
                 render(&self.source, &context, window, cx),
                 ChromePrepaintContext { mask, safe },
-                |size| frame.place_selection_overlay(safe, size, margin),
+                |size| {
+                    let outcome = frame.place_selection_overlay_avoiding(
+                        safe,
+                        size,
+                        margin,
+                        memory.previous(document, kind),
+                        hits,
+                        pending.placed(),
+                        scratch,
+                    )?;
+                    pending.record(kind, outcome)
+                },
                 window,
                 cx,
             ) {
-                self.engine
-                    .borrow_mut()
-                    .register_overlay(OverlayId::new(2), bounds, None);
-                elements.push(element);
+                hits.push_overlay(OverlayId::new(2), bounds, None);
+                elements.push((ChromeOwner::Selection, element));
             }
+            buffers.selection_nodes = context.selected_nodes;
         }
         if let Some(render) = &self.node_hover_chrome_renderer
             && let Some((node, rect)) = frame.hovered_node_rect
@@ -1288,32 +1390,42 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 .foreground_nodes
                 .iter()
                 .chain(&frame.backdrop_nodes)
-                .find(|item| item.id == node)
+                .find(|item| item.id == node && item.accepts_adornments())
         {
-            let context = NodeHoverChromeContext { item: *item, zoom };
+            let kind = jellyflow::OverlayKind::NodeHover(node);
+            let context = NodeHoverChromeContext {
+                previous_placement: memory.outcome(document, kind),
+                item: *item,
+                zoom,
+            };
             if let Some((element, bounds)) = self.prepaint_chrome(
                 render(&self.source, &context, window, cx),
                 ChromePrepaintContext { mask, safe },
                 |size| {
-                    frame
-                        .place_node_hover_chrome(safe, size, margin)
-                        .map(|(_, _, rect)| rect)
+                    let (_, _, outcome) = frame.place_node_hover_chrome_avoiding(
+                        safe,
+                        size,
+                        margin,
+                        memory.previous(document, kind),
+                        hits,
+                        pending.placed(),
+                        scratch,
+                    )?;
+                    pending.record(kind, outcome)
                 },
                 window,
                 cx,
             ) {
-                self.engine.borrow_mut().register_overlay(
-                    OverlayId::new(0),
-                    bounds,
-                    Some((node, rect)),
-                );
-                elements.push(element);
+                hits.push_overlay(OverlayId::new(0), bounds, Some((node, rect)));
+                elements.push((ChromeOwner::NodeHover(node), element));
             }
         }
         if let Some(render) = &self.edge_hover_action_renderer
             && let Some((edge, screen_pos)) = frame.hovered_edge_midpoint
         {
+            let kind = jellyflow::OverlayKind::EdgeHover(edge);
             let context = EdgeHoverActionContext {
+                previous_placement: memory.outcome(document, kind),
                 edge,
                 screen_pos,
                 zoom,
@@ -1322,17 +1434,21 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                 render(&self.source, &context, window, cx),
                 ChromePrepaintContext { mask, safe },
                 |size| {
-                    frame
-                        .place_edge_hover_action(safe, size)
-                        .map(|(_, _, rect)| rect)
+                    let (_, _, outcome) = frame.place_edge_hover_action_avoiding(
+                        safe,
+                        size,
+                        memory.previous(document, kind),
+                        hits,
+                        pending.placed(),
+                        scratch,
+                    )?;
+                    pending.record(kind, outcome)
                 },
                 window,
                 cx,
             ) {
-                self.engine
-                    .borrow_mut()
-                    .register_edge_overlay(OverlayId::new(1), bounds, edge);
-                elements.push(element);
+                hits.push_edge_overlay(OverlayId::new(1), bounds, edge);
+                elements.push((ChromeOwner::EdgeHover(edge), element));
             }
         }
         elements

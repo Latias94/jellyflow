@@ -181,8 +181,9 @@ impl FlowCanvasState {
             interaction,
             drop_preview,
             crossings,
-            indicator_items,
-            indicator_obstacles,
+            indicator_buffers,
+            placement,
+            memory,
         } = &mut *buffers;
         hits.get_mut().clear();
         self.engine
@@ -441,23 +442,7 @@ impl FlowCanvasState {
             projection,
             frame,
         );
-        let indicators = paint::indicators(
-            &painter,
-            projection,
-            frame,
-            projection.screen_rect(overlays.engine.safe_viewport_rect(frame.viewport_size)),
-            egui::TextStyle::Small.resolve(overlays.ui.style()),
-            &mut hits.borrow_mut(),
-            indicator_items,
-            indicator_obstacles,
-        );
-        if overlays
-            .engine
-            .publish_frame_hits_reusing(frame, hits.get_mut())
-            != jellyflow::PublishHitsOutcome::Published
-        {
-            discard_or_repaint(overlays.ui.ctx(), "canvas hits superseded");
-        }
+        // Resolve the real ink once. The reserved edge slot is filled after publication.
         edge_painter
             .batch
             .exiting_trunks
@@ -470,6 +455,37 @@ impl FlowCanvasState {
             callbacks,
             label_scratch,
         );
+        placement.set_clearances(
+            edge_painter.batch.corridor_half_width,
+            self.appearance.chrome.bend_handle_radius,
+        );
+        let chrome = overlays.measure_and_place_chrome(
+            target,
+            frame,
+            callbacks,
+            hits.get_mut(),
+            memory,
+            placement,
+        );
+        let indicators = paint::indicators(
+            &painter,
+            projection,
+            frame,
+            projection.screen_rect(overlays.engine.safe_viewport_rect(frame.viewport_size)),
+            egui::TextStyle::Small.resolve(overlays.ui.style()),
+            &mut hits.borrow_mut(),
+            chrome.pending.placed(),
+            indicator_buffers,
+        );
+        let accepted = overlays
+            .engine
+            .publish_frame_hits_reusing(frame, hits.get_mut())
+            == jellyflow::PublishHitsOutcome::Published;
+        if accepted {
+            *memory = chrome.pending.published(frame);
+        } else {
+            discard_or_repaint(overlays.ui.ctx(), "canvas hits superseded");
+        }
         if !frame.exiting_nodes.is_empty() || !frame.exiting_edges.is_empty() {
             painter.set(
                 exit_slot,
@@ -512,7 +528,7 @@ impl FlowCanvasState {
                 )
             },
         );
-        for indicator in indicators {
+        for indicator in indicators.filter(|_| accepted) {
             if let Some((item, id)) = indicator.paint(
                 overlays.ui,
                 &painter,
@@ -555,7 +571,9 @@ impl FlowCanvasState {
                 }
             }
         }
-        overlays.paint_chrome(target, frame, callbacks);
+        if accepted {
+            overlays.paint_chrome(target, frame, callbacks, chrome);
+        }
         // Native chrome registers its overlays after interaction paint.
         if callbacks.selection_overlay.is_some()
             || callbacks.node_hover_chrome.is_some()

@@ -555,14 +555,14 @@ fn formatter_receives_the_focused_title_and_a_visible_minimap_landmark() {
 }
 
 #[test]
-fn indicator_hit_follows_scaled_paint_and_blocks_the_card_underneath() {
+fn indicator_hit_follows_scaled_paint_and_avoids_backdrop_cards() {
     let ctx = egui::Context::default();
     let mut graph: Graph = Graph::new();
     let near = graph.add_node(
         Node::new("under", CanvasPoint::new(530., 125.), ())
             .with_fixed_size(CanvasSize::new(108., 220.)),
     );
-    // A backdrop is not a placement obstacle, so the native button overlaps the pill.
+    // Negative z-order does not exempt an ordinary card from placement.
     graph.nodes.get_mut(&near).unwrap().z_index = -1;
     for x in [1400., 1450.] {
         graph.add_node(
@@ -600,7 +600,7 @@ fn indicator_hit_follows_scaled_paint_and_blocks_the_card_underneath() {
         .unwrap();
     let pos = rect.left_center() + vec2(3., 0.);
     assert!(
-        canvas
+        !canvas
             .node_screen_bounds(&store, near)
             .unwrap()
             .contains(pos)

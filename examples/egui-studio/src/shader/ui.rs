@@ -608,12 +608,12 @@ impl ShaderScene {
 
         let mut edge_hover = |ui: &mut Ui, _: &ShaderStore, ec: EdgeHoverActionContext| {
             if ui
-                .add(
+                .put(
+                    ec.rect,
                     egui::Button::new(RichText::new("+").strong().color(Color32::WHITE))
                         .fill(Color32::from_rgb(28, 36, 54))
                         .stroke(Stroke::new(1.0, Color32::from_rgb(88, 178, 224)))
-                        .corner_radius(11)
-                        .min_size(vec2(22., 22.)),
+                        .corner_radius(11),
                 )
                 .on_hover_text("Insert Reroute knot")
                 .clicked()

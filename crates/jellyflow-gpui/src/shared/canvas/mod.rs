@@ -1137,7 +1137,20 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self.pick_source.borrow().mounted.clone()
     }
 
-    /// Clamps the top-left of a screen-space overlay inside the safe area around the minimap.
+    /// Read the last published placement, including dock requests omitted from paint.
+    pub fn overlay_placement(
+        &self,
+        kind: jellyflow::OverlayKind,
+        cx: &App,
+    ) -> Option<jellyflow::OverlayPlacementOutcome> {
+        self.buffers
+            .borrow()
+            .memory
+            .for_focus(self.engine().view().focus_root())
+            .outcome(self.source.read(cx).document_key(), kind)
+    }
+
+    /// Clamp the overlay inside the safe area around HUD panels and the minimap.
     #[must_use]
     pub fn clamp_overlay_pos(&self, pos: ViewPoint, size: ViewSize, margin_px: f32) -> ViewPoint {
         self.engine()

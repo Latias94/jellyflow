@@ -173,6 +173,11 @@ pub(super) fn adornments<T: GraphSource + ?Sized>(
                 viewport: frame.viewport,
                 node_rect: projection.screen_rect(item.screen_rect()),
                 hovered_slot: frame.hovered_adornment_slot(item.id),
+                hull_top_left: frame.container_hull(item.id).and_then(|hull| {
+                    frame
+                        .viewport
+                        .screen_point_for_canvas(hull.top_left_anchor())
+                }),
                 hull_top_right: frame
                     .container_hull(item.id)
                     .and_then(|hull| projection.canvas(hull.top_right_anchor())),
@@ -181,6 +186,7 @@ pub(super) fn adornments<T: GraphSource + ?Sized>(
                 target,
                 &context,
                 &mut NodeAdornments {
+                    role: Default::default(),
                     item,
                     projection,
                     backdrop: &mut backdrop,

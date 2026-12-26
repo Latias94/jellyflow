@@ -71,3 +71,6 @@ mod v018_keymap;
 
 #[path = "core_contracts/shared_trunks.rs"]
 mod shared_trunks;
+
+#[path = "core_contracts/placement.rs"]
+mod placement;

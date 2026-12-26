@@ -512,6 +512,7 @@ pub struct CanvasEngine {
     observed_selection: Selection,
     observed_viewport: crate::ViewportTransform,
     observed_revisions: crate::ViewRevisions,
+    native_indicators: bool,
     hit_plan: Option<HitPlan>,
     overlays: Vec<OverlayRegistration>,
     // While chrome is being rebuilt, move the native data here to preserve valid measurements.
@@ -624,6 +625,7 @@ impl CanvasEngine {
             observed_selection: Default::default(),
             observed_viewport: Default::default(),
             observed_revisions: Default::default(),
+            native_indicators: false,
             hit_plan: None,
             overlays: Vec::new(),
             saved_hits: Default::default(),
@@ -1942,6 +1944,7 @@ impl CanvasEngine {
                 self.view.clear_node_lod_overrides();
             }
             self.minimap_cache = None;
+            self.native_indicators = false;
             self.document = Some(stamp.key);
         }
         if self.synced_revisions != revisions

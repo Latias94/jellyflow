@@ -239,13 +239,14 @@ fn cluster_badge(p: &Painter, s: &Store, ctx: &NodeAdornmentContext, art: &mut N
         ctx.hull_top_right.unwrap_or(ctx.node_rect.right_top()) - ctx.node_rect.right_top();
     let placement = AdornmentPlacement::top_right()
         .with_offset_px(ViewPoint::new(offset.x - 72. * z, offset.y));
-    art.passive(NodeLayer::Backdrop, placement, vec2(116., 30.) * z, |r| {
-        let text = p.layout_no_wrap(card.detail.clone(), FontId::proportional(14. * z), WHITE);
-        Shape::Vec(vec![
-            Shape::rect_filled(r, 40, card.accent),
-            Shape::galley(r.center() - text.size() * 0.5, text, WHITE),
-        ])
-    });
+    art.with_role(jellyflow::AdornmentRole::GroupHeader)
+        .passive(NodeLayer::Backdrop, placement, vec2(116., 30.) * z, |r| {
+            let text = p.layout_no_wrap(card.detail.clone(), FontId::proportional(14. * z), WHITE);
+            Shape::Vec(vec![
+                Shape::rect_filled(r, 40, card.accent),
+                Shape::galley(r.center() - text.size() * 0.5, text, WHITE),
+            ])
+        });
 }
 
 fn render(ui: &mut Ui, nc: &mut NodeRenderContext<'_>, n: &Node<Card>, r: Rect, z: f32) {

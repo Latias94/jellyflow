@@ -4,7 +4,20 @@ use egui::pos2;
 use jellyflow::PopoverPlacement;
 
 impl FlowCanvasState {
-    /// Clamps a canvas-local overlay origin to the safe area around the minimap.
+    /// Read the last published placement, including dock requests omitted from paint.
+    pub fn overlay_placement(
+        &self,
+        document: jellyflow::DocumentKey,
+        kind: jellyflow::OverlayKind,
+    ) -> Option<jellyflow::OverlayPlacementOutcome> {
+        self.frame_buffers
+            .as_ref()?
+            .memory
+            .for_focus(self.engine.view().focus_root())
+            .outcome(document, kind)
+    }
+
+    /// Clamp the overlay inside the safe area around HUD panels and the minimap.
     pub fn clamp_overlay_pos(&self, pos: ViewPoint, size: ViewSize, margin_px: f32) -> ViewPoint {
         let Some(viewport_size) = self.camera_size() else {
             return pos;
@@ -157,7 +170,7 @@ impl OverlayPainter<'_> {
             candidate.size = ViewSize::new(size.x, size.y);
             contexts.push((index, context));
         }
-        pass.resolve_layout(frame, scratch);
+        pass.resolve_layout_with_hits(frame, hits, scratch);
         for (index, mut context) in contexts {
             context.attach_target = pass.is_attach_target(index);
             let item = context.item;
@@ -236,17 +249,27 @@ impl OverlayPainter<'_> {
         })
     }
 
-    pub(super) fn paint_chrome<T: GraphSource + ?Sized>(
+    pub(super) fn measure_and_place_chrome<T: GraphSource + ?Sized>(
         &mut self,
         source: &T,
         frame: &FramePlan,
         callbacks: &mut FlowCanvasCallbacks<'_, T>,
-    ) {
+        hits: &jellyflow::FrameHits,
+        memory: &jellyflow::OverlayPlacementMemory,
+        scratch: &mut jellyflow::PlacementScratch,
+    ) -> MeasuredChrome {
+        let document = source.document_key();
+        let root = self.engine.view().focus_root();
+        let memory = memory.for_focus(root);
+        let mut measured = MeasuredChrome {
+            pending: jellyflow::OverlayPlacementMemory::in_focus(document, root),
+            ..Default::default()
+        };
         let projection = self.projection;
         let zoom = frame.viewport.zoom;
         let safe = self.engine.safe_viewport_rect(frame.viewport_size);
         if frame.presentation.has_active_gesture() || !safe.is_positive_finite() {
-            return;
+            return measured;
         }
         let size = |v: Vec2| ViewSize::new(v.x, v.y);
         if let Some(overlay) = callbacks.selection_overlay.as_mut()
@@ -262,25 +285,28 @@ impl OverlayPainter<'_> {
                 .collect();
             if !selected_nodes.is_empty() {
                 let bounds = projection.screen_rect(sel_bounds);
+                let kind = jellyflow::OverlayKind::selection(&selected_nodes);
                 let mut context = SelectionOverlayContext {
+                    placement: None,
                     selected_nodes,
                     bounds,
                     rect: Rect::from_min_size(pos2(bounds.center().x, bounds.top()), Vec2::ZERO),
                     zoom,
                 };
                 let extent = overlay.measure(self.ui.painter(), source, &context);
-                if let Some(panel) =
-                    frame.place_selection_overlay(safe, size(extent), self.overlay_margin_px)
+                if let Some(outcome) = frame.place_selection_overlay_avoiding(
+                    safe,
+                    size(extent),
+                    self.overlay_margin_px,
+                    memory.previous(document, kind),
+                    hits,
+                    measured.pending.placed(),
+                    scratch,
+                ) && let Some(panel) = measured.pending.record(kind, outcome)
                 {
+                    context.placement = Some(outcome);
                     context.rect = projection.screen_rect(panel);
-                    self.paint(
-                        "selection-overlay",
-                        context.rect,
-                        OverlayInput::None,
-                        source,
-                        overlay,
-                        context,
-                    );
+                    measured.selection = Some(context);
                 }
             }
         }
@@ -290,9 +316,11 @@ impl OverlayPainter<'_> {
                 .foreground_nodes
                 .iter()
                 .chain(&frame.backdrop_nodes)
-                .find(|item| item.id == node)
+                .find(|item| item.id == node && item.accepts_adornments())
         {
+            let kind = jellyflow::OverlayKind::NodeHover(node);
             let mut context = NodeHoverChromeContext {
+                placement: None,
                 item: *item,
                 rect: Rect::from_min_size(
                     projection.screen_rect(owner_rect).right_top(),
@@ -301,18 +329,19 @@ impl OverlayPainter<'_> {
                 zoom,
             };
             let extent = overlay.measure(self.ui.painter(), source, &context);
-            if let Some((_, _, panel)) =
-                frame.place_node_hover_chrome(safe, size(extent), self.overlay_margin_px)
+            if let Some((_, _, outcome)) = frame.place_node_hover_chrome_avoiding(
+                safe,
+                size(extent),
+                self.overlay_margin_px,
+                memory.previous(document, kind),
+                hits,
+                measured.pending.placed(),
+                scratch,
+            ) && let Some(panel) = measured.pending.record(kind, outcome)
             {
+                context.placement = Some(outcome);
                 context.rect = projection.screen_rect(panel);
-                self.paint(
-                    ("node-hover-chrome", node),
-                    context.rect,
-                    OverlayInput::Node(node, owner_rect),
-                    source,
-                    overlay,
-                    context,
-                );
+                measured.node = Some((context, owner_rect));
             }
         }
         if let Some(overlay) = callbacks.edge_hover_action.as_mut()
@@ -320,26 +349,87 @@ impl OverlayPainter<'_> {
             && projection.rect.contains(projection.screen(midpoint))
         {
             let screen_pos = projection.screen(midpoint);
+            let kind = jellyflow::OverlayKind::EdgeHover(edge);
             let mut context = EdgeHoverActionContext {
+                placement: None,
                 edge,
                 screen_pos,
                 rect: Rect::from_min_size(screen_pos, Vec2::ZERO),
                 zoom,
             };
             let extent = overlay.measure(self.ui.painter(), source, &context);
-            if let Some((_, _, panel)) = frame.place_edge_hover_action(safe, size(extent)) {
+            if let Some((_, _, outcome)) = frame.place_edge_hover_action_avoiding(
+                safe,
+                size(extent),
+                memory.previous(document, kind),
+                hits,
+                measured.pending.placed(),
+                scratch,
+            ) && let Some(panel) = measured.pending.record(kind, outcome)
+            {
+                context.placement = Some(outcome);
                 context.rect = projection.screen_rect(panel);
-                self.paint(
-                    ("edge-hover-action", edge),
-                    context.rect,
-                    OverlayInput::Edge(edge),
-                    source,
-                    overlay,
-                    context,
-                );
+                measured.edge = Some(context);
             }
         }
+        measured
     }
+    pub(super) fn paint_chrome<T: GraphSource + ?Sized>(
+        &mut self,
+        source: &T,
+        frame: &FramePlan,
+        callbacks: &mut FlowCanvasCallbacks<'_, T>,
+        measured: MeasuredChrome,
+    ) {
+        if let (Some(overlay), Some(context)) =
+            (callbacks.selection_overlay.as_mut(), measured.selection)
+        {
+            self.paint(
+                "selection-overlay",
+                context.rect,
+                OverlayInput::None,
+                source,
+                overlay,
+                context,
+            );
+        }
+        if let (Some(overlay), Some((context, owner_rect))) =
+            (callbacks.node_hover_chrome.as_mut(), measured.node)
+            && frame.hovered_node_rect == Some((context.item.id, owner_rect))
+        {
+            let node = context.item.id;
+            self.paint(
+                ("node-hover-chrome", node),
+                context.rect,
+                OverlayInput::Node(node, owner_rect),
+                source,
+                overlay,
+                context,
+            );
+        }
+        if let (Some(overlay), Some(context)) =
+            (callbacks.edge_hover_action.as_mut(), measured.edge)
+            && frame
+                .hovered_edge_midpoint
+                .is_some_and(|(id, _)| id == context.edge)
+        {
+            self.paint(
+                ("edge-hover-action", context.edge),
+                context.rect,
+                OverlayInput::Edge(context.edge),
+                source,
+                overlay,
+                context,
+            );
+        }
+    }
+}
+#[derive(Default)]
+pub(super) struct MeasuredChrome {
+    pub(super) pending: jellyflow::OverlayPlacementMemory,
+    selection: Option<SelectionOverlayContext>,
+    node: Option<(NodeHoverChromeContext, ViewRect)>,
+    edge: Option<EdgeHoverActionContext>,
 }
 
 pub(super) struct OverlayPainter<'a> {

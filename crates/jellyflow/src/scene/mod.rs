@@ -11,6 +11,8 @@ pub use frame::{NodeMeasurementRef, PortMeasurementRef, place_offscreen_indicato
 pub(crate) use hit::{ChromeScratch, HitGeometry};
 mod items;
 mod labels;
+mod placement;
+pub use placement::*;
 mod lod;
 mod minimap;
 mod node_layout;
@@ -27,8 +29,8 @@ pub use frame::{
 };
 pub(crate) use frame::{InputGeometryScratch, Measurement, minimap_panel};
 pub use hit::{
-    AdornmentPlacement, CanvasPart, FrameHits, HitDetail, HitPlan, HitTarget, HostPartId,
-    NodeConnectHandleItem, OverlayId, OverlayOwner, clip_hit_rect,
+    AdornmentPlacement, AdornmentRole, CanvasPart, FrameHits, HitDetail, HitPlan, HitTarget,
+    HostPartId, IndicatorOverride, NodeConnectHandleItem, OverlayId, OverlayOwner, clip_hit_rect,
 };
 pub(crate) use hit::{HandleClip, connect_handles, nearest_connect_handle_side, project_rect};
 pub use items::{

@@ -1083,6 +1083,7 @@ impl CanvasView {
         }
         Some(CachedEdgeRoute {
             geometry_midpoint,
+            geometry_tangent: tangent,
             label_anchors,
             trunk_segment,
             edge: edge.id,

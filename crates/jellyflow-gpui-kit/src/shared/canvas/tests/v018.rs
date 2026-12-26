@@ -499,7 +499,17 @@ fn edge_hover_action_overlay_preserves_hover_across_modifier_changes_and_prunes_
     // Move onto the overlay corner (off the straight edge centerline at y=44).
     // Without stop_propagation, last_pointer updates to the button while OverlayOwner::Edge(edge)
     // keeps hovered_edge active natively.
-    let button_corner = point(px(222.0), px(56.0));
+    let button_rect = ui.read(|cx| {
+        canvas
+            .read(cx)
+            .engine()
+            .hit_plan()
+            .unwrap()
+            .overlay_debug_rects()
+            .last()
+            .unwrap()
+    });
+    let button_corner = point(px(button_rect.origin.x + 4.), px(button_rect.origin.y + 4.));
     ui.simulate_mouse_move(button_corner, None, Modifiers::default());
     ui.refresh().unwrap();
     ui.read(|cx| {

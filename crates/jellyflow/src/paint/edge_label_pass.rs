@@ -128,10 +128,21 @@ impl EdgeLabelPass {
         frame: &FramePlan,
         scratch: &mut EdgeLabelPassScratch,
     ) -> &[Option<ViewRect>] {
+        self.resolve_layout_with_hits(frame, &frame.hit_plan.hits, scratch)
+    }
+    /// Account for native headers measured earlier in the current frame.
+    pub fn resolve_layout_with_hits(
+        &mut self,
+        frame: &FramePlan,
+        hits: &FrameHits,
+        scratch: &mut EdgeLabelPassScratch,
+    ) -> &[Option<ViewRect>] {
         scratch.obstacles.clear();
-        scratch.obstacles.extend(frame.label_obstacles());
+        scratch
+            .obstacles
+            .extend(frame.label_obstacles_with_hits(hits));
         scratch.layout.resolve_into(
-            ViewRect::new(ViewPoint::default(), frame.viewport_size),
+            frame.effective_safe_view_rect().unwrap_or_default(),
             &self.candidates,
             &scratch.obstacles,
             &mut self.resolved,

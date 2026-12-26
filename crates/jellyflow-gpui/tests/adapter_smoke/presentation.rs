@@ -598,10 +598,17 @@ fn hud_occlusion_pauses_external_drag_and_safe_area_clamps_chrome(cx: &mut TestA
         })
     });
     vcx.refresh().unwrap();
-    assert_eq!(toolbar.get().unwrap().origin, point(px(170.0), px(150.0)));
+    let bar = toolbar.get().unwrap();
+    let safe = Bounds::new(point(px(170.), px(150.)), gpui::size(px(730.), px(390.)));
+    assert_eq!(safe.intersect(&bar), bar);
+    assert!(!bar.intersects(&Bounds::new(
+        point(px(100.), px(110.)),
+        gpui::size(px(200.), px(110.))
+    )));
     vcx.simulate_mouse_move(card, None, Modifiers::default());
     vcx.refresh().unwrap();
-    assert_eq!(hover.get().unwrap().origin, point(px(180.0), px(150.0)));
+    assert_eq!(safe.intersect(&hover.get().unwrap()), hover.get().unwrap());
+    assert!(!hover.get().unwrap().intersects(&toolbar.get().unwrap()));
     vcx.update(|_, cx| {
         canvas.update(cx, |c, cx| {
             c.set_safe_insets(ViewInsets::new(260.0, 0.0, 0.0, 0.0), cx)
@@ -610,7 +617,11 @@ fn hud_occlusion_pauses_external_drag_and_safe_area_clamps_chrome(cx: &mut TestA
     vcx.refresh().unwrap();
     vcx.simulate_mouse_move(point(px(440.0), px(240.0)), None, Modifiers::default());
     vcx.refresh().unwrap();
-    assert_eq!(action.get().unwrap().origin.y, px(260.0));
+    let safe = Bounds::new(point(px(0.), px(260.)), gpui::size(px(900.), px(380.)));
+    assert_eq!(
+        safe.intersect(&action.get().unwrap()),
+        action.get().unwrap()
+    );
 }
 
 #[gpui::test]

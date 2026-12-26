@@ -33,6 +33,13 @@ pub struct CanvasPaintContext<'a> {
 }
 
 impl CanvasPaintContext<'_> {
+    /// Reserve an inline editor in egui screen points before chrome measurement.
+    pub fn register_editor_rect(&self, rect: Rect) {
+        self.hits
+            .borrow_mut()
+            .push_editor_rect(self.projection().local_rect(rect));
+    }
+
     /// Register an interactive part in egui screen points for this frame and paint layer.
     /// Reuse the same ID across frames. The last registration of an ID wins.
     pub fn register_host_part(&self, id: HostPartId, rect: Rect) {
@@ -576,6 +583,8 @@ impl EdgeLabelContext {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SelectionOverlayContext {
+    /// Pane-local placement, populated after measurement for floating renderers.
+    pub placement: Option<jellyflow::OverlayPlacementOutcome>,
     pub selected_nodes: Vec<NodeId>,
     pub bounds: Rect,
     pub rect: Rect,
@@ -585,6 +594,8 @@ pub struct SelectionOverlayContext {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct NodeHoverChromeContext {
+    /// Pane-local placement, populated after measurement for floating renderers.
+    pub placement: Option<jellyflow::OverlayPlacementOutcome>,
     pub item: NodeLayoutItem,
     pub rect: Rect,
     pub zoom: f32,
@@ -593,6 +604,8 @@ pub struct NodeHoverChromeContext {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct EdgeHoverActionContext {
+    /// Pane-local placement, populated after measurement for floating renderers.
+    pub placement: Option<jellyflow::OverlayPlacementOutcome>,
     pub edge: EdgeId,
     pub screen_pos: Pos2,
     pub rect: Rect,
@@ -607,12 +620,23 @@ pub struct NodeAdornmentContext {
     pub zoom: f32,
     pub viewport: ViewportTransform,
     pub node_rect: Rect,
+    /// Pane-local logical pixels, shared with GPUI and the placement solver.
+    pub hull_top_left: Option<ViewPoint>,
+    /// Native egui screen points, including the pane offset.
     pub hull_top_right: Option<Pos2>,
     /// Interactive slot under the pointer on this node, if any.
     pub hovered_slot: Option<u32>,
 }
 
 impl NodeAdornmentContext {
+    /// The left hull anchor in the same egui coordinates as `hull_top_right`.
+    #[must_use]
+    pub fn hull_top_left_pos(&self) -> Option<Pos2> {
+        let local = self.hull_top_left?;
+        let origin = self.item.screen_rect().origin;
+        Some(self.node_rect.min + vec2(local.x - origin.x, local.y - origin.y))
+    }
+
     #[must_use]
     pub const fn is_slot_hovered(&self, slot: u32) -> bool {
         matches!(self.hovered_slot, Some(hovered) if hovered == slot)
@@ -621,6 +645,7 @@ impl NodeAdornmentContext {
 
 /// Collects shapes outside native card layout. Slots are local to the node.
 pub struct NodeAdornments<'a> {
+    pub(crate) role: jellyflow::AdornmentRole,
     pub(crate) item: NodeLayoutItem,
     pub(crate) projection: Projection,
     pub(crate) backdrop: &'a mut Vec<egui::Shape>,
@@ -631,6 +656,11 @@ pub struct NodeAdornments<'a> {
 }
 
 impl NodeAdornments<'_> {
+    /// Apply this role to the next passive or interactive adornment only.
+    pub fn with_role(&mut self, role: jellyflow::AdornmentRole) -> &mut Self {
+        self.role = role;
+        self
+    }
     fn bounds(
         &self,
         placement: jellyflow::AdornmentPlacement,
@@ -652,6 +682,7 @@ impl NodeAdornments<'_> {
         size: Vec2,
         draw: impl FnOnce(Rect) -> egui::Shape,
     ) {
+        let role = std::mem::take(&mut self.role);
         let Some(bounds) = self.bounds(placement, size) else {
             return;
         };
@@ -660,6 +691,8 @@ impl NodeAdornments<'_> {
             jellyflow::NodeLayer::Foreground => &mut self.foreground,
             jellyflow::NodeLayer::MeasureOnly => return,
         };
+        let (visual, _) = self.projection.hit_region(bounds, self.clip, Vec2::ZERO);
+        self.hits.push_passive_adornment(visual, role);
         shapes.push(draw(self.projection.screen_rect(bounds)));
     }
 
@@ -671,15 +704,17 @@ impl NodeAdornments<'_> {
         size: Vec2,
         draw: impl FnOnce(Rect) -> egui::Shape,
     ) {
+        let role = std::mem::take(&mut self.role);
         let Some(bounds) = self.bounds(placement, size) else {
             return;
         };
         let rect = self.projection.screen_rect(bounds);
         self.foreground.push(draw(rect));
-        let (_, hit) = self
+        let (visual, hit) = self
             .projection
             .hit_region(bounds, self.clip, self.min_hit_size);
-        self.hits.push_adornment(self.item.id, slot, hit);
+        self.hits
+            .push_adornment_rects(self.item.id, slot, visual, hit, role);
     }
 }
 

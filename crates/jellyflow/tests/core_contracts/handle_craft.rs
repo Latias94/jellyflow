@@ -66,7 +66,36 @@ fn resize_styles_control_visuals_and_hit_bands_for_cards_and_groups() {
             let mut e = CanvasEngine::new(p);
             let mut s = GraphStore::new(graph);
             e.set_selection(&s, selection);
-            let f = frame(&mut e, &s);
+            p.connection.show_node_connect_handles = false;
+            e.set_profile(p);
+            hover(&mut e, &mut s, point(155., 130.));
+            let mut f = frame(&mut e, &s);
+            let safe = e.safe_viewport_rect(SIZE);
+            let bar = f
+                .place_selection_overlay(safe, ViewSize::new(110., 28.), 0.)
+                .unwrap();
+            let mut hits = FrameHits::default();
+            let (_, owner, action) = f
+                .place_node_hover_chrome_avoiding(
+                    safe,
+                    ViewSize::new(85., 20.),
+                    0.,
+                    None,
+                    &hits,
+                    &[bar],
+                    &mut PlacementScratch::default(),
+                )
+                .unwrap();
+            let action = action.floating_rect().unwrap();
+            hits.push_overlay(OverlayId::new(5), bar, None);
+            hits.push_overlay(OverlayId::new(6), action, Some((a, owner)));
+            assert!(e.publish_frame_hits(&mut f, hits));
+            for (id, rect) in [(5, bar), (6, action)] {
+                assert_eq!(
+                    f.hit_plan.pick(e.view(), &s, rect.center().unwrap()),
+                    HitTarget::Overlay(OverlayId::new(id))
+                );
+            }
             assert_eq!(f.resize_handles().len(), if group { 0 } else { count });
             assert_eq!(
                 f.group_resize_handles().len(),

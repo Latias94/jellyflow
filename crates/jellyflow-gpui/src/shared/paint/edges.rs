@@ -58,6 +58,48 @@ pub(in crate::shared) struct ResolvedEdgeStyles {
     pub preview: Option<EdgeStyle>,
 }
 
+impl ResolvedEdgeStyles {
+    pub(in crate::shared) fn corridor_half_width(
+        &self,
+        frame: &jellyflow::FramePlan,
+        appearance: &CanvasAppearance,
+        scratch: &mut super::StrokeBuffers,
+    ) -> f32 {
+        let plan = &frame.edge_plan;
+        let palette = edge_ink_palette(&appearance.theme);
+        let zoom = frame.viewport.zoom;
+        let width = appearance.edge_stroke_width;
+        let style = |i: usize| self.items.get(i).copied().unwrap_or_default();
+        let mut max = 0_f32;
+        let groups = &mut scratch.groups;
+        aggregate(groups, plan, appearance, |i, _| style(i));
+        let start =
+            plan.resting_edges.len() + plan.elevated_edges.len() + plan.summary_brackets.len();
+        for (i, t) in plan.shared_trunks.iter().enumerate() {
+            if let Some(mut wire) =
+                Wire::resolve(groups.resolve(t, style(start + i), zoom, width), &palette)
+            {
+                groups.finish_stem(t, &mut wire.0);
+                max = max.max(wire.0.corridor_half_width_px());
+            }
+        }
+        for (i, item) in plan
+            .resting_edges
+            .iter()
+            .chain(&plan.elevated_edges)
+            .enumerate()
+        {
+            let input =
+                EdgeInkInput::from_edge_item(item, &frame.presentation, style(i), zoom, width);
+            if let Some(mut wire) = Wire::resolve(input, &palette) {
+                groups.join_leg(item, &mut wire.0);
+                max = max.max(wire.0.corridor_half_width_px());
+            }
+        }
+        max
+    }
+}
+
 pub(in crate::shared) struct EdgePaintContext<'a> {
     pub bounds: Bounds<Pixels>,
     pub view: &'a CanvasView,

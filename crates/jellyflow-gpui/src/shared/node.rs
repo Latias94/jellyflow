@@ -232,6 +232,7 @@ impl InputRegions {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NodeRenderContext {
+    pub(crate) editor_rect: Option<ViewRect>,
     pub(crate) accessible_label: Option<String>,
     pub item: NodeLayoutItem,
     pub zoom: f32,
@@ -284,6 +285,11 @@ pub(crate) struct NodeRenderInputs<'a> {
 }
 
 impl NodeRenderContext {
+    /// Reserve the inline editor, including overhang, in pane-local logical pixels.
+    pub fn register_editor_rect(&mut self, rect: ViewRect) {
+        self.editor_rect = Some(rect);
+    }
+
     /// Declare the semantic title of this mounted card using [node_renderer_mut].
     pub fn set_accessible_label(&mut self, label: impl Into<String>) {
         self.accessible_label = Some(label.into());
@@ -331,6 +337,7 @@ impl NodeRenderContext {
         } = inputs;
         let active_connection = presentation.connection_preview.clone();
         Self {
+            editor_rect: None,
             accessible_label: None,
             is_camera_active: presentation.is_camera_active,
             is_viewport_settling: presentation.is_viewport_settling,
@@ -638,11 +645,20 @@ where
 /// A separately measured element mounted on the final card border.
 /// Only foreground elements participate in canvas hit testing.
 pub struct NodeAdornment {
+    pub role: jellyflow::AdornmentRole,
     pub slot: u32,
     pub placement: jellyflow::AdornmentPlacement,
     pub layer: jellyflow::NodeLayer,
     pub interactive: bool,
     pub element: AnyElement,
+}
+
+impl NodeAdornment {
+    #[must_use]
+    pub fn with_role(mut self, role: jellyflow::AdornmentRole) -> Self {
+        self.role = role;
+        self
+    }
 }
 
 /// Final geometry of a visible card. Check item.lod to omit details at low zoom.
@@ -654,6 +670,7 @@ pub struct NodeAdornmentContext {
     pub item: NodeLayoutItem,
     pub zoom: f32,
     pub viewport: ViewportTransform,
+    pub hull_top_left: Option<ViewPoint>,
     pub hull_top_right: Option<ViewPoint>,
 }
 
@@ -708,6 +725,8 @@ where
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SelectionOverlayContext {
+    /// Last accepted outcome for this owner. Measurement precedes current placement.
+    pub previous_placement: Option<jellyflow::OverlayPlacementOutcome>,
     pub bounds: ViewRect,
     /// The current node selection, including selected nodes outside the viewport.
     pub selected_nodes: Vec<NodeId>,
@@ -733,6 +752,8 @@ where
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct NodeHoverChromeContext {
+    /// Last accepted outcome for this owner. Measurement precedes current placement.
+    pub previous_placement: Option<jellyflow::OverlayPlacementOutcome>,
     pub item: NodeLayoutItem,
     pub zoom: f32,
 }
@@ -756,6 +777,8 @@ where
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct EdgeHoverActionContext {
+    /// Last accepted outcome for this owner. Measurement precedes current placement.
+    pub previous_placement: Option<jellyflow::OverlayPlacementOutcome>,
     pub edge: EdgeId,
     pub screen_pos: ViewPoint,
     pub zoom: f32,

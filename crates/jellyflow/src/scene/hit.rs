@@ -284,7 +284,7 @@ struct OverlayHit {
     id: OverlayId,
     bounds: ViewRect,
     owner: OverlayHitOwner,
-    bridge: Option<ViewRect>,
+    bridge: Option<HoverBridge>,
 }
 
 impl OverlayHit {
@@ -352,6 +352,7 @@ impl Overlays {
 #[derive(Debug, PartialEq)]
 pub(crate) struct HitGeometry {
     pub(super) chrome: FrameChrome,
+    edge_midpoint: Option<(EdgeId, ViewPoint)>,
     brackets: Vec<(NodeId, Arc<crate::FlattenedEdgePath>)>,
     document: crate::DocumentKey,
     source_revision: Option<crate::GraphRevisions>,
@@ -387,7 +388,7 @@ pub(crate) struct FrameChrome {
     pub(super) labels: Vec<EdgeLabelItem>,
     label_slots: FxHashSet<LabelKey>,
 
-    bands_scratch: Vec<(CanvasPart, ViewRect)>,
+    bands_scratch: BandScratch,
     pub(super) cluster_grid: rustc_hash::FxHashMap<(i64, i64), usize>,
     pub(super) cluster_links: Vec<Option<usize>>,
     pub(super) indicators: Vec<super::OffscreenIndicatorItem>,
@@ -454,6 +455,21 @@ impl AdornmentPlacement {
 
 type LabelKey = (EdgeId, usize);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum AdornmentRole {
+    #[default]
+    Default,
+    GroupHeader,
+}
+
+/// An absent override uses the canonical geometry for this representative.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum IndicatorOverride {
+    Visible(ViewRect),
+    Suppressed,
+}
+
 /// Native hit regions collected after the final layout pass.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
@@ -470,7 +486,11 @@ pub struct FrameHits {
     order: u64,
     host_parts: FxHashMap<HostPartId, (ViewRect, CanvasPaintLayer, u64)>,
     adornments: FxHashMap<(NodeId, u32), (ViewRect, u64)>,
-    indicators: FxHashMap<NodeId, ViewRect>,
+    native_indicators: bool,
+    indicators: FxHashMap<NodeId, IndicatorOverride>,
+    headers: FxHashMap<(NodeId, u32), ViewRect>,
+    passive_headers: Vec<ViewRect>,
+    editor: Option<ViewRect>,
 }
 
 impl FrameHits {
@@ -483,6 +503,10 @@ impl FrameHits {
         self.slots.clear();
         self.host_parts.clear();
         self.adornments.clear();
+        self.headers.clear();
+        self.passive_headers.clear();
+        self.editor = None;
+        self.native_indicators = false;
         self.indicators.clear();
         self.overlays.clear();
         self.valid.clear();
@@ -631,6 +655,13 @@ impl FrameHits {
 
     pub(crate) fn retains_part(&self, part: CanvasPart, point: ViewPoint) -> bool {
         match part {
+            CanvasPart::OffscreenIndicator { representative } => {
+                match self.indicator_override(representative) {
+                    None => !self.native_indicators,
+                    Some(IndicatorOverride::Visible(r)) => r.contains_point(point),
+                    Some(IndicatorOverride::Suppressed) => false,
+                }
+            }
             CanvasPart::Host(id) => {
                 let host = |layer| self.pick_host(point, layer).map(|(id, _)| id);
                 host(CanvasPaintLayer::AboveForeground)
@@ -664,6 +695,32 @@ impl FrameHits {
     }
 
     pub fn push_adornment(&mut self, node: NodeId, slot: u32, rect: ViewRect) {
+        self.push_adornment_with_role(node, slot, rect, AdornmentRole::Default);
+    }
+    pub fn push_adornment_with_role(
+        &mut self,
+        node: NodeId,
+        slot: u32,
+        rect: ViewRect,
+        role: AdornmentRole,
+    ) {
+        self.push_adornment_rects(node, slot, rect, rect, role);
+    }
+    /// Register visual geometry independently from minimum touch target expansion.
+    pub fn push_adornment_rects(
+        &mut self,
+        node: NodeId,
+        slot: u32,
+        visual: ViewRect,
+        rect: ViewRect,
+        role: AdornmentRole,
+    ) {
+        if role == AdornmentRole::GroupHeader && visual.is_positive_finite() {
+            self.headers.insert((node, slot), visual);
+        } else {
+            self.headers.remove(&(node, slot));
+        }
+
         if rect.is_positive_finite() {
             self.order += 1;
             self.adornments.insert((node, slot), (rect, self.order));
@@ -672,12 +729,72 @@ impl FrameHits {
         }
     }
 
-    /// Override the canonical pill with its exact scaled screen bounds for this frame.
+    /// A decorative header can block placement without becoming interactive.
+    pub fn push_passive_adornment(&mut self, rect: ViewRect, role: AdornmentRole) {
+        if role == AdornmentRole::GroupHeader && rect.is_positive_finite() {
+            self.passive_headers.push(rect);
+        }
+    }
+    pub(crate) fn header_rects(&self) -> impl Iterator<Item = ViewRect> + '_ {
+        self.headers.values().chain(&self.passive_headers).copied()
+    }
+    pub(super) fn label_reported(&self, edge: EdgeId, slot: usize) -> bool {
+        self.index.contains_key(&(edge, slot)) || self.suppressed.contains(&(edge, slot))
+    }
+    /// Report the active editor in pane-local pixels, including any overhang.
+    pub fn push_editor_rect(&mut self, rect: ViewRect) {
+        self.editor = rect.is_positive_finite().then_some(rect);
+    }
+    pub fn editor_rect(&self) -> Option<ViewRect> {
+        self.editor
+    }
+    pub(super) fn label_obstacle_rects(&self) -> impl Iterator<Item = ViewRect> + '_ {
+        self.entries
+            .iter()
+            .zip(&self.visual_rects)
+            .map(|(&(_, hit), &visual)| visual.union(hit).unwrap_or(hit))
+    }
+    /// Opt into native hit ownership even on a frame with no indicator slots.
+    /// Newly visible pills must await publication before they can receive clicks.
+    pub fn use_native_indicators(&mut self) {
+        self.native_indicators = true;
+    }
+    pub(crate) fn has_indicator_overrides(&self) -> bool {
+        self.native_indicators || !self.indicators.is_empty()
+    }
+    pub(crate) fn remove_hover_overlays(&mut self, frame: &super::FramePlan) {
+        self.overlays.retain(|overlay| match overlay.owner {
+            OverlayHitOwner::None => true,
+            OverlayHitOwner::Node(id) => frame.hovered_node_rect.is_none_or(|(node, _)| node != id),
+            OverlayHitOwner::Edge(id) => frame
+                .hovered_edge_midpoint
+                .is_none_or(|(edge, _)| edge != id),
+        });
+    }
+    pub(crate) fn visual_labels(&self) -> impl Iterator<Item = ViewRect> + '_ {
+        self.visual_rects.iter().copied()
+    }
+    /// Invalid bounds explicitly suppress this slot until the next frame.
     pub fn push_offscreen_indicator(&mut self, representative: NodeId, rect: ViewRect) {
-        if rect.is_positive_finite() {
-            self.indicators.insert(representative, rect);
+        let state = if rect.is_positive_finite() {
+            IndicatorOverride::Visible(rect)
         } else {
-            self.indicators.remove(&representative);
+            IndicatorOverride::Suppressed
+        };
+        self.indicators.insert(representative, state);
+    }
+    pub fn suppress_offscreen_indicator(&mut self, representative: NodeId) {
+        self.indicators
+            .insert(representative, IndicatorOverride::Suppressed);
+    }
+    pub fn indicator_override(&self, representative: NodeId) -> Option<IndicatorOverride> {
+        self.indicators.get(&representative).copied()
+    }
+    pub fn indicator_rect(&self, item: &super::OffscreenIndicatorItem) -> Option<ViewRect> {
+        match self.indicator_override(item.representative) {
+            Some(IndicatorOverride::Suppressed) => None,
+            Some(IndicatorOverride::Visible(r)) => Some(r),
+            None => Some(item.screen_rect),
         }
     }
 
@@ -752,10 +869,6 @@ impl FrameHits {
         self.host_parts.get(&id).map(|&(rect, _, _)| rect)
     }
 
-    pub(crate) fn indicator_rect(&self, representative: NodeId) -> Option<ViewRect> {
-        self.indicators.get(&representative).copied()
-    }
-
     pub(crate) fn has_adornment(&self, node: NodeId, slot: u32) -> bool {
         self.adornments.contains_key(&(node, slot))
     }
@@ -817,12 +930,14 @@ pub struct HitPlan {
     pub(crate) hits: Arc<FrameHits>,
     pub(crate) occluders: Arc<[ViewRect]>,
     pub(crate) clip_changed: bool,
+    pub(crate) native_indicators: bool,
 }
 
 impl Default for HitGeometry {
     fn default() -> Self {
         Self {
             chrome: Default::default(),
+            edge_midpoint: None,
             brackets: Default::default(),
             document: crate::DocumentKey::new(Default::default(), None),
             source_revision: Default::default(),
@@ -849,12 +964,13 @@ impl Default for HitGeometry {
 pub(crate) struct ChromeScratch {
     layout: RenderLayoutPlan,
     nodes: Vec<NodeId>,
-    bands: Vec<(CanvasPart, ViewRect)>,
+    bands: BandScratch,
 }
 
 impl HitPlan {
     pub(super) fn clear(&mut self) {
         self.frame_rev = 0;
+        self.native_indicators = false;
         self.clip_changed = false;
         self.overlays.clear();
         self.deferred = None;
@@ -892,6 +1008,7 @@ impl HitPlan {
             g.chrome.indicators.clear();
             g.chrome.connect_bridges.clear();
             g.minimap = None;
+            g.edge_midpoint = None;
             g.chrome.cluster_grid.clear();
             g.chrome.cluster_links.clear();
             g.document = crate::DocumentKey::new(Default::default(), None);
@@ -986,6 +1103,22 @@ impl HitPlan {
 
         let geometry = Arc::get_mut(&mut self.geometry).expect("exclusive frame geometry");
         let chrome = &mut geometry.chrome;
+        if defer_chrome
+            && !presentation.has_active_gesture()
+            && let Some(edge) = presentation.hovered_edge
+        {
+            layout.hovered_edge_midpoint = live
+                .edges
+                .get(&edge)
+                .map_or_else(|| view.edge_route(edge), Option::as_ref)
+                .filter(|route| !route.proxied)
+                .and_then(|route| {
+                    layout
+                        .viewport
+                        .screen_point_for_canvas(route.geometry_midpoint)
+                })
+                .map(|p| (edge, p));
+        }
         clip.cull(layout, handle_radius, &mut chrome.bands_scratch);
         chrome.branch_handles.clear();
         let route_for = |child| {
@@ -1067,6 +1200,7 @@ impl HitPlan {
         geometry.lod = layout.lod;
         geometry.options = options;
         geometry.minimap = minimap;
+        geometry.edge_midpoint = layout.hovered_edge_midpoint;
         view.offscreen_indicators(
             source,
             presentation,
@@ -1076,6 +1210,7 @@ impl HitPlan {
                 profile.camera.safe_insets,
             ),
             profile.scene.offscreen_indicators,
+            profile.gestures.container_drag_header_height,
             clip,
             chrome,
         );
@@ -1154,19 +1289,24 @@ impl HitPlan {
         &self.geometry.indicators
     }
 
+    /// After native publication only painted slots may receive input, even
+    /// during an input-only rebuild before the next native frame arrives.
+    pub fn indicator_bounds(&self, item: &super::OffscreenIndicatorItem) -> Option<ViewRect> {
+        if self.native_indicators && self.hits.indicator_override(item.representative).is_none() {
+            return None;
+        }
+        self.hits.indicator_rect(item)
+    }
     pub(crate) fn part_hit_rect(&self, part: CanvasPart) -> Option<ViewRect> {
         match part {
             CanvasPart::EdgeLabel { edge, slot } => self.hits.bounds(edge, slot),
             CanvasPart::Host(id) => self.hits.host_part_rect(id),
-            CanvasPart::OffscreenIndicator { representative } => {
-                self.hits.indicator_rect(representative).or_else(|| {
-                    self.geometry
-                        .indicators
-                        .iter()
-                        .find(|item| item.representative == representative)
-                        .map(|item| item.screen_rect)
-                })
-            }
+            CanvasPart::OffscreenIndicator { representative } => self
+                .geometry
+                .indicators
+                .iter()
+                .find(|i| i.representative == representative)
+                .and_then(|i| self.indicator_bounds(i)),
             CanvasPart::NodeAdornment { node, slot } => self.hits.adornment_rect(node, slot),
             _ => None,
         }
@@ -1456,13 +1596,9 @@ impl HitPlan {
         }
         for item in geometry.indicators.iter().rev() {
             let representative = item.representative;
-            let bounds = self
-                .hits
-                .indicators
-                .get(&representative)
-                .copied()
-                .unwrap_or(item.screen_rect);
-            if bounds.contains_point(point) {
+            if let Some(bounds) = self.indicator_bounds(item)
+                && bounds.contains_point(point)
+            {
                 return Some(self.detail(
                     CanvasPart::OffscreenIndicator { representative },
                     Some(bounds),
@@ -1757,7 +1893,7 @@ impl HitPlan {
                 .find_map(|overlay| {
                     overlay
                         .bridge
-                        .filter(|&bridge| bridge.contains_point(point))
+                        .filter(|&bridge| bridge.contains(point))
                         .and_then(|_| overlay.owner.node())
                 })
                 .or_else(|| {
@@ -1828,6 +1964,29 @@ impl HitPlan {
                         !e.hidden && view.resolve_effective_edge_endpoints(&e).is_some()
                     })
                 }),
+            HitTarget::Background | HitTarget::Edge(_) => {
+                let (edge, midpoint) = self.geometry.edge_midpoint?;
+                if self
+                    .geometry
+                    .minimap
+                    .is_some_and(|r| r.contains_point(point))
+                    || matches!(hit, HitTarget::Edge(id) if id != edge)
+                {
+                    return None;
+                }
+                self.overlays
+                    .iter()
+                    .chain(self.hits.overlays.iter())
+                    .rev()
+                    .find_map(|overlay| {
+                        let center = overlay.bounds.center()?;
+                        (overlay.owner.edge() == Some(edge)
+                            && center.distance_to(midpoint)
+                                <= super::placement::edge_action_limit(overlay.bounds.size)
+                            && HoverBridge::Segment(midpoint, center).contains(point))
+                        .then_some(edge)
+                    })
+            }
             _ => None,
         }
     }
@@ -2022,12 +2181,7 @@ impl<'a> HandleClip<'a> {
                 .chain(&self.minimap)
                 .any(|r| r.contains_point(center) || r.intersects(bounds))
     }
-    fn cull(
-        self,
-        layout: &mut RenderLayoutPlan,
-        radius: f32,
-        scratch: &mut Vec<(CanvasPart, ViewRect)>,
-    ) {
+    fn cull(self, layout: &mut RenderLayoutPlan, radius: f32, scratch: &mut BandScratch) {
         layout
             .resize_handles
             .retain(|h| self.visible(h.screen_pos, radius));
@@ -2040,42 +2194,41 @@ impl<'a> HandleClip<'a> {
         layout
             .reconnect_knobs
             .retain(|h| self.visible(h.screen_pos, radius));
-        for panel in self.occluders.iter().copied().chain(self.minimap) {
-            scratch.clear();
-            for &(part, band) in &layout.resize_bands {
-                if !band.intersects(panel) {
-                    scratch.push((part, band));
-                    continue;
-                }
-                scratch.extend(
-                    subtract_view_rect(band, panel)
-                        .into_iter()
-                        .filter(|r| r.is_positive_finite())
-                        .map(|r| (part, r)),
-                );
-            }
-            std::mem::swap(scratch, &mut layout.resize_bands);
-            scratch.clear();
+        if layout
+            .hovered_edge_midpoint
+            .is_some_and(|(_, p)| !self.visible(p, 0.))
+        {
+            layout.hovered_edge_midpoint = None;
+            layout.hovered_edge_tangent = None;
         }
+        if layout.resize_bands.is_empty() || (self.occluders.is_empty() && self.minimap.is_none()) {
+            return;
+        }
+        scratch.panels.clear();
+        scratch.panels.extend_from_slice(self.occluders);
+        scratch.panels.extend(self.minimap);
+        scratch.bands.clear();
+        for &(part, band) in &layout.resize_bands {
+            crate::subtract_disjoint_rects_into(
+                band,
+                &scratch.panels,
+                &mut scratch.next,
+                &mut scratch.pieces,
+            );
+            scratch
+                .bands
+                .extend(scratch.pieces.iter().map(|&r| (part, r)));
+        }
+        std::mem::swap(&mut scratch.bands, &mut layout.resize_bands);
+        scratch.bands.clear();
     }
 }
-
-/// Disjoint partition of `area \ panel` into up to 4 positive-area rectangles.
-fn subtract_view_rect(area: ViewRect, panel: ViewRect) -> [ViewRect; 4] {
-    let al = area.left();
-    let ar = area.right();
-    let at = area.top();
-    let ab = area.bottom();
-    let pl = panel.left().clamp(al, ar);
-    let pr = panel.right().clamp(al, ar);
-    let pt = panel.top().clamp(at, ab);
-    let pb = panel.bottom().clamp(at, ab);
-    [
-        ViewRect::new(ViewPoint::new(al, at), ViewSize::new(pl - al, ab - at)),
-        ViewRect::new(ViewPoint::new(pr, at), ViewSize::new(ar - pr, ab - at)),
-        ViewRect::new(ViewPoint::new(pl, at), ViewSize::new(pr - pl, pt - at)),
-        ViewRect::new(ViewPoint::new(pl, pb), ViewSize::new(pr - pl, ab - pb)),
-    ]
+#[derive(Debug, Clone, Default, PartialEq)]
+struct BandScratch {
+    panels: Vec<ViewRect>,
+    next: Vec<ViewRect>,
+    pieces: Vec<ViewRect>,
+    bands: Vec<(CanvasPart, ViewRect)>,
 }
 
 pub(crate) fn nearest_connect_handle_side<S: GraphSource + ?Sized>(
@@ -2364,7 +2517,7 @@ pub(crate) fn project_rect(viewport: ViewportTransform, rect: CanvasRect) -> Opt
     rect.is_positive_finite().then_some(rect)
 }
 
-fn circle_bounds(point: ViewPoint, radius: f32) -> ViewRect {
+pub(super) fn circle_bounds(point: ViewPoint, radius: f32) -> ViewRect {
     ViewRect::new(
         ViewPoint::new(point.x - radius, point.y - radius),
         ViewSize::new(radius * 2.0, radius * 2.0),
@@ -2414,25 +2567,48 @@ impl ConnectBridge {
     }
 }
 
-fn bridge_between(card: ViewRect, chrome: ViewRect) -> ViewRect {
-    let bridge_axis = |a: f32, a_size: f32, b: f32, b_size: f32| {
-        let between = a.max(b);
-        let before = (a + a_size).min(b + b_size);
-        (between.min(before) - 3.0, (between - before).abs() + 6.0)
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HoverBridge {
+    Strip(ViewRect),
+    Segment(ViewPoint, ViewPoint),
+}
+impl HoverBridge {
+    fn contains(self, p: ViewPoint) -> bool {
+        match self {
+            Self::Strip(r) => r.contains_point(p),
+            Self::Segment(a, b) => {
+                let (x, y) = (b.x - a.x, b.y - a.y);
+                let t = (((p.x - a.x) * x + (p.y - a.y) * y) / (x * x + y * y).max(f32::EPSILON))
+                    .clamp(0., 1.);
+                p.distance_to(ViewPoint::new(a.x + x * t, a.y + y * t)) <= 4.
+            }
+        }
+    }
+}
+fn bridge_between(card: ViewRect, chrome: ViewRect) -> HoverBridge {
+    let axis = |a: f32, b: f32, c: f32, d: f32| {
+        let start = a.max(c);
+        let end = b.min(d);
+        if start <= end {
+            let mid = (start + end) * 0.5;
+            (mid, mid, (end - start) * 0.5)
+        } else if b < c {
+            (b, c, 0.)
+        } else {
+            (a, d, 0.)
+        }
     };
-    let (x, width) = bridge_axis(
-        card.origin.x,
-        card.size.width,
-        chrome.origin.x,
-        chrome.size.width,
-    );
-    let (y, height) = bridge_axis(
-        card.origin.y,
-        card.size.height,
-        chrome.origin.y,
-        chrome.size.height,
-    );
-    ViewRect::new(ViewPoint::new(x, y), ViewSize::new(width, height))
+    let (x, u, w) = axis(card.left(), card.right(), chrome.left(), chrome.right());
+    let (y, v, h) = axis(card.top(), card.bottom(), chrome.top(), chrome.bottom());
+    if x != u && y != v {
+        return HoverBridge::Segment(ViewPoint::new(x, y), ViewPoint::new(u, v));
+    }
+    let w = if (y - v).abs() > 24. { w.min(24.) } else { w };
+    let h = if (x - u).abs() > 24. { h.min(24.) } else { h };
+    HoverBridge::Strip(ViewRect::new(
+        ViewPoint::new(x.min(u) - w - 3., y.min(v) - h - 3.),
+        ViewSize::new((x - u).abs() + 2. * w + 6., (y - v).abs() + 2. * h + 6.),
+    ))
 }
 
 impl HitGeometry {
@@ -2519,9 +2695,11 @@ mod audit_hits {
             CanvasPart::GroupResizeHandle(crate::ResizeHandle::Right),
         ] {
             layout.resize_bands.push((part, full));
-            expected.extend(subtract_view_rect(full, panel).map(|r| (part, r)));
+            let mut pieces = Vec::new();
+            crate::subtract_disjoint_rects_into(full, &[panel], &mut Vec::new(), &mut pieces);
+            expected.extend(pieces.into_iter().map(|r| (part, r)));
         }
-        HandleClip::new(size, &[panel], None).cull(&mut layout, 4., &mut Vec::new());
+        HandleClip::new(size, &[panel], None).cull(&mut layout, 4., &mut BandScratch::default());
         assert_eq!(layout.resize_bands, expected);
     }
 }

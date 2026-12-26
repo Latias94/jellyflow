@@ -587,6 +587,12 @@ impl CanvasController {
             HitTarget::OffscreenIndicator(_) => (None, None, None, Some(CursorHint::Pointer)),
             HitTarget::MiniMap | HitTarget::Occluder => (None, None, None, None),
         };
+        // The bridge affects hover ownership only. Keep the original part for dispatch.
+        let edge = if matches!(part, crate::CanvasPart::Host(_)) {
+            edge
+        } else {
+            edge.or(hover_edge)
+        };
         let interior = chrome_cursor.is_none()
             && port.is_none()
             && node.is_some_and(|node| {

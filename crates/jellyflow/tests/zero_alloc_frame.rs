@@ -1768,3 +1768,194 @@ fn large_scene_500_nodes_1000_edges_frame_and_drag_are_zero_alloc() {
         }
     }
 }
+
+#[test]
+fn dense_500_edge_placement_reuses_the_frame_cache_and_bounds_scans() {
+    let mut graph: Graph = Graph::new();
+    let mut edge = None;
+    for i in 0..500 {
+        let y = 50. + i as f32;
+        let [a, b] = [10., 720.]
+            .map(|x| graph.add_node(node_at(x, y).with_fixed_size(CanvasSize::new(60., 24.))));
+        edge = Some(graph.add_edge(Edge::between_nodes(a, b).with_route(EdgeRoute::Straight)));
+    }
+    let edge = edge.unwrap();
+    let store = GraphStore::new(graph);
+    let mut engine = CanvasEngine::default();
+    let mut mount = MountPlan::default();
+    let mut frame = FramePlan::default();
+    let size = ViewSize::new(800., 600.);
+    let safe = ViewRect::new(ViewPoint::default(), size);
+    let mut scratch = PlacementScratch::default();
+    let mut hits = FrameHits::default();
+    let body = ViewRect::new(ViewPoint::new(310., 230.), ViewSize::new(160., 70.));
+    let label = ViewRect::new(ViewPoint::new(340., 430.), ViewSize::new(100., 24.));
+    hits.push_label(edge, 0, Some(label));
+    for i in 0..8 {
+        engine.begin_frame_into(&store, size, &mut mount);
+        assert_eq!(
+            engine.finish_frame_into(&store, &mut mount, &[], &mut frame),
+            FinishFrameStatus::Accepted
+        );
+        let id = frame.foreground_nodes[0].id;
+        frame.selection_screen_bounds = Some(body);
+        frame.hovered_node_rect = Some((id, body));
+        frame.hovered_edge_midpoint = Some((edge, label.center().unwrap()));
+        let n = allocations(|| {
+            let bar = frame
+                .place_selection_overlay_avoiding(
+                    safe,
+                    ViewSize::new(140., 30.),
+                    4.,
+                    None,
+                    &hits,
+                    &[],
+                    &mut scratch,
+                )
+                .unwrap()
+                .floating_rect()
+                .unwrap();
+            let hover = frame
+                .place_node_hover_chrome_avoiding(
+                    safe,
+                    ViewSize::new(60., 28.),
+                    4.,
+                    None,
+                    &hits,
+                    &[bar],
+                    &mut scratch,
+                )
+                .unwrap()
+                .2
+                .floating_rect()
+                .unwrap();
+            let button = frame
+                .place_edge_hover_action_avoiding(
+                    safe,
+                    ViewSize::new(28., 28.),
+                    None,
+                    &hits,
+                    &[bar, hover],
+                    &mut scratch,
+                )
+                .unwrap()
+                .2
+                .floating_rect()
+                .unwrap();
+            assert!(!bar.intersects(hover) && !button.intersects(label));
+            let cache = scratch.edge_corridors();
+            assert!(cache.segment_count() >= 500);
+            assert!((1..=256).contains(&cache.chunks_scanned()));
+            assert!((1..=512).contains(&cache.segments_scanned()));
+            let popover = engine.place_popover_for_node_with_scratch(
+                &store,
+                id,
+                size,
+                ViewSize::new(90., 30.),
+                PopoverPlacement::Right,
+                4.,
+                4.,
+                &mut scratch,
+            );
+            assert!(popover.is_some());
+        });
+        if i >= 3 {
+            assert_eq!(n, 0, "placement pass {i}");
+        }
+    }
+}
+
+#[test]
+fn indicator_publication_and_multi_panel_geometry_reuse_all_buffers() {
+    let mut g: Graph = Graph::new();
+    let card = g.add_node(node_at(300., 220.).with_fixed_size(CanvasSize::new(120., 80.)));
+    g.add_node(node_at(1400., 260.));
+    let store = GraphStore::new(g);
+    let mut profile = CanvasProfile::default();
+    profile.scene.offscreen_indicators = OffscreenIndicatorPolicy::standard();
+    let mut engine = CanvasEngine::new(profile);
+    let size = ViewSize::new(800., 600.);
+    let safe = engine.safe_viewport_rect(size);
+    let extent = ViewSize::new(80., 28.);
+    let pos = ViewPoint::new(400., 268.);
+    let panels = [
+        ViewRect::new(pos, ViewSize::new(140., 120.)),
+        ViewRect::new(ViewPoint::new(230., 170.), ViewSize::new(140., 170.)),
+    ];
+    engine.set_occluders(&panels);
+    let (mut out, mut next, mut placed, mut obstacles) = (vec![], vec![], vec![], vec![]);
+    let (mut f, mut mount, mut hits, mut scratch) = (
+        FramePlan::default(),
+        MountPlan::default(),
+        FrameHits::default(),
+        PlacementScratch::default(),
+    );
+    for i in 0..24 {
+        engine.begin_frame_into(&store, size, &mut mount);
+        assert_eq!(
+            engine.finish_frame_into(&store, &mut mount, &[], &mut f),
+            FinishFrameStatus::Accepted
+        );
+        let n = allocations(|| {
+            subtract_disjoint_rects_into(safe, &panels, &mut next, &mut out);
+            assert!(out.len() > 1);
+            maximal_free_rects_into(safe, &panels, 4., &mut next, &mut out);
+            assert!(out.len() > 1);
+            assert_ne!(
+                engine.clamp_overlay_pos_with_scratch(size, pos, extent, 3., &mut scratch),
+                pos
+            );
+            assert!(
+                engine
+                    .place_popover_for_node_with_scratch(
+                        &store,
+                        card,
+                        size,
+                        extent,
+                        PopoverPlacement::Bottom,
+                        2.,
+                        3.,
+                        &mut scratch
+                    )
+                    .is_some()
+            );
+            assert!(
+                engine
+                    .place_popover_at_point_with_scratch(
+                        size,
+                        pos,
+                        extent,
+                        PopoverPlacement::Right,
+                        2.,
+                        3.,
+                        &mut scratch
+                    )
+                    .is_some()
+            );
+            let blocked = [safe];
+            let chrome = if i % 3 == 1 { &blocked[..] } else { &[] };
+            f.place_offscreen_indicators_with_hits_into(
+                safe,
+                &[extent],
+                &hits,
+                chrome,
+                &mut placed,
+                &mut obstacles,
+            );
+            assert_eq!(placed.len(), 1);
+            let item = &placed[0];
+            assert_eq!(
+                f.publish_indicator_bounds(&mut hits, item, chrome),
+                i % 3 != 1
+            );
+            assert_eq!(
+                engine.publish_frame_hits_reusing(&mut f, &mut hits),
+                PublishHitsOutcome::Published
+            );
+            assert_eq!(f.hit_plan.indicator_bounds(item).is_some(), i % 3 != 1);
+        });
+        if i >= 9 {
+            assert_eq!(n, 0, "indicator frame {i}");
+        }
+    }
+}

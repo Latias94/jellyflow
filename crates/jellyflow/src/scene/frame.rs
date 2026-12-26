@@ -279,8 +279,11 @@ pub struct FramePlan {
     pub active_connect_handle: Option<NodeConnectHandleItem>,
 
     pub selection_screen_bounds: Option<ViewRect>,
+    pub container_drag_header_height: Option<f32>,
+    pub editing_node: Option<NodeId>,
     pub hovered_node_rect: Option<(NodeId, ViewRect)>,
     pub hovered_edge_midpoint: Option<(EdgeId, ViewPoint)>,
+    pub hovered_edge_tangent: Option<ViewPoint>,
     pub minimap_projection: Option<MiniMapProjection>,
     pub hit_plan: HitPlan,
     pub drop_preview_opacity: f32,
@@ -295,28 +298,48 @@ impl FramePlan {
     pub(crate) fn handle_radius(&self) -> f32 {
         self.hit_plan.geometry.handle_radius
     }
-    pub fn label_obstacles(&self) -> impl Iterator<Item = ViewRect> + '_ {
+    pub fn effective_safe_view_rect(&self) -> Option<ViewRect> {
+        crate::ViewportMetrics::new(self.viewport, self.viewport_size, self.safe_insets)
+            .effective_safe_view_rect()
+    }
+    pub(super) fn node_obstacles(&self) -> impl Iterator<Item = (ViewRect, bool)> + '_ {
         self.foreground_nodes
             .iter()
             .chain(&self.backdrop_nodes)
-            .filter(|n| !n.is_container || n.container_collapsed)
-            .map(NodeLayoutItem::screen_rect)
-            .chain(self.minimap_projection.map(|p| p.panel_rect))
-            .chain(self.hit_plan.occluders.iter().copied())
+            .filter_map(|n| {
+                let header = n.is_container && !n.container_collapsed;
+                node_obstacle(
+                    n.screen_rect(),
+                    header,
+                    self.container_drag_header_height,
+                    self.viewport.zoom,
+                )
+                .map(|r| (r, header))
+            })
     }
-
-    /// Obstacles that offscreen indicator pills should avoid inside `safe`:
-    /// non-container or collapsed foreground nodes and collapsed backdrop containers intersecting
-    /// `safe`, the minimap panel, and registered HUD occluders.
-    pub fn indicator_obstacles(&self, safe: ViewRect) -> impl Iterator<Item = ViewRect> + '_ {
-        self.foreground_nodes
+    pub(super) fn hud_obstacles(&self) -> impl Iterator<Item = ViewRect> + '_ {
+        self.hit_plan
+            .occluders
             .iter()
-            .filter(|n| !n.is_container || n.container_collapsed)
-            .chain(self.backdrop_nodes.iter().filter(|n| n.container_collapsed))
-            .map(NodeLayoutItem::screen_rect)
-            .filter(move |rect| safe.intersects(*rect))
+            .copied()
             .chain(self.minimap_projection.map(|p| p.panel_rect))
-            .chain(self.hit_plan.occluders.iter().copied())
+    }
+    pub fn label_obstacles(&self) -> impl Iterator<Item = ViewRect> + '_ {
+        self.label_obstacles_with_hits(&self.hit_plan.hits)
+    }
+    pub fn label_obstacles_with_hits<'a>(
+        &'a self,
+        hits: &'a super::FrameHits,
+    ) -> impl Iterator<Item = ViewRect> + 'a {
+        self.node_obstacles()
+            .map(|(r, _)| r)
+            .chain(hits.header_rects())
+            .chain(self.hud_obstacles())
+    }
+    pub fn indicator_obstacles(&self, safe: ViewRect) -> impl Iterator<Item = ViewRect> + '_ {
+        self.label_obstacles()
+            .chain(self.hit_plan.hits.visual_labels())
+            .filter(move |r| r.intersects(safe))
     }
 
     /// Copies this frame's offscreen indicators into `out`, collects canonical obstacles into
@@ -328,6 +351,25 @@ impl FramePlan {
         out: &mut Vec<super::OffscreenIndicatorItem>,
         obstacles: &mut Vec<ViewRect>,
     ) {
+        self.place_offscreen_indicators_with_hits_into(
+            safe,
+            measured,
+            &self.hit_plan.hits,
+            &[],
+            out,
+            obstacles,
+        );
+    }
+    /// Retain canonical slot order through measurement, placement and suppression.
+    pub fn place_offscreen_indicators_with_hits_into(
+        &self,
+        safe: ViewRect,
+        measured: &[ViewSize],
+        hits: &super::FrameHits,
+        placed: &[ViewRect],
+        out: &mut Vec<super::OffscreenIndicatorItem>,
+        obstacles: &mut Vec<ViewRect>,
+    ) {
         out.clear();
         obstacles.clear();
         let items = self.offscreen_indicators();
@@ -335,7 +377,12 @@ impl FramePlan {
             return;
         }
         out.extend_from_slice(items);
-        obstacles.extend(self.indicator_obstacles(safe));
+        obstacles.extend(
+            self.label_obstacles_with_hits(hits)
+                .chain(hits.visual_labels())
+                .filter(|r| safe.intersects(*r)),
+        );
+        obstacles.extend_from_slice(placed);
         place_offscreen_indicators(safe, out, measured, obstacles);
     }
 
@@ -358,8 +405,11 @@ impl FramePlan {
         self.group_resize_bounds = None;
         self.active_connect_handle = None;
         self.selection_screen_bounds = None;
+        self.editing_node = None;
         self.hovered_node_rect = None;
         self.hovered_edge_midpoint = None;
+        self.hovered_edge_tangent = None;
+        self.container_drag_header_height = None;
         self.minimap_projection = None;
         self.keyboard_focus_visible = false;
         self.drop_preview_opacity = 0.;
@@ -397,104 +447,29 @@ impl FramePlan {
         self.stats
     }
 
-    /// Right-align hover chrome above the card, leaving a four-pixel gap.
-    #[must_use]
-    pub fn place_node_hover_chrome(
+    /// Register only painted bounds. Empty or occluded slots remain explicitly suppressed.
+    pub fn publish_indicator_bounds(
         &self,
-        safe: ViewRect,
-        size: ViewSize,
-        margin_px: f32,
-    ) -> Option<(NodeId, ViewRect, ViewRect)> {
-        let (node, rect) = self.hovered_node_rect?;
-        let x = rect.origin.x + rect.size.width - size.width;
-        let chrome = self.place_above(
-            safe,
-            ViewRect::new(ViewPoint::new(x, rect.origin.y), size),
-            margin_px,
-            4.0,
-            |id| id == node,
-        )?;
-        Some((node, rect, chrome))
-    }
-
-    /// Center the selection toolbar above its bounds with an eight-pixel gap.
-    #[must_use]
-    pub fn place_selection_overlay(
-        &self,
-        safe: ViewRect,
-        size: ViewSize,
-        margin_px: f32,
-    ) -> Option<ViewRect> {
-        let bounds = self.selection_screen_bounds?;
-        let x = bounds.center()?.x - size.width * 0.5;
-        self.place_above(
-            safe,
-            ViewRect::new(ViewPoint::new(x, bounds.origin.y), size),
-            margin_px,
-            8.0,
-            |id| {
-                self.foreground_nodes
-                    .iter()
-                    .chain(&self.backdrop_nodes)
-                    .any(|item| item.id == id && item.selected)
-            },
-        )
-    }
-
-    fn place_above(
-        &self,
-        safe: ViewRect,
-        anchor: ViewRect,
-        margin: f32,
-        gap: f32,
-        owns: impl Fn(NodeId) -> bool,
-    ) -> Option<ViewRect> {
-        if self.presentation.has_active_gesture()
-            || !safe.is_positive_finite()
-            || !anchor.is_positive_finite()
+        hits: &mut super::FrameHits,
+        item: &super::OffscreenIndicatorItem,
+        placed: &[ViewRect],
+    ) -> bool {
+        let rect = item.screen_rect;
+        if !rect.is_positive_finite()
+            || !self
+                .effective_safe_view_rect()
+                .is_some_and(|safe| crate::geometry::contains_rect(safe, rect))
+            || self
+                .hud_obstacles()
+                .chain(placed.iter().copied())
+                .any(|r| r.intersects(rect))
         {
-            return None;
+            hits.suppress_offscreen_indicator(item.representative);
+            false
+        } else {
+            hits.push_offscreen_indicator(item.representative, rect);
+            true
         }
-        // Horizontal clamping can move the overlay into a handle's hit area.
-        let mut rect = safe.clamp_child(anchor, margin);
-        let top = anchor.origin.y;
-        let mut bottom = top - gap;
-        for handle in self.connect_handles() {
-            let center = handle.screen_pos;
-            let radius = handle.hit_radius_px;
-            if handle.side == crate::HandlePosition::Top
-                && center.y <= top
-                && center.x + radius >= rect.origin.x
-                && center.x - radius <= rect.origin.x + rect.size.width
-                && owns(handle.node)
-            {
-                bottom = bottom.min(center.y - radius - gap);
-            }
-        }
-        rect.origin.y = bottom - rect.size.height;
-        Some(safe.clamp_child(rect, margin))
-    }
-
-    #[must_use]
-    pub fn place_edge_hover_action(
-        &self,
-        safe: ViewRect,
-        size: ViewSize,
-    ) -> Option<(EdgeId, ViewPoint, ViewRect)> {
-        let (edge, pos) = self.hovered_edge_midpoint?;
-        if self.presentation.has_active_gesture()
-            || !safe.is_positive_finite()
-            || !size.is_positive_finite()
-            || !viewport_rect(self.viewport_size).contains_point(pos)
-        {
-            return None;
-        }
-        let origin = ViewPoint::new(pos.x - size.width * 0.5, pos.y - size.height * 0.5);
-        Some((
-            edge,
-            pos,
-            safe.clamp_child(ViewRect::new(origin, size), 0.0),
-        ))
     }
 
     /// Final outline using this frame's drag, resize and layout presentation.
@@ -814,14 +789,19 @@ impl CanvasView {
         );
         mount.live = live;
         let hovered_node_rect = presentation.hovered_node.and_then(|id| {
-            if presentation.has_active_gesture() || layout.lod == NodeLod::Overview {
+            if presentation.has_active_gesture() {
                 return None;
             }
-            self.effective_node_rect(id, presentation)
-                .and_then(|rect| super::hit::project_rect(layout.viewport, rect))
+            layout
+                .foreground_nodes
+                .iter()
+                .chain(&layout.backdrop_nodes)
+                .find(|item| item.id == id && item.accepts_adornments())
+                .map(|item| item.screen_rect())
                 .filter(|rect| rect.intersects(viewport_rect(options.viewport_size)))
                 .map(|rect| (id, rect))
         });
+        out.editing_node = options.editing_node;
         out.safe_insets = profile.camera.safe_insets;
         out.drop_preview_opacity = f32::from(presentation.drop_preview.is_some());
         out.exiting_nodes.clear();
@@ -837,6 +817,8 @@ impl CanvasView {
         out.selection_screen_bounds = layout.selection_screen_bounds;
         out.hovered_node_rect = hovered_node_rect;
         out.hovered_edge_midpoint = layout.hovered_edge_midpoint;
+        out.hovered_edge_tangent = layout.hovered_edge_tangent;
+        out.container_drag_header_height = profile.gestures.container_drag_header_height;
         out.minimap_projection = minimap_projection;
         mount.foreground_nodes =
             std::mem::replace(&mut out.foreground_nodes, layout.foreground_nodes);
@@ -1006,13 +988,27 @@ pub fn resolve_minimap_panel_rect(
     rect.is_positive_finite().then_some(rect)
 }
 
+fn node_obstacle(
+    mut rect: ViewRect,
+    expanded: bool,
+    header: Option<f32>,
+    zoom: f32,
+) -> Option<ViewRect> {
+    if expanded {
+        rect.size.height = crate::semantic_zoom_size(header?, zoom, 0., rect.size.height);
+    }
+    rect.is_positive_finite().then_some(rect)
+}
+
 impl CanvasView {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn offscreen_indicators<S: GraphSource + ?Sized>(
         &self,
         source: &S,
         presentation: &InteractionPresentation,
         metrics: crate::ViewportMetrics,
         policy: crate::OffscreenIndicatorPolicy,
+        header: Option<f32>,
         clip: super::HandleClip<'_>,
         chrome: &mut super::hit::FrameChrome,
     ) {
@@ -1061,7 +1057,7 @@ impl CanvasView {
             let collapsed = self.is_container_collapsed(id);
             let backdrop = node.is_container && !collapsed;
             if safe.intersects(rect) {
-                if (collapsed || (!backdrop && node.z_index >= 0))
+                if let Some(rect) = node_obstacle(rect, backdrop, header, metrics.viewport.zoom)
                     && (rect.left() <= safe.left() + edge_band
                         || rect.right() >= safe.right() - edge_band
                         || rect.top() <= safe.top() + edge_band

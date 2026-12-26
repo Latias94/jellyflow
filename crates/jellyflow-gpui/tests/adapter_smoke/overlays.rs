@@ -86,9 +86,10 @@ fn screen_space_chrome_clamps_and_handles_clicks_without_measuring_nodes(cx: &mu
     assert_eq!(measured[&a], jellyflow::CanvasSize::new(120.0, 64.0));
     vcx.update(|_, cx| canvas.update(cx, |c, cx| assert!(c.select_node(Some(a), cx))));
     vcx.refresh().unwrap();
-    assert_eq!(toolbar_bounds.get().unwrap().origin, point(px(6.), px(6.)));
+    let bar = toolbar_bounds.get().unwrap();
+    assert!(bar.origin.y >= px(76.));
 
-    let empty_corner = Point::new(px(8.0), px(8.0));
+    let empty_corner = bar.origin + point(px(2.), px(2.));
     vcx.simulate_mouse_move(empty_corner, None, Modifiers::default());
     vcx.simulate_mouse_down(empty_corner, gpui::MouseButton::Left, Modifiers::default());
     assert!(vcx.read(|cx| canvas.read(cx).engine().captured_button().is_none()));
@@ -102,18 +103,38 @@ fn screen_space_chrome_clamps_and_handles_clicks_without_measuring_nodes(cx: &mu
     assert_eq!(rect.origin, jellyflow::ViewPoint::new(24.0, 12.0));
     assert_eq!(rect.size, jellyflow::ViewSize::new(120.0, 64.0));
 
-    // Node hover chrome is painted and registered above the overlapping toolbar.
+    // The toolbar stays clickable while the hover action occupies a different side.
     vcx.read(|cx| {
         let c = canvas.read(cx);
-        let part = |x| c.pick_detail(point(px(x), px(16.))).unwrap().part;
-        assert_eq!(
-            part(130.),
-            jellyflow::CanvasPart::Overlay(jellyflow::OverlayId::new(0))
-        );
-        assert_eq!(
-            part(90.),
-            jellyflow::CanvasPart::Overlay(jellyflow::OverlayId::new(2))
-        );
+        let overlays: Vec<_> = c
+            .engine()
+            .hit_plan()
+            .unwrap()
+            .overlay_debug_rects()
+            .collect();
+        assert!(matches!(
+            c.pick_detail(node_point).unwrap().part,
+            jellyflow::CanvasPart::Node(_)
+        ));
+        for (kind, id) in [
+            (jellyflow::OverlayKind::selection(&[a]), 2),
+            (jellyflow::OverlayKind::NodeHover(a), 0),
+        ] {
+            let panel = c
+                .overlay_placement(kind, cx)
+                .unwrap()
+                .floating_rect()
+                .unwrap();
+            let center = panel.center().unwrap();
+            assert_eq!(
+                c.pick_detail(point(px(center.x), px(center.y)))
+                    .unwrap()
+                    .part,
+                jellyflow::CanvasPart::Overlay(jellyflow::OverlayId::new(id))
+            );
+        }
+        assert!(overlays.len() >= 2);
+        assert!(overlays.windows(2).all(|pair| !pair[0].intersects(pair[1])));
     });
     let midpoint = Point::new(px(234.0), px(44.0));
     vcx.simulate_mouse_move(midpoint, None, Modifiers::default());
@@ -373,4 +394,160 @@ fn default_drop_chrome_rotates_sibling_caps_and_marks_detach(cx: &mut TestAppCon
                 && q.bounds.size.width.as_f32() >= 66.0 * scale - 0.5
         }));
     });
+}
+
+#[gpui::test]
+fn lost_adornment_hover_and_compact_override_drop_chrome_before_paint(cx: &mut TestAppContext) {
+    use gpui::IntoElement as _;
+    let mut graph: Graph = Graph::new();
+    let id = graph.add_node(
+        Node::new("card", CanvasPoint::new(200., 200.), ())
+            .with_fixed_size(jellyflow::CanvasSize::new(160., 80.)),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+    let show = Rc::new(Cell::new(true));
+    let paints = Rc::new(Cell::new(0));
+    let mounts = Rc::new(Cell::new(0));
+    let (_, mut vcx, canvas) = mount_canvas(cx, {
+        let show = show.clone();
+        let paints = paints.clone();
+        let mounts = mounts.clone();
+        move |cx| {
+            FlowCanvas::new(
+                "hover-lifecycle",
+                store,
+                node_renderer(|_, _, _, _| div().size_full()),
+                cx,
+            )
+            .with_node_adornment_renderer(jellyflow_gpui::node_adornment_renderer(
+                move |_, _, _, _| {
+                    if !show.get() {
+                        return vec![];
+                    }
+                    vec![jellyflow_gpui::NodeAdornment {
+                        slot: 7,
+                        role: Default::default(),
+                        placement: jellyflow::AdornmentPlacement::right_center()
+                            .with_offset_px(jellyflow::ViewPoint::new(20., 0.)),
+                        layer: jellyflow::NodeLayer::Foreground,
+                        interactive: true,
+                        element: div().size(px(20.)).into_any_element(),
+                    }]
+                },
+            ))
+            .with_node_hover_chrome_renderer(node_hover_chrome_renderer(move |_, _, _, _| {
+                mounts.set(mounts.get() + 1);
+                let paints = paints.clone();
+                gpui::canvas(|_, _, _| (), move |_, _, _, _| paints.set(paints.get() + 1))
+                    .w(px(64.))
+                    .h(px(24.))
+            }))
+        }
+    });
+    vcx.simulate_mouse_move(point(px(380.), px(240.)), None, Modifiers::default());
+    vcx.refresh().unwrap();
+    assert!(paints.get() > 0);
+    let overlays = |vcx: &gpui::VisualTestContext| {
+        vcx.read(|cx| {
+            canvas
+                .read(cx)
+                .engine()
+                .hit_plan()
+                .unwrap()
+                .overlay_debug_rects()
+                .count()
+        })
+    };
+    assert_eq!(overlays(&vcx), 1);
+    show.set(false);
+    paints.set(0);
+    mounts.set(0);
+    vcx.update(|_, cx| canvas.update(cx, |_, cx| cx.notify()));
+    vcx.refresh().unwrap();
+    assert!(mounts.get() > 0);
+    assert_eq!(paints.get(), 0);
+    assert_eq!(overlays(&vcx), 0);
+    vcx.update(|_, cx| {
+        canvas.update(cx, |c, cx| {
+            c.set_node_lod_override(id, Some(jellyflow::NodeLod::Compact), cx)
+        })
+    });
+    mounts.set(0);
+    vcx.simulate_mouse_move(point(px(260.), px(220.)), None, Modifiers::default());
+    vcx.refresh().unwrap();
+    assert_eq!(mounts.get(), 0);
+    assert_eq!(paints.get(), 0);
+    assert_eq!(overlays(&vcx), 0);
+}
+
+#[gpui::test]
+fn rejected_publication_neither_paints_nor_promotes_new_selection_chrome(cx: &mut TestAppContext) {
+    let mut graph: Graph = Graph::new();
+    let id = graph.add_node(
+        Node::new("card", CanvasPoint::new(180., 180.), ())
+            .with_fixed_size(jellyflow::CanvasSize::new(144., 64.)),
+    );
+    let store = cx.new(|_| GraphStore::new(graph));
+    let rejected = Rc::new(Cell::new(true));
+    let attempts = Rc::new(Cell::new(0));
+    let painted = Rc::new(Cell::new(0));
+    let (_, mut vcx, canvas) = mount_canvas(cx, {
+        let rejected = rejected.clone();
+        let attempts = attempts.clone();
+        let painted = painted.clone();
+        move |cx| {
+            let weak = cx.entity().downgrade();
+            FlowCanvas::new(
+                "rejected-chrome",
+                store,
+                node_renderer(|_, _, _, _| div().size_full()),
+                cx,
+            )
+            .with_selection_overlay_renderer(selection_overlay_renderer(
+                move |_, _, _, app| {
+                    attempts.set(attempts.get() + 1);
+                    if rejected.get() {
+                        weak.upgrade()
+                            .unwrap()
+                            .read(app)
+                            .engine_mut()
+                            .invalidate_native_hits();
+                    }
+                    let painted = painted.clone();
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |_, _, _, _| painted.set(painted.get() + 1),
+                    )
+                    .w(px(96.))
+                    .h(px(24.))
+                },
+            ))
+        }
+    });
+    vcx.update(|_, cx| canvas.update(cx, |c, cx| c.select_node(Some(id), cx)));
+    vcx.refresh().unwrap();
+    assert!(attempts.get() > 0);
+    assert_eq!(painted.get(), 0);
+    let kind = jellyflow::OverlayKind::selection(&[id]);
+    vcx.read(|cx| {
+        let c = canvas.read(cx);
+        assert!(c.overlay_placement(kind, cx).is_none());
+        assert!(
+            c.engine()
+                .hit_plan()
+                .is_none_or(|p| p.overlay_debug_rects().next().is_none())
+        );
+    });
+    rejected.set(false);
+    vcx.update(|_, cx| canvas.update(cx, |_, cx| cx.notify()));
+    vcx.refresh().unwrap();
+    assert!(painted.get() > 0);
+    assert!(vcx.read(|cx| {
+        canvas
+            .read(cx)
+            .overlay_placement(kind, cx)
+            .unwrap()
+            .floating_rect()
+            .is_some()
+    }));
 }

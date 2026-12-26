@@ -715,54 +715,52 @@ pub(super) fn selection_bar(
         node.branch_parent
             .is_some_and(|parent| nodes.contains(&parent))
     });
-    div().pb(px(5.0)).child(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(1.0))
-            .p(px(2.0))
-            .rounded(px(9.0))
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.surface)
-            .shadow_md()
-            .children(
-                [
-                    (
-                        "Connect",
-                        StudyAction::Connect,
-                        nodes.len() == 1 && !selected[0].is_container,
-                    ),
-                    ("Rename", StudyAction::Rename, nodes.len() == 1),
-                    ("Fold", StudyAction::Fold, has_branch),
-                    (
-                        if muted { "Unmute" } else { "Mute" },
-                        StudyAction::Mute(!muted),
-                        true,
-                    ),
-                    (
-                        if locked { "Unlock" } else { "Lock" },
-                        StudyAction::Lock(!locked),
-                        true,
-                    ),
-                    ("Delete", StudyAction::Delete, true),
-                ]
-                .into_iter()
-                .map(|(label, action, enabled)| {
-                    let host = host.clone();
-                    let nodes = nodes.to_vec();
-                    chrome_button(label, label, palette).when_else(
-                        enabled,
-                        |button| {
-                            button.on_click(move |_, window, cx| {
-                                let _ = host.update(cx, |this, cx| {
-                                    this.run_study_action(action, &nodes, window, cx)
-                                });
-                            })
-                        },
-                        |button| button.opacity(0.4).cursor_default(),
-                    )
-                }),
-            ),
-    )
+    div()
+        .flex()
+        .items_center()
+        .gap(px(1.0))
+        .p(px(2.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .shadow_md()
+        .children(
+            [
+                (
+                    "Connect",
+                    StudyAction::Connect,
+                    nodes.len() == 1 && !selected[0].is_container,
+                ),
+                ("Rename", StudyAction::Rename, nodes.len() == 1),
+                ("Fold", StudyAction::Fold, has_branch),
+                (
+                    if muted { "Unmute" } else { "Mute" },
+                    StudyAction::Mute(!muted),
+                    true,
+                ),
+                (
+                    if locked { "Unlock" } else { "Lock" },
+                    StudyAction::Lock(!locked),
+                    true,
+                ),
+                ("Delete", StudyAction::Delete, true),
+            ]
+            .into_iter()
+            .map(|(label, action, enabled)| {
+                let host = host.clone();
+                let nodes = nodes.to_vec();
+                chrome_button(label, label, palette).when_else(
+                    enabled,
+                    |button| {
+                        button.on_click(move |_, window, cx| {
+                            let _ = host.update(cx, |this, cx| {
+                                this.run_study_action(action, &nodes, window, cx)
+                            });
+                        })
+                    },
+                    |button| button.opacity(0.4).cursor_default(),
+                )
+            }),
+        )
 }

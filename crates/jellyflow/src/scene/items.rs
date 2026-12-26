@@ -147,17 +147,7 @@ impl NodeLayoutItem {
     /// `max_px -> f32::MAX`), and `max_px < min_px` clamps to `min_px`.
     #[must_use]
     pub fn scale_clamped(&self, canvas_px: f32, zoom: f32, min_px: f32, max_px: f32) -> f32 {
-        let minimum = if min_px.is_finite() {
-            min_px.max(0.0)
-        } else {
-            0.0
-        };
-        let maximum = if max_px.is_finite() {
-            max_px.max(minimum)
-        } else {
-            f32::MAX
-        };
-        self.scale_px(canvas_px, zoom).clamp(minimum, maximum)
+        crate::semantic_zoom_size(canvas_px, zoom, min_px, max_px)
     }
 
     /// Scales a logical font size into screen pixels clamped to `[min_px, max_px]`.
@@ -272,6 +262,7 @@ pub struct RenderLayoutPlan {
     pub selection_screen_bounds: Option<ViewRect>,
     /// Screen-space geometric midpoint of the hovered, visible, non-proxied edge at rest.
     pub hovered_edge_midpoint: Option<(EdgeId, ViewPoint)>,
+    pub hovered_edge_tangent: Option<ViewPoint>,
 }
 
 impl RenderLayoutPlan {

@@ -466,6 +466,7 @@ fn border_adornments_leave_body_size_and_handle_priority_intact(cx: &mut TestApp
             assert_ne!(ctx.item.layer, NodeLayer::MeasureOnly);
             assert_eq!(ctx.item.screen_rect().size.width, 160.);
             vec![NodeAdornment {
+                role: Default::default(),
                 slot: 7,
                 placement: AdornmentPlacement::right_center(),
                 layer: NodeLayer::Foreground,

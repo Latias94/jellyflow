@@ -291,6 +291,14 @@ pub(crate) fn exiting(
     Shape::Vec(shapes)
 }
 
+#[derive(Default)]
+pub(crate) struct IndicatorBuffers {
+    placed: Vec<jellyflow::OffscreenIndicatorItem>,
+    obstacles: Vec<ViewRect>,
+    measured: Vec<jellyflow::ViewSize>,
+    galleys: Vec<Option<std::sync::Arc<egui::Galley>>>,
+    visible: Vec<Indicator>,
+}
 pub(crate) struct Indicator {
     item: jellyflow::OffscreenIndicatorItem,
     representative: jellyflow::NodeId,
@@ -302,25 +310,37 @@ pub(crate) struct Indicator {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn indicators(
+pub(crate) fn indicators<'a>(
     painter: &Painter,
     projection: Projection,
     frame: &FramePlan,
     safe: Rect,
     font: FontId,
     hits: &mut jellyflow::FrameHits,
-    placed: &mut Vec<jellyflow::OffscreenIndicatorItem>,
-    obstacles: &mut Vec<ViewRect>,
-) -> Vec<Indicator> {
+    chrome: &[ViewRect],
+    buffers: &'a mut IndicatorBuffers,
+) -> std::vec::Drain<'a, Indicator> {
+    let IndicatorBuffers {
+        placed,
+        obstacles,
+        measured,
+        galleys,
+        visible,
+    } = buffers;
+    measured.clear();
+    galleys.clear();
+    visible.clear();
     let clip = painter.clip_rect().intersect(safe);
+    hits.use_native_indicators();
     let raw = frame.offscreen_indicators();
     if !clip.is_positive() || raw.is_empty() {
+        for item in raw {
+            hits.suppress_offscreen_indicator(item.representative);
+        }
         placed.clear();
         obstacles.clear();
-        return Vec::new();
+        return visible.drain(..);
     }
-    let mut measured = Vec::with_capacity(raw.len());
-    let mut galleys = Vec::with_capacity(raw.len());
     for item in raw {
         let count = (item.count > 1).then(|| {
             painter.layout_no_wrap(item.count.to_string(), font.clone(), Color32::PLACEHOLDER)
@@ -333,33 +353,38 @@ pub(crate) fn indicators(
         measured.push(size);
         galleys.push(count);
     }
-    frame.place_offscreen_indicators_into(
+    frame.place_offscreen_indicators_with_hits_into(
         projection.local_rect(clip),
-        &measured,
+        measured,
+        hits,
+        chrome,
         placed,
         obstacles,
     );
-    placed
-        .drain(..)
-        .zip(galleys)
-        .filter_map(|(item, count)| {
-            let rect = projection.screen_rect(item.screen_rect);
-            let visible = rect.intersect(clip);
-            if !visible.is_positive() {
-                return None;
-            }
-            hits.push_offscreen_indicator(item.representative, projection.local_rect(visible));
-            Some(Indicator {
-                item,
-                representative: item.representative,
-                rect,
-                clip,
-                direction: vec2(item.direction.x, item.direction.y),
-                selected: item.includes_selected,
-                count,
-            })
-        })
-        .collect()
+    visible.extend(
+        placed
+            .drain(..)
+            .zip(galleys.drain(..))
+            .filter_map(|(item, count)| {
+                let rect = projection.screen_rect(item.screen_rect);
+                if !clip.contains_rect(rect) || !frame.publish_indicator_bounds(hits, &item, chrome)
+                {
+                    hits.suppress_offscreen_indicator(item.representative);
+                    return None;
+                }
+
+                Some(Indicator {
+                    item,
+                    representative: item.representative,
+                    rect,
+                    clip,
+                    direction: vec2(item.direction.x, item.direction.y),
+                    selected: item.includes_selected,
+                    count,
+                })
+            }),
+    );
+    visible.drain(..)
 }
 
 impl Indicator {

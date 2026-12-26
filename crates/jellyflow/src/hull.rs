@@ -118,6 +118,13 @@ impl RoundedHull {
     /// The clockwise end of the top horizontal edge, on the rounded contour.
     #[must_use]
     pub fn top_right_anchor(&self) -> CanvasPoint {
+        self.top_anchor(true)
+    }
+    /// Leftmost end of the top horizontal edge on the rounded contour.
+    pub fn top_left_anchor(&self) -> CanvasPoint {
+        self.top_anchor(false)
+    }
+    fn top_anchor(&self, right: bool) -> CanvasPoint {
         self.path
             .iter()
             .map(|command| match *command {
@@ -125,7 +132,15 @@ impl RoundedHull {
                 | PathCommand::LineTo(p)
                 | PathCommand::CubicTo { to: p, .. } => p,
             })
-            .min_by(|a, b| a.y.total_cmp(&b.y).then(b.x.total_cmp(&a.x)))
+            .min_by(|a, b| {
+                a.y.total_cmp(&b.y).then_with(|| {
+                    if right {
+                        b.x.total_cmp(&a.x)
+                    } else {
+                        a.x.total_cmp(&b.x)
+                    }
+                })
+            })
             .unwrap()
     }
 }

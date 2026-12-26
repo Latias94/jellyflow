@@ -1437,6 +1437,7 @@ mod measured_canvas {
                 assert_ne!(ctx.item.layer, NodeLayer::MeasureOnly);
                 assert_eq!(ctx.item.screen_rect().size.width, 160.);
                 vec![NodeAdornment {
+                    role: Default::default(),
                     slot: 7,
                     placement: AdornmentPlacement::right_center(),
                     layer: NodeLayer::Foreground,

@@ -171,14 +171,25 @@ fn solve_label(
     if !center.is_finite() || !size.is_positive_finite() {
         return None;
     }
+    let size = if viewport.is_positive_finite() {
+        ViewSize::new(
+            size.width.min(viewport.size.width),
+            size.height.min(viewport.size.height),
+        )
+    } else {
+        size
+    };
     let mut initial = ViewRect::new(
         ViewPoint::new(center.x - size.width * 0.5, center.y - size.height * 0.5),
         size,
     );
     let (min_y, max_y) = if viewport.is_positive_finite() {
-        initial = viewport.clamp_child(initial, LABEL_EDGE_MARGIN_PX);
-        let min = viewport.top() + LABEL_EDGE_MARGIN_PX;
-        let max = (viewport.bottom() - LABEL_EDGE_MARGIN_PX - size.height).max(min);
+        let margin = LABEL_EDGE_MARGIN_PX
+            .min((viewport.size.width - size.width) * 0.5)
+            .min((viewport.size.height - size.height) * 0.5);
+        initial = viewport.clamp_child(initial, margin);
+        let min = viewport.top() + margin;
+        let max = (viewport.bottom() - margin - size.height).max(min);
         (min, max)
     } else {
         (f32::NEG_INFINITY, f32::INFINITY)

@@ -308,6 +308,7 @@ struct CachedPortGeometry {
 pub struct CachedEdgeRoute {
     /// Bend and hover anchor before applying any label placement.
     pub geometry_midpoint: CanvasPoint,
+    pub geometry_tangent: CanvasPoint,
     /// Primary anchor followed by all extra slots, independent of label text.
     pub label_anchors: LabelAnchors,
     pub edge: EdgeId,
@@ -341,6 +342,7 @@ impl CachedEdgeRoute {
             .extra
             .clone_from(&source.label_anchors.extra);
         self.geometry_midpoint = source.geometry_midpoint;
+        self.geometry_tangent = source.geometry_tangent;
         self.edge = source.edge;
         self.effective_source = source.effective_source;
         self.effective_target = source.effective_target;

@@ -449,21 +449,27 @@ fn attachment_tracks_only_the_measured_slot_and_clears_on_leave_and_cancel() {
 }
 
 #[test]
-fn edge_action_owns_center_and_boundary_over_label_and_blocks_palette_drop() {
+fn offset_edge_action_clears_labels_and_blocks_palette_drop_at_its_actual_bounds() {
     let ctx = egui::Context::default();
     let (mut store, _, edge) = labeled_graph();
     let mut canvas = attach_canvas();
     let center = pos2(310., 150.);
+    let action_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+    let labels = std::cell::Cell::new([egui::Rect::NOTHING; 2]);
     let mut draw = |canvas: &mut FlowCanvasState, time, events, action| {
         let mut response = None;
         run_frame(&ctx, raw_frame(time, events), |ui| {
             let mut label = |ui: &mut egui::Ui, _: &GraphStore, c: EdgeLabelContext| {
+                let mut rects = labels.get();
+                rects[c.item.label_index] = c.rect;
+                labels.set(rects);
                 if c.item.label_index == 0 {
                     ui.painter().rect_filled(c.rect, 4, Color32::BLUE);
                 }
             };
             let mut overlay =
                 |ui: &mut egui::Ui, _: &GraphStore, c: jellyflow_egui::EdgeHoverActionContext| {
+                    action_rect.set(c.rect);
                     let _ = ui.put(c.rect, egui::Button::new("+"));
                 };
             let mut render = card;
@@ -481,23 +487,41 @@ fn edge_action_owns_center_and_boundary_over_label_and_blocks_palette_drop() {
         draw(&mut canvas, 0.1, vec![Event::PointerMoved(center)], false).hovered_part(),
         Some(CanvasPart::EdgeLabel { edge, slot: 0 })
     );
-    let action = draw(&mut canvas, 0.2, vec![Event::PointerMoved(center)], true).hovered_part();
+    draw(&mut canvas, 0.2, vec![Event::PointerMoved(center)], true);
+    let rect = action_rect.get();
+    assert!(rect.is_positive());
+    assert!(labels.get().iter().all(|r| !r.intersects(rect)));
+    assert!(!rect.contains(center));
+    let button_pos = rect.center();
+    let action = draw(
+        &mut canvas,
+        0.25,
+        vec![Event::PointerMoved(button_pos)],
+        true,
+    )
+    .hovered_part();
     assert!(matches!(action, Some(CanvasPart::Overlay(_))));
-    let border = center + vec2(12., 11.);
+    let border = button_pos + vec2(12., 11.);
     assert_eq!(
         draw(&mut canvas, 0.3, vec![Event::PointerMoved(border)], true).hovered_part(),
         action
     );
     assert_eq!(
-        draw(&mut canvas, 0.4, vec![Event::PointerMoved(center)], true).hovered_part(),
+        draw(
+            &mut canvas,
+            0.4,
+            vec![Event::PointerMoved(button_pos)],
+            true
+        )
+        .hovered_part(),
         action
     );
     canvas.begin_external_drag(ExternalDragPayload::new("item", "Item"));
     assert_eq!(
-        draw(&mut canvas, 0.5, vec![button(center, true)], true).hovered_part(),
+        draw(&mut canvas, 0.5, vec![button(button_pos, true)], true).hovered_part(),
         action
     );
-    let result = draw(&mut canvas, 0.6, vec![button(center, false)], true);
+    let result = draw(&mut canvas, 0.6, vec![button(button_pos, false)], true);
     assert!(!result.drop_committed() && result.external_drop().is_none());
     assert!(canvas.active_external_drag().is_none());
     assert_eq!(

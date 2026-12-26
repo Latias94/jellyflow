@@ -58,7 +58,8 @@ pub use export::{
 };
 pub use geometry::{
     CanvasPoint, CanvasRect, CanvasSize, PopoverPlacement, ViewDelta, ViewInsets, ViewPoint,
-    ViewRect, ViewSize, place_overlay_avoiding_panel, place_popover_in_safe_area,
+    ViewRect, ViewSize, maximal_free_rects_into, place_overlay_avoiding_panel,
+    place_popover_in_safe_area, semantic_zoom_size, subtract_disjoint_rects_into,
 };
 pub use grid::{
     BackgroundPattern, BackgroundVignette, CanvasBackground, GridAxisTicks, GridOctave, GridStyle,
@@ -146,20 +147,23 @@ pub use routing::{
 };
 pub use rustc_hash::{FxHashMap, FxHashSet};
 pub use scene::{
-    AdornmentPlacement, BendHandleItem, CanvasA11yElement, CanvasA11yFormatter, CanvasHitTarget,
-    CanvasPaintLayer, CanvasPart, DebugHitCircle, DebugLodBadge, DebugOverlayScene, DynamicPath,
-    EdgeCrossingGap, EdgeLabelCandidate, EdgeLabelItem, EdgePaintItem, EdgePaintPlan, EdgePathRef,
-    EdgePathView, ExitGhostReason, ExitingEdgeItem, ExitingNodeItem, ExitingTrunkItem, FrameHits,
-    FramePlan, FrameStats, HitDetail, HitPlan, HitTarget, HostPartId, MeasurementDelta,
+    AdornmentPlacement, AdornmentRole, BendHandleItem, CanvasA11yElement, CanvasA11yFormatter,
+    CanvasHitTarget, CanvasPaintLayer, CanvasPart, DebugHitCircle, DebugLodBadge,
+    DebugOverlayScene, DynamicPath, EdgeCorridorCache, EdgeCrossingGap, EdgeLabelCandidate,
+    EdgeLabelItem, EdgePaintItem, EdgePaintPlan, EdgePathRef, EdgePathView, ExitGhostReason,
+    ExitingEdgeItem, ExitingNodeItem, ExitingTrunkItem, FrameHits, FramePlan, FrameStats,
+    HitDetail, HitPlan, HitTarget, HostPartId, IndicatorOverride, MeasurementDelta,
     MiniMapNodeRect, MiniMapOptions, MiniMapPlacement, MiniMapProjection, MiniMapScene, MountPlan,
     NodeConnectHandleItem, NodeLayer, NodeLayoutItem, NodeLod, NodeMeasurement, NodeMeasurementRef,
-    OffscreenIndicatorItem, OverlayId, OverlayOwner, PortMeasurement, PortMeasurementRef,
+    OffscreenIndicatorItem, OverlayId, OverlayKind, OverlayObstacle, OverlayObstacleKind,
+    OverlayOwner, OverlayPlacementMemory, OverlayPlacementOptions, OverlayPlacementOutcome,
+    OverlayPlacementRequest, PlacedOverlay, PlacementScratch, PortMeasurement, PortMeasurementRef,
     ReconnectKnobItem, RenderLayoutOptions, RenderLayoutPlan, ResizeHandleItem,
     SharedTrunkPaintItem, SummaryBracketPaintItem, TrunkFamily, TrunkGeometryKind, TrunkGroupKey,
     ZoomMeasurementPolicy, build_minimap_scene, build_minimap_scene_into, clip_hit_rect,
     default_a11y_label, minimap_accent_bar_rect, minimap_node_display_rect, minimap_top_rim_rect,
-    place_offscreen_indicators, resolve_edge_label_rect, resolve_edge_label_rects,
-    resolve_minimap_panel_rect,
+    place_offscreen_indicators, place_overlay_avoiding_obstacles, resolve_edge_label_rect,
+    resolve_edge_label_rects, resolve_minimap_panel_rect,
 };
 pub use spatial::{HierarchicalSpatialIndex, LabelLayoutScratch, SpatialQueryScratch};
 pub use store::{
@@ -212,8 +216,8 @@ pub use viewport::{
     ViewportAnimator, ViewportBookmark, ViewportConstraints, ViewportHistory, ViewportMetrics,
     ViewportMotionKind, ViewportSettleAction, ViewportSettleTracker, ViewportSettled,
     ViewportTransform, ViewportTransition, ZoomRange, constrain_viewport, fit_viewport,
-    fit_viewport_avoiding_panel, fit_viewport_with_insets, pan_viewport, quantize_zoom_levels,
-    quantize_zoom_step, reveal_delta, zoom_viewport,
+    fit_viewport_avoiding_panel, fit_viewport_avoiding_panels, fit_viewport_with_insets,
+    pan_viewport, quantize_zoom_levels, quantize_zoom_step, reveal_delta, zoom_viewport,
 };
 
 /// Canvas-space displacement for each successive graph clipboard paste.

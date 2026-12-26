@@ -527,6 +527,12 @@ impl<C> ResolvedEdgeInk<C> {
         }
     }
 
+    /// Conservative per-side obstacle clearance for the painted stroke and halo.
+    #[must_use]
+    pub fn corridor_half_width_px(&self) -> f32 {
+        self.max_width_px() * 0.5 + crate::halo_per_side_spread_px(self.halo_extra_width_px())
+    }
+
     /// Returns the combined non-negative target backoff (host backoff + scene marker backoff).
     #[must_use]
     pub fn effective_target_marker_backoff_px(&self) -> f32 {

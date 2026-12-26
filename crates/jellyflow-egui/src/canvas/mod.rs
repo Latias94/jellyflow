@@ -252,8 +252,9 @@ struct FrameBuffers {
     interaction: jellyflow::paint::InteractionOverlayScene,
     drop_preview: jellyflow::paint::DropPreviewScene,
     crossings: Vec<f32>,
-    indicator_items: Vec<jellyflow::OffscreenIndicatorItem>,
-    indicator_obstacles: Vec<ViewRect>,
+    indicator_buffers: paint::IndicatorBuffers,
+    placement: jellyflow::PlacementScratch,
+    memory: jellyflow::OverlayPlacementMemory,
 }
 struct RepaintTarget {
     ctx: egui::Context,

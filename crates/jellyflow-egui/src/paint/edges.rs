@@ -21,6 +21,7 @@ pub(crate) struct EdgePainter<'a> {
 
 #[derive(Default)]
 pub(crate) struct EdgeBatch {
+    pub(crate) corridor_half_width: f32,
     pub(crate) exiting_trunks: Vec<jellyflow::ExitingTrunkItem>,
     shapes: Vec<Shape>,
     walk: jellyflow::StrokeWalkScratch,
@@ -73,6 +74,7 @@ impl EdgePainter<'_> {
                 self.path(ghost.commands(), &ink, &[], &[]);
             }
         }
+        self.batch.corridor_half_width = 0.;
         self.batch.styles.clear();
         self.batch.groups.clear();
         for item in plan.resting_edges.iter().chain(&plan.elevated_edges) {
@@ -109,6 +111,10 @@ impl EdgePainter<'_> {
                 continue;
             };
             self.batch.groups.finish_stem(t, &mut ink);
+            self.batch.corridor_half_width = self
+                .batch
+                .corridor_half_width
+                .max(ink.corridor_half_width_px());
             let gaps = plan.trunk_crossing_gaps(t);
             if let jellyflow::TrunkGeometryKind::OrthogonalFork { junction } = t.geometry
                 && can_paint_tee(&ink)
@@ -167,6 +173,10 @@ impl EdgePainter<'_> {
                     continue;
                 };
                 self.batch.groups.join_leg(item, &mut ink);
+                self.batch.corridor_half_width = self
+                    .batch
+                    .corridor_half_width
+                    .max(ink.corridor_half_width_px());
                 let bounds = item
                     .authored_edge()
                     .map_or(&[][..], |id| labels.knockouts_for_edge(id));

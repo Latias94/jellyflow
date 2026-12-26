@@ -360,6 +360,7 @@ fn expanded_targets_keep_host_label_adornment_priority_and_suppression(cx: &mut 
                 return vec![];
             }
             vec![NodeAdornment {
+                role: Default::default(),
                 slot: 5,
                 placement: AdornmentPlacement::right_center(),
                 layer: NodeLayer::Foreground,

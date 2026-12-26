@@ -921,7 +921,10 @@ fn final_adornments_and_container_path_use_measured_geometry_without_resizing_th
             let mut paint = |p: &egui::Painter, _: &GraphStore, f: &CanvasPaintContext| {
                 if f.layer == CanvasPaintLayer::AboveBackdrop {
                     let hull = f.container_hull(group).unwrap();
-                    expected = f.canvas_to_screen(hull.top_right_anchor());
+                    expected = Some((
+                        f.canvas_to_screen(hull.top_left_anchor()).unwrap(),
+                        f.canvas_to_screen(hull.top_right_anchor()).unwrap(),
+                    ));
                     f.paint_path_commands(
                         p,
                         hull.path(),
@@ -935,7 +938,7 @@ fn final_adornments_and_container_path_use_measured_geometry_without_resizing_th
                 |_: &GraphStore, c: &NodeAdornmentContext, art: &mut NodeAdornments<'_>| {
                     calls.push(c.item.id);
                     if c.item.id == group {
-                        anchor = c.hull_top_right;
+                        anchor = Some((c.hull_top_left_pos().unwrap(), c.hull_top_right.unwrap()));
                         return;
                     }
                     hovered = c.is_slot_hovered(42);

@@ -11,7 +11,7 @@ use jellyflow_egui::{
 use super::support::{assert_point, button, card, hit, raw_frame, run_frame, step_canvas};
 
 #[test]
-fn overlapping_hover_toolbar_receives_click_above_selection() {
+fn hover_toolbar_receives_click_clear_of_selection() {
     use jellyflow_egui::{NodeHoverChromeContext, SelectionOverlayContext};
 
     let ctx = egui::Context::default();
@@ -50,14 +50,18 @@ fn overlapping_hover_toolbar_receives_click_above_selection() {
             callbacks.node_hover_chrome = Some(ScreenOverlay::new(size, &mut hovered));
             canvas.show(ui, &mut store, &mut callbacks);
         });
-        (selection.intersect(hover), selection_clicked, hover_clicked)
+        (selection, hover, selection_clicked, hover_clicked)
     };
-    let (overlap, _, _) = step(0., vec![Event::PointerMoved(pos2(280., 65.))]);
-    assert!(overlap.is_positive());
-    let pos = overlap.center();
-    step(0.1, vec![Event::PointerMoved(pos)]);
-    step(0.2, vec![button(pos, true)]);
-    assert_eq!(step(0.3, vec![button(pos, false)]), (overlap, false, true));
+    let (selection, hover, _, _) = step(0., vec![Event::PointerMoved(pos2(280., 65.))]);
+    assert!(
+        selection.is_positive() && hover.is_positive() && !selection.intersect(hover).is_positive()
+    );
+    let pos = hover.center();
+    assert_eq!(step(0.1, vec![Event::PointerMoved(pos)]).1, hover);
+    assert_eq!(step(0.2, vec![button(pos, true)]).1, hover);
+    let (selection_after, hover_after, selected, hovered) = step(0.3, vec![button(pos, false)]);
+    assert!(!selection_after.intersect(hover_after).is_positive());
+    assert!(!selected && hovered);
 }
 
 #[test]
@@ -658,4 +662,38 @@ fn tactile_builders_and_live_setters_share_engine_settings() {
     assert!(canvas.set_suppress_hover_during_camera_motion(true));
     assert!(canvas.set_marquee_selection_mode(MarqueeSelectionMode::Contains));
     assert!(canvas.set_marquee_select_edges(true));
+}
+
+#[test]
+fn compact_override_disables_hover_chrome_on_an_otherwise_full_card() {
+    let ctx = egui::Context::default();
+    let mut store = GraphStore::default();
+    let id = store
+        .add_node(
+            Node::new("card", CanvasPoint::new(160., 180.), ())
+                .with_fixed_size(CanvasSize::new(160., 80.)),
+        )
+        .unwrap();
+    let mut canvas = FlowCanvasState::default();
+    for (time, lod) in [(0., None), (1., Some(jellyflow::NodeLod::Compact))] {
+        if lod.is_some() {
+            assert!(canvas.set_node_lod_override(id, lod));
+        }
+        let mut rendered = false;
+        run_frame(
+            &ctx,
+            raw_frame(time, vec![Event::PointerMoved(pos2(225., 215.))]),
+            |ui| {
+                let mut paint =
+                    |_: &mut egui::Ui,
+                     _: &GraphStore,
+                     _: jellyflow_egui::NodeHoverChromeContext| rendered = true;
+                let mut render = card;
+                let mut callbacks = FlowCanvasCallbacks::new(&mut render);
+                callbacks.node_hover_chrome = Some(ScreenOverlay::new(vec2(76., 24.), &mut paint));
+                canvas.show(ui, &mut store, &mut callbacks);
+            },
+        );
+        assert_eq!(rendered, lod.is_none());
+    }
 }

@@ -679,12 +679,15 @@ impl ViewRect {
         if !padding.is_finite() || padding < 0.0 || !self.is_positive_finite() {
             return None;
         }
-        let rect = Self::new(
-            ViewPoint::new(self.left() + padding, self.top() + padding),
-            ViewSize::new(
-                self.size.width - 2.0 * padding,
-                self.size.height - 2.0 * padding,
-            ),
+        if padding == 0. {
+            return Some(self);
+        }
+        let padding = f64::from(padding);
+        let rect = inside_edges(
+            round_up(f64::from(self.left()) + padding),
+            round_up(f64::from(self.top()) + padding),
+            round_down(f64::from(self.right()) - padding),
+            round_down(f64::from(self.bottom()) - padding),
         );
         rect.is_positive_finite().then_some(rect)
     }
@@ -716,9 +719,18 @@ impl ViewRect {
     pub fn clamp_child(self, desired: ViewRect, margin_px: f32) -> ViewRect {
         let margin = margin_px.max(0.0);
         let clamp = |pos: f32, start: f32, extent: f32, child: f32| {
-            let min = start + margin;
-            let max = start + extent - margin - child;
-            pos.max(min).min(max.max(min))
+            let near = f64::from(start) + f64::from(margin);
+            let far = f64::from(start + extent) - f64::from(margin);
+            let min = round_up(near);
+            let max = round_down(far - f64::from(child));
+            let clamped = pos.max(min).min(max.max(min));
+            if child <= extent {
+                // If both insets cannot fit, containment still takes precedence.
+                let end = round_down(f64::from(start + extent) - f64::from(child));
+                clamped.min(end).max(start)
+            } else {
+                clamped
+            }
         };
         ViewRect::new(
             ViewPoint::new(
@@ -917,6 +929,189 @@ fn representable_f32(value: f64) -> Option<f32> {
         .then_some(value as f32)
 }
 
+fn round_down(value: f64) -> f32 {
+    let v = value as f32;
+    if f64::from(v) > value {
+        v.next_down()
+    } else {
+        v
+    }
+}
+fn round_up(value: f64) -> f32 {
+    let v = value as f32;
+    if f64::from(v) < value { v.next_up() } else { v }
+}
+
+// Round both boundaries inward. Computing the extent in f32 can round the
+// reconstructed far endpoint into the adjacent blocked interval.
+fn inside_edges(x: f32, y: f32, right: f32, bottom: f32) -> ViewRect {
+    let extent = |lo: f32, hi: f32| round_down(f64::from(hi) - f64::from(lo));
+    ViewRect::new(
+        ViewPoint::new(x, y),
+        ViewSize::new(extent(x, right), extent(y, bottom)),
+    )
+}
+
+/// Disjoint partition of the uncovered hit band.
+fn disjoint_strips(area: ViewRect, panel: ViewRect) -> [ViewRect; 4] {
+    let (l, t, r, b) = (area.left(), area.top(), area.right(), area.bottom());
+    let x = panel.left().max(l);
+    let end = panel.right().min(r);
+    [
+        inside_edges(l, t, x, b),
+        inside_edges(end, t, r, b),
+        inside_edges(x, t, end, panel.top().max(t)),
+        inside_edges(x, panel.bottom().min(b), end, b),
+    ]
+}
+
+/// Partition hit bands without introducing overlapping input targets.
+pub fn subtract_disjoint_rects_into(
+    area: ViewRect,
+    blockers: &[ViewRect],
+    scratch_next: &mut Vec<ViewRect>,
+    out: &mut Vec<ViewRect>,
+) {
+    out.clear();
+    if area.is_positive_finite() {
+        out.push(area);
+    }
+    for &panel in blockers {
+        scratch_next.clear();
+        for &r in out.iter() {
+            if panel.intersects(r) {
+                scratch_next.extend(
+                    disjoint_strips(r, panel)
+                        .into_iter()
+                        .filter(|r| r.is_positive_finite()),
+                );
+            } else {
+                scratch_next.push(r);
+            }
+        }
+        std::mem::swap(scratch_next, out);
+    }
+}
+
+/// Scale logical pixels and constrain the result to a finite nonnegative range.
+pub fn semantic_zoom_size(base_px: f32, zoom: f32, min_px: f32, max_px: f32) -> f32 {
+    let min = if min_px.is_finite() {
+        min_px.max(0.)
+    } else {
+        0.
+    };
+    let max = if max_px.is_finite() {
+        max_px.max(min)
+    } else {
+        f32::MAX
+    };
+    if !base_px.is_finite() || !zoom.is_finite() || zoom <= 0. {
+        return min;
+    }
+    (base_px * zoom).max(min).min(max)
+}
+
+// Clip before conversion so even a maximal finite margin cannot overflow.
+#[derive(Clone, Copy)]
+struct Panel {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+impl Panel {
+    fn clipped(area: ViewRect, p: ViewRect, margin: f32) -> Option<Self> {
+        if !p.is_positive_finite() {
+            return None;
+        }
+        let m = f64::from(margin);
+        let near = |a: f32, b: f32| round_down(f64::from(a).max(f64::from(b) - m));
+        let far = |a: f32, b: f32| round_up(f64::from(a).min(f64::from(b) + m));
+        let panel = Self {
+            left: near(area.left(), p.left()),
+            top: near(area.top(), p.top()),
+            right: far(area.right(), p.right()),
+            bottom: far(area.bottom(), p.bottom()),
+        };
+        (panel.left < panel.right && panel.top < panel.bottom).then_some(panel)
+    }
+    fn intersects(self, r: ViewRect) -> bool {
+        self.left < r.right()
+            && r.left() < self.right
+            && self.top < r.bottom()
+            && r.top() < self.bottom
+    }
+}
+fn panel_strips(area: ViewRect, p: Panel) -> [ViewRect; 4] {
+    let (l, t, r, b) = (area.left(), area.top(), area.right(), area.bottom());
+    [
+        inside_edges(l, t, p.left, b),
+        inside_edges(p.right, t, r, b),
+        inside_edges(l, t, r, p.top),
+        inside_edges(l, p.bottom, r, b),
+    ]
+}
+
+pub(crate) fn contains_rect(outer: ViewRect, inner: ViewRect) -> bool {
+    outer.contains_point(inner.origin)
+        && outer.contains_point(ViewPoint::new(
+            inner.origin.x + inner.size.width,
+            inner.origin.y + inner.size.height,
+        ))
+}
+
+/// Split around each panel, discarding duplicates and contained strips after every split.
+/// Unlike input bands, these rectangles can overlap. Margin expands each panel.
+/// Retain at most 128 large areas per step. Very fragmented layouts may lose
+/// smaller options, but all retained rectangles clear every blocker.
+pub fn maximal_free_rects_into(
+    area: ViewRect,
+    blockers: &[ViewRect],
+    margin: f32,
+    next: &mut Vec<ViewRect>,
+    out: &mut Vec<ViewRect>,
+) {
+    out.clear();
+    if !area.is_positive_finite() || !margin.is_finite() || margin < 0. {
+        return;
+    }
+    out.push(area);
+    const MAX_FREE_RECTS: usize = 128;
+    for &b in blockers {
+        let Some(panel) = Panel::clipped(area, b, margin) else {
+            continue;
+        };
+        next.clear();
+        for &r in out.iter() {
+            if !panel.intersects(r) {
+                next.push(r);
+                continue;
+            }
+            next.extend(
+                panel_strips(r, panel)
+                    .into_iter()
+                    .filter(|s| s.is_positive_finite()),
+            );
+        }
+        // Larger rectangles precede anything they could dominate. The temporary
+        // fanout is bounded by four strips per retained rectangle.
+        let area_px = |r: &ViewRect| f64::from(r.size.width) * f64::from(r.size.height);
+        next.sort_unstable_by(|a, b| area_px(b).total_cmp(&area_px(a)));
+        out.clear();
+        for &r in next.iter() {
+            if !out.iter().any(|&other| contains_rect(other, r)) {
+                out.push(r);
+                if out.len() == MAX_FREE_RECTS {
+                    break;
+                }
+            }
+        }
+        if out.is_empty() {
+            break;
+        }
+    }
+}
+
 /// Maximize fit, then minimize displacement among the four strips around a panel.
 /// Margin reserves extra clearance around the panel. Fall back to the preferred placement.
 pub fn place_overlay_avoiding_panel(
@@ -933,50 +1128,39 @@ pub fn place_overlay_avoiding_panel(
     {
         return None;
     }
-    let preferred = place(safe).filter(|r| r.is_positive_finite())?;
-    let Some(panel) = panel.and_then(|r| r.intersect(safe)) else {
-        return Some(preferred);
-    };
-    let panel = ViewRect::new(
-        ViewPoint::new(panel.left() - margin, panel.top() - margin),
-        ViewSize::new(
-            panel.size.width + margin * 2.,
-            panel.size.height + margin * 2.,
-        ),
+    best_free_placement(
+        safe,
+        size,
+        panel.as_slice(),
+        margin,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        place,
     )
-    .intersect(safe)?;
-    if !panel.intersects(preferred) {
+}
+
+pub(crate) fn best_free_placement(
+    safe: ViewRect,
+    size: ViewSize,
+    blockers: &[ViewRect],
+    margin: f32,
+    next: &mut Vec<ViewRect>,
+    areas: &mut Vec<ViewRect>,
+    place: impl Fn(ViewRect) -> Option<ViewRect>,
+) -> Option<ViewRect> {
+    let preferred = place(safe).filter(|r| r.is_positive_finite())?;
+    if contains_rect(safe, preferred)
+        && !blockers
+            .iter()
+            .any(|&p| Panel::clipped(safe, p, margin).is_some_and(|b| b.intersects(preferred)))
+    {
         return Some(preferred);
     }
-    let strips = [
-        ViewRect::new(
-            safe.origin,
-            ViewSize::new(panel.left() - safe.left(), safe.size.height),
-        ),
-        ViewRect::new(
-            ViewPoint::new(panel.right(), safe.top()),
-            ViewSize::new(safe.right() - panel.right(), safe.size.height),
-        ),
-        ViewRect::new(
-            safe.origin,
-            ViewSize::new(safe.size.width, panel.top() - safe.top()),
-        ),
-        ViewRect::new(
-            ViewPoint::new(safe.left(), panel.bottom()),
-            ViewSize::new(safe.size.width, safe.bottom() - panel.bottom()),
-        ),
-    ];
-    strips
-        .into_iter()
-        .filter(|area| area.is_positive_finite())
-        .filter_map(place)
-        .filter(|rect| {
-            rect.is_positive_finite()
-                && !rect.intersects(panel)
-                && rect.left() >= safe.left()
-                && rect.top() >= safe.top()
-                && rect.right() <= safe.right()
-                && rect.bottom() <= safe.bottom()
+    maximal_free_rects_into(safe, blockers, margin, next, areas);
+    areas
+        .iter()
+        .filter_map(|&area| {
+            place(area).filter(|r| r.is_positive_finite() && contains_rect(area, *r))
         })
         .max_by(|left, right| {
             let fit = |rect: &ViewRect| {

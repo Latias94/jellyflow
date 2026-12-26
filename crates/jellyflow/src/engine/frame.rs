@@ -285,6 +285,7 @@ impl CanvasEngine {
         }
         if self.last_frame_rev == Some(frame.frame_rev) {
             self.last_stats = Some(frame.stats);
+            frame.hit_plan.native_indicators = self.native_indicators;
             self.hit_plan = Some(frame.hit_plan.clone());
         }
         frame.mount_accepted = true;
@@ -657,6 +658,9 @@ impl CanvasEngine {
         if self.publication_plan(frame).is_none() {
             return PublishHitsOutcome::RejectedStaleFrame;
         }
+        if self.native_indicators || hits.has_indicator_overrides() {
+            hits.use_native_indicators();
+        }
         hits.validate_owners(frame);
         let lost_press = match self.pointer {
             Some(HeldPointer::Adornment { node, slot, .. }) => !hits.has_adornment(node, slot),
@@ -691,9 +695,14 @@ impl CanvasEngine {
         let Some(slot) = Arc::get_mut(&mut next) else {
             return PublishHitsOutcome::BuffersBusy;
         };
+        if lost_hover {
+            hits.remove_hover_overlays(frame);
+        }
+        self.native_indicators |= hits.has_indicator_overrides();
         std::mem::swap(slot, hits);
         hits.clear();
         let plan = self.hit_plan.as_mut().expect("checked publication");
+        plan.native_indicators = self.native_indicators;
         let old = std::mem::replace(&mut plan.hits, next);
         frame.hit_plan.clone_from(plan);
         self.recycle_hits(old);
@@ -715,6 +724,7 @@ impl CanvasEngine {
             frame.presentation.hovered_adornment = None;
             frame.hovered_node_rect = None;
             frame.hovered_edge_midpoint = None;
+            frame.hovered_edge_tangent = None;
         }
         PublishHitsOutcome::Published
     }
@@ -815,6 +825,7 @@ impl CanvasEngine {
                 &mut plan,
                 self.buffers.input_geometry.get_or_insert_with(Box::default),
             );
+            plan.native_indicators = self.native_indicators;
             plan.frame_rev = self.frame_rev;
             if let Some(nodes) = plan.live_node_overrides(source.document_key()) {
                 let area = ViewRect::new(ViewPoint::default(), self.viewport_size)

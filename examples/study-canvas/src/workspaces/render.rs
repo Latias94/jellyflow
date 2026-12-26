@@ -440,6 +440,7 @@ pub(super) fn render_adornments(
         return vec![];
     };
     vec![NodeAdornment {
+        role: Default::default(),
         slot: FOLD_SLOT,
         placement,
         layer,

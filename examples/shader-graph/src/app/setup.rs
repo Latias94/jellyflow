@@ -85,7 +85,6 @@ impl ShaderGraphWorkspace {
                     ]);
                 }
                 studio_panel()
-                    .mb(px(5.0))
                     .p(px(3.0))
                     .flex()
                     .gap(px(2.0))

@@ -135,6 +135,10 @@ impl CanvasView {
             {
                 if show_chrome && hovered && !route.proxied {
                     plan.hovered_edge_midpoint = Some((edge, screen_pos));
+                    plan.hovered_edge_tangent = Some(ViewPoint::new(
+                        route.geometry_tangent.x,
+                        route.geometry_tangent.y,
+                    ));
                 }
                 if has_bend_handle {
                     plan.bend_handles.push(BendHandleItem {

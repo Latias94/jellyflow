@@ -1569,8 +1569,28 @@ fn indicator_buffers_avoid_hud_occluders_and_ignore_expanded_containers() {
     let mount = engine.begin_frame(&graph, viewport_size);
     let baseline_frame = engine.finish_frame(&graph, mount, []);
     let mut baseline = IndicatorBuffers::default();
-    baseline.prepare(&baseline_frame, safe, 1.0);
+    baseline.prepare(
+        &baseline_frame,
+        safe,
+        1.0,
+        &mut jellyflow::FrameHits::default(),
+        &[],
+    );
     assert_eq!(baseline.items.len(), 1);
+    let mut hits = jellyflow::FrameHits::default();
+    let mut blocked = IndicatorBuffers::default();
+    blocked.prepare(&baseline_frame, safe, 1.5, &mut hits, &[safe]);
+    assert_eq!(blocked.items.len(), 1);
+    assert_eq!(
+        hits.indicator_override(blocked.items[0].representative),
+        Some(jellyflow::IndicatorOverride::Suppressed)
+    );
+    blocked.prepare(&baseline_frame, ViewRect::default(), 1., &mut hits, &[]);
+    assert_eq!(blocked.items, baseline_frame.offscreen_indicators());
+    assert_eq!(
+        hits.indicator_override(blocked.items[0].representative),
+        Some(jellyflow::IndicatorOverride::Suppressed)
+    );
     let default_rect = baseline.items[0].screen_rect;
     assert!(default_rect.is_positive_finite());
 
@@ -1583,7 +1603,13 @@ fn indicator_buffers_avoid_hud_occluders_and_ignore_expanded_containers() {
     let mount = engine.begin_frame(&graph, viewport_size);
     let occluded_frame = engine.finish_frame(&graph, mount, []);
     let mut placed = IndicatorBuffers::default();
-    placed.prepare(&occluded_frame, safe, 1.0);
+    placed.prepare(
+        &occluded_frame,
+        safe,
+        1.0,
+        &mut jellyflow::FrameHits::default(),
+        &[],
+    );
     assert_eq!(placed.items.len(), 1);
     let shifted_rect = placed.items[0].screen_rect;
     assert!(

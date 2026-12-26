@@ -2096,25 +2096,6 @@ pub fn fit_viewport_with_insets(
     )
 }
 
-pub(crate) fn panel_strips(area: ViewRect, panel: ViewRect) -> [ViewRect; 4] {
-    let ViewPoint { x, y } = area.origin;
-    let ViewSize { width, height } = area.size;
-    let right = panel.origin.x + panel.size.width;
-    let bottom = panel.origin.y + panel.size.height;
-    [
-        ViewRect::new(area.origin, ViewSize::new(panel.origin.x - x, height)),
-        ViewRect::new(
-            ViewPoint::new(right, y),
-            ViewSize::new(x + width - right, height),
-        ),
-        ViewRect::new(area.origin, ViewSize::new(width, panel.origin.y - y)),
-        ViewRect::new(
-            ViewPoint::new(x, bottom),
-            ViewSize::new(width, y + height - bottom),
-        ),
-    ]
-}
-
 /// Fit into the largest usable zoom beside a panel, preferring less off-center fits.
 /// A panel covering the whole safe area falls back to the original padded fit.
 #[must_use]
@@ -2129,6 +2110,30 @@ pub fn fit_viewport_avoiding_panel(
     max_zoom: f32,
     constraints: ViewportConstraints,
 ) -> Option<ViewportTransform> {
+    fit_viewport_avoiding_panels(
+        bounds,
+        viewport_size,
+        base_insets,
+        panel.as_slice(),
+        padding_px,
+        min_zoom,
+        max_zoom,
+        constraints,
+    )
+}
+
+/// Fit within the maximal free areas left by all panels.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_viewport_avoiding_panels(
+    bounds: CanvasRect,
+    viewport_size: ViewSize,
+    base_insets: ViewInsets,
+    panels: &[ViewRect],
+    padding_px: f32,
+    min_zoom: f32,
+    max_zoom: f32,
+    constraints: ViewportConstraints,
+) -> Option<ViewportTransform> {
     let base = base_insets.expanded(padding_px);
     let safe = base.inset_rect(viewport_size)?;
     let center = safe.center()?;
@@ -2138,24 +2143,36 @@ pub fn fit_viewport_avoiding_panel(
             constraints,
         )
     };
-    let Some(panel) = panel.filter(|p| p.is_positive_finite() && p.intersects(safe)) else {
+    if !panels.iter().any(|p| p.intersects(safe)) {
         return fit(base);
-    };
-    panel_strips(safe, panel)
+    }
+    let mut areas = Vec::new();
+    crate::maximal_free_rects_into(safe, panels, 0., &mut Vec::new(), &mut areas);
+    areas
         .into_iter()
         .filter_map(|area| {
-            let anchor = area.center()?;
             let insets = ViewInsets::new(
                 area.origin.y,
                 viewport_size.width - area.origin.x - area.size.width,
                 viewport_size.height - area.origin.y - area.size.height,
                 area.origin.x,
             );
-            let distance = (anchor.x - center.x).hypot(anchor.y - center.y);
-            Some((fit(insets)?, distance))
+            let target = fit(insets)?;
+            let projected = bounds.to_view_rect(target)?;
+            let full = crate::geometry::contains_rect(area, projected);
+            let visible = area
+                .intersect(projected)
+                .map_or(0., |r| f64::from(r.size.width) * f64::from(r.size.height));
+            let distance = projected.center()?.distance_to(center);
+            Some((target, full, visible, distance))
         })
-        .max_by(|(a, da), (b, db)| a.zoom.total_cmp(&b.zoom).then_with(|| db.total_cmp(da)))
-        .map(|(target, _)| target)
+        .max_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.0.zoom.total_cmp(&b.0.zoom))
+                .then_with(|| b.3.total_cmp(&a.3))
+        })
+        .map(|(target, ..)| target)
         .or_else(|| fit(base))
 }
 

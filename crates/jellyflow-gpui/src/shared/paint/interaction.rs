@@ -320,19 +320,48 @@ pub(in crate::shared) struct IndicatorBuffers {
 }
 
 impl IndicatorBuffers {
-    pub fn prepare(&mut self, frame: &FramePlan, safe: ViewRect, scale: f32) {
+    pub fn prepare(
+        &mut self,
+        frame: &FramePlan,
+        safe: ViewRect,
+        scale: f32,
+        hits: &mut jellyflow::FrameHits,
+        chrome: &[ViewRect],
+    ) {
+        hits.use_native_indicators();
+        if !safe.is_positive_finite() {
+            self.items.clear();
+            self.items.extend_from_slice(frame.offscreen_indicators());
+            for item in &self.items {
+                hits.suppress_offscreen_indicator(item.representative);
+            }
+            return;
+        }
         self.measured.clear();
         self.measured
             .extend(frame.offscreen_indicators().iter().map(|item| {
                 let size = item.screen_rect.size;
                 ViewSize::new(size.width * scale, size.height * scale)
             }));
-        frame.place_offscreen_indicators_into(
+        frame.place_offscreen_indicators_with_hits_into(
             safe,
             &self.measured,
+            hits,
+            chrome,
             &mut self.items,
             &mut self.obstacles,
         );
+        for item in &self.items {
+            if item.screen_rect.left() < safe.left()
+                || item.screen_rect.top() < safe.top()
+                || item.screen_rect.right() > safe.right()
+                || item.screen_rect.bottom() > safe.bottom()
+            {
+                hits.suppress_offscreen_indicator(item.representative);
+            } else {
+                frame.publish_indicator_bounds(hits, item, chrome);
+            }
+        }
     }
 }
 
@@ -341,7 +370,6 @@ pub(in crate::shared) fn paint_indicators(
     frame: &FramePlan,
     placed: &IndicatorBuffers,
     appearance: &CanvasAppearance,
-    hits: &mut jellyflow::FrameHits,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -356,7 +384,7 @@ pub(in crate::shared) fn paint_indicators(
             (theme.edge_label_bg, theme.edge_label_text)
         };
         let rect = item.screen_rect;
-        if !rect.is_positive_finite() {
+        if frame.hit_plan.indicator_bounds(item).is_none() {
             continue;
         }
         let width = rect.size.width;
@@ -364,7 +392,7 @@ pub(in crate::shared) fn paint_indicators(
         let scale = scale
             .min(width / original.screen_rect.size.width)
             .min(height / original.screen_rect.size.height);
-        hits.push_offscreen_indicator(item.representative, rect);
+
         let count = super::debug::shape(item.count.to_string(), 12. * scale, fg, window);
         let pill = view_rect_to_window(origin, rect);
         window.paint_quad(
