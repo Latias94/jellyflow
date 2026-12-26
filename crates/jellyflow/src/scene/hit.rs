@@ -1884,6 +1884,14 @@ fn effective_connect_handle_sides<S: GraphSource + ?Sized>(
                     .with(incoming, false)
                     .with(opposite_handle_side(incoming), false);
             }
+            if view.has_branch_children(facts.id)
+                && view.orientation_for(facts.id, profile.drop.orientation)
+                    == crate::BranchLayoutMode::Bilateral
+            {
+                mask = mask
+                    .with(HandlePosition::Left, false)
+                    .with(HandlePosition::Right, false);
+            }
             for &child in view.branch_children(Some(facts.id)) {
                 mask = mask.with(sides(facts.id, child).0, false);
             }

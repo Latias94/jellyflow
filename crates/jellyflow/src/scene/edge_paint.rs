@@ -912,9 +912,7 @@ impl CanvasView {
                     if active_edges.contains(id) {
                         return true;
                     }
-                    if budget.remaining.is_some()
-                        && let Some(old) = route.take()
-                    {
+                    if let Some(old) = route.take() {
                         budget.spare.push(old);
                     }
                     false
@@ -985,7 +983,14 @@ impl CanvasView {
         edge: &EdgeFacts<'_>,
         presentation: &InteractionPresentation,
     ) -> Option<Cow<'_, CachedEdgeRoute>> {
-        let fan = self.edge_fan_delta(edge.id, |id| self.effective_node_rect(id, presentation));
+        let fan = self.edge_fan_delta(
+            edge.id,
+            |id| self.effective_node_rect(id, presentation),
+            presentation
+                .bending_edge
+                .filter(|b| b.edge == edge.id)
+                .map(|b| b.route),
+        );
         self.scene_edge_route_with_fan(source, edge, presentation, fan)
     }
 

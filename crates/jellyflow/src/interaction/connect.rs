@@ -4,8 +4,7 @@ use crate::geometry::{CanvasPoint, ViewPoint};
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::input::{CanvasEffects, PointerSample};
 use crate::model::{
-    EdgeAnchor, EdgeEndpoint, EdgeKind, FloatingStrategy, HandlePosition, PortCapacity,
-    PortDirection,
+    EdgeAnchor, EdgeEndpoint, EdgeKind, HandlePosition, PortCapacity, PortDirection,
 };
 use crate::policy::{
     ConnectionDecision, ConnectionEndpoint, ConnectionMode, ConnectionValidator, GraphPolicy,
@@ -34,17 +33,26 @@ fn connect_rect<S: GraphSource + ?Sized>(
 }
 
 impl crate::ConnectionPolicy {
+    fn sideless_anchor(&self) -> EdgeAnchor {
+        match self.node_connect_anchor_mode {
+            crate::NodeConnectAnchorMode::Floating(strategy) => EdgeAnchor::Floating(strategy),
+            _ => EdgeAnchor::default(),
+        }
+    }
+
     fn body_anchor(
         &self,
         effective_rect: Option<crate::CanvasRect>,
         point: Option<CanvasPoint>,
         kind: EdgeKind,
-        fallback: EdgeAnchor,
     ) -> EdgeAnchor {
         effective_rect
             .zip(point)
             .and_then(|(rect, point)| rect.facing_side(point))
-            .map_or(fallback, |side| self.resolve_node_handle_anchor(side, kind))
+            .map_or_else(
+                || self.sideless_anchor(),
+                |side| self.resolve_node_handle_anchor(side, kind),
+            )
     }
 }
 
@@ -82,9 +90,11 @@ impl CanvasController {
             return self.idle_output();
         }
         let kind = self.profile.connection.default_node_edge_kind;
-        let anchor = side.map_or(EdgeAnchor::Floating(FloatingStrategy::NearestSide), |s| {
-            self.profile.connection.resolve_node_handle_anchor(s, kind)
-        });
+        let connection = self.profile.connection;
+        let anchor = side.map_or_else(
+            || connection.sideless_anchor(),
+            |s| connection.resolve_node_handle_anchor(s, kind),
+        );
         self.clear_hover();
         let cycle_cache = build_cycle_reach_cache(source, node, policy, None);
         self.mode = InteractionMode::Connecting {
@@ -165,7 +175,6 @@ impl CanvasController {
             connect_rect(source, view, plan, node),
             view_pos.to_canvas_point(view.viewport),
             connection.default_node_edge_kind,
-            EdgeAnchor::default(),
         )
     }
 
@@ -221,11 +230,11 @@ impl CanvasController {
                     connect_rect(source, view, plan, node),
                     view_pos.to_canvas_point(view.viewport),
                     *kind,
-                    EdgeAnchor::default(),
                 );
             }
+            return EdgeAnchor::default();
         }
-        EdgeAnchor::default()
+        self.profile.connection.sideless_anchor()
     }
 
     pub(crate) fn finish_click_connect_background<S: GraphSource + ?Sized>(
@@ -1032,7 +1041,7 @@ pub(super) fn resolve_connection_target<S: GraphSource + ?Sized>(
 
     // 1. Sticky hysteresis for previous valid target.
     let node_endpoint = |node| {
-        let anchor = config.body_anchor(node_rect(node), Some(canvas), kind, EdgeAnchor::default());
+        let anchor = config.body_anchor(node_rect(node), Some(canvas), kind);
         ConnectionEndpoint::new(node, anchor)
     };
     let sticky = previous_valid_target.and_then(|prev| {

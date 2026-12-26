@@ -141,16 +141,26 @@ impl CanvasView {
         self.configure_connectors(mode, self.orientation);
     }
 
+    pub(crate) fn validated_connectors(
+        &self,
+        mode: StructuralConnectorMode,
+    ) -> StructuralConnectorMode {
+        match mode {
+            StructuralConnectorMode::DerivedFromBranchHierarchy { attachment, .. }
+                if !attachment.is_valid() =>
+            {
+                self.structural_connectors
+            }
+            _ => mode,
+        }
+    }
+
     pub(crate) fn configure_connectors(
         &mut self,
         mode: StructuralConnectorMode,
         orientation: BranchLayoutMode,
     ) {
-        if let StructuralConnectorMode::DerivedFromBranchHierarchy { attachment, .. } = mode
-            && !attachment.is_valid()
-        {
-            return;
-        }
+        let mode = self.validated_connectors(mode);
         if self.structural_connectors == mode && self.orientation == orientation {
             return;
         }
@@ -366,7 +376,7 @@ impl CanvasView {
             None,
             None,
             None,
-            None,
+            || None,
             self.fan_ratios(ViewEdgeId::Structural(child)),
         ) {
             let bounds = route.bounds.expand(1.0).unwrap_or(route.bounds);
@@ -471,9 +481,11 @@ impl CanvasView {
                 from,
                 parent_context.depth,
             )?;
+            let opposing =
+                dragging_parent.map_or(parent_rect, |pos| CanvasRect::new(pos, Default::default()));
             let target = crate::routing::branch_endpoint(
                 child_rect,
-                parent_rect,
+                opposing,
                 axes.incoming_handle,
                 to,
                 record.branch.depth,
@@ -491,7 +503,7 @@ impl CanvasView {
                 ),
                 to.centered_cardinal_side(
                     child_rect,
-                    parent_rect.center()?,
+                    opposing.center()?,
                     axes.incoming_handle,
                     record.branch.depth as usize,
                     vertical,
@@ -513,7 +525,7 @@ impl CanvasView {
                     },
                 };
             }
-            if matches!(route, EdgeRoute::ForkSpine { .. }) {
+            if let EdgeRoute::ForkSpine { spine_offset, .. } = route {
                 if dragging_parent.is_some()
                     || matches!(
                         from,
@@ -523,7 +535,7 @@ impl CanvasView {
                         to,
                         BranchAttachment::Floating(crate::FloatingStrategy::RectIntersection)
                     )
-                    || source.position.opposite() != target.position
+                    || !crate::routing::fork_endpoints_compatible(source, target, spine_offset)
                 {
                     route = EdgeRoute::mindmap_branch();
                 } else {
@@ -558,7 +570,7 @@ impl CanvasView {
         live: Option<&LiveNodeRects>,
         dragging_parent: Option<CanvasPoint>,
         query: Option<CanvasRect>,
-        reusable: Option<CachedStructuralRoute>,
+        reusable: impl FnOnce() -> Option<CachedStructuralRoute>,
         ratios: [f32; 2],
     ) -> Option<CachedStructuralRoute> {
         let BranchGeometry {
@@ -595,7 +607,8 @@ impl CanvasView {
         {
             return None;
         }
-        let (old_path, flat, curves) = reusable
+        // Non-branch nodes and culled candidates must not consume a spare route.
+        let (old_path, flat, curves) = reusable()
             .map(|old| (old.path, old.flattened, old.curves))
             .unwrap_or_else(|| (EdgePath::empty(), Default::default(), Default::default()));
         let (mut path, trunk_segment) = if rail {
@@ -831,14 +844,13 @@ impl CanvasView {
             } else if axes.sibling_axis == crate::BranchAxis::Vertical
                 && card.left() < bounds.right()
                 && card.right() > bounds.left()
+                && (card.bottom() < bounds.top() || card.top() > bounds.bottom())
                 && let Some(center) = bounds.center()
             {
                 let flipped = if card.bottom() < bounds.top() {
                     BranchLayoutMode::BottomUp.resolve_axes(None)
-                } else if card.top() > bounds.bottom() {
-                    BranchLayoutMode::TopDown.resolve_axes(None)
                 } else {
-                    axes
+                    BranchLayoutMode::TopDown.resolve_axes(None)
                 };
                 // Keep active underlines pinned. A floating anchor may resolve a different
                 // normal from the proposed flip, so use its actual side for the brace.
@@ -942,9 +954,16 @@ impl CanvasView {
     ) {
         routes.culled.clear();
         routes.deferred = None;
-        routes.ready.retain(|id, _| affected.contains(id));
+        routes.ready.retain(|id, route| {
+            if affected.contains(id) {
+                return true;
+            }
+            routes.spare.extend(route.take());
+            false
+        });
         for id in affected.drain() {
-            let old = routes.ready.remove(&id).flatten();
+            let mut old = routes.ready.remove(&id).flatten();
+            let reuse = || old.take().or_else(|| routes.spare.pop());
             let drag = presentation
                 .branch_reconnect
                 .filter(|&(child, _)| child == id)
@@ -955,10 +974,11 @@ impl CanvasView {
                 .copied()
                 .unwrap_or_else(|| self.fan_ratios(key));
             if let Some(route) =
-                self.compute_structural_in(id, Some(nodes), drag, query, old, ratios)
+                self.compute_structural_in(id, Some(nodes), drag, query, reuse, ratios)
             {
                 routes.ready.insert(id, Some(route));
             } else {
+                routes.spare.extend(old);
                 routes.culled.insert(id);
             }
         }
@@ -999,7 +1019,7 @@ impl CanvasView {
                                 Some(&deferred.nodes),
                                 None,
                                 Some(bounds),
-                                None,
+                                || None,
                                 candidate.ratios,
                             )
                         {
@@ -1135,7 +1155,7 @@ fn summary_only_tracks_target_descendants_and_culls_unrepresentable_braces() {
     assert!(Arc::ptr_eq(&preview, &view.summary_bounds(&live)));
     let far = CanvasRect::new(CanvasPoint::new(-5000., -5000.), CanvasSize::new(50., 50.));
     assert!(
-        view.compute_structural_in(a, None, None, Some(far), None, [0.5; 2])
+        view.compute_structural_in(a, None, None, Some(far), || None, [0.5; 2])
             .is_none()
     );
     for (id, x) in [(a, -2e38), (b, -2e38), (summary, 2e38)] {

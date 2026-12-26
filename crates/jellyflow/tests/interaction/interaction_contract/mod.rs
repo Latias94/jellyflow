@@ -1274,3 +1274,43 @@ mod audit_regressions {
         }
     }
 }
+
+#[test]
+fn sideless_connect_preserves_floating_strategy_on_both_ends() {
+    use jellyflow::{FloatingStrategy::*, NodeConnectAnchorMode};
+    for strategy in [HorizontalAuto, VerticalAuto, RectIntersection] {
+        for programmatic in [true, false] {
+            let mut graph: Graph = Graph::new();
+            let a = graph.add_node(card(100., 100.));
+            let b = graph.add_node(card(430., 240.));
+            let mut store = GraphStore::new(graph);
+            let mut profile = CanvasProfile::spatial_hypertext();
+            profile.connection.node_connect_anchor_mode = NodeConnectAnchorMode::Floating(strategy);
+            let mut engine = CanvasEngine::new(profile);
+            frame(&mut engine, &store);
+            let click = |engine: &mut CanvasEngine, store: &mut GraphStore, point, time| {
+                dispatch(engine, store, CanvasInput::PointerDown(sample(point, time)));
+                dispatch(
+                    engine,
+                    store,
+                    CanvasInput::PointerUp(sample(point, time + 0.01)),
+                );
+            };
+            if programmatic {
+                engine.begin_connect_from_node(&store, a, None);
+            } else {
+                engine.set_tool_mode(ToolMode::Connect);
+                click(&mut engine, &mut store, CARD_POINT, 0.);
+            }
+            click(&mut engine, &mut store, ViewPoint::new(510., 280.), 1.);
+            assert_eq!(store.graph().edges.len(), 1);
+            let edge = store.graph().edges.values().next().unwrap();
+            assert_eq!((edge.source, edge.target), (a, b));
+            assert_eq!(
+                [edge.source_anchor, edge.target_anchor],
+                [EdgeAnchor::Floating(strategy); 2],
+                "programmatic={programmatic}"
+            );
+        }
+    }
+}

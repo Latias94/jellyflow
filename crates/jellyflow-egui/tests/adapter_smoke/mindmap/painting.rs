@@ -197,6 +197,13 @@ fn floating_radial_ribbons_meet_both_rectangles_in_each_quadrant() {
 
 #[test]
 fn only_fork_members_contribute_to_the_shared_stroke() {
+    // The thin nearest-side branch joins the fork only beyond the junction.
+    for (x, width) in [(128., 4.), (260., 1.)] {
+        check_shared_stroke(x, width);
+    }
+}
+
+fn check_shared_stroke(nearest_x: f32, expected_width: f32) {
     let mut graph: Graph = Graph::new();
     let root = graph.add_node(topic(20., 140.));
     let upper = graph.add_node(topic(260., 20.).with_branch_parent(root, 0));
@@ -209,7 +216,7 @@ fn only_fork_members_contribute_to_the_shared_stroke() {
             )),
     );
     graph.add_node(
-        topic(260., 190.)
+        topic(nearest_x, 190.)
             .with_branch_parent(root, 2)
             .with_branch_connector(
                 BranchConnectorStyle::new()
@@ -234,7 +241,13 @@ fn only_fork_members_contribute_to_the_shared_stroke() {
             EdgeStyle::default().with_color(color).with_width(width)
         });
         let joint = pos2(128., 160.) * zoom;
-        let width = structural_spec(zoom, 4., 4., EdgeVisualRole::Default).resting_width_px;
+        let width = structural_spec(
+            zoom,
+            expected_width,
+            expected_width,
+            EdgeVisualRole::Default,
+        )
+        .resting_width_px;
         let [Shape::Mesh(batch)] = shapes.as_slice() else {
             panic!()
         };

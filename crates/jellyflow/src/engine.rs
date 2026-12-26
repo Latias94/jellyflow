@@ -538,8 +538,10 @@ impl Default for CanvasEngine {
 
 impl CanvasEngine {
     #[must_use]
-    pub fn new(profile: CanvasProfile) -> Self {
+    pub fn new(mut profile: CanvasProfile) -> Self {
         let mut view = CanvasView::new();
+        profile.scene.structural_connectors =
+            view.validated_connectors(profile.scene.structural_connectors);
         view.detach_structural_edges = profile.gestures.structural_edge_delete_detaches_branch;
         view.configure_connectors(
             profile.scene.structural_connectors,
@@ -653,7 +655,8 @@ impl CanvasEngine {
     }
 
     /// Updates scene and hit settings while keeping the active gesture and animation.
-    pub fn set_scene_settings(&mut self, scene: SceneSettings) {
+    pub fn set_scene_settings(&mut self, mut scene: SceneSettings) {
+        scene.structural_connectors = self.view.validated_connectors(scene.structural_connectors);
         if self.controller.profile.scene != scene {
             self.controller.profile.scene = scene;
             self.view.advance_scene_rev();
@@ -687,10 +690,8 @@ impl CanvasEngine {
             self.view.clear_drop_labels();
             self.drop_probe_dirty = true;
             self.hit_stamp = None;
-            self.view.configure_connectors(
-                self.controller.profile.scene.structural_connectors,
-                orientation,
-            );
+            self.view
+                .configure_connectors(self.view.structural_connectors(), orientation);
             self.invalidate_frame();
         }
     }
@@ -1292,7 +1293,10 @@ impl CanvasEngine {
         *self = fresh;
     }
 
-    pub fn set_profile(&mut self, profile: CanvasProfile) -> CanvasEffects {
+    pub fn set_profile(&mut self, mut profile: CanvasProfile) -> CanvasEffects {
+        profile.scene.structural_connectors = self
+            .view
+            .validated_connectors(profile.scene.structural_connectors);
         if *self.profile() == profile {
             return self.finish_effects(CanvasEffects::default());
         }

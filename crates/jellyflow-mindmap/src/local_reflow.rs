@@ -228,9 +228,7 @@ fn try_placements<S: GraphSource + ?Sized>(
             subtree_end: i + 1,
             bands: 0..1,
         };
-        if let Some(p) = parent
-            && !outline
-        {
+        if let Some(p) = parent {
             let owner = &cards[p];
             if mode == Mode::Bilateral {
                 card.reverse = if p == 0 {
@@ -247,12 +245,20 @@ fn try_placements<S: GraphSource + ?Sized>(
             }
             if !inserting || id != target {
                 let rank = policy.rank_gap_for_parent(p == 0);
-                // A pinned L1 can grow toward the root. Only a full solve can
-                // move the root to restore a distinct first-rank clearance.
-                if id == target && rank != policy.spacing.ranksep && card.parent_gap(owner) < rank {
-                    return Err(Failure::NotApplicable);
+                // Only a full solve can move the parent away from a pinned resize.
+                if id == target {
+                    let clearance = if outline {
+                        card.start.x - owner.start.x
+                    } else {
+                        card.parent_gap(owner)
+                    };
+                    if clearance < rank {
+                        return Err(Failure::NotApplicable);
+                    }
                 }
-                card.clear_parent(owner, owner.id == target, rank)?;
+                if !outline {
+                    card.clear_parent(owner, owner.id == target, rank)?;
+                }
             }
         }
         work.reserve(&mut cards, 1)?;

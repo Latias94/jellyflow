@@ -191,7 +191,6 @@ impl MountPlan {
         self.offscreen_labels.clear();
         self.canonical.clear();
         self.handles = Default::default();
-        self.route_budget.spare.clear();
         self.route_budget.clear_pending();
         self.route_budget.deferred = false;
         self.frame_rev = 0;
@@ -521,6 +520,10 @@ impl CanvasView {
         out.options = options;
         out.frame_rev = frame_rev;
         out.dirty_before = self.dirty_resolutions();
+        if out.document != source.document_key() {
+            out.route_budget.spare.clear();
+            out.live.structural.spare.clear();
+        }
         out.document = source.document_key();
         out.revisions = source.revisions();
         out.scene_rev = self.scene_rev();

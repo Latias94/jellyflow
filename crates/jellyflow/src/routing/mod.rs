@@ -27,8 +27,8 @@ pub use flatten::{
     flatten_commands, flatten_commands_into, flatten_edge_path, flattened_edge_distance,
 };
 pub(crate) use flatten::{QueryCurves, refill_flattened_into};
-pub(crate) use fork::refill_fork;
 pub use fork::{ForkSpineSegments, fork_spine_edge_path, fork_spine_segments};
+pub(crate) use fork::{fork_endpoints_compatible, refill_fork};
 pub use markers::{
     MarkerFillMode, MarkerGeometry, MarkerMetrics, MarkerPose, MarkerShape, MarkerShapeOptions,
     marker_metrics, resolve_edge_marker_poses, resolve_marker_shape, sample_polyline_marker_pose,

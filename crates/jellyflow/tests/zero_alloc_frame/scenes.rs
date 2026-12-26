@@ -418,12 +418,15 @@ fn horizontal_auto_drag_reorders_authored_and_structural_peers_without_allocatio
             &mut store,
             CanvasInput::PointerDown(pointer(570., 110.)),
         );
-        for i in 0..48 {
+        for i in 0..80 {
+            // Hold each ordering across several rotations of the frame buffers.
+            let crossed = (i / 5) % 2 == 0;
+            let y = if crossed { 390. } else { 110. } + (i % 5) as f32;
             let n = allocations(|| {
                 host.dispatch(
                     &mut e,
                     &mut store,
-                    CanvasInput::PointerMove(pointer(590., 390. + i as f32)),
+                    CanvasInput::PointerMove(pointer(590., y)),
                 );
                 host.draw(&mut e, &store);
             });
@@ -435,8 +438,23 @@ fn horizontal_auto_drag_reorders_authored_and_structural_peers_without_allocatio
                     .chain(&plan.elevated_edges)
                     .filter(|edge| matches!(edge.path, EdgePathRef::Dynamic(_)))
                     .count(),
-                2
+                if crossed { 2 } else { 1 }
             );
+            let source_y = |target| {
+                let item = plan
+                    .resting_edges
+                    .iter()
+                    .chain(&plan.elevated_edges)
+                    .find(|item| item.target == target)
+                    .unwrap();
+                let PathCommand::MoveTo(start) = plan.path(item, e.view()).unwrap().commands[0]
+                else {
+                    panic!()
+                };
+                start.y
+            };
+            let (a, b) = (source_y(moving), source_y(child));
+            assert!(if crossed { a > b } else { a < b });
             if i >= 10 {
                 assert_eq!(n, 0, "mixed={mixed} frame={i}");
             }

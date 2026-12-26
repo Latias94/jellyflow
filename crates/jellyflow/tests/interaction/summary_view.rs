@@ -377,3 +377,27 @@ fn vertical_auto_summary_uses_opposite_brace_and_card_normals() {
         );
     }
 }
+
+#[test]
+fn vertical_auto_summary_between_targets_keeps_horizontal_growth() {
+    let (mut graph, [_, _, _, owner, _]) = fixture();
+    let summary = graph.nodes.get_mut(&owner).unwrap();
+    summary.pos = CanvasPoint::new(250., 159.);
+    summary.branch_connector = Some(
+        BranchConnectorStyle::new()
+            .with_attachment(BranchAttachment::Floating(FloatingStrategy::VerticalAuto)),
+    );
+    let mut view = derived(&graph);
+    let plan = view.build_edge_paint_plan_for_edges(&graph, &Default::default(), &[]);
+    let bracket = &plan.summary_brackets[0];
+    assert_eq!(bracket.side, HandlePosition::Right);
+    assert!(
+        plan.bracket_path(bracket)
+            .unwrap()
+            .to_owned()
+            .conservative_bounds()
+            .unwrap()
+            .left()
+            >= 260.
+    );
+}

@@ -239,7 +239,7 @@ impl CanvasView {
             let branch_depth = if node.branch_parent.is_some() {
                 Some(depth)
             } else {
-                (has_branch_children || node.branch_summary.is_some() || is_focus_root).then_some(0)
+                (has_branch_children || node.branch_summary.is_some()).then_some(0)
             };
             let item = NodeLayoutItem {
                 branch_depth,

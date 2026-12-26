@@ -66,12 +66,12 @@ fn authored_route(
     route: EdgeRoute,
     has_waypoints: bool,
     anchors: [EdgeAnchor; 2],
-    source: HandlePosition,
-    target: HandlePosition,
+    source: crate::EdgeEndpointPosition,
+    target: crate::EdgeEndpointPosition,
 ) -> EdgeRoute {
-    if matches!(route, EdgeRoute::ForkSpine { .. })
+    if let EdgeRoute::ForkSpine { spine_offset, .. } = route
         && !has_waypoints
-        && (source.opposite() != target
+        && (!crate::routing::fork_endpoints_compatible(source, target, spine_offset)
             || anchors
                 .into_iter()
                 .any(|a| matches!(a, EdgeAnchor::Floating(FloatingStrategy::RectIntersection))))
@@ -326,7 +326,8 @@ impl CanvasView {
         dirty: impl IntoIterator<Item = EdgeId>,
         branches: &FxHashSet<NodeId>,
         rect: impl Fn(NodeId) -> Option<CanvasRect>,
-        presentation: Option<&crate::InteractionPresentation>,
+        route_override: Option<(EdgeId, EdgeRoute)>,
+        branch_reconnect: Option<(NodeId, CanvasPoint)>,
     ) {
         use crate::SideAnchorFanOutPolicy::*;
         let FanScratch {
@@ -386,10 +387,8 @@ impl CanvasView {
                 if self.fan_out.policy == Off || self.suppresses(fp.kind) {
                     continue;
                 }
-                let bend = presentation
-                    .and_then(|p| p.bending_edge)
-                    .filter(|b| b.edge == id);
-                let route = bend.map_or(fp.route, |b| b.route);
+                let temporary = route_override.filter(|&(edge, _)| edge == id);
+                let route = temporary.map_or(fp.route, |(_, route)| route);
                 let (anchor, peer) = if index == 0 {
                     (
                         effective_route_anchor(src, fp.source, fp.source_anchor),
@@ -420,20 +419,23 @@ impl CanvasView {
                         .port_id()
                         .and_then(|id| self.port_geometry_for_rect(id, dst, other))
                         .map(|p| p.anchor);
-                    if let Some(end) = resolve_anchor_position(
-                        other,
-                        dst_anchor,
-                        bounds,
-                        port,
-                        fp.dst_port_side.unwrap_or(HandlePosition::Left),
-                    ) && matches!(
-                        authored_route(route, false, [anchor, dst_anchor], side, end.position),
-                        EdgeRoute::ForkSpine { .. }
-                    ) {
+                    if let Some(start) = crate::handle_anchor_position(bounds, None, side)
+                        && let Some(end) = resolve_anchor_position(
+                            other,
+                            dst_anchor,
+                            bounds,
+                            port,
+                            fp.dst_port_side.unwrap_or(HandlePosition::Left),
+                        )
+                        && matches!(
+                            authored_route(route, false, [anchor, dst_anchor], start, end),
+                            EdgeRoute::ForkSpine { .. }
+                        )
+                    {
                         continue;
                     }
                 }
-                if bend.is_none()
+                if temporary.is_none()
                     && self.derived_routes.contains_key(&id)
                     && let Some(mut ep) = self.resting_route_endpoints(fp)
                 {
@@ -467,13 +469,12 @@ impl CanvasView {
                         continue;
                     }
                     let peer = if index == 0 { child } else { parent };
-                    let drag = presentation
-                        .and_then(|p| p.branch_reconnect)
+                    let drag = branch_reconnect
                         .filter(|(id, _)| *id == child)
                         .map(|(_, pos)| pos);
                     if let Some(geometry) = self.branch_geometry(child, &rect, drag)
                         && let Some(side) = geometry.centered[index]
-                        && let Some(target) = rect(peer).and_then(|r| r.center())
+                        && let Some(target) = drag.or_else(|| rect(peer)?.center())
                     {
                         add(side, target, FanPeer::Structural(peer), key);
                     }
@@ -551,7 +552,8 @@ impl CanvasView {
                     active.iter().copied(),
                     branches,
                     |id| self.rect_at(id, Some(nodes)),
-                    Some(presentation),
+                    presentation.bending_edge.map(|b| (b.edge, b.route)),
+                    presentation.branch_reconnect,
                 );
                 for &id in scratch.changes.keys() {
                     match id {
@@ -571,12 +573,20 @@ impl CanvasView {
         &self,
         edge: EdgeId,
         rect: impl Fn(NodeId) -> Option<CanvasRect>,
+        route_override: Option<EdgeRoute>,
     ) -> Option<[f32; 2]> {
         #[cfg(test)]
         SINGLE_FAN_QUERIES.set(SINGLE_FAN_QUERIES.get() + 1);
         self.fan_scratch.with(|scratch| {
             scratch.nodes.clear();
-            self.fan_deltas_into(scratch, [edge], &FxHashSet::default(), rect, None);
+            self.fan_deltas_into(
+                scratch,
+                [edge],
+                &FxHashSet::default(),
+                rect,
+                route_override.map(|route| (edge, route)),
+                None,
+            );
             scratch.changes.get(&ViewEdgeId::Authored(edge)).copied()
         })
     }
@@ -680,18 +690,23 @@ impl CanvasView {
         edge: &EdgeFacts<'_>,
         route_override: EdgeRoute,
     ) -> Option<CachedEdgeRoute> {
+        let rect = |id| self.node_rect(source, id);
+        let (mode, fan) = if route_override == edge.route {
+            (RouteMode::AllowDerived, None)
+        } else {
+            (
+                RouteMode::Authored,
+                self.edge_fan_delta(edge.id, rect, Some(route_override)),
+            )
+        };
         self.resolve_edge_live(
             source,
             edge,
             Some(route_override),
-            if route_override == edge.route {
-                RouteMode::AllowDerived
-            } else {
-                RouteMode::Authored
-            },
-            |id| self.node_rect(source, id),
+            mode,
+            rect,
             |_| None,
-            self.fan_ratios(ViewEdgeId::Authored(edge.id)),
+            fan.unwrap_or_else(|| self.fan_ratios(ViewEdgeId::Authored(edge.id))),
             None,
         )
     }
@@ -856,8 +871,8 @@ impl CanvasView {
                 route,
                 !edge.waypoints.is_empty(),
                 [src_anchor_spec, dst_anchor_spec],
-                src_ep.position,
-                dst_ep.position,
+                src_ep,
+                dst_ep,
             );
             for (ep, bounds, ratio) in [
                 (&mut src_ep, src_rect, ratios[0]),
@@ -1077,7 +1092,7 @@ impl CanvasView {
                 Some(rect)
             }
         };
-        let fan = self.edge_fan_delta(edge.id, rect);
+        let fan = self.edge_fan_delta(edge.id, rect, None);
         if !moving_nodes.contains(&eff_src)
             && !moving_nodes.contains(&eff_dst)
             && fan.is_none()
@@ -1470,6 +1485,7 @@ impl CanvasView {
                 self.dirty_edges.pending.iter().copied(),
                 &self.fan_out.branches,
                 |id| self.rect_at(id, None),
+                None,
                 None,
             );
             scratch.nodes.clear();

@@ -5,6 +5,18 @@ use super::anchors::handle_dir;
 use super::path::{edge_center_label, polyline_midpoint_label, translate_checked};
 use super::{EdgeEndpointPosition, EdgePath, PathCommand};
 
+/// Opposing normals need room for the shared stem and a non-degenerate child leg.
+pub(crate) fn fork_endpoints_compatible(
+    source: EdgeEndpointPosition,
+    target: EdgeEndpointPosition,
+    spine_offset: f32,
+) -> bool {
+    let dir = handle_dir(source.position);
+    let span = target.point - source.point;
+    source.position.opposite() == target.position
+        && span.x * dir.x + span.y * dir.y > spine_offset + 1e-3
+}
+
 /// The shared parent stem and the independently interactive child path.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]

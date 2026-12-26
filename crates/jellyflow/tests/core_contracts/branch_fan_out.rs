@@ -329,3 +329,274 @@ fn legacy_peer_policy_defaults_to_uncapped_spacing() {
     .unwrap();
     assert_eq!(policy, SideAnchorFanOutPolicy::balanced());
 }
+
+#[test]
+fn forks_need_forward_clearance_before_leaving_the_fan() {
+    use HandlePosition::*;
+    for (mode, side) in [
+        (BranchLayoutMode::Right, Right),
+        (BranchLayoutMode::Left, Left),
+        (BranchLayoutMode::TopDown, Bottom),
+        (BranchLayoutMode::BottomUp, Top),
+    ] {
+        for gap in [20., 40., 60.] {
+            let mut g: Graph = Graph::new();
+            let hub = g.add_node(node(300., 300.).with_branch_layout(mode));
+            let offset = 100. + gap;
+            let child = |t| {
+                let (x, y) = match side {
+                    Right => (offset, t),
+                    Left => (-offset, t),
+                    Bottom => (t, offset),
+                    Top => (t, -offset),
+                };
+                node(300. + x, 300. + y)
+            };
+            let fork = EdgeRoute::ForkSpine {
+                spine_offset: 40.,
+                border_radius: 5.,
+            };
+            let branch = g.add_node(child(-70.).with_branch_parent(hub, 0));
+            let peer = g.add_node(child(70.));
+            let wire = g.add_edge(
+                Edge::with_anchors(
+                    hub,
+                    EdgeAnchor::side(side),
+                    peer,
+                    EdgeAnchor::side(side.opposite()),
+                    (),
+                )
+                .with_kind(EdgeKind::Reference)
+                .with_route(fork),
+            );
+            let mut view = CanvasView::new();
+            view.set_structural_connectors(StructuralConnectorMode::derived(fork));
+            view.set_side_anchor_fan_out(SideAnchorFanOutPolicy::balanced());
+            view.sync_graph(&g);
+            view.refresh_routes(&g);
+            let structural = view.structural_route(branch).unwrap();
+            let authored = view.edge_route(wire).unwrap();
+            let center = view
+                .node_rect(&g, hub)
+                .unwrap()
+                .side_anchor(side, 0.5)
+                .unwrap();
+            for (stem, start) in [
+                (structural.trunk_segment, structural.endpoints.source),
+                (authored.trunk_segment, authored.endpoints.source),
+            ] {
+                assert_eq!(stem.is_some(), gap > 40., "{mode:?} {gap}");
+                assert_eq!(start.point == center, gap > 40., "{mode:?} {gap}");
+            }
+        }
+    }
+}
+
+#[test]
+fn route_override_fan_matches_a_cold_view_in_both_directions() {
+    let fork = EdgeRoute::fork_spine();
+    for plain in [EdgeRoute::Straight, EdgeRoute::bezier()] {
+        for (original, temporary) in [(plain, fork), (fork, plain)] {
+            let mut g: Graph = Graph::new();
+            let root = g.add_node(node(50., 200.));
+            let a = g.add_node(node(480., 60.));
+            let b = g.add_node(node(480., 320.));
+            let wire = |id| reference(root, id, FloatingStrategy::HorizontalAuto);
+            let edge = g.add_edge(wire(a).with_route(original));
+            g.add_edge(wire(b));
+            let build = |graph: &Graph| {
+                let mut v = CanvasView::new();
+                v.set_side_anchor_fan_out(SideAnchorFanOutPolicy::balanced());
+                v.sync_graph(graph);
+                v.refresh_routes(graph);
+                v
+            };
+            let view = build(&g);
+            let preview = view
+                .resolve_edge_with_route(&g, &g.edge(edge).unwrap(), temporary)
+                .unwrap();
+            g.edges.get_mut(&edge).unwrap().route = temporary;
+            let cold = build(&g);
+            assert_eq!(&preview, cold.edge_route(edge).unwrap());
+            assert_ne!(
+                preview.endpoints.source,
+                view.edge_route(edge).unwrap().endpoints.source
+            );
+        }
+    }
+}
+
+#[test]
+fn reconnect_tracks_pointer_side_and_angle_at_the_child() {
+    for horizontal in [true, false] {
+        let point = |x, y| if horizontal { p(x, y) } else { p(y, x) };
+        let strategy = if horizontal {
+            FloatingStrategy::HorizontalAuto
+        } else {
+            FloatingStrategy::VerticalAuto
+        };
+        let mut g: Graph = Graph::new();
+        let parent = g.add_node(node(20., 20.));
+        let child = g.add_node(node(300., 300.).with_branch_parent(parent, 0));
+        let peer_pos = point(600., 300.);
+        let peer = g.add_node(node(peer_pos.x, peer_pos.y));
+        g.add_edge(reference(peer, child, strategy));
+        let mut view = CanvasView::new();
+        view.set_structural_connectors(derived(BranchAttachment::Floating(strategy)));
+        view.set_side_anchor_fan_out(SideAnchorFanOutPolicy::balanced());
+        view.sync_graph(&g);
+        for (pointer, end) in [
+            (point(200., 350.), point(300., 350.)),
+            (point(570., 220.), point(400., 341.)),
+            (point(570., 480.), point(400., 359.)),
+        ] {
+            let mut live = InteractionPresentation::default();
+            live.branch_reconnect = Some((child, pointer));
+            let plan = view.build_edge_paint_plan(&g, ViewSize::new(800., 800.), &live);
+            let item = plan
+                .resting_edges
+                .iter()
+                .chain(&plan.elevated_edges)
+                .find(|item| item.view_edge == ViewEdgeId::Structural(child))
+                .unwrap();
+            let path = plan.path(item, &view).unwrap();
+            assert_eq!(path.commands[0], PathCommand::MoveTo(pointer));
+            assert_eq!(path.commands.last(), Some(&PathCommand::LineTo(end)));
+        }
+    }
+}
+
+#[test]
+fn reconnect_moves_ray_intersections_but_keeps_fixed_attachments() {
+    let mut g: Graph = Graph::new();
+    let parent = g.add_node(node(20., 300.).with_branch_layout(BranchLayoutMode::Right));
+    let child = g.add_node(node(300., 300.).with_branch_parent(parent, 0));
+    let mut view = CanvasView::new();
+    let mut live = InteractionPresentation::default();
+    live.branch_reconnect = Some((child, p(500., 275.)));
+    for (attachment, end) in [
+        (
+            BranchAttachment::Floating(FloatingStrategy::RectIntersection),
+            p(400., 325.),
+        ),
+        (BranchAttachment::SideCenter, p(300., 350.)),
+        (BranchAttachment::bottom_underline(1), p(300., 400.)),
+    ] {
+        view.set_structural_connectors(derived(attachment));
+        view.sync_graph(&g);
+        let plan = view.build_edge_paint_plan(&g, ViewSize::new(800., 800.), &live);
+        let item = plan
+            .resting_edges
+            .iter()
+            .chain(&plan.elevated_edges)
+            .next()
+            .unwrap();
+        let path = plan.path(item, &view).unwrap();
+        assert_eq!(path.commands[1], PathCommand::LineTo(end));
+    }
+}
+
+#[test]
+fn invalid_attachment_preserves_last_mode_and_allows_orientation_changes() {
+    let mut g: Graph = Graph::new();
+    let root = g.add_node(node(20., 20.));
+    let child = g.add_node(node(300., 300.).with_branch_parent(root, 0));
+    for inset_px in [f32::NAN, -1.] {
+        let mut profile = CanvasProfile::mindmap_derived();
+        let invalid = derived(BranchAttachment::BottomUnderline {
+            min_depth: 0,
+            inset_px,
+        });
+        profile.scene.structural_connectors = invalid;
+        let mut e = CanvasEngine::new(profile);
+        let check = |e: &CanvasEngine, expected| {
+            assert_eq!(e.profile().scene.structural_connectors, expected);
+            assert_eq!(e.view().structural_connectors(), expected);
+        };
+        check(&e, StructuralConnectorMode::ExplicitEdges);
+        let valid = derived(BranchAttachment::SideCenter);
+        let mut scene = profile.scene;
+        scene.structural_connectors = valid;
+        e.set_scene_settings(scene);
+        profile.drop.orientation = BranchLayoutMode::Right;
+        e.set_profile(profile);
+        check(&e, valid);
+        frame(&mut e, &g);
+        assert_eq!(
+            e.view()
+                .structural_route(child)
+                .unwrap()
+                .endpoints
+                .source
+                .position,
+            HandlePosition::Right
+        );
+        profile.scene.parallel_edge_spacing = 33.;
+        e.set_scene_settings(profile.scene);
+        assert_eq!(e.profile().scene.parallel_edge_spacing, 33.);
+        check(&e, valid);
+        e.set_branch_layout_mode(BranchLayoutMode::TopDown);
+        frame(&mut e, &g);
+        check(&e, valid);
+        assert_eq!(
+            e.view()
+                .structural_route(child)
+                .unwrap()
+                .endpoints
+                .source
+                .position,
+            HandlePosition::Bottom
+        );
+    }
+}
+
+#[test]
+fn single_wing_bilateral_roots_reserve_both_horizontal_handles() {
+    for wing in [BranchSide::Left, BranchSide::Right] {
+        for nested in [false, true] {
+            let mut g: Graph = Graph::new();
+            let mut split = node(340., 240.).with_branch_layout(BranchLayoutMode::Bilateral);
+            if nested {
+                let parent =
+                    g.add_node(node(340., 30.).with_branch_layout(BranchLayoutMode::TopDown));
+                split = split.with_branch_parent(parent, 0);
+            }
+            let split = g.add_node(split);
+            let x = if wing == BranchSide::Left { 80. } else { 620. };
+            g.add_node(
+                node(x, 240.)
+                    .with_branch_parent(split, 0)
+                    .with_branch_side(wing),
+            );
+            let mut profile = CanvasProfile::mindmap_derived();
+            profile.connection.small_card_retreat_extent_px = 0.;
+            profile.connection.node_connect_handle_visibility =
+                NodeConnectHandleVisibility::HoveredOrSelected;
+            let mut e = CanvasEngine::new(profile);
+            e.select_node(&g, Some(split));
+            let f = frame(&mut e, &g);
+            let sides: Vec<_> = f.connect_handles().iter().map(|h| h.side).collect();
+            if nested {
+                assert!(sides.is_empty());
+            } else {
+                assert_eq!(sides, [HandlePosition::Top, HandlePosition::Bottom]);
+            }
+        }
+    }
+}
+
+#[test]
+fn focused_standalone_card_has_no_branch_depth() {
+    let mut g: Graph = Graph::new();
+    let free = g.add_node(node(80., 80.));
+    let mut e = CanvasEngine::new(CanvasProfile::mindmap());
+    e.set_focus_root(&g, Some(free));
+    let f = frame(&mut e, &g);
+    let card = f
+        .foreground_nodes
+        .iter()
+        .find(|item| item.id == free)
+        .unwrap();
+    assert!(card.is_focus_root);
+    assert_eq!(card.branch_depth, None);
+}

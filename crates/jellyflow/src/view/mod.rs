@@ -89,6 +89,7 @@ impl LiveEdgeRoutes {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct LiveStructuralRoutes {
+    pub spare: Vec<CachedStructuralRoute>,
     pub ready: FxHashMap<NodeId, Option<CachedStructuralRoute>>,
     pub culled: FxHashSet<NodeId>,
     pub deferred: Option<Box<DeferredBranches>>,

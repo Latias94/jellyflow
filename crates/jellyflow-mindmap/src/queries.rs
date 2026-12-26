@@ -167,15 +167,7 @@ fn ghost_positions<S: GraphSource + ?Sized>(
         }
     }
     plan.affected_roots = vec![hovered];
-    let mut local = policy.clone();
-    if !local.layout.is_radial() {
-        local.layout = MindmapLayout::from_branch_mode(
-            BranchIndex::new(source, policy, Measurements::View(view))
-                .get(hovered)
-                .ok()?
-                .mode,
-        );
-    }
+    let local = scoped_policy(source, view, policy, hovered).ok()?;
     finish_layout(
         &mut draft, &local, &geometry, scratch, command, &mut plan, true,
     )
@@ -497,6 +489,27 @@ pub fn compact_view_for_fold<S: GraphSource + ?Sized>(
     compact_projected(source, &SpeculativeView::live(view), policy, root, scratch)
 }
 
+fn scoped_policy<S: GraphSource + ?Sized>(
+    source: &S,
+    view: &CanvasView,
+    policy: &MindmapPolicy,
+    root: NodeId,
+) -> Result<MindmapPolicy, MindmapError> {
+    let mut local = policy.clone();
+    // Focus changes the solve boundary, but only document roots get the first-rank gap.
+    if facts(source, root)?.hierarchy_parent().is_some() {
+        local.root_rank_gap = None;
+    }
+    if !local.layout.is_radial() {
+        local.layout = MindmapLayout::from_branch_mode(
+            BranchIndex::new(source, policy, Measurements::View(view))
+                .get(root)?
+                .mode,
+        );
+    }
+    Ok(local)
+}
+
 fn compact_projected<S: GraphSource + ?Sized>(
     source: &S,
     view: &SpeculativeView<'_>,
@@ -504,16 +517,8 @@ fn compact_projected<S: GraphSource + ?Sized>(
     root: NodeId,
     scratch: &mut LayoutScratch,
 ) -> Result<FxHashMap<NodeId, CanvasPoint>, MindmapError> {
-    facts(source, root)?;
+    let local = scoped_policy(source, view.base, policy, root)?;
     let mut geometry = visible_geometry(source, view, &[root]);
-    let mut local = policy.clone();
-    if !local.layout.is_radial() {
-        local.layout = MindmapLayout::from_branch_mode(
-            BranchIndex::new(source, policy, Measurements::View(view.base))
-                .get(root)?
-                .mode,
-        );
-    }
     let result = solve(
         source,
         &local,

@@ -1083,3 +1083,89 @@ fn radial_child_inherits_tree_navigation_theme_and_local_reflow() {
         assert!(!radial.underlined);
     }
 }
+
+#[test]
+fn pinned_outline_and_left_wing_resizes_restore_eroded_spacing() {
+    for (mode, radial) in [
+        (Mode::IndentOutline, false),
+        (Mode::Bilateral, false),
+        (Mode::Bilateral, true),
+    ] {
+        let p = policy(mode).with_density(MindmapDensity::Comfortable);
+        let mut parent = card(2, 1, Left);
+        if radial {
+            parent = parent.with_branch_layout(Mode::Radial);
+        }
+        let mut child = card(3, 2, Left).with_sizing(NodeSizing::fixed_height(80.));
+        if mode == Mode::IndentOutline {
+            child.origin = (0.5, 0.);
+        }
+        let mut s = GraphStore::new(graph([card(1, 0, Auto), parent, child]));
+        let mut sizes = LayoutGeometry::default();
+        sizes.node_sizes.insert(id(3), CanvasSize::new(100., 80.));
+        round_trip(&mut s, &p, &sizes, &tidy());
+        let anchor = pos(&s, 3);
+        sizes.node_sizes.insert(id(3), CanvasSize::new(160., 80.));
+        let expected = preview(
+            &s,
+            &p.clone().with_reflow(KeepEditedNode),
+            &sizes,
+            &resize(3),
+        );
+        let plan = round_trip(&mut s, &p, &sizes, &resize(3));
+        assert!(!plan.used_local_slack, "{mode:?} radial={radial}");
+        assert_eq!(plan.preview_positions, expected.preview_positions);
+        assert_eq!(pos(&s, 3), anchor);
+        let gap = if mode == Mode::IndentOutline {
+            anchor.x - 80. - pos(&s, 2).x
+        } else {
+            pos(&s, 2).x - anchor.x - 160.
+        };
+        assert_eq!(gap, p.spacing.ranksep);
+    }
+}
+
+#[test]
+fn focused_ghost_fold_and_peek_use_document_rank_spacing() {
+    let p = policy(Mode::Right).with_density(MindmapDensity::Comfortable);
+    let mut s = GraphStore::new(graph((1..=4).map(|i| card(i, i - 1, Right))));
+    round_trip(&mut s, &p, &LayoutGeometry::default(), &tidy());
+    let first = pos(&s, 2).x - pos(&s, 1).x;
+    let ordinary = pos(&s, 3).x - pos(&s, 2).x;
+    assert_eq!((first, ordinary), (248., 220.));
+    let mut e = CanvasEngine::default();
+    e.set_viewport_size(ViewSize::new(1200., 600.));
+    e.set_focus_root(&s, Some(id(2)));
+    e.set_view_collapsed_with_animation(&s, id(3), Some(true), false);
+    let mut scratch = LayoutScratch::default();
+    let fold = compact_view_for_fold(&s, e.view(), &p, id(2), &mut scratch).unwrap();
+    assert_eq!(fold[&id(3)].x - fold[&id(2)].x, ordinary);
+    assert!(!fold.contains_key(&id(4)));
+    let drop = DropPreview::new(
+        DropIntent::AsChild {
+            parent: id(2),
+            side: Right,
+        },
+        Some(id(2)),
+        None,
+    );
+    let ghost = plan_ghost_slot(&s, e.view(), &p, &drop, &[], &mut scratch).unwrap();
+    assert_eq!(ghost[&id(3)].x - ghost[&id(2)].x, ordinary);
+    let compact = CompactionOptions::new(false).with_preserve_measured_roots(true);
+    begin_peek_reveal_compacted(
+        &s,
+        &mut e,
+        &p,
+        &mut scratch,
+        RevealTarget::Node(id(4)),
+        RevealOptions::default(),
+        compact,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(e.view().is_node_effectively_visible(id(4)));
+    let x = |i| e.view().view_resting_pos(id(i)).unwrap().x;
+    assert_eq!(x(3) - x(2), ordinary);
+    assert_eq!(x(4) - x(3), ordinary);
+}
