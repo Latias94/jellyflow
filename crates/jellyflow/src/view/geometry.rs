@@ -273,7 +273,7 @@ impl CanvasView {
         changed |= ports_changed;
         if changed {
             self.touch_scene();
-            self.refresh_structural_nodes([node]);
+            self.queue_structural_nodes([node]);
             if !self.synced_indexes {
                 source.for_each_node_edge(node, &mut |edge| {
                     self.dirty_edges.insert(edge);
@@ -395,7 +395,7 @@ impl CanvasView {
             self.touch_scene();
         }
         self.refresh_hulls(changed.iter().copied());
-        self.refresh_structural_nodes(changed.iter().copied());
+        self.queue_structural_nodes(changed.iter().copied());
         for id in changed {
             self.invalidate_node_ports(id);
             self.dirty_edges.extend(

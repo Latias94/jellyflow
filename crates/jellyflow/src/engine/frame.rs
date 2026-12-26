@@ -77,7 +77,7 @@ impl CanvasEngine {
             let handles = crate::scene::connect_handles(
                 &self.view,
                 source,
-                &source.policy(),
+                &mount.live,
                 self.profile(),
                 &layout,
                 &mount.presentation,

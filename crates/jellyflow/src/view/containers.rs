@@ -172,7 +172,7 @@ impl CanvasView {
         }
         if !changed.is_empty() {
             self.refresh_hulls(changed.iter().copied());
-            self.refresh_structural_nodes(changed);
+            self.queue_structural_nodes(changed);
             self.index_dirty_edges();
             self.touch_scene();
         }

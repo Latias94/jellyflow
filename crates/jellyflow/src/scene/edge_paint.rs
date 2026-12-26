@@ -7,7 +7,7 @@ use crate::profile::EdgeLodPolicy;
 use crate::view::{LiveGeometry, NodeEmphasis, has_visual_override, shared_edge_translation};
 use crate::{
     CachedEdgeRoute, CanvasPoint, CanvasRect, CanvasView, EdgeFacts, EdgeId, EdgePath, GraphSource,
-    HandlePosition, InteractionPresentation, PortId, ViewPoint, ViewRect, ViewSize,
+    HandlePosition, InteractionPresentation, PortId, ViewEdgeId, ViewPoint, ViewRect, ViewSize,
 };
 
 use super::{EdgePaintItem, EdgePaintPlan, EdgePathRef, ForkTrunkPaintItem};
@@ -223,35 +223,15 @@ impl CanvasView {
         edges: &[EdgeId],
     ) -> EdgePaintPlan {
         self.resolve_dirty_edge_ids(source, edges.iter().copied());
-        let nodes = self.live_node_overrides(presentation);
-        let mut live = LiveGeometry {
-            hulls: self.frame_hulls(&nodes),
-            structural: self.live_structural(presentation, &nodes, None),
-            nodes,
-            edges: Default::default(),
-        };
-        if !live.nodes.is_empty() || presentation.bending_edge.is_some() {
-            let fan = self.live_fan_deltas(
-                &mut self.incident_route_ids(live.nodes.keys().copied()),
-                presentation,
-            );
-            for &id in edges {
-                if let Some(facts) = source.edge(id) {
-                    self.live_route(
-                        source,
-                        &facts,
-                        presentation,
-                        fan.get(&id).copied(),
-                        None,
-                        &mut Vec::new(),
-                    )
-                    .record(&mut live.edges, id);
-                }
-            }
-        }
-        if let Some(hidden) = reconnecting_edge(presentation) {
-            live.edges.ready.insert(hidden, None);
-        }
+        let mut live = LiveGeometry::default();
+        self.live_geometry_in_into(
+            source,
+            presentation,
+            None,
+            &mut live,
+            &mut Default::default(),
+            &mut Default::default(),
+        );
         let mut plan = EdgePaintPlan::default();
         self.paint_edges(
             &live,
@@ -837,7 +817,6 @@ impl CanvasView {
         use crate::view::{DeferredEdge, DeferredEdges, LiveEdgeRoutes};
         let nodes = self.live_node_overrides(&presentation);
         let mut active = self.incident_route_ids(nodes.keys().copied());
-        let fan = self.live_fan_deltas(&mut active, &presentation);
         let mut edges = LiveEdgeRoutes::default();
         let labels: FxHashSet<_> = self
             .drop_label_hits(source)
@@ -845,32 +824,40 @@ impl CanvasView {
             .flat_map(crate::FrameHits::label_edges)
             .collect();
         let mut candidates = rustc_hash::FxHashMap::default();
-        for id in active {
-            if !labels.contains(&id)
-                && let Some(bounds) = self.live_route_envelope(id, &nodes, |node| {
-                    self.live_translation(source, &presentation, node)
-                })
-            {
-                candidates.insert(
-                    id,
-                    DeferredEdge {
-                        fan: fan.get(&id).copied(),
-                        bounds,
-                        route: Default::default(),
-                    },
-                );
-            } else if let Some(facts) = source.edge(id) {
-                self.live_route(
-                    source,
-                    &facts,
-                    &presentation,
-                    fan.get(&id).copied(),
-                    None,
-                    &mut Vec::new(),
-                )
-                .record(&mut edges, id);
-            }
-        }
+        let structural = self.with_live_fan(
+            &mut active,
+            &nodes,
+            &presentation,
+            |active, branches, fan| {
+                for id in active.drain() {
+                    if !labels.contains(&id)
+                        && let Some(bounds) = self.live_route_envelope(id, &nodes, |node| {
+                            self.live_translation(source, &presentation, node)
+                        })
+                    {
+                        candidates.insert(
+                            id,
+                            DeferredEdge {
+                                fan: fan.get(&ViewEdgeId::Authored(id)).copied(),
+                                bounds,
+                                route: Default::default(),
+                            },
+                        );
+                    } else if let Some(facts) = source.edge(id) {
+                        self.live_route(
+                            source,
+                            &facts,
+                            &presentation,
+                            fan.get(&ViewEdgeId::Authored(id)).copied(),
+                            None,
+                            &mut Vec::new(),
+                        )
+                        .record(&mut edges, id);
+                    }
+                }
+                self.gesture_branches(&nodes, branches, fan)
+            },
+        );
         if !candidates.is_empty() {
             edges.deferred = Some(Box::new(DeferredEdges {
                 presentation,
@@ -879,7 +866,7 @@ impl CanvasView {
         }
         LiveGeometry {
             hulls: self.frame_hulls(&nodes),
-            structural: self.gesture_branches(&nodes),
+            structural,
             nodes,
             edges,
         }
@@ -907,75 +894,89 @@ impl CanvasView {
         let query = query.and_then(|r| r.expand(radius / self.viewport.zoom));
         active_edges.clear();
         self.incident_route_ids_into(nodes.keys().copied(), active_edges);
-        self.with_live_fan(active_edges, presentation, |active_edges, fan| {
-            active_edges.extend(presentation.bending_edge.map(|bend| bend.edge));
-            let edges = &mut live.edges;
-            edges.ready.retain(|id, route| {
-                if active_edges.contains(id) {
-                    return true;
-                }
-                if budget.remaining.is_some()
-                    && let Some(old) = route.take()
-                {
-                    budget.spare.push(old);
-                }
-                false
-            });
-            edges.culled.clear();
-            edges.deferred = None;
-            for id in active_edges.drain() {
-                let old = edges.ready.remove(&id).flatten();
-                if let Some(query) = query
-                    && presentation.bending_edge.is_none_or(|bend| bend.edge != id)
-                    && presentation
-                        .dragging_edge_label
-                        .is_none_or(|label| label.edge != id)
-                    && self
-                        .live_route_envelope(id, nodes, |node| {
-                            self.live_translation(source, presentation, node)
-                        })
-                        .is_some_and(|bounds| !bounds.intersects(query))
-                {
-                    if let Some(old) = old {
+        self.with_live_fan(
+            active_edges,
+            nodes,
+            presentation,
+            |active_edges, branches, fan| {
+                self.live_structural_into(
+                    presentation,
+                    nodes,
+                    query,
+                    branches,
+                    fan,
+                    &mut live.structural,
+                );
+                let edges = &mut live.edges;
+                edges.ready.retain(|id, route| {
+                    if active_edges.contains(id) {
+                        return true;
+                    }
+                    if budget.remaining.is_some()
+                        && let Some(old) = route.take()
+                    {
                         budget.spare.push(old);
                     }
-                    LiveRoute::CulledOffscreen.record(edges, id);
-                    continue;
-                }
-                let Some(facts) = source.edge(id) else {
-                    if let Some(old) = old {
-                        budget.spare.push(old);
+                    false
+                });
+                edges.culled.clear();
+                edges.deferred = None;
+                for id in active_edges.drain() {
+                    let old = edges.ready.remove(&id).flatten();
+                    if let Some(query) = query
+                        && presentation.bending_edge.is_none_or(|bend| bend.edge != id)
+                        && presentation
+                            .dragging_edge_label
+                            .is_none_or(|label| label.edge != id)
+                        && self
+                            .live_route_envelope(id, nodes, |node| {
+                                self.live_translation(source, presentation, node)
+                            })
+                            .is_some_and(|bounds| !bounds.intersects(query))
+                    {
+                        if let Some(old) = old {
+                            budget.spare.push(old);
+                        }
+                        LiveRoute::CulledOffscreen.record(edges, id);
+                        continue;
                     }
-                    LiveRoute::CulledOffscreen.record(edges, id);
-                    continue;
-                };
-                if budget.remaining.is_some() && self.route_is_dirty(id) && !budget.claim_live(id) {
-                    let route = self.straight_preview(
+                    let Some(facts) = source.edge(id) else {
+                        if let Some(old) = old {
+                            budget.spare.push(old);
+                        }
+                        LiveRoute::CulledOffscreen.record(edges, id);
+                        continue;
+                    };
+                    if budget.remaining.is_some()
+                        && self.route_is_dirty(id)
+                        && !budget.claim_live(id)
+                    {
+                        let route = self.straight_preview(
+                            source,
+                            &facts,
+                            |nid| self.effective_node_rect(nid, presentation),
+                            fan.get(&ViewEdgeId::Authored(id)).copied(),
+                            old.or_else(|| budget.spare.pop()),
+                        );
+                        edges.ready.insert(id, route);
+                        continue;
+                    }
+                    self.live_route(
                         source,
                         &facts,
-                        |nid| self.effective_node_rect(nid, presentation),
-                        fan.get(&id).copied(),
-                        old.or_else(|| budget.spare.pop()),
-                    );
-                    edges.ready.insert(id, route);
-                    continue;
+                        presentation,
+                        fan.get(&ViewEdgeId::Authored(id)).copied(),
+                        old,
+                        &mut budget.spare,
+                    )
+                    .record(edges, id);
                 }
-                self.live_route(
-                    source,
-                    &facts,
-                    presentation,
-                    fan.get(&id).copied(),
-                    old,
-                    &mut budget.spare,
-                )
-                .record(edges, id);
-            }
-            if let Some(hidden) = reconnecting_edge(presentation) {
-                edges.ready.insert(hidden, None);
-            }
-        });
+                if let Some(hidden) = reconnecting_edge(presentation) {
+                    edges.ready.insert(hidden, None);
+                }
+            },
+        );
         self.frame_hulls_into(nodes, &mut live.hulls);
-        self.live_structural_into(presentation, nodes, query, &mut live.structural);
     }
 
     pub(crate) fn scene_edge_route<S: GraphSource + ?Sized>(
@@ -1039,7 +1040,7 @@ impl CanvasView {
             },
             |nid| self.effective_node_rect(nid, presentation),
             translation,
-            fan.unwrap_or_else(|| self.fan_ratios(edge.id)),
+            fan.unwrap_or_else(|| self.fan_ratios(ViewEdgeId::Authored(edge.id))),
             old.or_else(|| spare.pop()),
         )
         .map_or(LiveRoute::CulledOffscreen, LiveRoute::Solved)

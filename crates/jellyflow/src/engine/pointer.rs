@@ -508,6 +508,7 @@ impl CanvasEngine {
                     &self.view,
                     node,
                     sample.view_pos,
+                    self.hit_plan.as_ref(),
                 );
                 self.controller.on_node_connect_down(
                     target,
@@ -1029,7 +1030,10 @@ impl CanvasEngine {
                     self.hit_plan.as_ref(),
                 );
                 if self.view.structural_route(child).is_some() {
-                    if !dragging && hit == HitTarget::StructuralBranch(child) {
+                    if !dragging
+                        && hit == HitTarget::StructuralBranch(child)
+                        && target.policy().structural_branch_selectable()
+                    {
                         self.view.selection.select_structural_branch(child, mode);
                     } else if dragging
                         && can_reparent

@@ -415,7 +415,7 @@ fn deferred_waypoint_routes_keep_hits_labels_and_protocol_checks_allocation_free
 fn handle_wire_creation_preserves_pinned_and_floating_policy_without_allocations() {
     for mode in [
         NodeConnectAnchorMode::PinHandleSide,
-        NodeConnectAnchorMode::FloatingNearestSide,
+        NodeConnectAnchorMode::Floating(jellyflow::FloatingStrategy::NearestSide),
     ] {
         let mut g: Graph = Graph::new();
         let id = g.add_node(node_at(180., 100.).with_fixed_size(CanvasSize::new(100., 60.)));

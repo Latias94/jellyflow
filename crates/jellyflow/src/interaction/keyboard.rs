@@ -146,7 +146,9 @@ impl CanvasController {
             CanvasKeyAction::SelectAll => {
                 let before = view.selection.clone();
                 source.for_each_node(&mut |node| {
-                    if view.structural_route(node.id).is_some() {
+                    if policy.structural_branch_selectable()
+                        && view.structural_route(node.id).is_some()
+                    {
                         view.selection.structural_branches.insert(node.id);
                     }
                     if view.is_node_effectively_visible(node.id) && policy.node_selectable(&node) {

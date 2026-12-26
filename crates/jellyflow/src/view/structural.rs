@@ -1,10 +1,10 @@
 use std::sync::{Arc, RwLock};
 
-use super::{CanvasView, LiveNodeRects, LiveStructuralRoutes, visual_node_ids};
+use super::{CanvasView, LiveNodeRects, LiveStructuralRoutes};
 use crate::{
     BranchAttachment, BranchLayoutMode, BranchSide, CanvasPoint, CanvasRect, EdgeKind, EdgePath,
-    EdgePosition, EdgeRoute, FlattenedEdgePath, InteractionPresentation, NodeId,
-    StructuralConnectorMode, handle_anchor_position,
+    EdgePosition, EdgeRoute, FlattenedEdgePath, HandlePosition, InteractionPresentation, NodeId,
+    StructuralConnectorMode, ViewEdgeId, handle_anchor_position,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -98,6 +98,17 @@ pub struct CachedStructuralRoute {
     pub trunk_segment: Option<(CanvasPoint, CanvasPoint)>,
 }
 
+/// Canonical endpoints determine trunk membership before either side is spread.
+pub(super) struct BranchGeometry {
+    parent: NodeId,
+    rects: [CanvasRect; 2],
+    endpoints: EdgePosition,
+    pub(super) centered: [Option<HandlePosition>; 2],
+    route: EdgeRoute,
+    rail: bool,
+    underline_end: Option<CanvasPoint>,
+}
+
 impl CanvasView {
     /// Only an exact authored parent -> child mirror participates in branch editing.
     pub(crate) fn explicit_branch(&self, edge: &crate::EdgeFacts<'_>) -> Option<NodeId> {
@@ -135,24 +146,34 @@ impl CanvasView {
         mode: StructuralConnectorMode,
         orientation: BranchLayoutMode,
     ) {
+        if let StructuralConnectorMode::DerivedFromBranchHierarchy { attachment, .. } = mode
+            && !attachment.is_valid()
+        {
+            return;
+        }
         if self.structural_connectors == mode && self.orientation == orientation {
             return;
         }
         self.invalidate_emphasis();
-        self.projection_dirty = true;
+        let was_derived = self.derived_route().is_some();
         let selection_size = self.selection_size();
         self.structural_connectors = mode;
         self.orientation = orientation;
+        self.fan_out.invalidate_branch_peers(
+            self.structural_routes
+                .values()
+                .flat_map(|r| [r.parent, r.child]),
+        );
         self.structural_routes.clear();
         self.structural_index.clear();
-        self.dirty_edges
-            .extend(self.edge_fingerprints.keys().copied());
-        if let Some((_, key)) = &mut self.last_sync {
-            *key = None;
-        }
         self.touch_scene();
-        self.refresh_all_structural();
-        self.prune_structural_selection();
+        self.queue_all_structural();
+        if was_derived != self.derived_route().is_some() {
+            self.reproject_structural_edges();
+        } else {
+            self.index_dirty_edges();
+        }
+        self.prune_edge_selection();
         if self.selection_size() != selection_size {
             self.advance_selection();
         }
@@ -177,7 +198,7 @@ impl CanvasView {
             branch.route = style.route.or(branch.route);
             branch.attachment = style.attachment.or(branch.attachment);
         }
-        if let Some(layout) = node.branch_layout {
+        if let Some(layout) = node.branch_layout.filter(|mode| !mode.is_radial()) {
             branch.layout = Some(layout);
             branch.wing_anchor = None;
         }
@@ -210,17 +231,27 @@ impl CanvasView {
         child: Option<NodeId>,
         live: Option<&LiveNodeRects>,
     ) -> Option<BranchSide> {
+        self.child_wing_at(parent, child, |id| self.rect_at(id, live))
+    }
+
+    pub(super) fn rect_at(&self, id: NodeId, live: Option<&LiveNodeRects>) -> Option<CanvasRect> {
+        live.and_then(|nodes| nodes.get(&id))
+            .copied()
+            .unwrap_or_else(|| self.nodes.get(&id).map(|n| n.rect))
+    }
+
+    fn child_wing_at(
+        &self,
+        parent: NodeId,
+        child: Option<NodeId>,
+        rect: impl Fn(NodeId) -> Option<CanvasRect>,
+    ) -> Option<BranchSide> {
         let anchor = self.nodes.get(&parent)?.branch.wing_anchor.or(child)?;
         let node = self.nodes.get(&anchor)?;
         if node.branch_side != BranchSide::Auto {
             return Some(node.branch_side);
         }
-        let center = |id| {
-            live.and_then(|nodes| nodes.get(&id))
-                .copied()
-                .unwrap_or_else(|| self.nodes.get(&id).map(|n| n.rect))?
-                .center()
-        };
+        let center = |id| rect(id)?.center();
         Some(if center(anchor)?.x < center(node.hierarchy_parent()?)?.x {
             BranchSide::Left
         } else {
@@ -247,39 +278,38 @@ impl CanvasView {
             .retain(|id| self.structural_routes.contains_key(id));
     }
 
-    pub(super) fn refresh_all_structural(&mut self) {
-        if self.derived_route().is_none() {
-            return;
-        }
-        self.structural_routes.clear();
-        self.structural_index.clear();
-        for id in self.nodes.keys().copied().collect::<Vec<_>>() {
-            self.refresh_structural(id);
+    pub(super) fn queue_all_structural(&mut self) {
+        self.fan_out.reset_branches();
+        if self.derived_route().is_some() {
+            self.fan_out
+                .branches
+                .extend(self.structural_routes.keys().copied());
+            self.fan_out.branches.extend(
+                self.nodes
+                    .iter()
+                    .filter_map(|(&id, n)| n.branch_parent.map(|_| id)),
+            );
         }
     }
 
-    pub(super) fn refresh_structural_nodes(&mut self, ids: impl IntoIterator<Item = NodeId>) {
+    pub(super) fn queue_structural_nodes(&mut self, ids: impl IntoIterator<Item = NodeId>) {
         let mut ids = ids.into_iter().peekable();
         if ids.peek().is_none() {
             return;
         }
-        // These nodes changed geometry, hierarchy membership, or visibility.
         self.summary_bounds_cache.invalidate();
         if self.derived_route().is_none() {
             return;
         }
-        let affected = self.incident_branches(ids);
-        for child in affected {
-            self.refresh_structural(child);
-        }
+        let mut pending = std::mem::take(&mut self.fan_out.branches);
+        self.live_scratch.with(|scratch| {
+            self.collect_incident(ids, scratch);
+            pending.extend(scratch.affected.drain());
+        });
+        self.fan_out.branches = pending;
     }
 
-    fn incident_branches(&self, ids: impl IntoIterator<Item = NodeId>) -> FxHashSet<NodeId> {
-        let mut scratch = super::LiveGeometryScratch::default();
-        self.collect_incident(ids, &mut scratch);
-        scratch.affected
-    }
-    fn collect_incident(
+    pub(super) fn collect_incident(
         &self,
         ids: impl IntoIterator<Item = NodeId>,
         scratch: &mut super::LiveGeometryScratch,
@@ -321,7 +351,7 @@ impl CanvasView {
                     if self
                         .nodes
                         .get(&child)
-                        .is_some_and(|n| n.branch_layout.is_none())
+                        .is_some_and(|n| n.branch_layout.is_none_or(BranchLayoutMode::is_radial))
                     {
                         wings.push(child);
                     }
@@ -330,8 +360,15 @@ impl CanvasView {
         }
     }
 
-    fn refresh_structural(&mut self, child: NodeId) {
-        if let Some(route) = self.compute_structural(child, None, None) {
+    pub(super) fn refresh_structural(&mut self, child: NodeId) {
+        if let Some(route) = self.compute_structural_in(
+            child,
+            None,
+            None,
+            None,
+            None,
+            self.fan_ratios(ViewEdgeId::Structural(child)),
+        ) {
             let bounds = route.bounds.expand(1.0).unwrap_or(route.bounds);
             self.structural_index.upsert(child, bounds);
             self.structural_routes.insert(child, route.into());
@@ -342,23 +379,12 @@ impl CanvasView {
         }
     }
 
-    fn compute_structural(
+    pub(super) fn branch_geometry(
         &self,
         child: NodeId,
-        live: Option<&LiveNodeRects>,
+        rect: impl Fn(NodeId) -> Option<CanvasRect>,
         dragging_parent: Option<CanvasPoint>,
-    ) -> Option<CachedStructuralRoute> {
-        self.compute_structural_in(child, live, dragging_parent, None, None)
-    }
-
-    fn compute_structural_in(
-        &self,
-        child: NodeId,
-        live: Option<&LiveNodeRects>,
-        dragging_parent: Option<CanvasPoint>,
-        query: Option<CanvasRect>,
-        reusable: Option<CachedStructuralRoute>,
-    ) -> Option<CachedStructuralRoute> {
+    ) -> Option<BranchGeometry> {
         let StructuralConnectorMode::DerivedFromBranchHierarchy { route, attachment } =
             self.structural_connectors
         else {
@@ -374,13 +400,8 @@ impl CanvasView {
         if !self.is_node_effectively_visible(child) || parent == child || !route.is_valid() {
             return None;
         }
-        let rect = |id| {
-            live.and_then(|nodes| nodes.get(&id))
-                .copied()
-                .unwrap_or_else(|| self.nodes.get(&id).map(|n| n.rect))
-        };
         let layout_mode = self.orientation_for(parent, self.orientation);
-        let axes = layout_mode.resolve_axes(self.child_wing(parent, Some(child), live));
+        let axes = layout_mode.resolve_axes(self.child_wing_at(parent, Some(child), &rect));
         let parent_rect = rect(parent)?;
         let child_rect = rect(child)?;
         let (from, to) = if layout_mode.is_radial() {
@@ -392,11 +413,11 @@ impl CanvasView {
                 record.branch.attachment.unwrap_or(attachment),
             )
         };
-        let underline = !layout_mode.is_radial()
-            && to.applies_underline_at(
-                record.branch.depth as usize,
-                axes.sibling_axis == crate::BranchAxis::Vertical,
-            );
+        if !from.is_valid() || !to.is_valid() {
+            return None;
+        }
+        let vertical = axes.sibling_axis == crate::BranchAxis::Vertical;
+        let underline = to.applies_underline_at(record.branch.depth as usize, vertical);
         if underline && let EdgeRoute::MindmapBranch { underline, .. } = &mut route {
             *underline = false;
         }
@@ -428,20 +449,7 @@ impl CanvasView {
         } else {
             None
         };
-        let (old_path, flat, curves) = reusable
-            .map(|old| (old.path, old.flattened, old.curves))
-            .unwrap_or_else(|| (EdgePath::empty(), Default::default(), Default::default()));
-        let outside = |a: CanvasPoint, b: CanvasPoint, pad: f32| {
-            query.is_some_and(|q| {
-                CanvasRect::from_points(a, b)
-                    .and_then(|r| r.union(child_rect))
-                    .and_then(|r| r.expand(pad))
-                    .is_some_and(|r| !q.intersects(r))
-            })
-        };
-        let (source, target, mut path, trunk_segment) = if let Some((rail_x, target_y)) =
-            outline_rail
-        {
+        let (source, target, centered) = if let Some((rail_x, target_y)) = outline_rail {
             let source = crate::EdgeEndpointPosition {
                 point: CanvasPoint::new(rail_x, parent_rect.bottom()),
                 position: crate::HandlePosition::Bottom,
@@ -450,11 +458,11 @@ impl CanvasView {
                 point: CanvasPoint::new(child_rect.left(), target_y),
                 position: crate::HandlePosition::Left,
             };
-            if outside(source.point, target.point, 0.) {
-                return None;
-            }
-            let path = indent_outline_rail_path(source.point, target.point, old_path.commands)?;
-            (source, target, path, None)
+            (
+                source,
+                target,
+                [None, (!underline).then_some(HandlePosition::Left)],
+            )
         } else {
             let mut source = crate::routing::branch_endpoint(
                 parent_rect,
@@ -473,75 +481,144 @@ impl CanvasView {
             if let Some(pos) = dragging_parent {
                 source.point = pos;
             }
-            let endpoints = EdgePosition { source, target };
-            // A free endpoint or radial layout has no parent fork trunk to share.
-            let route = if layout_mode.is_radial() {
-                match route {
+            let mut centered = [
+                from.centered_cardinal_side(
+                    parent_rect,
+                    child_rect.center()?,
+                    axes.growth_handle,
+                    parent_context.depth as usize,
+                    vertical,
+                ),
+                to.centered_cardinal_side(
+                    child_rect,
+                    parent_rect.center()?,
+                    axes.incoming_handle,
+                    record.branch.depth as usize,
+                    vertical,
+                ),
+            ];
+            if layout_mode.is_radial() && dragging_parent.is_none() {
+                route = match route {
                     EdgeRoute::MindmapBranch { curvature, .. } => EdgeRoute::MindmapBranch {
                         curvature: curvature.min(0.35),
                         underline: false,
                     },
                     EdgeRoute::Straight | EdgeRoute::Arc { .. } | EdgeRoute::Bezier { .. } => route,
-                    _ => EdgeRoute::MindmapBranch {
+                    EdgeRoute::ForkSpine { .. }
+                    | EdgeRoute::Orthogonal { .. }
+                    | EdgeRoute::SmoothStep { .. }
+                    | EdgeRoute::Polyline { .. } => EdgeRoute::MindmapBranch {
                         curvature: 0.35,
                         underline: false,
                     },
-                }
-            } else if dragging_parent.is_some()
-                || (matches!(route, EdgeRoute::ForkSpine { .. })
-                    && (matches!(from, BranchAttachment::Floating(_))
-                        || matches!(to, BranchAttachment::Floating(_))))
-            {
-                EdgeRoute::mindmap_branch()
-            } else {
-                route
-            };
-            // Bound every connector before constructing commands. Explicit centers
-            // may lie anywhere, so leave those to the exact bounds check.
-            let span = (source.point.x - target.point.x)
-                .abs()
-                .max((source.point.y - target.point.y).abs());
-            let pad = match route {
-                EdgeRoute::Straight | EdgeRoute::Polyline { .. } => 0.,
-                EdgeRoute::ForkSpine { spine_offset, .. } => spine_offset.abs(),
-                EdgeRoute::Orthogonal { offset, .. } | EdgeRoute::SmoothStep { offset, .. } => {
-                    offset.abs()
-                }
-                EdgeRoute::MindmapBranch { .. } => span.max(24.) + 16.,
-                EdgeRoute::Arc { curvature, .. } => 2. * span * curvature.abs(),
-                EdgeRoute::Bezier { .. } => 4. * span + 56. * span.sqrt() + 192.,
-            };
-            if route.center().is_none() && outside(source.point, target.point, pad) {
-                return None;
+                };
             }
-            let (path, trunk_segment) = if let EdgeRoute::ForkSpine {
-                spine_offset,
-                border_radius,
-            } = route
-            {
-                let split = crate::routing::refill_fork(
-                    source,
-                    target,
-                    spine_offset,
-                    border_radius,
-                    old_path,
-                )?;
-                (split.branch_path, split.trunk_segment)
-            } else {
-                (
-                    super::live_path::refill_path(old_path, route, endpoints)?,
-                    None,
-                )
-            };
-            (source, target, path, trunk_segment)
+            if matches!(route, EdgeRoute::ForkSpine { .. }) {
+                if dragging_parent.is_some()
+                    || matches!(
+                        from,
+                        BranchAttachment::Floating(crate::FloatingStrategy::RectIntersection)
+                    )
+                    || matches!(
+                        to,
+                        BranchAttachment::Floating(crate::FloatingStrategy::RectIntersection)
+                    )
+                    || source.position.opposite() != target.position
+                {
+                    route = EdgeRoute::mindmap_branch();
+                } else {
+                    centered[0] = None;
+                }
+            }
+            if dragging_parent.is_some() {
+                centered[0] = None;
+            }
+            (source, target, centered)
         };
-        let endpoints = EdgePosition { source, target };
-        let mut underline_end = None;
-        if underline {
+        let underline_end = if underline {
             let far = handle_anchor_position(child_rect, None, axes.growth_handle)?.point;
-            let end = CanvasPoint::new(far.x, target.point.y);
+            Some(CanvasPoint::new(far.x, target.point.y))
+        } else {
+            None
+        };
+        Some(BranchGeometry {
+            parent,
+            rects: [parent_rect, child_rect],
+            endpoints: EdgePosition { source, target },
+            centered,
+            route,
+            rail: outline_rail.is_some(),
+            underline_end,
+        })
+    }
+
+    fn compute_structural_in(
+        &self,
+        child: NodeId,
+        live: Option<&LiveNodeRects>,
+        dragging_parent: Option<CanvasPoint>,
+        query: Option<CanvasRect>,
+        reusable: Option<CachedStructuralRoute>,
+        ratios: [f32; 2],
+    ) -> Option<CachedStructuralRoute> {
+        let BranchGeometry {
+            parent,
+            rects,
+            mut endpoints,
+            centered,
+            route,
+            rail,
+            underline_end,
+        } = self.branch_geometry(child, |id| self.rect_at(id, live), dragging_parent)?;
+        for (i, ep) in [&mut endpoints.source, &mut endpoints.target]
+            .into_iter()
+            .enumerate()
+        {
+            if ratios[i] != 0.5
+                && let Some(side) = centered[i]
+            {
+                ep.point = rects[i].side_anchor(side, ratios[i])?;
+            }
+        }
+        let EdgePosition { source, target } = endpoints;
+        if let Some(query) = query
+            && (rail || route.center().is_none())
+            && let Some(span) = CanvasRect::from_points(source.point, target.point)
+            && let Some(envelope) = span.union(rects[1]).and_then(|r| {
+                r.expand(if rail {
+                    0.
+                } else {
+                    super::routes::route_bounding_margin(route, false, span, 0.)
+                })
+            })
+            && !query.intersects(envelope)
+        {
+            return None;
+        }
+        let (old_path, flat, curves) = reusable
+            .map(|old| (old.path, old.flattened, old.curves))
+            .unwrap_or_else(|| (EdgePath::empty(), Default::default(), Default::default()));
+        let (mut path, trunk_segment) = if rail {
+            (
+                indent_outline_rail_path(source.point, target.point, old_path.commands)?,
+                None,
+            )
+        } else if let EdgeRoute::ForkSpine {
+            spine_offset,
+            border_radius,
+        } = route
+        {
+            let split =
+                crate::routing::refill_fork(source, target, spine_offset, border_radius, old_path)?;
+            (split.branch_path, split.trunk_segment)
+        } else {
+            (
+                super::live_path::refill_path(old_path, route, endpoints)?,
+                None,
+            )
+        };
+        if let Some(end) = underline_end {
             path.commands.push(crate::PathCommand::LineTo(end));
-            underline_end = Some(end);
         }
         let mut bounds = path.conservative_bounds()?;
         if let Some((a, b)) = trunk_segment
@@ -751,15 +828,32 @@ impl CanvasView {
                         BranchLayoutMode::BottomUp.resolve_axes(None)
                     }
                 }
-            } else if matches!(attachment, BranchAttachment::SideCenter)
-                && axes.sibling_axis == crate::BranchAxis::Vertical
+            } else if axes.sibling_axis == crate::BranchAxis::Vertical
                 && card.left() < bounds.right()
                 && card.right() > bounds.left()
+                && let Some(center) = bounds.center()
             {
-                if card.bottom() < bounds.top() {
+                let flipped = if card.bottom() < bounds.top() {
                     BranchLayoutMode::BottomUp.resolve_axes(None)
                 } else if card.top() > bounds.bottom() {
                     BranchLayoutMode::TopDown.resolve_axes(None)
+                } else {
+                    axes
+                };
+                // Keep active underlines pinned. A floating anchor may resolve a different
+                // normal from the proposed flip, so use its actual side for the brace.
+                if let Some(side) = attachment.centered_cardinal_side(
+                    card,
+                    center,
+                    flipped.incoming_handle,
+                    branch.depth as usize,
+                    true,
+                ) {
+                    crate::BranchAxes {
+                        incoming_handle: side,
+                        growth_handle: side.opposite(),
+                        ..flipped
+                    }
                 } else {
                     axes
                 }
@@ -802,69 +896,72 @@ impl CanvasView {
             .sort_unstable_by_key(|item| item.summary_node);
     }
 
-    pub(crate) fn gesture_branches(&self, nodes: &LiveNodeRects) -> LiveStructuralRoutes {
-        if self.derived_route().is_none() || nodes.is_empty() {
+    pub(crate) fn gesture_branches(
+        &self,
+        nodes: &LiveNodeRects,
+        affected: &FxHashSet<NodeId>,
+        fan: &FxHashMap<ViewEdgeId, [f32; 2]>,
+    ) -> LiveStructuralRoutes {
+        if affected.is_empty() {
             return Default::default();
         }
-        let candidates = self
-            .incident_branches(nodes.keys().copied())
-            .into_iter()
-            .map(|id| (id, Default::default()))
+        let candidates = affected
+            .iter()
+            .map(|&id| {
+                let key = ViewEdgeId::Structural(id);
+                let ratios = fan
+                    .get(&key)
+                    .copied()
+                    .unwrap_or_else(|| self.fan_ratios(key));
+                (
+                    id,
+                    super::DeferredBranch {
+                        ratios,
+                        route: Default::default(),
+                    },
+                )
+            })
             .collect();
         LiveStructuralRoutes {
-            ready: Default::default(),
-            culled: Default::default(),
             deferred: Some(Box::new(super::DeferredBranches {
                 nodes: nodes.clone(),
                 candidates,
             })),
+            ..Default::default()
         }
     }
 
-    pub(crate) fn live_structural(
-        &self,
-        presentation: &InteractionPresentation,
-        nodes: &LiveNodeRects,
-        query: Option<CanvasRect>,
-    ) -> LiveStructuralRoutes {
-        let mut routes = LiveStructuralRoutes::default();
-        self.live_structural_into(presentation, nodes, query, &mut routes);
-        routes
-    }
     pub(crate) fn live_structural_into(
         &self,
         presentation: &InteractionPresentation,
         nodes: &LiveNodeRects,
         query: Option<CanvasRect>,
+        affected: &mut FxHashSet<NodeId>,
+        fan: &FxHashMap<ViewEdgeId, [f32; 2]>,
         routes: &mut LiveStructuralRoutes,
     ) {
         routes.culled.clear();
         routes.deferred = None;
-        if self.derived_route().is_none() {
-            routes.ready.clear();
-            return;
+        routes.ready.retain(|id, _| affected.contains(id));
+        for id in affected.drain() {
+            let old = routes.ready.remove(&id).flatten();
+            let drag = presentation
+                .branch_reconnect
+                .filter(|&(child, _)| child == id)
+                .map(|(_, p)| p);
+            let key = ViewEdgeId::Structural(id);
+            let ratios = fan
+                .get(&key)
+                .copied()
+                .unwrap_or_else(|| self.fan_ratios(key));
+            if let Some(route) =
+                self.compute_structural_in(id, Some(nodes), drag, query, old, ratios)
+            {
+                routes.ready.insert(id, Some(route));
+            } else {
+                routes.culled.insert(id);
+            }
         }
-        self.live_scratch.with(|scratch| {
-            self.collect_incident(visual_node_ids(presentation), scratch);
-            let affected = &mut scratch.affected;
-            if let Some((child, _)) = presentation.branch_reconnect {
-                affected.insert(child);
-            }
-            routes.ready.retain(|id, _| affected.contains(id));
-            for id in affected.drain() {
-                let old = routes.ready.remove(&id).flatten();
-                let drag = presentation
-                    .branch_reconnect
-                    .filter(|&(child, _)| child == id)
-                    .map(|(_, p)| p);
-                // Store just the mask for rejected branches, never a full route-sized slot.
-                if let Some(route) = self.compute_structural_in(id, Some(nodes), drag, query, old) {
-                    routes.ready.insert(id, Some(route));
-                } else {
-                    routes.culled.insert(id);
-                }
-            }
-        });
     }
 
     pub(crate) fn structural_candidates(
@@ -894,7 +991,8 @@ impl CanvasView {
                         .filter_map(|(&id, r)| r.is_some().then_some(id)),
                 );
                 if let Some(deferred) = &live.deferred {
-                    for (&id, slot) in &deferred.candidates {
+                    for (&id, candidate) in &deferred.candidates {
+                        let slot = &candidate.route;
                         if slot.get().is_none()
                             && let Some(route) = self.compute_structural_in(
                                 id,
@@ -902,6 +1000,7 @@ impl CanvasView {
                                 None,
                                 Some(bounds),
                                 None,
+                                candidate.ratios,
                             )
                         {
                             let _ = slot.set(Box::new(Some(route)));
@@ -1036,7 +1135,7 @@ fn summary_only_tracks_target_descendants_and_culls_unrepresentable_braces() {
     assert!(Arc::ptr_eq(&preview, &view.summary_bounds(&live)));
     let far = CanvasRect::new(CanvasPoint::new(-5000., -5000.), CanvasSize::new(50., 50.));
     assert!(
-        view.compute_structural_in(a, None, None, Some(far), None)
+        view.compute_structural_in(a, None, None, Some(far), None, [0.5; 2])
             .is_none()
     );
     for (id, x) in [(a, -2e38), (b, -2e38), (summary, 2e38)] {

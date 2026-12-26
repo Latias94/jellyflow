@@ -97,7 +97,13 @@ pub(crate) struct LiveStructuralRoutes {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct DeferredBranches {
     pub nodes: LiveNodeRects,
-    pub candidates: FxHashMap<NodeId, std::sync::OnceLock<Box<Option<CachedStructuralRoute>>>>,
+    pub candidates: FxHashMap<NodeId, DeferredBranch>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DeferredBranch {
+    ratios: [f32; 2],
+    route: std::sync::OnceLock<Box<Option<CachedStructuralRoute>>>,
 }
 
 impl LiveStructuralRoutes {
@@ -118,6 +124,7 @@ impl LiveStructuralRoutes {
                 .as_ref()?
                 .candidates
                 .get(id)?
+                .route
                 .get()
                 .map(|r| r.as_ref())
         })
@@ -411,6 +418,7 @@ struct EdgeRouteFingerprint {
     waypoints: Vec<CanvasPoint>,
     interaction_width: Option<f32>,
     hidden: bool,
+    document_hidden: bool,
     src_port_side: Option<HandlePosition>,
     dst_port_side: Option<HandlePosition>,
 }
@@ -543,7 +551,7 @@ pub struct CanvasView {
     emphasis_cache: selection::EmphasisCache,
     cached_content_bounds: Option<Option<CanvasRect>>,
     extra_content_bounds: Option<CanvasRect>,
-    projection_dirty: bool,
+
     synced_indexes: bool,
     last_sync: Option<(crate::DocumentKey, Option<(u64, u64)>)>,
 }
@@ -649,7 +657,7 @@ impl CanvasView {
             emphasis_cache: Default::default(),
             cached_content_bounds: None,
             extra_content_bounds: None,
-            projection_dirty: false,
+
             synced_indexes: false,
             last_sync: None,
         }

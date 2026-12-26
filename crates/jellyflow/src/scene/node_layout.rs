@@ -233,7 +233,17 @@ impl CanvasView {
             let can_drag = self.can_drag_node(policy, &node);
             let can_resize = self.can_resize_node(policy, &node);
             let dragged = presentation.dragging_nodes.contains(&id);
+            let has_branch_children = self.has_branch_children(id);
+            let is_focus_root = self.focus_root() == Some(id);
+            let (depth, root_branch) = self.branch_metadata(id);
+            let branch_depth = if node.branch_parent.is_some() {
+                Some(depth)
+            } else {
+                (has_branch_children || node.branch_summary.is_some() || is_focus_root).then_some(0)
+            };
             let item = NodeLayoutItem {
+                branch_depth,
+                root_branch,
                 hover_progress: f32::from(presentation.hovered_node == Some(id)),
                 drag_elevation: f32::from(dragged),
                 emphasis_dim: f32::from(emphasis == NodeEmphasis::Dimmed),
@@ -267,13 +277,13 @@ impl CanvasView {
                 collapsed_descendant_count: self.collapsed_descendant_count(id),
                 container_collapsed,
                 collapsed_member_count: self.collapsed_member_count(id),
-                has_branch_children: self.has_branch_children(id),
+                has_branch_children,
                 has_structural_underline: self.has_structural_underline(id),
                 can_drag,
                 can_resize,
                 locked: node.locked,
                 muted: node.muted,
-                is_focus_root: self.focus_root() == Some(id),
+                is_focus_root,
                 emphasis,
             };
             match layer {

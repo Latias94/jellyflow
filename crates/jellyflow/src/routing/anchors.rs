@@ -98,51 +98,87 @@ pub fn resolve_floating_anchor(
     if !node_rect.is_positive_finite() {
         return None;
     }
-    let Some(my_center) = node_rect.center() else {
-        return handle_anchor_position(node_rect, None, fallback_side);
-    };
     let Some(other_center) = other_rect.center() else {
         return handle_anchor_position(node_rect, None, fallback_side);
     };
-    match strategy {
-        FloatingStrategy::RectIntersection => {
-            if let Some((point, position)) = node_rect.ray_intersection(other_center) {
-                Some(EdgeEndpointPosition { point, position })
-            } else {
-                handle_anchor_position(node_rect, None, fallback_side)
+    if let Some(side) = strategy.resolved_cardinal_side(node_rect, other_center, fallback_side) {
+        return handle_anchor_position(node_rect, None, side);
+    }
+    node_rect
+        .ray_intersection(other_center)
+        .map(|(point, position)| EdgeEndpointPosition { point, position })
+        .or_else(|| handle_anchor_position(node_rect, None, fallback_side))
+}
+
+impl FloatingStrategy {
+    /// Resolves a side-center strategy. Ray intersections retain their exact perimeter point.
+    #[must_use]
+    pub fn resolved_cardinal_side(
+        self,
+        bounds: CanvasRect,
+        other_center: CanvasPoint,
+        fallback: HandlePosition,
+    ) -> Option<HandlePosition> {
+        use HandlePosition::*;
+        match self {
+            Self::NearestSide => Some(bounds.facing_side(other_center).unwrap_or(fallback)),
+            Self::HorizontalAuto => Some(bounds.center().map_or(fallback, |center| {
+                if other_center.x >= center.x {
+                    Right
+                } else {
+                    Left
+                }
+            })),
+            Self::VerticalAuto => Some(bounds.center().map_or(fallback, |center| {
+                if other_center.y >= center.y {
+                    Bottom
+                } else {
+                    Top
+                }
+            })),
+            Self::RectIntersection => None,
+        }
+    }
+}
+
+impl EdgeAnchor {
+    /// Returns the side available for peer spacing before any fan-out is applied.
+    #[must_use]
+    pub fn centered_cardinal_side(
+        self,
+        bounds: CanvasRect,
+        other_center: CanvasPoint,
+        fallback: HandlePosition,
+    ) -> Option<HandlePosition> {
+        match self {
+            Self::NodeSide { side, ratio } => ((ratio - 0.5).abs() <= 1e-5).then_some(side),
+            Self::Floating(strategy) => {
+                strategy.resolved_cardinal_side(bounds, other_center, fallback)
             }
+            Self::Port(_) => None,
         }
-        FloatingStrategy::NearestSide => {
-            let side = node_rect.facing_side(other_center).unwrap_or(fallback_side);
-            let point = node_rect.side_anchor(side, 0.5)?;
-            Some(EdgeEndpointPosition {
-                point,
-                position: side,
-            })
-        }
-        FloatingStrategy::HorizontalAuto => {
-            let side = if other_center.x >= my_center.x {
-                HandlePosition::Right
-            } else {
-                HandlePosition::Left
-            };
-            let point = node_rect.side_anchor(side, 0.5)?;
-            Some(EdgeEndpointPosition {
-                point,
-                position: side,
-            })
-        }
-        FloatingStrategy::VerticalAuto => {
-            let side = if other_center.y >= my_center.y {
-                HandlePosition::Bottom
-            } else {
-                HandlePosition::Top
-            };
-            let point = node_rect.side_anchor(side, 0.5)?;
-            Some(EdgeEndpointPosition {
-                point,
-                position: side,
-            })
+    }
+}
+
+impl crate::BranchAttachment {
+    /// Active underlines pin the endpoint to the baseline of the card.
+    #[must_use]
+    pub fn centered_cardinal_side(
+        self,
+        bounds: CanvasRect,
+        other_center: CanvasPoint,
+        axis_side: HandlePosition,
+        depth: usize,
+        sibling_axis_is_vertical: bool,
+    ) -> Option<HandlePosition> {
+        match self {
+            Self::SideCenter => Some(axis_side),
+            Self::BottomUnderline { .. } => {
+                (!self.applies_underline_at(depth, sibling_axis_is_vertical)).then_some(axis_side)
+            }
+            Self::Floating(strategy) => {
+                strategy.resolved_cardinal_side(bounds, other_center, axis_side)
+            }
         }
     }
 }

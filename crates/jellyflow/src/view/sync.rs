@@ -151,7 +151,6 @@ impl CanvasView {
         if self
             .last_sync
             .is_none_or(|(key, _)| key != source.document_key())
-            || self.projection_dirty
         {
             return false;
         }
@@ -285,7 +284,7 @@ impl CanvasView {
     ) {
         let selection_size = self.selection_size();
         self.last_sync_kind = super::SyncKind::Full;
-        self.projection_dirty = false;
+
         let switching_document = self.last_sync.is_some_and(|(prev, _)| prev != document);
         if switching_document {
             self.reset_document_caches();
@@ -512,11 +511,10 @@ impl CanvasView {
 
         // Parallel siblings need fresh offsets whenever group cardinality changes.
         scene_dirty |= self.prune_stale_derived_routes();
-        self.invalidate_parallel_routes(pair_members_changed);
-
         if hierarchy_dirty || scene_dirty || !moved_or_changed_nodes.is_empty() {
-            self.refresh_all_structural();
+            self.queue_all_structural();
         }
+        self.invalidate_parallel_routes(pair_members_changed);
         self.refresh_hulls(moved_or_changed_nodes.drain());
         self.sync_nodes = live_nodes;
         self.sync_edges = live_edges;
@@ -701,11 +699,8 @@ impl CanvasView {
         let document = source.document_key();
         let spatial_key = source.revisions().map(|r| r.spatial_key());
         self.last_sync_kind = super::SyncKind::Noop;
-        if !self.synced_indexes || self.projection_dirty || delta.is_empty() {
-            if !self.synced_indexes
-                || self.projection_dirty
-                || self.last_sync != Some((document, spatial_key))
-            {
+        if !self.synced_indexes || delta.is_empty() {
+            if !self.synced_indexes || self.last_sync != Some((document, spatial_key)) {
                 self.sync_full(source, document, spatial_key);
             }
             return;
@@ -947,7 +942,7 @@ impl CanvasView {
             }));
         }
         self.refresh_hulls(geometry.iter().chain(&changed).copied());
-        self.refresh_structural_nodes(
+        self.queue_structural_nodes(
             affected
                 .into_iter()
                 .chain(geometry)

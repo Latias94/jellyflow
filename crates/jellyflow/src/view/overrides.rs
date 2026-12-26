@@ -752,9 +752,9 @@ impl CanvasView {
         ids: FxHashSet<NodeId>,
     ) -> Vec<(NodeId, CanvasPoint, CanvasPoint)> {
         let changed = self.reposition_resting(ids);
-        self.index_dirty_edges();
         self.refresh_hulls(changed.iter().map(|&(id, _, _)| id));
-        self.refresh_structural_nodes(changed.iter().map(|&(id, _, _)| id));
+        self.queue_structural_nodes(changed.iter().map(|&(id, _, _)| id));
+        self.index_dirty_edges();
         changed
     }
 

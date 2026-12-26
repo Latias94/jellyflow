@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::geometry::{CanvasPoint, CanvasRect};
-use crate::ids::{EdgeId, NodeId, PortId};
+use crate::ids::{EdgeId, NodeId, PortId, ViewEdgeId};
 use crate::model::{EdgeAnchor, EdgeLabelPlacement, EdgeRoute, FloatingStrategy, HandlePosition};
 use crate::routing::{
     DEFAULT_EDGE_INTERACTION_WIDTH, EdgePathSample, EdgePosition, PathLengths,
@@ -37,6 +37,19 @@ impl ParallelAnchor {
 
 pub(super) type ParallelPair = (ParallelAnchor, ParallelAnchor);
 
+fn parallel_pair(
+    src: NodeId,
+    dst: NodeId,
+    source: NodeId,
+    target: NodeId,
+    source_anchor: EdgeAnchor,
+    target_anchor: EdgeAnchor,
+) -> ParallelPair {
+    let a = ParallelAnchor::effective(src, source, source_anchor);
+    let b = ParallelAnchor::effective(dst, target, target_anchor);
+    (a.min(b), a.max(b))
+}
+
 pub(super) fn effective_route_anchor(
     node: NodeId,
     original: NodeId,
@@ -46,6 +59,26 @@ pub(super) fn effective_route_anchor(
         anchor
     } else {
         EdgeAnchor::Floating(FloatingStrategy::NearestSide)
+    }
+}
+
+fn authored_route(
+    route: EdgeRoute,
+    has_waypoints: bool,
+    anchors: [EdgeAnchor; 2],
+    source: HandlePosition,
+    target: HandlePosition,
+) -> EdgeRoute {
+    if matches!(route, EdgeRoute::ForkSpine { .. })
+        && !has_waypoints
+        && (source.opposite() != target
+            || anchors
+                .into_iter()
+                .any(|a| matches!(a, EdgeAnchor::Floating(FloatingStrategy::RectIntersection))))
+    {
+        EdgeRoute::mindmap_branch()
+    } else {
+        route
     }
 }
 
@@ -141,54 +174,71 @@ impl ParallelRankKey {
     }
 }
 
+/// Upper bound on the excursion beyond the endpoint/waypoint box. Self-edges
+/// use the same two handle positions and route formulas as any other edge.
+pub(super) fn route_bounding_margin(
+    route: EdgeRoute,
+    has_waypoints: bool,
+    bounds: CanvasRect,
+    lane: f32,
+) -> f32 {
+    // offset_into caps the miter multiplier at 0.5 / 0.0625,
+    // applied to the sum of two unit normals scaled by at most one lane each.
+    if has_waypoints {
+        return 16.0 * lane;
+    }
+    let span = bounds.size.width.max(bounds.size.height);
+    match route {
+        EdgeRoute::Straight | EdgeRoute::Polyline { .. } => lane,
+        EdgeRoute::Arc { curvature, center } => {
+            if center.is_some() {
+                // Elevated quadratic controls sit at (2/3) of Q = 2*mid - 0.5*(P0+P1),
+                // bounded within one span of the box containing endpoints and center.
+                span + 2.0 * lane
+            } else {
+                // The elevated quadratic controls lie inside the hull of the
+                // endpoints and mid + normal * (curvature * chord + 2 * lane).
+                curvature.abs() * bounds.size.width.hypot(bounds.size.height) + 2.0 * lane
+            }
+        }
+        EdgeRoute::Bezier { curvature, center } => {
+            // control_offset_2d: forward handles can spend the entire along
+            // distance inside the box. Backward handles start outside it.
+            let c = curvature.min(2.0);
+            let forward = (0.15 + 0.70 * c - 1.0).max(0.0) * span + 96.0 * c;
+            let backward = 28.0 * c * span.sqrt().max(1.0) + 0.22 * span * c;
+            let base = forward.max(backward) + 1.35 * lane;
+            if center.is_some() {
+                // Bounds both the shifted single-cubic controls (within 4/3 * base + span)
+                // and the C1 two-segment fallback controls through `mid` (including min 8 px handle).
+                2.4 * base + span.max(8.0)
+            } else {
+                base
+            }
+        }
+        // Both control factors are <= 1. The 16-unit underline fits in
+        // the minimum 24-unit reach even for coincident endpoints.
+        EdgeRoute::MindmapBranch { .. } => span.max(24.0) + lane,
+        // Rounded corners interpolate inside the adjacent legs. Step gaps
+        // only retract, and all split coordinates come from gaps or center.
+        EdgeRoute::Orthogonal { offset, .. } | EdgeRoute::SmoothStep { offset, .. } => {
+            offset + 16.0 * lane
+        }
+        EdgeRoute::ForkSpine { spine_offset, .. } => spine_offset,
+    }
+}
+
 impl EdgeRouteFingerprint {
-    /// Upper bound on the excursion beyond the endpoint/waypoint box. Self-edges
-    /// use the same two handle positions and route formulas as any other edge.
-    fn route_margin(&self, bounds: CanvasRect, lane: f32) -> f32 {
-        // offset_into caps the miter multiplier at 0.5 / 0.0625,
-        // applied to the sum of two unit normals scaled by at most one lane each.
-        if !self.waypoints.is_empty() {
-            return 16.0 * lane;
-        }
-        let span = bounds.size.width.max(bounds.size.height);
-        match self.route {
-            EdgeRoute::Straight | EdgeRoute::Polyline { .. } => lane,
-            EdgeRoute::Arc { curvature, center } => {
-                if center.is_some() {
-                    // Elevated quadratic controls sit at (2/3) of Q = 2*mid - 0.5*(P0+P1),
-                    // bounded within one span of the box containing endpoints and center.
-                    span + 2.0 * lane
-                } else {
-                    // The elevated quadratic controls lie inside the hull of the
-                    // endpoints and mid + normal * (curvature * chord + 2 * lane).
-                    curvature.abs() * bounds.size.width.hypot(bounds.size.height) + 2.0 * lane
-                }
-            }
-            EdgeRoute::Bezier { curvature, center } => {
-                // control_offset_2d: forward handles can spend the entire along
-                // distance inside the box. Backward handles start outside it.
-                let c = curvature.min(2.0);
-                let forward = (0.15 + 0.70 * c - 1.0).max(0.0) * span + 96.0 * c;
-                let backward = 28.0 * c * span.sqrt().max(1.0) + 0.22 * span * c;
-                let base = forward.max(backward) + 1.35 * lane;
-                if center.is_some() {
-                    // Bounds both the shifted single-cubic controls (within 4/3 * base + span)
-                    // and the C1 two-segment fallback controls through `mid` (including min 8 px handle).
-                    2.4 * base + span.max(8.0)
-                } else {
-                    base
-                }
-            }
-            // Both control factors are <= 1. The 16-unit underline fits in
-            // the minimum 24-unit reach even for coincident endpoints.
-            EdgeRoute::MindmapBranch { .. } => span.max(24.0) + lane,
-            // Rounded corners interpolate inside the adjacent legs. Step gaps
-            // only retract, and all split coordinates come from gaps or center.
-            EdgeRoute::Orthogonal { offset, .. } | EdgeRoute::SmoothStep { offset, .. } => {
-                offset + 16.0 * lane
-            }
-            EdgeRoute::ForkSpine { spine_offset, .. } => spine_offset,
-        }
+    fn projection_nodes(&self, endpoints: Option<(NodeId, NodeId)>) -> [Option<NodeId>; 4] {
+        projection_nodes(
+            endpoints,
+            [self.source, self.target],
+            has_bends_or_canvas_label(self.route, &self.waypoints, self.label_placement)
+                || self
+                    .extra_placements
+                    .iter()
+                    .any(|p| matches!(p, EdgeLabelPlacement::CanvasPoint(_))),
+        )
     }
 
     fn rank_key(&self, pair: ParallelPair) -> ParallelRankKey {
@@ -204,7 +254,8 @@ impl EdgeRouteFingerprint {
 #[derive(Debug, Clone, Default)]
 pub(super) struct FanOut {
     policy: crate::SideAnchorFanOutPolicy,
-    ratios: FxHashMap<EdgeId, [f32; 2]>,
+    ratios: FxHashMap<ViewEdgeId, [f32; 2]>,
+    pub(super) branches: FxHashSet<NodeId>,
     pending: FxHashSet<NodeId>,
 }
 
@@ -212,15 +263,34 @@ impl FanOut {
     pub(super) fn reset(&mut self) {
         self.pending.clear();
         self.ratios.clear();
+        self.branches.clear();
     }
+
+    pub(super) fn invalidate_branch_peers(&mut self, nodes: impl Iterator<Item = NodeId>) {
+        if self.policy != crate::SideAnchorFanOutPolicy::Off {
+            self.pending.extend(nodes);
+        }
+    }
+
+    pub(super) fn reset_branches(&mut self) {
+        self.ratios
+            .retain(|id, _| matches!(id, ViewEdgeId::Authored(_)));
+        self.branches.clear();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum FanPeer {
+    Authored(ParallelAnchor),
+    Structural(NodeId),
 }
 
 #[derive(Debug, Default)]
 pub(super) struct FanScratch {
     nodes: FxHashSet<NodeId>,
-    sides: FxHashMap<HandlePosition, Vec<(f32, ParallelAnchor, EdgeId)>>,
-    ratios: FxHashMap<EdgeId, (usize, f32)>,
-    changes: FxHashMap<EdgeId, [f32; 2]>,
+    sides: FxHashMap<HandlePosition, Vec<(f32, FanPeer, ViewEdgeId)>>,
+    ratios: FxHashMap<ViewEdgeId, (usize, f32)>,
+    changes: FxHashMap<ViewEdgeId, [f32; 2]>,
 }
 impl CanvasView {
     /// Changes how centered side anchors share space with other logical peers.
@@ -232,35 +302,31 @@ impl CanvasView {
         self.fan_out
             .pending
             .extend(self.node_route_edges.keys().copied());
+        if self.derived_route().is_some() {
+            for (&child, node) in &self.nodes {
+                if let Some(parent) = node.branch_parent {
+                    self.fan_out.pending.extend([parent, child]);
+                }
+            }
+        }
         self.index_dirty_edges();
         self.touch_scene();
         true
     }
 
-    pub(crate) fn fan_ratios(&self, id: EdgeId) -> [f32; 2] {
+    pub(crate) fn fan_ratios(&self, id: ViewEdgeId) -> [f32; 2] {
         self.fan_out.ratios.get(&id).copied().unwrap_or([0.5; 2])
     }
 
     // A moved peer can change the order on the opposite node. Visit each affected
     // node once and only return endpoints whose cached ratio actually changed.
-    fn fan_deltas(
-        &self,
-        nodes: FxHashSet<NodeId>,
-        dirty: impl IntoIterator<Item = EdgeId>,
-        rect: impl Fn(NodeId) -> Option<CanvasRect>,
-    ) -> FxHashMap<EdgeId, [f32; 2]> {
-        let mut scratch = FanScratch {
-            nodes,
-            ..Default::default()
-        };
-        self.fan_deltas_into(&mut scratch, dirty, rect);
-        scratch.changes
-    }
     fn fan_deltas_into(
         &self,
         scratch: &mut FanScratch,
         dirty: impl IntoIterator<Item = EdgeId>,
+        branches: &FxHashSet<NodeId>,
         rect: impl Fn(NodeId) -> Option<CanvasRect>,
+        presentation: Option<&crate::InteractionPresentation>,
     ) {
         use crate::SideAnchorFanOutPolicy::*;
         let FanScratch {
@@ -279,18 +345,32 @@ impl CanvasView {
                 nodes.extend(fp.effective_target);
             }
         }
+        for &child in branches {
+            nodes.insert(child);
+            nodes.extend(self.nodes.get(&child).and_then(|n| n.branch_parent));
+            // A reparent or removal also closes a slot on the old parent.
+            nodes.extend(self.structural_route(child).map(|r| r.parent));
+        }
         for node in nodes.drain() {
-            let Some(edges) = self.node_route_edges.get(&node) else {
-                continue;
-            };
-            let Some(bounds) = rect(node) else {
+            let Some(bounds) = rect(node) else { continue };
+            let Some(center) = bounds.center() else {
                 continue;
             };
             for entries in sides.values_mut() {
-                entries.clear()
+                entries.clear();
             }
             ratios.clear();
-            for &id in edges {
+            let mut add = |side: HandlePosition, target: CanvasPoint, peer, id| {
+                let d = target - center;
+                let angle = match side {
+                    HandlePosition::Right => d.y.atan2(d.x),
+                    HandlePosition::Left => d.y.atan2(-d.x),
+                    HandlePosition::Top => d.x.atan2(-d.y),
+                    HandlePosition::Bottom => d.x.atan2(d.y),
+                };
+                sides.entry(side).or_default().push((angle, peer, id));
+            };
+            for &id in self.node_route_edges.get(&node).into_iter().flatten() {
                 let Some(fp) = self.edge_fingerprints.get(&id) else {
                     continue;
                 };
@@ -301,12 +381,15 @@ impl CanvasView {
                     continue;
                 }
                 let index = usize::from(node == dst);
-                ratios.insert(id, (index, 0.5));
-                if self.fan_out.policy == Off
-                    || (index == 0 && matches!(fp.route, EdgeRoute::ForkSpine { .. }))
-                {
+                let key = ViewEdgeId::Authored(id);
+                ratios.insert(key, (index, 0.5));
+                if self.fan_out.policy == Off || self.suppresses(fp.kind) {
                     continue;
                 }
+                let bend = presentation
+                    .and_then(|p| p.bending_edge)
+                    .filter(|b| b.edge == id);
+                let route = bend.map_or(fp.route, |b| b.route);
                 let (anchor, peer) = if index == 0 {
                     (
                         effective_route_anchor(src, fp.source, fp.source_anchor),
@@ -321,18 +404,37 @@ impl CanvasView {
                 let Some(other) = rect(peer.node) else {
                     continue;
                 };
-                let (Some(center), Some(target)) = (bounds.center(), other.center()) else {
+                let Some(target) = other.center() else {
                     continue;
                 };
-                use HandlePosition::*;
-                let side = match anchor {
-                    EdgeAnchor::NodeSide { side, ratio } if (ratio - 0.5).abs() <= 1e-5 => side,
-                    EdgeAnchor::Floating(FloatingStrategy::NearestSide) => bounds
-                        .facing_side(target)
-                        .unwrap_or(if index == 0 { Right } else { Left }),
-                    _ => continue,
+                let fallback = [HandlePosition::Right, HandlePosition::Left][index];
+                let Some(side) = anchor.centered_cardinal_side(bounds, target, fallback) else {
+                    continue;
                 };
-                if self.derived_routes.contains_key(&id)
+                if index == 0
+                    && fp.waypoints.is_empty()
+                    && matches!(route, EdgeRoute::ForkSpine { .. })
+                {
+                    let dst_anchor = effective_route_anchor(dst, fp.target, fp.target_anchor);
+                    let port = dst_anchor
+                        .port_id()
+                        .and_then(|id| self.port_geometry_for_rect(id, dst, other))
+                        .map(|p| p.anchor);
+                    if let Some(end) = resolve_anchor_position(
+                        other,
+                        dst_anchor,
+                        bounds,
+                        port,
+                        fp.dst_port_side.unwrap_or(HandlePosition::Left),
+                    ) && matches!(
+                        authored_route(route, false, [anchor, dst_anchor], side, end.position),
+                        EdgeRoute::ForkSpine { .. }
+                    ) {
+                        continue;
+                    }
+                }
+                if bend.is_none()
+                    && self.derived_routes.contains_key(&id)
                     && let Some(mut ep) = self.resting_route_endpoints(fp)
                 {
                     (ep.src_rect, ep.dst_rect) = if index == 0 {
@@ -351,21 +453,36 @@ impl CanvasView {
                         continue;
                     }
                 }
-                let d = target - center;
-                let angle = match side {
-                    Right => d.y.atan2(d.x),
-                    Left => d.y.atan2(-d.x),
-                    Top => d.x.atan2(-d.y),
-                    Bottom => d.x.atan2(d.y),
-                };
-                sides
-                    .entry(side)
-                    .or_insert_with(Vec::new)
-                    .push((angle, peer, id));
+                add(side, target, FanPeer::Authored(peer), key);
+            }
+            if self.derived_route().is_some() {
+                for child in std::iter::once(node).chain(self.hierarchy_children(node).copied()) {
+                    let Some(parent) = self.nodes.get(&child).and_then(|n| n.branch_parent) else {
+                        continue;
+                    };
+                    let index = usize::from(child == node);
+                    let key = ViewEdgeId::Structural(child);
+                    ratios.insert(key, (index, 0.5));
+                    if self.fan_out.policy == Off {
+                        continue;
+                    }
+                    let peer = if index == 0 { child } else { parent };
+                    let drag = presentation
+                        .and_then(|p| p.branch_reconnect)
+                        .filter(|(id, _)| *id == child)
+                        .map(|(_, pos)| pos);
+                    if let Some(geometry) = self.branch_geometry(child, &rect, drag)
+                        && let Some(side) = geometry.centered[index]
+                        && let Some(target) = rect(peer).and_then(|r| r.center())
+                    {
+                        add(side, target, FanPeer::Structural(peer), key);
+                    }
+                }
             }
             if let SpreadPeers {
                 corner_inset,
                 preferred_spacing,
+                max_span_ratio,
             } = self.fan_out.policy
             {
                 let inset = if corner_inset.is_finite() {
@@ -373,6 +490,8 @@ impl CanvasView {
                 } else {
                     0.0
                 };
+                let span = (1.0 - 2.0 * inset)
+                    .min(max_span_ratio.filter(|&r| r > 0. && r <= 1.).unwrap_or(1.));
                 for (&side, entries) in sides.iter_mut() {
                     entries.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                     let steps = entries
@@ -386,8 +505,7 @@ impl CanvasView {
                         HandlePosition::Left | HandlePosition::Right => bounds.size.height,
                         _ => bounds.size.width,
                     };
-                    let step = (preferred_spacing.max(0.0) / len.max(1.0))
-                        .min((1.0 - 2.0 * inset) / steps as f32);
+                    let step = (preferred_spacing.max(0.0) / len.max(1.0)).min(span / steps as f32);
                     let mut rank = 0;
                     let mut prev = entries[0].1;
                     for &(_, peer, id) in entries.iter() {
@@ -409,16 +527,44 @@ impl CanvasView {
     pub(crate) fn with_live_fan<R>(
         &self,
         active: &mut FxHashSet<EdgeId>,
+        nodes: &super::LiveNodeRects,
         presentation: &crate::InteractionPresentation,
-        f: impl FnOnce(&mut FxHashSet<EdgeId>, &FxHashMap<EdgeId, [f32; 2]>) -> R,
+        f: impl FnOnce(
+            &mut FxHashSet<EdgeId>,
+            &mut FxHashSet<NodeId>,
+            &FxHashMap<ViewEdgeId, [f32; 2]>,
+        ) -> R,
     ) -> R {
-        self.fan_scratch.with(|scratch| {
-            scratch.nodes.clear();
-            self.fan_deltas_into(scratch, active.iter().copied(), |id| {
-                self.effective_node_rect(id, presentation)
-            });
-            active.extend(scratch.changes.keys().copied());
-            f(active, &scratch.changes)
+        self.live_scratch.with(|live| {
+            self.fan_scratch.with(|scratch| {
+                live.affected.clear();
+                if self.derived_route().is_some() {
+                    self.collect_incident(nodes.keys().copied(), live);
+                    live.affected
+                        .extend(presentation.branch_reconnect.map(|(child, _)| child));
+                }
+                let branches = &mut live.affected;
+                active.extend(presentation.bending_edge.map(|bend| bend.edge));
+                scratch.nodes.clear();
+                self.fan_deltas_into(
+                    scratch,
+                    active.iter().copied(),
+                    branches,
+                    |id| self.rect_at(id, Some(nodes)),
+                    Some(presentation),
+                );
+                for &id in scratch.changes.keys() {
+                    match id {
+                        ViewEdgeId::Authored(edge) => {
+                            active.insert(edge);
+                        }
+                        ViewEdgeId::Structural(child) => {
+                            branches.insert(child);
+                        }
+                    }
+                }
+                f(active, branches, &scratch.changes)
+            })
         })
     }
     pub(crate) fn edge_fan_delta(
@@ -428,21 +574,11 @@ impl CanvasView {
     ) -> Option<[f32; 2]> {
         #[cfg(test)]
         SINGLE_FAN_QUERIES.set(SINGLE_FAN_QUERIES.get() + 1);
-        self.fan_deltas(Default::default(), [edge], rect)
-            .get(&edge)
-            .copied()
-    }
-
-    pub(crate) fn live_fan_deltas(
-        &self,
-        active: &mut FxHashSet<EdgeId>,
-        presentation: &crate::InteractionPresentation,
-    ) -> FxHashMap<EdgeId, [f32; 2]> {
-        let changes = self.fan_deltas(Default::default(), active.iter().copied(), |id| {
-            self.effective_node_rect(id, presentation)
-        });
-        active.extend(changes.keys().copied());
-        changes
+        self.fan_scratch.with(|scratch| {
+            scratch.nodes.clear();
+            self.fan_deltas_into(scratch, [edge], &FxHashSet::default(), rect, None);
+            scratch.changes.get(&ViewEdgeId::Authored(edge)).copied()
+        })
     }
 }
 
@@ -555,7 +691,7 @@ impl CanvasView {
             },
             |id| self.node_rect(source, id),
             |_| None,
-            self.fan_ratios(edge.id),
+            self.fan_ratios(ViewEdgeId::Authored(edge.id)),
             None,
         )
     }
@@ -574,7 +710,7 @@ impl CanvasView {
             RouteMode::Authored,
             |id| self.node_rect(source, id),
             |_| None,
-            self.fan_ratios(edge.id),
+            self.fan_ratios(ViewEdgeId::Authored(edge.id)),
             scratch.take(),
         );
         let midpoint = resolved.as_ref().map(|r| r.geometry_midpoint);
@@ -716,6 +852,13 @@ impl CanvasView {
             None
         };
         if derived.is_none() {
+            route = authored_route(
+                route,
+                !edge.waypoints.is_empty(),
+                [src_anchor_spec, dst_anchor_spec],
+                src_ep.position,
+                dst_ep.position,
+            );
             for (ep, bounds, ratio) in [
                 (&mut src_ep, src_rect, ratios[0]),
                 (&mut dst_ep, dst_rect, ratios[1]),
@@ -950,7 +1093,7 @@ impl CanvasView {
             RouteMode::AllowDerived,
             rect,
             translation,
-            fan.unwrap_or_else(|| self.fan_ratios(edge.id)),
+            fan.unwrap_or_else(|| self.fan_ratios(ViewEdgeId::Authored(edge.id))),
             None,
         )
     }
@@ -968,9 +1111,7 @@ impl CanvasView {
         translation: impl Fn(NodeId) -> Option<CanvasPoint>,
     ) -> Option<CanvasRect> {
         let fp = self.edge_fingerprints.get(&id)?;
-        if self.projection_dirty {
-            return None;
-        }
+
         let absolute = has_bends_or_canvas_label(fp.route, &fp.waypoints, fp.label_placement)
             || fp
                 .extra_placements
@@ -1079,7 +1220,18 @@ impl CanvasView {
             }
             0.0
         } else {
-            fp.route_margin(bounds, lane)
+            let margin = route_bounding_margin(fp.route, !fp.waypoints.is_empty(), bounds, lane);
+            // A changed endpoint normal can turn a fork into a direct curve.
+            if fp.waypoints.is_empty() && matches!(fp.route, EdgeRoute::ForkSpine { .. }) {
+                margin.max(route_bounding_margin(
+                    EdgeRoute::mindmap_branch(),
+                    false,
+                    bounds,
+                    lane,
+                ))
+            } else {
+                margin
+            }
         };
         let mut displacement = 0.0_f32;
         for &placement in std::iter::once(&fp.label_placement).chain(&fp.extra_placements) {
@@ -1136,7 +1288,7 @@ impl CanvasView {
             RouteMode::StraightPreview,
             rect,
             |_| None,
-            fan.unwrap_or_else(|| self.fan_ratios(edge.id)),
+            fan.unwrap_or_else(|| self.fan_ratios(ViewEdgeId::Authored(edge.id))),
             old,
         )
     }
@@ -1299,30 +1451,56 @@ impl CanvasView {
     }
 
     pub(crate) fn index_dirty_edges(&mut self) {
-        if self.dirty_edges.pending.is_empty() && self.fan_out.pending.is_empty() {
+        if self.dirty_edges.pending.is_empty()
+            && self.fan_out.pending.is_empty()
+            && self.fan_out.branches.is_empty()
+        {
             return;
         }
         if self.prune_stale_derived_routes() {
             self.touch_scene();
         }
-        let nodes = std::mem::take(&mut self.fan_out.pending);
-        for (id, ratios) in self.fan_deltas(nodes, self.dirty_edges.pending.iter().copied(), |id| {
-            self.nodes.get(&id).map(|n| n.rect)
-        }) {
-            if ratios == [0.5; 2] {
-                self.fan_out.ratios.remove(&id);
-            } else {
-                self.fan_out.ratios.insert(id, ratios);
+        // Projection and stamp validity are final. Solve both endpoint families before
+        // publishing any exact branch or reindexing a lazy authored route.
+        let storage = std::mem::take(&mut self.fan_scratch);
+        storage.with(|scratch| {
+            std::mem::swap(&mut scratch.nodes, &mut self.fan_out.pending);
+            self.fan_deltas_into(
+                scratch,
+                self.dirty_edges.pending.iter().copied(),
+                &self.fan_out.branches,
+                |id| self.rect_at(id, None),
+                None,
+            );
+            scratch.nodes.clear();
+            std::mem::swap(&mut scratch.nodes, &mut self.fan_out.pending);
+            for (id, ratios) in scratch.changes.drain() {
+                if ratios == [0.5; 2] {
+                    self.fan_out.ratios.remove(&id);
+                } else {
+                    self.fan_out.ratios.insert(id, ratios);
+                }
+                match id {
+                    ViewEdgeId::Authored(edge) => self.dirty_edges.insert(edge),
+                    ViewEdgeId::Structural(child) => {
+                        self.fan_out.branches.insert(child);
+                    }
+                }
             }
-            self.dirty_edges.insert(id);
+        });
+        self.fan_scratch = storage;
+        let mut branches = std::mem::take(&mut self.fan_out.branches);
+        for child in branches.drain() {
+            self.refresh_structural(child);
+            if self.structural_route(child).is_none() {
+                self.fan_out.ratios.remove(&ViewEdgeId::Structural(child));
+            }
         }
+        self.fan_out.branches = branches;
         for id in std::mem::take(&mut self.dirty_edges.pending) {
             self.routes.remove(&id);
             self.unbounded_dirty_edges.remove(&id);
-            let fingerprint = self
-                .edge_fingerprints
-                .get(&id)
-                .filter(|_| !self.projection_dirty);
+            let fingerprint = self.edge_fingerprints.get(&id);
             if let Some(bounds) = fingerprint.and_then(|fp| self.coarse_edge_bounds(id, fp)) {
                 self.edge_index.upsert(id, bounds);
                 self.dirty_edges.bounds.insert(id, bounds);
@@ -1415,9 +1593,13 @@ impl CanvasView {
         if edge.hidden || self.suppresses(edge.kind) {
             return None;
         }
-        let eff_src = self.visible_endpoint_or_proxy(edge.source)?;
-        let eff_dst = self.visible_endpoint_or_proxy(edge.target)?;
-        let proxied = eff_src != edge.source || eff_dst != edge.target;
+        self.project_endpoints(edge.source, edge.target)
+    }
+
+    fn project_endpoints(&self, source: NodeId, target: NodeId) -> Option<(NodeId, NodeId)> {
+        let eff_src = self.visible_endpoint_or_proxy(source)?;
+        let eff_dst = self.visible_endpoint_or_proxy(target)?;
+        let proxied = eff_src != source || eff_dst != target;
         (!(proxied && eff_src == eff_dst)).then_some((eff_src, eff_dst))
     }
 
@@ -1448,6 +1630,7 @@ impl CanvasView {
             waypoints: edge.waypoints.to_vec(),
             interaction_width: edge.interaction_width,
             hidden: endpoints.is_none(),
+            document_hidden: edge.hidden,
             src_port_side: port_side(edge.source_anchor),
             dst_port_side: port_side(edge.target_anchor),
         }
@@ -1477,9 +1660,14 @@ impl CanvasView {
             }
         }
         let pair = endpoints.map(|(src, dst)| {
-            let source = ParallelAnchor::effective(src, edge.source, edge.source_anchor);
-            let target = ParallelAnchor::effective(dst, edge.target, edge.target_anchor);
-            (source.min(target), source.max(target))
+            parallel_pair(
+                src,
+                dst,
+                edge.source,
+                edge.target,
+                edge.source_anchor,
+                edge.target_anchor,
+            )
         });
         let next_nodes = projection_nodes(
             endpoints,
@@ -1501,17 +1689,52 @@ impl CanvasView {
         self.update_route_nodes(edge.id, next_nodes);
     }
 
+    // Connector mode can change without a new source revision. Keep authored
+    // mirrors in document incidence and reproject them from synchronized facts.
+    pub(super) fn reproject_structural_edges(&mut self) {
+        let mut changed = FxHashSet::default();
+        let ids: Vec<_> = self
+            .edge_fingerprints
+            .iter()
+            .filter_map(|(&id, fp)| {
+                (fp.kind == crate::EdgeKind::Structural && !fp.document_hidden).then_some(id)
+            })
+            .collect();
+        for id in ids {
+            let fp = &self.edge_fingerprints[&id];
+            let endpoints = if self.suppresses(fp.kind) {
+                None
+            } else {
+                self.project_endpoints(fp.source, fp.target)
+            };
+            if endpoints == fp.effective_source.zip(fp.effective_target) {
+                continue;
+            }
+            let nodes = fp.projection_nodes(endpoints);
+            let pair = endpoints.map(|(src, dst)| {
+                parallel_pair(
+                    src,
+                    dst,
+                    fp.source,
+                    fp.target,
+                    fp.source_anchor,
+                    fp.target_anchor,
+                )
+            });
+            self.update_edge_pair(id, pair, &mut changed);
+            self.update_route_nodes(id, nodes);
+            let fp = self.edge_fingerprints.get_mut(&id).unwrap();
+            fp.effective_source = endpoints.map(|p| p.0);
+            fp.effective_target = endpoints.map(|p| p.1);
+            fp.hidden = endpoints.is_none();
+            self.dirty_edges.insert(id);
+        }
+        self.invalidate_parallel_routes(changed);
+    }
+
     fn update_route_nodes(&mut self, edge: EdgeId, next_nodes: [Option<NodeId>; 4]) {
         let previous = self.edge_fingerprints.get(&edge).map_or([None; 4], |fp| {
-            projection_nodes(
-                fp.effective_source.zip(fp.effective_target),
-                [fp.source, fp.target],
-                has_bends_or_canvas_label(fp.route, &fp.waypoints, fp.label_placement)
-                    || fp
-                        .extra_placements
-                        .iter()
-                        .any(|p| matches!(p, EdgeLabelPlacement::CanvasPoint(_))),
-            )
+            fp.projection_nodes(fp.effective_source.zip(fp.effective_target))
         });
         if previous == next_nodes {
             return;
@@ -1521,7 +1744,7 @@ impl CanvasView {
             self.fan_out
                 .pending
                 .extend(next_nodes.into_iter().flatten());
-            self.fan_out.ratios.remove(&edge);
+            self.fan_out.ratios.remove(&ViewEdgeId::Authored(edge));
         }
         for node in previous.into_iter().flatten() {
             if !next_nodes.contains(&Some(node))

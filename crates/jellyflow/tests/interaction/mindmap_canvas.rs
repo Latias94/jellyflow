@@ -1660,3 +1660,66 @@ fn synthetic_cycle_root_context_does_not_drift_when_rebuilding() {
         engine.set_view_collapsed(&graph, b, Some(false));
     }
 }
+
+#[test]
+fn derived_branch_selection_obeys_graph_policy_across_input_modes() {
+    for selectable in [false, true] {
+        let mut graph: Graph = Graph::new();
+        let root = graph.add_node(card(1, 100., 180.));
+        let child = graph.add_node(card(2, 500., 180.).with_branch_parent(root, 0));
+        let mut store =
+            GraphStore::new(graph).with_policy(GraphPolicy::default().with_selectable(selectable));
+        let profile =
+            CanvasProfile::workflow().with_derived_structural_connectors(EdgeRoute::Straight);
+        let mut e = CanvasEngine::new(profile);
+        let midpoint = ViewPoint::new(340., 200.);
+        assert_eq!(
+            frame(&mut e, &store, VIEWPORT)
+                .hit_plan
+                .pick(e.view(), &store, midpoint),
+            HitTarget::StructuralBranch(child)
+        );
+        press(&mut e, &mut store, midpoint);
+        release(&mut e, &mut store, midpoint);
+        let check = |e: &CanvasEngine| {
+            assert_eq!(
+                e.view().selection().structural_branches.contains(&child),
+                selectable
+            )
+        };
+        check(&e);
+        for tool in [ToolMode::Select, ToolMode::Lasso] {
+            let mut e = CanvasEngine::new(profile);
+            e.set_tool_mode(tool);
+            frame(&mut e, &store, VIEWPORT);
+            let start = ViewPoint::new(270., 140.);
+            press(&mut e, &mut store, start);
+            for (x, y) in [(420., 140.), (420., 260.), (270., 260.)] {
+                e.dispatch(
+                    &mut store,
+                    CanvasInput::PointerMove(pointer(ViewPoint::new(x, y))),
+                    input_context(),
+                );
+            }
+            release(
+                &mut e,
+                &mut store,
+                if tool == ToolMode::Lasso {
+                    start
+                } else {
+                    ViewPoint::new(420., 260.)
+                },
+            );
+            check(&e);
+        }
+        let mut e = CanvasEngine::new(profile);
+        frame(&mut e, &store, VIEWPORT);
+        key(
+            &mut e,
+            &mut store,
+            LogicalKey::Char('a'),
+            ModifiersState::new(false, false, false, false, true),
+        );
+        check(&e);
+    }
+}
