@@ -493,7 +493,7 @@ impl MindmapTheme {
                 summary = node.branch_summary.is_some();
                 member = node.container.is_some();
             } else {
-                parent_layout = parent_layout.or(node.branch_layout);
+                parent_layout = parent_layout.or(crate::policy::tree_override(node.branch_layout));
             }
             attachment =
                 attachment.or_else(|| node.branch_connector.and_then(|style| style.attachment));
@@ -510,12 +510,11 @@ impl MindmapTheme {
             let style_depth = if depth == 0 && member { 2 } else { depth };
             (self.resolve_node_style(style_depth, index), None)
         };
-        let layout = if active_layout.is_some_and(BranchLayoutMode::is_radial) {
+        let global = active_layout.unwrap_or(self.skeleton.layout.branch_layout_mode());
+        let layout = if global.is_radial() {
             BranchLayoutMode::Radial
         } else {
-            parent_layout
-                .or(active_layout)
-                .unwrap_or(self.skeleton.layout.branch_layout_mode())
+            parent_layout.unwrap_or(global)
         };
         let supports_underline = layout.supports_underline();
         if !supports_underline && style.shape == NodeShape::Underline {

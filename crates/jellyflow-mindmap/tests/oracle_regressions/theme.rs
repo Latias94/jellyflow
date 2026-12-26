@@ -390,7 +390,11 @@ fn inherited_underlines_follow_the_incoming_connector_axis() {
         let g = graph([parent, card(2, 1, Right).with_branch_layout(Mode::Right)]);
         let (style, _) =
             theme.resolve_node_style_for_node(&g, &mut BranchPaletteCache::default(), id(2));
-        assert_eq!(style.underlined, matches!(mode, Mode::Left | Mode::Right));
+        // A local Radial marker inherits the theme's bilateral skeleton.
+        assert_eq!(
+            style.underlined,
+            matches!(mode, Mode::Left | Mode::Right | Mode::Radial)
+        );
     }
 }
 

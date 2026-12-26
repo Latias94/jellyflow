@@ -59,7 +59,7 @@ impl<S: GraphSource + ?Sized> Editor<'_, '_, S> {
             .sizing
             .resolve(Some(parent.size_hint), self.policy.default_card_size);
         let (w, h) = (size.width, size.height);
-        let gap = self.policy.spacing.ranksep;
+        let gap = self.policy.rank_gap_for_parent(true);
         let origin = match axes.growth_handle {
             _ if mode == Mode::IndentOutline => CanvasPoint::new(
                 bounds.left() - gap,

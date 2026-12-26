@@ -124,6 +124,9 @@ pub struct TreeOptions {
     pub node_gap: f32,
     /// Separation along the growth axis, or indentation in [`TreeMode::IndentOutline`].
     pub rank_gap: f32,
+    /// Override the gap (or outline indentation) from each component root to its children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_rank_gap: Option<f32>,
     pub summary_gap: f32,
     pub component_gap: f32,
     pub margin: CanvasSize,
@@ -148,6 +151,7 @@ impl TreeOptions {
             source: TreeSource::BranchHierarchy,
             node_gap: 48.0,
             rank_gap: 80.0,
+            root_rank_gap: None,
             summary_gap: 36.0,
             component_gap: 24.0,
             margin: DEFAULT_MARGIN,
@@ -190,6 +194,20 @@ impl TreeOptions {
         self.node_gap = node_gap;
         self.rank_gap = rank_gap;
         self
+    }
+
+    #[must_use]
+    pub const fn with_root_rank_gap(mut self, gap: Option<f32>) -> Self {
+        self.root_rank_gap = gap;
+        self
+    }
+
+    pub(crate) fn rank_gap_for_parent(&self, is_root: bool) -> f32 {
+        if is_root {
+            self.root_rank_gap.unwrap_or(self.rank_gap)
+        } else {
+            self.rank_gap
+        }
     }
 }
 

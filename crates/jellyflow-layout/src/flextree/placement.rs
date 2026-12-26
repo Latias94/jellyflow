@@ -273,8 +273,10 @@ pub(super) fn outline(forest: &Forest, order: &[u32], slots: &mut [Slot], option
         let left = if i == root {
             slots[i].bounds.min.x
         } else {
-            let parent = slots[forest.parent[i] as usize];
-            parent.position.x + parent.bounds.min.x + f64::from(options.rank_gap)
+            let p = forest.parent[i];
+            let parent = slots[p as usize];
+            let indent = options.rank_gap_for_parent(forest.parent(p).is_none());
+            parent.position.x + parent.bounds.min.x + f64::from(indent)
         };
         slots[i].position = Point64::new(left + size.x * 0.5, top + size.y * 0.5);
         top += size.y + f64::from(options.node_gap);

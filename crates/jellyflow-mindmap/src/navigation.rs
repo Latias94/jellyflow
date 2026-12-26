@@ -277,13 +277,7 @@ pub fn navigate_branch<S: GraphSource + ?Sized>(
         return None;
     }
     let parent = source.node(current)?.hierarchy_parent();
-    let mut index = BranchIndex::new(source, policy, Measurements::View(view));
-    let outgoing = index.get(current).ok()?;
-    let zone = match parent {
-        Some(p) => index.get(p).ok()?,
-        None => outgoing,
-    };
-    if policy.layout.is_radial() || zone.mode.is_radial() || outgoing.mode.is_radial() {
+    if policy.layout.is_radial() {
         let center = view.node_rect(source, current)?.center()?;
         let siblings = parent.map_or_else(
             || view.branch_children(None).to_vec(),
@@ -309,6 +303,12 @@ pub fn navigate_branch<S: GraphSource + ?Sized>(
             .min_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.cmp(b)))
             .map(|(id, _)| id);
     }
+    let mut index = BranchIndex::new(source, policy, Measurements::View(view));
+    let outgoing = index.get(current).ok()?;
+    let zone = match parent {
+        Some(p) => index.get(p).ok()?,
+        None => outgoing,
+    };
     let split = parent.is_some() && zone.splits();
     let wing = if split {
         index.side_of(current)

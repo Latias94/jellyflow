@@ -181,7 +181,7 @@ impl<'a, S: GraphSource + ?Sized> BranchIndex<'a, S> {
                 return Err(MindmapError::Invalid("cyclic branch hierarchy"));
             }
             let n = facts(self.source, node)?;
-            path.push((node, n.branch_layout));
+            path.push((node, crate::policy::tree_override(n.branch_layout)));
             next = n.hierarchy_parent();
         }
         let mut branch = next.map(|p| self.branches[&p]);
@@ -399,4 +399,42 @@ fn walk_descendants<S: GraphSource + ?Sized>(
         }
     }
     ids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MindmapLayout;
+    use jellyflow::{CanvasPoint, Graph, Node};
+
+    #[test]
+    fn radial_markers_inherit_the_tree_mode_and_wing_through_cached_ancestors() {
+        let mut graph: Graph = Graph::new();
+        let card = || Node::new("card", CanvasPoint::default(), ());
+        let root = graph.add_node(card());
+        let branch = graph.add_node(
+            card()
+                .with_branch_parent(root, 0)
+                .with_branch_side(Side::Left)
+                .with_branch_layout(Mode::Radial),
+        );
+        let child = graph.add_node(
+            card()
+                .with_branch_parent(branch, 0)
+                .with_branch_side(Side::Right)
+                .with_branch_layout(Mode::Radial),
+        );
+        for (layout, wing) in [
+            (MindmapLayout::Bilateral, Some(Side::Left)),
+            (MindmapLayout::TopDown, None),
+        ] {
+            let policy = MindmapPolicy::default().with_layout(layout);
+            let mut index = BranchIndex::new(&graph, &policy, Measurements::Authored);
+            for id in [branch, child] {
+                let info = index.get(id).unwrap();
+                assert_eq!((info.mode, info.wing), (layout.branch_layout_mode(), wing));
+                assert!(!info.splits());
+            }
+        }
+    }
 }

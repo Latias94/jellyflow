@@ -91,16 +91,19 @@ fn effective_mode(layout: Option<BranchLayoutMode>, inherited: TreeMode) -> Tree
     explicit_mode(layout).unwrap_or(inherited)
 }
 
+/// Radial placement is a whole-map algorithm. A nested Radial node in a Tree
+/// inherits the enclosing tree orientation and bilateral wing.
 fn explicit_mode(layout: Option<BranchLayoutMode>) -> Option<TreeMode> {
-    Some(match layout {
-        Some(BranchLayoutMode::Right) => TreeMode::Right,
-        Some(BranchLayoutMode::Left) => TreeMode::Left,
-        Some(BranchLayoutMode::Bilateral) => TreeMode::Bilateral,
-        Some(BranchLayoutMode::TopDown) => TreeMode::TopDown,
-        Some(BranchLayoutMode::BottomUp) => TreeMode::BottomUp,
-        Some(BranchLayoutMode::IndentOutline) => TreeMode::IndentOutline,
-        _ => return None,
-    })
+    match layout {
+        Some(BranchLayoutMode::Right) => Some(TreeMode::Right),
+        Some(BranchLayoutMode::Left) => Some(TreeMode::Left),
+        Some(BranchLayoutMode::Bilateral) => Some(TreeMode::Bilateral),
+        Some(BranchLayoutMode::TopDown) => Some(TreeMode::TopDown),
+        Some(BranchLayoutMode::BottomUp) => Some(TreeMode::BottomUp),
+        Some(BranchLayoutMode::IndentOutline) => Some(TreeMode::IndentOutline),
+        Some(BranchLayoutMode::Radial) | None => None,
+        _ => None,
+    }
 }
 
 impl FlexTreeScratch {
