@@ -110,6 +110,7 @@ impl WorkspaceKind {
         };
         p.bindings.branch_shortcuts = self == ExtractionTree;
         p.text = jellyflow::TextDragPolicy::SelectWhenSelected;
+        p.scene.minimap.placement = MiniMapPlacement::Hidden;
         p.scene.compact_zoom = Some(0.29);
         p.scene.overview_zoom = Some(0.16);
         p.scene.lod_hysteresis = 0.04;
@@ -124,6 +125,10 @@ impl WorkspaceKind {
         p.camera.safe_insets = jellyflow::ViewInsets::new(top, 0., bottom, 0.);
         if self == KnowledgeGraph {
             p.scene.parallel_edge_spacing = 46.0;
+            p.scene.edge_crossings = jellyflow::EdgeCrossingPolicy::Halo {
+                width_px: 14.,
+                max_crossings: 128,
+            };
         }
         p
     }
@@ -526,16 +531,16 @@ impl Research {
         let labels = cx.weak_entity();
         let canvas = cx.new(|cx| {
             let mut appearance = CanvasAppearance::default().with_comfortable_hit_targets();
-            appearance.minimap = MiniMapPlacement::Hidden;
-            appearance.theme.background = rgb(match kind {
+            appearance.theme.surface.background = rgb(match kind {
                 ExtractionTree | SynthesisMatrix => 0xf9f8f4,
                 ArgumentFlow => 0xfbf9f2,
                 _ => 0xf8fafd,
             })
             .into();
-            appearance.theme.grid = tint(MUTED, 50);
-            appearance.theme.grid_major = tint(MUTED, 68);
-            appearance.grid_spacing = 22.;
+            appearance.theme.surface.grid = tint(MUTED, 50);
+            appearance.theme.surface.grid_major = tint(MUTED, 68);
+            appearance.theme.edges.background = appearance.theme.surface.background;
+            appearance.background = jellyflow_gpui_kit::CanvasBackground::dots(22., 1.);
             let renderer = node_renderer_mut(move |store: &Entity<Store>, ctx, _, cx| {
                 store
                     .read(cx)
@@ -549,6 +554,22 @@ impl Research {
             });
             let mut canvas = FlowCanvas::new(kind.slug(), store.clone(), renderer, cx)
                 .with_profile(kind.profile())
+                .with_hull_style_resolver(move |store, id, cx| {
+                    use jellyflow::ContainerHullOverride;
+                    if kind != KnowledgeGraph {
+                        return ContainerHullOverride::Inherit;
+                    }
+                    let Some(node) = store.read(cx).graph().nodes.get(&id) else {
+                        return ContainerHullOverride::Inherit;
+                    };
+                    let color = node.data.color;
+                    ContainerHullOverride::Style(jellyflow::ContainerHullStyle {
+                        fill: Some(tint(color, 16)),
+                        stroke: Some(tint(color, 180)),
+                        stroke_width: 1.4,
+                        dash: Some([6., 5.]),
+                    })
+                })
                 .with_node_adornment_renderer(node_adornment_renderer(
                     move |store: &Entity<Store>, ctx: &NodeAdornmentContext, _, cx| {
                         let Some(node) = store.read(cx).graph().nodes.get(&ctx.item.id) else {
@@ -598,15 +619,15 @@ impl Research {
                 .with_edge_style_resolver(edge_style_resolver(
                     move |store: &Entity<Store>, target, cx| {
                         let graph = store.read(cx).graph();
-                        let EdgeStyleTarget::Edge {
-                            view_edge,
-                            source,
-                            target,
-                            ..
-                        } = *target
-                        else {
+                        let EdgeStyleTarget::Edge { item, .. } = target else {
                             return EdgeStyle::default();
                         };
+                        let jellyflow::EdgePaintItem {
+                            source,
+                            target,
+                            view_edge,
+                            ..
+                        } = *item;
                         let Some((source, target)) =
                             graph.nodes.get(&source).zip(graph.nodes.get(&target))
                         else {

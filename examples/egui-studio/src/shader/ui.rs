@@ -347,6 +347,7 @@ impl ShaderScene {
                     }
                     .gamma_multiply(alpha);
                     let radius = (8.0 * zoom).clamp(3.0, 12.0) as u8;
+                    nc.chrome_hint.corner_radius = Some(f32::from(radius));
                     let pad = (7.0 * zoom).max(2.5);
 
                     egui::Frame::new()
@@ -484,12 +485,10 @@ impl ShaderScene {
         let mut edge_style = |store: &ShaderStore, target: EdgeStyleTarget| {
             let g = store.graph();
             match target {
-                EdgeStyleTarget::Edge {
-                    view_edge: jellyflow::ViewEdgeId::Authored(id),
-                    selected,
-                    hovered,
-                    ..
-                } => {
+                EdgeStyleTarget::Edge { item, .. } => {
+                    let Some(id) = item.authored_edge() else {
+                        return EdgeStyle::default();
+                    };
                     let Some(e) = g.edges.get(&id) else {
                         return EdgeStyle::default();
                     };
@@ -509,21 +508,15 @@ impl ShaderScene {
                         (None, Some(t)) => EdgeStyle::default().with_color(t.color()),
                         _ => EdgeStyle::default(),
                     };
-                    st = st.with_width(if selected {
-                        2.8
-                    } else if hovered {
-                        2.6
-                    } else {
-                        2.2
-                    });
+                    st = st.with_width(2.2);
                     if animate_flow {
                         st = st.with_dash(10.0, 6.0).with_animated(true).with_speed(46.0);
                     }
                     st
                 }
-                EdgeStyleTarget::ConnectionPreview(preview) => {
+                EdgeStyleTarget::ConnectionPreview { source_port, .. } => {
                     let mut st = EdgeStyle::default().with_width(2.6);
-                    if let EdgeAnchor::Port(pid) = preview.from.anchor
+                    if let Some(pid) = source_port
                         && let Some(p) = g.ports.get(&pid)
                     {
                         st = st.with_color(p.data.ty.color());

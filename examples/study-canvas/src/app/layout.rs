@@ -262,7 +262,8 @@ impl StudyCanvasWorkspace {
             .graph()
             .edges
             .iter()
-            .filter(|(_, e)| e.kind == EdgeKind::Reference)
+            // Restore any routes saved before a preset hid the chapter links.
+            .filter(|(_, e)| e.kind == EdgeKind::Reference && (!next_state || !e.hidden))
             .map(|(&id, _)| id)
             .collect();
 
@@ -427,13 +428,13 @@ impl StudyCanvasWorkspace {
 
     pub(super) fn cycle_grid(&mut self, cx: &mut Context<Self>) {
         self.canvas.update(cx, |c, cx| {
-            let next = match c.appearance().grid {
-                GridStyle::Dots => GridStyle::Lines,
-                GridStyle::Lines => GridStyle::Cross,
-                GridStyle::Cross => GridStyle::None,
-                _ => GridStyle::Dots,
+            let next = match c.appearance().background.pattern {
+                BackgroundPattern::Dots { .. } => CanvasBackground::lines(28., 1.),
+                BackgroundPattern::Lines { .. } => CanvasBackground::cross(28., 3., 1.),
+                BackgroundPattern::Cross { .. } => CanvasBackground::none(),
+                _ => CanvasBackground::dots(28., 1.),
             };
-            c.set_grid_style(next, cx);
+            c.set_background(next, cx);
         });
         cx.notify();
     }

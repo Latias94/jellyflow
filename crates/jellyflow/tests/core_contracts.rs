@@ -74,3 +74,6 @@ mod shared_trunks;
 
 #[path = "core_contracts/placement.rs"]
 mod placement;
+
+#[path = "core_contracts/styling.rs"]
+mod styling;

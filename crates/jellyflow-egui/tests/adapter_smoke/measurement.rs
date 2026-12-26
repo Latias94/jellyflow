@@ -5,8 +5,8 @@ use jellyflow::{
     SelectionMode, ViewportTransform,
 };
 use jellyflow_egui::{
-    CanvasAppearance, EdgeStyle, FlowCanvasCallbacks, FlowCanvasState, GridStyle,
-    NodeRenderContext, ScreenOverlay,
+    CanvasAppearance, EdgeStyle, FlowCanvasCallbacks, FlowCanvasState, NodeRenderContext,
+    ScreenOverlay,
 };
 
 use super::support::{assert_point, button, card, hit, raw_frame, run_frame};
@@ -35,7 +35,9 @@ fn anchored_auto_card_paints_with_post_flush_chrome_and_hit_geometry() {
         .with_node_connect_handle_visibility(
             jellyflow::NodeConnectHandleVisibility::HoveredOrSelected,
         )
-        .with_appearance(CanvasAppearance::default().with_grid(GridStyle::None));
+        .with_appearance(
+            CanvasAppearance::default().with_background(jellyflow::CanvasBackground::none()),
+        );
     let mut selection = Selection::default();
     selection.select_node(left, SelectionMode::Replace);
     selection.select_edge(edge, SelectionMode::Add);
@@ -100,8 +102,8 @@ fn anchored_auto_card_paints_with_post_flush_chrome_and_hit_geometry() {
     assert!(rendered.shapes.iter().any(
         |s| matches!(&s.shape, Shape::Circle(c) if c.center == connect
             && (c.radius + c.stroke.width * 0.5 - 3.5).abs() < 1e-3
-            && c.fill == canvas.appearance.theme.surface.gamma_multiply(rest_opacity)
-            && c.stroke.color == canvas.appearance.theme.accent.gamma_multiply(rest_opacity))
+            && c.fill == canvas.appearance.theme.surface.card.gamma_multiply(rest_opacity)
+            && c.stroke.color == canvas.appearance.theme.interaction.accent.gamma_multiply(rest_opacity))
     ));
     assert_eq!(
         hit(&canvas, &store, connect),
@@ -120,8 +122,8 @@ fn anchored_auto_card_paints_with_post_flush_chrome_and_hit_geometry() {
     assert!(rendered.shapes.iter().any(
         |s| matches!(&s.shape, Shape::Circle(c) if c.center == bend_pos
             && c.radius + c.stroke.width * 0.5 == 4.5
-            && c.fill == canvas.appearance.theme.surface
-            && c.stroke.color == canvas.appearance.theme.accent)
+            && c.fill == canvas.appearance.theme.surface.card
+            && c.stroke.color == canvas.appearance.theme.interaction.accent)
     ));
     let endpoint = route.path.sample(EdgePathAnchor::Source).unwrap();
     let reconnect = pos2(endpoint.point.x, endpoint.point.y)
@@ -227,7 +229,9 @@ fn measured_ports_and_paint_order_are_current_on_the_first_frame() {
         .with_node_connect_handle_visibility(
             jellyflow::NodeConnectHandleVisibility::HoveredOrSelected,
         )
-        .with_appearance(CanvasAppearance::default().with_grid(GridStyle::None));
+        .with_appearance(
+            CanvasAppearance::default().with_background(jellyflow::CanvasBackground::none()),
+        );
     let mut profile = *canvas.engine.profile();
     profile.scene.compact_zoom = Some(0.8);
     profile.scene.overview_zoom = Some(0.4);
@@ -270,7 +274,9 @@ fn measured_ports_and_paint_order_are_current_on_the_first_frame() {
             );
         }
     };
-    let mut edge_style = |_: &GraphStore, _| EdgeStyle::default().with_color(Color32::YELLOW);
+    let mut edge_style = |_: &GraphStore, _: jellyflow::EdgeStyleTarget| {
+        EdgeStyle::default().with_color(Color32::YELLOW)
+    };
     let mut callbacks = FlowCanvasCallbacks::new(&mut draw);
     callbacks.edge_style = Some(&mut edge_style);
 

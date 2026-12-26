@@ -120,8 +120,8 @@ impl ShaderGraphWorkspace {
         profile.bindings.context_menu = true;
         profile.scene.compact_zoom = Some(0.48);
         profile.scene.overview_zoom = Some(0.24);
-        profile.scene.minimap_size = ViewSize::new(196.0, 132.0);
-        profile.scene.minimap_margin_px = 16.0;
+        profile.scene.minimap.size = ViewSize::new(196.0, 132.0);
+        profile.scene.minimap.insets = jellyflow::ViewInsets::all(16.);
         let appearance = CanvasAppearance::default()
             .with_comfortable_hit_targets()
             .with_lock_simplified_lod_size(true)
@@ -131,8 +131,15 @@ impl ShaderGraphWorkspace {
                     .with_grid(hsla(0.62, 0.18, 0.24, 0.45)),
             )
             .with_minimap_style(CanvasTheme::floating_minimap_dark())
-            .with_grid_spacing(24.0)
-            .with_edge_stroke_width(2.3);
+            .with_background(jellyflow_gpui_kit::CanvasBackground::dots(24., 1.))
+            .with_edge_emphasis(jellyflow::EdgeEmphasisMode::Custom(
+                jellyflow::EdgeEmphasisScale {
+                    selected: 2.8 / 2.3,
+                    hovered: 2.6 / 2.3,
+                    ..Default::default()
+                },
+            ))
+            .with_edge_width(2.3);
         let canvas = cx.new(|cx| {
             FlowCanvas::new("shader-graph-canvas", store.clone(), renderer, cx)
                 .with_profile(profile)

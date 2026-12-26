@@ -328,27 +328,25 @@ fn summary_shortcut_creates_a_bracket_and_undo_restores_the_range() {
             &scene.palette,
             &theme,
             &scene.store,
-            EdgeStyleTarget::SummaryBracket {
-                summary_node: id,
-                parent: ROOT,
-                branch_depth: bracket.branch_depth,
-                root_branch: bracket.root_branch,
-                selected: false,
-                hovered: false,
-                emphasis: NodeEmphasis::Normal,
-            },
+            EdgeStyleTarget::from_summary_bracket(bracket),
         );
         let expected = theme.resolve_summary_style(1, Some(1));
         assert_eq!(stroke.color, Some(color(expected.stroke_color)));
         assert_eq!(stroke.width, Some(expected.stroke_width_px));
-        assert!(
-            plan.edge_plan
-                .bracket_path(bracket)
-                .unwrap()
-                .commands
-                .iter()
-                .any(|c| matches!(c, jellyflow::PathCommand::CubicTo { .. }))
-        );
+        use jellyflow::PathCommand::{LineTo, MoveTo};
+        let path = plan.edge_plan.bracket_path(bracket).unwrap();
+        assert!(matches!(
+            path.commands,
+            [
+                MoveTo(_),
+                LineTo(_),
+                LineTo(_),
+                LineTo(_),
+                MoveTo(_),
+                LineTo(_),
+                ..
+            ]
+        ));
         studio.undo_exactly_once(&before);
     }
 }

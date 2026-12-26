@@ -10,10 +10,10 @@ use jellyflow::{
     MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, PathCommand, RibbonScratch, RibbonSection,
     ScreenCubic, StrokeCapPolicy, StrokeSample, ViewPoint, ViewRect, ViewSize, ViewportTransform,
     clip_segment_to_rect_f64, flatten_edge_path_to_screen_into, halo_per_side_spread_px,
-    halo_total_extra_width_px, prepare_edge_stroke_into, resolve_crossing_arc_gaps_into,
-    resolve_edge_marker_poses, resolve_edge_stroke_interval_with_cap, ribbon_outline_polygon_into,
-    sanitize_dash_pattern_min, solve_ribbon_sections_with_caps, walk_visible_stroke_runs,
-    walk_visible_stroke_runs_with_scratch,
+    halo_total_extra_width_px, prepare_edge_stroke_into, resolve_edge_marker_poses,
+    resolve_edge_stroke_interval_with_cap, resolve_path_crossing_gaps_into,
+    ribbon_outline_polygon_into, sanitize_dash_pattern_min, solve_ribbon_sections_with_stops,
+    walk_visible_stroke_runs, walk_visible_stroke_runs_with_scratch,
 };
 
 pub(super) fn edge_intersects_bounds(
@@ -45,6 +45,43 @@ pub(super) fn edge_intersects_bounds(
         size(px(w) + pad * 2.0, px(h) + pad * 2.0),
     );
     screen_bounds.intersects(&bounds)
+}
+
+pub(in crate::shared) fn paint_hull(
+    bounds: Bounds<Pixels>,
+    viewport: ViewportTransform,
+    hull: &jellyflow::RoundedHull,
+    style: jellyflow::ContainerHullStyle<Hsla>,
+    window: &mut Window,
+) {
+    let mut paint = |mut builder: PathBuilder, color| {
+        append_commands(&mut builder, hull.path(), |p| {
+            canvas_to_window(bounds.origin, viewport, p)
+        });
+        builder.close();
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, color);
+        }
+    };
+    if let Some(fill) = style.fill {
+        paint(PathBuilder::fill(), fill);
+    }
+    if let Some(stroke) = style.stroke
+        && style.stroke_width.is_finite()
+        && style.stroke_width > 0.
+    {
+        let mut builder = stroke_builder(
+            style.stroke_width.clamp(0.25, MAX_STROKE_WIDTH_PX),
+            StrokeCap::Round,
+        );
+        if let Some((on, off)) = style
+            .dash
+            .and_then(|[a, b]| sanitize_dash_pattern_min((a, b), 0.25))
+        {
+            builder = builder.dash_array(&[px(on), px(off)]);
+        }
+        paint(builder, stroke);
+    }
 }
 
 impl crate::CanvasPaintContext {
@@ -242,7 +279,13 @@ pub(super) fn add_outline(builder: &mut PathBuilder, origin: ScreenPoint, points
 
 #[derive(Default)]
 pub(in crate::shared) struct StrokeBuffers {
+    // Measuring chrome must not discard the last painted styles of exiting trunks.
+    pub(super) corridor_groups: jellyflow::TrunkStyleAccumulator<Hsla>,
     pub(super) groups: jellyflow::TrunkStyleAccumulator<Hsla>,
+    pub(super) crossings: jellyflow::EdgeCrossingPolicy,
+    bridge: Vec<PathCommand>,
+    fades: Vec<std::ops::Range<f64>>,
+    fade_stops: Vec<f64>,
     pub(super) composite: Option<PathBuilder>,
     ramp: Vec<jellyflow::StrokeSample>,
     pub(super) ribbon: RibbonScratch,
@@ -328,7 +371,7 @@ impl Wire {
         let supported = |kind| matches!(kind, EdgeMarkerKind::None | EdgeMarkerKind::Arrow);
         supported(ink.source_marker)
             && supported(ink.target_marker)
-            && labels.is_empty()
+            && (labels.is_empty() || ink.label_knockout.is_none())
             && ink.dash.is_none()
             && !ink.tapered
             && !ink.has_gradient
@@ -377,6 +420,26 @@ impl Wire {
         scratch: &mut StrokeBuffers,
         window: &mut Window,
     ) -> bool {
+        use jellyflow::EdgeCrossingPolicy;
+        if !crossing_gaps.is_empty()
+            && matches!(scratch.crossings, EdgeCrossingPolicy::Bridge { .. })
+        {
+            let mut bridge = std::mem::take(&mut scratch.bridge);
+            bridge_commands(
+                path,
+                viewport,
+                crossing_gaps,
+                &mut scratch.walk,
+                &mut bridge,
+            );
+            // Re-measure the decorated path so markers, tapers and dashes follow its arc.
+            let painted =
+                self.paint_commands(bounds, viewport, &bridge, (labels, &[]), scratch, window);
+            scratch.bridge = bridge;
+            return painted;
+        }
+        let soft = !crossing_gaps.is_empty()
+            && matches!(scratch.crossings, EdgeCrossingPolicy::Halo { .. });
         let ink = &self.0;
         if !ink.source_backoff_px.is_finite() || !ink.target_backoff_px.is_finite() {
             return false;
@@ -392,6 +455,8 @@ impl Wire {
             walk,
             ribbon: ribbon_scratch,
             gradient: bands,
+            fades,
+            fade_stops,
             outline,
             ramp,
             composite,
@@ -403,7 +468,8 @@ impl Wire {
                 .screen_point_for_canvas(p)
                 .is_some_and(|pt| safe.contains_point(pt))
         };
-        let native = self.native_eligible(labels, crossing_gaps)
+        let native = !soft
+            && self.native_eligible(labels, crossing_gaps)
             && !path
                 .iter()
                 .skip(1)
@@ -445,7 +511,7 @@ impl Wire {
                     let Some(interval) = self.stroke_interval(total, viewport.zoom) else {
                         return false;
                     };
-                    resolve_crossing_arc_gaps_into(total, crossing_gaps, &mut walk.gaps);
+                    resolve_path_crossing_gaps_into(&[], total, crossing_gaps, &mut walk.gaps);
                     trim = Some((curve, interval));
                 }
                 // Only switch to Butt + explicit cap polygons when a crossing gap actually splits
@@ -533,6 +599,7 @@ impl Wire {
             return false;
         };
         let interval = prepared.interval;
+        prepare_halo_fades(soft, &mut walk.gaps, fades, fade_stops);
         let jellyflow::StrokeWalkScratch {
             screen_segments: segments,
             gaps,
@@ -561,6 +628,11 @@ impl Wire {
         if visible {
             let mut stroke = |extra: f32, color: Hsla, gradient: Option<Hsla>| {
                 let extra = halo_total_extra_width_px(extra);
+                let gradient = if fades.is_empty() {
+                    gradient
+                } else {
+                    Some(gradient.unwrap_or(color))
+                };
                 let ribbon = ink.tapered
                     || gradient.is_some()
                     || ink.dash.is_some()
@@ -594,9 +666,10 @@ impl Wire {
                                 gaps,
                             );
                             let run = ink.ramp_samples(run, &interval, ramp);
-                            solve_ribbon_sections_with_caps(
+                            solve_ribbon_sections_with_stops(
                                 run,
                                 caps,
+                                fade_stops,
                                 |d| self.radius_at(d, &interval, extra),
                                 |sections| {
                                     if let Some(dst) = gradient {
@@ -605,8 +678,8 @@ impl Wire {
                                             bounds.origin,
                                             sections,
                                             &interval,
-                                            color,
-                                            dst,
+                                            (color, dst),
+                                            fades,
                                             window,
                                         );
                                     } else {
@@ -643,6 +716,121 @@ impl Wire {
     }
 }
 
+// The core supplies sorted, merged arc cuts. Split only the affected runs so the
+// feather never resets the gradient phase or fills a label or dash knockout.
+fn crossing_alpha(fades: &[std::ops::Range<f64>], d: f64) -> f32 {
+    let i = fades.partition_point(|span| span.end <= d);
+    let Some(span) = fades.get(i).filter(|span| d > span.start) else {
+        return 1.;
+    };
+    let distance = (d - span.start).min(span.end - d);
+    (1. - distance / ((span.end - span.start) * 0.225)).clamp(0., 1.) as f32
+}
+// The cut removes the transparent center. Insert all four absolute opacity
+// stops after ribbon simplification, including on perfectly straight shafts.
+fn prepare_halo_fades(
+    soft: bool,
+    cuts: &mut [std::ops::Range<f64>],
+    fades: &mut Vec<std::ops::Range<f64>>,
+    stops: &mut Vec<f64>,
+) {
+    fades.clear();
+    stops.clear();
+    if soft {
+        for cut in cuts {
+            let fade = cut.clone();
+            let feather = (fade.end - fade.start) * 0.225;
+            cut.start += feather;
+            cut.end -= feather;
+            stops.extend([fade.start, cut.start, cut.end, fade.end]);
+            fades.push(fade);
+        }
+    }
+}
+
+fn bridge_commands(
+    path: &[PathCommand],
+    viewport: ViewportTransform,
+    gaps: &[EdgeCrossingGap],
+    walk: &mut jellyflow::StrokeWalkScratch,
+    out: &mut Vec<PathCommand>,
+) {
+    out.clear();
+    let Some(total) = flatten_edge_path_to_screen_into(path, viewport, 0.1, walk) else {
+        return;
+    };
+    resolve_path_crossing_gaps_into(&walk.subpath_starts, total, gaps, &mut walk.gaps);
+    let mut cuts = walk
+        .gaps
+        .iter()
+        .filter(|gap| gap.start > 0. && gap.end < total)
+        .peekable();
+    if cuts.peek().is_none() {
+        out.extend_from_slice(path);
+        return;
+    }
+    let mut base = 0.;
+    let mut start: Option<CanvasPoint> = None;
+    let mut moves = walk.subpath_starts.iter().peekable();
+    for (index, &(a, b, len)) in walk.screen_segments.iter().enumerate() {
+        let moved = moves.next_if(|m| m.0 == index).is_some();
+        if index == 0 || moved {
+            // A trunk can restart at a different arm. Never bridge a MoveTo.
+            if start.take().is_some() {
+                cuts.next();
+            }
+            let Some(p) = a.to_canvas_point(viewport) else {
+                out.clear();
+                return;
+            };
+            out.push(PathCommand::MoveTo(p));
+        }
+        let end = base + len;
+        while let Some(gap) = cuts.peek() {
+            let d = if start.is_some() { gap.end } else { gap.start };
+            // A cut beginning exactly at a MoveTo belongs to the next arm.
+            if d > end
+                || (d == end && start.is_none() && moves.peek().is_some_and(|m| m.0 == index + 1))
+            {
+                break;
+            }
+            let t = ((d - base) / len).clamp(0., 1.) as f32;
+            let Some(p) = ViewPoint::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+                .to_canvas_point(viewport)
+            else {
+                out.clear();
+                return;
+            };
+            if let Some(first) = start.take() {
+                let (dx, dy) = (p.x - first.x, p.y - first.y);
+                let sign = if dx < 0. || (dx == 0. && dy < 0.) {
+                    -1.
+                } else {
+                    1.
+                };
+                let raise = |q: CanvasPoint| {
+                    CanvasPoint::new(q.x + sign * dy * 0.66, q.y - sign * dx * 0.66)
+                };
+                out.push(PathCommand::CubicTo {
+                    control1: raise(first),
+                    control2: raise(p),
+                    to: p,
+                });
+                cuts.next();
+            } else {
+                out.push(PathCommand::LineTo(p));
+                start = Some(p);
+            }
+        }
+        if start.is_none()
+            && let Some(p) = b.to_canvas_point(viewport)
+        {
+            out.push(PathCommand::LineTo(p));
+        }
+        base = end;
+    }
+}
+
 // All contours follow the same winding. EvenOdd would subtract overlapping round caps.
 pub(super) fn ribbon_builder() -> PathBuilder {
     PathBuilder::default().with_style(PathStyle::Fill(FillOptions {
@@ -655,8 +843,8 @@ fn paint_gradient(
     origin: ScreenPoint,
     sections: &[RibbonSection],
     interval: &EdgeStrokeInterval,
-    source: Hsla,
-    target: Hsla,
+    colors: (Hsla, Hsla),
+    fades: &[std::ops::Range<f64>],
     window: &mut Window,
 ) {
     let scale = window.scale_factor();
@@ -667,13 +855,13 @@ fn paint_gradient(
             window.paint_path(path, background);
         }
     };
-    gradient_bands(
+    gradient_bands_with_fades(
         bands,
         scale,
         sections,
         interval,
-        source,
-        target,
+        colors,
+        fades,
         |outline, angle, from, to, join| {
             if let Some(join) = join {
                 // Two independently antialiased halves cover only 75% of a shared pixel.
@@ -687,6 +875,7 @@ fn paint_gradient(
     );
 }
 
+#[cfg(test)]
 pub(super) fn gradient_bands(
     builder: &mut jellyflow::paint::GradientBandBuilder,
     scale: f32,
@@ -694,6 +883,25 @@ pub(super) fn gradient_bands(
     interval: &EdgeStrokeInterval,
     source: Hsla,
     target: Hsla,
+    emit: impl FnMut(&[ViewPoint], f32, LinearColorStop, LinearColorStop, Option<[ViewPoint; 6]>),
+) {
+    gradient_bands_with_fades(
+        builder,
+        scale,
+        sections,
+        interval,
+        (source, target),
+        &[],
+        emit,
+    )
+}
+fn gradient_bands_with_fades(
+    builder: &mut jellyflow::paint::GradientBandBuilder,
+    scale: f32,
+    sections: &[RibbonSection],
+    interval: &EdgeStrokeInterval,
+    (source, target): (Hsla, Hsla),
+    fades: &[std::ops::Range<f64>],
     mut emit: impl FnMut(&[ViewPoint], f32, LinearColorStop, LinearColorStop, Option<[ViewPoint; 6]>),
 ) {
     let a = Rgba::from(source);
@@ -705,13 +913,16 @@ pub(super) fn gradient_bands(
             r: mix(a.r, b.r),
             g: mix(a.g, b.g),
             b: mix(a.b, b.b),
-            a: mix(a.a, b.a),
+            a: mix(a.a, b.a) * crossing_alpha(fades, d),
         }
     };
     builder.walk(
         sections,
         scale,
         |start, end| {
+            if !fades.is_empty() {
+                return false;
+            }
             let (a, b) = (color_at(start), color_at(end));
             [a.r - b.r, a.g - b.g, a.b - b.b, a.a - b.a]
                 .iter()
@@ -817,4 +1028,159 @@ fn move_to_restarts_dashes_without_replenishing_the_budget() {
             [(0., 0.), (0., 20.), (10., 20.), (20., 20.)][..budget]
         );
     }
+}
+
+#[test]
+fn bridge_width_is_in_pixels_and_halo_feathers_only_inside_the_crossing() {
+    let path = [
+        PathCommand::MoveTo(CanvasPoint::new(0., 0.)),
+        PathCommand::LineTo(CanvasPoint::new(100., 0.)),
+    ];
+    let gap = EdgeCrossingGap::new(CanvasPoint::new(50., 0.), 0.5, 20.);
+    let viewport = ViewportTransform {
+        zoom: 2.,
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    bridge_commands(&path, viewport, &[gap], &mut Default::default(), &mut out);
+    let [
+        _,
+        PathCommand::LineTo(a),
+        PathCommand::CubicTo {
+            control1,
+            control2,
+            to: b,
+        },
+        PathCommand::LineTo(end),
+    ] = out[..]
+    else {
+        panic!("{out:?}")
+    };
+    assert_eq!((a.x, b.x, end.x), (45., 55., 100.));
+    assert!(control1.y < 0. && control2.y == control1.y);
+    let span = 90.0..110.0;
+    let fades = std::slice::from_ref(&span);
+    assert_eq!(crossing_alpha(fades, 90.), 1.);
+    assert_eq!(crossing_alpha(fades, 100.), 0.);
+    assert_eq!(crossing_alpha(fades, 107.75), 0.5);
+}
+
+#[test]
+fn bridge_preserves_disjoint_trunk_arms() {
+    let path = [
+        PathCommand::MoveTo(CanvasPoint::new(0., 0.)),
+        PathCommand::LineTo(CanvasPoint::new(100., 0.)),
+        PathCommand::MoveTo(CanvasPoint::new(50., 0.)),
+        PathCommand::LineTo(CanvasPoint::new(50., 100.)),
+    ];
+    let gap = EdgeCrossingGap::new(CanvasPoint::new(50., 50.), 0.75, 12.);
+    let mut out = Vec::new();
+    bridge_commands(
+        &path,
+        ViewportTransform::default(),
+        &[gap],
+        &mut Default::default(),
+        &mut out,
+    );
+    assert_eq!(out[..3], path[..3]);
+    assert!(matches!(out[4], PathCommand::CubicTo { .. }));
+}
+
+#[test]
+fn horizontal_halo_keeps_the_entire_opaque_approach_after_simplification() {
+    let path = [
+        PathCommand::MoveTo(CanvasPoint::default()),
+        PathCommand::LineTo(CanvasPoint::new(100., 0.)),
+    ];
+    let gap = EdgeCrossingGap::new(CanvasPoint::new(50., 0.), 0.5, 10.);
+    let mut walk = jellyflow::StrokeWalkScratch::default();
+    let interval = prepare_edge_stroke_into(
+        &path,
+        ViewportTransform::default(),
+        &[gap],
+        &[],
+        jellyflow::EdgeStrokePrepareOptions::new(4.).with_cap(StrokeCap::Butt),
+        &mut walk,
+    )
+    .unwrap()
+    .interval;
+    let (mut fades, mut stops) = (Vec::new(), Vec::new());
+    prepare_halo_fades(true, &mut walk.gaps, &mut fades, &mut stops);
+    assert_eq!(stops, [45., 47.25, 52.75, 55.]);
+    let ink = Hsla::from(crate::backend::rgb(0x3266cc));
+    let mut bands = Vec::new();
+    walk_visible_stroke_runs_with_scratch(
+        &walk.screen_segments,
+        interval.shaft.clone(),
+        ViewRect::new(ViewPoint::new(-10., -10.), ViewSize::new(120., 20.)),
+        &[],
+        &walk.gaps,
+        None,
+        0.,
+        MAX_VISIBLE_DASHES,
+        &mut walk.intervals,
+        &mut walk.run,
+        |run| {
+            solve_ribbon_sections_with_stops(
+                run,
+                [StrokeCap::Butt; 2],
+                &stops,
+                |_| 2.,
+                |sections| {
+                    gradient_bands_with_fades(
+                        &mut Default::default(),
+                        1.,
+                        sections,
+                        &interval,
+                        (ink, ink),
+                        &fades,
+                        |outline, _, from, to, _| {
+                            let x = outline.iter().map(|p| p.x);
+                            bands.push((
+                                x.clone().fold(f32::INFINITY, f32::min),
+                                x.fold(f32::NEG_INFINITY, f32::max),
+                                from.color.a,
+                                to.color.a,
+                            ));
+                        },
+                    );
+                },
+                &mut RibbonScratch::default(),
+            );
+        },
+    );
+    // Both endpoints of each linear band determine every cross-section in it.
+    assert_eq!(
+        bands,
+        [
+            (0., 45., 1., 1.),
+            (45., 47.25, 1., 0.),
+            (52.75, 55., 0., 1.),
+            (55., 100., 1., 1.)
+        ]
+    );
+}
+
+#[test]
+fn bridge_starts_on_the_correct_arm_even_when_move_to_reuses_the_endpoint() {
+    let joint = CanvasPoint::new(50., 0.);
+    let path = [
+        PathCommand::MoveTo(CanvasPoint::default()),
+        PathCommand::LineTo(joint),
+        PathCommand::MoveTo(joint),
+        PathCommand::LineTo(CanvasPoint::new(50., 50.)),
+    ];
+    let mut out = Vec::new();
+    let gap = EdgeCrossingGap::new(CanvasPoint::new(50., 2.), 0.52, 10.);
+    bridge_commands(
+        &path,
+        ViewportTransform::default(),
+        &[gap],
+        &mut Default::default(),
+        &mut out,
+    );
+    assert_eq!(out[..3], path[..3]);
+    assert!(
+        matches!(out[4], PathCommand::CubicTo { to, .. } if to.x == 50. && (to.y - 7.).abs() < 0.001)
+    );
 }

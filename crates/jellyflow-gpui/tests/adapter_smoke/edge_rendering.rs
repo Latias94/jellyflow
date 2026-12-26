@@ -317,7 +317,7 @@ fn marker_colors_override_shared_and_gradient_colors_per_end(cx: &mut TestAppCon
         });
         vcx.refresh().unwrap();
         vcx.update(|window, cx| {
-            let bg = canvas.read(cx).appearance().theme.background;
+            let bg = canvas.read(cx).appearance().theme.surface.background;
             let mut rings: Vec<_> = window
                 .painted_quads()
                 .into_iter()
@@ -386,16 +386,18 @@ fn summary_bracket_and_mixed_fork_use_independent_styles(cx: &mut TestAppContext
         .with_profile(
             CanvasProfile::mindmap().with_derived_structural_connectors(EdgeRoute::fork_spine()),
         )
-        .with_edge_style_resolver(edge_style_resolver(move |_, target, _| match *target {
-            EdgeStyleTarget::SummaryBracket {
-                summary_node,
-                parent,
-                branch_depth,
-                root_branch,
-                selected,
-                hovered,
-                emphasis,
-            } => {
+        .with_edge_style_resolver(edge_style_resolver(move |_, target, _| match target {
+            EdgeStyleTarget::SummaryBracket { item } => {
+                let jellyflow::SummaryBracketPaintItem {
+                    summary_node,
+                    parent,
+                    branch_depth,
+                    root_branch,
+                    selected,
+                    hovered,
+                    emphasis,
+                    ..
+                } = *item;
                 assert_eq!((summary_node, parent), (summary, root));
                 assert_eq!((branch_depth, root_branch), (1, Some(summary)));
                 assert_eq!(emphasis, NodeEmphasis::Normal);
@@ -409,10 +411,10 @@ fn summary_bracket_and_mixed_fork_use_independent_styles(cx: &mut TestAppContext
                     .with_target_marker(EdgeMarkerKind::Circle)
             }
             EdgeStyleTarget::SharedTrunk { .. } => EdgeStyle::default(),
-            EdgeStyleTarget::Edge { target, .. } if target == fork => EdgeStyle::default()
+            EdgeStyleTarget::Edge { item, .. } if item.target == fork => EdgeStyle::default()
                 .with_color(gpui::hsla(0.3, 0.8, 0.5, 1.))
                 .with_width(5.),
-            EdgeStyleTarget::Edge { target, .. } if target == floating => EdgeStyle::default()
+            EdgeStyleTarget::Edge { item, .. } if item.target == floating => EdgeStyle::default()
                 .with_color(gpui::hsla(0.6, 0.8, 0.5, 1.))
                 .with_width(2.),
             _ => panic!("unexpected target {target:?}"),
@@ -501,7 +503,10 @@ fn derived_fork_styles_and_hits_need_no_authored_edge(cx: &mut TestAppContext) {
             }
             assert!(target.is_derived_structural());
             assert_eq!(target.authored_edge(), None);
-            let EdgeStyleTarget::Edge {
+            let EdgeStyleTarget::Edge { item, .. } = target else {
+                unreachable!()
+            };
+            let jellyflow::EdgePaintItem {
                 view_edge,
                 source,
                 target,
@@ -510,10 +515,7 @@ fn derived_fork_styles_and_hits_need_no_authored_edge(cx: &mut TestAppContext) {
                 branch_depth,
                 root_branch,
                 ..
-            } = *target
-            else {
-                unreachable!()
-            };
+            } = *item;
             assert_eq!(view_edge, ViewEdgeId::Structural(target));
             assert_eq!((source, target), (effective_source, effective_target));
             observed

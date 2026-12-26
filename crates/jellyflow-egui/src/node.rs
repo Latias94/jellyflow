@@ -5,9 +5,9 @@ use egui::{Color32, Pos2, Rect, Response, Role, Sense, Ui, Vec2, WidgetInfo, vec
 use jellyflow::{
     CanvasPaintLayer, CanvasPoint, CanvasRect, CanvasSize, CanvasView, ConnectionPreview,
     DropCommitOutcome, DropIntent, DropPreview, DropRequest, EdgeAnchor, EdgeId, EdgeKind,
-    EdgeLabelItem, EdgeStyleTarget, EdgeVisualRole, HandlePosition, HostPartId, MeasuredPort,
-    MiniMapNodeRect, MiniMapProjection, NodeEmphasis, NodeId, NodeLayoutItem, NodeLod, PortId,
-    PortMeasurement, ViewPoint, ViewRect, ViewSize, ViewportTransform,
+    EdgeLabelItem, EdgeStyleTarget, HandlePosition, HostPartId, MeasuredPort, MiniMapNodeRect,
+    MiniMapProjection, NodeEmphasis, NodeId, NodeLayoutItem, NodeLod, PortId, PortMeasurement,
+    ViewPoint, ViewRect, ViewSize, ViewportTransform,
 };
 use rustc_hash::FxHashMap;
 
@@ -15,9 +15,10 @@ use crate::input::WidgetRegions;
 use crate::paint::Projection;
 
 /// Frame context passed to a [`CanvasLayerPainter`] during [`show`](crate::FlowCanvasState::show).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct CanvasPaintContext<'a> {
+    pub(crate) hull_scratch: &'a RefCell<crate::paint::HullScratch>,
     pub(crate) frame: &'a jellyflow::FramePlan,
     pub(crate) hits: &'a RefCell<jellyflow::FrameHits>,
     pub(crate) clip: Rect,
@@ -30,6 +31,22 @@ pub struct CanvasPaintContext<'a> {
     pub lod: NodeLod,
     /// World-space bounds of the full viewport, before clipping by the parent UI.
     pub visible_canvas: Option<CanvasRect>,
+}
+
+// Reusable drawing storage is independent of the published frame and layer.
+impl PartialEq for CanvasPaintContext<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.frame == other.frame
+            && self.hits == other.hits
+            && self.clip == other.clip
+            && self.host_part_min_hit_size == other.host_part_min_hit_size
+            && self.layer == other.layer
+            && self.rect == other.rect
+            && self.viewport == other.viewport
+            && self.viewport_size == other.viewport_size
+            && self.lod == other.lod
+            && self.visible_canvas == other.visible_canvas
+    }
 }
 
 impl CanvasPaintContext<'_> {
@@ -66,7 +83,14 @@ impl CanvasPaintContext<'_> {
         stroke: Option<egui::Stroke>,
         dash: Option<(f32, f32)>,
     ) {
-        crate::paint::path_commands(painter, self.projection(), commands, fill, stroke, dash);
+        self.hull_scratch.borrow_mut().paint(
+            painter,
+            self.projection(),
+            commands,
+            fill,
+            stroke,
+            dash,
+        );
     }
 
     pub const fn layer(&self) -> CanvasPaintLayer {
@@ -148,6 +172,8 @@ pub struct NodeRenderContext<'a> {
     pub(crate) suppress_text: bool,
     pub(crate) ports: PortMeasurement,
     pub(crate) widgets: WidgetRegions,
+    /// Screen-space card geometry used only for this frame's interaction rings.
+    pub chrome_hint: jellyflow::NodeChromeHint,
     pub(crate) accessible_label: Option<String>,
     pub(crate) port_enabled: &'a dyn Fn(PortId) -> bool,
     pub(crate) compatibility: &'a dyn Fn(PortId) -> Option<bool>,
@@ -502,9 +528,12 @@ impl MiniMapPaintContext {
 
 pub type MiniMapNodeTarget = MiniMapNodeRect;
 pub type NodeRenderer<'a, S> = dyn FnMut(&mut Ui, &S, &mut NodeRenderContext<'_>) + 'a;
-pub type EdgeStyleResolver<'a, S> = dyn FnMut(&S, EdgeStyleTarget) -> EdgeStyle + 'a;
-pub type EdgeVisualStyleResolver<'a, S> =
-    dyn FnMut(&S, EdgeStyleTarget, EdgeVisualRole) -> EdgeStyle + 'a;
+/// Receives each visible target once per frame. Use target.role() for interaction
+/// state and return resting widths unless automatic emphasis is disabled.
+/// Exiting items carry retained facts and may no longer exist in the source.
+pub type EdgeStyleResolver<'a, S> = dyn FnMut(&S, EdgeStyleTarget<'_>) -> EdgeStyle + 'a;
+pub type ContainerHullStyleResolver<'a, S> =
+    dyn FnMut(&S, NodeId) -> jellyflow::ContainerHullOverride<Color32> + 'a;
 pub type MiniMapStyleResolver<'a, S> = dyn FnMut(&S, MiniMapNodeTarget) -> MiniMapNodeStyle + 'a;
 /// Draws between the minimap scene and its viewport lens, using the minimap's clip rectangle.
 pub type MiniMapOverlayPainter<'a, S> = dyn FnMut(&egui::Painter, &S, &MiniMapPaintContext) + 'a;
@@ -742,7 +771,8 @@ pub struct FlowCanvasCallbacks<'a, S: ?Sized> {
     pub node_adornments: Option<&'a mut NodeAdornment<'a, S>>,
     pub paint_layer: Option<&'a mut CanvasLayerPainter<'a, S>>,
     pub edge_style: Option<&'a mut EdgeStyleResolver<'a, S>>,
-    pub edge_visual_style: Option<&'a mut EdgeVisualStyleResolver<'a, S>>,
+    /// Override the global hull style per container. Return Hide to suppress the hull.
+    pub hull_style: Option<&'a mut ContainerHullStyleResolver<'a, S>>,
     pub minimap_style: Option<&'a mut MiniMapStyleResolver<'a, S>>,
     pub drop_preview_painter: Option<&'a mut DropPreviewPainter<'a, S>>,
     pub edge_splice: Option<&'a mut EdgeSpliceResolver<'a, S>>,
@@ -763,7 +793,7 @@ impl<'a, S: ?Sized> FlowCanvasCallbacks<'a, S> {
             node_adornments: None,
             paint_layer: None,
             edge_style: None,
-            edge_visual_style: None,
+            hull_style: None,
             minimap_style: None,
             drop_preview_painter: None,
             edge_splice: None,
@@ -795,28 +825,20 @@ impl<'a, S: ?Sized> FlowCanvasCallbacks<'a, S> {
         }
     }
 
-    /// Installs the resolver receiving the core interaction role, taking precedence over edge_style.
-    pub fn with_edge_visual_style_resolver(
-        mut self,
-        resolver: &'a mut EdgeVisualStyleResolver<'a, S>,
-    ) -> Self {
-        self.edge_visual_style = Some(resolver);
+    /// Installs the resolver for all edge roles, including previews and retained exits.
+    pub fn with_edge_style_resolver(mut self, resolver: &'a mut EdgeStyleResolver<'a, S>) -> Self {
+        self.edge_style = Some(resolver);
         self
     }
 
     pub(crate) fn resolve_edge_style(
         &mut self,
         source: &S,
-        target: EdgeStyleTarget,
-        role: EdgeVisualRole,
+        target: EdgeStyleTarget<'_>,
     ) -> EdgeStyle {
-        if let Some(resolve) = self.edge_visual_style.as_mut() {
-            resolve(source, target, role)
-        } else {
-            self.edge_style
-                .as_mut()
-                .map_or_else(EdgeStyle::default, |resolve| resolve(source, target))
-        }
+        self.edge_style
+            .as_mut()
+            .map_or_else(EdgeStyle::default, |resolve| resolve(source, target))
     }
 
     pub fn on_paint_layer(&mut self, painter: &'a mut CanvasLayerPainter<'a, S>) -> &mut Self {
@@ -842,12 +864,9 @@ pub struct FlowCanvasCallbacksWithMinimap<'a, S: ?Sized> {
 }
 
 impl<'a, S: ?Sized> FlowCanvasCallbacksWithMinimap<'a, S> {
-    /// Installs the resolver receiving the core interaction role, taking precedence over edge_style.
-    pub fn with_edge_visual_style_resolver(
-        mut self,
-        resolver: &'a mut EdgeVisualStyleResolver<'a, S>,
-    ) -> Self {
-        self.callbacks = self.callbacks.with_edge_visual_style_resolver(resolver);
+    /// Installs the resolver for all edge roles, including previews and retained exits.
+    pub fn with_edge_style_resolver(mut self, resolver: &'a mut EdgeStyleResolver<'a, S>) -> Self {
+        self.callbacks = self.callbacks.with_edge_style_resolver(resolver);
         self
     }
 

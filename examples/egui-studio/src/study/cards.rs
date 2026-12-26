@@ -176,6 +176,7 @@ impl CardRenderer<'_> {
                 } else {
                     style.radius_px * zoom
                 };
+                nc.chrome_hint.corner_radius = Some(radius.round());
                 let stroke = if nc.item.selected {
                     2.0
                 } else {
@@ -290,6 +291,7 @@ impl CardRenderer<'_> {
                 let pad_x = (style.padding_x_px * zoom).round().max(3.0);
                 let pad_y = (style.padding_y_px * zoom).round().max(3.0);
                 let radius = (style.radius_px * zoom).round() as u8;
+                nc.chrome_hint.corner_radius = Some(f32::from(radius));
                 egui::Frame::new()
                     .fill(surface)
                     .stroke(Stroke::new(

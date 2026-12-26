@@ -525,11 +525,13 @@ fn formatter_receives_the_focused_title_and_a_visible_minimap_landmark() {
     let mut canvas = FlowCanvasState::default().with_a11y_formatter(std::rc::Rc::new(Labels));
     canvas.select_all(&store);
     for visible in [true, false] {
-        canvas.appearance.minimap = if visible {
-            MiniMapPlacement::TopRight
-        } else {
-            MiniMapPlacement::Hidden
-        };
+        crate::support::configure_minimap(&mut canvas, |m| {
+            m.placement = if visible {
+                MiniMapPlacement::TopRight
+            } else {
+                MiniMapPlacement::Hidden
+            }
+        });
         let out = run_frame(&ctx, raw_frame(0., vec![]), |ui| {
             let mut draw =
                 |ui: &mut egui::Ui, store: &GraphStore, n: &mut NodeRenderContext<'_>| {
@@ -577,9 +579,7 @@ fn indicator_hit_follows_scaled_paint_and_avoids_backdrop_cards() {
     let mut step = |canvas: &mut FlowCanvasState, store: &mut GraphStore, time, events| {
         let mut result = None;
         let out = run_frame(&ctx, raw_frame(time, events), |ui| {
-            ui.style_mut()
-                .text_styles
-                .insert(egui::TextStyle::Small, egui::FontId::proportional(30.));
+            canvas.appearance.indicator_style.font_size_px = 30.;
             let mut draw = |ui: &mut egui::Ui, _: &GraphStore, n: &mut NodeRenderContext<'_>| {
                 let r = ui.put(n.rect, egui::Button::new("Underlying card"));
                 n.nodrag_response(&r);
@@ -678,7 +678,7 @@ fn unnamed_cards_and_wire_endpoints_reach_localization_without_english_titles() 
             }
             _ => None,
         });
-    canvas.appearance.minimap = MiniMapPlacement::TopRight;
+    crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::TopRight);
     let mut render = |canvas: &mut FlowCanvasState, time| {
         let out = run_frame(&ctx, raw_frame(time, vec![]), |ui| {
             let mut draw = |ui: &mut egui::Ui, _: &GraphStore, n: &mut NodeRenderContext<'_>| {
@@ -717,7 +717,7 @@ fn unnamed_cards_and_wire_endpoints_reach_localization_without_english_titles() 
             "{label}"
         );
     }
-    canvas.appearance.minimap = MiniMapPlacement::Hidden;
+    crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::Hidden);
     let hidden = render(&mut canvas, 0.1);
     assert!(
         !hidden
@@ -725,7 +725,7 @@ fn unnamed_cards_and_wire_endpoints_reach_localization_without_english_titles() 
             .any(|(_, n)| n.label() == Some("Overview map"))
     );
     assert!(hidden.iter().any(|(_, n)| n.label() == Some("Salida")));
-    canvas.appearance.minimap = MiniMapPlacement::TopRight;
+    crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::TopRight);
     canvas.set_a11y_formatter(None);
     let restored = render(&mut canvas, 0.2);
     for label in ["Canvas minimap", "Color, left port", "right port"] {

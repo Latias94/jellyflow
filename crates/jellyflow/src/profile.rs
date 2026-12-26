@@ -497,6 +497,88 @@ pub enum ResizeHandleStyle {
     EdgeHitOnly,
 }
 
+/// Panel geometry shared by painting, projection and hit testing.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MiniMapLayout {
+    pub placement: crate::MiniMapPlacement,
+    pub insets: ViewInsets,
+    pub size: ViewSize,
+    pub min_viewport: ViewSize,
+    pub inner_padding_px: f32,
+}
+impl Default for MiniMapLayout {
+    fn default() -> Self {
+        Self {
+            placement: Default::default(),
+            insets: ViewInsets::all(8.),
+            size: ViewSize::new(196., 126.),
+            min_viewport: ViewSize::new(420., 260.),
+            inner_padding_px: 8.,
+        }
+    }
+}
+impl MiniMapLayout {
+    pub fn panel_rect(self, viewport: ViewSize) -> Option<crate::ViewRect> {
+        crate::resolve_minimap_panel_rect(
+            viewport,
+            self.placement,
+            self.size,
+            self.min_viewport,
+            self.insets,
+        )
+    }
+}
+// Flatten only the wire representation, keeping legacy fields out of runtime state.
+mod minimap_wire {
+    use super::*;
+    #[derive(Default, Deserialize)]
+    struct PartialLayout {
+        placement: Option<crate::MiniMapPlacement>,
+        insets: Option<ViewInsets>,
+        size: Option<ViewSize>,
+        min_viewport: Option<ViewSize>,
+        inner_padding_px: Option<f32>,
+    }
+    #[derive(Deserialize)]
+    struct LayoutFields {
+        minimap: Option<PartialLayout>,
+        minimap_size: Option<ViewSize>,
+        minimap_min_viewport: Option<ViewSize>,
+        minimap_insets: Option<ViewInsets>,
+        minimap_margin_px: Option<f32>,
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<MiniMapLayout, D::Error> {
+        let old = LayoutFields::deserialize(d)?;
+        let nested = old.minimap.unwrap_or_default();
+        let defaults = MiniMapLayout::default();
+        Ok(MiniMapLayout {
+            size: nested.size.or(old.minimap_size).unwrap_or(defaults.size),
+            min_viewport: nested
+                .min_viewport
+                .or(old.minimap_min_viewport)
+                .unwrap_or(defaults.min_viewport),
+            insets: nested
+                .insets
+                .or(old.minimap_insets)
+                .or_else(|| old.minimap_margin_px.map(ViewInsets::all))
+                .unwrap_or(defaults.insets),
+            placement: nested.placement.unwrap_or(defaults.placement),
+            inner_padding_px: nested.inner_padding_px.unwrap_or(defaults.inner_padding_px),
+        })
+    }
+    pub fn serialize<S: serde::Serializer>(
+        layout: &MiniMapLayout,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Nested<'a> {
+            minimap: &'a MiniMapLayout,
+        }
+        Nested { minimap: layout }.serialize(s)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(default)]
@@ -519,10 +601,10 @@ pub struct SceneSettings {
     pub edge_pick_radius_px: f32,
     /// Separation between parallel routes in canvas units.
     pub parallel_edge_spacing: f32,
-    pub minimap_min_viewport: ViewSize,
-    pub minimap_size: ViewSize,
-    pub minimap_insets: Option<ViewInsets>,
-    pub minimap_margin_px: f32,
+    #[serde(flatten, with = "minimap_wire")]
+    pub minimap: MiniMapLayout,
+    #[serde(default)]
+    pub summary_bracket_shape: crate::SummaryBracketShape,
     pub include_unmeasured_offscreen: bool,
     pub include_unlabeled_edge_labels: bool,
     pub show_resize_handles: bool,
@@ -561,10 +643,8 @@ impl Default for SceneSettings {
             handle_hit_radius_px: 9.0,
             edge_pick_radius_px: 12.0,
             parallel_edge_spacing: crate::routing::DEFAULT_PARALLEL_EDGE_SPACING,
-            minimap_min_viewport: ViewSize::new(420.0, 260.0),
-            minimap_size: ViewSize::new(196.0, 126.0),
-            minimap_insets: None,
-            minimap_margin_px: 8.0,
+            minimap: Default::default(),
+            summary_bracket_shape: Default::default(),
             include_unmeasured_offscreen: false,
             include_unlabeled_edge_labels: false,
             show_resize_handles: true,
@@ -972,13 +1052,44 @@ impl SideAnchorFanOutPolicy {
 #[non_exhaustive]
 pub enum EdgeCrossingPolicy {
     #[default]
+    #[serde(alias = "none")]
     Off,
+    /// A raised arc across the intersection in vector exports.
+    Bridge {
+        width_px: f32,
+        max_crossings: usize,
+    },
+    /// A soft knockout behind the crossing in vector exports.
+    Halo {
+        width_px: f32,
+        max_crossings: usize,
+    },
     Gap {
         width_px: f32,
         max_crossings: usize,
     },
 }
 impl EdgeCrossingPolicy {
+    /// Explicitly disable crossings. Preserves the legacy serialized spelling.
+    #[allow(non_upper_case_globals)]
+    pub const None: Self = Self::Off;
+    pub(crate) fn limits(self) -> Option<(f32, usize)> {
+        match self {
+            Self::Off => None,
+            Self::Gap {
+                width_px,
+                max_crossings,
+            }
+            | Self::Bridge {
+                width_px,
+                max_crossings,
+            }
+            | Self::Halo {
+                width_px,
+                max_crossings,
+            } => Some((width_px, max_crossings)),
+        }
+    }
     #[must_use]
     pub const fn subtle() -> Self {
         Self::Gap {

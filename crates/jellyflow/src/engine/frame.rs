@@ -1,5 +1,5 @@
 use crate::{
-    CanvasPart, EdgeId, FrameHits, FramePlan, GraphSource, HitPlan, InputContext, MiniMapPlacement,
+    CanvasPart, EdgeId, FrameHits, FramePlan, GraphSource, HitPlan, InputContext,
     MiniMapProjection, MountPlan, NodeId, NodeMeasurement, OverlayId, OverlayOwner, ViewPoint,
     ViewRect, ViewSize,
 };
@@ -285,6 +285,7 @@ impl CanvasEngine {
         }
         if self.last_frame_rev == Some(frame.frame_rev) {
             self.last_stats = Some(frame.stats);
+            frame.hit_plan.hide_drop_badges = self.hide_drop_badges;
             frame.hit_plan.native_indicators = self.native_indicators;
             self.hit_plan = Some(frame.hit_plan.clone());
         }
@@ -449,8 +450,7 @@ impl CanvasEngine {
         let panel = panel.map(|p| p.filter(|r| r.is_positive_finite()));
         let padding = inner_padding_px
             .filter(|p| p.is_finite())
-            .unwrap_or(8.0)
-            .max(0.0);
+            .map(|p| p.max(0.));
         if (self.minimap_override, self.minimap_padding_px) == (panel, padding) {
             return false;
         }
@@ -481,38 +481,13 @@ impl CanvasEngine {
         self.apply_minimap_override(None, None)
     }
 
-    /// Resolves and applies the minimap panel override for `viewport`, `placement`, and `style`.
-    ///
-    /// Unset size, minimum viewport, and insets fall back to [`crate::SceneSettings`]. Replacing
-    /// the override cancels a captured minimap projection, so visible-to-visible panel changes are
-    /// deferred while a minimap drag is in progress, while hiding or collapsing the panel is always
-    /// honored immediately.
-    pub fn sync_minimap_override<C>(
-        &mut self,
-        viewport: ViewSize,
-        placement: MiniMapPlacement,
-        style: &crate::paint::MiniMapStyle<C>,
-    ) {
-        let scene = self.profile().scene;
-        let insets = style.insets.or(scene.minimap_insets).or_else(|| {
-            scene
-                .minimap_margin_px
-                .is_finite()
-                .then(|| crate::ViewInsets::all(scene.minimap_margin_px))
-        });
-        let panel = insets.and_then(|insets| {
-            crate::resolve_minimap_panel_rect(
-                viewport,
-                placement,
-                style.size.unwrap_or(scene.minimap_size),
-                style.min_viewport.unwrap_or(scene.minimap_min_viewport),
-                insets,
-            )
-        });
+    /// Defer changes to a visible override while dragging, but allow immediate hiding.
+    pub fn sync_minimap_override(&mut self, viewport: ViewSize, layout: &crate::MiniMapLayout) {
+        let panel = layout.panel_rect(viewport);
         if panel.is_some() && self.minimap_panel_rect().is_some() && self.is_minimap_dragging() {
             return;
         }
-        self.set_minimap_override(Some(panel), Some(style.inner_padding_px));
+        self.set_minimap_override(Some(panel), Some(layout.inner_padding_px));
     }
 
     #[must_use]
@@ -789,6 +764,13 @@ impl CanvasEngine {
         self.awaiting_drop_label_publish = false;
     }
 
+    /// Call before planning a frame and whenever the preview style changes.
+    pub fn sync_drop_preview_style(&mut self, style: &crate::DropPreviewStyle) {
+        self.hide_drop_badges = !style.show_badges;
+        if let Some(plan) = self.hit_plan.as_mut() {
+            plan.hide_drop_badges = self.hide_drop_badges;
+        }
+    }
     /// The latest hit plan, if the scene has not been invalidated since it was built.
     #[must_use]
     pub fn hit_plan(&self) -> Option<&HitPlan> {
@@ -825,6 +807,7 @@ impl CanvasEngine {
                 &mut plan,
                 self.buffers.input_geometry.get_or_insert_with(Box::default),
             );
+            plan.hide_drop_badges = self.hide_drop_badges;
             plan.native_indicators = self.native_indicators;
             plan.frame_rev = self.frame_rev;
             if let Some(nodes) = plan.live_node_overrides(source.document_key()) {
@@ -914,7 +897,8 @@ impl CanvasEngine {
             self.viewport_size,
             presentation,
             rect,
-            self.minimap_padding_px,
+            self.minimap_padding_px
+                .unwrap_or(self.profile().scene.minimap.inner_padding_px),
         )
     }
 }

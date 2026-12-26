@@ -1,9 +1,6 @@
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Sense, Vec2, pos2, vec2};
 use jellyflow::{CanvasEvent, CanvasPoint, CanvasSize, Graph, GraphStore, Node};
-use jellyflow_egui::{
-    CanvasAppearance, FlowCanvasCallbacks, FlowCanvasState, GridStyle, MiniMapPlacement,
-    NodeRenderContext,
-};
+use jellyflow_egui::{CanvasAppearance, FlowCanvasCallbacks, FlowCanvasState, NodeRenderContext};
 
 use super::support::{
     button, card, key, raw_frame, run_frame, step_canvas, store_with_graph_clipboard,
@@ -269,14 +266,11 @@ fn double_click_defers_to_release_cancels_on_drag_and_minimap_hides_in_narrow_vi
     );
     let mut store = GraphStore::new(graph);
     let mut canvas = FlowCanvasState::default().with_appearance(
-        CanvasAppearance::default()
-            .with_grid(GridStyle::None)
-            .with_minimap(MiniMapPlacement::BottomRight)
-            .with_minimap_style(
-                jellyflow_egui::MiniMapStyle::egui_defaults()
-                    .with_min_viewport(jellyflow::ViewSize::new(560.0, 300.0)),
-            ),
+        CanvasAppearance::default().with_background(jellyflow::CanvasBackground::none()),
     );
+    crate::support::configure_minimap(&mut canvas, |m| {
+        m.min_viewport = jellyflow::ViewSize::new(560., 300.);
+    });
     let egui = egui::Context::default();
 
     let run_sized = |canvas: &mut FlowCanvasState,

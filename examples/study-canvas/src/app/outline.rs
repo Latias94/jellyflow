@@ -193,21 +193,23 @@ impl StudyCanvasWorkspace {
                                 let card_title = node.data.title.clone();
                                 let layout = self.layout.borrow();
                                 let theme = &layout.preset.theme;
-                                let accent = if is_cluster
-                                    || theme.skeleton.branch.color_mode
-                                        == jellyflow_mindmap::BranchColorMode::ByDepth
+                                let accent = if theme.skeleton.branch.color_mode
+                                    == jellyflow_mindmap::BranchColorMode::ByDepth
                                 {
                                     node.data.accent.stripe(dark)
                                 } else {
-                                    color(
-                                        node_style(
-                                            store,
-                                            theme,
-                                            node_id,
-                                            Some(layout.mode.orientation()),
-                                        )
-                                        .accent,
+                                    let branch = node_style(
+                                        store,
+                                        theme,
+                                        node_id,
+                                        Some(layout.mode.orientation()),
                                     )
+                                    .accent;
+                                    if is_cluster {
+                                        crate::cards::chapter_ink(branch, dark)
+                                    } else {
+                                        color(branch)
+                                    }
                                 };
                                 let is_selected = selected_nodes.contains(&node_id);
                                 let revealed = !is_selected && self.revealed.get() == Some(node_id);

@@ -27,6 +27,7 @@ pub enum OverlayPrimitive {
     },
     Ring {
         node: NodeId,
+        outset: f32,
         rect: ViewRect,
         width: f32,
         opacity: f32,
@@ -83,6 +84,23 @@ pub enum OverlayPrimitive {
         filled: bool,
     },
 }
+impl OverlayPrimitive {
+    /// Resolve a frame-local card radius in logical pixels. When the host supplied
+    /// no hint the adapter can still use its own chrome defaults.
+    pub fn node_corner_radius(&self, hits: &crate::FrameHits) -> Option<f32> {
+        let (node, outset, rect) = match *self {
+            Self::Wash { node, rect, .. } => (node, 0., rect),
+            Self::Ring {
+                node, outset, rect, ..
+            } => (node, outset, rect),
+            _ => return None,
+        };
+        let radius = hits.node_chrome_hint(node)?.corner_radius?;
+        radius
+            .is_finite()
+            .then(|| super::concentric_radius_for_rect(radius, outset, rect))
+    }
+}
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct InteractionOverlayScene {
     pub primitives: Vec<(OverlayLayer, OverlayPrimitive)>,
@@ -133,7 +151,7 @@ pub fn build_interaction_overlay_primitives(
                     Wash {
                         node: n.id,
                         rect: n.screen_rect(),
-                        opacity: chrome.emphasis_wash_opacity * n.emphasis_dim,
+                        opacity: chrome.overlay.emphasis_wash_opacity * n.emphasis_dim,
                     },
                 ));
             }
@@ -143,16 +161,17 @@ pub fn build_interaction_overlay_primitives(
         let node = n.id;
         let rect = n.screen_rect();
         let lift = n.drag_elevation;
-        let opacity = (chrome.hover_ring_opacity * n.hover_progress
-            + chrome.lift_ring_opacity * lift)
+        let opacity = (chrome.overlay.hover_ring_opacity * n.hover_progress
+            + chrome.overlay.lift_ring_opacity * lift)
             * (1. - n.emphasis_dim);
         if opacity > 0.
-            && !(chrome.focus_replaces_hover && frame.keyboard_focus_visible && n.selected)
+            && !(chrome.overlay.focus_replaces_hover && frame.keyboard_focus_visible && n.selected)
         {
             v.push((
                 L::NodeRings,
                 Ring {
                     node,
+                    outset: 1. + 2. * lift,
                     rect: expanded(rect, 1. + 2. * lift),
                     width: 1. + lift,
                     opacity,
@@ -162,11 +181,14 @@ pub fn build_interaction_overlay_primitives(
             ));
         }
         if frame.keyboard_focus_visible && n.selected {
-            for ((pad, width), background) in chrome.focus_rings.into_iter().zip([true, false]) {
+            for ((pad, width), background) in
+                chrome.overlay.focus_rings.into_iter().zip([true, false])
+            {
                 v.push((
                     L::NodeRings,
                     Ring {
                         node,
+                        outset: pad,
                         rect: expanded(rect, pad),
                         width,
                         opacity: 1.,
@@ -263,7 +285,7 @@ pub fn build_interaction_overlay_primitives(
                 opacity: if p.group_resize.is_some() {
                     0.9
                 } else {
-                    chrome.group_rest_opacity
+                    chrome.overlay.group_rest_opacity
                 },
                 dash: (5., 4.),
             },
@@ -311,7 +333,7 @@ pub fn build_interaction_overlay_primitives(
             let connect = matches!(target, HitTarget::Connect(..));
             let opacity = if progressive && !forced {
                 (0.48 + 0.52 * hover.clamp(0., 1.)) * (0.65 + 0.35 * progress.clamp(0., 1.))
-            } else if connect && !forced && !chrome.connect_halo {
+            } else if connect && !forced && !chrome.overlay.connect_halo {
                 0.65 + 0.35 * progress
             } else {
                 1.
@@ -335,7 +357,7 @@ pub fn build_interaction_overlay_primitives(
                 }
                 HitTarget::Connect(..) => {
                     let halo_progress = if progressive { hover } else { progress };
-                    if chrome.connect_halo && halo_progress > 0. {
+                    if chrome.overlay.connect_halo && halo_progress > 0. {
                         v.push((
                             L::Handles,
                             Halo {
@@ -348,7 +370,7 @@ pub fn build_interaction_overlay_primitives(
                     }
                     (radius, chrome.connect_handle_border_width)
                 }
-                _ => (radius, chrome.reconnect_border_width),
+                _ => (radius, chrome.overlay.reconnect_border_width),
             };
             let handle_filled =
                 filled || (progressive && hover > 0.) || (connect && hot) || active == Some(target);

@@ -454,6 +454,7 @@ pub struct RibbonScratch {
     inner: Vec<RibbonJoin>,
     sections: Vec<RibbonSection>,
     strip: Vec<StrokeSample>,
+    stopped: Vec<RibbonSection>,
 }
 
 /// Solve one continuous strip of samples with strictly increasing distances.
@@ -627,6 +628,57 @@ pub fn solve_ribbon_sections_with_caps(
     }
     solve_strip_with_caps(&strip, caps, &radius_at, &mut emit, scratch);
     scratch.strip = strip;
+}
+
+/// Insert sorted absolute paint stops after geometric simplification. Split the
+/// solved cross sections so a very short fade cannot shorten a neighboring miter.
+pub fn solve_ribbon_sections_with_stops(
+    run: &[StrokeSample],
+    caps: [StrokeCap; 2],
+    stops: &[f64],
+    radius_at: impl Fn(f64) -> f32,
+    mut emit: impl FnMut(&[RibbonSection]),
+    scratch: &mut RibbonScratch,
+) {
+    let mut out = std::mem::take(&mut scratch.stopped);
+    solve_ribbon_sections_with_caps(
+        run,
+        caps,
+        radius_at,
+        |sections| {
+            let mut i = stops.partition_point(|d| *d <= sections[0].distance_px);
+            if i == stops.len() || stops[i] >= sections.last().unwrap().distance_px {
+                emit(sections);
+                return;
+            }
+            out.clear();
+            out.push(sections[0]);
+            for pair in sections.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                while let Some(&d) = stops.get(i)
+                    && d < b.distance_px
+                {
+                    i += 1;
+                    if d <= out.last().unwrap().distance_px {
+                        continue;
+                    }
+                    let t = ((d - a.distance_px) / (b.distance_px - a.distance_px)) as f32;
+                    let mix = |p, q| Vector::between(p, q).along(p, t);
+                    out.push(RibbonSection {
+                        distance_px: d,
+                        center: mix(a.center, b.center),
+                        left: mix(a.left, b.left),
+                        right: mix(a.right, b.right),
+                        round_cap: false,
+                    });
+                }
+                out.push(b);
+            }
+            emit(&out);
+        },
+        scratch,
+    );
+    scratch.stopped = out;
 }
 
 /// Closed, consistently wound outline, including the final edge back to the first vertex.
@@ -850,6 +902,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn straight_halo_preserves_full_coverage_up_to_the_fade() {
+        let mut emitted = false;
+        let samples = [0., 45., 47.25].map(|d| StrokeSample {
+            point: P::new(d as f32, 0.),
+            distance_px: d,
+        });
+        solve_ribbon_sections_with_stops(
+            &samples,
+            [StrokeCap::Butt; 2],
+            &[45., 47.25],
+            |_| 10.,
+            |sections| {
+                emitted = true;
+                let coverage = |d| crate::stroke::crossing_coverage(&[45.0..55.0], d);
+                let stops: Vec<_> = sections
+                    .iter()
+                    .map(|s| (s.distance_px, coverage(s.distance_px)))
+                    .collect();
+                assert_eq!(stops, [(0., 1.), (45., 1.), (47.25, 0.)]);
+                for d in 0..=45 {
+                    let t = d as f32 / 45.;
+                    assert_eq!(stops[0].1 + t * (stops[1].1 - stops[0].1), 1.);
+                }
+            },
+            &mut RibbonScratch::default(),
+        );
+        assert!(emitted);
+    }
     #[test]
     fn short_collinear_leg_preserves_the_right_angle_outline() {
         let outline =

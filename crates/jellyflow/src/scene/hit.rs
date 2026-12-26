@@ -474,6 +474,7 @@ pub enum IndicatorOverride {
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct FrameHits {
+    chrome_hints: FxHashMap<NodeId, crate::NodeChromeHint>,
     overlays: Overlays,
     painted: FxHashSet<EdgeId>,
     valid: FxHashSet<LabelKey>,
@@ -494,7 +495,14 @@ pub struct FrameHits {
 }
 
 impl FrameHits {
+    pub fn set_node_chrome_hint(&mut self, id: NodeId, hint: crate::NodeChromeHint) {
+        self.chrome_hints.insert(id, hint);
+    }
+    pub fn node_chrome_hint(&self, id: NodeId) -> Option<crate::NodeChromeHint> {
+        self.chrome_hints.get(&id).copied()
+    }
     pub fn clear(&mut self) {
+        self.chrome_hints.clear();
         self.order = 0;
         self.index.clear();
         self.suppressed.clear();
@@ -931,6 +939,7 @@ pub struct HitPlan {
     pub(crate) occluders: Arc<[ViewRect]>,
     pub(crate) clip_changed: bool,
     pub(crate) native_indicators: bool,
+    pub(crate) hide_drop_badges: bool,
 }
 
 impl Default for HitGeometry {
@@ -971,6 +980,7 @@ impl HitPlan {
     pub(super) fn clear(&mut self) {
         self.frame_rev = 0;
         self.native_indicators = false;
+        self.hide_drop_badges = false;
         self.clip_changed = false;
         self.overlays.clear();
         self.deferred = None;
@@ -1676,7 +1686,8 @@ impl HitPlan {
                 Some(circle_bounds(handle.screen_pos, radius)),
             ));
         }
-        if let Some((node, side, rect)) = geometry.drop_badge
+        if !self.hide_drop_badges
+            && let Some((node, side, rect)) = geometry.drop_badge
             && rect.contains_point(point)
         {
             return Some(self.detail(CanvasPart::DropBadge { node, side }, Some(rect)));

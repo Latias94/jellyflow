@@ -629,7 +629,7 @@ fn badge_slot_paints_localized_child_label_when_wide_and_falls_back_to_plus_when
                 rect,
                 c.appearance().drop_preview_labels.child,
                 scale,
-                c.appearance().theme.drop_attach,
+                c.appearance().theme.drop.attach,
                 window,
             );
             let origin = c.view_to_window(jellyflow::ViewPoint::default());
@@ -735,16 +735,18 @@ fn minimap_paint_clamps_nonfinite_and_oversized_decorations() {
 
         ui.update(|window, cx| {
             let c = canvas.read(cx);
-            let theme = c.appearance().theme;
+            let theme = &c.appearance().theme;
             let quads = window.painted_quads();
             let panel_quad = quads
                 .iter()
-                .find(|q| q.background == crate::backend::solid_background(theme.minimap_bg))
+                .find(|q| {
+                    q.background == crate::backend::solid_background(theme.minimap.background)
+                })
                 .expect("minimap panel quad must be painted");
             let lens_quad = quads
                 .iter()
                 .find(|q| {
-                    q.background == crate::backend::solid_background(theme.minimap_viewport_fill)
+                    q.background == crate::backend::solid_background(theme.minimap.viewport_fill)
                 })
                 .expect("minimap viewport lens quad must be painted");
 
@@ -974,7 +976,7 @@ fn appearance_comfortable_hit_targets_raster_frozen_and_reexports_parity() {
 
     let appearance = CanvasAppearance::default().with_comfortable_hit_targets();
     assert_eq!(
-        appearance.min_hit_size,
+        appearance.min_hit_sizes.edge_label,
         jellyflow::ViewSize::new(28.0, 28.0)
     );
 

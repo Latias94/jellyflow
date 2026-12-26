@@ -38,13 +38,8 @@ pub fn build_shader_edge_style_resolver(
         let graph = store.read(cx).graph();
         let animate = animate_flow.get();
         match target {
-            EdgeStyleTarget::Edge {
-                view_edge: jellyflow::ViewEdgeId::Authored(edge),
-                selected,
-                hovered,
-                ..
-            } => {
-                let Some(e) = graph.edges.get(edge) else {
+            EdgeStyleTarget::Edge { item, .. } => {
+                let Some(e) = item.authored_edge().and_then(|id| graph.edges.get(&id)) else {
                     return EdgeStyle::default();
                 };
                 let src_ty = match e.source_anchor {
@@ -63,14 +58,6 @@ pub fn build_shader_edge_style_resolver(
                     (None, Some(t)) => EdgeStyle::default().with_color(t.color()),
                     (None, None) => EdgeStyle::default(),
                 };
-                let width = if *selected {
-                    2.8
-                } else if *hovered {
-                    2.6
-                } else {
-                    2.3
-                };
-                style = style.with_width(width);
                 if animate {
                     style = style
                         .with_dash(10.0, 6.0)
@@ -79,11 +66,10 @@ pub fn build_shader_edge_style_resolver(
                 }
                 style
             }
-            EdgeStyleTarget::ConnectionPreview(conn) => {
-                let origin_ty = match conn.from.anchor {
-                    EdgeAnchor::Port(pid) => graph.ports.get(&pid).map(|p| p.data.ty),
-                    _ => None,
-                };
+            EdgeStyleTarget::ConnectionPreview { source_port, .. } => {
+                let origin_ty = source_port
+                    .and_then(|pid| graph.ports.get(&pid))
+                    .map(|p| p.data.ty);
                 let mut style = EdgeStyle::default().with_width(2.8);
                 if let Some(ty) = origin_ty {
                     style = style.with_color(ty.color());
@@ -219,6 +205,7 @@ fn render_comment_group(
     let h = ctx.item.screen_size.height.max(40.0);
     let z = ctx.zoom.clamp(0.42, 1.45);
     let radius = 12.0 * z;
+    ctx.set_corner_radius(radius);
     let inner_top_radius = (radius - 1.0).max(0.0);
     let is_surface = data.title.contains("Surface") || data.title.contains("Shading");
     let (bg, header_bg, border) = if is_surface {
@@ -303,6 +290,7 @@ fn render_reroute_knot(
     editor: Option<&Entity<InputState>>,
 ) -> gpui_kit::AnyElement {
     let diameter = ctx.item.screen_size.width.max(12.0);
+    ctx.set_corner_radius(diameter * 0.5);
     let col = ty.color();
     let in_port = ports
         .iter()
@@ -382,6 +370,7 @@ fn render_reroute_knot(
 }
 
 fn render_overview_node(data: &ShaderNode, ctx: &NodeRenderContext) -> gpui_kit::AnyElement {
+    ctx.set_corner_radius(4.);
     let w = ctx.item.screen_size.width.max(12.0);
     let h = ctx.item.screen_size.height.max(10.0);
     let accent = data.category().badge_color();
@@ -406,6 +395,7 @@ fn render_compact_node(
     ctx: &NodeRenderContext,
     editor: Option<&Entity<InputState>>,
 ) -> gpui_kit::AnyElement {
+    ctx.set_corner_radius(6.);
     let w = ctx.item.screen_size.width.max(36.0);
     let h = ctx.item.screen_size.height.max(18.0);
     let cat = data.category();
@@ -457,6 +447,7 @@ fn render_full_shader_node(
 ) -> gpui_kit::AnyElement {
     let z = ctx.zoom.max(0.05);
     let radius = 9.0 * z;
+    ctx.set_corner_radius(radius);
     let inner_top_radius = (radius - 1.0).max(0.0);
     let cat = data.category();
     let border_col = if ctx.item.selected {

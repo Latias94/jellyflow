@@ -128,7 +128,9 @@ fn prepare(scene: &mut StudyScene, ui: &Ui) {
     assert!(apply_mindmap_layout(&mut scene.store, None, scene.layout_mode).unwrap());
     scene.settle_pass = 2;
     scene.theme_layout_pending = false;
-    scene.canvas.appearance.minimap = MiniMapPlacement::Hidden;
+    let mut settings = scene.canvas.engine.profile().scene;
+    settings.minimap.placement = MiniMapPlacement::Hidden;
+    scene.canvas.set_scene_settings(settings);
     scene.canvas.engine.sync(&scene.store);
     let mut bounds = Rect::NOTHING;
     let mut rects = Vec::new();

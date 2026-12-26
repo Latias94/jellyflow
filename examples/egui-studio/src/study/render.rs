@@ -55,8 +55,9 @@ impl StudyScene {
             cards.draw(ui, store, nc, &mut events);
         };
 
-        let mut edge_style =
-            |store: &StudyStore, target| styles::edge_style(&self.palette, theme, store, target);
+        let mut edge_style = |store: &StudyStore, target: EdgeStyleTarget| {
+            styles::edge_style(&self.palette, theme, store, target)
+        };
         let mut minimap_style = |store: &StudyStore, target: MiniMapNodeTarget| {
             let style = MiniMapNodeStyle::default();
             if target.is_container {
@@ -228,10 +229,12 @@ impl StudyScene {
                 });
             }
         };
-        callbacks.edge_label = Some(ScreenOverlay::with_size_resolver(
-            &mut label_size,
-            &mut label,
-        ));
+        if !self.topics {
+            callbacks.edge_label = Some(ScreenOverlay::with_size_resolver(
+                &mut label_size,
+                &mut label,
+            ));
+        }
         callbacks.edge_style = Some(&mut edge_style);
         callbacks.minimap_style = Some(&mut minimap_style);
         if !self.topics {

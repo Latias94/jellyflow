@@ -20,7 +20,8 @@ pub use ribbon::{
     ribbon_outline_polygon, ribbon_outline_polygon_into, solve_ribbon_inner_joins,
     solve_ribbon_inner_joins_with_scratch, solve_ribbon_joins_with_fringe,
     solve_ribbon_joins_with_scratch, solve_ribbon_sections, solve_ribbon_sections_with_caps,
-    solve_ribbon_sections_with_scratch, solve_strip_with_caps, solve_strip_with_scratch,
+    solve_ribbon_sections_with_scratch, solve_ribbon_sections_with_stops, solve_strip_with_caps,
+    solve_strip_with_scratch,
 };
 
 pub const MAX_STROKE_WIDTH_PX: f32 = 256.0;
@@ -133,11 +134,45 @@ fn interaction_visual_role(
     }
 }
 
+/// Absolute width multipliers, before zoom and stroke limits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgeEmphasisScale {
+    pub selected: f32,
+    pub hovered: f32,
+    pub attach_target: f32,
+    pub dimmed: f32,
+    pub emphasized: f32,
+    pub cut_or_splice: f32,
+    pub structural: f32,
+}
+impl Default for EdgeEmphasisScale {
+    fn default() -> Self {
+        Self {
+            selected: 1.45,
+            hovered: 1.25,
+            attach_target: 1.65,
+            dimmed: 0.9,
+            emphasized: 1.15,
+            cut_or_splice: 1.55,
+            structural: 1.12,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
+pub enum EdgeEmphasisMode {
+    #[default]
+    Default,
+    Custom(EdgeEmphasisScale),
+    None,
+}
+
 /// Renderer-neutral inputs. Widths are logical pixels at zoom one. Dash lengths
 /// and animation speed remain screen-space values at every zoom.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct EdgeVisualOptions {
+    pub emphasis_mode: EdgeEmphasisMode,
     pub kind: EdgeKind,
     pub proxied: bool,
     pub role: EdgeVisualRole,
@@ -167,6 +202,7 @@ impl EdgeVisualOptions {
             kind,
             proxied: false,
             role: EdgeVisualRole::Default,
+            emphasis_mode: EdgeEmphasisMode::Default,
             zoom,
             width_px,
             end_width_px: None,
@@ -276,16 +312,32 @@ pub fn resolve_edge_visual_spec(options: EdgeVisualOptions) -> Option<EdgeVisual
     let end_width = options.end_width_px.filter(|width| valid_width(*width));
     let end_width = scaled(end_width.unwrap_or(width));
     let width = scaled(width);
+    let scale = match options.emphasis_mode {
+        EdgeEmphasisMode::Default => EdgeEmphasisScale::default(),
+        EdgeEmphasisMode::Custom(s) => s,
+        EdgeEmphasisMode::None => EdgeEmphasisScale {
+            selected: 1.,
+            hovered: 1.,
+            attach_target: 1.,
+            dimmed: 1.,
+            emphasized: 1.,
+            cut_or_splice: 1.,
+            structural: 1.,
+        },
+    };
+    let valid = |v: f32| if v.is_finite() && v > 0. { v } else { 1. };
     let resting_factor = if options.kind == EdgeKind::Structural {
-        1.12
+        valid(scale.structural)
     } else {
         1.0
     };
     let (factor, halo_alpha) = match options.role {
-        EdgeVisualRole::KnifeCut | EdgeVisualRole::SpliceTarget => (1.55, 0.28),
-        EdgeVisualRole::AttachTarget { .. } => (1.65, 0.32),
-        EdgeVisualRole::Selected => (1.45, 0.22),
-        EdgeVisualRole::Emphasized => (1.15, 0.14),
+        EdgeVisualRole::KnifeCut | EdgeVisualRole::SpliceTarget => {
+            (valid(scale.cut_or_splice), 0.28)
+        }
+        EdgeVisualRole::AttachTarget { .. } => (valid(scale.attach_target), 0.32),
+        EdgeVisualRole::Selected => (valid(scale.selected), 0.22),
+        EdgeVisualRole::Emphasized => (valid(scale.emphasized), 0.14),
         EdgeVisualRole::Dimmed | EdgeVisualRole::Default | EdgeVisualRole::Hovered => {
             let progress = |value: Option<f32>, active| {
                 value
@@ -298,8 +350,11 @@ pub fn resolve_edge_visual_spec(options: EdgeVisualOptions) -> Option<EdgeVisual
                 options.role == EdgeVisualRole::Hovered,
             );
             let dim = progress(options.emphasis_dim, options.role == EdgeVisualRole::Dimmed);
-            let base = resting_factor * (1.0 - dim) + 0.9 * dim;
-            (base * (1.0 - hover) + 1.25 * hover, 0.22 * hover)
+            let base = resting_factor * (1.0 - dim) + valid(scale.dimmed) * dim;
+            (
+                base * (1.0 - hover) + valid(scale.hovered) * hover,
+                0.22 * hover,
+            )
         }
     };
     let phase = options.elapsed_secs * f64::from(options.speed_px_per_sec);
@@ -324,8 +379,8 @@ pub fn resolve_edge_visual_spec(options: EdgeVisualOptions) -> Option<EdgeVisual
     Some(EdgeVisualSpec {
         width_px: (width * factor).clamp(1.0, MAX_STROKE_WIDTH_PX),
         end_width_px: (end_width * factor).clamp(1.0, MAX_STROKE_WIDTH_PX),
-        resting_width_px: (width * resting_factor).min(MAX_STROKE_WIDTH_PX),
-        resting_end_width_px: (end_width * resting_factor).min(MAX_STROKE_WIDTH_PX),
+        resting_width_px: (width * resting_factor).clamp(1., MAX_STROKE_WIDTH_PX),
+        resting_end_width_px: (end_width * resting_factor).clamp(1., MAX_STROKE_WIDTH_PX),
         role_multiplier: factor / resting_factor,
         halo_width_px: if halo_alpha > 0.0 { 5.5 } else { 0.0 },
         halo_alpha,
@@ -614,7 +669,7 @@ pub fn sanitize_dash_pattern_min((on, off): (f32, f32), min_px: f32) -> Option<(
 
 type Segment = (ViewPoint, ViewPoint, f64);
 
-fn sample((a, b, length): Segment, base: f64, offset: f64) -> StrokeSample {
+pub(crate) fn sample((a, b, length): Segment, base: f64, offset: f64) -> StrokeSample {
     let t = offset / length;
     let lerp = |x, y| (f64::from(x) * (1.0 - t) + f64::from(y) * t) as f32;
     StrokeSample {
@@ -625,7 +680,7 @@ fn sample((a, b, length): Segment, base: f64, offset: f64) -> StrokeSample {
 
 // Work in segment-local pixels. The visitor can stop as soon as it finds ink
 // or exhausts its budget, even on a path with a very long hidden suffix.
-fn visit_intervals(
+pub(crate) fn visit_intervals(
     segments: &[Segment],
     extent: Range<f64>,
     clip: ViewRect,
@@ -759,6 +814,38 @@ pub fn resolve_crossing_arc_gaps_into(
     gaps: &[crate::EdgeCrossingGap],
     ranges: &mut Vec<Range<f64>>,
 ) {
+    resolve_path_crossing_gaps_into(&[], total_len_px, gaps, ranges);
+}
+
+/// Keep the middle 55% open, with linear coverage along either shoulder.
+pub fn halo_fade_boundaries(span: &Range<f64>) -> Range<f64> {
+    let feather = (span.end - span.start) * 0.225;
+    span.start + feather..span.end - feather
+}
+pub fn crossing_coverage(fades: &[Range<f64>], d: f64) -> f32 {
+    let i = fades.partition_point(|span| span.end <= d);
+    let Some(span) = fades.get(i).filter(|s| d > s.start) else {
+        return 1.;
+    };
+    let cut = halo_fade_boundaries(span);
+    if d < cut.start {
+        ((cut.start - d) / (cut.start - span.start)) as f32
+    } else if d > cut.end {
+        ((d - cut.end) / (span.end - cut.end)) as f32
+    } else {
+        0.
+    }
+}
+
+/// Arc distances are global. Each interruption is confined to the continuous
+/// subpath containing its center, including when the width exceeds that leg.
+/// Pass the sorted moves from [StrokeWalkScratch::subpath_starts].
+pub fn resolve_path_crossing_gaps_into(
+    moves: &[(usize, f64)],
+    total_len_px: f64,
+    gaps: &[crate::EdgeCrossingGap],
+    ranges: &mut Vec<Range<f64>>,
+) {
     ranges.clear();
     if !total_len_px.is_finite() || total_len_px <= 0.0 {
         return;
@@ -773,12 +860,20 @@ pub fn resolve_crossing_arc_gaps_into(
         }
         let center = g.fraction() * total_len_px;
         let half = 0.5 * f64::from(g.width_px);
-        let range = (center - half).max(0.0)..(center + half).min(total_len_px);
+        let i = moves.partition_point(|m| m.1 <= center);
+        let lo = if i == 0 { 0. } else { moves[i - 1].1 };
+        let hi = moves.get(i).map_or(total_len_px, |m| m.1);
+        let range = (center - half).max(lo)..(center + half).min(hi);
         (!range.is_empty()).then_some(range)
     }));
     ranges.sort_unstable_by(|a, b| a.start.total_cmp(&b.start));
     ranges.dedup_by(|next, prev| {
-        if next.start > prev.end {
+        if next.start > prev.end
+            || (next.start == prev.end
+                && moves
+                    .binary_search_by(|m| m.1.total_cmp(&next.start))
+                    .is_ok())
+        {
             return false;
         }
         prev.end = prev.end.max(next.end);
@@ -984,6 +1079,8 @@ pub struct TrunkStyleAccumulator<C> {
     groups: FxHashMap<TrunkGroupKey, EdgeStyle<C>>,
     junctions: FxHashMap<TrunkGroupKey, Junction<C>>,
     retained: FxHashMap<TrunkGroupKey, EdgeStyle<C>>,
+    edges: FxHashMap<crate::ViewEdgeId, EdgeStyle<C>>,
+    exiting_edges: FxHashMap<crate::ViewEdgeId, EdgeStyle<C>>,
 }
 impl<C> Default for TrunkStyleAccumulator<C> {
     fn default() -> Self {
@@ -991,6 +1088,8 @@ impl<C> Default for TrunkStyleAccumulator<C> {
             groups: FxHashMap::default(),
             junctions: FxHashMap::default(),
             retained: FxHashMap::default(),
+            edges: FxHashMap::default(),
+            exiting_edges: FxHashMap::default(),
         }
     }
 }
@@ -999,8 +1098,51 @@ impl<C: Copy + PartialEq> TrunkStyleAccumulator<C> {
         Self::default()
     }
     pub fn clear(&mut self) {
+        self.edges.clear();
         self.groups.clear();
         self.junctions.clear();
+    }
+    /// Call once before clearing the previous live batch. Native colors stay in
+    /// the pane-local accumulator, keyed by the same identities as ExitingScene.
+    pub fn retain_frame_exits(&mut self, frame: &crate::FramePlan) {
+        self.retain_exits(&frame.exiting_trunks);
+        self.exiting_edges
+            .retain(|key, _| frame.exiting_edges.iter().any(|e| e.view_edge == *key));
+        for ghost in &frame.exiting_edges {
+            if let Some(style) = self.edges.get(&ghost.view_edge) {
+                self.exiting_edges.insert(ghost.view_edge, *style);
+            }
+        }
+    }
+    pub fn exiting_edge_input(
+        &self,
+        ghost: &crate::ExitingEdgeItem,
+        overrides: EdgeStyle<C>,
+        zoom: f32,
+        width: f32,
+    ) -> EdgeInkInput<C> {
+        let base = self
+            .exiting_edges
+            .get(&ghost.view_edge)
+            .copied()
+            .unwrap_or_default();
+        EdgeInkInput::from_styled_exiting_edge(
+            ghost,
+            EdgeStyle::merge_over_retained(&base, &overrides),
+            zoom,
+            width,
+        )
+    }
+    pub fn exiting_trunk_input(
+        &self,
+        ghost: &crate::ExitingTrunkItem,
+        overrides: EdgeStyle<C>,
+        zoom: f32,
+        width: f32,
+    ) -> EdgeInkInput<C> {
+        let mut input = self.exiting_input(ghost, zoom, width);
+        input.style = EdgeStyle::merge_over_retained(&input.style, &overrides);
+        input
     }
     /// Keep native host styles across the fade without re-querying removed graph rows.
     pub fn retain_exits(&mut self, ghosts: &[crate::ExitingTrunkItem]) {
@@ -1020,21 +1162,9 @@ impl<C: Copy + PartialEq> TrunkStyleAccumulator<C> {
         width: f32,
     ) -> EdgeInkInput<C> {
         let t = &ghost.trunk;
-        let mut input = EdgeInkInput::new(
-            t.kind,
-            self.retained.get(&t.group).copied().unwrap_or_default(),
-            zoom,
-            width,
-        );
-        input.lod_opacity = t.lod_opacity * ghost.opacity;
-        input.hide_markers = t.hide_markers;
-        input.simplified_lod = t.all_simplified;
-        input.source_marker = t.source_marker;
-        input.source_marker_backoff_px = t.source_marker_backoff_px;
-        if t.all_dimmed {
-            input.role = EdgeVisualRole::Dimmed;
-        }
-        input.emphasis_dim = Some(f32::from(t.all_dimmed));
+        let style = self.retained.get(&t.group).copied().unwrap_or_default();
+        let mut input = Self::trunk_input(t, style, zoom, width);
+        input.lod_opacity *= ghost.opacity;
         input.reduce_motion = true;
         input
     }
@@ -1045,6 +1175,10 @@ impl<C: Copy + PartialEq> TrunkStyleAccumulator<C> {
         fallback: C,
         width: f32,
     ) {
+        let mut retained = style;
+        retained.color.get_or_insert(fallback);
+        retained.width.get_or_insert(width);
+        self.edges.insert(item.view_edge, retained);
         if let Some(key) = item.trunk_group {
             self.record(key, style, fallback, width);
         }
@@ -1073,6 +1207,7 @@ impl<C: Copy + PartialEq> TrunkStyleAccumulator<C> {
         base.animated = style.animated;
         base.speed = style.speed;
         base.source_marker = style.source_marker;
+        base.marker_color = style.marker_color;
         base.source_marker_color = style.source_marker_color.or(style.marker_color);
         base.source_backoff_px = style.source_backoff_px;
         self.groups
@@ -1099,6 +1234,9 @@ impl<C: Copy + PartialEq> TrunkStyleAccumulator<C> {
                 if g.source_marker != base.source_marker {
                     g.source_marker = None;
                 }
+                if g.marker_color != base.marker_color {
+                    g.marker_color = None;
+                }
                 if g.source_marker_color != base.source_marker_color {
                     g.source_marker_color = None;
                 }
@@ -1121,28 +1259,23 @@ impl<C: Copy + PartialEq> TrunkStyleAccumulator<C> {
         width: f32,
     ) -> EdgeInkInput<C> {
         let g = self.base(t.group);
-        style.color = style.color.or(g.color);
-        style.opacity = style.opacity.or(g.opacity);
-        style.width = style.width.or(g.width);
-        style.end_width = style.end_width.or(g.end_width);
-        style.cap = style.cap.or(g.cap);
-        style.dash = style.dash.or(g.dash);
-        style.marker_scale = style.marker_scale.or(g.marker_scale);
-        style.animated = style.animated.or(g.animated);
-        style.speed = style.speed.or(g.speed);
-        style.source_marker = style.source_marker.or(g.source_marker);
-        style.source_marker_color = style.source_marker_color.or(g.source_marker_color);
-        style.source_backoff_px = style.source_backoff_px.max(g.source_backoff_px);
+        style = EdgeStyle::merge_over_retained(&g, &style);
         self.groups.insert(t.group, style);
+        Self::trunk_input(t, style, zoom, width)
+    }
+    fn trunk_input(
+        t: &SharedTrunkPaintItem,
+        style: EdgeStyle<C>,
+        zoom: f32,
+        width: f32,
+    ) -> EdgeInkInput<C> {
         let mut input = EdgeInkInput::new(t.kind, style, zoom, width);
         input.lod_opacity = t.lod_opacity;
         input.hide_markers = t.hide_markers;
         input.simplified_lod = t.all_simplified;
         input.source_marker = t.source_marker;
         input.source_marker_backoff_px = t.source_marker_backoff_px;
-        if t.all_dimmed {
-            input.role = EdgeVisualRole::Dimmed;
-        }
+        input.role = crate::EdgeStyleTarget::from_trunk(t).role();
         input.emphasis_dim = Some(f32::from(t.all_dimmed));
         input
     }

@@ -120,7 +120,7 @@ pub(super) fn build() -> Diagram {
         g.add_edge(link.with_id(jellyflow::EdgeId::from_u64(g.edges.len() as u64 + 1)));
     }
     let mut d = Diagram::new(g, CanvasProfile::workflow(), render);
-    d.canvas.appearance.theme.background = Color32::from_rgb(252, 249, 240);
+    d.canvas.appearance.theme.surface.background = Color32::from_rgb(252, 249, 240);
     d.prepare = Some(solve);
     d.hud = Some(Hud::Scorecard);
     d.layer = headers;

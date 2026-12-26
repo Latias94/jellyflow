@@ -7,7 +7,9 @@ Use `FlowCanvas<S>` with a `GraphCommandTarget` and renderers written against th
 The default feature is `gpui-pre`, which targets official `gpui 0.3.0` via `gpui-kit 1.1`. Select GPUI Fast (`0.1.24`) with `--no-default-features --features gpui-fast`.
 If both features are enabled, GPUI Kit selects Fast.
 
-`CanvasTheme::for_appearance` accepts `gpui_kit::base::ThemeAppearance`. Use
+`CanvasTheme::for_kit_theme(&gpui_kit::base::Theme::global(cx))` derives colors from Kit tokens.
+Kit 1.1 lacks warning, success, lasso and merge tokens, so these use the core palette matching
+the background luminance. `CanvasTheme::for_appearance` accepts `gpui_kit::base::ThemeAppearance`. Use
 `NodeRenderContext::selectable_text` for Kit text selection and `CanvasProfile::text` to decide
 when a press selects text or starts a card gesture. `set_editing_node` registers a mounted inline
 editor. A standalone canvas provides a text-selection layer. A window whose root is

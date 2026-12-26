@@ -1,10 +1,8 @@
-use super::{Wire, edge_ink_palette};
+use super::Wire;
 use crate::backend::{Bounds, Hsla, Pixels, Window};
 use crate::{CanvasAppearance, EdgeStyle};
-use jellyflow::{
-    CanvasView, EdgeCrossingGap, EdgeInkInput, EdgePaintPlan, InteractionPresentation, ViewEdgeId,
-    ViewRect,
-};
+use jellyflow::EdgeStyleTarget;
+use jellyflow::{CanvasView, EdgeCrossingGap, EdgeInkInput, EdgePaintPlan, ViewEdgeId, ViewRect};
 #[cfg(test)]
 use jellyflow::{EdgeKind, EdgeVisualOptions, ViewportTransform, resolve_edge_visual_spec};
 
@@ -15,21 +13,19 @@ fn aggregate(
     style: impl Fn(usize, &jellyflow::EdgePaintItem) -> EdgeStyle,
 ) {
     groups.clear();
-    let palette = edge_ink_palette(&appearance.theme);
+    let palette = &appearance.theme.edges;
     for (i, item) in plan
         .resting_edges
         .iter()
         .chain(&plan.elevated_edges)
         .enumerate()
     {
-        if item.trunk_group.is_some() {
-            groups.record_edge_item(
-                item,
-                style(i, item),
-                palette.base_color(item.kind, item.proxied),
-                appearance.edge_stroke_width,
-            );
-        }
+        groups.record_edge_item(
+            item,
+            style(i, item),
+            palette.base_color(item.kind, item.proxied),
+            appearance.edge_width,
+        );
     }
 }
 #[cfg(test)]
@@ -44,21 +40,67 @@ pub(super) fn paint_fork_trunks(
     aggregate(&mut groups, plan, appearance, style);
     for t in &plan.shared_trunks {
         let input = groups
-            .resolve(t, EdgeStyle::default(), zoom, appearance.edge_stroke_width)
+            .resolve(t, EdgeStyle::default(), zoom, appearance.edge_width)
+            .with_emphasis_mode(appearance.edge_emphasis)
             .with_dimmed_edge_opacity(appearance.chrome.dimmed_edge_opacity);
-        let mut wire = Wire::resolve(input, &edge_ink_palette(&appearance.theme)).unwrap();
+        let mut wire = Wire::resolve(input, &appearance.theme.edges).unwrap();
         groups.finish_stem(t, &mut wire.0);
         paint(std::slice::from_ref(t), wire.0.start_color, wire.0.width_px);
     }
 }
 #[derive(Default)]
 pub(in crate::shared) struct ResolvedEdgeStyles {
-    // Resting edges, elevated edges, brackets, then shared trunks. Empty without a resolver.
+    // Resting edges, elevated edges, brackets, shared trunks, exiting trunks, exiting edges. Empty without a resolver.
     pub items: Vec<EdgeStyle>,
     pub preview: Option<EdgeStyle>,
 }
 
 impl ResolvedEdgeStyles {
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.preview = None;
+    }
+
+    /// Keep the painter order stable for both corridor measurement and drawing.
+    pub fn resolve<'a>(
+        &mut self,
+        frame: &'a jellyflow::FramePlan,
+        mut resolve: impl FnMut(EdgeStyleTarget<'a>) -> EdgeStyle,
+    ) {
+        let plan = &frame.edge_plan;
+        let targets = plan
+            .resting_edges
+            .iter()
+            .chain(&plan.elevated_edges)
+            .map(|item| EdgeStyleTarget::from_edge_item(item, &frame.presentation))
+            .chain(
+                plan.summary_brackets
+                    .iter()
+                    .map(EdgeStyleTarget::from_summary_bracket),
+            )
+            .chain(plan.shared_trunks.iter().map(EdgeStyleTarget::from_trunk))
+            .chain(
+                frame
+                    .exiting_trunks
+                    .iter()
+                    .map(|item| EdgeStyleTarget::ExitingTrunk { item }),
+            )
+            .chain(
+                frame
+                    .exiting_edges
+                    .iter()
+                    .map(|item| EdgeStyleTarget::ExitingEdge { item }),
+            );
+        self.items.extend(targets.map(&mut resolve));
+        self.preview = frame
+            .presentation
+            .connection_preview
+            .as_ref()
+            .filter(|preview| preview.path.is_some())
+            .map(EdgeStyleTarget::from_connection_preview)
+            .map(resolve);
+    }
+
     pub(in crate::shared) fn corridor_half_width(
         &self,
         frame: &jellyflow::FramePlan,
@@ -66,19 +108,22 @@ impl ResolvedEdgeStyles {
         scratch: &mut super::StrokeBuffers,
     ) -> f32 {
         let plan = &frame.edge_plan;
-        let palette = edge_ink_palette(&appearance.theme);
+        let palette = &appearance.theme.edges;
         let zoom = frame.viewport.zoom;
-        let width = appearance.edge_stroke_width;
+        let width = appearance.edge_width;
         let style = |i: usize| self.items.get(i).copied().unwrap_or_default();
         let mut max = 0_f32;
-        let groups = &mut scratch.groups;
+        let groups = &mut scratch.corridor_groups;
         aggregate(groups, plan, appearance, |i, _| style(i));
         let start =
             plan.resting_edges.len() + plan.elevated_edges.len() + plan.summary_brackets.len();
         for (i, t) in plan.shared_trunks.iter().enumerate() {
-            if let Some(mut wire) =
-                Wire::resolve(groups.resolve(t, style(start + i), zoom, width), &palette)
-            {
+            if let Some(mut wire) = Wire::resolve(
+                groups
+                    .resolve(t, style(start + i), zoom, width)
+                    .with_emphasis_mode(appearance.edge_emphasis),
+                palette,
+            ) {
                 groups.finish_stem(t, &mut wire.0);
                 max = max.max(wire.0.corridor_half_width_px());
             }
@@ -90,8 +135,9 @@ impl ResolvedEdgeStyles {
             .enumerate()
         {
             let input =
-                EdgeInkInput::from_edge_item(item, &frame.presentation, style(i), zoom, width);
-            if let Some(mut wire) = Wire::resolve(input, &palette) {
+                EdgeInkInput::from_edge_item(item, &frame.presentation, style(i), zoom, width)
+                    .with_emphasis_mode(appearance.edge_emphasis);
+            if let Some(mut wire) = Wire::resolve(input, palette) {
                 groups.join_leg(item, &mut wire.0);
                 max = max.max(wire.0.corridor_half_width_px());
             }
@@ -103,10 +149,8 @@ impl ResolvedEdgeStyles {
 pub(in crate::shared) struct EdgePaintContext<'a> {
     pub bounds: Bounds<Pixels>,
     pub view: &'a CanvasView,
-    pub plan: &'a EdgePaintPlan,
-    pub exiting_trunks: &'a [jellyflow::ExitingTrunkItem],
-    pub exiting: &'a [jellyflow::ExitingEdgeItem],
-    pub presentation: &'a InteractionPresentation,
+    pub crossing_policy: jellyflow::EdgeCrossingPolicy,
+    pub frame: &'a jellyflow::FramePlan,
     pub appearance: &'a CanvasAppearance,
     pub resolved_styles: &'a ResolvedEdgeStyles,
     pub label_rects: &'a jellyflow::paint::EdgeLabelPassScratch,
@@ -133,10 +177,8 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
     let EdgePaintContext {
         bounds,
         view,
-        plan,
-        exiting,
-        exiting_trunks,
-        presentation,
+        frame,
+        crossing_policy,
         appearance,
         resolved_styles,
         label_rects,
@@ -144,6 +186,11 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
         edge_anim_phase,
         reduce_motion,
     } = context;
+    let plan = &frame.edge_plan;
+    let presentation = &frame.presentation;
+    let exiting_trunks = &frame.exiting_trunks;
+    let exiting = &frame.exiting_edges;
+    scratch.crossings = crossing_policy;
     let viewport = view.viewport();
     if !viewport.is_valid() {
         return false;
@@ -158,15 +205,25 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
             .unwrap_or_default()
     };
 
-    let palette = edge_ink_palette(&appearance.theme);
+    let palette = &appearance.theme.edges;
     let dim_opacity = appearance.chrome.dimmed_edge_opacity;
     let mut groups = std::mem::take(&mut scratch.groups);
-    groups.retain_exits(exiting_trunks);
-    for ghost in exiting_trunks {
+    groups.retain_frame_exits(frame);
+    let ghost_start = plan.resting_edges.len()
+        + plan.elevated_edges.len()
+        + plan.summary_brackets.len()
+        + plan.shared_trunks.len();
+    for (i, ghost) in exiting_trunks.iter().enumerate() {
         let input = groups
-            .exiting_input(ghost, viewport.zoom, appearance.edge_stroke_width)
+            .exiting_trunk_input(
+                ghost,
+                style_at(ghost_start + i),
+                viewport.zoom,
+                appearance.edge_width,
+            )
+            .with_emphasis_mode(appearance.edge_emphasis)
             .with_dimmed_edge_opacity(dim_opacity);
-        if let Some(mut wire) = Wire::resolve(input, &palette) {
+        if let Some(mut wire) = Wire::resolve(input, palette) {
             groups.finish_stem(&ghost.trunk, &mut wire.0);
             wire.0.tapered = true;
             wire.paint_commands(
@@ -179,11 +236,17 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
             );
         }
     }
-    for edge in exiting {
-        let input =
-            EdgeInkInput::from_exiting_edge(edge, viewport.zoom, appearance.edge_stroke_width)
-                .with_dimmed_edge_opacity(dim_opacity);
-        if let Some(wire) = Wire::resolve(input, &palette) {
+    for (i, edge) in exiting.iter().enumerate() {
+        let input = groups
+            .exiting_edge_input(
+                edge,
+                style_at(ghost_start + exiting_trunks.len() + i),
+                viewport.zoom,
+                appearance.edge_width,
+            )
+            .with_emphasis_mode(appearance.edge_emphasis)
+            .with_dimmed_edge_opacity(dim_opacity);
+        if let Some(wire) = Wire::resolve(input, palette) {
             wire.paint(
                 bounds,
                 viewport,
@@ -208,11 +271,12 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
                 t,
                 style_at(trunk_start + i),
                 viewport.zoom,
-                appearance.edge_stroke_width,
+                appearance.edge_width,
             )
+            .with_emphasis_mode(appearance.edge_emphasis)
             .with_dimmed_edge_opacity(dim_opacity)
             .with_motion(reduce_motion, f64::from(edge_anim_phase));
-        if let Some(mut wire) = Wire::resolve(input, &palette)
+        if let Some(mut wire) = Wire::resolve(input, palette)
             && let Some(commands) = plan.trunk_commands(t)
         {
             groups.finish_stem(t, &mut wire.0);
@@ -236,11 +300,12 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
                         presentation,
                         style_at(index),
                         viewport.zoom,
-                        appearance.edge_stroke_width,
+                        appearance.edge_width,
                     )
+                    .with_emphasis_mode(appearance.edge_emphasis)
                     .with_dimmed_edge_opacity(dim_opacity)
                     .with_motion(reduce_motion, f64::from(edge_anim_phase));
-                    let Some(mut leg) = Wire::resolve(input, &palette) else {
+                    let Some(mut leg) = Wire::resolve(input, palette) else {
                         break;
                     };
                     if leg.0.start_color != wire.0.start_color
@@ -281,9 +346,10 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
                      gaps: &[EdgeCrossingGap]| {
         if let Some(mut wire) = Wire::resolve(
             input
+                .with_emphasis_mode(appearance.edge_emphasis)
                 .with_dimmed_edge_opacity(dim_opacity)
                 .with_motion(reduce_motion, f64::from(edge_anim_phase)),
-            &palette,
+            palette,
         ) {
             if let Some(item) = item {
                 groups.join_leg(item, &mut wire.0);
@@ -315,7 +381,7 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
                         presentation,
                         style_at(offset + index),
                         viewport.zoom,
-                        appearance.edge_stroke_width,
+                        appearance.edge_width,
                     ),
                     labels,
                     plan.crossing_gaps(item),
@@ -333,7 +399,7 @@ pub(in crate::shared) fn paint_edges(context: EdgePaintContext<'_>, window: &mut
                         item,
                         style_at(bracket_start + index),
                         viewport.zoom,
-                        appearance.edge_stroke_width,
+                        appearance.edge_width,
                     ),
                     &[],
                     &[],
@@ -350,10 +416,12 @@ pub(super) fn resolve_test_wire(
     input: EdgeInkInput<Hsla>,
     appearance: &CanvasAppearance,
 ) -> (Wire, bool) {
-    let palette = edge_ink_palette(&appearance.theme);
+    let palette = &appearance.theme.edges;
     let wire = Wire::resolve(
-        input.with_dimmed_edge_opacity(appearance.chrome.dimmed_edge_opacity),
-        &palette,
+        input
+            .with_emphasis_mode(appearance.edge_emphasis)
+            .with_dimmed_edge_opacity(appearance.chrome.dimmed_edge_opacity),
+        palette,
     )
     .expect("valid edge ink");
     let moving = wire.0.moving;
@@ -365,7 +433,7 @@ fn implicit_dashes_require_motion_but_authored_and_reference_dashes_survive() {
     use jellyflow::EdgeVisualRole;
     let appearance = CanvasAppearance::default();
     let resolve = |kind, role, style| {
-        let input = EdgeInkInput::new(kind, style, 1., appearance.edge_stroke_width)
+        let input = EdgeInkInput::new(kind, style, 1., appearance.edge_width)
             .with_role(role)
             .with_motion(false, 1.);
         let (wire, animated) = resolve_test_wire(input, &appearance);
@@ -406,7 +474,7 @@ fn resolved_marker_kinds_control_port_backoff_and_shaft_cap_trim() {
             .with_source_marker(EdgeMarkerKind::Bar)
             .with_target_marker(target)
             .with_endpoint_backoff(0.0, 3.0);
-        let input = EdgeInkInput::new(EdgeKind::Flow, style, 1.0, appearance.edge_stroke_width)
+        let input = EdgeInkInput::new(EdgeKind::Flow, style, 1.0, appearance.edge_width)
             .with_markers(EdgeMarkerKind::None, EdgeMarkerKind::Arrow, 2.5);
         resolve_test_wire(input, &appearance).0
     };
@@ -453,7 +521,7 @@ fn edge_visual_contract_matches_core_across_roles_zooms_dashes_and_motion() {
                                 .with_speed(36.);
                             style.dash = dash;
                             let (wire, animated) = resolve_test_wire(
-                                EdgeInkInput::new(kind, style, zoom, appearance.edge_stroke_width)
+                                EdgeInkInput::new(kind, style, zoom, appearance.edge_width)
                                     .with_role(role)
                                     .with_proxied(proxied)
                                     .with_motion(reduce_motion, 0.375),
@@ -539,7 +607,7 @@ fn adaptive_lod_controls_markers_opacity_simplification_and_animation() {
                 &frame.presentation,
                 style,
                 frame.viewport.zoom,
-                appearance.edge_stroke_width,
+                appearance.edge_width,
             )
             .with_motion(false, 0.5),
             &appearance,
@@ -562,5 +630,123 @@ fn adaptive_lod_controls_markers_opacity_simplification_and_animation() {
                 super::stroke::screen_segments_with_error(frame.viewport, original, 2.0).unwrap();
             assert!(!coarse.is_empty() && coarse.len() <= fine.len());
         }
+    }
+}
+
+#[test]
+fn exits_retain_individual_branch_and_trunk_styles_through_color_overrides() {
+    use jellyflow::{
+        CanvasEngine, CanvasPoint, CanvasProfile, CanvasSize, Edge, EdgeAnchor, EdgeMarkerKind,
+        EdgeRoute, Graph, GraphStore, HandlePosition, Node, ViewSize,
+    };
+    let mut graph: Graph = Graph::new();
+    let mut card = |x, y| {
+        graph.add_node(
+            Node::new("card", CanvasPoint::new(x, y), ())
+                .with_fixed_size(CanvasSize::new(80., 40.)),
+        )
+    };
+    let root = card(20., 200.);
+    let targets = [
+        card(360., 60.),
+        card(360., 180.),
+        card(360., 300.),
+        card(360., 410.),
+    ];
+    let ids = targets.map(|target| {
+        let route = if target == targets[3] {
+            EdgeRoute::Straight
+        } else {
+            EdgeRoute::organic_trunk()
+        };
+        graph.add_edge(
+            Edge::with_anchors(
+                root,
+                EdgeAnchor::side(HandlePosition::Right),
+                target,
+                EdgeAnchor::side(HandlePosition::Left),
+                (),
+            )
+            .with_route(route),
+        )
+    });
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::default();
+    profile.motion.exit_ghost.enabled = true;
+    let mut engine = CanvasEngine::new(profile);
+    let frame = |engine: &mut CanvasEngine, store: &GraphStore| {
+        let mount = engine.begin_frame(store, ViewSize::new(900., 600.));
+        engine.finish_frame(store, mount, [])
+    };
+    let live = frame(&mut engine, &store);
+    let appearance = CanvasAppearance::default();
+    let colors = appearance.theme.edges;
+    let style = EdgeStyle::default()
+        .with_gradient(colors.flow, colors.reference)
+        .with_taper(7., 2.)
+        .with_halo(crate::EdgeHalo::new(colors.background))
+        .with_source_marker(EdgeMarkerKind::Bar)
+        .with_opacity(0.6)
+        .with_label_knockout(4.);
+    let mut groups = jellyflow::TrunkStyleAccumulator::new();
+    aggregate(&mut groups, &live.edge_plan, &appearance, |_, item| {
+        if item.target == targets[3] {
+            style.with_opacity(0.)
+        } else if item.target == targets[1] {
+            style.with_color(colors.valid)
+        } else {
+            style
+        }
+    });
+    assert_eq!(live.edge_plan.shared_trunks.len(), 1);
+    let trunk = groups
+        .resolve(&live.edge_plan.shared_trunks[0], style, 1., 2.)
+        .style;
+    store.delete([], ids);
+    engine.sync(&store);
+    let gone = frame(&mut engine, &store);
+    let recolor = EdgeStyle::default().with_color(colors.invalid);
+    assert_eq!(gone.exiting_edges.len(), 4);
+    for _ in 0..2 {
+        groups.retain_frame_exits(&gone);
+        let stem = groups.exiting_trunk_input(&gone.exiting_trunks[0], recolor, 1., 2.);
+        assert_eq!(stem.style, trunk.with_color(colors.invalid));
+        for ghost in &gone.exiting_edges {
+            let prior = groups
+                .exiting_edge_input(ghost, EdgeStyle::default(), 1., 2.)
+                .style;
+            if ghost.view_edge == ViewEdgeId::Authored(ids[1]) {
+                assert_eq!(prior.color, Some(colors.valid));
+            }
+            let opacity = if ghost.view_edge == ViewEdgeId::Authored(ids[3]) {
+                0.
+            } else {
+                0.6 * ghost.opacity
+            };
+            let exit = groups.exiting_edge_input(ghost, recolor, 1., 2.);
+            assert_eq!(
+                exit.style,
+                style.with_color(colors.invalid).with_opacity(opacity)
+            );
+        }
+        groups.clear();
+    }
+}
+
+#[test]
+fn knockout_choices_reach_the_stroke_preparer() {
+    let appearance = CanvasAppearance::default();
+    let base = EdgeStyle::default();
+    for (style, padding) in [
+        (base, Some(1.)),
+        (base.without_label_knockout(), None),
+        (base.with_label_knockout(0.), Some(0.)),
+        (base.with_label_knockout(6.), Some(6.)),
+    ] {
+        let (wire, _) = resolve_test_wire(
+            EdgeInkInput::new(EdgeKind::Flow, style, 1., 2.),
+            &appearance,
+        );
+        assert_eq!(wire.0.stroke_prepare_options().label_knockout_px, padding);
     }
 }

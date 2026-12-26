@@ -21,7 +21,7 @@ fn remote(store: &mut GraphStore, change: GraphChange) -> ChangeReceipt {
 }
 
 #[test]
-fn deleted_card_and_edge_exit_without_host_callbacks_then_stop_repainting() {
+fn deleted_card_and_edge_exit_with_retained_facts_then_stop_repainting() {
     let mut graph = Graph::new();
     let id = graph.add_node(node(60., 120.));
     let other = graph.add_node(node(380., 120.));
@@ -39,19 +39,35 @@ fn deleted_card_and_edge_exit_without_host_callbacks_then_stop_repainting() {
     );
     let mut last = (101., 255);
     for i in 1..=22 {
+        let mut exits = 0;
         let out = run_frame(&ctx, raw_frame(i as f64 * 0.02, vec![]), |ui| {
             let mut render =
                 |ui: &mut egui::Ui, source: &GraphStore, n: &mut NodeRenderContext<'_>| {
                     assert_ne!(n.id(), id, "a ghost cannot access deleted payloads");
                     card(ui, source, n);
                 };
-            canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut render));
+            let mut style = |_: &GraphStore, target: jellyflow::EdgeStyleTarget| {
+                assert!(matches!(
+                    target,
+                    jellyflow::EdgeStyleTarget::ExitingEdge { .. }
+                ));
+                exits += 1;
+                EdgeStyle::default().with_color(Color32::RED)
+            };
+            canvas.show(
+                ui,
+                &mut store,
+                &mut FlowCanvasCallbacks::new(&mut render).with_edge_style_resolver(&mut style),
+            );
         });
         let ghost = out.shapes.iter().find_map(|s| match &s.shape {
             Shape::Vec(v) => match v.as_slice() {
-                [Shape::Path(edge), Shape::Rect(body), Shape::Rect(border)] => {
-                    Some((edge, body, border))
-                }
+                [
+                    Shape::Mesh(edge),
+                    Shape::Mesh(arrow),
+                    Shape::Rect(body),
+                    Shape::Rect(border),
+                ] => Some((edge, arrow, body, border)),
                 _ => None,
             },
             _ => None,
@@ -59,14 +75,27 @@ fn deleted_card_and_edge_exit_without_host_callbacks_then_stop_repainting() {
         let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         assert!(!canvas.engine.needs_tick());
         if i <= 5 {
-            let (edge, body, border) = ghost.expect("visible vector snapshot");
-            assert!(edge.points.len() >= 2 && border.stroke.color.a() > 0);
+            let (edge, arrow, body, border) = ghost.expect("visible vector snapshot");
+            assert!(
+                arrow
+                    .vertices
+                    .iter()
+                    .any(|v| v.color.r() > 0 && v.color.g() == 0)
+            );
+            assert_eq!(exits, 1);
+            assert!(
+                edge.vertices
+                    .iter()
+                    .any(|v| v.color.r() > 0 && v.color.g() == 0)
+                    && border.stroke.color.a() > 0
+            );
             assert_eq!(body.rect.center(), pos2(110., 150.));
             assert!(body.rect.width() < last.0 && body.fill.a() < last.1);
             last = (body.rect.width(), body.fill.a());
             assert!(canvas.engine.needs_visual_frame() && canvas.request_repaint_if_needed(&ctx));
             assert!(delay.is_zero());
         } else if i >= 15 {
+            assert_eq!(exits, 0);
             assert!(ghost.is_none());
             assert!(!canvas.engine.needs_visual_frame() && !canvas.request_repaint_if_needed(&ctx));
             assert!(delay.as_secs_f32() > 1.);
@@ -144,15 +173,28 @@ fn crossing_graph() -> GraphStore {
 #[test]
 fn crossing_breaks_only_the_lower_shaft_at_its_arc_distances() {
     let ctx = egui::Context::default();
-    for enabled in [false, true] {
+    for policy in [
+        EdgeCrossingPolicy::Off,
+        EdgeCrossingPolicy::subtle(),
+        EdgeCrossingPolicy::Bridge {
+            width_px: 16.,
+            max_crossings: 12,
+        },
+        EdgeCrossingPolicy::Halo {
+            width_px: 16.,
+            max_crossings: 12,
+        },
+    ] {
         let mut profile = CanvasProfile::default();
-        if enabled {
-            profile.scene.edge_crossings = EdgeCrossingPolicy::subtle();
-        }
+        profile.scene.edge_crossings = policy;
+        let enabled = matches!(
+            policy,
+            EdgeCrossingPolicy::Gap { .. } | EdgeCrossingPolicy::Halo { .. }
+        );
         let mut canvas = FlowCanvasState::new(profile);
         let mut store = crossing_graph();
         let out = run_frame(&ctx, raw_frame(0., vec![]), |ui| {
-            let mut style = |_: &GraphStore, _| {
+            let mut style = |_: &GraphStore, _: jellyflow::EdgeStyleTarget| {
                 EdgeStyle::default()
                     .with_solid()
                     .with_cap(StrokeCap::Butt)
@@ -178,9 +220,20 @@ fn crossing_breaks_only_the_lower_shaft_at_its_arc_distances() {
         assert_eq!(runs.len(), if enabled { 3 } else { 2 });
         let extents: Vec<_> = runs
             .iter()
-            .map(|m| super::support::color_bounds(m, canvas.appearance.theme.flow))
+            .map(|m| super::support::color_bounds(m, canvas.appearance.theme.edges.flow))
             .collect();
-        if enabled {
+        if matches!(policy, EdgeCrossingPolicy::Bridge { .. }) {
+            assert!(extents[0].top() < 224.);
+        } else if matches!(policy, EdgeCrossingPolicy::Halo { .. }) {
+            assert!((extents[0].right() - 312.).abs() < 0.01);
+            assert!(
+                runs[0]
+                    .vertices
+                    .iter()
+                    .filter(|v| v.pos.x > 315.)
+                    .all(|v| v.color.a() < 2)
+            );
+        } else if enabled {
             assert_eq!(extents[0].right(), 315.);
             assert_eq!(extents[1].left(), 325.);
         }
@@ -264,7 +317,7 @@ fn batches_keep_per_edge_layers_and_restart_after_a_marker() {
     let colors = [Color32::RED, Color32::GREEN, Color32::BLUE, Color32::YELLOW];
     let out = run_frame(&ctx, raw_frame(0., vec![]), |ui| {
         let mut i = 0;
-        let mut style = |_: &GraphStore, _| {
+        let mut style = |_: &GraphStore, _: jellyflow::EdgeStyleTarget| {
             let color = colors[i];
             i += 1;
             EdgeStyle::default()
@@ -374,7 +427,7 @@ fn selected_cards_have_dual_keyboard_rings_and_clustered_offscreen_counts() {
         let mut profile = CanvasProfile::workflow();
         profile.scene.offscreen_indicators = OffscreenIndicatorPolicy::standard();
         let mut canvas = FlowCanvasState::new(profile);
-        canvas.appearance.theme = theme;
+        canvas.appearance.theme = theme.clone();
         canvas.select_node(&store, Some(left));
         step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
         canvas.request_focus(&ctx);
@@ -382,7 +435,12 @@ fn selected_cards_have_dual_keyboard_rings_and_clustered_offscreen_counts() {
             &ctx,
             raw_frame(0.05, vec![key(Key::ArrowRight, Modifiers::NONE, true)]),
             |ui| {
-                canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
+                let mut rounded =
+                    |ui: &mut egui::Ui, store: &GraphStore, n: &mut NodeRenderContext<'_>| {
+                        card(ui, store, n);
+                        n.chrome_hint.corner_radius = Some(13.);
+                    };
+                canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut rounded));
             },
         );
         assert!(canvas.engine.view().selection().nodes.contains(&right));
@@ -391,8 +449,10 @@ fn selected_cards_have_dual_keyboard_rings_and_clustered_offscreen_counts() {
             let (Shape::Rect(inner), Shape::Rect(outer)) = (&w[0].shape, &w[1].shape) else {
                 return false;
             };
-            inner.stroke.color == theme.background
-                && outer.stroke.color == theme.accent
+            inner.stroke.color == theme.surface.background
+                && outer.stroke.color == theme.interaction.focus
+                && inner.corner_radius.nw == 13
+                && outer.corner_radius.nw == 15
                 && inner.rect.expand(2.) == outer.rect
                 && inner.rect.contains(pos2(330., 210.))
         }));
@@ -404,7 +464,7 @@ fn selected_cards_have_dual_keyboard_rings_and_clustered_offscreen_counts() {
             canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
         });
         assert!(selected.shapes.iter().any(|s| {
-            matches!(&s.shape, Shape::Rect(r) if r.rect.left() > 580. && r.stroke == egui::Stroke::new(2., theme.accent))
+            matches!(&s.shape, Shape::Rect(r) if r.rect.left() > 580. && r.stroke == egui::Stroke::new(2., theme.interaction.accent))
         }));
     }
 }
@@ -538,7 +598,12 @@ fn dimmed_container_wash_precedes_edges_and_highlighted_children() {
     canvas.set_motion_profile(MotionProfile::instant());
     canvas.engine.sync(&store);
     canvas.set_emphasis_mode(jellyflow::EmphasisMode::custom_nodes(children));
-    let wash = canvas.appearance.theme.background.gamma_multiply(0.12);
+    let wash = canvas
+        .appearance
+        .theme
+        .surface
+        .background
+        .gamma_multiply(0.12);
     let out = run_frame(&ctx, raw_frame(0., vec![]), |ui| {
         let mut render = |ui: &mut egui::Ui, store: &GraphStore, n: &mut NodeRenderContext<'_>| {
             let color = if n.id() == group {

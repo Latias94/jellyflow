@@ -1,7 +1,6 @@
 use super::{Segment, StrokeCap, StrokeSample, visit_intervals};
 use crate::{
     EdgeFlattenOptions, EdgePathSegment, PathCommand, ViewPoint, ViewRect, ViewportTransform,
-    flatten_commands_into,
 };
 use std::ops::Range;
 
@@ -14,6 +13,9 @@ pub struct StrokeWalkScratch {
     pub intervals: Vec<(f64, f64)>,
     pub run: Vec<StrokeSample>,
     pub flatten_segments: Vec<EdgePathSegment>,
+    /// Explicit moves after the first, as (screen segment index, arc distance).
+    /// A fork may move to exactly the previous endpoint.
+    pub subpath_starts: Vec<(usize, f64)>,
 }
 
 /// Geometry options for [`prepare_edge_stroke_into`].
@@ -159,11 +161,17 @@ fn finalize_prepared_edge_stroke(
     ) else {
         scratch.screen_segments.clear();
         scratch.flatten_segments.clear();
+        scratch.subpath_starts.clear();
         scratch.gaps.clear();
         scratch.knockouts.clear();
         return None;
     };
-    super::resolve_crossing_arc_gaps_into(total_length_px, crossing_gaps, &mut scratch.gaps);
+    super::resolve_path_crossing_gaps_into(
+        &scratch.subpath_starts,
+        total_length_px,
+        crossing_gaps,
+        &mut scratch.gaps,
+    );
     if let Some(pad) = options
         .label_knockout_px
         .filter(|p| p.is_finite() && *p >= 0.0)
@@ -221,6 +229,7 @@ pub fn prepare_edge_stroke_into(
 ) -> Option<PreparedEdgeStroke> {
     scratch.screen_segments.clear();
     scratch.flatten_segments.clear();
+    scratch.subpath_starts.clear();
     scratch.gaps.clear();
     scratch.knockouts.clear();
     if !options.source_backoff_px.is_finite() || !options.target_backoff_px.is_finite() {
@@ -249,28 +258,47 @@ pub fn flatten_edge_path_to_screen_into(
     let StrokeWalkScratch {
         screen_segments,
         flatten_segments,
+        subpath_starts,
         ..
     } = scratch;
     screen_segments.clear();
     flatten_segments.clear();
+    subpath_starts.clear();
     if !tol_px.is_finite() || tol_px <= 0.0 || !viewport.pan.is_finite() {
         return None;
     }
     let options = EdgeFlattenOptions::new(tol_px).for_zoom(viewport.zoom)?;
-    flatten_commands_into(commands, options, flatten_segments).ok()?;
-    project_segments(flatten_segments, viewport, screen_segments).or_else(|| {
+    let projected = crate::routing::flatten_into(
+        commands,
+        options,
+        flatten_segments,
+        None,
+        Some(subpath_starts),
+    )
+    .ok()
+    .and_then(|_| project_segments(flatten_segments, viewport, screen_segments, subpath_starts));
+    if projected.is_none() {
         flatten_segments.clear();
-        None
-    })
+        subpath_starts.clear();
+    }
+    projected
 }
 
 fn project_segments(
     segments: &[EdgePathSegment],
     viewport: ViewportTransform,
     screen_segments: &mut Vec<Segment>,
+    moves: &mut Vec<(usize, f64)>,
 ) -> Option<f64> {
     let mut total = 0.;
-    for s in segments {
+    let mut next_move = 0;
+    let explicit_moves = !moves.is_empty();
+    for (index, s) in segments.iter().enumerate() {
+        while explicit_moves && moves.get(next_move).is_some_and(|m| m.0 == index) {
+            moves[next_move] = (screen_segments.len(), total);
+            next_move += 1;
+        }
+
         let (Some(a), Some(b)) = (
             viewport.screen_point_for_canvas(s.from),
             viewport.screen_point_for_canvas(s.to),
@@ -280,9 +308,17 @@ fn project_segments(
         };
         let len = (f64::from(a.x) - f64::from(b.x)).hypot(f64::from(a.y) - f64::from(b.y));
         if len > 0. {
+            if !explicit_moves && screen_segments.last().is_some_and(|last| last.1 != a) {
+                moves.push((screen_segments.len(), total));
+            }
             screen_segments.push((a, b, len));
             total += len;
         }
+    }
+    if explicit_moves {
+        moves.truncate(next_move);
+        moves.retain(|m| m.0 > 0 && m.0 < screen_segments.len());
+        moves.dedup_by_key(|m| m.0);
     }
     Some(total)
 }
@@ -297,10 +333,17 @@ impl crate::FramePlan {
     ) -> Option<f64> {
         scratch.screen_segments.clear();
         scratch.flatten_segments.clear();
+        scratch.subpath_starts.clear();
         scratch.gaps.clear();
         let segments = self.edge_plan.paint_span(item)?;
-        let total = project_segments(segments, self.viewport, &mut scratch.screen_segments)?;
-        crate::resolve_crossing_arc_gaps_into(
+        let total = project_segments(
+            segments,
+            self.viewport,
+            &mut scratch.screen_segments,
+            &mut scratch.subpath_starts,
+        )?;
+        crate::resolve_path_crossing_gaps_into(
+            &scratch.subpath_starts,
             total,
             self.edge_plan.crossing_gaps(item),
             &mut scratch.gaps,
@@ -323,6 +366,7 @@ impl crate::FramePlan {
     ) -> Option<PreparedEdgeStroke> {
         scratch.screen_segments.clear();
         scratch.flatten_segments.clear();
+        scratch.subpath_starts.clear();
         scratch.gaps.clear();
         scratch.knockouts.clear();
         if !options.source_backoff_px.is_finite() || !options.target_backoff_px.is_finite() {
@@ -334,7 +378,12 @@ impl crate::FramePlan {
             .map_or(&[][..], |p| p.commands);
         let total_length_px =
             if let Some(segments) = self.edge_plan.paint_span(item).filter(|s| !s.is_empty()) {
-                project_segments(segments, self.viewport, &mut scratch.screen_segments)?
+                project_segments(
+                    segments,
+                    self.viewport,
+                    &mut scratch.screen_segments,
+                    &mut scratch.subpath_starts,
+                )?
             } else if !commands.is_empty() {
                 let tol_px = if options.simplified_lod { 2.0 } else { 0.1 };
                 flatten_edge_path_to_screen_into(commands, self.viewport, tol_px, scratch)?

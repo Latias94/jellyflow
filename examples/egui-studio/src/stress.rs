@@ -7,7 +7,7 @@ use jellyflow::{
     ViewportTransition, ZoomRange,
 };
 use jellyflow_egui::{
-    CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks, FlowCanvasState, GridStyle,
+    CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks, FlowCanvasState,
     MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement, NodeRenderContext,
 };
 use jellyflow_layout::{
@@ -53,13 +53,12 @@ impl StressScene {
         let store = build_stress_graph(count);
         let appearance = crate::canvas_appearance()
             .with_theme(CanvasTheme::dark())
-            .with_grid(GridStyle::Dots)
-            .with_minimap(MiniMapPlacement::BottomRight)
-            .with_minimap_style(
-                CanvasTheme::floating_minimap_dark().with_size(ViewSize::new(170.0, 104.0)),
-            );
+            .with_background(jellyflow::CanvasBackground::legacy_dots(28.))
+            .with_minimap_style(CanvasTheme::floating_minimap_dark());
         let mut profile = CanvasProfile::workflow();
         profile.camera.zoom_range = ZoomRange::new(0.04, profile.camera.zoom_range.max());
+        profile.scene.minimap.placement = MiniMapPlacement::BottomRight;
+        profile.scene.minimap.size = ViewSize::new(170.0, 104.0);
         profile.scene.compact_zoom = Some(0.55);
         profile.scene.overview_zoom = Some(0.26);
         let canvas = FlowCanvasState::new(profile).with_appearance(appearance);
@@ -254,16 +253,21 @@ impl StressScene {
     }
 
     pub fn ui_canvas(&mut self, ui: &mut Ui) {
-        let theme = self.canvas.appearance.theme;
-        let contrast = theme == CanvasTheme::high_contrast_dark();
+        let theme = &self.canvas.appearance.theme;
+        let contrast = *theme == *crate::lab::AAA_DARK;
         // Keep the right-hand cluster counts clear of the minimap.
-        self.canvas.appearance.minimap = if self.canvas.engine.profile().scene.offscreen_indicators
-            == jellyflow::OffscreenIndicatorPolicy::Off
-        {
+        let text_color = theme.surface.ink;
+        let flow_color = theme.edges.flow;
+        let mut scene = self.canvas.engine.profile().scene;
+        let placement = if scene.offscreen_indicators == jellyflow::OffscreenIndicatorPolicy::Off {
             MiniMapPlacement::BottomRight
         } else {
             MiniMapPlacement::BottomLeft
         };
+        if scene.minimap.placement != placement {
+            scene.minimap.placement = placement;
+            self.canvas.set_scene_settings(scene);
+        }
         let mut draw_node = |ui: &mut Ui,
                              store: &GraphStore<StressCard, (), ()>,
                              nc: &mut NodeRenderContext<'_>| {
@@ -346,7 +350,7 @@ impl StressScene {
                         &node.data.title,
                         FontId::proportional((11.5 * z).max(6.0)),
                         (if contrast {
-                            theme.text
+                            text_color
                         } else {
                             Color32::from_rgb(236, 240, 248)
                         })
@@ -357,7 +361,7 @@ impl StressScene {
                         Align2::LEFT_TOP,
                         format!("Cluster #{}", node.data.cluster),
                         FontId::proportional((9.5 * z).max(5.5)),
-                        (if contrast { theme.flow } else { col }).gamma_multiply(alpha),
+                        (if contrast { flow_color } else { col }).gamma_multiply(alpha),
                     );
                 }
             }
@@ -365,12 +369,11 @@ impl StressScene {
 
         let mut edge_style =
             |_: &GraphStore<StressCard, (), ()>, target: EdgeStyleTarget| match target {
-                EdgeStyleTarget::Edge {
-                    kind: EdgeKind::Reference,
-                    ..
-                } => EdgeStyle::default()
-                    .with_color(Color32::from_rgb(138, 112, 206))
-                    .with_width(1.2),
+                EdgeStyleTarget::Edge { item, .. } if item.kind == EdgeKind::Reference => {
+                    EdgeStyle::default()
+                        .with_color(Color32::from_rgb(138, 112, 206))
+                        .with_width(1.2)
+                }
                 _ => EdgeStyle::default().with_width(1.4),
             };
 

@@ -8,8 +8,8 @@ use jellyflow::{
     ViewportTransition,
 };
 use jellyflow_egui::{
-    CanvasAppearance, EdgeStyle, FlowCanvasCallbacks, FlowCanvasState, GridStyle, MiniMapPlacement,
-    NodeRenderContext, ScreenOverlay,
+    CanvasAppearance, EdgeStyle, FlowCanvasCallbacks, FlowCanvasState, NodeRenderContext,
+    ScreenOverlay,
 };
 
 use super::support::{
@@ -27,6 +27,7 @@ use jellyflow_egui::{
 };
 
 mod rendering;
+mod wave4;
 
 fn scene(placement: EdgeLabelPlacement) -> (GraphStore, NodeId, EdgeId) {
     let mut graph = Graph::new();
@@ -62,14 +63,11 @@ fn paint_layers_share_the_world_projection_and_bracket_native_shapes() {
     use CanvasPaintLayer::{AboveBackdrop, AboveForeground, BehindBackdrop};
     let (mut store, left, _) = scene(EdgeLabelPlacement::Auto);
     let mut canvas = FlowCanvasState::default().with_appearance(
-        CanvasAppearance::default()
-            .with_grid(GridStyle::None)
-            .with_minimap(MiniMapPlacement::BottomRight)
-            .with_minimap_style(
-                jellyflow_egui::MiniMapStyle::egui_defaults()
-                    .with_min_viewport(ViewSize::default()),
-            ),
+        CanvasAppearance::default().with_background(jellyflow::CanvasBackground::none()),
     );
+    crate::support::configure_minimap(&mut canvas, |m| {
+        m.min_viewport = ViewSize::default();
+    });
     canvas.select_node(&store, Some(left));
     let viewport = ViewportTransform::new(CanvasPoint::new(8., -4.), 1.25).unwrap();
     canvas.engine.set_viewport(viewport);
@@ -169,7 +167,7 @@ fn paint_layers_share_the_world_projection_and_bracket_native_shapes() {
         .position(|s| matches!(&s.shape, Shape::Rect(r) if r.rect == map))
         .unwrap();
     let order = [
-        rect_index(canvas.appearance.theme.background),
+        rect_index(canvas.appearance.theme.surface.background),
         rect_index(Color32::RED),
         rect_index(Color32::DARK_GREEN),
         rect_index(Color32::GREEN),
@@ -189,12 +187,13 @@ fn marker_colors_resolve_per_endpoint_and_hollow_shapes_mask_the_shaft() {
     let (mut store, left, _) = scene(EdgeLabelPlacement::Auto);
     let mut canvas = FlowCanvasState::default();
     let bg = Color32::from_rgb(27, 41, 52);
-    canvas.appearance.theme.background = bg;
+    canvas.appearance.theme.surface.background = bg;
+    canvas.appearance.theme.edges.background = bg;
     canvas.appearance.chrome.dimmed_edge_opacity = 0.5;
     let ctx = egui::Context::default();
     let mut draw = |canvas: &mut FlowCanvasState, time, style| {
         run_frame(&ctx, raw_frame(time, vec![]), |ui| {
-            let mut resolve = |_: &GraphStore, _| style;
+            let mut resolve = |_: &GraphStore, _: jellyflow::EdgeStyleTarget| style;
             let mut render = card;
             let mut cb = FlowCanvasCallbacks::new(&mut render);
             cb.edge_style = Some(&mut resolve);
@@ -364,6 +363,7 @@ fn clamped_label_hits_both_wings_and_center_but_child_controls_keep_clicks() {
             !clicked,
             "x = {x}"
         );
+        canvas.appearance.default_edge_labels = false;
         step_canvas(&ctx, &mut canvas, &mut store, 0.2, vec![]);
         assert_eq!(
             canvas.engine.hit_plan().unwrap().edge_label_bounds(edge),
@@ -731,7 +731,7 @@ fn first_frame_label_slots_clip_the_shaft_without_restarting_its_style() {
             EdgeStyle::default()
                 .with_label_knockout(padding)
                 .label_knockout,
-            None
+            jellyflow::LabelKnockout::Disabled
         );
     }
     let render = |knockout: bool| {
@@ -753,11 +753,7 @@ fn first_frame_label_slots_clip_the_shaft_without_restarting_its_style() {
                 ),
         );
         let mut store = GraphStore::new(graph);
-        let mut canvas = FlowCanvasState::default().with_appearance(
-            CanvasAppearance::default()
-                .with_grid(GridStyle::None)
-                .with_minimap(MiniMapPlacement::Hidden),
-        );
+        let mut canvas = crate::support::plain_canvas();
         canvas
             .engine
             .set_viewport(ViewportTransform::new(CanvasPoint::default(), 1.2).unwrap());
@@ -765,7 +761,7 @@ fn first_frame_label_slots_clip_the_shaft_without_restarting_its_style() {
         let mut labels = Vec::new();
         let mut sizes = Vec::new();
         let out = run_frame(&ctx, raw_frame(0.5, vec![]), |ui| {
-            let mut style = |_: &GraphStore, _| {
+            let mut style = |_: &GraphStore, _: jellyflow::EdgeStyleTarget| {
                 let style = EdgeStyle::default()
                     .with_gradient(Color32::RED, Color32::BLUE)
                     .with_taper(10., 2.)
@@ -777,7 +773,7 @@ fn first_frame_label_slots_clip_the_shaft_without_restarting_its_style() {
                 if knockout {
                     style.with_label_knockout(3.)
                 } else {
-                    style
+                    style.without_label_knockout()
                 }
             };
             let mut size = |p: &egui::Painter, _: &GraphStore, label: &EdgeLabelContext| {
@@ -986,7 +982,7 @@ fn final_adornments_and_container_path_use_measured_geometry_without_resizing_th
             HitTarget::NodeAdornment(node, 42)
         );
         let art = out.shapes.iter().find_map(|s| match &s.shape {
-            Shape::Vec(v) if matches!(v.first(), Some(Shape::Path(p)) if p.fill == Color32::DARK_GREEN && p.points.len()>8) => Some(v),
+            Shape::Vec(v) if matches!(v.first(), Some(Shape::Mesh(m)) if m.vertices.len() > 8 && m.vertices.iter().any(|v| v.color == Color32::DARK_GREEN)) => Some(v),
             _ => None,
         }).expect("filled hull in the reserved backdrop slot");
         assert!(art.len() > 3, "dashes must split the outline");

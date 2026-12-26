@@ -1,10 +1,7 @@
 use super::*;
 
 use super::markers::marker;
-use jellyflow::{
-    EdgeVisualRole, prepare_edge_stroke_into, resolve_edge_visual_state,
-    resolve_summary_bracket_visual_state,
-};
+use jellyflow::{EdgeCrossingPolicy, prepare_edge_stroke_into};
 
 pub(crate) type LabelBounds = jellyflow::paint::EdgeLabelPassScratch;
 
@@ -12,7 +9,8 @@ pub(crate) struct EdgePainter<'a> {
     pub batch: &'a mut EdgeBatch,
     pub projection: Projection,
     pub clip: Rect,
-    pub appearance: CanvasAppearance,
+    pub appearance: &'a CanvasAppearance,
+    pub crossings: EdgeCrossingPolicy,
     pub time: f64,
     pub pixels_per_point: f32,
     pub debug_knockouts: Option<Vec<ViewRect>>,
@@ -22,7 +20,7 @@ pub(crate) struct EdgePainter<'a> {
 #[derive(Default)]
 pub(crate) struct EdgeBatch {
     pub(crate) corridor_half_width: f32,
-    pub(crate) exiting_trunks: Vec<jellyflow::ExitingTrunkItem>,
+    bridge: Vec<PathCommand>,
     shapes: Vec<Shape>,
     walk: jellyflow::StrokeWalkScratch,
     groups: TrunkStyleAccumulator<Color32>,
@@ -46,6 +44,49 @@ pub(super) fn can_paint_tee(ink: &ResolvedEdgeInk<Color32>) -> bool {
 }
 
 impl EdgePainter<'_> {
+    pub fn exits<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        frame: &FramePlan,
+        callbacks: &mut FlowCanvasCallbacks<'_, S>,
+    ) -> Vec<Shape> {
+        let zoom = frame.viewport.zoom;
+        let width = self.appearance.edge_width;
+        let palette = &self.appearance.theme.edges;
+        self.batch.groups.retain_frame_exits(frame);
+        for item in &frame.exiting_trunks {
+            let style =
+                callbacks.resolve_edge_style(source, EdgeStyleTarget::ExitingTrunk { item });
+            let input = self
+                .batch
+                .groups
+                .exiting_trunk_input(item, style, zoom, width)
+                .with_dimmed_edge_opacity(dimmed_opacity(self.appearance));
+            if let Some(mut ink) = resolve_color32_ink(
+                input.with_emphasis_mode(self.appearance.edge_emphasis),
+                palette,
+            ) {
+                self.batch.groups.finish_stem(&item.trunk, &mut ink);
+                self.path(item.commands(), &ink, &[], &[]);
+            }
+        }
+        for item in &frame.exiting_edges {
+            let style = callbacks.resolve_edge_style(source, EdgeStyleTarget::ExitingEdge { item });
+            let input = self
+                .batch
+                .groups
+                .exiting_edge_input(item, style, zoom, width)
+                .with_dimmed_edge_opacity(dimmed_opacity(self.appearance));
+            if let Some(ink) = resolve_color32_ink(
+                input.with_emphasis_mode(self.appearance.edge_emphasis),
+                palette,
+            ) {
+                self.path(&item.path.commands, &ink, &[], &[]);
+            }
+        }
+        std::mem::take(&mut self.batch.shapes)
+    }
+
     pub fn edges<S: GraphSource + ?Sized>(
         &mut self,
         source: &S,
@@ -56,34 +97,16 @@ impl EdgePainter<'_> {
         labels: &LabelBounds,
     ) -> (Vec<Shape>, bool) {
         let mut animated = false;
-        let theme = self.appearance.theme;
-        let palette = edge_ink_palette(theme);
-        let dim_opacity = dimmed_opacity(&self.appearance);
+        let palette = &self.appearance.theme.edges;
+        let dim_opacity = dimmed_opacity(self.appearance);
         let zoom = self.projection.viewport.zoom;
         let default_width = base_width(Some(self.appearance.edge_width), 2.0);
-        self.batch.groups.retain_exits(&self.batch.exiting_trunks);
-        for index in 0..self.batch.exiting_trunks.len() {
-            let ghost = self.batch.exiting_trunks[index];
-            let input = self
-                .batch
-                .groups
-                .exiting_input(&ghost, zoom, default_width)
-                .with_dimmed_edge_opacity(dim_opacity);
-            if let Some(mut ink) = resolve_color32_ink(input, &palette) {
-                self.batch.groups.finish_stem(&ghost.trunk, &mut ink);
-                self.path(ghost.commands(), &ink, &[], &[]);
-            }
-        }
         self.batch.corridor_half_width = 0.;
         self.batch.styles.clear();
         self.batch.groups.clear();
         for item in plan.resting_edges.iter().chain(&plan.elevated_edges) {
-            let role = resolve_edge_visual_state(item, presentation);
-            let style = callbacks.resolve_edge_style(
-                source,
-                EdgeStyleTarget::from_edge_item(item, presentation),
-                role,
-            );
+            let style = callbacks
+                .resolve_edge_style(source, EdgeStyleTarget::from_edge_item(item, presentation));
             self.batch.styles.push(style);
             self.batch.groups.record_edge_item(
                 item,
@@ -96,18 +119,17 @@ impl EdgePainter<'_> {
             let Some(commands) = plan.trunk_commands(t) else {
                 continue;
             };
-            let style = callbacks.resolve_edge_style(
-                source,
-                EdgeStyleTarget::from_trunk(t),
-                EdgeVisualRole::Default,
-            );
+            let style = callbacks.resolve_edge_style(source, EdgeStyleTarget::from_trunk(t));
             let input = self
                 .batch
                 .groups
                 .resolve(t, style, zoom, default_width)
                 .with_dimmed_edge_opacity(dim_opacity)
                 .with_motion(self.reduce_motion, self.time);
-            let Some(mut ink) = resolve_color32_ink(input, &palette) else {
+            let Some(mut ink) = resolve_color32_ink(
+                input.with_emphasis_mode(self.appearance.edge_emphasis),
+                palette,
+            ) else {
                 continue;
             };
             self.batch.groups.finish_stem(t, &mut ink);
@@ -169,7 +191,10 @@ impl EdgePainter<'_> {
                     EdgeInkInput::from_edge_item(item, presentation, style, zoom, default_width)
                         .with_dimmed_edge_opacity(dim_opacity)
                         .with_motion(self.reduce_motion, self.time);
-                let Some(mut ink) = resolve_color32_ink(input, &palette) else {
+                let Some(mut ink) = resolve_color32_ink(
+                    input.with_emphasis_mode(self.appearance.edge_emphasis),
+                    palette,
+                ) else {
                     continue;
                 };
                 self.batch.groups.join_leg(item, &mut ink);
@@ -187,13 +212,15 @@ impl EdgePainter<'_> {
                     continue;
                 }
                 let target = EdgeStyleTarget::from_summary_bracket(item);
-                let role = resolve_summary_bracket_visual_state(item);
-                let style = callbacks.resolve_edge_style(source, target, role);
+
+                let style = callbacks.resolve_edge_style(source, target);
                 let input = EdgeInkInput::from_summary_bracket(item, style, zoom, default_width)
                     .with_dimmed_edge_opacity(dim_opacity)
                     .with_motion(self.reduce_motion, self.time);
-                if let Some(ink) = resolve_color32_ink(input, &palette)
-                    && let Some(path) = plan.bracket_path(item)
+                if let Some(ink) = resolve_color32_ink(
+                    input.with_emphasis_mode(self.appearance.edge_emphasis),
+                    palette,
+                ) && let Some(path) = plan.bracket_path(item)
                 {
                     animated |= self.path(path.commands, &ink, &[], &[]);
                 }
@@ -229,20 +256,23 @@ impl EdgePainter<'_> {
         let Some(path) = wire.path.as_ref() else {
             return false;
         };
-        let palette = edge_ink_palette(self.appearance.theme);
-        let target = EdgeStyleTarget::ConnectionPreview(wire.clone());
-        let role = EdgeVisualRole::Default;
-        let style = callbacks.resolve_edge_style(source, target, role);
+        let palette = &self.appearance.theme.edges;
+        let target = EdgeStyleTarget::from_connection_preview(wire);
+
+        let style = callbacks.resolve_edge_style(source, target);
         let input = EdgeInkInput::from_connection_preview(
             wire,
             style,
-            &palette,
+            palette,
             self.projection.viewport.zoom,
-            2.0,
+            self.appearance.edge_width,
         )
-        .with_dimmed_edge_opacity(dimmed_opacity(&self.appearance))
+        .with_dimmed_edge_opacity(dimmed_opacity(self.appearance))
         .with_motion(self.reduce_motion, self.time);
-        let Some(ink) = resolve_color32_ink(input, &palette) else {
+        let Some(ink) = resolve_color32_ink(
+            input.with_emphasis_mode(self.appearance.edge_emphasis),
+            palette,
+        ) else {
             return false;
         };
         let animated = self.path(&path.commands, &ink, &[], &[]);
@@ -259,10 +289,21 @@ impl EdgePainter<'_> {
     ) -> bool {
         let EdgeBatch {
             shapes,
+            bridge,
             walk,
             scratch,
             ..
         } = self.batch;
+        let halo =
+            matches!(self.crossings, EdgeCrossingPolicy::Halo { .. }) && !crossings.is_empty();
+        let raised =
+            matches!(self.crossings, EdgeCrossingPolicy::Bridge { .. }) && !crossings.is_empty();
+        let (commands, crossings) =
+            if raised && bridge_path(commands, crossings, self.projection.viewport, walk, bridge) {
+                (bridge.as_slice(), &[][..])
+            } else {
+                (commands, crossings)
+            };
         let Some(prepared) = prepare_edge_stroke_into(
             commands,
             self.projection.viewport,
@@ -273,6 +314,7 @@ impl EdgePainter<'_> {
         ) else {
             return false;
         };
+        scratch.prepare_halo(halo, &mut walk.gaps, prepared.total_length_px);
         let interval = &prepared.interval;
         let has_visible_geometry = !interval.shaft.is_empty()
             && ribbon::paint(
@@ -325,6 +367,99 @@ impl EdgePainter<'_> {
     }
 }
 
+/// Substitute a raised cubic in each crossing interval before dash, taper and
+/// knockout preparation. Preserve disconnected arms of orthogonal forks.
+fn bridge_path(
+    commands: &[PathCommand],
+    crossings: &[jellyflow::EdgeCrossingGap],
+    viewport: ViewportTransform,
+    walk: &mut jellyflow::StrokeWalkScratch,
+    out: &mut Vec<PathCommand>,
+) -> bool {
+    let Some(total) = jellyflow::flatten_edge_path_to_screen_into(commands, viewport, 0.1, walk)
+    else {
+        return false;
+    };
+    jellyflow::resolve_path_crossing_gaps_into(
+        &walk.subpath_starts,
+        total,
+        crossings,
+        &mut walk.gaps,
+    );
+    out.clear();
+    let mut distance = 0.;
+    let mut gaps = walk
+        .gaps
+        .iter()
+        .filter(|r| r.start > 0. && r.end < total)
+        .peekable();
+    let mut previous = None;
+    let mut start = None;
+    let mut moves = walk.subpath_starts.iter().peekable();
+    for (index, &(a, b, len)) in walk.screen_segments.iter().enumerate() {
+        if moves.next_if(|m| m.0 == index).is_some() {
+            previous = None;
+        }
+        if len <= 0. {
+            continue;
+        }
+        let end = distance + len;
+        let point = |d: f64| {
+            let t = ((d - distance) / len).clamp(0., 1.);
+            let mix = |x: f32, y: f32| (f64::from(x) * (1. - t) + f64::from(y) * t) as f32;
+            viewport.canvas_point_at_screen(ViewPoint::new(mix(a.x, b.x), mix(a.y, b.y)))
+        };
+        if previous != Some(a) {
+            if start.is_some() {
+                return false;
+            }
+            let Some(p) = point(distance) else {
+                return false;
+            };
+            out.push(PathCommand::MoveTo(p));
+        }
+        while let Some(gap) = gaps.peek() {
+            if gap.start >= end {
+                break;
+            }
+            if start.is_none() {
+                let Some(p) = point(gap.start) else {
+                    return false;
+                };
+                out.push(PathCommand::LineTo(p));
+                start = Some(p);
+            }
+            if gap.end > end {
+                break;
+            }
+            let from = start.take().unwrap();
+            let Some(to) = point(gap.end) else {
+                return false;
+            };
+            let (dx, dy) = (to.x - from.x, to.y - from.y);
+            let scale = if dx < 0. || (dx == 0. && dy < 0.) {
+                -0.66
+            } else {
+                0.66
+            };
+            let offset = |p: CanvasPoint| CanvasPoint::new(p.x + dy * scale, p.y - dx * scale);
+            out.push(PathCommand::CubicTo {
+                control1: offset(from),
+                control2: offset(to),
+                to,
+            });
+            gaps.next();
+        }
+        if start.is_none() {
+            let Some(p) = point(end) else { return false };
+            out.push(PathCommand::LineTo(p));
+        }
+        previous = Some(b);
+        distance = end;
+    }
+    !out.is_empty() && start.is_none()
+}
+
 fn base_width(width: Option<f32>, fallback: f32) -> f32 {
     width
         .filter(|w| w.is_finite() && *w > 0.0)
@@ -342,6 +477,30 @@ fn dimmed_opacity(appearance: &CanvasAppearance) -> f32 {
 mod tests {
     use super::*;
     use crate::{EdgeStyle, StrokeCap};
+
+    #[test]
+    fn bridge_starts_on_the_correct_leg_even_at_a_coincident_move() {
+        let point = |x| CanvasPoint::new(x, 0.);
+        let commands = [
+            PathCommand::MoveTo(point(0.)),
+            PathCommand::LineTo(point(50.)),
+            PathCommand::MoveTo(point(50.)),
+            PathCommand::LineTo(point(100.)),
+        ];
+        let mut walk = jellyflow::StrokeWalkScratch::default();
+        let mut bridge = Vec::new();
+        let gap = jellyflow::EdgeCrossingGap::new(point(51.), 0.51, 16.);
+        assert!(bridge_path(
+            &commands,
+            &[gap],
+            ViewportTransform::default(),
+            &mut walk,
+            &mut bridge
+        ));
+        assert_eq!(walk.gaps[0].start, 50.);
+        assert_eq!(&bridge[..3], &commands[..3]);
+        assert!(matches!(bridge[4], PathCommand::CubicTo { to, .. } if (to.x - 59.).abs() < 0.01));
+    }
 
     #[test]
     fn backed_off_bar_marker_aligns_with_curved_bezier_tangent() {
@@ -364,7 +523,8 @@ mod tests {
             clip: rect,
             debug_knockouts: None,
             pixels_per_point: 1.0,
-            appearance: CanvasAppearance::default(),
+            appearance: &CanvasAppearance::default(),
+            crossings: Default::default(),
             time: 0.0,
             reduce_motion: false,
         };
@@ -374,8 +534,11 @@ mod tests {
             .with_target_marker(EdgeMarkerKind::Bar)
             .with_cap(StrokeCap::Butt)
             .with_endpoint_backoff(0.0, 28.0);
-        let palette =
-            edge_ink_palette(painter.appearance.theme).with_background(Color32::TRANSPARENT);
+        let palette = painter
+            .appearance
+            .theme
+            .edges
+            .with_background(Color32::TRANSPARENT);
         let ink = resolve_color32_ink(EdgeInkInput::new(EdgeKind::Flow, style, 1.0, 2.0), &palette)
             .unwrap();
         painter.path(&commands, &ink, &[], &[]);

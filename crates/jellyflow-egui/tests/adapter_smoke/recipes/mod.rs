@@ -48,10 +48,10 @@ fn best_practices_egui_integration_recipe_compiles_and_runs() {
     graph.add_edge(Edge::between_ports(a, out_port, b, in_port));
 
     let mut store = GraphStore::new(graph);
-    let profile = CanvasProfile::mindmap().with_fluid_camera();
+    let mut profile = CanvasProfile::mindmap().with_fluid_camera();
+    profile.scene.minimap.placement = MiniMapPlacement::BottomRight;
     let appearance = CanvasAppearance::default()
         .with_comfortable_hit_targets()
-        .with_minimap(MiniMapPlacement::BottomRight)
         .with_minimap_style(CanvasTheme::floating_minimap_light());
 
     let mut canvas = FlowCanvasState::new(profile)

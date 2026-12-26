@@ -315,7 +315,7 @@ fn minimap_overlay_projects_extra_content_under_a_safe_area_lens_and_keeps_the_d
         };
         let card = quad_index(card_color);
         let overlay = quad_index(overlay);
-        let lens_quad = quad_index(c.appearance().theme.minimap_viewport_fill);
+        let lens_quad = quad_index(c.appearance().theme.minimap.viewport_fill);
         assert!(card < overlay && overlay < lens_quad);
         let overlay = &quads[overlay];
         let lens_quad = &quads[lens_quad];
@@ -372,7 +372,7 @@ fn external_badge_is_drawn_and_reachable_inside_a_380_pixel_split_pane(cx: &mut 
             FlowCanvas::new("narrow-badge", store, node_renderer(|_, _, _, _| div()), cx)
                 .with_profile(profile)
                 .with_host_reduce_motion(true)
-                .with_appearance(CanvasAppearance::default().with_minimap(MiniMapPlacement::Hidden))
+                .with_minimap_placement(MiniMapPlacement::Hidden)
                 .with_drop_preview_renderer(drop_preview_renderer(move |_, ctx, _, _| {
                     seen.set(ctx.side_badge_screen_rects().into_iter().next());
                     None
@@ -427,7 +427,7 @@ fn external_badge_is_drawn_and_reachable_inside_a_380_pixel_split_pane(cx: &mut 
         assert_eq!(bounds.origin, point(px(336.0), px(167.0)));
         let expected = bounds.scale(window.scale_factor());
         assert!(window.painted_quads().iter().any(|quad| {
-            quad.bounds == expected && quad.border_color == c.appearance().theme.drop_attach
+            quad.bounds == expected && quad.border_color == c.appearance().theme.drop.attach
         }));
     });
 }
@@ -440,7 +440,7 @@ fn group_resize_paints_its_handles_and_uses_the_live_bounds(cx: &mut TestAppCont
     let store = cx.new(|_| GraphStore::new(graph));
     let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
         FlowCanvas::new("group-resize", store, node_renderer(|_, _, _, _| div()), cx)
-            .with_appearance(CanvasAppearance::default().with_minimap(MiniMapPlacement::Hidden))
+            .with_minimap_placement(MiniMapPlacement::Hidden)
     });
     vcx.update(|_, cx| canvas.update(cx, |c, cx| assert!(c.select_nodes([a, b], cx))));
     vcx.refresh().unwrap();
@@ -465,7 +465,7 @@ fn group_resize_paints_its_handles_and_uses_the_live_bounds(cx: &mut TestAppCont
             c.canvas_rect_to_window(resting).unwrap()
         ));
         let in_device_pixels = start.scale(window.scale_factor());
-        let fill = gpui::solid_background(c.appearance().theme.handle_fill);
+        let fill = gpui::solid_background(c.appearance().theme.interaction.handle_fill);
         assert!(
             window
                 .painted_quads()
@@ -513,7 +513,7 @@ fn equal_spacing_paints_both_spans_and_their_end_ticks(cx: &mut TestAppContext) 
             cx,
         )
         .with_profile(CanvasProfile::workflow())
-        .with_appearance(CanvasAppearance::default().with_minimap(MiniMapPlacement::Hidden))
+        .with_minimap_placement(MiniMapPlacement::Hidden)
     });
 
     let start = point(px(275.0), px(250.0));
@@ -524,7 +524,7 @@ fn equal_spacing_paints_both_spans_and_their_end_ticks(cx: &mut TestAppContext) 
     vcx.update(|window, cx| {
         let c = canvas.read(cx);
         assert_eq!(c.current_presentation(cx).spacing_guides.len(), 1);
-        let guide_color = gpui::solid_background(c.appearance().theme.guide);
+        let guide_color = gpui::solid_background(c.appearance().theme.interaction.guide);
         let quads = window.painted_quads();
         let scale = window.scale_factor();
         let painted = |x, y, width, height| {

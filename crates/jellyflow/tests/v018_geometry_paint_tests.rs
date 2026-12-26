@@ -904,11 +904,7 @@ fn stage1b_frame_plan_indicator_obstacles_and_reuse() {
     };
     let mut engine = CanvasEngine::new(profile);
     let vp = ViewSize::new(800., 600.);
-    engine.sync_minimap_override(
-        vp,
-        MiniMapPlacement::BottomRight,
-        &MiniMapStyle::<[u8; 4]>::gpui_defaults(),
-    );
+    engine.sync_minimap_override(vp, &MiniMapLayout::default());
     let hud = rect(10., 10., 180., 36.);
     engine.set_occluders(&[hud]);
 
@@ -1028,9 +1024,9 @@ fn stage1b_chrome_style_and_overlay_render_hints() {
     let gpui = CanvasChromeStyle::gpui_defaults();
     let egui = CanvasChromeStyle::egui_defaults();
     assert_eq!(CanvasChromeStyle::default(), gpui);
-    assert_eq!(gpui.overlay_hints(), OverlayRenderHints::gpui_defaults());
-    assert_eq!(egui.overlay_hints(), OverlayRenderHints::egui_defaults());
-    assert_ne!(gpui.overlay_hints(), egui.overlay_hints());
+    assert_eq!(gpui.overlay, OverlayRenderHints::gpui_defaults());
+    assert_eq!(egui.overlay, OverlayRenderHints::egui_defaults());
+    assert_ne!(gpui.overlay, egui.overlay);
 
     let custom = CanvasChromeStyle::gpui_defaults()
         .with_overlay_hints(OverlayRenderHints::egui_defaults())
@@ -1045,17 +1041,19 @@ fn stage1b_chrome_style_and_overlay_render_hints() {
         .with_handle_hover_scale(1.3)
         .with_marquee_corner_radius(4.0)
         .with_marquee_border_width(2.0)
-        .with_drop_ring_corner_radius(9.0)
-        .with_drop_ring_border_width(2.5)
-        .with_drop_merge_corner_radius(11.0)
-        .with_drop_container_corner_radius(13.0)
-        .with_drop_side_badge_corner_radius(7.0)
         .with_dimmed_edge_opacity(0.15)
         .with_dimmed_minimap_opacity(0.18)
         .with_dimmed_label_opacity(0.25)
         .with_edge_label_corner_radius(6.0)
         .with_edge_label_font_size(12.0);
-    assert_eq!(custom.overlay_hints(), OverlayRenderHints::egui_defaults());
+    let drop_style = DropPreviewStyle::default()
+        .with_ring_corner_radius(9.0)
+        .with_ring_border_width(2.5)
+        .with_merge_corner_radius(11.0)
+        .with_container_corner_radius(13.0)
+        .with_side_badge_corner_radius(7.0);
+    assert_eq!(drop_style.ring_corner_radius, 9.);
+    assert_eq!(custom.overlay, OverlayRenderHints::egui_defaults());
     assert_eq!(
         custom.connect_handle_visual_style,
         ConnectHandleVisualStyle::AlwaysPlus
@@ -1081,10 +1079,6 @@ fn stage1b_minimap_styles_sync_override_and_paint_geometry() {
         .with_spread_radius(1.0)
         .with_color([1, 2, 3, 90]);
     let style = MiniMapStyle::<[u8; 4]>::egui_defaults()
-        .with_insets(ViewInsets::all(12.0))
-        .with_size(ViewSize::new(200., 130.))
-        .with_min_viewport(ViewSize::new(400., 300.))
-        .with_inner_padding_px(6.0)
         .with_corner_radius(12.0)
         .with_border_width(1.5)
         .with_shadow(shadow)
@@ -1092,10 +1086,7 @@ fn stage1b_minimap_styles_sync_override_and_paint_geometry() {
         .with_node_corner_radius(3.0)
         .with_viewport_corner_radius(4.0)
         .with_viewport_border_width(2.0)
-        .with_show_edges(false)
         .with_edge_width(1.25);
-    assert!(!style.show_edges_or(true));
-    assert!(MiniMapStyle::<[u8; 4]>::gpui_defaults().show_edges_or(true));
     let mapped_style = style.map_color(|rgba| rgba[3]);
     assert_eq!(mapped_style.shadow.unwrap().color, 90);
     assert_eq!(mapped_style.top_rim, Some(64));
@@ -1118,8 +1109,11 @@ fn stage1b_minimap_styles_sync_override_and_paint_geometry() {
     let mut engine = CanvasEngine::default();
     let vp = ViewSize::new(900., 600.);
     engine.sync(&store);
-    let mm_style = MiniMapStyle::<[u8; 4]>::gpui_defaults().with_size(ViewSize::new(180., 120.));
-    engine.sync_minimap_override(vp, MiniMapPlacement::BottomRight, &mm_style);
+    let mm_style = MiniMapLayout {
+        size: ViewSize::new(180., 120.),
+        ..Default::default()
+    };
+    engine.sync_minimap_override(vp, &mm_style);
     let panel_before = engine.minimap_panel_rect().expect("minimap visible");
     assert_eq!(panel_before.size, ViewSize::new(180., 120.));
     let mount = engine.begin_frame(&store, vp);
@@ -1144,13 +1138,22 @@ fn stage1b_minimap_styles_sync_override_and_paint_geometry() {
     assert!(engine.is_minimap_dragging());
 
     // Visible-to-visible resize while dragging is deferred/frozen!
-    let resized_style = mm_style.with_size(ViewSize::new(240., 150.));
-    engine.sync_minimap_override(vp, MiniMapPlacement::BottomRight, &resized_style);
+    let resized_style = MiniMapLayout {
+        size: ViewSize::new(240., 150.),
+        ..mm_style
+    };
+    engine.sync_minimap_override(vp, &resized_style);
     assert!(engine.is_minimap_dragging());
     assert_eq!(engine.minimap_panel_rect(), Some(panel_before));
 
     // Hiding the minimap while dragging MUST be honored immediately and cancels the drag.
-    engine.sync_minimap_override(vp, MiniMapPlacement::Hidden, &resized_style);
+    engine.sync_minimap_override(
+        vp,
+        &MiniMapLayout {
+            placement: MiniMapPlacement::Hidden,
+            ..resized_style
+        },
+    );
     assert!(!engine.is_minimap_dragging());
     assert_eq!(engine.minimap_panel_rect(), None);
 
@@ -1221,11 +1224,17 @@ fn stage1b_edge_halo_edge_style_target_and_drop_preview_labels() {
     assert_eq!(style.width, Some(4.0));
     assert_eq!(style.end_width, Some(1.5));
     assert_eq!(style.dash, Some(Some((6.0, 3.0))));
-    assert_eq!(style.label_knockout, Some(3.0));
+    assert_eq!(style.label_knockout, jellyflow::LabelKnockout::Padding(3.0));
     assert_eq!(style.with_solid().dash, Some(None));
     assert_eq!(style.without_halo().halo, Some(None));
-    assert_eq!(style.with_label_knockout(-1.0).label_knockout, None);
-    assert_eq!(style.with_label_knockout(f32::NAN).label_knockout, None);
+    assert_eq!(
+        style.with_label_knockout(-1.0).label_knockout,
+        jellyflow::LabelKnockout::Disabled
+    );
+    assert_eq!(
+        style.with_label_knockout(f32::NAN).label_knockout,
+        jellyflow::LabelKnockout::Disabled
+    );
     let mapped = style.map_color(|v| v as u16 + 100);
     assert_eq!(mapped.color, Some(101));
     assert_eq!(mapped.target_color, Some(102));
@@ -1315,11 +1324,7 @@ fn stage1b_popover_clamp_fit_selection_attach_target_and_node_scale() {
     let mut engine = CanvasEngine::default();
     let vp = ViewSize::new(800., 600.);
     engine.sync(&graph);
-    engine.sync_minimap_override(
-        vp,
-        MiniMapPlacement::BottomRight,
-        &MiniMapStyle::<[u8; 4]>::gpui_defaults(),
-    );
+    engine.sync_minimap_override(vp, &MiniMapLayout::default());
 
     // clamp_overlay_pos keeps overlay inside safe area and clear of the minimap.
     let mm = engine.minimap_panel_rect().expect("minimap panel");

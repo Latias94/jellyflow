@@ -2,11 +2,13 @@ use super::*;
 
 use jellyflow::paint::{InteractionOverlayScene, OverlayLayer as L, OverlayPrimitive as P};
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn interaction(
     painter: &Painter,
     projection: Projection,
-    theme: CanvasTheme,
+    theme: &CanvasTheme,
     scene: &InteractionOverlayScene,
+    hits: &jellyflow::FrameHits,
     crossings: &mut Vec<f32>,
     backdrop: bool,
     drop_preview: impl FnOnce(),
@@ -22,16 +24,18 @@ pub(crate) fn interaction(
             paint();
         }
         let screen = |p| projection.screen(p);
+        let radius = primitive.node_corner_radius(hits);
         match primitive {
             P::Wash { rect, opacity, .. } => {
                 painter.rect_filled(
                     projection.screen_rect(rect),
-                    5,
-                    theme.background.gamma_multiply(opacity),
+                    radius.unwrap_or_else(|| jellyflow::concentric_radius_for_rect(5., 0., rect)),
+                    theme.surface.background.gamma_multiply(opacity),
                 );
             }
             P::Ring {
                 rect,
+                outset,
                 width,
                 opacity,
                 focus,
@@ -39,19 +43,16 @@ pub(crate) fn interaction(
                 ..
             } => {
                 let color = if background {
-                    theme.background
+                    theme.surface.background
+                } else if focus {
+                    theme.interaction.focus
                 } else {
-                    theme.accent
+                    theme.interaction.hover
                 };
                 painter.rect_stroke(
                     projection.screen_rect(rect),
-                    if background {
-                        5
-                    } else if focus {
-                        7
-                    } else {
-                        6
-                    },
+                    radius
+                        .unwrap_or_else(|| jellyflow::concentric_radius_for_rect(5., outset, rect)),
                     Stroke::new(width, color.gamma_multiply(opacity)),
                     StrokeKind::Outside,
                 );
@@ -63,9 +64,9 @@ pub(crate) fn interaction(
                 opacity,
             } => {
                 let color = if layer == L::Handles {
-                    theme.surface
+                    theme.surface.card
                 } else {
-                    theme.accent
+                    theme.interaction.guide
                 };
                 painter.line_segment(
                     [screen(start), screen(end)],
@@ -80,8 +81,8 @@ pub(crate) fn interaction(
                 painter.rect(
                     projection.screen_rect(rect),
                     radius,
-                    theme.accent.gamma_multiply(0.15),
-                    Stroke::new(width, theme.accent),
+                    theme.interaction.marquee_fill,
+                    Stroke::new(width, theme.interaction.marquee_stroke),
                     StrokeKind::Inside,
                 );
             }
@@ -91,9 +92,14 @@ pub(crate) fn interaction(
                 if layer == L::Knife {
                     painter.add(Shape::line(
                         path.clone(),
-                        Stroke::new(7., theme.cut.gamma_multiply(0.25)),
+                        Stroke::new(7., theme.interaction.cut_line.gamma_multiply(0.25)),
                     ));
-                    dashed_line(painter, &path, Stroke::new(2.2, theme.cut), (7., 5.));
+                    dashed_line(
+                        painter,
+                        &path,
+                        Stroke::new(2.2, theme.interaction.cut_line),
+                        (7., 5.),
+                    );
                 } else if closed {
                     let mut mesh = egui::Mesh::default();
                     jellyflow::paint::walk_even_odd_scanlines(
@@ -104,20 +110,26 @@ pub(crate) fn interaction(
                         |row| {
                             mesh.add_colored_rect(
                                 projection.screen_rect(row),
-                                theme.accent.gamma_multiply(0.12),
+                                theme.interaction.lasso_fill,
                             )
                         },
                     );
                     if !mesh.is_empty() {
                         painter.add(Shape::mesh(mesh));
                     }
-                    painter.add(Shape::closed_line(path, Stroke::new(1.75, theme.accent)));
+                    painter.add(Shape::closed_line(
+                        path,
+                        Stroke::new(1.75, theme.interaction.lasso_stroke),
+                    ));
                 } else {
-                    painter.add(Shape::line(path, Stroke::new(1.75, theme.accent)));
+                    painter.add(Shape::line(
+                        path,
+                        Stroke::new(1.75, theme.interaction.lasso_stroke),
+                    ));
                 }
             }
             P::KnifeTip { center, radius } => {
-                painter.circle_filled(screen(center), radius, theme.cut);
+                painter.circle_filled(screen(center), radius, theme.interaction.cut_line);
             }
             P::DashedRect {
                 rect,
@@ -134,7 +146,7 @@ pub(crate) fn interaction(
                         rect.left_bottom(),
                         rect.left_top(),
                     ],
-                    Stroke::new(1., theme.accent.gamma_multiply(opacity)),
+                    Stroke::new(1., theme.interaction.accent.gamma_multiply(opacity)),
                     dash,
                 );
             }
@@ -150,9 +162,15 @@ pub(crate) fn interaction(
                 ..
             } => {
                 let (fill, border) = if filled || hot {
-                    (theme.accent, theme.surface)
+                    (
+                        theme.interaction.handle_stroke,
+                        theme.interaction.handle_fill,
+                    )
                 } else {
-                    (theme.surface, theme.accent)
+                    (
+                        theme.interaction.handle_fill,
+                        theme.interaction.handle_stroke,
+                    )
                 };
                 let fill = fill.gamma_multiply(opacity);
                 let stroke = Stroke::new(width, border.gamma_multiply(opacity));
@@ -180,9 +198,9 @@ pub(crate) fn interaction(
                 target,
             } => {
                 let color = if matches!(target, HitTarget::Bend(_)) {
-                    theme.surface
+                    theme.interaction.handle_fill
                 } else {
-                    theme.accent
+                    theme.interaction.handle_stroke
                 };
                 painter.circle_filled(screen(center), radius, color.gamma_multiply(opacity));
             }
@@ -194,9 +212,9 @@ pub(crate) fn interaction(
                 filled,
             } => {
                 let color = if filled || hot {
-                    theme.surface
+                    theme.interaction.handle_fill
                 } else {
-                    theme.accent
+                    theme.interaction.handle_stroke
                 };
                 let p = screen(center);
                 for d in [Vec2::X, Vec2::Y] {
@@ -219,7 +237,7 @@ pub(super) fn dashed_line(painter: &Painter, points: &[Pos2], stroke: Stroke, da
         .windows(2)
         .map(|pair| stroke_segment(pair[0], pair[1]))
         .collect();
-    walk_visible_stroke_runs(
+    jellyflow::walk_visible_stroke_runs(
         &segments,
         0.0..f64::INFINITY,
         screen_clip(painter.clip_rect().expand(stroke.width)),
@@ -236,50 +254,22 @@ pub(super) fn dashed_line(painter: &Painter, points: &[Pos2], stroke: Stroke, da
 
 pub(crate) fn exiting(
     projection: Projection,
-    appearance: CanvasAppearance,
+    theme: &CanvasTheme,
     frame: &FramePlan,
+    mut shapes: Vec<Shape>,
 ) -> Shape {
-    let theme = appearance.theme;
-    let palette = edge_ink_palette(theme);
-    let mut shapes = Vec::with_capacity(frame.exiting_edges.len() + frame.exiting_nodes.len());
-    for item in &frame.exiting_edges {
-        let Some(options) = EdgeFlattenOptions::new(0.25).for_zoom(frame.viewport.zoom) else {
-            continue;
-        };
-        let Ok(path) = flatten_edge_path(&item.path, options) else {
-            continue;
-        };
-        let input =
-            EdgeInkInput::from_exiting_edge(item, frame.viewport.zoom, appearance.edge_width);
-        let Some(ink) = resolve_color32_ink(input, &palette) else {
-            continue;
-        };
-        let points: Vec<_> = path
-            .segments
-            .first()
-            .map(|s| s.from)
-            .into_iter()
-            .chain(path.segments.iter().map(|s| s.to))
-            .filter_map(|p| projection.canvas(p))
-            .collect();
-        if points.len() >= 2 {
-            shapes.push(Shape::line(
-                points,
-                Stroke::new(ink.width_px, ink.start_color),
-            ));
-        }
-    }
+    shapes.reserve(2 * frame.exiting_nodes.len());
     for item in &frame.exiting_nodes {
         let rect = projection.screen_rect(item.scaled_screen_rect());
         let tint = if item.is_container {
-            theme.structural
+            theme.edges.structural
         } else {
-            theme.accent
+            theme.interaction.accent
         };
         shapes.push(Shape::rect_filled(
             rect,
             6,
-            blend(theme.surface, tint, 0.12).gamma_multiply(item.opacity),
+            blend(theme.surface.card, tint, 0.12).gamma_multiply(item.opacity),
         ));
         shapes.push(Shape::rect_stroke(
             rect,
@@ -306,6 +296,7 @@ pub(crate) struct Indicator {
     clip: Rect,
     direction: Vec2,
     selected: bool,
+    radius: f32,
     count: Option<std::sync::Arc<egui::Galley>>,
 }
 
@@ -315,7 +306,7 @@ pub(crate) fn indicators<'a>(
     projection: Projection,
     frame: &FramePlan,
     safe: Rect,
-    font: FontId,
+    style: &jellyflow::OffscreenIndicatorStyle,
     hits: &mut jellyflow::FrameHits,
     chrome: &[ViewRect],
     buffers: &'a mut IndicatorBuffers,
@@ -342,14 +333,20 @@ pub(crate) fn indicators<'a>(
         return visible.drain(..);
     }
     for item in raw {
-        let count = (item.count > 1).then(|| {
-            painter.layout_no_wrap(item.count.to_string(), font.clone(), Color32::PLACEHOLDER)
+        let count = (item.count > 1 || style.show_single_count).then(|| {
+            painter.layout_no_wrap(
+                item.count.to_string(),
+                FontId::proportional(style.font_size_px.max(1.)),
+                Color32::PLACEHOLDER,
+            )
         });
-        let mut size = item.screen_rect.size;
-        if let Some(label) = &count {
-            size.width = size.width.max(label.size().x + 30.);
-            size.height = size.height.max(label.size().y + 6.);
-        }
+        let text = count
+            .as_ref()
+            .map_or(Vec2::ZERO, |g| g.size() + vec2(5., 0.));
+        let size = ViewSize::new(
+            10. + text.x + 2. * style.padding_x_px.max(0.),
+            (text.y.max(10.) + 2. * style.padding_y_px.max(0.)).max(style.min_height_px),
+        );
         measured.push(size);
         galleys.push(count);
     }
@@ -379,6 +376,7 @@ pub(crate) fn indicators<'a>(
                     rect,
                     clip,
                     direction: vec2(item.direction.x, item.direction.y),
+                    radius: style.corner_radius_px.max(0.),
                     selected: item.includes_selected,
                     count,
                 })
@@ -393,7 +391,7 @@ impl Indicator {
         ui: &mut egui::Ui,
         painter: &Painter,
         canvas: egui::Id,
-        theme: CanvasTheme,
+        theme: &CanvasTheme,
         hovered: HitTarget,
         formatter: &dyn jellyflow::CanvasA11yFormatter,
     ) -> Option<(jellyflow::OffscreenIndicatorItem, egui::Id)> {
@@ -414,18 +412,18 @@ impl Indicator {
         let painter = painter.with_clip_rect(self.clip);
         let hot = hovered == HitTarget::OffscreenIndicator(self.representative);
         let ink = if hot || self.selected {
-            theme.accent
+            theme.interaction.accent
         } else {
-            theme.text
+            theme.surface.ink
         };
         let fill = if hot {
-            blend(theme.surface, theme.accent, 0.18)
+            blend(theme.surface.card, theme.interaction.accent, 0.18)
         } else {
-            theme.surface
+            theme.surface.card
         };
         painter.rect(
             rect,
-            rect.height() * 0.5,
+            self.radius,
             fill,
             Stroke::new(if hot || self.selected { 2. } else { 1. }, ink),
             StrokeKind::Inside,

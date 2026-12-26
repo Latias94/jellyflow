@@ -115,8 +115,8 @@ pub(super) fn build() -> Diagram {
         }
     }
     let mut d = Diagram::new(g, profile, render);
-    d.canvas.appearance.theme.background = Color32::from_rgb(252, 249, 241);
-    d.canvas.appearance.theme.grid = Color32::from_rgb(232, 225, 210);
+    d.canvas.appearance.theme.surface.background = Color32::from_rgb(252, 249, 241);
+    d.canvas.appearance.theme.surface.grid = Color32::from_rgb(232, 225, 210);
     d.adorn = Some(fold_button);
     d.excerpt = Some(Excerpt::default());
     d.canvas.engine.sync(&d.store);

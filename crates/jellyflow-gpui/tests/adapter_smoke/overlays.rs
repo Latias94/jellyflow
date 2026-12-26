@@ -313,7 +313,7 @@ fn default_drop_chrome_rotates_sibling_caps_and_marks_detach(cx: &mut TestAppCon
         )
         .with_host_reduce_motion(true)
     });
-    let color = vcx.read(|cx| canvas.read(cx).appearance().theme.drop_insert);
+    let color = vcx.read(|cx| canvas.read(cx).appearance().theme.drop.insert);
     for mode in [
         BranchLayoutMode::TopDown,
         BranchLayoutMode::BottomUp,
@@ -386,7 +386,7 @@ fn default_drop_chrome_rotates_sibling_caps_and_marks_detach(cx: &mut TestAppCon
             DropIntent::DetachBranch { .. }
         ));
         let scale = w.scale_factor();
-        let pill_bg = c.appearance().theme.edge_label_bg;
+        let pill_bg = c.appearance().theme.labels.background;
         assert!(w.painted_quads().iter().any(|q| {
             q.border_color == color
                 && q.border_style == gpui::BorderStyle::Solid

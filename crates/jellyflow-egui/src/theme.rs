@@ -1,10 +1,11 @@
 use egui::{Color32, Vec2};
 use jellyflow::{
-    CanvasChromeStyle, DropPreviewLabels, GridStyle, MiniMapOptions, MiniMapPlacement,
+    CanvasChromeStyle, CanvasPalette, DropPreviewLabels, MiniMapOptions, Rgba8, SemanticPalette,
+    ViewSize,
 };
 
-pub type BackgroundVignette = jellyflow::BackgroundVignette<Color32>;
-pub type CanvasBackground = jellyflow::CanvasBackground<Color32>;
+pub type BackgroundVignette = jellyflow::BackgroundVignette<[u8; 4]>;
+pub type CanvasBackground = jellyflow::CanvasBackground;
 pub type MiniMapShadow = jellyflow::MiniMapShadow<Color32>;
 pub type MiniMapStyle = jellyflow::MiniMapStyle<Color32>;
 
@@ -16,103 +17,63 @@ pub(crate) fn finite_opacity(value: f32, fallback: f32) -> f32 {
     }
 }
 
-/// Colors for canvas primitives and interaction feedback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct CanvasTheme {
-    pub background: Color32,
-    pub grid: Color32,
-    pub grid_major: Color32,
-    pub structural: Color32,
-    pub flow: Color32,
-    pub reference: Color32,
-    pub proxied: Color32,
-    pub accent: Color32,
-    pub valid: Color32,
-    pub invalid: Color32,
-    pub cut: Color32,
-    pub surface: Color32,
-    pub text: Color32,
+/// Native canvas colors. The intentional default is [Self::dark], independent
+/// of the host UI. Use [Self::from_visuals] to follow egui instead.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanvasTheme(pub CanvasPalette<Color32>);
+impl std::ops::Deref for CanvasTheme {
+    type Target = CanvasPalette<Color32>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
-
+impl std::ops::DerefMut for CanvasTheme {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 impl CanvasTheme {
-    /// Black text and AAA semantic colors on white.
-    pub const fn high_contrast_light() -> Self {
-        Self {
-            background: Color32::WHITE,
-            grid: Color32::from_gray(118),
-            grid_major: Color32::from_gray(76),
-            surface: Color32::WHITE,
-            text: Color32::BLACK,
-            structural: Color32::from_rgb(34, 45, 58),
-            flow: Color32::from_rgb(0, 68, 108),
-            reference: Color32::from_rgb(76, 36, 132),
-            proxied: Color32::from_rgb(96, 48, 96),
-            accent: Color32::from_rgb(0, 53, 180),
-            valid: Color32::from_rgb(0, 82, 56),
-            invalid: Color32::from_rgb(132, 42, 0),
-            cut: Color32::from_rgb(155, 0, 48),
-        }
+    pub fn from_palette(palette: &CanvasPalette<Rgba8>) -> Self {
+        Self(palette.map_color(|c| Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)))
     }
-
-    /// White text and AAA semantic colors on black.
-    pub const fn high_contrast_dark() -> Self {
-        Self {
-            background: Color32::BLACK,
-            grid: Color32::from_gray(138),
-            grid_major: Color32::from_gray(184),
-            surface: Color32::BLACK,
-            text: Color32::WHITE,
-            structural: Color32::from_rgb(220, 232, 246),
-            flow: Color32::from_rgb(128, 201, 255),
-            reference: Color32::from_rgb(214, 175, 255),
-            proxied: Color32::from_rgb(248, 168, 240),
-            accent: Color32::from_rgb(64, 230, 255),
-            valid: Color32::from_rgb(89, 243, 165),
-            invalid: Color32::from_rgb(255, 185, 87),
-            cut: Color32::from_rgb(255, 123, 145),
-        }
+    pub fn from_semantic(semantic: SemanticPalette<Rgba8>) -> Self {
+        Self::from_palette(&CanvasPalette::from_semantic(semantic))
     }
-
-    pub const fn light() -> Self {
-        Self {
-            background: Color32::from_rgb(248, 247, 243),
-            grid: Color32::from_rgb(224, 223, 215),
-            grid_major: Color32::from_rgb(197, 196, 187),
-            structural: Color32::from_rgb(96, 108, 114),
-            flow: Color32::from_rgb(79, 99, 124),
-            reference: Color32::from_rgb(122, 100, 156),
-            proxied: Color32::from_rgb(146, 125, 159),
-            accent: Color32::from_rgb(33, 111, 169),
-            valid: Color32::from_rgb(24, 130, 93),
-            invalid: Color32::from_rgb(176, 76, 56),
-            cut: Color32::from_rgb(204, 41, 63),
-            surface: Color32::from_rgb(255, 255, 254),
-            text: Color32::from_rgb(30, 39, 46),
-        }
+    pub fn light() -> Self {
+        Self::from_palette(&CanvasPalette::light())
     }
-
-    pub const fn dark() -> Self {
-        Self {
-            background: Color32::from_rgb(18, 20, 24),
-            grid: Color32::from_rgb(40, 45, 56),
-            grid_major: Color32::from_rgb(62, 70, 86),
-            structural: Color32::from_rgb(138, 156, 170),
-            flow: Color32::from_rgb(130, 160, 212),
-            reference: Color32::from_rgb(180, 146, 216),
-            proxied: Color32::from_rgb(162, 136, 190),
-            accent: Color32::from_rgb(102, 184, 246),
-            valid: Color32::from_rgb(106, 216, 162),
-            invalid: Color32::from_rgb(248, 164, 112),
-            cut: Color32::from_rgb(255, 82, 104),
-            surface: Color32::from_rgb(27, 30, 37),
-            text: Color32::from_rgb(232, 236, 243),
-        }
+    pub fn dark() -> Self {
+        Self::from_palette(&CanvasPalette::dark())
     }
-
+    pub fn from_visuals(v: &egui::Visuals) -> Self {
+        let rgba = |color: Color32| Rgba8::from(color.to_srgba_unmultiplied());
+        Self::from_semantic(SemanticPalette {
+            surface: rgba(v.panel_fill),
+            card: rgba(v.window_fill),
+            ink: rgba(v.text_color()),
+            muted: rgba(v.weak_text_color()),
+            grid: rgba(v.widgets.noninteractive.bg_stroke.color),
+            accent: rgba(v.hyperlink_color),
+            selection: rgba(v.selection.stroke.color),
+            focus: rgba(v.selection.stroke.color),
+            hover: rgba(v.widgets.hovered.fg_stroke.color),
+            danger: rgba(v.error_fg_color),
+            warning: rgba(v.warn_fg_color),
+            ..if v.dark_mode {
+                SemanticPalette::dark()
+            } else {
+                SemanticPalette::light()
+            }
+        })
+    }
+    pub fn high_contrast_light() -> Self {
+        Self::from_palette(&CanvasPalette::high_contrast_light())
+    }
+    pub fn high_contrast_dark() -> Self {
+        Self::from_palette(&CanvasPalette::high_contrast_dark())
+    }
     fn is_dark(&self) -> bool {
-        let bg = self.background;
-        0.2126 * f32::from(bg.r()) + 0.7152 * f32::from(bg.g()) + 0.0722 * f32::from(bg.b()) < 128.0
+        Rgba8::from(self.surface.background.to_srgba_unmultiplied()).is_dark()
     }
 
     #[must_use]
@@ -156,12 +117,12 @@ impl CanvasTheme {
 
     #[must_use]
     pub const fn subtle_vignette_dark() -> BackgroundVignette {
-        BackgroundVignette::new(Color32::BLACK, 0.24, 0.22)
+        BackgroundVignette::new([0, 0, 0, 255], 0.24, 0.22)
     }
 
     #[must_use]
     pub const fn subtle_vignette_light() -> BackgroundVignette {
-        BackgroundVignette::new(Color32::BLACK, 0.07, 0.22)
+        BackgroundVignette::new([0, 0, 0, 255], 0.07, 0.22)
     }
 
     #[must_use]
@@ -182,30 +143,29 @@ impl Default for CanvasTheme {
 
 /// Canvas styling in logical egui points. Grid spacing follows world zoom and edge
 /// widths scale with its square root. See [crate::EdgeStyle].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct CanvasAppearance {
     pub lock_simplified_lod_size: bool,
     pub drop_preview_labels: DropPreviewLabels,
     pub theme: CanvasTheme,
-    /// Overrides the legacy grid and grid spacing when present.
-    pub background: Option<CanvasBackground>,
+    pub background: CanvasBackground,
     pub chrome: CanvasChromeStyle,
+    pub drop_preview: jellyflow::DropPreviewStyle,
     pub minimap_style: MiniMapStyle,
-    pub grid: GridStyle,
-    pub grid_spacing: f32,
+    /// Traversal budget for the minimap scene. Geometry comes from SceneSettings::minimap.
+    pub minimap_show_edges: bool,
+    pub minimap_max_edges: Option<usize>,
     pub edge_width: f32,
-    /// Minimum host part hit size in logical points. Zero preserves visual bounds.
-    pub host_part_min_hit_size: Vec2,
-    /// Minimum adornment hit size in logical points. Zero preserves visual bounds.
-    pub adornment_min_hit_size: Vec2,
-    /// Minimum edge label hit size in logical points. Zero preserves visual bounds.
-    pub edge_label_min_hit_size: Vec2,
+    pub edge_emphasis: jellyflow::EdgeEmphasisMode,
+    /// Optional paint for containers with a live rounded hull.
+    pub hull_style: Option<jellyflow::ContainerHullStyle<Color32>>,
+    pub indicator_style: jellyflow::OffscreenIndicatorStyle,
+    /// Paint nonempty labels when the host supplies no custom label renderer.
+    pub default_edge_labels: bool,
+    pub min_hit_sizes: jellyflow::MinHitSizes,
     /// Screen-space gap for selection overlays and node hover chrome.
     pub overlay_margin_px: f32,
-    /// Opt in to a corner placement. The egui adapter starts with the minimap hidden.
-    pub minimap: MiniMapPlacement,
-    pub minimap_options: MiniMapOptions,
 }
 
 impl Default for CanvasAppearance {
@@ -214,18 +174,19 @@ impl Default for CanvasAppearance {
             lock_simplified_lod_size: true,
             drop_preview_labels: DropPreviewLabels::default(),
             theme: CanvasTheme::default(),
-            background: None,
+            background: CanvasBackground::legacy_dots(28.),
             chrome: CanvasChromeStyle::egui_defaults(),
             minimap_style: MiniMapStyle::egui_defaults(),
-            grid: GridStyle::Dots,
-            grid_spacing: 28.0,
-            edge_width: 2.0,
-            host_part_min_hit_size: Vec2::ZERO,
-            adornment_min_hit_size: Vec2::ZERO,
-            edge_label_min_hit_size: Vec2::ZERO,
+            minimap_show_edges: MiniMapOptions::default().show_edges,
+            minimap_max_edges: MiniMapOptions::default().max_edges,
+            edge_width: 2.,
+            edge_emphasis: Default::default(),
+            drop_preview: jellyflow::DropPreviewStyle::egui_defaults(),
+            hull_style: None,
+            indicator_style: Default::default(),
+            default_edge_labels: true,
+            min_hit_sizes: jellyflow::MinHitSizes::ZERO,
             overlay_margin_px: 6.0,
-            minimap: MiniMapPlacement::Hidden,
-            minimap_options: MiniMapOptions::default(),
         }
     }
 }
@@ -242,7 +203,7 @@ impl CanvasAppearance {
     }
 
     pub const fn with_background(mut self, value: CanvasBackground) -> Self {
-        self.background = Some(value);
+        self.background = value;
         self
     }
 
@@ -261,33 +222,35 @@ impl CanvasAppearance {
         self
     }
 
-    pub const fn with_grid(mut self, grid: GridStyle) -> Self {
-        self.grid = grid;
+    pub const fn with_edge_emphasis(mut self, mode: jellyflow::EdgeEmphasisMode) -> Self {
+        self.edge_emphasis = mode;
         self
     }
-
-    pub const fn with_grid_spacing(mut self, spacing: f32) -> Self {
-        self.grid_spacing = spacing;
+    pub const fn with_default_edge_labels(mut self, value: bool) -> Self {
+        self.default_edge_labels = value;
         self
     }
-
+    pub const fn with_min_hit_sizes(mut self, sizes: jellyflow::MinHitSizes) -> Self {
+        self.min_hit_sizes = sizes;
+        self
+    }
     pub const fn with_edge_width(mut self, width: f32) -> Self {
         self.edge_width = width;
         self
     }
 
     pub const fn with_edge_label_min_hit_size(mut self, size: Vec2) -> Self {
-        self.edge_label_min_hit_size = size;
+        self.min_hit_sizes.edge_label = ViewSize::new(size.x, size.y);
         self
     }
 
     pub const fn with_adornment_min_hit_size(mut self, size: Vec2) -> Self {
-        self.adornment_min_hit_size = size;
+        self.min_hit_sizes.adornment = ViewSize::new(size.x, size.y);
         self
     }
 
     pub const fn with_host_part_min_hit_size(mut self, size: Vec2) -> Self {
-        self.host_part_min_hit_size = size;
+        self.min_hit_sizes.host_part = ViewSize::new(size.x, size.y);
         self
     }
 
@@ -303,10 +266,5 @@ impl CanvasAppearance {
     #[must_use]
     pub const fn with_comfortable_hit_targets(self) -> Self {
         self.with_min_hit_size(Vec2::splat(28.0))
-    }
-
-    pub const fn with_minimap(mut self, placement: MiniMapPlacement) -> Self {
-        self.minimap = placement;
-        self
     }
 }

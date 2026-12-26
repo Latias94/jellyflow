@@ -1,26 +1,11 @@
 use super::*;
 
-pub(crate) fn background(painter: &Painter, projection: Projection, appearance: CanvasAppearance) {
+pub(crate) fn background(painter: &Painter, projection: Projection, appearance: &CanvasAppearance) {
     let rect = painter.clip_rect();
-    painter.rect_filled(rect, 0, appearance.theme.background);
-    let pattern = appearance
-        .background
-        .map_or_else(
-            || {
-                BackgroundPattern::from_legacy(
-                    appearance.grid,
-                    appearance.grid_spacing,
-                    projection.viewport.zoom,
-                )
-            },
-            |bg| bg.pattern,
-        )
-        .sanitized();
-    let legacy = appearance.background.is_none();
-    let fade = appearance.background.is_some_and(|bg| bg.fade_at_low_zoom);
+    painter.rect_filled(rect, 0, appearance.theme.surface.background);
     if projection.viewport.is_valid()
-        && let Some((spacing, major_every)) = pattern.spacing_and_major()
-        && let Some(octaves) = compute_grid_octaves(spacing, projection.viewport.zoom, legacy, fade)
+        && let Some((pattern, octaves)) = appearance.background.resolve(projection.viewport.zoom)
+        && let Some((_, major_every)) = pattern.spacing_and_major()
     {
         let mut batch = (tessellator(painter), egui::Mesh::default());
         for octave in octaves {
@@ -29,7 +14,7 @@ pub(crate) fn background(painter: &Painter, projection: Projection, appearance: 
                 projection,
                 pattern,
                 major_every,
-                appearance.theme,
+                &appearance.theme,
                 octave,
                 &mut batch,
             );
@@ -38,7 +23,7 @@ pub(crate) fn background(painter: &Painter, projection: Projection, appearance: 
             painter.add(Shape::mesh(batch.1));
         }
     }
-    if let Some(vignette) = appearance.background.and_then(|bg| bg.vignette) {
+    if let Some(vignette) = appearance.background.vignette {
         paint_vignette(painter, projection.rect, vignette);
     }
 }
@@ -48,7 +33,7 @@ fn grid_layer(
     projection: Projection,
     pattern: BackgroundPattern,
     major_every: Option<u32>,
-    theme: CanvasTheme,
+    theme: &CanvasTheme,
     octave: GridOctave,
     batch: &mut (egui::epaint::Tessellator, egui::Mesh),
 ) {
@@ -71,9 +56,9 @@ fn grid_layer(
     };
     let ink = |is_major| {
         let (size, color) = if is_major {
-            (major, theme.grid_major)
+            (major, theme.surface.grid_major)
         } else {
-            (minor, theme.grid)
+            (minor, theme.surface.grid)
         };
         (size > 0.0).then(|| Stroke::new(size, color.gamma_multiply(alpha)))
     };
@@ -135,6 +120,7 @@ fn grid_layer(
 }
 
 fn paint_vignette(painter: &Painter, rect: Rect, vignette: BackgroundVignette) {
+    let [r, g, b, a] = vignette.color;
     let extent = vignette.extent_ratio.clamp(0.0, 0.5);
     let strength = finite_opacity(vignette.strength, 0.0);
     if !extent.is_finite() || extent == 0.0 || strength == 0.0 {
@@ -145,7 +131,10 @@ fn paint_vignette(painter: &Painter, rect: Rect, vignette: BackgroundVignette) {
     };
     let mut mesh = egui::Mesh::default();
     for (index, color) in [
-        (0, vignette.color.gamma_multiply(strength)),
+        (
+            0,
+            Color32::from_rgba_unmultiplied(r, g, b, a).gamma_multiply(strength),
+        ),
         (3, Color32::TRANSPARENT),
     ] {
         for trap in traps {
@@ -167,6 +156,10 @@ mod tests {
     use crate::CanvasBackground;
 
     fn render_background(pattern: BackgroundPattern) -> egui::FullOutput {
+        render_at(CanvasBackground::new(pattern), 1.)
+    }
+
+    fn render_at(bg: CanvasBackground, zoom: f32) -> egui::FullOutput {
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 240.0));
         let raw = egui::RawInput {
@@ -174,19 +167,31 @@ mod tests {
             ..Default::default()
         };
         let mut appearance = CanvasAppearance::default();
-        appearance.theme.grid = Color32::RED;
-        appearance.theme.grid_major = Color32::BLUE;
-        appearance.background = Some(CanvasBackground::new(pattern));
+        appearance.theme.surface.grid = Color32::RED;
+        appearance.theme.surface.grid_major = Color32::BLUE;
+        appearance.background = bg;
         let projection = Projection {
             rect,
-            viewport: ViewportTransform::default(),
+            viewport: ViewportTransform::new(CanvasPoint::default(), zoom).unwrap(),
         };
         let mut out = ctx.run_ui(raw, |ui| {
             let painter = ui.painter_at(rect);
-            background(&painter, projection, appearance);
+            background(&painter, projection, &appearance);
         });
         out.textures_delta.clear();
         out
+    }
+
+    #[test]
+    fn legacy_dots_follow_zoom_and_clamp_spacing() {
+        for (zoom, radius, spacing) in [(0.5, 0.6, 28.), (2., 1.3, 28.), (4., 1.3, 14.)] {
+            let actual = render_at(CanvasBackground::legacy_dots(28.), zoom);
+            let expected = render_at(
+                CanvasBackground::dots(spacing, radius).with_fade_at_low_zoom(false),
+                zoom,
+            );
+            assert_eq!(actual.shapes, expected.shapes);
+        }
     }
 
     #[test]

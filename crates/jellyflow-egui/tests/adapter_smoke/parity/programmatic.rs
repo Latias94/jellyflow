@@ -25,9 +25,7 @@ impl Scene {
         let mut scene = Self {
             ctx: egui::Context::default(),
             store: GraphStore::new(graph),
-            canvas: FlowCanvasState::default().with_appearance(
-                CanvasAppearance::default().with_minimap(MiniMapPlacement::BottomRight),
-            ),
+            canvas: FlowCanvasState::default(),
             node,
         };
         scene.step(0.);

@@ -67,15 +67,16 @@ pub(super) fn drop_preview_colors(
     opacity: f32,
 ) -> (Hsla, Hsla) {
     let (bg, ink) = match intent {
-        DropIntent::MergeInto { .. } => (theme.drop_merge_fill, theme.drop_merge_stroke),
+        DropIntent::Canvas { .. } => (theme.drop.external_fill, theme.drop.external_stroke),
+        DropIntent::MergeInto { .. } => (theme.drop.merge_fill, theme.drop.merge_stroke),
         DropIntent::InsideContainer { .. } => {
-            (theme.drop_container_fill, theme.drop_container_stroke)
+            (theme.drop.container_fill, theme.drop.container_stroke)
         }
-        DropIntent::SpliceEdge { .. } => (theme.background, theme.drop_splice),
+        DropIntent::SpliceEdge { .. } => (theme.surface.background, theme.drop.splice),
         DropIntent::AsChild { .. } | DropIntent::AttachToEdge { .. } => {
-            (faded(theme.drop_attach, 0.12), theme.drop_attach)
+            (faded(theme.drop.attach, 0.12), theme.drop.attach)
         }
-        _ => (faded(theme.drop_insert, 0.16), theme.drop_insert),
+        _ => (faded(theme.drop.insert, 0.16), theme.drop.insert),
     };
     (faded(bg, opacity), faded(ink, opacity))
 }
@@ -210,7 +211,7 @@ pub(super) fn paint_drop_preview(
                     background: if active {
                         bg
                     } else {
-                        faded(theme.handle_fill, 0.86 * scene.opacity)
+                        faded(theme.interaction.handle_fill, 0.86 * scene.opacity)
                     }
                     .into(),
                     border_widths: Edges::all(px(if active { 2. } else { 1.5 })),
@@ -244,7 +245,7 @@ pub(super) fn paint_drop_preview(
                 window.paint_quad(PaintQuad {
                     bounds: pill,
                     corner_radii: Corners::all(px(radius)),
-                    background: faded(theme.edge_label_bg, scene.opacity).into(),
+                    background: faded(theme.labels.background, scene.opacity).into(),
                     border_widths: Edges::all(px(1.5)),
                     border_color: ink,
                     border_style: BorderStyle::Solid,
@@ -256,7 +257,7 @@ pub(super) fn paint_drop_preview(
                     let shaped = super::debug::shape(
                         caption.to_owned(),
                         11.5 * scale,
-                        faded(theme.edge_label_text, scene.opacity),
+                        faded(theme.labels.text, scene.opacity),
                         window,
                     );
                     let pos = pill.origin

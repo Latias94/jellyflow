@@ -26,7 +26,7 @@ pub use flatten::{
     EdgePathSegment, FlattenedEdgePath, edge_path_contains_point, edge_path_distance,
     flatten_commands, flatten_commands_into, flatten_edge_path, flattened_edge_distance,
 };
-pub(crate) use flatten::{QueryCurves, refill_flattened_into};
+pub(crate) use flatten::{QueryCurves, flatten_into, refill_flattened_into};
 pub use fork::{ForkSpineSegments, SharedTrunkPart, fork_spine_edge_path, fork_spine_segments};
 pub(crate) use fork::{fork_endpoints_compatible, refill_fork};
 pub use markers::{

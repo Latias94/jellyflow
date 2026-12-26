@@ -16,6 +16,7 @@ mod blackbox_v017;
 mod v018;
 mod wave23;
 mod wave3;
+mod wave4;
 
 type Canvas = FlowCanvas<GraphStore>;
 
@@ -683,6 +684,18 @@ fn select_all_paints_dual_focus_rings_on_every_mounted_card() {
         graph.add_node(card(x, 190.));
     }
     let (handle, mut ui, canvas) = mount(graph);
+    ui.update(|_, cx| {
+        canvas.update(cx, |c, cx| {
+            c.set_node_renderer(
+                node_renderer(|_, ctx, _, _| {
+                    let radius = 16.;
+                    ctx.set_corner_radius(radius);
+                    div().size_full().rounded(px(radius))
+                }),
+                cx,
+            )
+        })
+    });
     let key = if cfg!(target_os = "macos") {
         "cmd-a"
     } else {
@@ -692,20 +705,24 @@ fn select_all_paints_dual_focus_rings_on_every_mounted_card() {
     ui.refresh().unwrap();
     ui.update(|window, cx| {
         let c = canvas.read(cx);
-        let theme = c.appearance().theme;
+        let theme = &c.appearance().theme;
         assert!(c.engine().keyboard_focus_visible());
         assert_eq!(c.selection().nodes.len(), 2);
         let quads = window.painted_quads();
         let scale = window.scale_factor();
         for x in [132., 410.] {
-            for (pad, width, color) in [(5., 5., theme.background), (4., 2., theme.edge_selected)] {
+            for (pad, width, color) in [
+                (5., 5., theme.surface.background),
+                (4., 2., theme.interaction.focus),
+            ] {
                 let expected =
                     crate::backend::Bounds::new(point(px(x), px(190.)), size(px(96.), px(64.)))
                         .dilate(px(pad))
                         .scale(scale);
                 assert!(quads.iter().any(|q| q.bounds == expected
                     && q.border_color == color
-                    && q.border_widths.top.as_f32() == width * scale));
+                    && q.border_widths.top.as_f32() == width * scale
+                    && q.corner_radii.top_left.as_f32() == (16. + pad) * scale));
             }
         }
     });
@@ -817,7 +834,7 @@ fn dimmed_container_wash_paints_once_below_its_highlighted_member() {
     ui.update(|_, cx| canvas.update(cx, |c, cx| assert!(c.select_node(Some(member), cx))));
     ui.refresh().unwrap();
     ui.update(|window, cx| {
-        let background = canvas.read(cx).appearance().theme.background;
+        let background = canvas.read(cx).appearance().theme.surface.background;
         let wash = solid_background(Hsla {
             a: 0.16,
             ..background
@@ -872,7 +889,7 @@ fn resize_burst_keeps_only_the_latest_settle_wake() {
 
 #[test]
 fn deferred_minimap_override_flushes_immediately_on_pointer_up_and_cancel_active_gesture() {
-    use crate::{CanvasAppearance, MiniMapPlacement, MiniMapStyle};
+    use crate::{CanvasAppearance, MiniMapPlacement};
 
     let mut graph = Graph::new();
     graph.add_node(card(140., 120.));
@@ -892,13 +909,13 @@ fn deferred_minimap_override_flushes_immediately_on_pointer_up_and_cancel_active
     assert!(ui.read(|cx| canvas.read(cx).is_minimap_dragging()));
     ui.update(|_, cx| {
         canvas.update(cx, |c, cx| {
+            let mut scene = c.profile().scene;
+            scene.minimap.placement = MiniMapPlacement::TopLeft;
+            scene.minimap.size = jellyflow::ViewSize::new(150., 100.);
+            c.set_scene_settings(scene, cx);
             c.set_appearance(
                 CanvasAppearance::default()
-                    .with_minimap(MiniMapPlacement::TopLeft)
-                    .with_minimap_style(
-                        MiniMapStyle::gpui_defaults()
-                            .with_size(jellyflow::ViewSize::new(150., 100.)),
-                    ),
+                    .with_minimap_style(crate::CanvasTheme::floating_minimap_dark()),
                 cx,
             );
         });

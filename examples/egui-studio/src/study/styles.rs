@@ -1,5 +1,5 @@
 use super::*;
-use jellyflow_mindmap::{ColorPalette, ResolvedNodeTheme, ThemeColor, ThemeGridKind};
+use jellyflow_mindmap::{ResolvedNodeTheme, ThemeColor};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Preset {
@@ -12,6 +12,15 @@ pub(crate) enum Preset {
 }
 
 impl Preset {
+    pub(super) fn bracket_shape(self) -> jellyflow::SummaryBracketShape {
+        use jellyflow::SummaryBracketShape::*;
+        match self {
+            Self::Study => SquareBracket,
+            Self::OrgChart => StraightBar,
+            _ => CurlyBrace,
+        }
+    }
+
     pub(crate) const ALL: [Self; 6] = [
         Self::Organic,
         Self::Balanced,
@@ -48,38 +57,11 @@ pub(super) fn color(c: ThemeColor) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
 }
 
-pub(super) fn apply_palette(appearance: &mut CanvasAppearance, palette: &ColorPalette) {
-    let surface = palette.surface;
-    appearance.grid = match surface.grid_kind {
-        ThemeGridKind::Dots => GridStyle::Dots,
-        ThemeGridKind::Lines => GridStyle::Lines,
-        _ => GridStyle::None,
-    };
-    appearance.theme = canvas_theme(palette);
-    appearance.minimap_style = if surface.dark {
-        CanvasTheme::floating_minimap_dark()
-    } else {
-        CanvasTheme::floating_minimap_light()
-    }
-    .with_size(ViewSize::new(160.0, 102.0));
-}
-
-pub(crate) fn canvas_theme(palette: &ColorPalette) -> CanvasTheme {
-    let surface = palette.surface;
-    let mut theme = if surface.dark {
-        CanvasTheme::dark()
-    } else {
-        CanvasTheme::light()
-    };
-    theme.background = color(surface.background);
-    theme.grid = color(surface.grid_color);
-    theme.grid_major = theme.grid;
-    theme.text = color(palette.text_primary);
-    theme.surface = color(palette.card_surface);
-    theme.structural = color(palette.neutral_trunk);
-    theme.reference = color(palette.reference_edge);
-    theme.accent = color(palette.accent);
-    theme
+pub(super) fn apply_theme(appearance: &mut CanvasAppearance, theme: &MindmapTheme) {
+    appearance.background = theme.to_canvas_background();
+    appearance.theme = CanvasTheme::from_palette(&theme.to_canvas_palette());
+    appearance.minimap_style = appearance.theme.minimap_style();
+    appearance.edge_emphasis = jellyflow::EdgeEmphasisMode::Default;
 }
 
 /// Measure title-only topics in canvas units, independent of camera zoom.
@@ -215,47 +197,7 @@ pub(super) fn edge_style(
     store: &StudyStore,
     target: EdgeStyleTarget,
 ) -> EdgeStyle {
-    let index = |branch: Option<NodeId>| branch.and_then(|id| cache.borrow_mut().index(store, id));
-    let style = EdgeStyle::default();
-    match target {
-        EdgeStyleTarget::SharedTrunk { .. } => style.with_color(color(theme.palette.neutral_trunk)),
-        EdgeStyleTarget::Edge {
-            root_branch,
-            branch_depth,
-            ..
-        } if target.is_derived_structural() => {
-            let edge =
-                theme.resolve_edge_style(branch_depth, index(root_branch).unwrap_or_default());
-            let style = style.with_gradient(color(edge.start_color), color(edge.end_color));
-            if edge.is_tapered {
-                style.with_taper(edge.start_width_px, edge.end_width_px)
-            } else {
-                style.with_width(edge.start_width_px)
-            }
-        }
-        EdgeStyleTarget::SummaryBracket {
-            root_branch,
-            branch_depth,
-            ..
-        } => {
-            let summary = theme.resolve_summary_style(branch_depth, index(root_branch));
-            style
-                .with_color(color(summary.stroke_color))
-                .with_width(summary.stroke_width_px)
-        }
-        EdgeStyleTarget::Edge {
-            kind: EdgeKind::Reference,
-            ..
-        } => {
-            let style = style
-                .with_color(color(theme.palette.reference_edge))
-                .with_width(1.9);
-            if theme.skeleton.reference_dashed {
-                style.with_dash(6.0, 5.0)
-            } else {
-                style.with_solid()
-            }
-        }
-        _ => style,
-    }
+    theme
+        .to_edge_style_with_index(target, 1.9, |id| cache.borrow_mut().index(store, id))
+        .map_color(color)
 }

@@ -4,7 +4,7 @@ use jellyflow::{
     PortDirection, ViewportTransform,
 };
 use jellyflow_egui::{
-    EdgeStyle, FlowCanvasCallbacks, FlowCanvasState, GridStyle, NodeRenderContext, ScreenOverlay,
+    EdgeStyle, FlowCanvasCallbacks, FlowCanvasState, NodeRenderContext, ScreenOverlay,
 };
 
 use super::support::{assert_point, button, card, raw_frame, run_frame, step_canvas};
@@ -30,7 +30,7 @@ fn zero_idle_repaint_contract_and_animated_edge_toggle() {
     };
 
     let mut run_once = |canvas: &mut FlowCanvasState, time: f64, anim: bool| {
-        let mut edge_style = |_: &GraphStore, _| {
+        let mut edge_style = |_: &GraphStore, _: jellyflow::EdgeStyleTarget| {
             if anim {
                 EdgeStyle::default()
                     .with_dash(8.0, 5.0)
@@ -86,8 +86,8 @@ fn grid_lines_keep_world_phase_after_extreme_pan() {
     let ctx = egui::Context::default();
     let mut store = GraphStore::default();
     let mut canvas = FlowCanvasState::default();
-    canvas.appearance.grid = GridStyle::Lines;
-    canvas.appearance.grid_spacing = 15.;
+    canvas.appearance.background =
+        jellyflow::CanvasBackground::lines(15., 1.).with_fade_at_low_zoom(false);
     canvas.engine.set_viewport(ViewportTransform {
         pan: CanvasPoint::new(-150_000_000., 0.),
         zoom: 0.98,
@@ -97,7 +97,8 @@ fn grid_lines_keep_world_phase_after_extreme_pan() {
     });
     let first = output.shapes.iter().find_map(|entry| match &entry.shape {
         Shape::LineSegment { points, stroke }
-            if stroke.color == canvas.appearance.theme.grid && points[0].x == points[1].x =>
+            if stroke.color == canvas.appearance.theme.surface.grid
+                && points[0].x == points[1].x =>
         {
             Some(points[0].x)
         }
@@ -112,10 +113,10 @@ fn grid_tiers_follow_world_pan_and_fade_with_vignette() {
     let ctx = egui::Context::default();
     let mut store = GraphStore::new(Graph::new());
     let mut canvas = FlowCanvasState::default();
-    let theme = canvas.appearance.theme;
+    let theme = canvas.appearance.theme.clone();
     let mut draw = |time, pattern, zoom| {
         canvas.appearance.background =
-            Some(CanvasBackground::new(pattern).with_vignette(CanvasTheme::subtle_vignette_dark()));
+            CanvasBackground::new(pattern).with_vignette(CanvasTheme::subtle_vignette_dark());
         canvas.engine.set_viewport(ViewportTransform {
             pan: CanvasPoint::new(-30.0, -30.0),
             zoom,
@@ -128,8 +129,8 @@ fn grid_tiers_follow_world_pan_and_fade_with_vignette() {
     let t = 8.0_f32 / 14.0;
     let fine = 1.0 - t * t * (3.0 - 2.0 * t);
     for (center, color, radius) in [
-        (pos2(70.0, 70.0), theme.grid_major, 1.5),
-        (pos2(90.0, 70.0), theme.grid, 1.0),
+        (pos2(70.0, 70.0), theme.surface.grid_major, 1.5),
+        (pos2(90.0, 70.0), theme.surface.grid, 1.0),
     ] {
         let color = color.gamma_multiply(fine);
         let mesh = super::support::mesh_with_color(&dots, color);
@@ -168,7 +169,7 @@ fn grid_tiers_follow_world_pan_and_fade_with_vignette() {
         BackgroundPattern::cross(20.0),
     ] {
         let out = draw(0.1, pattern, 1.0);
-        for color in [theme.grid, theme.grid_major] {
+        for color in [theme.surface.grid, theme.surface.grid_major] {
             let expected = color.gamma_multiply(fine);
             if matches!(pattern, BackgroundPattern::Lines { .. }) {
                 assert!(out.shapes.iter().any(
@@ -212,7 +213,7 @@ fn ribbon_taper_gradient_halo_markers_and_backoff_share_endpoints() {
         .with_solid();
     let mut draw = |time, style| {
         run_frame(&ctx, raw_frame(time, vec![]), |ui| {
-            let mut resolve = |_: &GraphStore, _| style;
+            let mut resolve = |_: &GraphStore, _: jellyflow::EdgeStyleTarget| style;
             let mut label =
                 |_: &mut egui::Ui, _: &GraphStore, label: jellyflow_egui::EdgeLabelContext| {
                     assert!(label.tangent().x > 0.99);
@@ -365,7 +366,7 @@ fn animated_edges_survive_dash_gaps_but_idle_when_static_or_clipped() {
             if clipped {
                 ui.set_clip_rect(Rect::from_min_size(Pos2::ZERO, Vec2::splat(30.0)));
             }
-            let mut resolve = |_: &GraphStore, _| style;
+            let mut resolve = |_: &GraphStore, _: jellyflow::EdgeStyleTarget| style;
             let mut render = card;
             let mut cb = FlowCanvasCallbacks::new(&mut render);
             cb.edge_style = Some(&mut resolve);
@@ -428,7 +429,7 @@ fn wire_preview_advances_and_schedules_repaint_unless_motion_is_reduced() {
     let mut draw = |time, reduce| {
         canvas.reduce_motion = reduce;
         let out = run_frame(&ctx, raw_frame(time, vec![]), |ui| {
-            let mut resolve = |_: &GraphStore, target| {
+            let mut resolve = |_: &GraphStore, target: jellyflow::EdgeStyleTarget| {
                 assert!(matches!(target, EdgeStyleTarget::ConnectionPreview { .. }));
                 EdgeStyle::default()
                     .with_color(Color32::MAGENTA)
@@ -506,7 +507,7 @@ fn inset_target_port_and_explicit_backoff_trim_shaft_and_marker_across_bend() {
                     Rect::from_min_size(pos2(x, 146.0), Vec2::splat(8.0)),
                 );
             };
-        let mut resolve = |_: &GraphStore, _| {
+        let mut resolve = |_: &GraphStore, _: jellyflow::EdgeStyleTarget| {
             EdgeStyle::default()
                 .with_solid()
                 .with_target_marker(EdgeMarkerKind::ArrowClosed)

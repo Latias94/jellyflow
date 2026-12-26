@@ -47,7 +47,10 @@ fn resize_handle_style_paints_four_corners_and_resizes_from_invisible_edge_bands
     let out = run_frame(&ctx, raw_frame(0.0, vec![]), |ui| {
         canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
     });
-    assert_eq!(count_resize_rects(&out, canvas.appearance.theme.accent), 4);
+    assert_eq!(
+        count_resize_rects(&out, canvas.appearance.theme.interaction.accent),
+        4
+    );
 
     // Invisible edge hit bands show directional resize cursors without painting mid-edge boxes.
     let top_edge = pos2(180.0, 99.0);
@@ -107,7 +110,7 @@ fn resize_handle_style_paints_four_corners_and_resizes_from_invisible_edge_bands
         canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
     });
     assert_eq!(
-        count_resize_rects(&eight, canvas.appearance.theme.accent),
+        count_resize_rects(&eight, canvas.appearance.theme.interaction.accent),
         8
     );
 
@@ -115,7 +118,10 @@ fn resize_handle_style_paints_four_corners_and_resizes_from_invisible_edge_bands
     let none = run_frame(&ctx, raw_frame(0.25, vec![]), |ui| {
         canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
     });
-    assert_eq!(count_resize_rects(&none, canvas.appearance.theme.accent), 0);
+    assert_eq!(
+        count_resize_rects(&none, canvas.appearance.theme.interaction.accent),
+        0
+    );
 }
 
 #[test]
@@ -139,7 +145,7 @@ fn progressive_connect_handles_click_emit_or_drag_and_glyphs() {
     let resting = run_frame(&ctx, raw_frame(0.0, vec![]), |ui| {
         canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut card));
     });
-    let surface = canvas.appearance.theme.surface;
+    let surface = canvas.appearance.theme.surface.card;
     let handle_radius = |out: &egui::FullOutput| {
         out.shapes.iter().find_map(|entry| match &entry.shape {
             Shape::Circle(c) if c.center.distance(right_handle) < 0.5 => {
@@ -282,9 +288,7 @@ fn hud_occluders_protect_cursors_minimap_grabs_and_rejected_wire_shows_not_allow
     let out_b = graph.add_port(Port::new(b, "out_b", PortDirection::Out));
     let mut store = GraphStore::new(graph);
     let ctx = egui::Context::default();
-    let mut canvas = FlowCanvasState::default()
-        .with_shader_graph_preset()
-        .with_appearance(CanvasAppearance::default().with_minimap(MiniMapPlacement::BottomRight));
+    let mut canvas = FlowCanvasState::default().with_shader_graph_preset();
     let hud = ViewRect::new(ViewPoint::default(), ViewSize::new(100.0, 480.0));
     canvas.set_occluders(&[hud]);
 
@@ -1097,8 +1101,6 @@ fn projected_presets_api_parity_and_folded_popover_visibility() {
 
 #[test]
 fn deferred_minimap_override_flushes_immediately_on_pointer_up_and_cancel_active_gesture() {
-    use jellyflow_egui::MiniMapStyle;
-
     let mut graph: Graph = Graph::new();
     graph.add_node(
         Node::new("a", CanvasPoint::new(120.0, 120.0), ())
@@ -1107,7 +1109,7 @@ fn deferred_minimap_override_flushes_immediately_on_pointer_up_and_cancel_active
     let mut store = GraphStore::new(graph);
     let ctx = egui::Context::default();
     let mut canvas = FlowCanvasState::default().with_host_reduce_motion(true);
-    canvas.appearance.minimap = MiniMapPlacement::BottomRight;
+    crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::BottomRight);
 
     step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
     let initial_panel = canvas.engine.minimap_panel_rect().unwrap();
@@ -1127,9 +1129,10 @@ fn deferred_minimap_override_flushes_immediately_on_pointer_up_and_cancel_active
     assert!(canvas.engine.is_minimap_dragging());
 
     // Change placement + size while dragging: override remains deferred during drag.
-    canvas.appearance.minimap = MiniMapPlacement::TopLeft;
-    canvas.appearance.minimap_style =
-        MiniMapStyle::egui_defaults().with_size(ViewSize::new(150.0, 100.0));
+    crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::TopLeft);
+    crate::support::configure_minimap(&mut canvas, |m| {
+        m.size = ViewSize::new(150., 100.);
+    });
     step_canvas(
         &ctx,
         &mut canvas,
@@ -1169,7 +1172,7 @@ fn deferred_minimap_override_flushes_immediately_on_pointer_up_and_cancel_active
         vec![Event::PointerMoved(tl_center), button(tl_center, true)],
     );
     assert!(canvas.engine.is_minimap_dragging());
-    canvas.appearance.minimap = MiniMapPlacement::BottomRight;
+    crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::BottomRight);
     step_canvas(
         &ctx,
         &mut canvas,
@@ -1278,6 +1281,7 @@ fn badge_slot_caption_fits_or_falls_back_to_plus_and_empty_detach_skips_text() {
     );
     let mut detach_store = GraphStore::new(detach_graph);
     let mut detach_profile = CanvasProfile::mindmap();
+    detach_profile.scene.minimap.placement = MiniMapPlacement::Hidden;
     detach_profile.drop.enable_detach_zone = true;
     let mut detach_canvas = FlowCanvasState::new(detach_profile).with_host_reduce_motion(true);
     detach_canvas.appearance = detach_canvas
@@ -1320,8 +1324,8 @@ fn badge_slot_caption_fits_or_falls_back_to_plus_and_empty_detach_skips_text() {
         !empty_text,
         "empty detach label must not emit empty text shape"
     );
-    let surface = detach_canvas.appearance.theme.surface;
-    let accent = detach_canvas.appearance.theme.accent;
+    let surface = detach_canvas.appearance.theme.surface.card;
+    let accent = detach_canvas.appearance.theme.interaction.accent;
     let blank_pill = out.shapes.iter().any(|s| match &s.shape {
         egui::Shape::Rect(rect) => {
             rect.fill == surface
@@ -1400,19 +1404,19 @@ fn immediate_sync_scene_settings_applies_on_settings_profile_reset_and_remote_sy
     let mut store = GraphStore::new(graph);
     let ctx = egui::Context::default();
     let mut canvas = FlowCanvasState::default().with_host_reduce_motion(true);
-    canvas.appearance.minimap = MiniMapPlacement::BottomRight;
+    crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::BottomRight);
 
     // Prime viewport geometry via one frame.
     step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
     let initial_rect = canvas.engine.minimap_panel_rect().unwrap();
     assert_eq!(
         initial_rect.size,
-        canvas.engine.profile().scene.minimap_size
+        canvas.engine.profile().scene.minimap.size
     );
 
     // 1. set_scene_settings updates minimap_panel_rect immediately without waiting for show().
     let mut scene = canvas.engine.profile().scene;
-    scene.minimap_size = ViewSize::new(240.0, 150.0);
+    scene.minimap.size = ViewSize::new(240.0, 150.0);
     canvas.set_scene_settings(scene);
     assert_eq!(
         canvas.engine.minimap_panel_rect().unwrap().size,
@@ -1421,7 +1425,7 @@ fn immediate_sync_scene_settings_applies_on_settings_profile_reset_and_remote_sy
 
     // 2. set_profile updates minimap_panel_rect immediately without waiting for show().
     let mut profile = *canvas.engine.profile();
-    profile.scene.minimap_size = ViewSize::new(180.0, 110.0);
+    profile.scene.minimap.size = ViewSize::new(180.0, 110.0);
     canvas.set_profile(profile);
     assert_eq!(
         canvas.engine.minimap_panel_rect().unwrap().size,
@@ -1430,7 +1434,7 @@ fn immediate_sync_scene_settings_applies_on_settings_profile_reset_and_remote_sy
 
     // 3. reset_profile_preserving_view updates minimap_panel_rect immediately.
     let mut reset_profile = *canvas.engine.profile();
-    reset_profile.scene.minimap_size = ViewSize::new(210.0, 130.0);
+    reset_profile.scene.minimap.size = ViewSize::new(210.0, 130.0);
     canvas.reset_profile_preserving_view(reset_profile);
     assert_eq!(
         canvas.engine.minimap_panel_rect().unwrap().size,
@@ -1441,7 +1445,9 @@ fn immediate_sync_scene_settings_applies_on_settings_profile_reset_and_remote_sy
     //    overrides immediately when remote sync cancels an active minimap drag (e.g. doc reload).
     for (idx, animated) in [(0usize, false), (1usize, true)] {
         let t = 0.1 + idx as f64 * 0.2;
-        canvas.appearance.minimap = MiniMapPlacement::BottomRight;
+        crate::support::configure_minimap(&mut canvas, |m| {
+            m.placement = MiniMapPlacement::BottomRight
+        });
         step_canvas(&ctx, &mut canvas, &mut store, t, vec![]);
         let drag_start = canvas.minimap_screen_rect().unwrap().center();
         let before_drag = canvas.engine.minimap_panel_rect().unwrap();
@@ -1455,7 +1461,7 @@ fn immediate_sync_scene_settings_applies_on_settings_profile_reset_and_remote_sy
         assert!(canvas.engine.is_minimap_dragging());
 
         // Defer placement move to TopLeft while minimap drag is active.
-        canvas.appearance.minimap = MiniMapPlacement::TopLeft;
+        crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::TopLeft);
         step_canvas(
             &ctx,
             &mut canvas,
@@ -1508,7 +1514,7 @@ fn r5_minimap_collapse_via_scene_settings_during_active_drag_cancels_immediately
     let mut store = GraphStore::new(graph);
     let ctx = egui::Context::default();
     let mut canvas = FlowCanvasState::default().with_host_reduce_motion(true);
-    canvas.appearance.minimap = MiniMapPlacement::BottomRight;
+    crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::BottomRight);
 
     // Prime viewport and start an active minimap drag.
     step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
@@ -1525,14 +1531,14 @@ fn r5_minimap_collapse_via_scene_settings_during_active_drag_cancels_immediately
 
     // 1. Visible-to-visible minimap resize during drag remains deferred by core.
     let mut resized_scene = canvas.engine.profile().scene;
-    resized_scene.minimap_size = ViewSize::new(240.0, 150.0);
+    resized_scene.minimap.size = ViewSize::new(240.0, 150.0);
     canvas.set_scene_settings(resized_scene);
     assert!(canvas.engine.is_minimap_dragging());
     assert_eq!(canvas.engine.minimap_panel_rect(), Some(start_rect));
 
     // 2. Collapsing minimap_size to ZERO during drag cancels drag and collapses immediately.
     let mut zero_scene = canvas.engine.profile().scene;
-    zero_scene.minimap_size = ViewSize::default();
+    zero_scene.minimap.size = ViewSize::default();
     canvas.set_scene_settings(zero_scene);
     assert!(!canvas.engine.is_minimap_dragging());
     assert_eq!(canvas.engine.minimap_panel_rect(), None);
@@ -1546,7 +1552,7 @@ fn r5_minimap_collapse_via_scene_settings_during_active_drag_cancels_immediately
         vec![button(drag_start, false)],
     );
     let mut restored_scene = canvas.engine.profile().scene;
-    restored_scene.minimap_size = ViewSize::new(200.0, 120.0);
+    restored_scene.minimap.size = ViewSize::new(200.0, 120.0);
     canvas.set_scene_settings(restored_scene);
     step_canvas(&ctx, &mut canvas, &mut store, 0.15, vec![]);
     let drag_start2 = canvas.minimap_screen_rect().unwrap().center();
@@ -1561,7 +1567,7 @@ fn r5_minimap_collapse_via_scene_settings_during_active_drag_cancels_immediately
 
     // 3. Raising minimap_min_viewport above current viewport collapses and cancels immediately.
     let mut threshold_scene = canvas.engine.profile().scene;
-    threshold_scene.minimap_min_viewport = ViewSize::new(5000.0, 5000.0);
+    threshold_scene.minimap.min_viewport = ViewSize::new(5000.0, 5000.0);
     canvas.set_scene_settings(threshold_scene);
     assert!(!canvas.engine.is_minimap_dragging());
     assert_eq!(canvas.engine.minimap_panel_rect(), None);
@@ -1801,19 +1807,32 @@ fn parity_hit_targets_raster_frozen_fluent_builders_and_minimap_callback_chainin
     let _slot: RasterSlot<u8, u8> = RasterSlot::new(2, 16);
     let _req_check: Option<fn(RasterRequest<u8>)> = None;
 
+    assert_eq!(
+        CanvasAppearance::default().min_hit_sizes,
+        jellyflow::MinHitSizes::ZERO
+    );
     // with_min_hit_size and with_comfortable_hit_targets update all three hit-size fields.
     let custom = CanvasAppearance::default().with_min_hit_size(vec2(24.0, 20.0));
-    assert_eq!(custom.adornment_min_hit_size, vec2(24.0, 20.0));
-    assert_eq!(custom.edge_label_min_hit_size, vec2(24.0, 20.0));
-    assert_eq!(custom.host_part_min_hit_size, vec2(24.0, 20.0));
+    assert_eq!(custom.min_hit_sizes.adornment, ViewSize::new(24.0, 20.0));
+    assert_eq!(custom.min_hit_sizes.edge_label, ViewSize::new(24.0, 20.0));
+    assert_eq!(custom.min_hit_sizes.host_part, ViewSize::new(24.0, 20.0));
     let comfortable = CanvasAppearance::default().with_comfortable_hit_targets();
-    assert_eq!(comfortable.adornment_min_hit_size, vec2(28.0, 28.0));
-    assert_eq!(comfortable.edge_label_min_hit_size, vec2(28.0, 28.0));
-    assert_eq!(comfortable.host_part_min_hit_size, vec2(28.0, 28.0));
+    assert_eq!(
+        comfortable.min_hit_sizes.adornment,
+        ViewSize::new(28.0, 28.0)
+    );
+    assert_eq!(
+        comfortable.min_hit_sizes.edge_label,
+        ViewSize::new(28.0, 28.0)
+    );
+    assert_eq!(
+        comfortable.min_hit_sizes.host_part,
+        ViewSize::new(28.0, 28.0)
+    );
 
     // All 9 fluent with_* builders match GPUI FlowCanvas.
     let mut scene = SceneSettings::default();
-    scene.minimap_size = ViewSize::new(220.0, 140.0);
+    scene.minimap.size = ViewSize::new(220.0, 140.0);
     let zoom_range = ZoomRange::new(0.25, 3.5);
     let constraints = ViewportConstraints::default();
     let crossing = EdgeCrossingPolicy::Gap {
@@ -1834,15 +1853,11 @@ fn parity_hit_targets_raster_frozen_fluent_builders_and_minimap_callback_chainin
         .with_side_anchor_fan_out(fan_out)
         .with_offscreen_indicator_policy(indicators)
         .with_edge_lod_policy(edge_lod)
-        .with_appearance(
-            CanvasAppearance::default()
-                .with_min_hit_size(vec2(28.0, 28.0))
-                .with_minimap(MiniMapPlacement::BottomRight),
-        );
+        .with_appearance(CanvasAppearance::default().with_min_hit_size(vec2(28.0, 28.0)));
 
     assert_eq!(
-        canvas.engine.profile().scene.minimap_size,
-        scene.minimap_size
+        canvas.engine.profile().scene.minimap.size,
+        scene.minimap.size
     );
     assert_eq!(canvas.engine.profile().camera.zoom_range, zoom_range);
     assert_eq!(canvas.engine.profile().camera.constraints, constraints);
@@ -1876,35 +1891,35 @@ fn parity_hit_targets_raster_frozen_fluent_builders_and_minimap_callback_chainin
     let mut store = GraphStore::new(graph);
     let ctx = egui::Context::default();
 
-    // Order A: with_minimap_overlay_painter().with_edge_visual_style_resolver().
+    // Order A: with_minimap_overlay_painter().with_edge_style_resolver().
     let mut minimap_a = 0usize;
     let mut edge_a = 0usize;
     run_frame(&ctx, raw_frame(0.0, vec![]), |ui| {
         let mut render = card;
-        let mut resolve_edge = |_: &GraphStore, _, role: EdgeVisualRole| {
-            let _ = role;
+        let mut resolve_edge = |_: &GraphStore, target: jellyflow::EdgeStyleTarget| {
+            let _: EdgeVisualRole = target.role();
             edge_a += 1;
             EdgeStyle::default()
         };
         let mut callbacks = FlowCanvasCallbacks::new(&mut render)
             .with_minimap_overlay_painter(|_, _, _| minimap_a += 1)
-            .with_edge_visual_style_resolver(&mut resolve_edge);
+            .with_edge_style_resolver(&mut resolve_edge);
         canvas.show(ui, &mut store, &mut callbacks);
     });
     assert!(minimap_a > 0 && edge_a > 0);
 
-    // Order B: with_edge_visual_style_resolver().with_minimap_overlay_painter().
+    // Order B: with_edge_style_resolver().with_minimap_overlay_painter().
     let mut minimap_b = 0usize;
     let mut edge_b = 0usize;
     run_frame(&ctx, raw_frame(0.05, vec![]), |ui| {
         let mut render = card;
-        let mut resolve_edge = |_: &GraphStore, _, role: EdgeVisualRole| {
-            let _ = role;
+        let mut resolve_edge = |_: &GraphStore, target: jellyflow::EdgeStyleTarget| {
+            let _: EdgeVisualRole = target.role();
             edge_b += 1;
             EdgeStyle::default()
         };
         let mut callbacks = FlowCanvasCallbacks::new(&mut render)
-            .with_edge_visual_style_resolver(&mut resolve_edge)
+            .with_edge_style_resolver(&mut resolve_edge)
             .with_minimap_overlay_painter(|_, _, _| minimap_b += 1);
         canvas.show(ui, &mut store, &mut callbacks);
     });
@@ -2143,4 +2158,63 @@ fn zero_handle_programmatic_connect_and_body_modifier_work_in_egui() {
         ],
     );
     assert!(!canvas.is_connecting());
+}
+
+#[test]
+fn hiding_drop_badges_also_removes_their_live_hit_region() {
+    let ctx = egui::Context::default();
+    let mut graph: Graph = Graph::new();
+    graph.add_node(
+        Node::new("target", CanvasPoint::new(140., 190.), ())
+            .with_fixed_size(CanvasSize::new(100., 60.)),
+    );
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::mindmap();
+    profile.drop.external_child_zone = Some(jellyflow::ChildDropZoneMode::ExternalSideBadge {
+        width_px: 96.,
+        height_px: 32.,
+        gap_px: 10.,
+    });
+    let mut canvas = FlowCanvasState::new(profile).with_host_reduce_motion(true);
+    step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
+    canvas.begin_external_drag(jellyflow_egui::ExternalDragPayload::new("topic", "Topic"));
+    step_canvas(
+        &ctx,
+        &mut canvas,
+        &mut store,
+        0.05,
+        vec![
+            button(pos2(10., 10.), true),
+            Event::PointerMoved(pos2(180., 210.)),
+        ],
+    );
+    let preview = canvas.engine.presentation(&store).drop_preview.unwrap();
+    let slot = preview.side_badges_iter().next().unwrap();
+    let pos = canvas.canvas_rect_to_screen(slot.rect).unwrap().center();
+    for (i, show) in [true, false, true].into_iter().enumerate() {
+        canvas.appearance.drop_preview.show_badges = show;
+        step_canvas(
+            &ctx,
+            &mut canvas,
+            &mut store,
+            0.1 + i as f64 * 0.05,
+            vec![Event::PointerMoved(pos)],
+        );
+        assert!(
+            canvas
+                .engine
+                .presentation(&store)
+                .drop_preview
+                .unwrap()
+                .badge_rect
+                .is_some()
+        );
+        assert_eq!(
+            matches!(
+                canvas.pick_detail(&store, pos).unwrap().part,
+                jellyflow::CanvasPart::DropBadge { .. }
+            ),
+            show
+        );
+    }
 }

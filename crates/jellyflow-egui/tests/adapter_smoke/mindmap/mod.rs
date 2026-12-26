@@ -226,20 +226,23 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
     let draw = |canvas: &mut FlowCanvasState,
                 store: &mut GraphStore,
                 raw,
-                seen: &mut Vec<EdgeStyleTarget>| {
+                seen: &mut Vec<jellyflow::EdgePaintItem>| {
         let mut response = None;
         let out = run_frame(&ctx, raw, |ui| {
             let mut render = card;
             let mut callbacks = FlowCanvasCallbacks::new(&mut render);
             let mut style = |s: &GraphStore, edge: EdgeStyleTarget| {
                 assert!(s.graph().edges.is_empty());
-                if let EdgeStyleTarget::SharedTrunk { member_count, .. } = edge {
-                    assert_eq!(member_count, 2);
+                if let EdgeStyleTarget::SharedTrunk { item, .. } = edge {
+                    assert_eq!(item.member_count, 2);
                     return EdgeStyle::default();
                 }
                 assert!(edge.is_derived_structural());
                 assert_eq!(edge.authored_edge(), None);
-                seen.push(edge);
+                let EdgeStyleTarget::Edge { item, .. } = edge else {
+                    panic!()
+                };
+                seen.push(*item);
                 EdgeStyle::default().with_color(Color32::GOLD)
             };
             callbacks.edge_style = Some(&mut style);
@@ -251,7 +254,7 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
     assert_eq!(seen.len(), 2);
     let mut targets = Vec::new();
     for edge in &seen {
-        let &EdgeStyleTarget::Edge {
+        let &jellyflow::EdgePaintItem {
             view_edge,
             source,
             target,
@@ -261,10 +264,7 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
             root_branch,
             kind,
             ..
-        } = edge
-        else {
-            panic!("unexpected wire preview")
-        };
+        } = edge;
         assert_eq!(kind, EdgeKind::Structural);
         assert_eq!(view_edge, ViewEdgeId::Structural(target));
         assert_eq!(
@@ -324,9 +324,7 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
         raw_frame(0.05, vec![Event::PointerMoved(mid)]),
         &mut seen,
     );
-    assert!(seen.iter().any(
-        |e| matches!(e, EdgeStyleTarget::Edge { target, hovered: true, .. } if *target == child)
-    ));
+    assert!(seen.iter().any(|e| e.target == child && e.hovered));
     seen.clear();
     let (_, out) = draw(
         &mut canvas,
@@ -334,9 +332,7 @@ fn derived_fork_paints_one_stem_and_preserves_interactive_child_identity() {
         raw_frame(0.1, vec![button(mid, true), button(mid, false)]),
         &mut seen,
     );
-    assert!(seen.iter().any(
-        |e| matches!(e, EdgeStyleTarget::Edge { target, selected: true, .. } if *target == child)
-    ));
+    assert!(seen.iter().any(|e| e.target == child && e.selected));
     let selection = canvas.engine.view().selection();
     assert!(selection.structural_branches.contains(&child) && selection.edges.is_empty());
     let label = format!("Branch from Node {parent} to Node {child}, selected");
@@ -428,6 +424,7 @@ fn vertical_layout_and_detach_use_the_projected_preview_geometry() {
         graph.add_node(topic(200., 200.).with_branch_parent(root, 0));
         graph.add_node(topic(400., 200.).with_branch_parent(root, 1));
         let mut profile = CanvasProfile::mindmap();
+        profile.scene.minimap.placement = jellyflow::MiniMapPlacement::Hidden;
         profile.drop.enable_detach_zone = true;
         let mut canvas = FlowCanvasState::new(profile);
         let mut store = GraphStore::new(graph);
@@ -547,10 +544,10 @@ fn fork_strokes_cover_both_arms_and_stems_on_mixed_and_uniform_wings() {
                 return EdgeStyle::default();
             }
             calls += 1;
-            let EdgeStyleTarget::Edge { root_branch, .. } = edge else {
+            let EdgeStyleTarget::Edge { item, .. } = edge else {
                 panic!()
             };
-            let color = if root_branch == Some(upper) {
+            let color = if item.root_branch == Some(upper) {
                 Color32::GREEN
             } else {
                 Color32::RED
@@ -578,7 +575,7 @@ fn fork_strokes_cover_both_arms_and_stems_on_mixed_and_uniform_wings() {
         .collect();
     let shapes = &parts;
     for (x, y, color, width) in [
-        (100., 240., canvas.appearance.theme.structural, 3.),
+        (100., 240., canvas.appearance.theme.edges.structural, 3.),
         (300., 140., Color32::GREEN, 3.),
     ] {
         let width = jellyflow::resolve_edge_visual_spec(jellyflow::EdgeVisualOptions::new(

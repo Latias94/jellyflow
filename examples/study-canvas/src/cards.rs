@@ -43,11 +43,14 @@ pub use measure::StudyCardMeasurer;
 
 // Reserve the complete native hit box for nodrag. The inner pill retains its
 // canvas-scaled paint size at every zoom level.
-fn pill_target(id: impl Into<ElementId>) -> gpui_kit::Stateful<Div> {
+fn pill_target(id: impl Into<ElementId>, zoom: f32) -> gpui_kit::Stateful<Div> {
     div()
         .id(id)
         .min_w(px(24.))
         .min_h(px(24.))
+        // Let the hit area extend into the card padding at fit zoom. Reserving
+        // the full 24 px in layout pushes the last citation through the branch.
+        .my(px((12. * (zoom - 1.)).clamp(-5., 0.)))
         .flex_none()
         .flex()
         .items_center()
@@ -80,20 +83,36 @@ pub fn build_study_card_renderer(
             ctx.set_accessible_label(card.title.clone());
             let editor = ctx.is_editing().then_some(&title_input);
 
-            if item.is_container || card.is_frame {
-                return render_container_frame(card, ctx, dark, zoom, editor);
-            }
-
             let is_study_root = node.branch_parent.is_none()
                 && node.container.is_none()
                 && node.branch_summary.is_none()
                 && !node.is_container;
-            let (mut style, _) = theme.resolve_node_style_in_layout(
-                store,
-                &mut store.palette.borrow_mut(),
-                item.id,
-                Some(layout.mode.orientation()),
-            );
+            let mut style =
+                crate::model::node_style(store, theme, item.id, Some(layout.mode.orientation()));
+            if item.is_container || card.is_frame {
+                let branch = (theme.skeleton.branch.color_mode
+                    == jellyflow_mindmap::BranchColorMode::RainbowByRootBranch)
+                    .then_some(style.accent);
+                return render_container_frame(
+                    card,
+                    ctx,
+                    theme.palette.surface.background,
+                    branch,
+                    zoom,
+                    editor,
+                );
+            }
+            // Flat cards paint directly on their chapter. Resolve the visible fill
+            // before choosing text and badge ink, since transparent black has no polarity.
+            if style.fill.a == 0 {
+                style.fill = theme.palette.surface.background;
+                if node.container.is_some()
+                    && theme.skeleton.branch.color_mode
+                        == jellyflow_mindmap::BranchColorMode::RainbowByRootBranch
+                {
+                    style.fill = chapter_fill(style.fill, style.accent);
+                }
+            }
             let underline = node
                 .branch_summary
                 .as_ref()
@@ -124,11 +143,6 @@ pub fn build_study_card_renderer(
                     } else {
                         jellyflow_mindmap::ThemeColor::rgb(203, 213, 225)
                     };
-                    style.border_width_px = 1.25;
-                    style.radius_px = 11.0;
-                    style.padding_x_px = 16.0;
-                    style.padding_y_px = 12.0;
-                    style.font_size_px = 14.5;
                 } else {
                     style.fill = if dark {
                         jellyflow_mindmap::ThemeColor::rgb(26, 31, 44)
@@ -140,14 +154,9 @@ pub fn build_study_card_renderer(
                     } else {
                         jellyflow_mindmap::ThemeColor::rgb(218, 224, 236)
                     };
-                    style.border_width_px = 1.0;
-                    style.radius_px = 8.5;
-                    style.padding_x_px = 12.0;
-                    style.padding_y_px = 9.0;
-                    style.font_size_px = 12.5;
-                    style.font_weight = 600;
                 }
             }
+            let style = card_metrics(style, is_study_root);
             let active_tag = interactions.active_tag.borrow();
             let matches_tag = active_tag
                 .as_ref()
@@ -166,36 +175,81 @@ pub fn build_study_card_renderer(
                 render_full_card(
                     card,
                     ctx,
-                    dark,
                     style,
-                    is_study_root && is_study_cards,
+                    is_study_root,
                     shell,
                     &interactions,
                     editor.map(|title| (title, &note_input)),
                 )
             } else {
-                render_compact_card(card, ctx, style, dark, shell)
+                render_compact_card(card, ctx, style, is_study_root, shell)
             }
         },
     )
 }
 
+// Use the same dimensions for pre-layout text shaping and live GPUI measurement.
+fn card_metrics(mut style: ResolvedNodeTheme, root: bool) -> ResolvedNodeTheme {
+    if style.shape == NodeShape::Card {
+        style.border_width_px = if root { 1.25 } else { 1. };
+        style.radius_px = if root { 11. } else { 8.5 };
+        style.padding_x_px = if root { 16. } else { 12. };
+        style.padding_y_px = if root { 12. } else { 9. };
+        style.font_size_px = if root { 14.5 } else { 12.5 };
+        if !root {
+            style.font_weight = 600;
+        }
+    } else if root {
+        // Keep the title legible next to the reader and outline without widening the map.
+        style.font_size_px = 20.;
+        style.padding_x_px = 18.;
+    }
+    style
+}
+
+fn chapter_fill(surface: jellyflow::Rgba8, branch: jellyflow::Rgba8) -> jellyflow::Rgba8 {
+    surface.mix(branch, if surface.is_dark() { 0.10 } else { 0.07 })
+}
+
+pub(crate) fn chapter_ink(branch: jellyflow::Rgba8, dark: bool) -> Hsla {
+    color(if dark {
+        branch.lighten(0.28)
+    } else {
+        branch.darken(0.32)
+    })
+}
+
 fn render_container_frame(
     card: &StudyCard,
     ctx: &NodeRenderContext,
-    dark: bool,
+    surface: jellyflow::Rgba8,
+    branch: Option<jellyflow::Rgba8>,
     zoom: f32,
     editor: Option<&Entity<InputState>>,
 ) -> AnyElement {
     let item = ctx.item;
-    let accent = card.accent.stripe(dark);
-    let bg = card.accent.frame_fill(dark);
+    let dark = surface.is_dark();
+    let (accent, bg, outline) = if let Some(branch) = branch {
+        let fill = chapter_fill(surface, branch);
+        (
+            chapter_ink(branch, dark),
+            color(fill),
+            color(surface.mix(branch, 0.48)),
+        )
+    } else {
+        (
+            card.accent.stripe(dark),
+            card.accent.frame_fill(dark),
+            card.accent.frame_border(dark),
+        )
+    };
     let border = if item.selected || ctx.is_drop_target() {
         accent
     } else {
-        card.accent.frame_border(dark)
+        outline
     };
     let radius = (14.0 * zoom).max(4.0);
+    ctx.set_corner_radius(radius);
 
     div()
         .relative()
@@ -264,6 +318,13 @@ fn card_shell(
     } else {
         card_border(accent, ctx, color(style.border))
     };
+    ctx.set_corner_radius(if flat && (emphasis || ctx.item.hovered) {
+        7.
+    } else if style.shape == NodeShape::Pill {
+        ctx.item.screen_size.height.min(ctx.item.screen_size.width) * 0.5
+    } else {
+        style.radius_px * zoom
+    });
     let rounded = |element: Div| match style.shape {
         NodeShape::Pill => element.rounded_full(),
         _ => element.rounded(px(style.radius_px * zoom)),
@@ -315,11 +376,9 @@ fn card_shell(
         })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_full_card(
     card: &StudyCard,
     ctx: &NodeRenderContext,
-    dark: bool,
     style: ResolvedNodeTheme,
     centered_root: bool,
     shell: Div,
@@ -329,14 +388,16 @@ fn render_full_card(
     let item = ctx.item;
     let node_id = item.id;
     let zoom = ctx.zoom.max(0.05);
-    let stripe = color(style.accent);
+    let dark = style.fill.is_dark();
+    let stripe = chapter_ink(style.accent, dark);
+    let active_ink = if dark {
+        hsla(0., 0., 0.08, 1.)
+    } else {
+        hsla(0., 0., 1., 1.)
+    };
     let active_tag = interactions.active_tag.borrow();
     let title_color = color(style.text);
-    let body_color = if dark {
-        hsla(0.61, 0.14, 0.76, 1.0)
-    } else {
-        hsla(0.61, 0.14, 0.38, 1.0)
-    };
+    let body_color = color(style.text.mix(style.fill, 0.19));
     let muted_color = Hsla {
         a: 0.68,
         ..body_color
@@ -380,8 +441,12 @@ fn render_full_card(
     shell
         .flex()
         .flex_col()
+        .when(centered_root, |root| {
+            root.justify_center().items_center().text_center()
+        })
         .child(
             div()
+                .w_full()
                 .px(px(pad_x))
                 .py(px(pad_y))
                 .flex()
@@ -415,7 +480,7 @@ fn render_full_card(
                             )));
                             row.child(
                                 ctx.nodrag(
-                                    pill_target(tag_id)
+                                    pill_target(tag_id, zoom)
                                         .on_click(move |_, window, cx| {
                                             on_tag_primary(tag_owned.clone(), window, cx);
                                         })
@@ -439,7 +504,7 @@ fn render_full_card(
                                                 .line_height(px((9.5 * zoom).max(3.5)))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(if is_active {
-                                                    hsla(0.0, 0.0, 1.0, 1.0)
+                                                    active_ink
                                                 } else {
                                                     stripe
                                                 })
@@ -494,9 +559,10 @@ fn render_full_card(
                                 let pid = source.passage_id.clone();
                                 let on_cit = on_citation.clone();
                                 ctx.nodrag(
-                                    pill_target(SharedString::from(format!(
-                                        "study-cit-{node_id}-{ix}"
-                                    )))
+                                    pill_target(
+                                        SharedString::from(format!("study-cit-{node_id}-{ix}")),
+                                        zoom,
+                                    )
                                     .on_click(move |_, window, cx| on_cit(pid.clone(), window, cx))
                                     .child(
                                         div()
@@ -523,7 +589,7 @@ fn render_full_card(
                                     "study-tag-{node_id}-{ix}"
                                 )));
                                 ctx.nodrag(
-                                    pill_target(tag_id)
+                                    pill_target(tag_id, zoom)
                                         .on_click(move |_, window, cx| {
                                             on_tag(tag_owned.clone(), window, cx);
                                         })
@@ -543,7 +609,7 @@ fn render_full_card(
                                                 .text_size(px((9.0 * zoom).max(3.5)))
                                                 .line_height(px((9.0 * zoom).max(3.5)))
                                                 .text_color(if is_active {
-                                                    hsla(0.0, 0.0, 1.0, 1.0)
+                                                    active_ink
                                                 } else {
                                                     stripe
                                                 })
@@ -569,7 +635,7 @@ fn render_full_card(
                                 row.child(
                                     div().ml_auto().child(
                                         ctx.nodrag(
-                                            pill_target(fold_el_id)
+                                            pill_target(fold_el_id, zoom)
                                                 .on_click(move |_, window, cx| {
                                                     on_fold(node_id, window, cx)
                                                 })
@@ -624,7 +690,7 @@ fn render_compact_card(
     card: &StudyCard,
     ctx: &NodeRenderContext,
     style: ResolvedNodeTheme,
-    dark: bool,
+    centered_root: bool,
     shell: Div,
 ) -> AnyElement {
     let item = ctx.item;
@@ -644,6 +710,7 @@ fn render_compact_card(
         .flex()
         .items_center()
         .gap(px(4.0))
+        .when(centered_root, |root| root.justify_center().text_center())
         .when(h >= 10.0, |row| {
             row.child(
                 div()
@@ -658,7 +725,9 @@ fn render_compact_card(
                     .text_color(text)
                     .child(card.title.clone()),
             )
-            .when(compact, |row| row.children(state_badges(ctx, dark, 6.0)))
+            .when(compact, |row| {
+                row.children(state_badges(ctx, style.fill.is_dark(), 6.0))
+            })
             .when(item.collapsed_descendant_count > 0 && h >= 18.0, |row| {
                 row.child(
                     div()

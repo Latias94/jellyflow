@@ -274,18 +274,13 @@ fn svg_trunk_showcase() {
         }
     };
     let trunk_style = |target: &EdgeStyleTarget| {
-        let EdgeStyleTarget::SharedTrunk {
-            group,
-            member_count,
-            ..
-        } = target
-        else {
+        let EdgeStyleTarget::SharedTrunk { item, .. } = target else {
             panic!()
         };
-        assert_eq!(*member_count, 4);
+        assert_eq!(item.member_count, 4);
         SvgEdgeStyle::new().with_stroke_color(
             trunk_colors
-                .get(&group.parent)
+                .get(&item.group.parent)
                 .copied()
                 .unwrap_or("#0c9185"),
         )
@@ -540,7 +535,10 @@ fn selected_svg_uses_only_its_own_rail_extent_and_marker() {
             assert!(matches!(
                 target,
                 EdgeStyleTarget::SharedTrunk {
-                    member_count: 1,
+                    item: SharedTrunkPaintItem {
+                        member_count: 1,
+                        ..
+                    },
                     ..
                 }
             ));

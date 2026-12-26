@@ -576,7 +576,7 @@ fn extra_labels_have_their_own_projected_width() {
         let primary = hit.edge_label_bounds_at(id, 0).unwrap();
         let extra = hit.edge_label_bounds_at(id, 1).unwrap();
         // Hit bounds include the logical minimum even when the glyphs are narrower.
-        let min = f.diagram().canvas.appearance.edge_label_min_hit_size.x;
+        let min = f.diagram().canvas.appearance.min_hit_sizes.edge_label.width;
         assert!(extra.size.width <= (primary.size.width * 0.2).max(min + 0.01));
         assert!(extra.size.width >= min - 0.01);
         assert!(!primary.intersects(extra));

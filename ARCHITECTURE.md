@@ -14,26 +14,20 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 |  - View & Queries (`src/view/`): CanvasView (InternalNode table, branch &     |
 |    container fold projection, proxy edges, view-hidden filter, derived layout |
 |    routes, extra content bounds, OutlineRow, spatial hash grid,               |
-|    EmphasisMode, zero-alloc off-screen visibility checks, headless SVG export)|
-|  - Routing: Port / NodeSide / Floating anchors (`NodeConnectAnchorMode`),     |
-|    parallel edge offset, Bezier / Arc (1:1 bend handle drag) / Straight /     |
-|    rounded Polyline / Orthogonal / SmoothStep / MindmapBranch / ForkSpine /   |
-|    IndentOutline rail, cross-edge label de-overlap & interactive label drag   |
-|  - Scene Planning (`src/scene/`): Reusable two-phase `begin_frame_into` ->     |
-|    measurement flush -> `finish_frame_into` (0-alloc steady state, flat       |
-|    `EdgePaintPlan` arena, bounded `HitGeometry`/`FrameHits` pools, lazy Exit  |
-|    Ghosts, `FrameBudgetPolicy`, `ResizeHandleStyle`, universal occluder       |
-|    culling, `MiniMapProjection`)                                              |
-|  - Shared Render Primitives (`src/paint/`, `src/stroke/`, `src/swr_cache.rs`):|
-|    `ScreenCubic` cusp-split, fine two-curve crossings, `StrokeWalkScratch`,   |
-|    canonical `MarkerShape`, `RibbonMeshBuilder`, `GradientBandBuilder`,       |
-|    `DropPreviewScene`, `InteractionOverlayScene`, 2-phase `EdgeLabelPass`,    |
-|    `VignetteTrapezoid`, `walk_even_odd_scanlines`, `SwrRasterCache<K, V>`     |
+|    EmphasisMode, zero-alloc off-screen visibility checks)                     |
+|  - Routing: resolve anchors and shared stems, then fan out authored and       |
+|    derived `ViewEdgeId` peers. Keep child legs interactive and paint          |
+|    `ForkSpine`, `OrganicTrunk` and outline rails once per group.              |
+|  - Scene: `begin_frame_into` -> native measurement -> `finish_frame_into`     |
+|    -> measure labels and headers -> place overlays -> publish `FrameHits`     |
+|  - Shared paint and stroke: `SemanticPalette` -> `CanvasPalette`,             |
+|    `EdgeStyleTarget` -> resolved ink, junctions, markers and crossings        |
+|    -> native GPUI / egui paint or headless SVG export                         |
 |  - Single-Entry Engine (`src/engine/`, `src/interaction/`, `src/profile.rs`): |
 |    `CanvasEngine` (`CanvasWake`, read-only `tick`, `CanvasEffects::merge`,    |
 |    `KeymapOverrides`, `ProjectedView`, `DropIntent::CustomRegion`,            |
 |    `WireDropPlan`, `ImeState`, `ClipboardOwnershipTracker`, `pressure`),      |
-|    `CanvasProfile` (six scenario presets including projected mindmap/outline) |
+|    `CanvasProfile` (including projected mindmap and outline presets)          |
 +---------------------------------------+---------------------------------------+
                                         |
             +---------------------------+---------------------------+
@@ -49,14 +43,14 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 |    (`MatrixGeometry`), Shoal compound |   |  - `jellyflow-egui`               |
 |    DAG & Grid, optional Dagre/Force   |   |    (egui 0.38 Native + WASM,      |
 |  - fit_containers, route_edges,       |   |     multi-touch, IME, AccessKit)  |
-|    into_changes, to_derived_edge_     |   |                                   |
-|    routes, to_view_positions          |   |                                   |
+|    into_changes, to_view_positions    |   |  - Native CanvasTheme and labels  |
+|    to_derived_edge_routes             |   |    over shared stroke geometry    |
 +-------------------+-------------------+   +-----------------------------------+
                     v
 +---------------------------------------+
 |  jellyflow-mindmap (Pure Rust, WASM)  |
 |  - Forest editing and navigation      |
-|  - Preview, commit and fold layout    |
+|  - Density, reflow and theme mapping  |
 +---------------------------------------+
 ```
 
@@ -64,13 +58,15 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
 
 - `crates/jellyflow/src/store/` — `Graph`, `GraphSource`, `GraphStore` (`undo_len`, `redo_len`, `history_epoch`), `DocumentStamp`, `GraphCommandTarget`, `GraphTransaction`, `ApplyOutcome` / `ChangeReceipt` / `CommitError`, undo/redo, clipboard (`paste_subgraph_at`, `PastePlacement`), `resolve_splice_ports` / `commit_splice_drop`, serialization, and revision-stamped `ChangeBatch`.
 - `crates/jellyflow/src/view/` — `CanvasView`, incremental `sync_graph` / `sync_delta`, fold/hoist visibility, proxy edges, `OutlineRow`, `EmphasisMode` and `NodeEmphasis` (`Primary`/`Highlighted`), `ViewState` (including container folds & view-hidden filters), live animation overrides, and spatial/traversal/off-screen queries.
-- `crates/jellyflow/src/scene/`, `src/paint/`, `src/stroke/`, `src/swr_cache.rs`, `src/input_helpers.rs` — Reusable `MountPlan`, `FramePlan` (`FrameStats`, flat `EdgePaintPlan` arena, single-owner `FrameChrome`), `HitPlan` (`HitTarget::owner_node`, `HitTarget::SummaryBracket`, universal occluder/minimap/LOD/small-card culling, invisible resize edge bands), backend-agnostic `paint` builders (`RibbonMeshBuilder`, `GradientBandBuilder`, `DropPreviewScene`, `InteractionOverlayScene`, 2-phase `EdgeLabelPass`, `VignetteTrapezoid`, `walk_even_odd_scanlines`), `ScreenCubic` + fine two-curve crossings + `StrokeWalkScratch`, `SwrRasterCache<K, V>`, `ImeState`, and `ClipboardOwnershipTracker`.
+- `crates/jellyflow/src/routing/` and `src/view/` — Resolve anchors, distribute peers and cache authored and structural routes. `SharedTrunkPart` separates shared geometry from interactive child legs.
+- `crates/jellyflow/src/scene/` — Build `MountPlan`, `FramePlan` and `HitPlan`. `EdgePaintPlan` owns generational path and crossing arenas. `PlacementScratch` reuses obstacle and corridor storage across placements.
+- `crates/jellyflow/src/paint/`, `src/stroke/` and `src/export.rs` — Share palettes, ink, junction widths, labels, markers and stroke intervals across native paint and SVG. `src/swr_cache.rs` and `src/input_helpers.rs` supply raster caching, IME and clipboard state.
 - `crates/jellyflow/src/engine/` & `crates/jellyflow/src/interaction/` — `CanvasEngine` (`dispatch`, `dispatch_key_binding`, `dispatch_with_key_resolver`, `dispatch_with_drop_handler`, `dispatch_with_handlers`, read-only `tick`, `begin_frame_into`, `finish_frame_into`, `wake_demand() -> CanvasWake`, `take_pending_effects`, `CanvasEffects::merge`, `KeymapOverrides`, `ProjectedView`, `FrameBudgetPolicy`, `FrameProtocolCounters`, `DropIntent::CustomRegion`, `plan_wire_drop_creation`, camera navigation, bookmarks, `RevealReturnStack<T>`), `CanvasProfile`, `TextDragPolicy`, `ResizeHandleStyle`, `ConnectTriggerMode::ClickEmitOrDrag`, and gesture state machines.
-- `crates/jellyflow-layout/src/` — `LayoutRequest`, `LayoutGeometry`, `LayoutResult`, `StampedLayoutResult`, `PreparedLayoutApply`, `apply_stamped_layout_to_engine`, `ViewLayoutScope`, `PatchMode`, `ViewLayoutPatch`, `LayoutAlgorithm::{Tree, Timeline, Matrix, Shoal, Dagre, Force, Radial, Freeform, Grid}`, `fit_containers`, `route_edges`, and selection alignment/distribution.
-- `crates/jellyflow-mindmap/src/` — Headless ordered-forest editing with `MindmapCommand`, `MindmapPlan`, `MindmapCommitReport`, `apply_mindmap_plan_to_engine`, `MindmapRadialOptions`, ghost slots, atomic fold compaction, peek reveal compaction, `MindmapTheme`, keyboard navigation and collector targets.
+- `crates/jellyflow-layout/src/` — `LayoutRequest`, `TreeOptions::root_rank_gap`, `LayoutGeometry`, `LayoutResult`, `StampedLayoutResult`, `PreparedLayoutApply`, `apply_stamped_layout_to_engine`, `ViewLayoutScope`, `PatchMode`, `ViewLayoutPatch`, `LayoutAlgorithm::{Tree, Timeline, Matrix, Shoal, Dagre, Force, Radial, Freeform, Grid}`, `fit_containers`, `route_edges`, and selection alignment/distribution.
+- `crates/jellyflow-mindmap/src/` — Headless ordered-forest editing with `MindmapCommand`, `MindmapPlan`, `MindmapCommitReport`, `apply_mindmap_plan_to_engine`, `MindmapDensity`, `MindmapRadialOptions`, ghost slots, atomic fold compaction, peek reveal compaction, `MindmapTheme`, keyboard navigation and collector targets.
 - `crates/jellyflow-gpui/src/` — Official `gpui 0.3` adapter (`backend.rs` + canonical `shared/` canvas modules reusing `jellyflow::paint`, `CachedRasterSlot`, zoom-aware `NodeRenderContext`, `with_edge_splice_resolver`, `with_minimap_overlay_painter`, `CanvasPaintContext::paint_path_commands`, safe-area popovers, `key_sample_from_keystroke`).
-- `crates/jellyflow-gpui-kit/src/` — `gpui-kit 1.1` adapter (`backend.rs`, `kit_ext.rs` for `SelectableText` & `ThemeAppearance`, standalone lockfile, plus mirrored `shared/` verified by `tools/sync_gpui_sources.py --check`).
-- `crates/jellyflow-egui/src/` — Immediate-mode `egui 0.38` adapter (`canvas/`, `node.rs`, `paint/`, `input.rs`, `input/clipboard.rs`, `theme.rs`) reusing `jellyflow::paint`, `CanvasWake`, `with_minimap_overlay_painter`, `ImeState`, `ClipboardOwnershipTracker`, `pressure` forwarding, AccessKit/ARIA widget semantics, and unified `ExternalDragPayload` drop previews.
+- `crates/jellyflow-gpui-kit/src/` — `gpui-kit 1.1` adapter (`backend.rs`, `kit_ext.rs` for `SelectableText` & `CanvasTheme::for_kit_theme`, standalone lockfile, plus mirrored `shared/` verified by `tools/sync_gpui_sources.py --check`).
+- `crates/jellyflow-egui/src/` — Immediate-mode `egui 0.38` adapter (`canvas/`, `node.rs`, `paint/`, `input.rs`, `input/clipboard.rs`, `theme.rs`) with built-in edge labels, `CanvasWake`, `with_minimap_overlay_painter`, `ImeState`, `ClipboardOwnershipTracker`, `pressure` forwarding, AccessKit/ARIA widget semantics, and unified `ExternalDragPayload` drop previews.
 
 ## Core Data & Ownership Contracts
 
@@ -97,12 +93,20 @@ Jellyflow is a renderer-agnostic Rust node-graph and spatial-knowledge canvas en
    - In `StructuralConnectorMode::DerivedFromBranchHierarchy`, the view derives `ViewEdgeId::Structural(child)` from `branch_parent`. Only `ViewEdgeId::Authored(id)` has a stored edge. `ForkSpine` shares paint-only trunks per parent and side while each child leg remains interactive.
    - Geometry progresses from document coordinates (`doc_pos`) through fold and focus compaction (`view_resting_pos`) to animated hit probes (`drop_probe_pos`) and final drag and preview positions (`presented_pos`). Probes exclude ghost-slot shifts. The spring `LayoutAnimator` preserves velocity on retargeting and stops requesting frames at rest.
 
+## Routing, placement and styling in v0.20
+
+[ADR-0010](docs/adr/0010-v020-unified-routing-trunks-placement-and-styling.md) defines the ownership rules. The [v0.20 host recipes](docs/best-practices.md#v020-host-recipes) connect them to a pane.
+
+1. **View** — Resolve topology and trunk eligibility before sharing side slots across authored references and derived branches. Tree layout and local reflow agree on first-rank spacing.
+2. **Frame** — Paint each shared stem once with one junction width. Measure headers and labels, place floating chrome against current obstacles and publish the surviving hits together.
+3. **Host** — Keep minimap layout in `SceneSettings`. Map semantic colors into a native `CanvasTheme` once. Resolve ink from borrowed targets and reuse the same geometry for SVG, regrouping trunks for selection export.
+
 ## Zero-alloc frame pipeline, render primitives and tactile craft in v0.18
 
 [ADR-0009](docs/adr/0009-v018-zero-alloc-render-primitives-and-tactile-craft.md) documents the v0.18 frame, geometry, projection, and interaction contracts. The [v0.18 recipes](docs/best-practices.md#v018-host-recipes) demonstrate end-to-end host wiring.
 
-- **Zero-allocation steady-state loop**: Hosts reuse `MountPlan`, `FramePlan`, and `StrokeWalkScratch` through `begin_frame_into` / `finish_frame_measurements_into` (or zero-copy `finish_frame_into`), checking `FinishFrameStatus`. `EdgePaintPlan` stores flattened strokes and crossings in flat arenas exposed via `EdgePathView`; `FrameChrome` is single-owned; `HitGeometry`/`FrameHits` recycle bounded pools; Exit Ghosts materialize lazily by version. `tests/zero_alloc_frame.rs` gates 26 steady-state workloads at 0 allocations.
-- **Unified loop & shared primitives**: `engine.wake_demand()` returns orthogonal `CanvasWake { redraw, motion, settle }`. `engine.tick(&source, dt)` is read-only. `CanvasEffects::merge` folds multiple engine turns deterministically, and `take_pending_effects()` drains out-of-band transitions. Shared backend-agnostic geometry is organized by responsibility (and re-exported at the `jellyflow` crate root): `jellyflow::paint` (`resolve_edge_ink`, `RibbonMeshBuilder`, `GradientBandBuilder`, `DropPreviewScene`, `DropPreviewLabels`, `InteractionOverlayScene`, 2-phase `EdgeLabelPass`, `build_vignette_trapezoids` / `VignetteTrapezoid`, `walk_even_odd_scanlines`, and generic style configs `CanvasChromeStyle`, `MiniMapStyle<C>`, `MiniMapShadow<C>`, `MiniMapNodeStyle<C>`, `EdgeStyle<C>`, `EdgeHalo<C>`, `EdgeStyleTarget`), `jellyflow::stroke` (cusp-safe `ScreenCubic`, exact two-curve crossing cuts, `StrokeWalkScratch`, `prepare_edge_stroke_into` & `FramePlan::prepare_edge_stroke_into`, `halo_total_extra_width_px`, `halo_per_side_spread_px`), `jellyflow::routing` (canonical `MarkerShape` / `resolve_marker_shape` and `resolve_edge_marker_poses`, shared with zoom=1 SVG export), `jellyflow::grid` (`BackgroundPattern::sanitized()`, `CanvasBackground<C>`, `BackgroundVignette<C>`), and `jellyflow::scene` (`FramePlan::place_offscreen_indicators_into`).
+- **Zero-allocation steady-state loop**: Hosts reuse `MountPlan`, `FramePlan`, and `StrokeWalkScratch` through `begin_frame_into` / `finish_frame_measurements_into` (or zero-copy `finish_frame_into`), checking `FinishFrameStatus`. `EdgePaintPlan` stores flattened strokes and crossings in flat arenas exposed via `EdgePathView`; `FrameChrome` is single-owned; `HitGeometry`/`FrameHits` recycle bounded pools; Exit Ghosts materialize lazily by version. `tests/zero_alloc_frame.rs` gates steady-state workloads at 0 allocations.
+- **Unified loop & shared primitives**: `engine.wake_demand()` returns orthogonal `CanvasWake { redraw, motion, settle }`. `engine.tick(&source, dt)` is read-only. `CanvasEffects::merge` folds multiple engine turns deterministically, and `take_pending_effects()` drains out-of-band transitions. Shared backend-agnostic geometry is organized by responsibility (and re-exported at the `jellyflow` crate root): `jellyflow::paint` (`resolve_edge_ink`, `RibbonMeshBuilder`, `GradientBandBuilder`, `DropPreviewScene`, `DropPreviewLabels`, `InteractionOverlayScene`, 2-phase `EdgeLabelPass`, `build_vignette_trapezoids` / `VignetteTrapezoid`, `walk_even_odd_scanlines`, and generic style configs `CanvasChromeStyle`, `MiniMapStyle<C>`, `MiniMapShadow<C>`, `MiniMapNodeStyle<C>`, `EdgeStyle<C>`, `EdgeHalo<C>`, `EdgeStyleTarget<'_>`), `jellyflow::stroke` (cusp-safe `ScreenCubic`, exact two-curve crossing cuts, `StrokeWalkScratch`, `prepare_edge_stroke_into` & `FramePlan::prepare_edge_stroke_into`, `halo_total_extra_width_px`, `halo_per_side_spread_px`), `jellyflow::routing` (canonical `MarkerShape` / `resolve_marker_shape` and `resolve_edge_marker_poses`, shared with zoom=1 SVG export), `jellyflow::grid` (`BackgroundPattern::sanitized()`, `CanvasBackground<C>`, `BackgroundVignette<C>`), and `jellyflow::scene` (`FramePlan::place_offscreen_indicators_into`).
 - **Projected views, SWR caching & ink seams**: `LayoutCoordinatePolicy::ProjectedView` keeps read-only projected trees/outlines isolated from persisted freeform coordinates with scope-layered overrides owned directly in `CanvasView` (`apply_stamped_layout_to_engine`, `apply_mindmap_plan_to_engine`). `ProjectedNodesOnly` protects scope roots, positions and container frames while allowing freeform siblings to move. Focus changes preserve both kinds of projection. `SwrRasterCache<K, V>` and `RasterSlot<K, V>` (wrapped in GPUI `CachedRasterSlot`) freeze live rasterized card media during zoom springs and refresh on settle. `PointerSample::pressure`, variable-width ribbons, `ToolMode::Custom`, and symmetric GPUI/egui `with_minimap_overlay_painter` expose clean ink-layer seams without bundling an ink engine.
 - **Tactile handles & customizable keymaps**: `ResizeHandleStyle::CornersWithEdgeHit` (default) pairs 4 corner dots with invisible `±4 px` edge hit bands; `ConnectTriggerMode::ClickEmitOrDrag` separates click-to-create (`CanvasEvent::ConnectHandleClicked`) from drag-to-connect; progressive connect handles expand on direct hover; all handle sets and offscreen indicators cull against occluders, minimap, LOD, and `< 72 px` small-card thresholds; obstacle-displaced edge-label drags anchor to their published `FrameHits` visual center; `KeymapOverrides` and `CanvasInput::KeyBinding` decouple keybinding customization from `CanvasProfile`.
 
@@ -130,7 +134,7 @@ The scene supplies one `OffscreenIndicatorItem::screen_rect` for paint and inter
 
 1. `CanvasView::is_spatially_synced_with` and `CanvasEngine::is_spatially_synced_with` require a matching document and known topology and geometry revisions. `view/mod.rs` tracks `ViewRevisions` for geometry, camera, selection and chrome separately from `GraphRevisions`. In `scene/minimap.rs`, `CanvasEngine::build_minimap_scene_cached` keys the world scene by document, geometry, selection, chrome, edge options and interaction state. When both world and projection are stable, camera motion updates just the lens. Changes to layout or live overrides can rebuild the scene.
 2. `scene/edge_paint.rs` distinguishes `ReuseResting`, `CulledOffscreen` and `Solved` in the private `LiveRoute` enum. The first permits a cached lookup. A culled live route masks its previous indexed route. The last supplies current geometry. Conservative bounds keep visible wires whose endpoints are both offscreen.
-3. `view/routes.rs` updates peer-grouped side ratios for affected endpoints. `SideAnchorFanOutPolicy` works alongside `parallel_edge_spacing`. `EdgeCrossingPolicy::Gap` sweeps visible route bounds and respects paint order, then records actual intersections on lower edges. `stroke::resolve_crossing_arc_gaps` maps them to paint intervals. Hit testing retains the whole wire.
+3. `view/routes.rs` and `view/structural.rs` update peer-grouped side ratios for affected endpoints. `SideAnchorFanOutPolicy` works alongside `parallel_edge_spacing`. `EdgeCrossingPolicy::Gap` sweeps visible route bounds and respects paint order, then records actual intersections on lower edges. `stroke::resolve_crossing_arc_gaps` maps them to paint intervals. Hit testing retains the whole wire.
 4. `stroke/ribbon.rs` shares `RibbonScratch` between adapter implementations. egui extends adjacent compatible meshes in order. GPUI uses native cubic subdivision for eligible solid arrow shafts and `ElementId::Uuid` for stable card identity.
 
 ### From host time to presentation

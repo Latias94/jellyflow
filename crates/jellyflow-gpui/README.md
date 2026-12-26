@@ -7,6 +7,11 @@ The crate re-exports the `gpui` and `jellyflow` crates used by its API.
 Use `with_spatial_preset`, `with_mindmap_preset`, `with_workflow_preset`, or
 `with_shader_graph_preset` to configure gestures and the scene. Use
 `CanvasTheme::for_window_appearance` to derive a palette from the native window.
+The default theme is light. Pass a core `CanvasPalette` to `CanvasTheme::from_palette` or use
+`CanvasTheme::from_semantic` to derive grouped GPUI colors. Set `CanvasAppearance::background`
+for the grid and `profile.scene.minimap` for panel geometry. A single `edge_style_resolver`
+receives borrowed edge, trunk, exit, bracket and preview facts. Use `target.role()` for feedback
+and `NodeRenderContext::set_corner_radius` to match rings to a card in logical pixels.
 The `gpui-minimal` example opens a desktop window with `gpui_platform::application()`.
 
 `NodeRenderContext::track_port` measures sockets during prepaint for same-frame wires, and exposes zoom-adaptation helpers (`is_zooming`, `is_panning`, `settled_zoom`, `scale_px`, `font_px`, `quantized_zoom`, `fits_screen_px`, `is_measuring_canonical`).

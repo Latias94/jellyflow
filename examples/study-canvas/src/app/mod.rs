@@ -39,8 +39,8 @@ use jellyflow::{
     ViewportTransition,
 };
 use jellyflow_gpui_kit::{
-    FlowCanvas, FlowCanvasEvent, GridStyle, MiniMapNodeStyle, edge_label_renderer,
-    edge_style_resolver, minimap_style_resolver, node_hover_chrome_renderer,
+    BackgroundPattern, CanvasBackground, FlowCanvas, FlowCanvasEvent, MiniMapNodeStyle,
+    edge_label_renderer, edge_style_resolver, minimap_style_resolver, node_hover_chrome_renderer,
     selection_overlay_renderer,
 };
 use jellyflow_layout::{EdgeRouteRequest, LayoutGeometry, LayoutScratch, route_edges};
@@ -202,9 +202,8 @@ impl StudyCanvasWorkspace {
                 let Some(node) = src.read(cx).graph().nodes.get(&target.node) else {
                     return MiniMapNodeStyle::default();
                 };
-                let accent = if target.is_container
-                    || theme.skeleton.branch.color_mode
-                        == jellyflow_mindmap::BranchColorMode::ByDepth
+                let accent = if theme.skeleton.branch.color_mode
+                    == jellyflow_mindmap::BranchColorMode::ByDepth
                 {
                     node.data.accent.stripe(dark)
                 } else {

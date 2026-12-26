@@ -38,6 +38,7 @@ pub(crate) fn summary_brace(
     bounds: CanvasRect,
     side: HandlePosition,
     apex: CanvasPoint,
+    shape: crate::SummaryBracketShape,
 ) -> EdgePath {
     let horizontal = matches!(side, HandlePosition::Right | HandlePosition::Left);
     let (start, end, mid, tip) = if horizontal {
@@ -64,29 +65,52 @@ pub(crate) fn summary_brace(
     let radius = ((end - start) * 0.2).min(14.0);
     let mid = mid.max(start + radius).min(end - radius);
     let radius = radius.min(0.5 * (mid - start).min(end - mid)).max(0.0);
-    let commands = vec![
-        PathCommand::MoveTo(point(rim, start)),
-        PathCommand::CubicTo {
-            control1: point(spine, start),
-            control2: point(spine, start),
-            to: point(spine, start + radius),
-        },
-        PathCommand::CubicTo {
-            control1: point(spine, mid - radius),
-            control2: point(spine, mid),
-            to: apex,
-        },
-        PathCommand::CubicTo {
-            control1: point(spine, mid),
-            control2: point(spine, mid + radius),
-            to: point(spine, end - radius),
-        },
-        PathCommand::CubicTo {
-            control1: point(spine, end),
-            control2: point(spine, end),
-            to: point(rim, end),
-        },
-    ];
+    use crate::SummaryBracketShape::*;
+    let center = start * 0.5 + end * 0.5;
+    let commands = match shape {
+        StraightBar | SquareBracket => {
+            let mut path = Vec::with_capacity(7);
+            if shape == SquareBracket {
+                path.push(PathCommand::MoveTo(point(rim, start)));
+                path.push(PathCommand::LineTo(point(spine, start)));
+            } else {
+                path.push(PathCommand::MoveTo(point(spine, start)));
+            }
+            path.push(PathCommand::LineTo(point(spine, end)));
+            if shape == SquareBracket {
+                path.push(PathCommand::LineTo(point(rim, end)));
+            }
+            path.push(PathCommand::MoveTo(point(spine, center)));
+            path.push(PathCommand::LineTo(point(tip, center)));
+            if point(tip, center) != apex {
+                path.push(PathCommand::LineTo(apex));
+            }
+            path
+        }
+        CurlyBrace => vec![
+            PathCommand::MoveTo(point(rim, start)),
+            PathCommand::CubicTo {
+                control1: point(spine, start),
+                control2: point(spine, start),
+                to: point(spine, start + radius),
+            },
+            PathCommand::CubicTo {
+                control1: point(spine, mid - radius),
+                control2: point(spine, mid),
+                to: apex,
+            },
+            PathCommand::CubicTo {
+                control1: point(spine, mid),
+                control2: point(spine, mid + radius),
+                to: point(spine, end - radius),
+            },
+            PathCommand::CubicTo {
+                control1: point(spine, end),
+                control2: point(spine, end),
+                to: point(rim, end),
+            },
+        ],
+    };
     EdgePath {
         commands,
         label: EdgePathLabel {

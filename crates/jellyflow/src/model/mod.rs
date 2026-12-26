@@ -24,5 +24,5 @@ pub(crate) use sizing::node_bounds;
 pub use sizing::{
     AxisSize, NodeExtent, NodeSizing, node_bounds_checked, normalized_origin, valid_origin,
 };
-pub use summary::BranchSummary;
+pub use summary::{BranchSummary, SummaryBracketShape};
 pub use validation::GraphValidationError;

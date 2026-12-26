@@ -39,6 +39,7 @@ fn cache_write<T: Default>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, 
 
 #[derive(Debug)]
 struct Brace {
+    shape: crate::SummaryBracketShape,
     bounds: CanvasRect,
     side: crate::HandlePosition,
     apex: CanvasPoint,
@@ -910,14 +911,18 @@ impl CanvasView {
             };
             let side = axes.growth_handle;
             let apex = anchor.point;
+            let shape = summary.shape.unwrap_or(self.summary_bracket_shape);
             let build = || Brace {
+                shape,
                 bounds,
                 side,
                 apex,
-                path: crate::routing::summary_brace(bounds, side, apex),
+                path: crate::routing::summary_brace(bounds, side, apex, shape),
             };
             let brace = braces.entry(id).or_insert_with(build);
-            if (brace.bounds, brace.side, brace.apex) != (bounds, side, apex) {
+            if brace.shape != shape
+                || (brace.bounds, brace.side, brace.apex) != (bounds, side, apex)
+            {
                 *brace = build()
             }
             let path = &brace.path;
@@ -928,6 +933,7 @@ impl CanvasView {
                 continue;
             }
             let item = plan.push_bracket(id, parent, axes.growth_handle, path);
+            item.shape = shape;
             (item.branch_depth, item.root_branch) = self.branch_metadata(id);
             item.selected = self.selection.nodes.contains(&id);
         }
@@ -1226,7 +1232,12 @@ fn summary_only_tracks_target_descendants_and_culls_unrepresentable_braces() {
     );
     let bounds = CanvasRect::new(CanvasPoint::new(-2e38, 0.), CanvasSize::new(1e32, 60.));
     assert!(
-        crate::routing::summary_brace(bounds, HandlePosition::Right, CanvasPoint::new(2e38, 25.))
-            .is_finite()
+        crate::routing::summary_brace(
+            bounds,
+            HandlePosition::Right,
+            CanvasPoint::new(2e38, 25.),
+            Default::default()
+        )
+        .is_finite()
     );
 }

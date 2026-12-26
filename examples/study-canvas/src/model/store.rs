@@ -103,6 +103,25 @@ impl StudyStore {
             .document
             .try_transaction_receipt_eq::<CommitError>(|tx| {
                 let delta = tx.apply_changes(changes)?;
+                if let Some(layout) = layout {
+                    // Hide the redundant chapter links in the graph so their labels,
+                    // hit regions and minimap strokes disappear together. Preserve IDs
+                    // and attachments in the same undo step as the preset change.
+                    let hidden = layout.preset.theme.skeleton.branch.color_mode
+                        != jellyflow_mindmap::BranchColorMode::ByDepth;
+                    let chapters: Vec<_> = tx
+                        .graph()
+                        .edges
+                        .values()
+                        .filter(|edge| edge.data.chapter_link && edge.hidden != hidden)
+                        .map(|edge| edge.id)
+                        .collect();
+                    for id in chapters {
+                        let mut edge = tx.disconnect(id)?;
+                        edge.hidden = hidden;
+                        tx.add_edge(edge)?;
+                    }
+                }
                 if update && (layout.is_some() || !delta.dirty_edges.is_empty()) {
                     tx.update_node_data(root, |card| card.presentation = Some(Box::new(next)))?;
                 }

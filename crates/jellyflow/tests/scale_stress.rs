@@ -499,7 +499,7 @@ mod scale_stress {
         let mut profile = CanvasProfile::mindmap();
         profile.camera.zoom_range = ZoomRange::new(0.05, 4.0);
         profile.scene.overview_zoom = Some(0.26);
-        profile.scene.minimap_size = ViewSize::new(180.0, 120.0);
+        profile.scene.minimap.size = ViewSize::new(180.0, 120.0);
         // Exercise semantic drop handling for groups as well as for single cards.
         profile.drop.single_node_reparent_only = false;
         profile.drop.single_node_merge_only = false;

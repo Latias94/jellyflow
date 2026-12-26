@@ -4,7 +4,7 @@ use crate::backend::{
     linear_gradient, point, px, size,
 };
 use crate::{BackgroundPattern, CanvasAppearance, CanvasBackground};
-use jellyflow::{GridOctave, ViewportTransform, compute_grid_octaves};
+use jellyflow::{GridOctave, ViewportTransform};
 
 /// Paints the infinite canvas background color and zoom-adaptive grid pattern.
 pub(crate) fn paint_background_and_grid(
@@ -13,16 +13,9 @@ pub(crate) fn paint_background_and_grid(
     appearance: &CanvasAppearance,
     window: &mut Window,
 ) {
-    window.paint_quad(fill(bounds, appearance.theme.background));
+    window.paint_quad(fill(bounds, appearance.theme.surface.background));
 
-    let background = appearance.background.unwrap_or_else(|| {
-        CanvasBackground::new(BackgroundPattern::from_legacy(
-            appearance.grid,
-            appearance.grid_spacing,
-            viewport.zoom,
-        ))
-        .with_fade_at_low_zoom(false)
-    });
+    let background = appearance.background;
     if viewport.is_valid() {
         paint_grid(bounds, viewport, background, appearance, window);
     }
@@ -46,10 +39,8 @@ pub(super) fn vignette_panels(
         return;
     }
     let ratio = v.extent_ratio.clamp(0.0, 0.5);
-    let color = Hsla {
-        a: opacity(v.color.a) * opacity(v.strength),
-        ..v.color
-    };
+    let mut color = Hsla::from(crate::backend::rgba(u32::from_be_bytes(v.color)));
+    color.a *= opacity(v.strength);
     if ratio == 0.0 || color.a == 0.0 {
         return;
     }
@@ -84,7 +75,7 @@ fn grid_axis(
 
 #[test]
 fn grid_lines_keep_world_phase_after_extreme_pan() {
-    let [fine, coarse] = compute_grid_octaves(15., 0.98, false, true).unwrap();
+    let [fine, coarse] = jellyflow::compute_grid_octaves(15., 0.98, false, true).unwrap();
     for octave in [fine, coarse] {
         let mut axis = grid_axis(octave, -150_000_000., 100., Some(4));
         assert_eq!(axis.next(), Some((0., true)));
@@ -99,14 +90,10 @@ fn paint_grid(
     appearance: &CanvasAppearance,
     window: &mut Window,
 ) {
-    let pattern = background.pattern.sanitized();
-    let Some((spacing, major_every)) = pattern.spacing_and_major() else {
+    let Some((pattern, octaves)) = background.resolve(viewport.zoom) else {
         return;
     };
-    let legacy = appearance.background.is_none();
-    let Some(octaves) =
-        compute_grid_octaves(spacing, viewport.zoom, legacy, background.fade_at_low_zoom)
-    else {
+    let Some((_, major_every)) = pattern.spacing_and_major() else {
         return;
     };
     let w = bounds.size.width.as_f32();
@@ -118,9 +105,9 @@ fn paint_grid(
         }
         let color = |major: bool| {
             let mut c = if major {
-                appearance.theme.grid_major
+                appearance.theme.surface.grid_major
             } else {
-                appearance.theme.grid
+                appearance.theme.surface.grid
             };
             c.a *= alpha;
             c
@@ -147,25 +134,11 @@ fn paint_grid(
         {
             for (x, major) in xs {
                 let width = if major { major_width } else { width };
-                mark(
-                    if legacy { x } else { x - width * 0.5 },
-                    0.0,
-                    width,
-                    h,
-                    0.0,
-                    major,
-                );
+                mark(x - width * 0.5, 0.0, width, h, 0.0, major);
             }
             for (y, major) in ys {
                 let width = if major { major_width } else { width };
-                mark(
-                    0.0,
-                    if legacy { y } else { y - width * 0.5 },
-                    w,
-                    width,
-                    0.0,
-                    major,
-                );
+                mark(0.0, y - width * 0.5, w, width, 0.0, major);
             }
         } else {
             for (y, my) in ys {

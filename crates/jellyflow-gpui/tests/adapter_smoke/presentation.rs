@@ -8,8 +8,8 @@ use jellyflow::{
 };
 use jellyflow_gpui::{
     CanvasAppearance, CanvasTheme, EdgeStyle, ExternalDragPayload, FlowCanvas, FlowCanvasEvent,
-    GridStyle, MiniMapPlacement, edge_hover_action_renderer, edge_style_resolver,
-    node_hover_chrome_renderer, node_renderer, selection_overlay_renderer,
+    MiniMapPlacement, edge_hover_action_renderer, edge_style_resolver, node_hover_chrome_renderer,
+    node_renderer, selection_overlay_renderer,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -52,16 +52,13 @@ fn minimap_custom_panel_paints_picks_and_freezes_in_window_coordinates(cx: &mut 
     let size = ViewSize::new(200.0, 128.0);
     let rim = hsla(0.1, 0.8, 0.7, 1.0);
     let accent = hsla(0.3, 0.8, 0.7, 1.0);
-    let style = CanvasTheme::floating_minimap_light()
-        .with_insets(ViewInsets::new(23.0, 31.0, 47.0, 59.0))
-        .with_size(size)
-        .with_min_viewport(ViewSize::new(300.0, 200.0))
-        .with_top_rim(rim)
-        .with_show_edges(false)
-        .with_inner_padding_px(21.0);
+    let style = CanvasTheme::floating_minimap_light().with_top_rim(rim);
     let canvas = cx.new(move |cx| {
         let mut profile = CanvasProfile::default();
-        profile.scene.minimap_min_viewport = ViewSize::new(1000.0, 900.0);
+        profile.scene.minimap.insets = ViewInsets::new(23.0, 31.0, 47.0, 59.0);
+        profile.scene.minimap.size = size;
+        profile.scene.minimap.min_viewport = ViewSize::new(300., 200.);
+        profile.scene.minimap.inner_padding_px = 21.;
         FlowCanvas::new(
             "panel",
             store,
@@ -69,7 +66,11 @@ fn minimap_custom_panel_paints_picks_and_freezes_in_window_coordinates(cx: &mut 
             cx,
         )
         .with_profile(profile)
-        .with_appearance(CanvasAppearance::default().with_minimap_style(style))
+        .with_appearance(
+            CanvasAppearance::default()
+                .with_minimap_style(style)
+                .with_minimap_show_edges(false),
+        )
         .with_minimap_style_resolver(minimap_style_resolver(move |_, _, _| {
             MiniMapNodeStyle::default().with_accent_bar(accent)
         }))
@@ -166,7 +167,9 @@ fn minimap_custom_panel_paints_picks_and_freezes_in_window_coordinates(cx: &mut 
     check(&vcx, last);
     vcx.update(|_, cx| {
         canvas.update(cx, |c, cx| {
-            c.update_appearance(|a| a.minimap_style.min_viewport = None, cx)
+            let mut profile = c.profile();
+            profile.scene.minimap.min_viewport = ViewSize::new(1000., 900.);
+            c.set_profile(profile, cx);
         })
     });
     vcx.refresh().unwrap();
@@ -179,11 +182,9 @@ fn minimap_masks_interior_and_hidden_removes_native_and_public_hits(cx: &mut Tes
     let accent = hsla(0.27, 0.84, 0.51, 1.0);
     let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
         let mut profile = CanvasProfile::default();
-        profile.scene.minimap_margin_px = 17.0;
-        profile.scene.minimap_insets = None;
-        let style = MiniMapStyle::default()
-            .with_inner_padding_px(0.0)
-            .with_top_rim(hsla(0.12, 0.52, 0.4, 1.0));
+        profile.scene.minimap.insets = ViewInsets::all(17.);
+        profile.scene.minimap.inner_padding_px = 0.;
+        let style = MiniMapStyle::default().with_top_rim(hsla(0.12, 0.52, 0.4, 1.0));
         FlowCanvas::new(
             "mask",
             store,
@@ -201,10 +202,10 @@ fn minimap_masks_interior_and_hidden_removes_native_and_public_hits(cx: &mut Tes
     assert_eq!(panel.origin.y + panel.size.height, 623.0);
     vcx.update(|w, cx| {
         let c = canvas.read(cx);
-        let theme = c.appearance().theme;
+        let theme = &c.appearance().theme;
         let quads = w.painted_quads();
         let mask = c.minimap_window_bounds().unwrap().scale(w.scale_factor());
-        for color in [accent, theme.minimap_node, theme.minimap_viewport_fill] {
+        for color in [accent, theme.minimap.node, theme.minimap.viewport_fill] {
             let mut matching = quads
                 .iter()
                 .filter(|q| q.background == gpui::solid_background(color))
@@ -234,7 +235,7 @@ fn minimap_masks_interior_and_hidden_removes_native_and_public_hits(cx: &mut Tes
         vcx.update(|_, cx| {
             canvas.update(cx, |c, cx| {
                 let mut profile = c.profile();
-                profile.scene.minimap_insets = Some(ViewInsets::new(19.0, 35.0, 24.0, 71.0));
+                profile.scene.minimap.insets = ViewInsets::new(19.0, 35.0, 24.0, 71.0);
                 c.set_profile(profile, cx);
                 c.set_minimap_placement(placement, cx);
                 assert_eq!(
@@ -706,7 +707,7 @@ fn background_and_connect_handles_follow_world_and_hover_state(cx: &mut TestAppC
     let theme = CanvasTheme::dark().with_grid_major(major);
     let vignette = CanvasTheme::subtle_vignette_dark();
     let appearance = CanvasAppearance::default()
-        .with_theme(theme)
+        .with_theme(theme.clone())
         .with_background(
             CanvasBackground::dots(32.0, 1.0)
                 .with_major_every(4)
@@ -723,6 +724,7 @@ fn background_and_connect_handles_follow_world_and_hover_state(cx: &mut TestAppC
     let (_, mut vcx, canvas) = mount_canvas(cx, {
         let side = side.clone();
         let target = target.clone();
+        let appearance = appearance.clone();
         move |cx| {
             let mut c = FlowCanvas::new(
                 "handles",
@@ -758,18 +760,18 @@ fn background_and_connect_handles_follow_world_and_hover_state(cx: &mut TestAppC
                         < 0.01
             })
         };
-        assert!(at(128.0, major) && at(32.0, theme.grid));
+        assert!(at(128.0, major) && at(32.0, theme.surface.grid));
         let from = gpui::linear_color_stop(
             gpui::Hsla {
                 a: vignette.strength,
-                ..vignette.color
+                ..gpui::Hsla::from(gpui::rgba(u32::from_be_bytes(vignette.color)))
             },
             0.0,
         );
         let to = gpui::linear_color_stop(
             gpui::Hsla {
                 a: 0.0,
-                ..vignette.color
+                ..gpui::Hsla::from(gpui::rgba(u32::from_be_bytes(vignette.color)))
             },
             1.0,
         );
@@ -807,7 +809,7 @@ fn background_and_connect_handles_follow_world_and_hover_state(cx: &mut TestAppC
         // A rounded quad can be split into multiple masked strips. Check both plus arms independently.
         for horizontal in [true, false] {
             assert!(centered.iter().any(|q| q.background
-                == gpui::solid_background(theme.handle_fill)
+                == gpui::solid_background(theme.interaction.handle_fill)
                 && if horizontal {
                     q.bounds.size.width > q.bounds.size.height
                 } else {
@@ -833,7 +835,10 @@ fn background_and_connect_handles_follow_world_and_hover_state(cx: &mut TestAppC
     ] {
         vcx.update(|w, cx| {
             canvas.update(cx, |c, cx| {
-                c.set_appearance(appearance.with_background(bg.with_major_every(3)), cx);
+                c.set_appearance(
+                    appearance.clone().with_background(bg.with_major_every(3)),
+                    cx,
+                );
                 c.set_zoom(0.35, None, w, cx);
             })
         });
@@ -848,7 +853,6 @@ fn major_grid_lines_stay_world_aligned_across_octaves(cx: &mut TestAppContext) {
     let major = hsla(0.82, 0.55, 0.5, 1.0);
     let appearance = CanvasAppearance::default()
         .with_theme(CanvasTheme::light().with_grid_major(major))
-        .with_minimap(MiniMapPlacement::Hidden)
         .with_background(CanvasBackground::lines(28.0, 1.0).with_major_every(4));
     let (_, mut vcx, canvas) = mount_canvas(cx, move |cx| {
         FlowCanvas::new(
@@ -858,6 +862,7 @@ fn major_grid_lines_stay_world_aligned_across_octaves(cx: &mut TestAppContext) {
             cx,
         )
         .with_appearance(appearance)
+        .with_minimap_placement(MiniMapPlacement::Hidden)
     });
     // A translated origin skips the first major mark. At 14 px the coarse octave
     // must be identical to the fine octave just below the threshold.
@@ -892,14 +897,17 @@ fn major_grid_lines_stay_world_aligned_across_octaves(cx: &mut TestAppContext) {
 #[test]
 fn appearance_and_external_payload_builders_are_ergonomic() {
     let mut appearance = CanvasAppearance::default();
-    assert_eq!(appearance.grid, GridStyle::Dots);
-    assert_eq!(appearance.minimap, MiniMapPlacement::BottomRight);
+    assert_eq!(appearance.background, CanvasBackground::legacy_dots(28.));
+    assert_eq!(
+        CanvasProfile::default().scene.minimap.placement,
+        MiniMapPlacement::BottomRight
+    );
 
     appearance.theme = CanvasTheme::dark();
-    assert!(appearance.theme.background.l < 0.25);
+    assert!(appearance.theme.surface.background.l < 0.25);
 
     let light = CanvasTheme::light();
-    assert!(light.background.l > 0.9);
+    assert!(light.surface.background.l > 0.9);
 
     let payload = ExternalDragPayload::new("p1", "Section 2.1")
         .with_body("Measured variable height")

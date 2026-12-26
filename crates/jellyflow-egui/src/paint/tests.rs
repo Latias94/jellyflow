@@ -1,6 +1,7 @@
 #[path = "../../tests/adapter_smoke/mesh_runs.rs"]
 mod mesh_runs;
 use super::*;
+use jellyflow::compute_grid_octaves;
 
 use crate::{EdgeHalo, EdgeStyle, StrokeCap};
 pub(super) fn untrimmed(length: f64) -> jellyflow::EdgeStrokeInterval {
@@ -30,7 +31,7 @@ fn path_dashes_share_one_budget_and_reject_invalid_widths() {
         ]
         .repeat(10);
         for width in [f32::NAN, f32::INFINITY, f32::MAX] {
-            path_commands(
+            HullScratch::default().paint(
                 ui.painter(),
                 projection,
                 &commands,
@@ -75,7 +76,21 @@ fn grid_octaves_cross_fade_at_world_aligned_thresholds() {
 }
 
 #[test]
-fn resolver_receives_cut_and_splice_flags_and_extreme_tapers_stay_bounded() {
+fn knife_cut_resolves_cut_ink() {
+    assert_feedback(true, false, jellyflow::EdgeVisualRole::KnifeCut);
+}
+
+#[test]
+fn splice_target_resolves_splice_ink() {
+    assert_feedback(false, true, jellyflow::EdgeVisualRole::SpliceTarget);
+}
+
+#[test]
+fn knife_cut_takes_priority_over_splice() {
+    assert_feedback(true, true, jellyflow::EdgeVisualRole::KnifeCut);
+}
+
+fn assert_feedback(cut: bool, splice: bool, expected: jellyflow::EdgeVisualRole) {
     use jellyflow::{CanvasSize, DropPreview, Edge, Graph, Node};
     let mut graph: Graph = Graph::new();
     let card = |x| {
@@ -87,8 +102,10 @@ fn resolver_receives_cut_and_splice_flags_and_extreme_tapers_stay_bounded() {
     let mut view = CanvasView::new();
     view.sync_graph(&graph);
     let mut presentation = InteractionPresentation::default();
-    presentation.cut_edges.insert(edge);
-    presentation.drop_preview = Some(DropPreview::new(
+    if cut {
+        presentation.cut_edges.insert(edge);
+    }
+    presentation.drop_preview = splice.then_some(DropPreview::new(
         DropIntent::SpliceEdge {
             edge,
             canvas_pos: CanvasPoint::new(300., 220.),
@@ -107,14 +124,15 @@ fn resolver_receives_cut_and_splice_flags_and_extreme_tapers_stay_bounded() {
         clip: rect,
         debug_knockouts: None,
         pixels_per_point: 1.,
-        appearance: CanvasAppearance::default(),
+        appearance: &CanvasAppearance::default(),
+        crossings: Default::default(),
         time: 0.,
         reduce_motion: false,
     };
     let mut seen = Vec::new();
     let mut render = |_: &mut egui::Ui, _: &Graph, _: &mut crate::NodeRenderContext<'_>| {};
-    let mut resolve = |_: &Graph, target| {
-        seen.push(target);
+    let mut resolve = |_: &Graph, target: EdgeStyleTarget| {
+        seen.push(target.role());
         EdgeStyle::default().with_taper(f32::MAX, f32::MAX)
     };
     let mut callbacks = FlowCanvasCallbacks::new(&mut render);
@@ -127,35 +145,25 @@ fn resolver_receives_cut_and_splice_flags_and_extreme_tapers_stay_bounded() {
         &mut callbacks,
         &edges::LabelBounds::default(),
     );
-    assert!(matches!(
-        seen.as_slice(),
-        [EdgeStyleTarget::Edge {
-            marked_for_cut: true,
-            splice_target: true,
-            ..
-        }]
-    ));
+    assert_eq!(seen, [expected]);
+    let palette = &painter.appearance.theme.edges;
+    let color = if expected == jellyflow::EdgeVisualRole::KnifeCut {
+        palette.cut
+    } else {
+        palette.splice
+    };
     let Some(Shape::Mesh(mesh)) = shapes.iter().find(|s| matches!(s, Shape::Mesh(_))) else {
         panic!("missing edge mesh")
     };
     assert!(!mesh.vertices.is_empty());
     assert!(mesh.vertices.iter().all(|v| v.pos.is_finite()));
-    let shaft = mesh
-        .vertices
-        .iter()
-        .position(|v| v.color == painter.appearance.theme.cut)
-        .unwrap();
+    let shaft = mesh.vertices.iter().position(|v| v.color == color).unwrap();
     assert!(shaft > 0);
     let mut bounds = Rect::NOTHING;
     for vertex in &mesh.vertices[shaft..] {
         bounds.extend_with(vertex.pos);
     }
     assert!(bounds.height() <= MAX_STROKE_WIDTH_PX + 2.);
-    assert!(
-        mesh.vertices
-            .iter()
-            .any(|v| v.color == painter.appearance.theme.cut)
-    );
 }
 
 #[test]
@@ -299,11 +307,13 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
         clip: rect,
         debug_knockouts: None,
         pixels_per_point: 1.,
-        appearance: CanvasAppearance::default(),
+        appearance: &CanvasAppearance::default(),
+        crossings: Default::default(),
         time: 0.,
         reduce_motion: false,
     };
     let blue = Color32::from_rgba_unmultiplied(20, 80, 160, 128);
+    let mut appearance = CanvasAppearance::default();
     for (mixed, all_dim, opacity) in [
         (true, true, 0.5),
         (false, true, 0.5),
@@ -311,7 +321,13 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
         (true, true, 0.),
     ] {
         plan.shared_trunks[0].all_dimmed = all_dim;
-        painter.appearance.chrome.dimmed_edge_opacity = opacity;
+        appearance.chrome.dimmed_edge_opacity = opacity;
+        let mut painter = EdgePainter {
+            appearance: &appearance,
+            batch: &mut *painter.batch,
+            debug_knockouts: None,
+            ..painter
+        };
         for item in &mut plan.resting_edges {
             item.emphasis_dim = f32::from(all_dim || item.target == upper);
             item.emphasis = if all_dim || item.target == upper {
@@ -322,12 +338,12 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
         }
         let mut render = |_: &mut egui::Ui, _: &Graph, _: &mut crate::NodeRenderContext<'_>| {};
         let mut callbacks = FlowCanvasCallbacks::new(&mut render);
-        let mut resolve = |_: &Graph, target| {
+        let mut resolve = |_: &Graph, target: EdgeStyleTarget| {
             if matches!(target, EdgeStyleTarget::SharedTrunk { .. }) {
                 // Test the solid tee independently of the animated dashed child legs.
                 return EdgeStyle::default().with_animated(false);
             }
-            let first = matches!(target, EdgeStyleTarget::Edge {target, ..} if target == upper);
+            let first = matches!(target, EdgeStyleTarget::Edge {item, ..} if item.target == upper);
             let color = if mixed && first { Color32::RED } else { blue };
             EdgeStyle::default()
                 .with_width(if first { 6. } else { 8. })
@@ -350,7 +366,7 @@ fn fork_opacity_width_and_animation_follow_the_resolved_wing() {
             continue;
         }
         let expected = if mixed {
-            painter.appearance.theme.structural
+            painter.appearance.theme.edges.structural
         } else {
             blue
         }
@@ -426,24 +442,29 @@ fn high_contrast_themes_meet_wcag_aaa_on_both_surfaces() {
         CanvasTheme::high_contrast_light(),
         CanvasTheme::high_contrast_dark(),
     ] {
-        for base in [t.background, t.surface] {
+        for base in [t.surface.background, t.surface.card] {
             let contrast = |ink| {
                 let (a, b) = (luminance(base), luminance(ink));
                 (a.max(b) + 0.05) / (a.min(b) + 0.05)
             };
-            assert!(contrast(t.text) >= 20.0);
-            for grid in [t.grid, t.grid_major] {
+            assert!(contrast(t.surface.ink) >= 20.0);
+            for grid in [t.surface.grid, t.surface.grid_major] {
                 assert!(contrast(grid) >= 3.0, "{grid:?} on {base:?}");
             }
             for ink in [
-                t.structural,
-                t.flow,
-                t.reference,
-                t.proxied,
-                t.accent,
-                t.valid,
-                t.invalid,
-                t.cut,
+                t.edges.structural,
+                t.edges.flow,
+                t.edges.reference,
+                t.edges.proxied,
+                t.interaction.accent,
+                t.edges.valid,
+                t.edges.invalid,
+                t.edges.cut,
+                t.edges.splice,
+                t.drop.splice,
+                t.drop.merge_stroke,
+                t.interaction.lasso_stroke,
+                t.drop.external_stroke,
             ] {
                 assert!(
                     contrast(ink) >= 7.0,
@@ -486,7 +507,7 @@ fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
                 projection,
                 &frame,
                 safe,
-                egui::TextStyle::Small.resolve(ui.style()),
+                &Default::default(),
                 &mut hits,
                 &[],
                 &mut buffers,
@@ -495,7 +516,7 @@ fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
                     ui,
                     &painter,
                     ui.unique_id(),
-                    CanvasTheme::light(),
+                    &CanvasTheme::light(),
                     HitTarget::Background,
                     &|_: jellyflow::CanvasA11yElement<'_>| None,
                 );
@@ -527,5 +548,254 @@ fn indicators_intersect_the_host_clip_and_skip_disjoint_safe_areas() {
                 HitTarget::Background
             );
         }
+    }
+}
+
+#[test]
+fn lasso_and_marquee_use_their_own_tokens() {
+    use jellyflow::paint::{InteractionOverlayScene, OverlayLayer, OverlayPrimitive};
+    let mut scene = InteractionOverlayScene::default();
+    scene.points.extend([
+        ViewPoint::new(60., 40.),
+        ViewPoint::new(180., 40.),
+        ViewPoint::new(120., 100.),
+    ]);
+    scene.primitives.push((
+        OverlayLayer::Lasso,
+        OverlayPrimitive::Polyline {
+            start: 0,
+            len: 3,
+            closed: true,
+        },
+    ));
+    scene.primitives.push((
+        OverlayLayer::Marquee,
+        OverlayPrimitive::Marquee {
+            rect: ViewRect::new(ViewPoint::new(30., 25.), ViewSize::new(20., 18.)),
+            radius: 2.,
+            width: 1.,
+        },
+    ));
+    let theme = CanvasTheme::light();
+    let colors = &theme.interaction;
+    let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+        interaction(
+            ui.painter(),
+            Projection {
+                rect: ui.max_rect(),
+                viewport: Default::default(),
+            },
+            &theme,
+            &scene,
+            &Default::default(),
+            &mut Vec::new(),
+            false,
+            || {},
+        );
+    });
+    out.textures_delta.clear();
+    assert!(out.shapes.iter().any(|s|matches!(&s.shape,Shape::Mesh(m) if m.vertices.iter().any(|v|v.color==colors.lasso_fill))));
+    assert!(out.shapes.iter().any(|s|matches!(&s.shape,Shape::Path(p) if p.stroke==egui::epaint::PathStroke::new(1.75,colors.lasso_stroke))));
+    assert!(out.shapes.iter().any(|s|matches!(&s.shape,Shape::Rect(r) if r.fill==colors.marquee_fill && r.stroke.color==colors.marquee_stroke)));
+}
+
+#[test]
+fn hull_preparation_reuses_contour_segments_and_dash_storage() {
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        let mut scratch = HullScratch::default();
+        let mut draw = || {
+            scratch.paint(
+                ui.painter(),
+                Projection {
+                    rect: ui.max_rect(),
+                    viewport: ViewportTransform::default(),
+                },
+                &[
+                    PathCommand::MoveTo(CanvasPoint::new(10., 10.)),
+                    PathCommand::LineTo(CanvasPoint::new(120., 10.)),
+                    PathCommand::LineTo(CanvasPoint::new(120., 90.)),
+                    PathCommand::LineTo(CanvasPoint::new(10., 10.)),
+                ],
+                Some(Color32::GOLD),
+                Some(Stroke::new(2., Color32::BLUE)),
+                Some((6., 4.)),
+            );
+            let walk = &scratch.walk;
+            assert!(scratch.points.capacity() >= 4 && walk.run.capacity() >= 2);
+            (
+                scratch.points.as_ptr(),
+                walk.flatten_segments.as_ptr(),
+                walk.screen_segments.as_ptr(),
+                walk.intervals.as_ptr(),
+                walk.run.as_ptr(),
+            )
+        };
+        let first = draw();
+        assert_eq!(draw(), first);
+    });
+    output.textures_delta.clear();
+}
+
+#[test]
+fn drop_preview_paints_external_canvas_and_solid_attachment_dot() {
+    let ctx = egui::Context::default();
+    let mut a = CanvasAppearance::default();
+    a.drop_preview.linked_attachment = false;
+    a.theme.drop.attach = Color32::GOLD;
+    a.theme.drop.external_fill = Color32::RED;
+    a.theme.drop.external_stroke = Color32::BLUE;
+    let pos = CanvasPoint::new(100., 80.);
+    let mut frame = FramePlan::default();
+    frame.drop_preview_opacity = 1.;
+    let mut out = ctx.run_ui(Default::default(), |ui| {
+        let mut draw =
+            |_: &mut egui::Ui, _: &jellyflow::Graph, _: &mut crate::NodeRenderContext<'_>| {};
+        for intent in [
+            DropIntent::Canvas { pos },
+            DropIntent::AttachToEdge {
+                edge: jellyflow::EdgeId::from_u64(1),
+                position: pos,
+                label_slot: None,
+                progress: 0.5,
+            },
+        ] {
+            frame.presentation.drop_preview = Some(jellyflow::DropPreview::new(intent, None, None));
+            drop_preview(
+                ui.painter(),
+                Projection {
+                    rect: ui.max_rect(),
+                    viewport: frame.viewport,
+                },
+                &a,
+                &frame,
+                &jellyflow::Graph::new(),
+                None,
+                &mut Default::default(),
+                &mut FlowCanvasCallbacks::new(&mut draw),
+            );
+        }
+    });
+    out.textures_delta.clear();
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c) if c.fill == Color32::RED && c.stroke.color == Color32::BLUE)));
+    assert!(out.shapes.iter().any(
+        |s| matches!(&s.shape, Shape::Circle(c) if c.fill == Color32::GOLD && c.stroke.width == 0.)
+    ));
+}
+
+#[test]
+fn deleted_rainbow_leg_and_trunk_keep_their_own_ink_across_exit_frames() {
+    use jellyflow::{
+        CanvasEngine, CanvasProfile, CanvasSize, Edge, EdgeAnchor, EdgeRoute, Graph, GraphStore,
+        HandlePosition, Node,
+    };
+    let mut graph: Graph = Graph::new();
+    let card = |x, y| {
+        Node::new("topic", CanvasPoint::new(x, y), ()).with_fixed_size(CanvasSize::new(80., 40.))
+    };
+    let root = graph.add_node(card(20., 140.));
+    let ids = [40., 260.].map(|y| {
+        let child = graph.add_node(card(400., y));
+        graph.add_edge(
+            Edge::with_anchors(
+                root,
+                EdgeAnchor::side(HandlePosition::Right),
+                child,
+                EdgeAnchor::side(HandlePosition::Left),
+                (),
+            )
+            .with_route(EdgeRoute::organic_trunk()),
+        )
+    });
+    let mut store = GraphStore::new(graph);
+    let mut profile = CanvasProfile::default();
+    profile.motion.exit_ghost.enabled = true;
+    let mut engine = CanvasEngine::new(profile);
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(640., 480.));
+    let mut painter = EdgePainter {
+        batch: &mut EdgeBatch::default(),
+        projection: Projection {
+            rect,
+            viewport: ViewportTransform::default(),
+        },
+        clip: rect,
+        debug_knockouts: None,
+        pixels_per_point: 1.,
+        appearance: &CanvasAppearance::default(),
+        crossings: Default::default(),
+        time: 0.,
+        reduce_motion: false,
+    };
+    let frame = |engine: &mut CanvasEngine, store: &GraphStore| {
+        engine.sync(store);
+        let mount = engine.begin_frame(store, ViewSize::new(640., 480.));
+        engine.finish_frame(store, mount, [])
+    };
+    let live = frame(&mut engine, &store);
+    let mut render = |_: &mut egui::Ui, _: &GraphStore, _: &mut crate::NodeRenderContext<'_>| {};
+    let hidden = EdgeStyle::default()
+        .with_color(Color32::RED)
+        .with_opacity(0.);
+    let leg = EdgeStyle::default()
+        .with_gradient(Color32::GREEN, Color32::BLUE)
+        .with_taper(9., 4.)
+        .with_opacity(0.7)
+        .with_halo(EdgeHalo::new(Color32::GOLD).with_width(3.))
+        .with_target_marker(EdgeMarkerKind::Bar);
+    let stem = leg
+        .with_color(Color32::MAGENTA)
+        .with_source_marker(EdgeMarkerKind::Arrow);
+    let mut resolve = |_: &GraphStore, target: EdgeStyleTarget| match target {
+        EdgeStyleTarget::SharedTrunk { .. } => stem,
+        _ if target.authored_edge() == Some(ids[0]) => hidden,
+        _ => leg,
+    };
+    painter.edges(
+        &store,
+        engine.view(),
+        &live.edge_plan,
+        &live.presentation,
+        &mut FlowCanvasCallbacks::new(&mut render).with_edge_style_resolver(&mut resolve),
+        &Default::default(),
+    );
+    store.delete([], ids);
+    let gone = frame(&mut engine, &store);
+    assert_eq!(
+        (gone.exiting_edges.len(), gone.exiting_trunks.len()),
+        (2, 1)
+    );
+    for color in [None, Some(Color32::LIGHT_BLUE)] {
+        let mut paint = |explicit: bool| {
+            let mut resolve = |_: &GraphStore, target: EdgeStyleTarget| {
+                let base = if !explicit {
+                    EdgeStyle::default()
+                } else if matches!(target, EdgeStyleTarget::ExitingTrunk { .. }) {
+                    stem
+                } else if matches!(target, EdgeStyleTarget::ExitingEdge {item} if item.view_edge.authored_edge() == Some(ids[0]))
+                {
+                    hidden
+                } else {
+                    leg
+                };
+                color.map_or(base, |c| base.with_color(c))
+            };
+            painter.exits(
+                &store,
+                &gone,
+                &mut FlowCanvasCallbacks::new(&mut render).with_edge_style_resolver(&mut resolve),
+            )
+        };
+        let actual = paint(false);
+        assert!(!actual.is_empty());
+        assert_eq!(actual, paint(true));
+        // Clear the live batch just as the next frame does after painting ghosts.
+        painter.edges(
+            &store,
+            engine.view(),
+            &gone.edge_plan,
+            &gone.presentation,
+            &mut FlowCanvasCallbacks::new(&mut render),
+            &Default::default(),
+        );
     }
 }

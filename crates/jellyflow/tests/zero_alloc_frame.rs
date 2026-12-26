@@ -283,7 +283,12 @@ fn moving_card_and_camera_reuse_effects_and_snap_queries() {
         if i >= 24 {
             let n = allocations(|| {
                 assert!(!engine.set_custom_drop_regions(&regions));
-                paint::build_drop_preview_primitives(&frame, &Default::default(), &mut scene);
+                paint::build_drop_preview_primitives(
+                    &frame,
+                    &Default::default(),
+                    &Default::default(),
+                    &mut scene,
+                );
                 assert!(matches!(
                     scene.intent,
                     Some(DropIntent::CustomRegion { .. })
@@ -957,6 +962,7 @@ fn node_anchored_connect_drag_pointer_move_is_allocation_free() {
         Default::default(),
         &mut fx,
     );
+    let mut hits = FrameHits::default();
     for i in 0..16 {
         // Oscillate near and onto target card `b` (x = 460..560) so `live_nodes_in_rect_into`
         // warms on early frames and steady-state moves exercise both proximity and snap paths.
@@ -977,6 +983,22 @@ fn node_anchored_connect_drag_pointer_move_is_allocation_free() {
                 FinishFrameStatus::Accepted
             );
         });
+        let style_allocations = allocations(|| {
+            hits.clear();
+            hits.set_node_chrome_hint(
+                a,
+                NodeChromeHint {
+                    corner_radius: Some(i as f32),
+                },
+            );
+            let preview = frame.presentation.connection_preview.as_ref().unwrap();
+            let target = EdgeStyleTarget::from_connection_preview(preview);
+            assert_eq!(target.kind(), preview.kind);
+            std::hint::black_box((target, target.preview_ports(), hits.node_chrome_hint(a)));
+        });
+        if i >= 6 {
+            assert_eq!(style_allocations, 0);
+        }
         assert!(frame.presentation.connection_preview.is_some());
         if i >= 6 {
             assert_eq!(

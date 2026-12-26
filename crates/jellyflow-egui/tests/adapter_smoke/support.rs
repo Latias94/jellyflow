@@ -196,3 +196,21 @@ pub(crate) fn wire_index(mesh: &egui::Mesh, color: egui::Color32, width: f32) ->
     assert!((span + 1. - width).abs() < 0.001, "{points:?}");
     mesh.vertices.iter().position(|v| v.color == color).unwrap()
 }
+
+pub fn configure_minimap(
+    canvas: &mut jellyflow_egui::FlowCanvasState,
+    configure: impl FnOnce(&mut jellyflow::MiniMapLayout),
+) {
+    let mut scene = canvas.engine.profile().scene;
+    configure(&mut scene.minimap);
+    canvas.set_scene_settings(scene);
+}
+
+pub fn plain_canvas() -> jellyflow_egui::FlowCanvasState {
+    let mut profile = jellyflow::CanvasProfile::default();
+    profile.scene.minimap.placement = jellyflow::MiniMapPlacement::Hidden;
+    jellyflow_egui::FlowCanvasState::new(profile).with_appearance(
+        jellyflow_egui::CanvasAppearance::default()
+            .with_background(jellyflow::CanvasBackground::none()),
+    )
+}

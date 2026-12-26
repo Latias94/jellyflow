@@ -96,7 +96,9 @@ impl ResearchScene {
         let diagrams = ResearchArchetype::ALL.map(ResearchArchetype::build);
         let mut scene = Self {
             active: ResearchArchetype::ExtractionTree,
-            normal_themes: diagrams.each_ref().map(|d| d.canvas.appearance.theme),
+            normal_themes: diagrams
+                .each_ref()
+                .map(|d| d.canvas.appearance.theme.clone()),
             diagrams,
             review: tree::Review::default(),
         };
@@ -128,11 +130,11 @@ impl ResearchScene {
         }
     }
 
-    pub(crate) fn lab_canvas(&mut self) -> (&mut FlowCanvasState, CanvasTheme, ResearchArchetype) {
+    pub(crate) fn lab_canvas(&mut self) -> (&mut FlowCanvasState, &CanvasTheme, ResearchArchetype) {
         let i = self.active as usize;
         (
             &mut self.diagrams[i].canvas,
-            self.normal_themes[i],
+            &self.normal_themes[i],
             self.active,
         )
     }
@@ -391,6 +393,7 @@ struct Diagram {
 
 impl Diagram {
     fn new(graph: Document, mut profile: CanvasProfile, render: CardRenderer) -> Self {
+        profile.scene.minimap.placement = jellyflow::MiniMapPlacement::Hidden;
         profile.text = TextDragPolicy::SelectWhenSelected;
         profile.connection.show_node_connect_handles = false;
         profile
@@ -565,17 +568,16 @@ impl Diagram {
             }
         };
         let mut style = |s: &Store, target: EdgeStyleTarget| match target {
-            EdgeStyleTarget::Edge {
-                view_edge: jellyflow::ViewEdgeId::Structural(child),
-                ..
-            } => EdgeStyle::default()
-                .with_color(
-                    s.graph()
-                        .nodes
-                        .get(&child)
-                        .map_or(SLATE, |node| node.data.accent),
-                )
-                .with_width(2.),
+            EdgeStyleTarget::Edge { item, .. } if target.is_derived_structural() => {
+                EdgeStyle::default()
+                    .with_color(
+                        s.graph()
+                            .nodes
+                            .get(&item.target)
+                            .map_or(SLATE, |node| node.data.accent),
+                    )
+                    .with_width(2.)
+            }
             _ => target
                 .authored_edge()
                 .and_then(|id| s.graph().edges.get(&id))
@@ -604,7 +606,12 @@ impl Diagram {
             };
             let style = edge.data;
             let mut p = ui.painter().clone();
-            if ctx.item.emphasis == NodeEmphasis::Dimmed {
+            if jellyflow::should_dim_edge_label(
+                ctx.item.selected,
+                ctx.item.hovered,
+                ctx.attach_target,
+                ctx.item.emphasis == NodeEmphasis::Dimmed,
+            ) {
                 p.set_opacity(0.32);
             }
             let active = ctx.item.selected || ctx.item.hovered;
@@ -613,7 +620,7 @@ impl Diagram {
             } else {
                 style.color.unwrap_or(SLATE)
             };
-            if style.label_knockout.is_none() {
+            if !matches!(style.label_knockout, jellyflow::LabelKnockout::Padding(_)) {
                 p.rect_filled(ctx.rect, 40, color);
                 color = WHITE;
             } else if active {
@@ -711,7 +718,7 @@ pub(crate) fn label_extent(p: &Painter, text: &str, zoom: f32, style: EdgeStyle)
     let size = p
         .layout_no_wrap(text.into(), FontId::proportional(15. * zoom), WHITE)
         .size();
-    if style.label_knockout.is_some() {
+    if matches!(style.label_knockout, jellyflow::LabelKnockout::Padding(_)) {
         size
     } else {
         size + vec2(20., 9.) * zoom

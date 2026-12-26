@@ -1,7 +1,6 @@
 //! Vector painting primitives for background grids, Phase B edges, semantic overlays, and
 //! interactive minimaps.
 
-use crate::CanvasTheme;
 use crate::backend::{Bounds, Hsla, Pixels, Point, point, px, size};
 use jellyflow::{
     CanvasPoint, EdgeInkInput, EdgeInkPalette, ResolvedEdgeInk, ViewPoint, ViewRect,
@@ -52,21 +51,6 @@ pub(super) fn opacity(value: f32) -> f32 {
     }
 }
 
-pub(super) fn edge_ink_palette(theme: &CanvasTheme) -> EdgeInkPalette<Hsla> {
-    EdgeInkPalette::new(theme.background, theme.edge_flow)
-        .with_structural(theme.edge_structural)
-        .with_flow(theme.edge_flow)
-        .with_reference(theme.edge_reference)
-        .with_proxied(theme.edge_proxied)
-        .with_selected(theme.edge_selected)
-        .with_hover(theme.edge_hover)
-        .with_cut(theme.cut_edge)
-        .with_splice(theme.drop_splice)
-        .with_attach(theme.drop_attach)
-        .with_valid(theme.connection_valid)
-        .with_invalid(theme.connection_invalid)
-}
-
 pub(super) struct Wire(pub(super) ResolvedEdgeInk<Hsla>);
 
 impl Wire {
@@ -100,13 +84,14 @@ mod markers;
 mod minimap;
 mod stroke;
 pub(super) use interaction::IndicatorBuffers;
-pub(super) use stroke::StrokeBuffers;
+pub(super) use stroke::{StrokeBuffers, paint_hull};
 
 pub(super) use debug::{DebugPaint, paint_debug};
 pub(super) use drop_preview::measure_detach_pill;
 pub(super) use edges::{EdgePaintContext, ResolvedEdgeStyles, paint_edges};
 pub(super) use grid::paint_background_and_grid;
 pub(super) use interaction::{
-    OverlayPaintContext, paint_backdrop_dim, paint_exiting_nodes, paint_indicators, paint_overlays,
+    OverlayPaintContext, measure_indicator, paint_backdrop_dim, paint_exiting_nodes,
+    paint_indicators, paint_overlays,
 };
 pub(super) use minimap::paint_minimap;

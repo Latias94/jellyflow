@@ -115,8 +115,7 @@ fn popovers_flip_at_safe_edges_and_avoid_the_painted_minimap() {
             .with_fixed_size(CanvasSize::new(120., 60.)),
     );
     let mut store = GraphStore::new(graph);
-    let mut canvas = FlowCanvasState::default()
-        .with_appearance(CanvasAppearance::default().with_minimap(MiniMapPlacement::BottomRight));
+    let mut canvas = FlowCanvasState::default();
     canvas.set_safe_insets(ViewInsets::new(24., 32., 36., 42.));
     let size = ViewSize::new(128., 58.);
     assert!(
@@ -353,19 +352,20 @@ fn rejected_wire_stays_still_and_node_context_keeps_the_live_connection() {
                         assert!(!decision.is_allowed());
                     }
                 };
-            let mut resolver = |_: &GraphStore, target, role| {
+            let mut resolver = |_: &GraphStore, target: EdgeStyleTarget| {
+                let role = target.role();
                 assert_eq!(role, jellyflow::EdgeVisualRole::Default);
                 assert!(matches!(target, EdgeStyleTarget::ConnectionPreview { .. }));
                 EdgeStyle::default().with_animated(true).with_speed(35.)
             };
             let mut cb =
-                FlowCanvasCallbacks::new(&mut draw).with_edge_visual_style_resolver(&mut resolver);
+                FlowCanvasCallbacks::new(&mut draw).with_edge_style_resolver(&mut resolver);
             let response = canvas.show(ui, &mut store, &mut cb);
             if rejected {
                 assert!(!response.animated);
             }
         });
-        let invalid_color = canvas.appearance.theme.invalid;
+        let invalid_color = canvas.appearance.theme.edges.invalid;
         out.shapes.into_iter().find_map(|s| match s.shape {
             Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == invalid_color) => {
                 Some(mesh)
@@ -436,8 +436,7 @@ fn wheel_zoom_settle_unfreezes_canonical_measurement_and_clips_frozen_overflow()
 fn clamp_overlay_pos_stays_inside_safe_area_around_flush_minimap() {
     let ctx = egui::Context::default();
     let (mut store, _, _) = labeled_graph();
-    let mut canvas = FlowCanvasState::default()
-        .with_appearance(CanvasAppearance::default().with_minimap(MiniMapPlacement::BottomRight));
+    let mut canvas = FlowCanvasState::default();
     canvas.set_safe_insets(ViewInsets::new(140., 120., 140., 120.));
     step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
     let safe = canvas.viewport_metrics().unwrap().safe_view_rect().unwrap();

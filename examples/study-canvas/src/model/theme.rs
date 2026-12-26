@@ -2,8 +2,8 @@ use std::sync::LazyLock;
 
 use gpui_kit::{Hsla, rgba};
 use jellyflow::{BranchLayoutMode, NodeId};
-use jellyflow_gpui_kit::{CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, GridStyle};
-use jellyflow_mindmap::{MindmapTheme, ResolvedNodeTheme, ThemeColor, ThemeGridKind};
+use jellyflow_gpui_kit::{CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget};
+use jellyflow_mindmap::{MindmapTheme, ResolvedNodeTheme, ThemeColor};
 
 use super::StudyStore;
 
@@ -62,25 +62,12 @@ impl StudyPreset {
     }
 
     pub fn appearance(&self) -> CanvasAppearance {
-        let palette = &self.theme.palette;
-        let surface = palette.surface;
-        let mut appearance = CanvasAppearance::default().with_comfortable_hit_targets();
-        appearance.theme = if surface.dark {
-            CanvasTheme::dark()
-        } else {
-            CanvasTheme::light()
-        };
-        appearance.theme.background = color(surface.background);
-        appearance.theme.grid = color(surface.grid_color);
-        appearance.theme.grid_major = color(surface.grid_color);
-        appearance.theme.edge_structural = color(palette.neutral_trunk);
-        appearance.theme.edge_reference = color(palette.reference_edge);
-        appearance.grid = match surface.grid_kind {
-            ThemeGridKind::Dots => GridStyle::Dots,
-            ThemeGridKind::Lines => GridStyle::Lines,
-            _ => GridStyle::None,
-        };
-        appearance
+        CanvasAppearance::default()
+            // Keep the core structural emphasis scale across all six presets.
+            .with_edge_emphasis(jellyflow::EdgeEmphasisMode::Default)
+            .with_comfortable_hit_targets()
+            .with_theme(CanvasTheme::from_palette(&self.theme.to_canvas_palette()))
+            .with_background(self.theme.to_canvas_background())
     }
 }
 
@@ -94,68 +81,42 @@ pub fn node_style(
     id: NodeId,
     layout: Option<BranchLayoutMode>,
 ) -> ResolvedNodeTheme {
-    theme
-        .resolve_node_style_in_layout(store, &mut store.palette.borrow_mut(), id, layout)
-        .0
+    let mut cache = store.palette.borrow_mut();
+    let mut style = theme
+        .resolve_node_style_in_layout(store, &mut cache, id, layout)
+        .0;
+    // Chapter membership is spatial. Only the frame participates in branch ordering.
+    if theme.skeleton.branch.color_mode == jellyflow_mindmap::BranchColorMode::RainbowByRootBranch
+        && let Some(node) = store.graph().nodes.get(&id)
+        && node.branch_parent.is_none()
+        && let Some(parent) = node.container
+    {
+        style.accent = theme
+            .resolve_node_style_in_layout(store, &mut cache, parent, layout)
+            .0
+            .accent;
+    }
+    style
 }
 
-pub fn edge_style(store: &StudyStore, theme: &MindmapTheme, target: &EdgeStyleTarget) -> EdgeStyle {
-    let index =
-        |branch: Option<NodeId>| branch.and_then(|id| store.palette.borrow_mut().index(store, id));
-    let dark = theme.palette.surface.dark;
-    let style = EdgeStyle::default();
-    match *target {
-        EdgeStyleTarget::SharedTrunk { .. } => style.with_color(color(theme.palette.neutral_trunk)),
-        EdgeStyleTarget::Edge {
-            target: dst,
-            branch_depth,
-            root_branch,
-            ..
-        } if target.is_derived_structural() => {
-            // In Study Cards mode, sweeping labeled links connect the hub directly to cluster cards.
-            if theme.skeleton.branch.color_mode == jellyflow_mindmap::BranchColorMode::ByDepth
-                && store
-                    .graph()
-                    .nodes
-                    .get(&dst)
-                    .is_some_and(|n| n.is_container)
-            {
-                return style
-                    .with_color(gpui_kit::hsla(0.0, 0.0, 0.0, 0.0))
-                    .with_width(0.0);
-            }
-            let edge =
-                theme.resolve_edge_style(branch_depth, index(root_branch).unwrap_or_default());
-            let style = style.with_color(color(edge.start_color));
-            if edge.is_tapered {
-                style.with_taper(edge.start_width_px, edge.end_width_px)
-            } else {
-                style.with_width(edge.start_width_px)
-            }
-        }
-        EdgeStyleTarget::Edge {
-            target: dst,
-            kind: jellyflow::EdgeKind::Reference,
-            ..
-        } => {
-            if let Some(node) = store.graph().nodes.get(&dst) {
-                let mut stroke = node.data.accent.stripe(dark);
-                stroke.a = if dark { 0.72 } else { 0.62 };
-                style.with_color(stroke).with_width(1.65).with_solid()
-            } else {
-                style
-            }
-        }
-        EdgeStyleTarget::SummaryBracket {
-            branch_depth,
-            root_branch,
-            ..
-        } => {
-            let bracket = theme.resolve_summary_style(branch_depth, index(root_branch));
-            style
-                .with_color(color(bracket.stroke_color))
-                .with_width(bracket.stroke_width_px)
-        }
-        _ => style,
+pub fn edge_style(
+    store: &StudyStore,
+    theme: &MindmapTheme,
+    target: EdgeStyleTarget<'_>,
+) -> EdgeStyle {
+    // Study Cards connects the hub to chapter cards with labeled links instead.
+    if let EdgeStyleTarget::Edge { item, .. } = target
+        && target.is_derived_structural()
+        && theme.skeleton.branch.color_mode == jellyflow_mindmap::BranchColorMode::ByDepth
+        && store
+            .graph()
+            .nodes
+            .get(&item.target)
+            .is_some_and(|n| n.is_container)
+    {
+        return EdgeStyle::default().with_opacity(0.);
     }
+    theme
+        .to_edge_style_with_index(target, 2., |id| store.palette.borrow_mut().index(store, id))
+        .map_color(color)
 }

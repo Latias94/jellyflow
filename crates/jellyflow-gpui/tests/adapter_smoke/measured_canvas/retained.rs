@@ -153,7 +153,7 @@ fn minimap_scene_size_override_and_hide_cancel_capture(cx: &mut TestAppContext) 
     let scene_size = ViewSize::new(184., 126.);
     let (_, mut vcx, canvas) = open_canvas(cx, move |cx| {
         let mut profile = CanvasProfile::default();
-        profile.scene.minimap_size = scene_size;
+        profile.scene.minimap.size = scene_size;
         FlowCanvas::new(
             "map",
             store,
@@ -176,10 +176,9 @@ fn minimap_scene_size_override_and_hide_cancel_capture(cx: &mut TestAppContext) 
                 if hide {
                     c.set_minimap_placement(MiniMapPlacement::Hidden, cx);
                 } else {
-                    c.update_appearance(
-                        |a| a.minimap_style.min_viewport = Some(ViewSize::new(1200., 900.)),
-                        cx,
-                    );
+                    let mut profile = c.profile();
+                    profile.scene.minimap.min_viewport = ViewSize::new(1200., 900.);
+                    c.set_profile(profile, cx);
                 }
                 assert!(c.engine().captured_button().is_none());
                 assert!(c.minimap_bounds().is_none());
@@ -241,9 +240,9 @@ fn attachment_tracks_only_the_measured_slot_then_wire_leave_and_cancel(cx: &mut 
                 slots[ctx.item.label_index].set(ctx.attach_target);
                 div().w(px(40.)).h(px(16.))
             }))
-            .with_edge_visual_style_resolver(Rc::new(move |_, target, resolved, _| {
+            .with_edge_style_resolver(Rc::new(move |_, target, _| {
                 if let EdgeStyleTarget::Edge { .. } = target {
-                    role.set(resolved.unwrap());
+                    role.set(target.role());
                 }
                 EdgeStyle::default().with_label_knockout(2.)
             }))
@@ -263,7 +262,7 @@ fn attachment_tracks_only_the_measured_slot_then_wire_leave_and_cancel(cx: &mut 
             w.painted_quads()
                 .into_iter()
                 .find(|q| {
-                    q.border_color == CanvasTheme::default().drop_attach
+                    q.border_color == CanvasTheme::default().drop.attach
                         && q.bounds.size.width.as_f32() == 16. * scale
                 })
                 .map(|q| {

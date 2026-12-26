@@ -175,6 +175,8 @@ impl FlowCanvasState {
             frame,
             measurements,
             hits,
+            galleys,
+            hull_scratch,
             labels,
             label_scratch,
             edges,
@@ -215,6 +217,7 @@ impl FlowCanvasState {
             viewport: mount.viewport,
         };
         let card_painter = CardRenderer {
+            hits,
             lock_simplified: self.appearance.lock_simplified_lod_size,
             accessibility: &accessibility,
             editor: &editor,
@@ -265,6 +268,7 @@ impl FlowCanvasState {
                 .begin_frame_into(target, projection.size(), mount);
         }
         let card_painter = CardRenderer {
+            hits,
             lock_simplified: self.appearance.lock_simplified_lod_size,
             accessibility: &accessibility,
             editor: &editor,
@@ -291,9 +295,13 @@ impl FlowCanvasState {
                     target,
                     &CanvasPaintContext {
                         layer,
+                        hull_scratch,
                         frame,
                         hits,
-                        host_part_min_hit_size: self.appearance.host_part_min_hit_size,
+                        host_part_min_hit_size: {
+                            let size = self.appearance.min_hit_sizes.host_part;
+                            vec2(size.width, size.height)
+                        },
                         clip: painter.clip_rect(),
                         rect,
                         viewport: projection.viewport,
@@ -306,7 +314,7 @@ impl FlowCanvasState {
                 );
             }
         };
-        paint::background(&painter, projection, self.appearance);
+        paint::background(&painter, projection, &self.appearance);
         let behind_backdrop_slot = painter.add(Shape::Noop);
         for item in &mount.backdrop_nodes {
             measurements.extend(card_painter.render(
@@ -366,6 +374,38 @@ impl FlowCanvasState {
             projection,
             frame,
         );
+        if self.appearance.hull_style.is_some() || callbacks.hull_style.is_some() {
+            for node in frame
+                .backdrop_nodes
+                .iter()
+                .chain(&frame.foreground_nodes)
+                .filter(|n| n.is_container)
+            {
+                let Some(hull) = frame.container_hull(node.id) else {
+                    continue;
+                };
+                let local = callbacks
+                    .hull_style
+                    .as_mut()
+                    .map_or(jellyflow::ContainerHullOverride::Inherit, |resolve| {
+                        resolve(target, node.id)
+                    });
+                if let Some(style) =
+                    jellyflow::resolve_container_hull(self.appearance.hull_style.as_ref(), local)
+                {
+                    hull_scratch.borrow_mut().paint(
+                        &painter,
+                        projection,
+                        hull.path(),
+                        style.fill,
+                        style
+                            .stroke
+                            .map(|color| Stroke::new(style.stroke_width, color)),
+                        style.dash.map(|[on, off]| (on, off)),
+                    );
+                }
+            }
+        }
         insert_backdrop_art(&painter, behind_backdrop_slot, first_behind);
         let debug_layers = match self.debug_overlay {
             jellyflow::DebugOverlayOptions::Active(layers) => Some(layers),
@@ -373,13 +413,14 @@ impl FlowCanvasState {
         };
         let mut edge_painter = EdgePainter {
             batch: edges,
+            crossings: self.engine.profile().scene.edge_crossings,
             debug_knockouts: debug_layers
                 .filter(|layers| layers.label_obstacles)
                 .map(|_| Vec::new()),
             projection,
             clip: painter.clip_rect(),
             reduce_motion: self.engine.is_motion_disabled(),
-            appearance: self.appearance,
+            appearance: &self.appearance,
             time: input.now,
             pixels_per_point: painter.pixels_per_point(),
         };
@@ -399,7 +440,10 @@ impl FlowCanvasState {
             callbacks,
             &mut hits.borrow_mut(),
             painter.clip_rect(),
-            self.appearance.adornment_min_hit_size,
+            {
+                let size = self.appearance.min_hit_sizes.adornment;
+                vec2(size.width, size.height)
+            },
         );
         painter.extend(backdrop);
         jellyflow::paint::build_interaction_overlay_primitives(
@@ -410,8 +454,9 @@ impl FlowCanvasState {
         paint::interaction(
             &painter,
             projection,
-            self.appearance.theme,
+            &self.appearance.theme,
             interaction,
+            &hits.borrow(),
             crossings,
             true,
             || {},
@@ -423,9 +468,8 @@ impl FlowCanvasState {
             canvas_id,
             projection,
             engine: &mut self.engine,
-            chrome: self.appearance.chrome,
-            label_min_hit_size: self.appearance.edge_label_min_hit_size,
-            overlay_margin_px: self.appearance.overlay_margin_px,
+            appearance: &self.appearance,
+            galleys,
             widgets: &mut widgets,
         };
         let attach_rect = overlays.paint_edge_labels(
@@ -442,11 +486,8 @@ impl FlowCanvasState {
             projection,
             frame,
         );
-        // Resolve the real ink once. The reserved edge slot is filled after publication.
-        edge_painter
-            .batch
-            .exiting_trunks
-            .clone_from(&frame.exiting_trunks);
+        // Resolve ink once so overlay placement uses the painted corridor widths.
+        let exit_shapes = edge_painter.exits(target, frame, callbacks);
         let (edge_shapes, mut animated) = edge_painter.edges(
             target,
             overlays.engine.view(),
@@ -472,11 +513,42 @@ impl FlowCanvasState {
             projection,
             frame,
             projection.screen_rect(overlays.engine.safe_viewport_rect(frame.viewport_size)),
-            egui::TextStyle::Small.resolve(overlays.ui.style()),
+            &self.appearance.indicator_style,
             &mut hits.borrow_mut(),
             chrome.pending.placed(),
             indicator_buffers,
         );
+        if !frame.exiting_nodes.is_empty() || !exit_shapes.is_empty() {
+            painter.set(
+                exit_slot,
+                paint::exiting(projection, &self.appearance.theme, frame, exit_shapes),
+            );
+        }
+        painter.set(edge_slot, Shape::Vec(edge_shapes));
+
+        animated |= edge_painter.wire(&painter, target, &frame.presentation, callbacks);
+        paint::interaction(
+            &painter,
+            projection,
+            &self.appearance.theme,
+            interaction,
+            &hits.borrow(),
+            crossings,
+            false,
+            || {
+                paint::drop_preview(
+                    &painter,
+                    projection,
+                    &self.appearance,
+                    frame,
+                    target,
+                    attach_rect,
+                    drop_preview,
+                    callbacks,
+                )
+            },
+        );
+        // Rings consume frame-local corner hints before publication exchanges the hit buffers.
         let accepted = overlays
             .engine
             .publish_frame_hits_reusing(frame, hits.get_mut())
@@ -486,14 +558,6 @@ impl FlowCanvasState {
         } else {
             discard_or_repaint(overlays.ui.ctx(), "canvas hits superseded");
         }
-        if !frame.exiting_nodes.is_empty() || !frame.exiting_edges.is_empty() {
-            painter.set(
-                exit_slot,
-                paint::exiting(projection, self.appearance, frame),
-            );
-        }
-        painter.set(edge_slot, Shape::Vec(edge_shapes));
-
         let pick_hover = |engine: &CanvasEngine| {
             input.hover_pos.map(|pos| {
                 engine
@@ -507,33 +571,12 @@ impl FlowCanvasState {
         let hovered = self
             .hovered_part
             .map_or(HitTarget::Background, CanvasPart::target);
-        animated |= edge_painter.wire(&painter, target, &frame.presentation, callbacks);
-        paint::interaction(
-            &painter,
-            projection,
-            self.appearance.theme,
-            interaction,
-            crossings,
-            false,
-            || {
-                paint::drop_preview(
-                    &painter,
-                    projection,
-                    self.appearance,
-                    frame,
-                    target,
-                    attach_rect,
-                    drop_preview,
-                    callbacks,
-                )
-            },
-        );
         for indicator in indicators.filter(|_| accepted) {
             if let Some((item, id)) = indicator.paint(
                 overlays.ui,
                 &painter,
                 canvas_id,
-                self.appearance.theme,
+                &self.appearance.theme,
                 hovered,
                 formatter,
             ) {
@@ -582,6 +625,7 @@ impl FlowCanvasState {
             self.hovered_part = pick_hover(overlays.engine);
         }
 
+        let debug_knockouts = edge_painter.debug_knockouts;
         self.input.finish_frame(widgets);
         self.paint_minimap(
             &painter,
@@ -597,7 +641,7 @@ impl FlowCanvasState {
                 Some(CanvasPart::Occluder | CanvasPart::Overlay(_))
             )
         {
-            paint_drag_ghost(ui, &response, payload, pos, self.appearance);
+            paint_drag_ghost(ui, &response, payload, pos, &self.appearance);
         }
 
         if let Some(layers) = debug_layers {
@@ -614,7 +658,7 @@ impl FlowCanvasState {
                     .collect::<rustc_hash::FxHashSet<_>>()
                     .into_iter()
                     .flat_map(|id| label_scratch.knockouts_for_edge(id))
-                    .chain(edge_painter.debug_knockouts.iter().flatten())
+                    .chain(debug_knockouts.iter().flatten())
                     .copied(),
                 layers,
             );

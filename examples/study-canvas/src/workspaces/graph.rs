@@ -151,15 +151,7 @@ pub(super) fn build() -> Scene {
         for node in graph.nodes.values().filter(|n| n.is_container) {
             let r = bounds(node);
             let color = node.data.color;
-            if let Some(hull) = p.frame.container_hull(node.id) {
-                p.frame.paint_path_commands(
-                    p.window,
-                    hull.path(),
-                    Some(tint(color, 16)),
-                    Some((tint(color, 180), 1.4)),
-                    Some((6., 5.)),
-                );
-            } else {
+            if p.frame.container_hull(node.id).is_none() {
                 p.dashed_rect(r, color);
             }
         }

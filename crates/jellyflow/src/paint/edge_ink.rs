@@ -183,6 +183,7 @@ pub struct EdgeInkInput<C = [u8; 4]> {
     pub kind: EdgeKind,
     pub proxied: bool,
     pub role: EdgeVisualRole,
+    pub emphasis_mode: crate::EdgeEmphasisMode,
     pub style: EdgeStyle<C>,
     pub default_width_px: f32,
     pub zoom: f32,
@@ -219,6 +220,7 @@ impl<C> EdgeInkInput<C> {
             proxied: false,
             role: EdgeVisualRole::Default,
             style,
+            emphasis_mode: crate::EdgeEmphasisMode::Default,
             default_width_px,
             zoom,
             dimmed_edge_opacity: 0.2,
@@ -238,6 +240,11 @@ impl<C> EdgeInkInput<C> {
         }
     }
 
+    #[must_use]
+    pub const fn with_emphasis_mode(mut self, mode: crate::EdgeEmphasisMode) -> Self {
+        self.emphasis_mode = mode;
+        self
+    }
     /// Builds an input from a planned authored or structural edge item.
     #[must_use]
     pub fn from_edge_item(
@@ -257,6 +264,7 @@ impl<C> EdgeInkInput<C> {
             proxied: item.proxied,
             role: resolve_edge_visual_state(item, presentation),
             style,
+            emphasis_mode: crate::EdgeEmphasisMode::Default,
             default_width_px,
             zoom,
             dimmed_edge_opacity: 0.2,
@@ -296,14 +304,27 @@ impl<C> EdgeInkInput<C> {
     /// Builds an input from an exiting ghost edge item. Exiting ghosts never animate dashes.
     #[must_use]
     pub fn from_exiting_edge(item: &ExitingEdgeItem, zoom: f32, default_width_px: f32) -> Self {
+        Self::from_styled_exiting_edge(item, EdgeStyle::new(), zoom, default_width_px)
+    }
+    /// Preserve the host style while fading a retained ghost, even after deletion.
+    pub fn from_styled_exiting_edge(
+        item: &ExitingEdgeItem,
+        mut style: EdgeStyle<C>,
+        zoom: f32,
+        default_width_px: f32,
+    ) -> Self {
+        style.opacity = Some(item.opacity * style.opacity.map_or(1., |v| finite_01(v, 1.)));
         Self {
             reduce_motion: true,
-            ..Self::new(
-                item.kind,
-                EdgeStyle::new().with_opacity(item.opacity),
-                zoom,
-                default_width_px,
-            )
+            lod_opacity: item.lod_opacity,
+            proxied: item.proxied,
+            hide_markers: item.hide_markers,
+            simplified_lod: item.simplified_lod,
+            source_marker: item.source_marker,
+            target_marker: item.target_marker,
+            source_marker_backoff_px: item.source_marker_backoff_px,
+            target_marker_backoff_px: item.target_marker_backoff_px,
+            ..Self::new(item.kind, style, zoom, default_width_px)
         }
     }
 
@@ -424,7 +445,7 @@ impl<C> EdgeInkInput<C> {
 pub struct ResolvedEdgeInk<C = [u8; 4]> {
     pub start_color: C,
     pub end_color: C,
-    /// `true` iff an explicit `target_color` survived feedback overrides.
+    /// True when the two raw colors differ after feedback overrides.
     pub has_gradient: bool,
     /// Opacity-scaled background mask color for open markers.
     pub marker_fill: C,
@@ -467,6 +488,9 @@ pub struct ResolvedEdgeInk<C = [u8; 4]> {
 impl<C> ResolvedEdgeInk<C> {
     /// Arc-length profile. The interactive factor has zero slope at both ends of its ramp.
     pub fn width_at(&self, q: f32) -> f32 {
+        if q == 0. {
+            return self.width_px;
+        }
         if !self.shared_leg {
             return self.width_px + (self.end_width_px - self.width_px) * q;
         }
@@ -563,7 +587,7 @@ impl<C> ResolvedEdgeInk<C> {
 ///
 /// Returns `None` when `input.zoom` is non-finite or non-positive.
 #[must_use]
-pub fn resolve_edge_ink<C: Copy>(
+pub fn resolve_edge_ink<C: Copy + PartialEq>(
     input: EdgeInkInput<C>,
     palette: &EdgeInkPalette<C>,
     scale_alpha: impl Fn(C, f32) -> C,
@@ -577,6 +601,7 @@ pub fn resolve_edge_ink<C: Copy>(
         .with_role(input.role)
         .with_proxied(input.proxied)
         .with_reduce_motion(input.reduce_motion);
+    options.emphasis_mode = input.emphasis_mode;
     options.hover_progress = input.hover_progress;
     options.emphasis_dim = input.emphasis_dim;
     options.end_width_px = explicit_end_width;
@@ -606,7 +631,10 @@ pub fn resolve_edge_ink<C: Copy>(
             EdgeVisualRole::Hovered => palette.hover,
             _ => palette.base_color(input.kind, input.proxied),
         });
-    let raw_target = input.style.target_color.filter(|_| feedback.is_none());
+    let raw_target = input
+        .style
+        .target_color
+        .filter(|c| feedback.is_none() && *c != raw_start);
     let has_gradient = raw_target.is_some();
     let raw_end = raw_target.unwrap_or(raw_start);
 
@@ -685,10 +713,7 @@ pub fn resolve_edge_ink<C: Copy>(
     } else {
         0.0
     };
-    let label_knockout = input
-        .style
-        .label_knockout
-        .filter(|p| p.is_finite() && *p >= 0.0);
+    let label_knockout = input.style.label_knockout.padding();
 
     let visible_ink = is_visible(start_color)
         || (has_gradient && is_visible(end_color))
@@ -933,6 +958,26 @@ mod tests {
             path: None,
             reconnecting_edge: None,
         };
+        for preview in [
+            base_preview(None),
+            base_preview(Some((
+                to,
+                ConnectionDecision::Allowed {
+                    source: from,
+                    target: to,
+                    replaced_edges: Vec::new(),
+                },
+            ))),
+            base_preview(Some((
+                to,
+                ConnectionDecision::Rejected(ConnectionRejection::SelfLoop(from_id)),
+            ))),
+        ] {
+            let target = crate::EdgeStyleTarget::from_connection_preview(&preview);
+            let input =
+                EdgeInkInput::from_connection_preview(&preview, EdgeStyle::new(), &pal, 1., 2.);
+            assert_eq!(target.role(), input.role);
+        }
         let custom_src_marker = Rgba(0.9, 0.8, 0.1, 1.0);
         let custom_dst_marker = Rgba(0.1, 0.8, 0.9, 1.0);
         let style = EdgeStyle::new()

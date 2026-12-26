@@ -171,7 +171,8 @@ fn thick_wire_reaches_view_and_svg_gradients_follow_the_turns() {
         &SvgExportOptions::new(),
         &SvgExportCallbacks::new().with_edge_style(&style),
     );
-    assert_eq!(svg.matches("<linearGradient ").count(), 3);
+    // Three axial bands and two round join fans, each at constant progress.
+    assert_eq!(svg.matches("<linearGradient ").count(), 5);
     for axis in [
         r#"x1="0" y1="0" x2="0" y2="300""#,
         r#"x1="-100" y1="100" x2="200" y2="100""#,

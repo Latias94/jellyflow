@@ -100,7 +100,7 @@ fn profile_padding_and_explicit_insets_center_the_same_content() {
     let (store, a, _) = scene();
     let mut profile = CanvasProfile::default();
     profile.camera = profile.camera.with_safe_insets(HUD);
-    profile.scene.minimap_insets = Some(HUD);
+    profile.scene.minimap.insets = HUD;
     let mut engine = CanvasEngine::new(profile);
     let bounds = CanvasRect::new(CanvasPoint::new(100.0, 120.0), CanvasSize::new(560.0, 80.0));
     let padded = HUD.expanded(30.0);
@@ -455,8 +455,7 @@ fn handles_report_exact_hover_and_labels_follow_the_route() {
 fn persistent_occluders_win_over_nodes_background_and_minimap() {
     let (mut store, a, _) = scene();
     let mut profile = CanvasProfile::default();
-    profile.scene.minimap_insets = Some(HUD);
-    profile.scene.minimap_margin_px = f32::NAN;
+    profile.scene.minimap.insets = HUD;
     let mut engine = CanvasEngine::new(profile);
     let card = ViewPoint::new(180.0, 160.0);
     let bg = ViewPoint::new(420.0, 390.0);

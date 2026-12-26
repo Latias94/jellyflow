@@ -3,6 +3,8 @@ mod node;
 mod paint;
 mod raster_slot;
 mod source;
+pub(crate) mod theme;
+pub use theme::CanvasTheme;
 
 pub use raster_slot::CachedRasterSlot;
 
@@ -11,10 +13,10 @@ pub use canvas::{
     KeyInterceptor, KeyResolver, TextSelectionHost, key_sample_from_keystroke,
 };
 pub use node::{
-    CanvasLayerPainter, CanvasPaintContext, DropPreviewOverlay, DropPreviewRenderContext,
-    DropPreviewRenderer, EdgeHalo, EdgeHoverActionContext, EdgeHoverActionRenderer,
-    EdgeLabelRenderContext, EdgeLabelRenderer, EdgeStyle, EdgeStyleResolver, EdgeStyleTarget,
-    EdgeVisualStyleResolver, ExternalDragPayload, MiniMapNodeStyle, MiniMapNodeTarget,
+    CanvasLayerPainter, CanvasPaintContext, ContainerHullStyleResolver, DropPreviewOverlay,
+    DropPreviewRenderContext, DropPreviewRenderer, EdgeHalo, EdgeHoverActionContext,
+    EdgeHoverActionRenderer, EdgeLabelRenderContext, EdgeLabelRenderer, EdgeStyle,
+    EdgeStyleResolver, EdgeStyleTarget, ExternalDragPayload, MiniMapNodeStyle, MiniMapNodeTarget,
     MiniMapOverlayPainter, MiniMapPaintContext, MiniMapStyleResolver, NodeAdornment,
     NodeAdornmentContext, NodeAdornmentRenderer, NodeHoverChromeContext, NodeHoverChromeRenderer,
     NodeRenderContext, NodeRenderer, NodeViewCache, SelectionOverlayContext,
@@ -25,18 +27,20 @@ pub use node::{
 };
 pub use source::{
     BackgroundPattern, BackgroundVignette, CanvasAppearance, CanvasBackground, CanvasChromeStyle,
-    CanvasTheme, DropPreviewLabels, GridStyle, MiniMapPlacement, MiniMapShadow, MiniMapStyle,
+    DropPreviewLabels, MiniMapPlacement, MiniMapShadow, MiniMapStyle,
 };
 
 pub use jellyflow::{
     AxisInputPolicy, CanvasA11yElement, CanvasA11yFormatter, CanvasPaintLayer, CanvasPart,
     CanvasProfile, CanvasWake, ConnectHandleGlyph, ConnectHandleVisualStyle, ConnectTriggerMode,
-    DEFAULT_VIEWPORT_SETTLE_DELAY_SECS, DropCommitOutcome, DropRequest, EdgeVisualRole,
+    ContainerHullOverride, ContainerHullStyle, DEFAULT_VIEWPORT_SETTLE_DELAY_SECS,
+    DropCommitOutcome, DropPreviewStyle, DropRequest, EdgeEmphasisMode, EdgeVisualRole,
     EmphasisMode, FrameBudgetPolicy, GesturePhase, HitDetail, HostPartId, InputPreset, KeyBinding,
-    KeyBindingOverride, KeyChord, KeySample, KeymapMode, KeymapOverrides, LayoutCoordinatePolicy,
-    LogicalKey, MarqueeSelectionMode, ModifiersState, NodeBodyConnectModifier,
-    NodeConnectAnchorMode, NodeConnectHandleRolePolicy, NodeConnectHandleVisibility,
-    OffscreenIndicatorClickPolicy, OverlayOwner, PopoverPlacement, RasterRequest, RasterSlot,
-    ResizeHandleStyle, RevealOutcome, SwrLookup, SwrRasterCache, SwrRequest, ToolMode, ViewEdgeId,
-    ViewportSettled, WheelSource, ZoomDetent, default_a11y_label,
+    KeyBindingOverride, KeyChord, KeySample, KeymapMode, KeymapOverrides, LabelKnockout,
+    LayoutCoordinatePolicy, LogicalKey, MarqueeSelectionMode, MinHitSizes, ModifiersState,
+    NodeBodyConnectModifier, NodeChromeHint, NodeConnectAnchorMode, NodeConnectHandleRolePolicy,
+    NodeConnectHandleVisibility, OffscreenIndicatorClickPolicy, OffscreenIndicatorStyle,
+    OverlayOwner, PopoverPlacement, RasterRequest, RasterSlot, ResizeHandleStyle, RevealOutcome,
+    SwrLookup, SwrRasterCache, SwrRequest, ToolMode, ViewEdgeId, ViewportSettled, WheelSource,
+    ZoomDetent, default_a11y_label,
 };

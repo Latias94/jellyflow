@@ -24,7 +24,9 @@ use jellyflow::{CanvasPoint, Edge, Graph, GraphStore, Node, NodeSizing};
     target_os = "linux",
     target_os = "freebsd"
 ))]
-use jellyflow_gpui::{CanvasAppearance, CanvasTheme, FlowCanvas, node_renderer_mut};
+use jellyflow_gpui::{
+    CanvasAppearance, CanvasBackground, CanvasTheme, FlowCanvas, node_renderer_mut,
+};
 
 #[cfg(any(
     test,
@@ -68,6 +70,11 @@ fn main() {
                     window.set_window_title("Jellyflow GPUI Canvas");
                     let appearance_kind = window.appearance();
                     let theme = CanvasTheme::for_window_appearance(appearance_kind);
+                    let appearance = CanvasAppearance::default()
+                        .with_comfortable_hit_targets()
+                        .with_background(CanvasBackground::dots(28., 1.))
+                        .with_minimap_style(theme.minimap_style())
+                        .with_theme(theme.clone());
                     let store = cx.new(|_| example_graph());
                     let renderer = node_renderer_mut(
                         move |store: &Entity<GraphStore<&'static str, (), ()>>, context, _, cx| {
@@ -75,12 +82,13 @@ fn main() {
                                 return div();
                             };
                             context.set_accessible_label(node.data);
+                            context.set_corner_radius(context.scale_px(10.));
                             let border = if context.item.selected {
-                                theme.handle_stroke
+                                theme.interaction.accent
                             } else if context.item.hovered {
-                                theme.edge_hover
+                                theme.interaction.hover
                             } else {
-                                theme.minimap_border
+                                theme.surface.border
                             };
                             let card = div()
                                 .size_full()
@@ -89,7 +97,7 @@ fn main() {
                                 .gap(px(context.scale_px(10.0)))
                                 .px(px(context.scale_px(14.0)))
                                 .rounded(px(context.scale_px(10.0)))
-                                .bg(theme.handle_fill)
+                                .bg(theme.surface.card)
                                 .border_color(border)
                                 .shadow_sm()
                                 .child(
@@ -97,11 +105,11 @@ fn main() {
                                         .w(px(context.scale_clamped(3.5, 2.0, 6.0)))
                                         .h(px(context.scale_px(24.0)))
                                         .rounded_full()
-                                        .bg(theme.handle_stroke),
+                                        .bg(theme.interaction.accent),
                                 )
                                 .child(
                                     div()
-                                        .text_color(theme.edge_label_text)
+                                        .text_color(theme.surface.ink)
                                         .text_size(px(context.font_px(14.5, 9.0, 24.0)))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(node.data),
@@ -119,12 +127,7 @@ fn main() {
                             .with_offscreen_indicator_policy(
                                 jellyflow::OffscreenIndicatorPolicy::standard(),
                             )
-                            .with_appearance(
-                                CanvasAppearance::default()
-                                    .with_comfortable_hit_targets()
-                                    .with_theme(theme)
-                                    .with_minimap_style(theme.minimap_style()),
-                            )
+                            .with_appearance(appearance)
                     })
                 },
             );

@@ -293,7 +293,7 @@ fn localized_landmark_and_child_preview_reach_the_native_output() {
     let mut canvas = FlowCanvasState::new(profile)
         .with_a11y_formatter(Chinese)
         .with_host_reduce_motion(true);
-    canvas.appearance.minimap = MiniMapPlacement::TopRight;
+    crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::TopRight);
     canvas.appearance = canvas
         .appearance
         .with_drop_preview_labels(DropPreviewLabels {

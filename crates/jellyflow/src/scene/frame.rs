@@ -932,19 +932,7 @@ impl CanvasView {
 }
 
 pub(crate) fn minimap_panel(viewport: ViewSize, settings: SceneSettings) -> Option<ViewRect> {
-    let insets = settings.minimap_insets.or_else(|| {
-        settings
-            .minimap_margin_px
-            .is_finite()
-            .then(|| crate::ViewInsets::all(settings.minimap_margin_px))
-    })?;
-    resolve_minimap_panel_rect(
-        viewport,
-        MiniMapPlacement::BottomRight,
-        settings.minimap_size,
-        settings.minimap_min_viewport,
-        insets,
-    )
+    settings.minimap.panel_rect(viewport)
 }
 
 /// Fit the requested panel to the available inset area. A zero minimum disables the threshold.

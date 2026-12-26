@@ -21,8 +21,8 @@ use jellyflow::{
     EdgeMarkerKind, EdgePaintPlan, FramePlan, GraphSource, GridOctave, HitTarget,
     InteractionPresentation, MAX_STROKE_WIDTH_PX, MAX_VISIBLE_DASHES, MiniMapScene, NodeEmphasis,
     PathCommand, ResolvedEdgeInk, TrunkStyleAccumulator, ViewPoint, ViewRect, ViewSize,
-    ViewportTransform, compute_grid_octaves, flatten_edge_path, resolve_edge_ink,
-    sanitize_dash_pattern_min, walk_visible_stroke_runs,
+    ViewportTransform, resolve_edge_ink, sanitize_dash_pattern_min,
+    walk_visible_stroke_runs_with_scratch,
 };
 
 use crate::theme::finite_opacity;
@@ -108,87 +108,98 @@ fn stroke_segment(a: Pos2, b: Pos2) -> (ViewPoint, ViewPoint, f64) {
     (view_point(a), view_point(b), dx.hypot(dy))
 }
 
-pub(crate) fn path_commands(
-    painter: &Painter,
-    projection: Projection,
-    commands: &[PathCommand],
-    fill: Option<Color32>,
-    stroke: Option<Stroke>,
-    dash: Option<(f32, f32)>,
-) {
-    let stroke = stroke.and_then(|s| Some(Stroke::new(stroke_width(Some(s.width))?, s.color)));
-    let dash = dash.and_then(|pattern| sanitize_dash_pattern_min(pattern, 0.1));
-    let mut remaining = MAX_VISIBLE_DASHES;
-    let mut paint = |points: &mut Vec<Pos2>| {
-        if let Some(color) = fill
-            && points.len() >= 3
-        {
-            let mut contour = points.clone();
-            if contour.first() == contour.last() {
-                contour.pop();
-            }
-            painter.add(Shape::convex_polygon(contour, color, Stroke::NONE));
-        }
-        if let Some(stroke) = stroke
-            && points.len() >= 2
-        {
-            let segments: Vec<_> = points
-                .windows(2)
-                .map(|p| stroke_segment(p[0], p[1]))
-                .collect();
-            walk_visible_stroke_runs(
-                &segments,
-                0.0..f64::INFINITY,
-                screen_clip(painter.clip_rect().expand(stroke.width)),
-                &[],
-                dash,
-                0.,
-                remaining,
-                |run| {
-                    if dash.is_some() {
-                        remaining -= 1;
-                    }
-                    let point = |s: &jellyflow::StrokeSample| pos2(s.point.x, s.point.y);
-                    if let [a, b] = run {
-                        painter.line_segment([point(a), point(b)], stroke);
-                    } else {
-                        painter.add(Shape::line(run.iter().map(point).collect(), stroke));
-                    }
-                },
-            );
-        }
-        points.clear();
-    };
-    let mut points = Vec::new();
-    let Some(options) = EdgeFlattenOptions::new(0.2).for_zoom(projection.viewport.zoom) else {
-        return;
-    };
-    let mut segments = Vec::new();
-    for contour in commands.chunk_by(|_, next| !matches!(next, PathCommand::MoveTo(_))) {
-        if jellyflow::flatten_commands_into(contour, options, &mut segments).is_err() {
-            continue;
-        }
-        if let Some(first) = segments.first() {
-            points.extend(projection.canvas(first.from));
-        }
-        points.extend(segments.iter().filter_map(|s| projection.canvas(s.to)));
-        paint(&mut points);
-    }
+#[derive(Debug, Default)]
+pub(crate) struct HullScratch {
+    points: Vec<Pos2>,
+    fill_path: egui::epaint::tessellator::Path,
+    walk: jellyflow::StrokeWalkScratch,
 }
 
-pub(super) fn edge_ink_palette(theme: CanvasTheme) -> EdgeInkPalette<Color32> {
-    EdgeInkPalette::new(theme.background, theme.flow)
-        .with_structural(theme.structural)
-        .with_flow(theme.flow)
-        .with_reference(theme.reference)
-        .with_proxied(theme.proxied)
-        .with_selected(theme.accent)
-        .with_hover(theme.accent)
-        .with_cut(theme.cut)
-        .with_splice(theme.valid)
-        .with_attach(theme.accent)
-        .with_valid(theme.valid)
-        .with_invalid(theme.invalid)
+impl HullScratch {
+    pub(crate) fn paint(
+        &mut self,
+        painter: &Painter,
+        projection: Projection,
+        commands: &[PathCommand],
+        fill: Option<Color32>,
+        stroke: Option<Stroke>,
+        dash: Option<(f32, f32)>,
+    ) {
+        let stroke = stroke.and_then(|s| Some(Stroke::new(stroke_width(Some(s.width))?, s.color)));
+        let dash = dash.and_then(|pattern| sanitize_dash_pattern_min(pattern, 0.1));
+        let mut remaining = MAX_VISIBLE_DASHES;
+        let Self {
+            points,
+            walk,
+            fill_path,
+        } = self;
+        let Some(options) = EdgeFlattenOptions::new(0.2).for_zoom(projection.viewport.zoom) else {
+            return;
+        };
+        for contour in commands.chunk_by(|_, next| !matches!(next, PathCommand::MoveTo(_))) {
+            if jellyflow::flatten_commands_into(contour, options, &mut walk.flatten_segments)
+                .is_err()
+            {
+                continue;
+            }
+            points.clear();
+            if let Some(first) = walk.flatten_segments.first() {
+                points.extend(projection.canvas(first.from));
+            }
+            points.extend(
+                walk.flatten_segments
+                    .iter()
+                    .filter_map(|s| projection.canvas(s.to)),
+            );
+            if let Some(color) = fill
+                && points.len() >= 3
+            {
+                let count = points.len() - usize::from(points.first() == points.last());
+                fill_path.clear();
+                fill_path.add_line_loop(&points[..count]);
+                let feathering = painter.ctx().tessellation_options(|o| {
+                    if o.feathering {
+                        o.feathering_size_in_pixels
+                    } else {
+                        0.
+                    }
+                }) / painter.pixels_per_point();
+                let mut mesh = egui::Mesh::default();
+                fill_path.fill(feathering, color, &mut mesh);
+                painter.add(Shape::mesh(mesh));
+            }
+            if let Some(stroke) = stroke
+                && points.len() >= 2
+            {
+                walk.screen_segments.clear();
+                walk.screen_segments
+                    .extend(points.windows(2).map(|p| stroke_segment(p[0], p[1])));
+                walk_visible_stroke_runs_with_scratch(
+                    &walk.screen_segments,
+                    0.0..f64::INFINITY,
+                    screen_clip(painter.clip_rect().expand(stroke.width)),
+                    &[],
+                    &[],
+                    dash,
+                    0.,
+                    remaining,
+                    &mut walk.intervals,
+                    &mut walk.run,
+                    |run| {
+                        if dash.is_some() {
+                            remaining -= 1;
+                        }
+                        let point = |s: &jellyflow::StrokeSample| pos2(s.point.x, s.point.y);
+                        if let [a, b] = run {
+                            painter.line_segment([point(a), point(b)], stroke);
+                        } else {
+                            painter.add(Shape::line(run.iter().map(point).collect(), stroke));
+                        }
+                    },
+                );
+            }
+        }
+    }
 }
 
 pub(super) fn resolve_color32_ink(

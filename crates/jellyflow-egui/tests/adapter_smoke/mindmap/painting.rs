@@ -26,7 +26,7 @@ fn draw(
     raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(2048., 1600.)));
     let out = run_frame(&egui::Context::default(), raw, |ui| {
         let mut render = card;
-        let mut resolve = |_: &GraphStore, target| style(target);
+        let mut resolve = |_: &GraphStore, target: jellyflow::EdgeStyleTarget| style(target);
         let mut callbacks = FlowCanvasCallbacks::new(&mut render);
         callbacks.edge_style = Some(&mut resolve);
         canvas.show(ui, store, &mut callbacks);
@@ -229,9 +229,10 @@ fn check_shared_stroke(nearest_x: f32, expected_width: f32) {
             if matches!(edge, EdgeStyleTarget::SharedTrunk { .. }) {
                 return EdgeStyle::default();
             }
-            let EdgeStyleTarget::Edge { target, .. } = edge else {
+            let EdgeStyleTarget::Edge { item, .. } = edge else {
                 panic!()
             };
+            let target = item.target;
             let (color, width) = if target == upper {
                 (Color32::GOLD, 5.)
             } else if target == lower {
@@ -314,10 +315,18 @@ fn summary_bracket_resolves_once_and_follows_summary_node_state() {
             }
             let mut seen = Vec::new();
             let shapes = draw(&mut canvas, &mut store, zoom, events, |target| {
-                if !matches!(target, EdgeStyleTarget::SummaryBracket { .. }) {
+                let EdgeStyleTarget::SummaryBracket { item } = target else {
                     return EdgeStyle::default();
-                }
-                seen.push(target);
+                };
+                seen.push((
+                    item.summary_node,
+                    item.parent,
+                    item.branch_depth,
+                    item.root_branch,
+                    item.selected,
+                    item.hovered,
+                    item.emphasis,
+                ));
                 let style = EdgeStyle::default()
                     .with_color(Color32::GOLD)
                     .with_width(3.)
@@ -332,15 +341,15 @@ fn summary_bracket_resolves_once_and_follows_summary_node_state() {
             });
             assert_eq!(
                 seen,
-                [EdgeStyleTarget::SummaryBracket {
-                    summary_node: summary,
+                [(
+                    summary,
                     parent,
-                    branch_depth: 1,
-                    root_branch: Some(summary),
+                    1,
+                    Some(summary),
                     selected,
                     hovered,
-                    emphasis,
-                }]
+                    emphasis
+                )]
             );
             let Some(Shape::Mesh(batch)) = shapes.last() else {
                 panic!()
@@ -401,4 +410,53 @@ fn summary_bracket_resolves_once_and_follows_summary_node_state() {
             }
         }
     }
+}
+
+#[test]
+fn bracket_variants_use_the_planned_contours_once() {
+    use jellyflow::SummaryBracketShape::*;
+    let mut graph: Graph = Graph::new();
+    let parent = graph.add_node(topic(20., 120.));
+    let first = graph.add_node(topic(180., 40.).with_branch_parent(parent, 0));
+    let last = graph.add_node(topic(180., 200.).with_branch_parent(parent, 1));
+    graph
+        .add_node(topic(340., 120.).with_branch_summary(BranchSummary::new(parent, [first, last])));
+    let mut store = GraphStore::new(graph);
+    let mut canvas = canvas();
+    let mut counts = Vec::new();
+    for shape in [CurlyBrace, SquareBracket, StraightBar] {
+        let mut scene = canvas.engine.profile().scene;
+        scene.summary_bracket_shape = shape;
+        canvas.set_scene_settings(scene);
+        let mut calls = 0;
+        let shapes = draw(&mut canvas, &mut store, 1., vec![], |target| {
+            if let EdgeStyleTarget::SummaryBracket { item } = target {
+                assert_eq!(item.shape, shape);
+                calls += 1;
+                EdgeStyle::default()
+                    .with_cap(StrokeCap::Butt)
+                    .with_color(Color32::GOLD)
+            } else {
+                EdgeStyle::default()
+            }
+        });
+        assert_eq!(calls, 1);
+        let count = shapes
+            .iter()
+            .filter_map(|s| {
+                if let Shape::Mesh(m) = s {
+                    Some(m)
+                } else {
+                    None
+                }
+            })
+            .flat_map(|m| &m.vertices)
+            .filter(|v| v.color == Color32::GOLD)
+            .count();
+        counts.push(count);
+    }
+    assert!(
+        counts[0] > counts[1] && counts[1] > counts[2] && counts[2] > 0,
+        "{counts:?}"
+    );
 }

@@ -95,7 +95,7 @@ fn presets_round_trip_and_resolve_hierarchical_styles() {
         let node = theme.resolve_node_style(1, Some(1));
         let summary = theme.resolve_summary_style(1, Some(1));
         assert_eq!(edge.start_width_px, stroke.root_width_px);
-        assert_eq!(edge.end_color, node.accent);
+        assert_eq!(edge.target_color.unwrap_or(edge.start_color), node.accent);
         assert_eq!(summary.stroke_color, node.accent);
         assert_eq!(summary.node, node);
         assert_eq!(
@@ -447,5 +447,79 @@ fn active_layout_suppresses_underlines_on_cards_and_summaries() {
             card_theme.resolve_node_style_in_layout(&g, &mut cache, id(2), Some(layout));
         assert_eq!(style.shape, NodeShape::Card);
         assert!(!style.underlined);
+    }
+}
+
+#[test]
+fn deleted_rainbow_branch_inherits_last_painted_style_without_live_lookups() {
+    use jellyflow::{
+        CanvasProfile, EdgeInkStyle, EdgeRoute, EdgeStyleTarget, StructuralConnectorMode,
+        TrunkStyleAccumulator, ViewSize,
+    };
+    let mut g = graph([card(1, 0, Auto), card(2, 1, Right), card(3, 1, Right)]);
+    for (n, x, y) in [(1, 10., 120.), (2, 360., 10.), (3, 360., 240.)] {
+        g.nodes.get_mut(&id(n)).unwrap().pos = CanvasPoint::new(x, y);
+    }
+    let mut store = GraphStore::new(g);
+    let mut profile = CanvasProfile::default();
+    profile.motion.exit_ghost.enabled = true;
+    profile.scene.structural_connectors =
+        StructuralConnectorMode::derived(EdgeRoute::organic_trunk());
+    let mut engine = jellyflow::CanvasEngine::new(profile);
+    engine.sync(&store);
+    let frame = |engine: &mut jellyflow::CanvasEngine, store: &GraphStore| {
+        let m = engine.begin_frame(store, ViewSize::new(900., 600.));
+        engine.finish_frame(store, m, [])
+    };
+    let live = frame(&mut engine, &store);
+    let theme = MindmapTheme::balanced_rainbow();
+    let mut groups = TrunkStyleAccumulator::new();
+    let mut expected = Vec::new();
+    for item in &live.edge_plan.resting_edges {
+        let index = document_root_branch_index(&store, item.root_branch.unwrap()).unwrap();
+        let mut style = theme.to_edge_style_with_index(
+            EdgeStyleTarget::from_edge_item(item, &live.presentation),
+            2.,
+            |_| Some(index),
+        );
+        if index == 0 {
+            style = style.with_opacity(0.);
+        }
+        groups.record_edge_item(item, style, theme.palette.neutral_trunk, 2.);
+        expected.push((item.view_edge, style));
+    }
+    assert_eq!(expected.len(), 2);
+    assert_ne!(expected[0].1.color, expected[1].1.color);
+    store.delete([id(2), id(3)], []);
+    engine.sync(&store);
+    let gone = frame(&mut engine, &store);
+    groups.retain_frame_exits(&gone);
+    groups.clear();
+    assert_eq!(gone.exiting_edges.len(), 2);
+    for item in &gone.exiting_edges {
+        let overrides =
+            theme.to_edge_style_with_index(EdgeStyleTarget::ExitingEdge { item }, 2., |_| panic!());
+        assert_eq!(overrides, EdgeInkStyle::new());
+        let got = groups.exiting_edge_input(item, overrides, 1., 2.).style;
+        let base = expected
+            .iter()
+            .find(|(key, _)| *key == item.view_edge)
+            .unwrap()
+            .1;
+        assert_eq!(
+            (got.color, got.target_color, got.width, got.end_width),
+            (base.color, base.target_color, base.width, base.end_width)
+        );
+        assert_eq!(got.opacity, Some(base.opacity.unwrap_or(1.) * item.opacity));
+    }
+    for item in &gone.exiting_trunks {
+        assert_eq!(
+            theme.to_edge_style_with_index(
+                EdgeStyleTarget::ExitingTrunk { item },
+                2.,
+                |_| panic!()
+            ),
+            EdgeInkStyle::new()
+        );
     }
 }

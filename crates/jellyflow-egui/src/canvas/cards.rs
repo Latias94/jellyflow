@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) struct CardRenderer<'a> {
+    pub(super) hits: &'a RefCell<jellyflow::FrameHits>,
     pub(super) engine: &'a CanvasEngine,
     pub(super) lock_simplified: bool,
     pub(super) accessibility: &'a a11y::Accessibility<'a>,
@@ -70,6 +71,7 @@ impl CardRenderer<'_> {
             ports: PortMeasurement::Empty,
             widgets: WidgetRegions::default(),
             accessible_label: None,
+            chrome_hint: Default::default(),
             port_enabled: &|port| {
                 item.lod != NodeLod::Overview
                     && !source.policy().is_read_only()
@@ -135,6 +137,11 @@ impl CardRenderer<'_> {
         drop(child_ui);
 
         if let Some(widgets) = widgets {
+            if ctx.chrome_hint.corner_radius.is_some() {
+                self.hits
+                    .borrow_mut()
+                    .set_node_chrome_hint(item.id, ctx.chrome_hint);
+            }
             widgets.extend_clipped(ctx.widgets, clip_rect);
             self.accessibility
                 .describe_card(ui, child_id, item, ctx.accessible_label, source);

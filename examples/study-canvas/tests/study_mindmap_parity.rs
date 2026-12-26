@@ -8,7 +8,7 @@ use jellyflow::{
     NodeSizing, PathCommand, PointerButton, PointerSample, Port, PortDirection, PortId, ToolMode,
     ViewPoint, ViewSize,
 };
-use jellyflow_gpui_kit::{EdgeStyleTarget, GridStyle};
+use jellyflow_gpui_kit::{CanvasBackground, EdgeStyleTarget};
 use jellyflow_layout::LayoutScratch;
 use jellyflow_mindmap::{
     BranchPaletteCache, CollectorTarget, MindmapCommand, MindmapTheme, NodeShape, PendingNodeSpec,
@@ -793,32 +793,32 @@ fn presets_drive_layout_surface_and_document_ordered_styles() {
         (
             "Study Cards",
             MindmapTheme::structured_study(),
-            GridStyle::Dots,
+            CanvasBackground::dots(28., 1.),
         ),
         (
             "Organic Underline",
             MindmapTheme::organic_underline_light(),
-            GridStyle::None,
+            CanvasBackground::none(),
         ),
         (
             "Balanced Rainbow",
             MindmapTheme::balanced_rainbow(),
-            GridStyle::Dots,
+            CanvasBackground::dots(28., 1.),
         ),
         (
             "Org Chart",
             MindmapTheme::org_chart_clean(),
-            GridStyle::None,
+            CanvasBackground::none(),
         ),
         (
             "Midnight Dark",
             MindmapTheme::organic_underline_dark(),
-            GridStyle::Dots,
+            CanvasBackground::dots(28., 1.),
         ),
         (
             "Radial Bloom",
             MindmapTheme::radial_bloom_dark(),
-            GridStyle::Dots,
+            CanvasBackground::dots(28., 1.),
         ),
     ];
     assert_eq!(StudyPreset::all().len(), expected.len());
@@ -842,13 +842,29 @@ fn presets_drive_layout_surface_and_document_ordered_styles() {
         );
         assert_eq!(layout.mode.policy().layout, theme.layout());
         let appearance = preset.appearance();
-        assert_eq!(appearance.grid, grid);
+        assert_eq!(appearance.background, grid);
         assert_eq!(
-            appearance.theme.background,
+            appearance.edge_emphasis,
+            jellyflow::EdgeEmphasisMode::Default
+        );
+        assert_eq!(
+            profile.scene.side_anchor_fan_out,
+            jellyflow::SideAnchorFanOutPolicy::balanced()
+        );
+        assert_eq!(
+            profile.scene.summary_bracket_shape,
+            match preset.slug {
+                "study" => jellyflow::SummaryBracketShape::SquareBracket,
+                "org" => jellyflow::SummaryBracketShape::StraightBar,
+                _ => jellyflow::SummaryBracketShape::CurlyBrace,
+            }
+        );
+        assert_eq!(
+            appearance.theme.surface.background,
             model::color(theme.palette.surface.background)
         );
         assert_eq!(
-            appearance.theme.grid,
+            appearance.theme.surface.grid,
             model::color(theme.palette.surface.grid_color)
         );
         let mut graph = store.graph().clone();
@@ -901,22 +917,10 @@ fn presets_drive_layout_surface_and_document_ordered_styles() {
             .find(|edge| edge.target == id(6))
             .unwrap();
         let target = EdgeStyleTarget::Edge {
-            view_edge: edge.view_edge,
-            source: edge.source,
-            target: edge.target,
-            effective_source: edge.effective_source,
-            effective_target: edge.effective_target,
-            branch_depth: edge.branch_depth,
-            root_branch: edge.root_branch,
-            kind: edge.kind,
-            selected: false,
-            hovered: false,
-            proxied: false,
-            marked_for_cut: true,
-            splice_target: false,
-            emphasis: edge.emphasis,
+            item: edge,
+            role: jellyflow::EdgeVisualRole::KnifeCut,
         };
-        let style = model::edge_style(&store, active, &target);
+        let style = model::edge_style(&store, active, target);
         let expected = theme.resolve_edge_style(2, 1);
         assert_eq!(style.color, Some(model::color(expected.start_color)));
         assert_eq!(style.width, Some(expected.start_width_px));
@@ -925,16 +929,8 @@ fn presets_drive_layout_surface_and_document_ordered_styles() {
             expected.is_tapered.then_some(expected.end_width_px)
         );
         let bracket = &plan.summary_brackets[0];
-        let target = EdgeStyleTarget::SummaryBracket {
-            summary_node: bracket.summary_node,
-            parent: bracket.parent,
-            branch_depth: bracket.branch_depth,
-            root_branch: bracket.root_branch,
-            selected: false,
-            hovered: false,
-            emphasis: bracket.emphasis,
-        };
-        let style = model::edge_style(&store, active, &target);
+        let target = EdgeStyleTarget::from_summary_bracket(bracket);
+        let style = model::edge_style(&store, active, target);
         let expected = theme.resolve_summary_style(1, Some(2));
         assert_eq!(style.color, Some(model::color(expected.stroke_color)));
         assert_eq!(style.width, Some(expected.stroke_width_px));
@@ -1139,5 +1135,98 @@ fn cluster_projection_and_outline_layout_follow_chapter_numbers() {
             mode.measurement_profile(&layout.preset.theme).text,
             jellyflow::TextDragPolicy::SelectWhenSelected
         );
+    }
+}
+
+#[test]
+fn switching_chapter_ink_preserves_edge_identity_provenance_and_user_links() {
+    let seed = model::build_initial_study_workspace();
+    let mut graph = seed.store.graph().clone();
+    let mut layout = StudyLayout::new(seed.root_id);
+    let chapters: Vec<_> = graph.edges.keys().copied().collect();
+    assert_eq!(chapters.len(), 5);
+    let first = graph.edges.get_mut(&chapters[0]).unwrap();
+    first.data.attachments.push(model::EdgeAttachment {
+        citation: "p. 12".into(),
+        ..Default::default()
+    });
+    let a = first.target;
+    let b = graph.edges[&chapters[1]].target;
+    let user = graph.add_edge(Edge::between_nodes(a, b).with_label("related"));
+    let mut store = StudyStore::new(graph.clone());
+    for preset in &StudyPreset::all()[1..] {
+        layout.set_preset(preset);
+        assert!(matches!(
+            store.apply_presentation(&[], Some(&layout)),
+            Ok(ApplyOutcome::Applied(_))
+        ));
+        for id in &chapters {
+            let mut expected = graph.edges[id].clone();
+            expected.hidden = true;
+            assert_eq!(store.graph().edges[id], expected);
+        }
+        assert_eq!(store.graph().edges[&user], graph.edges[&user]);
+        assert!(store.undo());
+        assert_eq!(store.graph().edges, graph.edges);
+    }
+}
+
+#[test]
+fn deleting_the_second_chapter_keeps_its_branch_color_or_hidden_study_style() {
+    use jellyflow::{TrunkStyleAccumulator, ViewEdgeId};
+    for preset in StudyPreset::all()
+        .iter()
+        .filter(|p| matches!(p.slug, "study" | "balanced" | "midnight"))
+    {
+        let mut graph = model::StudyGraph::new();
+        let root = graph.add_node(topic(1, 40., 180.));
+        let mut chapter = |n, y| {
+            graph.add_node(
+                topic(n, 420., y)
+                    .with_is_container(true)
+                    .with_branch_parent(root, n as i64),
+            )
+        };
+        chapter(2, 50.);
+        let second = chapter(3, 290.);
+        let mut store = StudyStore::new(graph);
+        let mut profile = CanvasMode::Mindmap.profile(&preset.theme);
+        profile.motion.exit_ghost.enabled = true;
+        let mut engine = CanvasEngine::new(profile);
+        let mut paint = |store: &StudyStore| {
+            let mount = engine.begin_frame(store, SCREEN);
+            engine.finish_frame(store, mount, [])
+        };
+        let live = paint(&store);
+        let mut groups = TrunkStyleAccumulator::new();
+        let palette = preset.appearance().theme.edges;
+        for item in &live.edge_plan.resting_edges {
+            let target = EdgeStyleTarget::from_edge_item(item, &live.presentation);
+            groups.record_edge_item(
+                item,
+                model::edge_style(&store, &preset.theme, target),
+                palette.structural,
+                2.,
+            );
+        }
+        store.document_mut().delete([second], []);
+        let gone = paint(&store);
+        groups.retain_frame_exits(&gone);
+        let item = gone
+            .exiting_edges
+            .iter()
+            .find(|item| item.view_edge == ViewEdgeId::Structural(second))
+            .unwrap();
+        let overrides =
+            model::edge_style(&store, &preset.theme, EdgeStyleTarget::ExitingEdge { item });
+        let exit = groups.exiting_edge_input(item, overrides, 1., 2.);
+        if preset.slug == "study" {
+            assert_eq!(exit.style.opacity, Some(0.));
+        } else {
+            assert_eq!(
+                exit.style.color,
+                Some(model::color(preset.theme.resolve_branch_color(1)))
+            );
+        }
     }
 }

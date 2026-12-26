@@ -167,7 +167,7 @@ pub(super) fn build() -> Diagram {
     let mut profile = CanvasProfile::workflow();
     profile.scene.parallel_edge_spacing = 68.;
     let mut diagram = Diagram::new(g, profile, render);
-    diagram.canvas.appearance.theme.background = Color32::from_rgb(249, 250, 252);
+    diagram.canvas.appearance.theme.surface.background = Color32::from_rgb(249, 250, 252);
     let mut extent = zone(0).union(zone(3)).unwrap_or_else(|| zone(0));
     extent.size.height += 32.;
     diagram.decoration = Some(extent);
@@ -175,6 +175,13 @@ pub(super) fn build() -> Diagram {
     diagram
         .canvas
         .set_container_hull(groups[2], Some(jellyflow::HullOptions::new(26., 20.)));
+    let accent = diagram.store.graph().nodes[&groups[2]].data.accent;
+    diagram.canvas.appearance.hull_style = Some(jellyflow::ContainerHullStyle {
+        fill: Some(accent.gamma_multiply(0.065)),
+        stroke: Some(tint(accent, 0.75)),
+        stroke_width: 1.5,
+        dash: Some([9., 6.]),
+    });
     diagram.layer = paint_zones;
     diagram.adorn = Some(cluster_badge);
     diagram.filters = vec![
@@ -206,15 +213,10 @@ fn paint_zones(p: &Painter, s: &Store, f: &CanvasPaintContext) {
         let c = n.data.accent;
         let fill = c.gamma_multiply(0.065);
         let stroke = Stroke::new(1.5 * z, tint(c, 0.75));
-        if let Some(hull) = f.container_hull(n.id) {
-            f.paint_path_commands(
-                p,
-                hull.path(),
-                Some(fill),
-                Some(stroke),
-                Some((9. * z, 6. * z)),
-            );
-        } else if let Some(r) = f.canvas_rect_to_screen(bounds(n)) {
+        if f.container_hull(n.id).is_some() {
+            continue;
+        }
+        if let Some(r) = f.canvas_rect_to_screen(bounds(n)) {
             p.rect_filled(r, 4, fill);
             p.extend(Shape::dashed_line(
                 &[r.min, r.right_top(), r.max, r.left_bottom(), r.min],

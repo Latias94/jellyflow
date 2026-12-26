@@ -54,7 +54,7 @@ fn five_thousand_nodes_combine_typing_subtree_drag_minimap_and_animation() {
     assert_eq!(store.graph().edges.len(), 4_950);
     let mut profile = CanvasProfile::mindmap();
     profile.gestures.alignment_snap_px = None;
-    profile.scene.minimap_size = ViewSize::new(180.0, 160.0);
+    profile.scene.minimap.size = ViewSize::new(180.0, 160.0);
     let mut engine = CanvasEngine::new(profile);
 
     let observed = ObservedSource::new(&store);

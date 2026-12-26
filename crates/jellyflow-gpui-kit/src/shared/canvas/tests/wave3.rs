@@ -283,11 +283,7 @@ fn double_scale_pills_clear_each_other_edge_cards_and_the_minimap() {
     let (mut ui, canvas) =
         wave23::mount_custom(graph, node_renderer(|_, _, _, _| div().size_full()), |c| {
             c.with_spatial_preset()
-                .with_appearance(
-                    CanvasAppearance::default()
-                        .with_ui_scale(2.)
-                        .with_minimap(MiniMapPlacement::BottomRight),
-                )
+                .with_appearance(CanvasAppearance::default().with_ui_scale(2.))
                 .with_offscreen_indicator_policy(OffscreenIndicatorPolicy::standard())
         });
     ui.update(|window, cx| {
@@ -302,7 +298,7 @@ fn double_scale_pills_clear_each_other_edge_cards_and_the_minimap() {
             ),
         ];
         for quad in window.painted_quads().iter().filter(|q| {
-            (q.bounds.size.width.as_f32() / scale - 76.).abs() < 0.1
+            (q.bounds.size.width.as_f32() / scale - 52.).abs() < 0.1
                 && (q.bounds.size.height.as_f32() / scale - 44.).abs() < 0.1
         }) {
             let origin = point(
@@ -311,7 +307,7 @@ fn double_scale_pills_clear_each_other_edge_cards_and_the_minimap() {
             );
             let rect = jellyflow::ViewRect::new(
                 c.window_to_view(origin),
-                jellyflow::ViewSize::new(76., 44.),
+                jellyflow::ViewSize::new(52., 44.),
             );
             // A rounded pill may be split into multiple quads with the same bounds.
             if occupied[2..].contains(&rect) {
@@ -322,7 +318,7 @@ fn double_scale_pills_clear_each_other_edge_cards_and_the_minimap() {
                 "{rect:?} overlaps {occupied:?}"
             );
             occupied.push(rect);
-            let hit = c.pick_detail(origin + point(px(38.), px(22.))).unwrap();
+            let hit = c.pick_detail(origin + point(px(26.), px(22.))).unwrap();
             let CanvasPart::OffscreenIndicator { representative } = hit.part else {
                 panic!("{hit:?}")
             };
@@ -333,7 +329,7 @@ fn double_scale_pills_clear_each_other_edge_cards_and_the_minimap() {
         assert!(expected.is_empty(), "missing pills for {expected:?}");
         wave23::capture_clip_artifact(
             window,
-            c.appearance().theme.edge_label_bg,
+            c.appearance().theme.labels.background,
             "scaled-pills.svg",
         );
     });
@@ -348,11 +344,8 @@ fn scaled_indicator_hits_the_painted_pill_and_frames_its_representative() {
         wave23::mount_custom(graph, node_renderer(|_, _, _, _| div().size_full()), |c| {
             c.with_spatial_preset()
                 .with_host_reduce_motion(true)
-                .with_appearance(
-                    CanvasAppearance::default()
-                        .with_ui_scale(1.5)
-                        .with_minimap(MiniMapPlacement::Hidden),
-                )
+                .with_appearance(CanvasAppearance::default().with_ui_scale(1.5))
+                .with_minimap_placement(MiniMapPlacement::Hidden)
                 .with_offscreen_indicator_policy(OffscreenIndicatorPolicy::standard())
         });
     let pos = ui.update(|window, cx| {
@@ -362,7 +355,7 @@ fn scaled_indicator_hits_the_painted_pill_and_frames_its_representative() {
         let pill = quads
             .iter()
             .find(|q| {
-                (q.bounds.size.width.as_f32() / scale - 57.).abs() < 1.
+                (q.bounds.size.width.as_f32() / scale - 39.).abs() < 1.
                     && (q.bounds.size.height.as_f32() / scale - 33.).abs() < 1.
             })
             .unwrap();
@@ -377,7 +370,7 @@ fn scaled_indicator_hits_the_painted_pill_and_frames_its_representative() {
                 representative: distant
             }
         );
-        assert_eq!(hit.bounds.unwrap().size.width, 57.);
+        assert_eq!(hit.bounds.unwrap().size.width, 39.);
         p
     });
     ui.simulate_mouse_move(pos, None, Modifiers::default());
@@ -390,7 +383,7 @@ fn scaled_indicator_hits_the_painted_pill_and_frames_its_representative() {
                 representative: distant
             })
         );
-        wave23::capture_clip_artifact(window, c.appearance().theme.edge_selected, "indicator.svg");
+        wave23::capture_clip_artifact(window, c.appearance().theme.edges.selected, "indicator.svg");
     });
     ui.simulate_click(pos, Modifiers::default());
     ui.read(|cx| {

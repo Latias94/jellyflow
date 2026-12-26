@@ -4,7 +4,7 @@ use super::*;
 pub(crate) fn paint<T: GraphSource + ?Sized>(
     painter: &Painter,
     projection: Projection,
-    appearance: CanvasAppearance,
+    appearance: &CanvasAppearance,
     frame: &FramePlan,
     source: &T,
     label_rect: Option<Rect>,
@@ -12,13 +12,15 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
     callbacks: &mut FlowCanvasCallbacks<'_, T>,
 ) {
     let presentation = &frame.presentation;
-    let theme = appearance.theme;
+    let theme = &appearance.theme;
     use jellyflow::paint::{
-        DropPreviewOptions, DropPreviewPrimitive::*, build_drop_preview_primitives,
+        DropPreviewFrameInputs, DropPreviewPrimitive::*, build_drop_preview_primitives,
     };
     if let Some(drop) = presentation.drop_preview {
         let mut faded = painter.clone();
-        faded.multiply_opacity(frame.drop_preview_opacity);
+        faded.multiply_opacity(
+            frame.drop_preview_opacity * appearance.drop_preview.opacity.clamp(0., 1.),
+        );
         let painter = &faded;
         if let Some(custom) = callbacks.drop_preview_painter.as_mut()
             && custom(
@@ -35,19 +37,19 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
             return;
         }
         let labels = appearance.drop_preview_labels;
-        let mut options = DropPreviewOptions::egui_defaults();
+        let mut options = DropPreviewFrameInputs::egui_defaults();
         options.chrome = appearance.chrome;
         options.attach_label_rect = label_rect.map(|r| projection.local_rect(r));
         let font = FontId::proportional(12.);
         if matches!(drop.intent, DropIntent::DetachBranch { .. }) {
             options.detach_pill_size = (!labels.detach.is_empty()).then(|| {
                 let size = painter
-                    .layout_no_wrap(labels.detach.to_owned(), font.clone(), theme.text)
+                    .layout_no_wrap(labels.detach.to_owned(), font.clone(), theme.surface.ink)
                     .size();
                 ViewSize::new(66f32.max(size.x + 16.), 22f32.max(size.y + 6.))
             });
         }
-        build_drop_preview_primitives(frame, &options, scene);
+        build_drop_preview_primitives(frame, &appearance.drop_preview, &options, scene);
         for &primitive in &scene.primitives {
             match primitive {
                 RingRect {
@@ -57,15 +59,23 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                 } => {
                     let (fill, color) = match drop.intent {
                         DropIntent::AsChild { .. } => {
-                            (theme.valid.gamma_multiply(0.12), theme.valid)
+                            (theme.drop.insert.gamma_multiply(0.12), theme.drop.insert)
                         }
-                        DropIntent::MergeInto { .. } if width < 2. => {
-                            (Color32::TRANSPARENT, theme.invalid.gamma_multiply(0.85))
+                        DropIntent::MergeInto { .. }
+                            if appearance.drop_preview.double_merge_ring && width < 2. =>
+                        {
+                            (
+                                Color32::TRANSPARENT,
+                                theme.drop.merge_stroke.gamma_multiply(0.85),
+                            )
                         }
                         DropIntent::MergeInto { .. } => {
-                            (theme.invalid.gamma_multiply(0.18), theme.invalid)
+                            (theme.drop.merge_fill, theme.drop.merge_stroke)
                         }
-                        _ => (theme.accent.gamma_multiply(0.12), theme.accent),
+                        DropIntent::AttachToEdge { .. } => {
+                            (theme.drop.attach.gamma_multiply(0.12), theme.drop.attach)
+                        }
+                        _ => (theme.drop.container_fill, theme.drop.container_stroke),
                     };
                     painter.rect(
                         projection.screen_rect(rect),
@@ -83,10 +93,10 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                     end_radius,
                 } => {
                     let points = [start, end].map(|p| projection.screen(p));
-                    painter.line_segment(points, Stroke::new(width, theme.valid));
+                    painter.line_segment(points, Stroke::new(width, theme.drop.insert));
                     for (point, radius) in points.into_iter().zip([start_radius, end_radius]) {
                         if radius > 0. {
-                            painter.circle_filled(point, radius, theme.valid);
+                            painter.circle_filled(point, radius, theme.drop.insert);
                         }
                     }
                 }
@@ -97,14 +107,22 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                 } => {
                     let (fill, color) = match drop.intent {
                         DropIntent::Canvas { .. } => {
-                            (theme.valid.gamma_multiply(0.16), theme.valid)
+                            (theme.drop.external_fill, theme.drop.external_stroke)
                         }
-                        DropIntent::DetachBranch { .. } => (Color32::TRANSPARENT, theme.accent),
+                        DropIntent::DetachBranch { .. } => {
+                            (Color32::TRANSPARENT, theme.drop.attach)
+                        }
+                        DropIntent::AttachToEdge { .. } if width == 0. => {
+                            (theme.drop.attach, Color32::TRANSPARENT)
+                        }
                         DropIntent::AttachToEdge { .. } if radius > 5. => {
-                            (theme.accent, theme.surface)
+                            (theme.drop.attach, theme.surface.card)
                         }
-                        DropIntent::AttachToEdge { .. } => (Color32::TRANSPARENT, theme.background),
-                        _ => (theme.surface, theme.valid),
+                        DropIntent::AttachToEdge { .. } => {
+                            (Color32::TRANSPARENT, theme.surface.background)
+                        }
+                        DropIntent::SpliceEdge { .. } => (theme.surface.card, theme.drop.splice),
+                        _ => (theme.surface.card, theme.drop.insert),
                     };
                     painter.circle(
                         projection.screen(center),
@@ -118,7 +136,7 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                     for delta in [Vec2::X, Vec2::Y] {
                         painter.line_segment(
                             [p - delta * arm, p + delta * arm],
-                            Stroke::new(width, theme.valid),
+                            Stroke::new(width, theme.drop.splice),
                         );
                     }
                 }
@@ -130,12 +148,16 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                 } => {
                     let rect = projection.screen_rect(rect);
                     let (fill, width, color) = match (side, active) {
-                        (None, _) => (theme.surface, 1.5, theme.valid),
-                        (_, true) => (theme.valid.gamma_multiply(0.16), 1.8, theme.valid),
+                        (None, _) => (theme.surface.card, 1.5, theme.drop.insert),
+                        (_, true) => (
+                            theme.drop.insert.gamma_multiply(0.16),
+                            1.8,
+                            theme.drop.insert,
+                        ),
                         (_, false) => (
-                            theme.surface.gamma_multiply(0.9),
+                            theme.surface.card.gamma_multiply(0.9),
                             1.2,
-                            theme.valid.gamma_multiply(0.55),
+                            theme.drop.insert.gamma_multiply(0.55),
                         ),
                     };
                     painter.rect(
@@ -171,34 +193,30 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                     width,
                 } => {
                     let screen_rect = projection.screen_rect(rect);
-                    let fill_alpha = if matches!(drop.intent, DropIntent::DetachBranch { .. }) {
-                        0.16
+                    let (fill, stroke) = if matches!(drop.intent, DropIntent::DetachBranch { .. }) {
+                        (theme.drop.attach.gamma_multiply(0.16), theme.drop.attach)
                     } else {
-                        0.12
+                        (theme.drop.container_fill, theme.drop.container_stroke)
                     };
-                    painter.rect_filled(
-                        screen_rect,
-                        radius,
-                        theme.accent.gamma_multiply(fill_alpha),
-                    );
+                    painter.rect_filled(screen_rect, radius, fill);
                     let points = rounded_rect_outline(screen_rect, radius);
                     super::interaction::dashed_line(
                         painter,
                         &points,
-                        Stroke::new(width, theme.accent),
+                        Stroke::new(width, stroke),
                         (5.0, 4.0),
                     );
                 }
                 SolidRect { rect, radius } => {
-                    painter.rect_filled(projection.screen_rect(rect), radius, theme.accent);
+                    painter.rect_filled(projection.screen_rect(rect), radius, theme.drop.attach);
                 }
                 PillAnchor { rect, radius } => {
                     let rect = projection.screen_rect(rect);
                     painter.rect(
                         rect,
                         radius,
-                        theme.surface,
-                        Stroke::new(1.5, theme.accent),
+                        theme.surface.card,
+                        Stroke::new(1.5, theme.drop.attach),
                         StrokeKind::Inside,
                     );
                     if !labels.detach.is_empty() {
@@ -207,7 +225,7 @@ pub(crate) fn paint<T: GraphSource + ?Sized>(
                             Align2::CENTER_CENTER,
                             labels.detach,
                             font.clone(),
-                            theme.text,
+                            theme.surface.ink,
                         );
                     }
                 }

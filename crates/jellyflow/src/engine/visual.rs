@@ -231,6 +231,15 @@ struct PaintedEdge {
 
 #[derive(Debug, Clone, Copy)]
 struct PaintedEdgeDescriptor {
+    lod_opacity: f32,
+    proxied: bool,
+    hide_markers: bool,
+    simplified_lod: bool,
+    source_marker: crate::EdgeMarkerKind,
+    target_marker: crate::EdgeMarkerKind,
+    source_marker_backoff_px: f32,
+    target_marker_backoff_px: f32,
+
     group: Option<crate::TrunkGroupKey>,
     view_edge: ViewEdgeId,
     kind: crate::EdgeKind,
@@ -657,6 +666,14 @@ impl CanvasEngine {
                     }),
                 };
                 self.exiting.edges.push(PaintedEdgeDescriptor {
+                    lod_opacity: edge.lod_opacity,
+                    proxied: edge.proxied,
+                    hide_markers: edge.hide_markers,
+                    simplified_lod: edge.simplified_lod,
+                    source_marker: edge.source_marker,
+                    target_marker: edge.target_marker,
+                    source_marker_backoff_px: edge.source_marker_backoff_px,
+                    target_marker_backoff_px: edge.target_marker_backoff_px,
                     group: edge.trunk_group,
                     view_edge: edge.view_edge,
                     kind: edge.kind,
@@ -824,6 +841,15 @@ impl CanvasEngine {
                         owned
                     };
                     before.0.push(Ghost::Edge(ExitingEdgeItem {
+                        lod_opacity: edge.lod_opacity,
+                        proxied: edge.proxied,
+                        hide_markers: edge.hide_markers,
+                        simplified_lod: edge.simplified_lod,
+                        source_marker: edge.source_marker,
+                        target_marker: edge.target_marker,
+                        source_marker_backoff_px: edge.source_marker_backoff_px,
+                        target_marker_backoff_px: edge.target_marker_backoff_px,
+
                         view_edge: edge.view_edge,
                         reason,
                         kind: edge.kind,

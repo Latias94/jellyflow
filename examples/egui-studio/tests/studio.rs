@@ -232,7 +232,7 @@ fn shader_inspector_and_lab_share_one_slot() {
 #[test]
 fn lab_controls_apply_live_copy_and_reset_without_leaking_across_tabs() {
     let mut s = Studio::new(StudioTab::Study);
-    let original = s.app.study.canvas.appearance.theme;
+    let original = s.app.study.canvas.appearance.theme.clone();
     let before = *s.app.study.canvas.engine.profile();
     s.click("Lab");
     assert!(s.app.lab_open);
@@ -298,6 +298,11 @@ fn lab_controls_apply_live_copy_and_reset_without_leaking_across_tabs() {
     );
     let compiled = include!("fixtures/lab.rs");
     assert_eq!(compiled.debug_overlay(), s.app.study.canvas.debug_overlay());
+    assert_eq!(compiled.appearance, s.app.study.canvas.appearance);
+    assert_eq!(
+        compiled.engine.profile().scene.minimap,
+        s.app.study.canvas.engine.profile().scene.minimap
+    );
     assert_eq!(
         compiled.appearance.theme,
         s.app.study.canvas.appearance.theme
@@ -321,8 +326,8 @@ fn lab_controls_apply_live_copy_and_reset_without_leaking_across_tabs() {
             .connect_handle_hover_glyph
     );
     assert_eq!(
-        compiled.appearance.adornment_min_hit_size,
-        egui::Vec2::splat(28.0)
+        compiled.appearance.min_hit_sizes.adornment,
+        jellyflow::ViewSize::new(28., 28.)
     );
     assert_eq!(
         compiled.engine.profile().motion,
@@ -506,7 +511,7 @@ fn lab_keeps_one_drawer_and_preserves_each_scene_when_switching() {
     );
     s.click("Reset Defaults");
     assert_eq!(
-        s.app.active_canvas().appearance.theme.background,
+        s.app.active_canvas().appearance.theme.surface.background,
         egui::Color32::from_rgb(249, 250, 252)
     );
     s.app.research.follow_hash("#research/tree");
@@ -826,4 +831,56 @@ fn lab_connect_handles_and_body_drag_connect_controls_isolate_per_tab_and_emit_s
         restored.node_body_connect_modifier,
         NodeBodyConnectModifier::AltShift
     );
+}
+
+#[test]
+fn default_appearance_preserves_live_and_restored_minimap_placement() {
+    use jellyflow::{CanvasProfile, GraphStore, MiniMapPlacement, ViewPoint};
+    use jellyflow_egui::{FlowCanvasCallbacks, FlowCanvasState, NodeRenderContext};
+    let mut profile = CanvasProfile::default();
+    profile.scene.minimap.placement = MiniMapPlacement::TopLeft;
+    let json = serde_json::to_string(&profile.scene).unwrap();
+    for scene in [profile.scene, serde_json::from_str(&json).unwrap()] {
+        profile.scene = scene;
+        let ctx = egui::Context::default();
+        let mut canvas = FlowCanvasState::new(profile);
+        let mut graph = jellyflow::Graph::new();
+        graph.add_node(
+            jellyflow::Node::new("Topic", CanvasPoint::new(120., 80.), ())
+                .with_fixed_size(jellyflow::CanvasSize::new(100., 50.)),
+        );
+        let mut store = GraphStore::new(graph);
+        let mut render = |canvas: &mut FlowCanvasState| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800., 600.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut node =
+                        |_: &mut egui::Ui, _: &GraphStore, _: &mut NodeRenderContext<'_>| {};
+                    canvas.show(ui, &mut store, &mut FlowCanvasCallbacks::new(&mut node));
+                },
+            );
+            output.textures_delta.clear();
+        };
+        render(&mut canvas);
+        assert_eq!(
+            canvas.engine.profile().scene.minimap.placement,
+            MiniMapPlacement::TopLeft
+        );
+        assert_eq!(
+            canvas.minimap_bounds().unwrap().origin,
+            ViewPoint::new(scene.minimap.insets.left, scene.minimap.insets.top)
+        );
+        let mut hidden = scene;
+        hidden.minimap.placement = MiniMapPlacement::Hidden;
+        canvas.set_scene_settings(hidden);
+        assert!(canvas.engine.minimap_panel_rect().is_none());
+        render(&mut canvas);
+        assert!(canvas.minimap_bounds().is_none());
+    }
 }

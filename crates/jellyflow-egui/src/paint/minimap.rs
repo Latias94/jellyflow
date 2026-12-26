@@ -6,7 +6,7 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
     source: &S,
     context: MiniMapPaintContext,
     scene: &MiniMapScene,
-    appearance: CanvasAppearance,
+    appearance: &CanvasAppearance,
     callbacks: &mut FlowCanvasCallbacks<'_, S>,
     overlay: Option<&mut MiniMapOverlayPainter<'_, S>>,
 ) {
@@ -29,12 +29,12 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
         painter.add(shadow.as_shape(rect, corner));
     }
     let painter = painter.with_clip_rect(rect);
-    let theme = appearance.theme;
+    let theme = &appearance.theme.minimap;
     painter.rect(
         rect,
         corner,
-        theme.surface,
-        Stroke::new(border, theme.grid),
+        theme.background,
+        Stroke::new(border, theme.border),
         StrokeKind::Inside,
     );
     if let Some(color) = panel.top_rim
@@ -66,11 +66,11 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
                 style(source, node)
             });
         let base = if node.selected {
-            theme.accent
+            theme.node_selected
         } else if node.is_container {
-            theme.grid
+            theme.container
         } else {
-            theme.flow
+            theme.node
         };
         let opacity = if node.emphasis == NodeEmphasis::Dimmed && !node.selected {
             finite_opacity(
@@ -91,7 +91,7 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
         };
         let border = style.border.or_else(|| {
             (!node.is_container && (node.selected || node.emphasis == NodeEmphasis::Highlighted))
-                .then_some(theme.accent)
+                .then_some(theme.node_selected)
         });
         let radius = clamp_decoration(panel.node_corner_radius, rect);
         tess.tessellate_rect(
@@ -132,10 +132,7 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
         paint_node(node, &mut tess, &mut mesh);
     }
     if panel.edge_width.is_finite() && panel.edge_width > 0.0 {
-        let stroke = Stroke::new(
-            clamp_decoration(panel.edge_width, rect),
-            theme.flow.gamma_multiply(0.45),
-        );
+        let stroke = Stroke::new(clamp_decoration(panel.edge_width, rect), theme.edge);
         for &(from, to) in &scene.edges {
             tess.tessellate_line_segment(
                 [context.view_to_screen(from), context.view_to_screen(to)],
@@ -158,10 +155,10 @@ pub(crate) fn minimap<S: GraphSource + ?Sized>(
         painter.rect(
             lens,
             clamp_decoration(panel.viewport_corner_radius, lens),
-            theme.accent.gamma_multiply(0.10),
+            theme.viewport_fill,
             Stroke::new(
                 clamp_decoration(panel.viewport_border_width, lens),
-                theme.accent,
+                theme.viewport_stroke,
             ),
             StrokeKind::Inside,
         );

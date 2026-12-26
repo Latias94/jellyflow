@@ -418,6 +418,7 @@ pub(crate) struct MiniMapKey {
     pub chrome: u64,
     pub show_edges: bool,
     pub max_edges: Option<usize>,
+    pub safe_insets: crate::ViewInsets,
     pub reconnecting: Option<crate::EdgeId>,
     pub detached_branch: Option<NodeId>,
 }
@@ -513,6 +514,7 @@ pub struct CanvasEngine {
     observed_viewport: crate::ViewportTransform,
     observed_revisions: crate::ViewRevisions,
     native_indicators: bool,
+    hide_drop_badges: bool,
     hit_plan: Option<HitPlan>,
     overlays: Vec<OverlayRegistration>,
     // While chrome is being rebuilt, move the native data here to preserve valid measurements.
@@ -525,7 +527,7 @@ pub struct CanvasEngine {
     occluder_rev: u64,
     occluders: std::sync::Arc<[ViewRect]>,
     minimap_override: Option<Option<ViewRect>>,
-    minimap_padding_px: f32,
+    minimap_padding_px: Option<f32>,
     pub(crate) minimap_cache: Option<Box<MiniMapCache>>,
     keyboard_focus_visible: bool,
     keyboard_reveal: Option<(NodeId, crate::ViewportTransform)>,
@@ -552,6 +554,7 @@ impl CanvasEngine {
             .camera
             .constrain(view.viewport)
             .unwrap_or(view.viewport);
+        view.summary_bracket_shape = profile.scene.summary_bracket_shape;
         view.set_parallel_edge_spacing(profile.scene.parallel_edge_spacing);
         view.set_side_anchor_fan_out(profile.scene.side_anchor_fan_out);
         view.set_min_node_hit_size(profile.scene.min_node_hit_size_px);
@@ -626,6 +629,7 @@ impl CanvasEngine {
             observed_viewport: Default::default(),
             observed_revisions: Default::default(),
             native_indicators: false,
+            hide_drop_badges: false,
             hit_plan: None,
             overlays: Vec::new(),
             saved_hits: Default::default(),
@@ -637,7 +641,7 @@ impl CanvasEngine {
             occluder_rev: 0,
             occluders: Default::default(),
             minimap_override: None,
-            minimap_padding_px: 8.0,
+            minimap_padding_px: None,
             minimap_cache: None,
             keyboard_focus_visible: false,
             keyboard_reveal: None,
@@ -660,6 +664,7 @@ impl CanvasEngine {
     pub fn set_scene_settings(&mut self, mut scene: SceneSettings) {
         scene.structural_connectors = self.view.validated_connectors(scene.structural_connectors);
         if self.controller.profile.scene != scene {
+            self.view.summary_bracket_shape = scene.summary_bracket_shape;
             self.controller.profile.scene = scene;
             self.view.advance_scene_rev();
             self.view.clear_drop_labels();
@@ -1305,6 +1310,7 @@ impl CanvasEngine {
         let mut effects = self.cancel_gesture();
         self.clear_space_pan();
         self.hit_stamp = None;
+        self.view.summary_bracket_shape = profile.scene.summary_bracket_shape;
         self.controller.profile = profile;
         self.configure_motion();
         self.view.clear_drop_labels();

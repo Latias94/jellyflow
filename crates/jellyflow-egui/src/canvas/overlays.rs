@@ -67,11 +67,10 @@ impl FlowCanvasState {
     }
 
     pub(super) fn sync_scene_settings(&mut self, viewport: ViewSize) {
-        self.engine.sync_minimap_override(
-            viewport,
-            self.appearance.minimap,
-            &self.appearance.minimap_style,
-        );
+        self.engine
+            .sync_drop_preview_style(&self.appearance.drop_preview);
+        let layout = self.engine.profile().scene.minimap;
+        self.engine.sync_minimap_override(viewport, &layout);
     }
 
     pub(super) fn sync_scene_settings_if_known(&mut self) -> bool {
@@ -98,14 +97,10 @@ impl FlowCanvasState {
         let minimap = frame.minimap_projection;
         self.minimap_bounds = minimap.map(|map| map.panel_rect);
         if let Some(map) = minimap {
-            let mut options = self
-                .appearance
-                .minimap_options
-                .with_safe_insets(self.safe_insets());
-            options.show_edges = self
-                .appearance
-                .minimap_style
-                .show_edges_or(options.show_edges);
+            let mut options =
+                jellyflow::MiniMapOptions::with_edges(self.appearance.minimap_show_edges)
+                    .with_safe_insets(self.safe_insets());
+            options.max_edges = self.appearance.minimap_max_edges;
             let frozen = self.engine.is_minimap_dragging();
             jellyflow::build_minimap_scene_into(
                 target,
@@ -122,7 +117,7 @@ impl FlowCanvasState {
                 target,
                 context,
                 &self.minimap_scene,
-                self.appearance,
+                &self.appearance,
                 callbacks,
                 overlay,
             );
@@ -130,7 +125,135 @@ impl FlowCanvasState {
     }
 }
 
+/// One entry per visible, nonempty label. The galley owns the cache key's text.
+#[derive(Default)]
+pub(super) struct LabelGalleys {
+    entries: Vec<(usize, std::sync::Arc<egui::Galley>)>,
+    style: Option<(u32, Color32, u32)>,
+}
+
+impl LabelGalleys {
+    fn begin(&mut self, font: &FontId, color: Color32, scale: f32) {
+        let style = (font.size.to_bits(), color, scale.to_bits());
+        if self.style != Some(style) {
+            self.entries.clear();
+            self.style = Some(style);
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        slot: usize,
+        index: usize,
+        text: &str,
+        layout: impl FnOnce() -> std::sync::Arc<egui::Galley>,
+    ) -> Vec2 {
+        if let Some((id, galley)) = self.entries.get_mut(slot) {
+            *id = index;
+            if galley.text() != text {
+                *galley = layout();
+            }
+        } else {
+            self.entries.push((index, layout()));
+        }
+        self.entries[slot].1.size()
+    }
+}
+
 impl OverlayPainter<'_> {
+    fn paint_default_labels<T: GraphSource + ?Sized>(
+        &mut self,
+        source: &T,
+        frame: &FramePlan,
+        hits: &mut jellyflow::FrameHits,
+        pass: &mut jellyflow::paint::EdgeLabelPass,
+        scratch: &mut jellyflow::paint::EdgeLabelPassScratch,
+    ) {
+        let a = self.appearance;
+        let painter = self.ui.painter_at(self.projection.rect);
+        let clip = self.projection.local_rect(painter.clip_rect());
+        let font = FontId::proportional(a.chrome.edge_label_font_size.max(1.));
+        let padding = vec2(
+            a.chrome.edge_label_padding_x.max(0.),
+            a.chrome.edge_label_padding_y.max(0.),
+        );
+        let colors = &a.theme.labels;
+        self.galleys
+            .begin(&font, colors.text, painter.pixels_per_point());
+        let mut count = 0;
+        for (index, (item, candidate)) in frame
+            .edge_labels()
+            .iter()
+            .zip(pass.candidates_mut())
+            .enumerate()
+        {
+            let Some(edge) = source.edge(item.edge) else {
+                continue;
+            };
+            let Some((text, _)) = edge.label_at(item.label_index) else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            let size = self.galleys.prepare(count, index, text, || {
+                painter.layout_no_wrap(text.into(), font.clone(), colors.text)
+            }) + 2. * padding;
+            count += 1;
+            candidate.size = ViewSize::new(size.x, size.y);
+        }
+        self.galleys.entries.truncate(count);
+        pass.resolve_layout_with_hits(frame, hits, scratch);
+        for &(index, ref galley) in &self.galleys.entries {
+            let Some(bounds) = pass.rect(index) else {
+                continue;
+            };
+            let (visual, hit) = jellyflow::clip_hit_rect(bounds, clip, a.min_hit_sizes.edge_label);
+            if !visual.is_positive_finite() {
+                continue;
+            }
+            let rect = self.projection.screen_rect(bounds);
+            let item = frame.edge_labels()[index];
+            let mut pill = painter.clone();
+            if jellyflow::should_dim_edge_label(
+                item.selected,
+                item.hovered,
+                pass.is_attach_target(index),
+                item.emphasis == jellyflow::NodeEmphasis::Dimmed,
+            ) {
+                pill.multiply_opacity(crate::theme::finite_opacity(
+                    a.chrome.dimmed_label_opacity,
+                    jellyflow::CanvasChromeStyle::egui_defaults().dimmed_label_opacity,
+                ));
+            }
+            let border = if pass.is_attach_target(index) {
+                a.theme.drop.attach
+            } else if item.selected {
+                a.theme.interaction.selection
+            } else if item.hovered {
+                a.theme.interaction.hover
+            } else {
+                colors.border
+            };
+            pill.rect(
+                rect,
+                a.chrome.edge_label_corner_radius.min(rect.height() * 0.5),
+                colors.background,
+                Stroke::new(1., border),
+                StrokeKind::Inside,
+            );
+            pill.galley(
+                rect.center() - galley.size() * 0.5,
+                galley.clone(),
+                colors.text,
+            );
+            pass.report_feedback(
+                index,
+                jellyflow::paint::EdgeLabelFeedback::Visible { visual, hit },
+            );
+        }
+    }
+
     pub(super) fn paint_edge_labels<T: GraphSource + ?Sized>(
         &mut self,
         source: &T,
@@ -140,11 +263,19 @@ impl OverlayPainter<'_> {
         pass: &mut jellyflow::paint::EdgeLabelPass,
         scratch: &mut jellyflow::paint::EdgeLabelPassScratch,
     ) -> Option<Rect> {
+        if callbacks.edge_label.is_some() || !self.appearance.default_edge_labels {
+            self.galleys.entries.clear();
+        }
         let (attach_target, candidates) =
-            pass.prepare_candidates_with_attach(frame, source, &self.chrome, scratch);
+            pass.prepare_candidates_with_attach(frame, source, &self.appearance.chrome, scratch);
         let Some(overlay) = callbacks.edge_label.as_mut() else {
+            if self.appearance.default_edge_labels {
+                self.paint_default_labels(source, frame, hits, pass, scratch);
+            }
             pass.finalize(scratch, hits);
-            return None;
+            return pass
+                .attach_label_rect
+                .map(|r| self.projection.screen_rect(r));
         };
         let projection = self.projection;
         let zoom = frame.viewport.zoom;
@@ -214,7 +345,7 @@ impl OverlayPainter<'_> {
             let (_, hit) = jellyflow::clip_hit_rect(
                 visual,
                 projection.local_rect(clip),
-                ViewSize::new(self.label_min_hit_size.x, self.label_min_hit_size.y),
+                self.appearance.min_hit_sizes.edge_label,
             );
             pass.report_feedback(
                 index,
@@ -297,7 +428,7 @@ impl OverlayPainter<'_> {
                 if let Some(outcome) = frame.place_selection_overlay_avoiding(
                     safe,
                     size(extent),
-                    self.overlay_margin_px,
+                    self.appearance.overlay_margin_px,
                     memory.previous(document, kind),
                     hits,
                     measured.pending.placed(),
@@ -332,7 +463,7 @@ impl OverlayPainter<'_> {
             if let Some((_, _, outcome)) = frame.place_node_hover_chrome_avoiding(
                 safe,
                 size(extent),
-                self.overlay_margin_px,
+                self.appearance.overlay_margin_px,
                 memory.previous(document, kind),
                 hits,
                 measured.pending.placed(),
@@ -436,9 +567,8 @@ pub(super) struct OverlayPainter<'a> {
     pub(super) ui: &'a mut Ui,
     pub(super) canvas_id: Id,
     pub(super) projection: Projection,
-    pub(super) chrome: jellyflow::CanvasChromeStyle,
-    pub(super) label_min_hit_size: Vec2,
-    pub(super) overlay_margin_px: f32,
+    pub(super) appearance: &'a CanvasAppearance,
+    pub(super) galleys: &'a mut LabelGalleys,
     pub(super) engine: &'a mut CanvasEngine,
     pub(super) widgets: &'a mut WidgetRegions,
 }
@@ -501,7 +631,7 @@ pub(super) fn paint_drag_ghost(
     response: &Response,
     payload: &ExternalDragPayload,
     pos: Pos2,
-    appearance: CanvasAppearance,
+    appearance: &CanvasAppearance,
 ) {
     let painter = ui.ctx().layer_painter(egui::LayerId::new(
         Order::Tooltip,
@@ -510,16 +640,50 @@ pub(super) fn paint_drag_ghost(
     let galley = painter.layout_no_wrap(
         payload.title.clone(),
         FontId::proportional(11.5),
-        Color32::WHITE,
+        appearance.theme.surface.ink,
     );
     let origin = pos + vec2(14.0, 14.0);
     let rect = Rect::from_min_size(origin, galley.size() + vec2(18.0, 10.0));
     painter.rect(
         rect,
         6,
-        Color32::from_rgba_unmultiplied(30, 42, 66, 232),
-        Stroke::new(1.2, appearance.theme.accent),
+        appearance.theme.drop.external_fill,
+        Stroke::new(1.2, appearance.theme.drop.external_stroke),
         StrokeKind::Inside,
     );
-    painter.galley(origin + vec2(9.0, 5.0), galley, Color32::WHITE);
+    painter.galley(
+        origin + vec2(9.0, 5.0),
+        galley,
+        appearance.theme.surface.ink,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_label_preparation_reuses_layout_and_invalidates_on_style_or_text_changes() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let mut cache = LabelGalleys::default();
+            let mut layouts = 0;
+            let mut prepare = |text: &str, size, color, scale| {
+                let font = FontId::proportional(size);
+                cache.begin(&font, color, scale);
+                cache.prepare(0, 1, text, || {
+                    layouts += 1;
+                    ui.painter().layout_no_wrap(text.into(), font, color)
+                });
+                (cache.entries.as_ptr(), layouts)
+            };
+            let first = prepare("link", 12., Color32::RED, 1.);
+            assert_eq!(prepare("link", 12., Color32::RED, 1.), first);
+            assert_eq!(prepare("edit", 12., Color32::RED, 1.).1, 2);
+            assert_eq!(prepare("edit", 14., Color32::RED, 1.).1, 3);
+            assert_eq!(prepare("edit", 14., Color32::BLUE, 1.).1, 4);
+            assert_eq!(prepare("edit", 14., Color32::BLUE, 2.).1, 5);
+        });
+        output.textures_delta.clear();
+    }
 }

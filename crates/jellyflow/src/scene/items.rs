@@ -462,6 +462,7 @@ pub struct TrunkGroupKey {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SummaryBracketPaintItem {
+    pub shape: crate::SummaryBracketShape,
     pub hover_progress: f32,
     pub emphasis_dim: f32,
     pub summary_node: NodeId,
@@ -499,6 +500,7 @@ impl SummaryBracketPaintItem {
             hover_progress: 0.,
             emphasis_dim: 0.,
             summary_node,
+            shape: Default::default(),
             parent,
             side,
             path: BracketPath::Owned(path),
@@ -630,6 +632,7 @@ impl EdgePaintPlan {
         };
         self.summary_brackets.push(SummaryBracketPaintItem {
             summary_node,
+            shape: Default::default(),
             parent,
             side,
             path,
@@ -828,6 +831,14 @@ pub struct ExitingEdgeItem {
     pub kind: EdgeKind,
     pub path: std::sync::Arc<EdgePath>,
     pub opacity: f32,
+    pub lod_opacity: f32,
+    pub proxied: bool,
+    pub hide_markers: bool,
+    pub simplified_lod: bool,
+    pub source_marker: EdgeMarkerKind,
+    pub target_marker: EdgeMarkerKind,
+    pub source_marker_backoff_px: f32,
+    pub target_marker_backoff_px: f32,
     pub branch_depth: u16,
     pub root_branch: Option<NodeId>,
 }

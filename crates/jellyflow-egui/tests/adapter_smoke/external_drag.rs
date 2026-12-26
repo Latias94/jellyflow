@@ -110,6 +110,7 @@ fn drag_roots_stationary_alt_modifier_and_external_drop_preview_align_with_core(
     );
     let mut store = GraphStore::new(graph);
     let mut profile = jellyflow::CanvasProfile::mindmap();
+    profile.motion = jellyflow::MotionProfile::instant();
     profile.drop.merge_mode = jellyflow::DropMergeMode::AltOnly;
     let mut canvas = FlowCanvasState::new(profile);
     let egui = egui::Context::default();
@@ -123,13 +124,17 @@ fn drag_roots_stationary_alt_modifier_and_external_drop_preview_align_with_core(
         roles.clear();
         let raw = raw_frame(time, events);
         let mut drop_out = None;
-        let _ = run_frame(&egui, raw, |ui| {
+        let output = run_frame(&egui, raw, |ui| {
             let mut draw = |_: &mut egui::Ui, _: &GraphStore, ctx: &mut NodeRenderContext<'_>| {
                 roles.push((ctx.id(), ctx.is_dragged(), ctx.is_drag_root()));
             };
             let mut cb = FlowCanvasCallbacks::new(&mut draw);
             drop_out = canvas.show(ui, store, &mut cb).external_drop();
         });
+        if time == 0.10 {
+            let colors = &canvas.appearance.theme.drop;
+            assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Rect(r) if r.fill==colors.merge_fill && r.stroke.color==colors.merge_stroke)));
+        }
         drop_out
     };
 
@@ -246,7 +251,9 @@ fn paused_external_drag_termination_allows_the_next_pointer_capture() {
             let mut store = store_with_graph_clipboard();
             let mut canvas = FlowCanvasState::default();
             if minimap {
-                canvas.appearance.minimap = MiniMapPlacement::TopLeft;
+                crate::support::configure_minimap(&mut canvas, |m| {
+                    m.placement = MiniMapPlacement::TopLeft
+                });
             } else {
                 canvas.set_occluders(&[ViewRect::new(
                     ViewPoint::default(),

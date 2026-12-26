@@ -265,7 +265,10 @@ pub(crate) fn prepare<'a, S: GraphSource + ?Sized>(
             e.touch(range.parent)?;
             e.set_summary(
                 *summary,
-                Some(BranchSummary::new(range.parent, targets.iter().copied())),
+                Some(
+                    BranchSummary::new(range.parent, targets.iter().copied())
+                        .with_shape(range.shape),
+                ),
             )?;
         }
         Command::DetachSummary { summary } => {

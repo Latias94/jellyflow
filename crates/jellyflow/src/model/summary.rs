@@ -6,11 +6,22 @@ use crate::ids::NodeId;
 
 use super::BranchSide;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum SummaryBracketShape {
+    #[default]
+    CurlyBrace,
+    SquareBracket,
+    StraightBar,
+}
+
 /// A sibling range owned by a separate summary subtree.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct BranchSummary {
     pub parent: NodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<SummaryBracketShape>,
     pub targets: Vec<NodeId>,
 }
 
@@ -19,10 +30,16 @@ impl BranchSummary {
         let mut seen = BTreeSet::new();
         Self {
             parent,
+            shape: None,
             targets: targets.into_iter().filter(|id| seen.insert(*id)).collect(),
         }
     }
 
+    #[must_use]
+    pub fn with_shape(mut self, shape: impl Into<Option<SummaryBracketShape>>) -> Self {
+        self.shape = shape.into();
+        self
+    }
     /// Checks target membership, wing compatibility and sibling contiguity.
     pub fn valid_range(&self, owner: NodeId, source: &dyn crate::GraphSource) -> bool {
         if self.parent == owner || self.targets.is_empty() || source.node(self.parent).is_none() {

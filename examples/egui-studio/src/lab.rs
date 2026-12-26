@@ -1,5 +1,5 @@
 //! Live, per-tab presentation settings. The document and camera stay with the scene.
-use super::{ResearchArchetype, StudioApp, StudioTab, study};
+use super::{ResearchArchetype, StudioApp, StudioTab};
 use egui::{Button, Color32, Context, Frame, Key, Modifiers, Panel, RichText, Ui};
 use jellyflow::{
     CanvasChromeStyle, CanvasDiagnostics, CanvasWake, ConnectHandleGlyph, ConnectHandleVisualStyle,
@@ -9,6 +9,13 @@ use jellyflow::{
     ResizeHandleStyle, SideAnchorFanOutPolicy, ZoomMeasurementPolicy,
 };
 use jellyflow_egui::{CanvasTheme, FlowCanvasState};
+use std::sync::LazyLock;
+
+mod appearance;
+
+static DARK: LazyLock<CanvasTheme> = LazyLock::new(CanvasTheme::dark);
+static AAA_LIGHT: LazyLock<CanvasTheme> = LazyLock::new(CanvasTheme::high_contrast_light);
+pub(super) static AAA_DARK: LazyLock<CanvasTheme> = LazyLock::new(CanvasTheme::high_contrast_dark);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum LabSection {
@@ -110,7 +117,7 @@ impl Settings {
         }
     }
 
-    fn apply(self, canvas: &mut FlowCanvasState, normal: CanvasTheme, dark: bool) {
+    fn apply(self, canvas: &mut FlowCanvasState, normal: &CanvasTheme, dark: bool) {
         let mut scene = canvas.engine.profile().scene;
         scene.zoom_measurement_policy = self.measurement;
         scene.side_anchor_fan_out = self.fan_out;
@@ -131,11 +138,14 @@ impl Settings {
             canvas.set_motion_profile(MotionProfile::for_preset(self.motion));
         }
         canvas.set_debug_overlay(self.overlay);
-        canvas.appearance.theme = match (self.contrast, dark) {
+        let theme = match (self.contrast, dark) {
             (false, _) => normal,
-            (true, true) => CanvasTheme::high_contrast_dark(),
-            (true, false) => CanvasTheme::high_contrast_light(),
+            (true, true) => &AAA_DARK,
+            (true, false) => &AAA_LIGHT,
         };
+        if canvas.appearance.theme != *theme {
+            canvas.appearance.theme.clone_from(theme);
+        }
         canvas.appearance.chrome.connect_handle_visual_style = self.connect_style;
         canvas.appearance.chrome.connect_handle_hover_glyph = self.connect_glyph;
     }
@@ -228,7 +238,7 @@ impl Lab {
 }
 
 impl StudioApp {
-    fn lab_target(&mut self) -> (&mut FlowCanvasState, CanvasTheme, &'static str) {
+    fn lab_target(&mut self) -> (&mut FlowCanvasState, &CanvasTheme, &'static str) {
         match self.active_tab {
             StudioTab::Study | StudioTab::Mindmap => {
                 let editor = if self.active_tab == StudioTab::Study {
@@ -236,11 +246,7 @@ impl StudioApp {
                 } else {
                     &mut self.mindmap.editor
                 };
-                (
-                    &mut editor.canvas,
-                    study::styles::canvas_theme(&editor.theme.palette),
-                    "mindmap",
-                )
+                (&mut editor.canvas, &editor.normal_theme, "mindmap")
             }
             StudioTab::Research => {
                 let (canvas, theme, view) = self.research.lab_canvas();
@@ -251,8 +257,8 @@ impl StudioApp {
                 };
                 (canvas, theme, profile)
             }
-            StudioTab::Shader => (&mut self.shader.canvas, CanvasTheme::dark(), "shader_graph"),
-            StudioTab::Stress => (&mut self.stress.canvas, CanvasTheme::dark(), "workflow"),
+            StudioTab::Shader => (&mut self.shader.canvas, &DARK, "shader_graph"),
+            StudioTab::Stress => (&mut self.stress.canvas, &DARK, "workflow"),
         }
     }
 
@@ -649,35 +655,8 @@ fn readout(ui: &mut Ui, d: CanvasDiagnostics, wake: CanvasWake, zoom: f32) {
 fn snippet(canvas: &FlowCanvasState, base: &str, dark: bool) -> String {
     let profile = canvas.engine.profile();
     let s = &profile.scene;
-    let theme = canvas.appearance.theme;
-    let (constructor, stock) = if theme == CanvasTheme::high_contrast_dark() {
-        ("high_contrast_dark", theme)
-    } else if theme == CanvasTheme::high_contrast_light() {
-        ("high_contrast_light", theme)
-    } else if dark {
-        ("dark", CanvasTheme::dark())
-    } else {
-        ("light", CanvasTheme::light())
-    };
-    let mut overrides = String::new();
-    for (field, color, default) in [
-        ("background", theme.background, stock.background),
-        ("grid", theme.grid, stock.grid),
-        ("grid_major", theme.grid_major, stock.grid_major),
-        ("text", theme.text, stock.text),
-        ("surface", theme.surface, stock.surface),
-        ("accent", theme.accent, stock.accent),
-        ("structural", theme.structural, stock.structural),
-        ("reference", theme.reference, stock.reference),
-    ] {
-        if color != default {
-            let [r, g, b, a] = color.to_array();
-            overrides.push_str(&format!(
-                "    theme.{field} = egui::Color32::from_rgba_premultiplied({r}, {g}, {b}, {a});\n"
-            ));
-        }
-    }
-    let mutable = if overrides.is_empty() { "" } else { "mut " };
+    let theme_block = appearance::theme_code(&canvas.appearance.theme, dark);
+    let minimap = appearance::minimap_code(s.minimap);
     let resize_line = if s.resize_handle_style == ResizeHandleStyle::default() {
         String::new()
     } else {
@@ -766,18 +745,19 @@ fn snippet(canvas: &FlowCanvasState, base: &str, dark: bool) -> String {
         }
         chrome_block.push_str(";\n");
     }
-    let comfortable = canvas.appearance.adornment_min_hit_size == egui::Vec2::splat(28.0)
-        && canvas.appearance.edge_label_min_hit_size == egui::Vec2::splat(28.0)
-        && canvas.appearance.host_part_min_hit_size == egui::Vec2::splat(28.0);
-    let mut appearance_chain = String::from("    let appearance = CanvasAppearance::default()");
+    let comfortable = canvas.appearance.min_hit_sizes
+        == jellyflow::MinHitSizes::uniform(jellyflow::ViewSize::new(28., 28.));
+    let mut appearance_chain = String::from("    let mut appearance = CanvasAppearance::default()");
     if comfortable {
         appearance_chain.push_str("\n        .with_comfortable_hit_targets()");
     }
     appearance_chain.push_str("\n        .with_theme(theme)");
+    appearance_chain.push_str(&appearance::style_chain(&canvas.appearance));
     if custom_chrome {
         appearance_chain.push_str("\n        .with_chrome(chrome)");
     }
     appearance_chain.push_str(";\n");
+    appearance_chain.push_str(&appearance::style_fields(&canvas.appearance));
     let overlay = match canvas.debug_overlay() {
         value if value == DebugOverlayOptions::hud() => "DebugOverlayOptions::hud()".to_owned(),
         value if value == DebugOverlayOptions::all() => "DebugOverlayOptions::all()".to_owned(),
@@ -808,6 +788,8 @@ fn snippet(canvas: &FlowCanvasState, base: &str, dark: bool) -> String {
     let mut profile = CanvasProfile::{base}();
     profile.motion = MotionProfile::for_preset(MotionPreset::{motion:?});
     let mut scene: SceneSettings = profile.scene;
+{minimap}
+    scene.summary_bracket_shape = SummaryBracketShape::{bracket:?};
     scene.zoom_measurement_policy = ZoomMeasurementPolicy::{measurement:?};
     scene.side_anchor_fan_out = SideAnchorFanOutPolicy::{fan};
     scene.edge_crossings = EdgeCrossingPolicy::{gaps};
@@ -815,11 +797,11 @@ fn snippet(canvas: &FlowCanvasState, base: &str, dark: bool) -> String {
     scene.offscreen_indicators = OffscreenIndicatorPolicy::{indicators};
 {resize_line}    profile.scene = scene;
 {connect_lines}{budget_block}
-    let {mutable}theme = CanvasTheme::{constructor}();
-{overrides}{chrome_block}{appearance_chain}    let mut canvas = FlowCanvasState::new(profile).with_appearance(appearance);
+{theme_block}{chrome_block}{appearance_chain}    let mut canvas = FlowCanvasState::new(profile).with_appearance(appearance);
     canvas.set_debug_overlay({overlay});
     canvas
 }}"#,
+        bracket = s.summary_bracket_shape,
         motion = profile.motion.preset,
         measurement = s.zoom_measurement_policy,
         fan = if s.side_anchor_fan_out == SideAnchorFanOutPolicy::Off {

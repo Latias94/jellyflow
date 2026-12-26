@@ -355,7 +355,7 @@ fn measured_labels_and_knockout_share_the_final_frame(cx: &mut TestAppContext) {
     for bad in [-1., f32::NAN, f32::INFINITY] {
         assert_eq!(
             EdgeStyle::default().with_label_knockout(bad).label_knockout,
-            None
+            jellyflow::LabelKnockout::Disabled
         );
     }
     let mut graph: Graph = Graph::new();

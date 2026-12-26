@@ -498,7 +498,9 @@ fn optional_edge_style_fields_inherit_export_defaults_and_preserve_svg_dash_valu
     assert_eq!(attribute(element, "stroke"), "navy");
     assert_eq!(attribute(element, "stroke-width"), "3");
     assert_eq!(attribute(element, "opacity"), "0.6");
-    assert_eq!(attribute(element, "stroke-dasharray"), "5&quot; &amp; 3");
+    // Unparseable CSS is explicitly solid for both native and tapered paths.
+    assert!(!element.contains("stroke-dasharray"));
+    assert!(!element.contains("5&quot;"));
 }
 
 #[test]

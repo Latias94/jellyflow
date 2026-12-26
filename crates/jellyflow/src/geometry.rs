@@ -517,6 +517,7 @@ pub struct ViewSize {
 }
 
 impl ViewSize {
+    pub const ZERO: Self = Self::new(0., 0.);
     pub fn from_physical(w: f32, h: f32, scale_factor: f32) -> Option<Self> {
         let point = ViewPoint::from_physical(w, h, scale_factor)?;
         let size = Self::new(point.x, point.y);

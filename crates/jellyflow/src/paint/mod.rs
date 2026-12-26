@@ -5,18 +5,24 @@ pub mod edge_label_pass;
 pub mod gradient_bands;
 pub mod interaction_overlay;
 pub mod lasso;
+pub mod palette;
 pub mod ribbon_mesh;
 pub mod style;
+pub use palette::*;
+/// Preview wires use the same connection kind as committed wires.
+pub type ConnectionPreviewKind = crate::EdgeKind;
+pub type EdgeInkStyle<C = Rgba8> = EdgeStyle<C>;
 pub mod vignette;
 
+pub use crate::stroke::{EdgeEmphasisMode, EdgeEmphasisScale};
 pub use crate::swr_cache::{RasterRequest, RasterSlot, SwrLookup, SwrRasterCache, SwrRequest};
 pub use crate::{
     BackgroundPattern, BackgroundVignette, CanvasBackground, place_overlay_avoiding_panel,
 };
 use crate::{ViewPoint, ViewRect, ViewSize};
 pub use drop_preview::{
-    DropPreviewLabels, DropPreviewOptions, DropPreviewPrimitive, DropPreviewScene,
-    build_drop_preview_primitives,
+    DropPreviewFrameInputs, DropPreviewLabels, DropPreviewPrimitive, DropPreviewScene,
+    DropPreviewStyle, build_drop_preview_primitives,
 };
 pub use edge_ink::{EdgeInkInput, EdgeInkPalette, ResolvedEdgeInk, resolve_edge_ink};
 pub use edge_label_pass::{EdgeLabelFeedback, EdgeLabelPass, EdgeLabelPassScratch};
@@ -27,8 +33,11 @@ pub use interaction_overlay::{
 pub use lasso::{MAX_SCANLINES, walk_even_odd_scanlines};
 pub use ribbon_mesh::{RibbonMeshBuilder, RibbonMeshOptions, RibbonVertex};
 pub use style::{
-    CanvasChromeStyle, ConnectHandleGlyph, ConnectHandleVisualStyle, EdgeHalo, EdgeStyle,
-    EdgeStyleTarget, MiniMapNodeStyle, MiniMapShadow, MiniMapStyle, OverlayRenderHints,
+    CanvasChromeStyle, ConnectHandleGlyph, ConnectHandleVisualStyle, ContainerHullOverride,
+    ContainerHullStyle, EdgeHalo, EdgeStyle, EdgeStyleField, EdgeStyleTarget, LabelKnockout,
+    MinHitSizes, MiniMapNodeStyle, MiniMapShadow, MiniMapStyle, NodeChromeHint,
+    OffscreenIndicatorStyle, OverlayRenderHints, concentric_radius, concentric_radius_for_rect,
+    resolve_container_hull, should_dim_edge_label,
 };
 pub use vignette::{VignetteTrapezoid, build_vignette_trapezoids};
 

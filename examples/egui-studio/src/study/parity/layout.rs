@@ -109,7 +109,7 @@ fn all_presets_drive_layout_surface_and_branch_styles() {
     ] {
         studio.scene.set_preset(preset);
         studio.step(vec![]);
-        let scene = &studio.scene;
+        let scene = &mut studio.scene;
         let policy = scene.layout_mode.policy();
         assert_eq!(policy.layout, theme.layout());
         assert_eq!(
@@ -119,19 +119,48 @@ fn all_presets_drive_layout_surface_and_branch_styles() {
         let surface = theme.palette.surface;
         assert_eq!(scene.dark, surface.dark);
         assert_eq!(
-            scene.canvas.appearance.theme.background,
+            scene.canvas.appearance.theme.surface.background,
             color(surface.background)
         );
         assert_eq!(
-            scene.canvas.appearance.theme.grid,
+            scene.canvas.appearance.theme.surface.grid,
             color(surface.grid_color)
         );
+        use jellyflow::{BackgroundPattern, SummaryBracketShape};
+        use jellyflow_mindmap::ThemeGridKind;
+        let expected = match surface.grid_kind {
+            ThemeGridKind::None => BackgroundPattern::None,
+            ThemeGridKind::Dots => BackgroundPattern::Dots {
+                spacing: 28.,
+                radius: 1.,
+                major_every: 0,
+                major_radius: 1.5,
+            },
+            ThemeGridKind::Lines => BackgroundPattern::Lines {
+                spacing: 28.,
+                width: 1.,
+                major_every: 0,
+                major_width: 1.5,
+            },
+            ThemeGridKind::Cross => BackgroundPattern::Cross {
+                spacing: 28.,
+                width: 1.,
+                arm_length: 3.,
+                major_every: 0,
+            },
+            other => panic!("unexpected grid {other:?}"),
+        };
+        assert_eq!(scene.canvas.appearance.background.pattern, expected);
         assert_eq!(
-            scene.canvas.appearance.grid,
-            if surface.dark || matches!(preset, Preset::Balanced | Preset::Study) {
-                GridStyle::Dots
-            } else {
-                GridStyle::None
+            scene.canvas.appearance.edge_emphasis,
+            jellyflow::EdgeEmphasisMode::Default
+        );
+        assert_eq!(
+            scene.canvas.engine.profile().scene.summary_bracket_shape,
+            match preset {
+                Preset::Study => SummaryBracketShape::SquareBracket,
+                Preset::OrgChart => SummaryBracketShape::StraightBar,
+                _ => SummaryBracketShape::CurlyBrace,
             }
         );
         for (id, index) in [(ROOT, None), (LEFT, Some(0)), (RIGHT, Some(1))] {
@@ -147,26 +176,21 @@ fn all_presets_drive_layout_surface_and_branch_styles() {
                 theme.resolve_node_style(depth, index)
             );
         }
+        let engine = &mut scene.canvas.engine;
+        let mount = engine.begin_frame(&scene.store, ViewSize::new(1050., 700.));
+        let plan = engine.finish_frame(&scene.store, mount, []);
+        let item = plan
+            .edge_plan
+            .resting_edges
+            .iter()
+            .chain(&plan.edge_plan.elevated_edges)
+            .find(|e| e.view_edge == jellyflow::ViewEdgeId::Structural(RIGHT))
+            .unwrap();
         let edge = styles::edge_style(
             &scene.palette,
             &scene.theme,
             &scene.store,
-            EdgeStyleTarget::Edge {
-                view_edge: jellyflow::ViewEdgeId::Structural(RIGHT),
-                source: ROOT,
-                target: RIGHT,
-                effective_source: ROOT,
-                effective_target: RIGHT,
-                branch_depth: 1,
-                root_branch: Some(RIGHT),
-                kind: EdgeKind::Structural,
-                proxied: false,
-                marked_for_cut: false,
-                splice_target: false,
-                selected: false,
-                hovered: false,
-                emphasis: NodeEmphasis::Normal,
-            },
+            EdgeStyleTarget::from_edge_item(item, &plan.presentation),
         );
         let expected = theme.resolve_edge_style(1, 1);
         assert_eq!(edge.color, Some(color(expected.start_color)));

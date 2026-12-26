@@ -29,9 +29,9 @@ use crate::backend::*;
 use crate::shared::node::MiniMapOverlayPainter;
 use crate::{
     CanvasAppearance, CanvasLayerPainter, DropPreviewRenderer, EdgeHoverActionRenderer,
-    EdgeLabelRenderer, EdgeStyleResolver, EdgeVisualStyleResolver, ExternalDragPayload, GridStyle,
-    MiniMapPaintContext, MiniMapPlacement, MiniMapStyleResolver, NodeHoverChromeRenderer,
-    NodeRenderer, SelectionOverlayRenderer,
+    EdgeLabelRenderer, EdgeStyleResolver, ExternalDragPayload, MiniMapPaintContext,
+    MiniMapPlacement, MiniMapStyleResolver, NodeHoverChromeRenderer, NodeRenderer,
+    SelectionOverlayRenderer,
 };
 
 /// Native selectable text integration. Each instance serves one canvas.
@@ -230,7 +230,7 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     engine: Rc<RefCell<CanvasEngine>>,
     edit_token: Cell<u64>,
     observed_edit_identity: Cell<(jellyflow::PaneId, u64)>,
-    appearance: CanvasAppearance,
+    appearance: Rc<CanvasAppearance>,
     renderer: NodeRenderer<S>,
     node_adornment_renderer: Option<crate::NodeAdornmentRenderer<S>>,
     layer_painter: Option<CanvasLayerPainter<S>>,
@@ -239,7 +239,8 @@ pub struct FlowCanvas<S: GraphCommandTarget + 'static> {
     node_hover_chrome_renderer: Option<NodeHoverChromeRenderer<S>>,
     edge_hover_action_renderer: Option<EdgeHoverActionRenderer<S>>,
     drop_preview_renderer: Option<DropPreviewRenderer<S>>,
-    edge_style_resolver: Option<EdgeVisualStyleResolver<S>>,
+    edge_style_resolver: Option<EdgeStyleResolver<S>>,
+    hull_style_resolver: Option<crate::ContainerHullStyleResolver<S>>,
     minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
     minimap_overlay_painter: Option<Rc<MiniMapOverlayPainter<S>>>,
     drop_handler: Option<Box<DropHandler<S>>>,
@@ -382,7 +383,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             engine: Rc::new(RefCell::new(engine)),
             edit_token: Cell::new(0),
             observed_edit_identity: Cell::new(edit_identity),
-            appearance: CanvasAppearance::default(),
+            appearance: Rc::default(),
             renderer,
             node_adornment_renderer: None,
             layer_painter: None,
@@ -392,6 +393,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             edge_hover_action_renderer: None,
             drop_preview_renderer: None,
             edge_style_resolver: None,
+            hull_style_resolver: None,
             minimap_style_resolver: None,
             minimap_overlay_painter: None,
             drop_handler: None,
@@ -503,7 +505,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
 
     #[must_use]
     pub fn with_appearance(mut self, appearance: CanvasAppearance) -> Self {
-        self.appearance = appearance;
+        self.engine
+            .borrow_mut()
+            .sync_drop_preview_style(&appearance.drop_preview);
+        self.appearance = Rc::new(appearance);
         self
     }
 
@@ -666,34 +671,41 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         self
     }
 
+    /// Customize enabled container outlines. Inherit, hide, or replace the global style per hull.
     #[must_use]
-    pub fn with_edge_style_resolver(self, resolver: EdgeStyleResolver<S>) -> Self {
-        self.with_edge_visual_style_resolver(Self::adapt_edge_resolver(resolver))
+    pub fn with_hull_style_resolver(
+        mut self,
+        resolve: impl Fn(
+            &Entity<S>,
+            NodeId,
+            &crate::backend::App,
+        ) -> jellyflow::ContainerHullOverride<crate::backend::Hsla>
+        + 'static,
+    ) -> Self {
+        self.hull_style_resolver = Some(Rc::new(resolve));
+        self
     }
 
-    fn adapt_edge_resolver(resolve: EdgeStyleResolver<S>) -> EdgeVisualStyleResolver<S> {
-        Rc::new(move |source, target, _, cx| resolve(source, target, cx))
-    }
-
-    pub fn set_edge_style_resolver(
+    pub fn set_hull_style_resolver(
         &mut self,
-        resolver: Option<EdgeStyleResolver<S>>,
+        resolver: Option<crate::ContainerHullStyleResolver<S>>,
         cx: &mut Context<Self>,
     ) {
-        self.set_edge_visual_style_resolver(resolver.map(Self::adapt_edge_resolver), cx);
+        self.hull_style_resolver = resolver;
+        cx.notify();
     }
 
     /// Install a style resolver that also receives the resolved edge interaction role.
     #[must_use]
-    pub fn with_edge_visual_style_resolver(mut self, resolver: EdgeVisualStyleResolver<S>) -> Self {
+    pub fn with_edge_style_resolver(mut self, resolver: EdgeStyleResolver<S>) -> Self {
         self.edge_style_resolver = Some(resolver);
         self
     }
 
     /// Replace the current resolver, including one installed with [Self::with_edge_style_resolver].
-    pub fn set_edge_visual_style_resolver(
+    pub fn set_edge_style_resolver(
         &mut self,
-        resolver: Option<EdgeVisualStyleResolver<S>>,
+        resolver: Option<EdgeStyleResolver<S>>,
         cx: &mut Context<Self>,
     ) {
         self.edge_style_resolver = resolver;
@@ -1013,18 +1025,31 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
         f: impl FnOnce(&mut CanvasAppearance),
         cx: &mut Context<Self>,
     ) {
-        f(&mut self.appearance);
+        f(Rc::make_mut(&mut self.appearance));
+        self.engine
+            .borrow_mut()
+            .sync_drop_preview_style(&self.appearance.drop_preview);
         self.sync_minimap();
         self.reconcile_viewport_settle(cx);
         cx.notify();
     }
 
-    pub fn set_grid_style(&mut self, grid: GridStyle, cx: &mut Context<Self>) {
-        self.update_appearance(|appearance| appearance.grid = grid, cx);
+    pub fn set_background(&mut self, background: crate::CanvasBackground, cx: &mut Context<Self>) {
+        self.update_appearance(|appearance| appearance.background = background, cx);
     }
 
+    #[must_use]
+    pub fn with_minimap_placement(self, placement: MiniMapPlacement) -> Self {
+        let mut scene = self.profile().scene;
+        scene.minimap.placement = placement;
+        self.with_scene_settings(scene)
+    }
+
+    /// Visible panels keep their captured projection until the drag ends.
     pub fn set_minimap_placement(&mut self, placement: MiniMapPlacement, cx: &mut Context<Self>) {
-        self.update_appearance(|appearance| appearance.minimap = placement, cx);
+        let mut scene = self.profile().scene;
+        scene.minimap.placement = placement;
+        self.set_scene_settings(scene, cx);
     }
 
     pub fn set_tool_mode(&mut self, mode: ToolMode, cx: &mut Context<Self>) {

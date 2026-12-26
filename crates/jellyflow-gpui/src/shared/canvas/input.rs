@@ -27,11 +27,7 @@ impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
             self.pinch_active = false;
         }
         self.mutate_engine(window, cx, |canvas, engine, cx| {
-            super::element::sync_minimap_override(
-                engine,
-                canvas.viewport_size(),
-                &canvas.appearance,
-            );
+            super::element::sync_minimap_override(engine, canvas.viewport_size());
             let effects = canvas.source.update(cx, |source, _| {
                 engine.dispatch_with_handlers(
                     source,

@@ -505,17 +505,12 @@ fn styled_panel_and_safe_camera_work_on_both_kit_backends(cx: &mut TestAppContex
     let store = cx.new(|_| GraphStore::new(graph));
     let insets = ViewInsets::new(48.0, 24.0, 80.0, 16.0);
     let theme = CanvasTheme::dark();
+    let accent = theme.edges.hover;
     let panel = ViewRect::new(ViewPoint::new(16.0, 48.0), ViewSize::new(180.0, 90.0));
     let appearance = CanvasAppearance::default()
-        .with_theme(theme)
-        .with_minimap(MiniMapPlacement::TopLeft)
-        .with_minimap_style(
-            CanvasTheme::floating_minimap_dark()
-                .with_insets(insets)
-                .with_size(panel.size)
-                .with_show_edges(false)
-                .with_inner_padding_px(12.0),
-        )
+        .with_theme(theme.clone())
+        .with_minimap_style(CanvasTheme::floating_minimap_dark())
+        .with_minimap_show_edges(false)
         .with_background(
             CanvasBackground::cross(24.0, 3.0, 1.0)
                 .with_major_every(5)
@@ -527,22 +522,27 @@ fn styled_panel_and_safe_camera_work_on_both_kit_backends(cx: &mut TestAppContex
                 .with_connect_handle_hover_glyph(ConnectHandleGlyph::Plus),
         );
     let (_, mut vcx, canvas) = mount(cx, false, move |cx| {
+        let mut profile = jellyflow::CanvasProfile::spatial_hypertext();
+        profile.scene.minimap.placement = MiniMapPlacement::TopLeft;
+        profile.scene.minimap.insets = insets;
+        profile.scene.minimap.size = panel.size;
+        profile.scene.minimap.inner_padding_px = 12.;
         FlowCanvas::new(
             "wave2",
             store,
             node_renderer(|_, _, _, _| div().size_full()),
             cx,
         )
-        .with_spatial_preset()
+        .with_profile(profile)
         .with_appearance(appearance)
         .with_minimap_style_resolver(minimap_style_resolver(move |_, _, _| {
-            MiniMapNodeStyle::default().with_accent_bar(theme.edge_hover)
+            MiniMapNodeStyle::default().with_accent_bar(accent)
         }))
         .with_edge_style_resolver(edge_style_resolver(move |_, _, _| {
             EdgeStyle::default()
                 .with_taper(5.0, 1.5)
-                .with_gradient(theme.edge_flow, theme.edge_reference)
-                .with_halo(jellyflow_gpui_kit::EdgeHalo::new(theme.grid).with_width(4.0))
+                .with_gradient(theme.edges.flow, theme.edges.reference)
+                .with_halo(jellyflow_gpui_kit::EdgeHalo::new(theme.surface.grid).with_width(4.0))
                 .with_cap(StrokeCap::Round)
                 .with_target_marker(EdgeMarkerKind::Arrow)
                 .with_endpoint_backoff(6.0, 8.0)
@@ -768,16 +768,18 @@ fn summary_bracket_and_mixed_fork_use_independent_styles(cx: &mut TestAppContext
         .with_profile(
             CanvasProfile::mindmap().with_derived_structural_connectors(EdgeRoute::fork_spine()),
         )
-        .with_edge_style_resolver(edge_style_resolver(move |_, target, _| match *target {
-            EdgeStyleTarget::SummaryBracket {
-                summary_node,
-                parent,
-                branch_depth,
-                root_branch,
-                selected,
-                hovered,
-                emphasis,
-            } => {
+        .with_edge_style_resolver(edge_style_resolver(move |_, target, _| match target {
+            EdgeStyleTarget::SummaryBracket { item } => {
+                let jellyflow::SummaryBracketPaintItem {
+                    summary_node,
+                    parent,
+                    branch_depth,
+                    root_branch,
+                    selected,
+                    hovered,
+                    emphasis,
+                    ..
+                } = *item;
                 assert_eq!((summary_node, parent), (summary, root));
                 assert_eq!((branch_depth, root_branch), (1, Some(summary)));
                 assert_eq!(emphasis, NodeEmphasis::Normal);
@@ -791,10 +793,10 @@ fn summary_bracket_and_mixed_fork_use_independent_styles(cx: &mut TestAppContext
                     .with_target_marker(EdgeMarkerKind::Circle)
             }
             EdgeStyleTarget::SharedTrunk { .. } => EdgeStyle::default(),
-            EdgeStyleTarget::Edge { target, .. } if target == fork => EdgeStyle::default()
+            EdgeStyleTarget::Edge { item, .. } if item.target == fork => EdgeStyle::default()
                 .with_color(gpui::hsla(0.3, 0.8, 0.5, 1.))
                 .with_width(5.),
-            EdgeStyleTarget::Edge { target, .. } if target == floating => EdgeStyle::default()
+            EdgeStyleTarget::Edge { item, .. } if item.target == floating => EdgeStyle::default()
                 .with_color(gpui::hsla(0.6, 0.8, 0.5, 1.))
                 .with_width(2.),
             _ => panic!("unexpected target {target:?}"),
@@ -883,7 +885,10 @@ fn derived_fork_styles_and_hits_need_no_authored_edge(cx: &mut TestAppContext) {
             }
             assert!(target.is_derived_structural());
             assert_eq!(target.authored_edge(), None);
-            let EdgeStyleTarget::Edge {
+            let EdgeStyleTarget::Edge { item, .. } = target else {
+                unreachable!()
+            };
+            let jellyflow::EdgePaintItem {
                 view_edge,
                 source,
                 target,
@@ -892,10 +897,7 @@ fn derived_fork_styles_and_hits_need_no_authored_edge(cx: &mut TestAppContext) {
                 branch_depth,
                 root_branch,
                 ..
-            } = *target
-            else {
-                unreachable!()
-            };
+            } = *item;
             assert_eq!(view_edge, ViewEdgeId::Structural(target));
             assert_eq!((source, target), (effective_source, effective_target));
             observed
@@ -1321,7 +1323,7 @@ mod measured_canvas {
         for bad in [-1., f32::NAN, f32::INFINITY] {
             assert_eq!(
                 EdgeStyle::default().with_label_knockout(bad).label_knockout,
-                None
+                jellyflow::LabelKnockout::Disabled
             );
         }
         let mut graph: Graph = Graph::new();

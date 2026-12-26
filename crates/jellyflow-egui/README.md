@@ -27,6 +27,14 @@ Live interactive playground: <https://frankorz.com/jellyflow/demo/>
   - Strict zero-idle repaint: `request_repaint()` is called only while animations or animated wires are active.
 - **`#![forbid(unsafe_code)]`** and `wasm32-unknown-unknown` ready.
 
+## Scene placement and paint overrides
+
+Set `profile.scene.minimap.placement` before constructing the canvas. To change it at runtime, update the current scene through `FlowCanvasState::set_scene_settings`. Use `MiniMapPlacement::Hidden` to disable the panel. `CanvasAppearance::minimap_style` controls its paint.
+
+Built-in labels use `appearance.chrome.edge_label_padding_x` and `edge_label_padding_y`. Call `EdgeStyle::without_label_knockout()` to keep the stroke continuous under a label. Hit targets follow visual bounds by default. Opt into 28-point minimums with `CanvasAppearance::with_comfortable_hit_targets()`.
+
+A hull callback returns `ContainerHullOverride::Inherit`, `Hide` or `Style`. Hulls draw above `CanvasPaintLayer::BehindBackdrop` and below backdrop cards.
+
 ## Motion, collaboration and diagnostics
 
 Use `FlowCanvasState::set_motion_profile` to select a motion preset. The adapter forwards egui's smoothed wheel samples, advances paint-only transitions while the window is focused, and requests a delayed repaint for a pending viewport wake. Deleted cards fade as vector shells without invoking the host renderer.

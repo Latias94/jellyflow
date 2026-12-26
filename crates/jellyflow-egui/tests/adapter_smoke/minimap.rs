@@ -6,7 +6,7 @@ use jellyflow::{
 };
 use jellyflow_egui::{
     CanvasAppearance, EdgeStyle, FlowCanvasCallbacks, FlowCanvasState, MiniMapPlacement,
-    NodeRenderContext,
+    MiniMapStyle, NodeRenderContext,
 };
 
 use super::support::{
@@ -26,8 +26,9 @@ fn minimap_paint_keeps_the_projection_frozen_through_the_drag() {
             .with_fixed_size(CanvasSize::new(140.0, 80.0)),
     );
     let mut store = GraphStore::new(graph);
-    let mut canvas = FlowCanvasState::default()
-        .with_appearance(CanvasAppearance::default().with_minimap(MiniMapPlacement::TopLeft));
+    let mut profile = jellyflow::CanvasProfile::default();
+    profile.scene.minimap.placement = MiniMapPlacement::TopLeft;
+    let mut canvas = FlowCanvasState::new(profile);
     let egui = egui::Context::default();
     let mut step = |time, events| {
         let output = run_frame(&egui, raw_frame(time, events), |ui| {
@@ -75,14 +76,10 @@ fn center_on_and_minimap_click_center_target_world_point() {
             .with_fixed_size(CanvasSize::new(100.0, 60.0)),
     );
     let mut store = GraphStore::new(graph);
-    let mut canvas = FlowCanvasState::default().with_appearance(
-        CanvasAppearance::default()
-            .with_minimap(jellyflow_egui::MiniMapPlacement::BottomRight)
-            .with_minimap_style(
-                jellyflow_egui::MiniMapStyle::egui_defaults()
-                    .with_size(jellyflow::ViewSize::new(160.0, 100.0)),
-            ),
-    );
+    let mut canvas = FlowCanvasState::default();
+    crate::support::configure_minimap(&mut canvas, |m| {
+        m.size = jellyflow::ViewSize::new(160., 100.);
+    });
     let egui = egui::Context::default();
     let mut draw = |ui: &mut egui::Ui, _: &GraphStore, ctx: &mut NodeRenderContext<'_>| {
         ui.allocate_exact_size(vec2(100.0, 60.0) * ctx.zoom, Sense::hover());
@@ -149,15 +146,12 @@ fn center_on_and_minimap_click_center_target_world_point() {
 fn minimap_hit_uses_the_current_viewport_size_and_placement() {
     let ctx = egui::Context::default();
     let mut store = store_with_graph_clipboard();
-    let mut canvas = FlowCanvasState::default().with_appearance(
-        CanvasAppearance::default()
-            .with_minimap(MiniMapPlacement::BottomRight)
-            .with_minimap_style(
-                jellyflow_egui::MiniMapStyle::egui_defaults()
-                    .with_size(jellyflow::ViewSize::new(160.0, 100.0))
-                    .with_min_viewport(jellyflow::ViewSize::new(560.0, 300.0)),
-            ),
-    );
+    let mut canvas = FlowCanvasState::default();
+    crate::support::configure_minimap(&mut canvas, |m| {
+        m.size = jellyflow::ViewSize::new(160., 100.);
+        m.min_viewport = jellyflow::ViewSize::new(560., 300.);
+    });
+
     let mut step = |canvas: &mut FlowCanvasState, time, width, click: Option<Pos2>| {
         let events = click.map_or_else(Vec::new, |pos| {
             vec![
@@ -180,11 +174,11 @@ fn minimap_hit_uses_the_current_viewport_size_and_placement() {
     );
 
     let top_left = pos2(35.0, 45.0);
-    canvas.appearance.minimap = MiniMapPlacement::TopLeft;
+    crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::TopLeft);
     let after_left_click = step(&mut canvas, 0.4, 640.0, Some(top_left));
     assert_ne!(after_left_click.pan, initial.pan);
 
-    canvas.appearance.minimap = MiniMapPlacement::TopRight;
+    crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::TopRight);
     assert_eq!(
         step(&mut canvas, 0.6, 640.0, Some(top_left)),
         after_left_click
@@ -212,16 +206,16 @@ fn styled_minimap_matches_all_corners_and_frozen_custom_padding() {
     let mut store = GraphStore::new(graph);
     let ctx = egui::Context::default();
     let style = CanvasTheme::floating_minimap_dark()
-        .with_insets(ViewInsets::new(13.0, 29.0, 37.0, 41.0))
-        .with_size(ViewSize::new(180.0, 120.0))
-        .with_min_viewport(ViewSize::new(300.0, 200.0))
-        .with_inner_padding_px(24.0)
         .with_top_rim(Color32::RED)
-        .with_show_edges(true)
         .with_edge_width(2.5);
     let mut canvas = FlowCanvasState::default()
         .with_appearance(CanvasAppearance::default().with_minimap_style(style));
-    canvas.appearance.minimap_options.show_edges = false;
+    crate::support::configure_minimap(&mut canvas, |m| {
+        m.insets = ViewInsets::new(13., 29., 37., 41.);
+        m.size = ViewSize::new(180., 120.);
+        m.min_viewport = ViewSize::new(300., 200.);
+        m.inner_padding_px = 24.;
+    });
     let offset = vec2(30.0, 20.0);
     let size = ViewSize::new(600.0, 440.0);
     let draw = |canvas: &mut FlowCanvasState, store: &mut GraphStore, time, events| {
@@ -248,7 +242,7 @@ fn styled_minimap_matches_all_corners_and_frozen_custom_padding() {
     .into_iter()
     .enumerate()
     {
-        canvas.appearance.minimap = placement;
+        crate::support::configure_minimap(&mut canvas, |m| m.placement = placement);
         let out = draw(&mut canvas, &mut store, i as f64 * 0.01, vec![]);
         let rect = ViewRect::new(ViewPoint::new(x, y), ViewSize::new(180.0, 120.0));
         assert_eq!(canvas.minimap_bounds(), Some(rect));
@@ -263,7 +257,7 @@ fn styled_minimap_matches_all_corners_and_frozen_custom_padding() {
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == style.shadow.unwrap().color && r.blur_width > 0.0)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment {stroke, ..} if stroke.color == Color32::RED && stroke.width == 1.0)));
         let mesh = mesh_with_color(&out, Color32::MAGENTA);
-        wire_index(mesh, canvas.appearance.theme.flow.gamma_multiply(0.45), 2.5);
+        wire_index(mesh, canvas.appearance.theme.minimap.edge, 2.5);
         assert!(super::support::mesh_runs(mesh).iter().any(|run| {
             if !run.vertices.iter().any(|v| v.color == Color32::MAGENTA) {
                 return false;
@@ -305,8 +299,10 @@ fn styled_minimap_matches_all_corners_and_frozen_custom_padding() {
         ],
     );
     assert_point(center(&canvas), pos2(start.x, start.y));
-    canvas.appearance.minimap_style = style.with_inner_padding_px(2.0);
-    canvas.appearance.minimap = MiniMapPlacement::TopRight;
+    crate::support::configure_minimap(&mut canvas, |m| {
+        m.inner_padding_px = 2.;
+    });
+    crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::TopRight);
     draw(
         &mut canvas,
         &mut store,
@@ -322,7 +318,9 @@ fn styled_minimap_matches_all_corners_and_frozen_custom_padding() {
         vec![button(screen(end), false)],
     );
     assert_point(center(&canvas), pos2(end.x, end.y));
-    canvas.appearance.minimap_style = style.with_min_viewport(ViewSize::new(800.0, 800.0));
+    crate::support::configure_minimap(&mut canvas, |m| {
+        m.min_viewport = ViewSize::new(800., 800.);
+    });
     draw(&mut canvas, &mut store, 0.4, vec![]);
     assert_eq!(canvas.minimap_screen_rect(), None);
 }
@@ -330,31 +328,33 @@ fn styled_minimap_matches_all_corners_and_frozen_custom_padding() {
 #[test]
 fn minimap_override_preserves_scene_and_clicks_once_at_custom_padding() {
     use jellyflow::{CanvasProfile, MiniMapProjection, ViewInsets, ViewSize};
-    use jellyflow_egui::MiniMapStyle;
+
     let mut profile = CanvasProfile::default();
     let insets = ViewInsets::new(27.0, 33.0, 47.0, 55.0);
-    profile.scene.minimap_insets = Some(insets);
-    profile.scene.minimap_min_viewport = ViewSize::new(650.0, 200.0);
-    let style = MiniMapStyle::egui_defaults()
-        .with_inner_padding_px(21.0)
-        .with_size(ViewSize::new(182.0, 121.0));
-    let mut canvas = FlowCanvasState::new(profile).with_appearance(
-        CanvasAppearance::default()
-            .with_minimap(MiniMapPlacement::TopLeft)
-            .with_minimap_style(style),
-    );
+    profile.scene.minimap.placement = MiniMapPlacement::TopLeft;
+    profile.scene.minimap.insets = insets;
+    profile.scene.minimap.min_viewport = ViewSize::new(650.0, 200.0);
+    profile.scene.minimap.size = ViewSize::new(182., 121.);
+    profile.scene.minimap.inner_padding_px = 21.;
+    let style = MiniMapStyle::egui_defaults();
+    let mut canvas = FlowCanvasState::new(profile)
+        .with_appearance(CanvasAppearance::default().with_minimap_style(style));
     let ctx = egui::Context::default();
     let mut store = store_with_graph_clipboard();
     step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
     assert_eq!(canvas.minimap_bounds(), None);
-    let style = style.with_min_viewport(ViewSize::default());
-    canvas.appearance.minimap_style = style.with_insets(ViewInsets::all(10.0));
+    crate::support::configure_minimap(&mut canvas, |m| {
+        m.min_viewport = ViewSize::default();
+        m.insets = ViewInsets::all(10.);
+    });
     step_canvas(&ctx, &mut canvas, &mut store, 0.1, vec![]);
     assert_eq!(
         canvas.minimap_bounds().unwrap().origin,
         ViewPoint::new(10.0, 10.0)
     );
-    canvas.appearance.minimap_style = style;
+    crate::support::configure_minimap(&mut canvas, |m| {
+        m.insets = insets;
+    });
     step_canvas(&ctx, &mut canvas, &mut store, 0.2, vec![]);
     let panel = canvas.minimap_bounds().unwrap();
     assert_eq!(panel.origin, ViewPoint::new(55.0, 27.0));
@@ -388,13 +388,14 @@ fn minimap_override_preserves_scene_and_clicks_once_at_custom_padding() {
     );
     assert_eq!(viewport_changes(&response), [expected]);
     assert_eq!(canvas.engine.viewport(), expected);
-    canvas.appearance.minimap = MiniMapPlacement::Hidden;
+    crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::Hidden);
+    canvas.set_scene_settings(profile.scene);
     step_canvas(&ctx, &mut canvas, &mut store, 0.4, vec![]);
     assert_eq!(canvas.engine.minimap_panel_rect(), None);
-    assert_eq!(canvas.engine.profile().scene.minimap_insets, Some(insets));
+    assert_eq!(canvas.engine.profile().scene.minimap.insets, insets);
     assert_eq!(
-        canvas.engine.profile().scene.minimap_min_viewport,
-        profile.scene.minimap_min_viewport
+        canvas.engine.profile().scene.minimap.min_viewport,
+        profile.scene.minimap.min_viewport
     );
 }
 
@@ -415,7 +416,7 @@ fn invalid_opacity_and_corner_radius_keep_dimmed_minimap_strips_inside_nodes() {
     let mut store = GraphStore::new(graph);
     let ctx = egui::Context::default();
     let mut canvas = FlowCanvasState::default();
-    canvas.appearance.minimap = MiniMapPlacement::BottomRight;
+    crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::BottomRight);
     step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
     canvas.set_emphasis_mode(EmphasisMode::custom_nodes([left]));
     for i in 1..=12 {
@@ -431,10 +432,8 @@ fn invalid_opacity_and_corner_radius_keep_dimmed_minimap_strips_inside_nodes() {
         canvas.appearance.chrome = defaults
             .with_dimmed_edge_opacity(invalid)
             .with_dimmed_minimap_opacity(invalid);
-        canvas.appearance.background = Some(
-            CanvasBackground::new(BackgroundPattern::None)
-                .with_vignette(CanvasTheme::subtle_vignette_dark().with_strength(invalid)),
-        );
+        canvas.appearance.background = CanvasBackground::new(BackgroundPattern::None)
+            .with_vignette(CanvasTheme::subtle_vignette_dark().with_strength(invalid));
         let out = run_frame(&ctx, raw_frame(1.3, vec![]), |ui| {
             let mut render = card;
             let mut cb = FlowCanvasCallbacks::new(&mut render);
@@ -445,7 +444,9 @@ fn invalid_opacity_and_corner_radius_keep_dimmed_minimap_strips_inside_nodes() {
                     .with_accent_bar(bar)
             };
             cb.minimap_style = Some(&mut style);
-            let mut edge = |_: &GraphStore, _| EdgeStyle::default().with_color(Color32::GREEN);
+            let mut edge = |_: &GraphStore, _: jellyflow::EdgeStyleTarget| {
+                EdgeStyle::default().with_color(Color32::GREEN)
+            };
             cb.edge_style = Some(&mut edge);
             canvas.show(ui, &mut store, &mut cb);
         });
@@ -481,7 +482,6 @@ fn invalid_opacity_and_corner_radius_keep_dimmed_minimap_strips_inside_nodes() {
 #[test]
 fn minimap_paints_clamped_two_pixel_viewport_lens_on_large_zoomed_in_graph() {
     use jellyflow::{CanvasRect, ViewSize};
-    use jellyflow_egui::{GridStyle, MiniMapStyle};
 
     let mut graph: Graph = Graph::new();
     graph.add_node(
@@ -496,15 +496,16 @@ fn minimap_paints_clamped_two_pixel_viewport_lens_on_large_zoomed_in_graph() {
     let ctx = egui::Context::default();
     let mut canvas = FlowCanvasState::default().with_appearance(
         CanvasAppearance::default()
-            .with_grid(GridStyle::None)
-            .with_minimap(MiniMapPlacement::BottomRight)
+            .with_background(jellyflow::CanvasBackground::none())
             .with_minimap_style(
                 MiniMapStyle::egui_defaults()
-                    .with_size(ViewSize::new(160.0, 100.0))
                     .with_viewport_corner_radius(4.0)
                     .with_viewport_border_width(2.0),
             ),
     );
+    crate::support::configure_minimap(&mut canvas, |m| {
+        m.size = ViewSize::new(160., 100.);
+    });
 
     step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
     assert!(canvas.center_on(CanvasPoint::new(50_000.0, 50_000.0), 4.0, None));
@@ -532,8 +533,8 @@ fn minimap_paints_clamped_two_pixel_viewport_lens_on_large_zoomed_in_graph() {
     assert!((projected.size.height - 2.0).abs() < 1e-4, "{projected:?}");
 
     let panel_rect = canvas.minimap_screen_rect().expect("visible minimap");
-    let lens_fill = canvas.appearance.theme.accent.gamma_multiply(0.10);
-    let lens_stroke = canvas.appearance.theme.accent;
+    let lens_fill = canvas.appearance.theme.minimap.viewport_fill;
+    let lens_stroke = canvas.appearance.theme.interaction.accent;
     let lens = out
         .shapes
         .iter()
@@ -556,7 +557,6 @@ fn minimap_paints_clamped_two_pixel_viewport_lens_on_large_zoomed_in_graph() {
 #[test]
 fn deferred_minimap_panel_change_applies_on_drag_release_frame() {
     use jellyflow::{ViewInsets, ViewRect, ViewSize};
-    use jellyflow_egui::MiniMapStyle;
 
     let mut graph: Graph = Graph::new();
     graph.add_node(
@@ -569,15 +569,15 @@ fn deferred_minimap_panel_change_applies_on_drag_release_frame() {
     );
     let mut store = GraphStore::new(graph);
     let ctx = egui::Context::default();
-    let initial_style = MiniMapStyle::egui_defaults()
-        .with_size(ViewSize::new(160.0, 100.0))
-        .with_insets(ViewInsets::all(16.0))
-        .with_inner_padding_px(12.0);
-    let mut canvas = FlowCanvasState::default().with_appearance(
-        CanvasAppearance::default()
-            .with_minimap(MiniMapPlacement::TopLeft)
-            .with_minimap_style(initial_style),
-    );
+    let initial_style = MiniMapStyle::egui_defaults();
+    let mut canvas = FlowCanvasState::default()
+        .with_appearance(CanvasAppearance::default().with_minimap_style(initial_style));
+    crate::support::configure_minimap(&mut canvas, |m| {
+        m.placement = MiniMapPlacement::TopLeft;
+        m.size = ViewSize::new(160., 100.);
+        m.insets = ViewInsets::all(16.);
+        m.inner_padding_px = 12.;
+    });
 
     let initial_panel = ViewRect::new(ViewPoint::new(16.0, 16.0), ViewSize::new(160.0, 100.0));
     step_canvas(&ctx, &mut canvas, &mut store, 0.0, vec![]);
@@ -594,16 +594,16 @@ fn deferred_minimap_panel_change_applies_on_drag_release_frame() {
     assert!(canvas.engine.is_minimap_dragging());
 
     // Mutate placement and panel size mid-drag; core defers the change until release.
-    let updated_style = initial_style
-        .with_size(ViewSize::new(180.0, 120.0))
-        .with_insets(ViewInsets::all(20.0))
-        .with_inner_padding_px(4.0);
+    crate::support::configure_minimap(&mut canvas, |m| {
+        m.size = ViewSize::new(180., 120.);
+        m.insets = ViewInsets::all(20.);
+        m.inner_padding_px = 4.;
+    });
     let updated_panel = ViewRect::new(
         ViewPoint::new(640.0 - 20.0 - 180.0, 480.0 - 20.0 - 120.0),
         ViewSize::new(180.0, 120.0),
     );
-    canvas.appearance.minimap = MiniMapPlacement::BottomRight;
-    canvas.appearance.minimap_style = updated_style;
+    crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::BottomRight);
 
     let drag_pos = pos2(120.0, 55.0);
     step_canvas(
@@ -631,7 +631,7 @@ fn deferred_minimap_panel_change_applies_on_drag_release_frame() {
         matches!(
             &entry.shape,
             Shape::Rect(rect)
-                if rect.rect == expected_screen && rect.fill == canvas.appearance.theme.surface
+                if rect.rect == expected_screen && rect.fill == canvas.appearance.theme.minimap.background
         )
     }));
 }

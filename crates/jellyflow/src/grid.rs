@@ -474,6 +474,7 @@ impl<C> BackgroundVignette<C> {
 #[non_exhaustive]
 pub struct CanvasBackground<C = [u8; 4]> {
     pub pattern: BackgroundPattern,
+    legacy_scaling: bool,
     pub fade_at_low_zoom: bool,
     pub vignette: Option<BackgroundVignette<C>>,
 }
@@ -489,6 +490,7 @@ impl<C> CanvasBackground<C> {
     pub const fn new(pattern: BackgroundPattern) -> Self {
         Self {
             pattern,
+            legacy_scaling: false,
             fade_at_low_zoom: true,
             vignette: None,
         }
@@ -499,6 +501,41 @@ impl<C> CanvasBackground<C> {
         Self::new(BackgroundPattern::None)
     }
 
+    #[must_use]
+    pub fn legacy_dots(spacing: f32) -> Self {
+        Self {
+            legacy_scaling: true,
+            ..Self::new(BackgroundPattern::from_legacy(GridStyle::Dots, spacing, 1.))
+                .with_fade_at_low_zoom(false)
+        }
+    }
+
+    /// Resolve both mark geometry and octave spacing at the live camera zoom.
+    pub fn resolve(&self, zoom: f32) -> Option<(BackgroundPattern, [GridOctave; 2])> {
+        let pattern = match self.pattern {
+            BackgroundPattern::Dots {
+                spacing,
+                major_every,
+                ..
+            } if self.legacy_scaling => {
+                let mut pattern = BackgroundPattern::from_legacy(GridStyle::Dots, spacing, zoom);
+                if let BackgroundPattern::Dots {
+                    major_every: every, ..
+                } = &mut pattern
+                {
+                    *every = major_every;
+                }
+                pattern
+            }
+            p => p,
+        }
+        .sanitized();
+        let (spacing, _) = pattern.spacing_and_major()?;
+        Some((
+            pattern,
+            compute_grid_octaves(spacing, zoom, self.legacy_scaling, self.fade_at_low_zoom)?,
+        ))
+    }
     #[must_use]
     pub const fn dots(spacing: f32, radius: f32) -> Self {
         Self::new(BackgroundPattern::Dots {
@@ -532,6 +569,7 @@ impl<C> CanvasBackground<C> {
     #[must_use]
     pub const fn with_pattern(mut self, pattern: BackgroundPattern) -> Self {
         self.pattern = pattern;
+        self.legacy_scaling = false;
         self
     }
 
@@ -563,6 +601,7 @@ impl<C> CanvasBackground<C> {
     pub fn map_color<D>(self, f: impl FnOnce(C) -> D) -> CanvasBackground<D> {
         CanvasBackground {
             pattern: self.pattern,
+            legacy_scaling: self.legacy_scaling,
             fade_at_low_zoom: self.fade_at_low_zoom,
             vignette: self.vignette.map(|v| v.map_color(f)),
         }
@@ -589,6 +628,16 @@ mod tests {
         assert!((fine.step_px - 28.).abs() < 0.003 && fine.alpha > 0.999);
     }
 
+    #[test]
+    fn legacy_dots_follow_zoom_after_color_conversion() {
+        let bg = CanvasBackground::<u8>::legacy_dots(28.).map_color(u32::from);
+        let (pattern, [fine, _]) = bg.resolve(4.).unwrap();
+        assert!(matches!(
+            pattern,
+            BackgroundPattern::Dots { radius: 1.3, .. }
+        ));
+        assert_eq!(fine.step_px, 56.);
+    }
     #[test]
     fn legacy_clamps_before_and_after_zoom() {
         for (spacing, zoom, legacy, expected) in [

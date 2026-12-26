@@ -917,7 +917,12 @@ fn safe_insets_constrain_both_drop_badges_and_detach_pills() {
     preview.badge_rect = Some(CanvasRect::new(pos, CanvasSize::new(80., 20.)));
     f.presentation.drop_preview = Some(preview);
     let mut out = DropPreviewScene::default();
-    build_drop_preview_primitives(&f, &DropPreviewOptions::egui_defaults(), &mut out);
+    build_drop_preview_primitives(
+        &f,
+        &DropPreviewStyle::egui_defaults(),
+        &DropPreviewFrameInputs::egui_defaults(),
+        &mut out,
+    );
     let bounds: Vec<_> = out
         .primitives
         .iter()

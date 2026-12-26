@@ -6,7 +6,9 @@ use crate::{
 
 use super::reconnecting_edge;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[non_exhaustive]
 pub enum MiniMapPlacement {
     Hidden,
@@ -573,6 +575,7 @@ impl crate::CanvasEngine {
             chrome: revisions.chrome,
             show_edges: options.show_edges,
             max_edges: options.max_edges,
+            safe_insets: options.safe_insets,
             reconnecting: reconnecting_edge(presentation),
             detached_branch: presentation.branch_reconnect.map(|p| p.0),
         };

@@ -21,6 +21,64 @@ pub(super) struct Scratch {
     run: Vec<StrokeSample>,
     ramp: Vec<StrokeSample>,
     widths: Vec<f32>,
+    fades: Vec<std::ops::Range<f64>>,
+    softened: Vec<StrokeSample>,
+}
+
+const HALO_SHOULDER: f64 = (1. - 0.55) * 0.5;
+
+impl Scratch {
+    /// Keep the central 55% of a crossing clear and fade each shoulder to full ink.
+    pub(super) fn prepare_halo(
+        &mut self,
+        halo: bool,
+        gaps: &mut [std::ops::Range<f64>],
+        total: f64,
+    ) {
+        self.fades.clear();
+        if !halo {
+            return;
+        }
+        for gap in gaps {
+            let shoulder = (gap.end - gap.start) * HALO_SHOULDER;
+            self.fades.push(gap.start / total..gap.end / total);
+            gap.start += shoulder;
+            gap.end -= shoulder;
+        }
+    }
+}
+
+// Add full-opacity stops even on a long straight two-point segment.
+fn insert_stops(
+    samples: &[StrokeSample],
+    total: f64,
+    fades: &[std::ops::Range<f64>],
+    out: &mut Vec<StrokeSample>,
+) {
+    out.clear();
+    let mut stops = fades
+        .iter()
+        .flat_map(|r| [r.start * total, r.end * total])
+        .peekable();
+    out.push(samples[0]);
+    for pair in samples.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        while let Some(d) = stops.next_if(|&d| d < b.distance_px) {
+            if d <= a.distance_px {
+                continue;
+            }
+            let t = ((d - a.distance_px) / (b.distance_px - a.distance_px)) as f32;
+            let point = ViewPoint::new(
+                a.point.x + (b.point.x - a.point.x) * t,
+                a.point.y + (b.point.y - a.point.y) * t,
+            );
+            out.push(StrokeSample {
+                point,
+                distance_px: d,
+            });
+        }
+        out.push(b);
+    }
 }
 
 // Theme, LOD and host opacity are already folded into these premultiplied stops.
@@ -121,6 +179,8 @@ pub(super) fn paint(
         run,
         ramp,
         widths,
+        fades,
+        softened,
     } = scratch;
     if let Some(debug) = debug_knockouts {
         debug.extend_from_slice(knockouts);
@@ -162,6 +222,12 @@ pub(super) fn paint(
                 return;
             }
             let samples = ink.ramp_samples(samples, interval, ramp);
+            let samples = if fades.is_empty() {
+                samples
+            } else {
+                insert_stops(samples, interval.path.end, fades, softened);
+                softened.as_slice()
+            };
             widths.clear();
             if ink.shared_leg {
                 widths.extend(
@@ -192,6 +258,18 @@ pub(super) fn paint(
                 vertices.clear();
                 indices.clear();
                 if builder.append(samples, interval.path.clone(), options, vertices, indices) {
+                    if !fades.is_empty() {
+                        for v in vertices.iter_mut() {
+                            let d = f64::from(v.progress);
+                            let i = fades.partition_point(|r| r.end < d);
+                            if let Some(r) = fades.get(i).filter(|r| r.contains(&d)) {
+                                v.coverage *=
+                                    (1. - (d - r.start).min(r.end - d)
+                                        / ((r.end - r.start) * HALO_SHOULDER))
+                                        .clamp(0., 1.) as f32;
+                            }
+                        }
+                    }
                     submit(mesh, vertices, indices, origin, colors);
                 }
             };

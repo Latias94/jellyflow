@@ -273,7 +273,7 @@ fn u_turn_gradient_uses_arc_distance_and_identical_join_vertices() {
 #[test]
 fn vignette_trapezoids_tile_the_ring_once_and_reject_nonfinite_inputs() {
     let bounds = Bounds::new(pt(15., 31.), size(px(200.), px(100.)));
-    let v = BackgroundVignette::new(hsla(0., 0., 0., 1.), 0.25, 0.2);
+    let v = BackgroundVignette::new([0, 0, 0, 255], 0.25, 0.2);
     let mut panels = Vec::new();
     vignette_panels(bounds, v, |points, paint| panels.push((points, paint)));
     assert_eq!(panels.len(), 4);
@@ -307,7 +307,7 @@ fn invalid_end_widths_disable_taper_and_opacities_stay_finite() {
     for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0., -2.] {
         let style = EdgeStyle::default().with_taper(4., invalid);
         let (wire, _) = resolve_test_wire(
-            EdgeInkInput::new(EdgeKind::Flow, style, 1., appearance.edge_stroke_width),
+            EdgeInkInput::new(EdgeKind::Flow, style, 1., appearance.edge_width),
             &appearance,
         );
         assert!(!wire.0.tapered);
@@ -372,7 +372,7 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
         },
         |trunks, color, width| {
             let expected = if trunks[0].group.parent == root {
-                (appearance.theme.edge_structural, 3.)
+                (appearance.theme.edges.structural, 3.)
             } else {
                 (green, 3.)
             };
@@ -413,7 +413,7 @@ fn fork_stems_and_both_spine_arms_use_the_shared_wing_stroke() {
             assert_eq!(plan.trunk_commands(&trunks[0]).unwrap().len(), 6);
             assert_eq!(width, 6. * 1.12);
             if trunks[0].group.parent == root {
-                let mut expected = appearance.theme.edge_structural;
+                let mut expected = appearance.theme.edges.structural;
                 expected.a *= appearance.chrome.dimmed_edge_opacity;
                 assert_eq!(color, expected);
             } else {
@@ -557,10 +557,10 @@ fn mixed_siblings_cannot_recolor_or_narrow_the_fork() {
         assert_eq!(painted, plan.shared_trunks.len());
     }
 
-    // Invalid (zero, negative, NaN) style.width falls back to appearance.edge_stroke_width,
+    // Invalid (zero, negative, NaN) style.width falls back to appearance.edge_width,
     // matching Wire::resolve instead of skipping the wing or resolving zero width.
     let appearance = CanvasAppearance::default();
-    let expected_width = appearance.edge_stroke_width * 1.12;
+    let expected_width = appearance.edge_width * 1.12;
     for bad_width in [0.0, -3.0, f32::NAN, f32::INFINITY] {
         let mut painted = 0;
         paint_fork_trunks(
@@ -585,13 +585,13 @@ fn summary_stroke_uses_structural_feedback_and_dims_custom_halos() {
     let appearance = CanvasAppearance::default();
     let stroke = |item: &SummaryBracketPaintItem, style| {
         resolve_test_wire(
-            EdgeInkInput::from_summary_bracket(item, style, 1., appearance.edge_stroke_width),
+            EdgeInkInput::from_summary_bracket(item, style, 1., appearance.edge_width),
             &appearance,
         )
         .0
     };
     let resting = stroke(item, EdgeStyle::default());
-    assert_eq!(resting.0.start_color, appearance.theme.edge_structural);
+    assert_eq!(resting.0.start_color, appearance.theme.edges.structural);
     assert!(resting.0.halo.is_none());
     item.emphasis = NodeEmphasis::Dimmed;
     item.emphasis_dim = 1.;
@@ -613,11 +613,11 @@ fn summary_stroke_uses_structural_feedback_and_dims_custom_halos() {
     item.hover_progress = 1.;
     item.emphasis_dim = 0.;
     let hover = stroke(item, EdgeStyle::default());
-    assert_eq!(hover.0.start_color, appearance.theme.edge_hover);
+    assert_eq!(hover.0.start_color, appearance.theme.edges.hover);
     assert!(hover.0.width_px > resting.0.width_px && hover.0.halo.is_some());
     item.selected = true;
     let selected = stroke(item, EdgeStyle::default());
-    assert_eq!(selected.0.start_color, appearance.theme.edge_selected);
+    assert_eq!(selected.0.start_color, appearance.theme.edges.selected);
     assert!(selected.0.width_px > hover.0.width_px && selected.0.halo.is_some());
     assert_eq!(stroke(item, style).0.start_color, ink);
 }
@@ -652,7 +652,7 @@ fn tapered_underline_floating_and_summary_geometry_at_three_zooms() {
                 bracket,
                 EdgeStyle::default().with_taper(6., 1.8),
                 zoom,
-                appearance.edge_stroke_width,
+                appearance.edge_width,
             ),
             &appearance,
         );
@@ -733,18 +733,13 @@ fn invalid_defaults_and_extreme_tapers_produce_finite_ribbons() {
     let bracket = &plan.summary_brackets[0];
     let zoom = 4.;
     for invalid in [f32::NAN, f32::INFINITY, -1., 0.] {
-        let appearance = CanvasAppearance::default().with_edge_stroke_width(invalid);
+        let appearance = CanvasAppearance::default().with_edge_width(invalid);
         for style in [
             EdgeStyle::default(),
             EdgeStyle::default().with_taper(f32::MAX, f32::MAX),
         ] {
             let (wire, _) = resolve_test_wire(
-                EdgeInkInput::from_summary_bracket(
-                    bracket,
-                    style,
-                    zoom,
-                    appearance.edge_stroke_width,
-                ),
+                EdgeInkInput::from_summary_bracket(bracket, style, zoom, appearance.edge_width),
                 &appearance,
             );
             assert!(wire.0.width_px > 0. && wire.0.width_px <= MAX_STROKE_WIDTH_PX);
@@ -830,9 +825,9 @@ fn extreme_halos_and_dashes_are_bounded_and_follow_the_shaft() {
             .with_dash(1., 1.)
             .with_animated(true)
             .with_speed(3.)
-            .with_halo(crate::EdgeHalo::new(appearance.theme.edge_structural).with_width(width));
+            .with_halo(crate::EdgeHalo::new(appearance.theme.edges.structural).with_width(width));
         let (wire, _) = resolve_test_wire(
-            EdgeInkInput::new(EdgeKind::Flow, style, 1., appearance.edge_stroke_width)
+            EdgeInkInput::new(EdgeKind::Flow, style, 1., appearance.edge_width)
                 .with_motion(false, 1.),
             &appearance,
         );
@@ -897,7 +892,7 @@ fn knockout_keeps_absolute_dash_phase_gradient_and_taper_across_holes() {
                 .with_animated(true)
                 .with_speed(2.),
             1.,
-            appearance.edge_stroke_width,
+            appearance.edge_width,
         )
         .with_motion(false, 1.),
         &appearance,
@@ -980,7 +975,7 @@ fn animation_requires_visible_stroke_gradient_or_halo() {
     let appearance = CanvasAppearance::default();
     let animated = |style| {
         resolve_test_wire(
-            EdgeInkInput::new(EdgeKind::Flow, style, 1., appearance.edge_stroke_width),
+            EdgeInkInput::new(EdgeKind::Flow, style, 1., appearance.edge_width),
             &appearance,
         )
         .1
@@ -1046,7 +1041,7 @@ fn marker_scale_and_port_backoff_apply_to_the_complete_shaft() {
                     .with_marker_scale(scale)
                     .with_endpoint_backoff(3., 5.),
                 1.,
-                appearance.edge_stroke_width,
+                appearance.edge_width,
             )
             .with_markers(EdgeMarkerKind::None, EdgeMarkerKind::ArrowClosed, 7.),
             &appearance,
@@ -1120,42 +1115,42 @@ fn high_contrast_palettes_have_aaa_text_and_semantic_ink() {
             );
         }
         for surface in [
-            theme.background,
-            theme.edge_label_bg,
-            theme.handle_fill,
-            theme.minimap_bg,
+            theme.surface.background,
+            theme.labels.background,
+            theme.interaction.handle_fill,
+            theme.minimap.background,
         ] {
             let contrast = |color| {
                 let (a, b) = (luminance(surface), luminance(color));
                 (a.max(b) + 0.05) / (a.min(b) + 0.05)
             };
-            assert!((contrast(theme.edge_label_text) - 21.).abs() < 1e-6);
+            assert!((contrast(theme.labels.text) - 21.).abs() < 1e-6);
             for ink in [
-                theme.edge_structural,
-                theme.edge_flow,
-                theme.edge_reference,
-                theme.edge_proxied,
-                theme.edge_hover,
-                theme.edge_selected,
-                theme.edge_label_border,
-                theme.connection_valid,
-                theme.connection_invalid,
-                theme.guide,
-                theme.marquee_stroke,
-                theme.lasso_stroke,
-                theme.drop_insert,
-                theme.drop_attach,
-                theme.drop_merge_stroke,
-                theme.drop_container_stroke,
-                theme.drop_splice,
-                theme.cut_line,
-                theme.cut_edge,
-                theme.handle_stroke,
-                theme.minimap_edge,
-                theme.minimap_node,
-                theme.minimap_node_selected,
-                theme.minimap_border,
-                theme.minimap_viewport_stroke,
+                theme.edges.structural,
+                theme.edges.flow,
+                theme.edges.reference,
+                theme.edges.proxied,
+                theme.edges.hover,
+                theme.edges.selected,
+                theme.labels.border,
+                theme.edges.valid,
+                theme.edges.invalid,
+                theme.interaction.guide,
+                theme.interaction.marquee_stroke,
+                theme.interaction.lasso_stroke,
+                theme.drop.insert,
+                theme.drop.attach,
+                theme.drop.merge_stroke,
+                theme.drop.container_stroke,
+                theme.drop.splice,
+                theme.interaction.cut_line,
+                theme.edges.cut,
+                theme.interaction.handle_stroke,
+                theme.minimap.edge,
+                theme.minimap.node,
+                theme.minimap.node_selected,
+                theme.minimap.border,
+                theme.minimap.viewport_stroke,
             ] {
                 assert!(contrast(ink) >= 7., "{ink:?} on {surface:?}");
             }
@@ -1175,7 +1170,7 @@ fn native_arrow_trim_inverts_screen_arc_at_both_ends() {
                 .with_target_marker(EdgeMarkerKind::Arrow)
                 .with_endpoint_backoff(12., 23.),
             1.,
-            appearance.edge_stroke_width,
+            appearance.edge_width,
         ),
         &appearance,
     );
@@ -1220,7 +1215,7 @@ fn crossing_gaps_split_the_shaft_and_keep_native_curves() {
             EdgeKind::Flow,
             EdgeStyle::default().with_target_marker(EdgeMarkerKind::Arrow),
             1.,
-            appearance.edge_stroke_width,
+            appearance.edge_width,
         ),
         &appearance,
     );
@@ -1467,16 +1462,16 @@ fn connect_handle_always_plus_rest_contrast_and_directional_arrow_opacity() {
     assert_eq!(plus, (1.0, false, false));
     // At rest, the handle background is handle_fill; the '+' glyph must use handle_stroke to stay visible.
     let rest_color = overlay_plus_color(&theme, plus.2, plus.1, plus.0);
-    assert_eq!(rest_color, theme.handle_stroke);
-    assert_ne!(rest_color, theme.handle_fill);
+    assert_eq!(rest_color, theme.interaction.handle_stroke);
+    assert_ne!(rest_color, theme.interaction.handle_fill);
     // When hot or filled, the handle background is handle_stroke; the '+' glyph flips to handle_fill.
     assert_eq!(
         overlay_plus_color(&theme, true, false, 1.0),
-        theme.handle_fill
+        theme.interaction.handle_fill
     );
     assert_eq!(
         overlay_plus_color(&theme, false, true, 1.0),
-        theme.handle_fill
+        theme.interaction.handle_fill
     );
 
     // DirectionalArrow under Progressive style fades via stroke opacity, keeping full width = 1.5.
@@ -1502,7 +1497,7 @@ fn connect_handle_always_plus_rest_contrast_and_directional_arrow_opacity() {
         assert!((alpha - 1.0).abs() < 1e-5);
     }
     let partial = overlay_line_color(&theme, OverlayLayer::Handles, 0.35);
-    assert!((partial.a - theme.handle_fill.a * 0.35).abs() < 1e-5);
+    assert!((partial.a - theme.interaction.handle_fill.a * 0.35).abs() < 1e-5);
 }
 
 #[test]
@@ -1572,20 +1567,32 @@ fn indicator_buffers_avoid_hud_occluders_and_ignore_expanded_containers() {
     baseline.prepare(
         &baseline_frame,
         safe,
-        1.0,
+        |item| (item.screen_rect.size, None),
         &mut jellyflow::FrameHits::default(),
         &[],
     );
     assert_eq!(baseline.items.len(), 1);
     let mut hits = jellyflow::FrameHits::default();
     let mut blocked = IndicatorBuffers::default();
-    blocked.prepare(&baseline_frame, safe, 1.5, &mut hits, &[safe]);
+    blocked.prepare(
+        &baseline_frame,
+        safe,
+        |_| (ViewSize::new(57., 33.), None),
+        &mut hits,
+        &[safe],
+    );
     assert_eq!(blocked.items.len(), 1);
     assert_eq!(
         hits.indicator_override(blocked.items[0].representative),
         Some(jellyflow::IndicatorOverride::Suppressed)
     );
-    blocked.prepare(&baseline_frame, ViewRect::default(), 1., &mut hits, &[]);
+    blocked.prepare(
+        &baseline_frame,
+        ViewRect::default(),
+        |item| (item.screen_rect.size, None),
+        &mut hits,
+        &[],
+    );
     assert_eq!(blocked.items, baseline_frame.offscreen_indicators());
     assert_eq!(
         hits.indicator_override(blocked.items[0].representative),
@@ -1606,7 +1613,7 @@ fn indicator_buffers_avoid_hud_occluders_and_ignore_expanded_containers() {
     placed.prepare(
         &occluded_frame,
         safe,
-        1.0,
+        |item| (item.screen_rect.size, None),
         &mut jellyflow::FrameHits::default(),
         &[],
     );
@@ -1865,4 +1872,60 @@ fn native_wire_paint_rejects_nonfinite_backoffs_and_pads_culling_for_markers() {
             ("above_cubic_source_arrow", true),
         ]
     );
+}
+
+#[test]
+fn one_style_per_edge_bracket_and_trunk_reuses_storage_for_corridors() {
+    use jellyflow::{EdgeStyleTarget, FramePlan};
+    let (_, plan, _, _, _) = mixed_branches(jellyflow::EdgeRoute::fork_spine());
+    let expected = [
+        plan.resting_edges.len() + plan.elevated_edges.len(),
+        plan.summary_brackets.len(),
+        plan.shared_trunks.len(),
+    ];
+    assert!(expected.iter().all(|n| *n > 0));
+    let mut frame = FramePlan::default();
+    frame.edge_plan = plan;
+    let mut styles = super::ResolvedEdgeStyles::default();
+    let mut strokes = super::StrokeBuffers::default();
+    let appearance = CanvasAppearance::default();
+    let mut previous = None;
+    for _ in 0..3 {
+        let mut calls = [0; 3];
+        styles.clear();
+        styles.resolve(&frame, |target| {
+            calls[match target {
+                EdgeStyleTarget::Edge { .. } => 0,
+                EdgeStyleTarget::SummaryBracket { .. } => 1,
+                EdgeStyleTarget::SharedTrunk { .. } => 2,
+                _ => panic!("unexpected target {target:?}"),
+            }] += 1;
+            EdgeStyle::default().with_width(12.)
+        });
+        assert!(styles.corridor_half_width(&frame, &appearance, &mut strokes) >= 6.);
+        assert_eq!(calls, expected);
+        let storage = (styles.items.as_ptr(), styles.items.capacity());
+        assert_eq!(*previous.get_or_insert(storage), storage);
+    }
+}
+
+#[test]
+fn disabled_emphasis_keeps_host_width_and_equal_colors_stay_native() {
+    let appearance =
+        CanvasAppearance::default().with_edge_emphasis(jellyflow::EdgeEmphasisMode::None);
+    let color = appearance.theme.edges.flow;
+    let style = EdgeStyle::default()
+        .with_width(3.)
+        .with_gradient(color, color);
+    for role in [
+        jellyflow::EdgeVisualRole::Selected,
+        jellyflow::EdgeVisualRole::Hovered,
+    ] {
+        let (wire, _) = resolve_test_wire(
+            EdgeInkInput::new(EdgeKind::Flow, style, 1., 2.).with_role(role),
+            &appearance,
+        );
+        assert_eq!(wire.0.width_px, 3.);
+        assert!(wire.native_eligible(&[], &[]));
+    }
 }

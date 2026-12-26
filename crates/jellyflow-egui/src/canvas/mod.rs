@@ -246,6 +246,8 @@ struct FrameBuffers {
     frame: FramePlan,
     measurements: Vec<NodeMeasurement>,
     hits: RefCell<jellyflow::FrameHits>,
+    hull_scratch: RefCell<paint::HullScratch>,
+    galleys: overlays::LabelGalleys,
     labels: jellyflow::paint::EdgeLabelPass,
     label_scratch: jellyflow::paint::EdgeLabelPassScratch,
     edges: paint::EdgeBatch,
@@ -300,6 +302,8 @@ impl FlowCanvasState {
 
     #[must_use]
     pub fn with_appearance(mut self, appearance: CanvasAppearance) -> Self {
+        self.engine
+            .sync_drop_preview_style(&appearance.drop_preview);
         self.appearance = appearance;
         self
     }

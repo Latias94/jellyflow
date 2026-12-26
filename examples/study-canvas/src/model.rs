@@ -57,7 +57,17 @@ impl CanvasMode {
         profile.connection.default_port_edge_kind = EdgeKind::Reference;
         profile.connection.node_body_connect_modifier =
             jellyflow::NodeBodyConnectModifier::AltShift;
+        profile.scene.side_anchor_fan_out = jellyflow::SideAnchorFanOutPolicy::balanced();
         profile.scene.structural_connectors = theme.structural_connector_mode();
+        profile.scene.summary_bracket_shape = match theme.skeleton.branch.color_mode {
+            jellyflow_mindmap::BranchColorMode::ByDepth => {
+                jellyflow::SummaryBracketShape::SquareBracket
+            }
+            jellyflow_mindmap::BranchColorMode::Monochrome => {
+                jellyflow::SummaryBracketShape::StraightBar
+            }
+            _ => jellyflow::SummaryBracketShape::CurlyBrace,
+        };
         profile.scene.lod_hysteresis = 0.04;
         profile.scene.keep_selected_full_lod = true;
         // The 34% and 18% demo states must cross the descending hysteresis thresholds.
@@ -344,6 +354,8 @@ pub struct EdgeAttachment {
 /// Typed payload for authored edges in the study canvas.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StudyEdgeData {
+    /// Seed links describe the same chapters as the colored structural branches.
+    pub chapter_link: bool,
     pub attachments: Vec<EdgeAttachment>,
 }
 
@@ -545,13 +557,14 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
     let mut graph: StudyGraph = StudyGraph::new();
     let mut initial_sizes: BTreeMap<NodeId, CanvasSize> = BTreeMap::new();
 
-    // Central crisp white root hub
+    // Match the chapter card width so the central capsule fits on a single line.
+    const ROOT_WIDTH: f32 = 272.;
     let mut root_node = Node::new(
         "study.card",
         CanvasPoint::default(),
         StudyCard::topic("Spatial Note Engines", "", AccentColor::Indigo),
     )
-    .with_sizing(NodeSizing::fixed_width(188.0));
+    .with_sizing(NodeSizing::fixed_width(ROOT_WIDTH));
     let root_id = root_node.id;
     root_node.data.presentation = Some(Box::new(StudyPresentation {
         root: root_id,
@@ -560,7 +573,7 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
         routes: BTreeMap::new(),
     }));
     graph.add_node(root_node);
-    initial_sizes.insert(root_id, CanvasSize::new(188.0, 52.0));
+    initial_sizes.insert(root_id, CanvasSize::new(ROOT_WIDTH, 52.0));
 
     let add_cluster = |graph: &mut StudyGraph,
                        sizes: &mut BTreeMap<NodeId, CanvasSize>,
@@ -861,12 +874,13 @@ pub fn build_initial_study_workspace() -> StudyWorkspaceSeed {
             0.38_f32,
         ),
     ] {
-        let mut edge = Edge::between_nodes(src, dst);
+        let mut edge = Edge::<StudyEdgeData>::between_nodes(src, dst);
         edge.kind = EdgeKind::Reference;
         edge.route = EdgeRoute::bezier_with_curvature(curvature);
         edge.source_anchor = src_anchor;
         edge.target_anchor = dst_anchor;
         edge.target_marker = EdgeMarkerKind::None;
+        edge.data.chapter_link = true;
         edge.label = Some(label.to_owned());
         graph.add_edge(edge);
     }

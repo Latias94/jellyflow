@@ -124,3 +124,32 @@ fn v0_14_theme_still_resolves_palette_and_taper() {
     assert_eq!(stroke.start_width_px, 3.75);
     assert!(stroke.is_tapered);
 }
+
+#[test]
+fn historical_edge_gradient_and_theme_bridge_round_trip() {
+    use jellyflow_mindmap::{ResolvedEdgeTheme, ThemeGridKind};
+    let old = json!({"start_color":ThemeColor::rgb(1,2,3),"end_color":ThemeColor::rgb(8,9,10),"start_width_px":5.,"end_width_px":2.,"is_tapered":true});
+    let edge: ResolvedEdgeTheme = serde_json::from_value(old).unwrap();
+    assert_eq!(
+        edge.to_edge_style().target_color,
+        Some(ThemeColor::rgb(8, 9, 10))
+    );
+    assert_eq!(
+        serde_json::from_value::<ResolvedEdgeTheme>(serde_json::to_value(edge).unwrap()).unwrap(),
+        edge
+    );
+    let mut theme = MindmapTheme::radial_bloom_dark();
+    theme.palette.surface.grid_kind = ThemeGridKind::Cross;
+    assert!(matches!(
+        theme.to_canvas_background().pattern,
+        jellyflow::BackgroundPattern::Cross { .. }
+    ));
+    assert_eq!(
+        theme.to_canvas_palette().surface.background,
+        theme.palette.surface.background
+    );
+    assert_eq!(
+        theme.resolve_edge_style(2, 1).to_edge_style().target_color,
+        None
+    );
+}

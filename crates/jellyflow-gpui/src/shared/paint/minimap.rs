@@ -66,9 +66,9 @@ pub(in crate::shared) fn paint_minimap(
     window.paint_quad(PaintQuad {
         bounds: panel_bounds,
         corner_radii: corners,
-        background: theme.minimap_bg.into(),
+        background: theme.minimap.background.into(),
         border_widths: Edges::all(px(border)),
-        border_color: theme.minimap_border,
+        border_color: theme.minimap.border,
         border_style: BorderStyle::Solid,
     });
     if let Some(color) = panel.top_rim
@@ -92,18 +92,18 @@ pub(in crate::shared) fn paint_minimap(
                 c
             };
             let bg = style.fill.unwrap_or(if container {
-                theme.minimap_container
+                theme.minimap.container
             } else if node.selected {
-                theme.minimap_node_selected
+                theme.minimap.node_selected
             } else {
-                theme.minimap_node
+                theme.minimap.node
             });
             let border = style.border.or(if container {
                 None
             } else if node.selected {
-                Some(theme.minimap_node_selected)
+                Some(theme.minimap.node_selected)
             } else if node.emphasis == NodeEmphasis::Highlighted {
-                Some(theme.minimap_viewport_stroke)
+                Some(theme.minimap.viewport_stroke)
             } else {
                 None
             });
@@ -137,7 +137,7 @@ pub(in crate::shared) fn paint_minimap(
                 builder.line_to(view_to_window(origin, b));
             }
             if let Ok(path) = builder.build() {
-                window.paint_path(path, theme.minimap_edge);
+                window.paint_path(path, theme.minimap.edge);
             }
         }
         for node in &scene.nodes {
@@ -151,9 +151,9 @@ pub(in crate::shared) fn paint_minimap(
                     panel.viewport_corner_radius,
                     lens,
                 ))),
-                background: theme.minimap_viewport_fill.into(),
+                background: theme.minimap.viewport_fill.into(),
                 border_widths: Edges::all(px(clamp_decoration(panel.viewport_border_width, lens))),
-                border_color: theme.minimap_viewport_stroke,
+                border_color: theme.minimap.viewport_stroke,
                 border_style: BorderStyle::Solid,
             });
         }

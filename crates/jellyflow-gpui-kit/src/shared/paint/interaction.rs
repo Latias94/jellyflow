@@ -1,5 +1,5 @@
 use super::drop_preview::{circle, faded, line, paint_drop_preview, plus};
-use super::{ScreenPoint, Wire, edge_ink_palette, opacity, view_rect_to_window, view_to_window};
+use super::{ScreenPoint, Wire, opacity, view_rect_to_window, view_to_window};
 use crate::backend::{
     App, BorderStyle, Bounds, Corners, Edges, Hsla, PaintQuad, PathBuilder, Pixels, Point, Window,
     fill, point, px,
@@ -12,9 +12,9 @@ use jellyflow::{
 
 pub(super) fn overlay_line_color(theme: &CanvasTheme, layer: L, opacity: f32) -> Hsla {
     let base = if layer == L::Handles {
-        theme.handle_fill
+        theme.interaction.handle_fill
     } else {
-        theme.guide
+        theme.interaction.guide
     };
     faded(base, opacity)
 }
@@ -26,9 +26,9 @@ pub(super) fn overlay_plus_color(
     opacity: f32,
 ) -> Hsla {
     let base = if filled || hot {
-        theme.handle_fill
+        theme.interaction.handle_fill
     } else {
-        theme.handle_stroke
+        theme.interaction.handle_stroke
     };
     faded(base, opacity)
 }
@@ -36,6 +36,7 @@ pub(super) fn overlay_plus_color(
 fn paint_layer(
     origin: ScreenPoint,
     scene: &InteractionOverlayScene,
+    hints: &jellyflow::FrameHits,
     layer: L,
     theme: &CanvasTheme,
     window: &mut Window,
@@ -45,9 +46,11 @@ fn paint_layer(
             P::Wash { rect, opacity, .. } => window.paint_quad(
                 fill(
                     view_rect_to_window(origin, rect),
-                    faded(theme.background, opacity),
+                    faded(theme.surface.background, opacity),
                 )
-                .corner_radii(px(6.)),
+                .corner_radii(px(primitive
+                    .node_corner_radius(hints)
+                    .unwrap_or_else(|| jellyflow::concentric_radius_for_rect(6., 0., rect)))),
             ),
             P::Ring {
                 rect,
@@ -58,15 +61,23 @@ fn paint_layer(
                 ..
             } => {
                 let color = if background {
-                    theme.background
+                    theme.surface.background
                 } else if focus {
-                    theme.edge_selected
+                    theme.interaction.focus
                 } else {
-                    theme.edge_hover
+                    theme.interaction.hover
                 };
                 window.paint_quad(
                     fill(view_rect_to_window(origin, rect), Hsla::transparent_black())
-                        .corner_radii(px(if focus { 10. } else { 7. }))
+                        .corner_radii(px(primitive.node_corner_radius(hints).unwrap_or_else(
+                            || {
+                                jellyflow::concentric_radius_for_rect(
+                                    if focus { 10. } else { 7. },
+                                    0.,
+                                    rect,
+                                )
+                            },
+                        )))
                         .border_widths(px(width))
                         .border_color(faded(color, opacity)),
                 );
@@ -88,17 +99,20 @@ fn paint_layer(
                 radius,
                 width,
             } => window.paint_quad(
-                fill(view_rect_to_window(origin, rect), theme.marquee_fill)
-                    .corner_radii(px(radius))
-                    .border_widths(px(width))
-                    .border_color(theme.marquee_stroke),
+                fill(
+                    view_rect_to_window(origin, rect),
+                    theme.interaction.marquee_fill,
+                )
+                .corner_radii(px(radius))
+                .border_widths(px(width))
+                .border_color(theme.interaction.marquee_stroke),
             ),
             P::DashedRect { rect, opacity, .. } => window.paint_quad(PaintQuad {
                 bounds: view_rect_to_window(origin, rect),
                 corner_radii: Corners::all(px(0.)),
                 background: Hsla::transparent_black().into(),
                 border_widths: Edges::all(px(1.)),
-                border_color: faded(theme.edge_selected, opacity),
+                border_color: faded(theme.edges.selected, opacity),
                 border_style: BorderStyle::Dashed,
             }),
             P::Polyline { start, len, closed } => {
@@ -116,20 +130,27 @@ fn paint_layer(
                     }
                 };
                 if layer == L::Knife {
-                    draw(PathBuilder::stroke(px(7.)), faded(theme.cut_line, 0.24));
+                    draw(
+                        PathBuilder::stroke(px(7.)),
+                        faded(theme.interaction.cut_line, 0.24),
+                    );
                     draw(
                         PathBuilder::stroke(px(2.2)).dash_array(&[px(7.), px(5.)]),
-                        theme.cut_line,
+                        theme.interaction.cut_line,
                     );
                 } else {
                     if closed {
-                        draw(PathBuilder::fill(), theme.lasso_fill);
+                        draw(PathBuilder::fill(), theme.interaction.lasso_fill);
                     }
-                    draw(PathBuilder::stroke(px(1.75)), theme.lasso_stroke);
+                    draw(
+                        PathBuilder::stroke(px(1.75)),
+                        theme.interaction.lasso_stroke,
+                    );
                 }
             }
             P::KnifeTip { center, radius } => window.paint_quad(
-                fill(circle(origin, center, radius), theme.cut_line).corner_radii(px(radius)),
+                fill(circle(origin, center, radius), theme.interaction.cut_line)
+                    .corner_radii(px(radius)),
             ),
             P::Halo {
                 center,
@@ -138,9 +159,9 @@ fn paint_layer(
                 target,
             } => {
                 let color = if matches!(target, HitTarget::Bend(_)) {
-                    theme.handle_fill
+                    theme.interaction.handle_fill
                 } else {
-                    theme.handle_stroke
+                    theme.interaction.handle_stroke
                 };
                 window.paint_quad(
                     fill(circle(origin, center, radius), faded(color, opacity))
@@ -158,9 +179,15 @@ fn paint_layer(
                 ..
             } => {
                 let (bg, border) = if filled || hot {
-                    (theme.handle_stroke, theme.handle_fill)
+                    (
+                        theme.interaction.handle_stroke,
+                        theme.interaction.handle_fill,
+                    )
                 } else {
-                    (theme.handle_fill, theme.handle_stroke)
+                    (
+                        theme.interaction.handle_fill,
+                        theme.interaction.handle_stroke,
+                    )
                 };
                 window.paint_quad(
                     fill(circle(origin, center, radius), faded(bg, opacity))
@@ -190,12 +217,14 @@ fn paint_layer(
 pub(in crate::shared) fn paint_backdrop_dim(
     bounds: Bounds<Pixels>,
     scene: &InteractionOverlayScene,
+    hints: &jellyflow::FrameHits,
     appearance: &CanvasAppearance,
     window: &mut Window,
 ) {
     paint_layer(
         bounds.origin,
         scene,
+        hints,
         L::BackdropWash,
         &appearance.theme,
         window,
@@ -203,6 +232,7 @@ pub(in crate::shared) fn paint_backdrop_dim(
 }
 
 pub(in crate::shared) struct OverlayPaintContext<'a> {
+    pub hints: &'a jellyflow::FrameHits,
     pub bounds: Bounds<Pixels>,
     pub frame: &'a FramePlan,
     pub appearance: &'a CanvasAppearance,
@@ -229,6 +259,7 @@ pub(in crate::shared) fn paint_overlays(
         reduce_motion,
         show_drop_preview,
         scene,
+        hints,
         drop_scene,
         strokes,
     } = context;
@@ -241,7 +272,7 @@ pub(in crate::shared) fn paint_overlays(
     let theme = &appearance.theme;
     let mut preview_animated = false;
     for layer in [L::ForegroundWash, L::NodeRings, L::Guides] {
-        paint_layer(origin, scene, layer, theme, window);
+        paint_layer(origin, scene, hints, layer, theme, window);
     }
     if show_drop_preview {
         paint_drop_preview(origin, drop_scene, appearance, window, cx);
@@ -250,17 +281,18 @@ pub(in crate::shared) fn paint_overlays(
     if let Some(conn) = &presentation.connection_preview
         && let Some(path) = &conn.path
     {
-        let palette = edge_ink_palette(theme);
+        let palette = &theme.edges;
         let input = EdgeInkInput::from_connection_preview(
             conn,
             preview_style.unwrap_or_default(),
-            &palette,
+            palette,
             viewport.zoom,
-            2.6,
+            appearance.edge_width,
         )
+        .with_emphasis_mode(appearance.edge_emphasis)
         .with_dimmed_edge_opacity(appearance.chrome.dimmed_edge_opacity)
         .with_motion(reduce_motion, f64::from(edge_anim_phase));
-        if let Some(wire) = Wire::resolve(input, &palette) {
+        if let Some(wire) = Wire::resolve(input, palette) {
             preview_animated =
                 wire.paint(bounds, viewport, path.into(), (&[], &[]), strokes, window)
                     && wire.0.moving;
@@ -268,7 +300,7 @@ pub(in crate::shared) fn paint_overlays(
     }
 
     for layer in [L::Marquee, L::Lasso, L::Knife, L::GroupResize, L::Handles] {
-        paint_layer(origin, scene, layer, theme, window);
+        paint_layer(origin, scene, hints, layer, theme, window);
     }
     preview_animated
 }
@@ -292,9 +324,9 @@ pub(in crate::shared) fn paint_exiting_nodes(
         }
         let a = opacity(item.opacity);
         let tint = if item.is_container {
-            theme.edge_proxied
+            theme.edges.proxied
         } else {
-            theme.edge_structural
+            theme.edges.structural
         };
         let bg = Hsla {
             a: a * if item.is_container { 0.06 } else { 0.17 },
@@ -316,6 +348,7 @@ pub(in crate::shared) fn paint_exiting_nodes(
 pub(in crate::shared) struct IndicatorBuffers {
     pub items: Vec<jellyflow::OffscreenIndicatorItem>,
     measured: Vec<ViewSize>,
+    captions: Vec<Option<crate::backend::ShapedLine>>,
     obstacles: Vec<ViewRect>,
 }
 
@@ -324,10 +357,13 @@ impl IndicatorBuffers {
         &mut self,
         frame: &FramePlan,
         safe: ViewRect,
-        scale: f32,
+        measure: impl Fn(
+            &jellyflow::OffscreenIndicatorItem,
+        ) -> (ViewSize, Option<crate::backend::ShapedLine>),
         hits: &mut jellyflow::FrameHits,
         chrome: &[ViewRect],
     ) {
+        self.captions.clear();
         hits.use_native_indicators();
         if !safe.is_positive_finite() {
             self.items.clear();
@@ -338,11 +374,10 @@ impl IndicatorBuffers {
             return;
         }
         self.measured.clear();
-        self.measured
-            .extend(frame.offscreen_indicators().iter().map(|item| {
-                let size = item.screen_rect.size;
-                ViewSize::new(size.width * scale, size.height * scale)
-            }));
+        for (size, caption) in frame.offscreen_indicators().iter().map(measure) {
+            self.measured.push(size);
+            self.captions.push(caption);
+        }
         frame.place_offscreen_indicators_with_hits_into(
             safe,
             &self.measured,
@@ -351,8 +386,11 @@ impl IndicatorBuffers {
             &mut self.items,
             &mut self.obstacles,
         );
-        for item in &self.items {
-            if item.screen_rect.left() < safe.left()
+        for (item, size) in self.items.iter().zip(&self.measured) {
+            if !size.is_positive_finite()
+                || item.screen_rect.size.width + 0.01 < size.width
+                || item.screen_rect.size.height + 0.01 < size.height
+                || item.screen_rect.left() < safe.left()
                 || item.screen_rect.top() < safe.top()
                 || item.screen_rect.right() > safe.right()
                 || item.screen_rect.bottom() > safe.bottom()
@@ -362,6 +400,68 @@ impl IndicatorBuffers {
                 frame.publish_indicator_bounds(hits, item, chrome);
             }
         }
+    }
+}
+
+const ARROW_SIZE: f32 = 10.;
+const COUNT_GAP: f32 = 4.;
+
+fn indicator_caption(
+    count: usize,
+    style: &jellyflow::OffscreenIndicatorStyle,
+    scale: f32,
+    color: Hsla,
+    window: &Window,
+) -> Option<crate::backend::ShapedLine> {
+    (count > 1 || style.show_single_count).then(|| {
+        super::debug::shape(
+            count.to_string(),
+            style.font_size_px.max(1.) * scale,
+            color,
+            window,
+        )
+    })
+}
+
+pub(in crate::shared) fn measure_indicator(
+    item: &jellyflow::OffscreenIndicatorItem,
+    frame: &FramePlan,
+    appearance: &CanvasAppearance,
+    window: &Window,
+) -> (ViewSize, Option<crate::backend::ShapedLine>) {
+    let style = &appearance.indicator_style;
+    let scale = appearance.resolved_ui_scale(window);
+    let (_, fg, _) = indicator_colors(item, frame, appearance);
+    let line = indicator_caption(item.count, style, scale, fg, window);
+    let width = line
+        .as_ref()
+        .map_or(0., |line| line.width.as_f32() + COUNT_GAP * scale);
+    let height = if line.is_some() {
+        (style.font_size_px.max(1.) * 4. / 3.).max(ARROW_SIZE)
+    } else {
+        ARROW_SIZE
+    };
+    (
+        ViewSize::new(
+            width + (ARROW_SIZE + style.padding_x_px.max(0.) * 2.) * scale,
+            (height + style.padding_y_px.max(0.) * 2.).max(style.min_height_px) * scale,
+        ),
+        line,
+    )
+}
+
+fn indicator_colors(
+    item: &jellyflow::OffscreenIndicatorItem,
+    frame: &FramePlan,
+    appearance: &CanvasAppearance,
+) -> (Hsla, Hsla, bool) {
+    let theme = &appearance.theme;
+    let hovered =
+        frame.presentation.hovered_target == HitTarget::OffscreenIndicator(item.representative);
+    if item.includes_selected || hovered {
+        (theme.edges.selected, theme.surface.background, hovered)
+    } else {
+        (theme.labels.background, theme.labels.text, hovered)
     }
 }
 
@@ -375,33 +475,26 @@ pub(in crate::shared) fn paint_indicators(
 ) {
     let theme = &appearance.theme;
     let scale = appearance.resolved_ui_scale(window);
-    for (item, original) in placed.items.iter().zip(frame.offscreen_indicators()) {
-        let hovered =
-            frame.presentation.hovered_target == HitTarget::OffscreenIndicator(item.representative);
-        let (bg, fg) = if item.includes_selected || hovered {
-            (theme.edge_selected, theme.background)
-        } else {
-            (theme.edge_label_bg, theme.edge_label_text)
-        };
+    let style = &appearance.indicator_style;
+    for (item, count) in placed.items.iter().zip(&placed.captions) {
+        let (bg, fg, hovered) = indicator_colors(item, frame, appearance);
         let rect = item.screen_rect;
         if frame.hit_plan.indicator_bounds(item).is_none() {
             continue;
         }
         let width = rect.size.width;
         let height = rect.size.height;
-        let scale = scale
-            .min(width / original.screen_rect.size.width)
-            .min(height / original.screen_rect.size.height);
-
-        let count = super::debug::shape(item.count.to_string(), 12. * scale, fg, window);
+        let inset = (style.padding_x_px.max(0.) + ARROW_SIZE * 0.5) * scale;
         let pill = view_rect_to_window(origin, rect);
         window.paint_quad(
             fill(pill, bg)
-                .corner_radii(px(height * 0.5))
+                .corner_radii(px(
+                    (style.corner_radius_px.max(0.) * scale).min(height.min(width) * 0.5)
+                ))
                 .border_color(if item.includes_selected || hovered {
-                    theme.edge_selected
+                    theme.edges.selected
                 } else {
-                    theme.edge_label_border
+                    theme.labels.border
                 })
                 .border_widths(px(if hovered { 2. } else { 1. } * scale)),
         );
@@ -409,11 +502,7 @@ pub(in crate::shared) fn paint_indicators(
         let arrow_right = d.x > 0.;
         let center = pill.origin
             + point(
-                px(if arrow_right {
-                    width - 11. * scale
-                } else {
-                    11. * scale
-                }),
+                px(if arrow_right { width - inset } else { inset }),
                 px(height * 0.5),
             );
         let at = |along: f32, side: f32| {
@@ -427,19 +516,23 @@ pub(in crate::shared) fn paint_indicators(
         if let Ok(path) = arrow.build() {
             window.paint_path(path, fg);
         }
-        let pos = pill.origin
-            + point(
-                px((width - count.width.as_f32()) * 0.5
-                    + if arrow_right { -7. } else { 7. } * scale),
-                px(height * 0.5 - 8. * scale),
+        if let Some(count) = count {
+            let line_height = style.font_size_px.max(1.) * 4. / 3. * scale;
+            let offset = (ARROW_SIZE + COUNT_GAP) * 0.5 * scale;
+            let pos = pill.origin
+                + point(
+                    px((width - count.width.as_f32()) * 0.5
+                        + if arrow_right { -offset } else { offset }),
+                    px((height - line_height) * 0.5),
+                );
+            let _ = count.paint(
+                pos,
+                px(line_height),
+                crate::backend::TextAlign::Left,
+                None,
+                window,
+                cx,
             );
-        let _ = count.paint(
-            pos,
-            px(16. * scale),
-            crate::backend::TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
+        }
     }
 }

@@ -7,11 +7,10 @@ use std::fmt::Write;
 
 use crate::geometry::include_canvas_rect;
 use crate::{
-    CanvasPoint, CanvasRect, CanvasSize, CanvasView, EdgeFlattenOptions, EdgeId,
-    EdgeLabelCandidate, EdgeMarkerKind, EdgePaintItem, EdgePath, GraphSource,
-    HierarchicalSpatialIndex, InteractionPresentation, NodeFacts, NodeId, PathCommand, StrokeCap,
-    TrunkStyleAccumulator, ViewEdgeId, ViewPoint, ViewRect, ViewSize, ViewportTransform,
-    flatten_edge_path, knockout_polyline_spans, resolve_edge_label_rects,
+    CanvasPoint, CanvasRect, CanvasSize, CanvasView, EdgeId, EdgeLabelCandidate, EdgeMarkerKind,
+    EdgePaintItem, GraphSource, HierarchicalSpatialIndex, InteractionPresentation, NodeFacts,
+    NodeId, PathCommand, StrokeCap, TrunkStyleAccumulator, ViewEdgeId, ViewPoint, ViewRect,
+    ViewSize, ViewportTransform, knockout_polyline_spans, resolve_edge_label_rects,
 };
 
 /// The effectively visible document content to export.
@@ -102,10 +101,17 @@ impl From<&str> for SvgNodeOverride {
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct SvgEdgeStyle {
+    /// CSS paint overrides. Attribute values are XML-escaped on output.
+    pub stroke_css: Option<String>,
+    pub fill_css: Option<String>,
+    pub class: Option<String>,
+    /// Marker, halo and knockout settings from the shared paint style.
+    pub ink: crate::EdgeInkStyle,
     pub stroke_color: Option<String>,
     pub stroke_width: Option<f32>,
     pub end_width: Option<f32>,
     pub cap: Option<StrokeCap>,
+    /// Unitless lengths and px are supported. Unresolvable CSS units and invalid arrays use solid ink.
     /// An SVG `stroke-dasharray` value, escaped when written to the document.
     pub dash_array: Option<String>,
     pub opacity: Option<f32>,
@@ -113,7 +119,40 @@ pub struct SvgEdgeStyle {
     dash_offset: f32,
 }
 
+impl From<crate::EdgeInkStyle> for SvgEdgeStyle {
+    fn from(ink: crate::EdgeInkStyle) -> Self {
+        Self {
+            stroke_color: ink.color.map(|c| c.to_css_rgba()),
+            gradient_end_color: ink.target_color.map(|c| c.to_css_rgba()),
+            stroke_width: ink.width,
+            end_width: ink.end_width,
+            cap: ink.cap,
+            opacity: ink.opacity,
+            dash_array: ink
+                .dash
+                .map(|pattern| pattern.map_or_else(String::new, |(a, b)| format!("{a} {b}"))),
+            ink,
+            ..Self::default()
+        }
+    }
+}
 impl SvgEdgeStyle {
+    #[must_use]
+    pub fn with_stroke_css(mut self, value: impl Into<String>) -> Self {
+        self.stroke_css = Some(value.into());
+        self
+    }
+    #[must_use]
+    pub fn with_fill_css(mut self, value: impl Into<String>) -> Self {
+        self.fill_css = Some(value.into());
+        self
+    }
+    #[must_use]
+    pub fn with_class(mut self, value: impl Into<String>) -> Self {
+        self.class = Some(value.into());
+        self
+    }
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -166,7 +205,7 @@ impl SvgEdgeStyle {
     pub fn with_dash_pattern(mut self, pattern: impl IntoIterator<Item = f32>) -> Self {
         let mut array = String::new();
         let mut has_positive_length = false;
-        self.dash_array = None;
+        self.dash_array = Some(String::new());
         for length in pattern {
             if !length.is_finite() || length < 0.0 {
                 return self;
@@ -177,7 +216,9 @@ impl SvgEdgeStyle {
             }
             write!(array, "{length}").unwrap();
         }
-        self.dash_array = has_positive_length.then_some(array);
+        if has_positive_length {
+            self.dash_array = Some(array);
+        }
         self
     }
 
@@ -190,11 +231,14 @@ impl SvgEdgeStyle {
 
 #[derive(Clone, PartialEq)]
 struct ResolvedSvgEdgeStyle<'a> {
+    fill_css: Option<String>,
+    class: Option<String>,
+    ink: crate::EdgeInkStyle,
     stroke_color: Cow<'a, str>,
     stroke_width: f32,
     end_width: Option<f32>,
     cap: StrokeCap,
-    dash_array: Option<String>,
+    dash: DashPattern,
     opacity: f32,
     gradient_end_color: Option<String>,
     dash_offset: f32,
@@ -202,10 +246,16 @@ struct ResolvedSvgEdgeStyle<'a> {
 
 impl<'a> ResolvedSvgEdgeStyle<'a> {
     fn new(style: SvgEdgeStyle, fallback_color: &'a str) -> Self {
+        let stroke_color = style
+            .stroke_css
+            .or(style.stroke_color)
+            .map_or(Cow::Borrowed(fallback_color), Cow::Owned);
         Self {
-            stroke_color: style
-                .stroke_color
-                .map_or(Cow::Borrowed(fallback_color), Cow::Owned),
+            gradient_end_color: style.gradient_end_color.filter(|v| v != &stroke_color),
+            stroke_color,
+            fill_css: style.fill_css,
+            class: style.class,
+            ink: style.ink,
             stroke_width: style
                 .stroke_width
                 .filter(|width| width.is_finite() && *width > 0.0)
@@ -216,13 +266,13 @@ impl<'a> ResolvedSvgEdgeStyle<'a> {
                 .end_width
                 .filter(|v| v.is_finite() && *v > 0.)
                 .map(|v| v.min(crate::MAX_STROKE_WIDTH_PX)),
-            dash_array: style.dash_array.filter(|array| !array.trim().is_empty()),
+            dash: DashPattern::parse(style.dash_array),
             opacity: style
                 .opacity
                 .filter(|opacity| opacity.is_finite())
                 .unwrap_or(1.0)
                 .clamp(0.0, 1.0),
-            gradient_end_color: style.gradient_end_color,
+
             dash_offset: if style.dash_offset.is_finite() {
                 style.dash_offset
             } else {
@@ -247,6 +297,9 @@ pub struct SvgExportCallbacks<'a> {
         Option<&'a dyn Fn(NodeId, CanvasRect, &NodeFacts<'_>) -> Option<SvgNodeOverride>>,
     /// Called once per selection-eligible connector, including derived structural connectors.
     /// Crops are applied after resolving stroke width, so thick strokes can enter the crop.
+    pub style_resolver: Option<&'a dyn Fn(crate::EdgeStyleTarget<'_>) -> SvgEdgeStyle>,
+    pub hull_style: Option<&'a dyn Fn(NodeId) -> crate::ContainerHullOverride>,
+    /// Legacy edge-only fallback when no unified resolver is installed.
     pub edge_style: Option<&'a dyn Fn(&EdgePaintItem) -> SvgEdgeStyle>,
     pub trunk_style: Option<&'a dyn Fn(&crate::EdgeStyleTarget) -> SvgEdgeStyle>,
     pub backdrop_svg: Option<&'a dyn Fn(CanvasRect) -> String>,
@@ -257,6 +310,34 @@ pub struct SvgExportCallbacks<'a> {
 pub type SvgTextMeasurer<'a> = dyn Fn(&str, f32) -> f32 + 'a;
 
 impl<'a> SvgExportCallbacks<'a> {
+    #[must_use]
+    pub fn with_style_resolver(
+        mut self,
+        callback: &'a dyn Fn(crate::EdgeStyleTarget<'_>) -> SvgEdgeStyle,
+    ) -> Self {
+        self.style_resolver = Some(callback);
+        self
+    }
+    #[must_use]
+    pub fn with_hull_style(
+        mut self,
+        callback: &'a dyn Fn(NodeId) -> crate::ContainerHullOverride,
+    ) -> Self {
+        self.hull_style = Some(callback);
+        self
+    }
+    fn resolve(&self, target: crate::EdgeStyleTarget<'_>) -> SvgEdgeStyle {
+        if let Some(resolve) = self.style_resolver {
+            return resolve(target);
+        }
+        match target {
+            crate::EdgeStyleTarget::Edge { item, .. } => self.edge_style.map(|f| f(item)),
+            crate::EdgeStyleTarget::SharedTrunk { .. } => self.trunk_style.map(|f| f(&target)),
+            _ => None,
+        }
+        .unwrap_or_default()
+    }
+
     #[must_use]
     pub fn with_trunk_style(
         mut self,
@@ -338,6 +419,11 @@ pub struct SvgExportOptions {
     pub scope: SvgExportScope,
     pub padding: f32,
     pub background: Option<String>,
+    pub edge_crossings: crate::EdgeCrossingPolicy,
+    pub hull_style: Option<crate::ContainerHullStyle>,
+    pub canvas_background: Option<crate::CanvasBackground>,
+    pub grid_color: crate::Rgba8,
+    pub grid_major_color: crate::Rgba8,
     pub include_edges: bool,
     pub include_labels: bool,
     /// Opts custom node bodies into the default label pass.
@@ -357,10 +443,16 @@ pub struct SvgExportOptions {
 
 impl Default for SvgExportOptions {
     fn default() -> Self {
+        let surface = crate::CanvasPalette::light().surface;
         Self {
             scope: SvgExportScope::AllVisible,
             padding: 24.0,
             background: None,
+            edge_crossings: Default::default(),
+            hull_style: None,
+            canvas_background: None,
+            grid_color: surface.grid,
+            grid_major_color: surface.grid_major,
             include_edges: true,
             include_labels: true,
             include_custom_node_labels: false,
@@ -381,13 +473,32 @@ impl Default for SvgExportOptions {
 
 impl SvgExportOptions {
     #[must_use]
+    pub fn with_edge_crossings(mut self, policy: crate::EdgeCrossingPolicy) -> Self {
+        self.edge_crossings = policy;
+        self
+    }
+    #[must_use]
+    pub fn with_hull_style(mut self, style: crate::ContainerHullStyle) -> Self {
+        self.hull_style = Some(style);
+        self
+    }
+    #[must_use]
+    pub fn with_canvas_background(mut self, background: crate::CanvasBackground) -> Self {
+        self.canvas_background = Some(background);
+        self
+    }
+
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     #[must_use]
     pub fn dark() -> Self {
+        let surface = crate::CanvasPalette::dark().surface;
         Self {
+            grid_color: surface.grid,
+            grid_major_color: surface.grid_major,
             background: Some("#0f172a".into()),
             stroke_color: "#94a3b8".into(),
             card_fill: "#1e293b".into(),
@@ -583,6 +694,7 @@ struct SvgScene {
     edges: String,
     labels: String,
     definitions: String,
+    scratch: SvgStrokeScratch,
 }
 
 fn paint_nodes<S: GraphSource + ?Sized>(
@@ -614,6 +726,16 @@ fn paint_nodes<S: GraphSource + ?Sized>(
             (&options.card_fill, &options.card_stroke)
         };
         let hull = view.container_hull(id).filter(|_| options.include_hulls);
+        let local = hull
+            .and(callbacks.hull_style)
+            .map(|f| f(id))
+            .unwrap_or_default();
+        let hull_style =
+            hull.and_then(|_| crate::resolve_container_hull(options.hull_style.as_ref(), local));
+        let hull = hull.filter(|_| !matches!(local, crate::ContainerHullOverride::Hide));
+        let hull_width = hull_style
+            .map_or(1., |s| s.stroke_width.clamp(0., crate::MAX_STROKE_WIDTH_PX))
+            .max(0.);
         let custom = callbacks
             .node_override
             .and_then(|callback| callback(id, rect, &node))
@@ -631,7 +753,9 @@ fn paint_nodes<S: GraphSource + ?Sized>(
                 .unwrap_or(rect),
             None => hull.map_or(rect, crate::RoundedHull::bounds),
         };
-        let mut visual_bounds = visual_bounds.expand(0.5).unwrap_or(visual_bounds);
+        let mut visual_bounds = visual_bounds
+            .expand(hull_width * 0.5)
+            .unwrap_or(visual_bounds);
         let label = if options.include_labels
             && custom.as_ref().is_none_or(|custom| {
                 custom.draw_default_label || options.include_custom_node_labels
@@ -662,7 +786,10 @@ fn paint_nodes<S: GraphSource + ?Sized>(
             continue;
         }
         include_canvas_rect(&mut scene.bounds, visual_bounds);
-        let output = if node.z_index < 0 {
+        // Default styled hulls sit behind their members and wires. Explicit
+        // foreground indices and custom node bodies retain their authored band.
+        let backdrop_hull = node.z_index == 0 && hull_style.is_some() && custom.is_none();
+        let output = if node.z_index < 0 || backdrop_hull {
             &mut scene.backdrop
         } else {
             &mut scene.foreground
@@ -672,14 +799,20 @@ fn paint_nodes<S: GraphSource + ?Sized>(
             output.push_str(&custom.svg);
             output.push('\n');
         } else if let Some(hull) = hull {
-            writeln!(
-                output,
-                "<path data-hull=\"{id}\" d=\"{}Z\" fill=\"{}\" stroke=\"{}\"/>",
-                path_data(hull.path()),
-                xml(fill),
-                xml(stroke)
-            )
-            .unwrap();
+            let paint =
+                |c: Option<crate::Rgba8>| c.map_or_else(|| "none".to_owned(), |c| c.to_css_rgba());
+            let (fill, stroke) = hull_style.map_or_else(
+                || (xml(fill), xml(stroke)),
+                |s| (paint(s.fill), paint(s.stroke)),
+            );
+            write!(output,r#"<path data-hull="{id}" d="{}Z" fill="{fill}" stroke="{stroke}" stroke-width="{hull_width}""#,path_data(hull.path())).unwrap();
+            if let Some([on, off]) = hull_style
+                .and_then(|s| s.dash)
+                .filter(|d| d.iter().all(|v| v.is_finite() && *v > 0.))
+            {
+                write!(output, r#" stroke-dasharray="{on} {off}""#).unwrap();
+            }
+            output.push_str("/>\n");
         } else {
             rect_element(
                 output,
@@ -722,13 +855,17 @@ fn paint_edges<S: GraphSource + ?Sized>(
     });
     ids.sort_unstable();
     let ids: Vec<_> = ids.into_iter().map(|(_, id)| id).collect();
-    let plan =
-        view.build_edge_paint_plan_for_edges(source, &InteractionPresentation::default(), &ids);
+    let plan = view.build_filtered_edge_plan(
+        source,
+        &InteractionPresentation::default(),
+        &ids,
+        options.edge_crossings,
+        |view, item| scope.includes_edge(view, item),
+    );
     let items: Vec<_> = plan
         .resting_edges
         .iter()
         .chain(&plan.elevated_edges)
-        .filter(|item| scope.includes_edge(view, item))
         .collect();
     let knockouts = edge_labels(
         source,
@@ -743,52 +880,47 @@ fn paint_edges<S: GraphSource + ?Sized>(
         &mut scene.bounds,
     );
     let fallback_color = options.stroke_color.as_str();
-    let default_style = ResolvedSvgEdgeStyle::new(SvgEdgeStyle::default(), fallback_color);
-    let styles = callbacks.edge_style.map(|style| {
-        items
-            .iter()
-            .map(|item| ResolvedSvgEdgeStyle::new(style(item), fallback_color))
-            .collect::<Vec<_>>()
-    });
-    let style_at = |slot: usize| {
-        styles
-            .as_ref()
-            .map_or(&default_style, |styles| &styles[slot])
-    };
-    let mut groups = TrunkStyleAccumulator::new();
-    // Preserve CSS dash spelling separately from color consensus on rainbow branches.
-    let mut patterns = rustc_hash::FxHashMap::default();
-    let resting_count = plan
-        .resting_edges
+    let presentation = InteractionPresentation::default();
+    let styles: Vec<_> = items
         .iter()
-        .filter(|e| scope.includes_edge(view, e))
-        .count();
-    for (slot, item) in items.iter().enumerate() {
-        let st = style_at(slot);
-        let mut base = crate::EdgeStyle::new()
-            .with_taper(st.stroke_width, st.end_width.unwrap_or(st.stroke_width));
-        base.cap = Some(st.cap);
-        base.opacity = Some(st.opacity);
-        if let Some(key) = item.trunk_group {
-            let dash = (st.dash_array.as_deref(), st.dash_offset);
-            patterns
-                .entry(key)
-                .and_modify(|g| {
-                    if *g != dash {
-                        *g = (None, 0.);
-                    }
-                })
-                .or_insert(dash);
+        .map(|item| {
+            let mut style =
+                callbacks.resolve(crate::EdgeStyleTarget::from_edge_item(item, &presentation));
+            if style.dash_array.is_none() {
+                let defaults =
+                    crate::EdgeVisualOptions::new(item.kind, 1., 1.).with_proxied(item.proxied);
+                style.dash_array = crate::resolve_edge_visual_spec(defaults)
+                    .and_then(|v| v.dash)
+                    .map(|(a, b)| format!("{a} {b}"));
+            }
+            ResolvedSvgEdgeStyle::new(style, fallback_color)
+        })
+        .collect();
+    let style_at = |slot: usize| &styles[slot];
+    let mut groups = TrunkStyleAccumulator::new();
+    // CSS paint names and dash text cannot be losslessly converted to RGBA.
+    let mut css = rustc_hash::FxHashMap::default();
+    let resting_count = plan.resting_edges.len();
+    for (item, st) in items.iter().zip(&styles) {
+        let Some(key) = item.trunk_group else {
+            continue;
+        };
+        let base = st
+            .ink
+            .with_taper(st.stroke_width, st.end_width.unwrap_or(st.stroke_width))
+            .with_cap(st.cap)
+            .with_opacity(st.opacity);
+        groups.record(key, base, crate::Rgba8::TRANSPARENT, st.stroke_width);
+        let color = Some(st.stroke_color.as_ref());
+        let dash = (st.dash.css(), st.dash_offset);
+        let (common_color, common_dash) = css.entry(key).or_insert((color, dash));
+        if *common_color != color {
+            *common_color = None;
         }
-        groups.record_edge_item(item, base, st.stroke_color.as_ref(), st.stroke_width);
+        if *common_dash != dash {
+            *common_dash = (None, 0.);
+        }
     }
-    let filtered;
-    let trunks = if matches!(scope, ExportScope::Selection) {
-        filtered = plan.filtered_trunks(source, view, &items);
-        &filtered
-    } else {
-        &plan
-    };
     let paint_leg =
         |scene: &mut SvgScene, slot: usize, joint: Option<(f32, f32)>, grouped: bool| {
             let edge = items[slot];
@@ -809,21 +941,34 @@ fn paint_edges<S: GraphSource + ?Sized>(
                 leg.end_width.get_or_insert(leg.stroke_width);
                 leg.stroke_width = w;
             }
+            if joint.is_some() {
+                leg.ink.source_marker = None;
+                leg.ink.source_backoff_px = 0.;
+            }
+            let effective_source_marker = if joint.is_some() {
+                EdgeMarkerKind::None
+            } else {
+                leg.ink.source_marker.unwrap_or(edge.source_marker)
+            };
             if grouped {
                 leg.opacity = 1.;
             }
             paint_path(
                 scene,
-                &path.to_owned(),
+                path.commands,
                 flattened,
                 scope,
                 &knockouts,
                 &leg,
                 options,
                 SvgPathTag {
-                    markers: [edge.source_marker, edge.target_marker],
+                    gaps: plan.crossing_gaps(edge),
+                    markers: [
+                        effective_source_marker,
+                        leg.ink.target_marker.unwrap_or(edge.target_marker),
+                    ],
                     source_backoff: joint.map_or(
-                        if edge.source_marker == EdgeMarkerKind::None {
+                        if effective_source_marker == EdgeMarkerKind::None {
                             0.
                         } else {
                             edge.source_marker_backoff_px
@@ -837,14 +982,12 @@ fn paint_edges<S: GraphSource + ?Sized>(
         };
     let mut grouped = 0;
     let mut joints = rustc_hash::FxHashMap::default();
-    for (slot, t) in trunks.shared_trunks.iter().enumerate() {
+    let mut arm_gaps = Vec::new();
+    for (slot, t) in plan.shared_trunks.iter().enumerate() {
         let base = groups.base(t.group);
-        let color = base.color.unwrap_or(fallback_color);
-        let (dash, phase) = patterns[&t.group];
-        let mut custom = callbacks
-            .trunk_style
-            .map(|f| f(&crate::EdgeStyleTarget::from_trunk(t)))
-            .unwrap_or_default();
+        let (common_color, (dash, phase)) = css[&t.group];
+        let color = common_color.unwrap_or(fallback_color);
+        let mut custom = callbacks.resolve(crate::EdgeStyleTarget::from_trunk(t));
         custom.stroke_width = custom.stroke_width.or(base.width);
         custom.end_width = custom.end_width.or(base.end_width);
         custom.opacity = custom.opacity.or(base.opacity);
@@ -853,19 +996,30 @@ fn paint_edges<S: GraphSource + ?Sized>(
             custom.dash_array = dash.map(str::to_owned);
             custom.dash_offset = phase;
         }
+        custom.ink.source_marker_color = custom
+            .ink
+            .source_marker_color
+            .or(custom.ink.marker_color)
+            .or(base.source_marker_color);
+        custom.ink.marker_color = custom.ink.marker_color.or(base.marker_color);
+        custom.ink.source_marker = custom.ink.source_marker.or(base.source_marker);
+        custom.ink.marker_scale = custom.ink.marker_scale.or(base.marker_scale);
         let mut style = ResolvedSvgEdgeStyle::new(custom, color);
         let w = style.stroke_width;
         let joint = w + (style.end_width.unwrap_or(w) - w) * t.stem_taper_ratio;
+        let marker = style.ink.source_marker.unwrap_or(t.source_marker);
         let (source_backoff, carry) = t.split_backoff(
             1.,
-            t.source_marker,
-            1.,
-            if t.source_marker == EdgeMarkerKind::None {
-                0.
-            } else {
-                t.source_marker_backoff_px
-            },
+            marker,
+            style.ink.marker_scale.unwrap_or(1.),
+            style.ink.source_backoff_px.max(base.source_backoff_px)
+                + if marker == EdgeMarkerKind::None {
+                    0.
+                } else {
+                    t.source_marker_backoff_px
+                },
         );
+        style.ink.source_backoff_px = 0.;
         joints.insert(t.group, (joint, carry));
         style.end_width = Some(joint);
         let opacity = style.opacity;
@@ -878,37 +1032,57 @@ fn paint_edges<S: GraphSource + ?Sized>(
             writeln!(scene.edges, r#"<g opacity="{opacity}">"#).unwrap();
         }
         let content = scene.edges.len();
-        for (arm, cmd) in trunks
-            .trunk_commands(t)
-            .unwrap()
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .enumerate()
-        {
+        let commands = plan.trunk_commands(t).unwrap();
+        let arms = commands.as_chunks::<2>().0;
+        let length = |cmd: &[PathCommand; 2]| {
+            f64::from(command_endpoint(&cmd[0]).distance_to(command_endpoint(&cmd[1])))
+        };
+        let total = arms.iter().map(length).sum::<f64>();
+        let mut offset = 0.;
+        for (arm, cmd) in arms.iter().enumerate() {
+            // Crossing distances are global to the trunk arena span, including fork rays.
+            let len = length(cmd);
+            arm_gaps.clear();
+            for gap in plan.trunk_crossing_gaps(t) {
+                let d = gap.fraction() * total - offset;
+                if d >= 0. && (d < len || arm + 1 == arms.len() && d <= len) && len > 0. {
+                    arm_gaps.push(crate::EdgeCrossingGap::at_distance(
+                        gap.center_canvas,
+                        d,
+                        len,
+                        gap.width_px,
+                    ));
+                }
+            }
+            let mut arm_style = style.clone();
+            arm_style.dash_offset += offset as f32;
+            offset += len;
             let id = t.group.parent.to_string();
             let key = format!("trunk-{slot}-{arm}");
             let mut tag = SvgPathTag::new("data-trunk", &id, &key);
+            tag.gaps = &arm_gaps;
             if arm == 0 {
-                tag.markers[0] = t.source_marker;
+                tag.markers[0] = marker;
                 tag.source_backoff = source_backoff;
             }
+            if arm + 1 == arms.len() {
+                tag.markers[1] = style.ink.target_marker.unwrap_or(EdgeMarkerKind::None);
+            }
+            if arm != 0 {
+                arm_style.ink.source_backoff_px = 0.;
+            }
+            if arm + 1 != arms.len() {
+                arm_style.ink.target_backoff_px = 0.;
+            }
             paint_path(
-                scene,
-                &export_path(cmd.to_vec()),
-                None,
-                scope,
-                &knockouts,
-                &style,
-                options,
-                tag,
+                scene, cmd, None, scope, &knockouts, &arm_style, options, tag,
             );
         }
         if opacity < 1. {
             // A composite may consume only the contiguous resting prefix directly
             // adjacent to this trunk. Other trunks and brackets are barriers too.
             if style.gradient_end_color.is_none()
-                && slot + 1 == trunks.shared_trunks.len()
+                && slot + 1 == plan.shared_trunks.len()
                 && plan.summary_brackets.is_empty()
             {
                 for (i, item) in items.iter().take(resting_count).enumerate() {
@@ -937,18 +1111,24 @@ fn paint_edges<S: GraphSource + ?Sized>(
         }
         let id = bracket.summary_node.to_string();
         let key = format!("summary-{id}");
+        let style = ResolvedSvgEdgeStyle::new(
+            callbacks.resolve(crate::EdgeStyleTarget::from_summary_bracket(bracket)),
+            fallback_color,
+        );
+        let mut tag = SvgPathTag::new("data-summary", &id, &key);
+        tag.markers = [style.ink.source_marker, style.ink.target_marker]
+            .map(|m| m.unwrap_or(EdgeMarkerKind::None));
         paint_path(
             scene,
-            &plan
-                .bracket_path(bracket)
+            plan.bracket_path(bracket)
                 .expect("current bracket")
-                .to_owned(),
+                .commands,
             None,
             scope,
             &knockouts,
-            &default_style,
+            &style,
             options,
-            SvgPathTag::new("data-summary", &id, &key),
+            tag,
         );
     }
     for (slot, edge) in items.iter().enumerate() {
@@ -963,6 +1143,106 @@ fn paint_edges<S: GraphSource + ?Sized>(
     }
 }
 
+fn paint_grid(svg: &mut String, bounds: CanvasRect, options: &SvgExportOptions) {
+    use crate::BackgroundPattern::*;
+    let Some((pattern, octaves)) = options.canvas_background.and_then(|bg| bg.resolve(1.)) else {
+        return;
+    };
+    let Some((_, major)) = pattern.spacing_and_major() else {
+        return;
+    };
+    let colors = [
+        options.grid_color.to_css_rgba(),
+        options.grid_major_color.to_css_rgba(),
+    ];
+    for (layer, octave) in octaves
+        .into_iter()
+        .enumerate()
+        .filter(|(_, o)| o.alpha > 0.)
+    {
+        let n = major.unwrap_or(1);
+        let step = octave.step_px;
+        let half = step * 0.5;
+        let tile = step * n as f32;
+        if !tile.is_finite() {
+            continue;
+        }
+        let name = format!("jf-grid-{layer}");
+        let mark = |svg: &mut String, x: f32, y: f32, major: bool, extent: f32| {
+            let color = &colors[usize::from(major)];
+            match pattern {
+                None => (),
+                Dots {
+                    radius,
+                    major_radius,
+                    ..
+                } => {
+                    let r = if major { major_radius } else { radius };
+                    if r > 0. {
+                        write!(svg, r#"<circle cx="{x}" cy="{y}" r="{r}" fill="{color}"/>"#)
+                            .unwrap();
+                    }
+                }
+                Lines {
+                    width, major_width, ..
+                } => {
+                    let w = if major { major_width } else { width };
+                    if w > 0. {
+                        write!(svg,r#"<path d="M0 {y}H{extent}M{x} 0V{extent}" stroke="{color}" stroke-width="{w}"/>"#).unwrap();
+                    }
+                }
+                Cross {
+                    arm_length, width, ..
+                } => {
+                    write!(svg,r#"<path d="M{} {y}H{}M{x} {}V{}" stroke="{color}" stroke-width="{width}"/>"#,x-arm_length,x+arm_length,y-arm_length,y+arm_length).unwrap();
+                }
+            }
+        };
+        // Large intervals use two tiled strips instead of expanding n squared
+        // elements. The first cell is reserved even when its radius is zero.
+        if n > 32 {
+            write!(svg,r#"<defs><pattern id="{name}-minor" patternUnits="userSpaceOnUse" width="{step}" height="{step}">"#).unwrap();
+            mark(svg, half, half, false, step);
+            svg.push_str("</pattern></defs>");
+        }
+        write!(svg,r#"<defs><pattern id="{name}" patternUnits="userSpaceOnUse" x="-{half}" y="-{half}" width="{tile}" height="{tile}" viewBox="0 0 {tile} {tile}">"#).unwrap();
+        if n > 32 {
+            if let Lines { width, .. } = pattern {
+                // One periodic dash train per axis, excluding the first tick.
+                if width > 0. && width < step {
+                    let p = half + step - width * 0.5;
+                    let space = step - width;
+                    let color = &colors[0];
+                    write!(svg,r#"<path d="M{p} {}H{tile}M{} {p}V{tile}" stroke="{color}" stroke-width="{tile}" stroke-dasharray="{width} {space}"/>"#,tile*0.5,tile*0.5).unwrap();
+                }
+            } else {
+                let rest = tile - step;
+                write!(svg,r#"<path d="M{step} 0h{rest}v{tile}H0V{step}h{step}Z" fill="url(#{name}-minor)"/>"#).unwrap();
+            }
+            mark(svg, half, half, true, tile);
+        } else {
+            for i in 0..n {
+                let x = half + step * i as f32;
+                if matches!(pattern, Lines { .. }) {
+                    mark(svg, x, x, i == 0 && major.is_some(), tile);
+                    continue;
+                }
+                for j in 0..n {
+                    mark(
+                        svg,
+                        x,
+                        half + step * j as f32,
+                        major.is_some() && i == 0 && j == 0,
+                        tile,
+                    );
+                }
+            }
+        }
+        write!(svg, r#"</pattern></defs><g opacity="{}">"#, octave.alpha).unwrap();
+        rect_element(svg, bounds, &format!("url(#{name})"), Option::None, 0);
+        svg.push_str("</g>\n");
+    }
+}
 impl SvgScene {
     fn finish(
         self,
@@ -1004,6 +1284,7 @@ impl SvgScene {
         if let Some(background) = &options.background {
             rect_element(&mut svg, bounds, background, None, 0);
         }
+        paint_grid(&mut svg, bounds, options);
         if let Some(clip) = scope.clip() {
             svg.push_str(
                 "<defs><clipPath id=\"jf-export-clip\" clipPathUnits=\"userSpaceOnUse\">\n",
@@ -1122,12 +1403,12 @@ impl LabelKnockouts {
         self.rects.push(rect);
     }
 
-    fn overlapping(&self, bounds: CanvasRect) -> Vec<CanvasRect> {
-        let mut candidates = self.index.query_rect(bounds.expand(1.0).unwrap_or(bounds));
+    fn overlapping(&self, bounds: CanvasRect, pad: f32) -> Vec<CanvasRect> {
+        let mut candidates = self.index.query_rect(bounds.expand(pad).unwrap_or(bounds));
         candidates.sort_unstable();
         candidates
             .into_iter()
-            .filter_map(|slot| self.rects[slot].expand(1.0))
+            .filter_map(|slot| self.rects[slot].expand(pad))
             .filter(|rect| rect.intersects(bounds))
             .collect()
     }
@@ -1213,17 +1494,6 @@ fn edge_labels<S: GraphSource + ?Sized>(
         knockouts.push(rect);
     }
     knockouts
-}
-
-fn export_path(commands: Vec<PathCommand>) -> EdgePath {
-    EdgePath {
-        commands,
-        label: crate::EdgePathLabel {
-            point: CanvasPoint::default(),
-            offset_x: 0.0,
-            offset_y: 0.0,
-        },
-    }
 }
 
 fn xml(value: &str) -> String {
@@ -1374,6 +1644,7 @@ struct SvgPathTag<'a> {
     markers: [EdgeMarkerKind; 2],
     source_backoff: f32,
     target_backoff: f32,
+    gaps: &'a [crate::EdgeCrossingGap],
 }
 
 impl<'a> SvgPathTag<'a> {
@@ -1385,6 +1656,7 @@ impl<'a> SvgPathTag<'a> {
             markers: [EdgeMarkerKind::None; 2],
             source_backoff: 0.,
             target_backoff: 0.,
+            gaps: &[],
         }
     }
 }
@@ -1392,7 +1664,7 @@ impl<'a> SvgPathTag<'a> {
 #[allow(clippy::too_many_arguments)]
 fn paint_path(
     scene: &mut SvgScene,
-    path: &EdgePath,
+    commands: &[PathCommand],
     flattened: Option<&[crate::EdgePathSegment]>,
     scope: &ExportScope,
     knockouts: &LabelKnockouts,
@@ -1407,27 +1679,55 @@ fn paint_path(
         markers: [source, target],
         source_backoff,
         target_backoff,
+        gaps,
     } = tag;
-    let shaft_radius = style.stroke_width.max(style.end_width.unwrap_or_default()) * 0.5;
-    let Some(shaft_bounds) = path
-        .conservative_bounds()
+    let scratch = &mut scene.scratch;
+    let bridge = matches!(
+        options.edge_crossings,
+        crate::EdgeCrossingPolicy::Bridge { .. }
+    ) && !gaps.is_empty();
+    let halo = matches!(
+        options.edge_crossings,
+        crate::EdgeCrossingPolicy::Halo { .. }
+    ) && !gaps.is_empty();
+    let commands = if bridge {
+        bridge_path(commands, gaps, &mut scratch.walk, &mut scratch.bridge);
+        &scratch.bridge[..]
+    } else {
+        commands
+    };
+    let flattened = if bridge { None } else { flattened };
+    let halo_style = style.ink.halo.flatten().filter(|h| {
+        h.opacity.is_finite() && h.opacity > 0. && h.width_px.is_finite() && h.width_px > 0.
+    });
+    let halo_width =
+        halo_style.map_or(0., |h| crate::stroke::halo_total_extra_width_px(h.width_px));
+    let shaft_radius =
+        (style.stroke_width.max(style.end_width.unwrap_or_default()) + halo_width) * 0.5;
+    let Some(shaft_bounds) = crate::routing::commands_conservative_bounds(commands)
         .and_then(|rect| rect.expand(shaft_radius))
     else {
         return;
     };
-    let start = path.commands.first().map(command_endpoint);
-    let end = path.commands.last().map(command_endpoint);
-    let ink = world_ink(
-        path,
-        [source, target],
-        [
-            style.stroke_width,
-            style.end_width.unwrap_or(style.stroke_width),
-        ],
-        style.cap,
-        source_backoff,
-        target_backoff,
-    );
+    let start = commands.first().map(command_endpoint);
+    let end = commands.last().map(command_endpoint);
+    let mut prep = crate::EdgeStrokePrepareOptions::new(style.stroke_width)
+        .with_end_width_px(style.end_width.unwrap_or(style.stroke_width))
+        .with_cap(style.cap);
+    prep.source_marker = source;
+    prep.target_marker = target;
+    prep.source_backoff_px = source_backoff + style.ink.source_backoff_px.max(0.);
+    prep.target_backoff_px = style.ink.target_backoff_px.max(0.);
+    prep.target_marker_backoff_px = target_backoff;
+    prep.marker_scale = style.ink.marker_scale.unwrap_or(1.);
+    let Some(ink) = world_ink(
+        commands,
+        prep,
+        if bridge { &[] } else { gaps },
+        &mut scratch.walk,
+    ) else {
+        return;
+    };
     let marker_bounds = ink.markers.map(|shape| {
         shape?
             .cull_bounds
@@ -1452,7 +1752,12 @@ fn paint_path(
     }
     let output = &mut scene.edges;
     let definitions = &mut scene.definitions;
-    let local_knockouts = knockouts.overlapping(paint_bounds);
+    let local_knockouts = style
+        .ink
+        .label_knockout
+        .padding()
+        .map(|p| knockouts.overlapping(paint_bounds, p))
+        .unwrap_or_default();
     let needs_mask = !local_knockouts.is_empty()
         && (marker_bounds
             .iter()
@@ -1460,18 +1765,22 @@ fn paint_path(
             .any(|marker| local_knockouts.iter().any(|rect| rect.intersects(*marker)))
             || match flattened {
                 Some(flattened) => cuts_labels(flattened, shaft_radius, &local_knockouts),
-                None => flatten_edge_path(path, EdgeFlattenOptions::default())
-                    .ok()
-                    .is_none_or(|flat| cuts_labels(&flat.segments, shaft_radius, &local_knockouts)),
+                None => cuts_labels(
+                    &scratch.walk.flatten_segments,
+                    shaft_radius,
+                    &local_knockouts,
+                ),
             });
     let taper = style.end_width.filter(|w| *w != style.stroke_width);
-    let bands = style
-        .gradient_end_color
-        .as_ref()
-        .and(flattened)
-        .filter(|s| s.len() > 1 && taper.is_none());
+    let bands = style.gradient_end_color.is_some() && scratch.walk.screen_segments.len() > 1;
+    let multi_dash = style.dash.css().is_some()
+        && commands
+            .iter()
+            .skip(1)
+            .any(|c| matches!(c, PathCommand::MoveTo(_)));
+    let ribbon = taper.is_some() || !scratch.walk.gaps.is_empty() || bands || multi_dash;
     let stroke = if let Some(target_color) = &style.gradient_end_color
-        && bands.is_none()
+        && !ribbon
     {
         let (start, end) = match (start, end) {
             (Some(start), Some(end)) if start != end => (start, end),
@@ -1493,6 +1802,9 @@ fn paint_path(
         style.opacity
     )
     .unwrap();
+    if let Some(class) = &style.class {
+        write!(output, r#" class="{}""#, xml(class)).unwrap();
+    }
     if needs_mask {
         writeln!(definitions, "<mask id=\"jf-{key}-labels\" maskUnits=\"userSpaceOnUse\" maskContentUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" style=\"mask-type:luminance\">",
             paint_bounds.left(), paint_bounds.top(), paint_bounds.size.width,
@@ -1505,7 +1817,7 @@ fn paint_path(
         write!(output, " mask=\"url(#jf-{key}-labels)\"").unwrap();
     }
     output.push_str(">\n");
-    let transparent_open = options.background.is_none()
+    let transparent_open = (options.background.is_none() || options.canvas_background.is_some())
         && ink
             .markers
             .iter()
@@ -1531,122 +1843,83 @@ fn paint_path(
         StrokeCap::Round => "round",
         StrokeCap::Square => "square",
     };
-    let mut emit = |data: &str, stroke: &str, trim: f64| {
-        write!(output,"<path {attribute}=\"{id}\" d=\"{data}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{}\" stroke-linecap=\"{cap}\" stroke-linejoin=\"round\"",style.stroke_width).unwrap();
-        if let Some(array) = &style.dash_array {
+    if transparent_open {
+        writeln!(output, r#"<g mask="url(#jf-{key}-open)">"#).unwrap();
+    }
+    // The SVG clip path trims the final silhouette. Expand its centerline query
+    // to retain thick wires and square caps just outside the crop.
+    let window = scope
+        .clip()
+        .and_then(|r| r.expand(shaft_radius * std::f32::consts::SQRT_2))
+        .unwrap_or(paint_bounds);
+    let clip = ViewRect::new(
+        ViewPoint::new(window.left(), window.top()),
+        ViewSize::new(window.size.width, window.size.height),
+    );
+    if let Some(h) = halo_style {
+        writeln!(output, r#"<g opacity="{}">"#, h.opacity.min(1.)).unwrap();
+        paint_ribbons(
+            &mut scratch.walk,
+            &mut scratch.ribbon,
+            &ink,
+            style,
+            clip,
+            &local_knockouts,
+            RibbonPaint {
+                key: &format!("{key}-halo"),
+                attribute: "data-halo",
+                id,
+                color: &h.color.to_css_rgba(),
+                target: None,
+                extra: halo_width,
+                halo_crossing: halo,
+            },
+            output,
+            definitions,
+        );
+        output.push_str("</g>\n");
+    }
+    if ribbon {
+        let fill = style.fill_css.as_deref().filter(|_| taper.is_some());
+        let target = style
+            .gradient_end_color
+            .as_deref()
+            .filter(|_| fill.is_none())
+            .map(xml);
+        paint_ribbons(
+            &mut scratch.walk,
+            &mut scratch.ribbon,
+            &ink,
+            style,
+            clip,
+            &local_knockouts,
+            RibbonPaint {
+                key,
+                attribute,
+                id,
+                color: &fill.map(xml).unwrap_or(stroke),
+                target: target.as_deref(),
+                extra: 0.,
+                halo_crossing: halo,
+            },
+            output,
+            definitions,
+        );
+    } else {
+        write!(output,r#"<path {attribute}="{id}" d="{}" fill="none" stroke="{stroke}" stroke-width="{}" stroke-linecap="{cap}" stroke-linejoin="round""#,ink.shaft,style.stroke_width).unwrap();
+        if let Some(array) = style.dash.css() {
             write!(
                 output,
-                " stroke-dasharray=\"{}\" stroke-dashoffset=\"{}\"",
+                r#" stroke-dasharray="{}" stroke-dashoffset="{}""#,
                 xml(array),
-                style.dash_offset + trim as f32
+                style.dash_offset + ink.trim as f32
             )
             .unwrap();
         }
-        if transparent_open {
-            write!(output, " mask=\"url(#jf-{key}-open)\"").unwrap();
-        }
         output.push_str("/>\n");
-    };
-    if let Some(end) = taper {
-        let mut scratch = crate::StrokeWalkScratch::default();
-        crate::flatten_edge_path_to_screen_into(
-            &path.commands,
-            ViewportTransform::default(),
-            0.1,
-            &mut scratch,
-        );
-        let total: f64 = scratch.screen_segments.iter().map(|s| s.2).sum();
-        let clip = ViewRect::new(
-            ViewPoint::new(paint_bounds.left(), paint_bounds.top()),
-            ViewSize::new(paint_bounds.size.width, paint_bounds.size.height),
-        );
-        let extent = ink.trim..total - ink.end_trim;
-        let gaps = svg_dash_gaps(
-            style.dash_array.as_deref(),
-            style.dash_offset,
-            extent.clone(),
-        );
-        let mut data = String::new();
-        crate::stroke::walk_visible_stroke_runs_with_gaps(
-            &scratch.screen_segments,
-            extent,
-            clip,
-            &[],
-            &gaps,
-            None,
-            0.,
-            crate::MAX_VISIBLE_DASHES,
-            |run| {
-                crate::solve_ribbon_sections(
-                    run,
-                    style.cap,
-                    |d| {
-                        0.5 * (style.stroke_width + (end - style.stroke_width) * (d / total) as f32)
-                    },
-                    |sections| {
-                        for (i, p) in crate::ribbon_outline_polygon(sections).iter().enumerate() {
-                            write!(data, "{}{} {}", if i == 0 { 'M' } else { 'L' }, p.x, p.y)
-                                .unwrap();
-                        }
-                        data.push('Z');
-                    },
-                );
-            },
-        );
-        write!(
-            output,
-            r#"<path {attribute}="{id}" d="{data}" fill="{stroke}" stroke="none""#
-        )
-        .unwrap();
-        if transparent_open {
-            write!(output, r#" mask="url(#jf-{key}-open)""#).unwrap();
-        }
-        output.push_str("/>\n");
-    } else if let (Some(segments), Some(target)) = (bands, &style.gradient_end_color) {
-        // Extend each gradient axis to the full arc length. SVG then samples
-        // the correct subrange for any CSS color, including named colors.
-        let vector = |s: &crate::EdgePathSegment| {
-            (
-                f64::from(s.to.x) - f64::from(s.from.x),
-                f64::from(s.to.y) - f64::from(s.from.y),
-            )
-        };
-        let total: f64 = segments
-            .iter()
-            .map(|s| {
-                let (x, y) = vector(s);
-                x.hypot(y)
-            })
-            .sum();
-        let mut base = 0f64;
-        for (i, segment) in segments.iter().enumerate() {
-            let (dx, dy) = vector(segment);
-            let length = dx.hypot(dy);
-            let start = base.max(ink.trim);
-            let end = (base + length).min(total - ink.end_trim);
-            if start < end && length > 0. {
-                let at = |d: f64| {
-                    (
-                        f64::from(segment.from.x) + (d - base) * dx / length,
-                        f64::from(segment.from.y) + (d - base) * dy / length,
-                    )
-                };
-                let (x1, y1) = at(0.);
-                let (x2, y2) = at(total);
-                let name = format!("jf-{key}-gradient-{i}");
-                writeln!(definitions,r#"<linearGradient id="{name}" gradientUnits="userSpaceOnUse" x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}"><stop offset="0" stop-color="{}"/><stop offset="1" stop-color="{}"/></linearGradient>"#,xml(&style.stroke_color),xml(target)).unwrap();
-                let (x, y) = at(start);
-                let (u, v) = at(end);
-                emit(
-                    &format!("M{x} {y}L{u} {v}"),
-                    &format!("url(#{name})"),
-                    start,
-                );
-            }
-            base += length;
-        }
-    } else {
-        emit(&ink.shaft, &stroke, ink.trim);
+    }
+    if transparent_open {
+        output.push_str("</g>\n");
     }
     for ((end, kind, color), shape) in [
         ("start", source, style.stroke_color.as_ref()),
@@ -1663,13 +1936,24 @@ fn paint_path(
     .zip(ink.markers)
     {
         if let (Some(name), Some(shape)) = (marker_name(kind), shape) {
-            let color = xml(color);
+            let custom = if end == "start" {
+                style.ink.source_marker_color
+            } else {
+                style.ink.target_marker_color
+            };
+            let color = custom
+                .or(style.ink.marker_color)
+                .map_or_else(|| xml(color), |c| c.to_css_rgba());
             let (stroke, fill) = match shape.fill_mode {
                 crate::MarkerFillMode::Fill => ("none", color.clone()),
                 crate::MarkerFillMode::Stroke => (color.as_str(), "none".into()),
                 crate::MarkerFillMode::BackgroundMask => (
                     color.as_str(),
-                    xml(options.background.as_deref().unwrap_or("none")),
+                    if transparent_open {
+                        "none".into()
+                    } else {
+                        xml(options.background.as_deref().unwrap_or("none"))
+                    },
                 ),
             };
             write!(output,"<g data-marker-{end}=\"{name}\" stroke=\"{stroke}\" fill=\"{fill}\" stroke-width=\"{}\" stroke-linecap=\"{cap}\" stroke-linejoin=\"round\">",shape.stroke_width_px).unwrap();
@@ -1768,6 +2052,8 @@ fn marker_geometry(output: &mut String, shape: &crate::MarkerShape) {
         }
     }
 }
+mod vector_stroke;
+use vector_stroke::{DashPattern, RibbonPaint, SvgStrokeScratch, bridge_path, paint_ribbons};
 struct WorldInk {
     shaft: String,
     trim: f64,
@@ -1775,158 +2061,69 @@ struct WorldInk {
     markers: [Option<crate::MarkerShape>; 2],
 }
 
-/// SVG samples at distance + offset. Build the off intervals once, including
-/// any partial first period, then walk the original path without resetting phase.
-fn svg_dash_gaps(
-    array: Option<&str>,
-    offset: f32,
-    extent: std::ops::Range<f64>,
-) -> Vec<std::ops::Range<f64>> {
-    let Some(array) = array else {
-        return Vec::new();
-    };
-    let mut pattern = Vec::new();
-    for token in array
-        .split(|c: char| c == ',' || c.is_ascii_whitespace())
-        .filter(|s| !s.is_empty())
-    {
-        let Ok(n) = token.strip_suffix("px").unwrap_or(token).parse::<f64>() else {
-            return Vec::new();
-        };
-        if !n.is_finite() || n < 0. {
-            return Vec::new();
-        }
-        pattern.push(n);
-    }
-    if pattern.len() % 2 == 1 {
-        pattern.extend_from_within(..);
-    }
-    let period: f64 = pattern.iter().sum();
-    if period <= 0. || !period.is_finite() || extent.is_empty() {
-        return Vec::new();
-    }
-    let mut cursor = extent.start - (extent.start + f64::from(offset)).rem_euclid(period);
-    let mut gaps = Vec::new();
-    for pair in pattern
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .cycle()
-        .take(crate::MAX_VISIBLE_DASHES)
-    {
-        let left = cursor + pair[0];
-        cursor = left + pair[1];
-        let gap = left.max(extent.start)..cursor.min(extent.end);
-        if !gap.is_empty() {
-            gaps.push(gap);
-        }
-        if cursor >= extent.end {
-            return gaps;
-        }
-    }
-    // Do not turn the unvisited tail of a pathological pattern into solid ink.
-    gaps.push(cursor.max(extent.start)..extent.end);
-    gaps
-}
-
+/// The unit transform gives the exporter the same marker poses, backoffs and
+/// normalized crossings as an interactive frame. Native SVG keeps cubic controls.
 fn world_ink(
-    path: &EdgePath,
-    kinds: [EdgeMarkerKind; 2],
-    [start_width, end_width]: [f32; 2],
-    cap: StrokeCap,
-    source_backoff: f32,
-    target_backoff: f32,
-) -> WorldInk {
-    let plain = || WorldInk {
-        shaft: path_data(&path.commands),
-        trim: 0.,
-        end_trim: 0.,
-        markers: [None; 2],
-    };
-    if kinds == [EdgeMarkerKind::None; 2] && source_backoff == 0. {
-        return plain();
-    }
+    commands: &[PathCommand],
+    options: crate::EdgeStrokePrepareOptions,
+    gaps: &[crate::EdgeCrossingGap],
+    scratch: &mut crate::StrokeWalkScratch,
+) -> Option<WorldInk> {
     let identity = ViewportTransform::default();
-    let mut scratch = crate::StrokeWalkScratch::default();
-    if crate::flatten_edge_path_to_screen_into(&path.commands, identity, 0.1, &mut scratch)
-        .is_none()
-    {
-        return plain();
+    let prepared =
+        crate::prepare_edge_stroke_into(commands, identity, gaps, &[], options, scratch)?;
+    let interval = prepared.interval;
+    let widths = [options.width_px, options.end_width_px];
+    let kinds = [options.source_marker, options.target_marker];
+    let markers = std::array::from_fn(|i| {
+        crate::resolve_marker_shape(
+            kinds[i],
+            prepared.marker_poses[i]?,
+            widths[i],
+            crate::MarkerShapeOptions {
+                cap: options.cap,
+                ..Default::default()
+            },
+        )
+    });
+    let trim = interval.shaft.start;
+    let end_trim = prepared.total_length_px - interval.shaft.end;
+    if trim == 0. && end_trim == 0. || widths[0] != widths[1] {
+        return Some(WorldInk {
+            shaft: if widths[0] == widths[1] {
+                path_data(commands)
+            } else {
+                String::new()
+            },
+            trim,
+            end_trim,
+            markers,
+        });
     }
-    let pieces: Vec<_> = path
-        .commands
-        .windows(2)
-        .filter_map(|pair| {
-            let a = command_endpoint(&pair[0]);
-            let b = command_endpoint(&pair[1]);
-            if matches!(pair[1], PathCommand::MoveTo(_)) {
-                return None;
-            }
-            let cubic = crate::ScreenCubic::project(identity, &[PathCommand::MoveTo(a), pair[1]])
-                .and_then(crate::ScreenCubic::measure);
-            let length = cubic.map_or_else(
-                || (f64::from(b.x) - f64::from(a.x)).hypot(f64::from(b.y) - f64::from(a.y)),
-                |c| c.length(),
-            );
-            (length > 0.).then_some((a, b, cubic, length))
-        })
-        .collect();
-    let total = pieces.iter().map(|p| p.3).sum();
-    let Some(interval) = crate::resolve_edge_stroke_interval_with_cap(
-        total,
-        f64::from(source_backoff),
-        0.,
-        1.,
-        1.,
-        kinds[0],
-        kinds[1],
-        start_width,
-        end_width,
-        cap,
-        target_backoff,
-    ) else {
-        return plain();
-    };
-    let single_cubic = match pieces.as_slice() {
-        [(_, _, Some(curve), _)] => Some(curve),
-        _ => None,
-    };
-    let poses = crate::resolve_edge_marker_poses(
-        &path.commands,
-        &scratch.screen_segments,
-        &interval,
-        single_cubic,
-        1.0,
-        (source_backoff, target_backoff),
-    );
-    let markers = [
-        poses[0].and_then(|pose| {
-            crate::resolve_marker_shape(
-                kinds[0],
-                pose,
-                start_width,
-                crate::MarkerShapeOptions {
-                    cap,
-                    ..Default::default()
-                },
-            )
-        }),
-        poses[1].and_then(|pose| {
-            crate::resolve_marker_shape(
-                kinds[1],
-                pose,
-                end_width,
-                crate::MarkerShapeOptions {
-                    cap,
-                    ..Default::default()
-                },
-            )
-        }),
-    ];
+    let pieces = commands.windows(2).filter_map(|pair| {
+        let a = command_endpoint(&pair[0]);
+        let b = command_endpoint(&pair[1]);
+        if matches!(pair[1], PathCommand::MoveTo(_)) {
+            return None;
+        }
+        let cubic = crate::ScreenCubic::project(identity, &[PathCommand::MoveTo(a), pair[1]])
+            .and_then(crate::ScreenCubic::measure);
+        let length = cubic.map_or_else(
+            || (f64::from(b.x) - f64::from(a.x)).hypot(f64::from(b.y) - f64::from(a.y)),
+            |c| c.length(),
+        );
+        (length > 0.).then_some((
+            a,
+            b,
+            cubic,
+            length,
+            matches!(pair[0], PathCommand::MoveTo(_)),
+        ))
+    });
     let mut shaft = String::new();
     let mut base = 0.;
     let mut previous = None;
-    for (a, b, cubic, length) in pieces {
+    for (a, b, cubic, length, new_subpath) in pieces {
         let start = (interval.shaft.start - base).max(0.);
         let end = (interval.shaft.end - base).min(length);
         base += length;
@@ -1946,7 +2143,7 @@ fn world_ink(
         } else {
             (at(start), at(end), None)
         };
-        if previous != Some(from) {
+        if new_subpath || previous != Some(from) {
             write!(shaft, "M{} {}", from.x, from.y).unwrap();
         }
         if let Some((c1, c2)) = controls {
@@ -1961,17 +2158,32 @@ fn world_ink(
         }
         previous = Some(to);
     }
-    WorldInk {
+    Some(WorldInk {
         shaft,
-        trim: interval.shaft.start,
-        end_trim: total - interval.shaft.end,
+        trim,
+        end_trim,
         markers,
-    }
+    })
 }
 
 #[cfg(test)]
 mod trunk_export_tests {
     use super::*;
+    fn svg_dash_gaps(
+        array: Option<&str>,
+        offset: f32,
+        extent: std::ops::Range<f64>,
+    ) -> Vec<std::ops::Range<f64>> {
+        let mut gaps = Vec::new();
+        vector_stroke::svg_dash_gaps_into(
+            &DashPattern::parse(array.map(str::to_owned)),
+            offset,
+            extent,
+            &mut gaps,
+            |_| {},
+        );
+        gaps
+    }
     #[test]
     fn tapered_dashes_use_svg_phase_and_the_entire_period() {
         let gaps = |s, d| svg_dash_gaps(Some(s), d, 0.0..20.0);
@@ -1987,22 +2199,20 @@ mod trunk_export_tests {
     }
     #[test]
     fn world_markers_use_local_width_and_butt_trim() {
-        let path = export_path(vec![
+        let path = [
             PathCommand::MoveTo(CanvasPoint::default()),
             PathCommand::LineTo(CanvasPoint::new(100., 0.)),
-        ]);
+        ];
         let style = SvgEdgeStyle::new()
             .with_taper(12., 2.)
             .with_cap(StrokeCap::Butt);
         let kinds = [EdgeMarkerKind::Arrow; 2];
-        let ink = world_ink(
-            &path,
-            kinds,
-            [style.stroke_width.unwrap(), style.end_width.unwrap()],
-            style.cap.unwrap(),
-            0.,
-            0.,
-        );
+        let mut prep = crate::EdgeStrokePrepareOptions::new(style.stroke_width.unwrap())
+            .with_end_width_px(style.end_width.unwrap())
+            .with_cap(style.cap.unwrap());
+        prep.source_marker = kinds[0];
+        prep.target_marker = kinds[1];
+        let ink = world_ink(&path, prep, &[], &mut Default::default()).unwrap();
         let metrics = crate::marker_metrics(kinds[1], 1., 1.);
         for (i, width) in [12., 2.].into_iter().enumerate() {
             let marker = ink.markers[i].unwrap();

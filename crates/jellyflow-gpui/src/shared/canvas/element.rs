@@ -5,7 +5,7 @@ use jellyflow::{
     AxisSize, CanvasEngine, CanvasPoint, CanvasRect, CanvasSize, DropIntent, FrameHits, FramePlan,
     GraphCommandTarget, InputContext, MeasuredPort, NodeEmphasis, NodeId, NodeLayer,
     NodeLayoutItem, NodeMeasurement, OverlayId, PortMeasurement, ViewPoint, ViewRect, ViewSize,
-    clip_hit_rect, resolve_edge_visual_state,
+    clip_hit_rect,
 };
 use rustc_hash::FxHashMap;
 
@@ -21,10 +21,9 @@ use crate::shared::paint::{
 use crate::{
     CanvasAppearance, CanvasLayerPainter, CanvasPaintContext, CanvasPaintLayer,
     DropPreviewRenderContext, DropPreviewRenderer, EdgeHoverActionContext, EdgeHoverActionRenderer,
-    EdgeLabelRenderContext, EdgeLabelRenderer, EdgeStyleTarget, EdgeVisualStyleResolver,
-    MiniMapNodeStyle, MiniMapPaintContext, MiniMapStyleResolver, NodeHoverChromeContext,
-    NodeHoverChromeRenderer, NodeRenderContext, NodeRenderer, SelectionOverlayContext,
-    SelectionOverlayRenderer,
+    EdgeLabelRenderContext, EdgeLabelRenderer, EdgeStyleResolver, MiniMapNodeStyle,
+    MiniMapPaintContext, MiniMapStyleResolver, NodeHoverChromeContext, NodeHoverChromeRenderer,
+    NodeRenderContext, NodeRenderer, SelectionOverlayContext, SelectionOverlayRenderer,
 };
 
 use super::{FlowCanvas, FlowCanvasEvent};
@@ -186,7 +185,7 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             text_selection_host: self.text_selection_host.clone(),
             source: self.source.clone(),
             engine: self.engine.clone(),
-            appearance: self.appearance,
+            appearance: self.appearance.clone(),
             debug_overlay: self.debug_overlay,
             renderer: self.renderer.clone(),
             node_adornment_renderer: self.node_adornment_renderer.clone(),
@@ -197,6 +196,7 @@ impl<S: GraphCommandTarget + 'static> Render for FlowCanvas<S> {
             edge_hover_action_renderer: self.edge_hover_action_renderer.clone(),
             drop_preview_renderer: self.drop_preview_renderer.clone(),
             edge_style_resolver: self.edge_style_resolver.clone(),
+            hull_style_resolver: self.hull_style_resolver.clone(),
             minimap_style_resolver: self.minimap_style_resolver.clone(),
             minimap_overlay_painter: self.minimap_overlay_painter.clone(),
             viewport_bounds: self.viewport_bounds.clone(),
@@ -255,7 +255,7 @@ struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
     text_selection_host: Rc<dyn crate::TextSelectionHost>,
     source: Entity<S>,
     engine: Rc<RefCell<CanvasEngine>>,
-    appearance: CanvasAppearance,
+    appearance: Rc<CanvasAppearance>,
     debug_overlay: jellyflow::DebugOverlayOptions,
     renderer: NodeRenderer<S>,
     node_adornment_renderer: Option<crate::NodeAdornmentRenderer<S>>,
@@ -265,7 +265,8 @@ struct FlowCanvasViewport<S: GraphCommandTarget + 'static> {
     node_hover_chrome_renderer: Option<NodeHoverChromeRenderer<S>>,
     edge_hover_action_renderer: Option<EdgeHoverActionRenderer<S>>,
     drop_preview_renderer: Option<DropPreviewRenderer<S>>,
-    edge_style_resolver: Option<EdgeVisualStyleResolver<S>>,
+    edge_style_resolver: Option<EdgeStyleResolver<S>>,
+    hull_style_resolver: Option<crate::ContainerHullStyleResolver<S>>,
     minimap_style_resolver: Option<MiniMapStyleResolver<S>>,
     minimap_overlay_painter: Option<Rc<MiniMapOverlayPainter<S>>>,
     viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -287,6 +288,7 @@ pub(super) struct FrameBuffers {
     mount: jellyflow::MountPlan,
     pub(super) frame: FramePlan,
     hits: FrameHits,
+    chrome_hints: FrameHits,
     measurements: Vec<NodeMeasurement>,
     pub(super) labels: jellyflow::paint::EdgeLabelPass,
     label_scratch: jellyflow::paint::EdgeLabelPassScratch,
@@ -390,7 +392,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         let previous_size =
             ViewSize::new(previous_size.width.as_f32(), previous_size.height.as_f32());
         let size = ViewSize::new(bounds.size.width.as_f32(), bounds.size.height.as_f32());
-        sync_minimap_override(&mut self.engine.borrow_mut(), size, &self.appearance);
+        sync_minimap_override(&mut self.engine.borrow_mut(), size);
         if !size.is_positive_finite() {
             self.frame_stats.set(jellyflow::FrameStats::default());
             let mut source = self.pick_source.borrow_mut();
@@ -418,6 +420,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             let mut engine = self.engine.borrow_mut();
             let source = self.source.read(cx);
             let mut mount = std::mem::take(&mut buffers.mount);
+            engine.sync_drop_preview_style(&self.appearance.drop_preview);
             engine.begin_frame_into(source, size, &mut mount);
             let mut port_compat = FxHashMap::default();
             if mount.presentation.connection_preview.is_some() {
@@ -455,6 +458,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         let mut titles = FxHashMap::default();
         let mut semantics = Vec::new();
         let mut editor_rect = None;
+        buffers.chrome_hints.clear();
         let mut prepaint_node = |item: NodeLayoutItem| {
             let recorder = PortRecorder::new();
             let mut context = NodeRenderContext::new(
@@ -468,7 +472,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                     port_recorder: recorder.clone(),
                     selection_highlight: Hsla {
                         a: 0.28,
-                        ..self.appearance.theme.edge_selected
+                        ..self.appearance.theme.edges.selected
                     },
                     press_over_child: self.press_over_child.clone(),
                     input_regions: input_regions.clone(),
@@ -484,6 +488,10 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 card = card.track_focus(&self.editor_scope);
             }
             if item.layer != NodeLayer::MeasureOnly {
+                let hint = context.chrome_hint.get();
+                if hint.corner_radius.is_some() {
+                    buffers.chrome_hints.set_node_chrome_hint(item.id, hint);
+                }
                 let title = context.accessible_label.filter(|s| !s.trim().is_empty());
                 if window.is_a11y_active() {
                     card = card.role(Role::Group).aria_label(super::format_label(
@@ -660,7 +668,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             &chrome,
             &mut state.buffers.overlays,
         );
-        let mut options = jellyflow::paint::DropPreviewOptions::gpui_defaults();
+        let mut options = jellyflow::paint::DropPreviewFrameInputs::gpui_defaults();
         options.chrome = chrome;
         options.attach_label_rect = state.attach_label_rect;
         if let Some(preview) = frame.presentation.drop_preview
@@ -672,6 +680,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         }
         jellyflow::paint::build_drop_preview_primitives(
             &frame,
+            &self.appearance.drop_preview,
             &options,
             &mut state.buffers.drop_scene,
         );
@@ -684,7 +693,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         state.buffers.indicators.prepare(
             &frame,
             safe,
-            self.appearance.resolved_ui_scale(window),
+            |item| crate::shared::paint::measure_indicator(item, &frame, &self.appearance, window),
             &mut hits,
             state.buffers.pending.placed(),
         );
@@ -886,7 +895,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 let context = CanvasPaintContext {
                     frame: frame.clone(),
                     hits: hits.clone(),
-                    min_hit_size: self.appearance.min_hit_size,
+                    min_hit_size: self.appearance.min_hit_sizes.host_part,
                     hit_clip: local_rect(
                         bounds.origin,
                         window.content_mask().bounds.intersect(&bounds),
@@ -904,10 +913,38 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
         let animated = window.with_content_mask(Some(ContentMask { bounds }), |window| {
             paint_background_and_grid(bounds, frame.viewport, &self.appearance, window);
             paint_layer(frame, CanvasPaintLayer::BehindBackdrop, window, cx);
+            if self.appearance.hull_style.is_some() || self.hull_style_resolver.is_some() {
+                for item in frame.backdrop_nodes.iter().chain(&frame.foreground_nodes) {
+                    if let Some(hull) = frame.container_hull(item.id)
+                        && let Some(style) = jellyflow::resolve_container_hull(
+                            self.appearance.hull_style.as_ref(),
+                            self.hull_style_resolver
+                                .as_ref()
+                                .map_or(crate::ContainerHullOverride::Inherit, |resolve| {
+                                    resolve(&self.source, item.id, cx)
+                                }),
+                        )
+                    {
+                        crate::shared::paint::paint_hull(
+                            bounds,
+                            frame.viewport,
+                            hull,
+                            style,
+                            window,
+                        );
+                    }
+                }
+            }
             for el in &mut state.backdrop {
                 el.paint(window, cx);
             }
-            paint_backdrop_dim(bounds, &state.buffers.overlays, &self.appearance, window);
+            paint_backdrop_dim(
+                bounds,
+                &state.buffers.overlays,
+                &state.buffers.chrome_hints,
+                &self.appearance,
+                window,
+            );
             paint_layer(frame, CanvasPaintLayer::AboveBackdrop, window, cx);
             for el in &mut state.backdrop_adornments {
                 el.paint(window, cx);
@@ -916,10 +953,8 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                 EdgePaintContext {
                     bounds,
                     view: self.engine.borrow().view(),
-                    plan: &frame.edge_plan,
-                    exiting: &frame.exiting_edges,
-                    exiting_trunks: &frame.exiting_trunks,
-                    presentation: &frame.presentation,
+                    crossing_policy: self.engine.borrow().profile().scene.edge_crossings,
+                    frame,
                     appearance: &self.appearance,
                     resolved_styles: edge_styles,
                     label_rects: &state.buffers.label_scratch,
@@ -959,6 +994,7 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
                     edge_anim_phase: phase,
                     reduce_motion,
                     show_drop_preview: state.show_default_drop_preview,
+                    hints: &state.buffers.chrome_hints,
                     scene: &state.buffers.overlays,
                     drop_scene: &state.buffers.drop_scene,
                     strokes: &mut state.buffers.strokes,
@@ -977,10 +1013,9 @@ impl<S: GraphCommandTarget + 'static> Element for FlowCanvasViewport<S> {
             if let Some(projection) = frame.minimap_projection {
                 let engine = self.engine.borrow();
                 let frozen = engine.is_minimap_dragging();
-                let mut options = jellyflow::MiniMapOptions::with_edges(
-                    self.appearance.minimap_style.show_edges_or(true),
-                )
-                .with_safe_insets(engine.profile().camera.safe_insets);
+                let mut options =
+                    jellyflow::MiniMapOptions::with_edges(self.appearance.minimap_show_edges)
+                        .with_safe_insets(engine.profile().camera.safe_insets);
                 options.max_edges = self.appearance.minimap_max_edges;
                 jellyflow::build_minimap_scene_into(
                     self.source.read(cx),
@@ -1136,7 +1171,8 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
                     adornment.element.prepaint_at(origin, window, cx)
                 });
                 if adornment.interactive && adornment.layer == NodeLayer::Foreground {
-                    let (visual, hit) = clip_hit_rect(rect, clip, self.appearance.min_hit_size);
+                    let (visual, hit) =
+                        clip_hit_rect(rect, clip, self.appearance.min_hit_sizes.adornment);
                     hits.push_adornment_rects(item.id, adornment.slot, visual, hit, adornment.role);
                 } else if let Some(visual) = rect.intersect(clip) {
                     hits.push_passive_adornment(visual, adornment.role);
@@ -1164,6 +1200,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             &self.appearance.chrome,
             scratch,
         );
+        if self.edge_label_renderer.is_none() && !self.appearance.default_edge_labels {
+            // Publish suppressed slots to discard the previous frame's label hits.
+            pass.finalize(scratch, hits);
+            return;
+        }
         let mut measured_labels = Vec::with_capacity(frame.edge_labels().len());
         for (index, (item, candidate)) in frame
             .edge_labels()
@@ -1213,7 +1254,11 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
             let Some(label_rect) = pass.rect(index) else {
                 continue;
             };
-            let (visual, hit) = clip_hit_rect(label_rect, clip_rect, self.appearance.min_hit_size);
+            let (visual, hit) = clip_hit_rect(
+                label_rect,
+                clip_rect,
+                self.appearance.min_hit_sizes.edge_label,
+            );
             if !visual.is_positive_finite() {
                 continue;
             }
@@ -1455,50 +1500,10 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
     }
 
     fn resolve_edge_styles(&self, frame: &FramePlan, cx: &App, styles: &mut ResolvedEdgeStyles) {
-        styles.items.clear();
-        styles.preview = None;
-        let Some(resolve) = &self.edge_style_resolver else {
-            return;
-        };
-        let presentation = &frame.presentation;
-        let plan = &frame.edge_plan;
-        styles.items.reserve_exact(
-            plan.resting_edges.len()
-                + plan.elevated_edges.len()
-                + plan.summary_brackets.len()
-                + plan.shared_trunks.len(),
-        );
-        for item in frame
-            .edge_plan
-            .resting_edges
-            .iter()
-            .chain(&frame.edge_plan.elevated_edges)
-        {
-            let role = resolve_edge_visual_state(item, presentation);
-            let target = EdgeStyleTarget::from_edge_item(item, presentation);
-            let style = resolve(&self.source, &target, Some(role), cx);
-            styles.items.push(style);
+        styles.clear();
+        if let Some(resolve) = &self.edge_style_resolver {
+            styles.resolve(frame, |target| resolve(&self.source, target, cx));
         }
-        for item in &frame.edge_plan.summary_brackets {
-            let target = EdgeStyleTarget::from_summary_bracket(item);
-            styles.items.push(resolve(&self.source, &target, None, cx));
-        }
-        for item in &plan.shared_trunks {
-            styles.items.push(resolve(
-                &self.source,
-                &EdgeStyleTarget::from_trunk(item),
-                None,
-                cx,
-            ));
-        }
-        styles.preview = presentation.connection_preview.clone().map(|preview| {
-            resolve(
-                &self.source,
-                &EdgeStyleTarget::ConnectionPreview(preview),
-                None,
-                cx,
-            )
-        });
     }
 
     fn install_camera_listeners(
@@ -1615,20 +1620,13 @@ impl<S: GraphCommandTarget + 'static> FlowCanvasViewport<S> {
 
 impl<S: GraphCommandTarget + 'static> FlowCanvas<S> {
     pub(super) fn sync_minimap(&self) {
-        sync_minimap_override(
-            &mut self.engine.borrow_mut(),
-            self.viewport_size(),
-            &self.appearance,
-        );
+        sync_minimap_override(&mut self.engine.borrow_mut(), self.viewport_size());
     }
 }
 
-pub(super) fn sync_minimap_override(
-    engine: &mut CanvasEngine,
-    size: ViewSize,
-    appearance: &CanvasAppearance,
-) {
-    engine.sync_minimap_override(size, appearance.minimap, &appearance.minimap_style);
+pub(super) fn sync_minimap_override(engine: &mut CanvasEngine, size: ViewSize) {
+    let layout = engine.profile().scene.minimap;
+    engine.sync_minimap_override(size, &layout);
 }
 
 fn render_default_edge_label(
@@ -1640,40 +1638,42 @@ fn render_default_edge_label(
 ) -> AnyElement {
     let theme = &appearance.theme;
     let border = if attach_target {
-        theme.drop_attach
+        theme.drop.attach
     } else if item.selected {
-        theme.edge_selected
+        theme.edges.selected
     } else if item.hovered {
-        theme.edge_hover
+        theme.edges.hover
     } else if item.proxied {
-        theme.edge_proxied
+        theme.edges.proxied
     } else {
-        theme.edge_label_border
+        theme.labels.border
     };
-    let font_px = (appearance.chrome.edge_label_font_size * zoom.clamp(0.65, 1.35)).max(8.0);
-    let pad_x = (6.5 * zoom.clamp(0.65, 1.35)).max(4.0);
-    let pad_y = (2.0 * zoom.clamp(0.65, 1.35)).max(1.5);
+    let scale = zoom.clamp(0.65, 1.35);
+    let font_px = (appearance.chrome.edge_label_font_size * scale).max(8.0);
+    let pad_x = (appearance.chrome.edge_label_padding_x * scale).max(0.);
+    let pad_y = (appearance.chrome.edge_label_padding_y * scale).max(0.);
 
     div()
         .px(px(pad_x))
         .py(px(pad_y))
         .rounded(px(appearance.chrome.edge_label_corner_radius))
-        .bg(theme.edge_label_bg)
+        .bg(theme.labels.background)
         .border_1()
         .border_color(border)
         .opacity(
-            if !attach_target
-                && item.emphasis == NodeEmphasis::Dimmed
-                && !item.selected
-                && !item.hovered
-            {
+            if jellyflow::should_dim_edge_label(
+                item.selected,
+                item.hovered,
+                attach_target,
+                item.emphasis == NodeEmphasis::Dimmed,
+            ) {
                 crate::shared::paint::opacity(appearance.chrome.dimmed_label_opacity)
             } else {
                 1.0
             },
         )
         .text_size(px(font_px))
-        .text_color(theme.edge_label_text)
+        .text_color(theme.labels.text)
         .whitespace_nowrap()
         .child(text)
         .into_any_element()

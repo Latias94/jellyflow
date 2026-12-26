@@ -1,8 +1,6 @@
 use egui::{Color32, Event, Key, Modifiers, PointerButton, Rect, Shape, pos2, vec2};
 use jellyflow::{CanvasEvent, CanvasPoint, CanvasSize, Graph, GraphStore, Node, TextDragPolicy};
-use jellyflow_egui::{
-    CanvasAppearance, FlowCanvasCallbacks, FlowCanvasState, GridStyle, NodeRenderContext,
-};
+use jellyflow_egui::{CanvasAppearance, FlowCanvasCallbacks, FlowCanvasState, NodeRenderContext};
 
 use super::support::{
     button, copied_text, key, raw_frame, run_frame, step_split_canvases, store_with_graph_clipboard,
@@ -75,7 +73,9 @@ fn selectable_text_and_nodrag_buttons_do_not_drag_or_select_parent_card() {
     let mut store = GraphStore::new(graph);
     let mut canvas = FlowCanvasState::default()
         .with_mindmap_preset()
-        .with_appearance(CanvasAppearance::default().with_grid(GridStyle::None));
+        .with_appearance(
+            CanvasAppearance::default().with_background(jellyflow::CanvasBackground::none()),
+        );
     let mut profile = *canvas.engine.profile();
     profile.text = TextDragPolicy::SelectText;
     canvas.engine.set_profile(profile);

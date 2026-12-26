@@ -35,7 +35,8 @@ impl Host {
         );
         build_drop_preview_primitives(
             &self.frame,
-            &DropPreviewOptions::egui_defaults(),
+            &DropPreviewStyle::egui_defaults(),
+            &DropPreviewFrameInputs::egui_defaults(),
             &mut self.preview,
         );
     }

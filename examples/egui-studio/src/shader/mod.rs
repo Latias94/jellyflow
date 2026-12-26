@@ -15,8 +15,8 @@ use jellyflow::{
 };
 use jellyflow_egui::{
     CanvasTheme, EdgeHoverActionContext, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks,
-    FlowCanvasState, GridStyle, MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement,
-    NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
+    FlowCanvasState, MiniMapNodeStyle, MiniMapNodeTarget, MiniMapPlacement, NodeRenderContext,
+    ScreenOverlay, SelectionOverlayContext,
 };
 use jellyflow_layout::{
     ContainerFitGeometry, ContainerFitOptions, LayoutAlgorithm, LayoutApplyOptions, LayoutGeometry,
@@ -96,12 +96,18 @@ impl ShaderScene {
         let (store, color_ramp_node) = build_seed_shader_store();
         let appearance = crate::canvas_appearance()
             .with_theme(CanvasTheme::dark())
-            .with_grid(GridStyle::Dots)
-            .with_minimap(MiniMapPlacement::BottomRight)
-            .with_minimap_style(
-                CanvasTheme::floating_minimap_dark().with_size(ViewSize::new(160.0, 96.0)),
-            );
+            .with_edge_emphasis(jellyflow::EdgeEmphasisMode::Custom(
+                jellyflow::EdgeEmphasisScale {
+                    selected: 2.8 / 2.2,
+                    hovered: 2.6 / 2.2,
+                    ..Default::default()
+                },
+            ))
+            .with_background(jellyflow::CanvasBackground::legacy_dots(28.))
+            .with_minimap_style(CanvasTheme::floating_minimap_dark());
         let mut profile = CanvasProfile::shader_graph();
+        profile.scene.minimap.placement = MiniMapPlacement::BottomRight;
+        profile.scene.minimap.size = ViewSize::new(160.0, 96.0);
         profile.scene.compact_zoom = Some(0.48);
         profile.scene.overview_zoom = Some(0.24);
         profile.scene.include_unmeasured_offscreen = true;

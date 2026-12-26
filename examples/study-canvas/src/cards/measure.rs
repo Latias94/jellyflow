@@ -33,21 +33,14 @@ impl StudyCardMeasurer {
     ) -> CanvasSize {
         let card = &node.data;
         let size = node.sizing.resolve(None, CanvasSize::new(272., 74.));
-        let (pad_x, pad_y, title_px, border, weight) = if style.shape == NodeShape::Card {
-            if root {
-                (16., 12., 14.5, 1.25, style.font_weight)
-            } else {
-                (12., 9., 12.5, 1., 600)
-            }
-        } else {
-            (
-                style.padding_x_px,
-                style.padding_y_px,
-                style.font_size_px,
-                style.border_width_px,
-                style.font_weight,
-            )
-        };
+        let style = card_metrics(style, root);
+        let (pad_x, pad_y, title_px, border, weight) = (
+            style.padding_x_px,
+            style.padding_y_px,
+            style.font_size_px,
+            style.border_width_px,
+            style.font_weight,
+        );
         let content_width = (size.width - 2. * (pad_x + border)).max(1.);
         let line_height = title_px * 1.28;
         let badge_width = card.tags.first().map_or(0., |badge| {

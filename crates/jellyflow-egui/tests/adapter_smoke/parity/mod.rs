@@ -6,7 +6,7 @@ use jellyflow::{
 };
 use jellyflow_egui::{
     CanvasAppearance, EdgeStyle, FlowCanvasCallbacks, FlowCanvasResponse, FlowCanvasState,
-    GridStyle, MiniMapPlacement, NodeRenderContext, ScreenOverlay,
+    MiniMapPlacement, NodeRenderContext, ScreenOverlay,
 };
 
 use super::support::{
@@ -271,22 +271,25 @@ fn tool_and_focus_changes_cancel_palette_sessions_only_on_change() {
 }
 
 #[test]
-fn minimap_style_overrides_scene_and_invalid_panels_release_capture() {
+fn minimap_scene_updates_and_invalid_panels_release_capture() {
     for case in 0..3 {
         let ctx = egui::Context::default();
         let (mut store, _, _) = labeled_graph();
         let mut profile = CanvasProfile::default();
-        profile.scene.minimap_size = ViewSize::new(184., 94.);
+        profile.scene.minimap.placement = MiniMapPlacement::Hidden;
+        profile.scene.minimap.size = ViewSize::new(184., 94.);
         let mut canvas = FlowCanvasState::new(profile);
         step_canvas(&ctx, &mut canvas, &mut store, 0., vec![]);
         assert!(canvas.minimap_bounds().is_none());
-        canvas.appearance.minimap = MiniMapPlacement::TopLeft;
+        crate::support::configure_minimap(&mut canvas, |m| m.placement = MiniMapPlacement::TopLeft);
         step_canvas(&ctx, &mut canvas, &mut store, 0.1, vec![]);
         assert_eq!(
             canvas.minimap_bounds().unwrap().size,
-            profile.scene.minimap_size
+            profile.scene.minimap.size
         );
-        canvas.appearance.minimap_style.size = Some(ViewSize::new(120., 80.));
+        crate::support::configure_minimap(&mut canvas, |m| {
+            m.size = ViewSize::new(120., 80.);
+        });
         step_canvas(&ctx, &mut canvas, &mut store, 0.2, vec![]);
         let panel = canvas.minimap_screen_rect().unwrap();
         assert_eq!(panel.size(), vec2(120., 80.));
@@ -301,8 +304,10 @@ fn minimap_style_overrides_scene_and_invalid_panels_release_capture() {
         assert!(canvas.engine.captured_button().is_some());
         let mut input = raw_frame(0.4, vec![Event::PointerMoved(pos + vec2(20., 20.))]);
         match case {
-            0 => canvas.appearance.minimap = MiniMapPlacement::Hidden,
-            1 => canvas.appearance.minimap_style.size = Some(ViewSize::default()),
+            0 => crate::support::configure_minimap(&mut canvas, |m| {
+                m.placement = MiniMapPlacement::Hidden
+            }),
+            1 => crate::support::configure_minimap(&mut canvas, |m| m.size = ViewSize::default()),
             _ => input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 200.))),
         }
         let before = canvas.engine.viewport();
@@ -321,7 +326,7 @@ fn attachment_tracks_only_the_measured_slot_and_clears_on_leave_and_cancel() {
     let (mut store, _, edge) = labeled_graph();
     let mut canvas = attach_canvas()
         .with_appearance(CanvasAppearance::default().with_edge_label_min_hit_size(vec2(92., 48.)));
-    let accent = canvas.appearance.theme.accent;
+    let accent = canvas.appearance.theme.interaction.accent;
     let mut draw =
         |canvas: &mut FlowCanvasState, time, events, custom| {
             let mut labels = [Rect::NOTHING; 2];
@@ -607,7 +612,7 @@ fn minimum_targets_preserve_paint_and_knockouts_and_obey_layer_priority() {
     let host = HostPartId(42);
     for (index, minimum) in [0., 48., 240.].into_iter().enumerate() {
         canvas.appearance = CanvasAppearance::default()
-            .with_grid(GridStyle::None)
+            .with_background(jellyflow::CanvasBackground::none())
             .with_adornment_min_hit_size(Vec2::splat(minimum))
             .with_edge_label_min_hit_size(Vec2::splat(minimum))
             .with_host_part_min_hit_size(Vec2::splat(minimum));
@@ -640,7 +645,9 @@ fn minimum_targets_preserve_paint_and_knockouts_and_obey_layer_priority() {
                     ui.painter().rect_filled(c.rect, 4, Color32::WHITE);
                 }
             };
-            let mut style = |_: &GraphStore, _| EdgeStyle::default().with_label_knockout(2.);
+            let mut style = |_: &GraphStore, _: jellyflow::EdgeStyleTarget| {
+                EdgeStyle::default().with_label_knockout(2.)
+            };
             let mut render = card;
             let mut cb = FlowCanvasCallbacks::new(&mut render);
             cb.edge_style = Some(&mut style);
@@ -704,9 +711,10 @@ fn minimap_layers_edges_between_containers_and_nodes_and_clips_the_lens() {
     });
     graph.add_edge(Edge::between_nodes(left, right));
     let mut store = GraphStore::new(graph);
-    let mut canvas = FlowCanvasState::default()
-        .with_appearance(CanvasAppearance::default().with_minimap(MiniMapPlacement::BottomRight));
-    canvas.appearance.minimap_style.inner_padding_px = 0.;
+    let mut canvas = FlowCanvasState::default();
+    crate::support::configure_minimap(&mut canvas, |m| {
+        m.inner_padding_px = 0.;
+    });
     canvas.appearance.minimap_style.edge_width = 3.25;
     canvas.select_node(&store, Some(left));
     canvas.set_emphasis_mode(EmphasisMode::Custom {
@@ -735,7 +743,7 @@ fn minimap_layers_edges_between_containers_and_nodes_and_clips_the_lens() {
     assert!(selected);
     let panel = canvas.minimap_screen_rect().unwrap();
     let container = Color32::RED.gamma_multiply(canvas.appearance.chrome.dimmed_minimap_opacity);
-    let edge = canvas.appearance.theme.flow.gamma_multiply(0.45);
+    let edge = canvas.appearance.theme.minimap.edge;
     let mesh = super::support::mesh_with_color(&out, container);
     super::support::wire_index(mesh, edge, 3.25);
     let mut layers = vec![];
@@ -759,7 +767,7 @@ fn minimap_layers_edges_between_containers_and_nodes_and_clips_the_lens() {
                     });
                 }
             }
-            Shape::Rect(r) if r.fill == canvas.appearance.theme.accent.gamma_multiply(0.10) => {
+            Shape::Rect(r) if r.fill == canvas.appearance.theme.minimap.viewport_fill => {
                 assert!(panel.shrink(2.).contains_rect(r.rect));
                 layers.push("lens");
             }
@@ -774,6 +782,7 @@ fn reduced_motion_and_highlight_resolve_dash_and_halo_independently() {
     let (mut store, _, edge) = labeled_graph();
     let mut canvas = FlowCanvasState::default();
     canvas.reduce_motion = true;
+    canvas.appearance.default_edge_labels = false;
     let ctx = egui::Context::default();
     for (i, highlight) in [false, true].into_iter().enumerate() {
         if highlight {
@@ -783,7 +792,7 @@ fn reduced_motion_and_highlight_resolve_dash_and_halo_independently() {
             });
         }
         let out = run_frame(&ctx, raw_frame(i as f64, vec![]), |ui| {
-            let mut resolve = |_: &GraphStore, _| {
+            let mut resolve = |_: &GraphStore, _: jellyflow::EdgeStyleTarget| {
                 EdgeStyle::default()
                     .with_animated(true)
                     .with_speed(12.)

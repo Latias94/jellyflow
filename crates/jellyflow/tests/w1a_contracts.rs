@@ -772,7 +772,12 @@ fn custom_regions_use_stable_priority_and_host_only_commits() {
         assert_eq!(preview.intent, intent);
         assert_eq!(preview.target_rect, Some(regions[2].rect));
         let mut paint = paint::DropPreviewScene::default();
-        paint::build_drop_preview_primitives(&f, &Default::default(), &mut paint);
+        paint::build_drop_preview_primitives(
+            &f,
+            &Default::default(),
+            &Default::default(),
+            &mut paint,
+        );
         assert!(paint.primitives.iter().any(|p| matches!(
             p,
             paint::DropPreviewPrimitive::RingRect { .. }

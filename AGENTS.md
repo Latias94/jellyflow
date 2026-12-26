@@ -1,17 +1,5 @@
 # Jellyflow Agent Guide
 
-## Repository map and contracts for v0.19
-
-- **Headless crates** — Keep `jellyflow`, `jellyflow-layout` and `jellyflow-mindmap` synchronous, host-timed and compatible with `wasm32-unknown-unknown`. Keep UI and `serde_json` out of default normal dependencies. Enforce MIT OR Apache-2.0 dependency boundaries. All six crates forbid unsafe code and ship both MIT and Apache-2.0 licenses.
-- **Adapters** — Edit `crates/jellyflow-gpui/src/shared/`, run `python3 tools/sync_gpui_sources.py` and verify the mirror. Reuse `jellyflow::paint`, `jellyflow::stroke`, `ImeState`, and `ClipboardOwnershipTracker` across GPUI, egui and SVG export rather than duplicating geometry. Use official `gpui 0.3` and test standalone GPUI Kit with `gpui-pre` and `gpui-fast`.
-- **Ownership & projection** — Share `GraphSource` and `GraphCommandTarget` across panes; give each pane its own `CanvasEngine`, `PaneId`, measurements, folds, routes, and `KeymapOverrides`. Use `ProjectedView` for read-only coordinates or `ProjectedNodesOnly` for mixed panes. Gate gestures with `CanvasView::can_drag_node` and `can_resize_node`, writes with `locks_node_coordinates`. Preserve projections across focus changes and fit the camera explicitly.
-- **Commits & drops** — Use `ChangeBatch::with_stamp` at planning time and validate before one atomic write. Preserve `DocumentKey`, base revisions and `ContentDelta` in receipts. Deliver all `committed_receipts()` in order. `DropHandler` receives `&CanvasView`; only `DropCommitOutcome::Unhandled` permits fallback. Use `commit_resolved_splice_drop` / `verify_splice_commit` for mixed-anchor splices, `apply_stamped_layout_to_engine` for stamped solves, and `apply_mindmap_plan_to_engine` for atomic mindmap commits.
-- **Synchronization** — Apply trusted writes outside local history and deliver `sync_remote_receipt` / `sync_remote_receipt_animated` before observer refresh. Fold multi-step effects with `CanvasEffects::merge` and drain `take_pending_effects()`. Emit `NodeFoldToggled`, `FocusRootChanged` and `ViewportSettled` once per transition.
-- **Zero-alloc frames** — Reuse `MountPlan`, `FramePlan` and `StrokeWalkScratch` via `begin_frame_into` → native measurement → `finish_frame_into` (`FinishFrameStatus`). Keep steady-state frames at 0 allocations (`tests/zero_alloc_frame.rs`). Use `shows_full_detail()` for bodies, `accepts_adornments()` for chrome and `accepts_canonical_measurement()` for writes. Honor `FrameBudgetPolicy`, `CrossingBudgetPolicy`, zoom freeze, and `EdgeLodPolicy`.
-- **Motion & wakes** — Drive scheduling from orthogonal `engine.wake_demand() -> CanvasWake { redraw, motion, settle }` and read-only `engine.tick(&source, dt)`. Keep system and host `reduce_motion` separate, update live settings in place, and deliver generation-checked `ViewportSettleWake` callbacks independently.
-- **Tactile craft & input** — Keep `ResizeHandleStyle::CornersWithEdgeHit` decoupled from cardinal connect handles, honor `ConnectTriggerMode::ClickEmitOrDrag`, cull handles and indicators against `occluders`/minimap/LOD/small cards, anchor edge-label drags to published `FrameHits` visual centers, scope clipboard by document, and protect HUD/overlay cursors and IME ownership.
-- **Contracts** — Reserve `RevealOutcome::Blocked` for zero visibility and `Partial` for clipping. Keep diagnostics (`FrameProtocolCounters`) pull-based and overlays click-through. Cover public APIs with external hosts, zero-alloc gates, frozen JSON and runnable recipes.
-
 ## Verification gates
 
 Run all gates before committing. Use a dedicated Cargo target directory per active branch. CI splits the gates into four parallel slots, with the `ci` nextest profile and a separate cache per slot.
@@ -83,6 +71,18 @@ python3 tools/release_changelog.py --verify --version X.Y.Z
 python3 tools/publish_workspace.py --dry-run
 ```
 
+## Repository map and contracts for v0.20
+
+- **Headless crates** — Keep `jellyflow`, `jellyflow-layout` and `jellyflow-mindmap` synchronous, host-timed and compatible with `wasm32-unknown-unknown`. Keep UI and `serde_json` out of default normal dependencies. All six crates forbid unsafe code, enforce MIT OR Apache-2.0 dependency boundaries and ship both licenses.
+- **Adapters** — Edit `crates/jellyflow-gpui/src/shared/`, run `python3 tools/sync_gpui_sources.py` and verify the mirror. Test official `gpui 0.3` and standalone Kit with `gpui-pre` and `gpui-fast`. Share `jellyflow::paint` and `jellyflow::stroke` with egui and SVG. Borrow native themes, use one `EdgeStyleResolver` per adapter and keep minimap geometry in `SceneSettings::minimap`.
+- **Panes** — Share `GraphSource` and `GraphCommandTarget`. Give each pane a `CanvasEngine`, `PaneId`, measurements, folds, routes and `KeymapOverrides`. Use `ProjectedView` for read-only coordinates or `ProjectedNodesOnly` for mixed panes. Gate gestures with `CanvasView::can_drag_node` and `can_resize_node`, writes with `locks_node_coordinates`. Preserve projections across focus changes and fit explicitly.
+- **Commits and drops** — Stamp plans with `ChangeBatch::with_stamp` and validate before one atomic write. Preserve `DocumentKey`, base revisions and `ContentDelta`. Deliver all `committed_receipts()` in order. `DropHandler` receives `&CanvasView`. Only `DropCommitOutcome::Unhandled` permits fallback. Use `commit_resolved_splice_drop` / `verify_splice_commit`, `apply_stamped_layout_to_engine` and `apply_mindmap_plan_to_engine`.
+- **Synchronization** — Apply trusted writes outside local history and deliver `sync_remote_receipt` / `sync_remote_receipt_animated` before observer refresh. Fold effects with `CanvasEffects::merge` and drain `take_pending_effects()`. Emit `NodeFoldToggled`, `FocusRootChanged` and `ViewportSettled` once per transition.
+- **Routing** — Resolve shared stems before spreading authored and derived `ViewEdgeId` peers together. Keep shared trunks paint-only, widths group-owned and legs interactive. Read arena spans through the current `EdgePaintPlan`. Preserve `root_rank_gap` during local reflow.
+- **Frames** — Reuse `MountPlan`, `FramePlan`, `PlacementScratch` and `StrokeWalkScratch`. Check `FinishFrameStatus` after `begin_frame_into` → native measurement → `finish_frame_into`. Gate steady-state allocations in `tests/zero_alloc_frame.rs`. Honor frame and crossing budgets, zoom freeze and LOD. Use `shows_full_detail()` for bodies, `accepts_adornments()` for chrome and `accepts_canonical_measurement()` for writes.
+- **Motion** — Schedule `CanvasWake` channels independently from `engine.wake_demand()`. Advance read-only `engine.tick(&source, dt)`, update live settings in place, separate system and host reduced motion, and deliver generation-checked `ViewportSettleWake` callbacks.
+- **Input and placement** — Separate resize bands from connect handles and honor `ConnectTriggerMode::ClickEmitOrDrag`. Place measured chrome before publishing `FrameHits`. Respect `DockSuggested`, native indicator suppression and displaced label centers. Protect HUD cursors, IME and document-scoped clipboard ownership. Reserve `RevealOutcome::Blocked` for zero visibility and `Partial` for clipping. Keep diagnostics pull-based and debug overlays click-through.
+
 ## Architecture References
 
 - System overview: `ARCHITECTURE.md`
@@ -97,3 +97,4 @@ python3 tools/publish_workspace.py --dry-run
   - [ADR-0007 — Motion, frame cost, readability and remote synchronization](docs/adr/0007-v016-motion-perf-readability-remote-sync.md)
   - [ADR-0008 — Production host integration](docs/adr/0008-v017-production-host-seams.md)
   - [ADR-0009 — Zero-allocation frame pipeline, shared render primitives, projected views, and tactile craft](docs/adr/0009-v018-zero-alloc-render-primitives-and-tactile-craft.md)
+  - [ADR-0010](docs/adr/0010-v020-unified-routing-trunks-placement-and-styling.md)

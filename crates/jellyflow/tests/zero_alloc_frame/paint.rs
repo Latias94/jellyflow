@@ -97,9 +97,10 @@ fn measured_labels_native_suppression_and_stroke_mesh() {
             );
             build_drop_preview_primitives(
                 &frame,
-                &DropPreviewOptions {
+                &DropPreviewStyle::egui_defaults(),
+                &DropPreviewFrameInputs {
                     attach_label_rect: pass.attach_label_rect,
-                    ..DropPreviewOptions::egui_defaults()
+                    ..DropPreviewFrameInputs::egui_defaults()
                 },
                 &mut drop_scene,
             );
@@ -233,9 +234,14 @@ fn drop_presets_and_overlay_layers_keep_pane_local_geometry() {
     let mut out = DropPreviewScene::default();
     for _ in 0..3 {
         for (egui, options) in [
-            (false, DropPreviewOptions::gpui_defaults()),
-            (true, DropPreviewOptions::egui_defaults()),
+            (false, DropPreviewStyle::gpui_defaults()),
+            (true, DropPreviewStyle::egui_defaults()),
         ] {
+            let inputs = if egui {
+                DropPreviewFrameInputs::egui_defaults()
+            } else {
+                DropPreviewFrameInputs::gpui_defaults()
+            };
             for intent in [
                 DropIntent::Canvas { pos },
                 DropIntent::DetachBranch { pos },
@@ -267,7 +273,7 @@ fn drop_presets_and_overlay_layers_keep_pane_local_geometry() {
             ] {
                 f.presentation.drop_preview =
                     Some(DropPreview::new(intent, Some(node), Some(rect)));
-                build_drop_preview_primitives(&f, &options, &mut out);
+                build_drop_preview_primitives(&f, &options, &inputs, &mut out);
                 assert_eq!(out.intent, Some(intent));
                 match intent {
                     DropIntent::Canvas { .. } => assert!(
@@ -302,14 +308,14 @@ fn drop_presets_and_overlay_layers_keep_pane_local_geometry() {
                     _ => unreachable!(),
                 }
                 assert_eq!(
-                    allocations(|| build_drop_preview_primitives(&f, &options, &mut out)),
+                    allocations(|| build_drop_preview_primitives(&f, &options, &inputs, &mut out)),
                     0
                 );
             }
         }
     }
     f.presentation.drop_preview = None;
-    build_drop_preview_primitives(&f, &Default::default(), &mut out);
+    build_drop_preview_primitives(&f, &Default::default(), &Default::default(), &mut out);
     assert!(out.primitives.is_empty());
     f.backdrop_nodes[0].emphasis_dim = 0.5;
     f.foreground_nodes[0].emphasis_dim = 0.4;

@@ -100,6 +100,19 @@ fn changing_safe_insets_reclamps_a_stationary_drop_badge_on_the_next_frame() {
     );
     assert_eq!(before.badge_rect, Some(rect(216.0, 167.0, 80.0, 26.0)));
 
+    let mut style = DropPreviewStyle::default();
+    for show in [true, false, true] {
+        style.show_badges = show;
+        engine.sync_drop_preview_style(&style);
+        let f = frame(&mut engine, &store);
+        for plan in [&f.hit_plan, engine.hit_plan().unwrap()] {
+            let hit = plan.pick(engine.view(), &store, ViewPoint::new(250., 180.));
+            assert_eq!(
+                matches!(hit, HitTarget::DropBadge(id,_) if id == parent),
+                show
+            );
+        }
+    }
     assert!(engine.set_safe_insets(ViewInsets::new(0.0, 520.0, 0.0, 160.0)));
     let after = frame(&mut engine, &store)
         .presentation

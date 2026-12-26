@@ -250,7 +250,7 @@ pub fn flatten_commands_into(
     out: &mut Vec<EdgePathSegment>,
 ) -> Result<Option<CanvasRect>, EdgePathFlattenError> {
     out.clear();
-    flatten_into(commands, options, out, None).inspect_err(|_| out.clear())
+    flatten_into(commands, options, out, None, None).inspect_err(|_| out.clear())
 }
 
 pub(crate) fn flatten_for_queries(
@@ -268,16 +268,22 @@ pub(crate) fn refill_flattened_into(
 ) -> Result<(FlattenedEdgePath, QueryCurves), EdgePathFlattenError> {
     flat.segments.clear();
     curves.0.clear();
-    flat.conservative_bounds =
-        flatten_into(commands, options, &mut flat.segments, Some(&mut curves))?;
+    flat.conservative_bounds = flatten_into(
+        commands,
+        options,
+        &mut flat.segments,
+        Some(&mut curves),
+        None,
+    )?;
     Ok((flat, curves))
 }
 
-fn flatten_into(
+pub(crate) fn flatten_into(
     commands: &[PathCommand],
     options: EdgeFlattenOptions,
     segments: &mut Vec<EdgePathSegment>,
     mut curves: Option<&mut QueryCurves>,
+    mut moves: Option<&mut Vec<(usize, f64)>>,
 ) -> Result<Option<CanvasRect>, EdgePathFlattenError> {
     let mut current = None;
     let mut bounds = PathBounds::default();
@@ -298,6 +304,11 @@ fn flatten_into(
     for command in commands {
         match *command {
             PathCommand::MoveTo(to) => {
+                if !segments.is_empty()
+                    && let Some(moves) = moves.as_deref_mut()
+                {
+                    moves.push((segments.len(), 0.));
+                }
                 bounds.include(to)?;
                 current = Some(to);
             }

@@ -269,8 +269,25 @@ fn zoom_lod_marker_and_animation_consensus_survive_until_exit() {
     store.delete([], ids);
     e.sync(&store);
     let gone = frame(&mut e, &store);
-    groups.retain_exits(&gone.exiting_trunks);
+    groups.retain_frame_exits(&gone);
+    for item in &gone.exiting_edges {
+        let input = groups.exiting_edge_input(item, EdgeStyle::new().with_solid(), 0.2, 2.);
+        assert_eq!(EdgeStyleTarget::ExitingEdge { item }.role(), input.role);
+        assert_eq!(input.style.color, Some(5));
+        assert_eq!(input.style.dash, Some(None));
+    }
     let ghost = &gone.exiting_trunks[0];
+    for all_dimmed in [true, false] {
+        let mut item = *ghost;
+        item.trunk.all_dimmed = all_dimmed;
+        let input = groups.exiting_trunk_input(&item, EdgeStyle::new().with_color(7), 0.2, 2.);
+        assert_eq!(
+            EdgeStyleTarget::ExitingTrunk { item: &item }.role(),
+            input.role
+        );
+        assert_eq!(input.style.marker_scale, Some(2.5));
+        assert_eq!(input.style.color, Some(7));
+    }
     let exit = resolve(groups.exiting_input(ghost, 0.2, 2.));
     assert_eq!(exit.marker_scale, 2.5);
     assert!(!exit.moving);
@@ -401,6 +418,55 @@ fn structural_knobs_advance_and_hide_when_short_siblings_have_no_room() {
                 f.hit_plan.pick_detail(e.view(), &store, pos).part,
                 CanvasPart::BranchReconnectKnob(child)
             );
+        }
+    }
+}
+
+#[test]
+fn resting_junction_clamps_before_join_for_every_structural_scale() {
+    let mut g: Graph = Graph::new();
+    let root = g.add_node(card(20., 100.));
+    g.add_node(card(340., 100.).with_branch_parent(root, 0));
+    g.add_node(card(340., 200.).with_branch_parent(root, 1));
+    let mut profile = CanvasProfile::default();
+    profile.scene.structural_connectors =
+        StructuralConnectorMode::derived(EdgeRoute::organic_trunk());
+    let store = GraphStore::new(g);
+    let mut engine = CanvasEngine::new(profile);
+    engine.sync(&store);
+    let f = frame(&mut engine, &store);
+    let t = &f.edge_plan.shared_trunks[0];
+    for structural in [0.25, 1., 0.01, 10.] {
+        let mode = EdgeEmphasisMode::Custom(EdgeEmphasisScale {
+            structural,
+            ..Default::default()
+        });
+        for width in [2., MAX_STROKE_WIDTH_PX] {
+            let mut groups = TrunkStyleAccumulator::new();
+            let style = EdgeStyle::new().with_taper(width, 1.);
+            let input = groups.resolve(t, style, 1., width).with_emphasis_mode(mode);
+            assert_eq!(EdgeStyleTarget::from_trunk(t).role(), input.role);
+            let mut stem = resolve(input);
+            assert_eq!(
+                stem.resting_width_px,
+                (width * structural).clamp(1., MAX_STROKE_WIDTH_PX)
+            );
+            assert_eq!(
+                stem.resting_end_width_px,
+                structural.clamp(1., MAX_STROKE_WIDTH_PX)
+            );
+            groups.finish_stem(t, &mut stem);
+            let leg = &f.edge_plan.resting_edges[0];
+            let input = EdgeInkInput::from_edge_item(leg, &f.presentation, style, 1., width)
+                .with_emphasis_mode(mode);
+            assert_eq!(
+                EdgeStyleTarget::from_edge_item(leg, &f.presentation).role(),
+                input.role
+            );
+            let mut ink = resolve(input);
+            groups.join_leg(leg, &mut ink);
+            assert!(ink.shared_leg);
+            assert_eq!(stem.end_width_px, ink.width_at(0.));
         }
     }
 }

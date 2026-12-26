@@ -1,6 +1,6 @@
 use super::*;
 use crate::backend::{Hsla, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, Window, hsla};
-use crate::{CanvasAppearance, EdgeStyle, MiniMapPlacement, edge_style_resolver};
+use crate::{EdgeStyle, MiniMapPlacement, edge_style_resolver};
 use jellyflow::{
     CanvasEvent, DropIntent, Edge, HandlePosition, HitTarget, LogicalKey, NodeLod,
     PopoverPlacement, Port, PortDirection, ViewPoint, ViewRect, ViewSize,
@@ -104,7 +104,7 @@ fn dragging_a_wire_keeps_the_source_connect_handle_visible() {
         let canvas = canvas.read(cx);
         let offset = canvas.profile().connection.node_connect_handle_offset_px;
         let center = canvas.view_to_window(ViewPoint::new(196. + offset, 122.));
-        (center, canvas.appearance().theme.handle_fill)
+        (center, canvas.appearance().theme.interaction.handle_fill)
     });
     assert_eq!(
         ui.read(|cx| canvas
@@ -394,10 +394,7 @@ fn collapsed_container_clips_oversized_children() {
             captured.set(context.item.screen_rect());
             div().w(px(320.)).h(px(240.)).bg(ink)
         }),
-        |canvas| {
-            canvas
-                .with_appearance(CanvasAppearance::default().with_minimap(MiniMapPlacement::Hidden))
-        },
+        |canvas| canvas.with_minimap_placement(MiniMapPlacement::Hidden),
     );
     ui.update(|window, _| {
         let expected = rect.get();
@@ -442,7 +439,7 @@ fn zoom_frozen_auto_card_clips_without_updating_canonical_size() {
         |canvas| {
             canvas
                 .with_spatial_preset()
-                .with_appearance(CanvasAppearance::default().with_minimap(MiniMapPlacement::Hidden))
+                .with_minimap_placement(MiniMapPlacement::Hidden)
         },
     );
     let canonical = ui.read(|cx| canvas.read(cx).engine().view().node_size(node));

@@ -232,6 +232,7 @@ impl InputRegions {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NodeRenderContext {
+    pub(crate) chrome_hint: Cell<jellyflow::NodeChromeHint>,
     pub(crate) editor_rect: Option<ViewRect>,
     pub(crate) accessible_label: Option<String>,
     pub item: NodeLayoutItem,
@@ -285,6 +286,17 @@ pub(crate) struct NodeRenderInputs<'a> {
 }
 
 impl NodeRenderContext {
+    /// Set this card's chrome in logical pixels for this frame only.
+    pub fn set_chrome_hint(&self, hint: jellyflow::NodeChromeHint) {
+        self.chrome_hint.set(hint);
+    }
+    /// Match focus, hover and lift rings to the painted card radius.
+    pub fn set_corner_radius(&self, radius: f32) {
+        self.set_chrome_hint(jellyflow::NodeChromeHint {
+            corner_radius: Some(radius),
+        });
+    }
+
     /// Reserve the inline editor, including overhang, in pane-local logical pixels.
     pub fn register_editor_rect(&mut self, rect: ViewRect) {
         self.editor_rect = Some(rect);
@@ -337,6 +349,7 @@ impl NodeRenderContext {
         } = inputs;
         let active_connection = presentation.connection_preview.clone();
         Self {
+            chrome_hint: Cell::default(),
             editor_rect: None,
             accessible_label: None,
             is_camera_active: presentation.is_camera_active,
@@ -900,22 +913,20 @@ where
     Rc::new(render)
 }
 
-/// Like [EdgeStyleResolver], with the core's resolved visual role for each edge.
-/// Summary brackets and connection previews have no edge role. Attachment targets
-/// carry the exact label slot, or no slot when the pointer is over the wire.
-pub type EdgeVisualStyleResolver<S> =
-    Rc<dyn Fn(&Entity<S>, &EdgeStyleTarget, Option<jellyflow::EdgeVisualRole>, &App) -> EdgeStyle>;
+/// Resolve a live hull against the global style, including an explicit hide.
+pub type ContainerHullStyleResolver<S> =
+    Rc<dyn Fn(&Entity<S>, NodeId, &App) -> jellyflow::ContainerHullOverride<Hsla>>;
 
 /// Optional callback customizing per-edge colors, gradients, widths, dashes, and flow animation
 /// (e.g. coloring Shader Graph wires by port data type).
-pub type EdgeStyleResolver<S> = Rc<dyn Fn(&Entity<S>, &EdgeStyleTarget, &App) -> EdgeStyle>;
+pub type EdgeStyleResolver<S> = Rc<dyn Fn(&Entity<S>, EdgeStyleTarget<'_>, &App) -> EdgeStyle>;
 
 /// Wraps a closure as an [`EdgeStyleResolver`].
 #[must_use]
 pub fn edge_style_resolver<S, F>(resolve: F) -> EdgeStyleResolver<S>
 where
     S: 'static,
-    F: Fn(&Entity<S>, &EdgeStyleTarget, &App) -> EdgeStyle + 'static,
+    F: Fn(&Entity<S>, EdgeStyleTarget<'_>, &App) -> EdgeStyle + 'static,
 {
     Rc::new(resolve)
 }

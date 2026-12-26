@@ -8,58 +8,7 @@ use jellyflow::{
 use jellyflow::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct ThemeColor {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-    pub a: u8,
-}
-
-impl ThemeColor {
-    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
-        Self::rgba(r, g, b, 255)
-    }
-    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
-        Self { r, g, b, a }
-    }
-    /// An opaque color from 0xRRGGBB.
-    pub const fn from_hex(hex: u32) -> Self {
-        let [_, r, g, b] = hex.to_be_bytes();
-        Self::rgb(r, g, b)
-    }
-    /// RGB channels packed as 0xRRGGBB, omitting alpha.
-    pub const fn to_hex(self) -> u32 {
-        u32::from_be_bytes([0, self.r, self.g, self.b])
-    }
-    #[must_use]
-    pub const fn with_alpha(self, a: u8) -> Self {
-        Self { a, ..self }
-    }
-    #[must_use]
-    pub fn mix(self, other: Self, t: f32) -> Self {
-        let t = bounded(t, 0., 1., 0.);
-        let blend = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
-        Self::rgba(
-            blend(self.r, other.r),
-            blend(self.g, other.g),
-            blend(self.b, other.b),
-            blend(self.a, other.a),
-        )
-    }
-    #[must_use]
-    pub fn lighten(self, t: f32) -> Self {
-        self.mix(Self::rgba(255, 255, 255, self.a), t)
-    }
-    #[must_use]
-    pub fn darken(self, t: f32) -> Self {
-        self.mix(Self::rgba(0, 0, 0, self.a), t)
-    }
-    pub fn to_f32_rgba(self) -> [f32; 4] {
-        [self.r, self.g, self.b, self.a].map(|v| f32::from(v) / 255.)
-    }
-}
+pub type ThemeColor = jellyflow::Rgba8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -77,6 +26,7 @@ pub enum ThemeGridKind {
     None,
     Dots,
     Lines,
+    Cross,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,7 +189,8 @@ pub struct MindmapTheme {
 #[non_exhaustive]
 pub struct ResolvedEdgeTheme {
     pub start_color: ThemeColor,
-    pub end_color: ThemeColor,
+    #[serde(default, alias = "end_color")]
+    pub target_color: Option<ThemeColor>,
     pub start_width_px: f32,
     pub end_width_px: f32,
     pub is_tapered: bool,
@@ -447,7 +398,98 @@ fn lineage<S: GraphSource + ?Sized>(source: &S, id: NodeId) -> impl Iterator<Ite
     })
 }
 
+impl ResolvedEdgeTheme {
+    pub fn to_edge_style(self) -> jellyflow::EdgeInkStyle {
+        let mut style = jellyflow::EdgeStyle::new()
+            .with_color(self.start_color)
+            .with_width(self.start_width_px);
+        style.target_color = self.target_color.filter(|c| *c != self.start_color);
+        style.end_width = self.is_tapered.then_some(self.end_width_px);
+        style
+    }
+}
 impl MindmapTheme {
+    pub fn to_canvas_palette(&self) -> jellyflow::CanvasPalette {
+        let p = &self.palette;
+        let base = if p.surface.dark {
+            jellyflow::SemanticPalette::dark()
+        } else {
+            jellyflow::SemanticPalette::light()
+        };
+        let mut colors = jellyflow::CanvasPalette::from_semantic(jellyflow::SemanticPalette {
+            surface: p.surface.background,
+            grid: p.surface.grid_color,
+            card: p.card_surface,
+            ink: p.text_primary,
+            muted: p.text_secondary,
+            accent: p.accent,
+            selection: p.accent,
+            focus: p.accent,
+            branch_default: p.neutral_trunk,
+            ..base
+        });
+        colors.surface.border = p.card_border;
+        colors.labels.border = p.card_border;
+        colors.edges.reference = p.reference_edge;
+        colors
+    }
+    pub fn to_canvas_background(&self) -> jellyflow::CanvasBackground {
+        use jellyflow::CanvasBackground;
+        match self.palette.surface.grid_kind {
+            ThemeGridKind::None => CanvasBackground::none(),
+            ThemeGridKind::Dots => CanvasBackground::dots(28., 1.),
+            ThemeGridKind::Lines => CanvasBackground::lines(28., 1.),
+            ThemeGridKind::Cross => CanvasBackground::cross(28., 3., 1.),
+        }
+    }
+    /// Uses the first branch color when no document order is available.
+    pub fn to_edge_style(
+        &self,
+        target: jellyflow::EdgeStyleTarget<'_>,
+        base_width: f32,
+    ) -> jellyflow::EdgeInkStyle {
+        self.to_edge_style_with_index(target, base_width, |_| Some(0))
+    }
+    /// Supply a cached document-order lookup for rainbow branches. Exits inherit
+    /// the complete live style without querying deleted or reordered branches.
+    pub fn to_edge_style_with_index(
+        &self,
+        target: jellyflow::EdgeStyleTarget<'_>,
+        base_width: f32,
+        mut index: impl FnMut(NodeId) -> Option<usize>,
+    ) -> jellyflow::EdgeInkStyle {
+        use jellyflow::{EdgeKind, EdgeStyle, EdgeStyleTarget::*};
+        let p = &self.palette;
+        let base = EdgeStyle::new().with_width(base_width);
+        let (depth, root) = match target {
+            ExitingEdge { .. } | ExitingTrunk { .. } => return EdgeStyle::new(),
+            SharedTrunk { .. } => {
+                return EdgeStyle::new().with_color(p.neutral_trunk);
+            }
+            SummaryBracket { item } => {
+                let b =
+                    self.resolve_summary_style(item.branch_depth, item.root_branch.and_then(index));
+                return base
+                    .with_color(b.stroke_color)
+                    .with_width(b.stroke_width_px);
+            }
+            _ if target.kind() == EdgeKind::Reference => {
+                let style = base.with_color(p.reference_edge);
+                return if self.skeleton.reference_dashed {
+                    style.with_dash(7., 5.)
+                } else {
+                    style.with_solid()
+                };
+            }
+            Edge { item, .. } if item.kind == EdgeKind::Structural => {
+                (item.branch_depth, item.root_branch)
+            }
+            _ => return base,
+        };
+        self.resolve_edge_style(depth, root.and_then(&mut index).unwrap_or_default())
+            .to_edge_style()
+    }
+
     /// Resolve a card in document hierarchy order, including inherited connector
     /// attachments. The second value is the stroke width of an underlined summary.
     pub fn resolve_node_style_for_node<S: GraphSource + ?Sized>(
@@ -635,7 +677,7 @@ impl MindmapTheme {
         let color = self.accent(depth, Some(root_branch_index));
         ResolvedEdgeTheme {
             start_color: color,
-            end_color: color,
+            target_color: None,
             start_width_px: start,
             end_width_px: end,
             is_tapered: end < start,

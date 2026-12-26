@@ -203,37 +203,6 @@ impl EdgePaintPlan {
             .copied()
             .filter(|&i| self.shared_trunks.get(i).is_some_and(|t| t.group == key))
     }
-    pub(crate) fn filtered_trunks(
-        &self,
-        source: &(impl GraphSource + ?Sized),
-        view: &CanvasView,
-        edges: &[&EdgePaintItem],
-    ) -> Self {
-        let mut out = Self::default();
-        out.clear();
-        let mut groups = Trunks::default();
-        for mut item in edges.iter().copied().copied() {
-            let Some(key) = item.trunk_group else {
-                continue;
-            };
-            let part = match item.view_edge {
-                ViewEdgeId::Authored(id) => view.edge_route(id).and_then(|r| r.trunk_segment),
-                ViewEdgeId::Structural(id) => {
-                    view.structural_route(id).and_then(|r| r.trunk_segment)
-                }
-            };
-            if let Some(t) = self.trunk_index(key).map(|i| &self.shared_trunks[i]) {
-                item.source_marker = item
-                    .authored_edge()
-                    .and_then(|edge| source.edge(edge))
-                    .map_or(EdgeMarkerKind::None, |facts| facts.source_marker);
-                item.source_marker_backoff_px = t.source_marker_backoff_px;
-            }
-            groups.add(&mut out, &mut item, key.source_port, part);
-        }
-        groups.finish(&mut out);
-        out
-    }
 }
 #[derive(Debug, Default, Clone)]
 pub(super) struct EdgePaintScratch {
@@ -325,6 +294,23 @@ impl CanvasView {
         presentation: &InteractionPresentation,
         edges: &[EdgeId],
     ) -> EdgePaintPlan {
+        self.build_filtered_edge_plan(
+            source,
+            presentation,
+            edges,
+            crate::EdgeCrossingPolicy::Off,
+            |_, _| true,
+        )
+    }
+
+    pub(crate) fn build_filtered_edge_plan<S: GraphSource + ?Sized>(
+        &mut self,
+        source: &S,
+        presentation: &InteractionPresentation,
+        edges: &[EdgeId],
+        crossings: crate::EdgeCrossingPolicy,
+        include: impl Fn(&CanvasView, &EdgePaintItem) -> bool,
+    ) -> EdgePaintPlan {
         self.resolve_dirty_edge_ids(source, edges.iter().copied());
         let mut live = LiveGeometry::default();
         self.live_geometry_in_into(
@@ -336,14 +322,15 @@ impl CanvasView {
             &mut Default::default(),
         );
         let mut plan = EdgePaintPlan::default();
-        self.paint_edges(
+        self.paint_filtered_edges(
             &live,
             source,
             presentation,
             edges,
             None,
             EdgeLodPolicy::Full,
-            crate::EdgeCrossingPolicy::Off,
+            crossings,
+            include,
             &mut plan,
         );
         plan
@@ -359,6 +346,31 @@ impl CanvasView {
         bounds: Option<CanvasRect>,
         lod_policy: EdgeLodPolicy,
         crossings: crate::EdgeCrossingPolicy,
+        plan: &mut EdgePaintPlan,
+    ) {
+        self.paint_filtered_edges(
+            live,
+            source,
+            presentation,
+            edges,
+            bounds,
+            lod_policy,
+            crossings,
+            |_, _| true,
+            plan,
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn paint_filtered_edges<S: GraphSource + ?Sized>(
+        &self,
+        live: &LiveGeometry,
+        source: &S,
+        presentation: &InteractionPresentation,
+        edges: &[EdgeId],
+        bounds: Option<CanvasRect>,
+        lod_policy: EdgeLodPolicy,
+        crossings: crate::EdgeCrossingPolicy,
+        include: impl Fn(&CanvasView, &EdgePaintItem) -> bool,
         plan: &mut EdgePaintPlan,
     ) {
         let emphasis_reach = self.cached_emphasis(source);
@@ -457,6 +469,9 @@ impl CanvasView {
                 target_marker_backoff_px: target_backoff,
                 path,
             };
+            if !include(self, &item) {
+                continue;
+            }
             item.protect_interaction(presentation);
             trunks.add(
                 plan,
@@ -542,6 +557,9 @@ impl CanvasView {
                         EdgePathRef::Structural(child)
                     },
                 };
+                if !include(self, &item) {
+                    continue;
+                }
                 item.protect_interaction(presentation);
                 trunks.add(plan, &mut item, None, route.trunk_segment);
                 if selected || hovered || emphasis == NodeEmphasis::Highlighted {
@@ -552,10 +570,7 @@ impl CanvasView {
             }
         }
         trunks.finish(plan);
-        if let crate::EdgeCrossingPolicy::Gap {
-            width_px,
-            max_crossings,
-        } = crossings
+        if let Some((width_px, max_crossings)) = crossings.limits()
             && width_px.is_finite()
             && width_px > 0.0
             && max_crossings > 0

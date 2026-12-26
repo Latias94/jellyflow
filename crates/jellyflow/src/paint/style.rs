@@ -1,6 +1,6 @@
 use crate::{
-    ConnectionPreview, EdgeId, EdgeKind, EdgeMarkerKind, EdgePaintItem, InteractionPresentation,
-    NodeEmphasis, NodeId, PortId, StrokeCap, SummaryBracketPaintItem, ViewEdgeId, ViewInsets,
+    ConnectionPreview, EdgeId, EdgeKind, EdgeMarkerKind, EdgePaintItem, EdgeVisualRole,
+    InteractionPresentation, NodeId, PortId, StrokeCap, SummaryBracketPaintItem, ViewEdgeId,
     ViewSize,
 };
 
@@ -79,15 +79,7 @@ impl OverlayRenderHints {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct CanvasChromeStyle {
-    /// Background and accent ring (outset, width) pairs.
-    pub focus_rings: [(f32, f32); 2],
-    pub focus_replaces_hover: bool,
-    pub group_rest_opacity: f32,
-    pub reconnect_border_width: f32,
-    pub connect_halo: bool,
-    pub hover_ring_opacity: f32,
-    pub lift_ring_opacity: f32,
-    pub emphasis_wash_opacity: f32,
+    pub overlay: OverlayRenderHints,
     pub resize_handle_radius: f32,
     pub resize_handle_corner_radius: f32,
     pub resize_handle_border_width: f32,
@@ -99,16 +91,13 @@ pub struct CanvasChromeStyle {
     pub handle_hover_scale: f32,
     pub marquee_corner_radius: f32,
     pub marquee_border_width: f32,
-    pub drop_ring_corner_radius: f32,
-    pub drop_ring_border_width: f32,
-    pub drop_merge_corner_radius: f32,
-    pub drop_container_corner_radius: f32,
-    pub drop_side_badge_corner_radius: f32,
     pub dimmed_edge_opacity: f32,
     pub dimmed_minimap_opacity: f32,
     pub dimmed_label_opacity: f32,
     pub edge_label_corner_radius: f32,
     pub edge_label_font_size: f32,
+    pub edge_label_padding_x: f32,
+    pub edge_label_padding_y: f32,
 }
 
 impl Default for CanvasChromeStyle {
@@ -122,14 +111,7 @@ impl CanvasChromeStyle {
     pub const fn gpui_defaults() -> Self {
         let hints = OverlayRenderHints::gpui_defaults();
         Self {
-            focus_rings: hints.focus_rings,
-            focus_replaces_hover: hints.focus_replaces_hover,
-            group_rest_opacity: hints.group_rest_opacity,
-            reconnect_border_width: hints.reconnect_border_width,
-            connect_halo: hints.connect_halo,
-            hover_ring_opacity: hints.hover_ring_opacity,
-            lift_ring_opacity: hints.lift_ring_opacity,
-            emphasis_wash_opacity: hints.emphasis_wash_opacity,
+            overlay: hints,
             resize_handle_radius: 4.0,
             resize_handle_corner_radius: 2.0,
             resize_handle_border_width: 1.5,
@@ -141,16 +123,13 @@ impl CanvasChromeStyle {
             handle_hover_scale: 1.22,
             marquee_corner_radius: 3.0,
             marquee_border_width: 1.5,
-            drop_ring_corner_radius: 8.0,
-            drop_ring_border_width: 2.0,
-            drop_merge_corner_radius: 10.0,
-            drop_container_corner_radius: 12.0,
-            drop_side_badge_corner_radius: 8.0,
             dimmed_edge_opacity: 0.20,
             dimmed_minimap_opacity: 0.22,
             dimmed_label_opacity: 0.28,
             edge_label_corner_radius: 99.0,
             edge_label_font_size: 10.5,
+            edge_label_padding_x: 6.5,
+            edge_label_padding_y: 2.5,
         }
     }
 
@@ -159,14 +138,7 @@ impl CanvasChromeStyle {
     pub const fn egui_defaults() -> Self {
         let hints = OverlayRenderHints::egui_defaults();
         Self {
-            focus_rings: hints.focus_rings,
-            focus_replaces_hover: hints.focus_replaces_hover,
-            group_rest_opacity: hints.group_rest_opacity,
-            reconnect_border_width: hints.reconnect_border_width,
-            connect_halo: hints.connect_halo,
-            emphasis_wash_opacity: hints.emphasis_wash_opacity,
-            hover_ring_opacity: hints.hover_ring_opacity,
-            lift_ring_opacity: hints.lift_ring_opacity,
+            overlay: hints,
             resize_handle_radius: 3.5,
             resize_handle_corner_radius: 2.0,
             resize_handle_border_width: 1.0,
@@ -176,11 +148,6 @@ impl CanvasChromeStyle {
             handle_hover_scale: 1.22,
             marquee_corner_radius: 3.0,
             marquee_border_width: 1.25,
-            drop_ring_corner_radius: 8.0,
-            drop_ring_border_width: 2.0,
-            drop_merge_corner_radius: 10.0,
-            drop_container_corner_radius: 12.0,
-            drop_side_badge_corner_radius: 8.0,
             dimmed_edge_opacity: 0.24,
             dimmed_minimap_opacity: 0.28,
             ..Self::gpui_defaults()
@@ -188,77 +155,55 @@ impl CanvasChromeStyle {
     }
 
     #[must_use]
-    pub const fn overlay_hints(&self) -> OverlayRenderHints {
-        OverlayRenderHints {
-            focus_rings: self.focus_rings,
-            focus_replaces_hover: self.focus_replaces_hover,
-            group_rest_opacity: self.group_rest_opacity,
-            reconnect_border_width: self.reconnect_border_width,
-            connect_halo: self.connect_halo,
-            hover_ring_opacity: self.hover_ring_opacity,
-            lift_ring_opacity: self.lift_ring_opacity,
-            emphasis_wash_opacity: self.emphasis_wash_opacity,
-        }
-    }
-
-    #[must_use]
     pub const fn with_overlay_hints(mut self, hints: OverlayRenderHints) -> Self {
-        self.focus_rings = hints.focus_rings;
-        self.focus_replaces_hover = hints.focus_replaces_hover;
-        self.group_rest_opacity = hints.group_rest_opacity;
-        self.reconnect_border_width = hints.reconnect_border_width;
-        self.connect_halo = hints.connect_halo;
-        self.hover_ring_opacity = hints.hover_ring_opacity;
-        self.lift_ring_opacity = hints.lift_ring_opacity;
-        self.emphasis_wash_opacity = hints.emphasis_wash_opacity;
+        self.overlay = hints;
         self
     }
-
     #[must_use]
     pub const fn with_focus_rings(mut self, rings: [(f32, f32); 2]) -> Self {
-        self.focus_rings = rings;
+        self.overlay.focus_rings = rings;
         self
     }
 
     #[must_use]
     pub const fn with_focus_replaces_hover(mut self, value: bool) -> Self {
-        self.focus_replaces_hover = value;
+        self.overlay.focus_replaces_hover = value;
         self
     }
 
     #[must_use]
     pub const fn with_group_rest_opacity(mut self, value: f32) -> Self {
-        self.group_rest_opacity = value;
+        self.overlay.group_rest_opacity = value;
         self
     }
 
     #[must_use]
     pub const fn with_reconnect_border_width(mut self, value: f32) -> Self {
-        self.reconnect_border_width = value;
+        self.overlay.reconnect_border_width = value;
         self
     }
 
     #[must_use]
     pub const fn with_connect_halo(mut self, value: bool) -> Self {
-        self.connect_halo = value;
+        self.overlay.connect_halo = value;
         self
     }
 
     #[must_use]
     pub const fn with_hover_ring_opacity(mut self, value: f32) -> Self {
-        self.hover_ring_opacity = value;
+        self.overlay.hover_ring_opacity = value;
         self
     }
 
     #[must_use]
     pub const fn with_lift_ring_opacity(mut self, value: f32) -> Self {
-        self.lift_ring_opacity = value;
+        self.overlay.lift_ring_opacity = value;
         self
     }
 
     #[must_use]
     pub const fn with_emphasis_wash_opacity(mut self, value: f32) -> Self {
-        self.emphasis_wash_opacity = value;
+        self.overlay.emphasis_wash_opacity = value;
         self
     }
 
@@ -328,36 +273,6 @@ impl CanvasChromeStyle {
     #[must_use]
     pub const fn with_marquee_border_width(mut self, value: f32) -> Self {
         self.marquee_border_width = value;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_drop_ring_corner_radius(mut self, value: f32) -> Self {
-        self.drop_ring_corner_radius = value;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_drop_ring_border_width(mut self, value: f32) -> Self {
-        self.drop_ring_border_width = value;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_drop_merge_corner_radius(mut self, value: f32) -> Self {
-        self.drop_merge_corner_radius = value;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_drop_container_corner_radius(mut self, value: f32) -> Self {
-        self.drop_container_corner_radius = value;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_drop_side_badge_corner_radius(mut self, value: f32) -> Self {
-        self.drop_side_badge_corner_radius = value;
         self
     }
 
@@ -476,15 +391,10 @@ impl<C> MiniMapShadow<C> {
     }
 }
 
-/// Visual and layout styling for the interactive minimap panel.
-/// Explicit `size`, `min_viewport`, and `insets` override [`crate::SceneSettings`] defaults.
+/// Paint only. Panel geometry belongs to [crate::MiniMapLayout].
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
-pub struct MiniMapStyle<C = [u8; 4]> {
-    pub insets: Option<ViewInsets>,
-    pub size: Option<ViewSize>,
-    pub min_viewport: Option<ViewSize>,
-    pub inner_padding_px: f32,
+pub struct MiniMapStyle<C = crate::Rgba8> {
     pub corner_radius: f32,
     pub border_width: f32,
     pub shadow: Option<MiniMapShadow<C>>,
@@ -492,8 +402,6 @@ pub struct MiniMapStyle<C = [u8; 4]> {
     pub node_corner_radius: f32,
     pub viewport_corner_radius: f32,
     pub viewport_border_width: f32,
-    /// `None` inherits adapter/options default (`true` in GPUI, `minimap_options.show_edges` in egui).
-    pub show_edges: Option<bool>,
     pub edge_width: f32,
 }
 
@@ -507,10 +415,6 @@ impl<C> MiniMapStyle<C> {
     #[must_use]
     pub const fn gpui_defaults() -> Self {
         Self {
-            insets: None,
-            size: None,
-            min_viewport: None,
-            inner_padding_px: 8.0,
             corner_radius: 10.0,
             border_width: 1.0,
             shadow: None,
@@ -518,7 +422,6 @@ impl<C> MiniMapStyle<C> {
             node_corner_radius: 2.0,
             viewport_corner_radius: 3.0,
             viewport_border_width: 1.5,
-            show_edges: None,
             edge_width: 1.0,
         }
     }
@@ -529,38 +432,6 @@ impl<C> MiniMapStyle<C> {
         style.viewport_border_width = 1.4;
         style.edge_width = 0.75;
         style
-    }
-
-    #[must_use]
-    pub const fn show_edges_or(&self, fallback: bool) -> bool {
-        match self.show_edges {
-            Some(value) => value,
-            None => fallback,
-        }
-    }
-
-    #[must_use]
-    pub fn with_insets(mut self, value: impl Into<Option<ViewInsets>>) -> Self {
-        self.insets = value.into();
-        self
-    }
-
-    #[must_use]
-    pub fn with_size(mut self, value: impl Into<Option<ViewSize>>) -> Self {
-        self.size = value.into();
-        self
-    }
-
-    #[must_use]
-    pub fn with_min_viewport(mut self, value: impl Into<Option<ViewSize>>) -> Self {
-        self.min_viewport = value.into();
-        self
-    }
-
-    #[must_use]
-    pub const fn with_inner_padding_px(mut self, value: f32) -> Self {
-        self.inner_padding_px = value;
-        self
     }
 
     #[must_use]
@@ -606,12 +477,6 @@ impl<C> MiniMapStyle<C> {
     }
 
     #[must_use]
-    pub const fn with_show_edges(mut self, value: bool) -> Self {
-        self.show_edges = Some(value);
-        self
-    }
-
-    #[must_use]
     pub const fn with_edge_width(mut self, value: f32) -> Self {
         self.edge_width = value;
         self
@@ -620,10 +485,6 @@ impl<C> MiniMapStyle<C> {
     #[must_use]
     pub fn map_color<D>(self, mut f: impl FnMut(C) -> D) -> MiniMapStyle<D> {
         MiniMapStyle {
-            insets: self.insets,
-            size: self.size,
-            min_viewport: self.min_viewport,
-            inner_padding_px: self.inner_padding_px,
             corner_radius: self.corner_radius,
             border_width: self.border_width,
             shadow: self.shadow.map(|shadow| shadow.map_color(&mut f)),
@@ -631,7 +492,6 @@ impl<C> MiniMapStyle<C> {
             node_corner_radius: self.node_corner_radius,
             viewport_corner_radius: self.viewport_corner_radius,
             viewport_border_width: self.viewport_border_width,
-            show_edges: self.show_edges,
             edge_width: self.edge_width,
         }
     }
@@ -745,6 +605,45 @@ impl<C> EdgeHalo<C> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum LabelKnockout {
+    #[default]
+    Inherit,
+    Disabled,
+    Padding(f32),
+}
+impl LabelKnockout {
+    pub fn padding(self) -> Option<f32> {
+        match self {
+            Self::Inherit => Some(1.),
+            Self::Padding(p) if p.is_finite() && p >= 0. => Some(p),
+            _ => None,
+        }
+    }
+}
+
+/// An explicit reset discards a retained value and restores the role default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeStyleField {
+    Color,
+    TargetColor,
+    Width,
+    EndWidth,
+    Dash,
+    Animated,
+    Speed,
+    Opacity,
+    Cap,
+    SourceMarker,
+    TargetMarker,
+    MarkerScale,
+    MarkerColor,
+    SourceMarkerColor,
+    TargetMarkerColor,
+    Halo,
+    EndpointBackoff,
+}
+
 /// Visual override for an edge, summary bracket, or live connection preview.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -772,7 +671,8 @@ pub struct EdgeStyle<C = [u8; 4]> {
     /// `Some(Some(halo))` applies a custom halo.
     pub halo: Option<Option<EdgeHalo<C>>>,
     /// Extra screen-space clearance around measured labels in logical pixels.
-    pub label_knockout: Option<f32>,
+    pub label_knockout: LabelKnockout,
+    resets: u32,
 }
 
 impl<C> Default for EdgeStyle<C> {
@@ -803,7 +703,8 @@ impl<C> EdgeStyle<C> {
             source_backoff_px: 0.0,
             target_backoff_px: 0.0,
             halo: None,
-            label_knockout: None,
+            label_knockout: LabelKnockout::Inherit,
+            resets: 0,
         }
     }
 
@@ -914,6 +815,7 @@ impl<C> EdgeStyle<C> {
 
     #[must_use]
     pub const fn with_endpoint_backoff(mut self, source_px: f32, target_px: f32) -> Self {
+        self.resets |= 1 << EdgeStyleField::EndpointBackoff as u32;
         self.source_backoff_px = source_px;
         self.target_backoff_px = target_px;
         self
@@ -934,8 +836,93 @@ impl<C> EdgeStyle<C> {
     /// Negative or non-finite padding disables label knockout.
     #[must_use]
     pub fn with_label_knockout(mut self, padding_px: f32) -> Self {
-        self.label_knockout = (padding_px.is_finite() && padding_px >= 0.0).then_some(padding_px);
+        self.label_knockout = if padding_px.is_finite() && padding_px >= 0. {
+            LabelKnockout::Padding(padding_px)
+        } else {
+            LabelKnockout::Disabled
+        };
         self
+    }
+    #[must_use]
+    pub fn without_label_knockout(mut self) -> Self {
+        self.label_knockout = LabelKnockout::Disabled;
+        self
+    }
+    /// Reset this field even when its previous value was explicitly set.
+    #[must_use]
+    pub fn reset(mut self, field: EdgeStyleField) -> Self {
+        self.resets |= 1 << field as u32;
+        match field {
+            EdgeStyleField::Color => self.color = None,
+            EdgeStyleField::TargetColor => self.target_color = None,
+            EdgeStyleField::Width => self.width = None,
+            EdgeStyleField::EndWidth => self.end_width = None,
+            EdgeStyleField::Dash => self.dash = None,
+            EdgeStyleField::Animated => self.animated = None,
+            EdgeStyleField::Speed => self.speed = None,
+            EdgeStyleField::Opacity => self.opacity = None,
+            EdgeStyleField::Cap => self.cap = None,
+            EdgeStyleField::SourceMarker => self.source_marker = None,
+            EdgeStyleField::TargetMarker => self.target_marker = None,
+            EdgeStyleField::MarkerScale => self.marker_scale = None,
+            EdgeStyleField::MarkerColor => self.marker_color = None,
+            EdgeStyleField::SourceMarkerColor => self.source_marker_color = None,
+            EdgeStyleField::TargetMarkerColor => self.target_marker_color = None,
+            EdgeStyleField::Halo => self.halo = None,
+            EdgeStyleField::EndpointBackoff => {
+                self.source_backoff_px = 0.;
+                self.target_backoff_px = 0.;
+            }
+        }
+        self
+    }
+    /// Absent fields inherit unless reset. Explicit values (including false,
+    /// zero opacity, solid dashes, disabled markers and halos) always win.
+    #[must_use]
+    pub fn merge_over_retained(retained: &Self, overrides: &Self) -> Self
+    where
+        C: Copy,
+    {
+        let mut merged = *overrides;
+        let inherit = |field: EdgeStyleField| overrides.resets & (1 << field as u32) == 0;
+        macro_rules! merge {
+            ($($field:ident: $variant:ident),+ $(,)?) => { $(
+                if merged.$field.is_none() && inherit(EdgeStyleField::$variant) {
+                    merged.$field = retained.$field;
+                }
+            )+ };
+        }
+        merge! {
+            color: Color,
+            target_color: TargetColor,
+            width: Width,
+            end_width: EndWidth,
+            dash: Dash,
+            animated: Animated,
+            speed: Speed,
+            opacity: Opacity,
+            cap: Cap,
+            source_marker: SourceMarker,
+            target_marker: TargetMarker,
+            marker_scale: MarkerScale,
+            marker_color: MarkerColor,
+            source_marker_color: SourceMarkerColor,
+            target_marker_color: TargetMarkerColor,
+            halo: Halo,
+        }
+        if inherit(EdgeStyleField::EndpointBackoff) {
+            if merged.source_backoff_px == 0. {
+                merged.source_backoff_px = retained.source_backoff_px;
+            }
+            if merged.target_backoff_px == 0. {
+                merged.target_backoff_px = retained.target_backoff_px;
+            }
+        }
+        if merged.label_knockout == LabelKnockout::Inherit {
+            merged.label_knockout = retained.label_knockout;
+        }
+        merged.resets |= retained.resets;
+        merged
     }
 
     #[must_use]
@@ -960,141 +947,217 @@ impl<C> EdgeStyle<C> {
             target_backoff_px: self.target_backoff_px,
             halo: self.halo.map(|opt| opt.map(|h| h.map_color(&mut f))),
             label_knockout: self.label_knockout,
+            resets: self.resets,
         }
     }
 }
 
-/// Target passed to host edge style resolvers for an authored/structural edge, summary bracket,
-/// or live connection preview.
-#[derive(Debug, Clone, PartialEq)]
+/// Borrowed paint facts. Previews never copy a path and ghosts need no graph lookup.
+#[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
-#[allow(clippy::large_enum_variant)]
-pub enum EdgeStyleTarget {
-    /// One paint-only group across resting and elevated branches.
-    SharedTrunk {
-        group: crate::TrunkGroupKey,
-        kind: crate::EdgeKind,
-        member_count: u32,
-        all_dimmed: bool,
-    },
+pub enum EdgeStyleTarget<'a> {
     Edge {
-        /// Stable identity for both authored edges and branch-derived connectors.
-        view_edge: ViewEdgeId,
-        source: NodeId,
-        target: NodeId,
-        effective_source: NodeId,
-        effective_target: NodeId,
-        branch_depth: u16,
-        root_branch: Option<NodeId>,
-        kind: EdgeKind,
-        selected: bool,
-        hovered: bool,
-        proxied: bool,
-        marked_for_cut: bool,
-        splice_target: bool,
-        emphasis: NodeEmphasis,
+        item: &'a EdgePaintItem,
+        role: EdgeVisualRole,
     },
-    /// Paint-only connector owned by a summary node.
+    SharedTrunk {
+        item: &'a crate::SharedTrunkPaintItem,
+        role: EdgeVisualRole,
+    },
+    ExitingEdge {
+        item: &'a crate::ExitingEdgeItem,
+    },
+    ExitingTrunk {
+        item: &'a crate::ExitingTrunkItem,
+    },
     SummaryBracket {
-        summary_node: NodeId,
-        parent: NodeId,
-        branch_depth: u16,
-        root_branch: Option<NodeId>,
-        selected: bool,
-        hovered: bool,
-        emphasis: NodeEmphasis,
+        item: &'a SummaryBracketPaintItem,
     },
-    ConnectionPreview(ConnectionPreview),
+    ConnectionPreview {
+        source: NodeId,
+        target: Option<NodeId>,
+        kind: super::ConnectionPreviewKind,
+        valid: bool,
+        source_port: Option<PortId>,
+        target_port: Option<PortId>,
+        reconnecting_edge: Option<EdgeId>,
+    },
 }
-
-impl EdgeStyleTarget {
-    pub fn from_trunk(item: &crate::SharedTrunkPaintItem) -> Self {
-        Self::SharedTrunk {
-            group: item.group,
-            kind: item.kind,
-            member_count: item.member_count,
-            all_dimmed: item.all_dimmed,
-        }
-    }
-    /// Builds a target from a planned edge paint item and active interaction presentation.
-    #[must_use]
-    pub fn from_edge_item(item: &EdgePaintItem, presentation: &InteractionPresentation) -> Self {
+impl<'a> EdgeStyleTarget<'a> {
+    pub fn from_edge_item(item: &'a EdgePaintItem, presentation: &InteractionPresentation) -> Self {
         Self::Edge {
-            view_edge: item.view_edge,
-            source: item.source,
-            target: item.target,
-            effective_source: item.effective_source,
-            effective_target: item.effective_target,
-            branch_depth: item.branch_depth,
-            root_branch: item.root_branch,
-            kind: item.kind,
-            selected: item.selected,
-            hovered: item.hovered,
-            proxied: item.proxied,
-            marked_for_cut: presentation.is_edge_marked_for_cut(item.view_edge),
-            splice_target: presentation.is_edge_splice_target(item.view_edge),
-            emphasis: item.emphasis,
+            item,
+            role: crate::resolve_edge_visual_state(item, presentation),
         }
     }
-
-    /// Builds a target from a planned summary bracket paint item.
-    #[must_use]
-    pub fn from_summary_bracket(item: &SummaryBracketPaintItem) -> Self {
-        Self::SummaryBracket {
-            summary_node: item.summary_node,
-            parent: item.parent,
-            branch_depth: item.branch_depth,
-            root_branch: item.root_branch,
-            selected: item.selected,
-            hovered: item.hovered,
-            emphasis: item.emphasis,
+    pub fn from_trunk(item: &'a crate::SharedTrunkPaintItem) -> Self {
+        Self::SharedTrunk {
+            item,
+            role: if item.all_dimmed {
+                EdgeVisualRole::Dimmed
+            } else {
+                EdgeVisualRole::Default
+            },
         }
     }
-
-    #[must_use]
-    pub const fn authored_edge(&self) -> Option<EdgeId> {
-        match self {
-            Self::Edge {
-                view_edge: ViewEdgeId::Authored(id),
-                ..
-            } => Some(*id),
-            _ => None,
+    pub fn from_summary_bracket(item: &'a SummaryBracketPaintItem) -> Self {
+        Self::SummaryBracket { item }
+    }
+    pub fn from_connection_preview(p: &ConnectionPreview) -> Self {
+        let target = p.target.as_ref();
+        Self::ConnectionPreview {
+            source: p.from.node,
+            target: target.map(|(e, _)| e.node),
+            kind: p.kind,
+            valid: target.is_some_and(|(_, d)| d.is_allowed()),
+            source_port: p.from.anchor.port_id(),
+            target_port: target.and_then(|(e, _)| e.anchor.port_id()),
+            reconnecting_edge: p.reconnecting_edge,
         }
     }
-
-    /// Branch-derived connectors have no backing graph edge row.
-    #[must_use]
-    pub const fn is_derived_structural(&self) -> bool {
-        matches!(
-            self,
-            Self::Edge {
-                view_edge: ViewEdgeId::Structural(_),
-                ..
-            }
-        )
+    pub fn role(&self) -> EdgeVisualRole {
+        match *self {
+            Self::Edge { role, .. } | Self::SharedTrunk { role, .. } => role,
+            Self::SummaryBracket { item } => crate::resolve_summary_bracket_visual_state(item),
+            Self::ExitingTrunk { item } => Self::from_trunk(&item.trunk).role(),
+            // Preview validity affects color, independently of selection feedback.
+            Self::ConnectionPreview { .. } | Self::ExitingEdge { .. } => EdgeVisualRole::Default,
+        }
     }
-
-    #[must_use]
-    pub const fn kind(&self) -> EdgeKind {
-        match self {
-            Self::Edge { kind, .. } | Self::SharedTrunk { kind, .. } => *kind,
+    pub fn authored_edge(&self) -> Option<EdgeId> {
+        if let Self::Edge { item, .. } = self {
+            item.authored_edge()
+        } else {
+            None
+        }
+    }
+    pub fn is_derived_structural(&self) -> bool {
+        matches!(self, Self::Edge { item, .. } if matches!(item.view_edge, ViewEdgeId::Structural(_)))
+    }
+    pub fn kind(&self) -> EdgeKind {
+        match *self {
+            Self::Edge { item, .. } => item.kind,
+            Self::SharedTrunk { item, .. } => item.kind,
+            Self::ExitingEdge { item } => item.kind,
+            Self::ExitingTrunk { item } => item.trunk.kind,
             Self::SummaryBracket { .. } => EdgeKind::Structural,
-            Self::ConnectionPreview(preview) => preview.kind,
+            Self::ConnectionPreview { kind, .. } => kind,
         }
     }
-
-    /// Returns `(from_port, target_port)` when this target is a [`Self::ConnectionPreview`].
-    #[must_use]
     pub fn preview_ports(&self) -> Option<(Option<PortId>, Option<PortId>)> {
-        match self {
-            Self::ConnectionPreview(preview) => Some((
-                preview.from.anchor.port_id(),
-                preview
-                    .target
-                    .as_ref()
-                    .and_then(|(endpoint, _)| endpoint.anchor.port_id()),
-            )),
-            _ => None,
+        if let Self::ConnectionPreview {
+            source_port,
+            target_port,
+            ..
+        } = *self
+        {
+            Some((source_port, target_port))
+        } else {
+            None
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MinHitSizes {
+    pub host_part: ViewSize,
+    pub adornment: ViewSize,
+    pub edge_label: ViewSize,
+}
+impl MinHitSizes {
+    pub const ZERO: Self = Self::uniform(ViewSize::ZERO);
+    pub const COMFORTABLE: Self = Self::uniform(ViewSize::new(24., 24.));
+    pub const fn uniform(size: ViewSize) -> Self {
+        Self {
+            host_part: size,
+            adornment: size,
+            edge_label: size,
+        }
+    }
+}
+impl Default for MinHitSizes {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContainerHullStyle<C = crate::Rgba8> {
+    pub fill: Option<C>,
+    pub stroke: Option<C>,
+    pub stroke_width: f32,
+    pub dash: Option<[f32; 2]>,
+}
+impl<C> Default for ContainerHullStyle<C> {
+    fn default() -> Self {
+        Self {
+            fill: None,
+            stroke: None,
+            stroke_width: 1.,
+            dash: None,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct NodeChromeHint {
+    /// Card radius in pane-local logical pixels, valid for the current frame only.
+    pub corner_radius: Option<f32>,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum ContainerHullOverride<C = crate::Rgba8> {
+    #[default]
+    Inherit,
+    Hide,
+    Style(ContainerHullStyle<C>),
+}
+pub fn resolve_container_hull<C: Copy>(
+    global: Option<&ContainerHullStyle<C>>,
+    local: ContainerHullOverride<C>,
+) -> Option<ContainerHullStyle<C>> {
+    match local {
+        ContainerHullOverride::Inherit => global.copied(),
+        ContainerHullOverride::Hide => None,
+        ContainerHullOverride::Style(s) => Some(s),
+    }
+}
+pub fn should_dim_edge_label(
+    selected: bool,
+    hovered: bool,
+    attach_target: bool,
+    dimmed: bool,
+) -> bool {
+    dimmed && !(selected || hovered || attach_target)
+}
+pub fn concentric_radius_for_rect(card_radius: f32, outset: f32, rect: crate::ViewRect) -> f32 {
+    if ![card_radius, outset, rect.size.width, rect.size.height]
+        .into_iter()
+        .all(f32::is_finite)
+    {
+        return 0.;
+    }
+    concentric_radius(card_radius, outset)
+        .min(rect.size.width.min(rect.size.height) * 0.5)
+        .max(0.)
+}
+pub fn concentric_radius(card_radius: f32, outset: f32) -> f32 {
+    (card_radius.max(0.) + outset).max(0.)
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OffscreenIndicatorStyle {
+    pub show_single_count: bool,
+    pub corner_radius_px: f32,
+    pub font_size_px: f32,
+    pub padding_x_px: f32,
+    pub padding_y_px: f32,
+    pub min_height_px: f32,
+}
+impl Default for OffscreenIndicatorStyle {
+    fn default() -> Self {
+        Self {
+            show_single_count: false,
+            corner_radius_px: 11.,
+            font_size_px: 12.,
+            padding_x_px: 8.,
+            padding_y_px: 3.,
+            min_height_px: 22.,
         }
     }
 }

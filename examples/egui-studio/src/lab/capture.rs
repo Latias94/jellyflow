@@ -114,7 +114,7 @@ fn capture_studio_pngs() {
                 assert!(app.stress.canvas.engine.keyboard_focus_visible());
                 let theme = CanvasTheme::high_contrast_dark();
                 assert!(output.shapes.windows(2).any(|w| matches!((&w[0].shape, &w[1].shape),
-                    (Shape::Rect(a), Shape::Rect(b)) if a.stroke.color == theme.background && b.stroke.color == theme.accent && a.rect.expand(2.) == b.rect)));
+                    (Shape::Rect(a), Shape::Rect(b)) if a.stroke.color == theme.surface.background && b.stroke.color == theme.interaction.focus && a.rect.expand(2.) == b.rect)));
             }
             let rgb = raster.rasterize(&ctx, &mut output, Color32::BLACK);
             output.textures_delta.clear();

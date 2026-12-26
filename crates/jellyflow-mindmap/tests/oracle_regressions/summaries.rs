@@ -81,7 +81,16 @@ fn add_summary_owns_placement_and_connector() {
 
 #[test]
 fn update_and_detach_reflow_the_original_tree() {
-    let before = summarized();
+    let mut before = summarized();
+    let shape = Some(jellyflow::SummaryBracketShape::SquareBracket);
+    before
+        .nodes
+        .get_mut(&id(6))
+        .unwrap()
+        .branch_summary
+        .as_mut()
+        .unwrap()
+        .shape = shape;
     let mut store = GraphStore::new(before.clone());
     let plan = check(
         &mut store,
@@ -92,6 +101,10 @@ fn update_and_detach_reflow_the_original_tree() {
     );
     assert_eq!(plan.affected_roots, [id(1)]);
     assert_eq!(targets(&store, 6).unwrap(), [id(4), id(5)]);
+    assert_eq!(
+        store.node(id(6)).unwrap().branch_summary.unwrap().shape,
+        shape
+    );
     assert!(plan.preview_positions.contains_key(&id(7)));
     undo(&mut store, &before);
 

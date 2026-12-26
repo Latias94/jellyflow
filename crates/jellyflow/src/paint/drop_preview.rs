@@ -40,11 +40,43 @@ impl DropPreviewLabels {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DropPreviewOptions {
+pub struct DropPreviewFrameInputs {
     pub chrome: CanvasChromeStyle,
     pub attach_label_rect: Option<ViewRect>,
-    /// A measured localized pill replaces the broken detach ring.
     pub detach_pill_size: Option<ViewSize>,
+}
+impl Default for DropPreviewFrameInputs {
+    fn default() -> Self {
+        Self::gpui_defaults()
+    }
+}
+impl DropPreviewFrameInputs {
+    pub const fn gpui_defaults() -> Self {
+        Self {
+            chrome: CanvasChromeStyle::gpui_defaults(),
+            attach_label_rect: None,
+            detach_pill_size: None,
+        }
+    }
+    pub const fn egui_defaults() -> Self {
+        Self {
+            chrome: CanvasChromeStyle::egui_defaults(),
+            attach_label_rect: None,
+            detach_pill_size: Some(ViewSize::new(66., 22.)),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DropPreviewStyle {
+    pub opacity: f32,
+    pub show_badges: bool,
+    pub sibling_width: f32,
+    pub child_stub_length: f32,
+    pub ring_corner_radius: f32,
+    pub ring_border_width: f32,
+    pub merge_corner_radius: f32,
+    pub container_corner_radius: f32,
+    pub side_badge_corner_radius: f32,
     pub dashed_container: bool,
     pub linked_attachment: bool,
     pub ring_padding: f32,
@@ -56,12 +88,48 @@ pub struct DropPreviewOptions {
     pub splice_cross_arm: f32,
     pub splice_cross_width: f32,
 }
-impl DropPreviewOptions {
+impl DropPreviewStyle {
+    #[must_use]
+    pub const fn with_ring_corner_radius(mut self, value: f32) -> Self {
+        self.ring_corner_radius = value;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_ring_border_width(mut self, value: f32) -> Self {
+        self.ring_border_width = value;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_merge_corner_radius(mut self, value: f32) -> Self {
+        self.merge_corner_radius = value;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_container_corner_radius(mut self, value: f32) -> Self {
+        self.container_corner_radius = value;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_side_badge_corner_radius(mut self, value: f32) -> Self {
+        self.side_badge_corner_radius = value;
+        self
+    }
+
     pub const fn gpui_defaults() -> Self {
         Self {
-            chrome: CanvasChromeStyle::gpui_defaults(),
-            attach_label_rect: None,
-            detach_pill_size: None,
+            opacity: 1.,
+            show_badges: true,
+            sibling_width: 3.,
+            child_stub_length: DEFAULT_AS_CHILD_STUB_PX,
+            ring_corner_radius: 8.0,
+            ring_border_width: 2.0,
+            merge_corner_radius: 10.0,
+            container_corner_radius: 12.0,
+            side_badge_corner_radius: 8.0,
             dashed_container: true,
             linked_attachment: false,
             ring_padding: 0.,
@@ -76,8 +144,6 @@ impl DropPreviewOptions {
     }
     pub const fn egui_defaults() -> Self {
         Self {
-            chrome: CanvasChromeStyle::egui_defaults(),
-            detach_pill_size: Some(ViewSize::new(66., 22.)),
             dashed_container: false,
             linked_attachment: true,
             ring_padding: 3.,
@@ -92,7 +158,7 @@ impl DropPreviewOptions {
         }
     }
 }
-impl Default for DropPreviewOptions {
+impl Default for DropPreviewStyle {
     fn default() -> Self {
         Self::gpui_defaults()
     }
@@ -182,17 +248,18 @@ fn pill_rect(frame: &FramePlan, point: ViewPoint, size: ViewSize, viewport: View
 /// host colors and localized text. All lengths are logical pixels.
 pub fn build_drop_preview_primitives(
     frame: &FramePlan,
-    options: &DropPreviewOptions,
+    options: &DropPreviewStyle,
+    inputs: &DropPreviewFrameInputs,
     out: &mut DropPreviewScene,
 ) {
     use DropPreviewPrimitive::*;
     out.primitives.clear();
-    out.opacity = frame.drop_preview_opacity;
+    out.opacity = frame.drop_preview_opacity * options.opacity.clamp(0., 1.);
     out.intent = frame.presentation.drop_preview.map(|d| d.intent);
     let Some(drop) = frame.presentation.drop_preview else {
         return;
     };
-    let chrome = options.chrome;
+    let chrome = &inputs.chrome;
     let viewport =
         crate::ViewportMetrics::new(frame.viewport, frame.viewport_size, frame.safe_insets)
             .effective_safe_view_rect()
@@ -202,26 +269,28 @@ pub fn build_drop_preview_primitives(
         .target_rect
         .and_then(|r| r.to_view_rect(frame.viewport));
     let v = &mut out.primitives;
-    let radius = chrome.drop_side_badge_corner_radius;
-    for badge in drop.side_badges_iter() {
-        if let Some(rect) = badge.rect.to_view_rect(frame.viewport) {
+    let radius = options.side_badge_corner_radius;
+    if options.show_badges {
+        for badge in drop.side_badges_iter() {
+            if let Some(rect) = badge.rect.to_view_rect(frame.viewport) {
+                v.push(BadgeSlot {
+                    rect: viewport.clamp_child(rect, 0.),
+                    active: badge.active,
+                    side: Some(badge.side),
+                    radius,
+                });
+            }
+        }
+        if v.is_empty()
+            && let Some(rect) = drop.badge_rect.and_then(|r| r.to_view_rect(frame.viewport))
+        {
             v.push(BadgeSlot {
                 rect: viewport.clamp_child(rect, 0.),
-                active: badge.active,
-                side: Some(badge.side),
+                active: true,
+                side: None,
                 radius,
             });
         }
-    }
-    if v.is_empty()
-        && let Some(rect) = drop.badge_rect.and_then(|r| r.to_view_rect(frame.viewport))
-    {
-        v.push(BadgeSlot {
-            rect: viewport.clamp_child(rect, 0.),
-            active: true,
-            side: None,
-            radius,
-        });
     }
     let badge = !v.is_empty();
     match drop.intent {
@@ -243,7 +312,7 @@ pub fn build_drop_preview_primitives(
                 v.push(LineWithCaps {
                     start,
                     end,
-                    width: 3.,
+                    width: options.sibling_width,
                     start_radius: options.sibling_cap_radius,
                     end_radius: options.sibling_cap_radius,
                 });
@@ -253,8 +322,8 @@ pub fn build_drop_preview_primitives(
             if let Some(rect) = target {
                 v.push(RingRect {
                     rect: expanded(rect, options.ring_padding),
-                    radius: chrome.drop_ring_corner_radius,
-                    width: chrome.drop_ring_border_width,
+                    radius: options.ring_corner_radius,
+                    width: options.ring_border_width,
                 });
                 if !badge && let Some(mid) = rect.center() {
                     let (x, dir) = if side == BranchSide::Left {
@@ -264,7 +333,7 @@ pub fn build_drop_preview_primitives(
                     };
                     v.push(LineWithCaps {
                         start: ViewPoint::new(x, mid.y),
-                        end: ViewPoint::new(x + dir * DEFAULT_AS_CHILD_STUB_PX, mid.y),
+                        end: ViewPoint::new(x + dir * options.child_stub_length, mid.y),
                         width: options.child_stub_width,
                         start_radius: 0.,
                         end_radius: options.sibling_cap_radius + 1.,
@@ -274,7 +343,7 @@ pub fn build_drop_preview_primitives(
         }
         DropIntent::MergeInto { .. } => {
             if let Some(rect) = target {
-                let radius = chrome.drop_merge_corner_radius;
+                let radius = options.merge_corner_radius;
                 if options.double_merge_ring {
                     v.push(RingRect {
                         rect: expanded(rect, 2.),
@@ -300,8 +369,8 @@ pub fn build_drop_preview_primitives(
         DropIntent::CustomRegion { .. } | DropIntent::InsideContainer { .. } => {
             if let Some(rect) = target {
                 let rect = expanded(rect, options.ring_padding);
-                let radius = chrome.drop_container_corner_radius;
-                let width = chrome.drop_ring_border_width;
+                let radius = options.container_corner_radius;
+                let width = options.ring_border_width;
                 v.push(if options.dashed_container {
                     DashedRect {
                         rect,
@@ -319,7 +388,7 @@ pub fn build_drop_preview_primitives(
         }
         DropIntent::DetachBranch { pos } => {
             if let Some(center) = project(pos) {
-                if let Some(size) = options.detach_pill_size.filter(|s| s.is_positive_finite()) {
+                if let Some(size) = inputs.detach_pill_size.filter(|s| s.is_positive_finite()) {
                     v.push(Circle {
                         center,
                         radius: 8.,
@@ -347,7 +416,7 @@ pub fn build_drop_preview_primitives(
             label_slot,
             ..
         } => {
-            let center = if let Some(rect) = options
+            let center = if let Some(rect) = inputs
                 .attach_label_rect
                 .filter(|r| label_slot.is_some() && r.is_positive_finite())
             {

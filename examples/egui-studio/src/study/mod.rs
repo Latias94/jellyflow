@@ -35,7 +35,7 @@ use jellyflow::{
 };
 use jellyflow_egui::{
     CanvasAppearance, CanvasTheme, EdgeStyle, EdgeStyleTarget, FlowCanvasCallbacks,
-    FlowCanvasResponse, FlowCanvasState, GridStyle, ImeState, MiniMapNodeStyle, MiniMapNodeTarget,
+    FlowCanvasResponse, FlowCanvasState, ImeState, MiniMapNodeStyle, MiniMapNodeTarget,
     MiniMapPlacement, NodeRenderContext, ScreenOverlay, SelectionOverlayContext,
 };
 use jellyflow_layout::{
@@ -253,6 +253,7 @@ pub struct StudyScene {
     pub dark: bool,
     pub(crate) preset: Preset,
     pub(crate) theme: MindmapTheme,
+    pub(crate) normal_theme: CanvasTheme,
     pub(crate) palette: RefCell<BranchPaletteCache>,
     topics: bool,
     pub(crate) changed_topic_folds: BTreeSet<NodeId>,
@@ -293,7 +294,6 @@ impl StudyScene {
 
     pub(crate) fn for_topics(store: StudyStore) -> Self {
         let mut editor = Self::with_store(store, false, true);
-        editor.canvas.appearance.minimap = MiniMapPlacement::Hidden;
         editor.set_preset(Preset::Organic);
         editor
     }
@@ -304,10 +304,17 @@ impl StudyScene {
         if dark {
             theme.palette = jellyflow_mindmap::ColorPalette::midnight_dark();
         }
-        let mut appearance = crate::canvas_appearance().with_minimap(MiniMapPlacement::BottomRight);
-        styles::apply_palette(&mut appearance, &theme.palette);
+        let mut appearance = crate::canvas_appearance();
+        styles::apply_theme(&mut appearance, &theme);
 
         let mut profile = CanvasProfile::mindmap();
+        profile.scene.minimap.placement = if topics {
+            MiniMapPlacement::Hidden
+        } else {
+            MiniMapPlacement::BottomRight
+        };
+        profile.scene.summary_bracket_shape = preset.bracket_shape();
+        profile.scene.minimap.size = ViewSize::new(160., 102.);
         profile.connection.node_body_connect_modifier =
             jellyflow::NodeBodyConnectModifier::AltShift;
         profile.text = TextDragPolicy::SelectWhenSelected;
@@ -337,6 +344,7 @@ impl StudyScene {
             store,
             topics,
             changed_topic_folds: BTreeSet::new(),
+            normal_theme: canvas.appearance.theme.clone(),
             canvas,
             dark,
             preset,
@@ -379,7 +387,8 @@ impl StudyScene {
             jellyflow_mindmap::ColorPalette::nordic_light()
         };
         self.dark = dark;
-        styles::apply_palette(&mut self.canvas.appearance, &self.theme.palette);
+        styles::apply_theme(&mut self.canvas.appearance, &self.theme);
+        self.normal_theme.clone_from(&self.canvas.appearance.theme);
     }
 
     pub(crate) fn set_preset(&mut self, preset: Preset) {
@@ -389,7 +398,8 @@ impl StudyScene {
         self.preset = preset;
         self.theme = theme;
         self.dark = self.theme.palette.surface.dark;
-        styles::apply_palette(&mut self.canvas.appearance, &self.theme.palette);
+        styles::apply_theme(&mut self.canvas.appearance, &self.theme);
+        self.normal_theme.clone_from(&self.canvas.appearance.theme);
         if palette_only {
             return;
         }
@@ -402,6 +412,7 @@ impl StudyScene {
         };
         let mut profile = *self.canvas.engine.profile();
         profile.scene.structural_connectors = self.theme.structural_connector_mode();
+        profile.scene.summary_bracket_shape = preset.bracket_shape();
         profile.drop.orientation = self.theme.layout().branch_layout_mode();
         // Take a full measurement pass even when the previous theme fitted at compact zoom.
         profile.scene.compact_zoom = None;

@@ -153,7 +153,9 @@ fn two_finger_motion_over_host_panel() {
 #[test]
 fn two_finger_pan_on_minimap() {
     let mut lab = Lab::new(|_, _| {});
-    lab.canvas.appearance.minimap = MiniMapPlacement::BottomRight;
+    crate::support::configure_minimap(&mut lab.canvas, |m| {
+        m.placement = MiniMapPlacement::BottomRight
+    });
     lab.step(vec![]);
     let area = lab.canvas.minimap_screen_rect().unwrap();
     let pos = area.min + vec2(25., 35.);

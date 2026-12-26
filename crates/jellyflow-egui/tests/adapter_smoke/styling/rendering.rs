@@ -21,8 +21,9 @@ fn edge_lod_simplifies_fades_and_hides_markers_independently() {
     let mut store = GraphStore::new(graph);
     let mut profile = CanvasProfile::default();
     profile.scene.edge_lod_policy = EdgeLodPolicy::adaptive();
-    let mut canvas = FlowCanvasState::new(profile)
-        .with_appearance(CanvasAppearance::default().with_grid(GridStyle::None));
+    let mut canvas = FlowCanvasState::new(profile).with_appearance(
+        CanvasAppearance::default().with_background(jellyflow::CanvasBackground::none()),
+    );
     for (time, zoom, selected, simplified, marker, fade) in [
         (0., 0.5, false, false, true, 1.0),
         (0.1, 0.4, false, false, false, 1.0),
@@ -41,7 +42,8 @@ fn edge_lod_simplifies_fades_and_hides_markers_independently() {
         );
         let out = run_frame(&ctx, raw_frame(time, vec![]), |ui| {
             let mut node = card;
-            let mut style = |_: &GraphStore, target: jellyflow_egui::EdgeStyleTarget, role| {
+            let mut style = |_: &GraphStore, target: jellyflow_egui::EdgeStyleTarget| {
+                let role = target.role();
                 assert_eq!(target.authored_edge(), Some(edge));
                 assert_eq!(
                     role,
@@ -61,7 +63,7 @@ fn edge_lod_simplifies_fades_and_hides_markers_independently() {
                     .with_speed(24.)
             };
             let mut callbacks =
-                FlowCanvasCallbacks::new(&mut node).with_edge_visual_style_resolver(&mut style);
+                FlowCanvasCallbacks::new(&mut node).with_edge_style_resolver(&mut style);
             assert_eq!(
                 canvas.show(ui, &mut store, &mut callbacks).animated,
                 !simplified
@@ -117,8 +119,9 @@ fn behind_backdrop_reads_the_live_hull_and_preserves_both_clips() {
             .with_container(frame),
     );
     let mut store = GraphStore::new(graph);
-    let mut canvas = FlowCanvasState::default()
-        .with_appearance(CanvasAppearance::default().with_grid(GridStyle::None));
+    let mut canvas = FlowCanvasState::default().with_appearance(
+        CanvasAppearance::default().with_background(jellyflow::CanvasBackground::none()),
+    );
     canvas.engine.sync(&store);
     assert!(canvas.set_container_hull(frame, Some(jellyflow::HullOptions::new(16., 8.))));
     let draw = |canvas: &mut FlowCanvasState, store: &mut GraphStore, time| {
@@ -212,11 +215,7 @@ use jellyflow_egui::{
 };
 
 fn canvas_without_minimap() -> FlowCanvasState {
-    FlowCanvasState::default().with_appearance(
-        CanvasAppearance::default()
-            .with_grid(GridStyle::None)
-            .with_minimap(MiniMapPlacement::Hidden),
-    )
+    crate::support::plain_canvas()
 }
 
 #[test]
@@ -224,14 +223,12 @@ fn minimap_overlay_projects_extra_bounds_between_the_scene_and_safe_lens() {
     let (mut store, _, _) = scene(EdgeLabelPlacement::Auto);
     let mut canvas = FlowCanvasState::default().with_appearance(
         CanvasAppearance::default()
-            .with_grid(GridStyle::None)
-            .with_minimap(MiniMapPlacement::BottomRight)
-            .with_minimap_style(
-                MiniMapStyle::egui_defaults()
-                    .with_min_viewport(ViewSize::default())
-                    .with_edge_width(2.5),
-            ),
+            .with_background(jellyflow::CanvasBackground::none())
+            .with_minimap_style(MiniMapStyle::egui_defaults().with_edge_width(2.5)),
     );
+    crate::support::configure_minimap(&mut canvas, |m| {
+        m.min_viewport = ViewSize::default();
+    });
     canvas.set_safe_insets(ViewInsets::new(12., 40., 18., 28.));
     let ctx = egui::Context::default();
     run_frame(&ctx, raw_frame(0., vec![]), |ui| {
@@ -295,8 +292,7 @@ fn minimap_overlay_projects_extra_bounds_between_the_scene_and_safe_lens() {
             .unwrap()
     };
     let mesh = crate::support::mesh_with_color(&out, Color32::DARK_GREEN);
-    let wire =
-        crate::support::wire_index(mesh, canvas.appearance.theme.flow.gamma_multiply(0.45), 2.5);
+    let wire = crate::support::wire_index(mesh, canvas.appearance.theme.minimap.edge, 2.5);
     let index = |color| mesh.vertices.iter().position(|v| v.color == color).unwrap();
     assert!(index(Color32::DARK_GREEN) < wire && wire < index(Color32::BLUE));
     let scene = out
@@ -312,7 +308,7 @@ fn minimap_overlay_projects_extra_bounds_between_the_scene_and_safe_lens() {
         )
         .intersect(map.panel_rect.shrink(2.));
     let lens = out.shapes.iter().position(|entry| {
-        matches!(&entry.shape, Shape::Rect(rect) if rect.rect == lens_bounds && rect.stroke.color == canvas.appearance.theme.accent)
+        matches!(&entry.shape, Shape::Rect(rect) if rect.rect == lens_bounds && rect.stroke.color == canvas.appearance.theme.interaction.accent)
     }).unwrap();
     let overlay = rect_index(Color32::MAGENTA);
     assert_eq!(
@@ -360,7 +356,10 @@ fn paired_edge_labels_measure_together_and_visual_hits_win_over_expansion() {
     let mut store = GraphStore::new(graph);
     let minimum = vec2(224., 140.);
     let mut canvas = canvas_without_minimap();
-    canvas.appearance = canvas.appearance.with_edge_label_min_hit_size(minimum);
+    canvas.appearance = canvas
+        .appearance
+        .clone()
+        .with_edge_label_min_hit_size(minimum);
     let ctx = egui::Context::default();
     let mut labels = Vec::new();
     let measured = Cell::new(0);
@@ -448,13 +447,8 @@ fn collapsed_header_clips_native_content_proxies_edges_and_obstructs_auto_labels
                     card(ui, source, node);
                 };
             let mut style = |_: &GraphStore, target: EdgeStyleTarget| match target {
-                EdgeStyleTarget::Edge {
-                    effective_source,
-                    effective_target,
-                    proxied,
-                    ..
-                } if target.authored_edge() == Some(proxy) => {
-                    endpoints = Some((effective_source, effective_target, proxied));
+                EdgeStyleTarget::Edge { item, .. } if target.authored_edge() == Some(proxy) => {
+                    endpoints = Some((item.effective_source, item.effective_target, item.proxied));
                     EdgeStyle::default()
                 }
                 _ => EdgeStyle::default()
@@ -676,7 +670,7 @@ fn equal_spacing_guides_paint_both_spans_and_four_end_ticks() {
                 .origin,
             point(198.)
         );
-        let accent = Stroke::new(1., canvas.appearance.theme.accent);
+        let accent = Stroke::new(1., canvas.appearance.theme.interaction.accent);
         let painted = |start, end| {
             out.shapes.iter().any(|entry| {
             matches!(&entry.shape, Shape::LineSegment { points, stroke } if *stroke == accent && *points == [start, end])
